@@ -268,7 +268,12 @@ it('does not republish child drafts indefinitely when the external callback iden
     function Owner() { const [, setDraft] = useState({}); return <ProteinModificationTemplate onBack={() => {}} initialValues={{ modification_mode: 'resequence' }} onDraftChange={value => { draft(value); setDraft(value); }} />; }
     await render({ initialValues: { modification_mode: 'resequence' } });
     await act(async () => root.render(<QueryClientProvider client={client}><MemoryRouter><Owner /></MemoryRouter></QueryClientProvider>));
-    expect(draft).toHaveBeenCalledOnce();
+    // The editor reports once on entry and once more when its designer forms fill in their defaults; after that it must stay quiet.
+    for (let i = 0; i < 3; i++) await act(async () => { await new Promise(resolve => setTimeout(resolve, 40)); });
+    const settled = draft.mock.calls.length;
+    expect(settled).toBeLessThanOrEqual(2);
+    for (let i = 0; i < 6; i++) await act(async () => { await new Promise(resolve => setTimeout(resolve, 40)); });
+    expect(draft).toHaveBeenCalledTimes(settled);
 });
 
 it('retains the real source/residue workbench through sections, engine switches and JSON saved reopen', async () => {

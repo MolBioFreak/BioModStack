@@ -203,12 +203,12 @@ it.each(['disco', 'laproteina'])('legacy %s clone retains a null optional-operat
 it.each([
     ['de_novo_design', 'disco', 'dna_conditioned'],
     ['resequence', undefined, undefined],
-    ['region_redesign', undefined, undefined],
+    ['redesign_structure', 'rfd4_proteina', 'refine'],
+    ['region_redesign', 'rfd4_proteina', 'refine'],
 ])('launcher Back and re-entry keep retained %s route identity', async (modification_mode, generator, design_task) => {
     const query = deNovoSearch(new URLSearchParams('extra=keep'), { modification_mode, generator, design_task });
     await mount(`/submit?${query}`);
     await click('Back');
-    await click('Experimental');
     const card = [...document.querySelectorAll('h3')].find(e => e.textContent === 'De Novo Design')?.closest('div.cursor-pointer');
     expect(card).toBeTruthy();
     await act(async () => (card as HTMLElement).click()); await settle();

@@ -35,7 +35,7 @@ sys.path.insert(0, '../api')
 from services.caliby_native import REQUEST
 from services.ligandmpnn_design import NativeOptions
 from model_registry import ModelDefinition
-print(json.dumps({'models':[ModelDefinition.model_validate(yaml.safe_load(open('../api/config/models/'+name+'.yaml'))).model_dump() for name in ['caliby_experimental','ligandmpnn']], 'caliby':REQUEST.json_schema(), 'ligand':NativeOptions.model_json_schema()}))
+print(json.dumps({'models':[ModelDefinition.model_validate(yaml.safe_load(open('../api/config/models/'+name+'.yaml'))).model_dump() for name in ['caliby_experimental','ligandmpnn','proteinmpnn','fampnn','protonpottsmpnn']], 'caliby':REQUEST.json_schema(), 'ligand':NativeOptions.model_json_schema()}))
 `], { encoding: 'utf8' }));
 let root: Root | undefined; let client: QueryClient;
 const adapter = api.defaults.adapter;
@@ -252,4 +252,44 @@ it('handoff receipt: LigandMPNN continuation designs the selected candidate\'s b
     const request = await submit('ligandmpnn', 'ligand_aware');
     expect(request.params.designed_chains).toEqual(['B']);
     expect(request.params.fixed_chains ?? null).toBeNull();
+});
+
+// One selected candidate (binder B against target A) opened in each sequence designer. The request each
+// designer finally submits must carry the roles that designer actually reads, and nothing it does not read.
+async function continueSelected(model: string, mode: string, binders: string, targets: string) {
+    const source = { job_id: 'source', design_id: 'design', output_format: 'native' };
+    const native = { path: 'inputs/native.pdb', format: 'pdb', sha256: 'c'.repeat(64), model_number: 1, author_residues: [],
+        source_structure: { ...source, path: 'inputs/native.pdb' },
+        source_identity: { producer_document: { binder_chains: binders, target_chains: targets } } };
+    const previous = api.defaults.adapter as any;
+    api.defaults.adapter = async config => config.url === '/api/files/materialize-structure'
+        ? { data: native, config, status: 200, statusText: 'OK', headers: {} } : previous(config);
+    client = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } });
+    const host = document.createElement('div'); document.body.append(host); root = createRoot(host);
+    const route = '/submit?' + new URLSearchParams({ model, mode, continuation: 'sequence', source_structure: JSON.stringify(source) });
+    await act(async () => root!.render(<QueryClientProvider client={client}><MemoryRouter initialEntries={[route]}><JobSubmission /></MemoryRouter></QueryClientProvider>));
+    await settle(); await settle(); await settle();
+    await edit('Sequence job name', 'continuation-' + model); await click('Local'); await click('Launch Experiment'); await settle();
+    expect(requests.length, model + ' submitted').toBeGreaterThan(0);
+    return requests.at(-1);
+}
+it.each([
+    ['proteinmpnn', 'design', { binder_chains: 'B', design_chain: 'B', target_chains: 'A', target_chain: 'A' }, ['designed_chains', 'fixed_chains', 'binder_chain']],
+    ['fampnn', 'design', { design_chain: 'B', target_chain: 'A' }, ['designed_chains', 'fixed_chains', 'binder_chain', 'binder_chains']],
+    ['ligandmpnn', 'ligand_aware', { designed_chains: ['B'] }, ['fixed_chains', 'binder_chains', 'design_chain']],
+    ['protonpottsmpnn', 'redesign', { binder_chain: 'B' }, ['designed_chains', 'fixed_chains', 'binder_chains', 'design_chain']],
+] as const)('handoff receipt: the selected candidate opened in %s/%s submits the roles that designer reads', async (model, mode, expected, absent) => {
+    const request = await continueSelected(model, mode, 'B', 'A');
+    expect(request).toMatchObject({ model_id: model, mode });
+    expect(request.params).toMatchObject(expected);
+    // A designer's own form may send an empty default (null); the continuation must not have set a value.
+    for (const key of absent) expect(request.params[key] ?? null, key + ' carries no value for ' + model).toBeNull();
+});
+it('handoff receipt: two binder chains reach LigandMPNN as a list and ProtonPottsMPNN gets no guessed single chain', async () => {
+    const ligand = await continueSelected('ligandmpnn', 'ligand_aware', 'B,C', 'A');
+    expect(ligand.params.designed_chains).toEqual(['B', 'C']);
+    expect(ligand.params.fixed_chains ?? null).toBeNull();
+    await unmount(); requests = [];
+    const proton = await continueSelected('protonpottsmpnn', 'redesign', 'B,C', 'A').catch(() => null);
+    expect(proton?.params?.binder_chain ?? null).toBeNull();
 });

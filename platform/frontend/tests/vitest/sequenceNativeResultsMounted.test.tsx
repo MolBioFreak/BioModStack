@@ -155,8 +155,8 @@ it.each(['ensemble_design', 'sidechain_pack', 'ligand_aware', 'ntp_aware', 'meta
     expect(Array.from(article.querySelectorAll('a')).map(a => a.getAttribute('href'))).toContain(expected);
     expect(container.querySelector('a[download]')).not.toBeNull();
 });
-it.each(['ensemble_design', 'ligand_aware'])('shows %s independently of a failed generic Design query', async mode => {
-    await mount(mode, 'error'); expect(calls).toContain('/api/designs'); expect(container.textContent).toContain('1 native records'); expect(container.textContent).not.toContain('Results could not be loaded');
+it.each(['ensemble_design', 'ligand_aware'])('shows %s without asking the generic Design query, even when it would fail', async mode => {
+    await mount(mode, 'error'); expect(calls).not.toContain('/api/designs'); expect(container.textContent).toContain('1 native records'); expect(container.textContent).not.toContain('Results could not be loaded');
 });
 it.each(['ensemble_design', 'sidechain_pack', 'dna_aware'])('retains settings/files for valid zero-record %s output', async mode => {
     await mount(mode, 'error', { zero: true }); expect(container.textContent).toContain('0 native records'); expect(container.textContent).toContain('No native records were emitted'); expect(container.querySelector('a[download]')).not.toBeNull(); expect(container.querySelector('article')).toBeNull();

@@ -568,17 +568,25 @@ def _attach_parent_composition(root, prior, row):
         unresolved = deepcopy(parent.get('unresolved_chemistry', []))
     elif parent.get('path'):
         path = Path(parent['path'])
-        if not path.is_file():
+        if not path.is_file() or not parent.get('selection_dir'):
+            row['parent_composition_note'] = 'Parent partners were not read: the parent has no retained structure folder to read them from.'
             return
-        import tempfile
-        from services.binder_source_materialization import materialize_source_bytes, structure_suffix
-        with tempfile.TemporaryDirectory(prefix='parent-composition-') as staging:
-            prepared = materialize_source_bytes(path.read_bytes(), structure_suffix(path), Path(staging),
+        try:
+            # Stage inside the parent's own governed selection folder, as prediction_request does.
+            # The structure converter only accepts paths under the app's allowed roots.
+            from services.binder_source_materialization import materialize_source_bytes, structure_suffix
+            directory = Path(parent['selection_dir']) / 'composition'
+            directory.mkdir(exist_ok=True)
+            prepared = materialize_source_bytes(path.read_bytes(), structure_suffix(path), directory,
                                                 output_format='native')
             recipe = prepared['native_recipe']
             components = deepcopy(recipe['complex_components'])
             bonds = deepcopy(recipe.get('covalent_bonds', []))
             unresolved = deepcopy(recipe.get('unresolved', []))
+        except (ValueError, OSError) as exc:
+            # Reading the parent is context for the prediction, never a reason to stop selecting the candidate.
+            row['parent_composition_note'] = f'Parent partners could not be read from the retained structure: {exc}'
+            return
     if not components:
         return
     binder_chains = [c for c in (row.get('binder_chains') or prior.get('binder_chains') or []) if c]
