@@ -49,8 +49,8 @@ export const MODEL_DOCUMENTATION_LINKS = {
         { label: 'FAMPNN GitHub', href: 'https://github.com/richardshuai/fampnn' },
         { label: 'FAMPNN preprint DOI', href: 'https://doi.org/10.1101/2025.02.13.637498' },
     ],
-    frustrampnn: [
-        { label: 'FrustraMPNN GitHub', href: 'https://github.com/schoederlab/frustraMPNN' },
+    pytorch_frustratometer: [
+        { label: 'PyTorch Frustratometer GitHub', href: 'https://github.com/engelberger/pytorch_frustratometer' },
     ],
     fold_cp: [{ label: 'PyTorch DTensor', href: 'https://docs.pytorch.org/docs/stable/distributed.tensor.html' }],
     gromacs: [

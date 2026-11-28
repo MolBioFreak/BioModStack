@@ -1062,6 +1062,16 @@ def normalize_job_request(job_data: JobCreate, *, registry=None, md_input_resolv
         except (TypeError, ValueError) as exc:
             raise HTTPException(422, detail=str(exc)) from exc
         return job_data
+    if normalized_model_id == 'pytorch_frustratometer':
+        from services.frustratometer.jobs import normalize_frustratometer_params, REQUEST_FIELD
+        try:
+            values = dict(job_data.params)
+            if not values.get(REQUEST_FIELD) and values.get('target_pdb'):
+                values['target_pdb'] = _resolve_alias_path_for_runtime(values['target_pdb'])
+            job_data.params = normalize_frustratometer_params(normalized_mode, values)
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(422, detail=str(exc)) from exc
+        return job_data
     if normalized_model_id == 'ligandmpnn' and normalized_mode in LIGANDMPNN_DESIGN_MODES:
         from services.ligandmpnn_design import normalize_design_params
         transport_keys = {'ligandmpnn_design_request', 'ligandmpnn_design_input',

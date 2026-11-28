@@ -859,7 +859,7 @@ export default function StructureViewerPane({
         if (designLens === 'rfantibody') return 'RFantibody Screen Metrics';
         if (designLens === 'boltzgen') return 'BoltzGen Metrics';
         if (designLens === 'fampnn') return 'FAMPNN Metrics';
-        if (designLens === 'frustrampnn') return 'FrustraMPNN Metrics';
+        if (designLens === 'pytorch_frustratometer') return 'Frustration Metrics';
         if (designLens === 'ppiflow') return 'PPIFlow Metrics';
         return 'Confidence Metrics';
     })();
@@ -963,7 +963,7 @@ export default function StructureViewerPane({
             ] satisfies StructureMetricCard[];
         }
 
-        if (designLens === 'frustrampnn') {
+        if (designLens === 'pytorch_frustratometer') {
             return [
                 {
                     label: 'High Frustration',
@@ -2606,7 +2606,7 @@ export default function StructureViewerPane({
                     <div className="mb-3 flex items-center justify-between gap-3">
                         <div>
                             <h4 className="text-xs font-semibold text-slate-300 uppercase tracking-wider">Designability</h4>
-                            <div className="mt-1 text-[11px] text-slate-500">FA-MPNN PSCE and FrustraMPNN residue-level stress hotspots</div>
+                            <div className="mt-1 text-[11px] text-slate-500">FA-MPNN PSCE and PyTorch Frustratometer residue-level stress hotspots</div>
                         </div>
                         <div className="rounded border border-slate-700/70 bg-slate-900/60 px-2 py-1 text-[10px] uppercase tracking-wider text-slate-400">
                             {designabilityStatusCopy}
@@ -2689,7 +2689,7 @@ export default function StructureViewerPane({
                 </div>
             )}
 
-            {/* Frustration Analysis (FrustraMPNN) */}
+            {/* Frustration Analysis (PyTorch Frustratometer) */}
                         {hasFrustrationSummary && (
                             <div className="rounded-lg border border-slate-700/60 bg-slate-900/40 p-4">
                     <div className="mb-3 flex items-center justify-between gap-3">
@@ -2736,7 +2736,7 @@ export default function StructureViewerPane({
                     {/* Quick legend */}
                     <div className="flex items-center justify-center gap-3 mt-3 pt-2 border-t border-slate-700/50">
                         <span className="text-[10px] text-slate-500">
-                            <span className="text-green-400 mr-1">●</span>min (≥0.58)
+                            <span className="text-green-400 mr-1">●</span>min (&gt;0.55)
                         </span>
                         <span className="text-[10px] text-slate-500">
                             <span className="text-slate-400 mr-1">●</span>neutral

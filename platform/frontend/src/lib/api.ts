@@ -1770,7 +1770,7 @@ export type AntibodyIterationAction =
     | 'ppiflow_backbone_refine'
     | 'ppiflow_maturation'
     | 'fampnn_redesign'
-    | 'frustrampnn'
+    | 'pytorch_frustratometer'
     | 'cdr_indel_round'
     | 'mutation_seeded_refinement'
     | 'ui_refinement';
@@ -1795,7 +1795,7 @@ export interface LaunchAntibodyIterationRequest {
     action: AntibodyIterationAction;
     name_suffix?: string;
     param_overrides?: Record<string, unknown>;
-    frustrampnn_settings?: import('../components/frustrampnn/frustraMpnnSettingsState.js').FrustraMpnnRequestedSettings;
+    frustratometer_settings?: import('./frustratometerApi').FrustratometerSettings;
     cdr_indel_config?: AntibodyCdrIndelConfig;
     manual_mutagenesis_config?: ManualMutagenesisConfig;
 }
@@ -1813,7 +1813,7 @@ export interface LaunchAntibodyIterationResponse {
 }
 
 /** Prepared selections are an operator action, not execution approval. */
-async function submitPreparedJobAction<T>(
+export async function submitPreparedJobAction<T>(
     action: () => Promise<import('axios').AxiosResponse<T>>,
     submitApproved?: (request: Partial<Job>) => Promise<import('axios').AxiosResponse<T>>,
     options: { launchContext?: boolean } = {},
@@ -2129,25 +2129,36 @@ export const resumeJob = (
     }>(`/api/jobs/${jobId}/resume`, requestBody, { params: { from_stage: fromStage } }));
 };
 
-/** Advisory FrustraMPNN on selected resequence-loop candidates (hydrogens dropped from a copy server-side). */
-export const analyzeLoopCandidates = async (jobId: string, names: string[], options: {
-    execution_target_id?: string | null; launch_context_id?: string | null;
-    frustrampnn_settings?: import('../components/frustrampnn/frustraMpnnSettingsState').FrustraMpnnRequestedSettings;
+/** Advisory PyTorch Frustratometer bound strictly to selected Designs and parent Job. */
+export const analyzeLoopCandidates = async (jobId: string, designIds: string[], options: {
+    execution_target_id?: string | null;
+    launch_context_id?: string | null;
+    settings?: import('./frustratometerApi').FrustratometerSettings;
+    idempotency_key?: string | null;
 } = {}) => {
-    const { submitPreparedSelectedMutation } = await import('./binderContinuation');
-    type Receipt = { loop_job_id: string; analyses: Array<{ job_id: string; candidate: string }> };
-    const result = await submitPreparedSelectedMutation(async () => ({
-        ...(await api.post<Receipt>(`/api/frustrampnn/jobs/${encodeURIComponent(jobId)}/analyze-loop-candidates`, { names, ...options })).data,
-        launched_jobs: [] as Job[],
-    }));
-    if (result.analyses) return { data: result };
-    // Reviewed Jobs retain the same per-candidate selection roster as Local.
-    const analyses = result.launched_jobs.flatMap(job => {
-        const owner = job.params?._frustrampnn_child_v1 as { selection?: Array<{ producer_coordinates?: { candidate_filename?: string } }> } | undefined;
-        return (owner?.selection ?? []).flatMap(selection => selection.producer_coordinates?.candidate_filename
-            ? [{ job_id: job.id, candidate: selection.producer_coordinates.candidate_filename }] : []);
+    const { analyzeFrustratometerLoopCandidates } = await import('./frustratometerApi');
+    const result = await analyzeFrustratometerLoopCandidates({
+        source_job_id: jobId,
+        design_ids: designIds,
+        settings: options.settings,
+        execution_target_id: options.execution_target_id,
+        launch_context_id: options.launch_context_id,
+        idempotency_key: options.idempotency_key,
     });
-    return { data: { loop_job_id: jobId, analyses } };
+    const launched = result.launched_jobs ?? result.jobs ?? [];
+    const analyses = launched.map((job, idx) => ({
+        job_id: job.id,
+        design_id: designIds[idx] ?? null,
+        candidate: job.name ?? designIds[idx] ?? job.id,
+    }));
+    return {
+        data: {
+            loop_job_id: jobId,
+            source_job_id: jobId,
+            selected_design_ids: designIds,
+            analyses,
+        },
+    };
 };
 
 export const continueProteinLocalReview = (

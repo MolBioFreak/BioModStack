@@ -65,7 +65,7 @@ interface AnalyticsDashboardProps {
     loadedDesignCount?: number;
 }
 
-const ANALYSIS_LENS_ORDER: AnalysisLens[] = ['rfantibody', 'boltzgen', 'fampnn', 'caliby', 'ppiflow', 'frustrampnn', 'protenix', 'validation'];
+const ANALYSIS_LENS_ORDER: AnalysisLens[] = ['rfantibody', 'boltzgen', 'fampnn', 'caliby', 'ppiflow', 'pytorch_frustratometer', 'protenix', 'validation'];
 
 const FAMILY_META: Record<AnalysisLens, { title: string; description: string; accent: string }> = {
     validation: {
@@ -98,7 +98,7 @@ const FAMILY_META: Record<AnalysisLens, { title: string; description: string; ac
         description: 'BMS-local maturation/refinement deltas, interface score shifts, contact geometry, and structural drift for PPIFlow outputs.',
         accent: 'border-fuchsia-500/30 bg-fuchsia-500/10 text-fuchsia-200',
     },
-    frustrampnn: {
+    pytorch_frustratometer: {
         title: 'Frustration analysis',
         description: 'Residue-level frustration maps and substitution guidance for selected structures.',
         accent: 'border-amber-500/30 bg-amber-500/10 text-amber-200',
@@ -184,9 +184,9 @@ const CORE_METRICS: MetricOption[] = [
     { key: 'ppiflow_interface_residue_count_matured', label: 'Refined Interface Residues', color: '#e879f9', family: 'ppiflow' },
     { key: 'ppiflow_anchor_count', label: 'PPIFlow Anchor Count', color: '#f59e0b', family: 'ppiflow' },
     { key: 'ppiflow_sample_index', label: 'PPIFlow Sample', color: '#f9a8d4', family: 'ppiflow' },
-    { key: 'frustration_high_count', label: 'High Frustration Count', color: '#f59e0b', family: 'frustrampnn' },
-    { key: 'frustration_min_count', label: 'Minimal Frustration Count', color: '#f97316', family: 'frustrampnn' },
-    { key: 'frustration_pct_high', label: 'High Frustration Percent', color: '#fb923c', family: 'frustrampnn' },
+    { key: 'frustration_high_count', label: 'High Frustration Count', color: '#f59e0b', family: 'pytorch_frustratometer' },
+    { key: 'frustration_min_count', label: 'Minimal Frustration Count', color: '#f97316', family: 'pytorch_frustratometer' },
+    { key: 'frustration_pct_high', label: 'High Frustration Percent', color: '#fb923c', family: 'pytorch_frustratometer' },
     { key: 'protein_iptm', label: 'Protein iPTM', color: '#38bdf8', family: 'protenix' },
     { key: 'ligand_iptm', label: 'Ligand iPTM', color: '#0ea5e9', family: 'protenix' },
     { key: 'complex_iplddt', label: 'Interface pLDDT', color: '#06b6d4', family: 'protenix' },
@@ -239,7 +239,7 @@ const LENS_DEFAULT_METRICS: Record<AnalysisLens, {
         custom2d: ['maturation_selected_delta_interface', 'maturation_selected_rmsd', 'maturation_selected_interface_score'],
         custom3d: ['maturation_selected_delta_interface', 'maturation_selected_rmsd', 'maturation_selected_interface_score', 'maturation_nonselected_rmsd'],
     },
-    frustrampnn: {
+    pytorch_frustratometer: {
         custom2d: ['frustration_pct_high', 'frustration_high_count', 'plddt_overall'],
         custom3d: ['frustration_high_count', 'frustration_min_count', 'frustration_pct_high', 'iptm'],
     },
@@ -395,7 +395,7 @@ function inferMetricFamily(key: string): MetricFamily {
     if (lower.includes('fampnn') || lower.includes('psce')) return 'fampnn';
     if (lower.includes('caliby') || lower.includes('potts_energy')) return 'caliby';
     if (lower.includes('maturation') || lower.includes('interface_score_matured') || lower.includes('delta_interface')) return 'ppiflow';
-    if (lower.includes('frustr')) return 'frustrampnn';
+    if (lower.includes('frustr')) return 'pytorch_frustratometer';
     if (
         lower.includes('protenix') ||
         lower.includes('disorder') ||
@@ -689,7 +689,7 @@ function LegacyAnalyticsDashboard({ designs, jobName, jobId, preferredAnalysisLe
             fampnn: [],
             caliby: [],
             ppiflow: [],
-            frustrampnn: [],
+            pytorch_frustratometer: [],
             protenix: [],
         };
         for (const option of metricOptions) {
@@ -708,7 +708,7 @@ function LegacyAnalyticsDashboard({ designs, jobName, jobId, preferredAnalysisLe
             fampnn: 0,
             caliby: 0,
             ppiflow: 0,
-            frustrampnn: 0,
+            pytorch_frustratometer: 0,
             protenix: 0,
         };
 
@@ -957,7 +957,7 @@ function LegacyAnalyticsDashboard({ designs, jobName, jobId, preferredAnalysisLe
                 'maturation_rmsd',
             );
         }
-        if (resolvedAnalysisLens === 'frustrampnn') {
+        if (resolvedAnalysisLens === 'pytorch_frustratometer') {
             return firstAvailableKey('frustration_pct_high', 'frustration_high_count', 'frustration_min_count');
         }
         if (resolvedAnalysisLens === 'protenix') {
@@ -978,8 +978,8 @@ function LegacyAnalyticsDashboard({ designs, jobName, jobId, preferredAnalysisLe
         if (resolvedAnalysisLens === 'ppiflow') {
             return 'Maturation triage should lead with interface delta and structural drift, not generic confidence first.';
         }
-        if (resolvedAnalysisLens === 'frustrampnn') {
-            return 'FrustraMPNN triage should lead with high-frustration burden and low-frustration retention.';
+        if (resolvedAnalysisLens === 'pytorch_frustratometer') {
+            return 'PyTorch Frustratometer triage should lead with high-frustration burden and low-frustration retention.';
         }
         if (resolvedAnalysisLens === 'protenix') {
             return 'Protenix jobs should lead with validator-native interface, disorder, recycle, and clash signals.';
@@ -1396,7 +1396,7 @@ function LegacyAnalyticsDashboard({ designs, jobName, jobId, preferredAnalysisLe
                         </h1>
                         <p className="mt-2 max-w-4xl text-sm text-slate-400">
                             Plotly analytics are now keyed off the flattened metric surface from the results API instead of a Boltz-only schema.
-                            Existing RFA, FAMPNN, PPIFlow, FrustraMPNN, and Protenix signals render directly, and new numeric keys from stage outputs will appear in the custom lab without another dashboard rewrite.
+                            Existing RFA, FAMPNN, PPIFlow, PyTorch Frustratometer, and Protenix signals render directly, and new numeric keys from stage outputs will appear in the custom lab without another dashboard rewrite.
                         </p>
                     </div>
                     <div className="flex flex-wrap items-center gap-3">
@@ -2223,13 +2223,13 @@ function LegacyAnalyticsDashboard({ designs, jobName, jobId, preferredAnalysisLe
                 </section>
             )}
 
-            {familyDesignCounts.frustrampnn > 0 && (
+            {familyDesignCounts.pytorch_frustratometer > 0 && (
                 <section className="space-y-4">
                     <SectionHeader
-                        title={FAMILY_META.frustrampnn.title}
-                        description={FAMILY_META.frustrampnn.description}
-                        count={familyDesignCounts.frustrampnn}
-                        accentClass={FAMILY_META.frustrampnn.accent}
+                        title={FAMILY_META.pytorch_frustratometer.title}
+                        description={FAMILY_META.pytorch_frustratometer.description}
+                        count={familyDesignCounts.pytorch_frustratometer}
+                        accentClass={FAMILY_META.pytorch_frustratometer.accent}
                     />
                     <div className="grid grid-cols-1 gap-4 xl:grid-cols-3">
                         <PlotCard

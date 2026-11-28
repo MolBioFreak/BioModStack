@@ -1,0 +1,500 @@
+"""Standalone API router for PyTorch Frustratometer."""
+from __future__ import annotations
+
+import asyncio
+import json
+from typing import Any, Optional
+
+from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, HTTPException, Query, UploadFile
+from fastapi.responses import FileResponse
+from pydantic import BaseModel, ConfigDict, Field
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from database import get_session
+from experiment_database import get_experiment_session
+from services.frustratometer.jobs import (
+    MAX_UPLOAD_BYTES,
+    analyze_loop_candidates,
+    handoff_candidate,
+    inspect_owned_structure,
+    inspect_structure_bytes,
+    list_published_candidates,
+    load_frustratometer_job_output_root,
+    reanalyze_job,
+    resolve_job_artifact_file,
+    resolve_job_structure_file,
+    submit_standalone_analysis,
+    submit_uploaded_analysis,
+)
+from services.frustratometer.reader import (
+    FrustratometerReadError,
+    read_contact_mutations,
+    read_contacts,
+    read_density,
+    read_residues,
+    read_singleresidue_mutations,
+    read_summary,
+)
+from services.frustratometer.settings import (
+    DECOY_DISTRIBUTIONS,
+    MODEL_ID,
+    MODES,
+    NATIVE_THRESHOLDS,
+    default_settings,
+    normalize_settings,
+    parameter_schema,
+    plan_cli_passes,
+)
+
+router = APIRouter(prefix="/api/frustratometer", tags=["frustratometer"])
+
+
+class SettingsValidateRequest(BaseModel):
+    settings: dict[str, Any] = Field(default_factory=dict)
+
+
+class OwnedInspectRequest(BaseModel):
+    target_pdb: str
+
+
+class OwnedSubmitRequest(BaseModel):
+    target_pdb: str
+    settings: dict[str, Any] = Field(default_factory=dict)
+    job_name: Optional[str] = None
+    execution_target_id: Optional[str] = None
+    launch_context_id: Optional[str] = None
+
+
+class ReanalyzeRequest(BaseModel):
+    settings: dict[str, Any] = Field(default_factory=dict)
+    job_name: Optional[str] = None
+    execution_target_id: Optional[str] = None
+    launch_context_id: Optional[str] = None
+
+
+class CandidateHandoffRequest(BaseModel):
+    source_job_id: Optional[str] = None
+    design_id: Optional[str] = None
+    structure_path: Optional[str] = None
+    settings: dict[str, Any] = Field(default_factory=dict)
+    job_name: Optional[str] = None
+    execution_target_id: Optional[str] = None
+    launch_context_id: Optional[str] = None
+    source_metadata: dict[str, Any] = Field(default_factory=dict)
+
+
+class LoopCandidatesRequest(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    source_job_id: str
+    design_ids: list[str] = Field(default_factory=list)
+    names: list[str] = Field(default_factory=list)
+    settings: dict[str, Any] = Field(default_factory=dict)
+    job_name_prefix: Optional[str] = None
+    execution_target_id: Optional[str] = None
+    launch_context_id: Optional[str] = None
+    idempotency_key: Optional[str] = Field(default=None, min_length=1, max_length=255)
+
+
+class PathLoopCandidatesRequest(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    design_ids: list[str] = Field(default_factory=list)
+    names: list[str] = Field(default_factory=list)
+    settings: dict[str, Any] = Field(default_factory=dict)
+    job_name_prefix: Optional[str] = None
+    execution_target_id: Optional[str] = None
+    launch_context_id: Optional[str] = None
+    idempotency_key: Optional[str] = Field(default=None, min_length=1, max_length=255)
+
+
+def _parse_json_settings(raw: str | None) -> dict[str, Any]:
+    if not raw or not raw.strip():
+        return {}
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise HTTPException(422, f"Invalid settings JSON: {exc}") from exc
+    if not isinstance(parsed, dict):
+        raise HTTPException(422, "settings must be a JSON object")
+    return parsed
+
+
+async def _read_bounded_upload(upload: UploadFile) -> bytes:
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        chunk = await upload.read(1024 * 1024)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > MAX_UPLOAD_BYTES:
+            raise HTTPException(413, f"Structure exceeds maximum upload size of {MAX_UPLOAD_BYTES // (1024 * 1024)} MiB")
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+@router.get("/settings")
+async def get_settings_contract():
+    return {
+        "model_id": MODEL_ID,
+        "defaults": default_settings(),
+        "modes": list(MODES),
+        "decoy_distributions": list(DECOY_DISTRIBUTIONS),
+        "thresholds": NATIVE_THRESHOLDS,
+        "schema": parameter_schema(),
+    }
+
+
+@router.post("/settings/validate")
+async def validate_settings_endpoint(payload: SettingsValidateRequest):
+    try:
+        normalized = normalize_settings(payload.settings)
+        passes = plan_cli_passes(normalized)
+    except (TypeError, ValueError) as exc:
+        raise HTTPException(422, str(exc)) from exc
+    return {"settings": normalized, "passes": passes}
+
+
+@router.post("/sources/inspect/upload")
+async def inspect_upload_endpoint(file: UploadFile = File(...)):
+    data = await _read_bounded_upload(file)
+    try:
+        return inspect_structure_bytes(data, file.filename or "structure.pdb")
+    except (OSError, ValueError) as exc:
+        raise HTTPException(422, str(exc)) from exc
+
+
+@router.post("/sources/inspect/owned")
+async def inspect_owned_endpoint(payload: OwnedInspectRequest):
+    try:
+        return inspect_owned_structure(payload.target_pdb)
+    except (OSError, ValueError) as exc:
+        raise HTTPException(422, str(exc)) from exc
+
+
+@router.post("/jobs/upload")
+async def submit_upload_job_endpoint(
+    background_tasks: BackgroundTasks,
+    file: UploadFile = File(...),
+    settings_json: Optional[str] = Form(default=None),
+    job_name: Optional[str] = Form(default=None),
+    execution_target_id: Optional[str] = Form(default=None),
+    launch_context_id: Optional[str] = Form(default=None),
+    session: AsyncSession = Depends(get_session),
+    experiment_session: AsyncSession = Depends(get_experiment_session),
+):
+    data = await _read_bounded_upload(file)
+    settings = _parse_json_settings(settings_json)
+    try:
+        return await submit_uploaded_analysis(
+            session,
+            background_tasks,
+            filename=file.filename or 'structure.pdb',
+            payload=data,
+            settings=settings,
+            job_name=job_name,
+            execution_target_id=execution_target_id,
+            launch_context_id=launch_context_id,
+            experiment_session=experiment_session,
+        )
+    except (OSError, ValueError) as exc:
+        raise HTTPException(422, str(exc)) from exc
+
+
+@router.post('/jobs/owned')
+async def submit_owned_job_endpoint(
+    payload: OwnedSubmitRequest,
+    background_tasks: BackgroundTasks,
+    session: AsyncSession = Depends(get_session),
+    experiment_session: AsyncSession = Depends(get_experiment_session),
+):
+    try:
+        inspect_owned_structure(payload.target_pdb)
+        return await submit_standalone_analysis(
+            session,
+            background_tasks,
+            target_pdb=payload.target_pdb,
+            settings=payload.settings,
+            job_name=payload.job_name,
+            execution_target_id=payload.execution_target_id,
+            launch_context_id=payload.launch_context_id,
+            source_kind='owned',
+            experiment_session=experiment_session,
+        )
+    except (OSError, ValueError) as exc:
+        raise HTTPException(422, str(exc)) from exc
+
+
+@router.post('/jobs/{job_id}/reanalyze')
+async def reanalyze_job_endpoint(
+    job_id: str,
+    payload: ReanalyzeRequest,
+    background_tasks: BackgroundTasks,
+    session: AsyncSession = Depends(get_session),
+    experiment_session: AsyncSession = Depends(get_experiment_session),
+):
+    try:
+        return await reanalyze_job(
+            session,
+            background_tasks,
+            parent_job_id=job_id,
+            settings=payload.settings,
+            job_name=payload.job_name,
+            execution_target_id=payload.execution_target_id,
+            launch_context_id=payload.launch_context_id,
+            experiment_session=experiment_session,
+        )
+    except (OSError, ValueError) as exc:
+        raise HTTPException(422, str(exc)) from exc
+
+
+@router.post('/candidates/handoff')
+async def handoff_candidate_endpoint(
+    payload: CandidateHandoffRequest,
+    background_tasks: BackgroundTasks,
+    session: AsyncSession = Depends(get_session),
+    experiment_session: AsyncSession = Depends(get_experiment_session),
+):
+    try:
+        return await handoff_candidate(
+            session,
+            background_tasks,
+            source_job_id=payload.source_job_id,
+            design_id=payload.design_id,
+            structure_path=payload.structure_path,
+            settings=payload.settings,
+            job_name=payload.job_name,
+            execution_target_id=payload.execution_target_id,
+            launch_context_id=payload.launch_context_id,
+            source_metadata=payload.source_metadata,
+            experiment_session=experiment_session,
+        )
+    except (OSError, ValueError) as exc:
+        raise HTTPException(422, str(exc)) from exc
+
+
+def _format_loop_response(source_job_id: str, design_ids: list[str], jobs: list[Any]) -> dict[str, Any]:
+    analyses = []
+    for j in jobs:
+        jparams = (getattr(j, 'params', None) if not isinstance(j, dict) else j.get('params')) or {}
+        jid = getattr(j, 'id', None) if not isinstance(j, dict) else j.get('id')
+        jname = getattr(j, 'name', None) if not isinstance(j, dict) else j.get('name')
+        meta = jparams.get('source_metadata') or {}
+        analyses.append({
+            'job_id': jid,
+            'design_id': jparams.get('source_design_id'),
+            'candidate': meta.get('candidate_filename') or jname or jid,
+        })
+    return {
+        'source_job_id': source_job_id,
+        'loop_job_id': source_job_id,
+        'selected_design_ids': list(design_ids),
+        'selected_design_count': len(jobs),
+        'count': len(jobs),
+        'jobs': jobs,
+        'launched_jobs': jobs,
+        'analyses': analyses,
+    }
+
+
+@router.post('/jobs/loop-candidates')
+async def analyze_loop_candidates_endpoint(
+    payload: LoopCandidatesRequest,
+    background_tasks: BackgroundTasks,
+    session: AsyncSession = Depends(get_session),
+    experiment_session: AsyncSession = Depends(get_experiment_session),
+):
+    try:
+        jobs = await analyze_loop_candidates(
+            session,
+            background_tasks,
+            source_job_id=payload.source_job_id,
+            design_ids=payload.design_ids,
+            names=payload.names,
+            settings=payload.settings,
+            job_name_prefix=payload.job_name_prefix,
+            execution_target_id=payload.execution_target_id,
+            launch_context_id=payload.launch_context_id,
+            idempotency_key=payload.idempotency_key,
+            experiment_session=experiment_session,
+        )
+        return _format_loop_response(payload.source_job_id, payload.design_ids, jobs)
+    except (OSError, ValueError) as exc:
+        raise HTTPException(422, str(exc)) from exc
+
+
+@router.post('/jobs/{loop_job_id}/analyze-loop-candidates', status_code=202)
+async def analyze_loop_candidates_by_path_endpoint(
+    loop_job_id: str,
+    payload: PathLoopCandidatesRequest,
+    background_tasks: BackgroundTasks,
+    session: AsyncSession = Depends(get_session),
+    experiment_session: AsyncSession = Depends(get_experiment_session),
+):
+    try:
+        jobs = await analyze_loop_candidates(
+            session,
+            background_tasks,
+            source_job_id=loop_job_id,
+            design_ids=payload.design_ids,
+            names=payload.names,
+            settings=payload.settings,
+            job_name_prefix=payload.job_name_prefix,
+            execution_target_id=payload.execution_target_id,
+            launch_context_id=payload.launch_context_id,
+            idempotency_key=payload.idempotency_key,
+            experiment_session=experiment_session,
+        )
+        return _format_loop_response(loop_job_id, payload.design_ids, jobs)
+    except (OSError, ValueError) as exc:
+        raise HTTPException(422, str(exc)) from exc
+
+
+@router.get('/jobs/{job_id}/fanout')
+async def get_parent_fanout(job_id: str, session: AsyncSession = Depends(get_session)):
+    return await list_published_candidates(session, job_id)
+
+
+@router.get('/jobs/{job_id}/summary')
+async def get_job_summary(
+    job_id: str,
+    hotspot_limit: int = Query(default=20, ge=1, le=200),
+    histogram_bins: int = Query(default=20, ge=2, le=200),
+    shared_bins: bool = Query(default=False),
+    recompute: bool = Query(default=False),
+    candidate_id: str | None = None,
+    session: AsyncSession = Depends(get_session),
+):
+    job, root = await load_frustratometer_job_output_root(session, job_id, candidate_id)
+    try:
+        summary = await asyncio.to_thread(
+            read_summary,
+            root,
+            hotspot_limit=hotspot_limit,
+            histogram_bins=histogram_bins,
+            shared_bins=shared_bins,
+            recompute=recompute,
+        )
+        summary['job_id'] = job.id
+        summary['job_status'] = job.status
+        summary['job_name'] = job.name
+        return summary
+    except FrustratometerReadError as exc:
+        raise HTTPException(409, str(exc)) from exc
+
+
+@router.get('/jobs/{job_id}/residues')
+async def get_job_residues(
+    job_id: str,
+    chain: Optional[str] = Query(default=None),
+    state: Optional[str] = Query(default=None),
+    include_rebuilt: bool = Query(default=True),
+    candidate_id: str | None = None,
+    session: AsyncSession = Depends(get_session),
+):
+    _job, root = await load_frustratometer_job_output_root(session, job_id, candidate_id)
+    try:
+        return await asyncio.to_thread(read_residues, root, chain=chain, state=state, include_rebuilt=include_rebuilt)
+    except FrustratometerReadError as exc:
+        raise HTTPException(409, str(exc)) from exc
+
+
+@router.get('/jobs/{job_id}/mutations')
+async def get_job_mutations(
+    job_id: str,
+    chain: Optional[str] = Query(default=None),
+    res_idx: Optional[int] = Query(default=None),
+    auth_seq: Optional[int] = Query(default=None),
+    candidate_id: str | None = None,
+    session: AsyncSession = Depends(get_session),
+):
+    _job, root = await load_frustratometer_job_output_root(session, job_id, candidate_id)
+    try:
+        return await asyncio.to_thread(read_singleresidue_mutations, root, chain=chain, res_idx=res_idx, auth_seq=auth_seq)
+    except FrustratometerReadError as exc:
+        raise HTTPException(404, str(exc)) from exc
+
+
+@router.get('/jobs/{job_id}/contacts')
+async def get_job_contacts(
+    job_id: str,
+    mode: str = Query(default='mutational'),
+    chain: Optional[str] = Query(default=None),
+    res_idx: Optional[int] = Query(default=None),
+    state: Optional[str] = Query(default=None),
+    welltype: Optional[str] = Query(default=None),
+    min_abs_index: Optional[float] = Query(default=None),
+    offset: int = Query(default=0, ge=0),
+    limit: int = Query(default=500, ge=1, le=5000),
+    candidate_id: str | None = None,
+    session: AsyncSession = Depends(get_session),
+):
+    _job, root = await load_frustratometer_job_output_root(session, job_id, candidate_id)
+    try:
+        return await asyncio.to_thread(
+            read_contacts,
+            root,
+            mode=mode,
+            chain=chain,
+            res_idx=res_idx,
+            state=state,
+            welltype=welltype,
+            min_abs_index=min_abs_index,
+            offset=offset,
+            limit=limit,
+        )
+    except FrustratometerReadError as exc:
+        raise HTTPException(404, str(exc)) from exc
+
+
+@router.get('/jobs/{job_id}/density')
+async def get_job_density(
+    job_id: str,
+    mode: str = Query(default='mutational'),
+    chain: Optional[str] = Query(default=None),
+    candidate_id: str | None = None,
+    session: AsyncSession = Depends(get_session),
+):
+    _job, root = await load_frustratometer_job_output_root(session, job_id, candidate_id)
+    try:
+        return await asyncio.to_thread(read_density, root, mode=mode, chain=chain)
+    except FrustratometerReadError as exc:
+        raise HTTPException(404, str(exc)) from exc
+
+
+@router.get('/jobs/{job_id}/contact-mutations')
+async def get_job_contact_mutations(
+    job_id: str,
+    chain1: str = Query(...),
+    res1: int = Query(...),
+    chain2: str = Query(...),
+    res2: int = Query(...),
+    candidate_id: str | None = None,
+    session: AsyncSession = Depends(get_session),
+):
+    _job, root = await load_frustratometer_job_output_root(session, job_id, candidate_id)
+    try:
+        return await asyncio.to_thread(read_contact_mutations, root, chain1=chain1, res1=res1, chain2=chain2, res2=res2)
+    except FrustratometerReadError as exc:
+        raise HTTPException(404, str(exc)) from exc
+
+
+@router.get("/jobs/{job_id}/structure")
+async def download_job_structure(
+    job_id: str,
+    candidate_id: str | None = None,
+    session: AsyncSession = Depends(get_session),
+):
+    _job, path = await resolve_job_structure_file(session, job_id, candidate_id)
+    media = "chemical/x-mmcif" if path.suffix.lower() in {".cif", ".mmcif"} else "chemical/x-pdb"
+    return FileResponse(path=str(path), filename=path.name, media_type=media)
+
+
+@router.get("/jobs/{job_id}/artifacts/{artifact_path:path}")
+async def download_job_artifact(
+    job_id: str,
+    artifact_path: str,
+    candidate_id: str | None = None,
+    session: AsyncSession = Depends(get_session),
+):
+    _job, path = await resolve_job_artifact_file(session, job_id, artifact_path, candidate_id)
+    return FileResponse(path=str(path), filename=path.name, media_type="application/octet-stream")

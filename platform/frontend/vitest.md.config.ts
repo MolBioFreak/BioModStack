@@ -249,6 +249,7 @@ export default defineConfig({
             './tests/vitest/ngsThemeSafeColors.test.ts',
             './tests/vitest/pooledAssignmentReviewPanel.test.tsx',
             './tests/vitest/conformationalMappingViewerBehavior.test.tsx',
+            './tests/vitest/frustratometerUi.test.tsx',
             './tests/vitest/frustraMpnnPlotlyAnalytics.test.tsx',
             './tests/vitest/frustraMpnnSettingsControls.test.tsx',
             './tests/vitest/frustraMpnnOperatorSurfaces.test.tsx',

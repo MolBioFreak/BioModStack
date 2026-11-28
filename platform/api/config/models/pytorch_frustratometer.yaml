@@ -1,0 +1,44 @@
+# PyTorch Frustratometer standalone and workflow-integration model configuration
+
+id: pytorch_frustratometer
+name: PyTorch Frustratometer
+version: "0.1.0"
+category: scientific_analysis
+description: >
+  GPU-accelerated AWSEM energetic frustration analysis across single-residue,
+  mutational, configurational, and smooth modes with optional deep mutational
+  frustration scanning (DMFS).
+container: pytorch_frustratometer.sif
+workflow: frustratometer_analysis
+
+ui_icon: activity
+ui_color: "#22D3EE"
+
+default_mode: analyze
+modes:
+  - id: analyze
+    name: Frustration Analysis
+    description: >
+      Compute AWSEM energetic frustration (singleresidue, mutational,
+      configurational, smooth) with optional 20-AA single-residue and
+      20x20 per-contact deep mutational frustration scans.
+    default: true
+
+inputs:
+  - pdb
+  - cif
+outputs:
+  - txt
+  - tsv
+  - pdb
+  - json
+
+public_launch: true
+enabled: true
+experimental: false
+
+engine_references:
+  pytorch_frustratometer:
+    name: PyTorch Frustratometer
+    description: GPU-accelerated AWSEM frustration calculation in PyTorch.
+    github: https://github.com/ParraLab-ESBG/pytorch-frustratometer

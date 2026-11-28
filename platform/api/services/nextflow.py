@@ -509,6 +509,7 @@ from services.ligandmpnn_design import MODES as LIGANDMPNN_DESIGN_MODES
 MODEL_MODE_WORKFLOW_ENTRYPOINTS: Dict[Tuple[str, str], str] = {
     ('laproteina', 'evaluate'): 'workflows/laproteina_evaluation.nf',
     ('protonpottsmpnn', 'redesign'): 'workflows/protonpottsmpnn_design.nf',
+    ('pytorch_frustratometer', 'analyze'): 'workflows/frustratometer_analysis.nf',
     **{('bindcraft2', native_mode): 'workflows/bindcraft2.nf'
        for native_mode in ('campaign', *BC2_NATIVE_ACTIONS)},
     ('binder_refinement', 'refine'): 'workflows/binder_refinement.nf',
@@ -5325,6 +5326,43 @@ def _compile_native_model_overrides(
                 native_parameters[key] = params[key]
         return finish_command(cmd)
 
+    if model_id == 'pytorch_frustratometer' and mode == 'analyze':
+        from services.frustratometer.jobs import (
+            INPUT_FIELD,
+            REQUEST_FIELD,
+            prepare_frustratometer_request,
+            read_prepared_request,
+            science_params,
+        )
+        science = science_params(mode, params)
+        params.update(science)
+        native_parameters.update(science)
+        from services.remote_execution.images import image_reference
+        image_path, _ = image_reference('pytorch_frustratometer.sif', Path(explicit_container_dir), params)
+        native_parameters['pytorch_frustratometer_container_path'] = str(image_path)
+        cmd.extend(['--pytorch_frustratometer_container_path', str(image_path)])
+        request_path = params.get(REQUEST_FIELD)
+        source_path = params.get(INPUT_FIELD)
+        if request_path:
+            from paths import get_inputs_dir, get_results_dir
+            read_prepared_request(mode, params,
+                allowed_roots=(get_data_root(), get_inputs_dir(), get_results_dir()))
+            native_parameters.update({REQUEST_FIELD: str(request_path), INPUT_FIELD: str(source_path)})
+        elif _preview_only:
+            request_path = Path(output_dir) / '.frustratometer-request.json'
+            plan_input(request_path, json.dumps(prepare_frustratometer_request(mode, science),
+                       sort_keys=True, allow_nan=False).encode('utf-8'))
+            source_path = science['target_pdb']
+        else:
+            raise ValueError('PyTorch Frustratometer requires its materialized native request')
+        cmd.extend(['--frustratometer_request', str(request_path),
+                    '--frustratometer_input', str(source_path)])
+        for key in (*explicit_path_defaults, 'cpus', 'gpu_id'):
+            if key in params and params[key] is not None:
+                cmd.extend(['--' + key, str(params[key])])
+                native_parameters[key] = params[key]
+        return finish_command(cmd)
+
     if model_id == 'ligandmpnn' and mode in LIGANDMPNN_DESIGN_MODES:
         from services.ligandmpnn_design import science_params, prepare_design_request, read_prepared_request
         science = science_params(mode, params)
@@ -6432,6 +6470,7 @@ def compile_nextflow_invocation(
     # Model + mode to profile mapping (for API-driven jobs)
     model_mode_to_profile = {
         ('protonpottsmpnn', 'redesign'): 'protonpottsmpnn_design',
+        ('pytorch_frustratometer', 'analyze'): 'frustratometer_analysis',
         **{pair: 'protein_sequence_design' for pair in PUBLIC_SEQUENCE_MODES},
         ('boltz2', 'predict'): 'boltz',
         ('boltz2', 'complex'): 'boltz',

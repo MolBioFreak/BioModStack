@@ -1,0 +1,23 @@
+{
+  "schema": "bms.tool-recipe.v1",
+  "id": "pytorch_frustratometer",
+  "name": "PyTorch Frustratometer",
+  "label": "builds-from-clean",
+  "modules": [
+    "structure_prediction",
+    "design"
+  ],
+  "upstream": {
+    "homepage": "https://github.com/ParraLab-ESBG/pytorch-frustratometer"
+  },
+  "notes": "Built from CUDA 13.5 devel Ubuntu 24.04 with pinned uv, Python 3.12, torch==2.15.0+cu134, CUDA torch-cluster==1.6.3 (sm_80..sm_120+PTX), and pytorch-frustratometer==0.1.0 without optional extras. AWSEM energy parameters are bundled in the package; no external weights are required.",
+  "images": [
+    {
+      "filename": "pytorch_frustratometer.sif",
+      "def": "apptainer/pytorch_frustratometer.def",
+      "approx_size_gb": 9,
+      "run_definition_test": true
+    }
+  ],
+  "weights": []
+}

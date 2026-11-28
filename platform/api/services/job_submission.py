@@ -872,6 +872,20 @@ async def _prepare_remote_model_request(job_data, normalized_model_id, normalize
         except (OSError, ValueError, KeyError) as exc:
             raise HTTPException(422, detail=str(exc)) from exc
 
+    if (normalized_model_id == 'pytorch_frustratometer' and normalized_mode == 'analyze'
+            and selected_execution_target is not None
+            and not job_data.params.get('frustratometer_request')):
+        from services.frustratometer.jobs import prepare_for_job
+        job_data = normalize_job_request(job_data)
+        prepared = get_inputs_dir() / 'frustratometer-analysis' / str(uuid.uuid4())
+        try:
+            job_data.params.update(await asyncio.to_thread(
+                prepare_for_job, normalized_mode, job_data.params, prepared,
+                allowed_roots=(*get_allowed_roots().values(), get_data_root(), get_inputs_dir(), get_results_dir()),
+            ))
+        except (OSError, ValueError, KeyError) as exc:
+            raise HTTPException(422, detail=str(exc)) from exc
+
     if (normalized_model_id == 'ligandmpnn' and normalized_mode in LIGANDMPNN_DESIGN_MODES
             and selected_execution_target is not None
             and not job_data.params.get('ligandmpnn_design_request')):
@@ -1046,6 +1060,18 @@ async def _materialize_job_inputs(job_params, job_id, output_dir, normalized_mod
             job_params.update(await asyncio.to_thread(
                 prepare_for_job, normalized_mode, job_params,
                 Path(output_dir) / 'inputs' / 'protonpottsmpnn-design',
+                allowed_roots=(*get_allowed_roots().values(), get_data_root(), get_inputs_dir(), get_results_dir()),
+                retain_prepared=execution_preview is not None,
+            ))
+        except (OSError, ValueError, KeyError) as exc:
+            raise HTTPException(422, detail=str(exc)) from exc
+
+    if normalized_model_id == 'pytorch_frustratometer' and normalized_mode == 'analyze':
+        from services.frustratometer.jobs import prepare_for_job
+        try:
+            job_params.update(await asyncio.to_thread(
+                prepare_for_job, normalized_mode, job_params,
+                Path(output_dir) / 'inputs' / 'frustratometer-analysis',
                 allowed_roots=(*get_allowed_roots().values(), get_data_root(), get_inputs_dir(), get_results_dir()),
                 retain_prepared=execution_preview is not None,
             ))

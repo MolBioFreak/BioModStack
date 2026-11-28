@@ -2,7 +2,7 @@
 import { Link, useLocation } from 'react-router-dom';
 import type { Job } from '../lib/api';
 import { getModeDisplayName, getModelDisplayName } from '../constants/displayNames';
-import { isFrustraMpnnOutputJob } from '../lib/jobOutputSummary';
+import { isFrustratometerOutputJob } from '../lib/jobOutputSummary';
 import { CandidateAccountingStatus } from './CandidateAccountingStatus';
 import { RemoteResultsPrompt } from './RemoteResultsPrompt';
 import { RemoteDiagnosticsPrompt } from './RemoteDiagnosticsPrompt';
@@ -17,7 +17,7 @@ export function JobDetailsPanel({ job, onClose }: JobDetailsPanelProps) {
     const contextSearch = launchContextId ? `?${new URLSearchParams({ launch_context_id: launchContextId })}` : '';
     const isMolecularDynamicsJob = job.model_id === 'molecular_dynamics' ||
         job.mode === 'molecular_dynamics' || job.mode === 'md';
-    const frustra = isFrustraMpnnOutputJob(job);
+    const frustra = isFrustratometerOutputJob(job);
     const summary = job.result_summary;
     const hasAccounting = !!summary && summary.state !== 'unavailable';
     const fields = [
@@ -25,7 +25,7 @@ export function JobDetailsPanel({ job, onClose }: JobDetailsPanelProps) {
         ['Status', job.status],
         // Requested work and stored results are different quantities. Never substitute one for the other.
         ...(!hasAccounting && typeof job.requested_design_count === 'number' ? [['Requested', job.requested_design_count]] : []),
-        [frustra ? 'FrustraMPNN results' : 'Stored designs', frustra ? job.frustrampnn_result_count ?? 0 : job.design_count],
+        [frustra ? 'Frustration results' : 'Stored designs', frustra ? (job.status === 'completed' ? Math.max(1, job.native_result_count ?? 0) : 0) : job.design_count],
         ...(job.execution_target_id ? [['Execution target', job.execution_target_id]] : []),
         ...(job.execution_policy ? [['Result return', job.execution_policy.remote_result_policy]] : []),
     ];

@@ -1,7 +1,6 @@
 import { Link, useSearchParams } from 'react-router-dom';
 import { useQuery } from '@tanstack/react-query';
-import { getLaunchContext, getProjectResultContext, verifiedProjectReturnUri, safeProjectNavigationReturn } from '../../lib/projectManager';
-import { parseFrustraMpnnExperimentContext } from '../frustrampnn/workflowResultViewState';
+import { getLaunchContext, getProjectResultContext, parseProjectExperimentContext, verifiedProjectReturnUri, safeProjectNavigationReturn } from '../../lib/projectManager';
 
 export function ProjectReturnBanner() {
     const [searchParams] = useSearchParams();
@@ -14,7 +13,7 @@ export function ProjectReturnBanner() {
     });
     // Reopening a result is a read, not a new launch. v1 issuance is retired;
     // resolve the same exact hierarchy through its existing read authorities.
-    const requested = parseFrustraMpnnExperimentContext(searchParams.toString());
+    const requested = parseProjectExperimentContext(searchParams.toString());
     const requestedReturn = searchParams.get('return_uri');
     const resultQuery = useQuery({
         queryKey: ['project-result-context', requested, requestedReturn],

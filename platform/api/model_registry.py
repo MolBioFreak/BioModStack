@@ -124,7 +124,7 @@ INDEPENDENT_RUNTIME_MODELS = frozenset({
     "caliby_binder", "caliby_experimental", "ligandmpnn", "bindcraft2", "protonpottsmpnn",
     # Fold-CP uses its own image with the native BoltzCP shared Boltz tree.
     "boltz_cp_experimental", "rfd4_proteina", "complexa", "laproteina",
-    "family_msa_protein", "family_msa_nucleic",
+    "family_msa_protein", "family_msa_nucleic", "pytorch_frustratometer",
 })
 
 
@@ -1114,6 +1114,13 @@ class ModelRegistry:
             except (TypeError, ValueError) as exc:
                 errors.append(str(exc))
             return errors
+        if model_id == 'pytorch_frustratometer':
+            from services.frustratometer.jobs import normalize_frustratometer_params
+            try:
+                normalize_frustratometer_params(mode_id, params)
+            except (TypeError, ValueError) as exc:
+                errors.append(str(exc))
+            return errors
         if model_id == 'ligandmpnn':
             from services.ligandmpnn_design import MODES, science_params
             if mode_id in MODES:
@@ -1631,6 +1638,10 @@ def selected_execution_metadata(model_id: str, mode: str, effective_params: Dict
             'analysis_contract_id': RESULT_CONTRACT, 'generator_model_id': workflow}
     elif reviewed and model_id == 'protonpottsmpnn' and workflow == 'protonpottsmpnn_design':
         from services.protonpottsmpnn_design import result_contract
+        result_payload = result_contract(mode)
+        retrieval_authority = result_payload['native_contract_authority']
+    elif reviewed and model_id == 'pytorch_frustratometer' and workflow == 'frustratometer_analysis':
+        from services.frustratometer.jobs import result_contract
         result_payload = result_contract(mode)
         retrieval_authority = result_payload['native_contract_authority']
     elif reviewed and model_id == 'ligandmpnn' and workflow == 'ligandmpnn_design':

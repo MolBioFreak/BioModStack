@@ -102,6 +102,9 @@ def _sequence_native_publication_owner(job: Job):
     if (job.model_id, job.mode) == ("protonpottsmpnn", "redesign"):
         from services import protonpottsmpnn_publication
         return protonpottsmpnn_publication
+    if (job.model_id, job.mode) == ("pytorch_frustratometer", "analyze"):
+        from services.frustratometer import jobs as frustratometer_publication
+        return frustratometer_publication
     if job.model_id == "ligandmpnn":
         from services.ligandmpnn_design import MODES
         if job.mode in MODES:
@@ -430,7 +433,7 @@ async def finalize_successful_job(
             (job.provenance or {}).get('core_protein_candidate_publication'))
     optional_attachment = (
         default_ingester
-        and str(job.model_id or '').strip().lower() not in {'frustrampnn', 'conformational_mapping'}
+        and str(job.model_id or '').strip().lower() not in {'frustrampnn', 'pytorch_frustratometer', 'conformational_mapping'}
         and isinstance(job.stage_outputs, dict)
         and any(str(stage).strip().lower() in {'frustrampnn', 'canonical_frustrampnn'}
                 for stage in job.stage_outputs)

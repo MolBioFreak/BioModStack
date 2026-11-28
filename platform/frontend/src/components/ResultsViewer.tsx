@@ -1,3 +1,4 @@
+import { SelectedStructureAnalysis } from './frustratometer/SelectedStructureAnalysis';
 import { resolveApiResourceUrl } from '../runtime/tailnetEnvironment';
 import type { NativeResults, NativeScalarQuery } from '../lib/scientificAnalytics';
 import { MSA_POLICY } from '../lib/msaPolicy';
@@ -75,21 +76,19 @@ import { readBinderSelection, writeBinderSelection, readBinderCandidateDocuments
 import { BinderResultFamily } from './BinderResultFamily';
 const BinderResultComparison = lazy(() => import('./BinderResultComparison').then(module => ({ default: module.BinderResultComparison })));
 import {
-    parseFrustraMpnnExperimentContext,
+    hasFrustratometerResultSurface,
     parseWorkflowResultViewState,
     updateWorkflowResultViewSearch,
-    type FrustraMpnnResultScope,
     type WorkflowResultModel,
-} from './frustrampnn/workflowResultViewState';
-import { hasFrustraMpnnResultSurface } from './frustraMpnnResultSurface';
-import { buildWorkflowModelResults, primaryWorkflowResultModel } from './frustrampnn/workflowModelResults';
+} from './frustratometer/frustratometerResultSurface';
+import { buildWorkflowModelResults, primaryWorkflowResultModel } from './frustratometer/frustratometerWorkflowModelResults';
 import { buildResultsViewerMolecularDynamicsRoute } from './gen2StartingStructureState.js';
 import { ModelIntegrationControl, useModelIntegrationConfig } from './ModelIntegrationControl';
 import {
-    CANONICAL_FRUSTRAMPNN_SETTINGS,
-    hydrateFrustraMpnnSettings,
-    type FrustraMpnnRequestedSettings,
-} from './frustrampnn/frustraMpnnSettingsState.js';
+    cloneDefaultFrustratometerSettings,
+    hydrateFrustratometerSettings,
+    type FrustratometerSettings,
+} from '../lib/frustratometerApi';
 import { buildAntibodyContinuationParamOverrides } from './antibodyContinuationParams.js';
 import {
     saveAntibodyRefinementLaunchState,
@@ -112,8 +111,9 @@ const NativeBinderGenerationResults = lazy(() => import('./NativeBinderGeneratio
 const ConformationalMappingViewer = lazy(() => import('./conformationalMapping/ConformationalMappingViewer').then(module => ({ default: module.ConformationalMappingViewer })));
 const BlindPoseSelectedControls = lazy(() => import('./BlindPoseSelectedControls'));
 const BinderSelectedControls = lazy(() => import('./BinderSelectedControls'));
-const FrustraMpnnWorkbench = lazy(() => import('./frustrampnn/FrustraMpnnWorkbench'));
-const FrustraMpnnSettingsPanel = lazy(() => import('./frustrampnn/FrustraMpnnSettingsPanel.js').then(module => ({ default: module.FrustraMpnnSettingsPanel })));
+const FrustratometerResultsViewer = lazy(() => import('./frustratometer/FrustratometerResultsViewer'));
+const FrustratometerSettingsPanel = lazy(() => import('./frustratometer/FrustratometerSettingsPanel'));
+
 
 // Presentation metadata only; applicability comes from the authoritative review profile.
 const REVIEW_TAB_DEFINITIONS = [
@@ -1135,7 +1135,7 @@ const ANALYSIS_LENS_LABELS: Record<AnalysisLens, string> = {
     fampnn: 'FA-MPNN',
     caliby: 'Caliby',
     ppiflow: 'PPIFlow',
-    frustrampnn: 'FrustraMPNN',
+    pytorch_frustratometer: 'PyTorch Frustratometer',
     protenix: 'Protenix',
 };
 const normalizeLoopScopeLabel = (value: unknown): string | null => {
@@ -1181,7 +1181,7 @@ const getLineageFamily = (job: Job): string => {
         if (stageFamily.includes('ppiflow') || stageFamily.includes('maturation')) return 'ppiflow';
         if (stageFamily.includes('fampnn')) return 'fampnn';
         if (stageFamily.includes('caliby')) return 'caliby';
-        if (stageFamily.includes('frustrampnn')) return 'frustrampnn';
+        if (stageFamily.includes('frustratometer')) return 'pytorch_frustratometer';
         if (stageFamily.includes('rfantibody')) return 'rfantibody';
     }
     const lens = inferPreferredAnalysisLens(job, []);
@@ -1664,7 +1664,7 @@ function ResultsViewerContent() {
     const { jobId } = useParams();
     const navigate = useNavigate();
     const location = useLocation();
-    const frustrampnnIntegrationQuery = useModelIntegrationConfig('frustrampnn');
+    const frustratometerIntegrationQuery = useModelIntegrationConfig('pytorch_frustratometer');
     const queryClient = useQueryClient();
 
     // State
@@ -1773,17 +1773,20 @@ function ResultsViewerContent() {
         maturation_redesign_temp: 0.01,
         lock_target_chains: true,
         lock_antibody_framework: true,
-        run_frustrampnn: false,
+        run_frustratometer: false,
         interactive_gating: true,
     });
-    const [frustrampnnSettings, setFrustrampnnSettings] = useState<FrustraMpnnRequestedSettings>(() => (
-        hydrateFrustraMpnnSettings(CANONICAL_FRUSTRAMPNN_SETTINGS)
+    const [frustratometerSettings, setFrustratometerSettings] = useState<FrustratometerSettings>(() => (
+        cloneDefaultFrustratometerSettings()
     ));
-    const frustrampnnSettingsControl = (
-        <FrustraMpnnSettingsPanel
-            value={frustrampnnSettings}
-            onChange={setFrustrampnnSettings}
-        />
+    const frustratometerSettingsControl = (
+        <Suspense fallback={null}>
+            <FrustratometerSettingsPanel
+                value={frustratometerSettings}
+                onChange={setFrustratometerSettings}
+                compact
+            />
+        </Suspense>
     );
     const workflowOnlyRefinement = true;
     const [showParamOverrides, setShowParamOverrides] = useState(false);
@@ -1928,38 +1931,26 @@ function ResultsViewerContent() {
         [nonNgsJobs, selectedJobId]
     );
     const primaryResultModelId = activeJob ? primaryWorkflowResultModel(activeJob) : 'workflow';
-    const { model: resultSurface, scope: frustraMpnnScope } = parseWorkflowResultViewState(location.search, { availableModelIds: [], primaryModelId: primaryResultModelId });
+    const { model: resultSurface } = parseWorkflowResultViewState(location.search, { availableModelIds: [], primaryModelId: primaryResultModelId });
     useEffect(() => {
         const params = activeJob?.params;
         if (!params) return;
-        const effectiveSettings = params.frustrampnn_effective_settings;
-        const effectiveSettingsJson = params.effective_settings_json;
-        const persisted = params.frustrampnn_settings
-            ?? (effectiveSettings && typeof effectiveSettings === 'object'
-                ? (effectiveSettings as Record<string, unknown>).requested_settings
-                : undefined)
-            ?? (effectiveSettingsJson && typeof effectiveSettingsJson === 'object'
-                ? (effectiveSettingsJson as Record<string, unknown>).requested_settings
-                : undefined);
+        const persisted = params.frustratometer_settings;
         if (persisted !== undefined) {
             try {
-                setFrustrampnnSettings(hydrateFrustraMpnnSettings(persisted));
+                setFrustratometerSettings(hydrateFrustratometerSettings(persisted));
             } catch {
-                setFrustrampnnSettings(hydrateFrustraMpnnSettings(CANONICAL_FRUSTRAMPNN_SETTINGS));
+                setFrustratometerSettings(cloneDefaultFrustratometerSettings());
             }
         }
-        if (typeof params.run_frustrampnn === 'boolean') {
+        if (typeof params.run_frustratometer === 'boolean') {
             setPipelineOverrides((current) => ({
                 ...current,
-                run_frustrampnn: params.run_frustrampnn as boolean,
+                run_frustratometer: params.run_frustratometer as boolean,
             }));
         }
     }, [activeJob?.id]);
-    const frustraMpnnSurfaceAvailable = hasFrustraMpnnResultSurface(activeJob);
-    const frustraMpnnExperimentContext = useMemo(
-        () => parseFrustraMpnnExperimentContext(location.search),
-        [location.search],
-    );
+    const frustratometerSurfaceAvailable = hasFrustratometerResultSurface(activeJob);
     const activeParentJob = useMemo(
         () => activeJob?.parent_job_id ? nonNgsJobs.find((j: Job) => j.id === activeJob.parent_job_id) : undefined,
         [nonNgsJobs, activeJob?.parent_job_id]
@@ -2156,7 +2147,7 @@ function ResultsViewerContent() {
         );
     }, [activeJob]);
     // A Resequence loop paused at its validation gate reuses the working-set panel (select designs,
-    // Continue Workflow, optional FrustraMPNN). Antibody jobs keep their own refinement wording.
+    // Continue Workflow, optional PyTorch Frustratometer). Antibody jobs keep their own refinement wording.
     const isResequenceReviewContext = Boolean(activeJob?.awaiting_input)
         && String(activeJob?.awaiting_stage || '').toLowerCase() === 'post_structure_validation'
         && activeJob?.model_id === 'protein_modification_experimental'
@@ -2284,7 +2275,7 @@ function ResultsViewerContent() {
         if (newId) {
             const params = new URLSearchParams(location.search);
             if (newId !== selectedJobId) {
-                ['design_id', 'artifact_id', 'target_state', 'native_candidate', 'native_scope', 'native_page', 'result_model', 'candidate_id', 'invocation_id', 'frustrampnn_scope'].forEach(key => params.delete(key));
+                ['design_id', 'artifact_id', 'target_state', 'native_candidate', 'native_scope', 'native_page', 'result_model', 'frustratometer_candidate', 'candidate_id', 'invocation_id', 'frustrampnn_scope'].forEach(key => params.delete(key));
             }
             const query = params.toString();
             const selected = jobs.find(job => job.id === newId);
@@ -2359,7 +2350,7 @@ function ResultsViewerContent() {
         return '';
     }, [appliedSavedReviewFilterSet?.id, isPostRFantibodyReview, rfReviewSet]);
     const backboneFilterApplies = outputSourceFilter === 'all' || outputSourceFilter === 'rfantibody' || outputSourceFilter === 'boltzgen';
-    const scopedModelId = resultSurface !== 'workflow' && resultSurface !== 'frustrampnn' && resultSurface !== primaryResultModelId
+    const scopedModelId = resultSurface !== 'workflow' && resultSurface !== 'pytorch_frustratometer' && resultSurface !== primaryResultModelId
         ? resultSurface : undefined;
     const nativeResultsAvailable = ['boltz', 'boltz2', 'protenix', 'boltz_cp_experimental', 'esmfold2'].includes(scopedModelId ?? primaryResultModelId);
     const nativeResults = nativeResultsAvailable && nativeQuery !== null;
@@ -2371,8 +2362,8 @@ function ResultsViewerContent() {
         ? 'design_workbench'
         : activeJob.model_id === 'conformational_mapping'
             ? 'conformational_mapping'
-            : frustraMpnnSurfaceAvailable && resultSurface === 'frustrampnn'
-                ? 'frustrampnn'
+            : frustratometerSurfaceAvailable && resultSurface === 'pytorch_frustratometer'
+                ? 'pytorch_frustratometer'
                 : nativeSequenceResultKind(activeJob)
                     ? 'native_sequence'
                     : activeJob.model_id === 'bindcraft2'
@@ -2477,24 +2468,17 @@ function ResultsViewerContent() {
     const resultModelHierarchy = useMemo(() => activeJob ? buildWorkflowModelResults({
         job: activeJob,
         modelCounts: designsData?.data.model_counts ?? {},
-        frustraMpnnAvailable: frustraMpnnSurfaceAvailable,
-    }) : [], [activeJob, frustraMpnnSurfaceAvailable, designsData?.data.model_counts]);
+        frustratometerAvailable: frustratometerSurfaceAvailable,
+    }) : [], [activeJob, frustratometerSurfaceAvailable, designsData?.data.model_counts]);
     const setResultSurface = useCallback((model: WorkflowResultModel) => {
         setCurrentPage(1);
-        const scope = model === 'frustrampnn' ? frustraMpnnScope : 'this-job';
         const params = new URLSearchParams(location.search);
         // An explicit model choice supersedes the previous model's exact Design.
         // Unavailable bookmarked IDs remain pinned until such an operator action.
         if (model !== resultSurface) params.delete('design_id');
         params.delete('artifact_id'); params.delete('target_state');
-        navigate(`${location.pathname}${updateWorkflowResultViewSearch(params.toString(), { model, scope })}`, { replace: true });
-    }, [frustraMpnnScope, location.pathname, location.search, navigate, resultSurface]);
-    const setFrustraMpnnScope = useCallback((scope: FrustraMpnnResultScope) => {
-        navigate(`${location.pathname}${updateWorkflowResultViewSearch(location.search, {
-            model: 'frustrampnn',
-            scope,
-        })}`, { replace: true });
-    }, [location.pathname, location.search, navigate]);
+        navigate(`${location.pathname}${updateWorkflowResultViewSearch(params.toString(), { model })}`, { replace: true });
+    }, [location.pathname, location.search, navigate, resultSurface]);
     const showPpiflowColumns = orderedDesigns.some((design) =>
         supportsViewerCapability(design, 'ppiflow_maturation_metrics')
     );
@@ -3427,7 +3411,7 @@ function ResultsViewerContent() {
             setColorMode('fampnn_psce');
             return;
         }
-        if (selectedDesignLens === 'frustrampnn') {
+        if (selectedDesignLens === 'pytorch_frustratometer') {
             setColorMode('default');
             return;
         }
@@ -5069,12 +5053,12 @@ function ResultsViewerContent() {
             action,
             cdrIndelConfig,
             paramOverrides,
-            frustrampnnSettings,
+            frustratometerSettings: iterationFrustratometerSettings,
         }: {
             action: AntibodyIterationAction;
             cdrIndelConfig?: AntibodyCdrIndelConfig;
             paramOverrides?: Record<string, unknown>;
-            frustrampnnSettings?: FrustraMpnnRequestedSettings;
+            frustratometerSettings?: FrustratometerSettings;
         }) => {
             if (!selectedJobId) {
                 throw new Error('Select a job before launching a new round.');
@@ -5089,7 +5073,7 @@ function ResultsViewerContent() {
                 action,
                 cdr_indel_config: cdrIndelConfig,
                 param_overrides: paramOverrides,
-                frustrampnn_settings: frustrampnnSettings,
+                frustratometer_settings: iterationFrustratometerSettings,
             });
         },
         onSuccess: (response) => {
@@ -5194,13 +5178,17 @@ function ResultsViewerContent() {
         mutationFn: async () => {
             if (!selectedJobId) throw new Error('Select a resequence job first.');
             const chosen = new Set(selectedDesignIds);
-            const names = designs.filter(design => chosen.has(design.id) && design.pdb_path)
-                .map(design => String(design.pdb_path).split('/').pop() as string);
-            if (!names.length) throw new Error('Select at least one design to analyze.');
-            return analyzeLoopCandidates(selectedJobId, names, { execution_target_id: frustraLoopTarget, launch_context_id: destinationLaunchContextId, frustrampnn_settings: frustrampnnSettings });
+            const validDesignIds = designs.filter(design => chosen.has(design.id) && design.pdb_path).map(design => design.id);
+            const designIds = validDesignIds.length > 0 ? validDesignIds : selectedDesignIds;
+            if (!designIds.length) throw new Error('Select at least one design to analyze.');
+            return analyzeLoopCandidates(selectedJobId, designIds, {
+                execution_target_id: frustraLoopTarget,
+                launch_context_id: destinationLaunchContextId,
+                settings: frustratometerSettings,
+            });
         },
         onSuccess: (response) => {
-            setIterationMessage({ kind: 'success', text: `FrustraMPNN analysis queued for ${response.data.analyses.length} design(s).` });
+            setIterationMessage({ kind: 'success', text: `PyTorch Frustratometer analysis queued for ${response.data.analyses.length} design(s).` });
             queryClient.invalidateQueries({ queryKey: ['jobs'] });
         },
         onError: (error) => setIterationMessage({ kind: 'error', text: getErrorMessage(error) }),
@@ -5250,21 +5238,20 @@ function ResultsViewerContent() {
         }
         return <ConformationalMappingViewer requestId={activeJob.conformational_mapping_request_id} title={activeJob.name} job={activeJob} />;
     }
-    if (activeJob && frustraMpnnSurfaceAvailable && resultSurface === 'frustrampnn') {
+    if (activeJob && frustratometerSurfaceAvailable && resultSurface === 'pytorch_frustratometer') {
         return <div className="min-h-screen bg-slate-950 text-slate-200">
             <div className="mx-auto max-w-[1800px] px-6 pt-4">{resultModelSelector}</div>
-            <FrustraMpnnWorkbench
-                key={activeJob.id}
-                job={activeJob}
-                onBack={activeJob.model_id === 'frustrampnn'
-                    ? () => navigate('/results')
-                    : () => setResultSurface(primaryResultModelId)}
-                backLabel={activeJob.model_id === 'frustrampnn' ? 'Jobs' : 'Workflow result'}
-                onOpenJob={handleSelectJob}
-                scope={frustraMpnnScope}
-                onScopeChange={setFrustraMpnnScope}
-                experimentContext={frustraMpnnExperimentContext}
-            />
+            <Suspense fallback={<div className="p-8 text-sm text-slate-400">Loading Frustration Results...</div>}>
+                <FrustratometerResultsViewer
+                    key={activeJob.id}
+                    job={activeJob}
+                    onBack={activeJob.model_id === 'pytorch_frustratometer'
+                        ? () => navigate('/results')
+                        : () => setResultSurface(primaryResultModelId)}
+                    backLabel={activeJob.model_id === 'pytorch_frustratometer' ? 'Jobs' : 'Workflow result'}
+                    onOpenJob={handleSelectJob}
+                />
+            </Suspense>
         </div>;
     }
 
@@ -5701,7 +5688,7 @@ function ResultsViewerContent() {
                                             <p className="mt-1 text-xs text-slate-400">
                                                 {isAntibodyContext
                                                     ? 'Promote visible, filtered, or top-ranked outputs into antibody refinement.'
-                                                    : 'Select designs, then continue the paused workflow or optionally analyze them with FrustraMPNN.'}
+                                                    : 'Select designs, then continue the paused workflow or optionally analyze them with PyTorch Frustratometer.'}
                                             </p>
                                         <div className="mt-2 flex flex-wrap items-center gap-2 text-xs">
                                             <span className="rounded-full border border-indigo-500/30 bg-slate-900/70 px-2 py-1 text-indigo-100">
@@ -6035,9 +6022,9 @@ function ResultsViewerContent() {
                                                 onClick={() => frustraLoopMutation.mutate()}
                                                 disabled={selectedDesignIds.length === 0 || frustraLoopMutation.isPending}
                                                 className="flex items-center gap-1.5 rounded-lg border border-cyan-500/60 bg-cyan-500/20 px-4 py-2 text-xs font-semibold text-cyan-100 disabled:opacity-50"
-                                                title="Optional: run FrustraMPNN on the highlighted designs for guidance. Does not change this workflow."
+                                                title="Optional: run PyTorch Frustratometer on the highlighted designs for guidance. Does not change this workflow."
                                             >
-                                                Analyze with FrustraMPNN
+                                                Analyze with Frustratometer
                                             </button></>
                                         )}
                                         {!workflowOnlyRefinement && isAntibodyContext && (
@@ -6056,7 +6043,7 @@ function ResultsViewerContent() {
                                                     ['ppiflow_backbone_refine', 'PPIFlow Backbone'],
                                                     ['ppiflow_maturation', 'PPIFlow Maturation'],
                                                     ['fampnn_redesign', 'FAMPNN'],
-                                                    ['frustrampnn', 'Frustration analysis'],
+                                                    ['pytorch_frustratometer', 'Frustration analysis'],
                                                 ] as Array<[AntibodyIterationAction, string]>).map(([action, label]) => (
                                                     <button
                                                         key={action}
@@ -6083,14 +6070,14 @@ function ResultsViewerContent() {
                                                                     lock_target_chains: pipelineOverrides.lock_target_chains,
                                                                     lock_antibody_framework: pipelineOverrides.lock_antibody_framework,
                                                                     interactive_gating: pipelineOverrides.interactive_gating
-                                                                }, pipelineOverrides.run_frustrampnn, frustrampnnSettings);
+                                                                }, pipelineOverrides.run_frustratometer, frustratometerSettings);
                                                             }
 
                                                             launchIterationMutation.mutate({
                                                                 action,
-                                                                paramOverrides: action === 'frustrampnn' ? undefined : paramOverrides,
-                                                                frustrampnnSettings: action === 'frustrampnn'
-                                                                    ? frustrampnnSettings
+                                                                paramOverrides: action === 'pytorch_frustratometer' ? undefined : paramOverrides,
+                                                                frustratometerSettings: action === 'pytorch_frustratometer'
+                                                                    ? frustratometerSettings
                                                                     : undefined,
                                                             });
                                                         }}
@@ -6191,13 +6178,13 @@ function ResultsViewerContent() {
 
                                             <div className="rounded-lg border border-slate-700 bg-slate-900/60 px-3 py-2 text-xs text-slate-300">
                                                 <ModelIntegrationControl
-                                                    modelId="frustrampnn"
+                                                    modelId="pytorch_frustratometer"
                                                     workflowId="antibody_design"
-                                                    checked={pipelineOverrides.run_frustrampnn}
-                                                    onChange={(checked) => setPipelineOverrides(prev => ({ ...prev, run_frustrampnn: checked }))}
+                                                    checked={pipelineOverrides.run_frustratometer}
+                                                    onChange={(checked) => setPipelineOverrides(prev => ({ ...prev, run_frustratometer: checked }))}
                                                     fallbackLabel="Frustration analysis"
-                                                    integration={frustrampnnIntegrationQuery.data}
-                                                    settingsControl={frustrampnnSettingsControl}
+                                                    integration={frustratometerIntegrationQuery.data}
+                                                    settingsControl={frustratometerSettingsControl}
                                                 />
                                             </div>
 
@@ -6452,8 +6439,9 @@ function ResultsViewerContent() {
                                                             }),
                                                             lock_target_chains: pipelineOverrides.lock_target_chains,
                                                             lock_antibody_framework: pipelineOverrides.lock_antibody_framework,
-                                                            ...(pipelineOverrides.run_frustrampnn && {
-                                                                run_frustrampnn: true
+                                                            ...(pipelineOverrides.run_frustratometer && {
+                                                                run_frustratometer: true,
+                                                                frustratometer_settings: frustratometerSettings,
                                                             }),
                                                             interactive_gating: pipelineOverrides.interactive_gating
                                                         };
@@ -7188,6 +7176,12 @@ function ResultsViewerContent() {
                                                 rfMetricScope={rfMetricScope}
                                                 setRfMetricScope={setRfMetricScope}
                                             />} />
+                                            {activeJob?.status === 'completed' && selectedDesign?.job_id === activeJob.id && selectedDesign.id === selectedDesignId && selectedDesign.pdb_path && (
+                                                <SelectedStructureAnalysis key={selectedDesign.id}
+                                                    jobId={selectedDesign.job_id} designId={selectedDesign.id}
+                                                    launchContextId={destinationLaunchContextId}
+                                                    onOpenJob={handleSelectJob} />
+                                            )}
                                         </div>
                                     )}
 

@@ -747,6 +747,26 @@ export async function attachExistingEntity(
 
 /** Same hierarchy and safe-return contract for both Project result entrypoints. */
 // Navigation only: this conveys no launch context, receipt or scientific authority.
+export interface ProjectExperimentContext {
+    projectId: string;
+    globalExperimentId: string;
+    domainExperimentId: string;
+    globalExperimentRevisionId: string;
+    domainRevisionId: string;
+}
+
+export function parseProjectExperimentContext(search: string): ProjectExperimentContext | null {
+    const params = new URLSearchParams(search);
+    const projectId = params.get('workspace_id')?.trim() ?? '';
+    const globalExperimentId = params.get('global_experiment_id')?.trim() ?? '';
+    const domainExperimentId = params.get('domain_experiment_id')?.trim() ?? '';
+    const globalExperimentRevisionId = params.get('global_experiment_revision_id')?.trim() ?? '';
+    const domainRevisionId = params.get('domain_revision_id')?.trim() ?? '';
+    return projectId && globalExperimentId && domainExperimentId && globalExperimentRevisionId && domainRevisionId
+        ? { projectId, globalExperimentId, domainExperimentId, globalExperimentRevisionId, domainRevisionId }
+        : null;
+}
+
 export function safeProjectNavigationReturn(raw: string | null): string | null {
     if (!raw || !raw.startsWith('/projects/') || /[\\\r\n]/.test(raw)) return null;
     try {

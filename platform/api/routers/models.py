@@ -307,6 +307,9 @@ def _native_parameter_schema(model_id: str, mode_id: str) -> dict | None:
     if model_id == 'protonpottsmpnn' and mode_id == 'redesign':
         from services.protonpottsmpnn_design import parameter_schema
         return parameter_schema()
+    if model_id == 'pytorch_frustratometer' and mode_id == 'analyze':
+        from services.frustratometer.settings import parameter_schema
+        return parameter_schema()
     if model_id == 'ligandmpnn':
         from services.ligandmpnn_design import MODES, parameter_schema
         if mode_id in MODES:

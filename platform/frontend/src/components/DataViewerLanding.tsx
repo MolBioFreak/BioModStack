@@ -10,7 +10,7 @@ import {
     uploadFile,
 } from '../lib/api';
 import type { ExternalImportPreview, Job } from '../lib/api';
-import FrustraMpnnUploadAnalysisPanel from './FrustraMpnnUploadAnalysisPanel';
+import FrustratometerUploadPanel from './frustratometer/FrustratometerUploadPanel';
 import { isNativeBinderGeneration } from '../lib/nativeBinderResults';
 
 type RequestedFormat = 'auto' | 'proteinbase_bundle' | 'tabular_csv' | 'jsonl_records' | 'boltz_api_run';
@@ -1005,7 +1005,7 @@ export function DataViewerLanding({
                 </div>
             </section>
             <div className="mt-6">
-                <FrustraMpnnUploadAnalysisPanel onOpenJob={onSelectJob} />
+                <FrustratometerUploadPanel onOpenJob={onSelectJob} />
             </div>
         </div>
     );

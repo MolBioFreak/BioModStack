@@ -1,13 +1,13 @@
 import {
-    buildFrustraMpnnLaunchParams,
-    type FrustraMpnnRequestedSettings,
-} from './frustrampnn/frustraMpnnSettingsState.js';
+    buildFrustratometerLaunchParams,
+} from './frustratometer/frustratometerLaunchParams';
+import type { FrustratometerSettings } from '../lib/frustratometerApi';
 
 export const buildAntibodyContinuationParamOverrides = (
     overrides: Record<string, unknown>,
-    frustrampnnEnabled: boolean,
-    frustrampnnSettings: FrustraMpnnRequestedSettings,
+    frustratometerEnabled: boolean,
+    frustratometerSettings: FrustratometerSettings,
 ): Record<string, unknown> => ({
     ...overrides,
-    ...buildFrustraMpnnLaunchParams(frustrampnnEnabled, frustrampnnSettings),
+    ...buildFrustratometerLaunchParams(frustratometerEnabled, frustratometerSettings),
 });

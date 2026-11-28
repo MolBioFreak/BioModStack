@@ -1,5 +1,5 @@
 export type OutputSourceFilter = 'all' | 'rfantibody' | 'boltzgen' | 'fampnn' | 'caliby' | 'ppiflow' | 'confornets' | 'esmfold2' | 'validation' | 'imported';
-export type AnalysisLens = 'validation' | 'rfantibody' | 'boltzgen' | 'fampnn' | 'caliby' | 'ppiflow' | 'frustrampnn' | 'protenix';
+export type AnalysisLens = 'validation' | 'rfantibody' | 'boltzgen' | 'fampnn' | 'caliby' | 'ppiflow' | 'pytorch_frustratometer' | 'protenix';
 export type ResultSetFilter = 'all' | 'rfantibody_backbones' | 'sequence_designs' | 'ppiflow_candidates' | 'ppiflow_passed' | 'ppiflow_rejected';
 
 type OutputSourceDesign = {
@@ -45,7 +45,7 @@ type OutputSourceJob = {
 
 type AnalysisLensJob = OutputSourceJob;
 
-const ANALYSIS_LENS_PRIORITY: AnalysisLens[] = ['rfantibody', 'boltzgen', 'fampnn', 'caliby', 'ppiflow', 'frustrampnn', 'protenix', 'validation'];
+const ANALYSIS_LENS_PRIORITY: AnalysisLens[] = ['rfantibody', 'boltzgen', 'fampnn', 'caliby', 'ppiflow', 'pytorch_frustratometer', 'protenix', 'validation'];
 
 const containsAny = (value: string, needles: string[]): boolean => needles.some((needle) => value.includes(needle));
 
@@ -99,7 +99,7 @@ const hasAnyExplicitResultContract = (design: OutputSourceDesign): boolean => {
     const provenance = asRecord(design.provenance);
     const modelId = String(provenance?.model_id || '').trim().toLowerCase();
     const knownTokens = [
-        'rfantibody', 'boltzgen', 'fampnn', 'proteinmpnn', 'antifold', 'frustrampnn', 'caliby',
+        'rfantibody', 'boltzgen', 'fampnn', 'proteinmpnn', 'antifold', 'pytorch_frustratometer', 'frustratometer', 'caliby',
         'ppiflow', 'maturation', 'validation', 'boltz2', 'boltz_cp', 'protenix', 'esmfold2', 'confornets',
     ];
     return (
@@ -128,7 +128,7 @@ export const inferDesignResultSet = (design: OutputSourceDesign): ResultSetFilte
     }
     if (
         artifactClass === 'sequence_designed_complex' ||
-        ['boltzgen', 'fampnn', 'proteinmpnn', 'antifold', 'frustrampnn', 'caliby'].includes(stageFamily)
+        ['boltzgen', 'fampnn', 'proteinmpnn', 'antifold', 'pytorch_frustratometer', 'frustratometer', 'caliby'].includes(stageFamily)
     ) {
         return 'sequence_designs';
     }
@@ -553,10 +553,11 @@ export const inferDesignAnalysisLens = (design: AnalysisLensDesign): AnalysisLen
     }
 
     if (
-        path.includes('/frustrampnn/') ||
+        path.includes('/frustratometer/') ||
+        path.includes('/pytorch_frustratometer/') ||
         hasMetricKeys(design, ['frustration_high_count', 'frustration_min_count', 'frustration_pct_high'])
     ) {
-        return 'frustrampnn';
+        return 'pytorch_frustratometer';
     }
 
     if (
@@ -687,12 +688,12 @@ const inferJobAnalysisLens = (job: AnalysisLensJob | null | undefined): Analysis
     }
 
     if (
-        containsAny(stage, ['frustrampnn']) ||
-        containsAny(name, ['frustrampnn']) ||
-        containsAny(candidateDir, ['frustrampnn']) ||
-        params.run_frustrampnn === true
+        containsAny(stage, ['frustratometer', 'pytorch_frustratometer']) ||
+        containsAny(name, ['frustratometer', 'pytorch_frustratometer']) ||
+        containsAny(candidateDir, ['frustratometer', 'pytorch_frustratometer']) ||
+        params.run_frustratometer === true
     ) {
-        return 'frustrampnn';
+        return 'pytorch_frustratometer';
     }
 
     if (

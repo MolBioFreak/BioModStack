@@ -42,6 +42,7 @@ export const MODE_DISPLAY_NAMES: Record<string, string> = {
     'local_redesign': 'Protein Local Redesign',
     'methylation_analysis': 'Nanopore Methylation',
     'nanopore_methylation': 'Nanopore Methylation',
+    'frustratometer_analysis': 'Frustration Analysis',
 };
 
 // Model display names (job.model_id -> human readable)
@@ -71,6 +72,7 @@ export const MODEL_DISPLAY_NAMES: Record<string, string> = {
     'md': 'Molecular Dynamics',
     'caliby_experimental': 'Caliby Experimental',
     'caliby': 'Caliby',
+    'pytorch_frustratometer': 'PyTorch Frustratometer',
 };
 
 // Pipeline stage display names

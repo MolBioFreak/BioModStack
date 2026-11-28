@@ -18,17 +18,20 @@ export function getCompletedScientificResultStatus(
         : null;
 }
 
+export function isFrustratometerOutputJob(job: Job): boolean {
+    return job.model_id === 'pytorch_frustratometer';
+}
+
 export function isFrustraMpnnOutputJob(job: Job): boolean {
-    return job.model_id === 'frustrampnn'
-        || (job.frustrampnn_result_count ?? 0) > 0;
+    return isFrustratometerOutputJob(job);
 }
 
 export function getJobOutputSummary(job: Job): JobOutputSummary {
-    if (isFrustraMpnnOutputJob(job)) {
-        const count = job.frustrampnn_result_count ?? 0;
+    if (isFrustratometerOutputJob(job)) {
+        const count = job.status === 'completed' ? Math.max(1, job.native_result_count ?? 0) : 0;
         return {
             count,
-            label: `${count.toLocaleString()} FrustraMPNN result${count === 1 ? '' : 's'}`,
+            label: `${count.toLocaleString()} frustration result${count === 1 ? '' : 's'}`,
         };
     }
 
@@ -46,11 +49,11 @@ export function getJobOutputSummary(job: Job): JobOutputSummary {
 }
 
 export function getBatchJobOutputSummary(jobs: readonly Job[]): BatchJobOutputSummary {
-    if (jobs.some(isFrustraMpnnOutputJob)) {
-        const count = jobs.reduce((sum, job) => sum + (job.frustrampnn_result_count ?? 0), 0);
+    if (jobs.some(isFrustratometerOutputJob)) {
+        const count = jobs.reduce((sum, job) => sum + (job.status === 'completed' ? Math.max(1, job.native_result_count ?? 0) : 0), 0);
         return {
             count,
-            label: `${count.toLocaleString()} FrustraMPNN result${count === 1 ? '' : 's'}`,
+            label: `${count.toLocaleString()} frustration result${count === 1 ? '' : 's'}`,
             acceptedResultCount: count,
         };
     }

@@ -1,0 +1,161 @@
+# PyTorch Frustratometer, built from upstream public sources only.
+#   apptainer build pytorch_frustratometer.sif apptainer/pytorch_frustratometer.def
+# Build inputs are public (CUDA 13.5 devel, PyTorch 2.15.0+cu134, torch-cluster, pytorch-frustratometer==0.1.0).
+# No external model weights are required (AWSEM energy parameters are bundled in the package).
+Bootstrap: docker
+From: nvidia/cuda:13.5.0-cudnn-devel-ubuntu24.04
+
+%labels
+    Author BioModStack
+    Version 0.1.0
+    Description PyTorch Frustratometer 0.1.0 with CUDA torch-cluster (Blackwell sm_120 compatible)
+
+%post
+    set -eu
+    export DEBIAN_FRONTEND=noninteractive
+    export TZ=UTC
+    ln -snf /usr/share/zoneinfo/$TZ /etc/localtime && echo $TZ > /etc/timezone
+
+    apt-get -q update
+    apt-get install --no-install-recommends -y \
+        git curl ca-certificates build-essential ninja-build \
+        python3.12 python3.12-dev python3.12-venv
+    apt-get clean
+    rm -rf /var/lib/apt/lists/*
+
+    # Install pinned uv 0.13.10 with SHA256 verification
+    UV_VERSION="0.13.10"
+    case "$(uname -m)" in
+        x86_64|amd64)
+            UV_TARGET="x86_64-unknown-linux-gnu"
+            UV_SHA256="bf65ac1a0af10f92c522d91ac096c7c0a39657647b155577e7836c2cbbb4526c"
+            ;;
+        aarch64|arm64)
+            UV_TARGET="aarch64-unknown-linux-gnu"
+            UV_SHA256="14590f644805a6234ffe071154340669e38137f38e60aa9629690119704107d2"
+            ;;
+        *)
+            echo "Unsupported architecture for uv: $(uname -m)" >&2
+            exit 1
+            ;;
+    esac
+    UV_TMP="$(mktemp -d)"
+    curl -fsSL --retry 3 --retry-delay 2 \
+        "https://github.com/astral-sh/uv/releases/download/${UV_VERSION}/uv-${UV_TARGET}.tar.gz" \
+        -o "${UV_TMP}/uv.tar.gz"
+    printf '%s  %s\n' "${UV_SHA256}" "${UV_TMP}/uv.tar.gz" | sha256sum -c -
+    tar -xzf "${UV_TMP}/uv.tar.gz" -C "${UV_TMP}"
+    install -D -m 0755 "${UV_TMP}/uv-${UV_TARGET}/uv" /usr/local/bin/uv
+    install -D -m 0755 "${UV_TMP}/uv-${UV_TARGET}/uvx" /usr/local/bin/uvx
+    rm -rf "${UV_TMP}"
+    uv --version
+
+    # Create Python 3.12 virtual environment with uv
+    uv venv --python /usr/bin/python3.12 /opt/venv
+    export VIRTUAL_ENV=/opt/venv
+    export PATH="/opt/venv/bin:${PATH}"
+    export PYTHONNOUSERSITE=1
+    export UV_LINK_MODE=copy
+
+    # Hold the chosen CUDA PyTorch wheel in /opt (not /tmp) during later dependency resolution.
+    export UV_CONSTRAINT=/opt/bms-gpu-constraints.txt
+    export UV_INDEX="https://download.pytorch.org/whl/cu134"
+    export UV_DEFAULT_INDEX="https://pypi.org/simple"
+    printf '%s\n' 'torch==2.15.0+cu134' 'triton==3.9.0' > "$UV_CONSTRAINT"
+
+    # PyTorch release built for CUDA 13.4 (includes RTX 50-series sm_120 kernels).
+    uv pip install --python /opt/venv/bin/python --compile --no-cache \
+        torch==2.15.0+cu134 \
+        --index https://download.pytorch.org/whl/cu134 --default-index https://pypi.org/simple
+
+    # Install build helpers and pinned numeric core before compiling torch-cluster.
+    uv pip install --python /opt/venv/bin/python --compile --no-cache \
+        --override "$UV_CONSTRAINT" --index-strategy unsafe-best-match \
+        setuptools wheel ninja numpy==1.26.4 scipy==1.17.0
+
+    # Compile torch-cluster with CUDA support across Ampere/Ada/Hopper/Blackwell architectures.
+    FORCE_CUDA=1 \
+    CUDA_HOME=/usr/local/cuda \
+    TORCH_CUDA_ARCH_LIST="8.0;8.6;8.9;9.0;10.0;12.0+PTX" \
+    MAX_JOBS=8 \
+    uv pip install --python /opt/venv/bin/python --compile --no-cache \
+        --no-build-isolation --no-binary torch-cluster \
+        --override "$UV_CONSTRAINT" --index-strategy unsafe-best-match \
+        torch-cluster==1.6.3
+
+    printf '%s\n' 'torch-cluster==1.6.3' >> "$UV_CONSTRAINT"
+
+    # Install pytorch-frustratometer 0.1.0 without optional extras (no analysis/nx-cugraph, pymol, dev, wandb, modeller).
+    uv pip install --python /opt/venv/bin/python --compile --no-cache \
+        --override "$UV_CONSTRAINT" --index-strategy unsafe-best-match \
+        pytorch-frustratometer==0.1.0
+
+    # Verify dependency graph integrity and record lockfile.
+    uv pip check --python /opt/venv/bin/python
+    uv pip freeze --python /opt/venv/bin/python > /opt/venv/requirements.lock
+    uv cache clean
+    rm -rf /root/.cache/uv
+
+    # Build-time verification (CPU execution + compiled CUDA extension presence + CLI entrypoint).
+    /opt/venv/bin/python - << 'PY'
+from pathlib import Path
+import torch
+import torch_cluster
+import pytorch_frustratometer
+
+assert torch.__version__ == "2.15.0+cu134", f"Unexpected torch: {torch.__version__}"
+assert torch.version.cuda == "13.4", f"Unexpected torch CUDA: {torch.version.cuda}"
+
+cuda_sos = sorted(Path(torch_cluster.__file__).parent.glob("_radius_cuda*.so"))
+assert cuda_sos, f"Missing compiled _radius_cuda shared library in {Path(torch_cluster.__file__).parent}"
+assert hasattr(torch.ops.torch_cluster, "radius"), "Missing torch.ops.torch_cluster.radius op"
+
+x = torch.tensor([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [10.0, 0.0, 0.0]], dtype=torch.float32)
+edge = torch_cluster.radius(x, x, r=2.0)
+assert edge.shape[0] == 2 and edge.shape[1] >= 3, f"Unexpected radius output: {edge.shape}"
+print("torch:", torch.__version__, "cuda:", torch.version.cuda)
+print("torch_cluster:", torch_cluster.__version__, "cuda_ext:", cuda_sos[0])
+print("pytorch_frustratometer:", pytorch_frustratometer.__file__)
+PY
+    /opt/venv/bin/pytorch_frustratometer --help > /dev/null
+
+%environment
+    export PATH="/opt/venv/bin:${PATH}"
+    export VIRTUAL_ENV=/opt/venv
+    export PYTHONNOUSERSITE=1
+    export CUDA_DEVICE_ORDER=PCI_BUS_ID
+    export LC_ALL=C.UTF-8
+    export LANG=C.UTF-8
+
+%runscript
+    exec pytorch_frustratometer "$@"
+
+%test
+    /opt/venv/bin/python - << 'PY'
+from pathlib import Path
+import torch
+import torch_cluster
+import pytorch_frustratometer
+
+assert torch.__version__ == "2.15.0+cu134"
+cuda_sos = sorted(Path(torch_cluster.__file__).parent.glob("_radius_cuda*.so"))
+assert cuda_sos, "Missing compiled _radius_cuda shared library"
+x_cpu = torch.tensor([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [10.0, 0.0, 0.0]], dtype=torch.float32)
+e_cpu = torch_cluster.radius(x_cpu, x_cpu, r=2.0)
+assert e_cpu.shape[0] == 2 and e_cpu.shape[1] >= 3
+print("CPU torch_cluster.radius OK:", tuple(e_cpu.shape))
+if torch.cuda.is_available():
+    x_gpu = x_cpu.cuda()
+    e_gpu = torch_cluster.radius(x_gpu, x_gpu, r=2.0)
+    assert e_gpu.is_cuda and e_gpu.shape == e_cpu.shape
+    print("CUDA torch_cluster.radius OK:", torch.cuda.get_device_name(0), tuple(e_gpu.shape))
+PY
+    /opt/venv/bin/pytorch_frustratometer --help > /dev/null
+
+%help
+    PyTorch Frustratometer 0.1.0 container for AWSEM energetic frustration analysis.
+
+    Usage:
+        apptainer run --nv pytorch_frustratometer.sif --structure protein.pdb --mode singleresidue --mode mutational --output-dir out/
+
+    Lockfile: /opt/venv/requirements.lock

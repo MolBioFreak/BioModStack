@@ -878,7 +878,7 @@ def normalized_job_plan_contract(job_request: Any, *, native_entrypoint: str | N
     elif request.model_id == "molecular_dynamics":
         capability["result_adapter_ids"] = ["bms.md.result-reference.adapter.v1"]
         capability["result_contracts"] = ["md_result"]
-    elif request.model_id in {"proteinmpnn", "fampnn", "caliby_experimental", "ligandmpnn", "protonpottsmpnn"}:
+    elif request.model_id in {"proteinmpnn", "fampnn", "caliby_experimental", "ligandmpnn", "protonpottsmpnn", "pytorch_frustratometer"}:
         capability["result_adapter_ids"] = [f"bms.native-binder.{request.model_id}.adapter.v1"]
         capability["result_contracts"] = ["native_binder_job_result"]
     return {

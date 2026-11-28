@@ -52,17 +52,20 @@ import { getDedicatedTemplateInitialValues, isDedicatedLauncherTemplate } from '
 import { getWorkflowModelTopics } from './workflowModelInventory.js';
 import { isAntibodyPipelineMode } from '../lib/antibodyModes';
 import { ModelIntegrationControl, useModelIntegrationConfig } from './ModelIntegrationControl';
-import { FrustraMpnnSettingsPanel } from './frustrampnn/FrustraMpnnSettingsPanel.js';
+import FrustratometerSettingsPanel from './frustratometer/FrustratometerSettingsPanel';
 import { ExecutionTargetPicker } from './ExecutionTargetPicker';
 import { ExecutionPolicyControl } from './ExecutionPolicyControl';
 import { initialExecutionPolicy, normalizeResultPolicy } from '../lib/executionPolicy';
 import { ProjectTechnicalDetails, ProjectWorkflowSetupBanner, useProjectWorkflowSetup } from './project-manager/ProjectWorkflowSetup';
 import {
-    hydrateFrustraMpnnSettings,
-    mergeFrustraMpnnLaunchParams,
-    resolveFrustraMpnnWorkflowId,
-    type FrustraMpnnRequestedSettings,
-} from './frustrampnn/frustraMpnnSettingsState.js';
+    mergeFrustratometerLaunchParams,
+    resolveFrustratometerWorkflowId,
+} from './frustratometer/frustratometerLaunchParams';
+import {
+    cloneDefaultFrustratometerSettings,
+    hydrateFrustratometerSettings,
+    type FrustratometerSettings,
+} from '../lib/frustratometerApi';
 
 
 import { FileBrowser } from './FileBrowser';
@@ -135,7 +138,7 @@ const getCompactTemplateDescription = (template: UntypedApiValue): string => {
         case 'boltz_cp_experimental':
             return 'NVIDIA Fold-CP predictor inside Structure Prediction.';
         case 'conformational_mapping':
-            return 'Complete-complex Protenix v2 ensembles, canonical ConforNets/import alternatives, residue mapping, FrustraMPNN landscapes, and support-ranked comparison.';
+            return 'Complete-complex Protenix v2 ensembles, canonical ConforNets/import alternatives, residue mapping, PyTorch Frustratometer landscapes, and support-ranked comparison.';
         case 'esmfold2':
             return 'ESMFold2 engine inside Structure Prediction.';
         case 'mutagenesis':
@@ -268,9 +271,9 @@ export function JobSubmission() {
     let fampnnError = '';
     try { hydrateFampnnOverrides(fampnnOverrides); } catch (error) { fampnnError = String(error); }
 
-    const [explicitRunFrustrampnn, setExplicitRunFrustrampnn] = useState<boolean | undefined>(undefined);
-    const [frustrampnnSettings, setFrustrampnnSettings] = useState<FrustraMpnnRequestedSettings>(() => (
-        hydrateFrustraMpnnSettings(undefined)
+    const [explicitRunFrustratometer, setExplicitRunFrustratometer] = useState<boolean | undefined>(undefined);
+    const [frustratometerSettings, setFrustratometerSettings] = useState<FrustratometerSettings>(() => (
+        cloneDefaultFrustratometerSettings()
     ));
     const [showFileBrowser, setShowFileBrowser] = useState<string | null>(null);
     const [showSequenceManager, setShowSequenceManager] = useState(false);
@@ -658,11 +661,11 @@ export function JobSubmission() {
     }, [setSelectedTemplateId]);
 
     useEffect(() => {
-        setExplicitRunFrustrampnn(
-            typeof params.run_frustrampnn === 'boolean' ? params.run_frustrampnn : undefined,
+        setExplicitRunFrustratometer(
+            typeof params.run_frustratometer === 'boolean' ? params.run_frustratometer : undefined,
         );
-        setFrustrampnnSettings(hydrateFrustraMpnnSettings(params.frustrampnn_settings));
-    }, [params.run_frustrampnn, params.frustrampnn_settings]);
+        setFrustratometerSettings(hydrateFrustratometerSettings(params.frustratometer_settings));
+    }, [params.run_frustratometer, params.frustratometer_settings]);
 
     const { data: modelsData } = useQuery({
         queryKey: ['models', 'compact'],
@@ -910,9 +913,9 @@ export function JobSubmission() {
         enabled: hasNativeGenerationInventory && !!selectedMode,
     });
     const nativeGenerationInventory = isNativeBinderGeneration ? nativeGenerationQuery.data : undefined;
-    const resolvedFrustrampnnWorkflowId = useMemo(() => {
+    const resolvedFrustratometerWorkflowId = useMemo(() => {
         if (wizardMode === 'manual') {
-            return resolveFrustraMpnnWorkflowId(selectedModelId, selectedModeId);
+            return resolveFrustratometerWorkflowId(selectedModelId, selectedModeId);
         }
         if (!selectedTemplateId || isDedicatedLauncherTemplate(selectedTemplateId) || !templateDetail) {
             return null;
@@ -929,21 +932,21 @@ export function JobSubmission() {
             modelId = 'boltz2';
             modeId = 'complex';
         }
-        return resolveFrustraMpnnWorkflowId(modelId, modeId);
+        return resolveFrustratometerWorkflowId(modelId, modeId);
     }, [wizardMode, selectedModelId, selectedModeId, selectedTemplateId, templateDetail, params, ligands]);
     // Dedicated forms own their integration defaults. Only the generic stage
     // below consumes this parent's copy.
-    const frustrampnnIntegrationQuery = useModelIntegrationConfig('frustrampnn', undefined, !!resolvedFrustrampnnWorkflowId);
-    const configuredFrustrampnnWorkflow = resolvedFrustrampnnWorkflowId
-        ? frustrampnnIntegrationQuery.data?.workflows?.[resolvedFrustrampnnWorkflowId]
+    const frustratometerIntegrationQuery = useModelIntegrationConfig('pytorch_frustratometer', undefined, !!resolvedFrustratometerWorkflowId);
+    const configuredFrustratometerWorkflow = resolvedFrustratometerWorkflowId
+        ? frustratometerIntegrationQuery.data?.workflows?.[resolvedFrustratometerWorkflowId]
         : undefined;
-    const frustrampnnConfigurationReady = !resolvedFrustrampnnWorkflowId || (
-        !frustrampnnIntegrationQuery.isFetching
-        && !frustrampnnIntegrationQuery.isError
-        && configuredFrustrampnnWorkflow !== undefined
+    const frustratometerConfigurationReady = !resolvedFrustratometerWorkflowId || (
+        !frustratometerIntegrationQuery.isFetching
+        && !frustratometerIntegrationQuery.isError
+        && configuredFrustratometerWorkflow !== undefined
     );
-    const runFrustrampnn = explicitRunFrustrampnn
-        ?? configuredFrustrampnnWorkflow?.default_enabled
+    const runFrustratometer = explicitRunFrustratometer
+        ?? configuredFrustratometerWorkflow?.default_enabled
         ?? false;
 
     const initializedModelParams = useRef<{ id: string | null; clone: typeof clonedValues } | null>(null);
@@ -1279,17 +1282,17 @@ export function JobSubmission() {
                 job_name: templateLaunchName,
             }
             : params;
-        return configuredFrustrampnnWorkflow
-            ? mergeFrustraMpnnLaunchParams(fampnnUserParams(baseParams), runFrustrampnn, frustrampnnSettings)
+        return configuredFrustratometerWorkflow
+            ? mergeFrustratometerLaunchParams(fampnnUserParams(baseParams), runFrustratometer, frustratometerSettings)
             : fampnnUserParams(baseParams);
     }, [
         isTemplateMode,
         params,
         templateDetail,
         templateLaunchName,
-        configuredFrustrampnnWorkflow,
-        runFrustrampnn,
-        frustrampnnSettings,
+        configuredFrustratometerWorkflow,
+        runFrustratometer,
+        frustratometerSettings,
     ]);
 
     const missingRequiredTemplateParams = isTemplateMode && templateDetail?.user_params
@@ -1317,14 +1320,14 @@ export function JobSubmission() {
         mutationDefault="Declared input protein residues" /> : null;
     const allMissingRequiredTemplateParams = missingRequiredTemplateParams;
     const nativeBinderModeMissing = wizardMode === 'manual' && ['boltzgen', 'ppiflow'].includes(selectedModelId ?? '') && !selectedMode;
-    const isReady = !nativeBinderModeMissing && !fampnnError && frustrampnnConfigurationReady && Boolean(
+    const isReady = !nativeBinderModeMissing && !fampnnError && frustratometerConfigurationReady && Boolean(
         (isTemplateMode && selectedTemplateId && templateLaunchName && templateDetail && allMissingRequiredTemplateParams.length === 0) ||
         (wizardMode === 'manual' && jobName && selectedModelId && selectedModeId)
     );
     const launchBlockedReason = nativeBinderModeMissing
         ? 'The selected native mode is not advertised by the current model registry.'
-        : !frustrampnnConfigurationReady
-        ? 'FrustraMPNN integration configuration is unavailable. Launch is blocked.'
+        : !frustratometerConfigurationReady
+        ? 'PyTorch Frustratometer integration configuration is unavailable. Launch is blocked.'
         : !isReady
         ? (isTemplateMode && selectedTemplateId && allMissingRequiredTemplateParams.length > 0
             ? `Required: ${allMissingRequiredTemplateParams.join(', ')}`
@@ -1403,8 +1406,8 @@ export function JobSubmission() {
                 nextflowProfile = selectedTemplateId || 'binder_denovo';
             }
 
-            const governedMergedParams = resolvedFrustrampnnWorkflowId
-                ? mergeFrustraMpnnLaunchParams(mergedParams, runFrustrampnn, frustrampnnSettings)
+            const governedMergedParams = resolvedFrustratometerWorkflowId
+                ? mergeFrustratometerLaunchParams(mergedParams, runFrustratometer, frustratometerSettings)
                 : mergedParams;
 
 
@@ -1456,8 +1459,8 @@ export function JobSubmission() {
                 delete filteredParams['ntp_type'];
             }
 
-            const governedFilteredParams = resolvedFrustrampnnWorkflowId
-                ? mergeFrustraMpnnLaunchParams(filteredParams, runFrustrampnn, frustrampnnSettings)
+            const governedFilteredParams = resolvedFrustratometerWorkflowId
+                ? mergeFrustratometerLaunchParams(filteredParams, runFrustratometer, frustratometerSettings)
                 : filteredParams;
 
             // Add complex_components if ligands are selected (e.g. for Complex Prediction)
@@ -1485,41 +1488,42 @@ export function JobSubmission() {
         return null;
     };
     // Dedicated forms own separate live state; don't substitute a generic request.
-    const workflowRequest = (isTemplateMode && isDedicatedLauncherTemplate(selectedTemplateId)) || !frustrampnnConfigurationReady || (usesFampnn && !!fampnnError) ? null : buildWorkflowRequest();
+    const workflowRequest = (isTemplateMode && isDedicatedLauncherTemplate(selectedTemplateId)) || !frustratometerConfigurationReady || (usesFampnn && !!fampnnError) ? null : buildWorkflowRequest();
     const handleSubmit = () => {
         if (!isReady) return;
         const request = buildWorkflowRequest();
         if (request) submitMutation.mutate(request);
     };
-    const genericFrustrampnnControl = resolvedFrustrampnnWorkflowId ? (
+    const genericFrustratometerControl = resolvedFrustratometerWorkflowId ? (
         <div
             className="rounded-xl border border-cyan-900/70 bg-cyan-950/15 p-4"
-            data-job-submission-frustrampnn
+            data-job-submission-frustratometer
         >
-            {configuredFrustrampnnWorkflow ? (
+            {configuredFrustratometerWorkflow ? (
                 <ModelIntegrationControl
-                    modelId="frustrampnn"
-                    workflowId={resolvedFrustrampnnWorkflowId}
-                    checked={runFrustrampnn}
+                    modelId="pytorch_frustratometer"
+                    workflowId={resolvedFrustratometerWorkflowId}
+                    checked={runFrustratometer}
                     onChange={(checked) => {
-                        setExplicitRunFrustrampnn(checked);
-                        setParams((previous) => ({ ...previous, run_frustrampnn: checked }));
+                        setExplicitRunFrustratometer(checked);
+                        setParams((previous) => ({ ...previous, run_frustratometer: checked }));
                     }}
                     fallbackLabel="Frustration analysis"
-                    integration={frustrampnnIntegrationQuery.data}
+                    integration={frustratometerIntegrationQuery.data}
                     settingsControl={(
-                        <FrustraMpnnSettingsPanel
-                            value={frustrampnnSettings}
+                        <FrustratometerSettingsPanel
+                            value={frustratometerSettings}
                             onChange={(settings) => {
-                                setFrustrampnnSettings(settings);
-                                setParams((previous) => ({ ...previous, frustrampnn_settings: settings }));
+                                setFrustratometerSettings(settings);
+                                setParams((previous) => ({ ...previous, frustratometer_settings: settings }));
                             }}
+                            compact
                         />
                     )}
                 />
             ) : (
                 <p role="alert" className="text-sm text-amber-300">
-                    FrustraMPNN integration configuration is unavailable. Launch is blocked.
+                    PyTorch Frustratometer integration configuration is unavailable. Launch is blocked.
                 </p>
             )}
         </div>
@@ -2041,7 +2045,7 @@ export function JobSubmission() {
                             </div>
 
                             {unsupportedFampnnParent && <p role="alert">{fampnnError}</p>}
-                            {genericFrustrampnnControl}
+                            {genericFrustratometerControl}
 
                             {(templateDetail?.preset_params?.pred_method ||
                                 selectedTemplateId?.includes('structure') ||
@@ -2200,7 +2204,7 @@ export function JobSubmission() {
                                 }
 
                                 {genericFampnnControl}
-                                {genericFrustrampnnControl}
+                                {genericFrustratometerControl}
 
                                 {/* Ligand Selector for Complex Prediction mode in manual/advanced mode */}
                                 {selectedModeId === 'complex' && (

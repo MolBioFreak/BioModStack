@@ -3250,6 +3250,7 @@ class NativeBinderJobResultAdapter:
         **_SEQUENCE_MODES,
         "caliby_experimental": _CALIBY_MODES,
         "protonpottsmpnn": _PROTON_MODES,
+        "pytorch_frustratometer": {"analyze"},
         "bindcraft2": {"campaign", "resume", "score", "rank", "filter", "campaign_output", "archive", "unarchive"},
         "ligandmpnn": {"interface_context", *_LIGAND_MODES},
         "laproteina": {"evaluate"},
@@ -3323,6 +3324,17 @@ class NativeBinderJobResultAdapter:
                 artifact, records = await native_sequences(core_session, job)
                 publication = {"artifact_id": artifact.id, "sha256": artifact.sha256}
                 record_count = len(records)
+            elif self.model_id == "pytorch_frustratometer":
+                from services.frustratometer.jobs import read_published_native_results
+                doc = await read_published_native_results(job, core_session)
+                publication = {"receipt": doc["receipt"], "summary": doc["summary"]}
+                mode_summaries = doc["summary"].get("mode_summaries") or {}
+                sr_summary = mode_summaries.get("singleresidue") or {}
+                record_count = int(
+                    sr_summary.get("total")
+                    or (doc["summary"].get("repair") or {}).get("total_mapped_residues")
+                    or max((int(m.get("total") or 0) for m in mode_summaries.values() if isinstance(m, dict)), default=0)
+                )
             elif self.model_id == "caliby_experimental" or (
                     self.model_id == "ligandmpnn" and job.mode in self._LIGAND_MODES):
                 from services.binder_selected_round import native_operation_records
@@ -3398,7 +3410,7 @@ for _model_id in sorted(NativeBinderJobResultAdapter._MODES):
 
 # Historical normalized child Plans used the launch adapter ID as their result
 # adapter. Keep that exact identity readable, backed by native publications.
-for _model_id in ("proteinmpnn", "fampnn", "caliby_experimental", "ligandmpnn", "protonpottsmpnn"):
+for _model_id in ("proteinmpnn", "fampnn", "caliby_experimental", "ligandmpnn", "protonpottsmpnn", "pytorch_frustratometer"):
     _adapter = NativeBinderJobResultAdapter(_model_id)
     _adapter.adapter_id = f"bms.core-job.{_model_id}.adapter.v1"
     registry.register(_adapter)

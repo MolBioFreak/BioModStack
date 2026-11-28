@@ -127,10 +127,10 @@ export function JobQueueTable({
     const formatCreatedAt = (value: string) => new Date(value).toLocaleString();
 
     const renderDesignCountCell = (job: Job) => {
-        if (job.model_id === 'frustrampnn' || (job.frustrampnn_result_count ?? 0) > 0) {
+        if (job.model_id === 'pytorch_frustratometer') {
             const output = getJobOutputSummary(job);
             return (
-                <div className="flex flex-col" title="Persisted governed FrustraMPNN result entities">
+                <div className="flex flex-col" title="PyTorch Frustratometer result artifacts">
                     <span className="text-slate-300">{output.count}</span>
                     <span className="text-[11px] leading-tight text-slate-500">
                         {output.count === 1 ? 'result' : 'results'}
@@ -526,7 +526,7 @@ export function JobQueueTable({
                                     </span>
                                 </td>
                                 <td className="px-4 py-3">
-                                    <StatusBadge status={job.status} label={remoteResultsState(job)?.terminal ? 'Result import failed' : undefined} errorMessage={job.error_message} acceptedResultCount={job.model_id === 'frustrampnn' ? job.frustrampnn_result_count : undefined} />
+                                    <StatusBadge status={job.status} label={remoteResultsState(job)?.terminal ? 'Result import failed' : undefined} errorMessage={job.error_message} acceptedResultCount={job.model_id === 'pytorch_frustratometer' ? (job.status === 'completed' ? Math.max(1, job.native_result_count ?? 0) : undefined) : undefined} />
                                 </td>
                                 <td className="px-4 py-3">{renderDesignCountCell(job)}</td>
                                 <td className="px-4 py-3 text-sm text-slate-400">
@@ -596,7 +596,7 @@ export function JobQueueTable({
                             </span>
                         </td>
                         <td className="px-4 py-3">
-                            <StatusBadge status={job.status} label={remoteResultsState(job)?.terminal ? 'Result import failed' : undefined} errorMessage={job.error_message} acceptedResultCount={job.model_id === 'frustrampnn' ? job.frustrampnn_result_count : undefined} />
+                            <StatusBadge status={job.status} label={remoteResultsState(job)?.terminal ? 'Result import failed' : undefined} errorMessage={job.error_message} acceptedResultCount={job.model_id === 'pytorch_frustratometer' ? (job.status === 'completed' ? Math.max(1, job.native_result_count ?? 0) : undefined) : undefined} />
                         </td>
                         <td className="px-4 py-3">{renderDesignCountCell(job)}</td>
                         <td className="px-4 py-3 text-sm text-slate-400">
@@ -662,7 +662,7 @@ export function JobQueueTable({
                                 <span className="rounded bg-blue-500/20 px-2 py-1 text-[11px] text-blue-400">
                                     {getModeDisplayName(job.mode)}
                                 </span>
-                                <StatusBadge status={job.status} label={remoteResultsState(job)?.terminal ? 'Result import failed' : undefined} errorMessage={job.error_message} acceptedResultCount={job.model_id === 'frustrampnn' ? job.frustrampnn_result_count : undefined} />
+                                <StatusBadge status={job.status} label={remoteResultsState(job)?.terminal ? 'Result import failed' : undefined} errorMessage={job.error_message} acceptedResultCount={job.model_id === 'pytorch_frustratometer' ? (job.status === 'completed' ? Math.max(1, job.native_result_count ?? 0) : undefined) : undefined} />
                             </div>
                         </div>
                         <div className="shrink-0 text-right text-[11px] text-slate-400">

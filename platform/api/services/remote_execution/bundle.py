@@ -206,6 +206,9 @@ def resolve_job_result_contract(job: Any) -> dict[str, Any]:
     if (job.model_id, job.mode) == ('protonpottsmpnn', 'redesign'):
         from services.protonpottsmpnn_design import result_contract
         return result_contract(job.mode)
+    if (job.model_id, job.mode) == ('pytorch_frustratometer', 'analyze'):
+        from services.frustratometer.jobs import result_contract
+        return result_contract(job.mode)
     if job.model_id == 'ligandmpnn':
         from services.ligandmpnn_design import MODES, result_contract
         if job.mode in MODES:
