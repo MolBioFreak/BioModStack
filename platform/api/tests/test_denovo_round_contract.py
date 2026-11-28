@@ -7,6 +7,7 @@ from pydantic import ValidationError
 
 from schemas import (BinderRoundRequest, CandidateRef, JobCreate, SelectedRoundPlan,
                      SelectedRoundRequest, SelectedRoundState)
+from services import binder_selected_round as selected_round
 from services.caliby_native import bind_operation, materialize_request, operation_settings
 
 
@@ -142,3 +143,63 @@ def test_source_candidate_forward_reference_is_preserved():
     schema = JobCreate.model_json_schema()
     assert 'CandidateRef' in schema['$defs']
     assert 'SelectedRoundState' in SelectedRoundPlan.model_json_schema()['$defs']
+
+
+def _parent_row(extra=None):
+    return {'ref': {'kind': 'native_sequence', 'job_id': 'p', 'publication_ref': 'pub', 'native_output_id': 'parent'},
+            'owner_job_id': 'p', 'binder_chains': ['B'],
+            'components': [
+                {'id': 'A', 'type': 'dna', 'sequence': 'ACGT'},
+                {'id': 'B', 'type': 'protein', 'sequence': 'AGAG',
+                 'modifications': [{'ptmPosition': 2, 'ptmType': 'CCD_SEP'}, {'ptmPosition': 4, 'ptmType': 'CCD_TPO'}]},
+                {'id': 'L', 'type': 'ligand', 'ccd': 'ATP'}],
+            'covalent_bonds': [{'left_entity': 2, 'left_position': 2, 'left_atom': 'OG',
+                                'right_entity': 3, 'right_position': 1, 'right_atom': 'PG'}], **(extra or {})}
+
+
+def test_redesigned_sequence_keeps_parent_partners_modifications_and_bonds(monkeypatch):
+    from types import SimpleNamespace
+    parent = _parent_row()
+    monkeypatch.setattr(selected_round, 'retained_rows', lambda root: [parent])
+    # A shorter redesign: modification records are kept as recorded, never silently dropped.
+    row = {'sequence': 'GAGA', 'binder_chains': ['B'], 'ref': {**parent['ref'], 'native_output_id': 'child'}, 'owner_job_id': 'p'}
+    selected_round._attach_parent_composition(SimpleNamespace(id='root'), {'source_ref': parent['ref']}, row)
+    assert [c['id'] for c in row['components']] == ['A', 'B', 'L']
+    assert row['components'][1]['sequence'] == 'GAGA'
+    assert row['components'][1]['modifications'] == parent['components'][1]['modifications']
+    assert 'parent_composition_note' not in row
+    assert row['covalent_bonds'] == parent['covalent_bonds']
+    child, binding = selected_round.prediction_request(SimpleNamespace(id='root'), row, None, 'protenix', {}, None,
+                                                       scope='whole_composition')
+    assert [c['type'] for c in child.params['complex_components']] == ['dna', 'protein', 'ligand']
+    assert child.params['covalent_bonds'] == parent['covalent_bonds']
+
+
+@pytest.mark.parametrize('binder_chains, sequence', [(['B', 'C'], 'AG'), (['Z'], 'AG'), (['B'], 'AG:GA')])
+def test_ambiguous_parent_mapping_is_noted_not_refused(monkeypatch, binder_chains, sequence):
+    from types import SimpleNamespace
+    parent = _parent_row()
+    monkeypatch.setattr(selected_round, 'retained_rows', lambda root: [parent])
+    row = {'sequence': sequence, 'binder_chains': binder_chains, 'ref': {**parent['ref'], 'native_output_id': 'child'}, 'owner_job_id': 'p'}
+    selected_round._attach_parent_composition(SimpleNamespace(id='root'), {'source_ref': parent['ref']}, row)
+    # Raises nothing; the request is still built and says what it could not carry.
+    child, _ = selected_round.prediction_request(SimpleNamespace(id='root'), row, None, 'protenix', {}, None,
+                                                 scope='whole_composition')
+    assert child.params['sequence']
+    assert row.get('parent_composition_note')
+
+
+
+def test_shorter_redesign_records_modifications_it_cannot_apply(monkeypatch):
+    from types import SimpleNamespace
+    parent = _parent_row()
+    monkeypatch.setattr(selected_round, 'retained_rows', lambda root: [parent])
+    row = {'sequence': 'AG', 'binder_chains': ['B'], 'ref': {**parent['ref'], 'native_output_id': 'child'}, 'owner_job_id': 'p'}
+    selected_round._attach_parent_composition(SimpleNamespace(id='root'), {'source_ref': parent['ref']}, row)
+    mods = parent['components'][1]['modifications']
+    assert row['components'][1]['modifications'] == [mods[0]]
+    assert row['parent_modifications_not_applied'] == [mods[1]]
+    child, _ = selected_round.prediction_request(SimpleNamespace(id='root'), row, None, 'protenix', {}, None,
+                                                 scope='whole_composition')
+    assert [c['type'] for c in child.params['complex_components']] == ['dna', 'protein', 'ligand']
+    assert child.params['covalent_bonds'] == parent['covalent_bonds']

@@ -48,7 +48,9 @@ it('preserves single-model native CIF and direct PDB receiving paths', async () 
     expect(materializeExactStructure).toHaveBeenCalledTimes(1);
 });
 it('initializes sequence roles and independent monomer roles without borrowing complex roles', () => {
-    expect(continuationRoleDefaults(materialized({ binder_chains: 'B', target_chains: 'A' }), 'sequence')).toEqual({ binder_chains: 'B', target_chains: 'A', design_chain: 'B', target_chain: 'A' });
+    expect(continuationRoleDefaults(materialized({ binder_chains: 'B', target_chains: 'A' }), 'sequence')).toEqual({ binder_chains: 'B', target_chains: 'A', design_chain: 'B', target_chain: 'A', designed_chains: ['B'], binder_chain: 'B' });
+    // Several designed chains: ProtonPotts has no single binder chain to receive, so it gets none.
+    expect(continuationRoleDefaults(materialized({ binder_chains: ['B', 'C'], target_chains: 'A' }), 'sequence')).toEqual({ binder_chains: 'B,C', target_chains: 'A', design_chain: 'B,C', target_chain: 'A', designed_chains: ['B', 'C'] });
     expect(continuationRoleDefaults(materialized({ binder_chains: 'A', target_chains: '' }), 'redesign')).toEqual({ design_chains: 'A', context_chains: [] });
 });
 it('missing and malformed roles never become chain guesses; prediction receives no role changes', () => {

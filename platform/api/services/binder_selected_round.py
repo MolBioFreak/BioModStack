@@ -477,6 +477,8 @@ async def resolve_ref(session, root, ref, *, snapshot=True, output_format="pdb")
                 targets = deepcopy(match['targets'])
                 break
     row['targets'] = targets
+    if snapshot and row.get('sequence') and not row.get('components') and not row.get('path'):
+        _attach_parent_composition(root, prior, row)
     artifact_id = ref.get('artifact_id') or ref.get('publication_ref')
     if artifact_id:
         artifact = await session.get(JobArtifact, artifact_id)
@@ -548,8 +550,88 @@ async def output_refs(session, child):
     return list(unique.values())
 
 
+def _attach_parent_composition(root, prior, row):
+    """Reconstruct full partner composition for a sequence-only variant from its retained parent."""
+    source_ref = prior.get('source_ref')
+    if not isinstance(source_ref, dict):
+        return
+    parent = next((r for r in retained_rows(root) if r.get('ref') == source_ref
+                   and (r.get('components') or r.get('path'))), None)
+    if parent is None:
+        return
+    components = None
+    bonds = []
+    unresolved = []
+    if parent.get('components'):
+        components = deepcopy(parent['components'])
+        bonds = deepcopy(parent.get('covalent_bonds', []))
+        unresolved = deepcopy(parent.get('unresolved_chemistry', []))
+    elif parent.get('path'):
+        path = Path(parent['path'])
+        if not path.is_file():
+            return
+        import tempfile
+        from services.binder_source_materialization import materialize_source_bytes, structure_suffix
+        with tempfile.TemporaryDirectory(prefix='parent-composition-') as staging:
+            prepared = materialize_source_bytes(path.read_bytes(), structure_suffix(path), Path(staging),
+                                                output_format='native')
+            recipe = prepared['native_recipe']
+            components = deepcopy(recipe['complex_components'])
+            bonds = deepcopy(recipe.get('covalent_bonds', []))
+            unresolved = deepcopy(recipe.get('unresolved', []))
+    if not components:
+        return
+    binder_chains = [c for c in (row.get('binder_chains') or prior.get('binder_chains') or []) if c]
+    protein_indices = [i for i, comp in enumerate(components) if comp.get('type') in {'protein', 'peptide'}]
+    target_index = None
+    if len(binder_chains) == 1:
+        chain_id = binder_chains[0]
+        for i in protein_indices:
+            comp = components[i]
+            copy_ids = comp.get('copy_ids') or ([comp['id']] if isinstance(comp.get('id'), str) else comp.get('id') or [])
+            if comp.get('id') == chain_id or (len(copy_ids) == 1 and copy_ids[0] == chain_id):
+                target_index = i
+                break
+    elif not binder_chains and len(protein_indices) == 1:
+        target_index = protein_indices[0]
+    seq = row['sequence']
+    note = None
+    if target_index is None:
+        note = 'the parent composition has no unique chain for the redesigned sequence'
+    elif ':' in seq:
+        note = 'a multi-chain sequence cannot replace one chain of the parent composition'
+    elif (components[target_index].get('count') or 1) != 1:
+        note = 'the parent binder entity has more than one copy'
+    if note:
+        # Context stays as the request already described it. The note is recorded
+        # with the prediction; it is not a reason to refuse or to guess a chain.
+        if len(components) > 1 or any(comp.get('type') not in {'protein', 'peptide'} for comp in components):
+            row['parent_composition_note'] = 'Parent partners were not carried over: ' + note
+        return
+    chosen = components[target_index]
+    chosen['sequence'] = seq  # partners, modifications and bonds stay exactly as the parent recorded them
+    if isinstance(chosen.get('modifications'), list):
+        def position(mod):
+            return next((mod[k] for k in ('ptmPosition', 'basePosition', 'position') if isinstance(mod, dict) and isinstance(mod.get(k), int)), None)
+        fits = [m for m in chosen['modifications'] if position(m) is None or position(m) <= len(seq)]
+        outside = [m for m in chosen['modifications'] if m not in fits]
+        chosen['modifications'] = fits
+        if outside:
+            # A shorter design cannot carry a modification past its last residue. The
+            # record stays with the row rather than disappearing.
+            row['parent_modifications_not_applied'] = outside
+            row['parent_composition_note'] = (f'{len(outside)} parent modification(s) lie beyond the redesigned '
+                                              f'sequence length ({len(seq)}) and were recorded, not applied')
+    row['components'] = components
+    if bonds:
+        row['covalent_bonds'] = bonds
+    if unresolved:
+        row['unresolved_chemistry'] = unresolved
+
+
 def prediction_request(root, row, target, model, params, placement, *, scope='binder', selected_chains=None, mode=None):
     from services.binder_round_inputs import source_components
+    sequence_only_whole = scope == 'whole_composition' and not row.get('components') and not row.get('path')
     if scope == 'whole_composition' and row.get('components'):
         binder = deepcopy(row['components'])
     elif row.get('sequence'):
@@ -610,13 +692,32 @@ def prediction_request(root, row, target, model, params, placement, *, scope='bi
                     selected_bonds.append({**bond, 'left_entity': remap[left], 'right_entity': remap[right],
                                            'left_copy': copies[left][lc], 'right_copy': copies[right][rc]})
         binder, bonds = selected, selected_bonds
+    if sequence_only_whole and target is None and row.get('targets'):
+        available_targets = [t for t in row['targets'] if isinstance(t, dict) and t.get('components')]
+        if len(available_targets) == 1:
+            target = available_targets[0]
     targets = deepcopy((target or {}).get('components') or [])
     if not targets and scope != 'whole_composition':
         raise ValueError('No independently declared target components are available')
+    composition_notes = [row['parent_composition_note']] if row.get('parent_composition_note') else []
+    if sequence_only_whole and not targets:
+        # A verified protein-only composition and missing partner context look the
+        # same in the request. Say which one this is, without blocking it.
+        composition_notes += [t['unavailable_reason'] for t in (([target] if isinstance(target, dict) else []) + list(row.get('targets') or []))
+                              if isinstance(t, dict) and t.get('unavailable_reason')]
+        if not composition_notes and (row.get('target_chains') or target is not None):
+            composition_notes.append('No retained partner context was available for this sequence-only candidate')
     components, mapping = [], []
+    used_labels = set()
     for role, group in [('binder', binder), ('target', targets)]:
         for component in group:
-            label = component['id'] if scope == 'whole_composition' else (chr(65 + len(components)) if len(components) < 26 else f'C{len(components)}')
+            if scope == 'whole_composition':
+                label = component['id']
+                if label in used_labels:
+                    label = next((chr(65 + n) for n in range(26) if chr(65 + n) not in used_labels), f'C{len(components)}')
+            else:
+                label = chr(65 + len(components)) if len(components) < 26 else f'C{len(components)}'
+            used_labels.add(label)
             components.append({**{k:v for k,v in component.items() if k not in {'source_residues', 'source'}}, 'id': label})
             mapping.append({'id': label, 'source_chain': component['id'], 'role': role,
                             'sequence': component.get('sequence')})
@@ -653,7 +754,8 @@ def prediction_request(root, row, target, model, params, placement, *, scope='bi
     return child, {'target_binding': target, 'input_components': mapping,
                    'unresolved_chemistry': deepcopy(row.get('unresolved_chemistry', [])),
                    'binder_chains': [m['id'] for m in mapping if m['role'] == 'binder'],
-                   'target_chains': [m['id'] for m in mapping if m['role'] == 'target']}
+                   'target_chains': [m['id'] for m in mapping if m['role'] == 'target'],
+                   **({'composition_notes': composition_notes} if composition_notes else {})}
 
 
 def structural_selection(row, root_id):
@@ -820,7 +922,14 @@ async def plan(session, root, retained):
                 if getattr(invocation, 'input_groups', []) and row is not sources[0][0]:
                     continue
                 whole = getattr(stage.input, 'scope', 'binder') == 'whole_composition'
-                targets = row['targets'] if stage.kind == 'prediction' and not whole else [None]
+                sequence_only_whole = whole and not row.get('components') and not row.get('path')
+                if stage.kind == 'prediction' and not whole:
+                    targets = row['targets']
+                elif stage.kind == 'prediction' and sequence_only_whole:
+                    available_targets = [t for t in row['targets'] if isinstance(t, dict) and t.get('components')]
+                    targets = available_targets or [None]
+                else:
+                    targets = [None]
                 if not targets:
                     retained['errors'][stage.id + ':' + digest(row['ref'])] = 'No independently declared target input is available'
                 for target in targets:

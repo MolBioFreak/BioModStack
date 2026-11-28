@@ -232,3 +232,24 @@ it.each([['caliby_experimental', 'ensemble_design'], ['ligandmpnn', 'dna_aware']
     await unmount(); await mount(model, mode, {}, true); await click('Save draft');
     expect(state.project.draft).toEqual(saved);
 });
+
+
+it('handoff receipt: LigandMPNN continuation designs the selected candidate\'s binder chain and the header shows what will be sent', async () => {
+    const source = { job_id: 'source', design_id: 'design', output_format: 'native' };
+    const native = { path: 'inputs/native.pdb', format: 'pdb', sha256: 'c'.repeat(64), model_number: 1, author_residues: [],
+        source_structure: { ...source, path: 'inputs/native.pdb' },
+        source_identity: { producer_document: { binder_chains: 'B', target_chains: 'A' } } };
+    const previous = api.defaults.adapter as any;
+    api.defaults.adapter = async config => config.url === '/api/files/materialize-structure'
+        ? { data: native, config, status: 200, statusText: 'OK', headers: {} } : previous(config);
+    client = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } });
+    const host = document.createElement('div'); document.body.append(host); root = createRoot(host);
+    const route = '/submit?' + new URLSearchParams({ model: 'ligandmpnn', mode: 'ligand_aware', continuation: 'sequence', source_structure: JSON.stringify(source) });
+    await act(async () => root!.render(<QueryClientProvider client={client}><MemoryRouter initialEntries={[route]}><JobSubmission /></MemoryRouter></QueryClientProvider>));
+    await settle(); await settle(); await settle();
+    expect(document.body.textContent).toContain('Chain B');
+    await edit('Sequence job name', 'ligand-continuation'); await click('Local');
+    const request = await submit('ligandmpnn', 'ligand_aware');
+    expect(request.params.designed_chains).toEqual(['B']);
+    expect(request.params.fixed_chains ?? null).toBeNull();
+});

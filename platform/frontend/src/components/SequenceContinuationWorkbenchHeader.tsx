@@ -192,50 +192,50 @@ export function SequenceContinuationWorkbenchHeader({
 
             {(chainList.length > 0 || designTokens.length > 0 || targetTokens.length > 0) && (
                 <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-800 bg-[#151d2e] px-3.5 py-2.5 text-xs">
-                    <div className="flex flex-wrap items-center gap-2">
-                        <span className="font-medium text-slate-400">Redesign:</span>
-                        {designTokens.length > 0 ? (
-                            designTokens.map(chain => (
-                                <span
-                                    key={`design:${chain}`}
-                                    className="rounded-full border border-blue-500/35 bg-blue-500/15 px-2.5 py-0.5 font-semibold text-blue-300"
-                                >
-                                    Chain {chain}
-                                </span>
-                            ))
-                        ) : chainList.length > 0 ? (
-                            chainList.slice(0, 1).map(chain => (
-                                <span
-                                    key={`chain:${chain.id}`}
-                                    className="rounded-full border border-blue-500/35 bg-blue-500/15 px-2.5 py-0.5 font-semibold text-blue-300"
-                                >
-                                    Chain {chain.auth_asym_id ?? chain.id}{chain.sequence ? ` · ${chain.sequence.length} aa` : ''}
-                                </span>
-                            ))
-                        ) : (
-                            <span className="text-slate-400">Default from structure</span>
-                        )}
-                    </div>
-                    {(targetTokens.length > 0 || chainList.length > 1) && (
+                    {(designTokens.length > 0 || targetTokens.length > 0) ? (
+                        <>
+                            <div className="flex flex-wrap items-center gap-2">
+                                <span className="font-medium text-slate-400">Redesign:</span>
+                                {designTokens.length > 0 ? (
+                                    designTokens.map(chain => (
+                                        <span
+                                            key={`design:${chain}`}
+                                            className="rounded-full border border-blue-500/35 bg-blue-500/15 px-2.5 py-0.5 font-semibold text-blue-300"
+                                        >
+                                            Chain {chain}
+                                        </span>
+                                    ))
+                                ) : (
+                                    <span className="text-slate-400">Default from structure</span>
+                                )}
+                            </div>
+                            {targetTokens.length > 0 ? (
+                                <div className="flex flex-wrap items-center gap-2">
+                                    <span className="font-medium text-slate-400">Fixed context:</span>
+                                    {targetTokens.map(chain => (
+                                        <span
+                                            key={`target:${chain}`}
+                                            className="rounded-full border border-emerald-500/35 bg-emerald-500/15 px-2.5 py-0.5 font-semibold text-emerald-300"
+                                        >
+                                            Chain {chain}
+                                        </span>
+                                    ))}
+                                </div>
+                            ) : selectedModelId === 'ligandmpnn' && designTokens.length > 0 ? (
+                                <span className="text-slate-400">Non-designed chains remain fixed (designed_chains scope)</span>
+                            ) : null}
+                        </>
+                    ) : (
                         <div className="flex flex-wrap items-center gap-2">
-                            <span className="font-medium text-slate-400">Fixed context:</span>
-                            {targetTokens.length > 0
-                                ? targetTokens.map(chain => (
-                                    <span
-                                        key={`target:${chain}`}
-                                        className="rounded-full border border-emerald-500/35 bg-emerald-500/15 px-2.5 py-0.5 font-semibold text-emerald-300"
-                                    >
-                                        Chain {chain}
-                                    </span>
-                                ))
-                                : chainList.slice(1).map(chain => (
-                                    <span
-                                        key={`ctx:${chain.id}`}
-                                        className="rounded-full border border-emerald-500/35 bg-emerald-500/15 px-2.5 py-0.5 font-semibold text-emerald-300"
-                                    >
-                                        Chain {chain.auth_asym_id ?? chain.id}
-                                    </span>
-                                ))}
+                            <span className="font-medium text-slate-400">Structure chains:</span>
+                            {chainList.map(chain => (
+                                <span
+                                    key={`chain:${chain.model_number ?? 1}:${chain.id}`}
+                                    className="rounded-full border border-slate-700/80 bg-[#0d1321] px-2.5 py-0.5 font-medium text-slate-200"
+                                >
+                                    Chain {chain.auth_asym_id ?? chain.id}{chain.entity_type && chain.entity_type !== 'protein' ? ` · ${chain.entity_type}` : chain.sequence ? ` · ${chain.sequence.length} aa` : ''}
+                                </span>
+                            ))}
                         </div>
                     )}
                 </div>

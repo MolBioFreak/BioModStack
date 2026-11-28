@@ -1058,6 +1058,7 @@ export function JobSubmission() {
         const next = binderNativeDrafts.current[`${model}:${mode}`] || {
             sequence_continuation: true, source_structure: params.source_structure,
             _source_prepared: params._source_prepared, _source_native_prepared: params._source_native_prepared,
+            _continuation_chains: params._continuation_chains,
             ...(params._source_native_prepared ? continuationRoleDefaults(params._source_native_prepared, 'sequence') : {}),
             ...(params._source_prepared ? nativeSequenceInput(model, params._source_prepared, params._source_native_prepared, mode) : {}),
         };
@@ -1649,8 +1650,19 @@ export function JobSubmission() {
                     onSelectModelMode={(model, mode) => switchSequenceModel(model, mode)}
                     sourceStructure={params.source_structure}
                     chains={Array.isArray(params._continuation_chains) ? params._continuation_chains : undefined}
-                    designChain={params.design_chain ?? params.chains_to_design}
-                    targetChain={params.target_chain}
+                    designChain={
+                        selectedModelId === 'ligandmpnn' ? params.designed_chains
+                        : selectedModelId === 'protonpottsmpnn' ? params.binder_chain
+                        : selectedModelId === 'caliby_binder' ? params.binder_chains
+                        : selectedModelId === 'caliby_experimental' ? undefined
+                        : (params.design_chain ?? params.chains_to_design)
+                    }
+                    targetChain={
+                        selectedModelId === 'ligandmpnn' ? params.fixed_chains
+                        : selectedModelId === 'caliby_binder' ? params.target_chains
+                        : (selectedModelId === 'protonpottsmpnn' || selectedModelId === 'caliby_experimental') ? undefined
+                        : params.target_chain
+                    }
                     onBack={sourceResultReturn(searchParams.get('return_to')) ? handleDedicatedTemplateBack : undefined}
                 />
             )}

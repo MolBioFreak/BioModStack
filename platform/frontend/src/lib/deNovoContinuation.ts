@@ -60,6 +60,9 @@ export function continuationRoleDefaults(native: StructureMaterialization, desti
         } : {}
         : destination === 'sequence' && binder?.length ? {
             binder_chains: binder.join(','), design_chain: binder.join(','),
+            // LigandMPNN takes designed_chains as a list (fixed_chains is its exclusive alternative,
+            // so context is never labelled fixed here). ProtonPotts takes exactly one binder chain.
+            designed_chains: [...binder], ...(binder.length === 1 ? { binder_chain: binder[0] } : {}),
             ...(target === undefined ? {} : { target_chains: target.join(','), target_chain: target.join(',') }),
         } : {};
     return { ...defaults, ...draft }; // Own-property clears, nulls and edits win.
@@ -93,7 +96,14 @@ export async function prepareDeNovoContinuation(source: StructureSourceSelection
             ...(destination === 'rfd4_state' && state ? { resume_slot: 'resume', ...(state.seed !== undefined ? { settings: { search: { resume_seed: state.seed } } } : {}) } : {}) },
         _rfd4_continuation: destination,
     };
-    if (destination === 'sequence') return { ...common, ...nativeSequenceInput('proteinmpnn', prepared) };
+    if (destination === 'sequence') {
+        const sequenceChains = native.native_recipe?.complex_components.flatMap(component => {
+            const entry = native.native_recipe?.entries.find(item => item.id === component.id);
+            return entry
+                ? [{ model_number: entry.model_number, id: component.id, auth_asym_id: entry.auth_asym_id, entity_type: component.type, sequence: component.sequence ?? '' }] : [];
+        }) ?? [];
+        return { ...common, ...(sequenceChains.length ? { _continuation_chains: sequenceChains } : {}), ...nativeSequenceInput('proteinmpnn', prepared, native, 'design') };
+    }
     if (destination === 'redesign') return { ...common, input_structure: prepared.path,
         model_number: prepared.model_number ?? source.model_number,
         source_model: prepared.model_number ?? source.model_number,
