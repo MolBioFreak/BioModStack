@@ -785,3 +785,81 @@ def analyze_landscapes(
     }
     validate_schema("cm_analysis_v1", analysis)
     return analysis
+
+
+def clash_rows_from_records(
+    clash_records: Sequence[Mapping[str, Any]] | None,
+) -> dict[tuple[str, tuple[Any, ...], str], dict[str, Any]]:
+    output: dict[tuple[str, tuple[Any, ...], str], dict[str, Any]] = {}
+    for row in clash_records or ():
+        if not isinstance(row, Mapping):
+            continue
+        identity = (
+            row["entity_instance_id"],
+            row["auth_asym_id"],
+            row["auth_seq_id"],
+            row.get("insertion_code") or "",
+            int(row["sequence_index"]),
+        )
+        key = (str(row["candidate_id"]), identity, str(row["mutation_aa"]))
+        output[key] = dict(row)
+    return output
+
+
+def derive_cm_support_and_missingness(
+    request_id: str,
+    analysis: Mapping[str, Any],
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    analysis_sha = canonical_sha256(analysis)
+    support = {
+        "schema_name": "cm_support",
+        "schema_version": 1,
+        "request_id": request_id,
+        "analysis_id": analysis["analysis_id"],
+        "source_analysis_sha256": analysis_sha,
+        "records": analysis["support_records"],
+        "pair_ledger": analysis["pair_ledger"],
+        "ranking_policy": analysis["ranking_policy"],
+        "clash_records": analysis["clash_records"],
+    }
+    missingness = {
+        "schema_name": "cm_missingness",
+        "schema_version": 1,
+        "request_id": request_id,
+        "analysis_id": analysis["analysis_id"],
+        "source_analysis_sha256": analysis_sha,
+        "coordinate_exclusions": analysis["exclusions"],
+        "result_records": [
+            {
+                "source_row_key": row["source_row_key"],
+                "status": row["status"],
+                "failure_reason": row["failure_reason"],
+                "expected_coordinate_count": row["expected_coordinate_count"],
+                "valid_coordinate_count": row["valid_coordinate_count"],
+                "clash_exclusions": row["components"].get("clash_exclusions", []),
+            }
+            for row in analysis["results"]
+        ],
+    }
+    return support, missingness
+
+
+def refresh_cm_analysis_on_controller(
+    *,
+    request_id: str,
+    ensemble: Mapping[str, Any],
+    landscapes_by_candidate: Mapping[str, Mapping[str, Any]],
+    policy: Mapping[str, Any],
+    existing_analysis: Mapping[str, Any],
+    comparisons: Sequence[Mapping[str, Any]] | None = None,
+) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+    clash_rows = clash_rows_from_records(existing_analysis.get("clash_records") or [])
+    refreshed = analyze_landscapes(
+        ensemble,
+        landscapes_by_candidate,
+        policy=policy,
+        clash_rows=clash_rows,
+        comparisons=comparisons,
+    )
+    support, missingness = derive_cm_support_and_missingness(request_id, refreshed)
+    return refreshed, support, missingness

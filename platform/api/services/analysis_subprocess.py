@@ -16,7 +16,9 @@ from paths import resolve_allowed_path, resolve_runtime_data_path
 from services.analysis_registry import (
     ANTIBODY_ANNOTATION_PACK_ANALYSIS,
     CHAIN_METRICS_ANALYSIS,
+    CONFORNETS_MDS_ANALYSIS,
     CONTACT_MAP_ANALYSIS,
+    MD_CONVERGENCE_DIAGNOSTICS_ANALYSIS,
     FAMPNN_PSCE_PROFILE_ANALYSIS,
     JOB_AA_COMPOSITION_ANALYSIS,
     IPSAE_INTERFACE_ANALYSIS,
@@ -1293,6 +1295,14 @@ async def _run_analysis_with_session(session, run_id: str) -> int:
                 result_payload, summary_payload, inline_payload = await _compute_job_aa_composition(session, job, params)
             elif run.analysis_type == JOB_CDR_LOGO_PACK_ANALYSIS:
                 result_payload, summary_payload, inline_payload = await _compute_job_cdr_logo_pack(session, job, params)
+            elif run.analysis_type == CONFORNETS_MDS_ANALYSIS:
+                result_payload, summary_payload, inline_payload, stats_run = await _compute_job_confornets_mds(
+                    session, job, params, bms_run_id=str(run.id)
+                )
+            elif run.analysis_type == MD_CONVERGENCE_DIAGNOSTICS_ANALYSIS:
+                result_payload, summary_payload, inline_payload, stats_run = await _compute_job_md_convergence_diagnostics(
+                    session, job, params, bms_run_id=str(run.id)
+                )
             else:
                 raise ValueError(f"Unsupported job analysis type: {run.analysis_type}")
         elif run.subject_kind == "selection":
@@ -1347,6 +1357,124 @@ async def _run_analysis_with_session(session, run_id: str) -> int:
         run.artifact_manifest = manifest
         await session.commit()
     return 0
+
+
+async def _compute_job_confornets_mds(
+    session,
+    job: Job,
+    params: dict[str, Any],
+    *,
+    bms_run_id: str,
+) -> tuple[None, dict[str, Any], None, dict[str, Any]]:
+    del session, params
+    import hashlib
+    from starlette.concurrency import run_in_threadpool
+    from services.conformational_mapping.confornets_mds import (
+        CONFORNETS_MDS_ARTIFACT_FILENAME,
+        find_confornets_pairwise_rmsd_csv,
+        load_pairwise_rmsd_matrix,
+    )
+    from services.stats_toolkit_client import get_stats_toolkit_client
+    if not job.output_dir:
+        raise ValueError("ConforNets job has no output directory")
+    out = Path(job.output_dir)
+    csv_path = find_confornets_pairwise_rmsd_csv(out, output_path=out)
+    if csv_path is None or not csv_path.is_file():
+        raise ValueError("ConforNets pairwise RMSD matrix is absent")
+    csv_sha256 = hashlib.sha256(csv_path.read_bytes()).hexdigest()
+    sample_ids, matrix = load_pairwise_rmsd_matrix(csv_path)
+    if len(matrix) < 3:
+        raise ValueError("ConforNets MDS requires at least 3 samples")
+    n_clusters = max(2, min(3, len(matrix) - 1))
+    run_ref, _result = await run_in_threadpool(
+        lambda: get_stats_toolkit_client().run_tool(
+            None,
+            "multivariate.distance_clustering",
+            {
+                "distance_matrix": [[float(x) for x in row] for row in matrix],
+                "method": "hierarchical",
+                "n_clusters": n_clusters,
+                "mds_components": 2,
+            },
+            idempotency_key=f"bms:confornets-mds:{job.id}:{bms_run_id}",
+        )
+    )
+    summary_payload = {
+        "sample_ids": sample_ids,
+        "source_pairwise_rmsd_sha256": csv_sha256,
+        "source_pairwise_rmsd_path": csv_path.name,
+    }
+    try:
+        receipt_dir = csv_path.parents[2] if len(csv_path.parents) >= 3 else out
+        receipt_path = receipt_dir / CONFORNETS_MDS_ARTIFACT_FILENAME
+        if receipt_dir.is_dir():
+            receipt_path.parent.mkdir(parents=True, exist_ok=True)
+            receipt_path.write_text(
+                json.dumps({
+                    "schema_name": "confornets_mds",
+                    "schema_version": 1,
+                    "status": "available",
+                    "stats_backend": "stats_toolkit",
+                    "stats_tool_id": "multivariate.distance_clustering",
+                    "stats_method_version": run_ref.get("method_version"),
+                    "stats_run": run_ref,
+                    "analysis_run_id": bms_run_id,
+                    "sample_ids": sample_ids,
+                    "source_pairwise_rmsd_sha256": csv_sha256,
+                    "source_pairwise_rmsd_path": csv_path.name,
+                }, indent=2),
+                encoding="utf-8",
+            )
+    except OSError:
+        pass
+    return None, summary_payload, None, run_ref
+
+
+async def _compute_job_md_convergence_diagnostics(
+    session,
+    job: Job,
+    params: dict[str, Any],
+    *,
+    bms_run_id: str,
+) -> tuple[None, dict[str, Any], None, dict[str, Any]]:
+    del session, params
+    from starlette.concurrency import run_in_threadpool
+    from services.md.results import (
+        _compute_replica_convergence_diagnostics,
+        analysis_report,
+        result_record,
+    )
+    from services.stats_toolkit_client import STATS_TOOLKIT_UNAVAILABLE_REASON, StatsToolkitUnavailableError
+    report = await run_in_threadpool(analysis_report, result_record(job))
+    completed_reports = [
+        item for item in (report.get("reports") or [])
+        if isinstance(item, dict)
+        and item.get("status") == "completed"
+        and item.get("method") == "md_backbone_rmsd_v1"
+        and isinstance(item.get("summary"), dict)
+    ]
+    conv = await run_in_threadpool(
+        lambda: _compute_replica_convergence_diagnostics(
+            completed_reports,
+            idempotency_prefix=f"bms:md-conv:{job.id}:{bms_run_id}",
+        )
+    )
+    if conv is None:
+        raise ValueError("MD job has no eligible RMSD convergence series")
+    if conv.get("status") == "unavailable" and conv.get("reason") == STATS_TOOLKIT_UNAVAILABLE_REASON:
+        raise StatsToolkitUnavailableError("Stats Toolkit unavailable during MD convergence")
+    stats_run = conv.get("stats_run")
+    if not isinstance(stats_run, dict):
+        raise ValueError("MD convergence diagnostics produced no Toolkit run reference")
+    summary_payload = {
+        "stats_runs": conv.get("stats_runs") or [],
+        "stats_method_version": conv.get("stats_method_version"),
+        "replica_runs": [
+            {"replica": r.get("replica"), "stats_run": r.get("stats_run")}
+            for r in (conv.get("replicas") or [])
+        ],
+    }
+    return None, summary_payload, None, stats_run
 
 
 async def execute_analysis_run_in_session(session, run_id: str) -> int:

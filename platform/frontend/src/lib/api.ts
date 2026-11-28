@@ -2899,8 +2899,12 @@ export const fetchJobAnalytics = (jobId: string) =>
 export const fetchJobDesignMetrics = (jobId: string, includeChildren?: boolean) =>
     api.get<unknown>(`/api/analytics/job/${jobId}/designs`, includeChildren === undefined ? undefined : { params: { include_children: includeChildren } }).then(response => ({...response, data: parseMetricPoints(response.data)}));
 
-export const fetchBatchAnalytics = (jobIds: string[]) =>
-    api.post<BatchAnalytics>('/api/analytics/batch', jobIds).then(response => ({...response, data: validateScientificEnvelope(response.data)}));
+export const fetchBatchAnalytics = (
+    jobIds: string[],
+    options?: { force_refresh?: boolean; histogram_bins?: number; shared_bins?: boolean },
+) =>
+    api.post<BatchAnalytics>('/api/analytics/batch', jobIds, options ? { params: options } : undefined)
+        .then(response => ({...response, data: validateScientificEnvelope(response.data)}));
 
 export const requestSelectionMetricSummary = (payload: SelectionSummaryRequest) =>
     api.post<PersistedAnalysisRun>('/api/analytics/selection-summary', payload);

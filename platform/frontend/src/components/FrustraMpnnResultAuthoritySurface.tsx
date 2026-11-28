@@ -4,6 +4,7 @@ import type {
     FrustraMpnnStatisticsAnalysis,
     FrustraMpnnStatisticsVerification,
 } from '../lib/frustraMpnnApi.js';
+import { mountedApplicationBase } from '../lib/sourceResultReturn.js';
 import { FrustraMpnnRequestedEffectiveSummary } from './frustrampnn/FrustraMpnnRequestedEffectiveSummary.js';
 
 const fmt = (value: number | null) => value == null ? '—' : Number(value).toFixed(3);
@@ -50,7 +51,7 @@ export function FrustraMpnnStatisticsSummary({
     verification?: FrustraMpnnStatisticsVerification | null;
 }) {
     const runId = statistics.stats_run?.run_id ?? null;
-    const openHref = runId ? `/stats?run_id=${encodeURIComponent(runId)}` : null;
+    const openHref = runId ? `${mountedApplicationBase()}stats?run_id=${encodeURIComponent(runId)}` : null;
     const isNotRechecked = verification?.status === 'not_rechecked' || (!verification && !runId);
     return <section aria-label="Canonical FrustraMPNN statistics" className="rounded-xl border border-sky-500/25 bg-sky-950/10 p-4">
         <div className="flex flex-wrap items-center justify-between gap-2">

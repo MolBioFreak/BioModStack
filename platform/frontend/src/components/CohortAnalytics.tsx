@@ -57,6 +57,8 @@ interface Props {
     statsStatus?: string | null;
     statsReason?: string | null;
     statsStale?: boolean;
+    onRecomputeSummary?: (options: SummaryRecomputeOptions) => void;
+    isRecomputingSummary?: boolean;
 }
 const CONFIG: Partial<Config> = {
     responsive: true, displayModeBar: true, displaylogo: false,
@@ -197,6 +199,7 @@ export function CohortAnalytics({
     getMetricLabel = metricLabel, getMetricDescription, renderMetricPicker,
     inspectionHint = 'click a point to inspect its exact native document',
     jobId, cohortKey, storedCohort, statsRunId, statsStatus, statsReason, statsStale,
+    onRecomputeSummary, isRecomputingSummary,
 }: Props): JSX.Element {
     const queryClient = useQueryClient();
     const caption = getMetricLabel;
@@ -283,12 +286,16 @@ export function CohortAnalytics({
     const effectiveSummaryReason = summaryRun?.reason ?? statsReason ?? null;
     const effectiveSummaryStale = Boolean(summaryRun?.stale ?? statsStale);
     const summaryUnavailable = effectiveSummaryStatus === 'unavailable' || effectiveSummaryReason === 'stats_toolkit_unavailable';
+    const summaryNotComputed = effectiveSummaryStatus === 'not_computed';
+    const summaryRecomputeHandler = onRecomputeSummary ?? (jobId ? (opts: SummaryRecomputeOptions) => recomputeSummary.mutate(opts) : undefined);
+    const summaryRecomputing = Boolean(isRecomputingSummary || recomputeSummary.isPending);
 
     const effectiveCorrRunId = correlationRun?.stats_run?.run_id ?? null;
     const effectiveCorrStatus = correlationRun?.status ?? (correlationQuery.isError ? 'unavailable' : null);
     const effectiveCorrReason = correlationRun?.reason ?? null;
     const effectiveCorrStale = Boolean(correlationRun?.stale);
     const corrUnavailable = effectiveCorrStatus === 'unavailable' || effectiveCorrReason === 'stats_toolkit_unavailable';
+    const corrNotComputed = effectiveCorrStatus === 'not_computed';
     const corrMethod = (correlationRun?.result?.method ?? (correlationRun?.params?.method as string | undefined) ?? 'pearson').toLowerCase();
     const corrMethodLabel = corrMethod === 'spearman' ? 'Spearman ρ' : corrMethod === 'kendall' ? 'Kendall τ' : 'Pearson r';
 
@@ -454,8 +461,8 @@ export function CohortAnalytics({
                                 reason={effectiveSummaryReason}
                                 histogramBins={typeof summaryRun?.params?.histogram_bins === 'number' ? summaryRun.params.histogram_bins : undefined}
                                 sharedBins={typeof summaryRun?.params?.shared_bins === 'boolean' ? summaryRun.params.shared_bins : undefined}
-                                onRecompute={jobId ? (opts) => recomputeSummary.mutate(opts) : undefined}
-                                isRecomputing={recomputeSummary.isPending}
+                                onRecompute={summaryRecomputeHandler}
+                                isRecomputing={summaryRecomputing}
                             />
                         </div>
                     </div>
@@ -469,7 +476,9 @@ export function CohortAnalytics({
                         <p role="status" className="py-6 text-sm text-[var(--text-secondary)]">
                             {summaryUnavailable
                                 ? 'Distribution histogram unavailable (Stats Toolkit unreachable).'
-                                : 'Stored distribution histogram is not available yet.'}
+                                : summaryNotComputed
+                                    ? 'Statistics not computed yet — click Compute to run.'
+                                    : 'Stored distribution histogram is not available yet.'}
                         </p>
                     )}
                     <p className="pt-2 text-xs text-[var(--text-secondary)]">
@@ -537,7 +546,7 @@ export function CohortAnalytics({
                         hovertemplate: '%{x}<br>%{y}<br>%{customdata}<extra></extra>', textfont: { color: theme.text } },
                 ]} layout={{ ...base, margin: { l: 110, r: 60, t: 25, b: 100 },
                     xaxis: { ...axis(''), type: 'category', tickangle: -30 }, yaxis: { ...axis(''), type: 'category', autorange: 'reversed' } }} />
-                    : <p role="status" className="py-6 text-sm text-[var(--text-secondary)]">{heatKeys.length ? 'Stored correlation matrix is not available yet.' : 'Choose metrics to plot their pairwise correlations.'}</p>}
+                    : <p role="status" className="py-6 text-sm text-[var(--text-secondary)]">{corrNotComputed ? 'Correlations not computed yet — click Compute to run.' : heatKeys.length ? 'Stored correlation matrix is not available yet.' : 'Choose metrics to plot their pairwise correlations.'}</p>}
                 <details className="mt-2 text-xs"><summary className="cursor-pointer">Pair counts and undefined reasons (accessible table)</summary>
                     <div className="max-h-64 overflow-auto"><table className="w-full text-left"><thead><tr><th>X</th><th>Y</th><th>Complete pairs</th><th>{corrMethodLabel} / reason</th></tr></thead>
                         <tbody>{correlations.flatMap((row, y) => row.map((cell, x) => <tr key={`${x}:${y}`}><td className="p-2">{caption(heatKeys[x])}</td><td>{caption(heatKeys[y])}</td><td>{cell.pairs}</td><td>{cell.reason ?? formatMetric(cell.r)}</td></tr>))}</tbody></table></div>
@@ -554,8 +563,8 @@ export function CohortAnalytics({
                         reason={effectiveSummaryReason}
                         histogramBins={typeof summaryRun?.params?.histogram_bins === 'number' ? summaryRun.params.histogram_bins : undefined}
                         sharedBins={typeof summaryRun?.params?.shared_bins === 'boolean' ? summaryRun.params.shared_bins : undefined}
-                        onRecompute={jobId ? (opts) => recomputeSummary.mutate(opts) : undefined}
-                        isRecomputing={recomputeSummary.isPending}
+                        onRecompute={summaryRecomputeHandler}
+                        isRecomputing={summaryRecomputing}
                     />
                 </div>
                 <p className="my-2 text-xs text-[var(--text-secondary)]">Stored Stats Toolkit descriptive statistics. “—” means unavailable.</p><details className="text-xs"><summary>Calculation details</summary><p>Computed in BioModStack Stats Toolkit using type-7 quartiles and sample standard deviation (n − 1). Missing, null and nonnumeric values are counted separately and never replaced with zero.</p></details>

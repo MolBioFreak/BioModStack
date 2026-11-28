@@ -243,10 +243,19 @@ def find_confornets_pairwise_rmsd_csv(
                     candidates.insert(0, result_root / rel)
         except (OSError, json.JSONDecodeError, TypeError):
             pass
+    candidates.extend([
+        result_root / "final" / "conformational_mapping" / "canonical_confornets" / "canonical_result" / "native" / "evaluation" / "pairwise_rmsd_matrix.csv",
+        result_root / "final" / "conformational_mapping" / "canonical_confornets" / "native" / "evaluation" / "pairwise_rmsd_matrix.csv",
+        result_root / "canonical_confornets" / "canonical_result" / "native" / "evaluation" / "pairwise_rmsd_matrix.csv",
+        result_root / "canonical_confornets" / "native" / "evaluation" / "pairwise_rmsd_matrix.csv",
+    ])
     if output_path is not None:
         candidates.extend([
             output_path / "evaluation" / "pairwise_rmsd_matrix.csv",
+            output_path / "final" / "conformational_mapping" / "canonical_confornets" / "canonical_result" / "native" / "evaluation" / "pairwise_rmsd_matrix.csv",
             output_path / "final" / "conformational_mapping" / "canonical_confornets" / "native" / "evaluation" / "pairwise_rmsd_matrix.csv",
+            output_path / "canonical_confornets" / "canonical_result" / "native" / "evaluation" / "pairwise_rmsd_matrix.csv",
+            output_path / "canonical_confornets" / "native" / "evaluation" / "pairwise_rmsd_matrix.csv",
         ])
     for path in candidates:
         if path.is_file() and not path.is_symlink():
@@ -278,7 +287,9 @@ def ingest_confornets_mds_for_result_root(
     except ValueError:
         mds_payload["source_pairwise_rmsd_path"] = csv_path.name
     artifact_path = result_root / CONFORNETS_MDS_ARTIFACT_FILENAME
-    artifact_path.write_text(json.dumps(mds_payload, indent=2), encoding="utf-8")
+    receipt_payload = {k: v for k, v in mds_payload.items() if k != "coordinates"}
+    artifact_path.parent.mkdir(parents=True, exist_ok=True)
+    artifact_path.write_text(json.dumps(receipt_payload, indent=2), encoding="utf-8")
     return mds_payload
 
 
@@ -315,7 +326,7 @@ async def ingest_confornets_mds_for_job(
         ).scalar_one_or_none()
         if existing is None or existing.input_signature != sig:
             now = datetime.now(timezone.utc)
-            _params_obj = {"mds_components": 2, "method": "hierarchical"}
+            _params_obj = {"include_children": True, "design_ids": [], "mds_components": 2, "method": "hierarchical"}
             _params_hash = hashlib.sha256(json.dumps(_params_obj, sort_keys=True).encode("utf-8")).hexdigest()
             _code_ver = str((stats_run or {}).get("method_version") or "1.0.0")
             _cache_key = hashlib.sha256(f"confornets_mds:{job.id}:{sig}:{_params_hash}:{_code_ver}".encode("utf-8")).hexdigest()
@@ -346,4 +357,48 @@ async def ingest_confornets_mds_for_job(
             mds_payload["analysis_run_id"] = run_row.id
         else:
             mds_payload["analysis_run_id"] = existing.id
+    elif mds_payload.get("status") == "unavailable" and mds_payload.get("reason") == STATS_TOOLKIT_UNAVAILABLE_REASON:
+        existing_any = (
+            await session.execute(
+                select(AnalysisRun)
+                .where(
+                    AnalysisRun.subject_kind == "job",
+                    AnalysisRun.subject_id == str(job.id),
+                    AnalysisRun.analysis_type == "confornets_mds",
+                )
+                .order_by(AnalysisRun.queued_at.desc())
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+        if existing_any is None or (existing_any.status != "completed" and existing_any.input_signature != sig):
+            now = datetime.now(timezone.utc)
+            _params_obj = {"include_children": True, "design_ids": [], "mds_components": 2, "method": "hierarchical"}
+            _params_hash = hashlib.sha256(json.dumps(_params_obj, sort_keys=True).encode("utf-8")).hexdigest()
+            _cache_key = hashlib.sha256(f"confornets_mds:{job.id}:{sig}:{_params_hash}:unavailable".encode("utf-8")).hexdigest()
+            fail_row = AnalysisRun(
+                id=str(uuid.uuid4()),
+                subject_kind="job",
+                subject_id=str(job.id),
+                analysis_type="confornets_mds",
+                input_signature=sig,
+                params_json=_params_obj,
+                params_hash=_params_hash,
+                code_version="2026-11-26-v1",
+                cache_key=_cache_key,
+                status="failed",
+                error_message=STATS_TOOLKIT_UNAVAILABLE_REASON,
+                supersedes_run_id=existing_any.id if existing_any is not None else None,
+                summary_json={
+                    "reason": STATS_TOOLKIT_UNAVAILABLE_REASON,
+                    "sample_ids": mds_payload.get("sample_ids") or [],
+                    "source_pairwise_rmsd_sha256": sig,
+                    "source_pairwise_rmsd_path": mds_payload.get("source_pairwise_rmsd_path"),
+                },
+                result_inline_json=None,
+                queued_at=now,
+                started_at=now,
+                completed_at=now,
+            )
+            session.add(fail_row)
+            mds_payload["analysis_run_id"] = fail_row.id
     return mds_payload

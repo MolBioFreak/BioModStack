@@ -8,7 +8,7 @@ const layoutSource = readFileSync(resolve('src/components/Layout.tsx'), 'utf8');
 const launcherSource = readFileSync(resolve('src/components/StatsToolkitLauncher.tsx'), 'utf8');
 
 test('core keeps Stats Toolkit inside the canonical BioModStack navigation plane', () => {
-  assert.match(appSource, /path="\/stats" element=\{<StatsToolkitLauncher \/>\}/);
+  assert.match(appSource, /path="\/stats"[\s\S]*?<StatsToolkitLauncher \/>/);
   assert.match(layoutSource, /to="\/stats"/);
   assert.match(layoutSource, />\s*Stats Toolkit\s*<\/Link>/);
   assert.match(launcherSource, /fetch\('\/api\/system\/stats-toolkit'/);

@@ -417,9 +417,18 @@ async def validate_job_analysis_request(
     analysis_type: str,
     raw_params: Optional[dict[str, Any]],
 ) -> None:
+    from services.analysis_registry import CONFORNETS_MDS_ANALYSIS, MD_CONVERGENCE_DIAGNOSTICS_ANALYSIS
     definition = get_analysis_definition(analysis_type)
     if definition is None or definition.subject_kind != "job":
         raise ValueError(f"Unknown job analysis type: {analysis_type}")
+    if definition.analysis_type == CONFORNETS_MDS_ANALYSIS:
+        if str(job.model_id or "") != "conformational_mapping":
+            raise ValueError("ConforNets MDS analysis requires a conformational_mapping job")
+        return
+    if definition.analysis_type == MD_CONVERGENCE_DIAGNOSTICS_ANALYSIS:
+        if str(job.model_id or "") not in {"molecular_dynamics", "md"}:
+            raise ValueError("MD convergence diagnostics requires a molecular_dynamics job")
+        return
     params = definition.normalize_params(raw_params)
     job_ids = [str(job.id)]
     if bool(params.get("include_children", True)):
@@ -646,15 +655,23 @@ def _assemble_toolkit_analysis_result(run: AnalysisRun, raw_outputs: Any) -> Any
             "stats_run": stats_run,
         }
 
+    merged_summary: dict[str, Any] = {}
+    if isinstance(summary_outer, dict):
+        merged_summary.update(summary_outer)
+    if isinstance(summary_inner, dict):
+        merged_summary.update(summary_inner)
+    if stats_run is not None and "stats_run" not in merged_summary:
+        merged_summary["stats_run"] = stats_run
+
     if run.analysis_type == "md_convergence_diagnostics":
         from services.md.results import read_persisted_md_convergence_diagnostics
 
-        return read_persisted_md_convergence_diagnostics(summary, primary_outputs=raw_outputs)
+        return read_persisted_md_convergence_diagnostics(merged_summary, primary_outputs=raw_outputs)
 
     if run.analysis_type == "confornets_mds":
         from services.conformational_mapping.confornets_mds import format_confornets_mds_coordinates
 
-        sample_ids = summary.get("sample_ids") if isinstance(summary.get("sample_ids"), list) else None
+        sample_ids = merged_summary.get("sample_ids") if isinstance(merged_summary.get("sample_ids"), list) else None
         coords = format_confornets_mds_coordinates(raw_outputs.get("mds_coordinates"), sample_ids=sample_ids)
         return {
             **raw_outputs,
@@ -664,7 +681,8 @@ def _assemble_toolkit_analysis_result(run: AnalysisRun, raw_outputs: Any) -> Any
             "stats_run": stats_run,
             "sample_ids": sample_ids or [c["sample_id"] for c in coords],
             "coordinates": coords,
-            "source_pairwise_rmsd_sha256": summary.get("source_pairwise_rmsd_sha256"),
+            "source_pairwise_rmsd_sha256": merged_summary.get("source_pairwise_rmsd_sha256"),
+            "source_pairwise_rmsd_path": merged_summary.get("source_pairwise_rmsd_path"),
         }
 
     return raw_outputs

@@ -3,6 +3,8 @@ import { createRoot } from 'react-dom/client';
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { CohortAnalytics } from '../../src/components/CohortAnalytics';
+import { FrustraMpnnStatisticsSummary } from '../../src/components/FrustraMpnnResultAuthoritySurface';
+import { NativeScalarControls } from '../../src/components/predictionScalarEvidence';
 import { api } from '../../src/lib/api';
 import type { CohortRow } from '../../src/lib/cohortAnalytics';
 import { plots } from './analyticsPlotHarness';
@@ -169,4 +171,145 @@ test('shows unavailable state without breaking scatter when Stats Toolkit is unr
     expect(host.textContent).toContain('Distribution histogram unavailable');
     expect(host.textContent).toContain('Correlations unavailable');
     expect(plots(host).some(plot => plot.data[0]?.type === 'scatter')).toBe(true);
+});
+
+test('waits for explicit Compute click on not_computed historical jobs without auto-queueing', async () => {
+    let postCount = 0;
+    let computed = false;
+    api.defaults.adapter = async config => {
+        const url = String(config.url);
+        if (config.method === 'get' && (url.endsWith('/analyses/job_metric_summary') || url.endsWith('/analyses/job_correlation_matrix'))) {
+            if (!computed) {
+                return { config, status: 200, statusText: 'OK', headers: {}, data: { run_id: null, status: 'not_computed', result: null, stats_run: null } };
+            }
+            return {
+                config, status: 200, statusText: 'OK', headers: {},
+                data: {
+                    run_id: 'ar-hist-1', status: 'completed', stale: false,
+                    stats_run: { run_id: 'sr-hist-1', tool_id: 'descriptive.summary' },
+                    result: { columns: { dsasa: { count: 3, min: 1200, max: 1800, mean: 1500, median: 1500, q1: 1350, q3: 1650, std: 300 } } },
+                },
+            };
+        }
+        if (config.method === 'post' && url.endsWith('/analyses/job_metric_summary')) {
+            postCount += 1;
+            computed = true;
+            return {
+                config, status: 200, statusText: 'OK', headers: {},
+                data: {
+                    run_id: 'ar-hist-1', status: 'completed', stale: false,
+                    stats_run: { run_id: 'sr-hist-1', tool_id: 'descriptive.summary' },
+                    result: { columns: { dsasa: { count: 3, min: 1200, max: 1800, mean: 1500, median: 1500, q1: 1350, q3: 1650, std: 300 } } },
+                },
+            };
+        }
+        throw new Error(`Unexpected ${config.method} ${url}`);
+    };
+
+    await act(async () => {
+        root!.render(
+            <QueryClientProvider client={client}>
+                <CohortAnalytics jobId="job-historical" rows={rows} selectedIds={[]} mode="analytics" onInspect={() => {}} onSelect={() => {}} />
+            </QueryClientProvider>,
+        );
+    });
+    await flush();
+
+    // Zero POSTs on initial open; Not computed badge + one-click Compute button shown
+    expect(postCount).toBe(0);
+    const summaryControls = host.querySelector('[data-stats-panel-controls="summary"]')!;
+    const corrControls = host.querySelector('[data-stats-panel-controls="correlation"]')!;
+    expect(summaryControls.querySelector('[data-stats-not-computed="true"]')?.textContent).toBe('Not computed');
+    expect(corrControls.querySelector('[data-stats-not-computed="true"]')?.textContent).toBe('Not computed');
+    expect(host.textContent).toContain('Statistics not computed yet');
+    const computeBtn = summaryControls.querySelector('button[data-stats-compute="true"]') as HTMLButtonElement;
+    expect(computeBtn?.textContent).toBe('Compute');
+
+    await act(async () => { computeBtn.click(); });
+    await flush();
+    expect(postCount).toBe(1);
+    expect(summaryControls.querySelector('[data-stats-not-computed="true"]')).toBeNull();
+    expect(corrControls.querySelector('[data-stats-not-computed="true"]')?.textContent).toBe('Not computed');
+    expect(host.querySelector('a[data-open-in-stats="true"]')?.getAttribute('href')).toBe('/stats?run_id=sr-hist-1');
+});
+
+test('FrustraMpnnStatisticsSummary uses mountedApplicationBase and NativeScalarControls wires R13 selection-summary on click', async () => {
+    window.history.replaceState(null, '', '/bms/designs/job-sel');
+    let selectionPosts = 0;
+    api.defaults.adapter = async config => {
+        const url = String(config.url);
+        if (config.method === 'post' && url === '/api/analytics/selection-summary') {
+            selectionPosts += 1;
+            return {
+                config, status: 200, statusText: 'OK', headers: {},
+                data: {
+                    run_id: 'sel-ar-1',
+                    status: 'completed',
+                    stats_run: { run_id: 'sel-tk-99', tool_id: 'descriptive.summary' },
+                    result: {
+                        scientific_cohorts: [{
+                            cohort_key: 'v1:abc:job-sel',
+                            design_ids: ['d1', 'd2'],
+                            metrics: {
+                                ptm: {
+                                    observed_count: 2, unavailable_count: 0, invalid_count: 0,
+                                    descriptor: { metric_id: 'ptm', source: 'canonical_artifact', scope: 'complex', unit: 'fraction', direction: 'higher', producer_version: '1', derivation_version: '1' },
+                                    statistics: { min: 0.7, max: 0.9, avg: 0.8, median: 0.8, std_dev: 0.1414 },
+                                    reason_code: null,
+                                },
+                            },
+                            pairs: {},
+                        }],
+                    },
+                },
+            };
+        }
+        throw new Error(`Unexpected ${config.method} ${url}`);
+    };
+
+    const fakeFrustraStats: any = {
+        stats_run: { run_id: 'frustra-tk-7' },
+        support: { selected_residue_count: 10, scoreable_residue_count: 10, scoreable_slot_count: 200, missing_residue_count: 0, missing_slot_count: 0 },
+        distributions: { overall: { mean: -0.25 } },
+        class_burden: { all: { counts: { high: 12 } } },
+        ranked_non_native_alternatives: { best_to_worst: [] },
+    };
+    const fakeNativeResult: any = {
+        query: {}, population_count: 2, evaluated_count: 2, matching_count: 2,
+        unread_ids: [], unresolved_ids: [], count_exact: true, scope: {},
+        read_identity: 'r1', verification: 'ok', points: [], ids: ['d1', 'd2'],
+        selection_signature: 'sig-sel-1', summary_run: null,
+        cohorts: {
+            'v1:abc:job-sel': {
+                count: 2,
+                metric_descriptors: {
+                    ptm: { metric_id: 'ptm', source: 'canonical_artifact', scope: 'complex', unit: 'fraction', direction: 'higher', producer_version: '1', derivation_version: '1' },
+                },
+            },
+        },
+    };
+
+    await act(async () => {
+        root!.render(
+            <QueryClientProvider client={client}>
+                <FrustraMpnnStatisticsSummary statistics={fakeFrustraStats} />
+                <NativeScalarControls query={{}} result={fakeNativeResult} onChange={() => {}} />
+            </QueryClientProvider>,
+        );
+    });
+    await flush();
+
+    const linksBefore = [...host.querySelectorAll('a[data-open-in-stats="true"]')].map(a => a.getAttribute('href'));
+    expect(linksBefore).toContain('/bms/stats?run_id=frustra-tk-7');
+    expect(selectionPosts).toBe(0);
+
+    const selComputeBtn = host.querySelector('button[data-stats-compute="true"]') as HTMLButtonElement;
+    expect(selComputeBtn).toBeTruthy();
+    await act(async () => { selComputeBtn.click(); });
+    await flush();
+
+    expect(selectionPosts).toBe(1);
+    expect(host.textContent).toContain('Mean 0.8000');
+    const linksAfter = [...host.querySelectorAll('a[data-open-in-stats="true"]')].map(a => a.getAttribute('href'));
+    expect(linksAfter).toContain('/bms/stats?run_id=sel-tk-99');
 });

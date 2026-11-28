@@ -131,7 +131,7 @@ _CM_RESULT_SUMMARY_FIELDS: dict[str, tuple[str, ...]] = {
     "analysis": (
         "schema_name", "schema_version", "analysis_id", "source_ensemble_sha256",
         "source_landscape_sha256", "formula_version", "expected_strata", "ranking_policy",
-        "exclusions", "pair_ledger",
+        "exclusions", "pair_ledger", "stats_status", "stats_unavailable_reason", "stats_runs",
     ),
     "support": (
         "schema_name", "schema_version", "analysis_id", "request_id",
@@ -213,6 +213,7 @@ class HandoffRequest(BaseModel):
 
 class AnalysisRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
+    recompute: bool = False
 
 
 class ResamplingLaunchRequest(BaseModel):
@@ -1786,9 +1787,67 @@ async def compute_analysis(
     request_id: str, _body: AnalysisRequest, request: Request,
     session: AsyncSession = Depends(get_session),
 ):
-    await _authorized_record(request_id, request, session)
+    source_record = await _authorized_record(request_id, request, session, mutation=bool(_body.recompute))
     analysis = resolve_json_value((await _canonical_record(session, request_id, "analysis")).payload_json)
-    return {"request_id": request_id, "analysis_id": analysis["analysis_id"], "result_count": len(analysis["results"]), "analysis_sha256": canonical_sha256(analysis)}
+    if _body.recompute and not (analysis.get("pair_ledger") or []):
+        from starlette.concurrency import run_in_threadpool
+        from database import FrustraMPNNResult
+        from services.conformational_mapping.analysis import refresh_cm_analysis_on_controller
+        from services.conformational_mapping.persistence import supersede_cm_analysis_bundle
+        from services.frustrampnn.derived import load_persisted_landscape
+
+        ensemble = resolve_json_value((await _canonical_record(session, request_id, "ensemble", "primary")).payload_json)
+        landscapes_map: dict[str, dict[str, Any]] = {}
+        legacy_rows = list((
+            await session.execute(
+                select(ConformationalMappingRecord).where(
+                    ConformationalMappingRecord.request_id == request_id,
+                    ConformationalMappingRecord.record_type == "landscape",
+                )
+            )
+        ).scalars().all())
+        for lrow in legacy_rows:
+            lval = resolve_json_value(lrow.payload_json)
+            if isinstance(lval, dict) and lval.get("candidate_id"):
+                landscapes_map[str(lval["candidate_id"])] = lval
+        if not landscapes_map and source_record.job_id:
+            f_rows = list((
+                await session.execute(
+                    select(FrustraMPNNResult).where(FrustraMPNNResult.parent_job_id == str(source_record.job_id))
+                )
+            ).scalars().all())
+            for frow in f_rows:
+                lval = await load_persisted_landscape(session, frow)
+                if isinstance(lval, dict) and lval.get("candidate_id"):
+                    landscapes_map[str(lval["candidate_id"])] = lval
+        cm_policy = (source_record.request_json or {}).get("analysis_policy") or analysis.get("ranking_policy")
+        if landscapes_map and isinstance(cm_policy, dict):
+            analysis, support, missingness = await run_in_threadpool(
+                lambda: refresh_cm_analysis_on_controller(
+                    request_id=request_id,
+                    ensemble=ensemble,
+                    landscapes_by_candidate=landscapes_map,
+                    policy=cm_policy,
+                    existing_analysis=analysis,
+                )
+            )
+            await supersede_cm_analysis_bundle(
+                session,
+                request_id,
+                analysis=analysis,
+                support=support,
+                missingness=missingness,
+            )
+            await session.commit()
+    return {
+        "request_id": request_id,
+        "analysis_id": analysis["analysis_id"],
+        "result_count": len(analysis["results"]),
+        "analysis_sha256": canonical_sha256(analysis),
+        "stats_status": analysis.get("stats_status"),
+        "stats_unavailable_reason": analysis.get("stats_unavailable_reason"),
+        "stats_runs": analysis.get("stats_runs") or [],
+    }
 
 
 @router.post("/requests/{request_id}/handoffs", status_code=201)

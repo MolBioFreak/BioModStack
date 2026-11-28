@@ -1,7 +1,8 @@
 import { resolveApiResourceUrl } from '../runtime/tailnetEnvironment';
 import { lazy, Suspense, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { useInfiniteQuery, useQuery } from '@tanstack/react-query';
-import { fetchJobAnalysis, materializeExactStructure, type StructureSourceSelection } from '../lib/api';
+import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { fetchJobAnalysis, materializeExactStructure, triggerJobAnalysis, type PersistedAnalysisRun, type StructureSourceSelection } from '../lib/api';
+import { StatsPanelControls, type SummaryRecomputeOptions } from './StatsPanelControls';
 import { BinderPredictionEvidence } from './BinderPredictionEvidence';
 import { BindCraft2SettingsReadback } from './BindCraft2NativeResults';
 import { metricKeys, numericMetricKeys, formatMetric, storedMetricSummary, type CohortRow, type StoredToolkitColumn } from '../lib/cohortAnalytics';
@@ -381,12 +382,29 @@ function NativeGenerationWorkbench({ adapter, jobId, status, launchContextId, se
         metric_columns: keys, records: exportedRecords.map(({ native_record: _raw, record: _record, ...identity }, index) => ({ csv_row: index + 2, ...identity,
             native_metrics: exportRows[index].native_metrics ?? null, metric_descriptors: exportRows[index].metric_descriptors ?? null })) }, null, 2);
     const initialMetrics = adapter?.initialMetrics?.(numericKeys);
+    const queryClient = useQueryClient();
     const summaryQuery = useQuery({
         queryKey: ['job-analysis', jobId, 'job_metric_summary'],
         queryFn: () => fetchJobAnalysis<{ columns?: Record<string, StoredToolkitColumn>; metrics?: Record<string, StoredToolkitColumn> }>(jobId, 'job_metric_summary', { include_children: true }).then((res) => res.data),
         enabled: Boolean(jobId && rows.length > 0),
         retry: false,
         staleTime: 30_000,
+        refetchInterval: (q) => {
+            const st = (q.state.data as PersistedAnalysisRun | undefined)?.status;
+            return st === 'queued' || st === 'running' ? 1500 : false;
+        },
+    });
+    const recomputeBinderSummary = useMutation({
+        mutationFn: (opts: SummaryRecomputeOptions) =>
+            triggerJobAnalysis<{ columns?: Record<string, StoredToolkitColumn>; metrics?: Record<string, StoredToolkitColumn> }>(jobId, 'job_metric_summary', {
+                include_children: true,
+                histogram_bins: opts.histogram_bins,
+                shared_bins: opts.shared_bins,
+            }, true).then((res) => res.data),
+        onSuccess: (updated) => {
+            queryClient.setQueryData(['job-analysis', jobId, 'job_metric_summary'], updated);
+            void queryClient.invalidateQueries({ queryKey: ['job-analysis', jobId, 'job_metric_summary'] });
+        },
     });
     const headlineKeys = (initialMetrics?.headline?.length ? initialMetrics.headline : adapter ? ['duration_seconds', ...numericKeys] : ['seq_length', 'dsasa', ...numericKeys]).filter((key, i, all) => numericKeys.includes(key) && all.indexOf(key) === i).slice(0, 2);
     const headlineMetrics = headlineKeys.map(key => {
@@ -631,6 +649,22 @@ function NativeGenerationWorkbench({ adapter, jobId, status, launchContextId, se
                             <span className="text-xs text-[var(--text-secondary)]">{page.total} total · {selection.length} selected</span>
                         </summary>
                         <div className="mt-3 space-y-3">
+                            {Boolean(jobId && rows.length > 0) && (
+                                <div className="flex flex-wrap items-center justify-between gap-2">
+                                    <span className="text-xs font-medium text-[var(--text-secondary)]">Summary statistics</span>
+                                    <StatsPanelControls
+                                        kind="summary"
+                                        statsRunId={summaryQuery.data?.stats_run?.run_id}
+                                        stale={Boolean(summaryQuery.data?.stale)}
+                                        status={summaryQuery.isError ? 'unavailable' : summaryQuery.data?.status}
+                                        reason={summaryQuery.data?.reason}
+                                        histogramBins={typeof summaryQuery.data?.params?.histogram_bins === 'number' ? summaryQuery.data.params.histogram_bins : undefined}
+                                        sharedBins={typeof summaryQuery.data?.params?.shared_bins === 'boolean' ? summaryQuery.data.params.shared_bins : undefined}
+                                        onRecompute={(opts) => recomputeBinderSummary.mutate(opts)}
+                                        isRecomputing={recomputeBinderSummary.isPending}
+                                    />
+                                </div>
+                            )}
                             <div className="grid grid-cols-2 gap-2" aria-label="Cohort summary">
                                 {[
                                     [adapter?.recordLabel ?? 'Publication records', page.total, `${matched.length} in view · ${rows.length} loaded`],

@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import { CohortAnalytics } from './CohortAnalytics';
+import type { SummaryRecomputeOptions } from './StatsPanelControls';
 import { metricLabel } from '../lib/cohortAnalytics';
 import type { ScientificCohort, ScientificPoint } from '../lib/scientificAnalytics';
 
@@ -8,9 +9,10 @@ const control = 'rounded border border-[var(--border-color)] bg-[var(--bg-primar
 
 /** Adapt canonical observations to the existing dashboard and Plotly Lab. Never
  * merge producer cohorts or reinterpret native values through Design aliases. */
-export function ScientificAnalytics({ points, cohorts, jobId, statsRunId, statsStatus, statsReason, statsStale }: {
+export function ScientificAnalytics({ points, cohorts, jobId, statsRunId, statsStatus, statsReason, statsStale, onRecomputeSummary, isRecomputingSummary }: {
     points: ScientificPoint[]; cohorts: ScientificCohort[]; jobId?: string;
     statsRunId?: string | null; statsStatus?: string | null; statsReason?: string | null; statsStale?: boolean;
+    onRecomputeSummary?: (options: SummaryRecomputeOptions) => void; isRecomputingSummary?: boolean;
 }) {
     const groups = useMemo(() => {
         const grouped = new Map<string, ScientificPoint[]>();
@@ -26,13 +28,15 @@ export function ScientificAnalytics({ points, cohorts, jobId, statsRunId, statsS
             jobId={jobId} cohortKey={key}
             cohort={cohorts.find(cohort => cohort.cohort_key === key)}
             statsRunId={statsRunId} statsStatus={statsStatus} statsReason={statsReason} statsStale={statsStale}
+            onRecomputeSummary={onRecomputeSummary} isRecomputingSummary={isRecomputingSummary}
             title={groups.length > 1 ? `Recorded measurements · cohort ${index + 1}` : 'Recorded measurements'} />)}
     </section>;
 }
 
-function ScientificCohortCharts({ points, cohort, cohortKey, jobId, title, retentionKey, statsRunId, statsStatus, statsReason, statsStale }: {
+function ScientificCohortCharts({ points, cohort, cohortKey, jobId, title, retentionKey, statsRunId, statsStatus, statsReason, statsStale, onRecomputeSummary, isRecomputingSummary }: {
     points: ScientificPoint[]; cohort?: ScientificCohort; cohortKey: string; jobId?: string; title: string; retentionKey: string;
     statsRunId?: string | null; statsStatus?: string | null; statsReason?: string | null; statsStale?: boolean;
+    onRecomputeSummary?: (options: SummaryRecomputeOptions) => void; isRecomputingSummary?: boolean;
 }) {
     const [saved] = useState<Record<string, unknown>>(() => {
         try {
@@ -76,6 +80,7 @@ function ScientificCohortCharts({ points, cohort, cohortKey, jobId, title, reten
         <CohortAnalytics retentionKey={retentionKey} rows={rows} selectedIds={selectedIds} activeId={activeId}
             jobId={jobId} cohortKey={cohortKey} storedCohort={cohort}
             statsRunId={statsRunId} statsStatus={statsStatus} statsReason={statsReason} statsStale={statsStale}
+            onRecomputeSummary={onRecomputeSummary} isRecomputingSummary={isRecomputingSummary}
             onInspect={id => { setActiveId(id); setShowDetails(true); }} onSelect={ids => setSelectedIds(previous => [...new Set([...previous, ...ids])])}
             mode="analytics" getMetricLabel={label} inspectionHint="click a point to inspect its recorded measurements"
             initialMetrics={pair ? { x: pair.x_metric, y: pair.y_metric, distribution: pair.x_metric } : undefined} />

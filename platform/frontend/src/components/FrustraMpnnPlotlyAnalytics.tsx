@@ -69,15 +69,31 @@ function FrustraMpnnPlotlyAnalytics({
             hovertemplate: 'Residue %{x}<br>Native score %{y:.3f}<br>Class %{customdata}<extra></extra>',
             name: 'Native score',
         }];
-        const distributionData: Data[] = CANONICAL_AMINO_ACIDS.map((aa) => ({
-            type: 'box',
-            name: aa,
-            y: model.substitutionScores[aa],
-            boxpoints: 'outliers',
-            boxmean: true,
-            marker: { size: 3 },
-            hovertemplate: `Amino acid ${aa}<br>Score %{y:.3f}<extra></extra>`,
-        }));
+        const aaDistMap = new Map(
+            (statistics?.per_mutation_amino_acid ?? []).map((entry) => [entry.mutation_aa, entry.distribution]),
+        );
+        const distributionData: Data[] = CANONICAL_AMINO_ACIDS.map((aa) => {
+            const dist = aaDistMap.get(aa);
+            const hasPrecomputed = Boolean(dist && dist.q1 != null && dist.median != null && dist.q3 != null);
+            return {
+                type: 'box',
+                name: aa,
+                y: model.substitutionScores[aa],
+                ...(hasPrecomputed ? {
+                    q1: [dist!.q1!],
+                    median: [dist!.median!],
+                    q3: [dist!.q3!],
+                    ...(dist!.min != null ? { lowerfence: [dist!.min] } : {}),
+                    ...(dist!.max != null ? { upperfence: [dist!.max] } : {}),
+                    ...(dist!.mean != null ? { mean: [dist!.mean] } : {}),
+                    ...(dist!.sample_sd != null ? { sd: [dist!.sample_sd] } : {}),
+                } : {}),
+                boxpoints: 'outliers',
+                boxmean: true,
+                marker: { size: 3 },
+                hovertemplate: `Amino acid ${aa}<br>Score %{y:.3f}<extra></extra>`,
+            } as Data;
+        });
         const alternativeEnvelopeData: Data[] = [
             {
                 type: 'scatter', mode: 'lines', name: 'Best alternative Δ', x: model.residueLabels, y: model.bestAlternativeDeltas,
@@ -130,7 +146,7 @@ function FrustraMpnnPlotlyAnalytics({
         const nativeVsAlternativeLayout: Partial<Layout> = { ...commonLayout, height: 390, xaxis: { ...baseLayout.xaxis, title: { text: 'Native score' } }, yaxis: { ...baseLayout.yaxis, title: { text: 'Median available alternative score' } }, showlegend: false };
         const compositionLayout: Partial<Layout> = { ...commonLayout, height: 390, barmode: 'stack', xaxis: { ...baseLayout.xaxis, title: { text: 'Amino acid' } }, yaxis: { ...baseLayout.yaxis, title: { text: 'Fraction of residues' }, tickformat: '.0%', range: [0, 1] }, legend: { orientation: 'h', y: 1.13 } };
         return { heatmapData, nativeData, distributionData, alternativeEnvelopeData, burdenData, nativeVsAlternativeData, compositionData, heatmapLayout, nativeLayout, distributionLayout, alternativeEnvelopeLayout, burdenLayout, nativeVsAlternativeLayout, compositionLayout };
-    }, [model, baseLayout, colors.textMuted, highMax, minimalMin]);
+    }, [model, baseLayout, colors.textMuted, highMax, minimalMin, statistics]);
 
     return (
         <section aria-label="FrustraMPNN Plotly visual analytics" className="overflow-hidden rounded-xl border border-slate-800 bg-slate-900/60">

@@ -3835,6 +3835,43 @@ async def _ingest_job_results(
                 raise ConformationalPersistenceError(
                     f"canonical derived index is malformed: {exc}"
                 ) from exc
+        existing_cm_analysis = bundle.get("cm_analysis_v1")
+        if (
+            isinstance(existing_cm_analysis, dict)
+            and existing_cm_analysis.get("stats_status") == "unavailable"
+            and not (existing_cm_analysis.get("pair_ledger") or [])
+        ):
+            try:
+                from starlette.concurrency import run_in_threadpool
+                from .conformational_mapping.analysis import refresh_cm_analysis_on_controller
+
+                landscapes_list = (
+                    bundle.get("frustrampnn_landscapes")
+                    if bundle.get("frustrampnn_landscapes") is not None
+                    else bundle.get("cm_frustration_landscapes")
+                ) or []
+                landscapes_map = {
+                    str(item["candidate_id"]): item
+                    for item in landscapes_list
+                    if isinstance(item, dict) and item.get("candidate_id")
+                }
+                cm_policy = (cm_request.request_json or {}).get("analysis_policy") or existing_cm_analysis.get("ranking_policy")
+                if landscapes_map and isinstance(cm_policy, dict):
+                    refreshed_analysis, refreshed_support, refreshed_missingness = await run_in_threadpool(
+                        lambda: refresh_cm_analysis_on_controller(
+                            request_id=str(cm_request.request_id),
+                            ensemble=ensemble,
+                            landscapes_by_candidate=landscapes_map,
+                            policy=cm_policy,
+                            existing_analysis=existing_cm_analysis,
+                        )
+                    )
+                    if refreshed_analysis.get("stats_status") == "available":
+                        bundle["cm_analysis_v1"] = refreshed_analysis
+                        bundle["cm_support"] = refreshed_support
+                        bundle["cm_missingness"] = refreshed_missingness
+            except Exception:
+                pass
         await _persist_cm_bundle_atomically(
             session,
             cm_request,

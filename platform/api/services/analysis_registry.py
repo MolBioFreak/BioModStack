@@ -774,7 +774,7 @@ ANALYSIS_DEFINITIONS: Dict[str, AnalysisDefinition] = {
         version="2026-11-26-v1",
         resource_class="cpu_light",
         normalize_params=normalize_job_scope_params,
-        build_input_signature=build_job_metric_summary_signature,
+        build_input_signature=lambda job, params, session: build_md_convergence_job_signature(job, params, session),
         toolkit_backed=True,
     ),
     CONFORNETS_MDS_ANALYSIS: AnalysisDefinition(
@@ -783,7 +783,7 @@ ANALYSIS_DEFINITIONS: Dict[str, AnalysisDefinition] = {
         version="2026-11-26-v1",
         resource_class="cpu_light",
         normalize_params=normalize_job_scope_params,
-        build_input_signature=build_job_metric_summary_signature,
+        build_input_signature=lambda job, params, session: build_confornets_mds_job_signature(job, params, session),
         toolkit_backed=True,
     ),
     JOB_CDR_LOGO_PACK_ANALYSIS: AnalysisDefinition(
@@ -804,3 +804,67 @@ def get_analysis_definition(analysis_type: str) -> AnalysisDefinition | None:
 def is_toolkit_backed_analysis(analysis_type: str) -> bool:
     definition = get_analysis_definition(analysis_type)
     return bool(definition and definition.toolkit_backed)
+
+
+async def build_confornets_mds_job_signature(job: Job, params: dict[str, Any], session: AsyncSession) -> str:
+    del params
+    from database import AnalysisRun
+    from services.conformational_mapping.confornets_mds import find_confornets_pairwise_rmsd_csv
+    if job.output_dir:
+        out = Path(job.output_dir)
+        csv_path = find_confornets_pairwise_rmsd_csv(out, output_path=out)
+        if csv_path is not None and csv_path.is_file():
+            return hashlib.sha256(csv_path.read_bytes()).hexdigest()
+    existing = (
+        await session.execute(
+            select(AnalysisRun.input_signature)
+            .where(
+                AnalysisRun.subject_kind == "job",
+                AnalysisRun.subject_id == str(job.id),
+                AnalysisRun.analysis_type == CONFORNETS_MDS_ANALYSIS,
+                AnalysisRun.status == "completed",
+            )
+            .order_by(AnalysisRun.queued_at.desc())
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+    if existing:
+        return str(existing)
+    return _json_hash({"job_id": str(job.id), "analysis_type": CONFORNETS_MDS_ANALYSIS, "missing": True})
+
+
+async def build_md_convergence_job_signature(job: Job, params: dict[str, Any], session: AsyncSession) -> str:
+    del params
+    from database import AnalysisRun
+    if job.output_dir:
+        try:
+            from services.md.results import analysis_report, md_convergence_input_signature, result_record
+            from starlette.concurrency import run_in_threadpool
+            report = await run_in_threadpool(analysis_report, result_record(job))
+            completed_reports = [
+                item for item in (report.get("reports") or [])
+                if isinstance(item, dict)
+                and item.get("status") == "completed"
+                and item.get("method") == "md_backbone_rmsd_v1"
+                and isinstance(item.get("summary"), dict)
+            ]
+            if completed_reports:
+                return md_convergence_input_signature(completed_reports)
+        except Exception:
+            pass
+    existing = (
+        await session.execute(
+            select(AnalysisRun.input_signature)
+            .where(
+                AnalysisRun.subject_kind == "job",
+                AnalysisRun.subject_id == str(job.id),
+                AnalysisRun.analysis_type == MD_CONVERGENCE_DIAGNOSTICS_ANALYSIS,
+                AnalysisRun.status == "completed",
+            )
+            .order_by(AnalysisRun.queued_at.desc())
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+    if existing:
+        return str(existing)
+    return _json_hash({"job_id": str(job.id), "analysis_type": MD_CONVERGENCE_DIAGNOSTICS_ANALYSIS, "missing": True})

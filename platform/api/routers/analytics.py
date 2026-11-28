@@ -3,6 +3,7 @@ Analytics API router - Aggregated metrics and batch comparisons.
 """
 
 from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi.params import Param
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, func, desc
 from sqlalchemy.orm import defer
@@ -443,6 +444,9 @@ async def get_job_design_metrics(
 @router.post("/batch", response_model=BatchAnalytics)
 async def get_batch_analytics(
     job_ids: List[str],
+    force_refresh: bool = Query(False, description="Force a superseding Stats Toolkit batch summary run"),
+    histogram_bins: int = Query(10, ge=2, le=200, description="Histogram bin count"),
+    shared_bins: bool = Query(False, description="Share histogram edges across cohorts"),
     session: AsyncSession = Depends(get_session)
 ):
     """Compare metrics across multiple jobs via a saved durable selection run (R13/C15)."""
@@ -477,16 +481,37 @@ async def get_batch_analytics(
         ).encode()
     ).hexdigest()
 
-    run, _cache_hit = await request_selection_analysis(
-        session,
-        selection_signature,
-        SELECTION_BATCH_SUMMARY_ANALYSIS,
-        raw_params={"job_ids": normalized_job_ids},
-        requested_by="ui",
-    )
-    if run.status in {"queued", "failed"}:
-        await execute_analysis_run_in_session(session, run.id)
-        await session.refresh(run)
+    from services.analysis_runs import get_matching_selection_analysis_run
+    fh_flag = bool(force_refresh) if not isinstance(force_refresh, Param) else bool(force_refresh.default)
+    bins_val = int(histogram_bins) if not isinstance(histogram_bins, Param) else int(histogram_bins.default)
+    shared_val = bool(shared_bins) if not isinstance(shared_bins, Param) else bool(shared_bins.default)
+    batch_params = {
+        "job_ids": normalized_job_ids,
+        "histogram_bins": bins_val,
+        "shared_bins": shared_val,
+    }
+    existing_batch = None
+    if not fh_flag:
+        existing_batch, _, _, _ = await get_matching_selection_analysis_run(
+            session,
+            selection_signature,
+            SELECTION_BATCH_SUMMARY_ANALYSIS,
+            raw_params=batch_params,
+        )
+    if existing_batch is not None and existing_batch.status == "failed" and not fh_flag:
+        run = existing_batch
+    else:
+        run, _cache_hit = await request_selection_analysis(
+            session,
+            selection_signature,
+            SELECTION_BATCH_SUMMARY_ANALYSIS,
+            raw_params=batch_params,
+            force_refresh=fh_flag,
+            requested_by="ui",
+        )
+        if run.status == "queued":
+            await execute_analysis_run_in_session(session, run.id)
+            await session.refresh(run)
 
     stats_run = extract_stats_run(run)
     if is_stats_toolkit_unavailable_run(run):
@@ -562,23 +587,36 @@ async def request_selection_metric_summary(
             separators=(",", ":"),
         ).encode()
     ).hexdigest()
-    run, cache_hit = await request_selection_analysis(
-        session,
-        selection_signature,
-        SELECTION_METRIC_SUMMARY_ANALYSIS,
-        raw_params={
-            "design_ids": design_ids,
-            "job_ids": job_ids,
-            "histogram_bins": request.histogram_bins,
-            "shared_bins": request.shared_bins,
-        },
-        force_refresh=request.force_refresh,
-        requested_by="ui",
-    )
-    if run.status in {"queued", "failed"}:
-        await execute_analysis_run_in_session(session, run.id)
-        await session.refresh(run)
-        cache_hit = False
+    from services.analysis_runs import get_matching_selection_analysis_run
+    sel_params = {
+        "design_ids": design_ids,
+        "job_ids": job_ids,
+        "histogram_bins": request.histogram_bins,
+        "shared_bins": request.shared_bins,
+    }
+    existing_sel = None
+    if not request.force_refresh:
+        existing_sel, _, _, _ = await get_matching_selection_analysis_run(
+            session,
+            selection_signature,
+            SELECTION_METRIC_SUMMARY_ANALYSIS,
+            raw_params=sel_params,
+        )
+    if existing_sel is not None and existing_sel.status == "failed" and not request.force_refresh:
+        run, cache_hit = existing_sel, True
+    else:
+        run, cache_hit = await request_selection_analysis(
+            session,
+            selection_signature,
+            SELECTION_METRIC_SUMMARY_ANALYSIS,
+            raw_params=sel_params,
+            force_refresh=request.force_refresh,
+            requested_by="ui",
+        )
+        if run.status == "queued":
+            await execute_analysis_run_in_session(session, run.id)
+            await session.refresh(run)
+            cache_hit = False
     return serialize_analysis_run(
         run,
         analysis_type=run.analysis_type,

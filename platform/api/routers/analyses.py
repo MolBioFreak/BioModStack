@@ -273,6 +273,12 @@ async def trigger_job_analysis(
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
+    if run.status == "queued" and run.analysis_type in {"confornets_mds", "md_convergence_diagnostics"}:
+        from services.analysis_subprocess import execute_analysis_run_in_session
+        await execute_analysis_run_in_session(session, run.id)
+        await session.refresh(run)
+        cache_hit = False
+
     return AnalysisRunResponse.model_validate(
         serialize_analysis_run(
             run,

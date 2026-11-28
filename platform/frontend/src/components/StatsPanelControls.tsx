@@ -57,6 +57,7 @@ export function StatsPanelControls(props: StatsPanelControlsProps) {
     );
 
     const isUnavailable = props.status === 'unavailable' || props.reason === 'stats_toolkit_unavailable';
+    const isNotComputed = props.status === 'not_computed';
     const openHref = props.statsRunId ? `${mountedApplicationBase()}stats?run_id=${encodeURIComponent(props.statsRunId)}` : null;
 
     const triggerRecompute = () => {
@@ -79,6 +80,15 @@ export function StatsPanelControls(props: StatsPanelControlsProps) {
                     Stale
                 </span>
             )}
+            {isNotComputed && !isUnavailable && (
+                <span
+                    role="status"
+                    className="rounded border border-slate-500/40 bg-slate-500/15 px-1.5 py-0.5 font-medium text-slate-300"
+                    data-stats-not-computed="true"
+                >
+                    Not computed
+                </span>
+            )}
             {isUnavailable && (
                 <span
                     role="status"
@@ -99,15 +109,38 @@ export function StatsPanelControls(props: StatsPanelControlsProps) {
             )}
             {props.onRecompute && (
                 <div className="inline-flex flex-wrap items-center gap-1.5">
-                    <button
-                        type="button"
-                        className={controlClass}
-                        disabled={props.isRecomputing}
-                        onClick={() => setShowOptions((prev) => !prev)}
-                        aria-expanded={showOptions}
-                    >
-                        {props.isRecomputing ? 'Recomputing…' : 'Recompute'}
-                    </button>
+                    {isNotComputed ? (
+                        <>
+                            <button
+                                type="button"
+                                data-stats-compute="true"
+                                className="rounded bg-blue-600 px-2 py-1 text-xs font-medium text-white hover:bg-blue-500 disabled:opacity-50"
+                                disabled={props.isRecomputing}
+                                onClick={triggerRecompute}
+                            >
+                                {props.isRecomputing ? 'Computing…' : 'Compute'}
+                            </button>
+                            <button
+                                type="button"
+                                className={controlClass}
+                                disabled={props.isRecomputing}
+                                onClick={() => setShowOptions((prev) => !prev)}
+                                aria-expanded={showOptions}
+                            >
+                                Options
+                            </button>
+                        </>
+                    ) : (
+                        <button
+                            type="button"
+                            className={controlClass}
+                            disabled={props.isRecomputing}
+                            onClick={() => setShowOptions((prev) => !prev)}
+                            aria-expanded={showOptions}
+                        >
+                            {props.isRecomputing ? 'Recomputing…' : 'Recompute'}
+                        </button>
+                    )}
                     {showOptions && (
                         <div className="inline-flex flex-wrap items-center gap-1.5 rounded border border-[var(--border-color)] bg-[var(--bg-secondary)] px-2 py-1">
                             {props.kind === 'summary' ? (

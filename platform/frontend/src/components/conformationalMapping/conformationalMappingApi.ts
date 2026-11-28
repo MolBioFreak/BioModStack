@@ -806,5 +806,8 @@ export const cancelCmRequest = async (requestId: string): Promise<{ request_id: 
 export const retryCmRequest = async (requestId: string): Promise<{ request_id: string; job_id: string; status: string; retry_count: number } & ExecutionPlacement> =>
     (await api.post(`/api/conformational-mapping/requests/${encodeURIComponent(requestId)}/retry`)).data;
 
+export const recomputeCmAnalysis = async (requestId: string): Promise<{ request_id: string; analysis_id: string; stats_status?: string; stats_runs?: Array<{ role?: string; run_id: string }> }> =>
+    (await api.post(`/api/conformational-mapping/requests/${encodeURIComponent(requestId)}/analysis`, { recompute: true })).data;
+
 export const cmArtifactUrl = (requestId: string, artifactId: string): string =>
     `/api/conformational-mapping/requests/${encodeURIComponent(requestId)}/artifacts/${encodeURIComponent(artifactId)}`;
