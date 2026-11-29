@@ -305,7 +305,13 @@ async def test_pending_return_without_lease_allows_preload_and_detach(store, rem
         await controller.start(s, 'vast:1', PreloadRequest(job_id='recipe'))
     await settle(controller)
     async with store() as s:
-        assert (await deactivate_target(s, 'vast:1')).active is False
+        if remote_state == 'returning':
+            with pytest.raises(ExecutionTargetError, match='active result pull'):
+                await deactivate_target(s, 'vast:1', force=True)
+        else:
+            with pytest.raises(ExecutionTargetError, match='unpulled remote results'):
+                await deactivate_target(s, 'vast:1')
+            assert (await deactivate_target(s, 'vast:1', force=True)).active is False
         assert (await s.get(Job, 'recipe')).status == 'awaiting_input'
 
 

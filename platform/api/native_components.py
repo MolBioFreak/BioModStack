@@ -223,6 +223,10 @@ PROCESS_CONTRACTS.update({
         ('CPU',), ('tuple val(meta), path(pdb)',),
         ("tuple val(meta), path('published/*.pdb'), emit: pdbs", "path('published/*.json'), emit: metadata"),
         ('scripts/publish_binder_refinement.py',), ()),
+    'workflows/family_msa.nf:RunFamilyMSA': (
+        ('FamilyMSA',), ("path request_dir, stageAs: 'request'",),
+        ("path 'output/*', emit: results",),
+        ('scripts/run_family_msa_remote.py',), ()),
     'workflows/maturation_child_core.nf:PublishMaturationSampleIdentity': (
         ('process_low',), ('tuple val(meta), path(sample_pdb)',),
         ("path '*_sample_identity.json', emit: sidecar",), ('scripts/maturation_identity.py',), ()),
@@ -264,6 +268,7 @@ LABEL_ASSETS = {
     'dorado_cpu': ('dorado.sif', 'dorado_runtime_sif', None, None),
     'fastq_qc_cpu': ('dorado.sif', 'dorado_runtime_sif', None, None),
     'pooled_assignment_cpu': ('dorado.sif', 'dorado_runtime_sif', None, None),
+    'FamilyMSA': ('msa_engines.sif', None, None, None),
 }
 
 
@@ -1063,13 +1068,12 @@ def append_native_workflow_metadata(model_id, mode, params, entrypoint, componen
         after = a.chain(['NormalizeTargetPDB'], after, source=entrypoint)
         skip_backbone = yes('skip_rfantibody') or bool(p.get('selected_input_dir') or p.get('rfantibody_input_pdbs') or p.get('fampnn_collected_pdbs'))
         if not skip_backbone:
-            expansion = {'authority': entrypoint + ':SpawnRFantibodyJobs',
-                'child_model': 'rfantibody_child', 'child_mode': 'antibody_backbone', 'child_stage': 'rfantibody',
-                'candidate_identity': 'child job/native backbone design index',
-                'grouping': {'total_designs': p.get('rfantibody_num_designs', 10), 'designs_per_job': p.get('designs_per_job', 5)},
-                'join': 'WaitForChildren -> CollectChildOutputs; native yield check'} if p.get('parallel_mode') == 'full_orchestrator' else None
-            after = (a.stage('RFANTIBODY', after, expansion=expansion),)
-            if expansion:a.callback('RFANTIBODY', entrypoint + ':SpawnRFantibodyJobs')
+            a.unresolved(
+                workflow,
+                'dependency_closure',
+                entrypoint,
+                'RFantibody backbone generation has been retired; select skip_rfantibody/selected_input_dir or BoltzGen/PPIFlow modes',
+            )
         after = a.chain(['StageRFantibodyBackbones'], after)
         if yes('enable_rfantibody_filter'):
             after = a.chain(['ScreenRFantibodyBackbones'], after)
@@ -1155,6 +1159,10 @@ def append_native_workflow_metadata(model_id, mode, params, entrypoint, componen
             a.callback('OpenInteractiveGate', 'scripts/open_stage_gate.py')
         # Reporting/annotation calls in this native workflow are not replaced.
         a.callback(workflow, entrypoint + ':stage_reporter/ANARCII annotation authority')
+        return True
+
+    if workflow == 'family_msa':
+        a.chain(['RunFamilyMSA'])
         return True
 
     if workflow == 'frustrampnn_analysis':

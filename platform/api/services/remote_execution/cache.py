@@ -9,6 +9,7 @@ import shutil
 import stat
 from pathlib import Path
 import tempfile
+import time
 from types import SimpleNamespace
 import uuid
 
@@ -16,7 +17,7 @@ from paths import get_code_root, get_data_root
 from .bundle import (CacheTransferArtifact, cache_transfer_artifacts, uncached_runtime_transfers, current_source_identity,
                      compile_remote_dependencies, _runtime_assets, _records_for_source, _published_runtime_records,
                      _staged_source_archive, _is_runtime_image, verify_selected_runtime_hashes, verify_selected_preparation_inputs)
-from .transport import run_remote, rsync_to_remote
+from .transport import RemoteHelperError, run_remote, rsync_to_remote
 from .images import image_reference
 from . import hf_assets
 
@@ -249,16 +250,45 @@ async def _cache_artifacts(*, connection, artifacts, operation_id, progress, che
             if use_hf:
                 name = activity[indices[key(entry)][0]]['name']
                 acquired = {}
-                for renewal in range(2):
-                    await report('transferring', name, 'Preparing private Hugging Face asset delivery')
-                    sources = await hf_assets.prepare_sources([entry], check_fence=check_fence)
-                    await report('transferring', name, 'Downloading artifact from Hugging Face')
-                    acquired = await call({'action': 'acquire_hf', 'artifact': identity(entry),
-                                           **owner, 'source': sources[key(entry)]})
+                busy_deadline = time.monotonic() + max(0.0, float(os.getenv('BMS_HF_BUSY_WAIT_SECONDS', '300')))
+                busy_wait = 1.0
+                cached_by_peer = False
+                for _renewal in range(4):
+                    while True:
+                        await check_fence()
+                        await report('transferring', name, 'Preparing private Hugging Face asset delivery')
+                        sources = await hf_assets.prepare_sources([entry], check_fence=check_fence)
+                        await report('transferring', name, 'Downloading artifact from Hugging Face')
+                        try:
+                            acquired = await call({'action': 'acquire_hf', 'artifact': identity(entry),
+                                                   **owner, 'source': sources[key(entry)]})
+                            break
+                        except RemoteHelperError as exc:
+                            if exc.code != 'hf_acquisition_busy':
+                                raise
+                            if time.monotonic() >= busy_deadline:
+                                raise
+                            await report('transferring', name, 'Waiting for concurrent Hugging Face download')
+                            await asyncio.sleep(min(busy_wait, max(0.1, busy_deadline - time.monotonic())))
+                            busy_wait = min(10.0, busy_wait * 1.5)
+                            await check_fence()
+                            probed = await call({'action': 'probe', 'artifacts': [identity(entry)]})
+                            rows = probed.get('artifacts') or []
+                            if rows and rows[0].get('state') == 'cache_hit':
+                                cached_by_peer = True
+                                break
+                    if cached_by_peer:
+                        break
                     # A finite fresh-link retry is not a route fallback. Neither
                     # expiry nor cancellation publishes an unverified partial.
                     if acquired.get('state') != 'source_expired':
                         break
+                if cached_by_peer:
+                    await call({'action': 'remove_incoming', **owner})
+                    states[key(entry)] = 'cache_hit'
+                    if track_artifacts:
+                        await batch_progress(batch, 'verified')
+                    return
                 if (acquired.get('state') != 'downloaded'
                         or acquired.get('sha256') != entry.sha256
                         or acquired.get('size_bytes') != entry.size_bytes):
@@ -413,7 +443,9 @@ def _weights_archive_artifact(artifacts=None):
         catalog = get_data_root() / 'remote-execution' / 'hf-archives' / digest / 'index.json'
         try:
             index = json.loads(catalog.read_bytes())
-            if index['archive'] == {'sha256': digest, 'size_bytes': size}:
+            if (isinstance(index, dict)
+                    and index.get('archive') == {'sha256': digest, 'size_bytes': size}
+                    and isinstance(index.get('digest_sizes'), dict)):
                 sizes = index['digest_sizes']
                 matched = {e.sha256: e.size_bytes for e in artifacts
                            if sizes.get(e.sha256) == e.size_bytes}
@@ -434,7 +466,7 @@ async def _install_weight_archive(*, connection, helper, layout, operation_id, p
     authenticated weight layout, and only then publishes the shared view.
     """
     archive = _weights_archive_artifact(artifacts)
-    if archive is None or hf_assets.configuration() is None:
+    if archive is None or hf_assets.configuration() is None or archive.size_bytes < hf_assets.MIN_BYTES:
         return None
     detail = {'sha256': archive.sha256, 'size_bytes': archive.size_bytes}
     root = f'{connection.remote_root}/cache/artifacts/v1'
@@ -462,13 +494,29 @@ async def _install_weight_archive(*, connection, helper, layout, operation_id, p
     await call({'action': 'prepare_incoming', **owner})
     await announce('Preparing private Hugging Face weight archive delivery')
     acquired = {}
-    for _renewal in range(2):
-        sources = await hf_assets.prepare_sources([archive], check_fence=check_fence)
-        if (False, archive.sha256) not in sources:
-            raise ValueError('Hugging Face weight archive is unavailable')
-        await announce('Downloading shared weight archive from Hugging Face')
-        acquired = await call({'action': 'acquire_hf', 'artifact': detail, **owner,
-                               'source': sources[(False, archive.sha256)]})
+    busy_deadline = time.monotonic() + max(0.0, float(os.getenv('BMS_HF_BUSY_WAIT_SECONDS', '300')))
+    busy_wait = 1.0
+    for _renewal in range(4):
+        while True:
+            sources = await hf_assets.prepare_sources([archive], check_fence=check_fence)
+            if (False, archive.sha256) not in sources:
+                await call({'action': 'remove_incoming', **owner})
+                return None
+            await announce('Downloading shared weight archive from Hugging Face')
+            try:
+                acquired = await call({'action': 'acquire_hf', 'artifact': detail, **owner,
+                                       'source': sources[(False, archive.sha256)]})
+                break
+            except RemoteHelperError as exc:
+                if exc.code != 'hf_acquisition_busy' or time.monotonic() >= busy_deadline:
+                    raise
+                await announce('Waiting for concurrent shared weight archive download')
+                await asyncio.sleep(min(busy_wait, max(0.1, busy_deadline - time.monotonic())))
+                busy_wait = min(10.0, busy_wait * 1.5)
+                observed = await call({'action': 'weights_archive_probe', 'archive': detail, 'layout': layout})
+                if observed.get('state') == 'ready':
+                    await call({'action': 'remove_incoming', **owner})
+                    return set(observed.get('matched', ()))
         # Same finite fresh-link renewal as every other HF acquisition; neither
         # expiry nor cancellation publishes an unverified partial.
         if acquired.get('state') != 'source_expired':
@@ -640,7 +688,9 @@ def workflow_pack_weight_layouts(selection, entries):
     if selection.component_ids is not None:
         # Never publish a partial combined layout as a complete consumer layout.
         selected = {ref.relative_path for ref in _independent_dependencies(selection) if ref.kind == "weights"}
-        groups = {name: members for name, members in groups.items() if set(members) <= selected}
+        def _covered(member: str) -> bool:
+            return any(member == root or member.startswith(root + '/') for root in selected)
+        groups = {name: members for name, members in groups.items() if all(_covered(m) for m in members)}
     return {name: tuple(entry for entry in entries if any(
         entry.remote_destination == 'weights/' + member or
         entry.remote_destination.startswith('weights/' + member + '/')

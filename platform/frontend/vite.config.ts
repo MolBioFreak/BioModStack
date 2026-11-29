@@ -178,6 +178,7 @@ export default defineConfig(({ mode }) => ({
       string_decoder: path.resolve(__dirname, 'node_modules/string_decoder/lib/string_decoder.js'),
       'string_decoder/': path.resolve(__dirname, 'node_modules/string_decoder'),
       events: path.resolve(__dirname, 'node_modules/events/events.js'),
+      'plotly.js/dist/plotly': path.resolve(__dirname, 'node_modules/plotly.js-dist-min/plotly.min.js'),
       util: utilShimPath,
       'node:util': utilShimPath,
     }

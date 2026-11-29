@@ -70,8 +70,9 @@ def test_cancellation_and_unknown_errors_keep_existing_behavior():
 
 def test_request_diagnostics_match_both_producing_helpers():
     from tools.bms_artifact_cache import REQUEST_CODES as cache_codes
+    from tools.bms_hf_transfer import SAFE_ERROR_CODES as hf_codes
     from tools.bms_managed_runtime import REQUEST_CODES as managed_codes
-    declared = set(cache_codes) | set(managed_codes)
+    declared = set(cache_codes) | set(managed_codes) | set(hf_codes)
     assert set(transport.HELPER_FAILURE_MESSAGES) == declared
     assert set(transport._HELPER_FAILURE_ADVICE) == declared
     assert all(isinstance(message, str) and message.strip()

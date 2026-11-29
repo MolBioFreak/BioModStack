@@ -59,6 +59,9 @@ process FastqPlasmidQC {
     def retainedReadsArg = (params.ont_input_provenance?.source == 'managed_fastq_launch_snapshot' || params.pooled_assignment_target_binding?.binding_source == 'reviewed_pooled_assignment_summary' || (params.ont_input_mode ?: params.input_mode ?: '').toString() == 'bam') ? '--retained-source-reads' : ''
     def expectedSize = params.expected_plasmid_size == null ? '' : (params.expected_plasmid_size as Integer).toString()
     def minReadLength = (params.min_fastq_read_length ?: 0) as Integer
+    if (minReadLength < 0) {
+        throw new IllegalArgumentException('min_fastq_read_length must be >= 0')
+    }
     def minimapPreset = ((params.fastq_minimap2_preset ?: 'map-ont') as String).trim()
     def minimapAllowSecondary = (params.fastq_minimap2_allow_secondary == true) ? 'true' : 'false'
     def igvTrackWindowBp = (params.igv_track_window_bp ?: 100) as Integer
@@ -225,11 +228,12 @@ process FastqPlasmidQC {
     primary_mapped_reads="\${mapped_reads}"
     total_alignment_records=\$((mapped_alignment_records + unmapped_alignment_records))
     logical_read_records=\$((mapped_reads + unmapped_reads))
-    if [[ "\${logical_read_records}" -ne "\${source_total_reads}" ]]; then
-        echo "CRITICAL_FAILURE: FASTQ_BAM_READ_ACCOUNTING_MISMATCH source=\${source_total_reads} primary_records=\${logical_read_records}" >&2
+    expected_bam_reads="\${reads_passing_length_filter}"
+    if [[ "\${logical_read_records}" -ne "\${expected_bam_reads}" ]]; then
+        echo "CRITICAL_FAILURE: FASTQ_BAM_READ_ACCOUNTING_MISMATCH expected=\${expected_bam_reads} source=\${source_total_reads} primary_records=\${logical_read_records}" >&2
         exit 86
     fi
-    mapping_rate_pct=\$(awk -v mapped="\${mapped_reads}" -v total="\${source_total_reads}" 'BEGIN {
+    mapping_rate_pct=\$(awk -v mapped="\${mapped_reads}" -v total="\${expected_bam_reads}" 'BEGIN {
         if (total > 0) printf "%.4f", (100.0 * mapped) / total
         else printf "0"
     }')
@@ -457,7 +461,7 @@ process FastqPlasmidQC {
         echo -e "metric\\tvalue"
         echo -e "reference_name\\t\${reference_name}"
         echo -e "reference_length\\t\${reference_length}"
-        echo -e "reads_considered\\t\${total_reads}"
+        echo -e "reads_considered\\t\${reads_passing_length_filter}"
         echo -e "mapped_reads\\t\${mapped_reads}"
         echo -e "mapping_rate_pct\\t\${mapping_rate_pct}"
         echo -e "fastq_minimap2_preset\\t${minimapPreset}"
@@ -477,7 +481,7 @@ process FastqPlasmidQC {
     {
         echo "FASTQ plasmid QC complete"
         echo "Reference: \${reference_name} (\${reference_length} bp)"
-        echo "Reads considered: \${total_reads}; mapped: \${mapped_reads} (rate \${mapping_rate_pct}%)"
+        echo "Reads considered: \${reads_passing_length_filter} (source total: \${source_total_reads}); mapped: \${mapped_reads} (rate \${mapping_rate_pct}%)"
         echo "Read length mean/N50: \${mean_read_length}/\${n50_read_length} bp"
         echo "Coverage mean/median: \${mean_coverage}/\${median_coverage}"
         echo "Consensus: \${consensus_status} (\${consensus_length} bp)"

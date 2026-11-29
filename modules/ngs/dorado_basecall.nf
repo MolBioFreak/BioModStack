@@ -89,8 +89,10 @@ process DoradoBasecall {
     path "dorado_runtime_provenance.json", emit: provenance
     path "sequencing_summary.tsv", emit: summary, optional: true
     path "poly_a_config.toml", emit: poly_a_config, optional: true
+    path "read_report.json", emit: read_report, optional: true
 
     script:
+    def codeRoot = params.code_root ?: projectDir
     def summaryRequested = params.emit_summary != false
     def movesRequested = params.emit_moves == true
     // Dorado's own poly(A) estimate. A tail inside a plasmid is found between two flanks.
@@ -330,6 +332,18 @@ process DoradoBasecall {
       duplex_dx1=0
     fi
     jq -n --arg schema 'biomodstack.dorado_runtime_provenance.v1' --arg mode "\${mode}" --arg model_id "\${model_id}" --arg calls_sha256 "\${calls_sha}" --arg preflight_sha256 "\${preflight_sha}" --arg runtime_sha256 "\${runtime_observed}" --arg read_inventory_sha256 "\${read_inventory_sha256}" --argjson emit_moves "\${emit_moves}" --argjson read_count "\${read_count}" --argjson mv_tag_count "\${mv_tag_count}" --argjson ts_tag_count "\${ts_tag_count}" --argjson ns_tag_count "\${ns_tag_count}" --argjson duplex_dx1 "\${duplex_dx1}" '{schema:\$schema,mode:\$mode,model_id:\$model_id,preflight_sha256:\$preflight_sha256,runtime_sha256:\$runtime_sha256,emit_moves:\$emit_moves,calls_bam:{sha256:\$calls_sha256,read_count:\$read_count,read_inventory_sha256:\$read_inventory_sha256,move_tags:{mv:\$mv_tag_count,ts:\$ts_tag_count,ns:\$ns_tag_count},duplex_dx1:\$duplex_dx1},network:"denied_by_namespace",model_download:"denied_by_namespace_and_sealed_models"}' > dorado_runtime_provenance.json
+    if command -v python3 >/dev/null 2>&1 && [[ -f "${codeRoot}/scripts/build_ont_read_report.py" ]]; then
+      if python3 "${codeRoot}/scripts/build_ont_read_report.py" \\
+        --bam calls.bam \\
+        --output read_report.json \\
+        --bam-sha256 "\${calls_sha}" \\
+        --artifact-kind basecall_bam \\
+        --molecule-type "\${molecule}" >> basecall.log 2>&1; then
+        chmod 0444 read_report.json
+      else
+        rm -f read_report.json
+      fi
+    fi
     """
 }
 

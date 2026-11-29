@@ -96,10 +96,6 @@ def test_component_compiler_reuses_native_and_trusted_parent(tmp_path, compiler_
 
 
 @pytest.mark.parametrize('stage,model,mode,settings,child_params,entrypoint', [
-    ('rfantibody', 'rfantibody_child', 'antibody_backbone',
-     {'parallel_mode': 'full_orchestrator'},
-     {'target_pdb': '/logical/target.pdb', 'epitope_residues': '', 'rfantibody_num_designs': 2, 'framework_type': 'standard-fv'},
-     'workflows/rfantibody_backbone.nf'),
     ('backbone_refine', 'template_antibody_denovo', 'maturation_child',
      {'run_ppiflow_backbone_refine': True, 'skip_rfantibody': True},
      {'pdb_paths': '/logical/backbone.pdb', 'ppiflow_mode': 'backbone_refine', 'maturation_stage_name': 'backbone_refine'},
@@ -143,7 +139,7 @@ def test_selected_native_aliases_keep_inputs_and_public_boundary(stage, model, m
     registry = get_registry()
     assert registry.validate_job_params(model, mode, payload['params'])
     assert registry.validate_job_params(model, mode, {}, native_entrypoint=entrypoint)
-    assert registry.validate_job_params(model, mode, {**payload['params'], 'rfantibody_num_designs': 0}, native_entrypoint=entrypoint)
+    assert registry.validate_job_params(model, mode, {**payload['params'], 'seqs_per_design': 0}, native_entrypoint=entrypoint)
     assert registry.validate_job_params(model, mode, payload['params'], native_entrypoint='workflows/protein_design.nf')
     # Internal authority never enables a disabled backing model.
     definition = registry.get_internal_model_definition('antibody_denovo')

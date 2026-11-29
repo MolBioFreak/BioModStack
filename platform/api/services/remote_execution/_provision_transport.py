@@ -130,11 +130,24 @@ def stop(row):
     # group is visible. Never signal an unrelated or unproven process group.
     if not same_process(identity(leader['pid']), leader):
         return False
-    os.killpg(leader['pid'], signal.SIGTERM)
-    time.sleep(0.15)
-    if not same_process(identity(leader['pid']), leader):
+    try:
+        os.killpg(leader['pid'], signal.SIGTERM)
+    except ProcessLookupError:
+        if not live_group(leader['pid']):
+            row['phase'] = 'stopped'
+            return True
         return False
-    os.killpg(leader['pid'], signal.SIGKILL)
+    time.sleep(0.15)
+    current = identity(leader['pid'])
+    if not same_process(current, leader):
+        if not live_group(leader['pid']):
+            row['phase'] = 'stopped'
+            return True
+        return False
+    try:
+        os.killpg(leader['pid'], signal.SIGKILL)
+    except ProcessLookupError:
+        pass
     deadline = time.monotonic() + 3
     while live_group(leader['pid']):
         if time.monotonic() >= deadline:
@@ -208,12 +221,37 @@ def run(argv, cwd):
         os.close(gate_r)
         os.close(result_w)
         if not select.select([ready_r], [], [], 5)[0] or os.read(ready_r, 1) != b'1':
+            os.close(ready_r)
             os.close(gate_w)
+            os.close(result_r)
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            try:
+                os.waitpid(pid, 0)
+            except ChildProcessError:
+                pass
+            if not live_group(pid):
+                row['phase'] = 'stopped'
+                publish(command, row)
             raise ValueError('unknown provisioning start')
         os.close(ready_r)
         row['leader'] = identity(pid)
         if not row['leader'] or row['leader']['group'] != pid:
             os.close(gate_w)
+            os.close(result_r)
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            try:
+                os.waitpid(pid, 0)
+            except ChildProcessError:
+                pass
+            if not live_group(pid):
+                row['phase'] = 'stopped'
+                publish(command, row)
             raise ValueError('unknown provisioning identity')
         row['phase'] = 'running'
         publish(command, row)
@@ -226,9 +264,10 @@ def run(argv, cwd):
             if data:
                 code = int(data)
             break
-        with locked():
-            if Path('cancelled.json').exists():
-                break
+        if Path('cancelled.json').exists():
+            with locked():
+                if Path('cancelled.json').exists():
+                    break
     os.close(result_r)
     with locked():
         row = read(command)

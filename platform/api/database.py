@@ -263,7 +263,7 @@ class ExecutionTarget(Base):
             "provider_instance_id",
             name="uq_execution_target_provider_instance",
         ),
-        CheckConstraint("provider IN ('vast')", name="ck_execution_target_provider"),
+        CheckConstraint("length(trim(provider)) > 0", name="ck_execution_target_provider"),
 
         Index("ix_execution_targets_provider_state", "provider", "state"),
     )

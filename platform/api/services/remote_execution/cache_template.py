@@ -71,14 +71,20 @@ python=sys.executable
 if sys.version_info<(3,11):
     if os.geteuid()!=0 or platform.machine()!='x86_64': raise RuntimeError('Python setup requires root x86_64 VM')
     local=pathlib.Path('/usr/local/bin/python3');dest=runner/'python-3.12.11-20250918'
-    if local.exists() or local.is_symlink() or dest.exists() or dest.is_symlink(): raise RuntimeError('refusing existing Python destination')
-    with tempfile.TemporaryDirectory(prefix='.python-',dir=runner) as staging:
-        staging=pathlib.Path(staging);archive=staging/'python.tar.gz'
-        archive.write_bytes(fetch(PYTHON_ASSET,67108864,PYTHON_DIGEST))
-        subprocess.run(['tar','xzf',str(archive),'--no-same-owner','-C',str(staging)],check=True)
-        subprocess.run([str(staging/'python/bin/python3'),'-I','-c','import sys,ssl,sqlite3;assert sys.version_info[:3]==(3,12,11)'],check=True)
-        os.rename(staging/'python',dest)
-    local.symlink_to(dest/'bin/python3');python=str(local)
+    if local.exists() or local.is_symlink() or dest.exists() or dest.is_symlink():
+        if dest.is_dir() and not dest.is_symlink() and local.is_symlink() and local.resolve()==(dest/'bin/python3').resolve():
+            subprocess.run([str(local),'-I','-c','import sys,ssl,sqlite3;assert sys.version_info[:3]==(3,12,11)'],check=True)
+            python=str(local)
+        else:
+            raise RuntimeError('refusing existing Python destination')
+    else:
+        with tempfile.TemporaryDirectory(prefix='.python-',dir=runner) as staging:
+            staging=pathlib.Path(staging);archive=staging/'python.tar.gz'
+            archive.write_bytes(fetch(PYTHON_ASSET,67108864,PYTHON_DIGEST))
+            subprocess.run(['tar','xzf',str(archive),'--no-same-owner','-C',str(staging)],check=True)
+            subprocess.run([str(staging/'python/bin/python3'),'-I','-c','import sys,ssl,sqlite3;assert sys.version_info[:3]==(3,12,11)'],check=True)
+            os.rename(staging/'python',dest)
+        local.symlink_to(dest/'bin/python3');python=str(local)
 fd,temp=tempfile.mkstemp(prefix='.cache-bootstrap-',dir=runner)
 try:
     with os.fdopen(fd,'wb') as stream: stream.write(payload);stream.flush();os.fsync(stream.fileno())

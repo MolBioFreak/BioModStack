@@ -311,6 +311,8 @@ def test_each_published_mapping_received(field, source):
         from test_bioxp_cavro_finish import correction_request
         raw.pop('commanded_aspiration_ul')
         raw['selected_correction'] = correction_request()['dependencies']['liquid_classes'][0]['settings']['selected_correction']
+    if field == 'dispense_delay_ms':
+        raw['dispense_delay_ms'] = 4
     raw['leading_air'] = {'volume_ul': 1, 'speed_ul_s': 25}
     raw['trailing_air'] = {'volume_ul': 2, 'speed_ul_s': 25}
     if raw['multi'] is not None:

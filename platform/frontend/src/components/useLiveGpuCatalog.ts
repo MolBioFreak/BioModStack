@@ -1,8 +1,10 @@
 import { useEffect, useMemo, useState } from 'react';
-import { useQuery } from '@tanstack/react-query';
-import { EXECUTION_TARGET_STORAGE_KEY, fetchActiveRemoteGpuTelemetry } from '../lib/api';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
+import type { AxiosResponse } from 'axios';
+import { EXECUTION_TARGET_STORAGE_KEY, fetchActiveRemoteGpuTelemetry, type RemoteGpuTelemetry } from '../lib/api';
 import { useSystemStatus } from '../lib/useSystemStatus';
 import { buildGpuCatalog, listGpuCatalogEntries } from './gpuCatalog';
+import { mergeRemoteTelemetry } from './remoteTelemetryHistory';
 
 const GPU_CATALOG_MAX_AGE_MS = 15_000;
 // Match the target telemetry owner's FRESH_SECONDS, not local query freshness.
@@ -16,8 +18,9 @@ interface UseLiveGpuCatalogOptions {
 
 export function useLiveGpuCatalog(options: UseLiveGpuCatalogOptions = {}) {
     const enabled = options.enabled !== false;
+    const queryClient = useQueryClient();
     const readTarget = () => options.followExecutionTarget && typeof window !== 'undefined'
-        && window.location.pathname === '/submit'
+        && /(?:^|\/)submit\/?$/.test(window.location.pathname)
         ? window.sessionStorage.getItem(EXECUTION_TARGET_STORAGE_KEY) : null;
     const [executionTargetId, setExecutionTargetId] = useState(readTarget);
     useEffect(() => {
@@ -25,9 +28,14 @@ export function useLiveGpuCatalog(options: UseLiveGpuCatalogOptions = {}) {
         window.addEventListener('bms:execution-target-change', changed);
         return () => window.removeEventListener('bms:execution-target-change', changed);
     }, [options.followExecutionTarget]);
+    const remoteQueryKey = ['active-remote-gpu-telemetry', executionTargetId] as const;
     const remoteQuery = useQuery({
-        queryKey: ['active-remote-gpu-telemetry', executionTargetId],
-        queryFn: () => fetchActiveRemoteGpuTelemetry(undefined, executionTargetId!),
+        queryKey: remoteQueryKey,
+        queryFn: async () => {
+            const previous = queryClient.getQueryData<AxiosResponse<RemoteGpuTelemetry>>(remoteQueryKey);
+            const next = await fetchActiveRemoteGpuTelemetry(previous?.data?.cursor, executionTargetId!);
+            return { ...next, data: mergeRemoteTelemetry(previous?.data, next.data) };
+        },
         enabled: enabled && Boolean(executionTargetId),
         placeholderData: undefined,
         refetchInterval: 10_000,
@@ -75,14 +83,14 @@ export function useLiveGpuCatalog(options: UseLiveGpuCatalogOptions = {}) {
 
     const telemetryRefusal = executionTargetId
         ? remoteQuery.isError || remoteQuery.isRefetchError
-            ? 'Worker GPU telemetry refresh failed. Refresh GPU telemetry before launching Fold-CP.'
+            ? 'Worker GPU telemetry refresh failed. Refresh GPU telemetry before launching.'
             : remoteStale
-                ? 'Worker GPU telemetry is stale or unavailable. Refresh GPU telemetry before launching Fold-CP.'
+                ? 'Worker GPU telemetry is stale or unavailable. Refresh GPU telemetry before launching.'
                 : !remote?.available || remote.target?.id !== executionTargetId || !remote.target.active || remote.target.state !== 'ready'
-                    ? 'Selected worker is not ready for GPU placement. Refresh GPU telemetry before launching Fold-CP.'
+                    ? 'Selected worker is not ready for GPU placement. Refresh GPU telemetry before launching.'
                     : null
         : requireFresh && (isError || isStale || !hasAuthoritativeCatalog)
-            ? 'Local GPU telemetry is stale or unavailable. Refresh GPU telemetry before launching Fold-CP.'
+            ? 'Local GPU telemetry is stale or unavailable. Refresh GPU telemetry before launching.'
             : null;
 
     return {

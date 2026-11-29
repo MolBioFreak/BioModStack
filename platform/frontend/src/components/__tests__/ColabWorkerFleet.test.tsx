@@ -1,0 +1,650 @@
+import { act } from 'react';
+import { createRoot } from 'react-dom/client';
+import { MemoryRouter } from 'react-router-dom';
+import { QueryClient, QueryClientProvider, useQuery } from '@tanstack/react-query';
+import type { AxiosAdapter, InternalAxiosRequestConfig } from 'axios';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+
+import { ColabWorkerFleet } from '../ColabWorkerFleet';
+import { DashboardTelemetry } from '../dashboard/DashboardTelemetry';
+import { ExecutionTargetPicker } from '../ExecutionTargetPicker';
+import { JobQueuePanel } from '../JobQueuePanel';
+import { RemoteGpuTelemetry } from '../RemoteGpuTelemetry';
+import {
+    api,
+    assertLocalOnlySubmission,
+    EXECUTION_TARGET_STORAGE_KEY,
+    fetchExecutionTargets,
+    type ColabAccountUsage,
+    type ExecutionTarget,
+    type RemoteGpuTelemetry as RemoteGpuTelemetryPayload,
+} from '../../lib/api';
+
+const makeResponse = (data: unknown, config: InternalAxiosRequestConfig) => ({
+    data,
+    status: 200,
+    statusText: 'OK',
+    headers: {},
+    config,
+});
+
+const defaultAdapter = api.defaults.adapter;
+
+const colabTarget = (overrides: Partial<ExecutionTarget> = {}): ExecutionTarget => ({
+    id: 'colab:m-s-abc123',
+    provider: 'colab',
+    provider_instance_id: 'm-s-abc123',
+    name: 'Colab A100',
+    state: 'ready',
+    active: true,
+    host: 'proxy.colab.googleusercontent.com',
+    port: 443,
+    username: 'root',
+    remote_root: '/content/biomodstack',
+    host_key_sha256: 'a'.repeat(64),
+    capabilities: {
+        gpu_count: 1,
+        gpu_name: 'A100',
+        accelerator: 'A100',
+        machine_shape: 'hm',
+        notebook_url: 'https://colab.research.google.com/#create=true',
+        scheduling: {
+            partition: {
+                max_vram_mb: 32768,
+                reserved_vram_mb: 2048,
+                max_concurrent_jobs: 1,
+                target_vram_fill: 0.8,
+            },
+        },
+    },
+    pricing: {},
+    last_error: null,
+    last_seen_at: '2026-11-29T00:00:00Z',
+    activated_at: '2026-11-29T00:00:00Z',
+    ...overrides,
+});
+
+const vastTarget = (overrides: Partial<ExecutionTarget> = {}): ExecutionTarget => ({
+    id: 'vast:42',
+    provider: 'vast',
+    provider_instance_id: '42',
+    name: 'Vast 4090',
+    state: 'ready',
+    active: true,
+    host: '203.0.113.10',
+    port: 22,
+    username: 'root',
+    remote_root: '/opt/biomodstack',
+    host_key_sha256: 'b'.repeat(64),
+    capabilities: { gpu_count: 1, gpu_name: 'RTX 4090' },
+    pricing: { hourly_rate: 0.25 },
+    last_error: null,
+    last_seen_at: '2026-11-29T00:00:00Z',
+    activated_at: '2026-11-29T00:00:00Z',
+    ...overrides,
+});
+
+const sampleUsage: ColabAccountUsage = {
+    available: true,
+    credential_configured: true,
+    auth_mode: 'adc',
+    current_balance: 84.5,
+    consumption_rate_hourly: 1.96,
+    assignments_count: 1,
+    message: 'ok',
+};
+
+const flush = (ms = 20) => new Promise((resolve) => setTimeout(resolve, ms));
+
+async function renderAndFlush(root: ReturnType<typeof createRoot>, node: Parameters<ReturnType<typeof createRoot>['render']>[0]): Promise<void> {
+    await act(async () => {
+        root.render(node);
+    });
+    await act(async () => {
+        await flush(30);
+    });
+}
+
+function setInputValue(input: HTMLInputElement, value: string): void {
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+    setter?.call(input, value);
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    input.dispatchEvent(new Event('change', { bubbles: true }));
+}
+
+function setSelectValue(select: HTMLSelectElement, value: string): void {
+    const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value')?.set;
+    setter?.call(select, value);
+    select.dispatchEvent(new Event('change', { bubbles: true }));
+}
+
+function ColabFleetHarness() {
+    const query = useQuery({
+        queryKey: ['execution-targets'],
+        queryFn: fetchExecutionTargets,
+        retry: false,
+    });
+    return <ColabWorkerFleet executionTargetsQuery={query} />;
+}
+
+describe('ColabWorkerFleet', () => {
+    beforeEach(() => {
+        window.sessionStorage.clear();
+        window.localStorage.clear();
+        window.history.replaceState({}, '', '/');
+    });
+
+    afterEach(() => {
+        document.body.replaceChildren();
+        window.sessionStorage.clear();
+        window.localStorage.clear();
+        api.defaults.adapter = defaultAdapter;
+    });
+
+    it('displays CCU balance and hourly burn rate from GET /providers/colab/usage', async () => {
+        const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+        const adapter: AxiosAdapter = async (config) => {
+            if (config.method === 'get' && config.url === '/api/execution-targets/providers/colab/usage') {
+                return makeResponse(sampleUsage, config);
+            }
+            if (config.method === 'get' && config.url === '/api/execution-targets') {
+                return makeResponse([], config);
+            }
+            throw new Error(`Unexpected request: ${config.method} ${config.url}`);
+        };
+        api.defaults.adapter = adapter;
+
+        const container = document.createElement('div');
+        document.body.appendChild(container);
+        const root = createRoot(container);
+        try {
+            await renderAndFlush(root, <QueryClientProvider client={client}><ColabFleetHarness /></QueryClientProvider>);
+            expect(container.textContent).toContain('Google Colab');
+            expect(container.textContent).toContain('84.50 CCU');
+            expect(container.textContent).toContain('1.96 CCU/hr');
+            expect(container.textContent).toContain('No owned Colab runtimes');
+        } finally {
+            await act(async () => root.unmount());
+            client.clear();
+        }
+    });
+
+    it('discovers Colab runtimes, renders accelerator/shape/notebook link, attaches with colab provider, and clears sessionStorage on detach', async () => {
+        const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+        let targets: ExecutionTarget[] = [];
+        const activatePayloads: unknown[] = [];
+        const adapter: AxiosAdapter = async (config) => {
+            if (config.method === 'get' && config.url === '/api/execution-targets/providers/colab/usage') {
+                return makeResponse(sampleUsage, config);
+            }
+            if (config.method === 'get' && config.url === '/api/execution-targets') {
+                return makeResponse(targets, config);
+            }
+            if (config.method === 'post' && config.url === '/api/execution-targets/providers/colab/refresh') {
+                targets = [colabTarget({ active: false, state: 'discovered' })];
+                return makeResponse({
+                    provider: 'colab',
+                    available: true,
+                    credential_configured: true,
+                    message: '1 Colab runtime found',
+                    instances: [],
+                }, config);
+            }
+            if (config.method === 'post' && config.url === '/api/execution-targets/activate') {
+                activatePayloads.push(JSON.parse(String(config.data)));
+                targets = [colabTarget({ active: true, state: 'ready' })];
+                return makeResponse(targets[0], config);
+            }
+            if (config.method === 'post' && config.url === '/api/execution-targets/colab%3Am-s-abc123/deactivate') {
+                targets = [colabTarget({ active: false, state: 'inactive' })];
+                return makeResponse(targets[0], config);
+            }
+            throw new Error(`Unexpected request: ${config.method} ${config.url}`);
+        };
+        api.defaults.adapter = adapter;
+
+        const container = document.createElement('div');
+        document.body.appendChild(container);
+        const root = createRoot(container);
+        try {
+            await renderAndFlush(root, <QueryClientProvider client={client}><ColabFleetHarness /></QueryClientProvider>);
+            const discoverBtn = [...container.querySelectorAll('button')].find((b) => b.textContent?.trim() === 'Discover Colab');
+            expect(discoverBtn).toBeTruthy();
+            await act(async () => {
+                discoverBtn?.click();
+                await flush(40);
+            });
+            expect(container.textContent).toContain('Colab discovery complete: 1 Colab runtime found');
+            expect(container.textContent).toContain('Colab A100');
+            expect(container.textContent).toContain('A100');
+            expect(container.textContent).toContain('hm');
+            expect(container.textContent).toContain('Discovered');
+            const notebookLink = container.querySelector<HTMLAnchorElement>('a[href="https://colab.research.google.com/#create=true"]');
+            expect(notebookLink).not.toBeNull();
+            expect(notebookLink?.target).toBe('_blank');
+
+            const attachBtn = [...container.querySelectorAll('button')].find((b) => b.textContent?.trim() === 'Attach worker');
+            expect(attachBtn).toBeTruthy();
+            await act(async () => {
+                attachBtn?.click();
+                await flush(40);
+            });
+            expect(activatePayloads).toEqual([{ provider: 'colab', provider_instance_id: 'm-s-abc123' }]);
+            expect(container.textContent).toContain('Ready');
+
+            window.sessionStorage.setItem(EXECUTION_TARGET_STORAGE_KEY, 'colab:m-s-abc123');
+            const detachBtn = [...container.querySelectorAll('button')].find((b) => b.textContent?.trim() === 'Detach');
+            expect(detachBtn).toBeTruthy();
+            await act(async () => {
+                detachBtn?.click();
+                await flush(40);
+            });
+            expect(window.sessionStorage.getItem(EXECUTION_TARGET_STORAGE_KEY)).toBeNull();
+        } finally {
+            await act(async () => root.unmount());
+            client.clear();
+        }
+    });
+
+    it('gates Start Colab GPU behind explicit confirmation, enforces L4 high_mem disable, and sends confirm: true', async () => {
+        const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+        const createPosts: unknown[] = [];
+        const adapter: AxiosAdapter = async (config) => {
+            if (config.method === 'get' && config.url === '/api/execution-targets/providers/colab/usage') {
+                return makeResponse(sampleUsage, config);
+            }
+            if (config.method === 'get' && config.url === '/api/execution-targets') {
+                return makeResponse([], config);
+            }
+            if (config.method === 'post' && config.url === '/api/execution-targets/providers/colab/runtimes') {
+                createPosts.push(JSON.parse(String(config.data)));
+                return makeResponse(colabTarget({ name: 'Binder A100' }), config);
+            }
+            throw new Error(`Unexpected request: ${config.method} ${config.url}`);
+        };
+        api.defaults.adapter = adapter;
+
+        const container = document.createElement('div');
+        document.body.appendChild(container);
+        const root = createRoot(container);
+        try {
+            await renderAndFlush(root, <QueryClientProvider client={client}><ColabFleetHarness /></QueryClientProvider>);
+            const toggleBtn = [...container.querySelectorAll('button')].find((b) => b.textContent?.trim() === 'Start Colab GPU');
+            await act(async () => {
+                toggleBtn?.click();
+            });
+
+            const gpuSelect = container.querySelector<HTMLSelectElement>('select[aria-label="Colab GPU"]')!;
+            const highMemCheckbox = container.querySelector<HTMLInputElement>('input[aria-label="High-RAM"]')!;
+            const nameInput = container.querySelector<HTMLInputElement>('input[aria-label="Colab runtime name"]')!;
+            expect([...gpuSelect.options].map((o) => o.value)).toEqual(['T4', 'L4', 'G4', 'A100', 'H100']);
+
+            await act(async () => {
+                highMemCheckbox.click();
+            });
+            expect(highMemCheckbox.checked).toBe(true);
+
+            await act(async () => {
+                setSelectValue(gpuSelect, 'L4');
+            });
+            expect(highMemCheckbox.disabled).toBe(true);
+            expect(highMemCheckbox.checked).toBe(false);
+            expect(container.textContent).toContain('not available on L4');
+
+            await act(async () => {
+                setSelectValue(gpuSelect, 'A100');
+            });
+            expect(highMemCheckbox.disabled).toBe(false);
+            await act(async () => {
+                highMemCheckbox.click();
+                setInputValue(nameInput, 'Binder A100');
+            });
+
+            const reviewBtn = [...container.querySelectorAll('button')].find((b) => b.textContent?.trim() === 'Start runtime');
+            await act(async () => {
+                reviewBtn?.click();
+                await flush();
+            });
+            expect(createPosts).toEqual([]);
+            expect(container.querySelector('[aria-label="Confirm Colab runtime start"]')).not.toBeNull();
+
+            const confirmBtn = [...container.querySelectorAll('button')].find((b) => b.textContent?.trim() === 'Confirm start');
+            await act(async () => {
+                confirmBtn?.click();
+                await flush(40);
+            });
+            expect(createPosts).toEqual([{
+                gpu: 'A100',
+                high_mem: true,
+                name: 'Binder A100',
+                confirm: true,
+            }]);
+            expect(container.textContent).toContain('Colab runtime started: Binder A100');
+        } finally {
+            await act(async () => root.unmount());
+            client.clear();
+        }
+    });
+
+    it('gates Stop runtime behind explicit confirmation and sends confirm: true', async () => {
+        const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+        let targets: ExecutionTarget[] = [colabTarget()];
+        const stopCalls: Array<{ url: string; body: unknown }> = [];
+        const adapter: AxiosAdapter = async (config) => {
+            if (config.method === 'get' && config.url === '/api/execution-targets/providers/colab/usage') {
+                return makeResponse(sampleUsage, config);
+            }
+            if (config.method === 'get' && config.url === '/api/execution-targets') {
+                return makeResponse(targets, config);
+            }
+            if (config.method === 'post' && config.url === '/api/execution-targets/providers/colab/runtimes/m-s-abc123/stop') {
+                stopCalls.push({ url: config.url, body: JSON.parse(String(config.data)) });
+                targets = [];
+                return makeResponse({ stopped: true, endpoint: 'm-s-abc123', target_id: 'colab:m-s-abc123' }, config);
+            }
+            throw new Error(`Unexpected request: ${config.method} ${config.url}`);
+        };
+        api.defaults.adapter = adapter;
+        window.sessionStorage.setItem(EXECUTION_TARGET_STORAGE_KEY, 'colab:m-s-abc123');
+
+        const container = document.createElement('div');
+        document.body.appendChild(container);
+        const root = createRoot(container);
+        try {
+            await renderAndFlush(root, <QueryClientProvider client={client}><ColabFleetHarness /></QueryClientProvider>);
+            const stopBtn = [...container.querySelectorAll('button')].find((b) => b.textContent?.trim() === 'Stop');
+            expect(stopBtn).toBeTruthy();
+            await act(async () => {
+                stopBtn?.click();
+                await flush();
+            });
+            expect(stopCalls).toEqual([]);
+            expect(container.querySelector('[aria-label="Confirm Colab runtime stop"]')).not.toBeNull();
+
+            const confirmStopBtn = [...container.querySelectorAll('button')].find((b) => b.textContent?.trim() === 'Confirm stop');
+            await act(async () => {
+                confirmStopBtn?.click();
+                await flush(40);
+            });
+            expect(stopCalls).toEqual([{
+                url: '/api/execution-targets/providers/colab/runtimes/m-s-abc123/stop',
+                body: { confirm: true },
+            }]);
+            expect(window.sessionStorage.getItem(EXECUTION_TARGET_STORAGE_KEY)).toBeNull();
+            expect(container.textContent).toContain('Colab runtime stopped: m-s-abc123');
+        } finally {
+            await act(async () => root.unmount());
+            client.clear();
+        }
+    });
+
+    it('saves GPU partition settings via PATCH /api/execution-targets/{id}/partition', async () => {
+        const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+        const patchCalls: Array<{ url: string; body: unknown }> = [];
+        const adapter: AxiosAdapter = async (config) => {
+            if (config.method === 'get' && config.url === '/api/execution-targets/providers/colab/usage') {
+                return makeResponse(sampleUsage, config);
+            }
+            if (config.method === 'get' && config.url === '/api/execution-targets') {
+                return makeResponse([colabTarget()], config);
+            }
+            if (config.method === 'patch' && config.url === '/api/execution-targets/colab%3Am-s-abc123/partition') {
+                const body = JSON.parse(String(config.data));
+                patchCalls.push({ url: config.url, body });
+                return makeResponse(colabTarget(), config);
+            }
+            throw new Error(`Unexpected request: ${config.method} ${config.url}`);
+        };
+        api.defaults.adapter = adapter;
+
+        const container = document.createElement('div');
+        document.body.appendChild(container);
+        const root = createRoot(container);
+        try {
+            await renderAndFlush(root, <QueryClientProvider client={client}><ColabFleetHarness /></QueryClientProvider>);
+            expect(container.querySelector('input[aria-label="Max VRAM (MB)"]')).toBeNull();
+
+            const partitionBtn = [...container.querySelectorAll('button')].find((b) => b.textContent?.trim() === 'GPU Partition');
+            await act(async () => {
+                partitionBtn?.click();
+            });
+
+            const maxVram = container.querySelector<HTMLInputElement>('input[aria-label="Max VRAM (MB)"]')!;
+            const reservedVram = container.querySelector<HTMLInputElement>('input[aria-label="Reserved VRAM (MB)"]')!;
+            const maxJobs = container.querySelector<HTMLInputElement>('input[aria-label="Max concurrent jobs"]')!;
+            const targetFill = container.querySelector<HTMLInputElement>('input[aria-label="Target VRAM fill"]')!;
+            expect(maxVram.value).toBe('32768');
+            expect(reservedVram.value).toBe('2048');
+            expect(maxJobs.value).toBe('1');
+            expect(targetFill.value).toBe('0.8');
+
+            await act(async () => {
+                setInputValue(maxVram, '24576');
+                setInputValue(reservedVram, '4096');
+                setInputValue(maxJobs, '2');
+                setInputValue(targetFill, '0.85');
+            });
+
+            const saveBtn = [...container.querySelectorAll('button')].find((b) => b.textContent?.trim() === 'Save partition')!;
+            await act(async () => {
+                saveBtn.click();
+                await flush(40);
+            });
+            expect(patchCalls).toEqual([{
+                url: '/api/execution-targets/colab%3Am-s-abc123/partition',
+                body: {
+                    max_vram_mb: 24576,
+                    reserved_vram_mb: 4096,
+                    max_concurrent_jobs: 2,
+                    target_vram_fill: 0.85,
+                },
+            }]);
+            expect(container.textContent).toContain('Partition saved');
+        } finally {
+            await act(async () => root.unmount());
+            client.clear();
+        }
+    });
+});
+
+describe('Provider-aware labels across remote surfaces', () => {
+    beforeEach(() => {
+        window.sessionStorage.clear();
+        window.localStorage.clear();
+        window.history.replaceState({}, '', '/');
+    });
+
+    afterEach(() => {
+        document.body.replaceChildren();
+        window.sessionStorage.clear();
+        window.localStorage.clear();
+        api.defaults.adapter = defaultAdapter;
+    });
+
+    it('formats Colab and Vast labels in ExecutionTargetPicker', async () => {
+        const client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } });
+        client.setQueryData(['execution-targets'], { data: [colabTarget(), vastTarget()] });
+
+        const container = document.createElement('div');
+        document.body.appendChild(container);
+        const root = createRoot(container);
+        try {
+            await act(async () => {
+                root.render(<QueryClientProvider client={client}><ExecutionTargetPicker /></QueryClientProvider>);
+                await flush();
+            });
+            const labels = [...container.querySelectorAll('button')].map((b) => b.textContent?.trim());
+            expect(labels).toContain('Local');
+            expect(labels).toContain('Colab · Colab A100');
+            expect(labels).toContain('Vast · Vast 4090');
+        } finally {
+            await act(async () => root.unmount());
+            client.clear();
+        }
+    });
+
+    it('renders provider-aware heading, loading, and empty strings in RemoteGpuTelemetry', async () => {
+        const client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } });
+        const pendingTelemetry: RemoteGpuTelemetryPayload = {
+            source: 'active_vast',
+            provider: 'colab',
+            available: true,
+            target: colabTarget(),
+            observed_at: '2026-11-29T00:05:00Z',
+            gpus: [{
+                id: 'colab:m-s-abc123:gpu:0',
+                execution_target_id: 'colab:m-s-abc123',
+                index: 0,
+                uuid: 'GPU-colab',
+                name: 'NVIDIA A100-SXM4-40GB',
+                utilization: 42,
+                memory_used_mb: 8192,
+                memory_total_mb: 40960,
+                temperature: 54,
+                power_draw_w: 180,
+                controls: { fan: false, power: false },
+            }],
+            history: [],
+        };
+        client.setQueryData(['active-remote-gpu-telemetry', 'colab:m-s-abc123'], { data: pendingTelemetry });
+        client.setQueryData(['active-remote-gpu-telemetry', 'none'], {
+            data: { source: 'active_vast', available: false, target: null, gpus: [] },
+        });
+
+        const container = document.createElement('div');
+        document.body.appendChild(container);
+        const root = createRoot(container);
+        try {
+            await act(async () => {
+                root.render(
+                    <QueryClientProvider client={client}>
+                        <RemoteGpuTelemetry executionTargetId="colab:m-s-abc123" />
+                    </QueryClientProvider>,
+                );
+                await flush();
+            });
+            expect(container.textContent).toContain('Colab instance m-s-abc123');
+            expect(container.textContent).not.toContain('Vast instance');
+
+            await act(async () => {
+                root.render(
+                    <QueryClientProvider client={client}>
+                        <RemoteGpuTelemetry executionTargetId="none" />
+                    </QueryClientProvider>,
+                );
+                await flush();
+            });
+            expect(container.textContent).toContain('No active ready remote worker is available');
+
+            api.defaults.adapter = () => new Promise(() => {});
+            await act(async () => {
+                root.render(
+                    <QueryClientProvider client={client}>
+                        <RemoteGpuTelemetry executionTargetId="colab:loading-ep" />
+                    </QueryClientProvider>,
+                );
+            });
+            expect(container.textContent).toContain('Reading the active Colab worker');
+        } finally {
+            await act(async () => root.unmount());
+            client.clear();
+        }
+    });
+
+    it('renders Colab, Vast, and fallback Remote provider labels in JobQueuePanel', async () => {
+        const client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } });
+        client.setQueryData(['execution-targets'], { data: [colabTarget(), vastTarget()] });
+        client.setQueryData(['system'], { data: { gpus: [] } });
+        client.setQueryData(['cancelledJobs'], { data: [] });
+        client.setQueryData(['queue'], {
+            data: [
+                {
+                    id: 'job-colab', name: 'Colab job', model_id: 'boltz2', mode: 'predict',
+                    queue_status: 'running', paused: false, priority: 0, vram_estimate_mb: 16000,
+                    live_vram_mb: null, assigned_gpu: null, pinned_gpu: null, display_gpu_ids: null,
+                    execution_target_id: 'colab:m-s-abc123', remote_state: 'running',
+                    sequence_length: null, batch_id: null, batch_name: null, retry_count: 0, max_retries: 0,
+                    created_at: '2026-11-29T00:00:00Z', started_at: '2026-11-29T00:01:00Z',
+                    current_stage: null, stage_progress: null, scheduler_required_mb: null,
+                    scheduler_candidate_gpus: null, scheduler_ready: null, scheduler_blockers: null,
+                },
+                {
+                    id: 'job-unknown', name: 'Generic remote job', model_id: 'boltz2', mode: 'predict',
+                    queue_status: 'queued', paused: false, priority: 0, vram_estimate_mb: 16000,
+                    live_vram_mb: null, assigned_gpu: null, pinned_gpu: null, display_gpu_ids: null,
+                    execution_target_id: 'custom-worker-1', remote_state: 'waiting_remote_gpu',
+                    sequence_length: null, batch_id: null, batch_name: null, retry_count: 0, max_retries: 0,
+                    created_at: '2026-11-29T00:00:00Z', started_at: null,
+                    current_stage: null, stage_progress: null, scheduler_required_mb: null,
+                    scheduler_candidate_gpus: null, scheduler_ready: null, scheduler_blockers: null,
+                },
+            ],
+        });
+
+        const container = document.createElement('div');
+        document.body.appendChild(container);
+        const root = createRoot(container);
+        try {
+            await act(async () => {
+                root.render(
+                    <MemoryRouter>
+                        <QueryClientProvider client={client}>
+                            <JobQueuePanel />
+                        </QueryClientProvider>
+                    </MemoryRouter>,
+                );
+                await flush();
+            });
+            expect(container.textContent).toContain('Colab · running');
+            expect(container.textContent).toContain('Remote · waiting_remote_gpu');
+        } finally {
+            await act(async () => root.unmount());
+            client.clear();
+        }
+    });
+
+    it('mounts ColabWorkerFleet and shows Colab tab label in DashboardTelemetry', async () => {
+        const client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } });
+        client.setQueryData(['execution-targets'], { data: [colabTarget()] });
+        client.setQueryData(['colab-usage'], { data: sampleUsage });
+        api.defaults.adapter = async (config) => {
+            if (config.url === '/api/gpu/status') {
+                return makeResponse({
+                    gpus: [], gpu_error: null,
+                    cpu: { name: 'CPU', cores_physical: 4, cores_logical: 8, utilization: 0, per_core_utilization: [], frequency_current_mhz: 2000, frequency_max_mhz: 3000, temperature: null, power_watts: null },
+                    ram: { total_gb: 32, used_gb: 8, available_gb: 24, utilization: 25, swap_total_gb: 0, swap_used_gb: 0, swap_percent: 0 },
+                    timestamp: '2026-11-29T00:00:00Z', cpu_history: [], ram_history: [],
+                }, config);
+            }
+            if (config.url === '/api/telemetry/chart-history') {
+                return makeResponse({ generated_at_ms: Date.now(), next_cursor_ms: null, points: [] }, config);
+            }
+            return makeResponse({}, config);
+        };
+
+        const container = document.createElement('div');
+        document.body.appendChild(container);
+        const root = createRoot(container);
+        try {
+            await act(async () => {
+                root.render(<QueryClientProvider client={client}><DashboardTelemetry /></QueryClientProvider>);
+                await flush();
+            });
+            const tabs = [...container.querySelectorAll<HTMLButtonElement>('[role="tab"]')].map((b) => b.textContent?.trim());
+            expect(tabs).toEqual(['Local', 'Colab · Colab A100', 'Combined']);
+            expect(container.querySelector('[data-bms-colab-worker-fleet="true"]')).not.toBeNull();
+            expect(container.textContent).toContain('84.50 CCU');
+        } finally {
+            await act(async () => root.unmount());
+            client.clear();
+        }
+    });
+
+    it('assertLocalOnlySubmission reports remote placement instead of Vast placement', () => {
+        window.history.replaceState({}, '', '/submit');
+        window.sessionStorage.setItem(EXECUTION_TARGET_STORAGE_KEY, 'colab:m-s-abc123');
+        expect(() => assertLocalOnlySubmission('Boltz API')).toThrow(
+            'Boltz API does not support remote placement. Choose Local before submission.',
+        );
+    });
+});

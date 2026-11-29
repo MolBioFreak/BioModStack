@@ -536,8 +536,74 @@ def _clone(source, destination, manifest, *, shared_files=None):
             os.chmod(destination if rel == "." else destination / rel, row["mode"], follow_symlinks=False)
 
 
+_SIF_HEADER_STRUCT = '<32s10s3s3s16sqqqqqqqq'
+_SIF_HEADER_SIZE = 128
+_SIF_MAGIC = b'SIF_MAGIC\x00'
+_SIF_DESCRIPTOR_STRUCT = '<i?IIIqqqqqqq128s384s'
+_SIF_DESCRIPTOR_SIZE = 585
+_SIF_PARTITION_EXTRA_STRUCT = '<ii3s'
+_SIF_DATA_PARTITION = 0x4004
+_SIF_FS_SQUASH = 1
+_SIF_PART_PRIM_SYS = 2
+_SIF_ARCH_AMD64 = b'02\x00'
+_SQUASHFS_MAGIC_LE = b'hsqs'
+
+
+def _parse_sif_partition_offset_fd(fd):
+    """Parse Sylabs SIF v1/v2 header directly via pread (no apptainer binary needed).
+
+    Returns the decimal byte offset string for the unique amd64 Squashfs primary
+    system partition when ``fd`` starts with ``SIF_MAGIC``, or ``None`` if ``fd``
+    is not a binary SIF file (allowing explicit test/legacy readers to handle
+    synthetic fixtures). Raises ``ValueError`` for malformed/ambiguous real SIFs.
+    """
+    import struct
+
+    try:
+        header = os.pread(fd, _SIF_HEADER_SIZE, 0)
+    except OSError:
+        return None
+    if len(header) < _SIF_HEADER_SIZE or header[32:42] != _SIF_MAGIC:
+        return None
+    _, magic, _, _, _, _, _, _, dtotal, descroff, descrlen, _, _ = struct.unpack(
+        _SIF_HEADER_STRUCT, header
+    )
+    if (
+        magic != _SIF_MAGIC
+        or dtotal <= 0
+        or dtotal > 4096
+        or descroff < _SIF_HEADER_SIZE
+        or descrlen != dtotal * _SIF_DESCRIPTOR_SIZE
+    ):
+        raise ValueError('invalid SIF descriptor table header')
+    table = os.pread(fd, descrlen, descroff)
+    if len(table) != descrlen:
+        raise ValueError('truncated SIF descriptor table')
+    offsets = []
+    for index in range(dtotal):
+        dt, used, _, _, _, fileoff, filelen, _, _, _, _, _, _, extra = struct.unpack_from(
+            _SIF_DESCRIPTOR_STRUCT, table, index * _SIF_DESCRIPTOR_SIZE
+        )
+        if not used or dt != _SIF_DATA_PARTITION:
+            continue
+        fstype, parttype, arch = struct.unpack_from(_SIF_PARTITION_EXTRA_STRUCT, extra, 0)
+        if fstype == _SIF_FS_SQUASH and parttype == _SIF_PART_PRIM_SYS and arch == _SIF_ARCH_AMD64:
+            if fileoff <= 0 or filelen <= 0:
+                raise ValueError('invalid SIF system partition offset')
+            offsets.append(fileoff)
+    if len(offsets) != 1:
+        raise ValueError('image has no unique x86_64 Squashfs system partition')
+    offset = offsets[0]
+    if os.pread(fd, 4, offset) != _SQUASHFS_MAGIC_LE:
+        raise ValueError('SIF system partition does not start with Squashfs superblock')
+    return str(offset)
+
+
 def sif_partition_offset(fd, read=None):
     """Shared SIF metadata reader for preparation, execution and inspection."""
+    parsed = _parse_sif_partition_offset_fd(fd)
+    if parsed is not None:
+        return parsed
     import subprocess
     command = ['apptainer', 'sif', 'list', f'/proc/self/fd/{fd}']
     listing = (read(command) if read is not None else

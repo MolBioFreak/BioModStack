@@ -105,7 +105,7 @@ class RuntimeDependencyRef(BaseModel):
     kind: str = Field(pattern=r"^(image|weights|runtime_data)$")
     # Nested managed members are resolved by the existing contained-root owner.
     # Reject empty/dot/traversal segments rather than normalizing their spelling.
-    relative_path: str = Field(pattern=r"^[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*$")
+    relative_path: str = Field(pattern=r"^[A-Za-z0-9_@.-]+(?:/[A-Za-z0-9_@.-]+)*$")
 
     @field_validator('relative_path')
     @classmethod
@@ -206,13 +206,15 @@ def _denovo_runtime_dependencies() -> tuple[RuntimeDependencyRef, ...]:
     from native_components import LABEL_ASSETS
 
     refs = []
-    for label in ('Foundry', 'DISCO', 'LaProteina'):
+    for label in ('Foundry', 'DISCO', 'LaProteina', 'RFD4Proteina'):
         image, _, weights, _ = LABEL_ASSETS[label]
         refs.append(RuntimeDependencyRef(kind='image', relative_path=image))
         if weights:
             refs.append(RuntimeDependencyRef(kind='weights', relative_path=weights))
-    # Family preload retains the complete managed DISCO tree.
+    # Family preload retains the complete managed DISCO, RFD4, and Complexa trees.
     refs.append(RuntimeDependencyRef(kind='weights', relative_path='disco'))
+    refs.append(RuntimeDependencyRef(kind='weights', relative_path='rfd4-proteina'))
+    refs.extend(model_runtime_dependencies('complexa'))
     for peer in ('fampnn', 'proteinmpnn', 'esmfold2'):
         refs.extend(model_runtime_dependencies(peer))
     refs.extend(model_image_dependencies('caliby_experimental'))
@@ -223,6 +225,16 @@ def _denovo_runtime_dependencies() -> tuple[RuntimeDependencyRef, ...]:
         refs.extend(RuntimeDependencyRef(kind=dep.kind, relative_path=dep.relative_path)
                     for dep in dependencies)
     return tuple(dict.fromkeys(refs))
+
+
+WORKFLOW_PACK_IDS = (
+    "structure_prediction",
+    "antibody_denovo",
+    "de_novo_design",
+    "nanopore",
+    "conformational_mapping",
+    "molecular_dynamics",
+)
 
 
 def workflow_pack_weight_groups(workflow_id: str) -> dict[str, tuple[str, ...]]:
@@ -238,6 +250,9 @@ def workflow_pack_weight_groups(workflow_id: str) -> dict[str, tuple[str, ...]]:
         groups = {'generators': tuple(ref.relative_path for ref in _denovo_runtime_dependencies()
                                       if ref.kind == 'weights'),
                   'rfd4_proteina': ('rfd4-proteina',),
+                  'disco': ('disco',),
+                  'laproteina': tuple(ref.relative_path for ref in
+                                      native_checkpoint_dependencies('RunLaProteina', {})[0]),
                   'complexa': tuple(ref.relative_path for ref in model_runtime_dependencies('complexa')
                                     if ref.kind == 'weights')}
         for model_id in ('boltz2', 'esmfold2', 'caliby_experimental'):
@@ -257,6 +272,7 @@ def workflow_pack_weight_groups(workflow_id: str) -> dict[str, tuple[str, ...]]:
             'boltzgen': tuple(dep.relative_path for dep in boltzgen),
             'caliby_binder': tuple(dep.relative_path for dep in
                 native_checkpoint_dependencies('RunCalibyBinder', {})[0]),
+            'antifold': ('antifold',),
             'boltz2': ('boltz',),
             'esmfold2': ('esmfold2',),
         }
@@ -265,6 +281,18 @@ def workflow_pack_weight_groups(workflow_id: str) -> dict[str, tuple[str, ...]]:
         groups['protenix'] = tuple(dep.relative_path for dep in
             native_checkpoint_dependencies('ProtenixPredict', {})[0])
         return groups
+    if workflow_id == 'nanopore':
+        from native_components import ngs_dorado_model_dependencies
+
+        dorado = tuple(dep.relative_path for dep in ngs_dorado_model_dependencies({}, 'ont_basecall_dna') if dep.relative_path)
+        return {'dorado': dorado} if dorado else {}
+    if workflow_id == 'conformational_mapping':
+        return {
+            'openfold3': ('openfold3/of3-p2-155k.pt',),
+            'protenix': tuple(dep.relative_path for dep in native_checkpoint_dependencies('ProtenixPredict', {})[0]),
+        }
+    if workflow_id == 'molecular_dynamics':
+        return {}
     if workflow_id != 'structure_prediction':
         raise ValueError('Workflow pack binding is not available')
     boltz, _ = native_checkpoint_dependencies('RunBoltz', {})
@@ -292,15 +320,18 @@ def workflow_pack_weight_owners(workflow_id: str) -> dict[str, str]:
     not acquisition owners). Use the native leaf groups, including optional
     Protenix members, without changing the pack's dependency selection.
     """
-    if workflow_id == 'de_novo_design':
-        # This pack includes a heterogeneous generator union, not model-ID groups.
-        # Preserve its existing declared-layout acquisition-owner resolution.
+    if workflow_id in {'de_novo_design', 'nanopore', 'conformational_mapping', 'molecular_dynamics'}:
+        # Heterogeneous/domain packs preserve declared-layout acquisition-owner resolution.
         return {}
     groups = workflow_pack_weight_groups(workflow_id)
-    owners = ({group: group for group in groups} if workflow_id == 'antibody_denovo' else {
-        'boltz': 'boltz2', 'esmfold2_fast': 'esmfold2',
-        'protenix_anchored': 'protenix',
-    })
+    owners = (
+        {group: ('ppiflow' if group.startswith('ppiflow_') else group) for group in groups}
+        if workflow_id == 'antibody_denovo'
+        else {
+            'boltz': 'boltz2', 'esmfold2_fast': 'esmfold2',
+            'protenix_anchored': 'protenix',
+        }
+    )
     return {member: owner for group, owner in owners.items()
             for member in groups[group]}
 
@@ -416,7 +447,7 @@ def workflow_pack_dependencies(workflow_id: str, component_ids=None):
         # All other labels are the native nextflow.config process bindings.
         images = {bindcraft2.container}
         images.update(LABEL_ASSETS[label][0] for label in (
-            'BoltzGen', 'PPIFlow', 'MPNN', 'FAMPNN', 'Caliby',
+            'BoltzGen', 'PPIFlow', 'MPNN', 'FAMPNN', 'Caliby', 'Antiberty',
             'pyrosetta_tools', 'Foundry', 'MolecularDynamicsPreparation',
             'MolecularDynamicsGromacs', 'MolecularDynamicsAnalysis'))
         images.update(ref.relative_path for model_id in ('protenix', 'boltz2', 'esmfold2')
@@ -424,9 +455,31 @@ def workflow_pack_dependencies(workflow_id: str, component_ids=None):
         images.update(ref.relative_path for ref in model_runtime_dependencies('frustrampnn', internal=True)
                       if ref.kind == 'image')
         refs = [RuntimeDependencyRef(kind='image', relative_path=path) for path in sorted(images)]
+        refs.append(RuntimeDependencyRef(kind='runtime_data',
+            relative_path='md-preparation/env-v1-explicit.txt'))
         refs.extend(RuntimeDependencyRef(kind='weights', relative_path=member)
                     for members in groups.values() for member in members)
         return tuple(dict.fromkeys(refs))
+    if workflow_id == 'nanopore':
+        from native_components import LABEL_ASSETS
+
+        refs = [RuntimeDependencyRef(kind='image', relative_path=LABEL_ASSETS['dorado_gpu'][0])]
+        refs.extend(RuntimeDependencyRef(kind='weights', relative_path=member)
+                    for members in groups.values() for member in members)
+        return tuple(dict.fromkeys(refs))
+    if workflow_id == 'conformational_mapping':
+        from native_components import LABEL_ASSETS
+
+        refs = [
+            RuntimeDependencyRef(kind='image', relative_path=LABEL_ASSETS['ConforNetsCanonical'][0]),
+            RuntimeDependencyRef(kind='image', relative_path=LABEL_ASSETS['Protenix'][0]),
+            *(ref for ref in model_runtime_dependencies('frustrampnn', internal=True) if ref.kind == 'image'),
+        ]
+        refs.extend(RuntimeDependencyRef(kind='weights', relative_path=member)
+                    for members in groups.values() for member in members)
+        return tuple(dict.fromkeys(refs))
+    if workflow_id == 'molecular_dynamics':
+        return _denovo_component_dependencies('molecular_dynamics')
     return workflow_pack_dependencies(workflow_id, [item['model_id']
         for item in workflow_pack_components(workflow_id)])
 

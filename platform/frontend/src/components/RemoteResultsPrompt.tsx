@@ -5,6 +5,8 @@ import { remotePullError, remoteResultQueryKeys, remoteResultsState, type Remote
 
 const resultQueryKeys = (jobId: string) => [
     ...remoteResultQueryKeys(jobId),
+    ['native-generation-results', jobId],
+    ['conformational-mapping'],
     ...['md-run', 'md-summary', 'md-artifacts', 'md-analysis', 'md-trajectory-frame-map'].map(family => [family, jobId]),
 ];
 
@@ -15,7 +17,12 @@ export function RemoteResultsPrompt({ job }: { job: RemoteResultsJob }) {
     const activePulls = useIsMutating({ mutationKey });
     const state = remoteResultsState(job);
     const wasAwaitingResults = useRef(false);
+    const trackedJobId = useRef(job.id);
     useEffect(() => {
+        if (trackedJobId.current !== job.id) {
+            trackedJobId.current = job.id;
+            wasAwaitingResults.current = false;
+        }
         if (state) wasAwaitingResults.current = true;
         if (wasAwaitingResults.current && job.status === 'completed') {
             wasAwaitingResults.current = false;

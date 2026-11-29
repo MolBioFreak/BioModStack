@@ -134,13 +134,15 @@ def _connect_socket(address, timeout, source_address=None):
     raise TransferError("hf_transport_failed")
 
 
-def _fetch_range(url, expiry, start, end, size, deadline):
+def _fetch_range(url, expiry, start, end, size, deadline, *, cancel_event=None):
     """One direct TLS connection; http.client does not follow redirects/proxies."""
     connection = None
     response = None
     watchdog = None
     expired_deadline = threading.Event()
     try:
+        if cancel_event is not None and cancel_event.is_set():
+            raise TransferError("hf_transport_failed")
         deadline = min(deadline, time.monotonic() + RANGE_TIMEOUT,
                        time.monotonic() + max(0, expiry - time.time()))
         _check_deadline(expiry, deadline)
@@ -151,6 +153,8 @@ def _fetch_range(url, expiry, start, end, size, deadline):
         connection._create_connection = _connect_socket
         connection.connect()
         _check_deadline(expiry, deadline)
+        if cancel_event is not None and cancel_event.is_set():
+            raise TransferError("hf_transport_failed")
         transport = connection.sock
         def interrupt():
             expired_deadline.set()
@@ -167,6 +171,9 @@ def _fetch_range(url, expiry, start, end, size, deadline):
         response = connection.getresponse()
         _check_deadline(expiry, deadline)
         if response.status in (401, 403):
+            # Clock skew near signed URL expiry manifests as 403 before local expiry.
+            if response.status == 403 and expiry - time.time() <= 120:
+                raise SourceExpired()
             raise TransferError("hf_authorization_failed")
         if response.status != 206:
             raise TransferError("hf_range_response_invalid")
@@ -186,6 +193,8 @@ def _fetch_range(url, expiry, start, end, size, deadline):
         result = bytearray()
         while len(result) < length:
             _check_deadline(expiry, deadline)
+            if cancel_event is not None and cancel_event.is_set():
+                raise TransferError("hf_transport_failed")
             # read1 returns after one underlying read, preventing slow trickles
             # from resetting a whole-range deadline indefinitely.
             if connection.sock is not None:
@@ -245,6 +254,7 @@ def download(fd, item, source):
     # A rolling window bounds queued and retained data to 8 x 8MiB. Refill
     # after each contiguous write, not after the slowest range in a batch.
     # Keep results in order so failed later ranges never create sparse holes.
+    cancel_event = threading.Event()
     with ThreadPoolExecutor(max_workers=PARALLEL_RANGES) as executor:
         futures = deque()
         next_start = done
@@ -255,7 +265,8 @@ def download(fd, item, source):
                     _check_deadline(expiry, deadline)
                     end = min(size, next_start + RANGE_BYTES) - 1
                     futures.append(executor.submit(
-                        _fetch_range, url, expiry, next_start, end, size, deadline))
+                        _fetch_range, url, expiry, next_start, end, size, deadline,
+                        cancel_event=cancel_event))
                     next_start = end + 1
                 try:
                     data = futures[0].result(timeout=max(0.001, deadline - time.monotonic()))
@@ -276,6 +287,7 @@ def download(fd, item, source):
                 futures.popleft()
                 del data, view
         finally:
+            cancel_event.set()
             for future in futures:
                 future.cancel()
     if done != size or digest.hexdigest() != item["sha256"]:
