@@ -2,11 +2,13 @@
 from __future__ import annotations
 
 import asyncio
+import fcntl
 import logging
 import hashlib
 import json
+import os
 import uuid
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Literal, cast, overload
 
@@ -15,14 +17,22 @@ from types import SimpleNamespace
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from database import ExecutionTarget, Job
+from services.gpu_orchestrator import extract_partition_policy
 
+from . import colab as colab_client
 from .contracts import (
+    ColabAccountUsage,
+    ColabCreateRuntimeRequest,
+    ColabStopRuntimeRequest,
     DiscoveredExecutionTarget,
     ExecutionTargetActivateRequest,
     ExecutionTargetInventoryResponse,
     ExecutionTargetResponse, ExecutionTargetDetails, ArtifactInventoryStatus,
     CachedArtifactPage, PreloadArtifactPage, PreloadStatus,
+    ProviderName,
+    TargetPartitionPatchRequest,
 )
+from .providers import get_provider
 from .transport import (
     BOOTSTRAP_ERRORS,
     RemoteConnection,
@@ -43,7 +53,107 @@ from .claims import has_target_claims, shared_claim_clause, target_idle_clause
 RUNNING_PROVIDER_STATES = frozenset({"running", "ready"})
 INVENTORY_MAX_AGE_SECONDS = 120
 _empty_inventory_checked_at: datetime | None = None
+_colab_empty_inventory_checked_at: datetime | None = None
 _inventory_refresh_lock = asyncio.Lock()
+_colab_inventory_refresh_lock = asyncio.Lock()
+_COLAB_NON_SECRET_KEYS = ("accelerator", "machine_shape", "notebook_url")
+
+
+def _inventory_state_path() -> Path:
+    from paths import get_data_root
+    return get_data_root() / "remote_inventory_state.json"
+
+
+def _parse_naive_utc(value: Any) -> datetime | None:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is not None:
+        return parsed.astimezone(timezone.utc).replace(tzinfo=None)
+    return parsed
+
+
+def _write_empty_inventory_checked_at(provider: str, checked_at: datetime | None) -> None:
+    try:
+        path = _inventory_state_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        lock_path = path.with_name(f".{path.name}.lock")
+        lock_fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX)
+            payload: dict[str, Any] = {}
+            if path.is_file():
+                try:
+                    loaded = json.loads(path.read_text(encoding="utf-8"))
+                    if isinstance(loaded, dict):
+                        payload = loaded
+                except (OSError, ValueError):
+                    payload = {}
+            providers_state = dict(payload.get("providers") or {})
+            if checked_at is None:
+                providers_state.pop(provider, None)
+            else:
+                providers_state[provider] = {"empty_checked_at": checked_at.isoformat()}
+            serialized = json.dumps(
+                {"version": 1, "providers": providers_state},
+                sort_keys=True,
+                separators=(",", ":"),
+            )
+            tmp = path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
+            tmp.write_text(serialized, encoding="utf-8")
+            tmp.replace(path)
+        finally:
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            finally:
+                os.close(lock_fd)
+    except OSError:
+        pass
+
+
+def _read_persisted_empty_inventory_checked_at() -> datetime | None:
+    try:
+        path = _inventory_state_path()
+        if not path.is_file():
+            return None
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    candidates: list[datetime] = []
+    providers_state = payload.get("providers")
+    if isinstance(providers_state, dict):
+        for entry in providers_state.values():
+            if isinstance(entry, dict):
+                parsed = _parse_naive_utc(entry.get("empty_checked_at"))
+                if parsed is not None:
+                    candidates.append(parsed)
+    top_level = _parse_naive_utc(payload.get("empty_checked_at"))
+    if top_level is not None:
+        candidates.append(top_level)
+    return max(candidates) if candidates else None
+
+
+def _has_fresh_empty_inventory() -> bool:
+    now = datetime.utcnow()
+    candidates = [
+        ts
+        for ts in (
+            _empty_inventory_checked_at,
+            _colab_empty_inventory_checked_at,
+            _read_persisted_empty_inventory_checked_at(),
+        )
+        if ts is not None
+    ]
+    for checked_at in candidates:
+        age = (now - checked_at).total_seconds()
+        if 0 <= age <= INVENTORY_MAX_AGE_SECONDS:
+            return True
+    return False
 
 
 def inventory_fresh(target: ExecutionTarget) -> bool:
@@ -91,6 +201,50 @@ async def run_vast_inventory_refresh(session_factory, stop: asyncio.Event, *, wa
                 await refresh_vast_targets(session)
         except Exception:
             logging.getLogger(__name__).warning("Vast inventory refresh unavailable")
+        if wait is not None:
+            await wait(60)
+        else:
+            try:
+                await asyncio.wait_for(stop.wait(), timeout=60)
+            except asyncio.TimeoutError:
+                pass
+
+
+async def invalidate_colab_inventory(session: AsyncSession) -> None:
+    """Invalidate current Colab inventory knowledge without clobbering other metadata keys."""
+    global _colab_empty_inventory_checked_at
+    metadata = ExecutionTarget.provider_metadata
+    pending = (await session.scalars(select(ExecutionTarget.id).where(
+        ExecutionTarget.provider == "colab",
+        func.coalesce(func.json_extract(metadata, "$.inventory.status"), "") != "unknown",
+    ))).all()
+    unknown_patch = json.dumps({"status": "unknown"}, separators=(",", ":"))
+    for identifier in pending:
+        await session.execute(update(ExecutionTarget).where(ExecutionTarget.id == identifier).values(
+            provider_metadata=func.json_set(
+                func.coalesce(metadata, "{}"),
+                "$.inventory",
+                func.json_patch(
+                    func.coalesce(func.json_extract(metadata, "$.inventory"), "{}"),
+                    unknown_patch,
+                ),
+            ),
+        ).execution_options(synchronize_session=False))
+        await session.commit()
+    _colab_empty_inventory_checked_at = None
+    _write_empty_inventory_checked_at("colab", None)
+
+
+async def run_colab_inventory_refresh(session_factory, stop: asyncio.Event, *, wait=None) -> None:
+    """Worker-owned Colab inventory refresh; no provider mutations and no GET side effects."""
+    async with session_factory() as session:
+        await invalidate_colab_inventory(session)
+    while not stop.is_set():
+        try:
+            async with session_factory() as session:
+                await refresh_colab_targets(session)
+        except Exception:
+            logging.getLogger(__name__).warning("Colab inventory refresh unavailable")
         if wait is not None:
             await wait(60)
         else:
@@ -190,7 +344,7 @@ def _target_response(target: Any, *, details: bool = False) -> ExecutionTargetRe
         job_progress=job_progress,
         progress=job_progress[0] if job_progress else None,
         id=str(target.id),
-        provider="vast",
+        provider=cast(ProviderName, str(target.provider)),
         provider_instance_id=str(target.provider_instance_id),
         name=target.name,
         state=cast(
@@ -203,12 +357,26 @@ def _target_response(target: Any, *, details: bool = False) -> ExecutionTargetRe
         username=target.username,
         remote_root=str(target.remote_root),
         host_key_sha256=target.host_key_sha256,
-        capabilities={**(dict(target.capabilities or {}) if details else compact_capabilities(target.capabilities)), "scheduling": {
-            "policy": "vram_packing", "active_job_ids": active_job_ids,
-            "new_work_ready": target_eligible(target),
-            "inventory_fresh": inventory_fresh(target),
-            "leased_job_id": target.leased_job_id,
-        }},
+        capabilities={
+            **(dict(target.capabilities or {}) if details else compact_capabilities(target.capabilities)),
+            **(
+                {
+                    key: colab_meta[key]
+                    for key in _COLAB_NON_SECRET_KEYS
+                    if colab_meta.get(key) is not None
+                }
+                if isinstance((colab_meta := metadata.get("colab")), dict)
+                else {}
+            ),
+            "scheduling": {
+                "policy": "vram_packing",
+                "active_job_ids": active_job_ids,
+                "new_work_ready": target_eligible(target),
+                "inventory_fresh": inventory_fresh(target),
+                "leased_job_id": target.leased_job_id,
+                "partition": extract_partition_policy(metadata),
+            },
+        },
         pricing=dict(target.pricing or {}),
         last_error=target.last_error,
         last_seen_at=target.last_seen_at,
@@ -223,6 +391,7 @@ def _target_response(target: Any, *, details: bool = False) -> ExecutionTargetRe
 STATUS_CAPABILITY_KEYS = (
     "gpu_name", "gpu_count", "gpu_vram_mb", "provider_verified",
     "runner_sha256", "nextflow_launcher_sha256", "container_backend", "critical_runtime_binding",
+    "accelerator", "machine_shape", "notebook_url",
 )
 STATUS_READINESS_KEYS = (
     "architecture", "free_bytes", "gpus", "cuda_container_verified", "container_qualification",
@@ -325,8 +494,8 @@ def status_query(*, include_observations=True):
     columns.append(_shared_job_ids_query().label("active_job_ids"))
     columns.extend((capabilities.label("status_capabilities"), readiness.label("status_readiness"),
                     runtime.label("status_runtime"),
-                    _json_object(metadata, ("inventory", "setup", "attachment", "progress", "job_progress")
-                                 if include_observations else ("inventory", "setup", "attachment")).label("status_metadata")))
+                    _json_object(metadata, ("inventory", "setup", "attachment", "partition", "colab", "progress", "job_progress")
+                                 if include_observations else ("inventory", "setup", "attachment", "partition", "colab")).label("status_metadata")))
     if include_observations:
         columns.extend((preload.label("status_preload"), inventory.label("status_inventory"), summary.label("status_summary"),
             func.coalesce(func.json_extract(metadata, "$.preload_cached_artifact_count"),
@@ -438,11 +607,24 @@ def _pricing(instance: DiscoveredExecutionTarget) -> dict[str, Any]:
 
 
 def _capabilities(instance: DiscoveredExecutionTarget) -> dict[str, Any]:
-    return {
+    caps: dict[str, Any] = {
         "gpu_name": instance.gpu_name,
         "gpu_count": instance.gpu_count,
         "gpu_vram_mb": instance.gpu_vram_mb,
         "provider_verified": instance.verified,
+    }
+    for key in _COLAB_NON_SECRET_KEYS:
+        value = getattr(instance, key, None)
+        if value is not None:
+            caps[key] = value
+    return caps
+
+
+def _colab_metadata(instance: DiscoveredExecutionTarget) -> dict[str, Any]:
+    return {
+        key: value
+        for key in _COLAB_NON_SECRET_KEYS
+        if (value := getattr(instance, key, None)) is not None
     }
 
 
@@ -456,10 +638,7 @@ def _optional_float(value: str) -> float | None:
 async def list_targets(session: AsyncSession) -> list[ExecutionTargetResponse]:
     rows = await _status_rows(session, order=True)
     any_row = bool(rows) or (await session.scalar(select(ExecutionTarget.id).limit(1))) is not None
-    if (
-        not any_row and (_empty_inventory_checked_at is None or
-        (datetime.utcnow() - _empty_inventory_checked_at).total_seconds() > INVENTORY_MAX_AGE_SECONDS)
-    ):
+    if not any_row and not _has_fresh_empty_inventory():
         raise ExecutionTargetError("Vast inventory is unknown or expired; placement is unavailable")
     # A stale/unreachable member cannot hide the rest of the fleet or retained
     # ownership. Per-target admission remains fail-closed in get_ready_target.
@@ -643,6 +822,279 @@ async def _refresh_vast_targets(session: AsyncSession) -> ExecutionTargetInvento
     return inventory
 
 
+async def _upsert_colab_target(
+    session: AsyncSession,
+    instance: DiscoveredExecutionTarget,
+    now: datetime,
+    *,
+    reset_inactive: bool = False,
+) -> str:
+    """Atomically upsert one Colab runtime row without clobbering partition/setup/preload."""
+    identifier = target_id("colab", instance.provider_instance_id)
+    inv_payload = {
+        "status": "complete",
+        "present": True,
+        "ssh_endpoints": [e.model_dump() for e in instance.ssh_endpoints],
+        "running": instance.provider_state in RUNNING_PROVIDER_STATES,
+        "checked_at": now.isoformat(),
+    }
+    colab_meta = _colab_metadata(instance)
+    caps_patch = _capabilities(instance)
+    pricing_payload = _pricing(instance)
+
+    existing = (await session.execute(
+        select(
+            ExecutionTarget.id,
+            ExecutionTarget.host,
+            ExecutionTarget.port,
+            ExecutionTarget.active,
+            ExecutionTarget.state,
+        ).where(ExecutionTarget.id == identifier)
+    )).mappings().one_or_none()
+
+    if existing is None:
+        initial_metadata: dict[str, Any] = {"inventory": inv_payload}
+        if colab_meta:
+            initial_metadata["colab"] = colab_meta
+        initial_error = (
+            None
+            if instance.provider_state in RUNNING_PROVIDER_STATES
+            else f"Provider state is {instance.provider_state}"
+        )
+        target = ExecutionTarget(
+            id=identifier,
+            provider="colab",
+            provider_instance_id=instance.provider_instance_id,
+            name=instance.name,
+            state="discovered",
+            active=False,
+            host=instance.host,
+            port=instance.port,
+            username=instance.username or "root",
+            capabilities=caps_patch,
+            pricing=pricing_payload,
+            provider_metadata=initial_metadata,
+            last_error=initial_error,
+            last_seen_at=now,
+            created_at=now,
+            updated_at=now,
+        )
+        session.add(target)
+        await session.commit()
+        return identifier
+
+    existing_host = existing["host"]
+    existing_port = existing["port"]
+    if (existing_host, existing_port) in {(e.host, e.port) for e in instance.ssh_endpoints}:
+        instance.host, instance.port = existing_host, existing_port
+    endpoint_changed = (existing_host, existing_port) != (instance.host, instance.port)
+    unleased = target_idle_clause()
+
+    meta_base = func.coalesce(ExecutionTarget.provider_metadata, "{}")
+    if colab_meta:
+        meta_expr = func.json_set(
+            meta_base,
+            "$.inventory", func.json(json.dumps(inv_payload)),
+            "$.colab", func.json(json.dumps(colab_meta)),
+        )
+    else:
+        meta_expr = func.json_set(
+            meta_base,
+            "$.inventory", func.json(json.dumps(inv_payload)),
+        )
+
+    cap_args: list[Any] = []
+    for key, value in caps_patch.items():
+        cap_args.extend((f"$.{key}", func.json(json.dumps(value))))
+    caps_expr = func.json_set(func.coalesce(ExecutionTarget.capabilities, "{}"), *cap_args)
+
+    values: dict[str, Any] = {
+        "host": case((unleased, instance.host), else_=ExecutionTarget.host),
+        "port": case((unleased, instance.port), else_=ExecutionTarget.port),
+        "username": case(
+            (unleased, func.coalesce(ExecutionTarget.username, instance.username or "root")),
+            else_=ExecutionTarget.username,
+        ),
+        "capabilities": caps_expr,
+        "pricing": pricing_payload,
+        "provider_metadata": meta_expr,
+        "last_seen_at": now,
+        "updated_at": now,
+    }
+    if instance.name is not None:
+        values["name"] = instance.name
+    if endpoint_changed and existing_host is not None:
+        values["active"] = False
+        values["state"] = "unavailable"
+        values["last_error"] = "Provider SSH endpoint changed; attachment required"
+    elif instance.provider_state not in RUNNING_PROVIDER_STATES:
+        values["state"] = case((ExecutionTarget.active.is_(True), "unavailable"), else_="discovered")
+        values["last_error"] = f"Provider state is {instance.provider_state}"
+    elif reset_inactive:
+        values["state"] = case((ExecutionTarget.state == "inactive", "discovered"), else_=ExecutionTarget.state)
+        values["last_error"] = case((ExecutionTarget.state == "inactive", None), else_=ExecutionTarget.last_error)
+
+    await session.execute(
+        update(ExecutionTarget)
+        .where(ExecutionTarget.id == identifier)
+        .values(**values)
+        .execution_options(synchronize_session=False)
+    )
+    await session.commit()
+    return identifier
+
+
+async def refresh_colab_targets(session: AsyncSession) -> ExecutionTargetInventoryResponse:
+    """Serialized Colab owned-runtime refresh with atomic SQLite JSON updates."""
+    async with _colab_inventory_refresh_lock:
+        return await _refresh_colab_targets(session)
+
+
+async def _refresh_colab_targets(session: AsyncSession) -> ExecutionTargetInventoryResponse:
+    global _colab_empty_inventory_checked_at
+    try:
+        inventory = await get_provider("colab").list_owned_instances()
+    except colab_client.ColabInventoryError as exc:
+        await invalidate_colab_inventory(session)
+        raise ExecutionTargetError(str(exc)) from exc
+    if not inventory.available:
+        await invalidate_colab_inventory(session)
+        return inventory
+    now = datetime.utcnow()
+    present_ids = {target_id("colab", instance.provider_instance_id) for instance in inventory.instances}
+    absent = {"status": "complete", "present": False, "running": False, "checked_at": now.isoformat()}
+    for identifier in (await session.scalars(select(ExecutionTarget.id).where(ExecutionTarget.provider == "colab"))).all():
+        if identifier in present_ids:
+            continue
+        await session.execute(update(ExecutionTarget).where(ExecutionTarget.id == identifier).values(
+            provider_metadata=func.json_set(
+                func.coalesce(ExecutionTarget.provider_metadata, "{}"),
+                "$.inventory",
+                func.json(json.dumps(absent)),
+            ),
+            active=False,
+            state="inactive",
+            last_error="Absent from complete owned Colab inventory",
+            updated_at=now,
+        ).execution_options(synchronize_session=False))
+        await session.commit()
+    _colab_empty_inventory_checked_at = now
+    _write_empty_inventory_checked_at("colab", now)
+    for instance in inventory.instances:
+        await _upsert_colab_target(session, instance, now)
+    return inventory
+
+
+async def get_colab_usage() -> ColabAccountUsage:
+    try:
+        return await colab_client.get_account_usage()
+    except colab_client.ColabInventoryError as exc:
+        raise ExecutionTargetError(str(exc)) from exc
+
+
+async def create_colab_runtime(
+    session: AsyncSession,
+    request: ColabCreateRuntimeRequest,
+) -> ExecutionTargetResponse:
+    if request.confirm is not True:
+        raise ValueError("Explicit confirmation (confirm=true) is required to start a Colab GPU runtime")
+    try:
+        instance = await colab_client.create_runtime(
+            gpu=request.gpu,
+            high_mem=request.high_mem,
+            name=request.name,
+        )
+    except colab_client.ColabInventoryError as exc:
+        raise ExecutionTargetError(str(exc)) from exc
+    async with _colab_inventory_refresh_lock:
+        now = datetime.utcnow()
+        identifier = await _upsert_colab_target(session, instance, now, reset_inactive=True)
+    return await target_status(session, identifier)
+
+
+async def stop_colab_runtime(
+    session: AsyncSession,
+    endpoint: str,
+    request: ColabStopRuntimeRequest,
+) -> dict[str, Any]:
+    if request.confirm is not True:
+        raise ValueError("Explicit confirmation (confirm=true) is required to stop a Colab GPU runtime")
+    try:
+        clean_endpoint = colab_client._validate_endpoint(endpoint)
+    except colab_client.ColabInventoryError as exc:
+        raise ExecutionTargetError(str(exc)) from exc
+    identifier = target_id("colab", clean_endpoint)
+    if await _has_nonterminal_jobs(session, identifier) or await has_target_claims(session, identifier):
+        raise ExecutionTargetError("Colab runtime has active jobs or claims; cannot stop runtime")
+    target = await session.get(ExecutionTarget, identifier, populate_existing=True)
+    deactivation_target = target if target is not None else SimpleNamespace(
+        id=identifier,
+        provider="colab",
+        provider_instance_id=clean_endpoint,
+    )
+    await get_provider("colab").on_target_deactivated(deactivation_target)
+    try:
+        await colab_client.stop_runtime(clean_endpoint)
+    except colab_client.ColabInventoryError as exc:
+        raise ExecutionTargetError(str(exc)) from exc
+    now = datetime.utcnow()
+    absent = {
+        "status": "complete",
+        "present": False,
+        "running": False,
+        "checked_at": now.isoformat(),
+    }
+    await session.execute(
+        update(ExecutionTarget)
+        .where(ExecutionTarget.id == identifier)
+        .values(
+            provider_metadata=func.json_set(
+                func.coalesce(ExecutionTarget.provider_metadata, "{}"),
+                "$.inventory",
+                func.json(json.dumps(absent)),
+            ),
+            active=False,
+            state="inactive",
+            last_error="Colab runtime stopped by operator",
+            updated_at=now,
+        )
+        .execution_options(synchronize_session=False)
+    )
+    await session.commit()
+    return {
+        "stopped": True,
+        "endpoint": clean_endpoint,
+        "target_id": identifier,
+    }
+
+
+async def update_target_partition(
+    session: AsyncSession,
+    execution_target_id: str,
+    request: TargetPartitionPatchRequest,
+) -> ExecutionTargetResponse:
+    partition = extract_partition_policy({"partition": request.model_dump(mode="json")})
+    now = datetime.utcnow()
+    updated = await session.execute(
+        update(ExecutionTarget)
+        .where(ExecutionTarget.id == execution_target_id)
+        .values(
+            provider_metadata=func.json_set(
+                func.coalesce(ExecutionTarget.provider_metadata, "{}"),
+                "$.partition",
+                func.json(json.dumps(partition)),
+            ),
+            updated_at=now,
+        )
+        .execution_options(synchronize_session=False)
+    )
+    if updated.rowcount != 1:
+        await session.rollback()
+        raise ExecutionTargetError("Execution target does not exist")
+    await session.commit()
+    return await target_status(session, execution_target_id)
+
+
 SETUP_ACTIVE_PHASES = ("checking", "installing", "transferring", "verifying")
 
 
@@ -737,7 +1189,8 @@ class AttachmentController:
         async with self.lock:
             if self.closed:
                 raise ExecutionTargetError("Attachment service is stopping")
-            if target_id("vast", request.provider_instance_id) in self.tasks:
+            provider_name = str(getattr(request, "provider", "vast") or "vast")
+            if target_id(provider_name, request.provider_instance_id) in self.tasks:
                 raise ExecutionTargetError("An attachment is already in progress")
             result = await begin_activation(session, request)
             if result.setup is None or result.setup.started_at is None:
@@ -798,23 +1251,33 @@ async def begin_activation(
     session: AsyncSession,
     request: ExecutionTargetActivateRequest,
 ) -> ExecutionTargetResponse:
-    inventory = await refresh_vast_targets(session)
+    try:
+        provider = get_provider(request.provider)
+    except ValueError as exc:
+        raise ExecutionTargetError(str(exc)) from exc
+    provider_name = provider.name
+    provider_label = "Colab" if provider_name == "colab" else "Vast"
+    if provider_name == "colab":
+        inventory = await refresh_colab_targets(session)
+    else:
+        inventory = await refresh_vast_targets(session)
     instance = next((item for item in inventory.instances
                      if item.provider_instance_id == request.provider_instance_id), None)
     if not inventory.available or instance is None:
-        raise ExecutionTargetError("Selected Vast instance is absent or inventory is unavailable")
-    existing = await session.get(ExecutionTarget, target_id("vast", request.provider_instance_id))
+        raise ExecutionTargetError(f"Selected {provider_label} instance is absent or inventory is unavailable")
+    identifier = target_id(provider_name, request.provider_instance_id)
+    existing = await session.get(ExecutionTarget, identifier)
 
     if existing is not None and await has_target_claims(session, existing.id):
         raise ExecutionTargetError("Execution target has an active attempt lease; cannot reattach")
     if instance.provider_state not in RUNNING_PROVIDER_STATES:
         raise ExecutionTargetError(
-            f"Vast instance must be running before activation; current state is {instance.provider_state}"
+            f"{provider_label} instance must be running before activation; current state is {instance.provider_state}"
         )
     if not instance.host or not instance.port:
-        raise ExecutionTargetError("Vast instance has no SSH endpoint")
+        raise ExecutionTargetError(f"{provider_label} instance has no SSH endpoint")
     now = datetime.utcnow()
-    identifier = target_id("vast", instance.provider_instance_id)
+    identifier = target_id(provider_name, instance.provider_instance_id)
 
     admitted = await session.execute(update(ExecutionTarget).where(
         ExecutionTarget.id == identifier,
@@ -842,7 +1305,7 @@ async def begin_activation(
     ).execution_options(synchronize_session=False))
     if admitted.rowcount != 1:
         await session.rollback()
-        raise ExecutionTargetError("Vast inventory or lease changed before attachment")
+        raise ExecutionTargetError(f"{provider_label} inventory or lease changed before attachment")
     await session.commit()
     target = await get_target(session, identifier)
 
@@ -852,12 +1315,29 @@ async def begin_activation(
 
 async def finish_activation(session: AsyncSession, identifier: str) -> ExecutionTargetResponse:
     target = await get_target(session, identifier)
-    connection = RemoteConnection.from_target(target)
+    try:
+        provider = get_provider(target.provider)
+    except ValueError as exc:
+        raise ExecutionTargetError(str(exc)) from exc
+    provider_name = provider.name
+    provider_label = "Colab" if provider_name == "colab" else "Vast"
+    connection = provider.build_connection(target)
     started_at = (target.provider_metadata or {}).get("setup", {}).get("started_at")
     fingerprint = target.host_key_sha256
     # Cache batches share this session, but an AsyncSession cannot execute
     # overlapping refresh/commit operations. Keep transport outside this lock.
     session_lock = asyncio.Lock()
+    refresh_lock = _colab_inventory_refresh_lock if provider_name == "colab" else _inventory_refresh_lock
+
+    async def _capture_key(conn: RemoteConnection) -> tuple[str, str]:
+        if provider_name == "vast":
+            return await capture_host_key(conn.host, conn.port)
+        return await provider.capture_host_key(conn)
+
+    async def _is_key_pinned(conn: RemoteConnection) -> bool:
+        if provider_name == "vast":
+            return await host_key_is_pinned(conn.host, conn.port)
+        return await provider.host_key_is_pinned(conn)
 
     async def check_current():
         await session.refresh(target)
@@ -870,7 +1350,7 @@ async def finish_activation(session: AsyncSession, identifier: str) -> Execution
                 or (target.provider_metadata or {}).get("setup", {}).get("started_at") != started_at
                 or (target.host, target.port, target.username, target.remote_root) !=
                    (connection.host, connection.port, connection.username, connection.remote_root)):
-            raise ExecutionTargetError("Vast inventory or endpoint changed during attachment")
+            raise ExecutionTargetError(f"{provider_label} inventory or endpoint changed during attachment")
 
     async def checked_io(operation, *args, **kwargs):
         async with session_lock:
@@ -879,13 +1359,13 @@ async def finish_activation(session: AsyncSession, identifier: str) -> Execution
 
     try:
         try:
-            host_key_line, fingerprint = await checked_io(capture_host_key, connection.host, connection.port)
+            host_key_line, fingerprint = await checked_io(_capture_key, connection)
         except RemoteHostKeyUnavailable:
             # Exactly one provider-advertised alternative, only before first pin.
             # Authentication, malformed keys and known-host mismatches never retry.
-            if fingerprint is not None or await checked_io(host_key_is_pinned, connection.host, connection.port):
+            if fingerprint is not None or await checked_io(_is_key_pinned, connection):
                 raise
-            async with _inventory_refresh_lock:
+            async with refresh_lock:
                 async def noop():
                     pass
                 await checked_io(noop)
@@ -907,10 +1387,10 @@ async def finish_activation(session: AsyncSession, identifier: str) -> Execution
                 ).values(host=candidate.host, port=candidate.port).execution_options(synchronize_session=False))
                 if changed.rowcount != 1:
                     await session.rollback()
-                    raise ExecutionTargetError('Vast inventory or endpoint changed during attachment')
+                    raise ExecutionTargetError(f"{provider_label} inventory or endpoint changed during attachment")
                 await session.commit()
                 connection = candidate
-            host_key_line, fingerprint = await checked_io(capture_host_key, connection.host, connection.port)
+            host_key_line, fingerprint = await checked_io(_capture_key, connection)
         if target.host_key_sha256 and target.host_key_sha256 != fingerprint:
             raise RemoteTransportError("Remote SSH host key changed since the last activation")
         await persist_host_key(host_key_line, fingerprint)
@@ -948,7 +1428,7 @@ async def finish_activation(session: AsyncSession, identifier: str) -> Execution
                 func.json(json.dumps(attachment)))).execution_options(synchronize_session=False))
         if committed.rowcount != 1:
             await session.rollback()
-            raise ExecutionTargetError("Vast inventory or endpoint changed during attachment")
+            raise ExecutionTargetError(f"{provider_label} inventory or endpoint changed during attachment")
         await session.commit()
         script = Path(__file__).with_name("bootstrap_worker.sh").read_bytes()
         await checked_io(run_remote, connection, ["bash", "-s", "--", "check", connection.remote_root], input_bytes=script, timeout=60)
@@ -1031,6 +1511,14 @@ async def finish_activation(session: AsyncSession, identifier: str) -> Execution
     # Publish readiness with an atomic current-inventory predicate, never ORM
     # autoflush of an old ready projection after network I/O.
     now = datetime.utcnow()
+    endpoint_sha256 = hashlib.sha256(json.dumps((connection.host, connection.port,
+        connection.username, connection.remote_root, fingerprint)).encode()).hexdigest()
+    ready_setup = {
+        **(target.provider_metadata or {}).get("setup", {}),
+        "phase": "ready",
+        "message": "Remote worker ready; analytics available",
+        "updated_at": now.isoformat(),
+    }
     published = await session.execute(
         update(ExecutionTarget).where(
             ExecutionTarget.id == identifier,
@@ -1051,18 +1539,19 @@ async def finish_activation(session: AsyncSession, identifier: str) -> Execution
             ExecutionTarget.provider_metadata["inventory"]["checked_at"].as_string() <= now.isoformat(),
         ).values(
             state="ready", active=True, updated_at=now, last_error=None,
-            provider_metadata={**dict(target.provider_metadata or {}),
-                "attachment": {**attachment, "telemetry": True},
-                "managed_boot_id": boot,
-                "critical_runtime_manifest": manifest,
-                "managed_inventory": dict(manifests=manifests, observation=readback.model_dump(mode="json"),
-                    endpoint_sha256=hashlib.sha256(json.dumps((connection.host, connection.port,
-                        connection.username, connection.remote_root, fingerprint)).encode()).hexdigest()),
-                "critical_runtime_endpoint_sha256": hashlib.sha256(json.dumps((connection.host, connection.port,
-                    connection.username, connection.remote_root, fingerprint)).encode()).hexdigest(),
-                "setup": {
-                **(target.provider_metadata or {}).get("setup", {}), "phase": "ready",
-                "message": "Remote worker ready; analytics available", "updated_at": now.isoformat()}},
+            provider_metadata=func.json_set(
+                func.coalesce(ExecutionTarget.provider_metadata, "{}"),
+                "$.attachment", func.json(json.dumps({**attachment, "telemetry": True})),
+                "$.managed_boot_id", boot,
+                "$.critical_runtime_manifest", func.json(json.dumps(manifest)),
+                "$.managed_inventory", func.json(json.dumps(dict(
+                    manifests=manifests,
+                    observation=readback.model_dump(mode="json"),
+                    endpoint_sha256=endpoint_sha256,
+                ))),
+                "$.critical_runtime_endpoint_sha256", endpoint_sha256,
+                "$.setup", func.json(json.dumps(ready_setup)),
+            ),
             host_key_sha256=fingerprint,
             capabilities={**dict(target.capabilities or {}), "readiness": probe,
                           "critical_runtime": critical_release.model_dump(mode="json"),
@@ -1071,7 +1560,7 @@ async def finish_activation(session: AsyncSession, identifier: str) -> Execution
     )
     if published.rowcount != 1:
         await session.rollback()
-        raise ExecutionTargetError("Vast inventory or endpoint changed during attachment")
+        raise ExecutionTargetError(f"{provider_label} inventory or endpoint changed during attachment")
     await session.commit()
     await session.refresh(target)
     return _target_response(target)
@@ -1125,6 +1614,17 @@ async def deactivate_target(
         raise ExecutionTargetError("Worker has active setup, preload, or execution; cannot detach")
     await session.commit()
     await session.refresh(target)
+    try:
+        provider = get_provider(target.provider)
+    except ValueError:
+        provider = None
+    if provider is not None:
+        try:
+            await provider.on_target_deactivated(target)
+        except Exception:
+            logging.getLogger(__name__).warning(
+                "Provider cleanup on deactivate failed for %s", execution_target_id, exc_info=True
+            )
     return _target_response(target)
 
 

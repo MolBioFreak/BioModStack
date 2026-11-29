@@ -99,6 +99,9 @@ from migrations.drop_retired_and_legacy_molbio_tables import (
 from migrations.inline_design_json_artifacts import (
     migrate as migrate_inline_design_json_artifacts,
 )
+from migrations.enable_colab_execution_targets import (
+    migrate as migrate_enable_colab_execution_targets,
+)
 
 
 @dataclass
@@ -181,6 +184,7 @@ MIGRATIONS: List[Migration] = [
     Migration(50, "remove_ont_terminal_manifest_hash_udfs", migrate_remove_ont_terminal_manifest_hash_udfs),
     Migration(51, "drop_retired_and_legacy_molbio_tables", migrate_drop_retired_and_legacy_molbio_tables),
     Migration(52, "inline_design_json_artifacts", migrate_inline_design_json_artifacts),
+    Migration(53, "enable_colab_execution_targets", migrate_enable_colab_execution_targets),
 ]
 
 

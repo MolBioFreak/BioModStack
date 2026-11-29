@@ -132,8 +132,19 @@ def snapshot(root):
     mem = {line.split(':')[0]: int(line.split()[1]) * 1024 for line in mem.splitlines()}
     limit = number(read(cg / 'memory.max')) if v2 else None
     used = number(read(cg / 'memory.current')) if v2 else None
+    if v2 and used is not None:
+        mem_stat = read(cg / 'memory.stat')
+        if mem_stat:
+            inactive_file = None
+            for line in mem_stat.splitlines():
+                parts = line.split()
+                if len(parts) == 2 and parts[0] == 'inactive_file':
+                    inactive_file = number(parts[1])
+                    break
+            if inactive_file is not None:
+                used = max(0, used - inactive_file)
     result['ram'] = {'scope': 'cgroup' if v2 and used is not None else 'host',
-                     'limit_bytes': min(limit, mem['MemTotal']) if limit is not None else mem.get('MemTotal'),
+                     'limit_bytes': (min(limit, mem['MemTotal']) if 'MemTotal' in mem else limit) if limit is not None else mem.get('MemTotal'),
                      'used_bytes': used if used is not None else
                          mem.get('MemTotal', 0) - mem.get('MemAvailable', 0) if 'MemAvailable' in mem else None}
     try:

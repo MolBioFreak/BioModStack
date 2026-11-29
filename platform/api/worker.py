@@ -38,8 +38,10 @@ from services.frustrampnn.statistics_jobs import FrustraMPNNStatisticsWorker
 from services.gpu_orchestrator import GPUOrchestrator
 from services.gpu_stats import get_gpu_stats
 from services.md.reconcile import MdReconcilerWorker
+from services.remote_execution import colab as colab_client
 from services.remote_execution.targets import (
     invalidate_vast_inventory,
+    run_colab_inventory_refresh,
     run_vast_inventory_refresh,
 )
 from services.remote_execution.telemetry import remote_telemetry
@@ -143,6 +145,8 @@ class WorkerRuntime:
         self._lock_fd: Optional[int] = None
         self._vast_inventory_stop: asyncio.Event | None = None
         self._vast_inventory_task: asyncio.Task[None] | None = None
+        self._colab_inventory_stop: asyncio.Event | None = None
+        self._colab_inventory_task: asyncio.Task[None] | None = None
         self._remote_telemetry_stop: asyncio.Event | None = None
         self._remote_telemetry_task: asyncio.Task[None] | None = None
         self._launch_context_stop: asyncio.Event | None = None
@@ -224,6 +228,15 @@ class WorkerRuntime:
                 run_vast_inventory_refresh(async_session, self._vast_inventory_stop),
                 name="vast-inventory-refresh",
             )
+            if colab_client.is_configured():
+                self._colab_inventory_stop = asyncio.Event()
+                self._colab_inventory_task = asyncio.create_task(
+                    run_colab_inventory_refresh(async_session, self._colab_inventory_stop),
+                    name="colab-inventory-refresh",
+                )
+            else:
+                self._colab_inventory_stop = None
+                self._colab_inventory_task = None
             self._remote_telemetry_stop = asyncio.Event()
             self._remote_telemetry_task = asyncio.create_task(
                 remote_telemetry.run(async_session, self._remote_telemetry_stop),
@@ -298,6 +311,8 @@ class WorkerRuntime:
                 self._remote_telemetry_stop.set()
             if self._vast_inventory_stop is not None:
                 self._vast_inventory_stop.set()
+            if self._colab_inventory_stop is not None:
+                self._colab_inventory_stop.set()
             if self._launch_context_stop is not None:
                 self._launch_context_stop.set()
             poll_tasks = [
@@ -305,6 +320,7 @@ class WorkerRuntime:
                 for task in (
                     self._remote_telemetry_task,
                     self._vast_inventory_task,
+                    self._colab_inventory_task,
                     self._launch_context_task,
                 )
                 if task is not None
@@ -315,9 +331,11 @@ class WorkerRuntime:
                 await asyncio.gather(*poll_tasks, return_exceptions=True)
             self._remote_telemetry_task = None
             self._vast_inventory_task = None
+            self._colab_inventory_task = None
             self._launch_context_task = None
             self._remote_telemetry_stop = None
             self._vast_inventory_stop = None
+            self._colab_inventory_stop = None
             self._launch_context_stop = None
 
             if _orchestrator is not None:

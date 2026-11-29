@@ -7,7 +7,7 @@ import { mergeRemoteTelemetry, remoteCadenceSeconds, remoteMetricSeries } from '
 import { PanelFrame, PLOT_TICK, METRIC_COLORS, legendName, formatDuration } from './telemetryCards';
 import { loadPersistedTelemetryPreferences, TELEMETRY_PREFERENCES_EVENT } from './infraTelemetryHistory';
 
-import { fetchActiveRemoteGpuTelemetry } from '../lib/api';
+import { fetchActiveRemoteGpuTelemetry, formatProviderLabel, inferExecutionTargetProvider } from '../lib/api';
 
 const asNumber = (value: unknown): number | null => {
     if (value == null || value === '') return null;
@@ -64,8 +64,11 @@ export function RemoteGpuTelemetry({ dashboardSize = 'standard', executionTarget
         retry: false,
     });
 
+    const loadingProvider = executionTargetId ? inferExecutionTargetProvider({ id: executionTargetId }) : null;
+    const loadingWorkerLabel = loadingProvider ? formatProviderLabel(loadingProvider) : 'remote';
+
     if (telemetryQuery.isLoading) {
-        return <div className="rounded-2xl border border-[var(--border-primary)] bg-[var(--surface-card,var(--bg-secondary))] p-5 text-sm text-[var(--text-secondary)]">Reading the active Vast worker…</div>;
+        return <div className="rounded-2xl border border-[var(--border-primary)] bg-[var(--surface-card,var(--bg-secondary))] p-5 text-sm text-[var(--text-secondary)]">Reading the active {loadingWorkerLabel} worker…</div>;
     }
     if (telemetryQuery.isError || !telemetryQuery.data) {
         return (
@@ -79,7 +82,7 @@ export function RemoteGpuTelemetry({ dashboardSize = 'standard', executionTarget
     if (!telemetry.target) {
         return (
             <div role="alert" className="rounded-2xl border border-amber-500/30 bg-amber-500/10 p-5 text-sm text-amber-100">
-                {telemetry.error || 'No active ready Vast worker is available. Attach one from the Dashboard.'}
+                {telemetry.error || 'No active ready remote worker is available. Attach one from the Dashboard.'}
             </div>
         );
     }
@@ -127,7 +130,7 @@ export function RemoteGpuTelemetry({ dashboardSize = 'standard', executionTarget
             {!telemetry.available && <div role="alert" className="text-sm text-amber-200">Remote telemetry unavailable. {telemetry.error}</div>}
             <div className="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1 rounded-2xl border border-[var(--border-primary)] bg-[var(--surface-card,var(--bg-secondary))] px-4 py-2 text-xs text-[var(--text-secondary)]">
                 <div>
-                    <span className="text-sm font-semibold text-[var(--text-primary)]">Vast instance {telemetry.target.provider_instance_id}</span>
+                    <span className="text-sm font-semibold text-[var(--text-primary)]">{formatProviderLabel(inferExecutionTargetProvider(telemetry.target, telemetry.provider))} instance {telemetry.target.provider_instance_id}</span>
                     <span className="ml-2" title={`Read-only. The worker reports every ${remoteCadenceSeconds(telemetry.sample_interval_seconds)} seconds and keeps one hour of history.`}>
                         {telemetry.observed_at ? `updated ${new Date(telemetry.observed_at).toLocaleTimeString([], { hour12: false })}` : 'waiting for first sample'}
                         {collecting ? ` · ${formatDuration(now - firstSample!)} of history` : ''}

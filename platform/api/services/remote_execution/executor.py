@@ -2878,18 +2878,22 @@ async def request_remote_result_pull(session, job, background_tasks, *, automati
 
 
 async def _prove_pull_endpoint(session, job, *, diagnostics=False):
-    from .vast import get_owned_instance
+    from .providers import get_provider
     from .targets import RUNNING_PROVIDER_STATES
 
     target = await session.get(ExecutionTarget, str(job.execution_target_id), populate_existing=True)
-    if target is None or target.provider != "vast":
+    if target is None:
         raise RemoteExecutionError("Result source target is unavailable")
+    try:
+        provider = get_provider(str(target.provider))
+    except ValueError as exc:
+        raise RemoteExecutionError("Result source target is unavailable") from exc
     identity = _pull_identity(job)
     receipt_snapshot = dict((job.provenance or {}).get("remote_execution_receipt") or {})
     lifecycle = (job.status, job.queue_status, job.remote_state)
     endpoint = (target.host, target.port, target.username, target.provider_instance_id)
     await session.commit()
-    instance = await get_owned_instance(str(target.provider_instance_id))
+    instance = await provider.get_owned_instance(str(target.provider_instance_id))
     await session.refresh(job)
     await session.refresh(target)
     valid_lifecycle = (job.status in {"failed", "cancelled"} if diagnostics else

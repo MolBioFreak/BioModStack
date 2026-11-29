@@ -637,6 +637,68 @@ export interface RemoteArtifactProgress {
     activity?: { stage: string; state: 'started' | 'completed' | 'failed'; updated_at: string } | null;
 }
 
+export type ProviderName = 'vast' | 'colab';
+
+export interface TargetPartitionPolicy {
+    max_vram_mb?: number | null;
+    reserved_vram_mb?: number;
+    max_concurrent_jobs?: number | null;
+    target_vram_fill?: number | null;
+}
+
+export interface ColabAccountUsage {
+    available: boolean;
+    credential_configured: boolean;
+    auth_mode: string;
+    current_balance: number | null;
+    consumption_rate_hourly: number | null;
+    assignments_count: number;
+    message: string;
+}
+
+export interface ColabCreateRuntimeRequest {
+    gpu: 'T4' | 'L4' | 'G4' | 'A100' | 'H100';
+    high_mem?: boolean;
+    name?: string | null;
+    confirm: boolean;
+}
+
+export interface ColabStopRuntimeRequest {
+    confirm: boolean;
+}
+
+export interface ColabStopRuntimeResponse {
+    stopped: boolean;
+    endpoint: string;
+    target_id: string | null;
+}
+
+export interface ExecutionTargetInventoryResponse {
+    provider: ProviderName;
+    available: boolean;
+    credential_configured: boolean;
+    message: string;
+    instances: DiscoveredExecutionTarget[];
+}
+
+export function inferExecutionTargetProvider(
+    target?: { provider?: ProviderName | string | null; id?: string | null } | null,
+    explicitProvider?: ProviderName | string | null,
+): ProviderName | null {
+    const raw = explicitProvider ?? target?.provider;
+    if (raw === 'colab' || raw === 'vast') return raw;
+    const id = target?.id ?? '';
+    if (id.startsWith('colab:')) return 'colab';
+    if (id.startsWith('vast:')) return 'vast';
+    return null;
+}
+
+export function formatProviderLabel(provider?: ProviderName | string | null): string {
+    if (provider === 'colab') return 'Colab';
+    if (provider === 'vast') return 'Vast';
+    return 'Remote';
+}
+
 export interface ExecutionTarget {
     can_remove_from_list?: boolean;
     artifact_inventory?: ObservedArtifactInventory | null;
@@ -646,7 +708,7 @@ export interface ExecutionTarget {
     active_job_ids?: string[];
     job_progress?: RemoteArtifactProgress[];
     id: string;
-    provider: 'vast';
+    provider: ProviderName;
     provider_instance_id: string;
     name: string | null;
     state: 'discovered' | 'probing' | 'ready' | 'inactive' | 'unavailable';
@@ -670,7 +732,7 @@ export function activeExecutionTargetJobIds(target: ExecutionTarget): string[] {
 }
 
 export interface DiscoveredExecutionTarget {
-    provider: 'vast';
+    provider: ProviderName;
     provider_instance_id: string;
     name: string | null;
     provider_state: string;
@@ -682,6 +744,9 @@ export interface DiscoveredExecutionTarget {
     gpu_vram_mb: number | null;
     hourly_rate_usd: number | null;
     started_at: string | null;
+    accelerator?: string | null;
+    machine_shape?: string | null;
+    notebook_url?: string | null;
 }
 
 export interface RemoteTelemetrySample {
@@ -700,6 +765,7 @@ export interface RemoteGpuTelemetry extends Omit<RemoteTelemetrySample, 'gpus'> 
     sample_interval_seconds?: number;
     history?: RemoteTelemetrySample[];
     source: 'active_vast';
+    provider?: ProviderName;
     available: boolean;
     target: ExecutionTarget | null;
     gpus: Array<{
@@ -720,6 +786,8 @@ export interface RemoteGpuTelemetry extends Omit<RemoteTelemetrySample, 'gpus'> 
     error?: string;
 }
 
+export type RemoteGpuTelemetryResponse = RemoteGpuTelemetry;
+
 export const EXECUTION_TARGET_STORAGE_KEY = 'bms.jobLauncher.executionTargetId';
 
 const selectedExecutionTargetForSubmission = (): string | null => (
@@ -730,7 +798,7 @@ const selectedExecutionTargetForSubmission = (): string | null => (
 
 export const assertLocalOnlySubmission = (launcher: string): void => {
     if (selectedExecutionTargetForSubmission()) {
-        throw new Error(`${launcher} does not support Vast placement. Choose Local before submission.`);
+        throw new Error(`${launcher} does not support remote placement. Choose Local before submission.`);
     }
 };
 
@@ -860,9 +928,42 @@ export const refreshVastExecutionTargets = () =>
         '/api/execution-targets/providers/vast/refresh',
     );
 
-export const activateExecutionTarget = (providerInstanceId: string, endpoint?: { username?: string; remote_root: string }) =>
+export const fetchColabUsage = (signal?: AbortSignal) =>
+    api.get<ColabAccountUsage>('/api/execution-targets/providers/colab/usage', { signal });
+
+export const refreshColabExecutionTargets = () =>
+    api.post<ExecutionTargetInventoryResponse>(
+        '/api/execution-targets/providers/colab/refresh',
+    );
+
+export const createColabRuntime = (request: ColabCreateRuntimeRequest) =>
+    api.post<ExecutionTarget>(
+        '/api/execution-targets/providers/colab/runtimes',
+        request,
+    );
+
+export const stopColabRuntime = (endpoint: string, request: ColabStopRuntimeRequest) =>
+    api.post<ColabStopRuntimeResponse>(
+        `/api/execution-targets/providers/colab/runtimes/${encodeURIComponent(endpoint)}/stop`,
+        request,
+    );
+
+export const updateExecutionTargetPartition = (
+    executionTargetId: string,
+    policy: TargetPartitionPolicy,
+) =>
+    api.patch<ExecutionTarget>(
+        `/api/execution-targets/${encodeURIComponent(executionTargetId)}/partition`,
+        policy,
+    );
+
+export const activateExecutionTarget = (
+    providerInstanceId: string,
+    endpoint?: { username?: string; remote_root: string },
+    provider: ProviderName = 'vast',
+) =>
     api.post<ExecutionTarget>('/api/execution-targets/activate', {
-        provider: 'vast',
+        provider,
         provider_instance_id: providerInstanceId,
         ...endpoint,
     });

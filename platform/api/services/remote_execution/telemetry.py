@@ -65,8 +65,8 @@ class RemoteTelemetry:
 
     @staticmethod
     def _snapshot_path() -> Path:
-        from paths import get_data_dir
-        return get_data_dir() / "remote_telemetry_state.json"
+        from paths import get_data_root
+        return get_data_root() / "remote_telemetry_state.json"
 
     @staticmethod
     def _key_str(key: tuple) -> str:
@@ -125,6 +125,10 @@ class RemoteTelemetry:
         base = {'source': 'active_vast', 'available': False, 'target': None, 'gpus': [],
                 'history': [], 'cursor': f'{self.epoch}:{self.sequence}', 'reset': since is None,
                 'sample_interval_seconds': INTERVAL, 'retention_seconds': HISTORY_SECONDS}
+        if target is not None:
+            provider = getattr(target, 'provider', None)
+            if provider is not None:
+                base['provider'] = str(provider)
         if target is None or not telemetry_eligible(target):
             return base
         base['target'] = _target_response(target).model_dump(mode='json')

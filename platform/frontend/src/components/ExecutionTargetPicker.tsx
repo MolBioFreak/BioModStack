@@ -5,6 +5,8 @@ import { CatalogProvisionPanel, WorkflowProvisionPanel } from './dashboard/Indep
 import {
     EXECUTION_TARGET_STORAGE_KEY,
     fetchExecutionTargets,
+    formatProviderLabel,
+    inferExecutionTargetProvider,
     prepareJobSubmission, prepareExecutionPlacement, type WorkflowProvisionRequest, type CatalogProvisionSelection, type WorkflowPackSelection,
 } from '../lib/api';
 
@@ -98,7 +100,7 @@ export function ExecutionTargetPicker({ value, onChange, disabled = false, compa
                                 ? 'border-[var(--accent-primary)]/60 bg-[var(--accent-primary)]/16 text-[var(--text-primary)]'
                                 : 'border-[var(--border-primary)] bg-[var(--bg-primary)] text-[var(--text-secondary)] hover:border-[var(--border-secondary)]'}`}
                         >
-                            Vast · {target.name ?? target.provider_instance_id}
+                            {formatProviderLabel(inferExecutionTargetProvider(target))} · {target.name ?? target.provider_instance_id}
                             {target.state !== 'ready' && (
                                 <span className="text-[11px] font-normal text-[var(--text-muted)]">
                                     (not ready)
@@ -187,7 +189,7 @@ export function ExecutionTargetPicker({ value, onChange, disabled = false, compa
                             ? 'border-[var(--accent-primary)] bg-[color-mix(in_srgb,var(--accent-primary)_12%,var(--bg-secondary))] text-[var(--text-primary)]'
                             : 'border-[var(--border-primary)] bg-[var(--bg-primary)] text-[var(--text-secondary)]'}`}
                     >
-                        Vast · {target.name ?? target.provider_instance_id}
+                        {formatProviderLabel(inferExecutionTargetProvider(target))} · {target.name ?? target.provider_instance_id}
                         {target.state !== 'ready' && <span className="block text-xs">Runtime not ready: {target.last_error || target.setup?.message || 'Setup required'}</span>}
                     </button>
                 ))}
