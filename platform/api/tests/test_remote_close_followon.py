@@ -24,7 +24,7 @@ async def seed_request(admission, monkeypatch, target_kind=None):
     inputs = get_inputs_dir()
     inputs.mkdir(parents=True, exist_ok=True)
     pdb = inputs / 'seed-source.pdb'
-    pdb.write_bytes((Path(__file__).parent / 'fixtures/md/1AKI.pdb').read_bytes())
+    pdb.write_bytes((Path(__file__).resolve().parents[1] / 'assets/md/admitted_structures/1AKI.pdb').read_bytes())
     target = inputs / 'target-reference.pdb'
     target.write_bytes(pdb.read_bytes())
     monkeypatch.setattr(jobs, '_resolve_design_structure_path', lambda value: Path(value))

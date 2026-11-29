@@ -145,7 +145,7 @@ async def test_custom_actions_prepare_once_before_review(admission, tmp_path, mo
     inputs = tmp_path / 'inputs'
     inputs.mkdir()
     pdb = inputs / 'source.pdb'
-    pdb.write_bytes((Path(__file__).parent / 'fixtures/md/1AKI.pdb').read_bytes())
+    pdb.write_bytes((Path(__file__).resolve().parents[1] / 'assets/md/admitted_structures/1AKI.pdb').read_bytes())
     monkeypatch.setattr(job_submission, 'get_inputs_dir', lambda: inputs)
     monkeypatch.setattr(binder_continuation, 'get_inputs_dir', lambda: inputs)
     monkeypatch.setattr('paths.get_inputs_dir', lambda: inputs)

@@ -104,7 +104,7 @@ async def test_typed_root_inputs_and_public_preview(admission, tmp_path, monkeyp
     monkeypatch.setattr('paths.get_inputs_dir', lambda: source)
     source.mkdir()
     pdb = source / 'input.pdb'
-    pdb.write_bytes((Path(__file__).parent / 'fixtures/md/1AKI.pdb').read_bytes())
+    pdb.write_bytes((Path(__file__).resolve().parents[1] / 'assets/md/admitted_structures/1AKI.pdb').read_bytes())
     params = {'run_structure_validation': False, 'run_frustratometer': False,
               'seq_design_fampnn': False, 'seq_design_antifold': False,
               'seq_design_proteinmpnn': False}
