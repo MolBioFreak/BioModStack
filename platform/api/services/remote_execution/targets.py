@@ -1445,7 +1445,12 @@ async def finish_activation(session: AsyncSession, identifier: str) -> Execution
             async with session_lock:
                 await check_current()
                 await set_setup(session, target, "transferring", event['message'], expected_started_at=started_at)
-        with tempfile.TemporaryDirectory(prefix='bms-critical-') as staging:
+        try:
+            _support_parent = critical_runtime.selected_support_root().parent
+            _staging_parent = _support_parent if os.access(_support_parent, os.W_OK | os.X_OK) else None
+        except OSError:
+            _staging_parent = None
+        with tempfile.TemporaryDirectory(prefix='bms-critical-', dir=_staging_parent) as staging:
             projection = asyncio.create_task(asyncio.to_thread(critical_runtime.project_runtime,
                 connection.remote_root, Path(staging)))
             try:
