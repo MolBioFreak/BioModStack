@@ -147,7 +147,6 @@ def job_expects_design_results(job: Job) -> bool:
         "boltz_2": "boltz2",
         "esm_fold": "esmfold",
         "protein_mpnn": "proteinmpnn",
-        "rf_diffusion": "rfdiffusion",
     }
     model = normalized_identifier(job.model_id)
     mode = normalized_identifier(job.mode)
@@ -165,20 +164,16 @@ def job_expects_design_results(job: Job) -> bool:
         "boltz_cp_experimental",
         "boltzgen",
         "chai",
-        "confornets_experimental",
         "esmfold",
         "esmfold2",
-        "esmfold2_experimental",
         "fampnn",
         "ligandmpnn",
         "ppiflow",
-        "protein_hunter_experimental",
         "protein_modification_experimental",
         "proteinmpnn",
         "protenix",
         "rf3",
         "rfantibody",
-        "rfdiffusion",
         "rfdesign",
     }
     return model in design_model_ids or mode == "structure_prediction"
@@ -215,9 +210,9 @@ def _in_reviewed_final_dir(owner: Job, resolved: Path) -> bool:
     against ``child_output_dir`` alone rejects real finals. Accept a path inside the job's own
     ``plr_final_candidate_dir`` only when that folder is itself inside the job's result root.
     """
-    from services.result_ingester import _parse_job_params
+    from services.result_ingester import parse_job_params
 
-    raw = str(_parse_job_params(owner.params).get("plr_final_candidate_dir") or "").strip()
+    raw = str(parse_job_params(owner.params).get("plr_final_candidate_dir") or "").strip()
     if not raw or not owner.output_dir:
         return False
     final_dir = Path(raw).expanduser().resolve()
@@ -462,9 +457,9 @@ async def finalize_successful_job(
             # The public ingester's commit=False contract includes the optional
             # attachment in the caller's transaction. Run its same primary owner
             # first, so no optional failure can decide primary publication.
-            from services.result_ingester import _publish_primary_results
+            from services.result_ingester import publish_primary_results
 
-            ingested_count = await _publish_primary_results(
+            ingested_count = await publish_primary_results(
                 job_id, job, output_dir, session, epitope_residues, antibody_closeout,
             )
         else:
@@ -521,18 +516,13 @@ async def finalize_successful_job(
             # Native/canonical owners prevalidate their own stronger contracts.
             native_owner = False
             if strict_revision == 1:
-                from services.result_ingester import _parse_job_params
-
                 native_owner = str(job.model_id or "").strip().lower() in {
                     "protein_local_redesign", "conformational_mapping",
                 } or (
                     str(job.model_id or "").strip().lower() == "protein_modification_experimental"
                     # Resequence (region_redesign) is the protein_local_redesign workflow under its current
                     # model id; it publishes no generic candidate record, so it is its own native owner.
-                    and (str(job.mode or "").strip().lower() in {"shape_blueprint", "region_redesign"} or (
-                        str(job.mode or "").strip().lower() == "de_novo_design"
-                        and str(_parse_job_params(job.params).get("generator") or "rfd3").strip().lower() == "rfd3"
-                    ))
+                    and str(job.mode or "").strip().lower() == "region_redesign"
                 )
             primary_prevalidated = job_id in session.info.get("protein_design_primary_prevalidated", set())
             if strict_revision == 1 and not native_owner and not primary_prevalidated:
@@ -554,20 +544,10 @@ async def finalize_successful_job(
             idempotent_prior_results = int(ingested_count or 0) <= 0
     except Exception as exc:
         session.info.setdefault('component_projection_verified', {}).pop(job_id, None)
-        from services.result_ingester import ShapeNoCandidates
-
-        native_no_yield = (
-            isinstance(exc, ShapeNoCandidates)
-            and isinstance(exc.shape_publication, dict)
-            and await _authoritative_result_count(session, job) == 0
-        )
-        if not native_no_yield:
-            await session.rollback()
-            if manual_remote_pull:
-                # Import failure remains received-but-unimported, never science completion.
-                raise
-        # Only validated zero-yield native publication preserves the caller's
-        # generation transaction; its science disposition remains failed.
+        await session.rollback()
+        if manual_remote_pull:
+            # Import failure remains received-but-unimported, never science completion.
+            raise
         job = await session.get(Job, job_id)
         if job is None:
             raise RuntimeError(f"job disappeared during result finalization: {job_id}") from exc
@@ -611,11 +591,6 @@ async def finalize_successful_job(
             job,
             details,
         )
-        # A native no-yield result is not an accepted Design, but its validated
-        # rejection/evidence custody survives the existing scientific disposition.
-        shape_publication = getattr(exc, "shape_publication", None)
-        if no_candidates and isinstance(shape_publication, dict):
-            failure_provenance["shape_result_publication"] = shape_publication
         failure = await session.execute(
             update(Job)
             .where(
@@ -635,7 +610,7 @@ async def finalize_successful_job(
                 completed_at=datetime.utcnow(),
                 error_message=(f"No candidates: {message}" if no_candidates else f"Result ingestion failed: {message}"),
                 provenance=failure_provenance,
-                **({"remote_state": "ingested" if native_no_yield else "returned_ingestion_failed"}
+                **({"remote_state": "returned_ingestion_failed"}
                    if remote_authority else {}),
             )
         )
@@ -657,7 +632,7 @@ async def finalize_successful_job(
         return FinalizationResult(False, count, "no_candidates" if no_candidates else "ingestion_failed")
 
     if optional_attachment:
-        from services.result_ingester import _ingest_explicit_frustrampnn_results
+        from services.result_ingester import ingest_explicit_frustrampnn_results
         from paths import resolve_runtime_data_path, get_data_root
 
         root = Path(output_dir)
@@ -666,7 +641,7 @@ async def finalize_successful_job(
             # A savepoint contains partial component writes. Primary rows remain
             # pending until the terminal failure CAS succeeds in the same commit.
             async with session.begin_nested():
-                await _ingest_explicit_frustrampnn_results(job, root, session, commit=False)
+                await ingest_explicit_frustrampnn_results(job, root, session, commit=False)
         except Exception as exc:
             session.info.setdefault('component_projection_verified', {}).pop(job_id, None)
             session.info.setdefault('protein_design_primary_prevalidated', set()).discard(job_id)

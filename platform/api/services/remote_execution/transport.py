@@ -114,14 +114,27 @@ class RemoteConnection:
     remote_root: str
     runtime_binding: dict | None = None
     provision_operation_id: str | None = None
+    provider: str = "vast"
+    colab_endpoint: str | None = None
 
     @classmethod
     def from_target(cls, target: object) -> "RemoteConnection":
+        provider = str(getattr(target, "provider", "") or "vast").strip().lower() or "vast"
         host = str(getattr(target, "host", "") or "").strip()
         port = getattr(target, "port", None)
         username = str(getattr(target, "username", "") or "root").strip()
         remote_root = str(getattr(target, "remote_root", "") or "/opt/biomodstack").rstrip("/")
-        if not host or not isinstance(port, int) or not 1 <= port <= 65535:
+        colab_endpoint: str | None = None
+        if provider == "colab":
+            raw_endpoint = str(getattr(target, "provider_instance_id", "") or "").strip()
+            if not raw_endpoint or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", raw_endpoint):
+                raise RemoteTransportError("Execution target has an invalid Colab endpoint")
+            colab_endpoint = raw_endpoint
+            if not host:
+                host = "colab-runtime"
+            if port is None:
+                port = 443
+        if not host or not isinstance(port, int) or isinstance(port, bool) or not 1 <= port <= 65535:
             raise RemoteTransportError("Execution target has no valid SSH endpoint")
         if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.-]{0,63}", username):
             raise RemoteTransportError("Execution target has an invalid SSH username")
@@ -136,8 +149,16 @@ class RemoteConnection:
         ):
             raise RemoteTransportError("Execution target has an invalid remote root")
         capabilities = getattr(target, "capabilities", None) or {}
-        return cls(str(getattr(target, "id", "")), host, port, username, remote_root,
-                   deepcopy(capabilities.get("critical_runtime_binding")))
+        return cls(
+            str(getattr(target, "id", "")),
+            host,
+            port,
+            username,
+            remote_root,
+            deepcopy(capabilities.get("critical_runtime_binding")),
+            provider=provider,
+            colab_endpoint=colab_endpoint,
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -194,6 +215,43 @@ def _ssh_base(connection: RemoteConnection) -> list[str]:
         "-o",
         f"UserKnownHostsFile={known_hosts_path()}",
         f"{connection.username}@{connection.host}",
+    ]
+
+
+def _is_colab_connection(connection: object) -> bool:
+    return str(getattr(connection, "provider", "vast") or "vast").strip().lower() == "colab"
+
+
+def _require_colab_endpoint(connection: object) -> str:
+    endpoint = str(getattr(connection, "colab_endpoint", "") or "").strip()
+    if not endpoint or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", endpoint):
+        raise RemoteTransportError("Colab execution target has no valid endpoint")
+    return endpoint
+
+
+async def _ssh_base_for_connection(connection: RemoteConnection) -> list[str]:
+    if not _is_colab_connection(connection):
+        return _ssh_base(connection)
+    from .colab_proxy_bridge import colab_control_master
+
+    endpoint = _require_colab_endpoint(connection)
+    control_socket = await colab_control_master.ensure_master(connection)
+    username = str(getattr(connection, "username", "") or "root").strip() or "root"
+    return [
+        "ssh",
+        "-F", "/dev/null",
+        "-o", "IdentitiesOnly=yes",
+        "-o", "IdentityAgent=none",
+        "-o", "PreferredAuthentications=publickey",
+        "-o", "GlobalKnownHostsFile=/dev/null",
+        "-o", "ControlMaster=no",
+        "-o", f"ControlPath={control_socket}",
+        "-o", "BatchMode=yes",
+        "-o", "ConnectTimeout=15",
+        "-o", "StrictHostKeyChecking=yes",
+        "-o", f"UserKnownHostsFile={known_hosts_path()}",
+        "-o", f"HostKeyAlias=colab.{endpoint}",
+        f"{username}@colab-runtime",
     ]
 
 
@@ -421,6 +479,20 @@ async def host_key_is_pinned(host: str, port: int) -> bool:
     return found.returncode == 0
 
 
+async def capture_target_host_key(connection: RemoteConnection) -> tuple[str, str]:
+    if _is_colab_connection(connection):
+        from .colab_proxy_bridge import capture_colab_host_key
+
+        return await capture_colab_host_key(_require_colab_endpoint(connection))
+    return await capture_host_key(connection.host, connection.port)
+
+
+async def target_host_key_is_pinned(connection: RemoteConnection) -> bool:
+    if _is_colab_connection(connection):
+        return await host_key_is_pinned(f"colab.{_require_colab_endpoint(connection)}", 22)
+    return await host_key_is_pinned(connection.host, connection.port)
+
+
 async def persist_host_key(line: str, fingerprint: str) -> None:
     path = known_hosts_path()
     existing = path.read_text(encoding="utf-8").splitlines()
@@ -479,7 +551,8 @@ async def quiesce_provision(connection: RemoteConnection, operation_id: str) -> 
     """
     try:
         argv = _provision_argv(connection, operation_id, "quiesce")
-        result = await _run([*_ssh_base(connection), shlex.join(argv)], timeout=60)
+        ssh_base = await _ssh_base_for_connection(connection)
+        result = await _run([*ssh_base, shlex.join(argv)], timeout=60)
         value = json.loads(result.stdout)
         return (result.returncode == 0 and isinstance(value, dict)
                 and value.get("schema") == "bms.provision-transport.v1"
@@ -508,8 +581,9 @@ async def run_remote(
         # explicitly opting into phased deadlines change their timeout contract.
         remote_command = "printf 'BMS_COMMAND_READY\\n'; exec " + remote_command
         options['establishment_timeout'] = establishment_timeout
+    ssh_base = await _ssh_base_for_connection(connection)
     result = await _run(
-        [*_ssh_base(connection), remote_command],
+        [*ssh_base, remote_command],
         input_bytes=input_bytes,
         timeout=timeout,
         **options,
@@ -536,9 +610,10 @@ async def rsync_to_remote(
     ownership_directory: Path | None = None,
 ) -> None:
     source = source.resolve()
+    ssh_base = await _ssh_base_for_connection(connection)
     ssh_command = " ".join(
         shlex.quote(value)
-        for value in _ssh_base(connection)[:-1]
+        for value in ssh_base[:-1]
     )
     rsync_options = [
         "rsync",
@@ -551,9 +626,14 @@ async def rsync_to_remote(
     if connection.provision_operation_id is not None:
         receiver = _provision_argv(connection, connection.provision_operation_id, "run", ["rsync"])
         rsync_options.append("--rsync-path=" + shlex.join(receiver))
+    remote_spec = (
+        f'{ssh_base[-1]}:{destination}'
+        if _is_colab_connection(connection)
+        else f'{connection.username}@{connection.host}:{destination}'
+    )
     argv = [*rsync_options, '--rsh', ssh_command,
             str(source) + ('/' if source.is_dir() else ''),
-            f'{connection.username}@{connection.host}:{destination}']
+            remote_spec]
     result = (await _run_owned(argv, ownership_directory, timeout=timeout)
               if ownership_directory is not None else await _run(argv, timeout=timeout))
     if result.returncode != 0:
@@ -568,7 +648,13 @@ async def rsync_from_remote(
     timeout: float = 3600,
 ) -> None:
     destination.mkdir(parents=True, exist_ok=True)
-    ssh_command = " ".join(shlex.quote(value) for value in _ssh_base(connection)[:-1])
+    ssh_base = await _ssh_base_for_connection(connection)
+    ssh_command = " ".join(shlex.quote(value) for value in ssh_base[:-1])
+    remote_source = (
+        f"{ssh_base[-1]}:{source.rstrip('/')}/"
+        if _is_colab_connection(connection)
+        else f"{connection.username}@{connection.host}:{source.rstrip('/')}/"
+    )
     result = await _run(
         [
             "rsync",
@@ -577,7 +663,7 @@ async def rsync_from_remote(
             "--protect-args",
             "--rsh",
             ssh_command,
-            f"{connection.username}@{connection.host}:{source.rstrip('/')}/",
+            remote_source,
             str(destination.resolve()) + "/",
         ],
         timeout=timeout,
@@ -596,7 +682,13 @@ async def rsync_selected_from_remote(
     timeout: float = 3600,
 ) -> None:
     destination.mkdir(parents=True, exist_ok=True)
-    ssh_command = " ".join(shlex.quote(value) for value in _ssh_base(connection)[:-1])
+    ssh_base = await _ssh_base_for_connection(connection)
+    ssh_command = " ".join(shlex.quote(value) for value in ssh_base[:-1])
+    remote_source = (
+        f"{ssh_base[-1]}:{source.rstrip('/')}/"
+        if _is_colab_connection(connection)
+        else f"{connection.username}@{connection.host}:{source.rstrip('/')}/"
+    )
     list_path: Path | None = None
     result: CommandResult | None = None
     try:
@@ -622,7 +714,7 @@ async def rsync_selected_from_remote(
                 f"--max-size={int(max_file_bytes)}",
                 "--rsh",
                 ssh_command,
-                f"{connection.username}@{connection.host}:{source.rstrip('/')}/",
+                remote_source,
                 str(destination.resolve()) + "/",
             ],
         )

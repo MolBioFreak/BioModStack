@@ -9,8 +9,7 @@ import { useParams, Link, Navigate, useLocation } from 'react-router-dom';
 import { useQuery } from '@tanstack/react-query';
 import { sourceResultReturn } from '../lib/sourceResultReturn';
 import { ConformationalMappingViewer } from './conformationalMapping/ConformationalMappingViewer';
-import type { Job } from '../lib/api';
-import { isRFD3GenerationResultJob } from './rfd3GenerationResultsView';
+import { cancelJob, fetchJobById, type Job } from '../lib/api';
 import { isNgsJob, ngsResultHref } from '../lib/ngsResultRouting';
 import { jobPollingInterval } from '../lib/queryPolling';
 import { RemoteResultsPrompt } from './RemoteResultsPrompt';
@@ -35,9 +34,8 @@ export function JobDetailPage() {
     const { data: job, isLoading: jobLoading, error: jobError } = useQuery<Job>({
         queryKey: ['job', jobId],
         queryFn: async () => {
-            const res = await fetch(`/api/jobs/${jobId}`);
-            if (!res.ok) throw new Error('Failed to fetch job');
-            return res.json();
+            const res = await fetchJobById(jobId!);
+            return res.data;
         },
         enabled: !!jobId,
         refetchInterval: (query) => {
@@ -51,9 +49,7 @@ export function JobDetailPage() {
     const isMolecularDynamicsJob = job?.model_id === 'molecular_dynamics' ||
         job?.mode === 'molecular_dynamics' ||
         job?.mode === 'md';
-    const isConformationalMappingJob = job?.model_id === 'conformational_mapping' ||
-        job?.model_id === 'confornets_experimental';
-    const isRFD3GenerationJob = isRFD3GenerationResultJob(job);
+    const isConformationalMappingJob = job?.model_id === 'conformational_mapping';
     const isNgsResultJob = job ? isNgsJob(job) : false;
 
     // Fetch structure files for structure prediction jobs
@@ -64,7 +60,7 @@ export function JobDetailPage() {
             if (!res.ok) throw new Error('Failed to fetch structure files');
             return res.json();
         },
-        enabled: job?.status === 'completed' && !isMolecularDynamicsJob && !isConformationalMappingJob && !isNgsResultJob && !isRFD3GenerationJob,
+        enabled: job?.status === 'completed' && !isMolecularDynamicsJob && !isConformationalMappingJob && !isNgsResultJob,
     });
 
     if (jobLoading) {
@@ -89,18 +85,8 @@ export function JobDetailPage() {
         );
     }
 
-    if (isRFD3GenerationJob) {
-        return <Navigate replace to={`/designs/${job.id}${location.search}`} />;
-    }
-
     if (isNgsResultJob) {
         return <Navigate replace to={ngsResultHref(job.id, location.search)} />;
-    }
-
-    // Historical ConforNets Designs belong to the existing legacy Results owner,
-    // not a canonical CM request that was never created.
-    if (job.model_id === 'confornets_experimental' && !job.conformational_mapping_request_id) {
-        return <Navigate replace to={`/designs/${job.id}${location.search}`} />;
     }
 
     if (isConformationalMappingJob) {
@@ -143,12 +129,11 @@ export function JobDetailPage() {
                             <button
                                 onClick={() => {
                                     if (confirm('Are you sure you want to cancel this job?')) {
-                                        fetch(`/api/jobs/${job.id}`, { method: 'DELETE' })
-                                            .then(res => {
-                                                if (!res.ok) throw new Error('Failed to cancel');
+                                        cancelJob(job.id)
+                                            .then(() => {
                                                 window.location.reload();
                                             })
-                                            .catch(err => alert('Failed to cancel job: ' + err.message));
+                                            .catch((err: unknown) => alert('Failed to cancel job: ' + (err instanceof Error ? err.message : String(err))));
                                     }
                                 }}
                                 className="px-3 py-1 bg-red-500/10 text-red-400 border border-red-500/30 rounded-lg text-sm font-medium hover:bg-red-500/20 transition-colors"

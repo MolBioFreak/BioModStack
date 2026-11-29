@@ -36,9 +36,11 @@ const sourceBlock = (source: string, startNeedle: string, endNeedle: string): st
 
 const expectedUniqueTopics: ModelDocumentationTopic[] = [
   'alphafold2',
+  'bindcraft2',
   'boltz2',
   'boltzgen',
   'caliby',
+  'complexa',
   'confornets',
   'disco',
   'esmfold2',
@@ -50,10 +52,9 @@ const expectedUniqueTopics: ModelDocumentationTopic[] = [
   'ppiflow',
   'proteinmpnn',
   'protenix',
+  'protonpottsmpnn',
   'rf3',
-  'rfantibody',
-  'rfdiffusion',
-  'rfdpoly',
+  'rfd4_proteina',
 ];
 
 test('model documentation linkout registry exposes compact shared DOI/GitHub/preprint contracts', () => {
@@ -91,8 +92,6 @@ test('model documentation linkout registry exposes compact shared DOI/GitHub/pre
     'https://doi.org/10.1038/s41592-025-02626-1',
     'https://github.com/bytedance/Protenix',
     'https://doi.org/10.1101/2025.01.08.631967',
-    'https://github.com/RosettaCommons/RFDpoly',
-    'https://doi.org/10.1101/2025.10.01.679929',
     'https://github.com/NVIDIA-Digital-Bio/la-proteina',
     'https://arxiv.org/abs/2507.09466',
     'https://github.com/DISCO-design/DISCO',
@@ -103,8 +102,14 @@ test('model documentation linkout registry exposes compact shared DOI/GitHub/pre
     'https://github.com/chaidiscovery/chai-lab',
     'https://doi.org/10.1101/2024.10.10.615955',
     'https://doi.org/10.1101/2025.09.30.679633',
-    'https://doi.org/10.1101/2025.10.10.681530',
     'https://doi.org/10.1101/2025.11.28.691195',
+    'https://github.com/PacesaLab/BindCraft2',
+    'https://github.com/NVIDIA-BioNeMo/Proteina-Complexa',
+    'https://arxiv.org/abs/2603.27950',
+    'https://github.com/christian-creator/ProtonPottsMPNN',
+    'https://github.com/RosettaCommons/RFD4-Proteina',
+    'https://rfd4-proteina.org/latest/',
+    'https://rfd4-proteina.org/assets/paper/RFD4-Proteina.pdf',
   ];
   const allHrefs = new Set<string>(Object.values(MODEL_DOCUMENTATION_LINKS).flat().map((link) => link.href));
   for (const href of requiredLinkouts) {
@@ -132,18 +137,15 @@ test('workflow model inventory is source-grounded and exposes the total unique m
   }
 
   const workflowsById = new Map(WORKFLOW_MODEL_INVENTORY.map((entry) => [entry.workflowId, entry]));
-  assert.deepEqual(workflowsById.get('mutagenesis')?.modelTopics, ['boltz2', 'rf3', 'esmfold2']);
+  assert.deepEqual(workflowsById.get('mutagenesis')?.modelTopics, ['boltz2', 'esmfold2']);
   assert.deepEqual(workflowsById.get('structure_prediction')?.modelTopics, ['boltz2', 'fold_cp', 'protenix', 'esmfold2', 'frustrampnn']);
   assert.equal(workflowsById.has('antibody_child'), false);
-  assert.deepEqual(workflowsById.get('protein_modification_experimental')?.modelTopics, ['rfdiffusion', 'laproteina', 'disco', 'fampnn', 'proteinmpnn', 'boltz2']);
+  assert.deepEqual(workflowsById.get('antibody_denovo')?.modelTopics, ['boltzgen', 'ppiflow', 'bindcraft2', 'fampnn', 'caliby', 'proteinmpnn', 'protonpottsmpnn', 'protenix', 'boltz2', 'esmfold2']);
+  assert.deepEqual(workflowsById.get('protein_modification_experimental')?.modelTopics, ['rfd4_proteina', 'disco', 'laproteina', 'complexa', 'proteinmpnn', 'fampnn', 'ligandmpnn', 'caliby', 'protonpottsmpnn', 'protenix', 'boltz2', 'esmfold2']);
   assert.equal(workflowsById.has('protein_local_redesign'), false);
   assert.equal(workflowsById.has('protein_cad_experimental'), false);
-  assert.equal(workflowsById.has('protein_hunter_experimental'), false);
-  assert.deepEqual(getWorkflowModelTopics('protein_hunter_experimental'), []);
   assert.equal(workflowsById.has('esmfold2'), false);
-  assert.deepEqual(getWorkflowModelTopics('esmfold2_experimental'), ['boltz2', 'fold_cp', 'protenix', 'esmfold2', 'frustrampnn']);
-  assert.equal(workflowsById.has('confornets_experimental'), false);
-  assert.deepEqual(getWorkflowModelTopics('confornets_experimental'), ['confornets', 'protenix']);
+  assert.deepEqual(getWorkflowModelTopics('esmfold2'), ['boltz2', 'fold_cp', 'protenix', 'esmfold2', 'frustrampnn']);
 
   for (const workflow of WORKFLOW_MODEL_INVENTORY) {
     assert.ok(workflow.sourceFiles.length > 0, `${workflow.workflowId} should name source files`);
@@ -174,15 +176,12 @@ test('JobSubmission keeps workflow cards concise, hides Advanced Models, and rou
   requireSnippet(source, "return ['fold_cp', 'boltz2'];");
   requireSnippet(source, "return ['confornets'];");
   requireSnippet(source, "return ['esmfold2'];");
-  requireSnippet(source, "return ['laproteina', 'disco', 'rfdiffusion', 'fampnn', 'proteinmpnn', 'boltz2'];");
-  requireSnippet(source, "return ['rfantibody', 'boltzgen', 'ppiflow', 'fampnn', 'caliby', 'proteinmpnn', 'protenix', 'boltz2', 'esmfold2'];");
+  requireSnippet(source, "return ['rfd4_proteina', 'disco', 'laproteina', 'complexa', 'proteinmpnn', 'fampnn', 'ligandmpnn', 'caliby', 'protonpottsmpnn', 'protenix', 'boltz2', 'esmfold2'];");
+  requireSnippet(source, "return ['boltzgen', 'ppiflow', 'bindcraft2', 'fampnn', 'caliby', 'proteinmpnn', 'protonpottsmpnn', 'protenix', 'boltz2', 'esmfold2'];");
   requireSnippet(source, "return ['boltz2', 'fold_cp', 'protenix', 'esmfold2'];");
 
   requireSnippet(source, "return 'NVIDIA Fold-CP predictor inside Structure Prediction.';");
   requireSnippet(source, 'const visibleApiTemplates = useMemo(() => visibleLauncherTemplates(');
-  assert.deepEqual(visibleLauncherTemplates([
-    { id: 'confornets_experimental' }, { id: 'conformational_mapping' },
-  ]), [{ id: 'conformational_mapping' }]);
   rejectSnippet(source, "return 'Standalone ESMFold2 protein/complex fold.';");
 
   rejectSnippet(source, "if (template.id === 'esmfold2' || template.id === 'esmfold2_experimental') return 'EF';");
@@ -206,7 +205,6 @@ test('JobSubmission keeps workflow cards concise, hides Advanced Models, and rou
   requireSnippet(source, "'Model Orchestration'");
   requireSnippet(source, "'Outputs'");
   requireSnippet(source, 'templateManagerParams');
-  requireSnippet(source, "data.model_id === 'confornets_experimental'");
   requireSnippet(source, "setSelectedTemplateId('conformational_mapping')");
   requireSnippet(source, 'const matchedApiTemplate = apiTemplateId');
   requireSnippet(source, 'setSelectedTemplateId(apiTemplateId)');

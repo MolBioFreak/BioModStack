@@ -56,7 +56,6 @@ vi.mock('../../src/components/SequenceManager', () => ({ SequenceManager: () => 
 vi.mock('../../src/components/TemplateManagerModal', () => ({ TemplateManagerModal: () => null }));
 vi.mock('../../src/components/MutagenesisTemplate', () => ({ MutagenesisTemplate: () => null }));
 vi.mock('../../src/components/AntibodyDenovoTemplate', () => ({ AntibodyDenovoTemplate: () => null }));
-vi.mock('../../src/components/OligoDesignerTemplate', () => ({ OligoDesignerTemplate: () => null }));
 vi.mock('../../src/components/ProteinModificationTemplate', () => ({ ProteinModificationTemplate: () => null }));
 vi.mock('../../src/components/conformationalMapping/ConformationalMappingLauncher', () => ({ ConformationalMappingLauncher: () => null }));
 vi.mock('../../src/components/StructurePredictionTemplate', () => ({
@@ -231,7 +230,7 @@ describe('mounted JobSubmission same-route MD handoff ownership', () => {
         apiMocks.fetchTemplates.mockResolvedValueOnce({
             data: [
                 { id: 'protein_cad_experimental', name: 'Protein CAD Experimental', experimental: true, stages: [] },
-                { id: 'protein_local_redesign', name: 'RFD3 Local Redesign', experimental: true, stages: [] },
+                { id: 'protein_local_redesign', name: 'Local Redesign', experimental: true, stages: [] },
                 { id: 'confornets_experimental', name: 'ConforNets Experimental', experimental: true, stages: [] },
                 { id: 'molecular_dynamics', name: 'Molecular Dynamics', experimental: true, stages: [] },
             ],
@@ -242,13 +241,13 @@ describe('mounted JobSubmission same-route MD handoff ownership', () => {
             await vi.waitFor(() => expect(container.textContent).toContain('Choose active alpha:'));
         });
 
-        const cards = container.querySelector('.grid.grid-cols-2.gap-3');
+        const cards = container.querySelector('[data-bms-workflow-cards-grid="true"]');
         expect(cards?.children).toHaveLength(2);
         expect(cards?.textContent).toContain('Oligo Designer');
         expect(cards?.textContent).not.toContain('De Novo Design');
         expect(cards?.textContent).toContain('Molecular Dynamics');
         expect(cards?.textContent).not.toContain('Protein CAD Experimental');
-        expect(cards?.textContent).not.toContain('RFD3 Local Redesign');
+        expect(cards?.textContent).not.toContain('Local Redesign');
         expect(cards?.textContent).not.toContain('ConforNets Experimental');
     });
 

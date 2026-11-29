@@ -16,14 +16,19 @@ from paths import resolve_allowed_path, resolve_runtime_data_path
 from services.analysis_registry import (
     ANTIBODY_ANNOTATION_PACK_ANALYSIS,
     CHAIN_METRICS_ANALYSIS,
+    CONFORNETS_MDS_ANALYSIS,
     CONTACT_MAP_ANALYSIS,
+    MD_CONVERGENCE_DIAGNOSTICS_ANALYSIS,
     FAMPNN_PSCE_PROFILE_ANALYSIS,
     JOB_AA_COMPOSITION_ANALYSIS,
     IPSAE_INTERFACE_ANALYSIS,
     BINDER_POSE_COMPARISON_ANALYSIS,
     JOB_CDR_LOGO_PACK_ANALYSIS,
     JOB_CORRELATION_MATRIX_ANALYSIS,
+    JOB_METRIC_SUMMARY_ANALYSIS,
     PAE_MATRIX_ANALYSIS,
+    SELECTION_BATCH_SUMMARY_ANALYSIS,
+    SELECTION_METRIC_SUMMARY_ANALYSIS,
     STRUCTURE_SUMMARY_ANALYSIS,
     _design_supports_job_analysis,
     build_analysis_input_signature,
@@ -603,27 +608,6 @@ def _extract_metric_pairs(designs: list[Design], metric_x: str, metric_y: str) -
     return pairs
 
 
-def _pearson_r(values_x: list[float], values_y: list[float]) -> float:
-    if len(values_x) < 3 or len(values_y) < 3:
-        return 0.0
-    try:
-        import numpy as np
-
-        x_arr = np.array(values_x)
-        y_arr = np.array(values_y)
-        mask = ~(np.isnan(x_arr) | np.isnan(y_arr))
-        x_arr = x_arr[mask]
-        y_arr = y_arr[mask]
-        if len(x_arr) < 3:
-            return 0.0
-        value = float(np.corrcoef(x_arr, y_arr)[0, 1])
-        if value != value:
-            return 0.0
-        return value
-    except Exception:
-        return 0.0
-
-
 async def _job_scope_designs(session, job: Job, params: dict[str, Any], columns: tuple[Any, ...]) -> list[Design]:
     include_children = bool(params.get("include_children", True))
     requested_design_ids = [str(design_id) for design_id in (params.get("design_ids") or []) if str(design_id).strip()]
@@ -644,7 +628,43 @@ async def _job_scope_designs(session, job: Job, params: dict[str, Any], columns:
     return list(result.scalars().all())
 
 
-async def _compute_job_correlation_matrix(session, job: Job, params: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any], Any]:
+def _select_complete_metric_columns(
+    designs: list[Design],
+    metric_names: list[str],
+) -> tuple[list[str], dict[str, list[float]]]:
+    """Select metrics with >=3 complete rows across designs for inference.correlation_matrix."""
+    active = list(metric_names[:50])
+    while len(active) >= 2:
+        cols: dict[str, list[float]] = {name: [] for name in active}
+        for design in designs:
+            vals = [_metric_value(design, name) for name in active]
+            if all(v is not None for v in vals):
+                for name, val in zip(active, vals):
+                    cols[name].append(float(val))  # type: ignore[arg-type]
+        if len(cols[active[0]]) >= 3:
+            return active, cols
+        # Drop the metric with fewest non-null values and retry
+        counts = {name: len(_extract_metric_values(designs, name)) for name in active}
+        drop_metric = min(active, key=lambda m: (counts[m], m))
+        active.remove(drop_metric)
+    return [], {}
+
+
+async def _compute_job_correlation_matrix(
+    session,
+    job: Job,
+    params: dict[str, Any],
+    *,
+    bms_run_id: str,
+) -> tuple[dict[str, Any] | None, dict[str, Any], None, dict[str, Any] | None]:
+    """Compute job correlation matrix exclusively via a durable Stats Toolkit run (R06/R12)."""
+    from services.scientific_analytics import (
+        owning_jobs,
+        partition_rows,
+        serialize_cohort_metadata,
+    )
+    from services.stats_toolkit_client import get_stats_toolkit_client
+
     designs = await _job_scope_designs(
         session,
         job,
@@ -652,38 +672,110 @@ async def _compute_job_correlation_matrix(session, job: Job, params: dict[str, A
         tuple(getattr(Design, column.key) for column in Design.__table__.columns),
     )
     designs = [design for design in designs if _design_supports_job_analysis(design, JOB_CORRELATION_MATRIX_ANALYSIS)]
-    from services.analysis_registry import correlation_scientific_scope
-    designs, cohorts, _sources = await correlation_scientific_scope(designs, session)
-    metric_names = [metric_name for metric_name in JOB_CORRELATION_METRICS if len(_extract_metric_values(designs, metric_name)) >= 5]
-    matrix: list[list[float]] = []
-    sample_sizes: list[list[int]] = []
+    owners = await owning_jobs(session, designs)
+    legacy_designs, grouped_cohorts = await partition_rows(designs, owners, session)
 
-    for metric_x in metric_names:
-        row: list[float] = []
-        size_row: list[int] = []
-        for metric_y in metric_names:
-            pairs = _extract_metric_pairs(designs, metric_x, metric_y)
-            if metric_x == metric_y:
-                row.append(1.0)
-                size_row.append(len(pairs))
+    cohort_metadata = [
+        serialize_cohort_metadata(key, rows, include_pairs=True)
+        for key, rows in sorted(grouped_cohorts.items())
+    ]
+    metric_names = [
+        metric_name
+        for metric_name in JOB_CORRELATION_METRICS
+        if len(_extract_metric_values(legacy_designs, metric_name)) >= 5
+    ]
+    method = str(params.get("method") or "pearson").strip().lower()
+    if method not in {"pearson", "spearman", "kendall"}:
+        method = "pearson"
+    p_adjust_method = str(params.get("p_adjust_method") or "benjamini_hochberg").strip().lower()
+    if p_adjust_method not in {"benjamini_hochberg", "holm", "bonferroni", "none"}:
+        p_adjust_method = "benjamini_hochberg"
+
+    chosen_metrics, complete_columns = _select_complete_metric_columns(legacy_designs, metric_names)
+    cohort_correlation_scope: dict[str, Any] | None = None
+    if len(chosen_metrics) >= 2:
+        sample_sizes = [
+            [len(_extract_metric_pairs(legacy_designs, mx, my)) for my in chosen_metrics]
+            for mx in chosen_metrics
+        ]
+    else:
+        # Fall back to rev-1 scientific cohort columns when no legacy metrics qualify.
+        sample_sizes = []
+        for key, rows in sorted(grouped_cohorts.items()):
+            all_keys = sorted({mk for _, proj in rows for mk in proj["metrics"]})
+            if len(all_keys) < 2:
                 continue
-            row.append(round(_pearson_r([value_x for value_x, _value_y in pairs], [value_y for _value_x, value_y in pairs]), 4))
-            size_row.append(len(pairs))
-        matrix.append(row)
-        sample_sizes.append(size_row)
+            complete_rows = [proj for _, proj in rows if all(mk in proj["metrics"] for mk in all_keys)]
+            if len(complete_rows) >= 3:
+                chosen_metrics = all_keys[:50]
+                complete_columns = {
+                    mk: [float(proj["metrics"][mk]) for proj in complete_rows]
+                    for mk in chosen_metrics
+                }
+                n_rows = len(complete_rows)
+                sample_sizes = [[n_rows] * len(chosen_metrics) for _ in chosen_metrics]
+                cohort_correlation_scope = {"cohort_key": key, "metrics": chosen_metrics}
+                break
 
-    result = {
-        "job_id": job.id,
-        "metrics": metric_names,
-        "matrix": matrix,
-        "sample_sizes": sample_sizes,
-        "scientific_cohorts": cohorts,
-    }
+    if len(chosen_metrics) < 2:
+        from services.scientific_analytics import assemble_cohort_from_metadata
+        assembled_cohorts = [
+            assemble_cohort_from_metadata(
+                cmeta,
+                summary_columns=None,
+                correlation_lookup=None,
+            ).model_dump(mode="json")
+            for cmeta in cohort_metadata
+        ]
+        result = {
+            "job_id": str(job.id),
+            "metrics": [],
+            "matrix": [],
+            "sample_sizes": [],
+            "scientific_cohorts": assembled_cohorts,
+            "method": method,
+            "p_adjust_method": p_adjust_method,
+            "stats_backend": "not_applicable",
+        }
+        summary = {
+            "job_id": str(job.id),
+            "metric_count": 0,
+            "design_count": len(designs),
+            "metrics": [],
+            "sample_sizes": [],
+            "cohort_metadata": cohort_metadata,
+            "method": method,
+            "p_adjust_method": p_adjust_method,
+            "stats_backend": "not_applicable",
+        }
+        return result, summary, None, None
+
+    client = get_stats_toolkit_client()
+    workspace_id = client.resolve_workspace_id()
+    stats_run, _outputs = client.run_tool(
+        workspace_id,
+        "inference.correlation_matrix",
+        {
+            "columns": complete_columns,
+            "method": method,
+            "p_adjust_method": p_adjust_method,
+        },
+        idempotency_key=f"bms-analysis-{bms_run_id}",
+    )
     summary = {
-        "metric_count": len(metric_names),
+        "job_id": str(job.id),
+        "metric_count": len(chosen_metrics),
         "design_count": len(designs),
+        "metrics": chosen_metrics,
+        "sample_sizes": sample_sizes,
+        "cohort_metadata": cohort_metadata,
+        "cohort_correlation_scope": cohort_correlation_scope,
+        "method": method,
+        "p_adjust_method": p_adjust_method,
+        "stats_backend": "stats_toolkit",
+        "stats_tool_id": "inference.correlation_matrix",
     }
-    return result, summary, result
+    return None, summary, None, stats_run
 
 
 async def _compute_job_aa_composition(session, job: Job, params: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any], Any]:
@@ -812,7 +904,257 @@ async def _compute_job_cdr_logo_pack(session, job: Job, params: dict[str, Any]) 
     return result, summary, result
 
 
-async def _mark_failed(run_id: str, message: str) -> int:
+def _extract_finite_columns_for_designs(
+    legacy_designs: list[Design],
+    grouped_cohorts: dict[str, list[tuple[str, dict[str, Any]]]],
+    *,
+    column_prefix: str = "",
+) -> tuple[dict[str, list[float]], list[dict[str, Any]], list[str]]:
+    from routers.analytics import extract_metrics
+    from services.scientific_analytics import cohort_structure, serialize_cohort_metadata
+
+    columns: dict[str, list[float]] = {}
+    legacy_keys: list[str] = []
+    raw_legacy = extract_metrics(legacy_designs)
+    for metric_name, values in raw_legacy.items():
+        finite = [
+            float(v)
+            for v in values
+            if v is not None and float(v) == float(v) and abs(float(v)) != float("inf")
+        ]
+        if finite:
+            columns[f"{column_prefix}{metric_name}"] = finite
+            legacy_keys.append(metric_name)
+
+    cohort_metadata: list[dict[str, Any]] = []
+    for cohort_key, rows in sorted(grouped_cohorts.items()):
+        meta = serialize_cohort_metadata(cohort_key, rows, include_pairs=True)
+        cohort_metadata.append(meta)
+        struct = cohort_structure(rows, include_pairs=False)
+        for metric_key, values in sorted(struct["columns"].items()):
+            finite = [float(v) for v in values if v is not None and float(v) == float(v) and abs(float(v)) != float("inf")]
+            if finite:
+                columns[f"{column_prefix}cohort::{cohort_key}::{metric_key}"] = finite
+    return columns, cohort_metadata, sorted(legacy_keys)
+
+
+async def _compute_job_metric_summary(
+    session,
+    job: Job,
+    params: dict[str, Any],
+    *,
+    bms_run_id: str,
+) -> tuple[dict[str, Any] | None, dict[str, Any], None, dict[str, Any] | None]:
+    """Compute cohort descriptive summary via a durable Stats Toolkit run (R06/R11)."""
+    from services.scientific_analytics import owning_jobs, partition_rows
+    from services.stats_toolkit_client import get_stats_toolkit_client
+
+    designs = await _job_scope_designs(
+        session,
+        job,
+        params,
+        tuple(getattr(Design, column.key) for column in Design.__table__.columns),
+    )
+    designs = [design for design in designs if _design_supports_job_analysis(design, JOB_METRIC_SUMMARY_ANALYSIS)]
+    owners = await owning_jobs(session, designs)
+    legacy_designs, grouped_cohorts = await partition_rows(designs, owners, session)
+    columns, cohort_metadata, legacy_keys = _extract_finite_columns_for_designs(legacy_designs, grouped_cohorts)
+
+    histogram_bins = int(params.get("histogram_bins", 10))
+    shared_bins = bool(params.get("shared_bins", False))
+    if not columns:
+        summary = {
+            "job_id": str(job.id),
+            "design_count": len(designs),
+            "metric_count": 0,
+            "columns": [],
+            "legacy_keys": legacy_keys,
+            "cohort_metadata": cohort_metadata,
+            "histogram_bins": histogram_bins,
+            "shared_bins": shared_bins,
+            "stats_backend": "stats_toolkit",
+            "empty": True,
+        }
+        return None, summary, None, None
+
+    client = get_stats_toolkit_client()
+    workspace_id = client.resolve_workspace_id()
+    stats_run, _outputs = client.run_tool(
+        workspace_id,
+        "descriptive.summary",
+        {
+            "columns": columns,
+            "histogram_bins": histogram_bins,
+            "shared_bins": shared_bins,
+        },
+        idempotency_key=f"bms-analysis-{bms_run_id}",
+    )
+    summary = {
+        "job_id": str(job.id),
+        "design_count": len(designs),
+        "metric_count": len(columns),
+        "columns": sorted(columns.keys()),
+        "legacy_keys": legacy_keys,
+        "cohort_metadata": cohort_metadata,
+        "histogram_bins": histogram_bins,
+        "shared_bins": shared_bins,
+        "stats_backend": "stats_toolkit",
+    }
+    return None, summary, None, stats_run
+
+
+async def _compute_selection_metric_summary(
+    session,
+    selection_signature: str,
+    params: dict[str, Any],
+    *,
+    bms_run_id: str,
+) -> tuple[dict[str, Any] | None, dict[str, Any], None, dict[str, Any] | None]:
+    from services.scientific_analytics import owning_jobs, partition_rows
+    from services.stats_toolkit_client import get_stats_toolkit_client
+
+    design_ids = [str(item).strip() for item in (params.get("design_ids") or []) if str(item).strip()]
+    job_ids = [str(item).strip() for item in (params.get("job_ids") or []) if str(item).strip()]
+    query = select(Design).order_by(Design.id.asc())
+    if design_ids:
+        query = query.where(Design.id.in_(design_ids))
+    elif job_ids:
+        query = query.where(Design.job_id.in_(job_ids))
+    else:
+        designs = []
+    if design_ids or job_ids:
+        designs = list((await session.execute(query)).scalars().all())
+
+    owners = await owning_jobs(session, designs)
+    legacy_designs, grouped_cohorts = await partition_rows(designs, owners, session)
+    columns, cohort_metadata, legacy_keys = _extract_finite_columns_for_designs(legacy_designs, grouped_cohorts)
+    histogram_bins = int(params.get("histogram_bins", 10))
+    shared_bins = bool(params.get("shared_bins", False))
+
+    if not columns:
+        summary = {
+            "selection_signature": selection_signature,
+            "design_count": len(designs),
+            "metric_count": 0,
+            "columns": [],
+            "legacy_keys": legacy_keys,
+            "cohort_metadata": cohort_metadata,
+            "histogram_bins": histogram_bins,
+            "shared_bins": shared_bins,
+            "stats_backend": "stats_toolkit",
+            "empty": True,
+        }
+        return None, summary, None, None
+
+    client = get_stats_toolkit_client()
+    workspace_id = client.resolve_workspace_id()
+    stats_run, _outputs = client.run_tool(
+        workspace_id,
+        "descriptive.summary",
+        {
+            "columns": columns,
+            "histogram_bins": histogram_bins,
+            "shared_bins": shared_bins,
+        },
+        idempotency_key=f"bms-analysis-{bms_run_id}",
+    )
+    summary = {
+        "selection_signature": selection_signature,
+        "design_count": len(designs),
+        "metric_count": len(columns),
+        "columns": sorted(columns.keys()),
+        "legacy_keys": legacy_keys,
+        "cohort_metadata": cohort_metadata,
+        "histogram_bins": histogram_bins,
+        "shared_bins": shared_bins,
+        "stats_backend": "stats_toolkit",
+    }
+    return None, summary, None, stats_run
+
+
+async def _compute_selection_batch_summary(
+    session,
+    selection_signature: str,
+    params: dict[str, Any],
+    *,
+    bms_run_id: str,
+) -> tuple[dict[str, Any] | None, dict[str, Any], None, dict[str, Any] | None]:
+    from services.scientific_analytics import owning_jobs, partition_rows
+    from services.stats_toolkit_client import get_stats_toolkit_client
+
+    job_ids = [str(item).strip() for item in (params.get("job_ids") or []) if str(item).strip()]
+    columns: dict[str, list[float]] = {}
+    legacy_keys_by_job: dict[str, list[str]] = {}
+    cohort_metadata_by_job: dict[str, list[dict[str, Any]]] = {}
+    total_designs = 0
+
+    from routers.analytics import _scalar_design_query
+
+    for jid in job_ids:
+        designs = list((await session.execute(_scalar_design_query().where(Design.job_id == jid).order_by(Design.id.asc()))).scalars().all())
+        if not designs:
+            continue
+        total_designs += len(designs)
+        owners = await owning_jobs(session, designs)
+        legacy_designs, grouped_cohorts = await partition_rows(designs, owners, session)
+        job_cols, job_cohorts, job_legacy_keys = _extract_finite_columns_for_designs(
+            legacy_designs, grouped_cohorts, column_prefix=f"job::{jid}::"
+        )
+        columns.update(job_cols)
+        legacy_keys_by_job[jid] = job_legacy_keys
+        cohort_metadata_by_job[jid] = job_cohorts
+
+    histogram_bins = int(params.get("histogram_bins", 10))
+    shared_bins = bool(params.get("shared_bins", False))
+    if not columns:
+        summary = {
+            "selection_signature": selection_signature,
+            "job_ids": job_ids,
+            "design_count": total_designs,
+            "metric_count": 0,
+            "columns": [],
+            "legacy_keys_by_job": legacy_keys_by_job,
+            "cohort_metadata_by_job": cohort_metadata_by_job,
+            "histogram_bins": histogram_bins,
+            "shared_bins": shared_bins,
+            "stats_backend": "stats_toolkit",
+            "empty": True,
+        }
+        return None, summary, None, None
+
+    client = get_stats_toolkit_client()
+    workspace_id = client.resolve_workspace_id()
+    stats_run, _outputs = client.run_tool(
+        workspace_id,
+        "descriptive.summary",
+        {
+            "columns": columns,
+            "histogram_bins": histogram_bins,
+            "shared_bins": shared_bins,
+        },
+        idempotency_key=f"bms-analysis-{bms_run_id}",
+    )
+    summary = {
+        "selection_signature": selection_signature,
+        "job_ids": job_ids,
+        "design_count": total_designs,
+        "metric_count": len(columns),
+        "columns": sorted(columns.keys()),
+        "legacy_keys_by_job": legacy_keys_by_job,
+        "cohort_metadata_by_job": cohort_metadata_by_job,
+        "histogram_bins": histogram_bins,
+        "shared_bins": shared_bins,
+        "stats_backend": "stats_toolkit",
+    }
+    return None, summary, None, stats_run
+
+
+async def _mark_failed(
+    run_id: str,
+    message: str,
+    *,
+    summary_json: dict[str, Any] | None = None,
+) -> int:
     async with async_session() as session:
         result = await session.execute(select(AnalysisRun).where(AnalysisRun.id == run_id))
         run = result.scalar_one_or_none()
@@ -820,15 +1162,22 @@ async def _mark_failed(run_id: str, message: str) -> int:
             return 1
         run.status = "failed"
         run.error_message = message[:4000]
+        if summary_json is not None:
+            run.summary_json = summary_json
         run.completed_at = datetime.utcnow()
         await session.commit()
     return 1
 
 
 async def _run_analysis(run_id: str) -> int:
+    async with async_session() as session:
+        return await _run_analysis_with_session(session, run_id)
+
+
+async def _run_analysis_with_session(session, run_id: str) -> int:
     started_at = datetime.utcnow()
     started_perf = time.perf_counter()
-    async with async_session() as session:
+    if True:
         result = await session.execute(select(AnalysisRun).where(AnalysisRun.id == run_id))
         run = result.scalar_one_or_none()
         if run is None:
@@ -857,6 +1206,7 @@ async def _run_analysis(run_id: str) -> int:
 
         design_updates: dict[str, Any] | None = None
         inline_payload = None
+        stats_run: dict[str, Any] | None = None
         if run.subject_kind == "design":
             design_result = await session.execute(select(Design).where(Design.id == run.subject_id))
             design = design_result.scalar_one_or_none()
@@ -933,14 +1283,39 @@ async def _run_analysis(run_id: str) -> int:
             if current_signature != run.input_signature:
                 raise ValueError("Job analysis input signature changed after queueing")
 
-            if run.analysis_type == JOB_CORRELATION_MATRIX_ANALYSIS:
-                result_payload, summary_payload, inline_payload = await _compute_job_correlation_matrix(session, job, params)
+            if run.analysis_type == JOB_METRIC_SUMMARY_ANALYSIS:
+                result_payload, summary_payload, inline_payload, stats_run = await _compute_job_metric_summary(
+                    session, job, params, bms_run_id=str(run.id)
+                )
+            elif run.analysis_type == JOB_CORRELATION_MATRIX_ANALYSIS:
+                result_payload, summary_payload, inline_payload, stats_run = await _compute_job_correlation_matrix(
+                    session, job, params, bms_run_id=str(run.id)
+                )
             elif run.analysis_type == JOB_AA_COMPOSITION_ANALYSIS:
                 result_payload, summary_payload, inline_payload = await _compute_job_aa_composition(session, job, params)
             elif run.analysis_type == JOB_CDR_LOGO_PACK_ANALYSIS:
                 result_payload, summary_payload, inline_payload = await _compute_job_cdr_logo_pack(session, job, params)
+            elif run.analysis_type == CONFORNETS_MDS_ANALYSIS:
+                result_payload, summary_payload, inline_payload, stats_run = await _compute_job_confornets_mds(
+                    session, job, params, bms_run_id=str(run.id)
+                )
+            elif run.analysis_type == MD_CONVERGENCE_DIAGNOSTICS_ANALYSIS:
+                result_payload, summary_payload, inline_payload, stats_run = await _compute_job_md_convergence_diagnostics(
+                    session, job, params, bms_run_id=str(run.id)
+                )
             else:
                 raise ValueError(f"Unsupported job analysis type: {run.analysis_type}")
+        elif run.subject_kind == "selection":
+            if run.analysis_type == SELECTION_METRIC_SUMMARY_ANALYSIS:
+                result_payload, summary_payload, inline_payload, stats_run = await _compute_selection_metric_summary(
+                    session, str(run.subject_id), params, bms_run_id=str(run.id)
+                )
+            elif run.analysis_type == SELECTION_BATCH_SUMMARY_ANALYSIS:
+                result_payload, summary_payload, inline_payload, stats_run = await _compute_selection_batch_summary(
+                    session, str(run.subject_id), params, bms_run_id=str(run.id)
+                )
+            else:
+                raise ValueError(f"Unsupported selection analysis type: {run.analysis_type}")
         else:
             raise ValueError(f"Unsupported subject kind: {run.subject_kind}")
 
@@ -958,11 +1333,14 @@ async def _run_analysis(run_id: str) -> int:
             "duration_seconds": round(time.perf_counter() - started_perf, 3),
             "summary": summary_payload,
         }
+        if stats_run is not None:
+            summary_record["stats_run"] = stats_run
 
-        result_path = resolve_allowed_path(str(manifest["result_json"]))
         summary_path = resolve_allowed_path(str(manifest["summary_json"]))
-        _write_json(result_path, result_payload)
         _write_json(summary_path, summary_record)
+        if stats_run is None and result_payload is not None:
+            result_path = resolve_allowed_path(str(manifest["result_json"]))
+            _write_json(result_path, result_payload)
 
         if run.subject_kind == "design" and design_updates:
             design_result = await session.execute(select(Design).where(Design.id == run.subject_id))
@@ -981,9 +1359,174 @@ async def _run_analysis(run_id: str) -> int:
     return 0
 
 
+async def _compute_job_confornets_mds(
+    session,
+    job: Job,
+    params: dict[str, Any],
+    *,
+    bms_run_id: str,
+) -> tuple[None, dict[str, Any], None, dict[str, Any]]:
+    del session, params
+    import hashlib
+    from starlette.concurrency import run_in_threadpool
+    from services.conformational_mapping.confornets_mds import (
+        CONFORNETS_MDS_ARTIFACT_FILENAME,
+        find_confornets_pairwise_rmsd_csv,
+        load_pairwise_rmsd_matrix,
+    )
+    from services.stats_toolkit_client import get_stats_toolkit_client
+    if not job.output_dir:
+        raise ValueError("ConforNets job has no output directory")
+    out = Path(job.output_dir)
+    csv_path = find_confornets_pairwise_rmsd_csv(out, output_path=out)
+    if csv_path is None or not csv_path.is_file():
+        raise ValueError("ConforNets pairwise RMSD matrix is absent")
+    csv_sha256 = hashlib.sha256(csv_path.read_bytes()).hexdigest()
+    sample_ids, matrix = load_pairwise_rmsd_matrix(csv_path)
+    if len(matrix) < 3:
+        raise ValueError("ConforNets MDS requires at least 3 samples")
+    n_clusters = max(2, min(3, len(matrix) - 1))
+    run_ref, _result = await run_in_threadpool(
+        lambda: get_stats_toolkit_client().run_tool(
+            None,
+            "multivariate.distance_clustering",
+            {
+                "distance_matrix": [[float(x) for x in row] for row in matrix],
+                "method": "hierarchical",
+                "n_clusters": n_clusters,
+                "mds_components": 2,
+            },
+            idempotency_key=f"bms:confornets-mds:{job.id}:{bms_run_id}",
+        )
+    )
+    summary_payload = {
+        "sample_ids": sample_ids,
+        "source_pairwise_rmsd_sha256": csv_sha256,
+        "source_pairwise_rmsd_path": csv_path.name,
+    }
+    try:
+        receipt_dir = csv_path.parents[2] if len(csv_path.parents) >= 3 else out
+        receipt_path = receipt_dir / CONFORNETS_MDS_ARTIFACT_FILENAME
+        if receipt_dir.is_dir():
+            receipt_path.parent.mkdir(parents=True, exist_ok=True)
+            receipt_path.write_text(
+                json.dumps({
+                    "schema_name": "confornets_mds",
+                    "schema_version": 1,
+                    "status": "available",
+                    "stats_backend": "stats_toolkit",
+                    "stats_tool_id": "multivariate.distance_clustering",
+                    "stats_method_version": run_ref.get("method_version"),
+                    "stats_run": run_ref,
+                    "analysis_run_id": bms_run_id,
+                    "sample_ids": sample_ids,
+                    "source_pairwise_rmsd_sha256": csv_sha256,
+                    "source_pairwise_rmsd_path": csv_path.name,
+                }, indent=2),
+                encoding="utf-8",
+            )
+    except OSError:
+        pass
+    return None, summary_payload, None, run_ref
+
+
+async def _compute_job_md_convergence_diagnostics(
+    session,
+    job: Job,
+    params: dict[str, Any],
+    *,
+    bms_run_id: str,
+) -> tuple[None, dict[str, Any], None, dict[str, Any]]:
+    del session, params
+    from starlette.concurrency import run_in_threadpool
+    from services.md.results import (
+        _compute_replica_convergence_diagnostics,
+        analysis_report,
+        result_record,
+    )
+    from services.stats_toolkit_client import STATS_TOOLKIT_UNAVAILABLE_REASON, StatsToolkitUnavailableError
+    report = await run_in_threadpool(analysis_report, result_record(job))
+    completed_reports = [
+        item for item in (report.get("reports") or [])
+        if isinstance(item, dict)
+        and item.get("status") == "completed"
+        and item.get("method") == "md_backbone_rmsd_v1"
+        and isinstance(item.get("summary"), dict)
+    ]
+    conv = await run_in_threadpool(
+        lambda: _compute_replica_convergence_diagnostics(
+            completed_reports,
+            idempotency_prefix=f"bms:md-conv:{job.id}:{bms_run_id}",
+        )
+    )
+    if conv is None:
+        raise ValueError("MD job has no eligible RMSD convergence series")
+    if conv.get("status") == "unavailable" and conv.get("reason") == STATS_TOOLKIT_UNAVAILABLE_REASON:
+        raise StatsToolkitUnavailableError("Stats Toolkit unavailable during MD convergence")
+    stats_run = conv.get("stats_run")
+    if not isinstance(stats_run, dict):
+        raise ValueError("MD convergence diagnostics produced no Toolkit run reference")
+    summary_payload = {
+        "stats_runs": conv.get("stats_runs") or [],
+        "stats_method_version": conv.get("stats_method_version"),
+        "replica_runs": [
+            {"replica": r.get("replica"), "stats_run": r.get("stats_run")}
+            for r in (conv.get("replicas") or [])
+        ],
+    }
+    return None, summary_payload, None, stats_run
+
+
+async def execute_analysis_run_in_session(session, run_id: str) -> int:
+    from services.stats_toolkit_client import (
+        STATS_TOOLKIT_UNAVAILABLE_REASON,
+        StatsToolkitUnavailableError,
+    )
+
+    try:
+        return await _run_analysis_with_session(session, run_id)
+    except StatsToolkitUnavailableError as exc:
+        result = await session.execute(select(AnalysisRun).where(AnalysisRun.id == run_id))
+        run = result.scalar_one_or_none()
+        if run is not None:
+            run.status = "failed"
+            run.error_message = STATS_TOOLKIT_UNAVAILABLE_REASON
+            run.summary_json = {
+                "reason": STATS_TOOLKIT_UNAVAILABLE_REASON,
+                "detail": str(exc)[:1000],
+            }
+            run.completed_at = datetime.utcnow()
+            await session.commit()
+        return 1
+    except Exception:
+        message = traceback.format_exc()
+        result = await session.execute(select(AnalysisRun).where(AnalysisRun.id == run_id))
+        run = result.scalar_one_or_none()
+        if run is not None:
+            run.status = "failed"
+            run.error_message = message[:4000]
+            run.completed_at = datetime.utcnow()
+            await session.commit()
+        return 1
+
+
 async def _async_main(run_id: str) -> int:
+    from services.stats_toolkit_client import (
+        STATS_TOOLKIT_UNAVAILABLE_REASON,
+        StatsToolkitUnavailableError,
+    )
+
     try:
         return await _run_analysis(run_id)
+    except StatsToolkitUnavailableError as exc:
+        return await _mark_failed(
+            run_id,
+            STATS_TOOLKIT_UNAVAILABLE_REASON,
+            summary_json={
+                "reason": STATS_TOOLKIT_UNAVAILABLE_REASON,
+                "detail": str(exc)[:1000],
+            },
+        )
     except Exception:
         message = traceback.format_exc()
         return await _mark_failed(run_id, message)

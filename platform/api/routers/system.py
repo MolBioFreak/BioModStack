@@ -367,29 +367,7 @@ async def get_install_profile(request: Request):
     return _install_profile_response()
 
 
-def _effective_runtime_features(request: Request, configured: Mapping[str, object]) -> dict[str, object]:
-    """Return only feature surfaces mounted in this running API process."""
-    effective = dict(configured)
-    if "bioxp" in effective:
-        route_paths = {
-            str(getattr(route, "path", ""))
-            for route in getattr(request.app, "routes", ())
-        }
-        openapi_paths: set[str] = set()
-        openapi_factory = getattr(request.app, "openapi", None)
-        if callable(openapi_factory):
-            try:
-                schema = openapi_factory()
-                paths = schema.get("paths") if isinstance(schema, Mapping) else None
-                if isinstance(paths, Mapping):
-                    openapi_paths = {str(path) for path in paths}
-            except (AttributeError, TypeError, ValueError):
-                openapi_paths = set()
-        effective["bioxp"] = any(
-            path.startswith("/api/bioxp")
-            for path in route_paths | openapi_paths
-        )
-    return effective
+from services.runtime_features import effective_runtime_features as _effective_runtime_features
 
 
 @router.get("/features")
@@ -406,7 +384,16 @@ async def get_install_features(request: Request):
 
 
 @router.get("/stats-toolkit")
-async def get_stats_toolkit_status():
+async def get_stats_toolkit_status(request: Request = None):  # type: ignore[assignment]
+    app_state = getattr(getattr(request, "app", None), "state", None)
+    mounted_features = getattr(app_state, "mounted_features", None)
+    if isinstance(mounted_features, Mapping) and "stats" in mounted_features:
+        stats_enabled = bool(mounted_features["stats"])
+    else:
+        from biomodstack_runtime_profile import install_feature_enabled
+        stats_enabled = install_feature_enabled("stats")
+    if not stats_enabled:
+        raise HTTPException(status_code=404, detail="Stats Toolkit integration is disabled for this installation")
     # Publish only a same-origin path. The frontend maps this back to the local
     # loopback add-on when it is not running behind the Tailnet origin.
     status = await run_in_threadpool(probe_stats_addon)
@@ -584,31 +571,36 @@ async def cleanup_work_directory(days: int = 30):
 
 @router.get("/db-info", response_model=DbInfo)
 async def get_db_info():
-    db_path = get_db_path()
-    if not db_path.exists():
-        return DbInfo(
-            path=str(db_path),
-            exists=False,
-            size_bytes=0,
-            journal_mode=None,
-            busy_timeout_ms=None,
-        )
+    def _read_db_info() -> DbInfo:
+        db_path = get_db_path()
+        if not db_path.exists():
+            return DbInfo(
+                path=str(db_path),
+                exists=False,
+                size_bytes=0,
+                journal_mode=None,
+                busy_timeout_ms=None,
+            )
 
-    journal_mode = None
-    busy_timeout = None
-    try:
-        conn = sqlite3.connect(str(db_path), timeout=5)
-        journal_mode = conn.execute("PRAGMA journal_mode").fetchone()[0]
-        busy_timeout = conn.execute("PRAGMA busy_timeout").fetchone()[0]
-        conn.close()
-    except Exception:
         journal_mode = None
         busy_timeout = None
+        try:
+            conn = sqlite3.connect(str(db_path), timeout=5)
+            try:
+                journal_mode = conn.execute("PRAGMA journal_mode").fetchone()[0]
+                busy_timeout = conn.execute("PRAGMA busy_timeout").fetchone()[0]
+            finally:
+                conn.close()
+        except Exception:
+            journal_mode = None
+            busy_timeout = None
 
-    return DbInfo(
-        path=str(db_path),
-        exists=True,
-        size_bytes=db_path.stat().st_size,
-        journal_mode=journal_mode,
-        busy_timeout_ms=busy_timeout,
-    )
+        return DbInfo(
+            path=str(db_path),
+            exists=True,
+            size_bytes=db_path.stat().st_size,
+            journal_mode=journal_mode,
+            busy_timeout_ms=busy_timeout,
+        )
+
+    return await asyncio.to_thread(_read_db_info)

@@ -60,12 +60,9 @@ PROCESS_CONTRACTS = {
     'modules/conformational_mapping_import.nf:CanonicalConformationalImport': (('local_cpu',), ('tuple val(request_id), path(request_root)',), ("tuple val(request_id), path('canonical_import'), emit: canonical", "path 'canonical_import/cm_native_artifacts_v1.json', emit: native_manifest", "path 'canonical_import/cm_ensemble_v1.json', emit: ensemble_manifest"), ('scripts/finalize_import_conformational_mapping.py',), ()),
     'modules/conformational_mapping_protenix.nf:PrepareProtenixExecution': ((), ('tuple val(request_id), path(request_root)',), ("tuple val(request_id), path('protenix_preflight'), emit: prepared",), ('scripts/prepare_protenix_execution_snapshot.py', 'scripts/prepare_runtime_image_attestation.py', 'scripts/run_protenix_inference.py', 'scripts/lib/portable_inputs.py'), ()),
     'modules/conformational_mapping_protenix.nf:CanonicalProtenixEnsemble': (('Protenix', 'gpu'), ('tuple val(request_id), path(preflight), val(runtime_image), val(preflight_source)',), ("tuple val(request_id), path('canonical_protenix'), emit: canonical", "path 'canonical_protenix/cm_native_artifacts_v1.json', emit: native_manifest", "path 'canonical_protenix/cm_ensemble_v1.json', emit: ensemble_manifest"), ('scripts/attest_protenix_runtime.py', 'scripts/finalize_protenix_conformational_mapping.py', 'scripts/prepare_protenix_conformational_mapping.py', 'scripts/prepare_protenix_msa.py', 'scripts/protenix_chemistry.py', 'scripts/prepare_runtime_image_attestation.py'), ('container { runtime_image }', 'beforeScript {\n        def store = params.runtime_image_store ?: System.getenv(\'BMS_RUNTIME_IMAGE_STORE\') ?: "${params.container_dir}/.image-store"\n        """\n        ${params.api_python} ${params.code_root}/scripts/prepare_runtime_image_attestation.py \\\n          --resolve-reference --store-root "${store}" \\\n          --registry "${preflight_source}/request/cm_runtime_registry_v1.json" \\\n          --reference "${preflight_source}/runtime-image-reference.json" \\\n          --receipt "${preflight_source}/runtime-image-receipt.json" \\\n          --executing-image "${runtime_image}" >/dev/null || exit 1\n\n        """\n    }')),
-    'modules/confornets_experimental.nf:PrepConforNetsRequest': (('local_cpu',), (), ("path 'confornets_request.json', emit: request", "path 'confornets_assets', emit: assets_dir", "path '*.log'"), ('scripts/prep_confornets_request.py',), ()),
-    'modules/confornets_experimental.nf:RunConforNets': (('ConforNets', 'gpu'), ('path request_json', 'path assets_dir'), ("path 'confornets_results', emit: results_dir", "path '*.log'"), ('scripts/run_confornets_inference.py', 'scripts/prepare_confornets_msa.py'), ()),
-    'modules/confornets_experimental.nf:FinalizeConforNetsOutputs': (('local_cpu',), ('path results_dir',), ("path 'final_confornets_results', emit: results_dir", "path 'final_confornets_results/conformers/*.cif', emit: cifs, optional: true", "path 'final_confornets_results/**/*.json', emit: jsons, optional: true", "path 'final_confornets_results/**/*.csv', emit: csvs, optional: true", "path 'final_confornets_results/**/*.pt', emit: states, optional: true", "path '*.log'"), (), ()),
-    'modules/esmfold2_experimental.nf:ESMFold2MSAPredict': (('ESMFold2', 'gpu'), ("tuple val(producer_meta), val(request), val(source_paths), path(staged_files, stageAs: 'inputs/input??/*')",), ("tuple val(producer_meta), path('esmfold2_results/*.cif'), emit: typed_cifs", "path 'esmfold2_results/*.metrics.json', emit: metrics", "path 'esmfold2_results/*.confidence.npz', optional: true, emit: native_confidence", "path 'esmfold2_results/*.telemetry.json', emit: telemetry", "path 'esmfold2_results/manifest.json', emit: manifest", "path 'esmfold2_results/summary.tsv', emit: summary", "path 'esmfold2_results/effective_settings.json', emit: effective_settings"), (), ()),
-    'modules/esmfold2_experimental.nf:ESMFold2Predict': (('ESMFold2', 'gpu'), ('tuple val(producer_meta), val(sequence), val(sequence_name)',), ("tuple val(producer_meta), path('esmfold2_results/*.cif'), emit: typed_cifs", 'path "esmfold2_results/*.metrics.json", emit: metrics', "path 'esmfold2_results/*.confidence.npz', optional: true, emit: native_confidence", "tuple val(sequence_name), path('esmfold2_results/*.cif'), path('esmfold2_results/*.metrics.json'), emit: shape_result", "tuple val(sequence_name), path('esmfold2_results'), emit: shape_bundle", 'path "esmfold2_results/*.telemetry.json", emit: telemetry', 'path "esmfold2_results/manifest.json", emit: manifest', 'path "esmfold2_results/summary.tsv", emit: summary'), ('scripts/run_esmfold2_inference.py', 'scripts/bms_gpu_run_telemetry.py', 'scripts/lib/portable_inputs.py'), ()),
-    'modules/esmfold2_experimental.nf:ESMFold2FromPdb': (('ESMFold2', 'gpu'), ('tuple val(producer_meta), path(source_pdb), val(candidate_name)',), ("tuple val(producer_meta), val('esmfold2'), path('esmfold2_results/*.cif'), path('esmfold2_results/*.metrics.json'), emit: typed_results",), (), ("errorStrategy 'ignore'",)),
+    'modules/esmfold2.nf:ESMFold2MSAPredict': (('ESMFold2', 'gpu'), ("tuple val(producer_meta), val(request), val(source_paths), path(staged_files, stageAs: 'inputs/input??/*')",), ("tuple val(producer_meta), path('esmfold2_results/*.cif'), emit: typed_cifs", "path 'esmfold2_results/*.metrics.json', emit: metrics", "path 'esmfold2_results/*.confidence.npz', optional: true, emit: native_confidence", "path 'esmfold2_results/*.telemetry.json', emit: telemetry", "path 'esmfold2_results/manifest.json', emit: manifest", "path 'esmfold2_results/summary.tsv', emit: summary", "path 'esmfold2_results/effective_settings.json', emit: effective_settings"), (), ()),
+    'modules/esmfold2.nf:ESMFold2Predict': (('ESMFold2', 'gpu'), ('tuple val(producer_meta), val(sequence), val(sequence_name)',), ("tuple val(producer_meta), path('esmfold2_results/*.cif'), emit: typed_cifs", 'path "esmfold2_results/*.metrics.json", emit: metrics', "path 'esmfold2_results/*.confidence.npz', optional: true, emit: native_confidence", 'path "esmfold2_results/*.telemetry.json", emit: telemetry', 'path "esmfold2_results/manifest.json", emit: manifest', 'path "esmfold2_results/summary.tsv", emit: summary'), ('scripts/run_esmfold2_inference.py', 'scripts/bms_gpu_run_telemetry.py', 'scripts/lib/portable_inputs.py'), ()),
+    'modules/esmfold2.nf:ESMFold2FromPdb': (('ESMFold2', 'gpu'), ('tuple val(producer_meta), path(source_pdb), val(candidate_name)',), ("tuple val(producer_meta), val('esmfold2'), path('esmfold2_results/*.cif'), path('esmfold2_results/*.metrics.json'), emit: typed_results",), (), ("errorStrategy 'ignore'",)),
     'modules/experimental/molecular_dynamics/analyze.nf:MD_ANALYZE_REPLICA': (('MolecularDynamicsAnalysis',), ('tuple val(replica_index), path(replica_dir), val(manifest_sha256)',), ('tuple val(replica_index), path("md_analysis_replica_${replica_index}.json"), emit: reports', 'tuple val(replica_index), path("md_analysis_replica_${replica_index}.artifacts.json"), emit: artifact_manifests', 'tuple val(replica_index), path("md_analysis_replica_${replica_index}.timeseries.parquet"), emit: timeseries', 'tuple val(replica_index), path("md_analysis_replica_${replica_index}.residue_metrics.parquet"), emit: residue_metrics'), (), ('container params.md_analysis_container ?: "${params.data_root}/apptainer/md-analysis-1.0.0.sif"', "errorStrategy 'retry'", 'maxRetries 2')),
     'modules/experimental/molecular_dynamics/gromacs_replica.nf:MD_GROMACS_REPLICA': (('MolecularDynamicsGromacs',), ('tuple val(replica_index), path(normalized_config), path(preparation_bundle)',), ('path "gromacs_replica_${replica_index}_manifest.json", emit: manifest', 'path "replica_${replica_index}", emit: artifacts'), ('scripts/bms_md/aggregate_children.py',), ()),
     'modules/experimental/molecular_dynamics/prepare.nf:MD_PREPARE_CONFIG': (('MolecularDynamicsPreparation',), ('path source_config', 'val config_base_dir'), ("path 'normalized_config.json', emit: normalized_config", "path 'md_metadata.json', emit: metadata", "path 'preparation_bundle', emit: preparation_bundle"), (), ()),
@@ -109,9 +106,9 @@ PROCESS_CONTRACTS = {
     'modules/ppiflow.nf:ScorePartialFlowImprovement': (('pyrosetta_tools',), ('tuple val(meta), path(original_pdb), path(matured_pdbs), path(ppiflow_positions), path(cdr_positions_by_loop_json)',), ('tuple val(meta), path("scores/*_partial_flow_score.json"), emit: scores',), ('scripts/score_maturation.py',), ()),
     'modules/ppiflow.nf:FilterByMaturation': (('process_low',), ('tuple val(meta), path(matured_pdbs), path(score_jsons)',), ('tuple val(meta), path("filtered_output/*.pdb"), emit: pdbs, optional: true', 'path ("filter_reports/*_maturation_filter.json"), emit: filter_reports'), ('scripts/filter_maturation.py',), ()),
     'modules/predict_target_complex.nf:PredictTargetComplex': (('Boltz', 'gpu'), ('tuple val(meta), val(protein_seq), val(dna_seq)',), ('tuple val(meta), path("target_complex.pdb"), emit: complex', 'path "confidence.json", emit: confidence', 'path "predict_complex.log", emit: log'), ('scripts/prep_complex_yaml.py', 'scripts/run_boltz_wrapper.py', 'scripts/lib/boltz_fidelity.py'), ()),
-    'modules/protein_cad_experimental.nf:PrepProteinCadRequest': (('process_low',), (), ("path 'protein_cad_request.json', emit: request", "path 'protein_cad_inputs', emit: input_dir"), ('scripts/prep_protein_cad_request.py',), ()),
-    'modules/protein_cad_experimental.nf:RunLaProteina': (('LaProteina', 'gpu'), ('path request_json', 'path input_dir'), ("path 'raw/pdbs/*.pdb', optional: true, emit: pdbs", "path 'raw/metadata/*.json', optional: true, emit: jsons", "path 'design_manifest.json', emit: manifest", "path 'raw', emit: native_raw", "path 'invocation_*', emit: invocations", "path 'laproteina_publication.json', emit: publication", "path '*.log'"), ('scripts/run_laproteina_inference.py', 'scripts/lib/laproteina_motif_custody.py'), ()),
-    'modules/protein_cad_experimental.nf:RunDISCO': (('DISCO', 'gpu'), ('path request_json', 'path input_dir'), ("path 'raw/pdbs/*.pdb', optional: true, emit: pdbs", "path 'raw/metadata/*.json', optional: true, emit: jsons", "path 'design_manifest.json', emit: manifest", "path 'raw', optional: true, emit: native_raw", "path 'native', optional: true, emit: native_samples", "path 'disco_output', emit: native_output", "path 'disco_*.json', emit: publication", "path 'native_events.jsonl', optional: true, emit: events", "path '*.log'"), ('scripts/run_disco_inference.py',), ()),
+    'modules/denovo_generation.nf:PrepProteinCadRequest': (('process_low',), (), ("path 'protein_cad_request.json', emit: request", "path 'protein_cad_inputs', emit: input_dir"), ('scripts/prep_denovo_generation_request.py',), ()),
+    'modules/denovo_generation.nf:RunLaProteina': (('LaProteina', 'gpu'), ('path request_json', 'path input_dir'), ("path 'raw/pdbs/*.pdb', optional: true, emit: pdbs", "path 'raw/metadata/*.json', optional: true, emit: jsons", "path 'design_manifest.json', emit: manifest", "path 'raw', emit: native_raw", "path 'invocation_*', emit: invocations", "path 'laproteina_publication.json', emit: publication", "path '*.log'"), ('scripts/run_laproteina_inference.py', 'scripts/lib/laproteina_motif_custody.py'), ()),
+    'modules/denovo_generation.nf:RunDISCO': (('DISCO', 'gpu'), ('path request_json', 'path input_dir'), ("path 'raw/pdbs/*.pdb', optional: true, emit: pdbs", "path 'raw/metadata/*.json', optional: true, emit: jsons", "path 'design_manifest.json', emit: manifest", "path 'raw', optional: true, emit: native_raw", "path 'native', optional: true, emit: native_samples", "path 'disco_output', emit: native_output", "path 'disco_*.json', emit: publication", "path 'native_events.jsonl', optional: true, emit: events", "path '*.log'"), ('scripts/run_disco_inference.py',), ()),
     'modules/proteinmpnn.nf:PrepMPNN': (('pyrosetta_tools',), ('tuple path(pdb_files), path(json_files)',), ('path ("mpnn_fixed/*.pdb"), emit: pdbs', 'path ("mpnn_prep_*.log")'), ('scripts/prep_mpnn_designs.py', 'scripts/add_fixed_labels.py', 'scripts/prep_fampnn_constraints_generic.py', 'scripts/proteinmpnn_binder_roles.py', 'scripts/proteinmpnn_native_binding.py'), ()),
     'modules/proteinmpnn.nf:RunMPNN': (('MPNN', 'gpu_light'), ('path pdbs',), ('tuple path("${params.get(\'sequence_design_engine\') == \'proteinmpnn\' ? \'mpnn_canonical\' : \'results\'}/*.pdb"), path("${params.get(\'sequence_design_engine\') == \'proteinmpnn\' ? \'mpnn_canonical\' : \'results\'}/*.json"), emit: pdbs_jsons', 'path "mpnn_native_output", emit: raw', 'path ("mpnn_metadata_${task.index}.jsonl"), topic: metadata_ch_fold_seq', 'path "*.log"'), ('scripts/proteinmpnn_binder_roles.py', 'scripts/proteinmpnn_native_binding.py'), ("errorStrategy { params.allow_retries && task.exitStatus in [137, 139] ? 'retry' : 'terminate' }", 'maxRetries { params.allow_retries ? 2 : 0 }')),
     'modules/proteinmpnn.nf:FilterMPNN': (('pyrosetta_tools',), ('tuple path(pdb_files), path(json_files)',), ('path ("filtered_output/*.pdb"), emit: pdbs, optional: true', 'path ("filtered_output/*.json"), emit: jsons, optional: true', 'path ("filter_mpnn_${task.index}.log"), emit: logs'), (), ()),
@@ -123,41 +120,12 @@ PROCESS_CONTRACTS = {
     'modules/rf3.nf:RunRF3': (('Foundry', 'gpu'), ('tuple val(batch_id), path(pdbs)',), ('tuple path("rf3_results/*.cif.gz"), path("rf3_results/*.json"), emit: structures_metadata', 'path ("rf3_metadata_${batch_id}.jsonl"), emit: jsonl, topic: metadata_ch_fold_seq', 'path "rf3_${batch_id}.log"'), (), ('beforeScript """\n        mkdir -p rf3_results\n    """',)),
     'modules/rf3.nf:FilterRF3': (('Foundry',), ('tuple path(cif_files), path(json_files)',), ('path ("output/*.pdb"), emit: structures, optional: true', 'path "rf3_filter_*", emit: stage_receipt, optional: true', 'path "filter_rf3_${task.index}.log"', 'path (params.get(\'core_protein_scientific_contract\') == 1 ? "rf3_data_*.jsonl" : "output/filtered.jsonl"), emit: jsonl, optional: true'), (), ()),
     'modules/rf_filter_stage.nf:PublishRFFilterStage': (('process_low',), ('val stage_owner', 'val stage_id', 'val role', 'val expected_tasks', 'path task_receipts', 'path terminal_manifests'), ('path "${stage_id}.json", emit: stage',), ('scripts/collect_rf_filter_stage.py',), ()),
-    'modules/rfantibody.nf:RFANTIBODY': (('process_gpu',), ('tuple val(meta), path(target_pdb), val(hotspot_residues), val(gpu_id), val(num_designs_for_this_gpu)', 'path framework_pdb'), ('tuple val(meta), path("output/*.pdb"), emit: designs', 'path "output/*.trb", emit: metadata, optional: true', 'path "output/traj/*.pdb", emit: trajectories, optional: true', 'path "rfantibody_${meta.id}.log", emit: log'), ('scripts/rfantibody_inference_wrapper.py',), ('container "${params.container_dir}/rfantibody.sif"', "errorStrategy 'retry'", 'maxRetries 2')),
-    'modules/rfd3.nf:RunRFD3': (('Foundry', 'gpu'), ('tuple val(batch_id), path(input_json), path(runtime_source)',), ('path ("rfd3_results/*.cif.gz"), emit: structures, optional: params.rfd3_generation_request_path ? true : false', 'path ("rfd3_results/*.json"), emit: metadata, optional: params.rfd3_generation_request_path ? true : false', 'tuple path("rfd3_results/*.cif.gz"), path("rfd3_results/*.json"), emit: structures_metadata, optional: params.rfd3_generation_request_path ? true : false', 'path "rfd3_results", emit: native_outputs', 'path "rfd3_generation_result_manifest.json", emit: generation_manifest, optional: true', 'path "rfd3_trajectories", emit: trajectories', 'path ("rfd3_metadata_${batch_id}.jsonl"), emit: producer_metadata_index, optional: params.rfd3_generation_request_path ? true : false, topic: metadata_ch_fold', 'path "rfd3_${batch_id}.log", emit: producer_log'), ('scripts/rfd3_generation/build_result_manifest.py',), ('beforeScript """\n        mkdir -p rfd3_results rfd3_trajectories\n    """',)),
-    'modules/rfd3.nf:PrepRFD3Input': (('pyrosetta_tools',), ('tuple val(mode), val(contigs), path(input_pdb), val(hotspots), val(num_designs), val(design_startnum)',), ('tuple val("${mode}_${design_startnum}"), path("rfd3_input_*.json"), path(input_pdb), emit: input_json',), (), ()),
-    'modules/rfd3.nf:FilterRFD3': (('Foundry',), ('tuple path(cif_files), path(json_files)',), ('tuple path("filtered_output/*.pdb"), path("filtered_output/*.json"), emit: structures_metadata, optional: true', 'path "rfd3_filter_*", emit: stage_receipt, optional: true', 'path ("rfd3_data_*.jsonl"), topic: metadata_ch_fold', 'path "filter_rfd3_*.log"'), (), ()),
-    'modules/rfdiffusion.nf:RunRFDiffusion': (('RFDiffusion', 'gpu'), ('tuple val(rfd_command), val(batch_id), val(batch_size), val(design_startnum), val(mode), path(input_files)',), ('path ("rfd_results/*.pdb"), emit: pdbs', 'tuple path("rfd_results/*.pdb"), path("rfd_results/*.json"), emit: pdbs_jsons', 'path "*.log"', 'path ("rfd_metadata_${batch_id}.jsonl"), topic: metadata_ch_fold'), (), ('beforeScript """\n        mkdir -p outputs schedules .dgl\n    """',)),
-    'modules/rfdiffusion.nf:FilterRFD': (('pyrosetta_tools',), ('tuple path(pdb_files), path(json_files)',), ('tuple path("filtered_output/*.pdb"), path("filtered_output/*.json"), emit: pdbs_jsons, optional: true', 'path ("rfd_data_*.jsonl"), topic: metadata_ch_fold', 'path "filter_rfd_*.log"'), (), ()),
-    'modules/rfdpoly.nf:RFDPolyDesign': (('RFDpoly', 'gpu'), ('val design_id', 'val contigs', 'val polymer_chains', 'val use_input_pdb', 'path input_pdb', 'val use_target_pdb', 'path target_pdb'), ('path "*.pdb", emit: pdbs', 'path "rfdpoly_metrics.json", emit: metrics'), (), ()),
-    'modules/rfdpoly.nf:PrepBoltzOligo': (('pyrosetta_tools',), ('path pdbs', 'path prep_script'), ('path "boltz_inputs/*.yaml", emit: yamls',), ('scripts/prep_boltz_oligo.py', 'scripts/rebuild_sidechains.py'), ()),
-    'modules/rfdpoly.nf:NAMPNNDesign': (('nampnn', 'gpu'), ('path pdbs', 'val design_id'), ('path "designed/*.pdb", emit: pdbs', 'path "designed/*.fa", emit: fastas', 'path "nampnn_metrics.json", emit: metrics'), (), ()),
-    'modules/rfdpoly.nf:PyRosettaRebuild': (('pyrosetta_tools',), ('path pdbs', 'path fastas', 'path rebuild_script', 'val polymer_chains', 'path convert_script'), ('path "out_*.pdb", emit: pdbs', 'path "rebuild_metrics.json", emit: metrics'), (), ()),
-    'modules/shape_blueprint.nf:ValidateShapeBundle': (('ShapeEvaluate',), ('path request_json', 'path geometry_manifest', 'path vertices_f64', 'path faces_u32', 'path points_f32le', 'path sdf_f32le'), ("path 'shape_input_receipt.json', emit: receipt",), ('scripts/shape_blueprint/validate_bundle.py',), ()),
-    'modules/shape_blueprint.nf:PlanRFD3Batches': (('ShapeEvaluate',), ('path request_json',), ("path 'rfd3_batch_plan.json', emit: plan", "path 'batch_requests/*.json', emit: batch_requests"), ('scripts/shape_blueprint/plan_rfd3_batches.py',), ()),
-    'modules/shape_blueprint.nf:RunShapeRFD3': (('ShapeRFD3', 'gpu'), ('path request_json', 'path geometry_manifest', 'path points_f32le', 'path sdf_f32le', 'path validation_receipt'), ("path 'rfd3_results/*.cif.gz', emit: structures", "tuple path('rfd3_results/*.cif.gz'), path('rfd3_results/*.json'), emit: structures_metadata", "path 'shape_rfd3_runtime_receipt.json', emit: runtime_receipt", "path 'rfd3_results/shape_guidance_steps.jsonl', emit: guidance_receipt", "path 'shape_rfd3_input.json', emit: input_spec", "path 'shape_rfd3.log', emit: log"), ('scripts/shape_blueprint/run_shape_rfd3.py',), ()),
-    'modules/shape_blueprint.nf:AdmitRFD3InitialCandidate': (('ShapeEvaluate',), ('path candidate', 'path request_json', 'path geometry_manifest', 'path points_f32le', 'path sdf_f32le'), ('tuple path(candidate), path("${candidate.simpleName}.initial_admission.json"), emit: admitted',), ('scripts/shape_blueprint/evaluate_rfd3_initial_candidate.py',), ()),
-    'modules/shape_blueprint.nf:PrepareShapeBackbone': (('ShapeEvaluate',), ('tuple path(candidate), path(admission)',), ("tuple val(candidate_id), path('shape_backbone_bundle'), emit: backbone",), ('scripts/shape_blueprint/prepare_shape_backbone.py',), ()),
-    'modules/shape_blueprint.nf:BuildRFD3Aggregate': (('ShapeEvaluate',), ('path batch_plan', "path admission_files, arity: '0..*'"), ("path 'rfd3_aggregate_manifest.json', emit: aggregate",), ('scripts/shape_blueprint/build_rfd3_aggregate.py',), ()),
-    'modules/shape_blueprint.nf:ShapeESMFold2Predict': (('ESMFold2', 'gpu'), ('tuple val(producer_meta), val(sequence), val(sequence_name)', 'path request_dir'), ("tuple val(producer_meta), path('esmfold2_results/*.cif'), emit: typed_cifs", "path 'esmfold2_results/*.metrics.json', emit: metrics", "path 'esmfold2_results/*.confidence.npz', optional: true, emit: native_confidence", "tuple val(sequence_name), path('esmfold2_results/*.cif'), path('esmfold2_results/*.metrics.json'), emit: shape_result", "tuple val(sequence_name), path('esmfold2_results'), emit: shape_bundle", "path 'esmfold2_results/*.telemetry.json', emit: telemetry", "path 'esmfold2_results/manifest.json', emit: manifest", "path 'esmfold2_results/summary.tsv', emit: summary"), ('scripts/shape_blueprint/run_shape_esmfold2.py', 'scripts/run_esmfold2_inference.py', 'scripts/bms_gpu_run_telemetry.py', 'scripts/lib/portable_inputs.py'), ()),
-    'modules/shape_blueprint.nf:RunShapeProteinMPNN': (('MPNN', 'gpu_light'), ('tuple val(candidate_id), path(backbone)', 'val sequence_count', 'val seed', 'path request_dir'), ('path "${candidate_id}_proteinmpnn", emit: bundle',), ('scripts/shape_blueprint/run_shape_sequence.py', 'scripts/proteinmpnn_native_binding.py', 'scripts/prep_mpnn_designs.py', 'scripts/lib/portable_inputs.py'), ()),
-    'modules/shape_blueprint.nf:RunShapeFAMPNN': (('FAMPNN', 'gpu_light'), ('tuple val(candidate_id), path(backbone)', 'val sequence_count', 'val seed', 'path request_dir'), ('path "${candidate_id}_fampnn", emit: bundle',), ('scripts/shape_blueprint/run_shape_sequence.py', 'scripts/lib/portable_inputs.py', 'lib/FampnnNativeControls.groovy', 'lib/FampnnAnalysisPolicy.groovy', 'scripts/fampnn_native_runtime.py', 'scripts/fampnn_native_binding.py', 'scripts/prep_fampnn_constraints_generic.py', 'scripts/maturation_native_adapter.py', 'scripts/maturation_correspondence.py', 'scripts/analyse_fampnn.py', 'scripts/analyse_fampnn_seq_probs.py', 'scripts/fampnn_shape_analysis.py'), ()),
-    'modules/shape_blueprint.nf:RunShapeCaliby': (('Caliby', 'gpu_light'), ('tuple val(candidate_id), path(backbone)', 'val sequence_count', 'val seed', 'path request_dir'), ('path "${candidate_id}_caliby_experimental", emit: bundle',), ('scripts/shape_blueprint/run_shape_sequence.py', 'scripts/prep_caliby_request.py', 'scripts/run_caliby_experimental.py', 'scripts/caliby_runtime.py', 'scripts/lib/portable_inputs.py'), ()),
-    'modules/shape_blueprint.nf:EvaluateShapeCandidate': (('ShapeEvaluate',), ('tuple val(sample_id), val(sequence_name), path(structure), path(esm_metrics), path(source_backbone)', 'path request_json', 'path geometry_manifest', 'path point_pool', 'path sdf_grid'), ('tuple val(sample_id), path("shape_candidate_bundle_${task.index}"), emit: bundle',), ('scripts/shape_blueprint/evaluate_shape_candidate.py',), ()),
-    'modules/shape_blueprint.nf:RunShapeBoltzValidator': (('Boltz', 'gpu'), ('tuple val(sequence_name), val(sequence)', 'val seed', 'path request_json'), ('tuple val(sequence_name), path("boltz_validator_evidence_${sequence_name}"), emit: evidence',), ('scripts/shape_blueprint/run_shape_validator_suite.py', 'scripts/lib/boltz_fidelity.py'), ()),
-    'modules/shape_blueprint.nf:RunShapeProtenixValidator': (('Protenix', 'gpu'), ('tuple val(sequence_name), val(sequence)', 'val seed', 'path request_json'), ('tuple val(sequence_name), path("protenix_validator_evidence_${sequence_name}"), emit: evidence',), ('scripts/run_protenix_inference.py', 'scripts/shape_blueprint/run_shape_validator_suite.py', 'scripts/lib/boltz_fidelity.py'), ()),
-    'modules/shape_blueprint.nf:AggregateShapeValidatorEvidence': (('ShapeEvaluate',), ('tuple val(sequence_name), val(sample_id), path(esm_structure), path(esm_metrics), val(sequence), path(peer_evidence), path(esm_bundle)', 'val validator_suite', 'val seed', 'path request_json'), ('tuple val(sample_id), path("validator_evidence_${sample_id}"), emit: evidence',), ('scripts/shape_blueprint/run_shape_validator_suite.py',), ()),
-    'modules/shape_blueprint.nf:AttachShapePostRefold': (('ShapeEvaluate',), ('tuple val(sequence_name), path(candidate_bundle), path(validator_records), path(sequence_bundle)', 'path request_json', 'path geometry_manifest', 'path point_pool', 'path sdf_grid'), ('tuple val(sequence_name), path("attached_shape_candidate_bundle_${sequence_name}"), emit: bundle',), ('scripts/shape_blueprint/attach_shape_post_refold.py',), ()),
-    'modules/shape_blueprint.nf:BuildShapeSkipBundle': (('ShapeEvaluate',), ('tuple val(candidate_id), path(backbone_bundle)', 'path request_json'), ('path "shape_skip_bundle_${candidate_id}", emit: bundle',), ('scripts/shape_blueprint/build_shape_skip_bundle.py',), ()),
-    'modules/shape_blueprint.nf:BuildShapeResult': (('ShapeEvaluate',), ("path candidate_bundles, arity: '0..*'", 'path request_json', 'path aggregate_manifest', 'val job_id'), ("path 'final_shape_result/results', emit: results",), ('scripts/shape_blueprint/build_shape_result.py',), ()),
     'modules/structure_prediction.nf:GenerateLocalMSA': (('CPU',), ('tuple val(sequence), val(sequence_name)',), ('tuple val(sequence), val(sequence_name), path("${sequence_name}.a3m"), emit: msa', 'path "*_msa_quality.json", emit: quality_report, optional: true', 'path "*.log"'), ('scripts/run_local_msa.py',), ()),
-    'modules/structure_prediction.nf:BatchMSAGeneration': (('GPU',), ('val sequences_json', 'val reference_sequence'), ('path ("msa_manifest.json"), emit: manifest', 'path ("*.a3m"), emit: msas, optional: true', 'path "*.log"'), ('scripts/batch_msa.py',), ()),
     'modules/structure_prediction.nf:BoltzFromSequenceTask': (('Boltz', 'gpu'), ('tuple val(producer_meta), val(sequence), val(sequence_name)',), ("path 'boltz_task_binding.json'", 'tuple val(producer_meta), path("producer_candidates.json"), path("predictions/*.{pdb,cif}"), emit: canonical_structures', 'path "predictions/*.json", emit: jsons, optional: true', 'path "predictions/*.npz", emit: native_identity_artifacts, optional: true', 'path "msa/*.a3m", emit: msa, optional: true', 'path "*.log"'), ('scripts/run_boltz_wrapper.py', 'scripts/lib/boltz_fidelity.py'), ()),
     'modules/structure_prediction.nf:BoltzFromSequenceWithMSATask': (('Boltz', 'gpu'), ('tuple val(producer_meta), val(sequence), val(sequence_name), path(msa_file)',), ("path 'boltz_task_binding.json'", 'tuple val(producer_meta), path("producer_candidates.json"), path("predictions/*.{pdb,cif}"), emit: canonical_structures', 'path "predictions/*.json", emit: jsons, optional: true', 'path "predictions/*.npz", emit: native_identity_artifacts, optional: true', 'path "*.log"'), ('scripts/run_boltz_wrapper.py', 'scripts/lib/boltz_fidelity.py'), ()),
     'modules/structure_prediction.nf:PrepareComplexWithMSA': (('CPU',), ('tuple val(complex_name), path(complex_json), path(msa_files)',), ('tuple val(complex_name), path("yamls/${complex_name}.yaml"), path("msa"), emit: prepared', 'path "msa/*.a3m", emit: msa, optional: true', 'path "msa/*_msa_quality.json", emit: quality_report, optional: true', 'path "msa/complex_msa_manifest.json", emit: msa_manifest, optional: true', 'path "*.log"'), ('scripts/extract_target_templates.py', 'scripts/run_local_msa.py', 'scripts/lib/boltz_fidelity.py'), ()),
     'modules/structure_prediction.nf:BoltzFromComplex': (('Boltz', 'gpu'), ('tuple val(complex_name), path(complex_yaml), path(msa_dir)',), ("path 'boltz_task_binding.json'", 'tuple val(complex_name), path("producer_candidates.json"), path("predictions/*.pdb"), emit: canonical_pdbs, optional: true', 'path "predictions/*.cif", emit: cifs, optional: true', 'path "predictions/*.json", emit: jsons, optional: true', 'path "predictions/*.npz", emit: npz, optional: true', 'path "*.log"'), ('scripts/finalize_target_geometry.py', 'scripts/write_structure_producer_manifest.py', 'scripts/run_boltz_wrapper.py', 'scripts/lib/boltz_fidelity.py'), ()),
     'modules/utils/anarci.nf:ANARCII': (('process_low',), ('tuple val(meta), path(pdb)',), ('tuple val(meta), path("*_imgt.pdb"), emit: pdb_imgt', 'tuple val(meta), path("*_cdrs.json"), emit: cdrs', 'tuple val(meta), path("*_cdr_positions.json"), emit: cdr_positions', 'path "anarci.log"'), (), ('container "${params.container_dir}/antibody_tools.sif"',)),
-    'workflows/antibody_denovo.nf:SpawnRFantibodyJobs': (('process_low',), ('path target_pdb', 'val epitope_residues', 'val framework_type', 'val total_designs', 'val designs_per_job', 'val parent_job_id', 'val batch_name'), ('path "spawn_rfa_result.json", emit: result',), ('scripts/spawn_rfantibody_children.py',), ()),
     'workflows/antibody_denovo.nf:NormalizeTargetPDB': (('process_low',), ('tuple val(meta), path(target_pdb)',), ('tuple val(meta), path("normalized_target.pdb"), emit: normalized',), ('scripts/normalize_target_pdb.py',), ()),
     'workflows/antibody_denovo.nf:StageRFantibodyBackbones': (('process_low',), ('path pdb_files',), ('path "staged_output", emit: dir', 'path "staged_output/*.pdb", emit: pdbs, optional: true', 'path "staged_output/*.trb", emit: trbs, optional: true', 'path "rfantibody_stage_summary.json", emit: summary'), ('scripts/child_job_utils.py',), ()),
     'workflows/antibody_denovo.nf:ScreenRFantibodyBackbones': (('process_low',), ('path staged_dir', 'val epitope_residues', 'val antibody_chains', 'val target_chain', 'path reference_target_pdb'), ('path "screened_output", emit: dir', 'path "screened_output/*.pdb", emit: pdbs, optional: true', 'path "screened_output/*.trb", emit: trbs, optional: true', 'path "screened_output/*.json", emit: jsons, optional: true', 'path "screened_output/*.csv", emit: csvs, optional: true', 'path "screening_summary.json", emit: summary', 'path "screen_rfantibody_${task.index}.log", emit: log'), ('scripts/screen_rfantibody_backbones.py',), ()),
@@ -212,22 +180,19 @@ PROCESS_CONTRACTS = {
     'workflows/protein_design.nf:ReportProteinDesignFrustraMPNNNotRequested': (('CPU',), ('val trigger',), ("path 'protein_design_frustrampnn_terminal_manifest.json'", "path 'frustrampnn_not_requested.reported'"), ('scripts/stage_reporter.py',), ()),
     'workflows/protein_design.nf:PublishProteinDesignFrustraMPNNCandidate': (('CPU',), ('tuple val(result_meta), path(candidate_bundle), path(result_manifest)',), ("path 'published_*.json', emit: marker",), ('scripts/publish_frustrampnn_bundle.py',), ()),
     'workflows/protein_design.nf:ReportProteinDesignFrustraMPNNComplete': (('CPU',), ('path published_markers',), ("path 'frustrampnn_complete.reported'",), ('scripts/stage_reporter.py',), ()),
-    'workflows/protein_design.nf:PrepareGeneralRFD3Input': (('pyrosetta_tools',), ('path request_json', 'path staged_sources'), ("tuple val('generation_0'), path('rfd3_generation_native_input.json'), path({ [request_json, 'rfd3_sources'] }), emit: input_json", "path 'rfd3_generation_preparation_receipt.json', emit: receipt", "path 'rfd3_sources', emit: sources"), ('scripts/rfd3_generation/prepare_native_input.py',), ()),
-    'workflows/protein_design.nf:BuildGeneralRFD3ResultManifest': (('process_low',), ('path native_outputs', 'path request_json'), ("path 'rfd3_generation_result_manifest.json', emit: manifest",), ('scripts/rfd3_generation/build_result_manifest.py',), ()),
-    'workflows/protein_local_redesign.nf:PrepareProteinLocalValidatorInput': (('process_low',), ('tuple val(producer_meta), path(source_pdb)',), ("tuple val(producer_meta), path(source_pdb), path('*.validator_contract.json'), path('*.protenix.json'), emit: prepared",), ('scripts/prepare_protein_local_validator_input.py',), ("errorStrategy 'ignore'",)),
-    'workflows/protein_local_redesign.nf:FinalizeProteinLocalValidatorSuite': (('process_low',), ('val requested_validators', 'val expected_candidate_count', 'val validator_summaries'), ("path 'validator_suite_receipt.json', emit: receipt",), (), ()),
-    'workflows/protein_local_redesign.nf:EnforceProteinLocalValidatorSuite': (('process_low',), ('path suite_receipt',), ("path 'validator_suite_complete', emit: complete",), (), ()),
-    'workflows/protein_local_redesign.nf:StageProteinLocalValidatedCandidates': (('process_low',), ('path candidate_pdbs', 'path suite_receipt', 'path validator_suite_complete', "path boltz_scores, stageAs: 'score_inputs/boltz2/*'", "path esm_scores, stageAs: 'score_inputs/esmfold2/*'", "path protenix_scores, stageAs: 'score_inputs/protenix_v2??/*'"), ("path 'review_candidates/*.pdb', emit: candidates", "path 'review_scores', emit: scores"), (), ()),
-    'workflows/protein_local_redesign.nf:FinalizeProteinLocalSelectedResults': (('process_low',), ("path candidate_pdbs, stageAs: 'selected/*'",), ("path '*.pdb', emit: candidates",), (), ()),
-    'workflows/protein_local_redesign.nf:OpenInteractiveGate': (('process_low',), ('val job_id', 'val stage_name', 'val gate_trigger', 'val candidate_dir', 'val raw_dir', 'val filtered_dir', 'val framework_type', 'val antibody_chains', 'val structure_validator'), ('path "gate_${stage_name}.json", emit: report',), ('scripts/open_stage_gate.py',), ()),
-    'workflows/protein_local_redesign.nf:RunLigandMPNNResequence': (('Foundry', 'gpu'), ('tuple path(pdb_files), path(json_files)', 'path template', 'val position_args'), ("path('designs/*.pdb'), emit: pdbs", "path('native_results'), emit: native_results"), ('scripts/run_resequence_designer.py', 'scripts/run_ligandmpnn_design.py', 'scripts/designer_outputs_to_pdb.py', 'scripts/add_fixed_labels_from_spec.py'), ()),
-    'workflows/protein_local_redesign.nf:RunCalibyResequence': (('Caliby', 'gpu'), ('tuple path(pdb_files), path(json_files)', 'path template', 'val position_args'), ("path('designs/*.pdb'), emit: pdbs", "path('native_results'), emit: native_results"), ('scripts/run_resequence_designer.py', 'scripts/run_caliby_experimental.py', 'scripts/prep_caliby_request.py', 'scripts/caliby_runtime.py', 'scripts/designer_outputs_to_pdb.py', 'scripts/add_fixed_labels_from_spec.py'), ()),
-    'workflows/protein_local_redesign.nf:RunProtonPottsResequence': (('cpu',), ('tuple path(pdb_files), path(json_files)', 'path template', 'val position_args'), ("path('designs/*.pdb'), emit: pdbs", "path('native_results'), emit: native_results"), ('scripts/run_resequence_designer.py', 'scripts/run_protonpottsmpnn_design.py', 'scripts/lib/protonpottsmpnn_contract.py', 'scripts/designer_outputs_to_pdb.py', 'scripts/add_fixed_labels_from_spec.py'), ()),
-    'workflows/protein_local_redesign.nf:PrepProteinLocalFAMPNN': (('pyrosetta_tools',), ('tuple path(pdb_files), path(json_files)', 'val fixed_args'), ("path('fampnn_input/*.pdb'), emit: pdbs", "path('fampnn_input/*.fampnn_prep.json'), emit: provenance, optional: true", "path('fampnn.csv'), emit: csv"), ('scripts/prep_fampnn_constraints_from_spec.py', 'scripts/prep_fampnn_designs.py', 'scripts/fampnn_policy_resolution.py', 'scripts/antibody_fampnn_provenance.py', 'lib/FampnnNativeControls.groovy', 'lib/FampnnAnalysisPolicy.groovy', 'scripts/fampnn_native_runtime.py', 'scripts/fampnn_native_binding.py', 'scripts/prep_fampnn_constraints_generic.py', 'scripts/maturation_native_adapter.py', 'scripts/maturation_correspondence.py', 'scripts/analyse_fampnn.py', 'scripts/analyse_fampnn_seq_probs.py'), ()),
-    'workflows/protein_local_redesign.nf:PrepProteinLocalMPNN': (('pyrosetta_tools',), ('tuple path(pdb_files), path(json_files)', 'val designable_args'), ("path('mpnn_fixed/*.pdb'), emit: pdbs",), ('scripts/add_fixed_labels_from_spec.py', 'scripts/prep_mpnn_designs.py', 'scripts/proteinmpnn_native_binding.py'), ()),
-    'workflows/protein_local_redesign.nf:ExportProteinLocalMPNNResults': (('process_low',), ('tuple path(pdb_files), path(json_files)',), ("path('published/*.pdb'), emit: pdbs", "path('published/*.json'), emit: jsons"), (), ()),
-    'workflows/protein_local_redesign.nf:ExportProteinLocalBoltzPredictions': (('process_low',), ('tuple val(batch_id), path(sample_dir), path(completion_receipt)',), ("path('published/*.pdb'), emit: pdbs", "path('published/*.json'), emit: jsons", "path('published/*.npz'), emit: pae, optional: true", "path('published/*.manifest'), emit: manifests"), (), ("errorStrategy 'ignore'",)),
-    'workflows/rfantibody_backbone.nf:NormalizeTargetPDB': (('process_low',), ('path target_pdb',), ('path "normalized_target.pdb", emit: normalized',), ('scripts/normalize_target_pdb.py',), ()),
+    'workflows/region_redesign.nf:PrepareProteinLocalValidatorInput': (('process_low',), ('tuple val(producer_meta), path(source_pdb)',), ("tuple val(producer_meta), path(source_pdb), path('*.validator_contract.json'), path('*.protenix.json'), emit: prepared",), ('scripts/prepare_protein_local_validator_input.py',), ("errorStrategy 'ignore'",)),
+    'workflows/region_redesign.nf:FinalizeProteinLocalValidatorSuite': (('process_low',), ('val requested_validators', 'val expected_candidate_count', 'val validator_summaries'), ("path 'validator_suite_receipt.json', emit: receipt",), (), ()),
+    'workflows/region_redesign.nf:EnforceProteinLocalValidatorSuite': (('process_low',), ('path suite_receipt',), ("path 'validator_suite_complete', emit: complete",), (), ()),
+    'workflows/region_redesign.nf:StageProteinLocalValidatedCandidates': (('process_low',), ('path candidate_pdbs', 'path suite_receipt', 'path validator_suite_complete', "path boltz_scores, stageAs: 'score_inputs/boltz2/*'", "path esm_scores, stageAs: 'score_inputs/esmfold2/*'", "path protenix_scores, stageAs: 'score_inputs/protenix_v2??/*'"), ("path 'review_candidates/*.pdb', emit: candidates", "path 'review_scores', emit: scores"), (), ()),
+    'workflows/region_redesign.nf:FinalizeProteinLocalSelectedResults': (('process_low',), ("path candidate_pdbs, stageAs: 'selected/*'",), ("path '*.pdb', emit: candidates",), (), ()),
+    'workflows/region_redesign.nf:OpenInteractiveGate': (('process_low',), ('val job_id', 'val stage_name', 'val gate_trigger', 'val candidate_dir', 'val raw_dir', 'val filtered_dir', 'val framework_type', 'val antibody_chains', 'val structure_validator'), ('path "gate_${stage_name}.json", emit: report',), ('scripts/open_stage_gate.py',), ()),
+    'workflows/region_redesign.nf:RunLigandMPNNResequence': (('Foundry', 'gpu'), ('tuple path(pdb_files), path(json_files)', 'path template', 'val position_args'), ("path('designs/*.pdb'), emit: pdbs", "path('native_results'), emit: native_results"), ('scripts/run_resequence_designer.py', 'scripts/run_ligandmpnn_design.py', 'scripts/designer_outputs_to_pdb.py', 'scripts/add_fixed_labels_from_spec.py'), ()),
+    'workflows/region_redesign.nf:RunCalibyResequence': (('Caliby', 'gpu'), ('tuple path(pdb_files), path(json_files)', 'path template', 'val position_args'), ("path('designs/*.pdb'), emit: pdbs", "path('native_results'), emit: native_results"), ('scripts/run_resequence_designer.py', 'scripts/run_caliby_experimental.py', 'scripts/prep_caliby_request.py', 'scripts/caliby_runtime.py', 'scripts/designer_outputs_to_pdb.py', 'scripts/add_fixed_labels_from_spec.py'), ()),
+    'workflows/region_redesign.nf:RunProtonPottsResequence': (('cpu',), ('tuple path(pdb_files), path(json_files)', 'path template', 'val position_args'), ("path('designs/*.pdb'), emit: pdbs", "path('native_results'), emit: native_results"), ('scripts/run_resequence_designer.py', 'scripts/run_protonpottsmpnn_design.py', 'scripts/lib/protonpottsmpnn_contract.py', 'scripts/designer_outputs_to_pdb.py', 'scripts/add_fixed_labels_from_spec.py'), ()),
+    'workflows/region_redesign.nf:PrepProteinLocalFAMPNN': (('pyrosetta_tools',), ('tuple path(pdb_files), path(json_files)', 'val fixed_args'), ("path('fampnn_input/*.pdb'), emit: pdbs", "path('fampnn_input/*.fampnn_prep.json'), emit: provenance, optional: true", "path('fampnn.csv'), emit: csv"), ('scripts/prep_fampnn_constraints_from_spec.py', 'scripts/prep_fampnn_designs.py', 'scripts/fampnn_policy_resolution.py', 'scripts/antibody_fampnn_provenance.py', 'lib/FampnnNativeControls.groovy', 'lib/FampnnAnalysisPolicy.groovy', 'scripts/fampnn_native_runtime.py', 'scripts/fampnn_native_binding.py', 'scripts/prep_fampnn_constraints_generic.py', 'scripts/maturation_native_adapter.py', 'scripts/maturation_correspondence.py', 'scripts/analyse_fampnn.py', 'scripts/analyse_fampnn_seq_probs.py'), ()),
+    'workflows/region_redesign.nf:PrepProteinLocalMPNN': (('pyrosetta_tools',), ('tuple path(pdb_files), path(json_files)', 'val designable_args'), ("path('mpnn_fixed/*.pdb'), emit: pdbs",), ('scripts/add_fixed_labels_from_spec.py', 'scripts/prep_mpnn_designs.py', 'scripts/proteinmpnn_native_binding.py'), ()),
+    'workflows/region_redesign.nf:ExportProteinLocalMPNNResults': (('process_low',), ('tuple path(pdb_files), path(json_files)',), ("path('published/*.pdb'), emit: pdbs", "path('published/*.json'), emit: jsons"), (), ()),
+    'workflows/region_redesign.nf:ExportProteinLocalBoltzPredictions': (('process_low',), ('tuple val(batch_id), path(sample_dir), path(completion_receipt)',), ("path('published/*.pdb'), emit: pdbs", "path('published/*.json'), emit: jsons", "path('published/*.npz'), emit: pae, optional: true", "path('published/*.manifest'), emit: manifests"), (), ("errorStrategy 'ignore'",)),
 }
 
 
@@ -274,7 +239,6 @@ LOOP_DESIGNER_STAGES = {
 LABEL_ASSETS = {
     'Boltz': ('boltz2.sif', None, 'boltz', 'boltz_models'),
     'BoltzCP': ('fold-cp.sif', 'bcp_container_path', 'boltz', 'boltz_models'),
-    'ConforNets': ('confornets.sif', 'cn_container_path', 'openfold3', 'cn_checkpoint_path'),
     'ConforNetsCanonical': ('confornets-canonical.sif', 'cm_confornets_container_path', 'openfold3', 'cn_checkpoint_path'),
     'MolecularDynamicsPreparation': ('md-preparation-v1.sif', 'md_preparation_container', None, None),
     'MolecularDynamicsAnalysis': ('md-analysis-1.0.0.sif', 'md_analysis_container', None, None),
@@ -283,21 +247,17 @@ LABEL_ASSETS = {
     'ESMFold2': ('esmfold2.sif', 'esmf_container_path', 'esmfold2', None),
     'Caliby': ('caliby.sif', None, None, None),
     'FAMPNN': ('fampnn.sif', None, None, None),
-    'MPNN': ('dl_binder_design.sif', None, None, None),
+    'MPNN': ('proteinmpnn.sif', None, None, None),
     'pyrosetta_tools': ('pyrosetta_tools.sif', None, None, None),
-    # A container label does not imply inference: RF3/RFD3 filters only use
+    # A container label does not imply inference: RF3 filters only use
     # structure readers. Checkpoints are selected by the native process below.
     'Foundry': ('foundry.sif', None, None, None),
-    'ShapeRFD3': ('shape_rfd3.sif', None, None, None),
-    'ShapeEvaluate': ('shape_rfd3.sif', None, None, None),
     'BoltzGen': ('boltzgen.sif', None, None, None),
     'RFD4Proteina': ('rfd4_proteina.sif', 'rfd4_proteina_container_path', None, None),
     'Complexa': ('complexa.sif', 'complexa_container_path', None, None),
     'LaProteina': ('laproteina.sif', None, None, None),
     'DISCO': ('disco.sif', None, None, None),
     'Antiberty': ('antibody_tools.sif', None, None, None),
-    'RFDpoly': ('rfdpoly_v2.sif', None, 'rfdpoly', None),
-    'nampnn': ('nampnn.sif', None, 'nampnn', None),
     'PPIFlow': ('ppiflow.sif', None, 'ppiflow', 'ppiflow_weights_dir'),
     'Protenix': ('protenix.sif', 'protenix_container_path', None, None),
     'dorado_gpu': ('dorado.sif', 'dorado_runtime_sif', 'dorado', None),
@@ -335,11 +295,11 @@ def job_gpu_capacity_requirements(model_id, params):
     """
     if model_id != 'conformational_mapping':
         return {'minimum_gpu_memory_mb': 0}
-    from services.nextflow import _native_plan_metadata_settings
+    from services.nextflow import native_plan_metadata_settings
     if isinstance(params, dict) and 'backend' in params:
         request = params
     else:
-        request = _native_plan_metadata_settings(model_id, params).get('cm_request')
+        request = native_plan_metadata_settings(model_id, params).get('cm_request')
     if not isinstance(request, dict):
         raise ValueError('CM resource admission requires its canonical request')
     requirements = cm_gpu_requirements(request)
@@ -380,7 +340,6 @@ def native_resource_policy(params, label='CPU'):
         'MolecularDynamicsAnalysis': (4, '12 GB', '4h'),
         'MolecularDynamicsGromacs': (8, '16 GB', '24h'),
         'MolecularDynamicsCpu': (1, '2 GB', '1h'),
-        'ShapeEvaluate': (2, '8 GB', None),
     }.get(label)
     md_config = params.get('md_config') or {}
     md_replica = label == 'MolecularDynamicsGromacs'
@@ -470,7 +429,7 @@ class _NativeAnnotations:
                     if preparation_owner(self.p['md_config']) != 'amber':
                         image, selector, weights, weight_selector = LABEL_ASSETS['MolecularDynamicsCpu']
                 deps.append(self.asset('image', image, 'nextflow.config:process.withLabel.' + label, selector))
-                if weights and native_name not in {'RunProteinPartialFlow', 'RunPPIFlowGeneration', 'RunBoltz', 'RunShapeBoltzValidator', 'DoradoBasecall', 'PrepCanonicalConforNetsRequest', 'RunCanonicalConforNets'}:
+                if weights and native_name not in {'RunProteinPartialFlow', 'RunPPIFlowGeneration', 'RunBoltz', 'DoradoBasecall', 'PrepCanonicalConforNetsRequest', 'RunCanonicalConforNets'}:
                     deps.append(self.asset('weights', weights, authority, weight_selector))
         for helper in helpers:
             deps.append(self.asset('support_tool', helper, authority))
@@ -533,7 +492,7 @@ class _NativeAnnotations:
                 'Selected native process has no declared output; native completion receipt binding required')
         label = next((x for x in labels if x.startswith('MolecularDynamics')), None) or next(
             (x for x in labels if x in {'gpu', 'gpu_light', 'process_gpu', 'frustrampnn_gpu',
-             'local_cpu', 'wf_clone', 'pooled_assignment_cpu', 'ShapeEvaluate'}), 'CPU')
+             'local_cpu', 'wf_clone', 'pooled_assignment_cpu'}), 'CPU')
         if native_name == 'RunProtonPottsMPNNDesign':
             from services.protonpottsmpnn_design import execution_device
             label = 'gpu' if str(execution_device(self.p)).startswith('cuda') else 'CPU'
@@ -607,7 +566,6 @@ class _NativeAnnotations:
         if consumer in {'modules/antibody_batch.nf:BatchProtenixValidation',
                         'modules/protenix.nf:ProtenixFromComplex',
                         'modules/conformational_mapping_protenix.nf:CanonicalProtenixEnsemble',
-                        'modules/confornets_experimental.nf:RunConforNets',
                         'modules/conformational_mapping_confornets.nf:RunCanonicalConforNets'}:
             self.asset('support_tool', 'scripts/lib/component_adapter.py', consumer)
         enabled = self.p.get('protenix_use_msa', True) is not False if predictor == 'protenix' else self.p.get('boltz_use_msa') is True
@@ -753,7 +711,7 @@ def append_native_workflow_metadata(model_id, mode, params, entrypoint, componen
 
     if workflow == 'protein_design':
         after = ()
-        boltzgen = p.get('diffusion_method', 'rfd3') == 'boltzgen'
+        boltzgen = p.get('diffusion_method') == 'boltzgen'
         generation_only = yes('run_rfd_only')
         sequence_prediction = bool(p.get('sequence_input') or p.get('sequence_batch_json_path'))
         if sequence_prediction:
@@ -795,14 +753,7 @@ def append_native_workflow_metadata(model_id, mode, params, entrypoint, componen
                 after = a.chain(['AggregateBoltzGenResults'], after)
                 a.callback(run, 'modules/boltzgen.nf:SpawnBoltzGenJobs')
         elif not any(yes(k) for k in ('skip_rfd', 'skip_rfd_seq', 'skip_rfd_seq_pred')):
-            if p.get('diffusion_method', 'rfd3') != 'rfd3':
-                unresolved(workflow, 'dependency_closure', entrypoint, 'Native workflow rejects the retired diffusion method')
-            else:
-                prep = 'PrepareGeneralRFD3Input' if p.get('rfd3_generation_request_path') else 'PrepRFD3Input'
-                after = a.chain([prep, 'RunRFD3'])
-                if p.get('rfd3_generation_request_path'):
-                    a.stage('BuildGeneralRFD3ResultManifest', after)
-                after = a.chain(['FilterRFD3'], after)
+            unresolved(workflow, 'dependency_closure', entrypoint, 'Native workflow rejects unsupported or retired diffusion method')
         if not sequence_prediction and not boltzgen and not generation_only and not any(yes(k) for k in ('skip_rfd_seq', 'skip_rfd_seq_pred')):
             seq = p.get('seq_method', 'fampnn')
             names = ['PrepMPNN', 'RunMPNN', 'FilterMPNN'] if seq == 'mpnn' else ['PrepFAMPNN', 'RunFAMPNN', 'FilterFAMPNN']
@@ -900,7 +851,7 @@ def append_native_workflow_metadata(model_id, mode, params, entrypoint, componen
         a.stage('RunComplexa')
         return True
 
-    if workflow == 'protein_cad_experimental':
+    if workflow == 'denovo_generation':
         backend = p.get('pcad_backend') or 'disco'
         after = a.chain(['PrepProteinCadRequest', 'RunLaProteina' if backend == 'laproteina' else 'RunDISCO'])
         if backend == 'disco':
@@ -908,17 +859,8 @@ def append_native_workflow_metadata(model_id, mode, params, entrypoint, componen
                         else 'disco_cutlass_path')
             if p.get(selector):
                 a.asset('runtime_data', None,
-                    'modules/protein_cad_experimental.nf:PrepProteinCadRequest', selector,
+                    'modules/denovo_generation.nf:PrepProteinCadRequest', selector,
                     condition='explicit DISCO CUTLASS path')
-        return True
-
-    if workflow == 'confornets_experimental':
-        a.chain(['PrepConforNetsRequest', 'RunConforNets', 'FinalizeConforNetsOutputs'])
-        a.asset('runtime_data', None, 'modules/confornets_experimental.nf:PrepConforNetsRequest', 'cn_confornets_repo_path')
-        for selector in ('cn_confornet_path', 'cn_mse_dir', 'cn_source_test_cases'):
-            if p.get(selector):a.asset('runtime_data', None, entrypoint, selector)
-        if not yes('cn_skip_msa'):
-            a.msa('protenix', ('PrepConforNetsRequest',), consumer='modules/confornets_experimental.nf:RunConforNets')
         return True
 
     if workflow == 'bindcraft2' and model_id == 'bindcraft2':
@@ -1005,13 +947,7 @@ def append_native_workflow_metadata(model_id, mode, params, entrypoint, componen
         a.stage('CanonicalConformationalAnalysisPlaneV2', (*after, *frustra))
         return True
 
-    if workflow == 'oligo_design':
-        after = a.chain(['RFDPolyDesign', 'NAMPNNDesign', 'PyRosettaRebuild'])
-        if yes('oligo_validate_boltz'):
-            a.chain(['PrepBoltzOligo', 'RunBoltz', 'FilterBoltz'], after)
-        return True
-
-    if workflow == 'protein_local_redesign':
+    if workflow == 'region_redesign':
         resume_validation = bool(p.get('plr_validation_input_pdbs'))
         if resume_validation:
             a.stage('FinalizeProteinLocalSelectedResults')
@@ -1050,7 +986,7 @@ def append_native_workflow_metadata(model_id, mode, params, entrypoint, componen
                           if yes('plr_validator_suite_active') and not p.get('protenix_prepared_msa_dir') else None)
                 else:unresolved(workflow, 'dependency_closure', entrypoint, 'Unsupported validator: ' + str(validator))
             after = a.chain(['FinalizeProteinLocalValidatorSuite', 'EnforceProteinLocalValidatorSuite', 'StageProteinLocalValidatedCandidates'], tuple(branches))
-        # The region_redesign profile (nextflow.config profiles.protein_local_redesign) defaults interactive_gating
+        # workflows/region_redesign.nf defaults interactive_gating
         # to true and the job params do not carry it, so an absent value is the gate that actually runs. Without
         # it the plan omitted the gate and its component_adapter dependency, the worker launched no component
         # context, and the gate task fell back to the controller-HTTP path.
@@ -1112,11 +1048,6 @@ def append_native_workflow_metadata(model_id, mode, params, entrypoint, componen
             if yes('interactive_gating') or yes('interactive_swa'):
                 a.stage('OpenInteractiveGate', after, source=entrypoint, condition='interactiveGateEnabled')
                 a.callback('OpenInteractiveGate', 'scripts/open_stage_gate.py')
-        return True
-
-    if workflow == 'rfantibody_backbone':
-        a.chain(['NormalizeTargetPDB'], source=entrypoint)
-        a.stage('RFANTIBODY', ('NormalizeTargetPDB',))
         return True
 
     if workflow == 'antibody_child':
@@ -1223,45 +1154,6 @@ def append_native_workflow_metadata(model_id, mode, params, entrypoint, componen
             a.callback('OpenInteractiveGate', 'scripts/open_stage_gate.py')
         # Reporting/annotation calls in this native workflow are not replaced.
         a.callback(workflow, entrypoint + ':stage_reporter/ANARCII annotation authority')
-        return True
-
-    if workflow == 'shape_blueprint_design':
-        cfg = request('shape_request', entrypoint + ':shapeRequest')
-        prep = a.chain(['ValidateShapeBundle', 'PlanRFD3Batches', 'RunShapeRFD3', 'AdmitRFD3InitialCandidate'])
-        aggregate = a.chain(['BuildRFD3Aggregate'], prep)
-        after = a.chain(['PrepareShapeBackbone'], prep, condition='admission.status == accepted')
-        if cfg and cfg.get('sequence_policy', 'auto') != 'skip' and cfg.get('sequences_per_backbone', 0) > 0:
-            seq = cfg.get('sequence_engine') or 'proteinmpnn'
-            sequences = a.chain([{'proteinmpnn': 'RunShapeProteinMPNN', 'fampnn': 'RunShapeFAMPNN',
-                                 'caliby_experimental': 'RunShapeCaliby'}[seq]], after)
-            from dataclasses import replace
-            from component_runtime import NativeArtifactRole
-            from services.shape_native_settings import generated_msa_services
-            for service in generated_msa_services({'shape_' + key: value for key, value in cfg.items()}):
-                a.services.append(replace(service, input_role_ids=tuple(
-                    role.role_id for role in a.roles
-                    if role.component_key in sequences and role.direction == 'output')))
-                a.roles.append(NativeArtifactRole(
-                    service.logical_id, service.logical_id, 'input', 'native_chain_alignments',
-                    'platform/api/services/model_msa_handoff.py', requiredness='required',
-                    format='native_msa_handoff', identity_authority='biomodstack_msa_handoff.py'))
-                a.callback(service.logical_id, service.authority)
-                for path in ('scripts/shape_blueprint/generated_msa.py', 'biomodstack_msa_handoff.py',
-                             'biomodstack_boltz_msa.py', 'platform/api/component_runtime.py'):
-                    a.asset('support_tool', path, service.authority)
-            after = a.chain(['ShapeESMFold2Predict'], sequences)
-            evidence_sources = list(after)
-            suite = cfg.get('validator_suite') or []
-            if 'boltz2' in suite:
-                evidence_sources.append(a.stage('RunShapeBoltzValidator', sequences))
-            if 'protenix_v2' in suite:
-                evidence_sources.append(a.stage('RunShapeProtenixValidator', sequences))
-            evidence = a.chain(['AggregateShapeValidatorEvidence'], tuple(evidence_sources))
-            after = a.chain(['EvaluateShapeCandidate'], after)
-            after = a.chain(['AttachShapePostRefold'], (*after, *evidence))
-        elif cfg:
-            after = a.chain(['BuildShapeSkipBundle'], after)
-        a.stage('BuildShapeResult', (*after, *aggregate))
         return True
 
     if workflow == 'frustrampnn_analysis':

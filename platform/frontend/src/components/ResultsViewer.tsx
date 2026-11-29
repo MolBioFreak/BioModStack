@@ -6,7 +6,7 @@ import { canonicalScalars, scalarCell, scalarEvidence, NativeScalarControls, use
 import { Fragment, lazy, Suspense, useState, useEffect, useMemo, useRef, useCallback } from 'react';
 import { MaturationEvidence } from './MaturationEvidence';
 import { parseScientificPae } from '../lib/scientificViewerIdentity';
-import { hashKey, useMutation, useQuery, useQueryClient, useInfiniteQuery } from '@tanstack/react-query';
+import { hashKey, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Link, useParams, useNavigate, useLocation } from 'react-router-dom';
 
 import { CheckpointReview } from './CheckpointReview';
@@ -64,18 +64,13 @@ import {
     supportsAnalyzer,
     supportsViewerCapability,
 } from '../lib/resultCapabilities';
-import { isShapeResultJob, shapeCohort, shapeDocuments, filterShapeCohort, shapeCsv, type ShapeMetricFilter } from '../lib/shapeResultsView';
-import { metricKeys, formatMetric as formatShapeMetric, summarizeMetric } from '../lib/cohortAnalytics';
-import { continuationHref } from '../lib/deNovoContinuation';
+
 import { BinderPredictionEvidence } from './BinderPredictionEvidence';
 import { CandidateRoundProgress } from './CandidateRoundProgress';
 import { ProteinDesignPanel } from './ProteinDesignWorkflow';
 import { readRoundStorage, type CandidateRef } from '../lib/binderSelectedRound';
-import { RFantibodyCandidateResults } from './RFantibodyCandidateResults';
 import NativeSequenceResults, { nativeSequenceResultKind } from './NativeSequenceResults';
 import { fetchNativeBinderGeneration, isNativeBinderGeneration, nativeCandidateRoute } from '../lib/nativeBinderResults';
-import { fetchRFD3Generation } from '../lib/api';
-import { isRFD3GenerationResultJob } from './rfd3GenerationResultsView';
 import { readBinderSelection, writeBinderSelection, readBinderCandidateDocuments, writeBinderCandidateDocuments, readBinderNativeSources, writeBinderNativeSources, type NativeCandidateSource } from '../lib/binderContinuation';
 import { BinderResultFamily } from './BinderResultFamily';
 const BinderResultComparison = lazy(() => import('./BinderResultComparison').then(module => ({ default: module.BinderResultComparison })));
@@ -106,17 +101,14 @@ const MolstarViewer = lazy(() => import('./MolstarViewer'));
 const StabilityHeatmap = lazy(() => import('./MetricCharts').then(module => ({ default: module.StabilityHeatmap })));
 const BatchComparePane = lazy(() => import('./BatchComparePane').then(module => ({ default: module.BatchComparePane })));
 const DesignComparePane = lazy(() => import('./DesignComparePane').then(module => ({ default: module.DesignComparePane })));
-const NativeBinderComparison = lazy(() => import('./NativeBinderComparison').then(module => ({ default: module.NativeBinderComparison })));
 const DataViewerLanding = lazy(() => import('./DataViewerLanding').then(module => ({ default: module.DataViewerLanding })));
 const AnalyticsDashboard = lazy(() => import('./AnalyticsDashboard').then(module => ({ default: module.AnalyticsDashboard })));
 const StructureViewerPane = lazy(() => import('./StructureViewerPane'));
 const StructurePredictionWorkspace = lazy(() => import('./StructurePredictionWorkspace').then(module => ({ default: module.StructurePredictionWorkspace })));
 const StructurePredictionResults = lazy(() => import('./StructurePredictionResults').then(module => ({ default: module.StructurePredictionResults })));
-const ShapeDocumentInspector = lazy(() => import('./StructureViewerPane').then(module => ({ default: module.ShapeDocumentInspector })));
 const MDResultsPane = lazy(() => import('./MDResultsPane'));
 const BindCraft2JobResults = lazy(() => import('./BindCraft2JobResults').then(module => ({ default: module.BindCraft2JobResults })));
 const NativeBinderGenerationResults = lazy(() => import('./NativeBinderGenerationResults').then(module => ({ default: module.NativeBinderGenerationResults })));
-const RFD3GenerationResultsPane = lazy(() => import('./RFD3GenerationResultsPane'));
 const ConformationalMappingViewer = lazy(() => import('./conformationalMapping/ConformationalMappingViewer').then(module => ({ default: module.ConformationalMappingViewer })));
 const BlindPoseSelectedControls = lazy(() => import('./BlindPoseSelectedControls'));
 const BinderSelectedControls = lazy(() => import('./BinderSelectedControls'));
@@ -135,7 +127,7 @@ const REVIEW_TAB_DEFINITIONS = [
 ] as const;
 
 type TabId = typeof REVIEW_TAB_DEFINITIONS[number]['id'];
-const STRUCTURE_PREDICTION_MODELS = new Set(['protenix', 'boltz2', 'boltz_cp_experimental', 'esmfold2', 'esmfold2_experimental']);
+const STRUCTURE_PREDICTION_MODELS = new Set(['protenix', 'boltz2', 'boltz_cp_experimental', 'esmfold2']);
 const MAX_BULK_SELECTION_DESIGNS = 500;
 const SERVER_SORT_FIELDS = new Set<DesignSortField>([
     'name',
@@ -1664,145 +1656,6 @@ const buildBoltzgenClusters = (designs: Design[], mode: BoltzgenClusterMode): Bo
     };
 };
 
-const shapeControl = 'min-w-0 max-w-full rounded-lg border border-[var(--border-color)] bg-[var(--bg-primary)] px-3 py-2 text-sm text-[var(--text-primary)]';
-const shapePanel = 'min-w-0 rounded-xl border border-[var(--border-color)] bg-[var(--bg-secondary)] p-4';
-const emptyShapeFilter: ShapeMetricFilter = { key: '', kind: 'range', min: '', max: '' };
-
-/** Cohort composition over the existing paginated Design/native publication reader. */
-export function ShapeResultsWorkspace({ job }: { job: Job }) {
-    const navigate = useNavigate();
-    const location = useLocation();
-    const params = new URLSearchParams(location.search);
-    const candidateId = params.get('design_id');
-    const documentKey = params.get('shape_document');
-    const artifactId = params.get('artifact_id');
-    const targetState = params.get('target_state');
-    const storageKey = `bms:shape-results:${job.id}`;
-    const [state, setState] = useState(() => {
-        const defaults = { search: '', filter: emptyShapeFilter, selected: [] as string[], selectedOnly: false,
-            columns: null as string[] | null, sort: '', descending: false, page: 0,
-            view: 'dashboard', exportScope: 'filtered', destination: 'standalone' };
-        try { return { ...defaults, ...JSON.parse(sessionStorage.getItem(storageKey) ?? '{}') } as typeof defaults; }
-        catch { return defaults; }
-    });
-    useEffect(() => { sessionStorage.setItem(storageKey, JSON.stringify(state)); }, [state, storageKey]);
-    const update = (next: Partial<typeof state>) => setState(current => ({ ...current, ...next }));
-    const query = useInfiniteQuery({
-        queryKey: ['shape-results-cohort', job.id], initialPageParam: 0,
-        queryFn: async ({ pageParam }) => ({ ...(await fetchDesigns({ job_id: job.id, include_children: false, limit: 500, offset: pageParam, sort_by: 'name', sort_desc: false, include_summary: false })).data, offset: pageParam }),
-        getNextPageParam: page => page.designs.length && page.offset + page.designs.length < page.total ? page.offset + page.designs.length : undefined,
-        retry: false, refetchOnWindowFocus: false,
-    });
-    useEffect(() => {
-        if (query.hasNextPage && !query.isFetching && !query.isFetchNextPageError) void query.fetchNextPage();
-    }, [query.data?.pages.length, query.hasNextPage, query.isFetching, query.isFetchNextPageError, query.fetchNextPage]);
-    const designs = useMemo(() => [...new Map((query.data?.pages.flatMap(page => page.designs) ?? []).map(row => [row.id, row])).values()], [query.data]);
-    const cohort = useMemo(() => shapeCohort(designs), [designs]);
-    const keys = useMemo(() => metricKeys(cohort), [cohort]);
-    const selected = useMemo(() => new Set(state.selected), [state.selected]);
-    const matching = useMemo(() => {
-        const rows = filterShapeCohort(cohort, state.search, state.filter, state.selectedOnly ? selected : undefined);
-        if (state.sort) rows.sort((a, b) => {
-            const av = state.sort === '$candidate' ? a.label : a.values[state.sort];
-            const bv = state.sort === '$candidate' ? b.label : b.values[state.sort];
-            const absent = (value: unknown) => value == null || (typeof value === 'number' && !Number.isFinite(value));
-            if (absent(av) || absent(bv)) return absent(av) === absent(bv) ? 0 : absent(av) ? 1 : -1;
-            const order = typeof av === 'number' && typeof bv === 'number' ? av - bv : String(av).localeCompare(String(bv), undefined, { numeric: true });
-            return state.descending ? -order : order;
-        });
-        return rows;
-    }, [cohort, state.search, state.filter, state.selectedOnly, state.sort, state.descending, selected]);
-    const total = query.data?.pages[0]?.total;
-    const complete = total !== undefined && designs.length === total;
-    const scope = complete ? `Entire cohort · ${total} candidates` : `Partial read · ${designs.length} of ${total ?? 'unknown'} candidates`;
-    const page = Math.min(state.page, Math.max(0, Math.ceil(matching.length / 25) - 1));
-    const pageRows = matching.slice(page * 25, (page + 1) * 25);
-    const preferred = keys.filter(key => /shape_total$|shape_outside$|sdf_positive_inside_fraction$|plddt_overall$|ca_rmsd_angstrom$/.test(key));
-    const columns = state.columns ?? [...(keys.includes('sequence.designer') ? ['sequence.designer'] : []), ...(preferred.length ? preferred : keys.filter(key => key !== 'sequence.designer').slice(0, 5))];
-    const active = designs.find(design => design.id === candidateId);
-    const documents = active ? shapeDocuments(active) : [];
-    const document = documentKey !== null ? documents.find(doc => doc.key === documentKey)
-        : artifactId !== null ? documents.find(doc => doc.artifactId === artifactId && (targetState === null || doc.targetState === targetState))
-        : documents.find(doc => doc.key === 'structure');
-    const inspecting = candidateId !== null && params.get('shape_view') !== 'cohort';
-    const inspect = (id: string, key?: string) => {
-        const next = new URLSearchParams(location.search);
-        next.set('design_id', id); next.delete('artifact_id'); next.delete('target_state'); next.delete('shape_view');
-        if (key) next.set('shape_document', key); else next.delete('shape_document');
-        navigate(`${location.pathname}?${next}`, { replace: true });
-    };
-    const select = (ids: string[], checked: boolean) => update({ selected: checked ? [...new Set([...state.selected, ...ids])] : state.selected.filter(id => !ids.includes(id)) });
-    const exportRows = state.exportScope === 'all' ? cohort : state.exportScope === 'selected' ? cohort.filter(row => selected.has(row.id)) : matching;
-    const exportData = (kind: 'csv' | 'json') => {
-        const ids = new Set(exportRows.map(row => row.id));
-        const content = kind === 'csv' ? shapeCsv(exportRows, keys) : JSON.stringify({ scope: state.exportScope, complete, loaded: designs.length, total, records: designs.filter(design => ids.has(design.id)) }, null, 2);
-        const url = URL.createObjectURL(new Blob([content], { type: kind === 'csv' ? 'text/csv;charset=utf-8' : 'application/json' }));
-        const link = window.document.createElement('a'); link.href = url;
-        link.download = `${job.id}-shape-${state.exportScope}${complete ? '' : '-partial'}.${kind}`; link.click();
-        window.setTimeout(() => URL.revokeObjectURL(url), 0);
-    };
-    let continuation: string | undefined;
-    if (document) {
-        const url = new URL(continuationHref(document.source, 'redesign'), window.location.origin);
-        // Destination is deliberate intent, never inferred from the source Job.
-        for (const key of ['launch_context_id', 'project_id', 'setup_context_id']) url.searchParams.delete(key);
-        if (state.destination === 'context' && params.get('launch_context_id')) url.searchParams.set('launch_context_id', params.get('launch_context_id')!);
-        url.searchParams.set('return_to', `${location.pathname}${location.search}`);
-        continuation = `${url.pathname}${url.search}`;
-    }
-    return <section aria-label="Shape cohort results" className="min-w-0 space-y-4 text-[var(--text-primary)]">
-        <header className="flex flex-wrap justify-between gap-3"><h2 className="text-xl font-semibold">Shape cohort overview</h2><span>{scope}</span></header>
-        <p className="text-sm">Scope: persisted Shape candidates in this Job, excluding child Jobs. Native stage measurements are not experimental validation. Acceptance retains the producer’s meaning; missing observations are not zero.</p>
-        {query.isLoading && <p role="status">Reading Shape candidates…</p>}
-        {query.isError && <p role="status">{designs.length ? 'Later-page read failed. Available candidates, partial charts and exports are retained.' : 'Shape candidates could not be read.'} <button className={shapeControl} onClick={() => void (query.isFetchNextPageError ? query.fetchNextPage() : query.refetch())}>Retry Shape readback</button></p>}
-        {query.isFetchingNextPage && <p role="status">Loading the full cohort. Current statistics and exports cover loaded records only.</p>}
-        {total === 0 && <p>No persisted Shape candidates were published. See the retained native outcome below; zero candidates does not imply missing geometry.</p>}
-        <div hidden={inspecting} className="space-y-4">
-            <div className="grid gap-3 sm:grid-cols-3" aria-label="Shape cohort summary">
-                <div className={shapePanel}>{matching.length} matching / {designs.length} loaded · {state.selected.length} selected</div>
-                {preferred.slice(0, 2).map(key => { const summary = summarizeMetric(matching, key); return <div key={key} className={shapePanel}><h3 className="break-words text-sm">Median {key}</h3><strong>{summary.median === null ? 'Not measured' : formatShapeMetric(summary.median)}</strong><p className="text-xs">{summary.observed} finite observations · {summary.missing} absent · {summary.nulls} null · {summary.nonNumeric} nonnumeric</p></div>; })}
-            </div>
-            <div className={`${shapePanel} flex flex-wrap gap-3`} aria-label="Shape cohort controls">
-                <input className={shapeControl} aria-label="Search Shape candidates" value={state.search} onChange={event => update({ search: event.target.value, page: 0 })} />
-                <label><input type="checkbox" checked={state.selectedOnly} onChange={event => update({ selectedOnly: event.target.checked, page: 0 })} />Selected only</label>
-                <label className="min-w-0 max-w-full">Metric<select className={shapeControl} aria-label="Shape filter metric" value={state.filter.key} onChange={event => update({ filter: { ...state.filter, key: event.target.value }, page: 0 })}><option value="">All measurements</option>{keys.map(key => <option key={key}>{key}</option>)}</select></label>
-                <select className={shapeControl} aria-label="Shape filter condition" value={state.filter.kind} onChange={event => update({ filter: { ...state.filter, kind: event.target.value as ShapeMetricFilter['kind'] }, page: 0 })}><option value="range">Numeric range</option><option value="missing">Not reported</option><option value="null">Explicit null</option><option value="nonNumeric">Nonnumeric</option></select>
-                {state.filter.kind === 'range' && (['min', 'max'] as const).map(bound => <input key={bound} className={`${shapeControl} w-28`} aria-label={`Shape filter ${bound}`} type="number" step="any" value={state.filter[bound]} onChange={event => update({ filter: { ...state.filter, [bound]: event.target.value }, page: 0 })} />)}
-                <button className={shapeControl} onClick={() => update({ search: '', filter: emptyShapeFilter, selectedOnly: false, page: 0 })}>Clear Shape filters</button>
-                <button className={shapeControl} onClick={() => update({ view: state.view === 'analytics' ? 'dashboard' : 'analytics' })}>{state.view === 'analytics' ? 'Overview plots' : 'Detailed analytics'}</button>
-            </div>
-            <AnalyticsDashboard designs={[]} nativeCohort={{ rows: matching, selectedIds: state.selected, activeId: candidateId ?? undefined, mode: state.view === 'analytics' ? 'analytics' : 'dashboard', onInspect: inspect, onSelect: ids => select(ids, true) }} />
-            <section className={shapePanel} aria-label="Shape candidate table">
-                <div className="mb-3 flex flex-wrap items-center gap-3"><h3 className="font-semibold">Candidates</h3>
-                    <button className={shapeControl} onClick={() => select(matching.map(row => row.id), true)}>Select all matching ({matching.length})</button>
-                    <button className={shapeControl} onClick={() => select(matching.map(row => row.id), false)}>Deselect matching</button>
-                    <details><summary>Columns</summary>{keys.map(key => <label key={key} className="block text-sm"><input type="checkbox" checked={columns.includes(key)} onChange={event => update({ columns: event.target.checked ? [...columns, key] : columns.filter(item => item !== key) })} />{key}</label>)}</details>
-                    <select className={shapeControl} aria-label="Shape export scope" value={state.exportScope} onChange={event => update({ exportScope: event.target.value })}><option value="filtered">Matching records</option><option value="selected">Selected records</option><option value="all">All loaded records</option></select>
-                    <button className={shapeControl} onClick={() => exportData('csv')}>Export CSV ({exportRows.length})</button><button className={shapeControl} onClick={() => exportData('json')}>Export native JSON ({exportRows.length})</button>
-                    {!complete && <span>Partial statistics and exports</span>}
-                </div>
-                <div className="max-h-[520px] overflow-auto"><table className="w-full text-sm"><thead><tr><th><input aria-label="Select Shape page" type="checkbox" checked={pageRows.length > 0 && pageRows.every(row => selected.has(row.id))} onChange={event => select(pageRows.map(row => row.id), event.target.checked)} /></th>
-                    {['$candidate', ...columns].map(key => <th key={key} className="p-3"><button onClick={() => update({ sort: key, descending: state.sort === key && !state.descending, page: 0 })}>{key === '$candidate' ? 'Candidate' : key}</button></th>)}</tr></thead>
-                    <tbody>{pageRows.map(row => <tr key={row.id}><td><input aria-label={`Select ${row.label}`} type="checkbox" checked={selected.has(row.id)} onChange={event => select([row.id], event.target.checked)} /></td><td className="p-3"><button onClick={() => inspect(row.id)}>{row.label}</button></td>{columns.map(key => <td className="p-3" key={key}>{formatShapeMetric(row.values[key])}</td>)}</tr>)}</tbody></table></div>
-                <nav className="mt-3 flex gap-4" aria-label="Shape candidate pages"><button disabled={!page} onClick={() => update({ page: page - 1 })}>Previous Shape page</button><span>{matching.length ? page * 25 + 1 : 0}–{Math.min((page + 1) * 25, matching.length)} of {matching.length}</span><button disabled={(page + 1) * 25 >= matching.length} onClick={() => update({ page: page + 1 })}>Next Shape page</button></nav>
-            </section>
-        </div>
-        {inspecting && <div className={`${shapePanel} space-y-4`}>
-            <button className={shapeControl} onClick={() => { const next = new URLSearchParams(location.search); next.set('shape_view', 'cohort'); navigate(`${location.pathname}?${next}`, { replace: true }); }}>Back to Shape cohort</button>
-            {!active ? <p>Requested candidate is {complete ? 'unavailable' : 'not loaded yet'}. No other candidate is substituted.</p> : <>
-                <label className="block min-w-0 max-w-full">Native document<select className={shapeControl} aria-label="Shape native document" value={document?.key ?? ''} onChange={event => inspect(active.id, event.target.value)}>{!document && <option value="">Requested document unavailable</option>}{documents.map(doc => <option key={doc.key} value={doc.key}>{doc.label} · {doc.format}</option>)}</select></label>
-                {document ? <ShapeDocumentInspector design={active} document={document} /> : <p>Requested native document is unavailable. The primary structure is not substituted.</p>}
-                {document && !document.source.design_id && !document.source.candidate_id && <p className="text-sm">This historical document has no published candidate source selector. Its exact governed path and available hash are retained; candidate ancestry is unavailable.</p>}
-                <div className="flex flex-wrap items-center gap-3"><label>Destination<select className={shapeControl} aria-label="Shape continuation destination" value={state.destination} onChange={event => update({ destination: event.target.value })}><option value="standalone">Standalone</option>{params.has('launch_context_id') && <option value="context">Selected Project launch context</option>}</select></label>
-                    {continuation && <button className={shapeControl} onClick={() => navigate(continuation!)}>Redesign selected structure</button>}
-                </div>
-                <details><summary>Candidate measurements · native stage paths</summary><dl>{Object.entries(cohort.find(row => row.id === active.id)?.values ?? {}).map(([key, value]) => <div key={key} className="flex flex-wrap justify-between gap-3 border-b py-2 text-sm"><dt>{key}</dt><dd>{formatShapeMetric(value)}</dd></div>)}</dl></details>
-            </>}
-        </div>}
-        <details className={shapePanel}><summary>Settings, native outcome and provenance</summary><pre className="max-h-96 overflow-auto text-xs">{JSON.stringify({ params: job.params, provenance: job.provenance }, null, 2)}</pre></details>
-    </section>;
-}
-
 export function ResultsViewer() {
     return <Suspense fallback={<p role="status">Loading Results view…</p>}><ResultsViewerContent /></Suspense>;
 }
@@ -1822,7 +1675,6 @@ function ResultsViewerContent() {
     const [debouncedJobSelectorSearch, setDebouncedJobSelectorSearch] = useState('');
     const [showOverviewAnalysisMenu, setShowOverviewAnalysisMenu] = useState(false);
     const [activeTab, setActiveTab] = useState<TabId>(() => new URLSearchParams(location.search).get('view') === 'structure' ? 'structure' : 'overview');
-    const [rfWorkbenchJob, setRfWorkbenchJob] = useState<string>();
     const returnParams = new URLSearchParams(location.search);
     const returnTo = returnParams.get('return_to') ?? '';
     const safeReturnTo = /^\/designs\/[^\\\s?#]+(?:[?#][^\\\r\n]*)?$/.test(returnTo) ? returnTo : null;
@@ -2217,7 +2069,6 @@ function ResultsViewerContent() {
             const displayDesigns = (() => {
                 if (jobCategory(job) === 'alignments') return 'Family alignment';
                 if (jobCategory(job) === 'ngs') return 'NGS results';
-                if (isRFD3GenerationResultJob(job)) return 'RFD3 generation';
                 if (isPostRfantibodyStage(job)) {
                     const rawCount = Number(job.awaiting_payload?.raw_candidate_count || 0);
                     const screenedCount = Number(job.awaiting_payload?.filtered_candidate_count || 0);
@@ -2510,12 +2361,28 @@ function ResultsViewerContent() {
     const backboneFilterApplies = outputSourceFilter === 'all' || outputSourceFilter === 'rfantibody' || outputSourceFilter === 'boltzgen';
     const scopedModelId = resultSurface !== 'workflow' && resultSurface !== 'frustrampnn' && resultSurface !== primaryResultModelId
         ? resultSurface : undefined;
-    const nativeResultsAvailable = ['boltz', 'boltz2', 'protenix', 'boltz_cp_experimental', 'esmfold2', 'esmfold2_experimental'].includes(scopedModelId ?? primaryResultModelId);
+    const nativeResultsAvailable = ['boltz', 'boltz2', 'protenix', 'boltz_cp_experimental', 'esmfold2'].includes(scopedModelId ?? primaryResultModelId);
     const nativeResults = nativeResultsAvailable && nativeQuery !== null;
     const useClientSourcePagination = !nativeResults && (outputSourceFilter !== 'all' || resultSetFilter !== 'all');
     const requiresClientOnlySort = useClientRenderedValueSort
         || (!SERVER_SORT_FIELDS.has(sortField as DesignSortField) && isTableColumnSortable(sortField));
     const forceBulkLoadForSorting = !nativeResults && (useClientSourcePagination || requiresClientOnlySort);
+    const selectedResultsReader = !activeJob
+        ? 'design_workbench'
+        : activeJob.model_id === 'conformational_mapping'
+            ? 'conformational_mapping'
+            : frustraMpnnSurfaceAvailable && resultSurface === 'frustrampnn'
+                ? 'frustrampnn'
+                : nativeSequenceResultKind(activeJob)
+                    ? 'native_sequence'
+                    : activeJob.model_id === 'bindcraft2'
+                        ? 'bindcraft2'
+                        : isNativeBinderGeneration(activeJob)
+                            ? 'native_binder_generation'
+                            : activeJob.model_id === 'molecular_dynamics'
+                                ? 'molecular_dynamics'
+                                : 'design_workbench';
+    const usesGenericDesignWorkbench = Boolean(activeJob) && selectedResultsReader === 'design_workbench';
     const isReviewStageJob = isStageReviewJob(activeJob);
     const designQueryFilters = useMemo<DesignFilters>(() => ({
         native: nativeResults ? nativeQuery : undefined,
@@ -2577,10 +2444,7 @@ function ResultsViewerContent() {
         queryKey: ['designs', designQueryFilters],
         queryFn: () => fetchDesigns(designQueryFilters),
         placeholderData: (previous, previousQuery) => nativeResults && hashKey([{...previousQuery?.queryKey[1] as DesignFilters, limit: undefined, offset: undefined}]) === nativeReadScope ? previous : undefined,
-        enabled: !!activeJob
-            && !isShapeResultJob(activeJob)
-            && activeJob.model_id !== 'molecular_dynamics'
-            && !isRFD3GenerationResultJob(activeJob)
+        enabled: usesGenericDesignWorkbench
             && !reviewSelectionRequired,
     });
     // A failed retry can be paused while hidden/offline. It is not still loading.
@@ -2638,7 +2502,7 @@ function ResultsViewerContent() {
     const { data: selectedDesignDetailData, isError: selectedDesignError, isLoading: selectedDesignLoading } = useQuery({
         queryKey: ['design', selectedDesignId, selectedJobId],
         queryFn: () => (selectedDesignId ? fetchDesignById(selectedDesignId, selectedJobId).then((response) => response.data) : null),
-        enabled: !!selectedDesignId,
+        enabled: usesGenericDesignWorkbench && !!selectedDesignId,
         staleTime: 30_000,
     });
     const selectedDesign = selectedDesignError ? undefined : selectedDesignDetailData ?? designs.find(d => d.id === selectedDesignId);
@@ -2723,7 +2587,7 @@ function ResultsViewerContent() {
         queryKey: ['backboneSummary', selectedJobId, activeRfArtifactGroup],
         queryFn: () => fetchBackboneSummary(selectedJobId, activeRfArtifactGroup),
         enabled: shouldFetchBackboneSummary({
-            active: Boolean(activeJob),
+            active: usesGenericDesignWorkbench,
             showReviewWorkingSetPanel,
             reviewSelectionRequired,
         }),
@@ -3236,7 +3100,7 @@ function ResultsViewerContent() {
     // A validator's producer owns its result semantics, not the enclosing workflow.
     const predictionModelId = String(selectedDesign?.provenance?.producer_model_id ?? activeJob?.model_id ?? '');
     const predictionDataTable = STRUCTURE_PREDICTION_MODELS.has(predictionModelId);
-    const tableHasNativeConfidence = ['protenix', 'boltz2', 'boltz_cp_experimental', 'esmfold2', 'esmfold2_experimental'].includes(predictionModelId) || tableDesigns.some(canonicalScalars);
+    const tableHasNativeConfidence = ['protenix', 'boltz2', 'boltz_cp_experimental', 'esmfold2'].includes(predictionModelId) || tableDesigns.some(canonicalScalars);
     const legacyTableScalars = usePredictionScalars(tableDesigns, activeTab === 'table' && !nativeResults);
     // Inspection uses the selected detail document; table cells stay page-bound.
     const inspectionDesigns = useMemo(() => {
@@ -3297,18 +3161,8 @@ function ResultsViewerContent() {
             ? `${activeReviewSetLabel} set`
             : 'No review set selected';
     const activeResultSetLabel = RESULT_SET_BUTTON_LABELS.find(([value]) => value === resultSetFilter)?.[1] ?? 'All result sets';
-    const nativeGenerationQuery = useQuery({
-        queryKey: ['rfd3-generation', activeJob?.id],
-        queryFn: () => fetchRFD3Generation(activeJob!.id),
-        enabled: isRFD3GenerationResultJob(activeJob),
-        retry: false,
-    });
-    const nativeGeneration = nativeGenerationQuery.data?.data;
-    const nativeGenerationCount = nativeGeneration?.schema === 'bms.rfd3.generation.read-model.v1'
-        && nativeGeneration.job_id === activeJob?.id ? nativeGeneration.counts.generated : undefined;
-    const isNativeGeneration = isRFD3GenerationResultJob(activeJob);
     // Registered native generations publish records, not Design rows; design_count stays 0.
-    const publishedNativeJob = !isNativeGeneration && isNativeBinderGeneration(activeJob);
+    const publishedNativeJob = isNativeBinderGeneration(activeJob);
     const publishedNativeTotalQuery = useQuery({
         queryKey: ['native-generation-total', activeJob?.id, activeJob?.status],
         queryFn: ({ signal }) => fetchNativeBinderGeneration(activeJob!.id, 0, 1, signal),
@@ -3320,9 +3174,7 @@ function ResultsViewerContent() {
     const publishedNativeTotal = publishedNativeTotalQuery.data?.record_counts?.molecular_records ?? publishedNativeTotalQuery.data?.total;
     const activeBadgeLabel = useMemo(() => {
         if (activeJob?.model_id === 'bindcraft2') return 'Campaign results';
-        if (isShapeResultJob(activeJob)) return 'Native Shape results';
         if (nativeSequenceResultKind(activeJob)) return 'Native sequence results';
-        if (isNativeGeneration) return nativeGenerationCount == null ? 'Generated count unavailable' : `${nativeGenerationCount.toLocaleString()} generated candidates`;
         if (publishedNativeJob) return publishedNativeTotal == null ? 'Native results' : `${publishedNativeTotal.toLocaleString()} generated candidates`;
         if (isPostRFantibodyReview && reviewSelectionRequired) {
             return 'Select a review source';
@@ -3334,7 +3186,7 @@ function ResultsViewerContent() {
             return `${tableDesigns.length.toLocaleString()} visible`;
         }
         return `${totalDesigns.toLocaleString()} designs`;
-    }, [activeJob, isNativeGeneration, nativeGenerationCount, publishedNativeJob, publishedNativeTotal, activeCurrentSetLabel, isPostRFantibodyReview, outputSourceFilter, reviewSelectionRequired, tableDesigns.length, totalDesigns]);
+    }, [activeJob, publishedNativeJob, publishedNativeTotal, activeCurrentSetLabel, isPostRFantibodyReview, outputSourceFilter, reviewSelectionRequired, tableDesigns.length, totalDesigns]);
     const paginationSubject = isPostRFantibodyReview
         ? reviewSelectionRequired
             ? 'outputs'
@@ -3570,13 +3422,7 @@ function ResultsViewerContent() {
         )
     );
     const hasCdrOverlay = Boolean(antibodySelections?.length);
-    // For oligo_design jobs: default to element coloring (B-factors are design confidence, not AlphaFold pLDDT)
-    const isOligoJob = (activeJob?.model_id || '').toLowerCase().includes('oligo');
     useEffect(() => {
-        if (isOligoJob) {
-            setColorMode('default');
-            return;
-        }
         if (selectedDesignLens === 'fampnn') {
             setColorMode('fampnn_psce');
             return;
@@ -3594,7 +3440,7 @@ function ResultsViewerContent() {
             return;
         }
         setColorMode('default');
-    }, [hasCdrAnnotation, hasCdrOverlay, isOligoJob, selectedDesignLens, selectedJobId]);
+    }, [hasCdrAnnotation, hasCdrOverlay, selectedDesignLens, selectedJobId]);
     const antibodyDesignGroups = useMemo(() => {
         const grouped: Record<OutputSourceFilter, typeof designs> = { all: [], rfantibody: [], boltzgen: [], fampnn: [], caliby: [], ppiflow: [], confornets: [], esmfold2: [], imported: [], validation: [] };
         for (const design of orderedDesigns) {
@@ -5386,17 +5232,17 @@ function ResultsViewerContent() {
         </nav>
     ) : null}</>;
 
-    if (activeJob && !['conformational_mapping', 'confornets_experimental'].includes(activeJob.model_id)
+    if (activeJob && activeJob.model_id !== 'conformational_mapping'
         && !designsLoading && new URLSearchParams(location.search).has('result_model')
         && !resultModelHierarchy.some(item => item.modelId === resultSurface)) {
         return <div role="alert">Requested model {resultSurface} is unavailable in this Job lineage. {resultModelSelector}</div>;
     }
-    if (requestedDesignId && activeJob?.model_id !== 'bindcraft2' && !isNativeBinderGeneration(activeJob) && (selectedDesignError || (!selectedDesignLoading && !selectedDesign)
+    if (requestedDesignId && usesGenericDesignWorkbench && (selectedDesignError || (!selectedDesignLoading && !selectedDesign)
         || (scopedModelId && selectedDesign && selectedDesign.provenance?.producer_model_id !== scopedModelId))) {
         return <div role="alert">Requested Design {requestedDesignId} is unavailable in this Job lineage. No other candidate has been selected.</div>;
     }
 
-    if (activeJob?.model_id === 'conformational_mapping' || (activeJob?.model_id === 'confornets_experimental' && activeJob.conformational_mapping_request_id)) {
+    if (activeJob?.model_id === 'conformational_mapping') {
         if (!activeJob.conformational_mapping_request_id) {
             return <div role="alert" className="mx-auto mt-12 max-w-3xl rounded-xl border border-red-500/30 bg-red-500/10 p-6 text-red-200">
                 Conformational Mapping request identity is unavailable for this job.
@@ -5424,7 +5270,7 @@ function ResultsViewerContent() {
 
     const showResultFamily = !!activeJob && (
         ['bindcraft2', 'boltzgen', 'ppiflow', 'rfantibody', 'template_antibody_denovo', 'binder_refinement'].includes(activeJob.model_id)
-        || !!nativeSequenceResultKind(activeJob) || isRFD3GenerationResultJob(activeJob)
+        || !!nativeSequenceResultKind(activeJob)
         || isNativeBinderGeneration(activeJob)
         || !!(activeJob.lineage_root_job_id || activeJob.selection_source_job_id || activeJob.source_stage_job_id
             || activeJob.params?.lineage_root_job_id || activeJob.params?.iteration_source_root_job_id));
@@ -5432,7 +5278,7 @@ function ResultsViewerContent() {
     const selectedCandidateControls = activeJob && <>
         <BinderSelectedControls key={`binder-${activeJob.id}`}
             sourceJobId={activeJob.id} selectedDesignIds={selectedDesignIds} selectedNativeSources={selectedNativeSources}
-            operationScope={isRFD3GenerationResultJob(activeJob) || ['rfd4_proteina', 'complexa'].includes(activeJob.model_id) || ['disco', 'laproteina'].includes(activeJob.params?.backend ?? activeJob.params?.generator) ? 'whole_composition' : undefined}
+            operationScope={['rfd4_proteina', 'complexa'].includes(activeJob.model_id) || ['disco', 'laproteina'].includes(activeJob.params?.backend ?? activeJob.params?.generator) ? 'whole_composition' : undefined}
             projectDraftRef={returnParams.get('project_id') && returnParams.get('setup_context_id') ? { project_id: returnParams.get('project_id')!, setup_context_id: returnParams.get('setup_context_id')! } : undefined}
             launchContextId={destinationLaunchContextId}
             candidateDocuments={selectedCandidateDocuments}
@@ -5658,7 +5504,7 @@ function ResultsViewerContent() {
                 {showResultFamily && <BinderResultFamily key={`family-${selectedJobId}`}
                     jobId={selectedJobId} launchContextId={destinationLaunchContextId} onOpenJob={handleSelectJob}
                     onCompareJobs={ids => setComparison({ jobId: selectedJobId, ids })} />}
-                {showResultFamily && <BinderResultComparison key={`comparison-${selectedJobId}`}
+                {showResultFamily && !isNativeBinderGeneration(activeJob) && <BinderResultComparison key={`comparison-${selectedJobId}`}
                     jobId={selectedJobId} jobIds={comparison?.jobId === selectedJobId ? comparison.ids : undefined}
                     // An untouched empty table is not a command to erase the comparison's saved selection.
                     selectedDesignIds={selectedDesignIds.length || (designSelection.jobId === selectedJobId && designSelection.changed) ? selectedDesignIds : undefined}
@@ -5666,12 +5512,12 @@ function ResultsViewerContent() {
                     candidateDocuments={Object.keys(selectedCandidateDocuments).length || (designSelection.jobId === selectedJobId && designSelection.changed) || (nativeSelection.jobId === selectedJobId && nativeSelection.changed) ? selectedCandidateDocuments : undefined}
                     launchContextId={destinationLaunchContextId} />}
 
-                {activeJob?.sequence_design && (
+                {activeJob?.sequence_design && !isNativeBinderGeneration(activeJob) && (
                     <ProteinDesignPanel title="Sequence design" description="Generation results remain unchanged. Each follow-on opens in its model’s native result view.">
                         <CandidateRoundProgress key={`sequence-${activeJob.id}`} jobId={activeJob.id} kind="sequence" />
                     </ProteinDesignPanel>
                 )}
-                {activeJob && ['rfantibody', 'template_antibody_denovo'].includes(activeJob.model_id) && (
+                {activeJob && activeJob.model_id === 'template_antibody_denovo' && (
                     <BinderPredictionEvidence jobId={selectedDesign?.job_id || selectedJobId} sourceDesignId={selectedDesign?.job_id ? selectedDesign.id : undefined} launchContextId={destinationLaunchContextId} />
                 )}
                 {activeJob && ((activeJob.model_id === 'esmfold2' && activeJob.mode === 'blind_pose')
@@ -5680,16 +5526,8 @@ function ResultsViewerContent() {
                         launchContextId={destinationLaunchContextId}
                             sourceModelId={activeJob.model_id} sourceParams={activeJob.params}
                         selectedDesignIds={selectedDesignIds} resultJob={activeJob} onOpenJob={handleSelectJob} />}
-                {activeJob?.model_id === 'rfantibody' && (rfWorkbenchJob === activeJob.id || !!requestedDesignId) && <button type="button" onClick={() => { setRfWorkbenchJob(undefined); const query = new URLSearchParams(location.search); ['design_id', 'artifact_id', 'target_state'].forEach(key => query.delete(key)); navigate(`/designs/${activeJob.id}?${query}`); }}>Back to RFantibody candidates</button>}
                 {activeJob && (
-                    isShapeResultJob(activeJob) ? (
-                        <ShapeResultsWorkspace key={activeJob.id} job={activeJob} />
-                    ) : activeJob.model_id === 'rfantibody' && rfWorkbenchJob !== activeJob.id && !requestedDesignId ? (
-                        <><RFantibodyCandidateResults jobId={activeJob.id} status={activeJob.status} launchContextId={destinationLaunchContextId}
-                            selectedDesignIds={selectedDesignIds} onSelectedDesignIdsChange={setSelectedDesignIds}
-                            selectedNativeSources={selectedNativeSources} onSelectedNativeSourcesChange={setSelectedNativeSources}
-                            onOpenWorkbench={(id, document) => { setSelectedDesignId(id); setActiveTab('structure'); setRfWorkbenchJob(activeJob.id); if (document?.artifact_id) navigate(nativeCandidateRoute(activeJob.id, id, { ...document, artifact_id: document.artifact_id }, destinationLaunchContextId)); }} />{selectedCandidateControls}</>
-                    ) : nativeSequenceResultKind(activeJob) ? (
+                    nativeSequenceResultKind(activeJob) ? (
                         <><NativeSequenceResults key={activeJob.id} job={activeJob} launchContextId={destinationLaunchContextId} />{selectedCandidateControls}</>
                     ) : activeJob.model_id === 'bindcraft2' ? (
                         <>
@@ -5724,10 +5562,27 @@ function ResultsViewerContent() {
                                     if (nativeScope) route.searchParams.set('native_scope', nativeScope);
                                     navigate(`${route.pathname}${route.search}`, { replace: true });
                                 }} />
-                            {selectedCandidateControls}
+                            <div className="mt-3 grid gap-2 md:grid-cols-2">
+                                {showResultFamily && <BinderResultComparison key={`comparison-${selectedJobId}`}
+                                    jobId={selectedJobId} jobIds={comparison?.jobId === selectedJobId ? comparison.ids : undefined}
+                                    selectedDesignIds={selectedDesignIds.length || (designSelection.jobId === selectedJobId && designSelection.changed) ? selectedDesignIds : undefined}
+                                    selectedNativeSources={selectedNativeSources.length || (nativeSelection.jobId === selectedJobId && nativeSelection.changed) ? selectedNativeSources : undefined}
+                                    candidateDocuments={Object.keys(selectedCandidateDocuments).length || (designSelection.jobId === selectedJobId && designSelection.changed) || (nativeSelection.jobId === selectedJobId && nativeSelection.changed) ? selectedCandidateDocuments : undefined}
+                                    launchContextId={destinationLaunchContextId} />}
+                                {activeJob?.sequence_design && (
+                                    <details className="rounded-xl border border-slate-700 bg-slate-900/50 p-3">
+                                        <summary className="cursor-pointer text-sm font-semibold text-slate-200">Sequence design</summary>
+                                        <div className="mt-2"><ProteinDesignPanel title="Sequence design" description="Generation results remain unchanged. Each follow-on opens in its model’s native result view.">
+                                            <CandidateRoundProgress key={`sequence-${activeJob.id}`} jobId={activeJob.id} kind="sequence" />
+                                        </ProteinDesignPanel></div>
+                                    </details>
+                                )}
+                            </div>
+                            <details className="mt-3 rounded-xl border border-slate-700 bg-slate-900/50 p-3">
+                                <summary className="cursor-pointer text-sm font-semibold text-slate-200">Selected candidate operations ({selectedDesignIds.length + selectedNativeSources.length})</summary>
+                                <div className="mt-3">{selectedCandidateControls}</div>
+                            </details>
                         </>
-                    ) : isRFD3GenerationResultJob(activeJob) ? (
-                        <RFD3GenerationResultsPane key={activeJob.id} jobId={activeJob.id} />
                     ) : activeJob.model_id === 'molecular_dynamics' ? (
                         <MDResultsPane key={activeJob.id} jobId={activeJob.id} returnTo={typeof activeJob.params?.intent === 'object' && activeJob.params.intent !== null && 'return_to' in activeJob.params.intent && typeof activeJob.params.intent.return_to === 'string' ? activeJob.params.intent.return_to : undefined} />
                     ) : designsError && !nativeResults ? (
@@ -5751,7 +5606,7 @@ function ResultsViewerContent() {
                             </div>
                         )}
 
-                        {['protenix', 'boltz2', 'boltz_cp_experimental', 'esmfold2', 'esmfold2_experimental'].includes(predictionModelId) && !exactArtifactId
+                        {['protenix', 'boltz2', 'boltz_cp_experimental', 'esmfold2'].includes(predictionModelId) && !exactArtifactId
                             ? <SelectedCandidateOperations key={`prediction-operations-${activeJob.id}`} count={selectedDesignIds.length + selectedNativeSources.length}>{selectedCandidateControls}</SelectedCandidateOperations>
                             : selectedCandidateControls}
 
@@ -6840,7 +6695,7 @@ function ResultsViewerContent() {
                                         onOpenStructure={() => setActiveTab('structure')} onCompare={() => setActiveTab('compare_designs')}
                                         actions={mdHandoffAvailable ? mdHandoffButton(true) : null}
                                         operationIds={selectedDesignIds} onOperationToggle={(id, checked) => setSelectedDesignIds(ids => checked ? (ids.includes(id) ? ids : [...ids, id]) : ids.filter(item => item !== id))} /></div>}
-                                    {activeTab === 'overview' && !['protenix', 'boltz2', 'boltz_cp_experimental', 'esmfold2', 'esmfold2_experimental'].includes(predictionModelId) && overviewStats && (
+                                    {activeTab === 'overview' && !['protenix', 'boltz2', 'boltz_cp_experimental', 'esmfold2'].includes(predictionModelId) && overviewStats && (
                                         <div className="p-6 space-y-6">
                                             <div className="grid grid-cols-2 md:grid-cols-4 lg:grid-cols-8 gap-4">
                                                 {selectedDesignSupportsAntibodyAnalysis && isPostRFantibodyReview ? (
@@ -7294,7 +7149,7 @@ function ResultsViewerContent() {
                                             </div>
                                         </div>
                                     )}
-                                    {activeTab === 'overview' && !['protenix', 'boltz2', 'boltz_cp_experimental', 'esmfold2', 'esmfold2_experimental'].includes(predictionModelId) && !overviewStats && (
+                                    {activeTab === 'overview' && !['protenix', 'boltz2', 'boltz_cp_experimental', 'esmfold2'].includes(predictionModelId) && !overviewStats && (
                                         <div className="flex min-h-[360px] items-center justify-center px-6 py-12">
                                             <div className="max-w-xl rounded-xl border border-slate-700/60 bg-slate-900/60 p-6 text-center">
                                                 <div className="text-sm font-semibold text-slate-100">No overview data loaded</div>
@@ -7312,12 +7167,12 @@ function ResultsViewerContent() {
                                             <StructurePredictionResults
                                                 modelId={predictionModelId}
                                                 fullPaeRequested={typeof activeJob?.params?.write_full_pae === 'boolean' ? activeJob.params.write_full_pae : undefined}
-                                                enabled={['protenix', 'boltz2', 'boltz_cp_experimental', 'esmfold2', 'esmfold2_experimental'].includes(predictionModelId)}
+                                                enabled={['protenix', 'boltz2', 'boltz_cp_experimental', 'esmfold2'].includes(predictionModelId)}
                                                 designs={inspectionDesigns} selectedDesignId={selectedDesignId} onSelectDesign={selectDesign}
                                                 structure={(selection, onSelection, companion) => <StructureViewerPane
                                                 confidenceCharts={companion}
                                                 confidenceSelection={selection} onConfidenceSelection={onSelection}
-                                                confidenceCompanion={['protenix', 'boltz2', 'boltz_cp_experimental', 'esmfold2', 'esmfold2_experimental'].includes(predictionModelId)}
+                                                confidenceCompanion={['protenix', 'boltz2', 'boltz_cp_experimental', 'esmfold2'].includes(predictionModelId)}
                                                 selectedDesignId={selectedDesignId}
                                                 setSelectedDesignId={selectDesign}
                                                 designs={inspectionDesigns}
@@ -9016,7 +8871,7 @@ function ResultsViewerContent() {
 
                                     {/* COMPARE TAB */}
                                     {activeTab === 'compare' && (
-                                        <BatchComparePane initialJobId={selectedJobId} nativeMetrics={['protenix', 'boltz2', 'boltz_cp_experimental', 'esmfold2', 'esmfold2_experimental'].includes(predictionModelId)} />
+                                        <BatchComparePane initialJobId={selectedJobId} nativeMetrics={['protenix', 'boltz2', 'boltz_cp_experimental', 'esmfold2'].includes(predictionModelId)} />
                                     )}
 
                                     {/* Compare Designs Pane */}
@@ -9026,9 +8881,6 @@ function ResultsViewerContent() {
                                             selectedDesignIds={selectedDesignIds}
                                             onSelectedDesignIdsChange={setSelectedDesignIds}
                                         />
-                                        {activeJob && isRFD3GenerationResultJob(activeJob) && (
-                                            <NativeBinderComparison jobIds={[activeJob.id]} selectedDesignIds={selectedDesignIds} />
-                                        )}
                                     </>}
 
                                     {/* CHARTS TAB - Full Analytics Dashboard */}

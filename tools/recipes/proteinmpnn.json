@@ -1,0 +1,25 @@
+{
+  "schema": "bms.tool-recipe.v1",
+  "id": "proteinmpnn",
+  "name": "ProteinMPNN",
+  "label": "starting-point",
+  "modules": [
+    "design"
+  ],
+  "upstream": {
+    "homepage": "https://github.com/dauparas/ProteinMPNN",
+    "also": [
+      "https://github.com/PapenfussLab/dl_binder_design"
+    ]
+  },
+  "notes": "The image holds ProteinMPNN with its FastRelax wrapper and the ProteinMPNN weights inside. Not yet built from clean by us: expect to fix things.",
+  "images": [
+    {
+      "filename": "proteinmpnn.sif",
+      "def": "apptainer/dl_binder_design.def",
+      "approx_size_gb": 10,
+      "run_definition_test": false
+    }
+  ],
+  "weights": []
+}

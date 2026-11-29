@@ -29,13 +29,17 @@ async def test_actual_job_http_insertion(isolated_core, setup_store, isolate_app
     app.dependency_overrides[get_experiment_session] = project_session
     async with AsyncClient(transport=ASGITransport(app), base_url='http://fixture') as client:
         payload = dict(name='native-ingress', model_id='protein_modification_experimental', mode='de_novo_design',
-                       execution_target_id=None, params={'generator': 'rfd3', 'num_designs': count})
+                       execution_target_id=None, params={'generator': 'laproteina', 'num_designs': count})
         response = await client.post('/jobs', json=payload)
-        assert response.status_code == 201, response.text
-        async with isolated_core() as session:
-            job = await session.get(Job, response.json()['id'])
-            assert job.params['num_designs'] == int(count)
-            assert job.parent_job_id is None and job.execution_target_id is None
+        if not isinstance(count, int):
+            assert response.status_code == 422, response.text
+            assert 'num_designs requires typed integer' in response.json()['detail']['validation_errors']
+        else:
+            assert response.status_code == 201, response.text
+            async with isolated_core() as session:
+                job = await session.get(Job, response.json()['id'])
+                assert job.params['num_designs'] == int(count)
+                assert job.parent_job_id is None and job.execution_target_id is None
         native = await client.post('/jobs', json=dict(name='RFD4-ingress', model_id='rfd4_proteina',
             mode='generate', execution_target_id=None, params={'rfd4_request': rfd4()}))
         assert native.status_code == 201, native.text
@@ -67,7 +71,7 @@ async def test_actual_discovery_routes():
         parent = await client.get('/models/protein_modification_experimental/generation-settings?mode=de_novo_design&generator=rfd4_proteina&task=evaluate')
         assert parent.status_code == 200, parent.text
         assert parent.json()['mode'] == 'evaluate'
-        for generator in ('rfd3', 'laproteina', 'disco'):
+        for generator in ('laproteina', 'disco'):
             response = await client.get('/models/protein_modification_experimental/generation-settings',
                 params={'mode': 'de_novo_design', 'generator': generator})
             assert response.status_code == 200, response.text
@@ -102,17 +106,13 @@ def test_named_pack_separate_from_exact_request():
     paths = {ref.relative_path for ref in refs}
     assert {'rfd4_proteina.sif', 'complexa.sif', 'rfd4-proteina', 'gromacs-md-2025.3.sif',
             'disco.sif', 'laproteina.sif', 'foundry.sif'} <= paths
-    # shape_rfd3.sif is foundry.sif plus three Python files; the pack carries Foundry once.
-    assert 'shape_rfd3.sif' not in paths
-    family = {ref.relative_path for ref in model_runtime_dependencies('protein_modification_experimental')}
-    assert 'shape_rfd3.sif' in family
     assert 'protenix/mmcif' not in paths
 
 
 @pytest.mark.parametrize('model', ['rfd4_proteina', 'complexa'])
 def test_unknown_native_mode_never_falls_through(model):
     with pytest.raises(ValueError):
-        resolve_nextflow_entrypoint(effective_profile='rfd3', model_id=model, mode='unknown')
+        resolve_nextflow_entrypoint(effective_profile='rfd4_proteina', model_id=model, mode='unknown')
 
 
 def test_registry_uses_native_owner_errors():

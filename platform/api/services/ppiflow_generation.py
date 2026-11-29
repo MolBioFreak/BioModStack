@@ -527,7 +527,8 @@ async def _generation_custody(job, session, *, output=None, publish=False):
                 raise ValueError("PPIFlow persisted candidate lineage changed")
     else:
         for fields in expected_designs:
-            session.add(Design(**fields))
+            design = Design(**fields)
+            session.add(design)
         job.provenance = {**(job.provenance or {}), PUBLICATION_KEY: publication}
         await session.flush()
     return result, publication

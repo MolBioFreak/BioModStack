@@ -3,7 +3,7 @@ from types import SimpleNamespace
 import pytest
 
 
-@pytest.mark.parametrize("family", ["rfantibody", "fampnn", "maturation", "antibody"])
+@pytest.mark.parametrize("family", ["fampnn", "maturation", "antibody"])
 def test_native_antibody_spawners_keep_grouping_and_settings(family, tmp_path, monkeypatch):
     import importlib
     import json
@@ -25,11 +25,7 @@ def test_native_antibody_spawners_keep_grouping_and_settings(family, tmp_path, m
             "ATOM      1  CA  ALA H   1       0.000   0.000   0.000  1.00 20.00           C\n")
     settings = {"seed": 73, "fampnn_temperature": 0.31, "pinned_gpus": [2]}
     common = dict(parent_job_id="root", batch_name="batch", params_json=json.dumps(settings))
-    if family == "rfantibody":
-        result = module.spawn_rfantibody_jobs(total_designs=5, designs_per_job=2,
-            target_pdb_path=str(tmp_path / "design0.pdb"), epitope_residues="T1",
-            framework_type="nanobody", framework_pdb=None, **common)
-    elif family == "fampnn":
+    if family == "fampnn":
         result = module.spawn_fampnn_jobs(pdb_dir=str(tmp_path), pdbs_per_job=2,
                                          seqs_per_design=7, **common)
     elif family == "maturation":
@@ -335,12 +331,6 @@ async def test_unchanged_antibody_resume_retains_authority_with_resource_changes
 def test_antibody_summary_override_rejected_before_materialization():
     with pytest.raises(ValueError, match='summary override forbidden'):
         compile_declaration('antibody_denovo', 'antibody_denovo_pipeline', {}, {'summary': []})
-
-
-@pytest.mark.parametrize('owner,mode', [('rfdiffusion','binder_design'), ('rfdiffusion','design')])
-def test_held_legacy_generated_callers_cannot_compile(owner, mode):
-    with pytest.raises(ValueError, match='held|unadmitted'):
-        compile_declaration(owner, mode, {})
 
 
 def test_unsupported_parent_declaration_rejected():

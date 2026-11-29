@@ -6,13 +6,12 @@
   "scripts": {
     "dev": "pnpm --filter @bms/jbrowse-viewer build && pnpm --filter @bms/av2-viewer build && pnpm --filter @bms/biojs-viewer build && NODE_ENV=production vite",
     "build": "pnpm --filter @bms/jbrowse-viewer build && pnpm --filter @bms/av2-viewer build && pnpm --filter @bms/biojs-viewer build && tsc -b && vite build",
-    "build:share": "vite build --config vite.share.config.ts",
     "build:isolated": "BMS_FRONTEND_BUILD_OUT_DIR=${BMS_FRONTEND_BUILD_OUT_DIR:-.artifacts/frontend-dist} pnpm run build",
     "lint": "eslint .",
     "test": "pnpm run test:node && pnpm run test:mounted",
     "test:node": "tsx --test tests/*.test.ts tests/*.test.tsx",
     "test:mounted": "vitest run --config vitest.md.config.ts",
-    "test:ci": "vitest run --config vitest.md.config.ts --configLoader runner --no-file-parallelism tests/vitest/projectNavigationRepair.test.tsx tests/vitest/resultsDemandMounted.test.tsx tests/vitest/alignmentLazyViewers.test.tsx tests/vitest/molBioTrafficLazyMounted.test.tsx tests/vitest/molstarViewerLoadStateMounted.test.tsx tests/vitest/frustraMpnnPlotlyAnalytics.test.tsx",
+    "test:ci": "vitest run --config vitest.md.config.ts --configLoader runner --no-file-parallelism tests/vitest/projectHubPage.test.tsx tests/vitest/resultsDemandMounted.test.tsx tests/vitest/alignmentLazyViewers.test.tsx tests/vitest/molBioTrafficLazyMounted.test.tsx tests/vitest/molstarViewerLoadStateMounted.test.tsx tests/vitest/frustraMpnnPlotlyAnalytics.test.tsx",
     "test:structure-bytes": ": \"${BMS_STRUCTURE_BYTES_WIRE:?Set to a genuine ASGI structure-byte download wire}\" && vitest run --config vitest.md.config.ts --configLoader runner tests/vitest/scientificStructureBytesMounted.test.tsx",
     "preview": "vite preview"
   },

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import math
 import os
@@ -24,7 +25,7 @@ import rfc8785
 from database import Job, OntRawSignalRepresentation, get_session
 from experiment_database import get_experiment_session
 from molbio_ngs_database import get_molbio_ngs_session
-from routers.experiment_workspaces import _authenticated_principal, _require_mutation_owner
+from routers._project_auth import _authenticated_principal, _require_mutation_owner
 from ont_ngs_result_response import OntFastqQcResultResponse
 from services import alignment_access
 from services import ngs_alignment_sessions as service
@@ -1433,7 +1434,12 @@ async def get_ngs_read_report(
     poly_a_tsv: bool = Query(False),
 ):
     """Yield, length, quality, mapping and modification summary from the job's reads BAM."""
-    from services.ont_read_report import OntReadReportError, build_read_report, poly_a_tsv_text, select_reads_bam
+    from services.ont_read_report import (
+        OntReadReportError,
+        load_or_build_read_report,
+        poly_a_tsv_text,
+        select_reads_bam,
+    )
 
     try:
         async with _validated_pinned_result_root(authorized_job) as pinned_root:
@@ -1463,9 +1469,35 @@ async def get_ngs_read_report(
                 return Response(content=text, media_type="text/tab-separated-values",
                                 headers={"Content-Disposition": 'attachment; filename="poly_a_tail_lengths.tsv"'})
             molecule = (authorized_job.params or {}).get("ont_molecule_type") if isinstance(authorized_job.params, dict) else None
+            bam_path = Path(path)
+            precomputed_candidates: list[Path] = []
+            if metadata.get("owner_scope") != "managed_input_snapshot":
+                precomputed_candidates.append(bam_path.parent / "read_report.json")
+            chosen_rel = str(chosen.get("relative_path") or "")
+            chosen_dir = Path(chosen_rel).parent.as_posix() if chosen_rel else ""
+            for item in artifacts:
+                if item.get("state") != "present":
+                    continue
+                rel = str(item.get("relative_path") or "")
+                fname = str(item.get("filename") or Path(rel).name)
+                if fname != "read_report.json" or not rel:
+                    continue
+                rel_path = Path(rel)
+                if rel_path.is_absolute() or any(part in {"", ".", ".."} for part in rel_path.parts):
+                    continue
+                candidate = pinned_root / rel_path
+                if chosen_dir and rel_path.parent.as_posix() == chosen_dir:
+                    precomputed_candidates.insert(0, candidate)
+                else:
+                    precomputed_candidates.append(candidate)
+            for subdir in ("align", "basecall"):
+                precomputed_candidates.append(pinned_root / subdir / "read_report.json")
             report = await run_in_threadpool(
-                build_read_report, Path(path), artifact=public,
+                load_or_build_read_report,
+                bam_path,
+                artifact=public,
                 molecule_type=str(molecule) if molecule else None,
+                precomputed_paths=precomputed_candidates,
             )
             # The quick squiggle reads this run's own POD5; say whether it can before the page offers it.
             report["quick_squiggle"] = quick_squiggle_availability(authorized_job, artifacts)
@@ -1705,8 +1737,25 @@ def _derived_descriptor(metadata: dict[str, Any], url: str) -> dict[str, Any]:
 
 
 
+async def _build_presentation(bam: Path, *, wait: bool, **authority):
+    while True:
+        try:
+            return await run_in_threadpool(service.build_alignment_presentation, bam, **authority)
+        except service.AlignmentPresentationPending as pending:
+            if not wait:
+                raise
+            # A cancelled GET must not cancel the producer or another viewer.
+            try:
+                await asyncio.shield(asyncio.wrap_future(pending.done))
+            except Exception:
+                if pending.same_authority:
+                    raise
+            # Reopen using our pinned authority and the producer-observed digest,
+            # never paths borrowed from the request which owned the producer.
+
+
 @asynccontextmanager
-async def _prepared_presentation(job_id: str, session_id: str, job: Job):
+async def _prepared_presentation(job_id: str, session_id: str, job: Job, *, wait: bool = False):
     async with _validated_pinned_result_root(job) as root:
         session = await run_in_threadpool(
             service.resolve_alignment_session, job_id, session_id,
@@ -1718,8 +1767,8 @@ async def _prepared_presentation(job_id: str, session_id: str, job: Job):
             service.resolve_session_alignment_bundle, job_id, session_id,
             **_job_authority(job), job_output_dir=root, pinned_root_descriptor=True,
         )
-        package = await run_in_threadpool(
-            service.build_alignment_presentation, bam,
+        package = await _build_presentation(
+            bam, wait=wait,
             bam_sha256=bam_metadata["sha256"], bam_size_bytes=bam_metadata["size_bytes"],
             index=index, index_sha256=index_metadata["sha256"], index_size_bytes=index_metadata["size_bytes"],
             source_manifest_sha256=bam_metadata["source_manifest_sha256"],
@@ -1786,9 +1835,16 @@ def _require_current_locus_authority(receipt: dict[str, Any], presentation: dict
 
 @router.get("/jobs/{job_id}/alignment-sessions/{session_id}/presentation",
             response_model=OntAlignmentPresentationV1, responses=_typed_errors(403, 404, 409, 503))
-async def get_alignment_presentation(job_id: str, session_id: str, authorized_job: Job = Depends(require_alignment_job)):
+async def get_alignment_presentation(
+    job_id: str, session_id: str, authorized_job: Job = Depends(require_alignment_job),
+    db: AsyncSession = Depends(get_session), experiment_db: AsyncSession = Depends(get_experiment_session),
+):
+    # Admission is complete. Detach the loaded Job and return read connections
+    # before the potentially long generation/wait (no later ORM lookups here).
+    await db.close()
+    await experiment_db.close()
     try:
-        async with _prepared_presentation(job_id, session_id, authorized_job) as (package, _pinned_result_root):
+        async with _prepared_presentation(job_id, session_id, authorized_job, wait=True) as (package, _pinned_result_root):
             return _presentation_response(job_id, session_id, package)
     except service.AlignmentSessionError as exc:
         raise _http_error(exc, job_id=job_id, resource="artifact") from exc

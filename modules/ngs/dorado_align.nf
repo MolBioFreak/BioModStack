@@ -27,6 +27,7 @@ process DoradoAlign {
     path "reference.fasta.fai", emit: reference_index
     path "align.log", emit: log
     path "qc_manifest.json", emit: primary_manifest, optional: true
+    path "read_report.json", emit: read_report, optional: true
 
     script:
 
@@ -49,6 +50,7 @@ process DoradoAlign {
     def workflowIdArg = shellQuote(params.ont_workflow_id ?: params.workflow_id ?: '')
     def inputModeArg = shellQuote(params.ont_input_mode ?: params.input_mode ?: '')
     def referenceTopologyArg = shellQuote(params.reference_topology ?: '')
+    def moleculeTypeArg = shellQuote((params.ont_molecule_type ?: '').toString().trim())
     def emitPrimaryManifest = (
         (params.ont_input_mode ?: params.input_mode ?: '').toString().trim() == 'bam'
         && params.run_fastq_qc == false
@@ -150,6 +152,18 @@ process DoradoAlign {
         echo "input_records=\${input_records}"
         echo "output_records=\${output_records}"
     } >> align.log
+
+    if command -v python3 >/dev/null 2>&1 && [[ -f "${codeRoot}/scripts/build_ont_read_report.py" ]]; then
+        if python3 "${codeRoot}/scripts/build_ont_read_report.py" \\
+            --bam aligned.bam \\
+            --output read_report.json \\
+            --artifact-kind alignment_bam \\
+            --molecule-type ${moleculeTypeArg} >> align.log 2>&1; then
+            chmod 0444 read_report.json
+        else
+            rm -f read_report.json
+        fi
+    fi
 
     if ${emitPrimaryManifest}; then
         bash "${codeRoot}/scripts/build_primary_alignment_session_manifest.sh" \

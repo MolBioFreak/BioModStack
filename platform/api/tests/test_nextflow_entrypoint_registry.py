@@ -27,7 +27,6 @@ from services.nextflow import (  # noqa: E402
 
 
 EXPECTED_PROFILE_ENTRYPOINTS = {
-    "oligo_design": "workflows/oligo_design.nf",
     "ont_basecall_dna": "workflows/ngs/ont_basecall_dna.nf",
     "ont_basecall_rna": "workflows/ngs/ont_basecall_rna.nf",
     "ont_plasmid_qc": "workflows/ngs/ont_plasmid_qc.nf",
@@ -35,18 +34,16 @@ EXPECTED_PROFILE_ENTRYPOINTS = {
     "ont_methylation_analysis": "workflows/ngs/ont_methylation_analysis.nf",
     "ont_fastq_qc": "workflows/ngs/ont_fastq_qc.nf",
     "wf_clone_validation": "workflows/ngs/wf_clone_validation.nf",
-    "protein_local_redesign": "workflows/protein_local_redesign.nf",
-    "protein_cad_experimental": "workflows/protein_cad_experimental.nf",
+    "region_redesign": "workflows/region_redesign.nf",
+    "denovo_generation": "workflows/denovo_generation.nf",
 
 
     "boltz_cp_experimental": "workflows/boltz_cp_experimental.nf",
-    "confornets_experimental": "workflows/confornets_experimental.nf",
     "conformational_mapping": "workflows/conformational_mapping.nf",
     "molecular_dynamics": "workflows/experimental/molecular_dynamics/orchestrator.nf",
 
     "ppiflow_generator": "workflows/ppiflow_generator_design.nf",
     "antibody_child": "workflows/antibody_child.nf",
-    "antibody_backbone": "workflows/rfantibody_backbone.nf",
     "maturation_child": "workflows/maturation_child.nf",
 
 }
@@ -104,9 +101,10 @@ def test_api_generated_profiles_are_defined_in_nextflow_config() -> None:
             ("antibody_denovo", "generator_backbone_refine", {"ppiflow_seed_complex_path": "/tmp/seed.pdb"}),
 
             ("antibody_child", "validation_batch", {"pdb_paths": "/tmp/a.pdb"}),
-            ("rfantibody_child", "antibody_backbone", {"target_pdb": "/tmp/target.pdb"}),
             ("fampnn_child", "sequence_design", {"pdb_paths": "/tmp/a.pdb"}),
             ("antibody_child", "maturation_child", {"pdb_paths": "/tmp/a.pdb"}),
+            ("protein_modification_experimental", "region_redesign", {"backbone_input_pdbs": "/tmp/designs", "design_chains": "A"}),
+            ("protein_modification_experimental", "de_novo_design", {"generator": "disco", "backend": "disco", "design_task": "unconditional", "num_designs": 4, "target_lengths": "100"}),
         ]
     )
 
@@ -238,7 +236,6 @@ def test_remaining_parent_and_child_workflows_route_direct_for_fresh_and_resume(
         ("antibody_denovo", "generator_backbone_refine", {"ppiflow_seed_complex_path": "/tmp/seed.pdb"}, "workflows/ppiflow_generator_design.nf"),
 
         ("antibody_child", "validation_batch", {"pdb_paths": "/tmp/a.pdb"}, "workflows/antibody_child.nf"),
-        ("rfantibody_child", "antibody_backbone", {"target_pdb": "/tmp/target.pdb"}, "workflows/rfantibody_backbone.nf"),
         ("fampnn_child", "sequence_design", {"pdb_paths": "/tmp/a.pdb"}, "workflows/fampnn_child.nf"),
 
     ]
@@ -253,28 +250,3 @@ def test_remaining_parent_and_child_workflows_route_direct_for_fresh_and_resume(
         assert "-resume" not in fresh_cmd
         assert "-resume" in resume_cmd
 
-
-def test_oligo_design_fresh_and_resume_launches_are_direct_entrypoint() -> None:
-    fresh_cmd = build_nextflow_command(
-        "oligo_design",
-        "oligo_design",
-        {"rfdpoly_contigs": "10", "rfdpoly_polymer_chains": "A"},
-        "/tmp/out",
-        job_id="job-oligo-fresh",
-    )
-    resume_cmd = build_nextflow_command(
-        "oligo_design",
-        "oligo_design",
-        {
-            "rfdpoly_contigs": "10",
-            "rfdpoly_polymer_chains": "A",
-            "resume_work_dir": "/tmp/nxf-work",
-        },
-        "/tmp/out",
-        job_id="job-oligo-resume",
-    )
-
-    assert fresh_cmd[1:4] == ["run", "workflows/oligo_design.nf", "-profile"]
-    assert resume_cmd[1:4] == ["run", "workflows/oligo_design.nf", "-profile"]
-    assert "-resume" not in fresh_cmd
-    assert "-resume" in resume_cmd

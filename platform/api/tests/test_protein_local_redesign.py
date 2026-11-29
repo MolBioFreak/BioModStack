@@ -29,7 +29,6 @@ from services.nextflow import (
 )
 import routers.files as files_router
 from services import binder_source_materialization
-from scripts.rfd3_local_redesign.contract import ContractError, build_request
 
 
 SOURCE_IDENTITIES = [
@@ -170,8 +169,6 @@ def test_normalize_plr_input_pdb_path_ignores_missing_empty_and_non_string() -> 
 @pytest.mark.parametrize(("model", "mode", "params", "expected"), [
     ("protein_local_redesign", "local_redesign", {}, False),
     ("protein_modification_experimental", "region_redesign", {}, False),
-    ("protein_modification_experimental", "de_novo_design", {"generator": "rfd3"}, False),
-    ("protein_modification_experimental", "de_novo_design", {}, False),
     ("rfantibody", "antibody_denovo", {}, True),
     ("protein_modification_experimental", "de_novo_design", {"generator": "disco"}, True),
 ])
@@ -185,97 +182,19 @@ def test_ingress_normalization_policy_preserves_native_requests(model, mode, par
     assert params == original
 
 
-
-
-def test_partial_diffusion_rejects_custom_fixed_atom_overrides() -> None:
-    with pytest.raises(ContractError, match="not exposed"):
-        build_request(
-            {
-                "input_structure": "/tmp/input.pdb",
-                "redesign_mode": "partial_diffusion",
-                "design_chains": ["A"],
-                "redesign_ranges": "A2",
-                "source_residue_identities": SOURCE_IDENTITIES,
-                "select_fixed_atoms": {"A1": []},
-            }
-        )
-
-
-def test_minimal_insertion_rejects_partial_fixed_atom_maps() -> None:
-    with pytest.raises(ContractError, match="does not accept select_fixed_atoms"):
-        build_request(
-            {
-                "input_structure": "/tmp/source.pdb",
-                "redesign_mode": "minimal_insertion",
-                "design_chains": ["A"],
-                "insertion_anchor": "A2",
-                "insertion_min_length": 1,
-                "insertion_max_length": 3,
-                "select_fixed_atoms": {"A1": ["ALL"]},
-                "source_residue_identities": SOURCE_IDENTITIES,
-            }
-        )
-
-
-def test_minimal_insertion_contig_is_source_derived_and_claim_bound() -> None:
-    request = build_request(
-        {
-            "input_structure": "/tmp/source.pdb",
-            "redesign_mode": "minimal_insertion",
-            "design_chains": ["A"],
-            "context_chains": ["B"],
-            "insertion_anchor": "A2",
-            "insertion_min_length": 1,
-            "insertion_max_length": 3,
-            "source_residue_identities": SOURCE_IDENTITIES,
-        }
-    )
-    assert request["rfd3"]["contig"] == "A1-2,1-3,A3,/0,B1"
-    assert request["selection"]["insertion_anchor"] == "A2"
-    assert request["sequence_policy"] == "insert_only"
-
-    with pytest.raises(ContractError, match="does not match"):
-        build_request(
-            {
-                "input_structure": "/tmp/source.pdb",
-                "redesign_mode": "minimal_insertion",
-                "design_chains": ["A"],
-                "context_chains": ["B"],
-                "insertion_anchor": "A2",
-                "insertion_min_length": 1,
-                "insertion_max_length": 3,
-                "contig": "A1,9-9,A2-3,/0,B1",
-                "source_residue_identities": SOURCE_IDENTITIES,
-            }
-        )
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 def test_retired_local_redesign_catalog_preserves_active_region_loop() -> None:
+    from model_registry import ModelRegistry
     from services.nextflow import resolve_nextflow_entrypoint
 
-    retired = yaml.safe_load((API_ROOT / "config/models/protein_local_redesign.yaml").read_text())
-    assert retired["id"] == "protein_local_redesign"
-    assert retired["public_launch"] is False
-    assert retired["enabled"] is False
+    assert not (API_ROOT / "config/models/protein_local_redesign.yaml").exists()
+    assert ModelRegistry().get_model("protein_local_redesign") is None
     active = yaml.safe_load((API_ROOT / "config/models/protein_modification_experimental.yaml").read_text())
     assert "region_redesign" in {mode["id"] for mode in active["modes"]}
     assert resolve_nextflow_entrypoint(
-        effective_profile="protein_local_redesign",
+        effective_profile="workstation_ryzen7960x",
         model_id="protein_modification_experimental", mode="region_redesign", params={},
-    ) == "workflows/protein_local_redesign.nf"
-    workflow = (REPO_ROOT / "workflows/protein_local_redesign.nf").read_text()
+    ) == "workflows/region_redesign.nf"
+    workflow = (REPO_ROOT / "workflows/region_redesign.nf").read_text()
     assert "workflow PROTEIN_LOCAL_REDESIGN" in workflow
     assert "PROTEIN_LOCAL_REDESIGN()" in workflow
 
@@ -293,8 +212,8 @@ def test_build_nextflow_command_maps_active_region_loop_params(padding) -> None:
     }
     cmd = build_nextflow_command("protein_modification_experimental", "region_redesign",
                                  params, "/output", job_id="region-loop")
-    assert cmd[1:4] == ["run", "workflows/protein_local_redesign.nf", "-profile"]
-    assert "protein_local_redesign,workstation_ryzen7960x" in cmd
+    assert cmd[1:4] == ["run", "workflows/region_redesign.nf", "-profile"]
+    assert cmd[4] == "workstation_ryzen7960x"
     expected = {
         "plr_input_pdb": "/source/input.pdb", "plr_design_chains": "A", "plr_context_chains": "B",
         "plr_region_padding": str(padding), "plr_seq_method": "fampnn", "seqs_per_design": "6",
@@ -396,38 +315,6 @@ def test_protein_local_validator_selection_rejects_unavailable_models() -> None:
     )
     with pytest.raises(HTTPException, match="disabled or unavailable"):
         _validate_plr_validator_availability(Registry(), {"structure_validators": ["boltz2"]})
-
-
-@pytest.mark.parametrize(("total", "batch_size", "batches"), [
-    (3, 1, [(3, 1)]), (6, 3, [(2, 3)]), (7, 3, [(2, 3), (1, 1)]),
-])
-def test_native_rfd3_command_uses_exact_canonical_execution_controls(total, batch_size, batches) -> None:
-    from scripts.rfd3_generation.run_native import commands
-
-    execution = {"diffusion_batch_size": batch_size, "seed": 0, "dump_trajectories": False,
-                 "write_full_json": True}
-    actual = commands({"generation": {"num_designs": total}, "execution": execution},
-                      "input with spaces.json", "output dir")
-    expected = []
-    for index, (count, size) in enumerate(batches):
-        command = ["rfd3", "inputs=input with spaces.json", "out_dir=output dir",
-                   f"n_batches={count}", f"diffusion_batch_size={size}",
-                   "dump_trajectories=false", "output_full_json=true", "seed=0"]
-        if len(batches) > 1:
-            command.append(f"global_prefix=bms_part{index}_")
-        expected.append(command)
-    assert actual == expected
-    module = (REPO_ROOT / "modules/rfd3.nf").read_text()
-    assert "def nativeRequest = localRedesignRequest || generalGenerationRequest" in module
-    assert "python3 /scripts/rfd3_generation/run_native.py --request" in module
-    assert """pattern: "rfd3_trajectories", saveAs: { ignored -> 'trajectories' }""" in module
-    assert 'pattern: "rfd3_trajectories/*.cif.gz"' not in module
-    assert "trajectory_inventory.json" not in module
-
-
-# The retired local-redesign manifest producer was deleted intentionally.
-# Current generation custody is exercised by test_rfd3_generation_contract.py
-# (hash-bound manifest, tamper rejection, ingestion and typed reopening).
 
 
 def test_resolve_redesign_regions_accepts_plain_manual_ranges(tmp_path: Path) -> None:
@@ -547,7 +434,7 @@ def test_plr_profile_does_not_override_scheduler_gpu_concurrency() -> None:
             *launcher,
             "config",
             "-profile",
-            "protein_local_redesign,workstation_ryzen7960x",
+            "workstation_ryzen7960x",
             "-flat",
         ],
         cwd=REPO_ROOT,
@@ -571,7 +458,7 @@ def test_plr_profile_does_not_override_scheduler_gpu_concurrency() -> None:
 ])
 def test_boltz_suite_counts_only_successful_exports(tmp_path, case, completed, other_count, state):
     """Exact export and receipt DAG with inert producer files, no model calls."""
-    source = (REPO_ROOT / "workflows/protein_local_redesign.nf").read_text()
+    source = (REPO_ROOT / "workflows/region_redesign.nf").read_text()
     module = (REPO_ROOT / "modules/boltz.nf").read_text()
 
     def process(name):

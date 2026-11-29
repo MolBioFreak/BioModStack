@@ -388,7 +388,7 @@ def _stub_identity(container: Path) -> FrustraMPNNRuntimeIdentity:
         checkpoint_path="/opt/stub/weights/stub.ckpt",
         checkpoint_sha256="3" * 64,
         package_version="stub-1",
-        source_commit="bbae1d03edf33dbe6f645d45c5604eb4464962ca",
+        source_commit="1f74d44748c15cc751572b0b980edcc8b0bb26d2",
         python_version="stub-python",
         pytorch_version="stub-torch",
         image_version="stub-image",
@@ -1416,3 +1416,15 @@ def test_v3_single_structure_producer_emits_predict_execution_method(tmp_path: P
     validate_result_manifest(
         output, json.loads((output / "frustrampnn_result_manifest_v3.json").read_text())
     )
+
+
+@pytest.fixture(autouse=True)
+def _frustra_fake_stats_toolkit(monkeypatch: pytest.MonkeyPatch):
+    from services import stats_toolkit_client as _stc
+    from test_stats_centralization_plumbing import _FakeToolkitServer
+
+    _stc.clear_workspace_cache()
+    server = _FakeToolkitServer(existing_workspace=True)
+    client = server.client()
+    monkeypatch.setattr(_stc, "get_stats_toolkit_client", lambda **_: client)
+    return server

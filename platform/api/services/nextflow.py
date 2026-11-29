@@ -43,7 +43,7 @@ NEXTFLOW_LOG_TAIL_MAX_LINES = 2_048
 NEXTFLOW_ATTEMPT_LOG_MAX_LINES = 1_024
 NEXTFLOW_LOG_MAX_LINE_CHARS = 16_384
 FRUSTRAMPNN_SETTINGS_MAX_BYTES = 64 * 1024
-GPU_REQUIRED_MODEL_IDS = {"protein_local_redesign"}
+GPU_REQUIRED_MODEL_IDS: Set[str] = set()
 
 
 def capture_terminal_job_publication_snapshot(job: Any) -> dict[str, Any]:
@@ -481,7 +481,6 @@ PUBLIC_SEQUENCE_MODES = frozenset({
 # structure prediction, antibody validation, PPiFlow, mutagenesis, and core
 # protein-design contexts; those route through MODEL_MODE_WORKFLOW_ENTRYPOINTS.
 WORKFLOW_ENTRYPOINTS: Dict[str, str] = {
-    "oligo_design": "workflows/oligo_design.nf",
     "ont_basecall_dna": "workflows/ngs/ont_basecall_dna.nf",
     "ont_basecall_rna": "workflows/ngs/ont_basecall_rna.nf",
     "ont_plasmid_qc": "workflows/ngs/ont_plasmid_qc.nf",
@@ -490,18 +489,16 @@ WORKFLOW_ENTRYPOINTS: Dict[str, str] = {
     "ont_fastq_qc": "workflows/ngs/ont_fastq_qc.nf",
     "ont_pooled_reference_assignment": "workflows/ngs/ont_pooled_reference_assignment.nf",
     "wf_clone_validation": "workflows/ngs/wf_clone_validation.nf",
-    "protein_local_redesign": "workflows/protein_local_redesign.nf",
-    "protein_cad_experimental": "workflows/protein_cad_experimental.nf",
+    "region_redesign": "workflows/region_redesign.nf",
+    "denovo_generation": "workflows/denovo_generation.nf",
 
 
     "boltz_cp_experimental": "workflows/boltz_cp_experimental.nf",
-    "confornets_experimental": "workflows/confornets_experimental.nf",
     "conformational_mapping": "workflows/conformational_mapping.nf",
     "molecular_dynamics": "workflows/experimental/molecular_dynamics/orchestrator.nf",
 
     "ppiflow_generator": "workflows/ppiflow_generator_design.nf",
     "antibody_child": "workflows/antibody_child.nf",
-    "antibody_backbone": "workflows/rfantibody_backbone.nf",
     "maturation_child": "workflows/maturation_child.nf",
 }
 
@@ -543,8 +540,6 @@ MODEL_MODE_WORKFLOW_ENTRYPOINTS: Dict[Tuple[str, str], str] = {
     ("esmfold2", "predict"): STRUCTURE_PREDICTION_ENTRYPOINT,
     ("esmfold2", "complex"): STRUCTURE_PREDICTION_ENTRYPOINT,
     ("esmfold2", "blind_pose"): "workflows/binder_blind_pose.nf",
-    ("esmfold2_experimental", "predict"): STRUCTURE_PREDICTION_ENTRYPOINT,
-    ("esmfold2_experimental", "complex"): STRUCTURE_PREDICTION_ENTRYPOINT,
     ("boltz2", "complex"): COMPLEX_PREDICTION_ENTRYPOINT,
     ("protenix", "complex"): COMPLEX_PREDICTION_ENTRYPOINT,
 
@@ -553,15 +548,12 @@ MODEL_MODE_WORKFLOW_ENTRYPOINTS: Dict[Tuple[str, str], str] = {
     ("antibody_denovo", "generator_backbone_refine"): "workflows/ppiflow_generator_design.nf",
 
     ("antibody_child", "validation_batch"): "workflows/antibody_child.nf",
-    ("rfantibody_child", "antibody_backbone"): "workflows/rfantibody_backbone.nf",
     ("fampnn_child", "sequence_design"): "workflows/fampnn_child.nf",
     **{('boltzgen_child', mode): 'workflows/boltzgen_child.nf'
        for mode in ('nanobody_binder', 'peptide_binder', 'protein_binder')},
     ("frustrampnn", "analyze"): "workflows/frustrampnn_analysis.nf",
-    ("protein_local_redesign", "local_redesign"): "workflows/protein_local_redesign.nf",
-    ("protein_modification_experimental", "de_novo_design"): "workflows/protein_design.nf",
-    ("protein_modification_experimental", "shape_blueprint"): "workflows/shape_blueprint_design.nf",
-    ("protein_modification_experimental", "region_redesign"): "workflows/protein_local_redesign.nf",
+    ("protein_modification_experimental", "de_novo_design"): "workflows/rfd4_proteina.nf",
+    ("protein_modification_experimental", "region_redesign"): "workflows/region_redesign.nf",
     ("molecular_dynamics", "simulate"): "workflows/experimental/molecular_dynamics/orchestrator.nf",
     ("molecular_dynamics", "replica"): "workflows/experimental/molecular_dynamics/replica.nf",
     ("molecular_dynamics", "analyze"): "workflows/experimental/molecular_dynamics/analyze.nf",
@@ -600,7 +592,7 @@ def resolve_nextflow_entrypoint(
     if normalized_model_id.lower() == "bind" + "craft":
         raise ValueError("This retired workflow has been permanently removed")
 
-    selected_generator = ((params or {}).get('generator')
+    selected_generator = (((params or {}).get('generator') or 'rfd4_proteina')
         if normalized_model_id == 'protein_modification_experimental' and normalized_mode == 'de_novo_design'
         else normalized_model_id)
     if normalized_model_id == 'laproteina' and normalized_mode == 'evaluate':
@@ -626,10 +618,11 @@ def resolve_nextflow_entrypoint(
     if (
         normalized_model_id == "protein_modification_experimental"
         and normalized_mode == "de_novo_design"
-        and str((params or {}).get("generator") or "rfd3").strip().lower()
-        in {"disco", "laproteina"}
     ):
-        return "workflows/protein_cad_experimental.nf"
+        gen = str((params or {}).get("generator") or "rfd4_proteina").strip().lower()
+        if gen in {"disco", "laproteina"}:
+            return "workflows/denovo_generation.nf"
+        raise ValueError(f"Unsupported de_novo_design generator: '{gen}'")
 
     if normalized_model_id in {"boltz2", "protenix"} and _params_request_complex_prediction(params):
         return COMPLEX_PREDICTION_ENTRYPOINT
@@ -642,7 +635,7 @@ def resolve_nextflow_entrypoint(
         "nanopore_methylation": "ont_methylation_analysis",
     }
     requested_profile = str(effective_profile or "").strip()
-    if requested_profile in {"esmfold2", "esmfold2_experimental"}:
+    if requested_profile == "esmfold2":
         return STRUCTURE_PREDICTION_ENTRYPOINT
     if requested_profile == "boltzgen":
         raise ValueError(
@@ -695,7 +688,6 @@ def parse_stage_progress(work_dir: str, stage: str, total_designs: int = None) -
     - RFAntibody: "Making design antibody_job_X" / "Finished design"
     - FAMPNN/RunFAMPNN: "Processing design X" / pdb file counts
     - Boltz2: "[step X/1000]" or completed sample counts
-    - RFdiffusion: "[step X/50]" diffusion steps
     """
     import re
     
@@ -820,15 +812,6 @@ def parse_stage_progress(work_dir: str, stage: str, total_designs: int = None) -
             if samples and total_designs:
                 return f"{samples}/{total_designs}"
             return None
-        
-        # RFdiffusion: Diffusion steps
-        elif 'rfdiffusion' in stage_lower:
-            step_match = re.findall(r'step.*?(\d+)/(\d+)', content, re.IGNORECASE)
-            if step_match:
-                last_step = step_match[-1]
-                return f"step {last_step[0]}/{last_step[1]}"
-            return None
-        
 
         return None
         
@@ -1839,316 +1822,6 @@ async def maybe_trigger_mutation_seed_refinement(job, session) -> None:
         logger.error(f"[MUT-SEED] Error triggering seeded refinement: {e}", exc_info=True)
 
 
-def _build_msa_batch_command(params: Dict[str, Any], output_dir: str) -> List[str]:
-    from services.msa_policy import reject_local_search
-    reject_local_search()
-    sequences_json = params.get('sequences_json', '[]')
-    if isinstance(sequences_json, (list, dict)):
-        sequences_json = json.dumps(sequences_json)
-    elif not isinstance(sequences_json, str):
-        sequences_json = '[]'
-
-    raw_gpu_id = params.get('gpu_id')
-    try:
-        gpu_id = int(raw_gpu_id) if raw_gpu_id is not None else None
-    except (TypeError, ValueError):
-        gpu_id = None
-
-    reference_sequence = params.get('reference_sequence', '')
-    force_refresh = _coerce_bool(params.get('msa_force_refresh', False), default=False)
-    cache_only = _coerce_bool(params.get('msa_cache_only', False), default=False)
-    msa_use_gpu = _coerce_bool(params.get('msa_use_gpu', True), default=True)
-    msa_max_seqs = params.get('msa_max_seqs')
-    msa_preset = _normalize_msa_preset(params.get('msa_preset', 'fast'))
-    msa_use_expand = params.get('msa_use_expand')
-    msa_use_env = params.get('msa_use_env')
-    msa_num_iterations = params.get('msa_num_iterations')
-    msa_evalue = params.get('msa_evalue')
-    msa_min_seq_id = params.get('msa_min_seq_id')
-    msa_min_coverage = params.get('msa_min_coverage')
-    msa_taxon_list = params.get('msa_taxon_list')
-    msa_min_depth_warning = params.get('msa_min_depth_warning')
-    msa_min_depth_fail = params.get('msa_min_depth_fail')
-    msa_gpu_mode = params.get('msa_gpu_mode')
-    msa_gpu_threshold = params.get('msa_gpu_threshold')
-    msa_preferred_gpus = params.get('msa_preferred_gpus')
-    msa_excluded_gpus = params.get('msa_excluded_gpus')
-    msa_gpu_server_mode = params.get('msa_gpu_server_mode')
-    msa_gpu_server_wait_timeout = params.get('msa_gpu_server_wait_timeout')
-    msa_gpu_server_db_load_mode = params.get('msa_gpu_server_db_load_mode')
-    msa_gpu_server_startup_wait = params.get('msa_gpu_server_startup_wait')
-    msa_threads = params.get('msa_threads')
-    msa_target_shard_mode = params.get('msa_target_shard_mode')
-    msa_target_shards = params.get('msa_target_shards')
-    msa_target_shard_min_size_gb = params.get('msa_target_shard_min_size_gb')
-
-    from paths import get_colabfold_db, get_msa_cache_dir
-    db_path = str(params.get('msa_local_db') or get_colabfold_db())
-    cache_dir = str(params.get('msa_cache_dir') or get_msa_cache_dir())
-    script_path = PROJECT_ROOT / 'scripts' / 'batch_msa.py'
-    cmd = [
-        'python3', str(script_path),
-        '--sequences', sequences_json,
-        '--output_dir', output_dir,
-        '--db_path', db_path,
-        '--cache_dir', cache_dir,
-        '--preset', msa_preset,
-    ]
-    if gpu_id is not None:
-        cmd.extend(['--gpu_id', str(gpu_id)])
-    if reference_sequence:
-        cmd.extend(['--reference_sequence', reference_sequence])
-    if force_refresh:
-        cmd.append('--force_refresh')
-    if cache_only:
-        cmd.append('--cache-only')
-    if msa_use_gpu is False:
-        cmd.append('--cpu-only')
-    if msa_max_seqs is not None:
-        cmd.extend(['--max-seqs', str(msa_max_seqs)])
-    if msa_threads is not None:
-        cmd.extend(['--threads', str(max(1, int(msa_threads)))])
-    if msa_use_expand is not None:
-        cmd.extend(['--use-expand', '1' if _coerce_bool(msa_use_expand) else '0'])
-    if msa_use_env is not None:
-        cmd.extend(['--use-env', '1' if _coerce_bool(msa_use_env) else '0'])
-    if msa_num_iterations is not None:
-        cmd.extend(['--num-iterations', str(msa_num_iterations)])
-    if msa_evalue is not None:
-        cmd.extend(['--evalue', str(msa_evalue)])
-    if msa_min_seq_id is not None:
-        cmd.extend(['--min-seq-id', str(msa_min_seq_id)])
-    if msa_min_coverage is not None:
-        cmd.extend(['--min-coverage', str(msa_min_coverage)])
-    if msa_taxon_list:
-        cmd.extend(['--taxon-list', str(msa_taxon_list)])
-    if msa_min_depth_warning is not None:
-        cmd.extend(['--min-depth-warning', str(msa_min_depth_warning)])
-    if msa_min_depth_fail is not None:
-        cmd.extend(['--min-depth-fail', str(msa_min_depth_fail)])
-    if msa_gpu_mode:
-        cmd.extend(['--gpu-mode', str(msa_gpu_mode)])
-    if msa_gpu_threshold is not None:
-        cmd.extend(['--gpu-threshold', str(msa_gpu_threshold)])
-    if msa_preferred_gpus:
-        preferred = (
-            ','.join(str(v) for v in msa_preferred_gpus if str(v).strip())
-            if isinstance(msa_preferred_gpus, list)
-            else str(msa_preferred_gpus).strip()
-        )
-        if preferred:
-            cmd.extend(['--preferred-gpus', preferred])
-    if msa_excluded_gpus:
-        excluded = (
-            ','.join(str(v) for v in msa_excluded_gpus if str(v).strip())
-            if isinstance(msa_excluded_gpus, list)
-            else str(msa_excluded_gpus).strip()
-        )
-        if excluded:
-            cmd.extend(['--excluded-gpus', excluded])
-    if msa_gpu_server_mode:
-        cmd.extend(['--gpu-server-mode', str(msa_gpu_server_mode)])
-    if msa_gpu_server_wait_timeout is not None:
-        cmd.extend(['--gpu-server-wait-timeout', str(msa_gpu_server_wait_timeout)])
-    if msa_gpu_server_db_load_mode is not None:
-        cmd.extend(['--gpu-server-db-load-mode', str(msa_gpu_server_db_load_mode)])
-    if msa_gpu_server_startup_wait is not None:
-        cmd.extend(['--gpu-server-startup-wait', str(msa_gpu_server_startup_wait)])
-    if msa_target_shard_mode:
-        cmd.extend(['--target-shard-mode', str(msa_target_shard_mode)])
-    if msa_target_shards is not None:
-        cmd.extend(['--target-shards', str(max(1, int(msa_target_shards)))])
-    if msa_target_shard_min_size_gb is not None:
-        cmd.extend(['--target-shard-min-size-gb', str(msa_target_shard_min_size_gb)])
-    return cmd
-
-
-async def launch_msa_batch_job(
-    job_id: str,
-    params: Dict[str, Any],
-    output_dir: str
-) -> None:
-    """
-    Launch an MSA batch job using batch_msa.py directly.
-
-    This runs the batch MSA script and then unlocks child inference jobs.
-    """
-    if not transient_workflow_runner_mode():
-        raise ExecutionOwnershipError(
-            "msa_batch execution is only permitted inside the transient workflow runner"
-        )
-    from database import async_session, Job
-    from sqlalchemy import update
-    from schemas import JobStatus
-
-    logger.info(f"[MSA BATCH] Launching job {job_id}")
-
-    async with async_session() as session:
-        # Update job to running, unless it is missing or no longer queued/running.
-        started = await session.execute(
-            update(Job)
-            .where(
-                Job.id == job_id,
-                Job.status.in_([JobStatus.QUEUED.value, JobStatus.RUNNING.value]),
-                Job.queue_status.in_(['queued', 'running']),
-            )
-            .values(
-                status=JobStatus.RUNNING.value,
-                queue_status='running',
-                started_at=datetime.utcnow(),
-            )
-            .execution_options(synchronize_session=False)
-        )
-        if started.rowcount != 1:
-            await session.rollback()
-            logger.error(f"[MSA BATCH] Job {job_id} not found or no longer queued/running")
-            return
-        await session.commit()
-
-    # Terminal writes apply only while the row is still this runner's running Job.
-    still_running = (
-        Job.id == job_id,
-        Job.status == JobStatus.RUNNING.value,
-        Job.queue_status == 'running',
-    )
-
-    # Get activity metadata from params for logging/touch_query_activity.
-    raw_gpu_id = params.get('gpu_id')
-    try:
-        gpu_id = int(raw_gpu_id) if raw_gpu_id is not None else None
-    except (TypeError, ValueError):
-        gpu_id = None
-    msa_use_gpu_raw = params.get('msa_use_gpu', True)
-    if isinstance(msa_use_gpu_raw, str):
-        msa_use_gpu = msa_use_gpu_raw.strip().lower() not in {"0", "false", "no", "off"}
-    else:
-        msa_use_gpu = bool(msa_use_gpu_raw)
-    msa_preset = _normalize_msa_preset(params.get('msa_preset', 'fast'))
-
-    # Build batch_msa.py command
-    cmd = _build_msa_batch_command(params=params, output_dir=output_dir)
-    
-    logger.info(f"[MSA BATCH] Command: {' '.join(cmd[:6])}...")
-    
-    try:
-        from services.msa_server import touch_query_activity
-        touch_query_activity(
-            {
-                "event": "msa_batch_start",
-                "job_id": job_id,
-                "gpu_id": gpu_id if msa_use_gpu else None,
-                "preset": msa_preset,
-            }
-        )
-
-        # Run batch_msa.py
-        process = await asyncio.create_subprocess_exec(
-            *cmd,
-            cwd=str(PROJECT_ROOT),
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.STDOUT,
-        )
-        
-        stdout, _ = await process.communicate()
-        exit_code = process.returncode
-        
-        # Save log
-        log_path = Path(output_dir) / "msa_batch.log"
-        log_path.parent.mkdir(parents=True, exist_ok=True)
-        with open(log_path, 'w') as f:
-            f.write(stdout.decode() if stdout else "")
-        
-        async with async_session() as session:
-            if exit_code == 0:
-                manifest_path = str(Path(output_dir) / "msa_manifest.json")
-                unlocked = await apply_msa_manifest_to_child_jobs(
-                    session,
-                    job_id,
-                    manifest_path,
-                )
-                finished = await session.execute(
-                    update(Job)
-                    .where(*still_running)
-                    .values(
-                        status=JobStatus.COMPLETED.value,
-                        queue_status='completed',
-                        completed_at=datetime.utcnow(),
-                        msa_manifest_path=manifest_path,
-                    )
-                    .execution_options(synchronize_session=False)
-                )
-                if finished.rowcount != 1:
-                    await session.rollback()
-                    logger.info(f"[MSA BATCH] Job {job_id} is no longer running; completion not published")
-                    return
-                logger.info(f"[MSA BATCH] Job {job_id} completed successfully")
-                touch_query_activity(
-                    {
-                        "event": "msa_batch_complete",
-                        "job_id": job_id,
-                        "gpu_id": gpu_id if msa_use_gpu else None,
-                        "preset": msa_preset,
-                    }
-                )
-                
-                await session.commit()
-                logger.info("[MSA COMPLETE] Unlocked %s inference jobs", unlocked)
-            else:
-                finished = await session.execute(
-                    update(Job)
-                    .where(*still_running)
-                    .values(
-                        status=JobStatus.FAILED.value,
-                        queue_status='failed',
-                        error_message=f"MSA batch failed with exit code {exit_code}",
-                    )
-                    .execution_options(synchronize_session=False)
-                )
-                if finished.rowcount != 1:
-                    await session.rollback()
-                    logger.info(f"[MSA BATCH] Job {job_id} is no longer running; failure not published")
-                    return
-                logger.error(f"[MSA BATCH] Job {job_id} failed: exit code {exit_code}")
-                touch_query_activity(
-                    {
-                        "event": "msa_batch_failed",
-                        "job_id": job_id,
-                        "gpu_id": gpu_id if msa_use_gpu else None,
-                        "preset": msa_preset,
-                        "exit_code": exit_code,
-                    }
-                )
-                await session.commit()
-    
-    except Exception as e:
-        logger.error(f"[MSA BATCH] Job {job_id} error: {e}")
-        try:
-            from services.msa_server import touch_query_activity
-            touch_query_activity(
-                {
-                    "event": "msa_batch_error",
-                    "job_id": job_id,
-                    "gpu_id": gpu_id if msa_use_gpu else None,
-                    "preset": msa_preset,
-                    "error": str(e),
-                }
-            )
-        except Exception:
-            pass
-        async with async_session() as session:
-            await session.execute(
-                update(Job)
-                .where(*still_running)
-                .values(
-                    status=JobStatus.FAILED.value,
-                    queue_status='failed',
-                    error_message=str(e),
-                )
-                .execution_options(synchronize_session=False)
-            )
-            await session.commit()
-
-
 async def apply_msa_manifest_to_child_jobs(
     session: Any,
     msa_job_id: str,
@@ -2900,6 +2573,429 @@ async def _finalize_local_md_job(job, session, output_dir, *, projection_ingeste
         raise
 
 
+
+def _map_nextflow_process_to_stage(raw_stage: str) -> str:
+    """Map raw Nextflow process name to frontend stage ID."""
+    stage_clean = raw_stage.split(':')[-1].lower()
+
+    # Map to frontend stage IDs
+    stage = stage_clean
+    if 'fampnn' in stage_clean:
+        stage = 'fampnn'
+    elif 'rfantibody' in stage_clean:
+        stage = 'rfantibody'
+    elif 'boltz' in stage_clean:
+        stage = 'boltz2' # Frontend uses boltz2
+    elif 'rf3' in stage_clean:
+        stage = 'rf3'
+    # ──────────────────────────────────────────────────────────────
+    # MPNN VARIANTS - Check specific variants BEFORE generic 'mpnn'
+    # Order matters: most specific first, generic last
+    # ──────────────────────────────────────────────────────────────
+    elif 'frustra' in stage_clean:
+        stage = 'frustrampnn'  # FrustraMPNN (frustration analysis)
+    elif 'ligandmpnn' in stage_clean or 'ligand_mpnn' in stage_clean:
+        stage = 'ligandmpnn'   # LigandMPNN (ligand-aware design)
+    elif 'proteinmpnn' in stage_clean or ('mpnn' in stage_clean and 'fa' not in stage_clean):
+        stage = 'proteinmpnn'  # ProteinMPNN (vanilla)
+    elif 'protenix' in stage_clean:
+        stage = 'protenix'  # Protenix structure prediction
+    elif 'doradobasecall' in stage_clean:
+        stage = 'dorado_basecall'
+    elif 'doradoalign' in stage_clean:
+        stage = 'dorado_align'
+    elif (
+        'bamprepare' in stage_clean
+        or 'bam_prepare' in stage_clean
+        or 'preparebamforanalysis' in stage_clean
+        or 'bammappedcheck' in stage_clean
+        or 'bam_mapped_check' in stage_clean
+        or 'referenceprepareforigv' in stage_clean
+        or 'reference_prepare' in stage_clean
+    ):
+        stage = 'bam_prepare'
+    elif 'fastqalign' in stage_clean or 'fastq_align' in stage_clean:
+        stage = 'fastq_align'
+    elif (
+        'fastqplasmidqc' in stage_clean
+        or 'fastq_qc' in stage_clean
+        or 'fastqqc' in stage_clean
+    ):
+        stage = 'fastq_qc'
+    elif 'modkit' in stage_clean:
+        stage = 'modkit'
+    elif 'multimer' in stage_clean:
+        stage = 'multimer_qc'
+    elif 'fastqdimeranalysis' in stage_clean or 'dimeranalysis' in stage_clean:
+        stage = 'dimer_analysis'
+    elif (
+        'runclonevalidation' in stage_clean
+        or 'clonevalidation' in stage_clean
+        or 'clone-validation' in stage_clean
+        or 'wf_clone' in stage_clean
+        or 'wf-clone' in stage_clean
+    ):
+        stage = 'wf_clone_validation'
+    return stage
+
+
+async def _publish_nextflow_terminal_outcome(
+    *,
+    session,
+    job_id: str,
+    md_attempt,
+    exit_code,
+    full_log: str,
+    last_oom_line: Optional[str],
+    last_resume_lock_line: Optional[str],
+    output_dir: str,
+    env: Dict[str, str],
+    terminal_resource_receipt_factory,
+) -> None:
+    """Persist final Nextflow attempt status, ingest outputs, and publish terminal state."""
+    from sqlalchemy import inspect, select
+    from database import Job
+    from schemas import JobStatus
+
+    result = await session.execute(select(Job).where(Job.id == job_id))
+    job = result.scalar_one_or_none()
+
+    if job:
+        # Refresh status to see if it was cancelled by API while we waited
+        await session.refresh(job)
+        if (job.model_id == "molecular_dynamics" and job.mode == "simulate"
+                and (job.nextflow_run_id, job.remote_attempt_id) != md_attempt):
+            return
+        terminal_snapshot = capture_terminal_job_publication_snapshot(job)
+        # Failed/cancelled executions also need real child control facts
+        # before MD retry reconciliation; never infer science from exit.
+        await _project_local_components(job, session, env.get('BMS_COMPONENT_CONTEXT'))
+
+        if job.status == JobStatus.CANCELLED.value:
+            logger.info(f"Job {job_id} was cancelled, keeping CANCELLED status")
+            job.queue_status = 'cancelled'
+
+        else:
+            checkpoints = await asyncio.to_thread(_local_component_checkpoints,
+                env.get('BMS_COMPONENT_CONTEXT'))
+            if _receive_local_md_production_pause(job, env.get('BMS_COMPONENT_CONTEXT')):
+                pass  # API checkpoint owner commits native segments and pause event.
+            elif checkpoints:
+                job.awaiting_payload = {**dict(job.awaiting_payload or {}),
+                    'component_checkpoint': checkpoints[0], 'component_checkpoints': checkpoints}
+                job.awaiting_stage = checkpoints[0]['stage']
+                job.awaiting_input = True
+                job.status = JobStatus.AWAITING_INPUT.value
+                job.queue_status = 'completed'
+                job.paused = False
+                job.assigned_gpu = None
+                job.current_stage = job.awaiting_stage
+                job.error_message = None
+            elif exit_code == 0:
+                if job.awaiting_input:
+                    job.status = JobStatus.AWAITING_INPUT.value
+                    job.queue_status = 'completed'
+                    job.paused = False
+                    job.assigned_gpu = None
+                    job.current_stage = job.awaiting_stage or job.current_stage or "Awaiting Input"
+                    job.error_message = None
+                else:
+                    # Keep the job non-terminal until output ingestion, validation,
+                    # and their database commit have succeeded.
+                    # Extract epitope residues from job params for contact calculation
+                    epitope_residues = None
+                    if job.params:
+                        # hotspot_residues format: "A111,A112,..." or already list
+                        hotspots = job.params.get('hotspot_residues') or job.params.get('epitope_residues')
+                        if hotspots:
+                            if isinstance(hotspots, str):
+                                epitope_residues = [r.strip() for r in hotspots.split(',')]
+                            elif isinstance(hotspots, list):
+                                epitope_residues = hotspots
+
+                    result_output_dir = job.child_output_dir or output_dir
+                    is_md_parent = (
+                        job.model_id == "molecular_dynamics" and job.mode == "simulate"
+                    )
+                    from services.ont_ngs_completion import (
+                        is_ont_fastq_qc_job,
+                        is_ont_signal_alignment_job,
+                        ont_fastq_qc_stage_selected,
+                        validate_and_prepare_ont_signal_alignment_completion,
+                    )
+
+                    if is_md_parent:
+                        await _finalize_local_md_job(
+                            job, session, result_output_dir, projection_ingested=True, expected_attempt=md_attempt)
+                        logger.info("Validated the immutable MD completion generation for job %s", job_id)
+                    elif is_ont_fastq_qc_job(job) and ont_fastq_qc_stage_selected(job.params):
+                        integrity = await _validate_ont_fastq_qc_terminal_completion(
+                            job,
+                            terminal_resource_receipt_factory,
+                        )
+                        logger.info(
+                            "Validated ONT FASTQ-QC result package for job %s (%s declared artifacts)",
+                            job_id,
+                            integrity["declared_artifact_count"],
+                        )
+                    elif is_ont_signal_alignment_job(job):
+                        integrity = await validate_and_prepare_ont_signal_alignment_completion(
+                            job,
+                            resource_usage_receipt=_optional_terminal_resource_receipt(
+                                terminal_resource_receipt_factory
+                            ),
+                        )
+                        logger.info(
+                            "Validated external ONT signal-alignment result package for job %s "
+                            "(%s declared artifacts)",
+                            job_id,
+                            integrity["declared_artifact_count"],
+                        )
+                    else:
+                        from services.result_state_integrity import finalize_successful_job
+
+                        finalization = await finalize_successful_job(
+                            job,
+                            result_output_dir,
+                            session,
+                            epitope_residues=epitope_residues,
+                        )
+                        if finalization.completed:
+                            logger.info(
+                                f"Ingested and validated {finalization.design_count} designs for job {job_id}"
+                            )
+                            from services.analysis_autorun import schedule_viewer_minimum_analyses_for_job
+
+                            schedule_viewer_minimum_analyses_for_job(str(job.id))
+                            await maybe_trigger_mutation_seed_refinement(job, session)
+                        else:
+                            logger.warning(
+                                f"Result ingestion failed integrity validation for job {job_id}; "
+                                f"preserving explicit {finalization.integrity_state} state"
+                            )
+
+
+            # Exit codes never grant cancellation authority. The
+            # operator cancellation path must first publish CANCELLED
+            # after systemd proves an inactive, empty cgroup.
+            elif exit_code in (-15, -9, 143, 137):
+                job.status = JobStatus.FAILED.value
+                job.queue_status = 'failed'
+                job.error_message = (
+                    "TERMINATED_WITHOUT_CANCELLATION_RECEIPT: "
+                    f"owned unit exited with code {exit_code}"
+                )
+                logger.error(
+                    "Job %s terminated with exit code %s without an authoritative cancellation receipt",
+                    job_id,
+                    exit_code,
+                )
+
+            else:
+                if job.status == JobStatus.COMPLETED.value or (job.current_stage or "").lower() == "complete":
+                    logger.warning(
+                        f"Nextflow process for job {job_id} exited with code {exit_code} after job was already finalized; preserving completed status"
+                    )
+                else:
+                    job.status = JobStatus.FAILED.value
+                    job.queue_status = 'failed'
+                resume_lock_line = last_resume_lock_line
+                oom_line = last_oom_line
+                # Check for zero-yield (HQ filter culled all designs)
+                zero_yield_report = Path(output_dir) / "zero_yield_report.json"
+                if zero_yield_report.exists():
+                    import json as _json
+                    try:
+                        report_data = _json.loads(zero_yield_report.read_text())
+                        reason = report_data.get("reason", "unknown")
+                        recommendation = report_data.get("recommendation", "")
+                        # FAIL LOUD: zero-yield is a real failure, not a silent completion
+                        job.error_message = (
+                            f"ZERO YIELD: {reason}. "
+                            f"{recommendation}"
+                        )
+                        logger.warning(
+                            f"Job {job_id} FAILED zero-yield: {reason}"
+                        )
+                    except Exception:
+                        job.error_message = "ZERO YIELD: 0 validated designs (see zero_yield_report.json)"
+                elif resume_lock_line:
+                    job.error_message = (
+                        f"Nextflow resume lock contention after retries: {resume_lock_line}"
+                    )
+                elif oom_line:
+                    stage = job.current_stage or "unknown-stage"
+                    job.error_message = (
+                        f"Nextflow {stage} failed with CUDA OOM: {oom_line[:400]}"
+                    )
+                else:
+                    failure_summary = _nextflow_failure_summary(full_log)
+                    job.error_message = (
+                        f"Nextflow exited with code {exit_code}: {failure_summary}"
+                        if failure_summary else f"Nextflow exited with code {exit_code}"
+                    )
+                if job.status == JobStatus.FAILED.value:
+                    logger.error(f"Nextflow failed for job {job_id} with code {exit_code}")
+                else:
+                    job.error_message = None
+                    logger.warning(
+                        f"Nextflow exited with code {exit_code} for already-completed job {job_id}; status preserved"
+                    )
+
+                # Log last few lines
+                if job.status == JobStatus.FAILED.value:
+                    logger.error(f"Tail of log:\n{''.join(full_log.tail(20))}")
+        md_analysis_parent_id = (
+            str(job.parent_job_id)
+            if job.model_id == "molecular_dynamics" and job.mode == "analyze" and job.parent_job_id
+            else None
+        )
+        terminalizing_cm_failure = job.status == JobStatus.FAILED.value
+        if str(getattr(job, "status", "") or "").lower() in {
+            JobStatus.COMPLETED.value,
+            JobStatus.FAILED.value,
+            JobStatus.CANCELLED.value,
+            JobStatus.AWAITING_INPUT.value,
+        } or str(getattr(job, "queue_status", "") or "").lower() in {
+            "completed",
+            "failed",
+            "cancelled",
+        }:
+            job.params = release_scheduler_gpu_assignment(job.params)
+            job.assigned_gpu = None
+        job.completed_at = datetime.utcnow()
+        changes = {
+            attribute.key: attribute.value
+            for attribute in inspect(job).attrs
+            if attribute.history.has_changes()
+        }
+        if changes:
+            # A detached worker may hold a stale ORM snapshot while an
+            # operator cancels or gates the job.  Expunge it before any
+            # SQL, then conditionally publish only to an active row so
+            # autoflush/direct commit cannot resurrect operator state.
+            session.expunge(job)
+            published_rowcount = await publish_terminal_job_changes(
+                session,
+                job_id=job_id,
+                snapshot=terminal_snapshot,
+                changes=changes,
+            )
+            if published_rowcount and terminalizing_cm_failure:
+                from services.conformational_mapping.persistence import (
+                    terminalize_failed_request_for_job,
+                )
+
+                await terminalize_failed_request_for_job(session, job_id=job_id)
+            if published_rowcount:
+                await _observe_local_terminal_binder_results(session, job_id, output_dir)
+            await session.commit()
+            if not published_rowcount:
+                logger.info("Skipped stale Nextflow terminal publication for job %s", job_id)
+            if md_analysis_parent_id:
+                # Reconcile only after the guarded child publication.  The
+                # worker ORM snapshot has been expunged, so an operator's
+                # concurrent cancellation remains authoritative even when
+                # the terminal CAS loses its race.
+                session.expire_all()
+                await reconcile_md_analysis_parent_if_current(md_analysis_parent_id, session, child=job)
+                await session.commit()
+        try:
+            await _publish_local_review_rows(session, job_id)
+        except Exception:
+            logger.exception("Job %s: review rows for its local gate were not published; the gate stays open", job_id)
+            await session.rollback()
+        _running_units.pop(job_id, None)
+
+
+async def _handle_launch_nextflow_exception(
+    *,
+    session,
+    job_id: str,
+    e: Exception,
+    md_attempt,
+    remote_launch_authority,
+    publish_guarded_job_failure,
+) -> None:
+    """Handle an unhandled exception raised during Nextflow job launch."""
+    from sqlalchemy import inspect, select
+    from database import Job
+    from schemas import JobStatus
+
+    if isinstance(e, DuplicateUnitError):
+        # The existing deterministic unit remains the sole owner. Do
+        # not let a losing launcher publish a failure over its state.
+        await session.rollback()
+        logger.error(
+            "Rejected duplicate deterministic workflow unit for job %s: %s",
+            job_id,
+            e,
+        )
+        return
+    logger.exception(f"Error running job {job_id}")
+    _running_units.pop(job_id, None)
+    await session.rollback()
+
+    result = await session.execute(select(Job).where(Job.id == job_id))
+    job = result.scalar_one_or_none()
+    if job and remote_launch_authority is not None:
+        current_authority = (
+            job.execution_target_id, job.remote_attempt_id, job.nextflow_run_id,
+            dict((job.provenance or {}).get("remote_execution_assignment") or {}),
+        )
+        if current_authority == remote_launch_authority:
+            from services.remote_execution.executor import fail_remote_prestart
+
+            await fail_remote_prestart(session, job, str(e))
+        return
+    if job:
+        # Don't overwrite if already cancelled
+        await session.refresh(job)
+        if (job.model_id == "molecular_dynamics" and job.mode == "simulate" and md_attempt is not None
+                and (job.nextflow_run_id, job.remote_attempt_id) != md_attempt):
+            return
+        if job.status == JobStatus.COMPLETED.value or (job.current_stage or "").lower() == "complete":
+            logger.warning(
+                f"Detached runner caught exception for already-completed job {job_id}; preserving completed status"
+            )
+        elif job.status != JobStatus.CANCELLED.value:
+            job.status = JobStatus.FAILED.value
+            job.queue_status = 'failed'  # Update queue_status so job leaves the queue UI
+            job.error_message = str(e)
+            if (
+                job.model_id == "molecular_dynamics"
+                and job.mode == "replica"
+                and not job.nextflow_run_id
+            ):
+                provenance = dict(job.provenance or {})
+                provenance["failure_receipt"] = {
+                    "code": "spawn_rejected",
+                    "message": str(e)[:2000],
+                    "source": "scheduler_launch",
+                }
+                job.provenance = provenance
+            job.completed_at = datetime.utcnow()
+            changes = {
+                attribute.key: attribute.value
+                for attribute in inspect(job).attrs
+                if attribute.history.has_changes()
+            }
+            if changes:
+                is_md_analysis = (
+                    job.model_id == "molecular_dynamics"
+                    and job.mode == "analyze"
+                    and job.parent_job_id
+                )
+                published = await publish_guarded_job_failure(
+                    session,
+                    job,
+                    stale_log_message="Skipped stale Nextflow exception publication for job %s",
+                )
+                if published and is_md_analysis:
+                    await reconcile_md_analysis_parent_if_current(str(job.parent_job_id), session, child=job)
+                    await session.commit()
+
+
 async def launch_nextflow_job(
     job_id: str,
     model_id: str,
@@ -2987,13 +3083,6 @@ async def launch_nextflow_job(
         if not rowcount:
             logger.info(stale_log_message, job_id)
         return bool(rowcount)
-
-    # ═══════════════════════════════════════════════════════════════════════════
-    # MSA BATCH JOBS: Run batch_msa.py directly (not Nextflow)
-    # ═══════════════════════════════════════════════════════════════════════════
-    if model_id == 'msa_batch' and transient_runner:
-        await launch_msa_batch_job(job_id, params, output_dir)
-        return
 
     if model_id in {'family_msa_protein', 'family_msa_nucleic'} and transient_runner:
         from services.family_msa.execution import run_owned_job
@@ -3141,7 +3230,7 @@ async def launch_nextflow_job(
             prepared_params = launch_params if checkpoint_resume or model_id in {'family_msa_protein', 'family_msa_nucleic'} else await _prepare_launch_msa_on_controller(
                 session, job, model_id, msa_params, Path(output_dir) / 'prepared-msa', remote_launch_authority,
                 native_invocation=prepared_invocation)
-            if model_id in {'esmfold2', 'esmfold2_experimental'} and 'esmf_msa_preparation' in prepared_params:
+            if model_id == 'esmfold2' and 'esmf_msa_preparation' in prepared_params:
                 # Persist controller-generated source authority, never rewrite requested science.
                 prepared_authority = prepared_params.pop('esmf_msa_preparation')
                 provenance = {**dict(job.provenance or {}), 'esmf_msa_preparation': prepared_authority}
@@ -3168,10 +3257,6 @@ async def launch_nextflow_job(
                 gpu_id = _resolve_launch_gpu_id(job, launch_params, model_id)
                 if gpu_id is not None:
                     launch_params["gpu_id"] = gpu_id
-                if model_id == "msa_batch":
-                    # Retain the existing local-search rejection; this phase
-                    # does not introduce a direct-script invocation compiler.
-                    _build_msa_batch_command(launch_params, output_dir)
                 remote_invocation = await _compile_launch_nextflow_invocation(
                     session, job, launch_params, output_dir,
                     **({'prepared_invocation': prepared_invocation} if prepared_invocation is not None else {}))
@@ -3202,11 +3287,6 @@ async def launch_nextflow_job(
                     remote_run_id,
                 )
                 return
-
-            if model_id == "msa_batch":
-                raise ExecutionOwnershipError(
-                    "msa_batch execution requires a transient local runner or remote execution target"
-                )
 
             if workflow_adapter_enabled() and not transient_runner:
                 # Native local/remote launch seals in _compile_launch_nextflow_invocation.
@@ -3485,68 +3565,7 @@ async def launch_nextflow_job(
                         # Extract stage name (e.g. "NF_CORE:FAMPNN" or "FAMPNN")
                         raw_stage = match.group(1).strip()
                         # Clean up: Remove workflow prefix if present
-                        stage_clean = raw_stage.split(':')[-1].lower()
-
-                        # Map to frontend stage IDs
-                        stage = stage_clean
-                        if 'fampnn' in stage_clean:
-                            stage = 'fampnn'
-                        elif 'rfantibody' in stage_clean:
-                            stage = 'rfantibody'
-                        elif 'boltz' in stage_clean:
-                            stage = 'boltz2' # Frontend uses boltz2
-                        elif 'rf3' in stage_clean:
-                            stage = 'rf3'
-                        # ──────────────────────────────────────────────────────────────
-                        # MPNN VARIANTS - Check specific variants BEFORE generic 'mpnn'
-                        # Order matters: most specific first, generic last
-                        # ──────────────────────────────────────────────────────────────
-                        elif 'frustra' in stage_clean:
-                            stage = 'frustrampnn'  # FrustraMPNN (frustration analysis)
-                        elif 'ligandmpnn' in stage_clean or 'ligand_mpnn' in stage_clean:
-                            stage = 'ligandmpnn'   # LigandMPNN (ligand-aware design)
-                        elif 'proteinmpnn' in stage_clean or ('mpnn' in stage_clean and 'fa' not in stage_clean):
-                            stage = 'proteinmpnn'  # ProteinMPNN (vanilla)
-                        elif 'protenix' in stage_clean:
-                            stage = 'protenix'  # Protenix structure prediction
-                        elif 'doradobasecall' in stage_clean:
-                            stage = 'dorado_basecall'
-                        elif 'doradoalign' in stage_clean:
-                            stage = 'dorado_align'
-                        elif (
-                            'bamprepare' in stage_clean
-                            or 'bam_prepare' in stage_clean
-                            or 'preparebamforanalysis' in stage_clean
-                            or 'bammappedcheck' in stage_clean
-                            or 'bam_mapped_check' in stage_clean
-                            or 'referenceprepareforigv' in stage_clean
-                            or 'reference_prepare' in stage_clean
-                        ):
-                            stage = 'bam_prepare'
-                        elif 'fastqalign' in stage_clean or 'fastq_align' in stage_clean:
-                            stage = 'fastq_align'
-                        elif (
-                            'fastqplasmidqc' in stage_clean
-                            or 'fastq_qc' in stage_clean
-                            or 'fastqqc' in stage_clean
-                        ):
-                            stage = 'fastq_qc'
-                        elif 'modkit' in stage_clean:
-                            stage = 'modkit'
-                        elif 'multimer' in stage_clean:
-                            stage = 'multimer_qc'
-                        elif 'fastqdimeranalysis' in stage_clean or 'dimeranalysis' in stage_clean:
-                            stage = 'dimer_analysis'
-                        elif (
-                            'runclonevalidation' in stage_clean
-                            or 'clonevalidation' in stage_clean
-                            or 'clone-validation' in stage_clean
-                            or 'wf_clone' in stage_clean
-                            or 'wf-clone' in stage_clean
-                        ):
-                            stage = 'wf_clone_validation'
-                        elif 'rfdiffusion' in stage_clean:
-                            stage = 'rfdiffusion'
+                        stage = _map_nextflow_process_to_stage(raw_stage)
 
                         if stage != last_stage:
                             logger.info(f"[JOB {job_id}] Entering stage: {stage} (raw: {raw_stage})")
@@ -3775,329 +3794,28 @@ async def launch_nextflow_job(
             # above; never rewrite/truncate the durable log from in-memory state.
             
             # Update final status
-            result = await session.execute(select(Job).where(Job.id == job_id))
-            job = result.scalar_one_or_none()
-            
-            if job:
-                # Refresh status to see if it was cancelled by API while we waited
-                await session.refresh(job)
-                if (job.model_id == "molecular_dynamics" and job.mode == "simulate"
-                        and (job.nextflow_run_id, job.remote_attempt_id) != md_attempt):
-                    return
-                terminal_snapshot = capture_terminal_job_publication_snapshot(job)
-                # Failed/cancelled executions also need real child control facts
-                # before MD retry reconciliation; never infer science from exit.
-                await _project_local_components(job, session, env.get('BMS_COMPONENT_CONTEXT'))
-                
-                if job.status == JobStatus.CANCELLED.value:
-                    logger.info(f"Job {job_id} was cancelled, keeping CANCELLED status")
-                    job.queue_status = 'cancelled'
-                    
-                else:
-                    checkpoints = await asyncio.to_thread(_local_component_checkpoints,
-                        env.get('BMS_COMPONENT_CONTEXT'))
-                    if _receive_local_md_production_pause(job, env.get('BMS_COMPONENT_CONTEXT')):
-                        pass  # API checkpoint owner commits native segments and pause event.
-                    elif checkpoints:
-                        job.awaiting_payload = {**dict(job.awaiting_payload or {}),
-                            'component_checkpoint': checkpoints[0], 'component_checkpoints': checkpoints}
-                        job.awaiting_stage = checkpoints[0]['stage']
-                        job.awaiting_input = True
-                        job.status = JobStatus.AWAITING_INPUT.value
-                        job.queue_status = 'completed'
-                        job.paused = False
-                        job.assigned_gpu = None
-                        job.current_stage = job.awaiting_stage
-                        job.error_message = None
-                    elif exit_code == 0:
-                        if job.awaiting_input:
-                            job.status = JobStatus.AWAITING_INPUT.value
-                            job.queue_status = 'completed'
-                            job.paused = False
-                            job.assigned_gpu = None
-                            job.current_stage = job.awaiting_stage or job.current_stage or "Awaiting Input"
-                            job.error_message = None
-                        else:
-                            # Keep the job non-terminal until output ingestion, validation,
-                            # and their database commit have succeeded.
-                            # Extract epitope residues from job params for contact calculation
-                            epitope_residues = None
-                            if job.params:
-                                # hotspot_residues format: "A111,A112,..." or already list
-                                hotspots = job.params.get('hotspot_residues') or job.params.get('epitope_residues')
-                                if hotspots:
-                                    if isinstance(hotspots, str):
-                                        epitope_residues = [r.strip() for r in hotspots.split(',')]
-                                    elif isinstance(hotspots, list):
-                                        epitope_residues = hotspots
-
-                            result_output_dir = job.child_output_dir or output_dir
-                            is_md_parent = (
-                                job.model_id == "molecular_dynamics" and job.mode == "simulate"
-                            )
-                            from services.ont_ngs_completion import (
-                                is_ont_fastq_qc_job,
-                                is_ont_signal_alignment_job,
-                                ont_fastq_qc_stage_selected,
-                                validate_and_prepare_ont_signal_alignment_completion,
-                            )
-
-                            if is_md_parent:
-                                await _finalize_local_md_job(
-                                    job, session, result_output_dir, projection_ingested=True, expected_attempt=md_attempt)
-                                logger.info("Validated the immutable MD completion generation for job %s", job_id)
-                            elif is_ont_fastq_qc_job(job) and ont_fastq_qc_stage_selected(job.params):
-                                integrity = await _validate_ont_fastq_qc_terminal_completion(
-                                    job,
-                                    terminal_resource_receipt_factory,
-                                )
-                                logger.info(
-                                    "Validated ONT FASTQ-QC result package for job %s (%s declared artifacts)",
-                                    job_id,
-                                    integrity["declared_artifact_count"],
-                                )
-                            elif is_ont_signal_alignment_job(job):
-                                integrity = await validate_and_prepare_ont_signal_alignment_completion(
-                                    job,
-                                    resource_usage_receipt=_optional_terminal_resource_receipt(
-                                        terminal_resource_receipt_factory
-                                    ),
-                                )
-                                logger.info(
-                                    "Validated external ONT signal-alignment result package for job %s "
-                                    "(%s declared artifacts)",
-                                    job_id,
-                                    integrity["declared_artifact_count"],
-                                )
-                            else:
-                                from services.result_state_integrity import finalize_successful_job
-
-                                finalization = await finalize_successful_job(
-                                    job,
-                                    result_output_dir,
-                                    session,
-                                    epitope_residues=epitope_residues,
-                                )
-                                if finalization.completed:
-                                    logger.info(
-                                        f"Ingested and validated {finalization.design_count} designs for job {job_id}"
-                                    )
-                                    from services.analysis_autorun import schedule_viewer_minimum_analyses_for_job
-
-                                    schedule_viewer_minimum_analyses_for_job(str(job.id))
-                                    await maybe_trigger_mutation_seed_refinement(job, session)
-                                else:
-                                    logger.warning(
-                                        f"Result ingestion failed integrity validation for job {job_id}; "
-                                        f"preserving explicit {finalization.integrity_state} state"
-                                    )
-
-                            
-                    # Exit codes never grant cancellation authority. The
-                    # operator cancellation path must first publish CANCELLED
-                    # after systemd proves an inactive, empty cgroup.
-                    elif exit_code in (-15, -9, 143, 137):
-                        job.status = JobStatus.FAILED.value
-                        job.queue_status = 'failed'
-                        job.error_message = (
-                            "TERMINATED_WITHOUT_CANCELLATION_RECEIPT: "
-                            f"owned unit exited with code {exit_code}"
-                        )
-                        logger.error(
-                            "Job %s terminated with exit code %s without an authoritative cancellation receipt",
-                            job_id,
-                            exit_code,
-                        )
-                        
-                    else:
-                        if job.status == JobStatus.COMPLETED.value or (job.current_stage or "").lower() == "complete":
-                            logger.warning(
-                                f"Nextflow process for job {job_id} exited with code {exit_code} after job was already finalized; preserving completed status"
-                            )
-                        else:
-                            job.status = JobStatus.FAILED.value
-                            job.queue_status = 'failed'
-                        resume_lock_line = last_resume_lock_line
-                        oom_line = last_oom_line
-                        # Check for zero-yield (HQ filter culled all designs)
-                        zero_yield_report = Path(output_dir) / "zero_yield_report.json"
-                        if zero_yield_report.exists():
-                            import json as _json
-                            try:
-                                report_data = _json.loads(zero_yield_report.read_text())
-                                reason = report_data.get("reason", "unknown")
-                                recommendation = report_data.get("recommendation", "")
-                                # FAIL LOUD: zero-yield is a real failure, not a silent completion
-                                job.error_message = (
-                                    f"ZERO YIELD: {reason}. "
-                                    f"{recommendation}"
-                                )
-                                logger.warning(
-                                    f"Job {job_id} FAILED zero-yield: {reason}"
-                                )
-                            except Exception:
-                                job.error_message = "ZERO YIELD: 0 validated designs (see zero_yield_report.json)"
-                        elif resume_lock_line:
-                            job.error_message = (
-                                f"Nextflow resume lock contention after retries: {resume_lock_line}"
-                            )
-                        elif oom_line:
-                            stage = job.current_stage or "unknown-stage"
-                            job.error_message = (
-                                f"Nextflow {stage} failed with CUDA OOM: {oom_line[:400]}"
-                            )
-                        else:
-                            failure_summary = _nextflow_failure_summary(full_log)
-                            job.error_message = (
-                                f"Nextflow exited with code {exit_code}: {failure_summary}"
-                                if failure_summary else f"Nextflow exited with code {exit_code}"
-                            )
-                        if job.status == JobStatus.FAILED.value:
-                            logger.error(f"Nextflow failed for job {job_id} with code {exit_code}")
-                        else:
-                            job.error_message = None
-                            logger.warning(
-                                f"Nextflow exited with code {exit_code} for already-completed job {job_id}; status preserved"
-                            )
-                        
-                        # Log last few lines
-                        if job.status == JobStatus.FAILED.value:
-                            logger.error(f"Tail of log:\n{''.join(full_log.tail(20))}")
-                md_analysis_parent_id = (
-                    str(job.parent_job_id)
-                    if job.model_id == "molecular_dynamics" and job.mode == "analyze" and job.parent_job_id
-                    else None
-                )
-                terminalizing_cm_failure = job.status == JobStatus.FAILED.value
-                if str(getattr(job, "status", "") or "").lower() in {
-                    JobStatus.COMPLETED.value,
-                    JobStatus.FAILED.value,
-                    JobStatus.CANCELLED.value,
-                    JobStatus.AWAITING_INPUT.value,
-                } or str(getattr(job, "queue_status", "") or "").lower() in {
-                    "completed",
-                    "failed",
-                    "cancelled",
-                }:
-                    job.params = release_scheduler_gpu_assignment(job.params)
-                    job.assigned_gpu = None
-                job.completed_at = datetime.utcnow()
-                changes = {
-                    attribute.key: attribute.value
-                    for attribute in inspect(job).attrs
-                    if attribute.history.has_changes()
-                }
-                if changes:
-                    # A detached worker may hold a stale ORM snapshot while an
-                    # operator cancels or gates the job.  Expunge it before any
-                    # SQL, then conditionally publish only to an active row so
-                    # autoflush/direct commit cannot resurrect operator state.
-                    session.expunge(job)
-                    published_rowcount = await publish_terminal_job_changes(
-                        session,
-                        job_id=job_id,
-                        snapshot=terminal_snapshot,
-                        changes=changes,
-                    )
-                    if published_rowcount and terminalizing_cm_failure:
-                        from services.conformational_mapping.persistence import (
-                            terminalize_failed_request_for_job,
-                        )
-
-                        await terminalize_failed_request_for_job(session, job_id=job_id)
-                    if published_rowcount:
-                        await _observe_local_terminal_binder_results(session, job_id, output_dir)
-                    await session.commit()
-                    if not published_rowcount:
-                        logger.info("Skipped stale Nextflow terminal publication for job %s", job_id)
-                    if md_analysis_parent_id:
-                        # Reconcile only after the guarded child publication.  The
-                        # worker ORM snapshot has been expunged, so an operator's
-                        # concurrent cancellation remains authoritative even when
-                        # the terminal CAS loses its race.
-                        session.expire_all()
-                        await reconcile_md_analysis_parent_if_current(md_analysis_parent_id, session, child=job)
-                        await session.commit()
-                try:
-                    await _publish_local_review_rows(session, job_id)
-                except Exception:
-                    logger.exception("Job %s: review rows for its local gate were not published; the gate stays open", job_id)
-                    await session.rollback()
-                _running_units.pop(job_id, None)
+            await _publish_nextflow_terminal_outcome(
+                session=session,
+                job_id=job_id,
+                md_attempt=md_attempt,
+                exit_code=exit_code,
+                full_log=full_log,
+                last_oom_line=last_oom_line,
+                last_resume_lock_line=last_resume_lock_line,
+                output_dir=output_dir,
+                env=env,
+                terminal_resource_receipt_factory=terminal_resource_receipt_factory,
+            )
                 
         except Exception as e:
-            if isinstance(e, DuplicateUnitError):
-                # The existing deterministic unit remains the sole owner. Do
-                # not let a losing launcher publish a failure over its state.
-                await session.rollback()
-                logger.error(
-                    "Rejected duplicate deterministic workflow unit for job %s: %s",
-                    job_id,
-                    e,
-                )
-                return
-            logger.exception(f"Error running job {job_id}")
-            _running_units.pop(job_id, None)
-            await session.rollback()
-            
-            result = await session.execute(select(Job).where(Job.id == job_id))
-            job = result.scalar_one_or_none()
-            if job and remote_launch_authority is not None:
-                current_authority = (
-                    job.execution_target_id, job.remote_attempt_id, job.nextflow_run_id,
-                    dict((job.provenance or {}).get("remote_execution_assignment") or {}),
-                )
-                if current_authority == remote_launch_authority:
-                    from services.remote_execution.executor import fail_remote_prestart
-
-                    await fail_remote_prestart(session, job, str(e))
-                return
-            if job:
-                # Don't overwrite if already cancelled
-                await session.refresh(job)
-                if (job.model_id == "molecular_dynamics" and job.mode == "simulate" and md_attempt is not None
-                        and (job.nextflow_run_id, job.remote_attempt_id) != md_attempt):
-                    return
-                if job.status == JobStatus.COMPLETED.value or (job.current_stage or "").lower() == "complete":
-                    logger.warning(
-                        f"Detached runner caught exception for already-completed job {job_id}; preserving completed status"
-                    )
-                elif job.status != JobStatus.CANCELLED.value:
-                    job.status = JobStatus.FAILED.value
-                    job.queue_status = 'failed'  # Update queue_status so job leaves the queue UI
-                    job.error_message = str(e)
-                    if (
-                        job.model_id == "molecular_dynamics"
-                        and job.mode == "replica"
-                        and not job.nextflow_run_id
-                    ):
-                        provenance = dict(job.provenance or {})
-                        provenance["failure_receipt"] = {
-                            "code": "spawn_rejected",
-                            "message": str(e)[:2000],
-                            "source": "scheduler_launch",
-                        }
-                        job.provenance = provenance
-                    job.completed_at = datetime.utcnow()
-                    changes = {
-                        attribute.key: attribute.value
-                        for attribute in inspect(job).attrs
-                        if attribute.history.has_changes()
-                    }
-                    if changes:
-                        is_md_analysis = (
-                            job.model_id == "molecular_dynamics"
-                            and job.mode == "analyze"
-                            and job.parent_job_id
-                        )
-                        published = await publish_guarded_job_failure(
-                            session,
-                            job,
-                            stale_log_message="Skipped stale Nextflow exception publication for job %s",
-                        )
-                        if published and is_md_analysis:
-                            await reconcile_md_analysis_parent_if_current(str(job.parent_job_id), session, child=job)
-                            await session.commit()
+            await _handle_launch_nextflow_exception(
+                session=session,
+                job_id=job_id,
+                e=e,
+                md_attempt=md_attempt,
+                remote_launch_authority=remote_launch_authority,
+                publish_guarded_job_failure=publish_guarded_job_failure,
+            )
 
 
 async def reconcile_md_analysis_parent_if_current(parent_job_id, session, *, child=None):
@@ -4379,33 +4097,6 @@ pickle.dump(invocation, sys.stdout.buffer)
     return _bind_ont_runtime(invocation, params)
 
 
-def _shape_selected_gpu_memory_gib(job):
-    """Project this placement's observation; never observe the host for a worker."""
-    from services.shape_requests import selected_gpu_memory_gib
-    assigned = getattr(job, 'assigned_gpu', None)
-    selected = [] if assigned is None else [assigned]
-    if getattr(job, 'execution_target_id', None):
-        assignment = (job.provenance or {}).get('remote_execution_assignment') or {}
-        if assignment.get('execution_target_id') != job.execution_target_id:
-            return None
-        selected = assignment.get('gpu_indices') or selected
-        snapshot = assignment.get('admission_snapshot') or {}
-        observation = snapshot.get('telemetry') or {'gpus': [
-            {'index': item.get('gpu_index'), 'memory_total_mb': item.get('memory_total_mb')}
-            for item in snapshot.get('devices', [])]}
-    else:
-        if not selected:
-            return None
-        from routers.gpu import get_gpu_stats
-        try:
-            observation = {'gpus': [{'index': gpu.index, 'memory_total_mb': gpu.memory_total_mb}
-                                    for gpu in get_gpu_stats()]}
-        except Exception:
-            logger.warning('Shape selected-GPU observation unavailable', exc_info=True)
-            return None
-    return selected_gpu_memory_gib(observation, selected)
-
-
 @overload
 def compile_job_nextflow_invocation(job, params, output_dir, *, _preview_only: Literal[True]) -> 'NativeInvocationPreview': ...
 
@@ -4438,16 +4129,11 @@ def compile_job_nextflow_invocation(job, params, output_dir, *, _preview_only: b
     # would change its legacy scientific transport flags.
     requested_json = canonical_bytes(dict(job.params or {}) if requested is None else requested)
     prepared = workflow_params(job, params)
-    if (job.model_id, job.mode) == ('protein_modification_experimental', 'shape_blueprint'):
-        if prepared.get('shape_gpu_memory_gib') is None:
-            capacity = _shape_selected_gpu_memory_gib(job)
-            if capacity is not None:
-                prepared['shape_gpu_memory_gib'] = capacity
     if job.model_id == 'nanopore':
         from services.ont_ngs_contract import replay_expected_plasmid_size
         prepared = replay_expected_plasmid_size(prepared, job.provenance, mode=job.mode)
     msa_authority = (job.provenance or {}).get('esmf_msa_preparation')
-    if job.model_id in {'esmfold2', 'esmfold2_experimental'} and msa_authority is not None:
+    if job.model_id == 'esmfold2' and msa_authority is not None:
         prepared['esmf_msa_preparation_json'] = json.dumps(msa_authority, allow_nan=False, sort_keys=True)
     fields: dict[str, Any] = dict(job_id=job.id, requested_params=requested,
                                  source_identity=source, requested_identity_json=requested_json)
@@ -4478,17 +4164,15 @@ def _native_plan_metadata_settings(model_id, params):
     settings = deepcopy(params)
     key = ('cm_request' if model_id == 'conformational_mapping'
            else 'md_config' if model_id == 'molecular_dynamics'
-           else 'shape_request' if model_id == 'protein_modification_experimental' and params.get('shape_request_path')
            else None)
     if key is None:
         return settings
-    if key in settings and key != 'shape_request':
+    if key in settings:
         return settings
     if model_id == 'molecular_dynamics' and isinstance(params.get('md_job_spec'), dict):
         settings[key] = deepcopy(params['md_job_spec'])
         return settings
-    name = params.get({'cm_request': 'cm_request_path', 'md_config': 'md_job_config',
-                       'shape_request': 'shape_request_path'}[key])
+    name = params.get({'cm_request': 'cm_request_path', 'md_config': 'md_job_config'}[key])
     if not name:
         return settings
     path = Path(str(name)).expanduser()
@@ -4505,12 +4189,6 @@ def _native_plan_metadata_settings(model_id, params):
     document = json.loads(path.read_bytes())
     if not isinstance(document, dict):
         raise ValueError('Selected native configuration must be an object')
-    if key == 'shape_request':
-        from scripts.shape_blueprint.plan_rfd3_batches import _validate_request_hash
-        _validate_request_hash(document)
-        if (document.get('request_id') != params.get('shape_request_id')
-                or document.get('request_sha256') != params.get('shape_request_sha256')):
-            raise ValueError('Shape request snapshot identity mismatch')
     settings[key] = document
     if key == 'cm_request' and document.get('backend') == 'protenix_v2_ensemble':
         registry_path = path.parent / 'cm_runtime_registry_v1.json'
@@ -5346,798 +5024,273 @@ def compile_component_checkpoint_continuation(context, checkpoint, decision):
     return replace(invocation, generated_inputs=tuple(inputs) + generated)
 
 
-@overload
-def compile_nextflow_invocation(
-    model_id: str, mode: str, params: Dict[str, Any], output_dir: str,
-    job_id: Optional[str] = None, *, requested_params: dict[str, Any] | None = None,
-    source_identity=None, requested_identity_json: bytes | None = None,
-    execution_context: None = None, _preview_only: Literal[True],
-) -> 'NativeInvocationPreview': ...
 
-
-@overload
-def compile_nextflow_invocation(
-    model_id: str, mode: str, params: Dict[str, Any], output_dir: str,
-    job_id: Optional[str] = None, *, requested_params: dict[str, Any] | None = None,
-    source_identity=None, requested_identity_json: bytes | None = None,
-    execution_context: NativeCompilerExecutionContext | None = None, _preview_only: Literal[False] = False,
-) -> 'NativeInvocation': ...
-
-
-def compile_nextflow_invocation(
+def _compile_frustrampnn_invocation(
+    *,
     model_id: str,
     mode: str,
     params: Dict[str, Any],
     output_dir: str,
-    job_id: Optional[str] = None,
-    *,
-    requested_params: Optional[Dict[str, Any]] = None,
-    source_identity=None,
-    requested_identity_json: bytes | None = None,
-    execution_context: NativeCompilerExecutionContext | None = None,
-    _preview_only: bool = False,
+    job_id: Optional[str],
+    native_parameters: Dict[str, Any],
+    finish_command,
+    _preview_only: bool,
 ):
-    """The existing native compiler, returning immutable values and argv together.
-
-    This is shared by preview, local/remote launch and saved-job prewarming;
-    transport adapters must not reconstruct its settings from rendered argv.
-    """
-    from component_runtime import NativeInvocation, NativeInvocationPreview, GeneratedInput
-    from copy import deepcopy
-    if type(_preview_only) is not bool or (_preview_only and execution_context is not None):
-        raise ValueError('native preview cannot carry an execution reservation')
-    if _preview_only and any(params.get(key) not in (None, [], ())
-            for key in ('gpu_id', 'gpu_ids', 'frustrampnn_physical_gpu_id')):
-        raise ValueError('native preview cannot carry physical GPU bindings')
-    requested_snapshot = deepcopy(params if requested_params is None else requested_params)
-    params = deepcopy(params)
-    if (model_id, mode) == ('template_structure_prediction', 'structure_prediction'):
-        from services.job_requests import structure_template_target
-        model_id, mode, params = structure_template_target(params)
-    if execution_context is not None:
-        if not isinstance(execution_context, NativeCompilerExecutionContext):
-            raise ValueError('native compiler requires typed execution context')
-        if params.get('gpu_id') not in (None, execution_context.gpu_id):
-            raise ValueError('native compiler GPU conflicts with reservation')
-        if execution_context.gpu_id is not None:
-            params['gpu_id'] = execution_context.gpu_id
-        params['anarcii_execution_mode'] = execution_context.anarcii_execution_mode
-        params.pop('anarcii_gpu_id', None)
-        if execution_context.anarcii_gpu_id is not None:
-            params['anarcii_gpu_id'] = execution_context.anarcii_gpu_id
-    native_parameters: Dict[str, Any] = {}
-    generated_inputs = []
-
-    def plan_input(path: Path, payload: bytes) -> None:
-        relative = path.absolute().relative_to(Path(output_dir).absolute()).as_posix()
-        generated_inputs.append(GeneratedInput(relative, payload))
-
-    if (model_id == 'protein_modification_experimental' and mode == 'de_novo_design'
-            and params.get('rfd3_generation_request') is not None):
-        from services.rfd3_generation import bind_generation_request, canonical_json
-        if not job_id:
-            raise ValueError('Native RFD3 generation requires a job identity')
-        bound, request_path = bind_generation_request(params, output_dir=output_dir, job_id=job_id)
-        if (params.get('rfd3_generation_request_path')
-                or params['rfd3_generation_request'].get('job_id') != 'validation-preview'):
-            # A persisted request is already job-bound. Never silently rebind a
-            # foreign request or redirect its materialized file during dispatch.
-            for key in ('rfd3_generation_request', 'rfd3_generation_request_path',
-                        'rfd3_generation_request_id', 'rfd3_generation_request_sha256',
-                        'rfd3_generation_result_contract_id'):
-                if params.get(key) != bound[key]:
-                    raise ValueError('Native RFD3 generation request binding changed: ' + key)
-        params = bound
-        plan_input(request_path, (canonical_json(bound['rfd3_generation_request']) + '\n').encode('utf-8'))
-
-    selected_generator = (params.get('generator')
-        if model_id == 'protein_modification_experimental' and mode == 'de_novo_design' else model_id)
-    if selected_generator in {'rfd4_proteina', 'complexa'}:
-        native_mode = mode if selected_generator == model_id else 'generate'
-        if selected_generator == 'rfd4_proteina':
-            from services.rfd4_proteina import bind_for_job
-        else:
-            from services.complexa import bind_for_job
-        params, native_inputs = bind_for_job(native_mode, params, output_dir)
-        generated_inputs.extend(native_inputs)
-        request_key = 'rfd4_request' if selected_generator == 'rfd4_proteina' else 'complexa_request'
-        native_parameters[request_key] = deepcopy(params[request_key])
-
-    if model_id == 'laproteina' and mode == 'evaluate':
-        from services.laproteina_evaluation import bind_for_job, REQUEST_FIELD
-        params, native_inputs = bind_for_job(mode, params, output_dir)
-        generated_inputs.extend(native_inputs)
-        native_parameters[REQUEST_FIELD] = deepcopy(params[REQUEST_FIELD])
-
-    def bind_fampnn_declaration(command, value) -> None:
-        # The same existing producer-owned biological declaration transport is
-        # used by public and selected-parent callers; never inline large JSON.
-        declaration_bytes = json.dumps(value, allow_nan=False, sort_keys=True).encode('utf-8')
-        declaration_path = Path(output_dir) / '.fampnn-analysis-declaration.json'
-        plan_input(declaration_path, declaration_bytes)
-        declaration_sha = hashlib.sha256(declaration_bytes).hexdigest()
-        command.extend(['--fampnn_analysis_declaration_path', str(declaration_path),
-                        '--fampnn_analysis_declaration_sha256', declaration_sha])
-        native_parameters['fampnn_analysis_declaration_path'] = str(declaration_path)
-        native_parameters['fampnn_analysis_declaration_sha256'] = declaration_sha
-
-    def finish_command(command):
-        from dataclasses import replace
-        from component_runtime import SelectedExecutionPlan, SourceIdentity
-        from model_registry import selected_execution_metadata
-        from paths import get_code_root
-
-        fields: dict[str, Any] = dict(model_id=model_id, mode=mode, requested=requested_snapshot,
-                      effective=params, native_parameters=native_parameters,
-                      entrypoint=workflow_entrypoint, generated_inputs=generated_inputs)
-        if _preview_only:
-            # Do not expose partially bound argv as an executable invocation.
-            invocation = NativeInvocationPreview.capture(**fields)
-        else:
-            invocation = NativeInvocation.capture(**fields,
-                command=[os.fspath(value) if isinstance(value, os.PathLike) else value for value in command])
-        # The Job owner already captures and subsequently rechecks its source.
-        # Reuse that immutable origin; never add a third Git probe or feed the
-        # metadata-only request identity into scientific legacy flags.
-        source = source_identity or SourceIdentity.from_checkout(get_code_root())
-        if requested_identity_json is not None:
-            invocation = replace(invocation, requested_json=requested_identity_json)
-        metadata_settings = _native_plan_metadata_settings(model_id, params)
-        plan = build_selected_execution_plan(model_id=model_id, mode=mode,
-            entrypoint=workflow_entrypoint, requested=invocation.requested_json,
-            effective=invocation.effective_json, native_parameters=invocation.native_parameters_json,
-            source_identity=source, metadata_settings=metadata_settings,
-            profiles=tuple(command[command.index('-profile') + 1].split(','))
-                if '-profile' in command else ())
-        return replace(invocation, source_identity=source, execution_plan=plan)
-
-    from services.msa_policy import apply_msa_policy
-    params = apply_msa_policy(model_id, params)
-    # Controller execution metadata is not a scientific Nextflow parameter.
-    params.pop("remote_result_policy", None)
-    params.pop("execution_policy", None)
-    # Only the persisted launch owner may add this transport after compilation.
-    params.pop('protenix_prepared_msa_dir', None)
-    params.pop('protenix_prepared_msa_sha256', None)
-    params.pop('boltz_launch_authority_base64', None)
-    params.pop('boltz_launch_authority_path', None)
-    params.pop('boltz_launch_authority_sha256', None)
-    if model_id == 'boltz2':
-        params.pop('protein_science_contract_revision', None)
-    # Internal transport, never an operator parameter. The pending trusted Job
-    # provenance join must supply the original pre-registry request separately;
-    # normalized launch params cannot establish which values were requested.
-    params.pop('esmf_requested_settings_json', None)
-    if 'core_protein_scientific_contract' in params and requested_params is not None:
-        if not isinstance(requested_params, dict):
-            raise ValueError('request provenance must be an object')
-        params['esmf_requested_settings_json'] = json.dumps(requested_params, allow_nan=False, sort_keys=True)
-
-    if (
-        str(model_id or "").strip().lower() == "protein_modification_experimental"
-        and str(mode or "").strip().lower() == "region_redesign"
-    ):
-        params = normalize_plr_structure_validators(params)
-
-    if str(model_id or "").strip() == "frustrampnn":
-        if str(mode or "").strip() != "analyze":
-            raise ValueError("frustrampnn supports only mode=analyze")
-        unknown = sorted(set(params) - {
-            "frustrampnn_batch_manifest_path", "_frustrampnn_child_v1", "gpu_id",
-            "workflow_adapter", "_global_resource_admission", "_global_dispatch_authority",
-        })
-        if unknown:
-            raise ValueError(
-                "scheduler-owned FrustraMPNN launch parameters fail closed: "
-                + ", ".join(unknown)
-            )
-        batch_manifest_path = str(params.get("frustrampnn_batch_manifest_path") or "").strip()
-        if not batch_manifest_path:
-            raise ValueError("frustrampnn_batch_manifest_path is required")
-        if not job_id:
-            raise ValueError("FrustraMPNN scheduler launch requires job_id")
-        output_root = Path(os.path.abspath(str(output_dir)))
-        expected_manifest = output_root / "inputs" / "frustrampnn_scheduler_batch_v3.json"
-        manifest_path = Path(os.path.abspath(batch_manifest_path))
-        if manifest_path != expected_manifest or manifest_path.is_symlink() or not manifest_path.is_file():
-            raise ValueError("FrustraMPNN batch manifest is not the job-owned immutable authority")
-        envelope = params.get("_frustrampnn_child_v1")
-        if not isinstance(envelope, dict) or envelope.get("schema_name") != "bms.frustrampnn.scheduler-child.v1":
-            raise ValueError("FrustraMPNN scheduler-child envelope is required")
-        if envelope.get("execution_owner_job_id") != str(job_id):
-            raise ValueError("FrustraMPNN execution owner does not match job_id")
-        if envelope.get("batch_manifest_relative_path") != "inputs/frustrampnn_scheduler_batch_v3.json":
-            raise ValueError("FrustraMPNN manifest relative authority is invalid")
-        manifest_payload = manifest_path.read_bytes()
-        if len(manifest_payload) != envelope.get("batch_manifest_size_bytes"):
-            raise ValueError("FrustraMPNN batch manifest size binding is invalid")
-        if hashlib.sha256(manifest_payload).hexdigest() != envelope.get("batch_manifest_sha256"):
-            raise ValueError("FrustraMPNN batch manifest digest binding is invalid")
-        try:
-            batch = json.loads(manifest_payload)
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-            raise ValueError("FrustraMPNN batch manifest is invalid JSON") from exc
-        records = batch.get("records") if isinstance(batch, dict) else None
-        batching_enabled = batch.get("batching_enabled") if isinstance(batch, dict) else None
-        structures_per_job = batch.get("structures_per_job") if isinstance(batch, dict) else None
-        if (
-            not isinstance(batch, dict)
-            or set(batch) != {
-                "schema_name",
-                "schema_version",
-                "execution_owner_job_id",
-                "batching_enabled",
-                "structures_per_job",
-                "settings_sha256",
-                "expected_cardinality",
-                "records",
-            }
-            or batch.get("schema_name") != "bms_frustrampnn_scheduler_batch"
-            or batch.get("schema_version") != 3
-            or batch.get("execution_owner_job_id") != str(job_id)
-            or not isinstance(batching_enabled, bool)
-            or isinstance(structures_per_job, bool)
-            or not isinstance(structures_per_job, int)
-            or not 1 <= structures_per_job <= 250
-            or batch.get("settings_sha256") != envelope.get("settings_sha256")
-            or not isinstance(records, list)
-            or not records
-            or batch.get("expected_cardinality") != len(records)
-            or len(records) > structures_per_job
-            or (not batching_enabled and len(records) != 1)
-            or len(records) != len(envelope.get("component_invocation_ids") or [])
-        ):
-            raise ValueError("FrustraMPNN batch manifest authority is invalid")
-        for record in records:
-            if not isinstance(record, dict):
-                raise ValueError("FrustraMPNN batch record is invalid")
-            for kind, expected_prefix in (("request", ("inputs", "requests")), ("source", ("inputs", "sources"))):
-                relative = record.get(f"{kind}_relative_path")
-                relative_path = Path(str(relative or ""))
-                if (
-                    not relative
-                    or relative_path.is_absolute()
-                    or ".." in relative_path.parts
-                    or relative_path.parts[:2] != expected_prefix
-                ):
-                    raise ValueError(f"FrustraMPNN {kind} path authority is invalid")
-                artifact = output_root / relative_path
-                if artifact.is_symlink() or not artifact.is_file():
-                    raise ValueError(f"FrustraMPNN {kind} snapshot is missing or unsafe")
-                payload = artifact.read_bytes()
-                if len(payload) != record.get(f"{kind}_size_bytes"):
-                    raise ValueError(f"FrustraMPNN {kind} size binding is invalid")
-                if hashlib.sha256(payload).hexdigest() != record.get(f"{kind}_sha256"):
-                    raise ValueError(f"FrustraMPNN {kind} digest binding is invalid")
-        gpu_id = params.get("gpu_id")
-        if not _preview_only and (isinstance(gpu_id, bool) or not isinstance(gpu_id, int) or gpu_id < 0):
-            raise ValueError("FrustraMPNN requires a non-negative scheduler-assigned gpu_id")
-        workflow_entrypoint = resolve_nextflow_entrypoint(
-            effective_profile="frustrampnn",
-            model_id="frustrampnn",
-            mode="analyze",
-            params=params,
-        )
-        command = [
-            resolve_nextflow_executable(),
-            "run",
-            workflow_entrypoint,
-            "-profile",
-            "workstation_ryzen7960x",
-            "-w",
-            str(get_work_dir()),
-            "--out_dir",
-            str(output_dir),
-            "--frustrampnn_batch_manifest_path",
-            batch_manifest_path,
-        ]
-        if not _preview_only:
-            command.extend(["--frustrampnn_physical_gpu_id", str(gpu_id)])
-            native_parameters['frustrampnn_physical_gpu_id'] = gpu_id
-        if job_id:
-            command.extend(["--job_id", str(job_id)])
-        native_parameters.update(out_dir=str(output_dir), job_id=str(job_id),
-            frustrampnn_batch_manifest_path=batch_manifest_path)
-        return finish_command(command)
-
-    if str(model_id or "").strip() == "conformational_mapping":
-        if str(mode or "").strip() != "map":
-            raise ValueError("conformational_mapping supports only mode=map")
-        from services.conformational_mapping.request_builder import canonical_msa_params
-        cm_request = _native_plan_metadata_settings(model_id, params).get('cm_request')
-        if not cm_request:
-            raise ValueError("cm_request_path is required")
-        msa_params = canonical_msa_params(cm_request)
-        unknown = sorted(set(params) - {
-            "cm_request_path", "gpu_id", "resume_work_dir", "run_frustrampnn",
-            *msa_params,
-        })
-        if unknown:
-            raise ValueError(
-                "canonical conformational-mapping launch parameters fail closed: "
-                + ", ".join(unknown)
-            )
-        for key, value in msa_params.items():
-            if key in params and params[key] != value:
-                raise ValueError("CM hosted MSA launch conflicts with immutable feature_policy: " + key)
-        params.update(msa_params)
-        native_parameters.update(msa_params)
-        request_path = str(params.get("cm_request_path") or "").strip()
-        if not request_path:
-            raise ValueError("cm_request_path is required")
-        if params.get("run_frustrampnn") is not True:
-            raise ValueError("conformational_mapping requires canonical FrustraMPNN")
-        canonical_work_dir = Path(get_work_dir()).resolve()
-        resume_work_dir = params.get("resume_work_dir")
-        if resume_work_dir not in (None, ""):
-            requested_resume_work_dir = Path(str(resume_work_dir)).expanduser().resolve()
-            if requested_resume_work_dir != canonical_work_dir:
-                raise ValueError(
-                    "conformational_mapping resume_work_dir must equal the authoritative work directory"
-                )
-        gpu_id = params.get("gpu_id")
-        if _preview_only and gpu_id is None:
-            normalized_gpu_id = None
-        elif isinstance(gpu_id, int) and not isinstance(gpu_id, bool):
-            normalized_gpu_id = gpu_id
-        elif isinstance(gpu_id, str) and gpu_id.isascii() and gpu_id.isdecimal():
-            normalized_gpu_id = int(gpu_id)
-        else:
-            raise ValueError("conformational_mapping gpu_id must be a non-negative integer")
-        if normalized_gpu_id is not None and normalized_gpu_id < 0:
-            raise ValueError("conformational_mapping gpu_id must be a non-negative integer")
-        workflow_entrypoint = resolve_nextflow_entrypoint(
-            effective_profile="conformational_mapping",
-            model_id="conformational_mapping",
-            mode="map",
-            params=params,
-        )
-        command = [
-            resolve_nextflow_executable(),
-            "run",
-            workflow_entrypoint,
-            "-profile",
-            "conformational_mapping,workstation_ryzen7960x",
-            "-w",
-            str(canonical_work_dir),
-        ]
-        if resume_work_dir not in (None, ""):
-            command.append("-resume")
-        command.extend([
-            "--out_dir",
-            str(output_dir),
-        ])
-        if job_id:
-            command.extend(["--job_id", str(job_id)])
-        command.extend(["--cm_request_path", request_path])
-        for key, value in msa_params.items():
-            command.extend(['--' + key, str(value).lower() if isinstance(value, bool) else str(value)])
-        command.extend(["--run_frustrampnn", "true"])
-        native_parameters.update(out_dir=str(output_dir), cm_request_path=request_path,
-            run_frustrampnn=True)
-        if not _preview_only:
-            command.extend(["--gpu_id", str(normalized_gpu_id),
-                "--frustrampnn_physical_gpu_id", str(normalized_gpu_id)])
-            native_parameters.update(gpu_id=normalized_gpu_id,
-                frustrampnn_physical_gpu_id=normalized_gpu_id)
-        if cm_request.get('backend') == 'protenix_v2_ensemble':
-            weights = Path(os.environ.get('BMS_PROTENIX_WEIGHTS') or get_weights_root() / 'protenix')
-            # Pin an installed generation, not a mutable activation alias beneath
-            # the preflight and native consumer. Missing runtime stays with the
-            # existing acquisition/preflight owner, not a new compiler gate.
-            if weights.is_dir():
-                native_parameters['protenix_weights'] = str(weights.resolve(strict=True))
-                command.extend(['--protenix_weights', native_parameters['protenix_weights']])
-        envelope = cm_portable_bindings(params)
-        if envelope is not None:
-            binding_path = Path(output_dir) / '.cm-portable-input-bindings.json'
-            plan_input(binding_path, json.dumps(envelope, sort_keys=True, separators=(',', ':')).encode())
-            selected_checkpoint = envelope['bindings'][0]['path']
-            native_parameters.update(cm_portable_input_bindings=str(binding_path),
-                                     cn_checkpoint_path=selected_checkpoint)
-            command.extend(['--cm_portable_input_bindings', str(binding_path),
-                            '--cn_checkpoint_path', selected_checkpoint])
-        if job_id:
-            native_parameters['job_id'] = str(job_id)
-        return finish_command(command)
-
-    normalized_model_id = str(model_id or "").strip().lower()
-    normalized_mode = str(mode or "").strip().lower()
-    if normalized_model_id == "molecular_dynamics" and normalized_mode == "analyze":
-        if params.get("gpu_id") not in (None, "") or params.get("pinned_gpus") not in (None, "", []):
-            raise ValueError("Molecular-dynamics analysis is CPU-only and rejects GPU assignment")
-    if normalized_model_id == "bind" + "craft":
-        raise ValueError("This retired workflow has been permanently removed")
-    if normalized_model_id == "caliby_experimental" and normalized_mode not in CALIBY_NATIVE_MODES:
-        raise ValueError("Historical Caliby design mode remains retired")
-    normalized_model_id = str(model_id or "").strip().lower()
-    normalized_mode = str(mode or "").strip().lower()
-    if normalized_model_id == "protein_hunter_experimental" or (
-        normalized_model_id == "protein_modification_experimental"
-        and normalized_mode == "iterative_binder_design"
-    ):
+    """Compile Nextflow invocation for FrustraMPNN analysis jobs."""
+    if str(mode or "").strip() != "analyze":
+        raise ValueError("frustrampnn supports only mode=analyze")
+    unknown = sorted(set(params) - {
+        "frustrampnn_batch_manifest_path", "_frustrampnn_child_v1", "gpu_id",
+        "workflow_adapter", "_global_resource_admission", "_global_dispatch_authority",
+    })
+    if unknown:
         raise ValueError(
-            "Protein Hunter is reserved for the de novo binder workflow and remains blocked until PAE is preserved and interface selection uses ipSAE"
+            "scheduler-owned FrustraMPNN launch parameters fail closed: "
+            + ", ".join(unknown)
         )
-
-    is_generic_sequence_command = (model_id, mode) in PUBLIC_SEQUENCE_MODES
-    definition = None
-    if model_id in {'binder_refinement', 'caliby_binder'}:
-        from model_registry import get_registry
-        definition = get_registry().get_internal_model_definition(model_id)
-        if definition is not None:
-            # Selected wrappers must not inherit the legacy parent profile's
-            # active stages or defaults. Use their one model-owned definition.
-            for field in definition.params:
-                if field.default is not None:
-                    protein = params.get('ppiflow_task') == 'protein_binder_partial'
-                    if field.name.startswith('ppiflow_protein_') and not protein:
-                        continue
-                    if protein and (field.name in {'framework_type', 'cdr_positions_by_loop', 'manual_cdr_definitions'} or field.name.startswith(('ppiflow_region', 'ppiflow_selected', 'ppiflow_retry'))):
-                        continue
-                    params.setdefault(field.name, deepcopy(field.default))
-            if model_id == 'binder_refinement':
-                from services.ppiflow_partial import apply_partial_defaults
-                apply_partial_defaults(params)
-    if model_id in {'fampnn', 'proteinmpnn'} and not is_generic_sequence_command:
-        raise ValueError('Unsupported public sequence-design model/mode')
-    if is_generic_sequence_command:
-        from model_registry import get_registry
-        # A replay may contain the preceding materialized settings path. This
-        # is compiler-owned transport, rebound below, never operator science.
-        params.pop('sequence_design_settings_path', None)
-        definition = get_registry().get_model(model_id)
-        if definition is None or not definition.enabled:
-            raise ValueError('Public sequence-design model is unavailable')
-        for key, value in (('sequence_design_engine', model_id), ('sequence_design_mode', mode)):
-            if key in params and params[key] != value:
-                raise ValueError('Sequence-design selection conflicts with its model/mode')
-            params[key] = value
-        for field in definition.params:
-            if field.default is not None:
-                params.setdefault(field.name, deepcopy(field.default))
-        if not params.get('input_pdb'):
-            raise ValueError('Public sequence design requires input_pdb')
-
-    # DEBUG: Log all params to trace complex_components
-    logger.info(f"build_nextflow_command received params keys: {list(params.keys())}")
-    if 'complex_components' in params:
-        logger.info(f"complex_components found with {len(params['complex_components'])} items")
-    else:
-        logger.debug("complex_components not present; treating launch as sequence-only unless model-specific preprocessing adds complex inputs")
-
-    def resolve_structure_prediction_profile(pred_method: object) -> str:
-        normalized = str(pred_method or 'boltz').strip().lower()
-        if normalized == 'protenix':
-            return 'protenix'
-        if normalized == 'rf3':
-            return 'rf3'
-        if normalized in {'esmfold2', 'esmfold2_experimental'}:
-            return 'esmfold2'
-        return 'boltz'
-
-    structure_prediction_profile = resolve_structure_prediction_profile(params.get('pred_method'))
-
-    # Mode to profile mapping for modes that need translation
-    mode_to_profile = {
-        # structure_validation and structure_prediction use pred_method
-        'structure_validation': structure_prediction_profile,
-        'structure_prediction': structure_prediction_profile,
-        # DNA polymerase template
-        'dna_polymerase': 'fampnn_predict',
-    }
-
-    # Model + mode to profile mapping (for API-driven jobs)
-    model_mode_to_profile = {
-        ('protonpottsmpnn', 'redesign'): 'protonpottsmpnn_design',
-        **{pair: 'protein_sequence_design' for pair in PUBLIC_SEQUENCE_MODES},
-        ('boltz2', 'predict'): 'boltz',
-        ('boltz2', 'complex'): 'boltz',
-        ('rf3', 'predict'): 'rf3',
-
-        # Mutagenesis batch workflow - routes to boltz for structure prediction
-        ('mutagenesis', 'batch_predict'): 'boltz',
-        # De Novo Nanobody workflow uses Boltz-2 as its structure predictor.
-        ('antibody_denovo', ANTIBODY_DENOVO_PIPELINE): 'boltz',
-        ('antibody_denovo', ANTIBODY_REFINEMENT_PIPELINE): 'boltz',
-        ('antibody_denovo', 'default'): 'boltz',
-        ('template_antibody_denovo', ANTIBODY_DENOVO_PIPELINE): 'boltz',
-        ('template_antibody_denovo', ANTIBODY_REFINEMENT_PIPELINE): 'boltz',
-        ('template_antibody_denovo', 'default'): 'boltz',
-        # Batch antibody validation jobs.
-        ('antibody_child', 'validation_batch'): 'boltz',
-        # RFantibody child jobs (backbone generation - spawned by orchestrator)
-        ('rfantibody_child', 'antibody_backbone'): 'antibody_backbone',  # Uses antibody_backbone profile which sets rfd_mode correctly
-        # FAMPNN child jobs (sequence design - spawned by orchestrator)
-        ('fampnn_child', 'sequence_design'): 'fampnn_predict',
-        # Oligo Designer (RFDpoly multi-polymer design)
-        ('oligo_design', 'oligo_design'): 'oligo_design',
-        # Protein local redesign with constrained RFD3 remodeling
-        ('protein_local_redesign', 'local_redesign'): 'protein_local_redesign',
-        ('protein_cad_experimental', 'design'): 'protein_cad_experimental',
-        ('protein_modification_experimental', 'de_novo_design'): 'rfd3_generation',
-        ('protein_modification_experimental', 'shape_blueprint'): 'shape_blueprint',
-        ('protein_modification_experimental', 'region_redesign'): 'protein_local_redesign',
-
-        ('boltz_cp_experimental', 'design'): 'boltz_cp_experimental',
-        ('confornets_experimental', 'design'): 'confornets_experimental',
-        ('molecular_dynamics', 'simulate'): 'molecular_dynamics_coordinator',
-        ('molecular_dynamics', 'replica'): 'molecular_dynamics',
-        ('molecular_dynamics', 'analyze'): 'molecular_dynamics_analysis',
-        **{('bindcraft2', native_mode): 'bindcraft2'
-           for native_mode in ('campaign', *BC2_NATIVE_ACTIONS)},
-        ('binder_refinement', 'refine'): 'maturation_child',
-        ('caliby_binder', 'design'): 'protein_sequence_design',
-        **{('caliby_experimental', native_mode): 'protein_sequence_design'
-           for native_mode in CALIBY_NATIVE_MODES},
-        **{('boltzgen', generation_mode): 'boltzgen'
-           for generation_mode in ('protein_binder', 'peptide_binder', 'nanobody_binder', 'antibody_binder', 'ligand_binder', 'ntp_binder', 'scaffold_around_ligand', 'backbone_docking')},
-        **{('ppiflow', generation_mode): 'workstation_ryzen7960x'
-           for generation_mode in ('protein_binder', 'antibody_binder', 'nanobody_binder')},
-        ('ligandmpnn', 'interface_context'): 'ligandmpnn_interface_context',
-        ('esmfold2', 'blind_pose'): 'esmfold2',
-        ('esmfold2', 'predict'): 'esmfold2',
-        ('esmfold2', 'complex'): 'esmfold2',
-        ('esmfold2_experimental', 'predict'): 'esmfold2',
-        ('esmfold2_experimental', 'complex'): 'esmfold2',
-        # Nanopore/ONT product workflows: live device control is outside Nextflow;
-        # these modes analyze existing POD5/FAST5/FASTQ/BAM outputs.
-        ('nanopore', 'basecall_dna'): 'ont_basecall_dna',
-        ('nanopore', 'basecall_rna'): 'ont_basecall_rna',
-        ('nanopore', 'plasmid_qc'): 'ont_plasmid_qc',
-        ('nanopore', 'construct_screening'): 'ont_construct_screening',
-        ('nanopore', 'methylation_analysis'): 'ont_methylation_analysis',
-        ('nanopore', 'fastq_qc'): 'ont_fastq_qc',
-        ('nanopore', 'wf_clone_validation'): 'wf_clone_validation',
-        ('nanopore', 'clone_validation'): 'wf_clone_validation',
-        # Protenix structure prediction
-        ('protenix', 'predict'): 'protenix',
-        ('protenix', 'complex'): 'protenix',
-        # Existing native generators, admitted through the antibody parent.
-        ('antibody_denovo', 'nanobody_binder'): 'boltzgen',
-        ('antibody_denovo', 'generator_backbone_refine'): 'boltz',
-    }
-
-    def resolve_antibody_validation_profile(default_profile: str) -> str:
-        antibody_modes = {
-            ('antibody_denovo', ANTIBODY_DENOVO_PIPELINE),
-            ('antibody_denovo', ANTIBODY_REFINEMENT_PIPELINE),
-            ('antibody_denovo', 'default'),
-            ('template_antibody_denovo', ANTIBODY_DENOVO_PIPELINE),
-            ('template_antibody_denovo', ANTIBODY_REFINEMENT_PIPELINE),
-            ('template_antibody_denovo', 'default'),
-            ('antibody_child', 'validation_batch'),
-        }
-        if (model_id, mode) not in antibody_modes:
-            return default_profile
-
-        validator = str(
-            params.get('structure_validator')
-            or params.get('validation_predictor')
-            or params.get('pred_method')
-            or 'boltz2'
-        ).strip().lower()
-        if validator == 'boltz':
-            validator = 'boltz2'
-        if validator == 'protenix':
-            return 'protenix'
-        if validator in {'esmfold2', 'esmfold2_experimental'}:
-            return 'esmfold2'
-        return 'boltz'
-    
-    # Determine profile based on model and mode
-    if (model_id, mode) in model_mode_to_profile:
-        effective_profile = model_mode_to_profile[(model_id, mode)]
-    elif mode in mode_to_profile:
-        effective_profile = mode_to_profile[mode]
-    else:
-        effective_profile = mode
-
+    batch_manifest_path = str(params.get("frustrampnn_batch_manifest_path") or "").strip()
+    if not batch_manifest_path:
+        raise ValueError("frustrampnn_batch_manifest_path is required")
+    if not job_id:
+        raise ValueError("FrustraMPNN scheduler launch requires job_id")
+    output_root = Path(os.path.abspath(str(output_dir)))
+    expected_manifest = output_root / "inputs" / "frustrampnn_scheduler_batch_v3.json"
+    manifest_path = Path(os.path.abspath(batch_manifest_path))
+    if manifest_path != expected_manifest or manifest_path.is_symlink() or not manifest_path.is_file():
+        raise ValueError("FrustraMPNN batch manifest is not the job-owned immutable authority")
+    envelope = params.get("_frustrampnn_child_v1")
+    if not isinstance(envelope, dict) or envelope.get("schema_name") != "bms.frustrampnn.scheduler-child.v1":
+        raise ValueError("FrustraMPNN scheduler-child envelope is required")
+    if envelope.get("execution_owner_job_id") != str(job_id):
+        raise ValueError("FrustraMPNN execution owner does not match job_id")
+    if envelope.get("batch_manifest_relative_path") != "inputs/frustrampnn_scheduler_batch_v3.json":
+        raise ValueError("FrustraMPNN manifest relative authority is invalid")
+    manifest_payload = manifest_path.read_bytes()
+    if len(manifest_payload) != envelope.get("batch_manifest_size_bytes"):
+        raise ValueError("FrustraMPNN batch manifest size binding is invalid")
+    if hashlib.sha256(manifest_payload).hexdigest() != envelope.get("batch_manifest_sha256"):
+        raise ValueError("FrustraMPNN batch manifest digest binding is invalid")
+    try:
+        batch = json.loads(manifest_payload)
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError("FrustraMPNN batch manifest is invalid JSON") from exc
+    records = batch.get("records") if isinstance(batch, dict) else None
+    batching_enabled = batch.get("batching_enabled") if isinstance(batch, dict) else None
+    structures_per_job = batch.get("structures_per_job") if isinstance(batch, dict) else None
     if (
-        model_id == 'protein_modification_experimental'
-        and mode == 'de_novo_design'
-        and str(params.get('generator') or 'rfd3').strip().lower()
-        in {'disco', 'laproteina'}
+        not isinstance(batch, dict)
+        or set(batch) != {
+            "schema_name",
+            "schema_version",
+            "execution_owner_job_id",
+            "batching_enabled",
+            "structures_per_job",
+            "settings_sha256",
+            "expected_cardinality",
+            "records",
+        }
+        or batch.get("schema_name") != "bms_frustrampnn_scheduler_batch"
+        or batch.get("schema_version") != 3
+        or batch.get("execution_owner_job_id") != str(job_id)
+        or not isinstance(batching_enabled, bool)
+        or isinstance(structures_per_job, bool)
+        or not isinstance(structures_per_job, int)
+        or not 1 <= structures_per_job <= 250
+        or batch.get("settings_sha256") != envelope.get("settings_sha256")
+        or not isinstance(records, list)
+        or not records
+        or batch.get("expected_cardinality") != len(records)
+        or len(records) > structures_per_job
+        or (not batching_enabled and len(records) != 1)
+        or len(records) != len(envelope.get("component_invocation_ids") or [])
     ):
-        effective_profile = 'protein_cad_experimental'
-
-    selected_generator = (params.get('generator')
-        if model_id == 'protein_modification_experimental' and mode == 'de_novo_design' else model_id)
-    if selected_generator in {'rfd4_proteina', 'complexa'}:
-        effective_profile = 'workstation_ryzen7960x'
-        from paths import default_weight_location
-        if selected_generator == 'rfd4_proteina':
-            params.setdefault('rfd4_proteina_bundle', str(default_weight_location('rfd4-proteina', params.get('weights_root'))))
-        else:
-            params.setdefault('complexa_weights_dir', str(default_weight_location('complexa', params.get('weights_root'))))
-
-    effective_profile = resolve_antibody_validation_profile(effective_profile)
-
-    uses_protenix = (
-        model_id == 'protenix'
-        or effective_profile == 'protenix'
-        or str(params.get('pred_method') or '').strip().lower() in {'protenix', 'boltz_protenix'}
-        or str(params.get('structure_validator') or '').strip().lower() == 'protenix'
-        or str(params.get('predictor') or '').strip().lower() == 'protenix'
-    )
-    if uses_protenix:
-        selected_protenix_model = str(params.get('protenix_model_weights') or 'protenix-v2').strip()
-        if selected_protenix_model != 'protenix-v2':
-            raise ValueError(
-                'Protenix is pinned to V2 weights; protenix_model_weights must be protenix-v2'
-            )
-        params['protenix_model_weights'] = 'protenix-v2'
-        if model_id in {'boltz2', 'protenix'} and mode in {'predict', 'complex'}:
-            params.setdefault('pred_method', 'protenix')
-        elif params.get('pred_method') != 'boltz_protenix':
-            params['pred_method'] = 'protenix'
-
-    if model_id == 'nanopore' or str(effective_profile).startswith('ont_') or effective_profile == 'nanopore_methylation':
-        effective_profile = resolve_ont_workflow_alias(effective_profile)
-        params = normalize_ont_launch_params(effective_profile, params)
-        params['workflow_id'] = effective_profile
-        # Server-generated from the selected publication/owned POD5 version.
-        params.pop('dorado_input_binding_json', None)
-        if (params.get('pod5_dir') and
-                (params.get('ont_input_mode') or params.get('input_mode') or 'pod5') == 'pod5'):
-            from services.ont_submission_trust import dorado_preflight_parameters
-            params.update(dorado_preflight_parameters(params))
-        if (effective_profile == 'wf_clone_validation' or
-                (effective_profile == 'ont_construct_screening' and params.get('run_assembly') is True)):
-            from scripts.validate_wf_clone_runtime import resolve_nextflow_home
-            # Carry the installed engine selection into the plan and argv. The
-            # task must not invent a different cache after inventory selected it.
-            params['wf_clone_nxf_home'] = str(resolve_nextflow_home(params.get('wf_clone_nxf_home')))
-    is_fastq_only_ont_command = (
-        effective_profile == 'ont_fastq_qc'
-        and str(params.get('ont_input_mode') or params.get('input_mode') or '').strip() == 'fastq'
-    )
-
-    if model_id == 'molecular_dynamics' and mode == 'simulate':
-        from paths import get_md_preparation_runtime_lock
-        from scripts.bms_md.chemistry.prepare import preparation_owner
-        cfg = _native_plan_metadata_settings(model_id, params)['md_config']
-        owner = preparation_owner(cfg)
-        params['md_preparation_owner'] = owner or 'prepared'
-        if owner == 'amber':
-            params['md_preparation_runtime_lock'] = str(get_md_preparation_runtime_lock())
-
-    if model_id == 'molecular_dynamics' and params.get('md_job_config'):
-        params = dict(params)
-        params.setdefault(
-            'md_input_root',
-            str(Path(str(params['md_job_config'])).expanduser().resolve().parent),
-        )
-        if mode == 'simulate' and params.get('gpu_id') is not None:
-            # Bind execution, not the saved requested science. The preparation
-            # task passes this physical identity into shared replica expansion;
-            # each engine's existing singleton namespace still runs logical 0.
-            bound = _native_plan_metadata_settings(model_id, params)['md_config']
-            bound['execution'] = {**bound.get('execution', {}),
-                                  'gpu_id': str(params['gpu_id'])}
-            execution_path = Path(output_dir) / 'inputs' / 'md_execution_config.json'
-            plan_input(execution_path, (json.dumps(bound, sort_keys=True) + '\n').encode('utf-8'))
-            params['md_job_config'] = str(execution_path)
-            # Metadata consumes the compiler-owned bytes before materialization,
-            # including fresh production continuation collector generations.
-            params['md_config'] = bound
-    
-    # Handle GPU priority forcing
-    gpu_priority = params.get('gpu_priority', 'auto')
-    
-    profile = (effective_profile if effective_profile == 'workstation_ryzen7960x'
-               else f"{effective_profile},workstation_ryzen7960x")
-
-    if model_id == 'molecular_dynamics':
-        profile = {
-            "simulate": "molecular_dynamics_coordinator,workstation_ryzen7960x",
-            "analyze": "molecular_dynamics_analysis,workstation_ryzen7960x",
-        }.get(mode, "molecular_dynamics_experimental,workstation_ryzen7960x")
-    
-
+        raise ValueError("FrustraMPNN batch manifest authority is invalid")
+    for record in records:
+        if not isinstance(record, dict):
+            raise ValueError("FrustraMPNN batch record is invalid")
+        for kind, expected_prefix in (("request", ("inputs", "requests")), ("source", ("inputs", "sources"))):
+            relative = record.get(f"{kind}_relative_path")
+            relative_path = Path(str(relative or ""))
+            if (
+                not relative
+                or relative_path.is_absolute()
+                or ".." in relative_path.parts
+                or relative_path.parts[:2] != expected_prefix
+            ):
+                raise ValueError(f"FrustraMPNN {kind} path authority is invalid")
+            artifact = output_root / relative_path
+            if artifact.is_symlink() or not artifact.is_file():
+                raise ValueError(f"FrustraMPNN {kind} snapshot is missing or unsafe")
+            payload = artifact.read_bytes()
+            if len(payload) != record.get(f"{kind}_size_bytes"):
+                raise ValueError(f"FrustraMPNN {kind} size binding is invalid")
+            if hashlib.sha256(payload).hexdigest() != record.get(f"{kind}_sha256"):
+                raise ValueError(f"FrustraMPNN {kind} digest binding is invalid")
+    gpu_id = params.get("gpu_id")
+    if not _preview_only and (isinstance(gpu_id, bool) or not isinstance(gpu_id, int) or gpu_id < 0):
+        raise ValueError("FrustraMPNN requires a non-negative scheduler-assigned gpu_id")
     workflow_entrypoint = resolve_nextflow_entrypoint(
-        effective_profile=effective_profile,
-        model_id=model_id,
-        mode=mode,
+        effective_profile="frustrampnn",
+        model_id="frustrampnn",
+        mode="analyze",
         params=params,
     )
-
-    explicit_data_root = params.get("data_root")
-    if not explicit_data_root:
-        env_data_root = os.getenv("BMS_DATA")
-        if env_data_root:
-            explicit_data_root = env_data_root
-        else:
-            out_path = Path(output_dir).expanduser()
-            for candidate in [out_path] + list(out_path.parents):
-                if candidate.name == "bms_results":
-                    explicit_data_root = str(candidate.parent)
-                    break
-    if not explicit_data_root:
-        explicit_data_root = str(get_data_root())
-
-    explicit_code_root = params.get("code_root") or os.getenv("BMS_HOME") or str(get_code_root())
-
-    explicit_weights_root = params.get("weights_root") or os.getenv("BMS_WEIGHTS") or str(get_weights_root())
-    explicit_msa_db = None if is_fastq_only_ont_command else (params.get("msa_local_db") or os.getenv("BMS_COLABFOLD_DB") or str(get_colabfold_db()))
-    explicit_msa_cache = None if is_fastq_only_ont_command else (params.get("msa_cache_dir") or os.getenv("BMS_MSA_CACHE") or str(get_msa_cache_dir()))
-    explicit_work_dir = params.get("work_dir") or os.getenv("BMS_WORK") or str(get_work_dir())
-    explicit_container_dir = (
-        params.get("container_dir")
-        or os.getenv("BMS_CONTAINER_DIR")
-        or str(Path(explicit_data_root) / "apptainer")
-    )
-    explicit_rfd_models = params.get("rfd_models") or os.getenv("BMS_RFD_MODELS") or str(get_rfd_models_dir())
-    explicit_boltz_models = params.get("boltz_models") or os.getenv("BMS_BOLTZ_MODELS") or str(Path(explicit_weights_root) / "boltz")
-    explicit_alphafold_params = params.get("alphafold_params") or str(Path(explicit_weights_root) / "alphafold" / "params")
-
-    
-    # Base command
-    # Base command logic with Resumption support
-    nextflow_executable = resolve_nextflow_executable()
-    resume_work_dir = params.get('resume_work_dir')
-    if resume_work_dir:
-        logger.info(f"Resuming job using work dir: {resume_work_dir}")
-        cmd = [
-            nextflow_executable, "run", workflow_entrypoint,
-            "-profile", profile,
-            "-w", resume_work_dir,
-            "-resume",
-            "--out_dir", output_dir,
-        ]
-        # Log the resume_source_dir if set (for NXF_CACHE_DIR tracing)
-        if params.get('resume_source_dir'):
-            logger.info(f"Resume cache source: {params['resume_source_dir']}")
-    else:
-        cmd = [
-            nextflow_executable, "run", workflow_entrypoint,
-            "-profile", profile,
-            "-w", str(explicit_work_dir),
-            "--out_dir", output_dir,
-        ]
-    
-    # Native workflows under workflows/ use the common source-root Groovy
-    # library, not workflows/lib. Carry it in the real shared invocation.
-    cmd.extend(['-lib', str(Path(explicit_code_root) / 'lib')])
-
-    # Add job_id for spawn-wait-collect tracking
+    command = [
+        resolve_nextflow_executable(),
+        "run",
+        workflow_entrypoint,
+        "-profile",
+        "workstation_ryzen7960x",
+        "-w",
+        str(get_work_dir()),
+        "--out_dir",
+        str(output_dir),
+        "--frustrampnn_batch_manifest_path",
+        batch_manifest_path,
+    ]
+    if not _preview_only:
+        command.extend(["--frustrampnn_physical_gpu_id", str(gpu_id)])
+        native_parameters['frustrampnn_physical_gpu_id'] = gpu_id
     if job_id:
-        cmd.extend(["--job_id", job_id])
-        native_parameters['job_id'] = job_id
-    native_parameters['out_dir'] = output_dir
+        command.extend(["--job_id", str(job_id)])
+    native_parameters.update(out_dir=str(output_dir), job_id=str(job_id),
+        frustrampnn_batch_manifest_path=batch_manifest_path)
+    return finish_command(command, entrypoint=workflow_entrypoint)
 
-    # Force core path params so moved data/model drives are always honored.
-    # Only apply defaults when caller didn't explicitly provide a value.
-    explicit_path_defaults = {
-        "code_root": explicit_code_root,
-        "data_root": explicit_data_root,
-        "weights_root": explicit_weights_root,
-        "container_dir": explicit_container_dir,
-        "runtime_image_store": os.getenv("BMS_RUNTIME_IMAGE_STORE") or str(Path(explicit_container_dir) / ".image-store"),
-        "rfd_models": explicit_rfd_models,
-        "boltz_models": explicit_boltz_models,
-        "alphafold_params": explicit_alphafold_params,
-    }
-    if (is_generic_sequence_command or model_id in {'binder_refinement', 'caliby_binder', 'caliby_experimental', 'ppiflow', 'boltzgen', 'protonpottsmpnn'}
-            or model_id == 'ligandmpnn' and mode in LIGANDMPNN_DESIGN_MODES):
-        # No diffusion, prediction or hosted/local MSA stage is selected by the
-        # sequence-only wrapper. Do not demand their unselected input stores.
-        for key in ('rfd_models', 'boltz_models', 'alphafold_params'):
-            explicit_path_defaults.pop(key, None)
-    if (not is_fastq_only_ont_command and not is_generic_sequence_command
-            and model_id not in {'bindcraft2', 'binder_refinement', 'caliby_binder', 'caliby_experimental', 'ppiflow', 'boltzgen', 'protonpottsmpnn'}
-            and not (model_id == 'ligandmpnn' and mode in LIGANDMPNN_DESIGN_MODES)
-            and (model_id, mode) not in {('ligandmpnn', 'interface_context'),
-                                         ('esmfold2', 'blind_pose')}):
-        explicit_path_defaults.update({
-            "msa_local_db": explicit_msa_db,
-            "msa_cache_dir": explicit_msa_cache,
-        })
-    for key, value in explicit_path_defaults.items():
-        if params.get(key) in (None, ""):
-            cmd.extend([f"--{key}", str(value)])
-            native_parameters[key] = str(value)
 
+def _compile_conformational_mapping_invocation(
+    *,
+    model_id: str,
+    mode: str,
+    params: Dict[str, Any],
+    output_dir: str,
+    job_id: Optional[str],
+    native_parameters: Dict[str, Any],
+    plan_input,
+    finish_command,
+    _preview_only: bool,
+):
+    """Compile Nextflow invocation for Conformational Mapping jobs."""
+    if str(mode or "").strip() != "map":
+        raise ValueError("conformational_mapping supports only mode=map")
+    from services.conformational_mapping.request_builder import canonical_msa_params
+    cm_request = _native_plan_metadata_settings(model_id, params).get('cm_request')
+    if not cm_request:
+        raise ValueError("cm_request_path is required")
+    msa_params = canonical_msa_params(cm_request)
+    unknown = sorted(set(params) - {
+        "cm_request_path", "gpu_id", "resume_work_dir", "run_frustrampnn",
+        *msa_params,
+    })
+    if unknown:
+        raise ValueError(
+            "canonical conformational-mapping launch parameters fail closed: "
+            + ", ".join(unknown)
+        )
+    for key, value in msa_params.items():
+        if key in params and params[key] != value:
+            raise ValueError("CM hosted MSA launch conflicts with immutable feature_policy: " + key)
+    params.update(msa_params)
+    native_parameters.update(msa_params)
+    request_path = str(params.get("cm_request_path") or "").strip()
+    if not request_path:
+        raise ValueError("cm_request_path is required")
+    if params.get("run_frustrampnn") is not True:
+        raise ValueError("conformational_mapping requires canonical FrustraMPNN")
+    canonical_work_dir = Path(get_work_dir()).resolve()
+    resume_work_dir = params.get("resume_work_dir")
+    if resume_work_dir not in (None, ""):
+        requested_resume_work_dir = Path(str(resume_work_dir)).expanduser().resolve()
+        if requested_resume_work_dir != canonical_work_dir:
+            raise ValueError(
+                "conformational_mapping resume_work_dir must equal the authoritative work directory"
+            )
+    gpu_id = params.get("gpu_id")
+    if _preview_only and gpu_id is None:
+        normalized_gpu_id = None
+    elif isinstance(gpu_id, int) and not isinstance(gpu_id, bool):
+        normalized_gpu_id = gpu_id
+    elif isinstance(gpu_id, str) and gpu_id.isascii() and gpu_id.isdecimal():
+        normalized_gpu_id = int(gpu_id)
+    else:
+        raise ValueError("conformational_mapping gpu_id must be a non-negative integer")
+    if normalized_gpu_id is not None and normalized_gpu_id < 0:
+        raise ValueError("conformational_mapping gpu_id must be a non-negative integer")
+    workflow_entrypoint = resolve_nextflow_entrypoint(
+        effective_profile="conformational_mapping",
+        model_id="conformational_mapping",
+        mode="map",
+        params=params,
+    )
+    command = [
+        resolve_nextflow_executable(),
+        "run",
+        workflow_entrypoint,
+        "-profile",
+        "conformational_mapping,workstation_ryzen7960x",
+        "-w",
+        str(canonical_work_dir),
+    ]
+    if resume_work_dir not in (None, ""):
+        command.append("-resume")
+    command.extend([
+        "--out_dir",
+        str(output_dir),
+    ])
+    if job_id:
+        command.extend(["--job_id", str(job_id)])
+    command.extend(["--cm_request_path", request_path])
+    for key, value in msa_params.items():
+        command.extend(['--' + key, str(value).lower() if isinstance(value, bool) else str(value)])
+    command.extend(["--run_frustrampnn", "true"])
+    native_parameters.update(out_dir=str(output_dir), cm_request_path=request_path,
+        run_frustrampnn=True)
+    if not _preview_only:
+        command.extend(["--gpu_id", str(normalized_gpu_id),
+            "--frustrampnn_physical_gpu_id", str(normalized_gpu_id)])
+        native_parameters.update(gpu_id=normalized_gpu_id,
+            frustrampnn_physical_gpu_id=normalized_gpu_id)
+    if cm_request.get('backend') == 'protenix_v2_ensemble':
+        weights = Path(os.environ.get('BMS_PROTENIX_WEIGHTS') or get_weights_root() / 'protenix')
+        # Pin an installed generation, not a mutable activation alias beneath
+        # the preflight and native consumer. Missing runtime stays with the
+        # existing acquisition/preflight owner, not a new compiler gate.
+        if weights.is_dir():
+            native_parameters['protenix_weights'] = str(weights.resolve(strict=True))
+            command.extend(['--protenix_weights', native_parameters['protenix_weights']])
+    envelope = cm_portable_bindings(params)
+    if envelope is not None:
+        binding_path = Path(output_dir) / '.cm-portable-input-bindings.json'
+        plan_input(binding_path, json.dumps(envelope, sort_keys=True, separators=(',', ':')).encode())
+        selected_checkpoint = envelope['bindings'][0]['path']
+        native_parameters.update(cm_portable_input_bindings=str(binding_path),
+                                 cn_checkpoint_path=selected_checkpoint)
+        command.extend(['--cm_portable_input_bindings', str(binding_path),
+                        '--cn_checkpoint_path', selected_checkpoint])
+    if job_id:
+        native_parameters['job_id'] = str(job_id)
+    return finish_command(command, entrypoint=workflow_entrypoint)
+
+
+def _compile_native_model_overrides(
+    *,
+    model_id: str,
+    mode: str,
+    params: Dict[str, Any],
+    output_dir: str,
+    cmd: List[str],
+    native_parameters: Dict[str, Any],
+    plan_input,
+    finish_command,
+    bind_fampnn_declaration,
+    explicit_container_dir: Optional[str],
+    explicit_weights_root: Optional[str],
+    explicit_path_defaults: Dict[str, Any],
+    is_generic_sequence_command: bool,
+    definition: Any,
+    _preview_only: bool,
+):
+    """Compile native-transport model overrides; returns invocation if handled, else None."""
     if model_id == 'protonpottsmpnn' and mode == 'redesign':
         from services.protonpottsmpnn_design import science_params, prepare_design_request, read_prepared_request, execution_device
         science = science_params(mode, params)
@@ -6387,47 +5540,1237 @@ def compile_nextflow_invocation(
             cmd.extend(['--' + key, str(value).lower() if isinstance(value, bool) else str(value)])
             native_parameters[key] = value
         return finish_command(cmd)
+    return None
+
+
+def _apply_model_specific_nextflow_params(
+    *,
+    model_id: str,
+    mode: str,
+    params: Dict[str, Any],
+    output_dir: str,
+    complex_components,
+    sequence_batch_json_path,
+    task_chemistry: Dict[str, Any],
+    explicit_container_dir: Optional[str],
+    generated_inputs,
+    plan_input,
+):
+    """Apply model-specific parameter normalization and generated input wiring."""
+    if model_id in {'boltzgen', 'boltzgen_child'} or (model_id == 'antibody_denovo' and mode == 'nanobody_binder'):
+        params.setdefault('diffusion_method', 'boltzgen')
+        if model_id == 'antibody_denovo':
+            from services.boltzgen_request_compatibility import compile_boltzgen_settings
+            params = compile_boltzgen_settings(params)
+        # For BoltzGen: Apply all BoltzGen-specific parameter mappings
+        # These were previously in global param_mapping and broke other workflows!
+        if 'boltzgen_binding_site_residues' not in params:
+            site_alias = (
+                params.get('binding_site_residues')
+                or params.get('epitope_residues')
+                or params.get('selected_residues')
+            )
+            if site_alias:
+                params['boltzgen_binding_site_residues'] = site_alias
+        boltzgen_mappings = {
+            # Schema-native keys
+            'target_pdb': 'boltzgen_target_pdb_path',
+            'input_pdb': 'boltzgen_input_pdb',
+            'ligand_pdb': 'boltzgen_ligand_pdb',
+            'ligand_smiles': 'boltzgen_ligand_smiles',
+            'ligand_description': 'boltzgen_ligand_smiles',
+            'protein_sequence': 'boltzgen_protein_sequence',
+            'dna_template_seq': 'boltzgen_dna_template_seq',
+            'dna_primer_seq': 'boltzgen_dna_primer_seq',
+            'dna_structure': 'boltzgen_dna_structure',
+            'scaffold_length': 'boltzgen_scaffold_length',
+            'num_designs': 'boltzgen_num_designs',
+            'batch_size': 'boltzgen_batch_size',
+            'ntp_type': 'boltzgen_ntp_type',
+            'binding_site_residues': 'boltzgen_binding_site_residues',
+            'catalytic_site': 'boltzgen_catalytic_site',
+            # Filtering and protocol aliases
+            'budget': 'boltzgen_budget',
+            'alpha': 'boltzgen_alpha',
+            'max_rmsd': 'boltzgen_max_rmsd',
+            'min_plddt': 'boltzgen_min_plddt',
+            'secondary_structure': 'boltzgen_secondary_structure',
+            'protocol': 'boltzgen_protocol',
+        }
+        for src_key, dest_key in boltzgen_mappings.items():
+            if src_key in params:
+                params[dest_key] = params.pop(src_key)
+    elif model_id == 'antibody_denovo' and mode == 'generator_backbone_refine':
+        if not params.get('rfd_mode'):
+            params['rfd_mode'] = 'ppiflow_generator'
+        params.setdefault('stage_family', 'ppiflow')
+        params.setdefault('stage_mode', 'generator_backbone_refine')
+    elif model_id == 'protein_modification_experimental' and mode == 'region_redesign':
+        # Controller-owned source custody is retained on the Job, not passed as
+        # scientific CLI arguments or exposed to the native loop processes.
+        for custody_key in ('resequence_sources', 'resequence_preparation'):
+            params.pop(custody_key, None)
+        protein_local_mappings = {
+            'input_structure': 'plr_input_pdb',
+            'input_pdb': 'plr_input_pdb',
+            'input_cif': 'plr_input_pdb',
+            'model_number': 'plr_model_number',
+            'design_chains': 'plr_design_chains',
+            'context_chains': 'plr_context_chains',
+            'region_mode': 'plr_region_mode',
+            'redesign_ranges': 'plr_redesign_ranges',
+            'sequence_redesign_ranges': 'plr_sequence_redesign_ranges',
+            'interface_cutoff': 'plr_interface_cutoff',
+            'region_padding': 'plr_region_padding',
+            'num_designs': 'plr_num_designs',
+            'seq_method': 'plr_seq_method',
+            'fix_fixed_sidechains': 'plr_fix_fixed_sidechains',
+            'structure_validators': 'plr_structure_validators',
+            'redesign_mode': 'plr_redesign_mode',
+            'select_fixed_atoms': 'plr_select_fixed_atoms',
+            'contig': 'plr_contig',
+            'select_unfixed_sequence': 'plr_select_unfixed_sequence',
+            'partial_t': 'plr_partial_t',
+            'ligand': 'plr_ligand',
+            'select_buried': 'plr_select_buried',
+            'select_exposed': 'plr_select_exposed',
+            'select_partially_buried': 'plr_select_partially_buried',
+            'select_hbond_donor': 'plr_select_hbond_donor',
+            'select_hbond_acceptor': 'plr_select_hbond_acceptor',
+            'select_hotspots': 'plr_select_hotspots',
+            'ori_token': 'plr_ori_token',
+            'unindex': 'plr_unindex',
+            'length': 'plr_length',
+            'seed': 'plr_seed',
+            'dump_trajectories': 'plr_dump_trajectories',
+            'write_full_json': 'plr_write_full_json',
+            'evaluation_states': 'plr_evaluation_states',
+            'profile_id': 'plr_profile_id',
+            'interactive_gating': 'interactive_gating',
+            'interactive_gate_stage': 'interactive_gate_stage',
+            'interactive_gate_continue': 'interactive_gate_continue',
+            'backbone_input_pdbs': 'plr_backbone_input_pdbs',
+            'sequence_input_pdbs': 'plr_sequence_input_pdbs',
+            'validation_input_pdbs': 'plr_validation_input_pdbs',
+            'region_manifest': 'plr_region_manifest',
+            'fixed_positions': 'plr_fixed_positions',
+            'designer_template': 'plr_designer_template',
+            'designable_positions': 'plr_designable_positions',
+            'final_candidate_dir': 'plr_final_candidate_dir',
+        }
+        for src_key, dest_key in protein_local_mappings.items():
+            if src_key == dest_key:
+                continue
+            if src_key in params:
+                if dest_key not in params:
+                    params[dest_key] = params[src_key]
+                params.pop(src_key, None)
+
+        if params.get('plr_structure_validators'):
+            params['plr_validator_suite_active'] = True
+            raw_validators = params['plr_structure_validators']
+            validator_tokens = raw_validators if isinstance(raw_validators, list) else str(raw_validators).split(',')
+            selected_validators = {
+                str(token).strip().lower()
+                for token in validator_tokens
+                if str(token).strip()
+            }
+            if 'protenix_v2' in selected_validators and not params.get('protenix_msa_backend'):
+                requested_msa_provider = str(params.get('msa_provider', '')).strip().lower()
+                if requested_msa_provider in {'local', 'colabfold_api'}:
+                    params['protenix_msa_backend'] = requested_msa_provider
+
+        if 'plr_num_designs' in params and 'rfd_num_designs' not in params:
+            params['rfd_num_designs'] = params['plr_num_designs']
+        if 'plr_seq_method' in params and 'seq_method' not in params:
+            params['seq_method'] = params['plr_seq_method']
+        if not params.get('rfd_mode'):
+            params['rfd_mode'] = 'protein_local_redesign'
+        if model_id == 'protein_modification_experimental':
+            params['modification_mode'] = 'region_redesign'
+    elif (
+        model_id == 'protein_modification_experimental'
+        and mode == 'de_novo_design'
+        and str(params.get('generator') or '').strip().lower()
+        in {'disco', 'laproteina'}
+    ):
+        from scripts.lib.protein_cad_settings import settings_projection
+        params.update(settings_projection(params))
+        params.pop('laproteina_settings', None)
+        params.pop('disco_settings', None)
+        params.pop('disco_jobs', None)
+        protein_cad_mappings = {
+            'backend': 'pcad_backend',
+            'design_task': 'pcad_task',
+            'num_designs': 'pcad_num_designs',
+            'target_lengths': 'pcad_target_lengths',
+            'laproteina_preset': 'pcad_laproteina_preset',
+            'laproteina_samples_per_length': 'pcad_laproteina_samples_per_length',
+            'laproteina_num_steps': 'pcad_laproteina_num_steps',
+            'laproteina_motif_task_name': 'pcad_laproteina_motif_task_name',
+            'laproteina_motif_pdb': 'pcad_laproteina_motif_pdb',
+            'laproteina_contig_string': 'pcad_laproteina_contig_string',
+            'laproteina_segment_order': 'pcad_laproteina_segment_order',
+            'laproteina_atom_selection_mode': 'pcad_laproteina_atom_selection_mode',
+            'laproteina_motif_min_length': 'pcad_laproteina_motif_min_length',
+            'laproteina_motif_max_length': 'pcad_laproteina_motif_max_length',
+            'laproteina_checkpoint_dir': 'pcad_laproteina_checkpoint_dir',
+            'laproteina_data_path': 'pcad_laproteina_data_path',
+            'disco_experiment': 'pcad_disco_experiment',
+            'disco_effort': 'pcad_disco_effort',
+            'disco_num_inference_seeds': 'pcad_disco_num_inference_seeds',
+            'disco_seeds': 'pcad_disco_seeds',
+            'disco_input_json_path': 'pcad_disco_input_json_path',
+            'disco_ligand_sdf': 'pcad_disco_ligand_sdf',
+            'disco_ligand_name': 'pcad_disco_ligand_name',
+            'disco_na_sequence': 'pcad_disco_na_sequence',
+            'disco_checkpoint_path': 'pcad_disco_checkpoint_path',
+            'disco_use_deepspeed_evo_attention': 'pcad_disco_use_deepspeed_evo_attention',
+            'disco_cutlass_path': 'pcad_disco_cutlass_path',
+        }
+        for src_key, dest_key in protein_cad_mappings.items():
+            if src_key == dest_key:
+                continue
+            if src_key in params:
+                if dest_key not in params:
+                    params[dest_key] = params[src_key]
+                params.pop(src_key, None)
+
+        # Managed browser aliases are controller names, not task-relative files.
+        # Preserve historical absolute/path-only inputs and native FILE_ literals.
+        from paths import get_allowed_roots, resolve_allowed_path
+        disco_jobs = params.get('pcad_disco_jobs_json')
+        if params.get('pcad_backend') == 'disco' and isinstance(disco_jobs, str):
+            disco_jobs = json.loads(disco_jobs)
+        active_disco_paths = (('pcad_disco_jobs_source_path',) if disco_jobs is not None
+                              else ('pcad_disco_input_json_path',) if params.get('pcad_disco_input_json_path')
+                              else ('pcad_disco_ligand_sdf',) if params.get('pcad_task') == 'ligand_conditioned'
+                              else ())
+        for key in active_disco_paths if params.get('pcad_backend') == 'disco' else ():
+            value = params.get(key)
+            if isinstance(value, str) and value.lstrip('/').split('/')[0] in get_allowed_roots():
+                params[key] = str(resolve_allowed_path(value))
+
+        if params.get('pcad_backend') == 'laproteina':
+            from paths import default_weight_location
+            default = default_weight_location('laproteina', params.get('weights_root'))
+            if default != Path(str(params.get('weights_root') or get_weights_root())) / 'laproteina':
+                for key in ('pcad_laproteina_checkpoint_dir', 'pcad_laproteina_data_path'):
+                    params.setdefault(key, str(default))
+
+        if 'pcad_num_designs' in params and 'rfd_num_designs' not in params:
+            params['rfd_num_designs'] = params['pcad_num_designs']
+        if not params.get('rfd_mode'):
+            params['rfd_mode'] = 'protein_cad_experimental'
+        if model_id == 'protein_modification_experimental':
+            params['modification_mode'] = 'de_novo_design'
+    elif model_id == 'boltz_cp_experimental':
+        boltz_cp_mappings = {
+            'input_path': 'bcp_input_path',
+            'gpu_ids': 'bcp_gpu_ids',
+            'size_cp': 'bcp_size_cp',
+            'cp_topology': 'bcp_cp_topology',
+            'input_format': 'bcp_input_format',
+            'output_format': 'bcp_output_format',
+            'write_full_pae': 'bcp_write_full_pae',
+            'recycling_steps': 'bcp_recycling_steps',
+            'sampling_steps': 'bcp_sampling_steps',
+            'diffusion_samples': 'bcp_diffusion_samples',
+            'seed': 'bcp_seed',
+            'repo_path': 'bcp_repo_path',
+        }
+        for src_key, dest_key in boltz_cp_mappings.items():
+            if src_key == dest_key:
+                continue
+            if src_key in params:
+                if src_key == 'cp_topology' or dest_key not in params:
+                    params[dest_key] = params[src_key]
+                params.pop(src_key, None)
+
+        if 'bcp_recycling_steps' not in params and params.get('boltz_recycling_steps') not in (None, ''):
+            params['bcp_recycling_steps'] = params['boltz_recycling_steps']
+        if 'bcp_sampling_steps' not in params and params.get('boltz_sampling_steps') not in (None, ''):
+            params['bcp_sampling_steps'] = params['boltz_sampling_steps']
+        if 'bcp_diffusion_samples' not in params:
+            if params.get('boltz_num_samples') not in (None, ''):
+                params['bcp_diffusion_samples'] = params['boltz_num_samples']
+            elif params.get('boltz_diffusion_samples') not in (None, ''):
+                params['bcp_diffusion_samples'] = params['boltz_diffusion_samples']
+
+        params.setdefault('bcp_cp_topology', '2d')
+        derived_gpu_ids, derived_size_cp = _derive_boltz_cp_gpu_launch_settings(
+            pinned_gpus=params.get('pinned_gpus'),
+            requested_size_cp=params.get('bcp_size_cp'),
+            fallback_gpu_ids=params.get('bcp_gpu_ids'),
+            scheduler_gpu_id=params.get('gpu_id'),
+            cp_topology=params['bcp_cp_topology'],
+        )
+        if derived_gpu_ids:
+            params['bcp_gpu_ids'] = derived_gpu_ids
+        params['bcp_size_cp'] = derived_size_cp
+
+        params.setdefault('bcp_input_format', 'config_files')
+        if params['bcp_input_format'] == 'config_files' and params.get('bcp_input_path'):
+            from services.model_msa_handoff import fold_cp_config_proteins
+            fold_cp_config_proteins(Path(params['bcp_input_path']))
+        params.setdefault('bcp_output_format', 'mmcif')
+        params.setdefault('bcp_write_full_pae', False)
+        for retired_key in tuple(params):
+            if retired_key in {
+                'backend',
+                'shard_plan_id',
+                'confidence_prediction',
+                'max_msa_seqs',
+                'max_parallel_samples',
+                'precision',
+                'triattn_backend',
+                'context_store_mode',
+                'context_store_root',
+                'context_query_tile_tokens',
+                'context_store_logical_size_cp',
+                'context_store_pair_tile_tokens',
+                'context_store_key_tile_tokens',
+                'context_store_projection_cache_byte_budget',
+                'projection_cache_byte_budget',
+            } or retired_key.startswith('bcp_context_') or retired_key in {
+                'bcp_backend',
+                'bcp_shard_plan_id',
+                'bcp_confidence_prediction',
+                'bcp_max_msa_seqs',
+                'bcp_max_parallel_samples',
+                'bcp_precision',
+                'bcp_triattn_backend',
+            }:
+                params.pop(retired_key, None)
+        from services.remote_execution.images import resolve_image
+        params['bcp_container_path'] = str(resolve_image(
+            DEFAULT_BOLTZ_CP_COMPAT_CONTAINER, Path(explicit_container_dir), params,
+        ))
+
+        if sequence_batch_json_path:
+            if params.get('bcp_input_path') or params['bcp_input_format'] != 'config_files':
+                raise ValueError('Named Fold-CP variants require generated config_files inputs')
+            # Use the batch writer's actual replacement and invalidation decisions,
+            # including during side-effect-free preview (nothing is on disk yet).
+            planned = {Path(output_dir) / item.relative_path: item.payload for item in generated_inputs}
+            batch_root = Path(output_dir) / 'boltz_cp_variants'
+            for row in json.loads(planned[sequence_batch_json_path]):
+                components = (json.loads(planned[Path(row['complex_json'])])['components']
+                              if row.get('complex_json') else None)
+                variant = {**params, 'sequence': row['sequence']}
+                if row['sequence'] != _normalize_boltz_cp_sequence(params.get('sequence') or params.get('sequence_input')):
+                    variant.pop('msa_path', None)
+                _write_boltz_cp_input_yaml(output_dir=str(batch_root), params=variant,
+                    complex_components=components, write_input=plan_input, filename=row['name'] + '.yaml')
+            params['bcp_input_path'] = str(batch_root)
+            complex_components = None
+            for key in ('sequence', 'sequence_input', 'primary_chain_id', 'target_chains', 'binder_chains'):
+                params.pop(key, None)
+        elif not params.get('bcp_input_path'):
+            staged_bcp_input = _write_boltz_cp_input_yaml(
+                output_dir=output_dir,
+                params=params,
+                complex_components=complex_components,
+                write_input=plan_input,
+            )
+            if staged_bcp_input is not None:
+                params['bcp_input_path'] = str(staged_bcp_input)
+                complex_components = None
+                params.pop('sequence', None)
+                params.pop('sequence_input', None)
+                params.pop('primary_chain_id', None)
+                params.pop('target_chains', None)
+                params.pop('binder_chains', None)
+
+        if not params.get('rfd_mode'):
+            params['rfd_mode'] = 'boltz_cp_experimental'
+    elif model_id == 'esmfold2' and mode == 'blind_pose':
+        from types import SimpleNamespace
+        from services.binder_blind_pose_selected import KEY, _verify_request_snapshots, BlindPoseError
+        binding = params.get(KEY)
+        if not isinstance(binding, dict):
+            raise ValueError('Selected blind pose requires its persisted request binding')
+        try:
+            _verify_request_snapshots(SimpleNamespace(params=params), binding)
+        except (BlindPoseError, KeyError, OSError) as exc:
+            raise ValueError('Selected blind pose request changed') from exc
+        # The leaf consumes only sealed staged inputs and explicitly typed sampling
+        # controls. Never compile these as a generic structure-prediction launch.
+        allowed = ('blind_pose_selection_manifest', 'blind_pose_candidate_pdbs', 'target_pdb',
+                   'esmfold2_validation_variant', 'esmf_model_id_or_path',
+                   'esmfold2_validation_num_loops', 'esmfold2_validation_num_sampling_steps',
+                   'esmfold2_validation_num_diffusion_samples', 'esmf_seed')
+        missing = [key for key in allowed[:-1] if key not in params]
+        if missing:
+            raise ValueError('Selected blind pose missing ' + ', '.join(missing))
+        params = {key: params[key] for key in allowed if key in params}
+    elif model_id == 'esmfold2' and mode != 'blind_pose':
+        if 'core_protein_scientific_contract' in params:
+            # Validate typed values before stringifying them into Nextflow flags.
+            # This import is route-free and never imports the scientific runtime.
+            import importlib.util
+            runner_path = Path(__file__).resolve().parents[3] / 'scripts' / 'run_esmfold2_inference.py'
+            runner_spec = importlib.util.spec_from_file_location('bms_esmfold2_parameter_compiler', runner_path)
+            runner_module = importlib.util.module_from_spec(runner_spec)
+            runner_spec.loader.exec_module(runner_module)
+            requested = dict(params)
+            requested.update(task_chemistry)
+            requested.pop('esmf_requested_settings_json', None)
+            if complex_components:
+                if requested.get('msa_path') or requested.get('esmf_msa_path'):
+                    raise ValueError('conflicting primary MSA and component-owned launch; specify each component MSA explicitly')
+                requested['complex_components'] = complex_components
+            paths = {}
+            for key in ('msa_path', 'esmf_msa_path', 'pdb_sequence_path', 'esmf_pdb_sequence_path'):
+                if requested.get(key):
+                    paths[requested[key]] = requested[key]
+            components_for_validation = requested.get('complex_components', [])
+            raw_components = requested.get('complex_components_json') or requested.get('esmf_complex_components_json')
+            if raw_components:
+                components_for_validation = json.loads(raw_components)
+            if isinstance(components_for_validation, dict):
+                components_for_validation = components_for_validation.get('components', components_for_validation.get('sequences', []))
+            for component in components_for_validation:
+                if isinstance(component, dict) and component.get('msa_path'):
+                    paths[component['msa_path']] = component['msa_path']
+            runner_module.compile_workflow_request(requested, paths)
+            # Request origin is installed only from the separately supplied Job provenance.
+        esmfold2_quality_presets = {
+            'smoke': {'num_loops': 1, 'num_sampling_steps': 25, 'num_diffusion_samples': 1},
+            'standard': {'num_loops': 3, 'num_sampling_steps': 50, 'num_diffusion_samples': 1},
+            'thorough': {'num_loops': 5, 'num_sampling_steps': 100, 'num_diffusion_samples': 2},
+        }
+        quality_preset = str(params.pop('quality_preset', '') or '').strip().lower()
+        if quality_preset in esmfold2_quality_presets:
+            for preset_key, preset_value in esmfold2_quality_presets[quality_preset].items():
+                params.setdefault(preset_key, preset_value)
+        if not params.get('pdb_chain_ids') and params.get('target_chain'):
+            # Generic StructureInput writes target_chain; ESMFold2's PDB source
+            # expects pdb_chain_ids.
+            params['pdb_chain_ids'] = params.get('target_chain')
+        params.pop('target_chain', None)
+        esmfold2_mappings = {
+            'sequence': 'esmf_sequence',
+            'sequence_name': 'esmf_sequence_name',
+            'chain_id': 'esmf_chain_id',
+            'pdb_sequence_path': 'esmf_pdb_sequence_path',
+            'pdb_chain_ids': 'esmf_pdb_chain_ids',
+            'pdb_include_dna_rna': 'esmf_pdb_include_dna_rna',
+            'msa_path': 'esmf_msa_path',
+            'msa_format': 'esmf_msa_format',
+            'msa_max_sequences': 'esmf_msa_max_sequences',
+            'msa_remove_insertions': 'esmf_msa_remove_insertions',
+            'dna_sequence': 'esmf_dna_sequence',
+            'dna_chain_id': 'esmf_dna_chain_id',
+            'rna_sequence': 'esmf_rna_sequence',
+            'rna_chain_id': 'esmf_rna_chain_id',
+            'ligand_smiles': 'esmf_ligand_smiles',
+            'ligand_ccd': 'esmf_ligand_ccd',
+            'ligand_chain_id': 'esmf_ligand_chain_id',
+            'complex_components_json': 'esmf_complex_components_json',
+            'complex_components_file': 'esmf_complex_components_file',
+            'model_variant': 'esmf_model_variant',
+            'model_id_or_path': 'esmf_model_id_or_path',
+            'local_files_only': 'esmf_local_files_only',
+            'num_loops': 'esmf_num_loops',
+            'num_sampling_steps': 'esmf_num_sampling_steps',
+            'num_diffusion_samples': 'esmf_num_diffusion_samples',
+            'seed': 'esmf_seed',
+            'device': 'esmf_device',
+        }
+        ui_model_variant_present = 'model_variant' in params
+        ui_model_path_present = 'model_id_or_path' in params
+        for src_key, dest_key in esmfold2_mappings.items():
+            if src_key in params:
+                if params.get('core_protein_scientific_contract') is not None and dest_key in params:
+                    if type(params[src_key]) is not type(params[dest_key]) or params[src_key] != params[dest_key]:
+                        raise ValueError(f'conflicting ESMFold2 aliases: {src_key}/{dest_key}')
+                # Visible UI keys must win over stale prefixed defaults that may still
+                # exist on old templates or cloned launch payloads.
+                params[dest_key] = params[src_key]
+                params.pop(src_key, None)
+
+        # The active structure_prediction.nf wrapper consumes these canonical
+        # values while ESMFold2Predict consumes the prefixed runtime values.
+        if params.get('esmf_sequence'):
+            params['sequence_input'] = params['esmf_sequence']
+        if params.get('esmf_sequence_name'):
+            params['sequence_name'] = params['esmf_sequence_name']
+
+        variant = str(params.get('esmf_model_variant') or 'fast').strip().lower()
+        if variant not in {'fast', 'full'}:
+            variant = 'fast'
+        params['esmf_model_variant'] = variant
+        default_model_id = 'biohub/ESMFold2' if variant == 'full' else 'biohub/ESMFold2-Fast'
+        current_model_id = str(params.get('esmf_model_id_or_path') or '').strip()
+        if (
+            not current_model_id
+            or (
+                ui_model_variant_present
+                and not ui_model_path_present
+                and current_model_id in {'biohub/ESMFold2-Fast', 'biohub/ESMFold2'}
+                and current_model_id != default_model_id
+            )
+        ):
+            params['esmf_model_id_or_path'] = default_model_id
+        if complex_components:
+            esmfold2_complex_path = Path(output_dir) / "esmfold2_complex_components.json"
+            plan_input(esmfold2_complex_path,
+                json.dumps({"components": complex_components, **task_chemistry}, indent=2).encode('utf-8'))
+            params['esmf_complex_components_file'] = str(esmfold2_complex_path)
+            # The canonical structure launcher includes the primary protein in complex_components.
+            # Passing both --esmf_sequence and a components file would duplicate chain IDs in the
+            # ESMFold2 runner, so component-file launches own the full input system.
+            params.pop('esmf_sequence', None)
+            params.pop('sequence', None)
+            complex_components = None
+        for stale_key in ('primary_chain_id', 'target_chains', 'binder_chains'):
+            params.pop(stale_key, None)
+        params['pred_method'] = 'esmfold2'
+        params.setdefault('esmf_local_files_only', True)
+        params.setdefault('esmf_chain_id', 'A')
+        params.setdefault('esmf_pdb_chain_ids', '')
+        params.setdefault('esmf_pdb_include_dna_rna', True)
+        params.setdefault('esmf_msa_format', 'auto')
+        params.setdefault('esmf_msa_remove_insertions', True)
+        params.setdefault('esmf_dna_chain_id', 'C')
+        params.setdefault('esmf_rna_chain_id', 'D')
+        params.setdefault('esmf_ligand_chain_id', 'L')
+        params.setdefault('esmf_num_loops', 3)
+        params.setdefault('esmf_num_sampling_steps', 50)
+        params.setdefault('esmf_num_diffusion_samples', 1)
+        params.setdefault('esmf_device', 'auto')
+        params.pop('rfd_mode', None)
+    elif model_id in {'antibody_denovo', 'template_antibody_denovo'}:
+        if is_antibody_pipeline_mode(mode) and not params.get('rfd_mode'):
+            params['rfd_mode'] = mode
+    return params, complex_components
+
+
+def _append_nextflow_cli_parameters(
+    *,
+    model_id: str,
+    mode: str,
+    params: Dict[str, Any],
+    param_mapping: Dict[str, str],
+    cmd: List[str],
+    native_parameters: Dict[str, Any],
+    bind_fampnn_declaration,
+) -> None:
+    """Append normalized parameters to the Nextflow CLI argv and native projection."""
+    from copy import deepcopy
+
+    for key, value in params.items():
+        if key in {'laproteina_evaluation_request', 'rfd4_request', 'complexa_request', 'md_source_provenance', 'md_job_spec', 'native_sources'}:
+            # Scientific objects remain typed in the native projection. The MD
+            # collector additionally consumes one JSON wire, never flattened keys.
+            native_parameters[key] = deepcopy(value)
+            if key == 'md_source_provenance' and model_id == 'molecular_dynamics' and value is not None:
+                cmd.extend(['--md_source_provenance_json',
+                    json.dumps(value, allow_nan=False, separators=(',', ':'))])
+            continue
+        if key in {'pcad_laproteina_settings_json', 'pcad_disco_settings_json', 'pcad_disco_jobs_json'}:
+            wire = value if isinstance(value, str) else json.dumps(value, allow_nan=False, separators=(',', ':'))
+            cmd.extend([f'--{key}', wire])
+            native_parameters[key] = deepcopy(value)
+            continue
+        # Physical GPU assignment is exclusively scheduler-owned.  Never pass a
+        # request-supplied component override through the generic parameter lane.
+        if key in {
+            "frustrampnn_physical_gpu_id",
+            "frustrampnn_settings_value_origin",
+        }:
+            continue
+        if value is not None:
+            # Skip empty strings - they would become valueless flags interpreted as boolean true
+            if value == '':
+                continue
+
+            # Use mapped param name if available
+            nf_key = param_mapping.get(key, key)
+
+            # Sanitize filename-sensitive parameters
+            if key in ('sequence_name', 'job_name', 'name'):
+                value = sanitize_filename(str(value))
+
+            if ((model_id, mode) == ('binder_refinement', 'refine')
+                    and key in {'cdr_positions_by_loop', 'manual_cdr_definitions'}):
+                # The selected wrapper decodes these existing native mask
+                # settings; comma-joining objects or dropping maps loses science.
+                cmd.extend([f"--{nf_key}", json.dumps(value, separators=(',', ':'))])
+                native_parameters[nf_key] = value
+            elif isinstance(value, bool):
+                cmd.extend([f"--{nf_key}", str(value).lower()])
+                native_parameters[nf_key] = value
+            elif isinstance(value, list):
+                # Convert list to comma-separated string for Nextflow
+                cmd.extend([f"--{nf_key}", ",".join(str(v) for v in value)])
+                native_parameters[nf_key] = list(value)
+            elif isinstance(value, dict):
+                if key == 'fampnn_analysis_declaration':
+                    bind_fampnn_declaration(cmd, value)
+                elif key == "frustrampnn_settings":
+                    transport_value = dict(value)
+                    protein_selection = transport_value.get("protein_selection")
+                    if (
+                        isinstance(protein_selection, dict)
+                        and "regions" not in protein_selection
+                    ):
+                        transport_value["protein_selection"] = {
+                            **protein_selection,
+                            "regions": [],
+                        }
+                    settings_value_origin = transport_value.pop(
+                        "settings_value_origin", None
+                    )
+                    if settings_value_origin not in {
+                        "bms_default",
+                        "operator_request",
+                    }:
+                        raise ValueError(
+                            "frustrampnn_settings_value_origin must be "
+                            "bms_default or operator_request"
+                        )
+                    separate_origin = params.get(
+                        "frustrampnn_settings_value_origin"
+                    )
+                    if separate_origin is not None and separate_origin != settings_value_origin:
+                        raise ValueError(
+                            "frustrampnn_settings_value_origin disagrees with durable settings"
+                        )
+                    try:
+                        serialized = canonical_json_bytes(transport_value)
+                    except ValueError as exc:
+                        raise ValueError(
+                            "frustrampnn_settings contains invalid canonical JSON: "
+                            f"{exc}"
+                        ) from exc
+                    if len(serialized) > FRUSTRAMPNN_SETTINGS_MAX_BYTES:
+                        raise ValueError(
+                            "frustrampnn_settings exceeds "
+                            f"{FRUSTRAMPNN_SETTINGS_MAX_BYTES} byte limit"
+                        )
+                    cmd.extend(
+                        [
+                            "--frustrampnn_settings_value_origin",
+                            settings_value_origin,
+                            f"--{nf_key}",
+                            serialized.decode("utf-8"),
+                        ]
+                    )
+                    native_parameters['frustrampnn_settings_value_origin'] = settings_value_origin
+                    native_parameters[nf_key] = transport_value
+                else:
+                    # Unsupported nested values are not broadened into generic
+                    # JSON transport or included in the native projection.
+                    logger.warning(f"Skipping dict parameter {key} - not supported in command line")
+            else:
+                cmd.extend([f"--{nf_key}", str(value)])
+                native_parameters[nf_key] = value
+
+
+@overload
+def compile_nextflow_invocation(
+    model_id: str, mode: str, params: Dict[str, Any], output_dir: str,
+    job_id: Optional[str] = None, *, requested_params: dict[str, Any] | None = None,
+    source_identity=None, requested_identity_json: bytes | None = None,
+    execution_context: None = None, _preview_only: Literal[True],
+) -> 'NativeInvocationPreview': ...
+
+
+@overload
+def compile_nextflow_invocation(
+    model_id: str, mode: str, params: Dict[str, Any], output_dir: str,
+    job_id: Optional[str] = None, *, requested_params: dict[str, Any] | None = None,
+    source_identity=None, requested_identity_json: bytes | None = None,
+    execution_context: NativeCompilerExecutionContext | None = None, _preview_only: Literal[False] = False,
+) -> 'NativeInvocation': ...
+
+
+def compile_nextflow_invocation(
+    model_id: str,
+    mode: str,
+    params: Dict[str, Any],
+    output_dir: str,
+    job_id: Optional[str] = None,
+    *,
+    requested_params: Optional[Dict[str, Any]] = None,
+    source_identity=None,
+    requested_identity_json: bytes | None = None,
+    execution_context: NativeCompilerExecutionContext | None = None,
+    _preview_only: bool = False,
+):
+    """The existing native compiler, returning immutable values and argv together.
+
+    This is shared by preview, local/remote launch and saved-job prewarming;
+    transport adapters must not reconstruct its settings from rendered argv.
+    """
+    from component_runtime import NativeInvocation, NativeInvocationPreview, GeneratedInput
+    from copy import deepcopy
+    if type(_preview_only) is not bool or (_preview_only and execution_context is not None):
+        raise ValueError('native preview cannot carry an execution reservation')
+    if _preview_only and any(params.get(key) not in (None, [], ())
+            for key in ('gpu_id', 'gpu_ids', 'frustrampnn_physical_gpu_id')):
+        raise ValueError('native preview cannot carry physical GPU bindings')
+    requested_snapshot = deepcopy(params if requested_params is None else requested_params)
+    params = deepcopy(params)
+    if (model_id, mode) == ('template_structure_prediction', 'structure_prediction'):
+        from services.job_requests import structure_template_target
+        model_id, mode, params = structure_template_target(params)
+    if execution_context is not None:
+        if not isinstance(execution_context, NativeCompilerExecutionContext):
+            raise ValueError('native compiler requires typed execution context')
+        if params.get('gpu_id') not in (None, execution_context.gpu_id):
+            raise ValueError('native compiler GPU conflicts with reservation')
+        if execution_context.gpu_id is not None:
+            params['gpu_id'] = execution_context.gpu_id
+        params['anarcii_execution_mode'] = execution_context.anarcii_execution_mode
+        params.pop('anarcii_gpu_id', None)
+        if execution_context.anarcii_gpu_id is not None:
+            params['anarcii_gpu_id'] = execution_context.anarcii_gpu_id
+    native_parameters: Dict[str, Any] = {}
+    generated_inputs = []
+
+    def plan_input(path: Path, payload: bytes) -> None:
+        relative = path.absolute().relative_to(Path(output_dir).absolute()).as_posix()
+        generated_inputs.append(GeneratedInput(relative, payload))
+
+    selected_generator = ((params.get('generator') or 'rfd4_proteina')
+        if model_id == 'protein_modification_experimental' and mode == 'de_novo_design' else model_id)
+    if selected_generator in {'rfd4_proteina', 'complexa'}:
+        native_mode = mode if selected_generator == model_id else 'generate'
+        if selected_generator == 'rfd4_proteina':
+            from services.rfd4_proteina import bind_for_job
+        else:
+            from services.complexa import bind_for_job
+        params, native_inputs = bind_for_job(native_mode, params, output_dir)
+        generated_inputs.extend(native_inputs)
+        request_key = 'rfd4_request' if selected_generator == 'rfd4_proteina' else 'complexa_request'
+        native_parameters[request_key] = deepcopy(params[request_key])
+
+    if model_id == 'laproteina' and mode == 'evaluate':
+        from services.laproteina_evaluation import bind_for_job, REQUEST_FIELD
+        params, native_inputs = bind_for_job(mode, params, output_dir)
+        generated_inputs.extend(native_inputs)
+        native_parameters[REQUEST_FIELD] = deepcopy(params[REQUEST_FIELD])
+
+    def bind_fampnn_declaration(command, value) -> None:
+        # The same existing producer-owned biological declaration transport is
+        # used by public and selected-parent callers; never inline large JSON.
+        declaration_bytes = json.dumps(value, allow_nan=False, sort_keys=True).encode('utf-8')
+        declaration_path = Path(output_dir) / '.fampnn-analysis-declaration.json'
+        plan_input(declaration_path, declaration_bytes)
+        declaration_sha = hashlib.sha256(declaration_bytes).hexdigest()
+        command.extend(['--fampnn_analysis_declaration_path', str(declaration_path),
+                        '--fampnn_analysis_declaration_sha256', declaration_sha])
+        native_parameters['fampnn_analysis_declaration_path'] = str(declaration_path)
+        native_parameters['fampnn_analysis_declaration_sha256'] = declaration_sha
+
+    def finish_command(command, entrypoint: Optional[str] = None):
+        from dataclasses import replace
+        from component_runtime import SelectedExecutionPlan, SourceIdentity
+        from model_registry import selected_execution_metadata
+        from paths import get_code_root
+
+        resolved_entrypoint = entrypoint if entrypoint is not None else workflow_entrypoint
+        fields: dict[str, Any] = dict(model_id=model_id, mode=mode, requested=requested_snapshot,
+                      effective=params, native_parameters=native_parameters,
+                      entrypoint=resolved_entrypoint, generated_inputs=generated_inputs)
+        if _preview_only:
+            # Do not expose partially bound argv as an executable invocation.
+            invocation = NativeInvocationPreview.capture(**fields)
+        else:
+            invocation = NativeInvocation.capture(**fields,
+                command=[os.fspath(value) if isinstance(value, os.PathLike) else value for value in command])
+        # The Job owner already captures and subsequently rechecks its source.
+        # Reuse that immutable origin; never add a third Git probe or feed the
+        # metadata-only request identity into scientific legacy flags.
+        source = source_identity or SourceIdentity.from_checkout(get_code_root())
+        if requested_identity_json is not None:
+            invocation = replace(invocation, requested_json=requested_identity_json)
+        metadata_settings = _native_plan_metadata_settings(model_id, params)
+        plan = build_selected_execution_plan(model_id=model_id, mode=mode,
+            entrypoint=resolved_entrypoint, requested=invocation.requested_json,
+            effective=invocation.effective_json, native_parameters=invocation.native_parameters_json,
+            source_identity=source, metadata_settings=metadata_settings,
+            profiles=tuple(command[command.index('-profile') + 1].split(','))
+                if '-profile' in command else ())
+        return replace(invocation, source_identity=source, execution_plan=plan)
+
+    from services.msa_policy import apply_msa_policy
+    params = apply_msa_policy(model_id, params)
+    # Controller execution metadata is not a scientific Nextflow parameter.
+    params.pop("remote_result_policy", None)
+    params.pop("execution_policy", None)
+    # Only the persisted launch owner may add this transport after compilation.
+    params.pop('protenix_prepared_msa_dir', None)
+    params.pop('protenix_prepared_msa_sha256', None)
+    params.pop('boltz_launch_authority_base64', None)
+    params.pop('boltz_launch_authority_path', None)
+    params.pop('boltz_launch_authority_sha256', None)
+    if model_id == 'boltz2':
+        params.pop('protein_science_contract_revision', None)
+    # Internal transport, never an operator parameter. The pending trusted Job
+    # provenance join must supply the original pre-registry request separately;
+    # normalized launch params cannot establish which values were requested.
+    params.pop('esmf_requested_settings_json', None)
+    if 'core_protein_scientific_contract' in params and requested_params is not None:
+        if not isinstance(requested_params, dict):
+            raise ValueError('request provenance must be an object')
+        params['esmf_requested_settings_json'] = json.dumps(requested_params, allow_nan=False, sort_keys=True)
+
+    if (
+        str(model_id or "").strip().lower() == "protein_modification_experimental"
+        and str(mode or "").strip().lower() == "region_redesign"
+    ):
+        params = normalize_plr_structure_validators(params)
+
+    if str(model_id or "").strip() == "frustrampnn":
+        return _compile_frustrampnn_invocation(
+            model_id=model_id,
+            mode=mode,
+            params=params,
+            output_dir=output_dir,
+            job_id=job_id,
+            native_parameters=native_parameters,
+            finish_command=finish_command,
+            _preview_only=_preview_only,
+        )
+
+    if str(model_id or "").strip() == "conformational_mapping":
+        return _compile_conformational_mapping_invocation(
+            model_id=model_id,
+            mode=mode,
+            params=params,
+            output_dir=output_dir,
+            job_id=job_id,
+            native_parameters=native_parameters,
+            plan_input=plan_input,
+            finish_command=finish_command,
+            _preview_only=_preview_only,
+        )
+
+    normalized_model_id = str(model_id or "").strip().lower()
+    normalized_mode = str(mode or "").strip().lower()
+    if normalized_model_id == "molecular_dynamics" and normalized_mode == "analyze":
+        if params.get("gpu_id") not in (None, "") or params.get("pinned_gpus") not in (None, "", []):
+            raise ValueError("Molecular-dynamics analysis is CPU-only and rejects GPU assignment")
+    if normalized_model_id == "bind" + "craft":
+        raise ValueError("This retired workflow has been permanently removed")
+    if normalized_model_id == "caliby_experimental" and normalized_mode not in CALIBY_NATIVE_MODES:
+        raise ValueError("Historical Caliby design mode remains retired")
+    if normalized_model_id == "protein_modification_experimental" and normalized_mode == "iterative_binder_design":
+        raise ValueError("Unsupported protein modification mode: iterative_binder_design")
+
+    is_generic_sequence_command = (model_id, mode) in PUBLIC_SEQUENCE_MODES
+    definition = None
+    if model_id in {'binder_refinement', 'caliby_binder'}:
+        from model_registry import get_registry
+        definition = get_registry().get_internal_model_definition(model_id)
+        if definition is not None:
+            # Selected wrappers must not inherit the legacy parent profile's
+            # active stages or defaults. Use their one model-owned definition.
+            for field in definition.params:
+                if field.default is not None:
+                    protein = params.get('ppiflow_task') == 'protein_binder_partial'
+                    if field.name.startswith('ppiflow_protein_') and not protein:
+                        continue
+                    if protein and (field.name in {'framework_type', 'cdr_positions_by_loop', 'manual_cdr_definitions'} or field.name.startswith(('ppiflow_region', 'ppiflow_selected', 'ppiflow_retry'))):
+                        continue
+                    params.setdefault(field.name, deepcopy(field.default))
+            if model_id == 'binder_refinement':
+                from services.ppiflow_partial import apply_partial_defaults
+                apply_partial_defaults(params)
+    if model_id in {'fampnn', 'proteinmpnn'} and not is_generic_sequence_command:
+        raise ValueError('Unsupported public sequence-design model/mode')
+    if is_generic_sequence_command:
+        from model_registry import get_registry
+        # A replay may contain the preceding materialized settings path. This
+        # is compiler-owned transport, rebound below, never operator science.
+        params.pop('sequence_design_settings_path', None)
+        definition = get_registry().get_model(model_id)
+        if definition is None or not definition.enabled:
+            raise ValueError('Public sequence-design model is unavailable')
+        for key, value in (('sequence_design_engine', model_id), ('sequence_design_mode', mode)):
+            if key in params and params[key] != value:
+                raise ValueError('Sequence-design selection conflicts with its model/mode')
+            params[key] = value
+        for field in definition.params:
+            if field.default is not None:
+                params.setdefault(field.name, deepcopy(field.default))
+        if not params.get('input_pdb'):
+            raise ValueError('Public sequence design requires input_pdb')
+
+    # DEBUG: Log all params to trace complex_components
+    logger.info(f"build_nextflow_command received params keys: {list(params.keys())}")
+    if 'complex_components' in params:
+        logger.info(f"complex_components found with {len(params['complex_components'])} items")
+    else:
+        logger.debug("complex_components not present; treating launch as sequence-only unless model-specific preprocessing adds complex inputs")
+
+    def resolve_structure_prediction_profile(pred_method: object) -> str:
+        normalized = str(pred_method or 'boltz').strip().lower()
+        if normalized == 'protenix':
+            return 'protenix'
+        if normalized == 'rf3':
+            return 'rf3'
+        if normalized == 'esmfold2':
+            return 'esmfold2'
+        return 'boltz'
+
+    structure_prediction_profile = resolve_structure_prediction_profile(params.get('pred_method'))
+
+    # Mode to profile mapping for modes that need translation
+    mode_to_profile = {
+        # structure_validation and structure_prediction use pred_method
+        'structure_validation': structure_prediction_profile,
+        'structure_prediction': structure_prediction_profile,
+        # DNA polymerase template
+        'dna_polymerase': 'fampnn_predict',
+    }
+
+    # Model + mode to profile mapping (for API-driven jobs)
+    model_mode_to_profile = {
+        ('protonpottsmpnn', 'redesign'): 'protonpottsmpnn_design',
+        **{pair: 'protein_sequence_design' for pair in PUBLIC_SEQUENCE_MODES},
+        ('boltz2', 'predict'): 'boltz',
+        ('boltz2', 'complex'): 'boltz',
+        ('rf3', 'predict'): 'rf3',
+
+        # Mutagenesis batch workflow - routes to boltz for structure prediction
+        ('mutagenesis', 'batch_predict'): 'boltz',
+        # De Novo Nanobody workflow uses Boltz-2 as its structure predictor.
+        ('antibody_denovo', ANTIBODY_DENOVO_PIPELINE): 'boltz',
+        ('antibody_denovo', ANTIBODY_REFINEMENT_PIPELINE): 'boltz',
+        ('antibody_denovo', 'default'): 'boltz',
+        ('template_antibody_denovo', ANTIBODY_DENOVO_PIPELINE): 'boltz',
+        ('template_antibody_denovo', ANTIBODY_REFINEMENT_PIPELINE): 'boltz',
+        ('template_antibody_denovo', 'default'): 'boltz',
+        # Batch antibody validation jobs.
+        ('antibody_child', 'validation_batch'): 'boltz',
+        # FAMPNN child jobs (sequence design - spawned by orchestrator)
+        ('fampnn_child', 'sequence_design'): 'fampnn_predict',
+        ('protein_modification_experimental', 'de_novo_design'): 'workstation_ryzen7960x',
+        ('protein_modification_experimental', 'region_redesign'): 'workstation_ryzen7960x',
+
+        ('boltz_cp_experimental', 'design'): 'boltz_cp_experimental',
+        ('molecular_dynamics', 'simulate'): 'molecular_dynamics_coordinator',
+        ('molecular_dynamics', 'replica'): 'molecular_dynamics',
+        ('molecular_dynamics', 'analyze'): 'molecular_dynamics_analysis',
+        **{('bindcraft2', native_mode): 'bindcraft2'
+           for native_mode in ('campaign', *BC2_NATIVE_ACTIONS)},
+        ('binder_refinement', 'refine'): 'maturation_child',
+        ('caliby_binder', 'design'): 'protein_sequence_design',
+        **{('caliby_experimental', native_mode): 'protein_sequence_design'
+           for native_mode in CALIBY_NATIVE_MODES},
+        **{('boltzgen', generation_mode): 'boltzgen'
+           for generation_mode in ('protein_binder', 'peptide_binder', 'nanobody_binder', 'antibody_binder', 'ligand_binder', 'ntp_binder', 'scaffold_around_ligand', 'backbone_docking')},
+        **{('ppiflow', generation_mode): 'workstation_ryzen7960x'
+           for generation_mode in ('protein_binder', 'antibody_binder', 'nanobody_binder')},
+        ('ligandmpnn', 'interface_context'): 'ligandmpnn_interface_context',
+        ('esmfold2', 'blind_pose'): 'esmfold2',
+        ('esmfold2', 'predict'): 'esmfold2',
+        ('esmfold2', 'complex'): 'esmfold2',
+        # Nanopore/ONT product workflows: live device control is outside Nextflow;
+        # these modes analyze existing POD5/FAST5/FASTQ/BAM outputs.
+        ('nanopore', 'basecall_dna'): 'ont_basecall_dna',
+        ('nanopore', 'basecall_rna'): 'ont_basecall_rna',
+        ('nanopore', 'plasmid_qc'): 'ont_plasmid_qc',
+        ('nanopore', 'construct_screening'): 'ont_construct_screening',
+        ('nanopore', 'methylation_analysis'): 'ont_methylation_analysis',
+        ('nanopore', 'fastq_qc'): 'ont_fastq_qc',
+        ('nanopore', 'wf_clone_validation'): 'wf_clone_validation',
+        ('nanopore', 'clone_validation'): 'wf_clone_validation',
+        # Protenix structure prediction
+        ('protenix', 'predict'): 'protenix',
+        ('protenix', 'complex'): 'protenix',
+        # Existing native generators, admitted through the antibody parent.
+        ('antibody_denovo', 'nanobody_binder'): 'boltzgen',
+        ('antibody_denovo', 'generator_backbone_refine'): 'boltz',
+    }
+
+    def resolve_antibody_validation_profile(default_profile: str) -> str:
+        antibody_modes = {
+            ('antibody_denovo', ANTIBODY_DENOVO_PIPELINE),
+            ('antibody_denovo', ANTIBODY_REFINEMENT_PIPELINE),
+            ('antibody_denovo', 'default'),
+            ('template_antibody_denovo', ANTIBODY_DENOVO_PIPELINE),
+            ('template_antibody_denovo', ANTIBODY_REFINEMENT_PIPELINE),
+            ('template_antibody_denovo', 'default'),
+            ('antibody_child', 'validation_batch'),
+        }
+        if (model_id, mode) not in antibody_modes:
+            return default_profile
+
+        validator = str(
+            params.get('structure_validator')
+            or params.get('validation_predictor')
+            or params.get('pred_method')
+            or 'boltz2'
+        ).strip().lower()
+        if validator == 'boltz':
+            validator = 'boltz2'
+        if validator == 'protenix':
+            return 'protenix'
+        if validator == 'esmfold2':
+            return 'esmfold2'
+        return 'boltz'
+    
+    # Determine profile based on model and mode
+    if (model_id, mode) in model_mode_to_profile:
+        effective_profile = model_mode_to_profile[(model_id, mode)]
+    elif mode in mode_to_profile:
+        effective_profile = mode_to_profile[mode]
+    else:
+        effective_profile = mode
+
+    if (
+        model_id == 'protein_modification_experimental'
+        and mode == 'de_novo_design'
+        and str(params.get('generator') or 'rfd4_proteina').strip().lower()
+        in {'disco', 'laproteina'}
+    ):
+        effective_profile = 'workstation_ryzen7960x'
+
+    selected_generator = ((params.get('generator') or 'rfd4_proteina')
+        if model_id == 'protein_modification_experimental' and mode == 'de_novo_design' else model_id)
+    if selected_generator in {'rfd4_proteina', 'complexa'}:
+        effective_profile = 'workstation_ryzen7960x'
+        from paths import default_weight_location
+        if selected_generator == 'rfd4_proteina':
+            params.setdefault('rfd4_proteina_bundle', str(default_weight_location('rfd4-proteina', params.get('weights_root'))))
+        else:
+            params.setdefault('complexa_weights_dir', str(default_weight_location('complexa', params.get('weights_root'))))
+
+    effective_profile = resolve_antibody_validation_profile(effective_profile)
+
+    uses_protenix = (
+        model_id == 'protenix'
+        or effective_profile == 'protenix'
+        or str(params.get('pred_method') or '').strip().lower() in {'protenix', 'boltz_protenix'}
+        or str(params.get('structure_validator') or '').strip().lower() == 'protenix'
+        or str(params.get('predictor') or '').strip().lower() == 'protenix'
+    )
+    if uses_protenix:
+        selected_protenix_model = str(params.get('protenix_model_weights') or 'protenix-v2').strip()
+        if selected_protenix_model != 'protenix-v2':
+            raise ValueError(
+                'Protenix is pinned to V2 weights; protenix_model_weights must be protenix-v2'
+            )
+        params['protenix_model_weights'] = 'protenix-v2'
+        if model_id in {'boltz2', 'protenix'} and mode in {'predict', 'complex'}:
+            params.setdefault('pred_method', 'protenix')
+        elif params.get('pred_method') != 'boltz_protenix':
+            params['pred_method'] = 'protenix'
+
+    if model_id == 'nanopore' or str(effective_profile).startswith('ont_') or effective_profile == 'nanopore_methylation':
+        effective_profile = resolve_ont_workflow_alias(effective_profile)
+        params = normalize_ont_launch_params(effective_profile, params)
+        params['workflow_id'] = effective_profile
+        # Server-generated from the selected publication/owned POD5 version.
+        params.pop('dorado_input_binding_json', None)
+        if (params.get('pod5_dir') and
+                (params.get('ont_input_mode') or params.get('input_mode') or 'pod5') == 'pod5'):
+            from services.ont_submission_trust import dorado_preflight_parameters
+            params.update(dorado_preflight_parameters(params))
+        if (effective_profile == 'wf_clone_validation' or
+                (effective_profile == 'ont_construct_screening' and params.get('run_assembly') is True)):
+            from scripts.validate_wf_clone_runtime import resolve_nextflow_home
+            # Carry the installed engine selection into the plan and argv. The
+            # task must not invent a different cache after inventory selected it.
+            params['wf_clone_nxf_home'] = str(resolve_nextflow_home(params.get('wf_clone_nxf_home')))
+    is_fastq_only_ont_command = (
+        effective_profile == 'ont_fastq_qc'
+        and str(params.get('ont_input_mode') or params.get('input_mode') or '').strip() == 'fastq'
+    )
+
+    if model_id == 'molecular_dynamics' and mode == 'simulate':
+        from paths import get_md_preparation_runtime_lock
+        from scripts.bms_md.chemistry.prepare import preparation_owner
+        cfg = _native_plan_metadata_settings(model_id, params)['md_config']
+        owner = preparation_owner(cfg)
+        params['md_preparation_owner'] = owner or 'prepared'
+        if owner == 'amber':
+            params['md_preparation_runtime_lock'] = str(get_md_preparation_runtime_lock())
+
+    if model_id == 'molecular_dynamics' and params.get('md_job_config'):
+        params = dict(params)
+        params.setdefault(
+            'md_input_root',
+            str(Path(str(params['md_job_config'])).expanduser().resolve().parent),
+        )
+        if mode == 'simulate' and params.get('gpu_id') is not None:
+            # Bind execution, not the saved requested science. The preparation
+            # task passes this physical identity into shared replica expansion;
+            # each engine's existing singleton namespace still runs logical 0.
+            bound = _native_plan_metadata_settings(model_id, params)['md_config']
+            bound['execution'] = {**bound.get('execution', {}),
+                                  'gpu_id': str(params['gpu_id'])}
+            execution_path = Path(output_dir) / 'inputs' / 'md_execution_config.json'
+            plan_input(execution_path, (json.dumps(bound, sort_keys=True) + '\n').encode('utf-8'))
+            params['md_job_config'] = str(execution_path)
+            # Metadata consumes the compiler-owned bytes before materialization,
+            # including fresh production continuation collector generations.
+            params['md_config'] = bound
+    
+    # Handle GPU priority forcing
+    gpu_priority = params.get('gpu_priority', 'auto')
+    
+    profile = (effective_profile if effective_profile == 'workstation_ryzen7960x'
+               else f"{effective_profile},workstation_ryzen7960x")
+
+    if model_id == 'molecular_dynamics':
+        profile = {
+            "simulate": "molecular_dynamics_coordinator,workstation_ryzen7960x",
+            "analyze": "molecular_dynamics_analysis,workstation_ryzen7960x",
+        }.get(mode, "molecular_dynamics_experimental,workstation_ryzen7960x")
+    
+
+    workflow_entrypoint = resolve_nextflow_entrypoint(
+        effective_profile=effective_profile,
+        model_id=model_id,
+        mode=mode,
+        params=params,
+    )
+
+    explicit_data_root = params.get("data_root")
+    if not explicit_data_root:
+        env_data_root = os.getenv("BMS_DATA")
+        if env_data_root:
+            explicit_data_root = env_data_root
+        else:
+            out_path = Path(output_dir).expanduser()
+            for candidate in [out_path] + list(out_path.parents):
+                if candidate.name == "bms_results":
+                    explicit_data_root = str(candidate.parent)
+                    break
+    if not explicit_data_root:
+        explicit_data_root = str(get_data_root())
+
+    explicit_code_root = params.get("code_root") or os.getenv("BMS_HOME") or str(get_code_root())
+
+    explicit_weights_root = params.get("weights_root") or os.getenv("BMS_WEIGHTS") or str(get_weights_root())
+    explicit_msa_db = None if is_fastq_only_ont_command else (params.get("msa_local_db") or os.getenv("BMS_COLABFOLD_DB") or str(get_colabfold_db()))
+    explicit_msa_cache = None if is_fastq_only_ont_command else (params.get("msa_cache_dir") or os.getenv("BMS_MSA_CACHE") or str(get_msa_cache_dir()))
+    explicit_work_dir = params.get("work_dir") or os.getenv("BMS_WORK") or str(get_work_dir())
+    explicit_container_dir = (
+        params.get("container_dir")
+        or os.getenv("BMS_CONTAINER_DIR")
+        or str(Path(explicit_data_root) / "apptainer")
+    )
+    explicit_rfd_models = params.get("rfd_models") or os.getenv("BMS_RFD_MODELS") or str(get_rfd_models_dir())
+    explicit_boltz_models = params.get("boltz_models") or os.getenv("BMS_BOLTZ_MODELS") or str(Path(explicit_weights_root) / "boltz")
+    explicit_alphafold_params = params.get("alphafold_params") or str(Path(explicit_weights_root) / "alphafold" / "params")
+
+    
+    # Base command
+    # Base command logic with Resumption support
+    nextflow_executable = resolve_nextflow_executable()
+    resume_work_dir = params.get('resume_work_dir')
+    if resume_work_dir:
+        logger.info(f"Resuming job using work dir: {resume_work_dir}")
+        cmd = [
+            nextflow_executable, "run", workflow_entrypoint,
+            "-profile", profile,
+            "-w", resume_work_dir,
+            "-resume",
+            "--out_dir", output_dir,
+        ]
+        # Log the resume_source_dir if set (for NXF_CACHE_DIR tracing)
+        if params.get('resume_source_dir'):
+            logger.info(f"Resume cache source: {params['resume_source_dir']}")
+    else:
+        cmd = [
+            nextflow_executable, "run", workflow_entrypoint,
+            "-profile", profile,
+            "-w", str(explicit_work_dir),
+            "--out_dir", output_dir,
+        ]
+    
+    # Native workflows under workflows/ use the common source-root Groovy
+    # library, not workflows/lib. Carry it in the real shared invocation.
+    cmd.extend(['-lib', str(Path(explicit_code_root) / 'lib')])
+
+    # Add job_id for spawn-wait-collect tracking
+    if job_id:
+        cmd.extend(["--job_id", job_id])
+        native_parameters['job_id'] = job_id
+    native_parameters['out_dir'] = output_dir
+
+    # Force core path params so moved data/model drives are always honored.
+    # Only apply defaults when caller didn't explicitly provide a value.
+    explicit_path_defaults = {
+        "code_root": explicit_code_root,
+        "data_root": explicit_data_root,
+        "weights_root": explicit_weights_root,
+        "container_dir": explicit_container_dir,
+        "runtime_image_store": os.getenv("BMS_RUNTIME_IMAGE_STORE") or str(Path(explicit_container_dir) / ".image-store"),
+        "rfd_models": explicit_rfd_models,
+        "boltz_models": explicit_boltz_models,
+        "alphafold_params": explicit_alphafold_params,
+    }
+    if (is_generic_sequence_command or model_id in {'binder_refinement', 'caliby_binder', 'caliby_experimental', 'ppiflow', 'boltzgen', 'protonpottsmpnn'}
+            or model_id == 'ligandmpnn' and mode in LIGANDMPNN_DESIGN_MODES):
+        # No diffusion, prediction or hosted/local MSA stage is selected by the
+        # sequence-only wrapper. Do not demand their unselected input stores.
+        for key in ('rfd_models', 'boltz_models', 'alphafold_params'):
+            explicit_path_defaults.pop(key, None)
+    if (not is_fastq_only_ont_command and not is_generic_sequence_command
+            and model_id not in {'bindcraft2', 'binder_refinement', 'caliby_binder', 'caliby_experimental', 'ppiflow', 'boltzgen', 'protonpottsmpnn'}
+            and not (model_id == 'ligandmpnn' and mode in LIGANDMPNN_DESIGN_MODES)
+            and (model_id, mode) not in {('ligandmpnn', 'interface_context'),
+                                         ('esmfold2', 'blind_pose')}):
+        explicit_path_defaults.update({
+            "msa_local_db": explicit_msa_db,
+            "msa_cache_dir": explicit_msa_cache,
+        })
+    for key, value in explicit_path_defaults.items():
+        if params.get(key) in (None, ""):
+            cmd.extend([f"--{key}", str(value)])
+            native_parameters[key] = str(value)
+
+    native_override_result = _compile_native_model_overrides(
+        model_id=model_id,
+        mode=mode,
+        params=params,
+        output_dir=output_dir,
+        cmd=cmd,
+        native_parameters=native_parameters,
+        plan_input=plan_input,
+        finish_command=finish_command,
+        bind_fampnn_declaration=bind_fampnn_declaration,
+        explicit_container_dir=explicit_container_dir,
+        explicit_weights_root=explicit_weights_root,
+        explicit_path_defaults=explicit_path_defaults,
+        is_generic_sequence_command=is_generic_sequence_command,
+        definition=definition,
+        _preview_only=_preview_only,
+    )
+    if native_override_result is not None:
+        return native_override_result
 
     # Inject MSA GPU policy defaults when caller did not explicitly specify them.
     # Precedence:
     # 1) job params
-    # 2) persisted MSA Server Settings GPU pin
-    # 3) scheduler global MSA preference list
+    # 2) scheduler global MSA preference list
     try:
         if execution_context is not None:
-            scheduler_cfg, global_cfg, overrides_cfg, msa_server_settings = {}, {}, {}, {}
+            scheduler_cfg, global_cfg, overrides_cfg = {}, {}, {}
         elif is_fastq_only_ont_command:
             scheduler_cfg = {}
             global_cfg = {}
             overrides_cfg = {}
-            msa_server_settings = {}
             params.pop("msa_preferred_gpus", None)
             params.pop("msa_excluded_gpus", None)
         else:
             from services.gpu_config import read_scheduler_config
-            from services.msa_server import read_server_settings
             scheduler_cfg = read_scheduler_config() or {}
             global_cfg = scheduler_cfg.get("global", {}) if isinstance(scheduler_cfg, dict) else {}
             overrides_cfg = scheduler_cfg.get("overrides", {}) if isinstance(scheduler_cfg, dict) else {}
-            msa_server_settings = read_server_settings() or {}
-        skip_persisted_msa_pin = (
-            str(params.get("structure_validator", "")).strip().lower() == "protenix"
-            and str(params.get("protenix_msa_backend", "auto")).strip().lower() == "local"
-        )
 
         if params.get("msa_preferred_gpus") in (None, ""):
             preferred_ids = []
             preferred_source = None
-            raw_pinned_gpu = None if skip_persisted_msa_pin else msa_server_settings.get("pinned_gpu_id")
-            if raw_pinned_gpu not in (None, ""):
-                try:
-                    preferred_ids = [int(raw_pinned_gpu)]
-                except (TypeError, ValueError):
-                    preferred_ids = []
-                if preferred_ids:
-                    preferred_source = "persisted MSA server settings"
-            elif skip_persisted_msa_pin:
-                logger.info("[MSA] Skipping persisted MSA GPU pin for Protenix local MSA; allowing normal GPU selection")
             if not preferred_ids:
                 raw_preferred = global_cfg.get("msa_preferred_gpu_ids")
                 seen_preferred = set()
@@ -6601,13 +6944,6 @@ def compile_nextflow_invocation(
         'target_geometry_mode': 'target_geometry_mode',
         'target_template_threshold_angstrom': 'target_template_threshold_angstrom',
         'strict_target_rmsd': 'strict_target_rmsd',
-        # NA-MPNN sequence design params (Oligo Designer)
-        'nampnn_temperature': 'nampnn_temperature',
-        'nampnn_num_seqs': 'nampnn_num_seqs',
-        'nampnn_fixed_residues': 'nampnn_fixed_residues',
-        'nampnn_chains_to_design': 'nampnn_chains_to_design',
-        'nampnn_design_na_only': 'nampnn_design_na_only',
-        'nampnn_seed': 'nampnn_seed',
     }
     
     # Validation remains native-model-owned; ensemble transport must not apply
@@ -6620,7 +6956,7 @@ def compile_nextflow_invocation(
         from services.protenix_chemistry import stage_component_files
         params = stage_component_files(params, output_dir=output_dir, write_input=plan_input)
     task_chemistry = {}
-    if model_id in {'esmfold2', 'esmfold2_experimental'} and isinstance(params.get('complex_components'), dict):
+    if model_id == 'esmfold2' and isinstance(params.get('complex_components'), dict):
         document = params['complex_components']
         params['complex_components'] = document.get('components', document.get('sequences', []))
         for key in ('covalent_bonds', 'distogram_conditioning'):
@@ -6630,7 +6966,7 @@ def compile_nextflow_invocation(
         task_chemistry = {key: params.pop(key) for key in ('covalent_bonds', 'constraint', 'constraints') if key in params}
     if model_id == 'boltz2' or params.get('pred_method') in {'boltz', 'boltz_protenix'}:
         task_chemistry.update({key: params.pop(key) for key in ('constraints', 'templates', 'properties') if key in params})
-    if model_id in {'esmfold2', 'esmfold2_experimental'}:
+    if model_id == 'esmfold2':
         # Keep the ESM-native numeric atom/index dialect at its own compiler.
         for key in ('covalent_bonds', 'distogram_conditioning'):
             if key in params or 'esmf_' + key in params:
@@ -6645,574 +6981,18 @@ def compile_nextflow_invocation(
         task_chemistry=task_chemistry,
     )
     
-    if model_id in {'boltzgen', 'boltzgen_child'} or (model_id == 'antibody_denovo' and mode == 'nanobody_binder'):
-        params.setdefault('diffusion_method', 'boltzgen')
-        if model_id == 'antibody_denovo':
-            from services.boltzgen_request_compatibility import compile_boltzgen_settings
-            params = compile_boltzgen_settings(params)
-        # For BoltzGen: Apply all BoltzGen-specific parameter mappings
-        # These were previously in global param_mapping and broke other workflows!
-        if 'boltzgen_binding_site_residues' not in params:
-            site_alias = (
-                params.get('binding_site_residues')
-                or params.get('epitope_residues')
-                or params.get('selected_residues')
-            )
-            if site_alias:
-                params['boltzgen_binding_site_residues'] = site_alias
-        boltzgen_mappings = {
-            # Schema-native keys
-            'target_pdb': 'boltzgen_target_pdb_path',
-            'input_pdb': 'boltzgen_input_pdb',
-            'ligand_pdb': 'boltzgen_ligand_pdb',
-            'ligand_smiles': 'boltzgen_ligand_smiles',
-            'ligand_description': 'boltzgen_ligand_smiles',
-            'protein_sequence': 'boltzgen_protein_sequence',
-            'dna_template_seq': 'boltzgen_dna_template_seq',
-            'dna_primer_seq': 'boltzgen_dna_primer_seq',
-            'dna_structure': 'boltzgen_dna_structure',
-            'scaffold_length': 'boltzgen_scaffold_length',
-            'num_designs': 'boltzgen_num_designs',
-            'batch_size': 'boltzgen_batch_size',
-            'ntp_type': 'boltzgen_ntp_type',
-            'binding_site_residues': 'boltzgen_binding_site_residues',
-            'catalytic_site': 'boltzgen_catalytic_site',
-            # Filtering and protocol aliases
-            'budget': 'boltzgen_budget',
-            'alpha': 'boltzgen_alpha',
-            'max_rmsd': 'boltzgen_max_rmsd',
-            'min_plddt': 'boltzgen_min_plddt',
-            'secondary_structure': 'boltzgen_secondary_structure',
-            'protocol': 'boltzgen_protocol',
-        }
-        for src_key, dest_key in boltzgen_mappings.items():
-            if src_key in params:
-                params[dest_key] = params.pop(src_key)
-    elif model_id == 'antibody_denovo' and mode == 'generator_backbone_refine':
-        if not params.get('rfd_mode'):
-            params['rfd_mode'] = 'ppiflow_generator'
-        params.setdefault('stage_family', 'ppiflow')
-        params.setdefault('stage_mode', 'generator_backbone_refine')
-    elif model_id == 'protein_modification_experimental' and mode == 'region_redesign':
-        # Controller-owned source custody is retained on the Job, not passed as
-        # scientific CLI arguments or exposed to the native loop processes.
-        for custody_key in ('resequence_sources', 'resequence_preparation'):
-            params.pop(custody_key, None)
-        protein_local_mappings = {
-            'input_structure': 'plr_input_pdb',
-            'input_pdb': 'plr_input_pdb',
-            'input_cif': 'plr_input_pdb',
-            'model_number': 'plr_model_number',
-            'design_chains': 'plr_design_chains',
-            'context_chains': 'plr_context_chains',
-            'region_mode': 'plr_region_mode',
-            'redesign_ranges': 'plr_redesign_ranges',
-            'sequence_redesign_ranges': 'plr_sequence_redesign_ranges',
-            'interface_cutoff': 'plr_interface_cutoff',
-            'region_padding': 'plr_region_padding',
-            'num_designs': 'plr_num_designs',
-            'seq_method': 'plr_seq_method',
-            'fix_fixed_sidechains': 'plr_fix_fixed_sidechains',
-            'structure_validators': 'plr_structure_validators',
-            'redesign_mode': 'plr_redesign_mode',
-            'select_fixed_atoms': 'plr_select_fixed_atoms',
-            'contig': 'plr_contig',
-            'select_unfixed_sequence': 'plr_select_unfixed_sequence',
-            'partial_t': 'plr_partial_t',
-            'ligand': 'plr_ligand',
-            'select_buried': 'plr_select_buried',
-            'select_exposed': 'plr_select_exposed',
-            'select_partially_buried': 'plr_select_partially_buried',
-            'select_hbond_donor': 'plr_select_hbond_donor',
-            'select_hbond_acceptor': 'plr_select_hbond_acceptor',
-            'select_hotspots': 'plr_select_hotspots',
-            'ori_token': 'plr_ori_token',
-            'unindex': 'plr_unindex',
-            'length': 'plr_length',
-            'seed': 'plr_seed',
-            'dump_trajectories': 'plr_dump_trajectories',
-            'write_full_json': 'plr_write_full_json',
-            'evaluation_states': 'plr_evaluation_states',
-            'profile_id': 'plr_profile_id',
-            'interactive_gating': 'interactive_gating',
-            'interactive_gate_stage': 'interactive_gate_stage',
-            'interactive_gate_continue': 'interactive_gate_continue',
-            'backbone_input_pdbs': 'plr_backbone_input_pdbs',
-            'sequence_input_pdbs': 'plr_sequence_input_pdbs',
-            'validation_input_pdbs': 'plr_validation_input_pdbs',
-            'region_manifest': 'plr_region_manifest',
-            'fixed_positions': 'plr_fixed_positions',
-            'designer_template': 'plr_designer_template',
-            'designable_positions': 'plr_designable_positions',
-            'final_candidate_dir': 'plr_final_candidate_dir',
-        }
-        for src_key, dest_key in protein_local_mappings.items():
-            if src_key == dest_key:
-                continue
-            if src_key in params:
-                if dest_key not in params:
-                    params[dest_key] = params[src_key]
-                params.pop(src_key, None)
-
-        if params.get('plr_structure_validators'):
-            params['plr_validator_suite_active'] = True
-            raw_validators = params['plr_structure_validators']
-            validator_tokens = raw_validators if isinstance(raw_validators, list) else str(raw_validators).split(',')
-            selected_validators = {
-                str(token).strip().lower()
-                for token in validator_tokens
-                if str(token).strip()
-            }
-            if 'protenix_v2' in selected_validators and not params.get('protenix_msa_backend'):
-                requested_msa_provider = str(params.get('msa_provider', '')).strip().lower()
-                if requested_msa_provider in {'local', 'colabfold_api'}:
-                    params['protenix_msa_backend'] = requested_msa_provider
-
-        if 'plr_num_designs' in params and 'rfd_num_designs' not in params:
-            params['rfd_num_designs'] = params['plr_num_designs']
-        if 'plr_seq_method' in params and 'seq_method' not in params:
-            params['seq_method'] = params['plr_seq_method']
-        if not params.get('rfd_mode'):
-            params['rfd_mode'] = 'protein_local_redesign'
-        if model_id == 'protein_modification_experimental':
-            params['modification_mode'] = 'region_redesign'
-    elif (
-        model_id == 'protein_modification_experimental'
-        and mode == 'de_novo_design'
-        and str(params.get('generator') or 'rfd3').strip().lower() == 'rfd3'
-    ):
-        params.setdefault('diffusion_method', 'rfd3')
-        params.setdefault('rfd_mode', 'monomer_denovo')
-        params.setdefault('rfd_num_designs', params.get('num_designs', 8))
-        params.setdefault('rfd3_batches_per_design', params.get('num_designs', 8))
-        params.setdefault('run_rfd_only', True)
-        params.setdefault('skip_rfd', False)
-        params.setdefault('skip_rfd_seq', False)
-        params.setdefault('skip_rfd_seq_pred', False)
-        params.setdefault('run_frustrampnn', False)
-        params['modification_mode'] = 'de_novo_design'
-    elif model_id == 'protein_cad_experimental' or (
-        model_id == 'protein_modification_experimental'
-        and mode == 'de_novo_design'
-        and str(params.get('generator') or '').strip().lower()
-        in {'disco', 'laproteina'}
-    ):
-        from scripts.lib.protein_cad_settings import settings_projection
-        params.update(settings_projection(params))
-        params.pop('laproteina_settings', None)
-        params.pop('disco_settings', None)
-        params.pop('disco_jobs', None)
-        protein_cad_mappings = {
-            'backend': 'pcad_backend',
-            'design_task': 'pcad_task',
-            'num_designs': 'pcad_num_designs',
-            'target_lengths': 'pcad_target_lengths',
-            'laproteina_preset': 'pcad_laproteina_preset',
-            'laproteina_samples_per_length': 'pcad_laproteina_samples_per_length',
-            'laproteina_num_steps': 'pcad_laproteina_num_steps',
-            'laproteina_motif_task_name': 'pcad_laproteina_motif_task_name',
-            'laproteina_motif_pdb': 'pcad_laproteina_motif_pdb',
-            'laproteina_contig_string': 'pcad_laproteina_contig_string',
-            'laproteina_segment_order': 'pcad_laproteina_segment_order',
-            'laproteina_atom_selection_mode': 'pcad_laproteina_atom_selection_mode',
-            'laproteina_motif_min_length': 'pcad_laproteina_motif_min_length',
-            'laproteina_motif_max_length': 'pcad_laproteina_motif_max_length',
-            'laproteina_checkpoint_dir': 'pcad_laproteina_checkpoint_dir',
-            'laproteina_data_path': 'pcad_laproteina_data_path',
-            'disco_experiment': 'pcad_disco_experiment',
-            'disco_effort': 'pcad_disco_effort',
-            'disco_num_inference_seeds': 'pcad_disco_num_inference_seeds',
-            'disco_seeds': 'pcad_disco_seeds',
-            'disco_input_json_path': 'pcad_disco_input_json_path',
-            'disco_ligand_sdf': 'pcad_disco_ligand_sdf',
-            'disco_ligand_name': 'pcad_disco_ligand_name',
-            'disco_na_sequence': 'pcad_disco_na_sequence',
-            'disco_checkpoint_path': 'pcad_disco_checkpoint_path',
-            'disco_use_deepspeed_evo_attention': 'pcad_disco_use_deepspeed_evo_attention',
-            'disco_cutlass_path': 'pcad_disco_cutlass_path',
-        }
-        for src_key, dest_key in protein_cad_mappings.items():
-            if src_key == dest_key:
-                continue
-            if src_key in params:
-                if dest_key not in params:
-                    params[dest_key] = params[src_key]
-                params.pop(src_key, None)
-
-        # Managed browser aliases are controller names, not task-relative files.
-        # Preserve historical absolute/path-only inputs and native FILE_ literals.
-        from paths import get_allowed_roots, resolve_allowed_path
-        disco_jobs = params.get('pcad_disco_jobs_json')
-        if params.get('pcad_backend') == 'disco' and isinstance(disco_jobs, str):
-            disco_jobs = json.loads(disco_jobs)
-        active_disco_paths = (('pcad_disco_jobs_source_path',) if disco_jobs is not None
-                              else ('pcad_disco_input_json_path',) if params.get('pcad_disco_input_json_path')
-                              else ('pcad_disco_ligand_sdf',) if params.get('pcad_task') == 'ligand_conditioned'
-                              else ())
-        for key in active_disco_paths if params.get('pcad_backend') == 'disco' else ():
-            value = params.get(key)
-            if isinstance(value, str) and value.lstrip('/').split('/')[0] in get_allowed_roots():
-                params[key] = str(resolve_allowed_path(value))
-
-        if params.get('pcad_backend') == 'laproteina':
-            from paths import default_weight_location
-            default = default_weight_location('laproteina', params.get('weights_root'))
-            if default != Path(str(params.get('weights_root') or get_weights_root())) / 'laproteina':
-                for key in ('pcad_laproteina_checkpoint_dir', 'pcad_laproteina_data_path'):
-                    params.setdefault(key, str(default))
-
-        if 'pcad_num_designs' in params and 'rfd_num_designs' not in params:
-            params['rfd_num_designs'] = params['pcad_num_designs']
-        if not params.get('rfd_mode'):
-            params['rfd_mode'] = 'protein_cad_experimental'
-        if model_id == 'protein_modification_experimental':
-            params['modification_mode'] = 'de_novo_design'
-    elif model_id == 'confornets_experimental':
-        confornets_mappings = {
-            'task': 'cn_task',
-            'sequence': 'cn_sequence',
-            'chain_id': 'cn_chain_id',
-            'benchmark_name': 'cn_benchmark_name',
-            'test_case_name': 'cn_test_case_name',
-            'reference_pdb_1': 'cn_reference_pdb_1',
-            'reference_name_1': 'cn_reference_name_1',
-            'reference_pdb_2': 'cn_reference_pdb_2',
-            'reference_name_2': 'cn_reference_name_2',
-            'checkpoint_path': 'cn_checkpoint_path',
-            'config_yaml': 'cn_config_yaml',
-            'confornets_repo_path': 'cn_confornets_repo_path',
-            'skip_msa': 'cn_skip_msa',
-            'num_runs': 'cn_num_runs',
-            'k_confornets': 'cn_k_confornets',
-            'num_samples': 'cn_num_samples',
-            'max_steps': 'cn_max_steps',
-            'save_steps': 'cn_save_steps',
-            'num_recycles': 'cn_num_recycles',
-            'num_diffusion_steps': 'cn_num_diffusion_steps',
-            'lr': 'cn_lr',
-            'grad_clip': 'cn_grad_clip',
-            'compute_confidence': 'cn_compute_confidence',
-            'save_full_confidence': 'cn_save_full_confidence',
-            'compute_evaluation': 'cn_compute_evaluation',
-            'confornet_path': 'cn_confornet_path',
-            'mse_dir': 'cn_mse_dir',
-            'source_test_cases': 'cn_source_test_cases',
-        }
-        for src_key, dest_key in confornets_mappings.items():
-            if src_key == dest_key:
-                continue
-            if src_key in params:
-                if dest_key not in params:
-                    params[dest_key] = params[src_key]
-                params.pop(src_key, None)
-
-        # Launcher-only documentation/model-selection metadata. ConforNets is the
-        # current backend, so do not forward doc topic fields into Nextflow.
-        params.pop('workflow_model_topic', None)
-        params.pop('model_documentation_topic', None)
-        params.pop('mapping_model', None)
-
-        params.setdefault('cn_task', 'diversity')
-        params.setdefault('cn_chain_id', 'A')
-        params.setdefault('cn_benchmark_name', 'bms_confornets')
-        params.setdefault('cn_test_case_name', 'monomer_case')
-        params.setdefault('cn_num_runs', 2)
-        params.setdefault('cn_k_confornets', 2)
-        params.setdefault('cn_num_samples', 5)
-        params.setdefault('cn_max_steps', 21)
-        params.setdefault('cn_save_steps', '5,10,15,20')
-        params.setdefault('cn_num_recycles', 0)
-        params.setdefault('cn_num_diffusion_steps', 200)
-        params.setdefault('cn_lr', 0.001)
-        params.setdefault('cn_grad_clip', 10.0)
-        params.setdefault('cn_skip_msa', False)
-        params.setdefault('cn_compute_confidence', True)
-        params.setdefault('cn_save_full_confidence', False)
-        params.setdefault('cn_compute_evaluation', True)
-        if 'cn_num_samples' in params and 'rfd_num_designs' not in params:
-            params['rfd_num_designs'] = params['cn_num_samples']
-        if not params.get('rfd_mode'):
-            params['rfd_mode'] = 'confornets_experimental'
-    elif model_id == 'boltz_cp_experimental':
-        boltz_cp_mappings = {
-            'input_path': 'bcp_input_path',
-            'gpu_ids': 'bcp_gpu_ids',
-            'size_cp': 'bcp_size_cp',
-            'cp_topology': 'bcp_cp_topology',
-            'input_format': 'bcp_input_format',
-            'output_format': 'bcp_output_format',
-            'write_full_pae': 'bcp_write_full_pae',
-            'recycling_steps': 'bcp_recycling_steps',
-            'sampling_steps': 'bcp_sampling_steps',
-            'diffusion_samples': 'bcp_diffusion_samples',
-            'seed': 'bcp_seed',
-            'repo_path': 'bcp_repo_path',
-        }
-        for src_key, dest_key in boltz_cp_mappings.items():
-            if src_key == dest_key:
-                continue
-            if src_key in params:
-                if src_key == 'cp_topology' or dest_key not in params:
-                    params[dest_key] = params[src_key]
-                params.pop(src_key, None)
-
-        if 'bcp_recycling_steps' not in params and params.get('boltz_recycling_steps') not in (None, ''):
-            params['bcp_recycling_steps'] = params['boltz_recycling_steps']
-        if 'bcp_sampling_steps' not in params and params.get('boltz_sampling_steps') not in (None, ''):
-            params['bcp_sampling_steps'] = params['boltz_sampling_steps']
-        if 'bcp_diffusion_samples' not in params:
-            if params.get('boltz_num_samples') not in (None, ''):
-                params['bcp_diffusion_samples'] = params['boltz_num_samples']
-            elif params.get('boltz_diffusion_samples') not in (None, ''):
-                params['bcp_diffusion_samples'] = params['boltz_diffusion_samples']
-
-        params.setdefault('bcp_cp_topology', '2d')
-        derived_gpu_ids, derived_size_cp = _derive_boltz_cp_gpu_launch_settings(
-            pinned_gpus=params.get('pinned_gpus'),
-            requested_size_cp=params.get('bcp_size_cp'),
-            fallback_gpu_ids=params.get('bcp_gpu_ids'),
-            scheduler_gpu_id=params.get('gpu_id'),
-            cp_topology=params['bcp_cp_topology'],
-        )
-        if derived_gpu_ids:
-            params['bcp_gpu_ids'] = derived_gpu_ids
-        params['bcp_size_cp'] = derived_size_cp
-
-        params.setdefault('bcp_input_format', 'config_files')
-        if params['bcp_input_format'] == 'config_files' and params.get('bcp_input_path'):
-            from services.model_msa_handoff import fold_cp_config_proteins
-            fold_cp_config_proteins(Path(params['bcp_input_path']))
-        params.setdefault('bcp_output_format', 'mmcif')
-        params.setdefault('bcp_write_full_pae', False)
-        for retired_key in tuple(params):
-            if retired_key in {
-                'backend',
-                'shard_plan_id',
-                'confidence_prediction',
-                'max_msa_seqs',
-                'max_parallel_samples',
-                'precision',
-                'triattn_backend',
-                'context_store_mode',
-                'context_store_root',
-                'context_query_tile_tokens',
-                'context_store_logical_size_cp',
-                'context_store_pair_tile_tokens',
-                'context_store_key_tile_tokens',
-                'context_store_projection_cache_byte_budget',
-                'projection_cache_byte_budget',
-            } or retired_key.startswith('bcp_context_') or retired_key in {
-                'bcp_backend',
-                'bcp_shard_plan_id',
-                'bcp_confidence_prediction',
-                'bcp_max_msa_seqs',
-                'bcp_max_parallel_samples',
-                'bcp_precision',
-                'bcp_triattn_backend',
-            }:
-                params.pop(retired_key, None)
-        from services.remote_execution.images import resolve_image
-        params['bcp_container_path'] = str(resolve_image(
-            DEFAULT_BOLTZ_CP_COMPAT_CONTAINER, Path(explicit_container_dir), params,
-        ))
-
-        if sequence_batch_json_path:
-            if params.get('bcp_input_path') or params['bcp_input_format'] != 'config_files':
-                raise ValueError('Named Fold-CP variants require generated config_files inputs')
-            # Use the batch writer's actual replacement and invalidation decisions,
-            # including during side-effect-free preview (nothing is on disk yet).
-            planned = {Path(output_dir) / item.relative_path: item.payload for item in generated_inputs}
-            batch_root = Path(output_dir) / 'boltz_cp_variants'
-            for row in json.loads(planned[sequence_batch_json_path]):
-                components = (json.loads(planned[Path(row['complex_json'])])['components']
-                              if row.get('complex_json') else None)
-                variant = {**params, 'sequence': row['sequence']}
-                if row['sequence'] != _normalize_boltz_cp_sequence(params.get('sequence') or params.get('sequence_input')):
-                    variant.pop('msa_path', None)
-                _write_boltz_cp_input_yaml(output_dir=str(batch_root), params=variant,
-                    complex_components=components, write_input=plan_input, filename=row['name'] + '.yaml')
-            params['bcp_input_path'] = str(batch_root)
-            complex_components = None
-            for key in ('sequence', 'sequence_input', 'primary_chain_id', 'target_chains', 'binder_chains'):
-                params.pop(key, None)
-        elif not params.get('bcp_input_path'):
-            staged_bcp_input = _write_boltz_cp_input_yaml(
-                output_dir=output_dir,
-                params=params,
-                complex_components=complex_components,
-                write_input=plan_input,
-            )
-            if staged_bcp_input is not None:
-                params['bcp_input_path'] = str(staged_bcp_input)
-                complex_components = None
-                params.pop('sequence', None)
-                params.pop('sequence_input', None)
-                params.pop('primary_chain_id', None)
-                params.pop('target_chains', None)
-                params.pop('binder_chains', None)
-
-        if not params.get('rfd_mode'):
-            params['rfd_mode'] = 'boltz_cp_experimental'
-    elif model_id == 'esmfold2' and mode == 'blind_pose':
-        from types import SimpleNamespace
-        from services.binder_blind_pose_selected import KEY, _verify_request_snapshots, BlindPoseError
-        binding = params.get(KEY)
-        if not isinstance(binding, dict):
-            raise ValueError('Selected blind pose requires its persisted request binding')
-        try:
-            _verify_request_snapshots(SimpleNamespace(params=params), binding)
-        except (BlindPoseError, KeyError, OSError) as exc:
-            raise ValueError('Selected blind pose request changed') from exc
-        # The leaf consumes only sealed staged inputs and explicitly typed sampling
-        # controls. Never compile these as a generic structure-prediction launch.
-        allowed = ('blind_pose_selection_manifest', 'blind_pose_candidate_pdbs', 'target_pdb',
-                   'esmfold2_validation_variant', 'esmf_model_id_or_path',
-                   'esmfold2_validation_num_loops', 'esmfold2_validation_num_sampling_steps',
-                   'esmfold2_validation_num_diffusion_samples', 'esmf_seed')
-        missing = [key for key in allowed[:-1] if key not in params]
-        if missing:
-            raise ValueError('Selected blind pose missing ' + ', '.join(missing))
-        params = {key: params[key] for key in allowed if key in params}
-    elif model_id in {'esmfold2', 'esmfold2_experimental'} and mode != 'blind_pose':
-        if 'core_protein_scientific_contract' in params:
-            # Validate typed values before stringifying them into Nextflow flags.
-            # This import is route-free and never imports the scientific runtime.
-            import importlib.util
-            runner_path = Path(__file__).resolve().parents[3] / 'scripts' / 'run_esmfold2_inference.py'
-            runner_spec = importlib.util.spec_from_file_location('bms_esmfold2_parameter_compiler', runner_path)
-            runner_module = importlib.util.module_from_spec(runner_spec)
-            runner_spec.loader.exec_module(runner_module)
-            requested = dict(params)
-            requested.update(task_chemistry)
-            requested.pop('esmf_requested_settings_json', None)
-            if complex_components:
-                if requested.get('msa_path') or requested.get('esmf_msa_path'):
-                    raise ValueError('conflicting primary MSA and component-owned launch; specify each component MSA explicitly')
-                requested['complex_components'] = complex_components
-            paths = {}
-            for key in ('msa_path', 'esmf_msa_path', 'pdb_sequence_path', 'esmf_pdb_sequence_path'):
-                if requested.get(key):
-                    paths[requested[key]] = requested[key]
-            components_for_validation = requested.get('complex_components', [])
-            raw_components = requested.get('complex_components_json') or requested.get('esmf_complex_components_json')
-            if raw_components:
-                components_for_validation = json.loads(raw_components)
-            if isinstance(components_for_validation, dict):
-                components_for_validation = components_for_validation.get('components', components_for_validation.get('sequences', []))
-            for component in components_for_validation:
-                if isinstance(component, dict) and component.get('msa_path'):
-                    paths[component['msa_path']] = component['msa_path']
-            runner_module.compile_workflow_request(requested, paths)
-            # Request origin is installed only from the separately supplied Job provenance.
-        esmfold2_quality_presets = {
-            'smoke': {'num_loops': 1, 'num_sampling_steps': 25, 'num_diffusion_samples': 1},
-            'standard': {'num_loops': 3, 'num_sampling_steps': 50, 'num_diffusion_samples': 1},
-            'thorough': {'num_loops': 5, 'num_sampling_steps': 100, 'num_diffusion_samples': 2},
-        }
-        quality_preset = str(params.pop('quality_preset', '') or '').strip().lower()
-        if quality_preset in esmfold2_quality_presets:
-            for preset_key, preset_value in esmfold2_quality_presets[quality_preset].items():
-                params.setdefault(preset_key, preset_value)
-        if not params.get('pdb_chain_ids') and params.get('target_chain'):
-            # Generic StructureInput writes target_chain; ESMFold2's PDB source
-            # expects pdb_chain_ids.
-            params['pdb_chain_ids'] = params.get('target_chain')
-        params.pop('target_chain', None)
-        esmfold2_mappings = {
-            'sequence': 'esmf_sequence',
-            'sequence_name': 'esmf_sequence_name',
-            'chain_id': 'esmf_chain_id',
-            'pdb_sequence_path': 'esmf_pdb_sequence_path',
-            'pdb_chain_ids': 'esmf_pdb_chain_ids',
-            'pdb_include_dna_rna': 'esmf_pdb_include_dna_rna',
-            'msa_path': 'esmf_msa_path',
-            'msa_format': 'esmf_msa_format',
-            'msa_max_sequences': 'esmf_msa_max_sequences',
-            'msa_remove_insertions': 'esmf_msa_remove_insertions',
-            'dna_sequence': 'esmf_dna_sequence',
-            'dna_chain_id': 'esmf_dna_chain_id',
-            'rna_sequence': 'esmf_rna_sequence',
-            'rna_chain_id': 'esmf_rna_chain_id',
-            'ligand_smiles': 'esmf_ligand_smiles',
-            'ligand_ccd': 'esmf_ligand_ccd',
-            'ligand_chain_id': 'esmf_ligand_chain_id',
-            'complex_components_json': 'esmf_complex_components_json',
-            'complex_components_file': 'esmf_complex_components_file',
-            'model_variant': 'esmf_model_variant',
-            'model_id_or_path': 'esmf_model_id_or_path',
-            'local_files_only': 'esmf_local_files_only',
-            'num_loops': 'esmf_num_loops',
-            'num_sampling_steps': 'esmf_num_sampling_steps',
-            'num_diffusion_samples': 'esmf_num_diffusion_samples',
-            'seed': 'esmf_seed',
-            'device': 'esmf_device',
-        }
-        ui_model_variant_present = 'model_variant' in params
-        ui_model_path_present = 'model_id_or_path' in params
-        for src_key, dest_key in esmfold2_mappings.items():
-            if src_key in params:
-                if params.get('core_protein_scientific_contract') is not None and dest_key in params:
-                    if type(params[src_key]) is not type(params[dest_key]) or params[src_key] != params[dest_key]:
-                        raise ValueError(f'conflicting ESMFold2 aliases: {src_key}/{dest_key}')
-                # Visible UI keys must win over stale prefixed defaults that may still
-                # exist on old templates or cloned launch payloads.
-                params[dest_key] = params[src_key]
-                params.pop(src_key, None)
-
-        # The active structure_prediction.nf wrapper consumes these canonical
-        # values while ESMFold2Predict consumes the prefixed runtime values.
-        if params.get('esmf_sequence'):
-            params['sequence_input'] = params['esmf_sequence']
-        if params.get('esmf_sequence_name'):
-            params['sequence_name'] = params['esmf_sequence_name']
-
-        variant = str(params.get('esmf_model_variant') or 'fast').strip().lower()
-        if variant not in {'fast', 'full'}:
-            variant = 'fast'
-        params['esmf_model_variant'] = variant
-        default_model_id = 'biohub/ESMFold2' if variant == 'full' else 'biohub/ESMFold2-Fast'
-        current_model_id = str(params.get('esmf_model_id_or_path') or '').strip()
-        if (
-            not current_model_id
-            or (
-                ui_model_variant_present
-                and not ui_model_path_present
-                and current_model_id in {'biohub/ESMFold2-Fast', 'biohub/ESMFold2'}
-                and current_model_id != default_model_id
-            )
-        ):
-            params['esmf_model_id_or_path'] = default_model_id
-        if complex_components:
-            esmfold2_complex_path = Path(output_dir) / "esmfold2_complex_components.json"
-            plan_input(esmfold2_complex_path,
-                json.dumps({"components": complex_components, **task_chemistry}, indent=2).encode('utf-8'))
-            params['esmf_complex_components_file'] = str(esmfold2_complex_path)
-            # The canonical structure launcher includes the primary protein in complex_components.
-            # Passing both --esmf_sequence and a components file would duplicate chain IDs in the
-            # ESMFold2 runner, so component-file launches own the full input system.
-            params.pop('esmf_sequence', None)
-            params.pop('sequence', None)
-            complex_components = None
-        for stale_key in ('primary_chain_id', 'target_chains', 'binder_chains'):
-            params.pop(stale_key, None)
-        params['pred_method'] = 'esmfold2'
-        params.setdefault('esmf_local_files_only', True)
-        params.setdefault('esmf_chain_id', 'A')
-        params.setdefault('esmf_pdb_chain_ids', '')
-        params.setdefault('esmf_pdb_include_dna_rna', True)
-        params.setdefault('esmf_msa_format', 'auto')
-        params.setdefault('esmf_msa_remove_insertions', True)
-        params.setdefault('esmf_dna_chain_id', 'C')
-        params.setdefault('esmf_rna_chain_id', 'D')
-        params.setdefault('esmf_ligand_chain_id', 'L')
-        params.setdefault('esmf_num_loops', 3)
-        params.setdefault('esmf_num_sampling_steps', 50)
-        params.setdefault('esmf_num_diffusion_samples', 1)
-        params.setdefault('esmf_device', 'auto')
-        params.pop('rfd_mode', None)
-    elif model_id in {'antibody_denovo', 'template_antibody_denovo'}:
-        if is_antibody_pipeline_mode(mode) and not params.get('rfd_mode'):
-            params['rfd_mode'] = mode
+    params, complex_components = _apply_model_specific_nextflow_params(
+        model_id=model_id,
+        mode=mode,
+        params=params,
+        output_dir=output_dir,
+        complex_components=complex_components,
+        sequence_batch_json_path=sequence_batch_json_path,
+        task_chemistry=task_chemistry,
+        explicit_container_dir=explicit_container_dir,
+        generated_inputs=generated_inputs,
+        plan_input=plan_input,
+    )
     if complex_components:
         complex_json_path = Path(output_dir) / "complex_definition.json"
         plan_input(complex_json_path,
@@ -7237,113 +7017,15 @@ def compile_nextflow_invocation(
             {'boltzgen_child_settings_json', 'boltzgen_extra_params', 'boltzgen_yaml_config',
              'boltzgen_input_pdb', 'boltzgen_ligand_pdb', 'boltzgen_dna_structure'}},
             sort_keys=True, separators=(',', ':'))
-    for key, value in params.items():
-        if key in {'laproteina_evaluation_request', 'rfd4_request', 'complexa_request', 'md_source_provenance', 'md_job_spec', 'native_sources'}:
-            # Scientific objects remain typed in the native projection. The MD
-            # collector additionally consumes one JSON wire, never flattened keys.
-            native_parameters[key] = deepcopy(value)
-            if key == 'md_source_provenance' and model_id == 'molecular_dynamics' and value is not None:
-                cmd.extend(['--md_source_provenance_json',
-                    json.dumps(value, allow_nan=False, separators=(',', ':'))])
-            continue
-        if key in {'pcad_laproteina_settings_json', 'pcad_disco_settings_json', 'pcad_disco_jobs_json'}:
-            wire = value if isinstance(value, str) else json.dumps(value, allow_nan=False, separators=(',', ':'))
-            cmd.extend([f'--{key}', wire])
-            native_parameters[key] = deepcopy(value)
-            continue
-        # Physical GPU assignment is exclusively scheduler-owned.  Never pass a
-        # request-supplied component override through the generic parameter lane.
-        if key in {
-            "frustrampnn_physical_gpu_id",
-            "frustrampnn_settings_value_origin",
-        }:
-            continue
-        if value is not None:
-            # Skip empty strings - they would become valueless flags interpreted as boolean true
-            if value == '':
-                continue
-                
-            # Use mapped param name if available
-            nf_key = param_mapping.get(key, key)
-            
-            # Sanitize filename-sensitive parameters
-            if key in ('sequence_name', 'job_name', 'name'):
-                value = sanitize_filename(str(value))
-            
-            if ((model_id, mode) == ('binder_refinement', 'refine')
-                    and key in {'cdr_positions_by_loop', 'manual_cdr_definitions'}):
-                # The selected wrapper decodes these existing native mask
-                # settings; comma-joining objects or dropping maps loses science.
-                cmd.extend([f"--{nf_key}", json.dumps(value, separators=(',', ':'))])
-                native_parameters[nf_key] = value
-            elif isinstance(value, bool):
-                cmd.extend([f"--{nf_key}", str(value).lower()])
-                native_parameters[nf_key] = value
-            elif isinstance(value, list):
-                # Convert list to comma-separated string for Nextflow
-                cmd.extend([f"--{nf_key}", ",".join(str(v) for v in value)])
-                native_parameters[nf_key] = list(value)
-            elif isinstance(value, dict):
-                if key == 'fampnn_analysis_declaration':
-                    bind_fampnn_declaration(cmd, value)
-                elif key == "frustrampnn_settings":
-                    transport_value = dict(value)
-                    protein_selection = transport_value.get("protein_selection")
-                    if (
-                        isinstance(protein_selection, dict)
-                        and "regions" not in protein_selection
-                    ):
-                        transport_value["protein_selection"] = {
-                            **protein_selection,
-                            "regions": [],
-                        }
-                    settings_value_origin = transport_value.pop(
-                        "settings_value_origin", None
-                    )
-                    if settings_value_origin not in {
-                        "bms_default",
-                        "operator_request",
-                    }:
-                        raise ValueError(
-                            "frustrampnn_settings_value_origin must be "
-                            "bms_default or operator_request"
-                        )
-                    separate_origin = params.get(
-                        "frustrampnn_settings_value_origin"
-                    )
-                    if separate_origin is not None and separate_origin != settings_value_origin:
-                        raise ValueError(
-                            "frustrampnn_settings_value_origin disagrees with durable settings"
-                        )
-                    try:
-                        serialized = canonical_json_bytes(transport_value)
-                    except ValueError as exc:
-                        raise ValueError(
-                            "frustrampnn_settings contains invalid canonical JSON: "
-                            f"{exc}"
-                        ) from exc
-                    if len(serialized) > FRUSTRAMPNN_SETTINGS_MAX_BYTES:
-                        raise ValueError(
-                            "frustrampnn_settings exceeds "
-                            f"{FRUSTRAMPNN_SETTINGS_MAX_BYTES} byte limit"
-                        )
-                    cmd.extend(
-                        [
-                            "--frustrampnn_settings_value_origin",
-                            settings_value_origin,
-                            f"--{nf_key}",
-                            serialized.decode("utf-8"),
-                        ]
-                    )
-                    native_parameters['frustrampnn_settings_value_origin'] = settings_value_origin
-                    native_parameters[nf_key] = transport_value
-                else:
-                    # Unsupported nested values are not broadened into generic
-                    # JSON transport or included in the native projection.
-                    logger.warning(f"Skipping dict parameter {key} - not supported in command line")
-            else:
-                cmd.extend([f"--{nf_key}", str(value)])
-                native_parameters[nf_key] = value
+    _append_nextflow_cli_parameters(
+        model_id=model_id,
+        mode=mode,
+        params=params,
+        param_mapping=param_mapping,
+        cmd=cmd,
+        native_parameters=native_parameters,
+        bind_fampnn_declaration=bind_fampnn_declaration,
+    )
 
     if params.get("run_frustrampnn") is True and not _preview_only:
         component_gpu = params.get("gpu_id")
@@ -7567,3 +7249,12 @@ def get_running_jobs() -> Dict[str, int | str]:
     # unit names and properties. In particular, do not supplement this result
     # with /proc or PID liveness checks.
     return discover_active_workflow_units(lane)
+
+
+# Public service-layer exports (R32) for helpers consumed by other services.
+derive_boltz_cp_gpu_launch_settings = _derive_boltz_cp_gpu_launch_settings
+local_checkpoint_resume = _local_checkpoint_resume
+project_local_components = _project_local_components
+observe_local_terminal_binder_results = _observe_local_terminal_binder_results
+finalize_local_md_job = _finalize_local_md_job
+native_plan_metadata_settings = _native_plan_metadata_settings

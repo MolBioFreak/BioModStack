@@ -17,7 +17,7 @@ or create reduced parallel result authorities.
 
 The active FrustraMPNN global tranche is specified in
 [FrustraMPNN global configuration and analysis workbench](specs/frustrampnn-global-configuration-analysis-workbench.md).
-It must reach 100% before workflow-specific Structure Prediction, RFD3, and CM
+It must reach 100% before workflow-specific Structure Prediction and CM
 consumer tranches are considered seamless integration work.
 
 ## Main workflow families
@@ -82,7 +82,7 @@ Important distinction:
 
 Primary workflow:
 
-- [workflows/protein_local_redesign.nf](../workflows/protein_local_redesign.nf)
+- [workflows/region_redesign.nf](../workflows/region_redesign.nf)
 
 Purpose:
 
@@ -95,11 +95,11 @@ Purpose:
 
 Primary workflow:
 
-- [workflows/protein_cad_experimental.nf](../workflows/protein_cad_experimental.nf)
+- [workflows/denovo_generation.nf](../workflows/denovo_generation.nf)
 
 Registry model:
 
-- [platform/api/config/models/protein_cad_experimental.yaml](../platform/api/config/models/protein_cad_experimental.yaml)
+- [platform/api/config/models/protein_modification_experimental.yaml](../platform/api/config/models/protein_modification_experimental.yaml)
 
 Purpose:
 
@@ -118,22 +118,6 @@ Current backend coverage from the live model config:
 Use the linked model configuration and workflow for the supported parameter and
 execution contracts. Runtime availability must be checked through the managed
 capability/preflight surfaces; no live acceptance is implied here.
-
-### Protein Hunter Experimental
-
-Registry model:
-
-- [platform/api/config/models/protein_hunter_experimental.yaml](../platform/api/config/models/protein_hunter_experimental.yaml)
-
-Purpose:
-
-- experimental iterative generator family using Protein Hunter
-- backend selection between Boltz and Chai
-- task families for protein binders, unconditional generation,
-  ligand-conditioned binders, and nucleic-acid binders
-
-This is intentionally documented as experimental launcher surface area, not a
-matured canonical production pipeline.
 
 ### Caliby Experimental
 
@@ -177,15 +161,6 @@ OEM runtime constraints:
 - `input_format` is `config_files` or `preprocessed`
 - one Fold-CP inference owns the selected context-parallel GPU set
 
-### RFdiffusion and backbone generation
-
-Generic backbone-generation support exists for RFdiffusion-style workflows and
-related child/orchestrator paths.
-
-Primary registry entry:
-
-- [platform/api/config/models/rfdiffusion.yaml](../platform/api/config/models/rfdiffusion.yaml)
-
 ### BoltzGen
 
 Primary registry entry:
@@ -199,31 +174,14 @@ Surface includes:
 - nanobody/VHH campaigns
 - scaffolded or target-conditioned all-atom generation
 
-### Oligo Designer / RFDpoly
-
-Primary workflow:
-
-- [workflows/oligo_design.nf](../workflows/oligo_design.nf)
-
-Primary registry entry:
-
-- [platform/api/config/models/oligo_design.yaml](../platform/api/config/models/oligo_design.yaml)
-
-Purpose:
-
-- multi-polymer design across DNA, RNA, protein, and mixed assemblies
-
 ## Model groups
 
 ### Backbone or generative design
 
 - RFantibody
-- RFdiffusion
 - BoltzGen
-- Oligo Designer / RFDpoly
 - La-Proteina
 - DISCO
-- Protein Hunter Experimental
 - Caliby Experimental
 
 ### Sequence design and redesign

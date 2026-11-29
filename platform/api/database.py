@@ -14,6 +14,7 @@ import asyncio
 import json
 import os
 import sqlite3
+import uuid
 from paths import get_db_path, get_db_url
 from migrations.sqlite_sha256 import register_sqlite_sha256
 
@@ -110,6 +111,8 @@ if engine.dialect.name == "sqlite":
         cursor = dbapi_connection.cursor()
         try:
             cursor.execute("PRAGMA foreign_keys=ON")
+            cursor.execute("PRAGMA synchronous=FULL")
+            cursor.execute("PRAGMA busy_timeout=30000")
         finally:
             cursor.close()
 
@@ -260,7 +263,7 @@ class ExecutionTarget(Base):
             "provider_instance_id",
             name="uq_execution_target_provider_instance",
         ),
-        CheckConstraint("provider IN ('vast')", name="ck_execution_target_provider"),
+        CheckConstraint("length(trim(provider)) > 0", name="ck_execution_target_provider"),
 
         Index("ix_execution_targets_provider_state", "provider", "state"),
     )
@@ -883,54 +886,6 @@ class OntInstrumentRunPreflight(Base):
     created_at = Column(LenientSQLiteDateTime, nullable=False, default=datetime.utcnow)
 
 
-class ShapeCadSource(Base):
-    """Shared immutable CAD source bytes for the internal Shape workflow."""
-
-    __tablename__ = "shape_cad_sources"
-
-    source_id = Column(String(40), primary_key=True)
-    source_sha256 = Column(String(64), nullable=False, unique=True, index=True)
-    size_bytes = Column(Integer, nullable=False)
-    original_filename = Column(String(255), nullable=False)
-    relative_path = Column(String(500), nullable=False)
-    created_at = Column(LenientSQLiteDateTime, nullable=False, default=datetime.utcnow)
-
-
-class ShapeDesignGeometry(Base):
-    """Deterministic canonical geometry derived from one CAD source."""
-
-    __tablename__ = "shape_design_geometries"
-    __table_args__ = (
-        UniqueConstraint("source_id", "conversion_sha256", name="uq_shape_geometry_conversion"),
-    )
-
-    geometry_id = Column(String(41), primary_key=True)
-    source_id = Column(String(40), ForeignKey("shape_cad_sources.source_id"), nullable=False, index=True)
-    geometry_sha256 = Column(String(64), nullable=False, index=True)
-    conversion_sha256 = Column(String(64), nullable=False)
-    angstrom_per_unit = Column(Float, nullable=False)
-    vertex_count = Column(Integer, nullable=False)
-    face_count = Column(Integer, nullable=False)
-    point_count = Column(Integer, nullable=False)
-    manifest = Column(JSON, nullable=False)
-    artifacts = Column(JSON, nullable=False)
-    created_at = Column(LenientSQLiteDateTime, nullable=False, default=datetime.utcnow)
-
-
-class ShapeDesignRequest(Base):
-    """Immutable Shape scientific intent linked to the existing Job lifecycle."""
-
-    __tablename__ = "shape_design_requests"
-
-    request_id = Column(String(42), primary_key=True)
-    geometry_id = Column(String(41), ForeignKey("shape_design_geometries.geometry_id"), nullable=False, index=True)
-    request_sha256 = Column(String(64), nullable=False, unique=True, index=True)
-    request_spec = Column(JSON, nullable=False)
-    stage_relative_path = Column(String(500), nullable=False)
-    job_id = Column(String(36), ForeignKey("jobs.id"), nullable=True, unique=True, index=True)
-    created_at = Column(LenientSQLiteDateTime, nullable=False, default=datetime.utcnow)
-
-
 class MolBioNgsReceipt(Base):
     """One-time server-issued binding from an immutable MolBio revision to ONT input."""
 
@@ -1286,7 +1241,7 @@ class Design(Base):
     """Individual protein design result."""
     __tablename__ = "designs"
     
-    id = Column(String(36), primary_key=True)
+    id = Column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
     job_id = Column(String(36), ForeignKey("jobs.id"), nullable=False, index=True)
     name = Column(String(255), nullable=False)
     # Native producer authority, independent of offloaded provenance and workflow stages.
@@ -1314,10 +1269,10 @@ class Design(Base):
     review_profile_id = Column(String(64), nullable=True, index=True)
     review_contract_version = Column(Integer, nullable=True)
     review_contract_source = Column(String(32), nullable=True)
-    review_artifact_manifest = Column(ScientificArtifactJSON, nullable=True)
-    review_role_map = Column(ScientificArtifactJSON, nullable=True)
+    review_artifact_manifest = Column(JSON, nullable=True)
+    review_role_map = Column(JSON, nullable=True)
     selected_loop_scope = Column(JSON, nullable=True)
-    provenance = Column(ScientificArtifactJSON, nullable=True)
+    provenance = Column(JSON, nullable=True)
     
     # Structural metrics (predicted structures)
     num_helices = Column(Integer, nullable=True)
@@ -1351,12 +1306,12 @@ class Design(Base):
     protein_iptm = Column(Float, nullable=True)  # Protein-protein interface
     complex_iplddt = Column(Float, nullable=True)  # Interface pLDDT
     complex_ipde = Column(Float, nullable=True)  # Interface PDE
-    chains_ptm = Column(ScientificArtifactJSON, nullable=True)  # {"0": 0.76, "1": 0.51} per-chain pTM
-    pair_chains_iptm = Column(ScientificArtifactJSON, nullable=True)  # NxN chain matrix for heatmap
+    chains_ptm = Column(JSON, nullable=True)  # {"0": 0.76, "1": 0.51} per-chain pTM
+    pair_chains_iptm = Column(JSON, nullable=True)  # NxN chain matrix for heatmap
     disorder = Column(Float, nullable=True)  # Protenix disorder score/probability
     num_recycles = Column(Integer, nullable=True)  # Recycling iterations reported by model
     has_clash = Column(Boolean, nullable=True)  # Steric clash flag from confidence output
-    confidence_metrics = Column(ScientificArtifactJSON, nullable=True)  # Raw model confidence JSON payload
+    confidence_metrics = Column(JSON, nullable=True)  # Raw model confidence JSON payload
     aligned_error_path = Column(String(500), nullable=True)
     aligned_error_format = Column(String(64), nullable=True)
     aligned_error_key = Column(String(128), nullable=True)
@@ -1375,8 +1330,8 @@ class Design(Base):
     
     # Per-residue metrics (stored as JSON arrays)
     # Analytics
-    chain_metrics = Column(ScientificArtifactJSON, nullable=True)  # {"A": {"type": "protein", ...}}
-    residue_plddt = Column(ScientificArtifactJSON, nullable=True)  # [85.2, 91.3, ...] per residue
+    chain_metrics = Column(JSON, nullable=True)  # {"A": {"type": "protein", ...}}
+    residue_plddt = Column(JSON, nullable=True)  # [85.2, 91.3, ...] per residue
     pae_matrix = Column(JSON, nullable=True)     # [[0.2, ...], ...]
     
     # User annotations
@@ -1413,8 +1368,8 @@ class Design(Base):
     screening_reason = Column(String(255), nullable=True)     # RFantibody screening pass/fail summary
     source_stage = Column(String(64), nullable=True, index=True)   # review-stage rows (e.g. post_rfantibody)
     artifact_group = Column(String(64), nullable=True)             # candidate/raw/filtered/final
-    rfa_loop_metrics = Column(ScientificArtifactJSON, nullable=True)
-    rfa_hotspot_metrics = Column(ScientificArtifactJSON, nullable=True)
+    rfa_loop_metrics = Column(JSON, nullable=True)
+    rfa_hotspot_metrics = Column(JSON, nullable=True)
     rfa_hotspot_covered_count = Column(Integer, nullable=True)
     rfa_hotspot_min_distance = Column(Float, nullable=True)
     rfa_hotspot_avg_min_distance = Column(Float, nullable=True)
@@ -1429,8 +1384,8 @@ class Design(Base):
     rfa_plddt_delta = Column(Float, nullable=True)
     rfa_plddt_selected = Column(Float, nullable=True)
     rfa_plddt_nonselected = Column(Float, nullable=True)
-    rfa_design_loops = Column(ScientificArtifactJSON, nullable=True)
-    rfa_hotspots = Column(ScientificArtifactJSON, nullable=True)
+    rfa_design_loops = Column(JSON, nullable=True)
+    rfa_hotspots = Column(JSON, nullable=True)
 
     # ═══════════════════════════════════════════════════════════════════════════
     # ANTIBODY / DISCOVERY METRICS
@@ -1478,7 +1433,7 @@ class Design(Base):
     frustration_high_count = Column(Integer, nullable=True)
     frustration_min_count = Column(Integer, nullable=True)
     frustration_pct_high = Column(Float, nullable=True)        # 0..100 percentage
-    frustration_residues = Column(ScientificArtifactJSON, nullable=True)         # Historical read-only per-residue projection
+    frustration_residues = Column(JSON, nullable=True)         # Historical read-only per-residue projection
     frustration_csv_path = Column(String(500), nullable=True)  # Historical read-only CSV path
     # Canonical manifest-first FrustraMPNN authority fields. The three scalar
     # columns above are deterministic summary projections; these retain the
@@ -1513,11 +1468,11 @@ class Design(Base):
     ppiflow_objective_score = Column(Float, nullable=True)
     ppiflow_filter_passed = Column(Boolean, nullable=True)
     ppiflow_filter_reason = Column(String(255), nullable=True)
-    ppiflow_loop_metrics = Column(ScientificArtifactJSON, nullable=True)
+    ppiflow_loop_metrics = Column(JSON, nullable=True)
 
     # Metric provenance/completeness: explicit source/formula/direction for model and BMS-derived scores.
-    metric_provenance = Column(ScientificArtifactJSON, nullable=True)
-    metric_completeness = Column(ScientificArtifactJSON, nullable=True)
+    metric_provenance = Column(JSON, nullable=True)
+    metric_completeness = Column(JSON, nullable=True)
         
     created_at = Column(DateTime, default=datetime.utcnow)
     
@@ -1606,88 +1561,6 @@ class ScientificArtifactReceipt(Base):
     source_receipts_json = Column(JSON, nullable=False, default=dict)
     created_at = Column(DateTime, nullable=False, default=datetime.utcnow)
 
-
-_DESIGN_ARTIFACT_FIELDS = (
-    "confidence_metrics", "residue_plddt", "rfa_loop_metrics", "rfa_hotspot_metrics",
-    "provenance", "review_artifact_manifest", "review_role_map", "chain_metrics",
-    "frustration_residues", "rfa_design_loops", "rfa_hotspots", "ppiflow_loop_metrics",
-    "metric_provenance", "metric_completeness", "pair_chains_iptm", "chains_ptm",
-)
-_DESIGN_ALWAYS_ARTIFACT_FIELDS = frozenset(
-    {
-        "confidence_metrics",
-        "residue_plddt",
-        "rfa_loop_metrics",
-        "rfa_hotspot_metrics",
-    }
-)
-_DESIGN_INLINE_LIMIT = _SCIENTIFIC_JSON_INLINE_LIMIT
-
-
-@event.listens_for(Session, "before_flush")
-def _externalize_design_payloads(session, _flush_context, _instances):
-    import hashlib
-    import pyarrow as pa
-    from services.scientific_artifacts import artifact_row_reference, install_parquet_rows, artifact_root
-
-    schema = pa.schema([
-        ("row_index", pa.int64()), ("design_id", pa.string()),
-        ("field_name", pa.string()), ("payload_json", pa.string()),
-    ])
-    for target in tuple(session.new) + tuple(session.dirty):
-        if not isinstance(target, Design):
-            continue
-        target_state = inspect(target)
-        is_new = target in session.new
-        for field_name in _DESIGN_ARTIFACT_FIELDS:
-            if not is_new and not target_state.attrs[field_name].history.has_changes():
-                continue
-            value = getattr(target, field_name, None)
-            if value is None or (isinstance(value, dict) and value.get("schema") in {
-                "bms.scientific-artifact-reference.v1",
-                "bms.scientific-artifact-row-reference.v1",
-            }):
-                continue
-            encoded = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=True)
-            if (
-                field_name not in _DESIGN_ALWAYS_ARTIFACT_FIELDS
-                and len(encoded.encode("utf-8")) <= _DESIGN_INLINE_LIMIT
-            ):
-                continue
-            source_sha = hashlib.sha256(encoded.encode("utf-8")).hexdigest()
-            row = {"row_index": 0, "design_id": str(target.id), "field_name": field_name, "payload_json": encoded}
-            artifact = install_parquet_rows(
-                root=artifact_root(), owner_kind="design_field", owner_id=f"{target.id}:{field_name}",
-                role="payload", schema_id="bms.design.field.v1", schema_version=1,
-                source_sha256=source_sha, rows=[row], schema=schema,
-            )
-            existing_receipt = next(
-                (
-                    value
-                    for value in session.new
-                    if isinstance(value, ScientificArtifactReceipt)
-                    and value.artifact_id == artifact.artifact_id
-                ),
-                None,
-            )
-            if existing_receipt is None:
-                existing_receipt = session.get(ScientificArtifactReceipt, artifact.artifact_id)
-            if existing_receipt is None:
-                session.add(ScientificArtifactReceipt(
-                    artifact_id=artifact.artifact_id, owner_kind=artifact.owner_kind, owner_id=artifact.owner_id,
-                    role=artifact.role, schema_id=artifact.schema_id, artifact_schema_version=artifact.schema_version,
-                    content_sha256=artifact.content_sha256, size_bytes=artifact.size_bytes, row_count=artifact.row_count,
-                    column_schema_sha256=artifact.column_schema_sha256, storage_root="scientific_artifacts",
-                    relative_path=artifact.relative_path, media_type=artifact.media_type, availability="available",
-                    source_receipts_json={"source_table": "designs", "source_column": field_name, "source_key": str(target.id)},
-                ))
-            elif (
-                existing_receipt.content_sha256 != artifact.content_sha256
-                or existing_receipt.size_bytes != artifact.size_bytes
-                or existing_receipt.relative_path != artifact.relative_path
-            ):
-                raise ValueError("design scientific artifact receipt conflict")
-            setattr(target, field_name, artifact_row_reference(artifact.reference(), 0, value_field="payload_json"))
 
 class ScientificPayloadMigration(Base):
     """Idempotent source-to-artifact equivalence ledger."""
@@ -2365,91 +2238,6 @@ class UserTemplateRevision(Base):
     created_at = Column(DateTime, default=datetime.utcnow)
 
 
-class NucleotideSequence(Base):
-    """Nucleotide sequence for BioDesigner (DNA/RNA with features)."""
-    __tablename__ = "nucleotide_sequences"
-    
-    id = Column(String(36), primary_key=True)
-    name = Column(String(255), nullable=False)
-    description = Column(Text, nullable=True)
-    
-    # Sequence data
-    sequence = Column(Text, nullable=False)  # Raw nucleotide sequence (ATCG/AUCG)
-    sequence_type = Column(String(10), nullable=False, default="dna")  # dna, rna
-    molecule_strandedness = Column(String(16), nullable=False, default="unknown")  # single, double, unknown
-    molecule_orientation = Column(String(24), nullable=False, default="unknown")  # positive, negative, ambisense, not_applicable, unknown
-    is_circular = Column(Boolean, default=False)  # Circular (plasmid) or linear
-    length = Column(Integer, nullable=False)
-    
-    # Features/annotations stored as JSON array
-    # Format: [{"id": "f1", "name": "AmpR", "type": "CDS", "start": 0, "end": 100, "strand": 1, "color": "#F00", "notes": {...}}]
-    features = Column(JSON, nullable=True)
-    
-    # Primers associated with this sequence
-    # Format: [{"id": "p1", "name": "Fwd", "sequence": "ATCG...", "start": 0, "end": 20, "tm": 58.5}]
-    primers = Column(JSON, nullable=True)
-
-    # Analysis/evidence tracks aligned to the nucleotide sequence
-    # Format: [{"id": "t1", "name": "SHAPE", "kind": "reactivity", "values": [0.1, 0.2, ...]}]
-    analysis_tracks = Column(JSON, nullable=True)
-    
-    # Metadata
-    organism = Column(String(255), nullable=True)
-    accession = Column(String(100), nullable=True)  # GenBank accession
-    source_file = Column(String(255), nullable=True)  # Original filename if imported
-
-    # Provenance
-    parent_id = Column(String(36), nullable=True)
-    operation = Column(String(50), nullable=True)  # digest, pcr, ligate, mutagenesis, gibson, goldengate
-    operation_params = Column(JSON, nullable=True)
-    version = Column(Integer, nullable=False, default=1)
-    
-    # GC content cached
-    gc_content = Column(Float, nullable=True)
-    
-    created_at = Column(DateTime, default=datetime.utcnow)
-    updated_at = Column(DateTime, nullable=True, onupdate=datetime.utcnow)
-
-
-class Primer(Base):
-    """Primer library entry for MolBio Toolkit."""
-    __tablename__ = "primers"
-    
-    id = Column(String(36), primary_key=True)
-    name = Column(String(255), nullable=False)
-    sequence = Column(String(500), nullable=False)  # 5' to 3' sequence
-    sequence_type = Column(String(10), nullable=False, default="dna")  # dna, rna
-    
-    # Calculated properties (cached for filtering)
-    length = Column(Integer, nullable=False)
-    tm = Column(Float, nullable=True)  # Melting temperature (°C)
-    gc_percent = Column(Float, nullable=True)  # GC content percentage
-    tm_algorithm = Column(String(100), nullable=True)
-    tm_salt_correction = Column(String(100), nullable=True)
-    tm_settings = Column(JSON, nullable=True)
-    
-    # Primer type and usage
-    primer_type = Column(String(50), default="general")  # general, forward, reverse, sequencing, quantitative PCR
-    description = Column(Text, nullable=True)
-    
-    # Target binding info (optional)
-    target_sequence_id = Column(String(36), ForeignKey("nucleotide_sequences.id"), nullable=True)
-    binding_start = Column(Integer, nullable=True)  # 0-indexed binding position
-    binding_end = Column(Integer, nullable=True)
-    binding_strand = Column(Integer, default=1)  # 1 = forward, -1 = reverse
-    
-    # Tags for organization
-    tags = Column(JSON, nullable=True)  # ["cloning", "mutagenesis", "sequencing"]
-    
-    # Metadata
-    is_favorite = Column(Boolean, default=False)
-    created_at = Column(DateTime, default=datetime.utcnow)
-    updated_at = Column(DateTime, nullable=True, onupdate=datetime.utcnow)
-    
-    # Relationship
-    target_sequence = relationship("NucleotideSequence", foreign_keys=[target_sequence_id])
-
-
 class MdRun(Base):
     """Authoritative MD parent state; generic Job remains the scheduler projection."""
     __tablename__ = "md_runs"
@@ -2538,79 +2326,6 @@ class JobArtifact(Base):
     created_at = Column(LenientSQLiteDateTime, nullable=False, default=datetime.utcnow)
 
 
-class RFD3LocalRedesignRequest(Base):
-    """Immutable canonical request and lifecycle projection for local redesign."""
-
-    __tablename__ = "rfd3_local_redesign_requests"
-
-    request_id = Column(String(36), primary_key=True)
-    job_id = Column(String(36), ForeignKey("jobs.id", ondelete="CASCADE"), nullable=False, unique=True, index=True)
-    schema_version = Column(Integer, nullable=False, default=1)
-    request_sha256 = Column(String(64), nullable=False, index=True)
-    profile_id = Column(String(128), nullable=False, index=True)
-    profile_registry_sha256 = Column(String(64), nullable=False, index=True)
-    redesign_mode = Column(String(64), nullable=False, index=True)
-    sequence_policy = Column(String(64), nullable=False)
-    status = Column(String(32), nullable=False, default="prepared", index=True)
-    request_json = Column(JSON, nullable=False)
-    preparation_receipt_json = Column(JSON, nullable=True)
-    runtime_identity_json = Column(JSON, nullable=True)
-    result_manifest_sha256 = Column(String(64), nullable=True, index=True)
-    failure_receipt_json = Column(JSON, nullable=True)
-    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
-    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False)
-    terminal_at = Column(DateTime, nullable=True)
-
-
-class RFD3LocalRedesignCandidate(Base):
-    """Typed candidate projection backed by one native RFD3 result manifest."""
-
-    __tablename__ = "rfd3_local_redesign_candidates"
-    __table_args__ = (
-        UniqueConstraint("request_id", "candidate_id", name="uq_rfd3_local_redesign_candidate"),
-        Index("ix_rfd3_local_redesign_candidate_status", "request_id", "status"),
-    )
-
-    id = Column(String(96), primary_key=True)
-    request_id = Column(
-        String(36), ForeignKey("rfd3_local_redesign_requests.request_id", ondelete="CASCADE"),
-        nullable=False, index=True,
-    )
-    candidate_id = Column(String(128), nullable=False)
-    result_set = Column(String(128), nullable=False, default="rfd3_local_redesign_candidates")
-    stage = Column(String(64), nullable=False, default="backbone")
-    status = Column(String(32), nullable=False, index=True)
-    artifact_manifest_sha256 = Column(String(64), nullable=False, index=True)
-    metrics_json = Column(JSON, nullable=False, default=dict)
-    metadata_json = Column(JSON, nullable=False, default=dict)
-    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
-
-
-class RFD3LocalRedesignArtifact(Base):
-    """One exact native or derived artifact for a local-redesign candidate."""
-
-    __tablename__ = "rfd3_local_redesign_artifacts"
-    __table_args__ = (
-        UniqueConstraint("request_id", "relative_path", name="uq_rfd3_local_redesign_artifact_path"),
-        Index("ix_rfd3_local_redesign_artifact_role", "request_id", "role"),
-    )
-
-    artifact_id = Column(String(96), primary_key=True)
-    request_id = Column(
-        String(36), ForeignKey("rfd3_local_redesign_requests.request_id", ondelete="CASCADE"),
-        nullable=False, index=True,
-    )
-    candidate_id = Column(String(128), nullable=True, index=True)
-    role = Column(String(96), nullable=False, index=True)
-    relative_path = Column(String(1000), nullable=False)
-    storage_path = Column(String(2000), nullable=False)
-    content_sha256 = Column(String(64), nullable=False, index=True)
-    size_bytes = Column(Integer, nullable=False)
-    media_type = Column(String(128), nullable=False)
-    metadata_json = Column(JSON, nullable=False, default=dict)
-    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
-
-
 class MdEvent(Base):
     __tablename__ = "md_events"
     __table_args__ = (UniqueConstraint("idempotency_key", name="uq_md_event_idempotency"),)
@@ -2672,15 +2387,20 @@ _ONT_RECEIPT_SQL_FRAGMENTS = (
 )
 
 
-def _attest_sqlite_migration_ledger(db_path: str) -> None:
+def _attest_sqlite_migration_ledger(db_path: str, *, connection: sqlite3.Connection | None = None) -> None:
     """Require an exact applied migration prefix and all available byte checksums."""
     from migrations.runner import MIGRATIONS, _migration_content_sha256
 
     try:
-        with sqlite3.connect(db_path) as connection:
+        if connection is not None:
             rows = connection.execute(
                 "SELECT version, name, content_sha256 FROM schema_migrations ORDER BY version"
             ).fetchall()
+        else:
+            with sqlite3.connect(db_path) as own_connection:
+                rows = own_connection.execute(
+                    "SELECT version, name, content_sha256 FROM schema_migrations ORDER BY version"
+                ).fetchall()
     except sqlite3.Error as exc:
         if "no such table: schema_migrations" in str(exc):
             raise RuntimeError("migration 33 authority is absent: migration ledger is unavailable") from exc
@@ -2706,7 +2426,7 @@ def _attest_sqlite_migration_ledger(db_path: str) -> None:
             )
 
 
-def _attest_sqlite_migration_33(db_path: str) -> None:
+def _attest_sqlite_migration_33(db_path: str, *, connection: sqlite3.Connection | None = None) -> None:
     """Prove migration 33 ledger and schema authority without synthesizing history."""
     from migrations.add_ont_external_move_bam_receipts import (
         MIGRATION_33_TRIGGER_SQL,
@@ -2716,25 +2436,24 @@ def _attest_sqlite_migration_33(db_path: str) -> None:
     from migrations.ont_sqlite_schema_contract import assert_sqlite_table_contract, normalize_sql
     from migrations import runner as migration_runner
 
-    with sqlite3.connect(db_path) as connection:
-        ledger_exists = connection.execute(
+    def _run(conn: sqlite3.Connection) -> None:
+        ledger_exists = conn.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='schema_migrations'"
         ).fetchone()
-        ledger_has_history = ledger_exists and connection.execute(
+        ledger_has_history = ledger_exists and conn.execute(
             "SELECT 1 FROM schema_migrations LIMIT 1"
         ).fetchone()
-    if not ledger_has_history:
-        raise RuntimeError(
-            "migration 33 authority is absent; metadata bootstrap cannot substitute for migration history"
-        )
+        if not ledger_has_history:
+            raise RuntimeError(
+                "migration 33 authority is absent; metadata bootstrap cannot substitute for migration history"
+            )
 
-    expected_checksum = migration_runner._migration_content_sha256(
-        next(migration for migration in migration_runner.MIGRATIONS if migration.version == 33)
-    )
-    with sqlite3.connect(db_path) as connection:
+        expected_checksum = migration_runner._migration_content_sha256(
+            next(migration for migration in migration_runner.MIGRATIONS if migration.version == 33)
+        )
         try:
             assert_sqlite_table_contract(
-                connection,
+                conn,
                 table_name="ont_external_move_bam_registration_receipts",
                 columns=_ONT_RECEIPT_COLUMN_CONTRACT,
                 indexes=_ONT_RECEIPT_INDEX_CONTRACT,
@@ -2749,53 +2468,59 @@ def _attest_sqlite_migration_33(db_path: str) -> None:
             )
         except RuntimeError as exc:
             raise RuntimeError("migration 33 startup attestation failed") from exc
-        ledger = connection.execute(
+        ledger = conn.execute(
             "SELECT name, content_sha256 FROM schema_migrations WHERE version=33"
         ).fetchone()
         tables = {
             str(row[0])
-            for row in connection.execute(
+            for row in conn.execute(
                 "SELECT name FROM sqlite_master WHERE type='table'"
             )
         }
         trigger_sql_digests = {
             str(row[0]): migration_33_trigger_sql_digest(str(row[1] or ""))
-            for row in connection.execute(
+            for row in conn.execute(
                 "SELECT name, sql FROM sqlite_master WHERE type='trigger'"
             )
             if str(row[0]) in MIGRATION_33_TRIGGER_SQL_DIGESTS
         }
         receipt_columns = {
             str(row[1])
-            for row in connection.execute(
+            for row in conn.execute(
                 "PRAGMA table_info('ont_external_move_bam_registration_receipts')"
             )
         }
         source_columns = {
             str(row[1])
-            for row in connection.execute("PRAGMA table_info('ont_move_table_sources')")
+            for row in conn.execute("PRAGMA table_info('ont_move_table_sources')")
         }
-    if (
-        ledger != ("add_ont_external_move_bam_receipts", expected_checksum)
-        or not {
-            "ont_external_move_bam_registration_receipts",
-            "ont_move_table_sources",
-        }.issubset(tables)
-        or trigger_sql_digests != MIGRATION_33_TRIGGER_SQL_DIGESTS
-        or not {
-            "candidate_id",
-            "server_relative_path",
-            "artifact_sha256",
-            "artifact_size_bytes",
-        }.issubset(receipt_columns)
-        or not {"source_job_id", "external_registration_receipt_id"}.issubset(
-            source_columns
-        )
-    ):
-        raise RuntimeError("migration 33 startup attestation failed")
+        if (
+            ledger != ("add_ont_external_move_bam_receipts", expected_checksum)
+            or not {
+                "ont_external_move_bam_registration_receipts",
+                "ont_move_table_sources",
+            }.issubset(tables)
+            or trigger_sql_digests != MIGRATION_33_TRIGGER_SQL_DIGESTS
+            or not {
+                "candidate_id",
+                "server_relative_path",
+                "artifact_sha256",
+                "artifact_size_bytes",
+            }.issubset(receipt_columns)
+            or not {"source_job_id", "external_registration_receipt_id"}.issubset(
+                source_columns
+            )
+        ):
+            raise RuntimeError("migration 33 startup attestation failed")
+
+    if connection is not None:
+        _run(connection)
+    else:
+        with sqlite3.connect(db_path) as own_connection:
+            _run(own_connection)
 
 
-def _attest_sqlite_migration_34(db_path: str) -> None:
+def _attest_sqlite_migration_34(db_path: str, *, connection: sqlite3.Connection | None = None) -> None:
     """Prove move-source attempt lineage (as amended by migration 49) and its ledger."""
     from migrations.allow_ont_job_move_source_fresh_attempts import attest
     from migrations.ont_sqlite_schema_contract import assert_ont_move_source_table_contract
@@ -2804,49 +2529,51 @@ def _attest_sqlite_migration_34(db_path: str) -> None:
     expected_checksum = migration_runner._migration_content_sha256(
         next(migration for migration in migration_runner.MIGRATIONS if migration.version == 34)
     )
-    with sqlite3.connect(db_path) as connection:
-        connection.execute("PRAGMA foreign_keys=ON")
-        ledger = connection.execute(
+    def _run(conn: sqlite3.Connection) -> None:
+        conn.execute("PRAGMA foreign_keys=ON")
+        ledger = conn.execute(
             "SELECT name, content_sha256 FROM schema_migrations WHERE version=34"
         ).fetchone()
         if ledger != ("add_ont_move_source_attempt_lineage", expected_checksum):
             raise RuntimeError("migration 34 startup attestation failed")
         try:
             assert_ont_move_source_table_contract(
-                connection,
+                conn,
                 include_external_receipt_binding=True,
             )
-            attest(connection)
+            attest(conn)
         except RuntimeError as exc:
             raise RuntimeError("migration 34 startup attestation failed") from exc
 
+    if connection is not None:
+        _run(connection)
+    else:
+        with sqlite3.connect(db_path) as own_connection:
+            _run(own_connection)
 
-def _attest_sqlite_migration_38(db_path: str) -> None:
-    """Prove migration 38 ledger identity and terminal trigger authority."""
-    from migrations.allow_ont_job_move_source_fresh_attempts import attest
-    from migrations.ont_sqlite_schema_contract import assert_ont_move_source_table_contract
+
+def _attest_sqlite_migration_38(db_path: str, *, connection: sqlite3.Connection | None = None) -> None:
+    """Prove migration 38 ledger identity (move-source contract attested in migration 34)."""
     from migrations import runner as migration_runner
 
     expected_checksum = migration_runner._migration_content_sha256(
         next(migration for migration in migration_runner.MIGRATIONS if migration.version == 38)
     )
-    with sqlite3.connect(db_path) as connection:
-        ledger = connection.execute(
+    def _run(conn: sqlite3.Connection) -> None:
+        ledger = conn.execute(
             "SELECT name, content_sha256 FROM schema_migrations WHERE version=38"
         ).fetchone()
         if ledger != ("seal_ont_move_source_terminal_immutability", expected_checksum):
             raise RuntimeError("migration 38 startup attestation failed")
-        try:
-            assert_ont_move_source_table_contract(
-                connection,
-                include_external_receipt_binding=True,
-            )
-            attest(connection)
-        except RuntimeError as exc:
-            raise RuntimeError("migration 38 startup attestation failed") from exc
+
+    if connection is not None:
+        _run(connection)
+    else:
+        with sqlite3.connect(db_path) as own_connection:
+            _run(own_connection)
 
 
-def _attest_sqlite_migration_39(db_path: str) -> None:
+def _attest_sqlite_migration_39(db_path: str, *, connection: sqlite3.Connection | None = None) -> None:
     """Prove migration 39 ledger identity and receipt tuple triggers."""
     from migrations import runner as migration_runner
     from migrations.seal_ont_external_move_bam_receipt_binding import assert_attested
@@ -2854,19 +2581,25 @@ def _attest_sqlite_migration_39(db_path: str) -> None:
     expected_checksum = migration_runner._migration_content_sha256(
         next(migration for migration in migration_runner.MIGRATIONS if migration.version == 39)
     )
-    with sqlite3.connect(db_path) as connection:
-        ledger = connection.execute(
+    def _run(conn: sqlite3.Connection) -> None:
+        ledger = conn.execute(
             "SELECT name, content_sha256 FROM schema_migrations WHERE version=39"
         ).fetchone()
         if ledger != ("seal_ont_external_move_bam_receipt_binding", expected_checksum):
             raise RuntimeError("migration 39 startup attestation failed")
         try:
-            assert_attested(connection)
+            assert_attested(conn)
         except RuntimeError as exc:
             raise RuntimeError("migration 39 startup attestation failed") from exc
 
+    if connection is not None:
+        _run(connection)
+    else:
+        with sqlite3.connect(db_path) as own_connection:
+            _run(own_connection)
 
-def _attest_sqlite_migration_40(db_path: str) -> None:
+
+def _attest_sqlite_migration_40(db_path: str, *, connection: sqlite3.Connection | None = None) -> None:
     """Prove migration 40 ledger identity and terminal lookup triggers."""
     from migrations import runner as migration_runner
     from migrations.seal_ont_raw_signal_lookup_terminal_immutability import (
@@ -2876,8 +2609,8 @@ def _attest_sqlite_migration_40(db_path: str) -> None:
     expected_checksum = migration_runner._migration_content_sha256(
         next(migration for migration in migration_runner.MIGRATIONS if migration.version == 40)
     )
-    with sqlite3.connect(db_path) as connection:
-        ledger = connection.execute(
+    def _run(conn: sqlite3.Connection) -> None:
+        ledger = conn.execute(
             "SELECT name, content_sha256 FROM schema_migrations WHERE version=40"
         ).fetchone()
         if ledger != (
@@ -2886,9 +2619,26 @@ def _attest_sqlite_migration_40(db_path: str) -> None:
         ):
             raise RuntimeError("migration 40 startup attestation failed")
         try:
-            assert_attested(connection)
+            assert_attested(conn)
         except RuntimeError as exc:
             raise RuntimeError("migration 40 startup attestation failed") from exc
+
+    if connection is not None:
+        _run(connection)
+    else:
+        with sqlite3.connect(db_path) as own_connection:
+            _run(own_connection)
+
+
+def _attest_sqlite_startup(db_path: str) -> None:
+    """Run all core SQLite startup attestations over a single connection."""
+    with sqlite3.connect(db_path) as connection:
+        _attest_sqlite_migration_ledger(db_path, connection=connection)
+        _attest_sqlite_migration_33(db_path, connection=connection)
+        _attest_sqlite_migration_34(db_path, connection=connection)
+        _attest_sqlite_migration_38(db_path, connection=connection)
+        _attest_sqlite_migration_39(db_path, connection=connection)
+        _attest_sqlite_migration_40(db_path, connection=connection)
 
 
 async def init_db():
@@ -2908,12 +2658,7 @@ async def init_db():
             await conn.execute(text("PRAGMA busy_timeout=30000"))
 
     if db_path is not None:
-        await asyncio.to_thread(_attest_sqlite_migration_ledger, str(db_path))
-        await asyncio.to_thread(_attest_sqlite_migration_33, str(db_path))
-        await asyncio.to_thread(_attest_sqlite_migration_34, str(db_path))
-        await asyncio.to_thread(_attest_sqlite_migration_38, str(db_path))
-        await asyncio.to_thread(_attest_sqlite_migration_39, str(db_path))
-        await asyncio.to_thread(_attest_sqlite_migration_40, str(db_path))
+        await asyncio.to_thread(_attest_sqlite_startup, str(db_path))
 
 
 async def _ensure_sqlite_indexes(conn):

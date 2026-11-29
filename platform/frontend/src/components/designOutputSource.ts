@@ -270,9 +270,7 @@ export const inferJobOutputSource = (job: OutputSourceJob | null | undefined): O
         mode.includes('esmfold2') ||
         stageFamily.includes('esmfold2') ||
         stageMode.includes('esmfold2') ||
-        String(params.rfd_mode || '').toLowerCase().includes('esmfold2') ||
-        String(params.structure_launch_variant || '').toLowerCase() === 'esmfold2_experimental' ||
-        String(params.template_model_id || '').toLowerCase() === 'esmfold2_experimental'
+        String(params.rfd_mode || '').toLowerCase().includes('esmfold2')
     ) {
         return 'esmfold2';
     }
@@ -353,21 +351,17 @@ const isProteinLocalRedesignBackboneDesign = (design: OutputSourceDesign): boole
     const stageFamily = String(design.stage_family || '').toLowerCase();
     const stageMode = String(design.stage_mode || '').toLowerCase();
     const sourceStageFamily = String(design.source_stage_family || '').toLowerCase();
-    const sourceStageMode = String(design.source_stage_mode || '').toLowerCase();
 
     const hasProteinLocalHints = (
         containsAny(stageFamily, ['protein_local_redesign']) ||
-        containsAny(stageMode, ['post_rfd3', 'protein_local_redesign']) ||
+        containsAny(stageMode, ['protein_local_redesign']) ||
         containsAny(sourceStageFamily, ['protein_local_redesign']) ||
-        containsAny(sourceStageMode, ['post_rfd3']) ||
         path.includes('/protein_local_redesign_backbones/') ||
         path.includes('/collected/protein_local_redesign_backbones/')
     );
 
     return hasProteinLocalHints && (
         sourceStage === 'post_rfantibody' ||
-        containsAny(stageMode, ['post_rfd3']) ||
-        containsAny(sourceStageMode, ['post_rfd3']) ||
         path.includes('/protein_local_redesign_backbones/')
     );
 };
@@ -614,9 +608,7 @@ const inferJobAnalysisLens = (job: AnalysisLensJob | null | undefined): Analysis
         modelId.includes('esmfold2') ||
         mode.includes('esmfold2') ||
         stageFamily.includes('esmfold2') ||
-        stageMode.includes('esmfold2') ||
-        String(params.structure_launch_variant || '').toLowerCase() === 'esmfold2_experimental' ||
-        String(params.template_model_id || '').toLowerCase() === 'esmfold2_experimental'
+        stageMode.includes('esmfold2')
     ) {
         return 'validation';
     }
@@ -743,7 +735,7 @@ export const inferPreferredAnalysisLens = (
 };
 
 export const getOutputSourceLabel = (design: OutputSourceDesign): string => {
-    if (isProteinLocalRedesignBackboneDesign(design)) return 'RFD3 Backbone';
+    if (isProteinLocalRedesignBackboneDesign(design)) return 'Redesign Backbone';
     const source = inferDesignOutputSource(design);
     if (source === 'imported') return 'Imported';
     if (source === 'validation') {

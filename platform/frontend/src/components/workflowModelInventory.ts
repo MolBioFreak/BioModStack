@@ -40,7 +40,7 @@ export const WORKFLOW_MODEL_INVENTORY: WorkflowModelInventoryEntry[] = [
     {
         workflowId: 'antibody_denovo',
         label: 'De Novo Binder Design',
-        modelTopics: ['rfantibody', 'boltzgen', 'ppiflow', 'fampnn', 'caliby', 'proteinmpnn', 'protenix', 'boltz2', 'esmfold2'],
+        modelTopics: ['boltzgen', 'ppiflow', 'bindcraft2', 'fampnn', 'caliby', 'proteinmpnn', 'protonpottsmpnn', 'protenix', 'boltz2', 'esmfold2'],
         sourceFiles: [
             'platform/api/config/models/antibody_denovo.yaml',
             'platform/frontend/src/components/AntibodyDenovoTemplate.tsx',
@@ -52,28 +52,16 @@ export const WORKFLOW_MODEL_INVENTORY: WorkflowModelInventoryEntry[] = [
     },
 
     {
-        workflowId: 'oligo_design',
-        label: 'Oligo Designer',
-        modelTopics: ['rfdpoly', 'boltz2'],
-        sourceFiles: [
-            'platform/api/config/models/oligo_design.yaml',
-            'platform/frontend/src/components/OligoDesignerTemplate.tsx',
-            'main.nf',
-            'nextflow.config',
-        ],
-    },
-    {
         workflowId: 'protein_modification_experimental',
         label: 'De Novo Design',
-        modelTopics: ['rfdiffusion', 'laproteina', 'disco', 'fampnn', 'proteinmpnn', 'boltz2'],
+        modelTopics: ['rfd4_proteina', 'disco', 'laproteina', 'complexa', 'proteinmpnn', 'fampnn', 'ligandmpnn', 'caliby', 'protonpottsmpnn', 'protenix', 'boltz2', 'esmfold2'],
         sourceFiles: [
             'platform/api/config/models/protein_modification_experimental.yaml',
-            'platform/api/config/models/protein_local_redesign.yaml',
             'platform/frontend/src/components/ProteinModificationTemplate.tsx',
-            'platform/frontend/src/components/RFD3GenerationResultsPane.tsx',
-            'workflows/protein_cad_experimental.nf',
-            'workflows/protein_local_redesign.nf',
-            'modules/rfd3.nf',
+            'platform/frontend/src/components/DeNovoNativeGenerationSettings.tsx',
+            'platform/frontend/src/components/ResequencePanel.tsx',
+            'workflows/denovo_generation.nf',
+            'workflows/region_redesign.nf',
             'nextflow.config',
         ],
     },
@@ -123,14 +111,12 @@ export const UNIQUE_WORKFLOW_MODEL_TOPICS = Array.from(
 
 export const getWorkflowModelTopics = (workflowId: string | null | undefined): ModelDocumentationTopic[] => {
     if (!workflowId) return [];
-    const canonicalWorkflowId = workflowId === 'esmfold2_experimental' || workflowId === 'esmfold2'
+    const canonicalWorkflowId = workflowId === 'esmfold2'
         ? 'structure_prediction'
         : workflowId === 'protein_cad_experimental'
             ? 'protein_modification_experimental'
             : workflowId === 'protein_local_redesign'
                 ? 'protein_modification_experimental'
-            : workflowId === 'confornets_experimental'
-                ? 'conformational_mapping'
                 : workflowId;
     return WORKFLOW_MODEL_INVENTORY.find((workflow) => workflow.workflowId === canonicalWorkflowId)?.modelTopics ?? [];
 };

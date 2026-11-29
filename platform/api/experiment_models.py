@@ -235,51 +235,6 @@ class ExperimentRunGroup(ExperimentBase):
         return self.resource_id
 
 
-class ExperimentRunControlCommand(ExperimentBase):
-    """Durable cancellation command authority for one run group."""
-
-    __tablename__ = "run_control_commands"
-    __table_args__ = (
-        UniqueConstraint("request_scope", "idempotency_key"),
-        Index(
-            "uq_run_control_active_command",
-            "run_group_id",
-            "command_type",
-            unique=True,
-            sqlite_where=text("status IN ('pending','leased','retryable','applied')"),
-        ),
-    )
-
-    command_id = Column(String(128), primary_key=True)
-    request_scope = Column(String(512), nullable=False)
-    idempotency_key = Column(String(255), nullable=False)
-    command_type = Column(String(32), nullable=False, default="cancel")
-    workspace_id = Column(String(128), ForeignKey("resources.id"), nullable=False)
-    run_group_id = Column(String(128), ForeignKey("run_groups.resource_id"), nullable=False)
-    expected_generation = Column(Integer, nullable=False)
-    request_json = Column(Text, nullable=False)
-    request_sha256 = Column(String(64), nullable=False)
-    target_snapshot_json = Column(Text, nullable=False)
-    target_snapshot_sha256 = Column(String(64), nullable=False)
-    status = Column(String(32), nullable=False, default="pending")
-    lease_owner = Column(String(255), nullable=True)
-    lease_token = Column(String(128), nullable=True)
-    lease_expires_at = Column(String(64), nullable=True)
-    attempt_count = Column(Integer, nullable=False, default=0)
-    next_retry_at = Column(String(64), nullable=True)
-    progress_json = Column(Text, nullable=False, default="{}")
-    progress_sha256 = Column(String(64), nullable=False)
-    acknowledgement_json = Column(Text, nullable=True)
-    acknowledgement_sha256 = Column(String(64), nullable=True)
-    conflict_json = Column(Text, nullable=True)
-    conflict_sha256 = Column(String(64), nullable=True)
-    last_error_code = Column(String(128), nullable=True)
-    last_error_message = Column(String(2000), nullable=True)
-    created_at = Column(String(64), nullable=False, default=_timestamp)
-    updated_at = Column(String(64), nullable=False, default=_timestamp)
-    applied_at = Column(String(64), nullable=True)
-
-
 class ExperimentRunGroupPreparation(ExperimentBase):
     __tablename__ = "run_group_preparations"
 
@@ -501,107 +456,6 @@ class ExperimentLaunchContext(ExperimentBase):
         return self.launch_context_id
 
 
-class ExperimentDomainConnectorCommand(ExperimentBase):
-    """Durable global-to-domain command for the NGS/MolBio connector lane."""
-
-    __tablename__ = "domain_connector_commands"
-    __table_args__ = (
-        UniqueConstraint("request_scope", "idempotency_key"),
-    )
-
-    command_id = Column(String(128), primary_key=True)
-    request_scope = Column(String(512), nullable=False)
-    idempotency_key = Column(String(255), nullable=False)
-    idempotency_request_sha256 = Column(String(64), nullable=False)
-    operation = Column(String(32), nullable=False)
-    project_id = Column(String(128), ForeignKey("resources.id"), nullable=False)
-    project_revision_id = Column(String(128), ForeignKey("revisions.resource_id"), nullable=False)
-    global_experiment_id = Column(String(128), ForeignKey("resources.id"), nullable=False)
-    global_experiment_revision_id = Column(String(128), ForeignKey("revisions.resource_id"), nullable=False)
-    domain_experiment_id = Column(String(128), ForeignKey("resources.id"), nullable=False)
-    domain_revision_id = Column(String(128), ForeignKey("revisions.resource_id"), nullable=False)
-    domain_revision_sha256 = Column(String(64), nullable=False)
-    prior_binding_revision_id = Column(String(128), nullable=True)
-    global_receipt_id = Column(String(128), ForeignKey("domain_adapter_receipts.resource_id"), nullable=False)
-    global_receipt_sha256 = Column(String(64), nullable=False)
-    command_json = Column(Text, nullable=False)
-    command_sha256 = Column(String(64), nullable=False)
-    status = Column(String(32), nullable=False, default="pending")
-    lease_owner = Column(String(255), nullable=True)
-    lease_token = Column(String(128), nullable=True)
-    lease_expires_at = Column(String(64), nullable=True)
-    retry_count = Column(Integer, nullable=False, default=0)
-    next_retry_at = Column(String(64), nullable=True)
-    last_error = Column(Text, nullable=True)
-    acknowledgement_id = Column(String(128), nullable=True)
-    acknowledgement_json = Column(Text, nullable=True)
-    acknowledgement_sha256 = Column(String(64), nullable=True)
-    binding_revision_id = Column(String(128), nullable=True)
-    conflict_json = Column(Text, nullable=True)
-    conflict_sha256 = Column(String(64), nullable=True)
-    created_at = Column(String(64), nullable=False, default=_timestamp)
-    updated_at = Column(String(64), nullable=False, default=_timestamp)
-
-
-class ExperimentDomainConnectorInbox(ExperimentBase):
-    """Idempotent ordered ingestion record for one domain outbox event."""
-
-    __tablename__ = "domain_connector_inbox"
-    __table_args__ = (
-        UniqueConstraint(
-            "domain_experiment_id", "binding_revision_id", "event_stream", "stream_generation"
-        ),
-    )
-
-    event_id = Column(String(128), primary_key=True)
-    source_store_id = Column(String(128), nullable=False)
-    domain_experiment_id = Column(String(128), ForeignKey("resources.id"), nullable=False)
-    binding_revision_id = Column(String(128), nullable=False)
-    state_revision_id = Column(String(128), nullable=True)
-    event_type = Column(String(128), nullable=False)
-    event_stream = Column(String(512), nullable=False)
-    stream_generation = Column(Integer, nullable=False)
-    source_generation = Column(Integer, nullable=True)
-    payload_json = Column(Text, nullable=False)
-    payload_sha256 = Column(String(64), nullable=False)
-    envelope_json = Column(Text, nullable=False)
-    envelope_sha256 = Column(String(64), nullable=False)
-    disposition = Column(String(32), nullable=False)
-    acknowledgement_json = Column(Text, nullable=False)
-    acknowledgement_sha256 = Column(String(64), nullable=False)
-    conflict_json = Column(Text, nullable=True)
-    conflict_sha256 = Column(String(64), nullable=True)
-    occurred_at = Column(String(64), nullable=False)
-    received_at = Column(String(64), nullable=False, default=_timestamp)
-    applied_at = Column(String(64), nullable=True)
-
-
-class ExperimentDomainConnectorStream(ExperimentBase):
-    __tablename__ = "domain_connector_streams"
-
-    domain_experiment_id = Column(String(128), ForeignKey("resources.id"), primary_key=True)
-    binding_revision_id = Column(String(128), primary_key=True)
-    event_stream = Column(String(512), primary_key=True)
-    last_applied_stream_generation = Column(Integer, nullable=False, default=0)
-    last_event_id = Column(String(128), nullable=True)
-    last_payload_sha256 = Column(String(64), nullable=True)
-    updated_at = Column(String(64), nullable=False, default=_timestamp)
-
-
-class ExperimentDomainConnectorConflict(ExperimentBase):
-    __tablename__ = "domain_connector_conflicts"
-
-    conflict_id = Column(String(128), primary_key=True)
-    domain_experiment_id = Column(String(128), ForeignKey("resources.id"), nullable=False)
-    binding_revision_id = Column(String(128), nullable=False)
-    event_stream = Column(String(512), nullable=False)
-    stream_generation = Column(Integer, nullable=False)
-    event_id = Column(String(128), nullable=False)
-    conflict_json = Column(Text, nullable=False)
-    conflict_sha256 = Column(String(64), nullable=False)
-    created_at = Column(String(64), nullable=False, default=_timestamp)
-
-
 class ExperimentArtifactBlob(ExperimentBase):
     __tablename__ = "artifact_blobs"
 
@@ -641,27 +495,8 @@ class ExperimentValidation(ExperimentBase):
     created_at = Column(String(64), nullable=False, default=_timestamp)
 
 
-class ExperimentLogStream(ExperimentBase):
-    __tablename__ = "log_streams"
-    __table_args__ = (UniqueConstraint("attempt_id", "stream_name"),)
-
-    resource_id = Column(String(128), ForeignKey("resources.id"), primary_key=True)
-    attempt_id = Column(String(128), ForeignKey("run_attempts.resource_id"), nullable=False)
-    stream_name = Column(String(255), nullable=False)
-    state = Column(String(32), nullable=False, default="open")
-    created_at = Column(String(64), nullable=False, default=_timestamp)
-    closed_at = Column(String(64), nullable=True)
 
 
-class ExperimentLogChunk(ExperimentBase):
-    __tablename__ = "log_chunks"
-
-    stream_id = Column(String(128), ForeignKey("log_streams.resource_id"), primary_key=True)
-    sequence_number = Column(Integer, primary_key=True)
-    content_sha256 = Column(String(64), nullable=False)
-    artifact_blob_sha256 = Column(String(64), ForeignKey("artifact_blobs.sha256"), nullable=True)
-    content_text = Column(Text, nullable=True)
-    created_at = Column(String(64), nullable=False, default=_timestamp)
 
 
 class ExperimentAuditEvent(ExperimentBase):
@@ -674,65 +509,6 @@ class ExperimentAuditEvent(ExperimentBase):
     generation = Column(Integer, nullable=False)
     payload_json = Column(Text, nullable=False)
     created_at = Column(String(64), nullable=False, default=_timestamp)
-
-
-class ExperimentSyncState(ExperimentBase):
-    __tablename__ = "sync_state"
-
-    state_key = Column(String(255), primary_key=True)
-    local_generation = Column(Integer, nullable=False, default=0)
-    remote_generation = Column(Integer, nullable=True)
-    pending_changes = Column(Integer, nullable=False, default=0)
-    last_success_at = Column(String(64), nullable=True)
-    last_error = Column(Text, nullable=True)
-    updated_at = Column(String(64), nullable=False, default=_timestamp)
-
-
-class ExperimentResourceAdmission(ExperimentBase):
-    """Durable aggregate resource reservation for one canonical workflow attempt."""
-
-    __tablename__ = "resource_admissions"
-    __table_args__ = (UniqueConstraint("run_attempt_id"), UniqueConstraint("canonical_job_id"))
-
-    admission_id = Column(String(128), primary_key=True)
-    workspace_id = Column(String(128), ForeignKey("resources.id"), nullable=False)
-    domain_experiment_id = Column(String(128), ForeignKey("resources.id"), nullable=False)
-    plan_id = Column(String(128), ForeignKey("resources.id"), nullable=False)
-    preparation_id = Column(String(128), ForeignKey("workflow_preparations.resource_id"), nullable=False)
-    run_attempt_id = Column(String(128), ForeignKey("run_attempts.resource_id"), nullable=True)
-    canonical_job_id = Column(String(128), nullable=True)
-    state = Column(String(32), nullable=False)
-    cpu_threads = Column(Integer, nullable=False)
-    dram_bytes = Column(Integer, nullable=False)
-    gpu_index = Column(Integer, nullable=True)
-    gpu_uuid = Column(String(255), nullable=True)
-    policy_source = Column(String(255), nullable=False)
-    policy_version = Column(String(64), nullable=False)
-    owner = Column(String(255), nullable=False)
-    lease_token = Column(String(128), nullable=True)
-    refusal_code = Column(String(128), nullable=True)
-    refusal_reason = Column(Text, nullable=True)
-    release_reason = Column(Text, nullable=True)
-    recovery_evidence_json = Column(Text, nullable=True)
-    admitted_at = Column(String(64), nullable=True)
-    queued_at = Column(String(64), nullable=True)
-    released_at = Column(String(64), nullable=True)
-    reconciled_at = Column(String(64), nullable=True)
-    created_at = Column(String(64), nullable=False, default=_timestamp)
-    updated_at = Column(String(64), nullable=False, default=_timestamp)
-
-
-class ExperimentResourceAdmissionPolicy(ExperimentBase):
-    """Singleton write fence and persisted policy identity for atomic admission."""
-
-    __tablename__ = "resource_admission_policy"
-
-    policy_id = Column(String(64), primary_key=True)
-    policy_version = Column(String(64), nullable=False)
-    cpu_thread_limit = Column(Integer, nullable=False)
-    dram_byte_limit = Column(Integer, nullable=False)
-    lock_generation = Column(Integer, nullable=False, default=0)
-    updated_at = Column(String(64), nullable=False, default=_timestamp)
 
 
 class ExperimentOperationalReceipt(ExperimentBase):

@@ -140,27 +140,6 @@ it.each(['ligandmpnn', 'caliby_experimental', 'protonpottsmpnn'])('actual Result
         expect(tree!.root.findByProps({ 'aria-label': selectLabel(0) }).props.checked).toBe(false);
     }
 });
-it('actual RFantibody Results uses compact all-output selection and exact backend document refs, retaining the real model workbench', async () => {
-    job = { ...job, model_id: 'rfantibody', mode: 'antibody' };
-    const rfRefs = Array.from({ length: 32 }, (_, i) => ({ kind: 'design', job_id: 'parent', design_id: `rf-${i}`, document: { artifact_id: `rf-complex-${i}`, target_state: 'complex', model: 2 } }));
-    const designs = rfRefs.map((candidate_ref, i) => ({ id: `rf-${i}`, job_id: 'parent', name: `RF ${i}`, candidate_ref, pdb_path: null, rfd_rog: i, binder_sequence: 'HD', viewer_capabilities: [], supported_analyzers: [], provenance: { model_id: 'rfantibody' } }));
-    interceptResult('/api/designs', { designs, total: designs.length, model_counts: { rfantibody: 32 } });
-    interceptResult('/api/designs/rf-0', designs[0]);
-    interceptResult('/api/designs/native/parent/rf-complex-0/document', { status: 'ok', document: { documentId: 'rf-exact-document', sourceKind: 'mmcif', sourceUrl: '/exact/rf-complex.cif', contentSha256: 'fixture' } });
-    await mount();
-    expect(text(tree!.root)).toContain('RFantibody candidates');
-    expect(tree!.root.findByProps({ 'data-molecule': '/exact/rf-complex.cif' })).toBeTruthy();
-    await change('Select rf-0', true); await click('Next native records'); await change('Select rf-31', true);
-    await click('Next round (2)'); await click('Add Sequence design'); await click('Add ProteinMPNN'); await click('Queue round');
-    expect(calls.find(c => c.url === '/api/binder-continuation/selected')!.body.selection.candidate_refs).toEqual([rfRefs[0], rfRefs[31]]);
-    await click('Open RFantibody model workbench');
-    expect(button('Back to RFantibody candidates')).toBeTruthy();
-    await click('Back to RFantibody candidates');
-    expect(button('Next round (2)')).toBeTruthy();
-    await click('Previous native records');
-    expect(tree!.root.findByProps({ 'aria-label': 'Select rf-0' }).props.checked).toBe(true);
-});
-
 it('actual parent renders every applicable installed protein registry field, including advanced controls and checkpoint-fixed metadata', async () => {
     // Read the actual installed-source registry; PyYAML is an API dependency. No server/science/network.
     const registry = JSON.parse(execFileSync(process.env.BMS_REGISTRY_PYTHON || 'python3', ['-c', 'import json,sys,yaml; print(json.dumps(yaml.safe_load(open(sys.argv[1]))))', resolve('../api/config/models/binder_refinement.yaml')], { encoding: 'utf8' }));

@@ -461,8 +461,61 @@ _RESTRICTION_DIGEST_INTEGRITY_TRIGGER_SQL_0010 = _RESTRICTION_DIGEST_INTEGRITY_T
 assert _RESTRICTION_DIGEST_INTEGRITY_TRIGGER_SQL_0010 != _RESTRICTION_DIGEST_INTEGRITY_TRIGGER_SQL
 
 
+_RESTRICTION_DIGEST_INTEGRITY_TRIGGER_SQL_0011 = (
+    _RESTRICTION_DIGEST_INTEGRITY_TRIGGER_SQL_0010.replace(
+        "WHEN bms_restriction_digest_result_valid(\n"
+        "       NEW.result, NEW.operation_id, NEW.source_revision_id, NEW.catalog_id,\n"
+        "       NEW.catalog_sha256, NEW.request_sha256, NEW.result_sha256\n"
+        "     ) != 1\n"
+        "  OR ",
+        "WHEN ",
+        1,
+    )
+    .replace(
+        "\n         AND bms_restriction_digest_save_receipt_valid(\n"
+        "               json_extract(operation.parameters, '$.save_request_receipt'),\n"
+        "               operation.idempotency_key,\n"
+        "               operation.request_fingerprint\n"
+        "             ) = 1",
+        "",
+        1,
+    )
+    .replace(
+        "\n          OR bms_restriction_digest_json_equal(\n"
+        "               json_extract(revision.provenance, '$.geometry'),\n"
+        "               json_extract(\n"
+        "                 NEW.result,\n"
+        "                 '$.simulation.fragments[' || CAST(identity.key AS INTEGER) || ']'\n"
+        "               )\n"
+        "             ) != 1",
+        "",
+        1,
+    )
+)
+assert "bms_restriction_digest_" not in _RESTRICTION_DIGEST_INTEGRITY_TRIGGER_SQL_0011
+
+
+# 0012: Restore pure-SQLite JSON geometry equality check dropped in 0011 when removing Python UDFs.
+_RESTRICTION_DIGEST_INTEGRITY_TRIGGER_SQL_0012 = (
+    _RESTRICTION_DIGEST_INTEGRITY_TRIGGER_SQL_0011.replace(
+        "OR json_extract(revision.provenance, '$.fragment_index')\n"
+        "             IS NOT CAST(identity.key AS INTEGER)\n",
+        "OR json_extract(revision.provenance, '$.fragment_index')\n"
+        "             IS NOT CAST(identity.key AS INTEGER)\n"
+        "          OR json(json_extract(revision.provenance, '$.geometry'))\n"
+        "             IS NOT json(json_extract(\n"
+        "               NEW.result,\n"
+        "               '$.simulation.fragments[' || CAST(identity.key AS INTEGER) || ']'\n"
+        "             ))\n",
+        1,
+    )
+)
+assert _RESTRICTION_DIGEST_INTEGRITY_TRIGGER_SQL_0012 != _RESTRICTION_DIGEST_INTEGRITY_TRIGGER_SQL_0011
+assert "bms_restriction_digest_" not in _RESTRICTION_DIGEST_INTEGRITY_TRIGGER_SQL_0012
+
+
 def restriction_digest_integrity_trigger_sql() -> str:
-    return _RESTRICTION_DIGEST_INTEGRITY_TRIGGER_SQL_0010
+    return _RESTRICTION_DIGEST_INTEGRITY_TRIGGER_SQL_0012
 
 
 def _restriction_digest_expected_triggers() -> dict[str, str]:
@@ -474,9 +527,28 @@ def _restriction_digest_expected_triggers() -> dict[str, str]:
             _restriction_digest_immutable_trigger_sql("UPDATE")
         ),
         "molbio_restriction_digest_results_integrity_insert": (
-            _RESTRICTION_DIGEST_INTEGRITY_TRIGGER_SQL_0010
+            _RESTRICTION_DIGEST_INTEGRITY_TRIGGER_SQL_0012
         ),
     }
+
+
+async def apply_m3_drop_outbox_and_udf_triggers_migration(connection: AsyncConnection) -> None:
+    """Drop unused molbio_outbox_events table (R16) and remove Python UDF calls from digest trigger (R23)."""
+
+    await connection.execute(text("DROP TABLE IF EXISTS molbio_outbox_events"))
+    await connection.execute(
+        text("DROP TRIGGER IF EXISTS molbio_restriction_digest_results_integrity_insert")
+    )
+    await connection.execute(text(_RESTRICTION_DIGEST_INTEGRITY_TRIGGER_SQL_0011))
+
+
+async def apply_restore_restriction_digest_geometry_check_migration(connection: AsyncConnection) -> None:
+    """Restore pure-SQLite JSON geometry equality check in restriction digest integrity trigger."""
+
+    await connection.execute(
+        text("DROP TRIGGER IF EXISTS molbio_restriction_digest_results_integrity_insert")
+    )
+    await connection.execute(text(_RESTRICTION_DIGEST_INTEGRITY_TRIGGER_SQL_0012))
 
 
 def restriction_digest_physical_schema_issues(  # noqa: ANN001
@@ -945,7 +1017,8 @@ def _sequence_snapshot(record: dict[str, Any]) -> dict[str, Any]:
 
 
 def _read_legacy_rows(source: Path) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    with sqlite3.connect(f"file:{source}?mode=ro", uri=True, timeout=30.0) as connection:
+    connection = sqlite3.connect(f"file:{source}?mode=ro", uri=True, timeout=30.0)
+    try:
         connection.row_factory = sqlite3.Row
         table_names = {
             str(row[0])
@@ -963,6 +1036,8 @@ def _read_legacy_rows(source: Path) -> tuple[list[dict[str, Any]], list[dict[str
                 _coerce_record(row, _PRIMER_FIELDS)
                 for row in connection.execute("SELECT * FROM primers ORDER BY id").fetchall()
             ]
+    finally:
+        connection.close()
     return sequence_rows, primer_rows
 
 
@@ -1011,8 +1086,10 @@ async def _verify_legacy_history_graph(
     primer_rows: list[dict[str, Any]],
     source_checksums: dict[str, str],
     backup_sha256: str,
+    *,
+    allow_existing_destination_rows: bool = False,
 ) -> None:
-    """Fail closed unless the destination has exactly the expected legacy history graph."""
+    """Fail closed unless the destination has the expected legacy history graph."""
 
     expected_sequence_ids = {str(record["id"]) for record in sequence_rows}
     expected_primer_ids = {str(record["id"]) for record in primer_rows}
@@ -1023,6 +1100,16 @@ async def _verify_legacy_history_graph(
     document_ids = {str(document.id) for document in documents}
     revision_document_ids = {str(revision.document_id) for revision in molecular_revisions}
     revision_primer_ids = {str(revision.primer_id) for revision in primer_revisions}
+    if allow_existing_destination_rows:
+        if (
+            not expected_sequence_ids.issubset(document_ids)
+            or not expected_sequence_ids.issubset(revision_document_ids)
+            or not expected_primer_ids.issubset(revision_primer_ids)
+        ):
+            raise MigrationVerificationError(
+                "Destination immutable history graph is missing expected legacy documents/revisions"
+            )
+        return
     if (
         document_ids != expected_sequence_ids
         or revision_document_ids != expected_sequence_ids
@@ -1106,6 +1193,8 @@ async def extract_legacy_molbio_data(
     expected_sequence_count: int | None = None,
     expected_total_bases: int | None = None,
     expected_primer_count: int | None = None,
+    allow_existing_destination_rows: bool = False,
+    source_connection: sqlite3.Connection | None = None,
 ) -> LegacyMolBioMigrationReport:
     """Back up, copy, and independently verify legacy Mol Bio records.
 
@@ -1127,7 +1216,7 @@ async def extract_legacy_molbio_data(
                     f"Mol Bio extraction {left_label} and {right_label} paths must be distinct "
                     "and must not alias the same file"
                 )
-    backup_report = backup_sqlite_database(source, backup)
+    backup_report = backup_sqlite_database(source, backup, source_connection=source_connection)
     # Extract from the verified online-backup snapshot so a concurrent legacy
     # writer cannot make the copied rows diverge from the provenance artifact.
     sequence_rows, primer_rows = _read_legacy_rows(backup_report.backup_path)
@@ -1305,18 +1394,35 @@ async def extract_legacy_molbio_data(
                     ).fetchall()
                 ]
 
-                if destination_sequence_count != len(sequence_rows):
-                    raise MigrationVerificationError(
-                        "Sequence count mismatch: "
-                        f"source={len(sequence_rows)} destination={destination_sequence_count}"
-                    )
-                if destination_primer_count != len(primer_rows):
-                    raise MigrationVerificationError(
-                        "Primer count mismatch: "
-                        f"source={len(primer_rows)} destination={destination_primer_count}"
-                    )
-                if destination_checksums != source_checksums:
-                    raise MigrationVerificationError("Per-sequence SHA-256 verification failed")
+                if allow_existing_destination_rows:
+                    if destination_sequence_count < len(sequence_rows):
+                        raise MigrationVerificationError(
+                            "Sequence count mismatch: "
+                            f"source={len(sequence_rows)} destination={destination_sequence_count}"
+                        )
+                    if destination_primer_count < len(primer_rows):
+                        raise MigrationVerificationError(
+                            "Primer count mismatch: "
+                            f"source={len(primer_rows)} destination={destination_primer_count}"
+                        )
+                    if any(
+                        destination_checksums.get(seq_id) != checksum
+                        for seq_id, checksum in source_checksums.items()
+                    ):
+                        raise MigrationVerificationError("Per-sequence SHA-256 verification failed")
+                else:
+                    if destination_sequence_count != len(sequence_rows):
+                        raise MigrationVerificationError(
+                            "Sequence count mismatch: "
+                            f"source={len(sequence_rows)} destination={destination_sequence_count}"
+                        )
+                    if destination_primer_count != len(primer_rows):
+                        raise MigrationVerificationError(
+                            "Primer count mismatch: "
+                            f"source={len(primer_rows)} destination={destination_primer_count}"
+                        )
+                    if destination_checksums != source_checksums:
+                        raise MigrationVerificationError("Per-sequence SHA-256 verification failed")
                 if destination_quick_check != ["ok"]:
                     raise MigrationVerificationError(
                         "Destination PRAGMA quick_check failed: "
@@ -1332,6 +1438,7 @@ async def extract_legacy_molbio_data(
                     primer_rows,
                     source_checksums,
                     backup_report.sha256,
+                    allow_existing_destination_rows=allow_existing_destination_rows,
                 )
 
         return LegacyMolBioMigrationReport(

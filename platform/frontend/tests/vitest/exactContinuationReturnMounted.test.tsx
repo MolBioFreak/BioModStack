@@ -3,6 +3,7 @@ import { act, create, type ReactTestRenderer } from 'react-test-renderer';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { MemoryRouter, Routes, Route } from 'react-router-dom';
 import { afterEach, expect, it, vi } from 'vitest';
+import { api } from '../../src/lib/api';
 import { JobDetailPage } from '../../src/components/JobDetailPage';
 import { BinderResultFamily } from '../../src/components/BinderResultFamily';
 vi.mock('../../src/components/MolstarViewer', () => ({ default: () => null }));
@@ -19,7 +20,8 @@ let tree: ReactTestRenderer | undefined;
 let client: QueryClient;
 const text = (n: any): string => typeof n === 'string' ? n : (n.children ?? []).map(text).join('');
 const settle = async () => act(async () => { await new Promise(r => setTimeout(r, 40)); });
-afterEach(async () => { if (tree) await act(async () => tree!.unmount()); tree = undefined; client?.clear(); vi.unstubAllGlobals(); });
+const originalAdapter = api.defaults.adapter;
+afterEach(async () => { if (tree) await act(async () => tree!.unmount()); tree = undefined; client?.clear(); api.defaults.adapter = originalAdapter; vi.unstubAllGlobals(); });
 async function mount(node: React.ReactNode) {
     client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     await act(async () => { tree = create(<QueryClientProvider client={client}>{node}</QueryClientProvider>); });
@@ -35,7 +37,9 @@ it('failed family attempts carry exact source and PM context just like completed
     expect(url.searchParams.get('return_label')).toBe('Candidate two');
 });
 it.each([back, '//evil/designs/source'])('cold failed Job return accepts only the existing safe Results contract: %s', async returnTo => {
-    vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, json: async () => ({ id: 'failed', name: 'Failed prediction', model_id: 'protenix', mode: 'complex', status: 'failed', created_at: '2026-01-01T00:00:00Z', error_message: 'Original failure remains' }) })));
+    const failedJob = { id: 'failed', name: 'Failed prediction', model_id: 'protenix', mode: 'complex', status: 'failed', created_at: '2026-01-01T00:00:00Z', error_message: 'Original failure remains' };
+    api.defaults.adapter = async config => ({ data: failedJob, status: 200, statusText: 'OK', headers: {}, config });
+    vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, json: async () => failedJob })));
     await mount(<MemoryRouter initialEntries={['/jobs/failed?' + new URLSearchParams({ return_to: returnTo, return_label: 'Candidate two' })]}><Routes><Route path="/jobs/:jobId" element={<JobDetailPage />} /></Routes></MemoryRouter>);
     const links = tree!.root.findAllByType('a').filter(a => text(a).includes('Candidate two'));
     expect(links).toHaveLength(returnTo === back ? 1 : 0);

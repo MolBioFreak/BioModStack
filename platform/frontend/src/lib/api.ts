@@ -195,99 +195,6 @@ export interface MDArtifact {
     content_url: string;
 }
 
-export interface RFD3LocalRedesignReadModel {
-    schema: 'bms.rfd3.local-redesign.read-model.v1';
-    job_id: string;
-    population?: { requested: number | null; generated: number | null; failed: number | null;
-        missing: number | null; unexpected: number | null; unpaired_artifacts: number | null };
-    execution_status?: string;
-    population_completeness?: 'complete' | 'partial' | 'unknown';
-    capabilities: {
-        source_structure: boolean;
-        candidate_structures: boolean;
-        native_metadata: boolean;
-        trajectories: {
-            requested: boolean;
-            available: boolean;
-            reason: 'produced' | 'not_requested' | 'requested_artifacts_unavailable';
-        };
-    };
-    request: {
-        request_id: string;
-        schema_version: number;
-        request_sha256: string;
-        profile_id: string;
-        profile_registry_sha256: string;
-        redesign_mode: string;
-        sequence_policy: string;
-        status: string;
-        request: Record<string, UntypedApiValue>;
-        request_path_scope: 'basename';
-        provenance_path_scope: 'basename';
-        preparation_receipt?: Record<string, UntypedApiValue> | null;
-        runtime_identity?: Record<string, UntypedApiValue> | null;
-        result_manifest_sha256?: string | null;
-        failure_receipt?: Record<string, UntypedApiValue> | null;
-        created_at?: string | null;
-        updated_at?: string | null;
-        terminal_at?: string | null;
-    };
-    candidates: Array<{
-        candidate_id: string;
-        source_structure?: StructureSourceSelection | null;
-        result_set: string;
-        stage: string;
-        status: string;
-        artifact_manifest_sha256: string;
-        metrics: Record<string, UntypedApiValue>;
-        metadata: Record<string, UntypedApiValue>;
-    }>;
-    artifacts: Array<{
-        artifact_id: string;
-        candidate_id?: string | null;
-        role: string;
-        relative_path: string;
-        sha256: string;
-        bytes: number;
-        media_type: string;
-        metadata: Record<string, UntypedApiValue>;
-    }>;
-}
-
-export interface RFD3GenerationRange {
-    min: number | null;
-    mean: number | null;
-    max: number | null;
-}
-
-export interface RFD3GenerationReadModel {
-    schema: 'bms.rfd3.generation.read-model.v1';
-    job_id: string;
-    request: Record<string, UntypedApiValue>;
-    result_manifest_sha256: string;
-    counts: {
-        requested: number;
-        generated: number;
-        accepted: number;
-    };
-    aggregates: {
-        length: RFD3GenerationRange;
-        radius: RFD3GenerationRange;
-        helix: RFD3GenerationRange;
-        strand: RFD3GenerationRange;
-    };
-    candidates: Array<{
-        candidate_id: string;
-        design_id?: string;
-        source_structure?: StructureSourceSelection | null;
-        status: string;
-        length: number;
-        radius: number;
-        helix_count: number | null;
-        strand_count: number | null;
-        structure_url: string;
-    }>;
-}
 export interface ProteinLocalRedesignResultSurface {
     schema: 'bms.workflow.protein-local-redesign.results.v1';
     job: {
@@ -301,7 +208,7 @@ export interface ProteinLocalRedesignResultSurface {
     source: { artifacts: ProteinLocalRedesignResultArtifact[] };
     receipt: Record<string, UntypedApiValue> | null;
     tabs: Array<{
-        id: 'rfd3' | 'fampnn' | 'esmfold2' | 'protenix_v2';
+        id: 'fampnn' | 'esmfold2' | 'protenix_v2';
         label: string;
         role: string;
         status: 'complete' | 'partial';
@@ -434,6 +341,38 @@ export interface MDAnalysisReplicaReport {
     inputs: { manifest_sha256: string | null; topology_sha256?: string; trajectory_sha256?: string; atom_order_identity?: string };
 }
 
+export interface MDConvergenceReplica {
+    replica: number | null;
+    n_frames?: number | null;
+    tau_int?: number | null;
+    statistical_inefficiency?: number | null;
+    effective_sample_size?: number | null;
+    block_sem?: number | null;
+    naive_sem?: number | null;
+    geweke_z?: number | null;
+    geweke_p_value?: number | null;
+    changepoint_time_ps?: number | null;
+    equilibrated_after_index?: number | null;
+    drift_slope_angstrom_per_ps?: number | null;
+    drift_p_value?: number | null;
+    converged?: boolean | null;
+    stats_run?: StatsRunRef | null;
+}
+
+export interface MDConvergenceDiagnostics {
+    minimum_frames?: number;
+    status?: 'available' | 'unavailable';
+    reason?: string | null;
+    stats_backend?: string;
+    stats_tool_id?: string;
+    stats_method_version?: string | null;
+    stats_run?: StatsRunRef | null;
+    stats_runs?: StatsRunRef[];
+    analysis_run_id?: string | null;
+    stale?: boolean;
+    replicas: MDConvergenceReplica[];
+}
+
 export interface MDAnalysisReportSet {
     schema: 'bms.md.analysis-report-set.v1';
     job_id: string;
@@ -453,6 +392,7 @@ export interface MDAnalysisReportSet {
         mean_of_replica_final_rmsd_angstrom: number | null;
         sample_stdev_of_replica_final_rmsd_angstrom: number | null;
     };
+    convergence_diagnostics?: MDConvergenceDiagnostics | null;
     evidence: { status: 'insufficient_evidence'; reason: string; frames_are_independent_replicates: false };
     retry: { eligible: boolean; active: boolean; reason: string };
 }
@@ -511,8 +451,8 @@ export function parseMDAnalysisReportSet(value: unknown): MDAnalysisReportSet {
 
 export const fetchMDSummary = (jobId: string) => api.get<MDSummary>(`/api/jobs/${jobId}/md/summary`);
 export const fetchMDArtifacts = (jobId: string) => api.get<{ schema: string; job_id: string; source: string; bounded: true; analysis_error?: { code: string; message: string } | null; artifacts: MDArtifact[] }>(`/api/jobs/${jobId}/md/artifacts`);
-export const fetchMDAnalysis = async (jobId: string) => {
-    const response = await api.get<unknown>(`/api/jobs/${jobId}/md/analysis`);
+export const fetchMDAnalysis = async (jobId: string, options?: { recompute?: boolean }) => {
+    const response = await api.get<unknown>(`/api/jobs/${jobId}/md/analysis`, options?.recompute ? { params: { recompute: true } } : undefined);
     return { ...response, data: parseMDAnalysisReportSet(response.data) };
 };
 export const retryMDAnalysis = (jobId: string) => api.post<{ schema: 'bms.md.analysis-retry.v1'; status: string; created_child_ids: string[] }>(`/api/jobs/${jobId}/md/analysis/retry`);
@@ -600,8 +540,7 @@ export interface MdLaunchPreviewRequest {
 // Reuse native scientific contracts, never translate them into synthetic Jobs.
 export type NativeWorkflowProvisionRequest =
     | { workflow_type: 'conformational_mapping'; request: CmSubmitRequest }
-    | { workflow_type: 'molecular_dynamics'; request: MdLaunchPreviewRequest }
-    | { workflow_type: 'shape_blueprint'; request: ShapeLaunchRequest };
+    | { workflow_type: 'molecular_dynamics'; request: MdLaunchPreviewRequest };
 export type WorkflowProvisionRequest = Partial<Job> | NativeWorkflowProvisionRequest;
 export type ProvisionSelection = CatalogProvisionSelection | WorkflowPackSelection | { kind: 'workflow'; workflow_request: WorkflowProvisionRequest };
 export interface WorkflowRuntimeSelection { kind: 'workflow'; model_id: string; }
@@ -698,6 +637,68 @@ export interface RemoteArtifactProgress {
     activity?: { stage: string; state: 'started' | 'completed' | 'failed'; updated_at: string } | null;
 }
 
+export type ProviderName = 'vast' | 'colab';
+
+export interface TargetPartitionPolicy {
+    max_vram_mb?: number | null;
+    reserved_vram_mb?: number;
+    max_concurrent_jobs?: number | null;
+    target_vram_fill?: number | null;
+}
+
+export interface ColabAccountUsage {
+    available: boolean;
+    credential_configured: boolean;
+    auth_mode: string;
+    current_balance: number | null;
+    consumption_rate_hourly: number | null;
+    assignments_count: number;
+    message: string;
+}
+
+export interface ColabCreateRuntimeRequest {
+    gpu: 'T4' | 'L4' | 'G4' | 'A100' | 'H100';
+    high_mem?: boolean;
+    name?: string | null;
+    confirm: boolean;
+}
+
+export interface ColabStopRuntimeRequest {
+    confirm: boolean;
+}
+
+export interface ColabStopRuntimeResponse {
+    stopped: boolean;
+    endpoint: string;
+    target_id: string | null;
+}
+
+export interface ExecutionTargetInventoryResponse {
+    provider: ProviderName;
+    available: boolean;
+    credential_configured: boolean;
+    message: string;
+    instances: DiscoveredExecutionTarget[];
+}
+
+export function inferExecutionTargetProvider(
+    target?: { provider?: ProviderName | string | null; id?: string | null } | null,
+    explicitProvider?: ProviderName | string | null,
+): ProviderName | null {
+    const raw = explicitProvider ?? target?.provider;
+    if (raw === 'colab' || raw === 'vast') return raw;
+    const id = target?.id ?? '';
+    if (id.startsWith('colab:')) return 'colab';
+    if (id.startsWith('vast:')) return 'vast';
+    return null;
+}
+
+export function formatProviderLabel(provider?: ProviderName | string | null): string {
+    if (provider === 'colab') return 'Colab';
+    if (provider === 'vast') return 'Vast';
+    return 'Remote';
+}
+
 export interface ExecutionTarget {
     can_remove_from_list?: boolean;
     artifact_inventory?: ObservedArtifactInventory | null;
@@ -707,7 +708,7 @@ export interface ExecutionTarget {
     active_job_ids?: string[];
     job_progress?: RemoteArtifactProgress[];
     id: string;
-    provider: 'vast';
+    provider: ProviderName;
     provider_instance_id: string;
     name: string | null;
     state: 'discovered' | 'probing' | 'ready' | 'inactive' | 'unavailable';
@@ -731,7 +732,7 @@ export function activeExecutionTargetJobIds(target: ExecutionTarget): string[] {
 }
 
 export interface DiscoveredExecutionTarget {
-    provider: 'vast';
+    provider: ProviderName;
     provider_instance_id: string;
     name: string | null;
     provider_state: string;
@@ -743,6 +744,9 @@ export interface DiscoveredExecutionTarget {
     gpu_vram_mb: number | null;
     hourly_rate_usd: number | null;
     started_at: string | null;
+    accelerator?: string | null;
+    machine_shape?: string | null;
+    notebook_url?: string | null;
 }
 
 export interface RemoteTelemetrySample {
@@ -761,6 +765,7 @@ export interface RemoteGpuTelemetry extends Omit<RemoteTelemetrySample, 'gpus'> 
     sample_interval_seconds?: number;
     history?: RemoteTelemetrySample[];
     source: 'active_vast';
+    provider?: ProviderName;
     available: boolean;
     target: ExecutionTarget | null;
     gpus: Array<{
@@ -781,6 +786,8 @@ export interface RemoteGpuTelemetry extends Omit<RemoteTelemetrySample, 'gpus'> 
     error?: string;
 }
 
+export type RemoteGpuTelemetryResponse = RemoteGpuTelemetry;
+
 export const EXECUTION_TARGET_STORAGE_KEY = 'bms.jobLauncher.executionTargetId';
 
 const selectedExecutionTargetForSubmission = (): string | null => (
@@ -791,7 +798,7 @@ const selectedExecutionTargetForSubmission = (): string | null => (
 
 export const assertLocalOnlySubmission = (launcher: string): void => {
     if (selectedExecutionTargetForSubmission()) {
-        throw new Error(`${launcher} does not support Vast placement. Choose Local before submission.`);
+        throw new Error(`${launcher} does not support remote placement. Choose Local before submission.`);
     }
 };
 
@@ -921,9 +928,42 @@ export const refreshVastExecutionTargets = () =>
         '/api/execution-targets/providers/vast/refresh',
     );
 
-export const activateExecutionTarget = (providerInstanceId: string, endpoint?: { username?: string; remote_root: string }) =>
+export const fetchColabUsage = (signal?: AbortSignal) =>
+    api.get<ColabAccountUsage>('/api/execution-targets/providers/colab/usage', { signal });
+
+export const refreshColabExecutionTargets = () =>
+    api.post<ExecutionTargetInventoryResponse>(
+        '/api/execution-targets/providers/colab/refresh',
+    );
+
+export const createColabRuntime = (request: ColabCreateRuntimeRequest) =>
+    api.post<ExecutionTarget>(
+        '/api/execution-targets/providers/colab/runtimes',
+        request,
+    );
+
+export const stopColabRuntime = (endpoint: string, request: ColabStopRuntimeRequest) =>
+    api.post<ColabStopRuntimeResponse>(
+        `/api/execution-targets/providers/colab/runtimes/${encodeURIComponent(endpoint)}/stop`,
+        request,
+    );
+
+export const updateExecutionTargetPartition = (
+    executionTargetId: string,
+    policy: TargetPartitionPolicy,
+) =>
+    api.patch<ExecutionTarget>(
+        `/api/execution-targets/${encodeURIComponent(executionTargetId)}/partition`,
+        policy,
+    );
+
+export const activateExecutionTarget = (
+    providerInstanceId: string,
+    endpoint?: { username?: string; remote_root: string },
+    provider: ProviderName = 'vast',
+) =>
     api.post<ExecutionTarget>('/api/execution-targets/activate', {
-        provider: 'vast',
+        provider,
         provider_instance_id: providerInstanceId,
         ...endpoint,
     });
@@ -1143,8 +1183,6 @@ export const fetchTelemetryChartHistory = (
     timeout: 10_000,
 });
 export const fetchJobById = (id: string) => api.get<Job>(`/api/jobs/${id}`);
-export const fetchRFD3LocalRedesign = (id: string) => api.get<RFD3LocalRedesignReadModel>(`/api/jobs/${id}/rfd3-local-redesign`);
-export const fetchRFD3Generation = (id: string) => api.get<RFD3GenerationReadModel>(`/api/jobs/${encodeURIComponent(id)}/rfd3-generation`);
 export const fetchProteinLocalRedesignResults = (id: string) => api.get<ProteinLocalRedesignResultSurface>(`/api/jobs/${encodeURIComponent(id)}/workflow-results`);
 export interface NativeConfidenceArtifacts {
     design_id: string; status: 'ok' | 'unavailable'; reason: string | null;
@@ -1466,132 +1504,6 @@ export const completeCurrentLaunchContext = async (responseData: unknown): Promi
     return typeof returnUri === 'string' && returnUri.startsWith('/') && !returnUri.startsWith('//')
         ? returnUri
         : null;
-};
-
-export interface ShapeGeometrySummary {
-    geometry_id: string;
-    source_id: string;
-    original_filename?: string | null;
-    geometry_sha256: string;
-    manifest_sha256: string;
-    source_sha256: string;
-    preview_obj_sha256: string | null;
-    point_pool_sha256: string;
-    sdf_sha256: string;
-    sdf_sign: 'positive_inside';
-    sdf_grid_shape: [number, number, number];
-    vertex_count: number;
-    face_count: number;
-    point_count: number;
-    bounds_angstrom: [number, number, number, number, number, number];
-    dimensions_angstrom: [number, number, number];
-    source_format: 'obj' | 'stl';
-    source_parser: 'obj_triangle_v1' | 'obj_triangle_v2' | 'stl_ascii_v1' | 'stl_binary_v1';
-    source_unit: string;
-    angstrom_per_unit: number;
-}
-
-export interface ShapeLengthPolicy {
-    mode: 'fixed' | 'uniform_integer_range' | 'deterministic_range';
-    min: number;
-    max: number;
-    allocation_policy_id?: 'fixed_length_v1' | 'balanced_bucket_v1' | null;
-    allocation_policy_sha256?: string | null;
-}
-
-export type ShapeSequenceEngine = 'proteinmpnn' | 'fampnn' | 'caliby_experimental';
-export type ShapeSequenceSettings = Record<string, unknown>;
-export type ShapePredictor = 'boltz2' | 'esmfold2' | 'protenix_v2';
-
-// Wire projection of model-owned metadata, never a second settings authority.
-export interface ShapeSequenceSettingsDefinition {
-    engine: ShapeSequenceEngine;
-    model_version: string;
-    schema_sha256: string;
-    params: Array<{ name: string; type: string; default?: unknown; [metadata: string]: unknown }>;
-    initial_values: ShapeSequenceSettings;
-    contextual_defaults: ShapeSequenceSettings;
-    contextual_default_reason: string;
-    json_schema?: Record<string, unknown>;
-    input_settings_schema?: Record<string, unknown>;
-}
-
-export interface ShapeNativeSettingsDefinition extends Omit<ShapeSequenceSettingsDefinition, 'engine'> {
-    model_id: string;
-    mode: string;
-}
-
-export interface ShapeSettingsDefinition {
-    schema: 'bms_shape_settings_v1';
-    rfd3: ShapeNativeSettingsDefinition;
-    sequence_engines: ShapeSequenceEngine[];
-    validators: Record<ShapePredictor, ShapeNativeSettingsDefinition>;
-}
-
-export const fetchShapeSettings = () =>
-    api.get<ShapeSettingsDefinition>('/api/shape-blueprint/settings');
-
-export const fetchShapeSequenceSettings = (engine: ShapeSequenceEngine, sequenceCount: number) =>
-    api.get<ShapeSequenceSettingsDefinition>(`/api/shape-blueprint/sequence-settings/${engine}`, {
-        params: { sequence_count: sequenceCount },
-    });
-
-export interface ShapeLaunchRequest extends ExecutionPlacement {
-    execution_plan_approval?: string | null;
-    launch_context_id?: string | null;
-    client_request_id: string;
-    name: string;
-    geometry_id: string;
-    expected_geometry_sha256: string;
-    expected_geometry_manifest_sha256: string;
-    expected_point_pool_sha256: string;
-    target_length?: number;
-    length_policy?: ShapeLengthPolicy;
-    num_backbones: number;
-    sequences_per_backbone: number;
-    seed: number;
-    sequence_policy?: 'auto' | 'skip' | 'external';
-    sequence_engine?: ShapeSequenceEngine;
-    sequence_settings?: ShapeSequenceSettings;
-    sequence_input_settings?: Record<string, unknown>;
-    rfd3_settings?: Record<string, unknown>;
-    validator_settings?: Partial<Record<ShapePredictor, Record<string, unknown>>>;
-    validator_suite?: ShapePredictor[];
-    guidance_profile: 'rfd3_unguided_control_v1' | 'rfd3_ca_shape_transfer_control_v1';
-}
-
-export const listShapeGeometries = () =>
-    api.get<{ geometries: ShapeGeometrySummary[] }>('/api/shape-blueprint/geometries');
-
-export const uploadShapeGeometry = (file: File, unit: string) => {
-    const body = new FormData();
-    body.append('file', file);
-    body.append('unit', unit);
-    return api.post<ShapeGeometrySummary>('/api/shape-blueprint/geometries', body);
-};
-
-export const submitShapeBlueprint = (request: ShapeLaunchRequest) => {
-    // Explicit destination (including null/standalone) wins over ambient Project
-    // navigation. Snapshot the same body/header context through remote review.
-    const launchContextId = request.launch_context_id === undefined && typeof window !== 'undefined'
-        ? new URLSearchParams(window.location.search).get('launch_context_id')
-        : request.launch_context_id;
-    const payload = structuredClone(prepareExecutionPlacement({
-        ...request, launch_context_id: launchContextId ?? null,
-    }));
-    const contextConfig = jobLaunchContextConfig(payload, { launchContext: false });
-    type Response = {
-        request_id: string; request_sha256: string; job_id: string; job_status: string; reused: boolean;
-        launch_context_id?: string | null; return_uri?: string | null;
-        launch_context_binding?: Record<string, unknown> | null;
-    } & Required<ExecutionPlacement>;
-    return submitPreparedJobAction(
-        () => api.post<Response>('/api/shape-blueprint/requests', payload, contextConfig),
-        approved => api.post<Response>('/api/shape-blueprint/requests', {
-            ...payload, execution_plan_approval: approved.execution_plan_approval,
-        }, contextConfig),
-        { launchContext: false },
-    );
 };
 
 export interface BoltzApiStructureRequest {
@@ -2930,6 +2842,7 @@ export const downloadDesignPdb = (designId: string, document?: DesignDocumentSel
 
 // Per-residue metrics for charts
 export interface ResidueMetrics {
+    schema_name?: string;
     design_id: string;
     design_name: string;
     residue_numbers: number[];
@@ -2938,8 +2851,8 @@ export interface ResidueMetrics {
 }
 
 // Fetch per-residue metrics for a design
-export const fetchDesignResidueMetrics = (designId: string, document?: DesignDocumentSelection) =>
-    api.get<ResidueMetrics>(`/api/designs/${designId}/residue-metrics`, { params: document });
+export const fetchDesignResidueMetrics = (designId: string, document?: DesignDocumentSelection, signal?: AbortSignal) =>
+    api.get<ResidueMetrics>(`/api/designs/${designId}/residue-metrics`, { params: document, signal });
 
 export interface ChainMetric {
     type: 'protein' | 'dna' | 'rna' | 'ligand' | 'unknown';
@@ -2974,8 +2887,8 @@ export interface FampnnPsceProfile {
 }
 
 // Fetch per-chain metrics for a design
-export const fetchChainMetrics = (designId: string, document?: DesignDocumentSelection) =>
-    api.get<unknown>(`/api/designs/${designId}/chain-metrics`, { params: document });
+export const fetchChainMetrics = (designId: string, document?: DesignDocumentSelection, signal?: AbortSignal) =>
+    api.get<unknown>(`/api/designs/${designId}/chain-metrics`, { params: document, signal });
 
 // Power control (eco mode + manual)
 export const fetchPowerProfile = () =>
@@ -3016,12 +2929,24 @@ export const discoverHardware = () =>
     api.post<HardwareDiscoveryResponse>('/api/gpu/hardware/discover');
 
 // Analytics API
+export interface StatsRunRef {
+    run_id: string;
+    tool_id?: string | null;
+    workspace_id?: string | null;
+    status?: string | null;
+    method_version?: string | null;
+}
+
 export interface MetricDistribution {
     min: number;
     max: number;
     avg: number;
     median: number;
-    std_dev: number;
+    std_dev: number | null;
+    q1?: number | null;
+    q3?: number | null;
+    iqr?: number | null;
+    count?: number | null;
     histogram_bins: number[];
     histogram_counts: number[];
 }
@@ -3030,9 +2955,16 @@ export interface JobAnalytics {
     scientific_cohorts?: ScientificCohort[];
     job_id: string;
     design_count: number;
-    metrics: Record<string, MetricDistribution | null>;
+    metrics: Record<string, MetricDistribution | null> | null;
     correlations: Record<string, Array<{ x: number; y: number; id: string }>> | null;
     pipeline_summary: Record<string, UntypedApiValue>;
+    analysis_run_id?: string | null;
+    stats_run?: StatsRunRef | null;
+    stats_status?: string | null;
+    stale?: boolean;
+    reason?: string | null;
+    histogram_bins?: number | null;
+    shared_bins?: boolean | null;
 }
 
 export interface DesignMetricPoint extends ScientificPointFields {
@@ -3046,6 +2978,20 @@ export interface BatchAnalytics {
     job_ids: string[];
     metrics_summary: Record<string, Record<string, number>>; // metric -> {job_id -> avg}
     common_metrics: string[];
+    run_id?: string | null;
+    selection_signature?: string | null;
+    stats_run?: StatsRunRef | null;
+    stats_status?: string | null;
+    reason?: string | null;
+}
+
+export interface SelectionSummaryRequest {
+    design_ids?: string[];
+    job_ids?: string[];
+    selection_signature?: string;
+    histogram_bins?: number;
+    shared_bins?: boolean;
+    force_refresh?: boolean;
 }
 
 export const fetchJobAnalytics = (jobId: string) =>
@@ -3054,8 +3000,15 @@ export const fetchJobAnalytics = (jobId: string) =>
 export const fetchJobDesignMetrics = (jobId: string, includeChildren?: boolean) =>
     api.get<unknown>(`/api/analytics/job/${jobId}/designs`, includeChildren === undefined ? undefined : { params: { include_children: includeChildren } }).then(response => ({...response, data: parseMetricPoints(response.data)}));
 
-export const fetchBatchAnalytics = (jobIds: string[]) =>
-    api.post<BatchAnalytics>('/api/analytics/batch', jobIds).then(response => ({...response, data: validateScientificEnvelope(response.data)}));
+export const fetchBatchAnalytics = (
+    jobIds: string[],
+    options?: { force_refresh?: boolean; histogram_bins?: number; shared_bins?: boolean },
+) =>
+    api.post<BatchAnalytics>('/api/analytics/batch', jobIds, options ? { params: options } : undefined)
+        .then(response => ({...response, data: validateScientificEnvelope(response.data)}));
+
+export const requestSelectionMetricSummary = (payload: SelectionSummaryRequest) =>
+    api.post<PersistedAnalysisRun>('/api/analytics/selection-summary', payload);
 
 // Structure Analysis (Biotite-powered)
 export interface StructureAnalysis {
@@ -3139,12 +3092,16 @@ export interface PersistedAnalysisRun<T = Record<string, unknown>> {
     analysis_type: string;
     subject_kind: string;
     subject_id: string;
-    status: 'missing' | 'queued' | 'running' | 'completed' | 'failed' | 'cancelled' | 'stale';
+    status: 'missing' | 'queued' | 'running' | 'completed' | 'failed' | 'cancelled' | 'stale' | 'unavailable' | string;
     resource_class: string | null;
     params: Record<string, unknown>;
     cache_hit: boolean;
     summary: Record<string, unknown> | null;
     result: T | null;
+    stats_run?: StatsRunRef | null;
+    stale?: boolean;
+    supersedes_run_id?: string | null;
+    reason?: string | null;
     error_message: string | null;
     artifacts: Record<string, unknown>;
     queued_at: string | null;
@@ -3156,6 +3113,10 @@ export interface PersistedAnalysisRun<T = Record<string, unknown>> {
 export interface JobAnalysisScopeParams {
     include_children?: boolean;
     design_ids?: string[];
+    method?: 'pearson' | 'spearman' | 'kendall';
+    p_adjust_method?: 'benjamini_hochberg' | 'holm' | 'bonferroni' | 'none';
+    histogram_bins?: number;
+    shared_bins?: boolean;
 }
 
 export const fetchStructureAnalysis = (designId: string) =>
@@ -3182,6 +3143,9 @@ export const triggerDesignAnalysis = <T = Record<string, unknown>>(
         force_refresh: forceRefresh,
     });
 
+export const fetchAnalysisRunById = <T = Record<string, unknown>>(runId: string) =>
+    api.get<PersistedAnalysisRun<T>>(`/api/analyses/${encodeURIComponent(runId)}`);
+
 export const fetchJobAnalysis = <T = Record<string, unknown>>(
     jobId: string,
     analysisType: string,
@@ -3190,7 +3154,11 @@ export const fetchJobAnalysis = <T = Record<string, unknown>>(
     api.get<PersistedAnalysisRun<T>>(`/api/jobs/${jobId}/analyses/${analysisType}`, {
         params: {
             include_children: params?.include_children,
-            design_ids: params?.design_ids?.join(','),
+            design_ids: params?.design_ids?.length ? params.design_ids.join(',') : undefined,
+            method: params?.method,
+            p_adjust_method: params?.p_adjust_method,
+            histogram_bins: params?.histogram_bins,
+            shared_bins: params?.shared_bins,
         },
     });
 
@@ -3204,6 +3172,10 @@ export const triggerJobAnalysis = <T = Record<string, unknown>>(
         params: {
             include_children: params?.include_children ?? true,
             design_ids: params?.design_ids ?? [],
+            ...(params?.method !== undefined ? { method: params.method } : {}),
+            ...(params?.p_adjust_method !== undefined ? { p_adjust_method: params.p_adjust_method } : {}),
+            ...(params?.histogram_bins !== undefined ? { histogram_bins: params.histogram_bins } : {}),
+            ...(params?.shared_bins !== undefined ? { shared_bins: params.shared_bins } : {}),
         },
         force_refresh: forceRefresh,
     });
@@ -4597,10 +4569,29 @@ export const fetchAntiFoldLogits = (designId: string) =>
 // ============================================================
 
 export interface CorrelationMatrix {
+    scientific_cohorts?: ScientificCohort[];
     job_id: string;
     metrics: string[];
-    matrix: number[][];  // NxN Pearson R values
+    matrix: number[][];
     sample_sizes: number[][];
+    p_value_matrix?: (number | null)[][] | null;
+    adjusted_p_value_matrix?: (number | null)[][] | null;
+    pairs?: Array<{
+        var_a: string;
+        var_b: string;
+        statistic: number | null;
+        p_value?: number | null;
+        adjusted_p_value?: number | null;
+        n?: number;
+    }> | null;
+    method?: string | null;
+    p_adjust_method?: string | null;
+    stats_backend?: string | null;
+    stats_tool_id?: string | null;
+    stats_method_version?: string | null;
+    analysis_run_id?: string | null;
+    stats_run?: StatsRunRef | null;
+    stale?: boolean;
 }
 
 export interface AACount {
@@ -4741,8 +4732,8 @@ export interface PAEData {
     confidence_file?: string | null;
 }
 
-export const fetchPAEData = (designId: string, maxSize = 1024) =>
-    api.get<unknown>(`/api/designs/${designId}/pae`, { params: { max_size: maxSize } });
+export const fetchPAEData = (designId: string, maxSize = 1024, signal?: AbortSignal) =>
+    api.get<unknown>(`/api/designs/${designId}/pae`, { params: { max_size: maxSize }, signal });
 
 // ============================================================
 // DEBUG ORCHESTRATOR OVERRIDES
@@ -5474,16 +5465,6 @@ export interface GlobalAggregateHead {
     updated_at: string;
 }
 
-export const fetchGlobalWorkspaces = () =>
-    apiData(api.get<GlobalAggregateHead[]>('/api/experiment-workspaces'));
-export const fetchGlobalWorkspace = (workspaceId: string) =>
-    apiData(api.get<GlobalAggregateHead>(`/api/experiment-workspaces/${encodeURIComponent(workspaceId)}`));
-export const fetchGlobalExperiments = (workspaceId: string) =>
-    apiData(api.get<GlobalAggregateHead[]>(`/api/experiment-workspaces/${encodeURIComponent(workspaceId)}/experiments`));
-export const fetchGlobalExperiment = (workspaceId: string, experimentId: string) =>
-    apiData(api.get<GlobalAggregateHead>(
-        `/api/experiment-workspaces/${encodeURIComponent(workspaceId)}/experiments/${encodeURIComponent(experimentId)}`,
-    ));
 
 export interface LocalDomainCounts {
     samples: number;

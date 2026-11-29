@@ -40,16 +40,18 @@ from database import (
     FrustraMPNNResult,
     ConformationalMappingRequest,
     Job,
-    ShapeDesignGeometry,
-    ShapeDesignRequest,
 )
 from paths import get_data_root, resolve_runtime_data_path
-from services.rfantibody_metadata import load_rfantibody_trb_summary
 from services.cdr_annotator import extract_sequence_from_pdb, identify_binder_chains
 from .aligned_error_utils import detect_aligned_error_artifact, load_aligned_error_artifact
 from .ipsae import compute_ipsae_interface
 from .result_contracts import REVIEW_ARTIFACT_SCHEMA, REVIEW_CONTRACT_VERSION, resolve_result_contract
-from .rfd3_generation import GenerationContractError, file_sha256, validate_result_manifest
+def file_sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with Path(path).open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
 from .conformational_mapping.persistence import (
     ConformationalPersistenceError,
     ingest_result_bundle as ingest_cm_result_bundle,
@@ -527,16 +529,10 @@ def _trusted_producer_review_fields(job: Optional[Job], payload: Any) -> Dict[st
     modification_mode = str(job_params.get("modification_mode") or "").strip().lower()
     generator_family = str(payload.get("generator_family") or "").strip().lower()
     if generator_family == "caliby":
-        if model_id == "binder_design" and job_mode == "rfd3_caliby":
-            allowed_profiles = {"binder_design_v1"}
-        elif model_id == "caliby_binder" and job_mode == "design":
+        if model_id == "caliby_binder" and job_mode == "design":
             allowed_profiles = {"sequence_design_v1"}
         else:
             return {}
-    elif generator_family == "protein_hunter":
-        if model_id != "binder_design" or job_mode != "protein_hunter":
-            return {}
-        allowed_profiles = {"binder_design_v1"}
     elif model_id == "protein_local_redesign" or (
         model_id == "protein_modification_experimental"
         and (job_mode == "region_redesign" or modification_mode == "region_redesign")
@@ -561,7 +557,6 @@ def _trusted_producer_review_fields(job: Optional[Job], payload: Any) -> Dict[st
             str(payload.get("artifact_class") or "").strip() != "validated_binder_complex"
             or str(payload.get("result_set") or "").strip() != "binder_candidates"
             or str(payload.get("stage_family") or "").strip() != "binder_design"
-            or str(payload.get("stage_mode") or "").strip() not in {"rfd3_caliby", "protein_hunter"}
         ):
             return {}
     fields = {
@@ -1145,8 +1140,6 @@ def _job_stage_context(job: Optional[Job]) -> Dict[str, Any]:
             stage_mode = stage_mode or "predict"
         elif "caliby" in model_id:
             stage_family = "caliby"
-        elif "protein_hunter" in model_id:
-            stage_family = "protein_hunter"
         elif "fampnn" in model_id:
             stage_family = "fampnn"
         elif "antibody" in model_id or "antibody" in mode:
@@ -1154,9 +1147,6 @@ def _job_stage_context(job: Optional[Job]) -> Dict[str, Any]:
         elif model_id == "protein_modification_experimental" and mode == "region_redesign":
             stage_family = "protein_local_redesign_validation"
             stage_mode = "region_redesign"
-        elif mode == "shape_blueprint":
-            stage_family = "shape_blueprint"
-            stage_mode = stage_mode or "shape_blueprint"
 
     selected_loop_scope = _normalize_scope_value(params.get("selected_loop_scope"))
     if selected_loop_scope is None:
@@ -1706,16 +1696,6 @@ def _is_final_ppiflow_structure_path(path: Path) -> bool:
     )
 
 
-def _is_confornets_job(job: Optional[Job]) -> bool:
-    if not job:
-        return False
-    params = _parse_job_params(job.params)
-    model_id = str(job.model_id or "").strip().lower()
-    mode = str(job.mode or "").strip().lower()
-    rfd_mode = str(params.get("rfd_mode") or "").strip().lower()
-    return "confornets" in {model_id, mode, rfd_mode} or model_id == "confornets_experimental"
-
-
 def _is_esmfold2_job(job: Optional[Job]) -> bool:
     if not job:
         return False
@@ -1803,7 +1783,7 @@ def _filtered_esmfold2_record(payload: Dict[str, Any], *, manifest_path: Path, m
     record.update(
         {
             "schema": "esmfold2.result.v1",
-            "workflow": "esmfold2_experimental",
+            "workflow": "esmfold2",
             "manifest_json": str(manifest_path),
             "metrics_json": str(metrics_path) if metrics_path else None,
             "structure_path": str(structure_path),
@@ -1980,14 +1960,15 @@ async def ingest_esmfold2_results(
             flag_modified(existing_design, "provenance")
             flag_modified(existing_design, "confidence_metrics")
         else:
-            session.add(Design(
+            design = Design(
                 id=str(uuid.uuid4()),
                 job_id=job_id,
                 name=design_name,
                 **design_fields,
                 is_favorite=False,
                 created_at=datetime.utcnow(),
-            ))
+            )
+            session.add(design)
         created += 1
 
     if strict:
@@ -1999,966 +1980,6 @@ async def ingest_esmfold2_results(
     if created > 0 and commit:
         await session.commit()
         print(f"[Ingester] Ingested {created} ESMFold2 designs for job {job_id}")
-    return created
-
-
-def _resolve_confornets_final_root(output_path: Path) -> Optional[Path]:
-    candidates = [
-        output_path / "final" / "confornets",
-        output_path,
-        output_path / "final_confornets_results",
-        output_path / "confornets_results",
-    ]
-    for candidate in candidates:
-        if (candidate / "conformers").exists() and (
-            (candidate / "samples.json").exists()
-            or (candidate / "ensemble_manifest.json").exists()
-            or any((candidate / "conformers").glob("*.cif"))
-            or any((candidate / "conformers").glob("*.pdb"))
-            or any((candidate / "conformers").glob("*.mmcif"))
-        ):
-            return candidate
-    return None
-
-
-def _confornets_samples_by_id(samples_payload: Any) -> Dict[str, Dict[str, Any]]:
-    if isinstance(samples_payload, dict):
-        raw_samples = samples_payload.get("samples") or samples_payload.get("conformers") or []
-    elif isinstance(samples_payload, list):
-        raw_samples = samples_payload
-    else:
-        raw_samples = []
-
-    samples_by_id: Dict[str, Dict[str, Any]] = {}
-    for idx, entry in enumerate(raw_samples):
-        if not isinstance(entry, dict):
-            continue
-        sample_id = str(
-            entry.get("sample_id")
-            or entry.get("id")
-            or entry.get("name")
-            or f"sample_{idx}"
-        ).strip()
-        if sample_id:
-            samples_by_id[sample_id] = entry
-    return samples_by_id
-
-
-def _confornets_manifest_entries(ensemble_payload: Any) -> List[Dict[str, Any]]:
-    if isinstance(ensemble_payload, dict):
-        entries = ensemble_payload.get("conformers") or ensemble_payload.get("samples") or []
-    elif isinstance(ensemble_payload, list):
-        entries = ensemble_payload
-    else:
-        entries = []
-    return [entry for entry in entries if isinstance(entry, dict)]
-
-
-def _confornets_entry_path(final_root: Path, entry: Dict[str, Any]) -> Optional[Path]:
-    raw_path = str(
-        entry.get("relative_path")
-        or entry.get("path")
-        or entry.get("conformer_path")
-        or entry.get("structure_path")
-        or entry.get("cif_path")
-        or entry.get("pdb_path")
-        or ""
-    ).strip()
-    if not raw_path:
-        return None
-    candidate = Path(raw_path).expanduser()
-    if not candidate.is_absolute():
-        candidate = final_root / candidate
-    try:
-        resolved = candidate.resolve()
-        conformers_root = (final_root / "conformers").resolve()
-        resolved.relative_to(conformers_root)
-    except Exception:
-        return None
-    return resolved if resolved.exists() and resolved.suffix.lower() in {".pdb", ".cif", ".mmcif"} else None
-
-
-def _coerce_float(value: Any) -> Optional[float]:
-    if value in (None, ""):
-        return None
-    try:
-        numeric = float(value)
-    except (TypeError, ValueError):
-        return None
-    return numeric if math.isfinite(numeric) else None
-
-
-_CONFORNETS_CONFIDENCE_SCHEMA = "confornets.confidence_metrics.v1"
-
-_CONFORNETS_REPORTING_SEMANTICS: Dict[str, Any] = {
-    "schema_version": 1,
-    "sample_semantics": "independent_generated_conformer_sample",
-    "sample_semantics_note": "Each row is an independent generated monomer conformer sample; frame/sample indices are stable selectors, not a time-resolved trajectory.",
-    "reference_evaluation_semantics": "exact_identity_matched_ca_proper_rotation_kabsch_rmsd_to_staged_references",
-    "reference_evaluation_note": "Reference RMSD metrics are BMS post-hoc Cα RMSD after proper-rotation Kabsch alignment. Correspondence is the exact set of (model, auth_asym_id, auth_seq_id, insertion_code, auth_comp_id, auth_atom_id) identities; row order, ambiguous atoms, missing identities, and imputation are not accepted.",
-    "pairwise_diversity_semantics": "exact_identity_matched_pairwise_ca_proper_rotation_kabsch_rmsd",
-    "pairwise_diversity_note": "Pairwise diversity is computed after generation from final samples with the same exact Cα identity and Kabsch method; it is not an upstream training objective trace or a thermodynamic ensemble probability.",
-    "landscape_semantics": "classical_metric_mds_on_exact_identity_matched_pairwise_ca_kabsch_rmsd",
-    "landscape_note": "Landscape coordinates use classical metric MDS on the complete pairwise exact-identity Cα Kabsch RMSD matrix. They are not calibrated free energy, thermodynamics, or trajectory time.",
-    "ca_identity": "(model, auth_asym_id, auth_seq_id, insertion_code, auth_comp_id, auth_atom_id)",
-    "ca_rmsd_method": "proper_rotation_kabsch_svd_in_angstroms",
-    "landscape_embedding_method": "classical_metric_mds_double_centered_squared_distances_with_nonpositive_eigencomponents_discarded",
-    "confidence_semantics": "sample_scalar_confidence_with_optional_full_tensor",
-    "confidence_note": "Scalar pLDDT/gPDE/pTM values come from the optional ConforNets/OpenFold3 confidence path. Per-residue confidence requires a saved full confidence tensor artifact.",
-}
-
-
-def _summarize_confornets_training_loss(csv_path: Path) -> Optional[Dict[str, Any]]:
-    if not csv_path.exists():
-        return None
-
-    rows: List[tuple[Optional[float], float]] = []
-    try:
-        with open(csv_path, "r", newline="") as handle:
-            reader = csv.DictReader(handle)
-            for row in reader:
-                loss = None
-                for loss_key in ("loss", "training_loss", "mse_loss", "val_loss"):
-                    loss = _coerce_float(row.get(loss_key))
-                    if loss is not None:
-                        break
-                if loss is None:
-                    continue
-
-                step = None
-                for step_key in ("step", "iteration", "epoch"):
-                    step = _coerce_float(row.get(step_key))
-                    if step is not None:
-                        break
-                rows.append((step, loss))
-    except Exception as exc:
-        print(f"[Ingester] Error parsing ConforNets training loss from {csv_path}: {exc}")
-        return None
-
-    if not rows:
-        return None
-
-    steps = [step for step, _loss in rows if step is not None]
-    losses = [loss for _step, loss in rows]
-    summary: Dict[str, Any] = {
-        "csv_path": str(csv_path),
-        "row_count": len(rows),
-        "first_loss": losses[0],
-        "final_loss": losses[-1],
-        "min_loss": min(losses),
-        "max_loss": max(losses),
-    }
-    if steps:
-        summary["first_step"] = steps[0]
-        summary["last_step"] = steps[-1]
-    return summary
-
-
-def _confornets_artifact_schema_version(artifact_manifest: Any) -> int:
-    if isinstance(artifact_manifest, dict):
-        try:
-            version = int(artifact_manifest.get("schema_version"))
-            if version > 0:
-                return version
-        except (TypeError, ValueError):
-            pass
-    return 1
-
-
-def _confornets_sidecar_path(
-    final_root: Path,
-    artifact_manifest: Any,
-    manifest_key: str,
-    default_relative_path: str,
-) -> Path:
-    raw_path = ""
-    if isinstance(artifact_manifest, dict):
-        raw_path = str(artifact_manifest.get(manifest_key) or "").strip()
-    candidate = Path(raw_path).expanduser() if raw_path else final_root / default_relative_path
-    if not candidate.is_absolute():
-        candidate = final_root / candidate
-    return candidate
-
-
-def _merge_confornets_metric_payload(existing: Any, incoming: Dict[str, Any]) -> Dict[str, Any]:
-    merged: Dict[str, Any] = dict(existing) if isinstance(existing, dict) else {}
-    for key, value in incoming.items():
-        if isinstance(value, dict) and isinstance(merged.get(key), dict):
-            merged[key] = {**merged[key], **value}
-        else:
-            merged[key] = value
-    return merged
-
-
-def _confornets_summary_samples_by_id(summary_payload: Any) -> Dict[str, Dict[str, Any]]:
-    if not isinstance(summary_payload, dict):
-        return {}
-    raw_samples = summary_payload.get("samples") or []
-    if not isinstance(raw_samples, list):
-        return {}
-    samples_by_id: Dict[str, Dict[str, Any]] = {}
-    for idx, entry in enumerate(raw_samples):
-        if not isinstance(entry, dict):
-            continue
-        sample_id = str(entry.get("sample_id") or entry.get("id") or entry.get("name") or "").strip()
-        frame_index = entry.get("frame_index", entry.get("sample_index"))
-        keys = {sample_id, Path(sample_id).stem if sample_id else "", str(idx), f"sample_{idx}"}
-        if frame_index is not None:
-            keys.add(str(frame_index))
-            keys.add(f"sample_{frame_index}")
-            try:
-                keys.add(f"cn_{int(frame_index):05d}_sample_{int(frame_index)}")
-            except (TypeError, ValueError):
-                pass
-        for key in keys:
-            if key:
-                samples_by_id[key] = entry
-    return samples_by_id
-
-
-def _confornets_entry_lookup_keys(
-    structure_path: Path,
-    manifest_entry: Optional[Dict[str, Any]],
-    sample_entry: Optional[Dict[str, Any]],
-) -> List[str]:
-    keys: List[str] = [structure_path.stem]
-    for entry in (sample_entry, manifest_entry):
-        if not isinstance(entry, dict):
-            continue
-        for scalar_key in ("sample_id", "id", "name", "frame_index", "sample_index"):
-            value = entry.get(scalar_key)
-            if value not in (None, ""):
-                keys.append(str(value))
-                if scalar_key in {"frame_index", "sample_index"}:
-                    keys.append(f"sample_{value}")
-                    try:
-                        keys.append(f"cn_{int(value):05d}_sample_{int(value)}")
-                    except (TypeError, ValueError):
-                        pass
-        for path_key in ("relative_path", "conformer_path", "path", "file", "filename", "structure_path", "cif_path", "pdb_path"):
-            value = entry.get(path_key)
-            if value:
-                keys.append(Path(str(value)).stem)
-    seen: set[str] = set()
-    ordered: List[str] = []
-    for key in keys:
-        normalized = str(key).strip()
-        if normalized and normalized not in seen:
-            seen.add(normalized)
-            ordered.append(normalized)
-    return ordered
-
-
-def _lookup_confornets_summary_entry(
-    summary_by_id: Dict[str, Dict[str, Any]],
-    structure_path: Path,
-    manifest_entry: Optional[Dict[str, Any]],
-    sample_entry: Optional[Dict[str, Any]],
-) -> Optional[Dict[str, Any]]:
-    for key in _confornets_entry_lookup_keys(structure_path, manifest_entry, sample_entry):
-        if key in summary_by_id:
-            return summary_by_id[key]
-    return None
-
-
-def _confornets_sample_index(
-    structure_path: Path,
-    manifest_entry: Optional[Dict[str, Any]],
-    sample_entry: Optional[Dict[str, Any]],
-) -> Optional[int]:
-    for entry in (sample_entry, manifest_entry):
-        if not isinstance(entry, dict):
-            continue
-        for key in ("sample_index", "frame_index", "index"):
-            value = entry.get(key)
-            if value in (None, ""):
-                continue
-            try:
-                return int(value)
-            except (TypeError, ValueError):
-                continue
-    for candidate in (structure_path.stem,):
-        match = re.search(r"(?:sample|frame|cn)[_-]?(\d+)", candidate, re.IGNORECASE)
-        if match:
-            try:
-                return int(match.group(1))
-            except ValueError:
-                return None
-    return None
-
-
-def _strip_confornets_sample_list(summary_payload: Any) -> Optional[Dict[str, Any]]:
-    if not isinstance(summary_payload, dict):
-        return None
-    return {key: value for key, value in summary_payload.items() if key != "samples"}
-
-
-def _build_confornets_design_payload(
-    *,
-    final_root: Path,
-    structure_path: Path,
-    manifest_entry: Optional[Dict[str, Any]],
-    sample_entry: Optional[Dict[str, Any]],
-    samples_json: Path,
-    landscape_json: Path,
-    provenance_json: Path,
-    ensemble_manifest_json: Path,
-    artifact_manifest_json: Path,
-    request_json: Path,
-    training_loss_csv: Path,
-    landscape_payload: Any,
-    provenance_payload: Any,
-    artifact_manifest_payload: Any,
-    request_payload: Any,
-    training_loss_summary: Optional[Dict[str, Any]],
-    confidence_entry: Optional[Dict[str, Any]],
-    evaluation_entry: Optional[Dict[str, Any]],
-    evaluation_summary: Optional[Dict[str, Any]],
-    artifact_schema_version: int,
-    job_context: Dict[str, Any],
-    job_params: Dict[str, Any],
-) -> Dict[str, Any]:
-    design_name = structure_path.stem
-    plddt, residue_plddt = extract_plddt_from_pdb(structure_path)
-    if isinstance(confidence_entry, dict):
-        computed_plddt = _coerce_float(confidence_entry.get("plddt"))
-        if computed_plddt is not None:
-            plddt = computed_plddt
-    confornets_provenance: Dict[str, Any] = {
-        **job_context.get("provenance", {}),
-        "artifact_group": "confornets",
-        "model_id": "confornets_experimental",
-        "structure_path": str(structure_path),
-        "final_root": str(final_root),
-    }
-    for key, path in {
-        "samples_json": samples_json,
-        "landscape_json": landscape_json,
-        "provenance_json": provenance_json,
-        "ensemble_manifest_json": ensemble_manifest_json,
-        "artifact_manifest_json": artifact_manifest_json,
-        "request_json": request_json,
-        "training_loss_csv": training_loss_csv,
-    }.items():
-        if path.exists():
-            confornets_provenance[key] = str(path)
-    if isinstance(provenance_payload, dict):
-        confornets_provenance["confornets_provenance"] = provenance_payload
-
-    confidence_metrics: Dict[str, Any] = {
-        "confornets_schema": _CONFORNETS_CONFIDENCE_SCHEMA,
-        "confornets_reporting": dict(_CONFORNETS_REPORTING_SEMANTICS),
-    }
-    normalized_sample_entry: Dict[str, Any] = dict(sample_entry) if isinstance(sample_entry, dict) else {}
-    sample_index = _confornets_sample_index(structure_path, manifest_entry, sample_entry)
-    if sample_index is not None:
-        normalized_sample_entry.setdefault("sample_index", sample_index)
-        normalized_sample_entry.setdefault("frame_index", sample_index)
-    if normalized_sample_entry:
-        confidence_metrics["confornets_sample"] = normalized_sample_entry
-    if isinstance(landscape_payload, dict):
-        confidence_metrics["confornets_landscape"] = landscape_payload
-    if isinstance(manifest_entry, dict):
-        confidence_metrics["confornets_ensemble"] = manifest_entry
-    if isinstance(artifact_manifest_payload, dict):
-        confidence_metrics["confornets_artifact_manifest"] = artifact_manifest_payload
-    if isinstance(request_payload, dict):
-        confidence_metrics["confornets_request"] = request_payload
-    if isinstance(training_loss_summary, dict):
-        confidence_metrics["confornets_training_loss_summary"] = training_loss_summary
-    if isinstance(confidence_entry, dict):
-        confidence_metrics["confornets_confidence"] = confidence_entry
-    if isinstance(evaluation_entry, dict):
-        reference_evaluation = {
-            key: value
-            for key, value in evaluation_entry.items()
-            if key not in {"pairwise_diversity", "landscape"}
-        }
-        if reference_evaluation:
-            confidence_metrics["confornets_reference_evaluation"] = reference_evaluation
-        if isinstance(evaluation_entry.get("pairwise_diversity"), dict):
-            confidence_metrics["confornets_pairwise_diversity"] = evaluation_entry["pairwise_diversity"]
-        if isinstance(evaluation_entry.get("landscape"), dict):
-            confidence_metrics["confornets_landscape_point"] = evaluation_entry["landscape"]
-    if isinstance(evaluation_summary, dict):
-        confidence_metrics["confornets_evaluation_summary"] = evaluation_summary
-    if job_params:
-        confidence_metrics["confornets_params"] = {
-            key: value for key, value in job_params.items() if str(key).startswith("cn_")
-        }
-
-    return {
-        "name": design_name,
-        "pdb_path": str(structure_path),
-        "json_path": str(samples_json) if samples_json.exists() else (str(ensemble_manifest_json) if ensemble_manifest_json.exists() else None),
-        "backbone_id": parse_backbone_id(design_name),
-        "artifact_group": "confornets",
-        "artifact_class": "conformer",
-        "artifact_schema_version": artifact_schema_version,
-        "stage_family": job_context.get("stage_family") or "confornets",
-        "stage_mode": job_context.get("stage_mode"),
-        "selected_loop_scope": job_context.get("selected_loop_scope"),
-        "provenance": confornets_provenance,
-        "plddt_overall": plddt,
-        "residue_plddt": residue_plddt,
-        "confidence_metrics": confidence_metrics or None,
-    }
-
-
-def _match_existing_confornets_design(
-    existing_designs: List[Design],
-    structure_path: Path,
-    manifest_entry: Optional[Dict[str, Any]],
-    sample_entry: Optional[Dict[str, Any]],
-) -> Optional[Design]:
-    candidate_names = {structure_path.stem}
-    for entry in (manifest_entry, sample_entry):
-        if not isinstance(entry, dict):
-            continue
-        for key in ("relative_path", "conformer_path", "path", "file", "filename"):
-            raw_path = entry.get(key)
-            if raw_path:
-                candidate_names.add(Path(str(raw_path)).stem)
-
-    sample_id = ""
-    frame_index: Any = None
-    for entry in (sample_entry, manifest_entry):
-        if not isinstance(entry, dict):
-            continue
-        sample_id = sample_id or str(entry.get("sample_id") or entry.get("id") or "").strip()
-        if frame_index is None:
-            frame_index = entry.get("frame_index", entry.get("sample_index"))
-
-    for design in existing_designs:
-        if design.name in candidate_names or Path(str(design.pdb_path)).stem in candidate_names:
-            return design
-        raw_conf = design.confidence_metrics if isinstance(design.confidence_metrics, dict) else {}
-        existing_sample = raw_conf.get("confornets_sample") if isinstance(raw_conf.get("confornets_sample"), dict) else {}
-        if sample_id and str(existing_sample.get("sample_id") or existing_sample.get("id") or "").strip() == sample_id:
-            return design
-        if frame_index is not None and str(existing_sample.get("frame_index", existing_sample.get("sample_index"))) == str(frame_index):
-            return design
-    return None
-
-
-async def ingest_confornets_results(
-    job_id: str,
-    output_path: Path,
-    session: AsyncSession,
-    current_job: Optional[Job],
-    *,
-    commit: bool = True,
-) -> int:
-    """Ingest only final ConforNets conformers, not raw/work duplicate structures."""
-    final_root = _resolve_confornets_final_root(output_path)
-    if final_root is None:
-        print(f"[Ingester] No final/confornets conformer directory found under {output_path}")
-        return 0
-
-    samples_json = final_root / "samples.json"
-    landscape_json = final_root / "landscape.json"
-    provenance_json = final_root / "provenance.json"
-    ensemble_manifest_json = final_root / "ensemble_manifest.json"
-    artifact_manifest_json = final_root / "artifact_manifest.json"
-    request_json = final_root / "request.json"
-    training_loss_csv = final_root / "confidence" / "training_loss.csv"
-    samples_payload = _load_json_any(samples_json)
-    landscape_payload = _load_json_any(landscape_json)
-    provenance_payload = _load_json_any(provenance_json)
-    ensemble_payload = _load_json_any(ensemble_manifest_json)
-    artifact_manifest_payload = _load_json_any(artifact_manifest_json)
-    request_payload = _load_json_any(request_json)
-    confidence_summary_json = _confornets_sidecar_path(
-        final_root,
-        artifact_manifest_payload,
-        "confidence_summary_json",
-        "confidence/confidence_summary.json",
-    )
-    evaluation_summary_json = _confornets_sidecar_path(
-        final_root,
-        artifact_manifest_payload,
-        "evaluation_summary_json",
-        "evaluation/evaluation_summary.json",
-    )
-    confidence_summary_payload = _load_json_any(confidence_summary_json)
-    evaluation_summary_payload = _load_json_any(evaluation_summary_json)
-    training_loss_summary = _summarize_confornets_training_loss(training_loss_csv)
-    artifact_schema_version = _confornets_artifact_schema_version(artifact_manifest_payload)
-    samples_by_id = _confornets_samples_by_id(samples_payload)
-    confidence_by_id = _confornets_summary_samples_by_id(confidence_summary_payload)
-    evaluation_by_id = _confornets_summary_samples_by_id(evaluation_summary_payload)
-    evaluation_summary = _strip_confornets_sample_list(evaluation_summary_payload)
-    manifest_entries = _confornets_manifest_entries(ensemble_payload)
-
-    candidate_records: List[tuple[Path, Optional[Dict[str, Any]], Optional[Dict[str, Any]]]] = []
-    seen_paths: set[Path] = set()
-    for entry in manifest_entries:
-        structure_path = _confornets_entry_path(final_root, entry)
-        if structure_path is None or structure_path in seen_paths:
-            continue
-        sample_id = str(entry.get("sample_id") or entry.get("id") or structure_path.stem).strip()
-        candidate_records.append((structure_path, entry, samples_by_id.get(sample_id)))
-        seen_paths.add(structure_path)
-
-    if not candidate_records:
-        for structure_path in sorted(final_root.glob("conformers/*.pdb")) + sorted(final_root.glob("conformers/*.cif")) + sorted(final_root.glob("conformers/*.mmcif")):
-            resolved = structure_path.resolve()
-            if resolved in seen_paths:
-                continue
-            sample_entry = None
-            for sample_id, entry in samples_by_id.items():
-                raw_sample_path = str(entry.get("relative_path") or entry.get("conformer_path") or entry.get("path") or "")
-                if raw_sample_path and Path(raw_sample_path).name == structure_path.name:
-                    sample_entry = entry
-                    break
-                if sample_id and sample_id in structure_path.stem:
-                    sample_entry = entry
-                    break
-            candidate_records.append((resolved, None, sample_entry))
-            seen_paths.add(resolved)
-
-    if not candidate_records:
-        print(f"[Ingester] No final ConforNets conformer structures found in {final_root / 'conformers'}")
-        return 0
-
-    job_context = _job_stage_context(current_job)
-    job_params = _parse_job_params(current_job.params) if current_job else {}
-    existing_result = await session.execute(
-        select(Design).where(
-            Design.job_id == job_id,
-            Design.source_stage.is_(None),
-        )
-    )
-    existing_designs = list(existing_result.scalars().all())
-    had_existing_designs = bool(existing_designs)
-    processed_count = 0
-    for structure_path, manifest_entry, sample_entry in candidate_records:
-        confidence_entry = _lookup_confornets_summary_entry(
-            confidence_by_id,
-            structure_path,
-            manifest_entry,
-            sample_entry,
-        )
-        evaluation_entry = _lookup_confornets_summary_entry(
-            evaluation_by_id,
-            structure_path,
-            manifest_entry,
-            sample_entry,
-        )
-        payload = _build_confornets_design_payload(
-            final_root=final_root,
-            structure_path=structure_path,
-            manifest_entry=manifest_entry,
-            sample_entry=sample_entry,
-            samples_json=samples_json,
-            landscape_json=landscape_json,
-            provenance_json=provenance_json,
-            ensemble_manifest_json=ensemble_manifest_json,
-            artifact_manifest_json=artifact_manifest_json,
-            request_json=request_json,
-            training_loss_csv=training_loss_csv,
-            landscape_payload=landscape_payload,
-            provenance_payload=provenance_payload,
-            artifact_manifest_payload=artifact_manifest_payload,
-            request_payload=request_payload,
-            training_loss_summary=training_loss_summary,
-            confidence_entry=confidence_entry,
-            evaluation_entry=evaluation_entry,
-            evaluation_summary=evaluation_summary,
-            artifact_schema_version=artifact_schema_version,
-            job_context=job_context,
-            job_params=job_params,
-        )
-        existing_design = _match_existing_confornets_design(existing_designs, structure_path, manifest_entry, sample_entry)
-        if existing_design is not None:
-            incoming_conf = payload.get("confidence_metrics")
-            existing_design.producer_model_id = "confornets"
-            existing_design.name = payload["name"]
-            existing_design.pdb_path = payload["pdb_path"]
-            existing_design.json_path = payload["json_path"]
-            existing_design.backbone_id = payload["backbone_id"]
-            existing_design.artifact_group = payload["artifact_group"]
-            existing_design.artifact_class = payload["artifact_class"]
-            existing_design.artifact_schema_version = payload["artifact_schema_version"]
-            existing_design.stage_family = payload["stage_family"]
-            existing_design.stage_mode = payload["stage_mode"]
-            existing_design.selected_loop_scope = payload["selected_loop_scope"]
-            existing_design.provenance = _merge_confornets_metric_payload(existing_design.provenance, payload["provenance"])
-            if payload.get("plddt_overall") is not None:
-                existing_design.plddt_overall = payload["plddt_overall"]
-            if payload.get("residue_plddt"):
-                existing_design.residue_plddt = payload["residue_plddt"]
-            existing_design.confidence_metrics = _merge_confornets_metric_payload(
-                existing_design.confidence_metrics,
-                incoming_conf if isinstance(incoming_conf, dict) else {},
-            )
-            processed_count += 1
-            continue
-
-        design = Design(
-            id=str(uuid.uuid4()),
-            job_id=job_id,
-            **payload,
-            producer_model_id="confornets",
-            is_favorite=False,
-            created_at=datetime.utcnow(),
-        )
-        session.add(design)
-        existing_designs.append(design)
-        processed_count += 1
-
-    try:
-        if commit:
-            await session.commit()
-        action = "Updated" if had_existing_designs else "Ingested"
-        print(f"[Ingester] {action} {processed_count} final ConforNets conformers for job {job_id}")
-    except Exception as exc:
-        print(f"[Ingester] Error committing ConforNets designs: {exc}")
-        await session.rollback()
-        return 0
-    return processed_count
-
-
-class ShapeNoCandidates(RuntimeError):
-    """A scientifically successful Shape run with declared zero candidate yield."""
-
-    integrity_state = "no_candidates"
-
-    def __init__(self, reason: Dict[str, Any], publication: Dict[str, Any] | None = None):
-        self.reason = reason
-        self.shape_publication = publication
-        super().__init__(str(reason.get("message") or reason.get("code") or "Shape produced no candidates"))
-
-
-def _shape_contained_artifact(output_root: Path, descriptor: Dict[str, Any], label: str) -> Path:
-    relative = descriptor.get("relative_path")
-    if not isinstance(relative, str) or not relative or Path(relative).is_absolute():
-        raise RuntimeError(f"Shape {label} path must be a non-empty relative path")
-    lexical = output_root / relative
-    for part in Path(relative).parts:
-        if part in {"", ".", ".."}:
-            raise RuntimeError(f"Shape {label} path is unsafe")
-    # Closed read-side aliases are allowed, but their resolved bytes must stay
-    # inside this publication and match the existing descriptor authority.
-    resolved = lexical.resolve()
-    if not resolved.is_relative_to(output_root.resolve()) or not resolved.is_file():
-        raise RuntimeError(f"Shape {label} is missing or outside the job output root")
-    stat = resolved.stat()
-    expected_bytes = descriptor.get("bytes")
-    if type(expected_bytes) is not int or expected_bytes != stat.st_size:
-        raise RuntimeError(f"Shape {label} byte count mismatch")
-    expected_sha = descriptor.get("sha256")
-    actual_sha = file_sha256(resolved)
-    if not isinstance(expected_sha, str) or expected_sha != actual_sha:
-        raise RuntimeError(f"Shape {label} SHA-256 mismatch")
-    return resolved
-
-
-def _validate_shape_terminal_closure(
-    output_root: Path, manifest: dict[str, Any], request_spec: dict[str, Any],
-    aggregate: dict[str, Any],
-) -> dict[str, dict[str, Any]]:
-    """Reuse native plan/accounting authority, then join every terminal artifact."""
-    from scripts.shape_blueprint.plan_rfd3_batches import plan_batches
-    from scripts.shape_blueprint.build_rfd3_aggregate import build_aggregate
-
-    plan = json.loads(read_frustrampnn_regular(output_root, "run/shape_batches/rfd3_batch_plan.json"))
-    expected_plan = plan_batches(
-        request_spec, gpu_memory_gib=plan["resource_admission"]["gpu_memory_gib"],
-    )
-    if not _strict_canonical_json_equal(plan, expected_plan):
-        raise RuntimeError("Shape batch plan differs from immutable native request")
-    expected_aggregate = build_aggregate(plan=plan, admission_records=aggregate["candidate_outcomes"])
-    if not _strict_canonical_json_equal(aggregate, expected_aggregate) or aggregate["status"] not in {"complete", "no_yield"}:
-        raise RuntimeError("Shape aggregate accounting is incomplete or conflicts with its native plan")
-    if manifest.get("rfd3_aggregate_status") != aggregate["status"]:
-        raise RuntimeError("Shape terminal aggregate status binding mismatch")
-    accepted_backbones = {item["candidate_id"] for item in aggregate["candidate_outcomes"] if item["status"] == "accepted"}
-    sequence_count = request_spec["sequences_per_backbone"]
-    sequence_enabled = request_spec["sequence_policy"] != "skip" and sequence_count > 0
-    engine = request_spec.get("sequence_engine") or ("proteinmpnn" if request_spec["sequence_policy"] == "auto" else None)
-    start = 1 if engine == "proteinmpnn" else 0
-    expected_members = ({f"{candidate}__{engine}__{index:03d}" for candidate in accepted_backbones
-                         for index in range(start, start + sequence_count)}
-                        if sequence_enabled else accepted_backbones)
-    members: list[str] = []
-    prepared: dict[str, dict[str, Any]] = {}
-    for collection, count_key in (("candidates", "candidate_count"), ("rejections", "rejected_count")):
-        entries = manifest.get(collection)
-        if not isinstance(entries, list) or type(manifest.get(count_key)) is not int or manifest[count_key] != len(entries):
-            raise RuntimeError("Shape terminal candidate/rejection count mismatch")
-        for item in entries:
-            candidate_id = item.get("candidate_id")
-            provenance = item.get("provenance")
-            if (not isinstance(candidate_id, str) or not candidate_id or candidate_id in prepared
-                    or item.get("name") != candidate_id or not isinstance(provenance, dict)):
-                raise RuntimeError("Shape terminal candidate identity is missing or duplicated")
-            if collection == "rejections" and (not isinstance(item.get("reason"), dict) or not item["reason"].get("code")):
-                raise RuntimeError("Shape rejection lacks native reason")
-            member = provenance.get("sequence_name") if sequence_enabled else candidate_id
-            if not isinstance(member, str) or not member:
-                raise RuntimeError("Shape terminal member identity is absent")
-            members.append(member)
-            paths = {role: _shape_contained_artifact(output_root, item.get(role) or {}, f"{candidate_id} {role}")
-                     for role in ("structure", "source_backbone", "metrics")}
-            metrics = json.loads(paths["metrics"].read_text(encoding="utf-8"))
-            if metrics.get("schema") != "bms_shape_candidate_metrics_v1" or any(metrics.get(key) != value for key, value in {
-                "candidate_id": candidate_id, "geometry_sha256": request_spec["geometry_sha256"],
-                "point_pool_sha256": request_spec["point_pool_sha256"], "sdf_sha256": request_spec["sdf_sha256"],
-                "source_backbone_sha256": item["source_backbone"]["sha256"],
-            }.items()):
-                raise RuntimeError("Shape terminal metrics identity mismatch")
-            evidence = None
-            artifacts = []
-            if sequence_enabled:
-                evidence = dict(item.get("validator_evidence") or {})
-                suite_path = _shape_contained_artifact(output_root, evidence, "validator suite")
-                suite = json.loads(suite_path.read_text(encoding="utf-8"))
-                records = suite.get("records")
-                validators = request_spec["validator_suite"]
-                if (suite.get("schema") not in {"bms_shape_validator_suite_v1", "bms_shape_validator_suite_v2"}
-                        or suite.get("sequence_name") != provenance.get("sequence_name")
-                        or suite.get("validators") != validators
-                        or not isinstance(records, dict) or set(records) != set(validators)):
-                    raise RuntimeError("Shape validator suite selection/candidate binding mismatch")
-                expected = [(validator, descriptor["filename"], descriptor["sha256"], descriptor["bytes"])
-                            for validator, record in records.items() for descriptor in record.get("artifacts", [])]
-                declared = item.get("validator_artifacts")
-                if not isinstance(declared, list):
-                    raise RuntimeError("Shape validator artifact bindings are missing")
-                observed = [(descriptor["validator"], descriptor["native_path"], descriptor["sha256"], descriptor["bytes"])
-                            for descriptor in declared]
-                if len(set(expected)) != len(expected) or len(set(observed)) != len(observed) or set(expected) != set(observed):
-                    raise RuntimeError("Shape validator native artifact inventory mismatch")
-                evidence["path"] = str(suite_path)
-                for descriptor in declared:
-                    path = _shape_contained_artifact(output_root, descriptor, "validator native artifact")
-                    artifacts.append({**descriptor, "path": str(path)})
-            elif item.get("validator_evidence") is not None or item.get("validator_artifacts"):
-                raise RuntimeError("Shape initial-only candidate declares unrequested validator evidence")
-            prepared[candidate_id] = {"paths": paths, "metrics": metrics,
-                                      "validator_evidence": evidence, "validator_artifacts": artifacts}
-    if len(set(members)) != len(members) or set(members) != expected_members:
-        raise RuntimeError("Shape admitted-to-terminal candidate set is incomplete or duplicated")
-    return prepared
-
-
-async def _ingest_shape_result_manifest(
-    job: Job,
-    output_root: Path,
-    session: AsyncSession,
-    *,
-    commit: bool,
-) -> int:
-    manifest_path = output_root / "results" / "shape_result_manifest.json"
-    resolved_manifest = manifest_path.resolve()
-    if (
-        not resolved_manifest.is_relative_to(output_root.resolve())
-        or not resolved_manifest.is_file()
-    ):
-        raise RuntimeError("Shape result manifest is absent or unsafe")
-    try:
-        manifest = json.loads(resolved_manifest.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
-        raise RuntimeError(f"Shape result manifest is malformed: {exc}") from exc
-    if not isinstance(manifest, dict) or manifest.get("schema") != "bms_shape_result_v1":
-        raise RuntimeError("Shape result manifest schema is invalid")
-
-    request = (
-        await session.execute(select(ShapeDesignRequest).where(ShapeDesignRequest.job_id == str(job.id)))
-    ).scalar_one_or_none()
-    if request is None:
-        raise RuntimeError("Shape job has no immutable ShapeDesignRequest")
-    request_spec = dict(request.request_spec or {})
-    declared_request_sha = request_spec.pop("request_sha256", None)
-    computed_request_sha = hashlib.sha256(
-        json.dumps(request_spec, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
-    ).hexdigest()
-    if declared_request_sha != request.request_sha256 or computed_request_sha != request.request_sha256:
-        raise RuntimeError("canonical Shape request SHA-256 is invalid")
-    geometry = await session.get(ShapeDesignGeometry, request.geometry_id)
-    if geometry is None:
-        raise RuntimeError("Shape request geometry is absent")
-    geometry_manifest = dict(geometry.manifest or {})
-    bindings = {
-        "job_id": str(job.id),
-        "request_id": request.request_id,
-        "request_sha256": request.request_sha256,
-        "geometry_id": geometry.geometry_id,
-        "geometry_sha256": geometry.geometry_sha256,
-        "point_pool_sha256": geometry_manifest.get("point_pool_sha256"),
-        "sdf_sha256": geometry_manifest.get("sdf_sha256"),
-        "sdf_sign": geometry_manifest.get("sdf_sign"),
-    }
-    for key in ("geometry_id", "geometry_sha256", "point_pool_sha256", "sdf_sha256", "sdf_sign"):
-        if request_spec.get(key) != bindings[key]:
-            raise RuntimeError(f"canonical Shape request {key} binding mismatch")
-    if bindings["sdf_sign"] != "positive_inside":
-        raise RuntimeError("canonical Shape SDF convention is invalid")
-    for key, expected in bindings.items():
-        if not expected or manifest.get(key) != expected:
-            raise RuntimeError(f"Shape result manifest {key} binding mismatch")
-    aggregate_descriptor = manifest.get("rfd3_aggregate")
-    aggregate_payload: dict[str, Any] | None = None
-    if not isinstance(aggregate_descriptor, dict):
-        raise RuntimeError("Shape terminal result requires native RFD3 aggregate authority")
-    if aggregate_descriptor is not None:
-        aggregate_path = _shape_contained_artifact(output_root, aggregate_descriptor, "RFD3 aggregate manifest")
-        try:
-            aggregate_payload = json.loads(aggregate_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as exc:
-            raise RuntimeError("RFD3 aggregate manifest is malformed") from exc
-        if not isinstance(aggregate_payload, dict):
-            raise RuntimeError("RFD3 aggregate manifest is not an object")
-        aggregate_unsigned = dict(aggregate_payload)
-        claimed_aggregate_sha = aggregate_unsigned.pop("aggregate_sha256", None)
-        aggregate_hash = hashlib.sha256(
-            json.dumps(aggregate_unsigned, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
-        ).hexdigest()
-        if (
-            aggregate_payload.get("schema") != "bms_rfd3_aggregate_manifest_v1"
-            or aggregate_payload.get("request_sha256") != request.request_sha256
-            or not isinstance(claimed_aggregate_sha, str)
-            or aggregate_hash != claimed_aggregate_sha
-        ):
-            raise RuntimeError("RFD3 aggregate manifest binding is invalid")
-
-    assert aggregate_payload is not None
-    prepared = _validate_shape_terminal_closure(
-        output_root, manifest, {**request_spec, "request_sha256": request.request_sha256}, aggregate_payload,
-    )
-    publication = {
-        "manifest": {"relative_path": "results/shape_result_manifest.json", "path": str(resolved_manifest),
-                     "sha256": file_sha256(resolved_manifest), "bytes": resolved_manifest.stat().st_size},
-        "rfd3_aggregate": dict(aggregate_descriptor),
-        "rejections": manifest["rejections"],
-        "candidate_ids": [item["candidate_id"] for item in manifest["candidates"]],
-    }
-    prior_publication = (job.provenance or {}).get("shape_result_publication")
-    if prior_publication is not None and not _strict_canonical_json_equal(prior_publication, publication):
-        raise RuntimeError("Shape terminal publication conflicts with immutable prior custody")
-    candidates = manifest.get("candidates")
-    outcome = manifest.get("outcome")
-    if not isinstance(candidates, list) or manifest.get("candidate_count") != len(candidates):
-        raise RuntimeError("Shape result manifest candidate count mismatch")
-    if outcome == "no_candidates":
-        reason = manifest.get("reason")
-        if candidates or not isinstance(reason, dict) or not reason.get("code"):
-            raise RuntimeError("Shape no_candidates result lacks an explicit reason")
-        raise ShapeNoCandidates(reason, publication)
-    if outcome != "candidates" or not candidates:
-        raise RuntimeError("Shape candidate result must contain at least one candidate")
-
-    created = 0
-    seen_ids: set[str] = set()
-    seen_names: set[str] = set()
-    for item in candidates:
-        if not isinstance(item, dict):
-            raise RuntimeError("Shape candidate entry must be an object")
-        candidate_id = item.get("candidate_id")
-        name = item.get("name")
-        if not isinstance(candidate_id, str) or not candidate_id or candidate_id in seen_ids:
-            raise RuntimeError("Shape candidate IDs must be unique non-empty strings")
-        if not isinstance(name, str) or not name or name in seen_names or name != candidate_id:
-            raise RuntimeError("Shape candidate names must uniquely equal candidate IDs")
-        seen_ids.add(candidate_id)
-        seen_names.add(name)
-        closure = prepared[candidate_id]
-        structure = closure["paths"]["structure"]
-        source_backbone = closure["paths"]["source_backbone"]
-        metrics_path = closure["paths"]["metrics"]
-        metrics = closure["metrics"]
-        existing = (
-            await session.execute(select(Design).where(Design.job_id == str(job.id), Design.name == name))
-        ).scalar_one_or_none()
-        if existing is not None:
-            expected_manifest = {
-                "structure": dict(item["structure"]),
-                "source_backbone": dict(item["source_backbone"]),
-                "metrics": dict(item["metrics"]),
-            }
-            stored_manifest = existing.review_artifact_manifest
-            from .result_contracts import build_review_artifact_manifest
-            expected_stored_manifest = build_review_artifact_manifest(SimpleNamespace(
-                review_profile_id="shape_blueprint", review_role_map=existing.review_role_map,
-                review_artifact_manifest=expected_manifest, pdb_path=str(structure),
-                source_pdb_path=str(source_backbone), json_path=str(metrics_path),
-                provenance={"shape_validator_evidence": closure["validator_evidence"],
-                            "shape_validator_artifacts": closure["validator_artifacts"]},
-            ))
-            if (
-                Path(existing.pdb_path).resolve() != structure
-                or Path(existing.source_pdb_path or "").resolve() != source_backbone
-                or Path(existing.json_path or "").resolve() != metrics_path
-                or stored_manifest != expected_stored_manifest
-                or (existing.provenance or {}).get("shape_validator_evidence") != closure["validator_evidence"]
-                or (existing.provenance or {}).get("shape_validator_artifacts", []) != closure["validator_artifacts"]
-            ):
-                raise RuntimeError(f"Shape candidate conflicts with an existing Design: {name}")
-            continue
-        producer_provenance = item.get("provenance") or {}
-        if not isinstance(producer_provenance, dict):
-            raise RuntimeError(f"Shape candidate provenance is invalid: {candidate_id}")
-        if aggregate_descriptor is not None:
-            producer_provenance = {
-                **producer_provenance,
-                "rfd3_aggregate": dict(aggregate_descriptor),
-                "rfd3_aggregate_status": aggregate_payload.get("status") if aggregate_payload else None,
-            }
-        design = Design(
-            id=str(uuid.uuid4()),
-            job_id=str(job.id),
-            name=name,
-            pdb_path=str(structure),
-            source_pdb_path=str(source_backbone),
-            producer_model_id=("esmfold2" if request_spec["sequence_policy"] != "skip"
-                               and request_spec["sequences_per_backbone"] > 0 else "rfd3"),
-            json_path=str(metrics_path),
-            lineage_root_job_id=str(job.id),
-            stage_family="shape_blueprint",
-            stage_mode="shape_blueprint",
-            source_stage_job_id=str(job.id),
-            source_stage_family="shape_blueprint",
-            source_stage_mode="shape_blueprint",
-            artifact_class="shape_candidate",
-            artifact_schema_version=1,
-            review_profile_id="shape_blueprint",
-            review_contract_version=1,
-            review_contract_source="producer",
-            review_artifact_manifest={
-                "structure": dict(item["structure"]),
-                "source_backbone": dict(item["source_backbone"]),
-                "metrics": dict(item["metrics"]),
-            },
-            review_role_map={"designed_structure": item["structure"]["relative_path"]},
-            provenance={
-                **producer_provenance,
-                **bindings,
-                "candidate_id": candidate_id,
-                "shape_result_manifest": str(resolved_manifest),
-                "shape_validator_evidence": closure["validator_evidence"],
-                "shape_validator_artifacts": closure["validator_artifacts"],
-            },
-            plddt_overall=metrics.get("plddt_overall"),
-            confidence_metrics=metrics,
-        )
-        session.add(design)
-        created += 1
-    await session.flush()
-    persisted = (
-        await session.execute(
-            select(Design).where(
-                Design.job_id == str(job.id),
-                Design.stage_family == "shape_blueprint",
-            )
-        )
-    ).scalars().all()
-    persisted_ids = [str((row.provenance or {}).get("candidate_id") or "") for row in persisted]
-    if len(persisted_ids) != len(seen_ids) or set(persisted_ids) != seen_ids:
-        raise RuntimeError("persisted Shape Designs do not exactly match the terminal manifest")
-    job.provenance = {**(job.provenance or {}), "shape_result_publication": publication}
-    if commit:
-        await session.commit()
     return created
 
 
@@ -4340,7 +3361,7 @@ async def _ingest_public_sequence_results(job: Job, output_path: Path, session: 
                                        'selected': index['selected_count']},
             'structure_path': str(structure),
         }
-        session.add(Design(
+        design = Design(
             id=str(uuid.uuid5(uuid.NAMESPACE_URL, f'bms:sequence-design:{job.id}:{name}')),
             job_id=job.id, name=name, pdb_path=str(structure), json_path=str(metrics),
             stage_family=job.model_id, stage_mode=job.mode, producer_model_id=job.model_id, **fields,
@@ -4348,7 +3369,8 @@ async def _ingest_public_sequence_results(job: Job, output_path: Path, session: 
             mpnn_score=safe_float(native_metrics.get('score')) if job.model_id == 'proteinmpnn' else None,
             fampnn_psce=safe_float(native_metrics.get('fampnn_avg_psce')) if job.model_id == 'fampnn' else None,
             is_favorite=False, created_at=datetime.utcnow(),
-        ))
+        )
+        session.add(design)
         created += 1
     return created
 
@@ -4539,20 +3561,6 @@ async def _ingest_job_results(
 
     job_result = await session.execute(select(Job).where(Job.id == job_id))
     current_job = job_result.scalar_one_or_none()
-    if (
-        current_job
-        and str(current_job.model_id or "").strip().lower() == "protein_modification_experimental"
-        and str(current_job.mode or "").strip().lower() == "shape_blueprint"
-    ):
-        return await _ingest_shape_result_manifest(current_job, output_path, session, commit=False)
-    if (
-        current_job
-        and str(current_job.model_id or "").strip().lower() == "protein_modification_experimental"
-        and str(current_job.mode or "").strip().lower() == "de_novo_design"
-        and str(_parse_job_params(current_job.params).get("generator") or "rfd3").strip().lower() == "rfd3"
-    ):
-        from services.rfd3_generation_results import _ingest_rfd3_generation_manifest
-        return await _ingest_rfd3_generation_manifest(current_job, output_path, session, commit=False)
     if current_job and str(current_job.model_id or "") == "conformational_mapping":
         cm_request = (await session.execute(select(ConformationalMappingRequest).where(
             ConformationalMappingRequest.job_id == str(current_job.id),
@@ -4818,6 +3826,43 @@ async def _ingest_job_results(
                 raise ConformationalPersistenceError(
                     f"canonical derived index is malformed: {exc}"
                 ) from exc
+        existing_cm_analysis = bundle.get("cm_analysis_v1")
+        if (
+            isinstance(existing_cm_analysis, dict)
+            and existing_cm_analysis.get("stats_status") == "unavailable"
+            and not (existing_cm_analysis.get("pair_ledger") or [])
+        ):
+            try:
+                from starlette.concurrency import run_in_threadpool
+                from .conformational_mapping.analysis import refresh_cm_analysis_on_controller
+
+                landscapes_list = (
+                    bundle.get("frustrampnn_landscapes")
+                    if bundle.get("frustrampnn_landscapes") is not None
+                    else bundle.get("cm_frustration_landscapes")
+                ) or []
+                landscapes_map = {
+                    str(item["candidate_id"]): item
+                    for item in landscapes_list
+                    if isinstance(item, dict) and item.get("candidate_id")
+                }
+                cm_policy = (cm_request.request_json or {}).get("analysis_policy") or existing_cm_analysis.get("ranking_policy")
+                if landscapes_map and isinstance(cm_policy, dict):
+                    refreshed_analysis, refreshed_support, refreshed_missingness = await run_in_threadpool(
+                        lambda: refresh_cm_analysis_on_controller(
+                            request_id=str(cm_request.request_id),
+                            ensemble=ensemble,
+                            landscapes_by_candidate=landscapes_map,
+                            policy=cm_policy,
+                            existing_analysis=existing_cm_analysis,
+                        )
+                    )
+                    if refreshed_analysis.get("stats_status") == "available":
+                        bundle["cm_analysis_v1"] = refreshed_analysis
+                        bundle["cm_support"] = refreshed_support
+                        bundle["cm_missingness"] = refreshed_missingness
+            except Exception:
+                pass
         await _persist_cm_bundle_atomically(
             session,
             cm_request,
@@ -4825,6 +3870,15 @@ async def _ingest_job_results(
             result_root=result_root,
             commit=False,
         )
+        if cm_request.backend == "confornets":
+            from .conformational_mapping.confornets_mds import ingest_confornets_mds_for_job
+
+            await ingest_confornets_mds_for_job(
+                session,
+                current_job,
+                result_root=result_root,
+                output_path=output_path,
+            )
         return len(ensemble["candidates"])
     # These newly connected public callers have one native, byte-bound
     # sequence-only collection. Do not treat preparation files, retained raw
@@ -4873,9 +3927,6 @@ async def _ingest_job_results(
             Design.source_stage.is_not(None),
         )
     )
-
-    if _is_confornets_job(current_job):
-        return await ingest_confornets_results(job_id, output_path, session, current_job, commit=False)
 
     if _is_esmfold2_job(current_job):
         return await ingest_esmfold2_results(job_id, output_path, session, current_job, commit=False)
@@ -4987,7 +4038,7 @@ async def _ingest_job_results(
                         num_helices=(strict_projection["num_helices"] if canonical_row is not None else safe_int(row.get('pr_helices'))),
                         num_strands=(strict_projection["num_strands"] if canonical_row is not None else safe_int(row.get('pr_strands'))),
                         rog=(strict_projection["rog"] if canonical_row is not None else safe_float(row.get('pr_RoG'))),
-                        # RFdiffusion backbone metrics
+                        # Backbone metrics
                         rfd_rog=(strict_projection["rfd_rog"] if canonical_row is not None else safe_float(row.get('rfd_RoG'))),
                         
                         # Sequence design metrics
@@ -5021,31 +4072,9 @@ async def _ingest_job_results(
                         created_at=datetime.utcnow()
                     )
 
-                    rfa_trb = load_rfantibody_trb_summary(structure_path) if structure_path else {}
-                    if rfa_trb:
-                        design.plddt_overall = safe_float(rfa_trb.get("plddt_overall"))
-                        design.residue_plddt = rfa_trb.get("residue_plddt")
-                        design.rfa_hotspot_min_distance = safe_float(rfa_trb.get("rfa_hotspot_min_distance"))
-                        design.rfa_hotspot_avg_min_distance = safe_float(rfa_trb.get("rfa_hotspot_avg_min_distance"))
-                        design.rfa_runtime_seconds = safe_float(rfa_trb.get("rfa_runtime_seconds"))
-                        design.rfa_device = rfa_trb.get("rfa_device")
-                        design.rfa_diffusion_steps = safe_int(rfa_trb.get("rfa_diffusion_steps"))
-                        design.rfa_noise_scale_ca = safe_float(rfa_trb.get("rfa_noise_scale_ca"))
-                        design.rfa_noise_scale_frame = safe_float(rfa_trb.get("rfa_noise_scale_frame"))
-                        design.rfa_guide_scale = safe_float(rfa_trb.get("rfa_guide_scale"))
-                        design.rfa_plddt_initial = safe_float(rfa_trb.get("rfa_plddt_initial"))
-                        design.rfa_plddt_final = safe_float(rfa_trb.get("rfa_plddt_final"))
-                        design.rfa_plddt_delta = safe_float(rfa_trb.get("rfa_plddt_delta"))
-                        design.rfa_plddt_selected = safe_float(rfa_trb.get("rfa_plddt_selected"))
-                        design.rfa_plddt_nonselected = safe_float(rfa_trb.get("rfa_plddt_nonselected"))
-                        design.rfa_design_loops = rfa_trb.get("rfa_design_loops")
-                        design.rfa_hotspots = rfa_trb.get("rfa_hotspots")
-                        design_provenance["rfantibody"] = rfa_trb
                     combined_confidence: Dict[str, Any] = {}
                     if fampnn_record:
                         combined_confidence["fampnn"] = fampnn_record
-                    if rfa_trb:
-                        combined_confidence["rfantibody"] = rfa_trb.get("rfa_metadata") or rfa_trb
                     if combined_confidence:
                         design.confidence_metrics = combined_confidence
                     lineage = await _resolve_parent_design_lineage(
@@ -6124,7 +5153,7 @@ async def ingest_published_maturation_structures(
             ppiflow_provenance["fampnn"] = fampnn_record
             confidence_metrics["fampnn"] = fampnn_record
 
-        session.add(Design(
+        design = Design(
             id=str(uuid.uuid4()),
             job_id=job_id,
             name=design_name,
@@ -6155,7 +5184,8 @@ async def ingest_published_maturation_structures(
             cdr_l3_length=structure_cdr_lengths.get("L3"),
             is_favorite=False,
             created_at=datetime.utcnow(),
-        ))
+        )
+        session.add(design)
         existing_documents.add(str(structure_path.resolve()))
         created += 1
 
@@ -6282,7 +5312,7 @@ async def ingest_collected_ppiflow_structures(
             ppiflow_provenance["fampnn"] = fampnn_record
             confidence_metrics["fampnn"] = fampnn_record
 
-        session.add(Design(
+        design = Design(
             id=str(uuid.uuid4()),
             job_id=job_id,
             name=design_name,
@@ -6320,7 +5350,8 @@ async def ingest_collected_ppiflow_structures(
             cdr_l3_length=structure_cdr_lengths.get("L3"),
             is_favorite=False,
             created_at=datetime.utcnow(),
-        ))
+        )
+        session.add(design)
         existing_documents.add(str(structure_path.resolve()))
         created += 1
 
@@ -6444,7 +5475,7 @@ async def ingest_loose_files(
                     else "backbone_complex" if producer == "ppiflow" else None)
             )
             fields["artifact_schema_version"] = 1 if fields["artifact_class"] else None
-            session.add(Design(
+            design = Design(
                 id=str(uuid.uuid4()), job_id=job_id, name=structure_path.stem,
                 pdb_path=str(structure_path), json_path=str(json_path),
                 producer_model_id=producer,
@@ -6465,7 +5496,8 @@ async def ingest_loose_files(
                 confidence_metrics={str(producer or current_model_id): payload},
                 plddt_overall=None, residue_plddt=None,
                 is_favorite=False, created_at=datetime.utcnow(),
-            ))
+            )
+            session.add(design)
             existing_documents.add(str(structure_path.resolve()))
             created += 1
         if created and commit:
@@ -7241,106 +6273,6 @@ async def ingest_loose_files(
             job_model_id = job_result.scalar_one_or_none()
         except Exception:
             pass
-        is_oligo = (job_model_id or "").lower() in ("oligo_design", "oligo_designer")
-
-        # --- Oligo-specific ingestion ---
-        # For oligo_design jobs: ONLY ingest from run/rebuilt/ (full-atom PDBs).
-        # Do NOT fallback to rglob which grabs backbone PDBs from run/rfdpoly/ and run/nampnn/.
-        if is_oligo:
-            print("[Ingester] Oligo design job detected — using oligo-specific ingestion")
-            structure_paths = []
-            rebuilt_dir = output_path / "run" / "rebuilt"
-            if rebuilt_dir.exists():
-                structure_paths.extend(list(rebuilt_dir.glob("out_*.pdb")))
-                # Also check nested rebuilt/rebuilt/ (older publishDir layout)
-                nested = rebuilt_dir / "rebuilt"
-                if nested.exists():
-                    structure_paths.extend(list(nested.glob("out_*.pdb")))
-                print(f"[Ingester] Found {len(structure_paths)} rebuilt PDBs in {rebuilt_dir}")
-            
-            if not structure_paths:
-                print(f"[Ingester] No rebuilt PDBs found for oligo job under {rebuilt_dir}")
-
-            # Parse NA-MPNN quality metrics from nampnn_metrics.json
-            nampnn_design_metrics = {}
-            for metrics_path in [
-                output_path / "run" / "nampnn" / "nampnn_metrics.json",
-                output_path / "run" / "rebuilt" / "rebuild_metrics.json",
-            ]:
-                if metrics_path.exists():
-                    try:
-                        with open(metrics_path) as f:
-                            parsed = json.load(f)
-                        # nampnn_metrics.json has a 'designs' list with per-design metrics
-                        if "designs" in parsed:
-                            for d in parsed["designs"]:
-                                conf = d.get("overall_confidence")
-                                rec = d.get("seq_rec")
-                                header = d.get("header", "")
-                                if conf is not None or rec is not None:
-                                    nampnn_design_metrics[header] = {
-                                        "overall_confidence": conf,
-                                        "seq_rec": rec,
-                                    }
-                        # rebuild_metrics.json has 'nampnn_metrics' dict
-                        if "nampnn_metrics" in parsed:
-                            for key, metrics in parsed["nampnn_metrics"].items():
-                                nampnn_design_metrics[key] = metrics
-                        print(f"[Ingester] Parsed {len(nampnn_design_metrics)} design metrics from {metrics_path.name}")
-                    except Exception as e:
-                        print(f"[Ingester] Warning: could not parse {metrics_path}: {e}")
-
-            for structure_path in structure_paths:
-                design_name = structure_path.stem
-                if design_name in ingested_names:
-                    continue
-                    
-                # For oligo jobs: B-factors contain NA-MPNN design confidence (not pLDDT)
-                # Extract them but label correctly
-                bfactor_avg, residue_bfactors = extract_plddt_from_pdb(structure_path)
-                lineage = await _resolve_parent_design_lineage(
-                    session, job_context, design_name, cache=lineage_cache,
-                )
-                
-                # Look up NA-MPNN metrics for this design
-                overall_confidence = None
-                seq_rec = None
-                for key, metrics in nampnn_design_metrics.items():
-                    if design_name.replace("out_", "") in key or key in design_name:
-                        overall_confidence = metrics.get("overall_confidence")
-                        seq_rec = metrics.get("seq_rec")
-                        break
-                
-                design = Design(
-                    id=str(uuid.uuid4()),
-                    job_id=job_id,
-                    name=design_name,
-                    pdb_path=str(structure_path),
-                    json_path=None,
-                    
-                    backbone_id=parse_backbone_id(design_name),
-                    
-                    # For oligo: B-factors are NA-MPNN design confidence, NOT pLDDT
-                    # Store in plddt_overall for viewer compatibility but note it's design confidence
-                    plddt_overall=bfactor_avg if bfactor_avg and bfactor_avg > 0 else None,
-                    residue_plddt=residue_bfactors,
-                    
-                    # NA-MPNN quality metrics
-                    conf_score=overall_confidence,  # overall_confidence from FASTA header
-                    mpnn_score=seq_rec,  # sequence recovery from FASTA header
-                    
-                    is_favorite=False,
-                    created_at=datetime.utcnow()
-                )
-                _inherit_source_design_metrics(
-                    design,
-                    lineage.get("source_design"),
-                    structure_path=Path(structure_path),
-                )
-                session.add(design)
-                designs_created += 1
-                ingested_names.add(design_name)
-
         # --- Standard (non-oligo) ingestion ---
         else:
             structure_paths = []
@@ -7441,19 +6373,12 @@ async def ingest_loose_files(
                     allow_structure_psce=job_context.get("stage_family") == "fampnn" and not is_fold_cp)
                 fampnn_record = _build_fampnn_payload(fam_payload, fam_metrics)
                     
-                # For raw RFantibody outputs, the meaningful confidence lives in the
-                # .trb sidecar rather than the output PDB B-factors.
-                rfa_trb = load_rfantibody_trb_summary(structure_path)
-                if rfa_trb:
-                    plddt = safe_float(rfa_trb.get("plddt_overall"))
-                    residue_plddt = rfa_trb.get("residue_plddt")
-                else:
-                    plddt, residue_plddt = extract_plddt_from_pdb(structure_path)
-                    if fampnn_record and str(job_context.get("stage_family") or "").strip().lower() == "fampnn":
-                        if plddt is not None and plddt <= 0:
-                            plddt = None
-                        if isinstance(residue_plddt, list) and not any(safe_float(value) and safe_float(value) > 0 for value in residue_plddt):
-                            residue_plddt = None
+                plddt, residue_plddt = extract_plddt_from_pdb(structure_path)
+                if fampnn_record and str(job_context.get("stage_family") or "").strip().lower() == "fampnn":
+                    if plddt is not None and plddt <= 0:
+                        plddt = None
+                    if isinstance(residue_plddt, list) and not any(safe_float(value) and safe_float(value) > 0 for value in residue_plddt):
+                        residue_plddt = None
                 structure_cdr_lengths = _parse_hlt_cdr_lengths(Path(structure_path))
                 epitope_contact_count = None
                 epitope_min_distance = None
@@ -7477,9 +6402,6 @@ async def ingest_loose_files(
                 if fampnn_record:
                     design_provenance["fampnn"] = fampnn_record
                     combined_confidence["fampnn"] = fampnn_record
-                if rfa_trb:
-                    design_provenance["rfantibody"] = rfa_trb
-                    combined_confidence["rfantibody"] = rfa_trb.get("rfa_metadata") or rfa_trb
                     
                 design = Design(
                     id=str(uuid.uuid4()),
@@ -7508,21 +6430,6 @@ async def ingest_loose_files(
                     mpnn_score=fam_metrics.get("mpnn_score"),
                     fampnn_psce=fam_metrics.get("avg_psce"),
                     binder_length=fam_metrics.get("binder_length"),
-                    rfa_hotspot_min_distance=safe_float(rfa_trb.get("rfa_hotspot_min_distance")),
-                    rfa_hotspot_avg_min_distance=safe_float(rfa_trb.get("rfa_hotspot_avg_min_distance")),
-                    rfa_runtime_seconds=safe_float(rfa_trb.get("rfa_runtime_seconds")),
-                    rfa_device=rfa_trb.get("rfa_device"),
-                    rfa_diffusion_steps=safe_int(rfa_trb.get("rfa_diffusion_steps")),
-                    rfa_noise_scale_ca=safe_float(rfa_trb.get("rfa_noise_scale_ca")),
-                    rfa_noise_scale_frame=safe_float(rfa_trb.get("rfa_noise_scale_frame")),
-                    rfa_guide_scale=safe_float(rfa_trb.get("rfa_guide_scale")),
-                    rfa_plddt_initial=safe_float(rfa_trb.get("rfa_plddt_initial")),
-                    rfa_plddt_final=safe_float(rfa_trb.get("rfa_plddt_final")),
-                    rfa_plddt_delta=safe_float(rfa_trb.get("rfa_plddt_delta")),
-                    rfa_plddt_selected=safe_float(rfa_trb.get("rfa_plddt_selected")),
-                    rfa_plddt_nonselected=safe_float(rfa_trb.get("rfa_plddt_nonselected")),
-                    rfa_design_loops=rfa_trb.get("rfa_design_loops"),
-                    rfa_hotspots=rfa_trb.get("rfa_hotspots"),
                     confidence_metrics=combined_confidence or None,
                     cdr_h1_length=structure_cdr_lengths.get("H1"),
                     cdr_h2_length=structure_cdr_lengths.get("H2"),
@@ -7799,3 +6706,22 @@ async def get_job_summary_metrics(output_dir: str) -> dict:
     except Exception as e:
         print(f"[Ingester] Error reading metrics: {e}")
         return {}
+
+
+# Public service-layer exports (R32) for helpers consumed by result_state_integrity and stage_review.
+parse_job_params = _parse_job_params
+
+
+async def publish_primary_results(*args, **kwargs):
+    return await _publish_primary_results(*args, **kwargs)
+
+
+async def ingest_explicit_frustrampnn_results(*args, **kwargs):
+    return await _ingest_explicit_frustrampnn_results(*args, **kwargs)
+apply_ppiflow_filter_fields = _apply_ppiflow_filter_fields
+apply_ppiflow_score_fields = _apply_ppiflow_score_fields
+design_lineage_fields = _design_lineage_fields
+inherit_source_design_metrics = _inherit_source_design_metrics
+parse_hlt_cdr_lengths = _parse_hlt_cdr_lengths
+resolve_parent_design_lineage = _resolve_parent_design_lineage
+job_stage_context = _job_stage_context

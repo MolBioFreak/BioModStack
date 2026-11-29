@@ -128,8 +128,6 @@ def test_selected_native_aliases_keep_inputs_and_public_boundary(stage, model, m
         lambda **kwargs: pytest.fail('native child probed ANARCII/GPU compatibility'))
     monkeypatch.setattr('services.gpu_config.read_scheduler_config',
         lambda: pytest.fail('native child read host scheduler reservation'))
-    monkeypatch.setattr('services.msa_server.read_server_settings',
-        lambda: pytest.fail('native child read host MSA device policy'))
     invocation = nextflow.compile_component_nextflow_invocation(request, context)
     assert invocation.entrypoint == entrypoint
     assert json.loads(invocation.requested_json) == payload['params']
@@ -187,7 +185,6 @@ def compiler_environment(tmp_path, monkeypatch):
     # Isolate host configuration; retain the real compiler and native adapters.
     monkeypatch.setattr(nextflow, 'resolve_nextflow_executable', lambda: 'nextflow')
     monkeypatch.setattr('services.gpu_config.read_scheduler_config', lambda: {})
-    monkeypatch.setattr('services.msa_server.read_server_settings', lambda: {})
     identity = SourceIdentity('a' * 40, 'b' * 40)
     monkeypatch.setattr(SourceIdentity, 'from_checkout', classmethod(lambda cls, root: identity))
     return identity
@@ -204,7 +201,7 @@ def _job(output, params, identity, *, model_id='protenix', mode='predict'):
 
 @pytest.mark.parametrize('workflow', [
     'conformational_mapping', 'protein_design', 'boltz_cp_experimental',
-    'antibody_denovo', 'protein_local_redesign', 'ppiflow_generator_design',
+    'antibody_denovo', 'region_redesign', 'ppiflow_generator_design',
 ])
 def test_commands_without_native_plan_rejected_without_disabling_science(workflow):
     """A command alone is not a plan; callback filenames are not admission gates."""
@@ -717,13 +714,11 @@ def test_launch_callers_structurally_share_helper_and_forward_command():
 
 
 @pytest.mark.parametrize('model,mode,entrypoint,params,expected', [
-    ('protein_cad_experimental', 'design', 'protein_cad_experimental', {'pcad_backend': 'disco'}, {'PrepProteinCadRequest', 'RunDISCO'}),
-    ('protein_cad_experimental', 'design', 'protein_cad_experimental', {'pcad_backend': 'laproteina'}, {'PrepProteinCadRequest', 'RunLaProteina'}),
-    ('confornets_experimental', 'design', 'confornets_experimental', {'cn_skip_msa': True}, {'PrepConforNetsRequest', 'RunConforNets', 'FinalizeConforNetsOutputs'}),
+    ('protein_modification_experimental', 'de_novo_design', 'denovo_generation', {'pcad_backend': 'disco'}, {'PrepProteinCadRequest', 'RunDISCO'}),
+    ('protein_modification_experimental', 'de_novo_design', 'denovo_generation', {'pcad_backend': 'laproteina'}, {'PrepProteinCadRequest', 'RunLaProteina'}),
     ('boltz_cp_experimental', 'design', 'boltz_cp_experimental', {'run_frustrampnn': False}, {'RunBoltzCPExperimental', 'FinalizeBoltzCPExperimental'}),
-    ('oligo_design', 'oligo_design', 'oligo_design', {'oligo_validate_boltz': False}, {'RFDPolyDesign', 'NAMPNNDesign', 'PyRosettaRebuild'}),
     ('antibody_child', 'validation_batch', 'antibody_child', {'structure_validator': 'boltz2'}, {'BatchBoltzValidation', 'AlignBoltzValidation'}),
-    ('protein_local_redesign', 'local_redesign', 'protein_local_redesign', {'plr_seq_method': 'mpnn'}, {'PrepProteinLocalMPNN', 'RunMPNN', 'ExportProteinLocalMPNNResults'}),
+    ('protein_modification_experimental', 'region_redesign', 'region_redesign', {'plr_seq_method': 'mpnn'}, {'PrepProteinLocalMPNN', 'RunMPNN', 'ExportProteinLocalMPNNResults'}),
     ('nanopore', 'fastq_qc', 'ngs/ont_fastq_qc', {'ont_workflow_id': 'ont_fastq_qc', 'ont_input_mode': 'fastq', 'fastq_path': '/logical/reads.fastq', 'reference_fasta': '/logical/ref.fasta'}, {'FastqAlign', 'FastqDimerAnalysis', 'BuildDimerCanonicalOutputs', 'FastqPlasmidQC', 'ConstructVerify'}),
 ])
 def test_selected_native_family_graphs_are_typed_not_placeholders(model, mode, entrypoint, params, expected):
@@ -732,12 +727,12 @@ def test_selected_native_family_graphs_are_typed_not_placeholders(model, mode, e
     nodes = (*metadata.static_components, *metadata.dynamic_templates)
     assert expected <= {row.component_key for row in nodes}
     assert 'native_workflow' not in {row.component_key for row in nodes}
-    if model == 'protein_local_redesign':
+    if entrypoint == 'region_redesign':
         assert not {'PrepareProteinLocalNativeRFD3Input', 'RunRFD3', 'BuildProteinLocalRFD3ResultManifest'} & {row.component_key for row in nodes}
         assert not any(row.relative_path == 'foundry.sif' for row in metadata.dependencies)
-    if model == 'protein_cad_experimental':
+    if entrypoint == 'denovo_generation':
         assert {row.component_key for row in nodes} == expected
-        assert 'FinalizeProteinCadOutputs' not in (Path(__file__).resolve().parents[3] / 'workflows/protein_cad_experimental.nf').read_text()
+        assert 'FinalizeProteinCadOutputs' not in (Path(__file__).resolve().parents[3] / 'workflows/denovo_generation.nf').read_text()
     dependencies = {row.logical_id for row in metadata.dependencies}
     roles = {row.role_id for row in metadata.artifact_roles}
     keys = {row.component_key for row in nodes}
@@ -802,8 +797,8 @@ def test_complete_metadata_cannot_be_a_blank_reviewed_component():
     from dataclasses import replace
     from component_runtime import NativeComponent, canonical_bytes
     from model_registry import selected_execution_metadata
-    metadata = selected_execution_metadata('protein_cad_experimental', 'design',
-        {'pcad_backend': 'disco'}, 'workflows/protein_cad_experimental.nf')
+    metadata = selected_execution_metadata('protein_modification_experimental', 'de_novo_design',
+        {'pcad_backend': 'disco'}, 'workflows/denovo_generation.nf')
     invalid = replace(metadata, static_components=(NativeComponent('blank', 'native', canonical_bytes({})),),
                       dynamic_templates=(), blockers=(), closure_reviewed=True, descriptors_reviewed=True)
     assert not invalid.complete
@@ -811,7 +806,6 @@ def test_complete_metadata_cannot_be_a_blank_reviewed_component():
 
 @pytest.mark.parametrize('model,mode', [
     ('boltzgen', 'design'), ('caliby_experimental', 'design'),
-    ('protein_hunter_experimental', 'design'),
     ('protein_modification_experimental', 'iterative_binder_design'),
 ])
 def test_compiler_rejected_routes_are_not_descriptor_acceptance(model, mode, tmp_path, compiler_environment):
@@ -834,7 +828,6 @@ def test_selected_descriptor_roster_matches_actual_compiler_dispatch():
                   'cm_request': {'backend': 'external_import'},
                   'pred_method': 'rf3' if model == 'rf3' else 'protenix',
                   'protenix_use_msa': False, 'run_frustrampnn': False,
-                  'shape_request': {'sequence_policy': 'skip'},
                   'bam_path': '/logical/reads.bam', 'reference_fasta': '/logical/reference.fasta'}
         metadata = selected_execution_metadata(model, mode, params, path)
         assert metadata.descriptors_reviewed, (model, mode, path)
@@ -872,12 +865,12 @@ def test_protein_design_sequence_branch_reuses_native_prediction(predictor, expe
               'boltz_use_msa': False, 'protenix_use_msa': False,
               'run_frustrampnn': False}
     before = dict(params)
-    metadata = selected_execution_metadata('rfd3', 'design', params,
+    metadata = selected_execution_metadata('boltz2', 'predict', params,
                                            'workflows/protein_design.nf')
     assert metadata.dependency_closure_complete
     keys = {row.component_key for row in metadata.static_components}
     assert expected <= keys
-    assert not keys & {'RunRFD3', 'RunRF3', 'PrepMPNN', 'RunFAMPNN', 'RunAF2'}
+    assert not keys & {'RunRF3', 'PrepMPNN', 'RunFAMPNN', 'RunAF2'}
     assert {'BindProteinDesignTerminalMetadata', 'PublishResults'} <= keys
     assert params == before
 
@@ -898,7 +891,7 @@ def test_rf3_sequence_is_unsupported_but_pdb_checkpoint_member_is_known():
     assert overridden[0].relative_path is None and blockers
 
 
-@pytest.mark.parametrize('process', ['FilterRF3', 'FilterRFD3'])
+@pytest.mark.parametrize('process', ['FilterRF3'])
 def test_foundry_filters_do_not_select_inference_checkpoints(process):
     from native_components import _NativeAnnotations
     components, dynamic, dependencies, roles, services, blockers = [], [], {}, [], [], []
@@ -910,7 +903,7 @@ def test_foundry_filters_do_not_select_inference_checkpoints(process):
     assert not blockers
 
 
-@pytest.mark.parametrize('process', ['RunRFD3', 'RunBoltzGen', 'RunShapeRFD3'])
+@pytest.mark.parametrize('process', ['RunRF3', 'RunBoltzGen'])
 def test_native_checkpoint_requirements_never_select_whole_cache(process):
     from model_registry import native_checkpoint_dependencies
     deps, blockers = native_checkpoint_dependencies(process, {'cache_root': '/host/private/cache'})
@@ -918,11 +911,7 @@ def test_native_checkpoint_requirements_never_select_whole_cache(process):
     assert bool(blockers) == (process == 'RunBoltzGen')
     assert all(row.selector != 'cache_root' for row in deps)
     assert all('provision' in row.blocks for row in blockers)
-    if process == 'RunShapeRFD3':
-        root = Path(__file__).resolve().parents[3]
-        assert '/' + deps[0].relative_path in (root / 'scripts/shape_blueprint/run_shape_rfd3.py').read_text()
-    else:
-        assert all(row.relative_path is not None for row in deps)
+    assert all(row.relative_path is not None for row in deps)
     assert not any(row.relative_path.endswith('.npy') for row in deps)
 
 
@@ -962,7 +951,7 @@ def test_installed_checkpoint_consumer_bindings_and_generated_cache_policy():
     assert 'def bindings = ["${concrete}:${guest}:ro"]' in config
     assert 'bindings.add("${concrete}:${source}:ro")' in config
     assert '--env FOUNDRY_CHECKPOINT_DIRS=/foundry/checkpoints' in config
-    assert "task.process.tokenize(':').last() in ['RunRF3', 'RunRFD3']" in config
+    assert "task.process.tokenize(':').last() == 'RunRF3'" in config
     assert 'weightBind("${params.weights_root}/boltzgen", "/weights/boltzgen")' in config
     module = (root / 'modules/boltzgen.nf').read_text()
     for flag, member in [('inverse_fold_checkpoint', 'boltzgen1_ifold.ckpt'),
@@ -971,9 +960,8 @@ def test_installed_checkpoint_consumer_bindings_and_generated_cache_policy():
         assert f'--{flag} /weights/boltzgen/{member}' in module
     assert '--design_checkpoints ${checkpointPaths}' in module
     assert '--checkpoint_mode ${checkpointMode}' not in module
-    deps, blockers = native_checkpoint_dependencies('RunRFD3', {})
-    assert deps[0].relative_path == 'foundry/checkpoints/rfd3_latest.ckpt'
-    assert '2025_12_01_remapped.ckpt' in deps[0].semantic_release
+    deps, blockers = native_checkpoint_dependencies('RunRF3', {})
+    assert deps[0].relative_path == 'foundry/checkpoints/rf3_foundry_01_24_latest_remapped.ckpt'
     assert not blockers
 
 
@@ -1023,7 +1011,7 @@ def test_native_process_annotations_retain_current_output_requiredness():
     'modules/ppiflow.nf', 'workflows/binder_refinement.nf',
     'workflows/maturation_child_core.nf', 'modules/protenix.nf',
     'modules/boltz_cp_experimental.nf',
-    'modules/shape_blueprint.nf', 'modules/esmfold2_experimental.nf',
+    'modules/esmfold2.nf',
 ])
 def test_refinement_publication_descriptors_match_actual_process_sections(source):
     """Reverse I/O comparison catches newly emitted outputs, not only stale ones."""

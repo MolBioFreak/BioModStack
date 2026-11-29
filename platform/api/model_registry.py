@@ -119,7 +119,7 @@ class RuntimeDependencyRef(BaseModel):
 # native workflows. These are logical bindings; the existing image/runtime
 # owners bind immutable bytes. A model's composed workflow may select more.
 INDEPENDENT_RUNTIME_MODELS = frozenset({
-    "protenix", "esmfold2", "esmfold2_experimental", "fampnn", "frustrampnn",
+    "protenix", "esmfold2", "fampnn", "frustrampnn",
     "boltz2", "proteinmpnn", "protein_modification_experimental",
     "caliby_binder", "caliby_experimental", "ligandmpnn", "bindcraft2", "protonpottsmpnn",
     # Fold-CP uses its own image with the native BoltzCP shared Boltz tree.
@@ -132,7 +132,6 @@ INDEPENDENT_RUNTIME_MODELS = frozenset({
 # These public launcher entries already bind the named image in native plans.
 INDEPENDENT_RUNTIME_IMAGES = INDEPENDENT_RUNTIME_MODELS | frozenset({
     'boltzgen', 'molecular_dynamics',
-    'confornets_experimental',
 })
 
 
@@ -187,7 +186,7 @@ def model_runtime_dependencies(model_id: str, *, internal: bool = False) -> tupl
         selected, _ = native_checkpoint_dependencies('RunCalibyBinder', defaults)
         refs.extend(RuntimeDependencyRef(kind=item.kind, relative_path=item.relative_path)
                     for item in selected)
-    weights = {"protenix": "protenix", "esmfold2": "esmfold2", "esmfold2_experimental": "esmfold2",
+    weights = {"protenix": "protenix", "esmfold2": "esmfold2",
                "boltz2": "boltz", "boltz_cp_experimental": "boltz"}
     if model_id in weights:
         refs.append(RuntimeDependencyRef(kind="weights", relative_path=weights[model_id]))
@@ -207,22 +206,19 @@ def _denovo_runtime_dependencies() -> tuple[RuntimeDependencyRef, ...]:
     from native_components import LABEL_ASSETS
 
     refs = []
-    for label in ('Foundry', 'ShapeRFD3', 'DISCO', 'LaProteina'):
+    for label in ('Foundry', 'DISCO', 'LaProteina'):
         image, _, weights, _ = LABEL_ASSETS[label]
         refs.append(RuntimeDependencyRef(kind='image', relative_path=image))
         if weights:
             refs.append(RuntimeDependencyRef(kind='weights', relative_path=weights))
     # Family preload retains the complete managed DISCO tree.
     refs.append(RuntimeDependencyRef(kind='weights', relative_path='disco'))
-    # ProteinMPNN and FA-MPNN ship defaults inside their images; Shape's
-    # ordinary Caliby design uses its model-owned managed checkpoint.
     for peer in ('fampnn', 'proteinmpnn', 'esmfold2'):
         refs.extend(model_runtime_dependencies(peer))
     refs.extend(model_image_dependencies('caliby_experimental'))
     refs.extend(model_image_dependencies('protenix'))
     refs.extend(model_image_dependencies('boltz2'))
-    for process in ('RunRFD3', 'RunShapeRFD3', 'RunLaProteina', 'RunShapeCaliby',
-                    'RunShapeBoltzValidator', 'RunShapeProtenixValidator'):
+    for process in ('RunLaProteina', 'RunCalibyResequence', 'RunBoltz', 'ProtenixPredict'):
         dependencies, _ = native_checkpoint_dependencies(process, {})
         refs.extend(RuntimeDependencyRef(kind=dep.kind, relative_path=dep.relative_path)
                     for dep in dependencies)
@@ -258,7 +254,6 @@ def workflow_pack_weight_groups(workflow_id: str) -> dict[str, tuple[str, ...]]:
             raise ValueError('Native BoltzGen pack dependencies are unresolved')
         groups = {
             'bindcraft2': ('alphafold/params',),
-            'rfantibody': ('rfantibody',),
             'boltzgen': tuple(dep.relative_path for dep in boltzgen),
             'caliby_binder': tuple(dep.relative_path for dep in
                 native_checkpoint_dependencies('RunCalibyBinder', {})[0]),
@@ -315,7 +310,6 @@ def workflow_pack_weight_owners(workflow_id: str) -> dict[str, str]:
 # sequence models, FrustraMPNN, Protenix); the rest are added when a run needs them.
 DENOVO_PACK_COMPONENTS = (
     ('rfd4_proteina', 'RFD4 (Proteina)', True),
-    ('rfd3', 'RFD3 (Foundry)', False),
     ('disco', 'DISCO', False),
     ('laproteina', 'La-Proteina', False),
     ('complexa', 'Complexa', False),
@@ -345,25 +339,20 @@ def _denovo_component_dependencies(component_id: str) -> tuple[RuntimeDependency
 
     if component_id == 'rfd4_proteina':
         refs = [image('RFD4Proteina'), RuntimeDependencyRef(kind='weights', relative_path='rfd4-proteina')]
-    elif component_id == 'rfd3':
-        refs = [image('Foundry'), *native('RunRFD3')]
     elif component_id == 'disco':
         refs = [image('DISCO'), RuntimeDependencyRef(kind='weights', relative_path='disco')]
     elif component_id == 'laproteina':
         refs = [image('LaProteina'), *native('RunLaProteina')]
     elif component_id == 'complexa':
         refs = list(model_runtime_dependencies('complexa'))
-    elif component_id in {'proteinmpnn', 'fampnn', 'boltz2', 'esmfold2'}:
+    elif component_id in {'proteinmpnn', 'fampnn', 'boltz2', 'esmfold2', 'caliby_experimental'}:
         refs = list(model_runtime_dependencies(component_id))
         if component_id == 'boltz2':
-            refs.extend(native('RunShapeBoltzValidator'))
+            refs.extend(native('RunBoltz'))
     elif component_id in {'ligandmpnn', 'protonpottsmpnn', 'frustrampnn'}:
         refs = list(model_runtime_dependencies(component_id, internal=True))
-    elif component_id == 'caliby_experimental':
-        refs = [*model_runtime_dependencies('caliby_experimental'), *native('RunShapeCaliby')]
     elif component_id == 'protenix':
-        refs = [*model_image_dependencies('protenix'), *native('ProtenixPredict'),
-                *native('RunShapeProtenixValidator')]
+        refs = [*model_image_dependencies('protenix'), *native('ProtenixPredict')]
     elif component_id == 'molecular_dynamics':
         refs = [image('MolecularDynamicsPreparation'), image('MolecularDynamicsGromacs'),
                 image('MolecularDynamicsAnalysis'),
@@ -407,12 +396,7 @@ def workflow_pack_dependencies(workflow_id: str, component_ids=None):
     groups = workflow_pack_weight_groups(workflow_id)  # closed supported identity
     if workflow_id == 'de_novo_design':
         from native_components import LABEL_ASSETS
-        # shape_rfd3.sif is foundry.sif plus three Python files (113,761 of 113,767 files identical),
-        # so the pack ships the Foundry image once. A Shape run prepares its own image through the
-        # current-request preview; the model-family selection still lists it.
-        shape_image = LABEL_ASSETS['ShapeRFD3'][0]
-        refs = [ref for ref in _denovo_runtime_dependencies()
-                if not (ref.kind == 'image' and ref.relative_path == shape_image)]
+        refs = list(_denovo_runtime_dependencies())
         for label in ('RFD4Proteina', 'Complexa', 'MolecularDynamicsPreparation',
                       'MolecularDynamicsGromacs', 'MolecularDynamicsAnalysis'):
             refs.append(RuntimeDependencyRef(kind='image', relative_path=LABEL_ASSETS[label][0]))
@@ -429,9 +413,8 @@ def workflow_pack_dependencies(workflow_id: str, component_ids=None):
         bindcraft2 = registry.get_model('bindcraft2')
         if bindcraft2 is None or not bindcraft2.enabled:
             raise ValueError('BindCraft2 runtime binding is unavailable')
-        # RFANTIBODY is a process-level container in modules/antibody_denovo.nf.
         # All other labels are the native nextflow.config process bindings.
-        images = {bindcraft2.container, 'rfantibody.sif'}
+        images = {bindcraft2.container}
         images.update(LABEL_ASSETS[label][0] for label in (
             'BoltzGen', 'PPIFlow', 'MPNN', 'FAMPNN', 'Caliby',
             'pyrosetta_tools', 'Foundry', 'MolecularDynamicsPreparation',
@@ -499,10 +482,12 @@ def native_checkpoint_dependencies(process: str, params: dict):
     if process == 'RunRFD4Proteina':
         dependencies.append(SelectedDependency('weights:rfd4-proteina', 'weights', 'rfd4-proteina',
             'scripts.lib.rfd4_proteina_contract:selected_dependencies', selector='rfd4_proteina_bundle'))
-        from services.rfd4_proteina import selected_oracle_assets
-        for asset in selected_oracle_assets(params['rfd4_request'].get('mode', 'generate'), params):
-            dependencies.append(SelectedDependency(asset['kind'] + ':' + asset['relative_path'],
-                asset['kind'], asset['relative_path'], 'services.rfd4_proteina:selected_oracle_assets'))
+        rfd4_request = params.get('rfd4_request')
+        if isinstance(rfd4_request, dict):
+            from services.rfd4_proteina import selected_oracle_assets
+            for asset in selected_oracle_assets(rfd4_request.get('mode', 'generate'), params):
+                dependencies.append(SelectedDependency(asset['kind'] + ':' + asset['relative_path'],
+                    asset['kind'], asset['relative_path'], 'services.rfd4_proteina:selected_oracle_assets'))
     elif process == 'RunComplexa':
         from scripts.lib.complexa_contract import Request, PROFILES
         request = Request.model_validate(params['complexa_request'])
@@ -565,19 +550,14 @@ def native_checkpoint_dependencies(process: str, params: dict):
         relative = assets['model_params_subdir'] + '/' + assets['checkpoint']
         dependencies.append(SelectedDependency('weights:' + relative, 'weights', relative,
             'services.caliby_native:selected_assets; MODEL_PARAMS_DIR'))
-    elif process in {'RunCalibyNative', 'RunShapeCaliby'}:
+    elif process == 'RunCalibyNative':
         from services.caliby_native import selected_assets
-        if process == 'RunShapeCaliby':
-            request = params.get('shape_request') or {}
-            settings = request.get('sequence_settings', params.get('shape_sequence_settings', {}))
-            assets = selected_assets('ensemble_design', settings)
-        else:
-            assets = selected_assets(params['task'], params)
+        assets = selected_assets(params['task'], params)
         relative = assets['model_params_subdir'] + '/' + assets['checkpoint']
         dependencies.append(SelectedDependency('weights:' + relative, 'weights', relative,
             'services.caliby_native:selected_assets; MODEL_PARAMS_DIR'))
     elif process in {'ProtenixPredict', 'ProtenixFromComplex', 'BatchProtenixValidation',
-                   'CanonicalProtenixEnsemble', 'PrepareProtenixExecution', 'RunShapeProtenixValidator'}:
+                   'CanonicalProtenixEnsemble', 'PrepareProtenixExecution'}:
         # Installed Protenix bd54a05d047b8925a241056f36d619700604068a:
         # runner/inference.py:download_inference_cache,load_checkpoint and
         # configs/configs_data.py,configs_inference.py. These are native input
@@ -596,11 +576,6 @@ def native_checkpoint_dependencies(process: str, params: dict):
                    'common/components.cif.rdkit_mol.pkl',
                    'common/clusters-by-entity-40.txt', 'common/obsolete_release_date.csv']
         selected_params = params
-        if process == 'RunShapeProtenixValidator':
-            request = params.get('shape_request') or {}
-            # Historical Shape always disables templates. Only this workflow's
-            # retained native settings opt in, never unrelated global defaults.
-            selected_params = request.get('validator_settings', {}).get('protenix_v2', {})
         enabled = lambda key: selected_params.get(key) in (True, 'true')
         anchored = process in {'ProtenixFromComplex', 'BatchProtenixValidation'} and enabled('protenix_anchor_target')
         templates = enabled('protenix_use_template') or anchored
@@ -613,7 +588,7 @@ def native_checkpoint_dependencies(process: str, params: dict):
         for member in members:
             dependencies.append(SelectedDependency('weights:protenix:' + member, 'weights',
                 'protenix/' + member, owner, selector='protenix_weights', selector_subpath=member))
-    elif process in {'RunBoltz', 'RunShapeBoltzValidator'}:
+    elif process == 'RunBoltz':
         owner = 'boltz/main.py:download_boltz2'
         # RunBoltz accepts opaque native CLI overrides (including --model).
         # Keep that historical closure rather than guessing their asset needs.
@@ -628,7 +603,7 @@ def native_checkpoint_dependencies(process: str, params: dict):
                     'weights', 'boltz/' + member, owner,
                     selector='boltz_models', selector_subpath=member))
     elif process == 'RunDISCO':
-        owner = 'modules/protein_cad_experimental.nf:PrepProteinCadRequest'
+        owner = 'modules/denovo_generation.nf:PrepProteinCadRequest'
         selector = ('pcad_disco_checkpoint_path' if params.get('pcad_disco_checkpoint_path')
                     else 'disco_checkpoint_path')
         selected = params.get(selector)
@@ -672,7 +647,7 @@ def native_checkpoint_dependencies(process: str, params: dict):
     elif process == 'RunLaProteina':
         from paths import get_weights_root
 
-        owner = 'modules/protein_cad_experimental.nf:PrepProteinCadRequest'
+        owner = 'modules/denovo_generation.nf:PrepProteinCadRequest'
         from paths import default_weight_location
 
         default = default_weight_location('laproteina', params.get('weights_root'))
@@ -698,19 +673,6 @@ def native_checkpoint_dependencies(process: str, params: dict):
         else:
             dependencies.append(SelectedDependency('weights:rf3:checkpoint', 'weights',
                 'foundry/checkpoints/rf3_foundry_01_24_latest_remapped.ckpt', owner))
-    elif process == 'RunShapeRFD3':
-        dependencies.append(SelectedDependency('weights:shape-rfd3:checkpoint', 'weights',
-            'foundry/checkpoints/rfd3_latest.ckpt',
-            'scripts/shape_blueprint/run_shape_rfd3.py:DEFAULT_CHECKPOINT; nextflow.config:ShapeRFD3'))
-    elif process == 'RunRFD3':
-        owner = 'rfd3/cli.py; rfd3/configs/inference_engine/rfdiffusion3.yaml; foundry/inference_engines/checkpoint_registry.py'
-        if params.get('rfd3_extra_config') and not (params.get('rfd3_request_path') or params.get('rfd3_generation_request_path')):
-            require('weights:rfd3:selected-checkpoint', owner,
-                'Native Hydra overrides require resolved checkpoint/config metadata')
-        else:
-            dependencies.append(SelectedDependency('weights:rfd3:checkpoint', 'weights',
-                'foundry/checkpoints/rfd3_latest.ckpt', owner,
-                semantic_release='https://files.ipd.uw.edu/pub/rfd3/rfd3_foundry_2025_12_01_remapped.ckpt'))
     elif process == 'RunBoltzGen':
         owner = 'boltzgen/cli/boltzgen.py:ARTIFACTS,BinderDesignPipeline; modules/boltzgen.nf:RunBoltzGen'
         mode = str(params.get('boltzgen_checkpoint_mode') or 'both')
@@ -1092,10 +1054,7 @@ class ModelRegistry:
                 return [f"Disabled model: {model_id}"]
             # These aliases share the parent's parameter definitions, but have
             # their own native input contract (not the full parent workflow).
-            if (model_id, mode_id) == ('rfantibody_child', 'antibody_backbone'):
-                model = self.get_model('antibody_denovo')
-                native_required = ('target_pdb',)
-            elif (model_id, mode_id) == ('template_antibody_denovo', 'maturation_child'):
+            if (model_id, mode_id) == ('template_antibody_denovo', 'maturation_child'):
                 model = self.get_model('antibody_denovo')
                 native_required = ('pdb_paths',)
             elif model_id == 'template_antibody_denovo' and mode_id in {
@@ -1133,7 +1092,7 @@ class ModelRegistry:
             except (TypeError, ValueError) as exc:
                 errors.append(str(exc))
 
-        selected_generator = (params.get('generator', 'rfd3')
+        selected_generator = ((params.get('generator') or 'rfd4_proteina')
             if model_id == 'protein_modification_experimental' and mode_id == 'de_novo_design'
             else model_id)
         if selected_generator in {'rfd4_proteina', 'complexa'}:
@@ -1313,7 +1272,6 @@ def selected_execution_metadata(model_id: str, mode: str, effective_params: Dict
         p.setdefault('sequence_design_engine', model_id)
         p.setdefault('sequence_design_mode', mode)
     native_internal_contexts = {
-        ('rfantibody_child', 'antibody_backbone'): 'rfantibody_backbone',
         ('fampnn_child', 'sequence_design'): 'fampnn_child',
         ('template_antibody_denovo', 'maturation_child'): 'maturation_child',
         ('template_antibody_denovo', 'antibody_denovo_pipeline'): 'antibody_denovo',
@@ -1469,7 +1427,7 @@ def selected_execution_metadata(model_id: str, mode: str, effective_params: Dict
                        'BoltzFromSequenceWithMSATask' if native_bool('boltz_use_msa') else
                        'BoltzFromSequenceTask')
         else:
-            module = 'modules/esmfold2_experimental.nf'
+            module = 'modules/esmfold2.nf'
             process = ('ESMFold2MSAPredict' if 'core_protein_scientific_contract' in p
                        or p.get('sequence_batch_json_path') else 'ESMFold2Predict')
 
@@ -1644,7 +1602,7 @@ def selected_execution_metadata(model_id: str, mode: str, effective_params: Dict
     generator_family = ({'nanobody_binder': 'boltzgen',
                          'generator_backbone_refine': 'ppiflow'}.get(mode)
                         if model_id == 'antibody_denovo' else None)
-    if workflow == 'protein_cad_experimental':
+    if workflow == 'denovo_generation':
         # Both native CAD producers publish this generator_family. Do not grant
         # the parent model's other tasks a generation result contract.
         generator_family = 'protein_cad_experimental'
@@ -1653,10 +1611,6 @@ def selected_execution_metadata(model_id: str, mode: str, effective_params: Dict
     result_payload = result.model_dump()
     admission_authority = 'platform/api/services/nextflow.py; nextflow.config:profiles'
     retrieval_authority = 'platform/api/services/result_contracts.py:resolve_result_contract'
-    from services.rfd3_generation import generation_result_contract
-    native_generation = (generation_result_contract(p)
-        if model_id == 'protein_modification_experimental' and mode == 'de_novo_design'
-        and p.get('generator', 'rfd3') == 'rfd3' else None)
     if model_id == 'nanopore':
         from services.ont_ngs_completion import ont_native_result_contract
         result_payload = ont_native_result_contract(model_id, mode, p)
@@ -1675,9 +1629,6 @@ def selected_execution_metadata(model_id: str, mode: str, effective_params: Dict
         result_payload = {'native_contract_authority': retrieval_authority,
             'publication_authority': 'platform/api/services/rfd4_proteina_results.py:publish_native_generation',
             'analysis_contract_id': RESULT_CONTRACT, 'generator_model_id': workflow}
-    elif native_generation is not None:
-        result_payload = native_generation
-        retrieval_authority = native_generation['native_contract_authority']
     elif reviewed and model_id == 'protonpottsmpnn' and workflow == 'protonpottsmpnn_design':
         from services.protonpottsmpnn_design import result_contract
         result_payload = result_contract(mode)

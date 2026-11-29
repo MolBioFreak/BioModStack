@@ -89,6 +89,19 @@ from run_migration import migrate as migrate_stage_tracking
 from migrations.add_design_producer_identity import migrate as migrate_design_producer_identity
 from migrations.add_user_template_revisions import migrate as migrate_user_template_revisions
 from migrations.allow_ont_job_move_source_fresh_attempts import migrate as allow_ont_job_move_source_fresh_attempts
+from migrations.remove_ont_terminal_manifest_hash_udfs import (
+    migrate as migrate_remove_ont_terminal_manifest_hash_udfs,
+)
+from migrations.drop_retired_and_legacy_molbio_tables import (
+    _RETIRED_AND_LEGACY_TABLES as _MIGRATION_51_RETIRED_TABLES,
+    migrate_drop_retired_and_legacy_molbio_tables,
+)
+from migrations.inline_design_json_artifacts import (
+    migrate as migrate_inline_design_json_artifacts,
+)
+from migrations.enable_colab_execution_targets import (
+    migrate as migrate_enable_colab_execution_targets,
+)
 
 
 @dataclass
@@ -168,6 +181,10 @@ MIGRATIONS: List[Migration] = [
     Migration(47, "add_design_producer_identity", migrate_design_producer_identity),
     Migration(48, "add_user_template_revisions", migrate_user_template_revisions),
     Migration(49, "allow_ont_job_move_source_fresh_attempts", allow_ont_job_move_source_fresh_attempts),
+    Migration(50, "remove_ont_terminal_manifest_hash_udfs", migrate_remove_ont_terminal_manifest_hash_udfs),
+    Migration(51, "drop_retired_and_legacy_molbio_tables", migrate_drop_retired_and_legacy_molbio_tables),
+    Migration(52, "inline_design_json_artifacts", migrate_inline_design_json_artifacts),
+    Migration(53, "enable_colab_execution_targets", migrate_enable_colab_execution_targets),
 ]
 
 
@@ -322,6 +339,14 @@ def _validate_applied_migration_identities(applied: dict[int, str]) -> None:
         )
 
 
+from functools import lru_cache
+
+
+@lru_cache(maxsize=None)
+def _cached_migration_file_sha256(module_file: str) -> str:
+    return hashlib.sha256(Path(module_file).read_bytes()).hexdigest()
+
+
 def _migration_content_sha256(migration: Migration) -> str:
     module = getmodule(migration.fn)
     module_file = getattr(module, "__file__", None)
@@ -330,12 +355,11 @@ def _migration_content_sha256(migration: Migration) -> str:
             f"schema migration version {migration.version} has no readable module byte authority"
         )
     try:
-        content = Path(module_file).read_bytes()
+        return _cached_migration_file_sha256(str(module_file))
     except OSError as exc:
         raise RuntimeError(
             f"schema migration version {migration.version} module bytes are unreadable"
         ) from exc
-    return hashlib.sha256(content).hexdigest()
 
 
 _MIGRATION_33_CANONICAL_CONTENT_SHA256 = (
@@ -465,7 +489,40 @@ def _transition_exact_null_migration_33_checksum(conn: sqlite3.Connection) -> No
         raise
 
 
+_MIGRATION_51_COMPATIBLE_CONTENT_SHA256 = frozenset({
+    "72fd77ba1747cf7bac07b6575ed9026c7b1d8b368d1ec48ee1ad08537bd7d2a7",
+})
+
+
+def _reconcile_migration_51_content_checksum(conn: sqlite3.Connection) -> None:
+    row = conn.execute(
+        "SELECT name, content_sha256 FROM schema_migrations WHERE version = 51"
+    ).fetchone()
+    if row is None:
+        return
+    name, recorded = str(row[0]), (None if row[1] is None else str(row[1]))
+    if name != "drop_retired_and_legacy_molbio_tables":
+        return
+    migration_51 = next((m for m in MIGRATIONS if m.version == 51), None)
+    if migration_51 is None:
+        return
+    observed = _migration_content_sha256(migration_51)
+    if recorded == observed or recorded not in _MIGRATION_51_COMPATIBLE_CONTENT_SHA256:
+        return
+    existing_tables = {
+        str(r[0]) for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+    }
+    if not existing_tables.isdisjoint(_MIGRATION_51_RETIRED_TABLES):
+        raise RuntimeError("migration 51 checksum reconciliation found retired tables still present")
+    conn.execute(
+        "UPDATE schema_migrations SET content_sha256 = ? WHERE version = 51 AND content_sha256 = ?",
+        (observed, recorded),
+    )
+    conn.commit()
+
+
 def _validate_applied_migration_content(conn: sqlite3.Connection) -> None:
+    _reconcile_migration_51_content_checksum(conn)
     expected_by_version = {migration.version: migration for migration in MIGRATIONS}
     rows = conn.execute(
         "SELECT version, content_sha256 FROM schema_migrations ORDER BY version"

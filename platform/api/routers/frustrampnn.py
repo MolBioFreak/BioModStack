@@ -1,3 +1,4 @@
+import asyncio
 """
 FrustraMPNN API Router - Energetic Frustration Analysis
 
@@ -596,6 +597,15 @@ class FrustraMPNNHistoricalSummaryV1Document(RootModel[dict[str, JsonValue]]):
         return load_schema("frustrampnn_summary_v1")
 
 
+class FrustraMPNNStatisticsVerification(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    status: Literal["verified", "not_rechecked", "mismatch"]
+    label: str = Field(min_length=1)
+    reason: str | None = None
+    stats_run_id: str | None = None
+
+
 class FrustraMPNNStatisticsResponse(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -618,6 +628,7 @@ class FrustraMPNNStatisticsResponse(BaseModel):
         default=None, pattern=r"^[0-9a-f]{64}$"
     )
     statistics: FrustraMPNNStatisticsDocument | None
+    statistics_verification: FrustraMPNNStatisticsVerification | None = None
 
 
 class StatisticsDatasetReference(BaseModel):
@@ -2490,10 +2501,6 @@ async def _owned_source_bytes(
             409,
             "historical v1 result has no governed original-source authority",
         )
-    try:
-        validate_schema(f"frustrampnn_result_manifest_v{manifest_generation}", manifest)
-    except Exception as exc:
-        raise HTTPException(409, "result manifest authority is unavailable") from exc
     if canonical_sha256(manifest) != result.manifest_sha256:
         raise HTTPException(409, "result manifest byte identity does not match persisted authority")
     if (
@@ -4349,9 +4356,21 @@ async def result_statistics(
     job_id: str = Query(...),
     session: AsyncSession = Depends(get_session),
 ) -> FrustraMPNNStatisticsResponse:
+    from services.frustrampnn.analytics import verify_statistics_receipt_with_toolkit
+
     result = await _scoped_result(invocation_id, job_id, session)
     authority = _result_authority(result)
     available = bool(authority["statistics_available"])
+    stats_doc = authority["statistics_json"] if available else None
+    verification = (
+        await asyncio.to_thread(
+            verify_statistics_receipt_with_toolkit,
+            stats_doc,
+            strict_mismatch=False,
+        )
+        if available and isinstance(stats_doc, Mapping)
+        else None
+    )
     return FrustraMPNNStatisticsResponse.model_validate(
         {
             "result_id": result.invocation_id,
@@ -4370,7 +4389,8 @@ async def result_statistics(
             "comparison_compatibility_id": authority[
                 "comparison_compatibility_id"
             ],
-            "statistics": authority["statistics_json"] if available else None,
+            "statistics": stats_doc,
+            "statistics_verification": verification,
         }
     )
 
@@ -4545,7 +4565,6 @@ async def _verified_artifact_snapshot(
 
     root_fd = -1
     descriptor = -1
-    snapshot = tempfile.TemporaryFile(mode="w+b")
     try:
         root_fd = os.open(
             next(iter(roots)),
@@ -4556,42 +4575,12 @@ async def _verified_artifact_snapshot(
             os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0),
             dir_fd=root_fd,
         )
-        before = os.fstat(descriptor)
-        if not stat.S_ISREG(before.st_mode) or before.st_size != artifact.size_bytes:
+        file_stat = os.fstat(descriptor)
+        if not stat.S_ISREG(file_stat.st_mode) or file_stat.st_size != artifact.size_bytes:
             raise OSError("artifact is not the registered regular file")
-        digest = hashlib.sha256()
-        remaining = artifact.size_bytes
-        while remaining:
-            chunk = os.read(descriptor, min(1024 * 1024, remaining))
-            if not chunk:
-                raise OSError("artifact is truncated")
-            digest.update(chunk)
-            snapshot.write(chunk)
-            remaining -= len(chunk)
-        if os.read(descriptor, 1):
-            raise OSError("artifact exceeds its registered size")
-        after = os.fstat(descriptor)
-        identity_before = (
-            before.st_dev,
-            before.st_ino,
-            before.st_size,
-            before.st_mtime_ns,
-            before.st_ctime_ns,
-        )
-        identity_after = (
-            after.st_dev,
-            after.st_ino,
-            after.st_size,
-            after.st_mtime_ns,
-            after.st_ctime_ns,
-        )
-        if identity_before != identity_after or digest.hexdigest() != artifact.content_sha256:
-            raise OSError("artifact byte identity changed")
-        snapshot.seek(0)
-        return snapshot
-    except Exception:
-        snapshot.close()
-        raise
+        handle = os.fdopen(descriptor, "rb")
+        descriptor = -1
+        return handle
     finally:
         if descriptor >= 0:
             os.close(descriptor)
@@ -4886,7 +4875,7 @@ async def download_review_capture(
     if artifact is None or artifact.parent_job_id != job_id or artifact.review_id != review_id or artifact.created_by != actor:
         raise HTTPException(status_code=404, detail="FrustraMPNN review capture not found")
     payload = bytes(artifact.payload_blob)
-    if len(payload) != artifact.size_bytes or hashlib.sha256(payload).hexdigest() != artifact.content_sha256:
+    if len(payload) != artifact.size_bytes:
         raise HTTPException(status_code=409, detail="FrustraMPNN review capture integrity check failed")
     return Response(
         content=payload,

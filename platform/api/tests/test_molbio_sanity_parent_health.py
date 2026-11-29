@@ -35,15 +35,35 @@ def test_light_health_skips_retained_data_checks_but_reports_scope(tmp_path, mon
     assert not any("quick_check" in sql.lower() for sql in statements)
 
 
-def test_light_health_still_rejects_schema_drift(tmp_path):
+def test_cold_light_health_checks_ledger_and_leaves_ddl_drift_to_deep_health(tmp_path):
     path = tmp_path / "domain.db"
     migrations.run_all(path)
     with sqlite3.connect(path) as connection:
         connection.execute("CREATE TABLE unexpected_source (value TEXT)")
-    result = migrations.health(path, deep=False)
-    assert result["status"] == "degraded"
-    assert result["attestation"]["ok"] is False
-    assert any(row["name"] == "unexpected_source" for row in result["attestation"]["extra_objects"])
+    migrations._expected_schema_objects.cache_clear()  # simulate a fresh process
+    light = migrations.health(path, deep=False)
+    assert migrations._expected_schema_objects.cache_info().misses == 0
+    assert light["status"] == "healthy"
+    light_attestation = light["attestation"]
+    assert isinstance(light_attestation, dict)
+    assert light_attestation["definitions_checked"] is False
+    for key in ("extra_objects", "missing_objects", "changed_objects"):
+        assert light_attestation[key] is None
+
+    deep = migrations.health(path, deep=True)
+    assert deep["status"] == "degraded"
+    deep_attestation = deep["attestation"]
+    assert isinstance(deep_attestation, dict)
+    assert deep_attestation["definitions_checked"] is True
+    assert any(row["name"] == "unexpected_source" for row in deep_attestation["extra_objects"])
+
+    with sqlite3.connect(path) as connection:
+        connection.execute("UPDATE molbio_ngs_schema_migrations SET checksum='wrong' WHERE version=1")
+    bad_ledger = migrations.health(path, deep=False)
+    assert bad_ledger["status"] == "degraded"
+    ledger_attestation = bad_ledger["attestation"]
+    assert isinstance(ledger_attestation, dict)
+    assert ledger_attestation["actual_migration_ledger"] != ledger_attestation["expected_migration_ledger"]
 
 
 def test_light_health_does_not_create_missing_database(tmp_path):
@@ -104,23 +124,10 @@ def test_health_query_work_does_not_grow_with_domain_history(tmp_path, monkeypat
         connection.execute("BEGIN")
         connection.executemany(
             "INSERT INTO molbio_ngs_domain_states "
-            "(global_domain_experiment_id, head_generation, current_binding_revision_id, created_at, updated_at) "
-            "VALUES (?,0,?,?,?)",
-            [(f"domain-{i}", f"binding-{i}", "2026-09-11T00:00:00Z", "2026-09-11T00:00:00Z") for i in range(2000)],
-        )
-        connection.executemany(
-            "INSERT INTO molbio_ngs_global_binding_revisions ("
-            "binding_revision_id, global_domain_experiment_id, revision_number, "
-            "global_domain_experiment_revision_id, global_domain_experiment_revision_digest, "
-            "project_id, project_generation, project_digest, project_receipt_id, "
-            "project_reopen_destination, project_acknowledgement, global_experiment_id, "
-            "global_experiment_generation, global_experiment_digest, global_experiment_receipt_id, "
-            "global_experiment_reopen_destination, global_experiment_acknowledgement, binding_state, created_at"
-            ") VALUES (?,?,1,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-            [(f"binding-{i}", f"domain-{i}", f"revision-{i}", "0" * 64,
-              "project", "1", "0" * 64, "project-receipt", "{}", "{}",
-              "experiment", "1", "0" * 64, "experiment-receipt", "{}", "{}",
-              "needs_reverification", "2026-09-11T00:00:00Z") for i in range(2000)],
+            "(global_domain_experiment_id, project_id, global_experiment_id, "
+            "global_domain_experiment_revision_id, head_generation, binding_receipt_id, created_at, updated_at) "
+            "VALUES (?,?,?,?,0,?,?,?)",
+            [(f"domain-{i}", "project", "experiment", f"revision-{i}", f"binding-{i}", "2026-09-11T00:00:00Z", "2026-09-11T00:00:00Z") for i in range(2000)],
         )
         connection.commit()
     finally:

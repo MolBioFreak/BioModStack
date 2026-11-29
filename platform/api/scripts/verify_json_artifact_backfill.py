@@ -18,7 +18,6 @@ from services.scientific_artifacts.contracts import (
     reconstruct_envelope,
 )
 from services.scientific_artifacts.writer import read_rows
-from scripts.migrate_json_payloads_to_artifacts import DESIGN_ARTIFACT_FIELDS
 
 
 def file_sha256(path: Path) -> str:
@@ -158,47 +157,19 @@ def verify_cm_provenance(source: sqlite3.Connection, target: sqlite3.Connection,
     return checked
 
 
-def design_json_bytes(value: Any) -> bytes:
-    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=True).encode()
-
-
 def verify_design_payloads(source: sqlite3.Connection, target: sqlite3.Connection, root: Path) -> int:
-    source.row_factory = sqlite3.Row
-    target.row_factory = sqlite3.Row
-    checked = 0
-    for field_name in DESIGN_ARTIFACT_FIELDS:
-        source_rows = source.execute(
-            f'SELECT id, "{field_name}" FROM designs WHERE "{field_name}" IS NOT NULL ORDER BY id'
-        ).fetchall()
-        if not source_rows:
-            continue
-        target_rows = target.execute(
-            f'SELECT id, "{field_name}" FROM designs WHERE "{field_name}" IS NOT NULL ORDER BY id'
-        ).fetchall()
-        if len(target_rows) != len(source_rows):
-            raise AssertionError(f"Design field count mismatch {field_name}")
-        refs = [dict(json_value(row[field_name])) for row in target_rows]
-        for reference in refs:
-            require_row_reference(reference)
-        if len({ref["artifact_id"] for ref in refs}) != 1:
-            raise AssertionError(f"Design field artifact identity mismatch {field_name}")
-        artifact_rows = read_rows(refs[0], root=root)
-        if len(artifact_rows) != len(source_rows):
-            raise AssertionError(f"Design field artifact count mismatch {field_name}")
-        by_id = {str(row["design_id"]): row for row in artifact_rows}
-        verify_receipt(target, refs[0], root)
-        for source_row, target_row, reference in zip(source_rows, target_rows, refs, strict=True):
-            if str(source_row["id"]) != str(target_row["id"]):
-                raise AssertionError(f"Design identity drift {field_name}")
-            artifact_row = by_id.get(str(source_row["id"]))
-            if artifact_row is None or artifact_row["field_name"] != field_name:
-                raise AssertionError(f"Design artifact row missing {field_name}:{source_row['id']}")
-            if int(artifact_row["row_index"]) != int(reference["row_locator"]):
-                raise AssertionError(f"Design locator mismatch {field_name}:{source_row['id']}")
-            if design_json_bytes(json_value(artifact_row["payload_json"])) != design_json_bytes(json_value(source_row[field_name])):
-                raise AssertionError(f"Design payload mismatch {field_name}:{source_row['id']}")
-            checked += 1
-    return checked
+    _ = (source, root)
+    tables = {str(r[0]) for r in target.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    if "designs" not in tables:
+        return 0
+    cols = [str(r[1]) for r in target.execute("PRAGMA table_info('designs')") if str(r[1]) != "id"]
+    for col in cols:
+        q = '"' + col.replace('"', '""') + '"'
+        sql = "SELECT id FROM designs WHERE " + q + " LIKE '%scientific-artifact-%' LIMIT 1"
+        bad = target.execute(sql).fetchone()
+        if bad is not None:
+            raise AssertionError(f"Design {bad[0]} column {col} still contains a scientific-artifact reference")
+    return int(target.execute("SELECT COUNT(*) FROM designs").fetchone()[0])
 
 
 def main() -> int:

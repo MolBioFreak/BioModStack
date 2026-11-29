@@ -2,6 +2,7 @@ import React from 'react';
 import { act, create, type ReactTestRenderer } from 'react-test-renderer';
 import { afterEach, expect, it, vi } from 'vitest';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { api } from '../../src/lib/api';
 import StructureViewerPane from '../../src/components/StructureViewerPane';
 import ChainDetailsPanel from '../../src/components/ChainDetailsPanel';
 import { document, fixture } from '../fixtures/scientificViewerFixture';
@@ -22,8 +23,18 @@ const props: any = { selectedDesignId:'candidate', selectedDesign:design, design
     colorMode:'default', setColorMode:vi.fn(), structureFormat:'pdb', activeJob:{id:'job'}, getMetricColor:()=>'',
     viewerAnalyses:{paeMatrixData:fixture(), chainMetrics:{H:metric,L:metric,T:metric}} };
 let mounted: ReactTestRenderer | undefined;
-afterEach(async () => { if (mounted) await act(async () => mounted!.unmount()); mounted=undefined; vi.unstubAllGlobals(); });
-const wrap = (p: any) => <QueryClientProvider client={new QueryClient({defaultOptions:{queries:{retry:false}}})}><StructureViewerPane {...p}/></QueryClientProvider>;
+const originalAdapter = api.defaults.adapter;
+const bridgeFetchAdapter = () => {
+    api.defaults.adapter = async (config: any) => {
+        const params = config.params ? new URLSearchParams(Object.entries(config.params).filter(([, v]) => v !== undefined).map(([k, v]) => [k, String(v)])).toString() : '';
+        const fullUrl = `${config.url || ''}${params ? `?${params}` : ''}`;
+        const res: any = await globalThis.fetch(fullUrl, { signal: config.signal });
+        if (!res?.ok) throw new Error(`HTTP error for ${fullUrl}`);
+        return { data: await res.json(), status: 200, statusText: 'OK', headers: {}, config };
+    };
+};
+afterEach(async () => { if (mounted) await act(async () => mounted!.unmount()); mounted=undefined; api.defaults.adapter = originalAdapter; vi.unstubAllGlobals(); });
+const wrap = (p: any) => { bridgeFetchAdapter(); return <QueryClientProvider client={new QueryClient({defaultOptions:{queries:{retry:false}}})}><StructureViewerPane {...p}/></QueryClientProvider>; };
 const layers = () => JSON.parse(mounted!.root.findByProps({'data-workbench':true}).props['data-layers']);
 
 it('mounted API native axes reach the existing workbench without alphabetical reassignment', async () => {

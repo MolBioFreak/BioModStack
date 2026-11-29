@@ -22,6 +22,7 @@ from services.job_submission import (
     _candidate_child_batch_aliases,
     _resolve_resume_child_batch_name,
     _retain_ont_replay_lineage,
+    require_protein_compute_feature,
 )
 
 from services.job_requests import (
@@ -90,9 +91,6 @@ from services.binder_navigation_jobs import navigation_columns, navigation_job
 from services.job_control import cancel_job_lineage, reject_generic_md_lifecycle_control
 from services import alignment_access, ont_submission_trust, stage_reporting, ont_ngs_contract
 from services.proteinbase_importer import import_proteinbase_bundle
-from services.rfd3_generation import (
-    file_sha256,
-)
 from services.global_experiments.launch_contexts import (
     LaunchContextError,
     resolve_launch_context,
@@ -1453,6 +1451,7 @@ async def launch_antibody_iteration_from_designs(
     session: AsyncSession = Depends(get_session),
 ):
     """Launch a focused antibody iteration round from selected design structures."""
+    require_protein_compute_feature("antibody_iteration")
     source_job, root_job = await _resolve_antibody_root_job(session, request.source_job_id)
     saved_filter_set = _resolve_saved_review_filter_set(
         request.review_filter_set_id,
@@ -1629,6 +1628,7 @@ async def launch_manual_mutagenesis_from_designs(
     session: AsyncSession = Depends(get_session),
 ):
     """Launch an explicit manual mutation batch from selected structure designs."""
+    require_protein_compute_feature("mutagenesis")
     source_job = await session.get(Job, request.source_job_id)
     if source_job is None:
         raise HTTPException(status_code=404, detail="Source job not found.")
@@ -1791,12 +1791,13 @@ async def launch_resequence_from_structures(
     background_tasks: BackgroundTasks,
     session: AsyncSession = Depends(get_session),
 ):
-    """Resequence and validate exact structures from any generator (RFD4, RFD3, DISCO, ...) on this system.
+    """Resequence and validate exact structures from any generator (RFD4, DISCO, ...) on this system.
 
     Sources are the same exact-structure references the continuation links use, so the source
     job's model does not matter. Fixed or designable positions are caller-selected; with neither
     given every residue of the design chains is designable.
     """
+    require_protein_compute_feature("resequence")
     return await submit_job(await _prepare_resequence_job(request, session), background_tasks, session)
 
 
@@ -1810,6 +1811,7 @@ async def prepare_resequence_from_structures(
     A worker launch needs the reviewed plan to cover the exact staged structures, so staging happens first and the
     launcher then submits this body with the chosen execution target through the normal plan-approval flow.
     """
+    require_protein_compute_feature("resequence")
     return (await _prepare_resequence_job(request, session)).model_dump(mode="json", exclude_unset=True)
 
 
@@ -2005,6 +2007,7 @@ async def continue_protein_local_review(
     session: AsyncSession = Depends(get_session),
 ):
     """Resume a paused protein-local-redesign job from a filtered subset."""
+    require_protein_compute_feature("protein_local_redesign")
     result = await session.execute(select(Job).where(Job.id == job_id))
     job = result.scalar_one_or_none()
 

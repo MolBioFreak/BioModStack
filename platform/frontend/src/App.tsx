@@ -7,6 +7,7 @@ import NgsMolBioProjectHub from './components/molbio-ngs/NgsMolBioProjectHub';
 import { useResolvedBmsFeatures } from './runtime/installFeatures';
 
 const Dashboard = lazy(() => import('./components/Dashboard').then((module) => ({ default: module.Dashboard })));
+const ProjectCmSourcePage = lazy(() => import('./components/conformationalMapping/ProjectCmSourcePage'));
 const ProjectManager = lazy(() => import('./pages/ProjectManager').then((module) => ({ default: module.ProjectManager })));
 const JobSubmission = lazy(() => import('./components/JobSubmission').then((module) => ({ default: module.JobSubmission })));
 const ResultsViewer = lazy(() => import('./components/ResultsViewer').then((module) => ({ default: module.ResultsViewer })));
@@ -22,6 +23,19 @@ function RouteLoadingFallback() {
   return (
     <div className="flex min-h-[24rem] items-center justify-center px-6 text-sm text-content-secondary">
       Loading BioModStack workspace…
+    </div>
+  );
+}
+
+function OptionalModuleUnavailable({ moduleName, flagName }: { moduleName: string; flagName: string }) {
+  return (
+    <div className="mx-auto max-w-2xl p-6 text-[var(--text-primary)]">
+      <section className="rounded-xl border border-amber-500/40 bg-amber-500/10 p-6">
+        <h1 className="text-xl font-semibold">{moduleName} is disabled</h1>
+        <p className="mt-2 text-sm text-[var(--text-secondary)]">
+          This installation has <code>{flagName}</code> disabled. Existing Project records remain intact, and re-enabling the module restores access.
+        </p>
+      </section>
     </div>
   );
 }
@@ -70,6 +84,7 @@ function App() {
             <Routes>
             <Route path="/" element={<Dashboard />} />
             <Route path="/projects" element={<ProjectManager />} />
+            <Route path="/projects/:projectId/conformational-sources/:sourceId" element={<ProjectCmSourcePage />} />
             <Route path="/projects/:projectId" element={<ProjectManager />} />
             <Route path="/projects/:projectId/experiments/:experimentId" element={<ProjectManager />} />
             <Route path="/projects/:projectId/experiments/:experimentId/domains/:domainId" element={<ProjectManager />} />
@@ -95,22 +110,32 @@ function App() {
               path="/designer"
               element={(
                   <div className="flex h-full min-h-0 w-full flex-col">
-                    <NgsMolBioProjectHub presentation="viewer" />
-                    <MolBioToolkitV2 />
+                    <NgsMolBioProjectHub presentation="viewer"><MolBioToolkitV2 /></NgsMolBioProjectHub>
                   </div>
                 )}
             />
             {/* NGS Data Visualization Toolkit - Nanopore-focused orchestration surface */}
             <Route
               path="/ngs"
-              element={(
-                  <div className="w-full max-w-none">
-                    <NGSToolkit />
-                  </div>
-                )}
+              element={!bmsFeaturesResolved
+                ? <RouteLoadingFallback />
+                : bmsFeatures.ngs_ont || !bmsFeaturesKnown
+                  ? (
+                    <div className="w-full max-w-none">
+                      <NGSToolkit />
+                    </div>
+                  )
+                  : <OptionalModuleUnavailable moduleName="NGS Toolkit" flagName="ngs_ont" />}
             />
             {/* Isolated Stats Toolkit rendered inside the BioModStack workspace. */}
-            <Route path="/stats" element={<StatsToolkitLauncher />} />
+            <Route
+              path="/stats"
+              element={!bmsFeaturesResolved
+                ? <RouteLoadingFallback />
+                : bmsFeatures.stats || !bmsFeaturesKnown
+                  ? <StatsToolkitLauncher />
+                  : <OptionalModuleUnavailable moduleName="Stats Toolkit" flagName="stats" />}
+            />
             {/* Build or adopt the third-party tools this install uses. */}
             <Route path="/tools" element={<ToolsInstaller />} />
             {/* Historical analytics route now resolves to Dashboard telemetry. */}

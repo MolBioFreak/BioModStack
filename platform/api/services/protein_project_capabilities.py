@@ -368,26 +368,6 @@ def _closed_unavailable_schema(capability_id: str, title: str, reason: str) -> d
 def _specialized_schemas() -> dict[str, dict[str, Any]]:
     schemas: dict[str, dict[str, Any]] = {}
 
-    local_fields = {
-        "input_structure": _field(title="Source structure alias", kind="string", description="Canonical public data-root alias resolved from the selected immutable structure.", has_default=False, pattern=_DATA_ALIAS_PATTERN, control="protein_structure_selector", group="Input", order=10),
-        "redesign_mode": _field(title="Redesign mode", kind="string", description="Native RFD3 local-redesign behavior.", default="partial_diffusion", enum=["partial_diffusion", "minimal_insertion"], control="select", group="RFD3 redesign", order=20),
-        "design_chains": _field(title="Design chains", kind="array", description="Source chains containing editable residues.", default=[], items={"type": "string", "minLength": 1, "maxLength": 8}, max_items=64, unique_items=True, control="chain_selector", group="RFD3 redesign", order=30),
-        "context_chains": _field(title="Context chains", kind="array", description="Source chains retained as fixed molecular context.", default=[], items={"type": "string", "minLength": 1, "maxLength": 8}, max_items=64, unique_items=True, control="chain_selector", group="RFD3 redesign", order=40),
-        "redesign_ranges": _field(title="Editable residue ranges", kind="string", description="Explicit source residue ranges for partial diffusion.", default="", control="residue_range_selector", group="RFD3 redesign", order=50, applicability="partial_diffusion"),
-        "sequence_policy": _field(title="Sequence policy", kind="string", description="Amino-acid identity handling during coordinate redesign.", default="preserve", enum=["preserve", "explicit_positions", "insert_only"], control="select", group="Sequence policy", order=60),
-        "select_unfixed_sequence": _field(title="Unfixed sequence positions", kind="string", description="Source residues whose amino-acid identities RFD3 may recall.", default="", control="residue_range_selector", group="Sequence policy", order=70, applicability="explicit_positions"),
-        "insertion_anchor": _field(title="Insertion anchor", kind="string", description="Source residue immediately before inserted material.", default="", control="residue_selector", group="RFD3 redesign", order=80, applicability="minimal_insertion"),
-        "insertion_min_length": _field(title="Minimum insertion length", kind="integer", description="Minimum inserted segment length.", default=1, minimum=1, maximum=512, control="integer", group="RFD3 redesign", order=90, applicability="minimal_insertion", units="residues"),
-        "insertion_max_length": _field(title="Maximum insertion length", kind="integer", description="Maximum inserted segment length.", default=1, minimum=1, maximum=512, control="integer", group="RFD3 redesign", order=100, applicability="minimal_insertion", units="residues"),
-        "partial_t": _field(title="Coordinate noise", kind="number", description="RFD3 partial-diffusion coordinate-noise magnitude.", default=2.0, minimum=0.0, maximum=1000000.0, control="bounded_number", group="Sampling", order=110),
-        "ligand": _field(title="Ligand components", kind="string", description="CCD/component identifiers retained as molecular context.", default="", control="component_selector", group="Molecular context", order=120),
-        "num_designs": _field(title="Candidate count", kind="integer", description="Number of RFD3 candidates.", default=8, minimum=1, maximum=512, control="integer", group="Execution", order=130),
-        "seed": _field(title="Seed", kind="integer", description="Effective RFD3 random seed.", default=0, minimum=0, maximum=2147483647, control="integer", group="Execution", order=140),
-        "dump_trajectories": _field(title="Retain trajectories", kind="boolean", description="Retain native noisy and denoised trajectories.", default=False, control="checkbox", group="Artifacts", order=150),
-        "write_full_json": _field(title="Full metadata (profile-fixed)", kind="boolean", description="Effective value is true: complete native metadata is required by typed result ingestion. Historical requested values remain separately preserved; this profile field is not an admission restriction.", default=True, control="read_only", group="Artifacts", order=160),
-        "profile_id": _field(title="Redesign profile", kind="string", description="Server-defined protected-context and acceptance profile.", default="generic_local_redesign_v1", enum=["generic_local_redesign_v1", "drt4_datp_gate_v1"], control="select", group="Acceptance", order=170),
-    }
-    schemas["protein.de_novo.local_redesign"] = _schema("protein.de_novo.local_redesign", "Governed RFD3 local-redesign settings", local_fields, list(local_fields), authority="typed_core_job_outside_project_manager", source_contracts=["bms.rfd3.local-redesign.request.v1"])
 
     schemas["protein.sequence_design.fampnn"] = _model_sequence_design_schema("protein.sequence_design.fampnn", "fampnn")
     schemas["protein.sequence_design.proteinmpnn"] = _model_sequence_design_schema("protein.sequence_design.proteinmpnn", "proteinmpnn")
@@ -442,7 +422,6 @@ def _specialized_schemas() -> dict[str, dict[str, Any]]:
     schemas["protein.recipe.dna_polymerase_engineering"] = _schema("protein.recipe.dna_polymerase_engineering", "DNA Polymerase Engineering recipe", recipe_fields, list(recipe_fields), authority="typed_recipe_without_atomic_orchestration")
 
     unavailable = {
-        "protein.de_novo.rfd3": ("RFD3 general de novo design", "RFD3 generation is one mode inside De Novo Design; the parent workflow has no complete Project-owned setup and preparation contract."),
         "protein.variant_exploration": ("Mutation and variant exploration", "No single typed variant exploration compiler and dispatch authority is installed."),
         "protein.design.antibody": ("Antibody design", "The installed antibody workflow remains experimental and is not an accepted Project validator pipeline."),
         "protein.design.nanobody": ("Nanobody design", "The installed nanobody workflow remains experimental and has no accepted Project launch contract."),
@@ -532,8 +511,6 @@ _CAPABILITIES = [
     _capability("protein.structure_prediction.boltz2", label="Boltz-2 structure prediction", family="structure_prediction", category="structure_prediction", role="folding_structure_prediction", allowed_modes=["prediction", "validation", "design", "redesign", "exploration"], plannable=True, exposure_state="accepted", availability_state="operational", availability_reason=None, workflow_family="typed_core_job", workflow_adapter_id="bms.core-job.boltz2.adapter.v1", launch_mode="typed_launcher_handoff", destination="/submit?template=structure_prediction", project_setup_destination="/submit?template=structure_prediction&pred_method=boltz", project_native_owner_id="structure_prediction", publication_template_id="structure_prediction", model_modes=[{"model_id": "boltz2", "mode": "predict"}], result_adapter_ids=["bms.core-job.boltz2.adapter.v1", "bms.core.protein-result-reference.adapter.v1"], result_contracts=["structure_prediction_v1", "typed_core_job_result"], viewer_id="structure_viewer", accepted_source_roles=["target_structure_receipt"], receipt_contracts=["bms.global.external-entity-receipt.v1"], allowed_as_validator=True, validator_domain_modes=["design", "redesign", "exploration", "prediction", "validation"]),
     _capability("protein.structure_prediction.esmfold2", label="ESMFold2 structure prediction", family="structure_prediction", category="structure_prediction", role="folding_structure_prediction", allowed_modes=["prediction", "validation", "design", "redesign", "exploration"], plannable=True, exposure_state="accepted", availability_state="operational", availability_reason=None, workflow_family="typed_core_job", workflow_adapter_id=ADAPTER_ID, launch_mode="typed_launcher_handoff", destination="/submit?template=structure_prediction", project_setup_destination="/submit?template=structure_prediction&pred_method=esmfold2", project_native_owner_id="structure_prediction", publication_template_id="structure_prediction", model_modes=[{"model_id": "esmfold2", "mode": "predict"}], result_adapter_ids=[ADAPTER_ID, "bms.core.protein-result-reference.adapter.v1"], result_contracts=["core_job_result", "typed_core_job_result"], viewer_id="structure_viewer", accepted_source_roles=["target_structure_receipt"], receipt_contracts=["bms.global.external-entity-receipt.v1"], allowed_as_validator=True, validator_domain_modes=["design", "redesign", "exploration", "prediction", "validation"]),
     _capability("protein.structure_prediction.protenix_v2", label="Protenix V2 structure prediction", family="structure_prediction", category="structure_prediction", role="folding_structure_prediction", allowed_modes=["prediction", "validation", "design", "redesign", "exploration"], plannable=True, exposure_state="accepted", availability_state="operational", availability_reason=None, workflow_family="typed_core_job", workflow_adapter_id="bms.core-job.protenix.adapter.v1", launch_mode="typed_launcher_handoff", destination="/submit?template=structure_prediction", project_setup_destination="/submit?template=structure_prediction&pred_method=protenix", project_native_owner_id="structure_prediction", publication_template_id="structure_prediction", model_modes=[{"model_id": "protenix", "mode": "predict"}], result_adapter_ids=["bms.core-job.protenix.adapter.v1", "bms.core.protein-result-reference.adapter.v1"], result_contracts=["structure_prediction_v1", "typed_core_job_result"], viewer_id="structure_viewer", accepted_source_roles=["target_structure_receipt"], receipt_contracts=["bms.global.external-entity-receipt.v1"], allowed_as_validator=True, validator_domain_modes=["design", "redesign", "exploration", "prediction", "validation"]),
-    _capability("protein.de_novo.rfd3", label="RFD3 de novo design", family="de_novo_design", category="generative_design", role="general_de_novo_generation", allowed_modes=["design"], plannable=False, exposure_state="integrated_component", availability_state="operational_as_child", availability_reason="RFD3 generation is a mode inside De Novo Design and is never advertised as a standalone Project workflow.", workflow_family=None, workflow_adapter_id=None, launch_mode="unavailable", destination="/submit?template=protein_modification_experimental", model_modes=[], result_adapter_ids=["bms.core.protein-result-reference.adapter.v1"], result_contracts=["de_novo_generation_v1"], viewer_id="structure_viewer", accepted_source_roles=["target_structure_receipt"], receipt_contracts=["bms.global.external-entity-receipt.v1"], workflow_id="protein_modification_experimental"),
-    _capability("protein.de_novo.local_redesign", label="RFD3 Local Redesign", family="de_novo_design", category="local_redesign", role="structure_conditioned_local_redesign", allowed_modes=["redesign", "design"], plannable=False, exposure_state="integrated_component", availability_state="operational_as_child", availability_reason="RFD3 Local Redesign is a mode inside De Novo Design and is never advertised as a standalone Project workflow.", workflow_family="typed_core_job", workflow_adapter_id="bms.core-job.protein_local_redesign.adapter.v1", launch_mode="scheduler_owned_child", destination="/submit?template=protein_local_redesign", model_modes=[{"model_id": "protein_local_redesign", "mode": "local_redesign"}], result_adapter_ids=["bms.core-job.protein_local_redesign.adapter.v1"], result_contracts=["rfd3_local_redesign_v1", "protein_local_redesign_validation_v1"], viewer_id="structure_viewer", accepted_source_roles=["source_structure_receipt"], receipt_contracts=["bms.global.external-entity-receipt.v1"], workflow_id="protein_modification_experimental"),
     _capability("protein.variant_exploration", label="Mutation and variant exploration", family="variant_exploration", category="protein_engineering", role="mutation_variant_exploration", allowed_modes=["exploration", "redesign", "analysis"], plannable=False, exposure_state="unavailable", availability_state="unavailable", availability_reason="No closed variant compiler and dispatch authority is installed.", workflow_family=None, workflow_adapter_id=None, launch_mode="unavailable", destination=None, model_modes=[], result_adapter_ids=[], result_contracts=[], viewer_id=None, accepted_source_roles=["source_structure_receipt", "source_sequence_receipt"], receipt_contracts=["bms.global.external-entity-receipt.v1"]),
     _capability("protein.sequence_design.fampnn", label="FA-MPNN sequence design", family="sequence_design", category="sequence_design", role="full_atom_sequence_design", allowed_modes=["design", "redesign"], plannable=False, exposure_state="catalogued", availability_state="unavailable", availability_reason="No Project-owned FA-MPNN workflow adapter is registered.", workflow_family=None, workflow_adapter_id=None, launch_mode="unavailable", destination=None, model_modes=[{"model_id": "fampnn", "mode": "design"}, {"model_id": "fampnn", "mode": "fixed_backbone"}, {"model_id": "fampnn", "mode": "binder_design"}], result_adapter_ids=["bms.core.protein-result-reference.adapter.v1"], result_contracts=["sequence_design_v1"], viewer_id="structure_viewer", accepted_source_roles=["source_structure_receipt"], receipt_contracts=["bms.global.external-entity-receipt.v1"]),
     _capability("protein.sequence_design.proteinmpnn", label="ProteinMPNN sequence design", family="sequence_design", category="sequence_design", role="backbone_conditioned_sequence_design", allowed_modes=["design", "redesign"], plannable=False, exposure_state="catalogued", availability_state="unavailable", availability_reason="No Project-owned ProteinMPNN workflow adapter is registered.", workflow_family=None, workflow_adapter_id=None, launch_mode="unavailable", destination=None, model_modes=[{"model_id": "proteinmpnn", "mode": "design"}], result_adapter_ids=["bms.core.protein-result-reference.adapter.v1"], result_contracts=["sequence_design_v1"], viewer_id="structure_viewer", accepted_source_roles=["source_structure_receipt"], receipt_contracts=["bms.global.external-entity-receipt.v1"]),
@@ -717,36 +694,10 @@ for _model_id, _modes in _NATIVE_BINDER_SETUP_PAIRS.items():
             _CAPABILITIES[-1]['label'] = 'BoltzGen · legacy backbone / ligand request (compatibility only)'
 
 
-# Shape authoring retains its submitted request, not browser-created staged paths.
-# The setup owner materializes it through the existing Shape request service.
-SHAPE_SETUP_CAPABILITY_ID = 'protein.native.protein_modification_experimental.shape_blueprint'
-_shape_schema = _schema(SHAPE_SETUP_CAPABILITY_ID, 'Shape editor draft', {
-    'shape_submitted_request': {'type': 'object', 'description': 'SubmittedShapeRequest; validated and materialized by the Shape owner.'},
-    'editor_state': {'type': 'object', 'default': {'modification_mode': 'shape_blueprint'},
-                     'description': 'Reopenable editor state; never scheduler parameters.'},
-}, ['shape_submitted_request'], authority='project_manager_typed_launcher_handoff')
-_shape_schema['x-bms-native-editor-draft'] = True
-_PARAMETER_SCHEMAS[SHAPE_SETUP_CAPABILITY_ID] = _shape_schema
-_PARAMETER_SCHEMA_BY_ID[_shape_schema['$id']] = _shape_schema
-_CAPABILITIES.append(_capability(
-    SHAPE_SETUP_CAPABILITY_ID, label='RFD3 Shape / CAD', family='de_novo_design',
-    category='generative_design', role='shape_conditioned_generation', allowed_modes=['design', 'exploration'],
-    plannable=True, exposure_state='accepted', availability_state='operational', availability_reason=None,
-    workflow_family='typed_core_job', workflow_adapter_id='bms.core-job.protein_modification_experimental.adapter.v1',
-    launch_mode='typed_launcher_handoff', destination='/submit?template=protein_modification_experimental&mode=shape_blueprint',
-    model_modes=[{'model_id': 'protein_modification_experimental', 'mode': 'shape_blueprint'}],
-    result_adapter_ids=['bms.core-job.protein_modification_experimental.adapter.v1'],
-    result_contracts=['typed_core_job_result'], viewer_id='job_results', accepted_source_roles=[], receipt_contracts=[],
-    project_setup_destination='/submit?template=protein_modification_experimental&mode=shape_blueprint',
-    project_native_owner_id='protein_modification_experimental',
-))
-
-
 # Native de novo editors persist complete requests; Project does not reconstruct
 # their science. Legacy generator selection remains in params/editor state.
 _NATIVE_GENERATION_SETUPS = {
     'protein.native.laproteina.evaluate': ('laproteina', 'evaluate', None),
-    'protein.de_novo.rfd3': ('protein_modification_experimental', 'de_novo_design', 'rfd3'),
     'protein.de_novo.laproteina': ('protein_modification_experimental', 'de_novo_design', 'laproteina'),
     'protein.de_novo.disco': ('protein_modification_experimental', 'de_novo_design', 'disco'),
     'protein.native.protein_modification_experimental.region_redesign': ('protein_modification_experimental', 'region_redesign', None),
@@ -754,10 +705,10 @@ _NATIVE_GENERATION_SETUPS = {
        for model in ('rfd4_proteina', 'complexa') for mode in ('generate', 'evaluate')},
 }
 for _id, (_model_id, _mode, _generator) in _NATIVE_GENERATION_SETUPS.items():
-    _legacy_editor = _model_id in {'protein_modification_experimental', 'protein_local_redesign'}
+    _legacy_editor = _model_id == 'protein_modification_experimental'
     _owner = 'protein_modification_experimental' if _legacy_editor else f'{_model_id}:{_mode}'
     _destination = '/submit?template=protein_modification_experimental' if _legacy_editor else f'/submit?model={_model_id}&mode={_mode}'
-    _editor = {'model_id': _model_id, 'mode': _mode, 'modification_mode': 'rfd3_local_redesign' if _mode == 'local_redesign' else _mode}
+    _editor = {'model_id': _model_id, 'mode': _mode, 'modification_mode': _mode}
     if _generator is not None:
         _editor['generator'] = _generator
     _native_schema = _schema(_id, f'{_generator or _model_id} native editor draft', {
@@ -774,10 +725,8 @@ for _id, (_model_id, _mode, _generator) in _NATIVE_GENERATION_SETUPS.items():
         availability_state='operational', availability_reason=None, workflow_family='typed_core_job',
         workflow_adapter_id=f'bms.core-job.{_model_id}.adapter.v1', launch_mode='typed_launcher_handoff',
         destination=_destination, model_modes=[{'model_id': _model_id, 'mode': _mode}],
-        result_adapter_ids=[f'bms.core-job.{_model_id}.adapter.v1' if _model_id == 'protein_local_redesign'
-                            else f'bms.native-binder.{_model_id}.adapter.v1'],
-        result_contracts=['rfd3_local_redesign_v1' if _model_id == 'protein_local_redesign'
-                          else 'native_binder_result'], viewer_id='job_results', accepted_source_roles=[],
+        result_adapter_ids=[f'bms.native-binder.{_model_id}.adapter.v1'],
+        result_contracts=['native_binder_result'], viewer_id='job_results', accepted_source_roles=[],
         receipt_contracts=[], project_setup_destination=_destination,
         project_native_owner_id=_owner))
 
@@ -893,7 +842,7 @@ def normalized_job_plan_contract(job_request: Any, *, native_entrypoint: str | N
                              for allowed in protein_capability_record(setup_capability_id)['allowed_model_modes'])
         generation_setup = _NATIVE_GENERATION_SETUPS.get(setup_capability_id)
         if generation_setup and generation_setup[2] is not None:
-            supported_pair = supported_pair and request.params.get('generator', 'rfd3') == generation_setup[2]
+            supported_pair = supported_pair and (request.params.get('generator') or 'rfd4_proteina') == generation_setup[2]
         if setup_capability_id.startswith('protein.structure_prediction.') or setup_capability_id == 'protein.simulation.gromacs_md':
             supported_pair = any(
                 pair == (allowed['model_id'], allowed['mode'])

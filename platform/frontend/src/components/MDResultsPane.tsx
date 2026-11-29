@@ -1,3 +1,4 @@
+import { mountedApplicationBase } from '../lib/sourceResultReturn';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useNavigate } from 'react-router-dom';
@@ -127,6 +128,10 @@ export default function MDResultsPane({ jobId, returnTo }: { jobId: string; retu
                 queryClient.invalidateQueries({ queryKey: ['jobs'] }),
             ]);
         },
+    });
+    const recomputeConvergence = useMutation({
+        mutationFn: () => fetchMDAnalysis(jobId, { recompute: true }),
+        onSuccess: (response) => { queryClient.setQueryData(['md-analysis', jobId], response); },
     });
     const failedLaunchCommand = useMutation({
         mutationFn: async (action: 'reorchestrate' | 'delete_failed_launch') => {
@@ -291,18 +296,12 @@ export default function MDResultsPane({ jobId, returnTo }: { jobId: string; retu
             {safeReturn && <button type="button" onClick={() => navigate(safeReturn!)}>Return to selected parent</button>}
             {lifecyclePanel}
             {(summary.isError || artifacts.isError || analysis.isError) && <div role="alert" className="rounded border border-amber-500/30 p-3 text-amber-200">Some result reads failed. Valid independent results remain available. {summary.isError && <span>Summary: {String(summary.error?.message)}</span>} {artifacts.isError && <span>Artifacts: {String(artifacts.error?.message)}</span>} {analysis.isError && <span>Analysis: {String(analysis.error?.message)}</span>} <button type="button" onClick={() => { void summary.refetch(); void artifacts.refetch(); void analysis.refetch(); }} className="underline">Retry result reads</button></div>}
-            <details className="rounded border border-slate-700 p-3"><summary>Native artifacts and analysis evidence</summary>
-                {(artifacts.isError ? [] : artifacts.data?.data.artifacts ?? []).map(item => <a key={item.id} href={item.content_url} className="block text-cyan-300">{item.name} · {item.id}</a>)}
-                {reports.map((report, index) => <details key={index}><summary>Replica {report.replica ?? 'unknown'} · {report.status} · block statistics</summary>
-                    {report.block_statistics?.length ? <table className="text-xs"><thead><tr><th>Block</th><th>Frames</th><th>Mean RMSD (Å)</th><th>Mean Rg (Å)</th></tr></thead><tbody>{report.block_statistics.map(block => <tr key={block.block}><td>{block.block}</td><td>{block.count}</td><td>{block.mean_rmsd_angstrom}</td><td>{block.mean_radius_of_gyration_angstrom}</td></tr>)}</tbody></table> : <p className="text-xs">No native block statistics published.</p>}
-                    </details>)}
-            </details>
             {artifacts.data?.data.analysis_error && <div role="alert" className="rounded border border-amber-500/30 p-3 text-amber-200">Analysis artifacts unavailable: {artifacts.data.data.analysis_error.message}</div>}
-            <div className="grid gap-3 md:grid-cols-4">
+            <div className="grid grid-cols-2 gap-2.5 md:grid-cols-4">
                 {[
                     ['Replicas', summaryData?.replica_count ?? 'unavailable'], ['Dynamics artifacts', summaryData?.artifact_count ?? 'unavailable'],
                     ['Dynamics', summaryData?.dynamics_state ?? summaryData?.status ?? 'unavailable'], ['Analysis', summaryData?.analysis_state ?? (analysis.isError ? 'unavailable' : analysisData?.status ?? 'loading')],
-                ].map(([label, value]) => <div key={label} className="rounded-xl border border-slate-800 bg-slate-900/70 p-4"><div className="text-xs uppercase text-slate-500">{label}</div><div className="mt-1 text-xl font-semibold text-white">{value}</div></div>)}
+                ].map(([label, value]) => <div key={label} className="rounded-xl border border-slate-800 bg-slate-900/70 px-3.5 py-2.5"><div className="text-[11px] uppercase tracking-wide text-slate-500">{label}</div><div className="mt-0.5 text-lg font-semibold text-white">{value}</div></div>)}
             </div>
             {analysisData && analysisData.status !== 'completed' && <div className="flex items-center justify-between rounded-xl border border-amber-500/20 bg-amber-500/5 p-4"><div><div className="font-medium text-amber-100">Analysis requires attention</div><div className="mt-1 text-xs text-amber-200/70">{analysisData.retry.active ? 'A CPU-only analysis attempt is active.' : 'Retry schedules CPU analysis attempts only. Completed dynamics artifacts remain immutable.'}</div></div>{analysisData.retry.eligible && <button type="button" disabled={retry.isPending} onClick={() => retry.mutate()} className="rounded-lg border border-cyan-400/40 bg-cyan-500/10 px-4 py-2 text-sm font-medium text-cyan-100 disabled:cursor-not-allowed disabled:opacity-50">{retry.isPending ? 'Scheduling…' : 'Retry analysis'}</button>}</div>}
             {summaryData?.analysis_error && <p role="alert" className="text-amber-200">Optional analysis: {summaryData.analysis_error.message}</p>}
@@ -326,7 +325,7 @@ export default function MDResultsPane({ jobId, returnTo }: { jobId: string; retu
                 </div>
                 <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-4">
                     <div className="mb-3 flex items-center justify-between"><h2 className="font-semibold text-white">{molecularDynamics ? 'Selected trajectory frame' : 'Replica final structure'}</h2>{viewerReplicas.length > 1 && <select aria-label="Trajectory or structure lane" value={activeReplica ?? ''} onChange={(event) => { setPlaybackState('paused'); setSelection(null); setSelectedReplica(Number(event.target.value)); }} className="rounded border border-slate-700 bg-slate-950 px-2 py-1 text-sm">{viewerReplicas.map(replica => <option key={replica} value={replica}>{laneLabel(replica)}</option>)}</select>}</div>
-                    {(finalStructure || molecularDynamics) ? <MolstarViewer structureUrl={finalStructure?.content_url ?? ''} format={finalStructure ? (finalStructure.format === 'cif' || finalStructure.format === 'mmcif' ? 'cif' : 'pdb') : 'pdb'} height={390} label={molecularDynamics && selectedFrame ? `${laneLabel(activeReplica)} · source frame ${selectedFrame.source_frame} · ${selectedFrame.time_ps} ps · step ${selectedFrame.step}` : finalStructure ? `MD replica ${finalStructure.replica} final structure` : 'MD GRO+XTC trajectory'} showMetricWorkbench={false} molecularDynamics={molecularDynamics} artifactJobId={jobId} /> : <div className="py-20 text-center text-slate-400">No checksum-bound PDB/mmCIF final structure or GRO+XTC trajectory is available.</div>}
+                    {(finalStructure || molecularDynamics) ? <MolstarViewer structureUrl={finalStructure?.content_url ?? ''} format={finalStructure ? (finalStructure.format === 'cif' || finalStructure.format === 'mmcif' ? 'cif' : 'pdb') : 'pdb'} height={460} label={molecularDynamics && selectedFrame ? `${laneLabel(activeReplica)} · source frame ${selectedFrame.source_frame} · ${selectedFrame.time_ps} ps · step ${selectedFrame.step}` : finalStructure ? `MD replica ${finalStructure.replica} final structure` : 'MD GRO+XTC trajectory'} showMetricWorkbench={false} molecularDynamics={molecularDynamics} artifactJobId={jobId} /> : <div className="py-20 text-center text-slate-400">No checksum-bound PDB/mmCIF final structure or GRO+XTC trajectory is available.</div>}
                     {summaryData?.trajectory_playback.supported && !trajectoryRequested && <button type="button" data-bms-md-activate-trajectory onClick={() => setTrajectoryJobId(jobId)} className="mt-3 rounded border border-cyan-400/50 px-3 py-2 text-cyan-100">Load trajectory playback</button>}
                     {summaryData?.trajectory_playback.supported && playbackFrames.length > 0 && selectedFrame && <div className="mt-3 rounded-lg border border-cyan-500/20 bg-cyan-500/5 px-3 py-3 text-xs text-cyan-100">
                         <div className="mb-2 flex flex-wrap gap-2" aria-label="Governed trajectory playback controls">
@@ -376,6 +375,75 @@ export default function MDResultsPane({ jobId, returnTo }: { jobId: string; retu
                     <div className="space-y-2">{summaryData?.replicas.map((replica) => <div key={replica.replica} className="rounded-lg border border-slate-800 bg-slate-950/60 p-3 text-sm"><div className="flex justify-between"><span className="font-medium text-white">{laneLabel(replica.replica)}</span><span className="text-slate-300">{replica.status}</span></div><div className="mt-1 text-xs text-slate-400">{replica.engine.name ?? 'unknown engine'} {replica.engine.version ?? ''} · {replica.engine.platform ?? 'unknown platform'}</div><div className="mt-1 text-xs text-slate-500">{Object.entries(replica.performance).length ? Object.entries(replica.performance).map(([key, value]) => `${key}: ${value}`).join(' · ') : 'No bounded engine performance metrics reported'}</div></div>)}</div>
                 </div>
             </div>
+            <details className="rounded-xl border border-slate-700 bg-slate-900/60 p-3"><summary className="cursor-pointer text-sm font-medium">Native artifacts and analysis evidence</summary>
+                <div className="mt-2 space-y-2">
+                {(artifacts.isError ? [] : artifacts.data?.data.artifacts ?? []).map(item => <a key={item.id} href={item.content_url} className="block text-xs text-cyan-300 underline">{item.name} · {item.id}</a>)}
+                {analysisData?.convergence_diagnostics && (
+                    <div className="mt-3 rounded-lg border border-slate-700/80 bg-slate-950/60 p-3" data-bms-md-convergence="true">
+                        <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+                            <div className="text-xs font-semibold text-slate-200">Convergence diagnostics (Stats Toolkit)</div>
+                            <div className="flex flex-wrap items-center gap-2 text-xs">
+                                {analysisData.convergence_diagnostics.stale && <span className="rounded border border-amber-400/50 bg-amber-500/10 px-1.5 py-0.5 text-amber-200">stale</span>}
+                                {analysisData.convergence_diagnostics.stats_run?.run_id && (
+                                    <a
+                                        href={`${mountedApplicationBase()}stats?run_id=${encodeURIComponent(analysisData.convergence_diagnostics.stats_run.run_id)}`}
+                                        className="rounded border border-cyan-400/40 bg-cyan-500/10 px-2 py-0.5 text-cyan-200 hover:bg-cyan-500/20"
+                                    >
+                                        Open in Stats
+                                    </a>
+                                )}
+                                <button
+                                    type="button"
+                                    disabled={recomputeConvergence.isPending}
+                                    onClick={() => recomputeConvergence.mutate()}
+                                    className="rounded border border-slate-600 bg-slate-900 px-2 py-0.5 text-slate-200 hover:border-cyan-400/50 disabled:opacity-50"
+                                >
+                                    {recomputeConvergence.isPending ? 'Recomputing…' : 'Recompute'}
+                                </button>
+                            </div>
+                        </div>
+                        {analysisData.convergence_diagnostics.status === 'unavailable' ? (
+                            <p className="text-xs text-amber-200" data-bms-stats-unavailable="true">
+                                {analysisData.convergence_diagnostics.reason === 'insufficient_frames'
+                                    ? `Convergence needs at least ${analysisData.convergence_diagnostics.minimum_frames} frames in one replica.`
+                                    : 'Stats Toolkit convergence diagnostics unavailable.'}
+                            </p>
+                        ) : analysisData.convergence_diagnostics.replicas.length > 0 ? (
+                            <table className="w-full text-left text-xs text-slate-200">
+                                <thead>
+                                    <tr className="border-b border-slate-700 text-slate-400">
+                                        <th className="py-1 pr-2">Replica</th>
+                                        <th className="py-1 pr-2">Block SEM (Å)</th>
+                                        <th className="py-1 pr-2">Naive SEM (Å)</th>
+                                        <th className="py-1 pr-2">ESS</th>
+                                        <th className="py-1 pr-2">τ_int</th>
+                                        <th className="py-1 pr-2">Equilibration</th>
+                                        <th className="py-1 pr-2">Geweke z (p)</th>
+                                        <th className="py-1">Converged</th>
+                                    </tr>
+                                </thead>
+                                <tbody>
+                                    {analysisData.convergence_diagnostics.replicas.map((row, idx) => (
+                                        <tr key={row.replica ?? idx} className="border-b border-slate-800/80">
+                                            <td className="py-1 pr-2">{row.replica ?? idx}</td>
+                                            <td className="py-1 pr-2">{typeof row.block_sem === 'number' ? row.block_sem.toFixed(4) : 'n/a'}</td>
+                                            <td className="py-1 pr-2">{typeof row.naive_sem === 'number' ? row.naive_sem.toFixed(4) : 'n/a'}</td>
+                                            <td className="py-1 pr-2">{typeof row.effective_sample_size === 'number' ? row.effective_sample_size.toFixed(1) : 'n/a'}</td>
+                                            <td className="py-1 pr-2">{typeof row.tau_int === 'number' ? row.tau_int.toFixed(2) : 'n/a'}</td>
+                                            <td className="py-1 pr-2">{row.changepoint_time_ps != null ? `${Number(row.changepoint_time_ps).toFixed(1)} ps` : (row.equilibrated_after_index != null ? `idx ${row.equilibrated_after_index}` : 'n/a')}</td>
+                                            <td className="py-1 pr-2">{typeof row.geweke_z === 'number' ? `${row.geweke_z.toFixed(2)} (${typeof row.geweke_p_value === 'number' ? row.geweke_p_value.toFixed(3) : 'n/a'})` : 'n/a'}</td>
+                                            <td className="py-1">{row.converged == null ? 'n/a' : (row.converged ? 'yes' : 'no')}</td>
+                                        </tr>
+                                    ))}
+                                </tbody>
+                            </table>
+                        ) : (
+                            <p className="text-xs text-slate-400">No convergence diagnostics published.</p>
+                        )}
+                    </div>
+                )}
+                </div>
+            </details>
         </section>
     );
 }

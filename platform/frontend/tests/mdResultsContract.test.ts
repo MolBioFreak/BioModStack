@@ -11,7 +11,7 @@ import { viewerOk } from '../src/structureViewer/contracts/viewerResults.js';
 test('MD results route before Design-centric fetching and charts', () => {
     const source = readFileSync(path.resolve(process.cwd(), 'src/components/ResultsViewer.tsx'), 'utf8');
     assert.match(source, /activeJob\.model_id === 'molecular_dynamics' \? \(/);
-    assert.match(source, /activeJob\.model_id !== 'molecular_dynamics'/);
+    assert.match(source, /activeJob\.model_id === 'molecular_dynamics'[\s\S]*?'molecular_dynamics'[\s\S]*?usesGenericDesignWorkbench/);
     assert.match(source, /<MDResultsPane key=\{activeJob\.id\} jobId=\{activeJob\.id\}/);
 });
 

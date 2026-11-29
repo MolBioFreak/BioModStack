@@ -38,8 +38,6 @@ export const MODE_DISPLAY_NAMES: Record<string, string> = {
     // DNA Polymerase
     'dna_polymerase': 'DNA Polymerase Design',
 
-    // Oligo Designer
-    'oligo_design': 'Oligo Designer',
     'protein_local_redesign': 'Protein Local Redesign',
     'local_redesign': 'Protein Local Redesign',
     'methylation_analysis': 'Nanopore Methylation',
@@ -55,8 +53,6 @@ export const MODEL_DISPLAY_NAMES: Record<string, string> = {
     'fampnn': 'FAMPNN',
     'proteinmpnn': 'ProteinMPNN',
     'rfantibody': 'RFantibody',
-    'rfdiffusion': 'RFdiffusion',
-    'rfd3': 'RFdiffusion3',
     'boltzgen': 'BoltzGen',
     'antiberty': 'AntiBERTy',
     'thermompnn': 'ThermoMPNN',
@@ -66,9 +62,6 @@ export const MODEL_DISPLAY_NAMES: Record<string, string> = {
     'template_antibody_denovo': 'De Novo Nanobody Toolkit',
 
     'antibody_child': 'Antibody Validation',
-    'rfdpoly': 'RFDpoly',
-    'nampnn': 'NA-MPNN',
-    'oligo_design': 'Oligo Designer',
     'protein_local_redesign': 'Protein Local Redesign',
     'nanopore': 'Nanopore Sequencing',
     'ppiflow': 'PPIFlow',
@@ -84,7 +77,6 @@ export const MODEL_DISPLAY_NAMES: Record<string, string> = {
 export const STAGE_DISPLAY_NAMES: Record<string, string> = {
     'runppiflowgeneration': 'PPIFlow Generation',
     'runboltzgen': 'BoltzGen',
-    'runrfd3': 'RFdiffusion3',
     'rfantibody': 'RFantibody',
     'post_rfantibody': 'RFantibody Review',
     'boltzgen': 'BoltzGen',
@@ -107,12 +99,8 @@ export const STAGE_DISPLAY_NAMES: Record<string, string> = {
     'antiberty': 'AntiBERTy',
     'thermompnn': 'ThermoMPNN',
     'iggm': 'IgGM',
-    'rfdiffusion': 'RFdiffusion',
     'protein_local_redesign': 'Protein Local Redesign',
     'msa': 'MSA Generation',
-    'rfdpoly': 'RFDpoly',
-    'nampnn': 'NA-MPNN',
-    'pyrosetta_rebuild': 'PyRosetta Rebuild',
     'doradobasecall': 'Dorado Basecall',
     'doradoalign': 'Dorado Align',
     'modkitpileup': 'modkit Pileup',
@@ -123,7 +111,6 @@ export const STAGE_DISPLAY_NAMES: Record<string, string> = {
     'fastqalign': 'FASTQ Align',
     'runclonevalidation': 'wf-clone-validation',
     'af2': 'AlphaFold2',
-    'rfd3': 'RFdiffusion3',
     'rf3': 'RoseTTAFold3',
     'esmfold2': 'ESMFold2',
     'ppiflow_backbone': 'PPIFlow Backbone',

@@ -963,9 +963,9 @@ async def pause_md_production(session: AsyncSession, job: Job, *, operation_id: 
             raise RemoteExecutionError('MD pause remains unresolved: ' + str(observed.get('state')))
         await asyncio.sleep(0.1)
     if runtime is not None:
-        from services.nextflow import _project_local_components
+        from services.nextflow import project_local_components
         runtime.publish_projection()
-        await _project_local_components(job, session, local_path)
+        await project_local_components(job, session, local_path)
     else:
         status = await remote_status(session, job, include_activity=False)
         if status.state != 'paused' or not status.quiescent:
@@ -2878,18 +2878,22 @@ async def request_remote_result_pull(session, job, background_tasks, *, automati
 
 
 async def _prove_pull_endpoint(session, job, *, diagnostics=False):
-    from .vast import get_owned_instance
+    from .providers import get_provider
     from .targets import RUNNING_PROVIDER_STATES
 
     target = await session.get(ExecutionTarget, str(job.execution_target_id), populate_existing=True)
-    if target is None or target.provider != "vast":
+    if target is None:
         raise RemoteExecutionError("Result source target is unavailable")
+    try:
+        provider = get_provider(str(target.provider))
+    except ValueError as exc:
+        raise RemoteExecutionError("Result source target is unavailable") from exc
     identity = _pull_identity(job)
     receipt_snapshot = dict((job.provenance or {}).get("remote_execution_receipt") or {})
     lifecycle = (job.status, job.queue_status, job.remote_state)
     endpoint = (target.host, target.port, target.username, target.provider_instance_id)
     await session.commit()
-    instance = await get_owned_instance(str(target.provider_instance_id))
+    instance = await provider.get_owned_instance(str(target.provider_instance_id))
     await session.refresh(job)
     await session.refresh(target)
     valid_lifecycle = (job.status in {"failed", "cancelled"} if diagnostics else
@@ -3503,21 +3507,6 @@ async def _finalize_pulled_results(session, job, status, manifest, incoming):
             )
         await session.flush()
         if job.model_id == "nanopore" and ngs_completion_path not in {"shared_native_import", "pooled_review"}:
-            job.completed_at = job.completed_at or datetime.utcnow()
-        elif job.model_id == "msa_batch":
-            msa_manifest = local_output / "msa_manifest.json"
-            if msa_manifest.is_symlink() or not msa_manifest.is_file():
-                raise RemoteExecutionError("Remote MSA batch returned no msa_manifest.json")
-            from services.nextflow import apply_msa_manifest_to_child_jobs
-
-            await apply_msa_manifest_to_child_jobs(
-                session,
-                str(job.id),
-                str(msa_manifest),
-            )
-            job.status = JobStatus.COMPLETED.value
-            job.queue_status = "completed"
-            job.msa_manifest_path = str(msa_manifest)
             job.completed_at = job.completed_at or datetime.utcnow()
         elif job.awaiting_input:
             job.status = JobStatus.AWAITING_INPUT.value

@@ -1,8 +1,8 @@
 import { useEffect, useState } from 'react';
-import type { NativeResults, NativeScalarQuery } from '../lib/scientificAnalytics';
-import { useQueries } from '@tanstack/react-query';
-import { fetchJobDesignMetrics, type Design } from '../lib/api';
-import type { ScientificPoint } from '../lib/scientificAnalytics';
+import type { NativeResults, NativeScalarQuery, ScientificCohort, ScientificPoint } from '../lib/scientificAnalytics';
+import { useMutation, useQueries, useQuery, useQueryClient } from '@tanstack/react-query';
+import { fetchAnalysisRunById, fetchJobDesignMetrics, requestSelectionMetricSummary, type Design, type PersistedAnalysisRun } from '../lib/api';
+import { StatsPanelControls, type SummaryRecomputeOptions } from './StatsPanelControls';
 const asRecord = (value: unknown): Record<string, unknown> | null => value != null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : null;
 const nativeSummaryKeys: Record<string, string> = { plddt_mean: 'Mean pLDDT (fraction)', plddt: 'Mean pLDDT (0–100)', complex_plddt: 'Complex pLDDT (fraction)', complex_iplddt: 'Interface pLDDT (fraction)', ptm: 'pTM', iptm: 'iPTM', structure_confidence: 'Provider structure confidence', ranking_score: 'Producer ranking score', confidence_score: 'Producer confidence score', gpde: 'gPDE (Å)', complex_pde: 'Complex PDE (Å)', complex_ipde: 'Interface PDE (Å)', ligand_iptm: 'Ligand iPTM', protein_iptm: 'Protein iPTM'  };
 type ScalarDisplay = { key: string; label: string; display: string; title: string; raw?: number; unit?: string };
@@ -67,8 +67,43 @@ export function NativeScalarControls({query, result, onChange, jobLabel}: {
         if ((min !== null && !Number.isFinite(min)) || (max !== null && !Number.isFinite(max))) return;
         onChange({...activeQuery, minimum: min, maximum: max});
     };
+    const queryClient = useQueryClient();
+    const [localSummaryRun, setLocalSummaryRun] = useState<PersistedAnalysisRun | null>(null);
+    useEffect(() => {
+        setLocalSummaryRun(null);
+    }, [result?.selection_signature]);
+    const activeSummaryRunId = localSummaryRun?.run_id ?? result?.summary_run?.run_id ?? null;
+    const activeStatsRunId = (localSummaryRun?.stats_run?.run_id as string | undefined) ?? (result?.summary_run?.stats_run?.run_id as string | undefined) ?? null;
+    const activeSummaryStatus = localSummaryRun?.status ?? result?.summary_run?.status ?? (result?.ids?.length ? 'not_computed' : null);
+    const activeSummaryReason = localSummaryRun?.reason ?? null;
+    const storedSelectionRunQuery = useQuery({
+        queryKey: ['selection-summary-run', activeSummaryRunId],
+        queryFn: () => fetchAnalysisRunById<{ scientific_cohorts?: ScientificCohort[] }>(activeSummaryRunId!).then(r => r.data),
+        enabled: Boolean(activeSummaryRunId && activeSummaryStatus === 'completed' && !localSummaryRun?.result),
+        staleTime: 60_000,
+        retry: false,
+    });
+    const computeSelectionSummary = useMutation({
+        mutationFn: (opts: SummaryRecomputeOptions) =>
+            requestSelectionMetricSummary({
+                design_ids: result?.ids ?? [],
+                selection_signature: result?.selection_signature,
+                histogram_bins: opts.histogram_bins,
+                shared_bins: opts.shared_bins,
+                force_refresh: activeSummaryStatus !== 'not_computed',
+            }).then(r => r.data),
+        onSuccess: (updated) => {
+            setLocalSummaryRun(updated);
+            if (updated.run_id) {
+                queryClient.setQueryData(['selection-summary-run', updated.run_id], updated);
+            }
+        },
+    });
+    const resolvedCohorts = ((localSummaryRun?.result as { scientific_cohorts?: ScientificCohort[] } | null | undefined)?.scientific_cohorts)
+        ?? storedSelectionRunQuery.data?.result?.scientific_cohorts;
+    const storedCohort = resolvedCohorts?.find(c => c.cohort_key === cohortKey);
     const style = 'min-w-0 max-w-full rounded border border-[var(--border-color)] bg-[var(--bg-primary)] text-[var(--text-primary)] px-2 py-1 text-sm';
-    const summary = result?.summaries[cohortKey]?.[metricKey];
+    const summary = storedCohort?.metrics?.[metricKey] ?? result?.summaries?.[cohortKey]?.[metricKey];
     const displayValue = (value: number) => (value * scale).toFixed(metricKey.includes('plddt') ? 2 : 4);
     const displayUnit = metricKey.includes('plddt') ? '0–100' : descriptor?.unit;
     return <div className="space-y-2 text-xs">
@@ -92,6 +127,19 @@ export function NativeScalarControls({query, result, onChange, jobLabel}: {
             </>}
         </div>
         {descriptor && <p>{(nativeSummaryKeys[metricKey] ?? metricKey).replace('(fraction)', '(0–100)')}. Leave a bound blank for no limit; missing values sort last.</p>}
+        {descriptor && Boolean(result?.ids?.length) && (
+            <div className="flex flex-wrap items-center gap-2">
+                <span>Selection summary:</span>
+                <StatsPanelControls
+                    kind="summary"
+                    statsRunId={activeStatsRunId}
+                    status={activeSummaryStatus}
+                    reason={activeSummaryReason}
+                    onRecompute={(opts) => computeSelectionSummary.mutate(opts)}
+                    isRecomputing={computeSelectionSummary.isPending}
+                />
+            </div>
+        )}
         {summary && <p>{summary.observed_count} measured · {summary.unavailable_count + summary.invalid_count} missing. {summary.statistics && <span title={`Raw mean ${summary.statistics.avg} ${summary.descriptor.unit}; min ${summary.statistics.min}; max ${summary.statistics.max}`}>Mean {displayValue(summary.statistics.avg)}; range {displayValue(summary.statistics.min)}–{displayValue(summary.statistics.max)} ({displayUnit}).</span>}</p>}
         {result && !result.count_exact && <p role="status">Partial scalar read: {result.unread_ids.length} unread. Counts and ordering are not global; retry or export the known evidence.</p>}
         <p>{result?.matching_count ?? '…'} matching of {result?.population_count ?? '…'} results.</p>

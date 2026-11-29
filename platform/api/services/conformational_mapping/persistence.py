@@ -485,6 +485,52 @@ async def persist_derived_record(
     await _replace_record(session, request_id, record_type, record_key, payload)
 
 
+async def supersede_cm_analysis_bundle(
+    session: AsyncSession,
+    request_id: str,
+    *,
+    analysis: Mapping[str, Any],
+    support: Mapping[str, Any],
+    missingness: Mapping[str, Any],
+) -> None:
+    """Replace persisted analysis/support/missingness records after an explicit controller Stats Toolkit recompute."""
+    validate_schema("cm_analysis_v1", analysis)
+    await session.execute(
+        delete(ConformationalMappingRecord).where(
+            ConformationalMappingRecord.request_id == request_id,
+            ConformationalMappingRecord.record_type.in_(("analysis", "support", "missingness")),
+        )
+    )
+    await session.flush()
+    for record_type, payload in (
+        ("analysis", analysis),
+        ("support", support),
+        ("missingness", missingness),
+    ):
+        record_key = str(payload.get("analysis_id") or "0")
+        digest = canonical_sha256(payload)
+        artifact_ref = await publish_json_payload(
+            session,
+            owner_kind="conformational_mapping_record",
+            owner_id=f"{request_id}:{record_type}:{record_key}:{digest[:16]}",
+            role="payload",
+            schema_id=f"bms.cm.{record_type}.v1",
+            payload=payload,
+            source_sha256=digest,
+        )
+        session.add(
+            ConformationalMappingRecord(
+                id=str(uuid.uuid4()),
+                request_id=request_id,
+                record_type=record_type,
+                record_key=record_key,
+                content_sha256=digest,
+                payload_json=artifact_ref,
+            )
+        )
+    await session.flush()
+
+
 def _cm_landscape_artifact_rows(
     request_id: str, landscape: Mapping[str, Any]
 ) -> list[dict[str, Any]]:

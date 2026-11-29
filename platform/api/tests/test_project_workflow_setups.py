@@ -26,9 +26,8 @@ from experiment_models import (
     ExperimentWorkflowSetupContext,
 )
 from experiment_services import RevisionConflict, ValidationFailure, create_project
-from routers.project_manager import router as project_manager_router
+from routers._projects_domain_ops import router as project_manager_router
 from services.global_experiments import workflow_setups
-from services.global_experiments.read_models import build_project_manager_read_model
 from services import protein_project_capabilities
 from services.protein_project_capabilities import protein_capability_inventory
 from template_registry import TemplateRegistry
@@ -43,12 +42,12 @@ def test_migration_v21_persists_and_attests_workflow_setup_contexts(tmp_path: Pa
     experiment_migrations.run_all(db_path)
     connection = sqlite3.connect(db_path)
     try:
-        assert experiment_migrations.LATEST_MIGRATION_VERSION == 24
+        assert experiment_migrations.LATEST_MIGRATION_VERSION >= 24
         assert connection.execute(
             "SELECT name FROM sqlite_master WHERE type='table' AND name='workflow_setup_contexts'"
         ).fetchone() == ("workflow_setup_contexts",)
         assert connection.execute(
-            "SELECT version, name FROM experiment_schema_migrations ORDER BY version DESC LIMIT 1"
+            "SELECT version, name FROM experiment_schema_migrations WHERE version = 24"
         ).fetchone() == (24, "editable_submitted_workflow_setups")
         assert experiment_migrations.attest_schema(connection)["ok"] is True
     finally:
@@ -95,18 +94,13 @@ def test_setup_context_persistence_authority_is_registered() -> None:
     } <= set(model.__table__.columns.keys())
 
 
-def _de_novo_capabilities() -> tuple[dict, dict, Path]:
-    rfd3_mode = next(
+def _de_novo_capabilities() -> tuple[dict, Path]:
+    native_mode = next(
         record
         for record in protein_project_capabilities._CAPABILITIES
-        if record["capability_id"] == "protein.de_novo.rfd3"
+        if record["capability_id"] == "protein.de_novo.laproteina"
     )
-    local_redesign = next(
-        record
-        for record in protein_project_capabilities._CAPABILITIES
-        if record["capability_id"] == "protein.de_novo.local_redesign"
-    )
-    return rfd3_mode, local_redesign, Path(__file__).resolve().parents[1] / "config" / "templates"
+    return native_mode, Path(__file__).resolve().parents[1] / "config" / "templates"
 
 
 async def _project_capability_api() -> dict:
@@ -123,18 +117,18 @@ async def _project_capability_api() -> dict:
 def _configure_legacy_protein_cad_catalog(
     monkeypatch, tmp_path: Path, *, enabled: bool = True, experimental: bool = False
 ) -> None:
-    _, _, templates_dir = _de_novo_capabilities()
+    _, templates_dir = _de_novo_capabilities()
     promoted_templates_dir = tmp_path / "templates"
     shutil.copytree(templates_dir, promoted_templates_dir)
     promoted_yaml = promoted_templates_dir / "protein_cad_experimental.yaml"
-    source_metadata = yaml.safe_load(
-        (templates_dir / "protein_cad_experimental.yaml").read_text()
-    )
-    promoted_metadata = yaml.safe_load(promoted_yaml.read_text())
-    promoted_metadata["enabled"] = enabled
-    promoted_metadata["experimental"] = experimental
-    assert promoted_metadata == {
-        **source_metadata,
+    promoted_metadata = {
+        "id": "protein_cad_experimental",
+        "name": "Protein CAD Experimental",
+        "description": "Legacy CAD template fixture",
+        "category": "experimental",
+        "difficulty": "advanced",
+        "model_id": "protein_modification_experimental",
+        "mode": "de_novo_design",
         "enabled": enabled,
         "experimental": experimental,
     }
@@ -150,15 +144,16 @@ def _configure_legacy_protein_cad_catalog(
 async def test_native_project_picker_is_independent_of_legacy_cad_publication(
     monkeypatch, tmp_path: Path
 ) -> None:
-    rfd3_mode, local_redesign, templates_dir = _de_novo_capabilities()
-    assert rfd3_mode["exposure_state"] == "accepted"
-    assert rfd3_mode["availability"]["state"] == "operational"
-    assert rfd3_mode["workflow_adapter_id"].startswith("bms.core-job.")
-    assert rfd3_mode["allowed_model_modes"]
-    assert rfd3_mode["project_setup_destination"] == "/submit?template=protein_modification_experimental"
-    assert local_redesign["exposure_state"] == "integrated_component"
-    assert local_redesign["availability"]["state"] == "operational_as_child"
-    assert local_redesign["launch_mode"] == "scheduler_owned_child"
+    native_mode, templates_dir = _de_novo_capabilities()
+    assert native_mode["exposure_state"] == "accepted"
+    assert native_mode["availability"]["state"] == "operational"
+    assert native_mode["workflow_adapter_id"].startswith("bms.core-job.")
+    assert native_mode["allowed_model_modes"]
+    assert native_mode["project_setup_destination"] == "/submit?template=protein_modification_experimental"
+    assert all(
+        record["capability_id"] != "protein.de_novo.local_redesign"
+        for record in protein_project_capabilities._CAPABILITIES
+    )
     baseline_registry = TemplateRegistry(templates_dir)
     monkeypatch.setattr(
         protein_project_capabilities, "get_template_registry", lambda: baseline_registry
@@ -168,7 +163,7 @@ async def test_native_project_picker_is_independent_of_legacy_cad_publication(
         item["capability_id"]
         for item in existing_inventory["capabilities"]
     }
-    assert "protein.de_novo.rfd3" in existing_ids
+    assert "protein.de_novo.laproteina" in existing_ids
     assert "protein.de_novo.local_redesign" not in existing_ids
     _configure_legacy_protein_cad_catalog(monkeypatch, tmp_path)
 
@@ -177,9 +172,8 @@ async def test_native_project_picker_is_independent_of_legacy_cad_publication(
     assert inventory["schema"] == "bms.protein-project-workflow-picker.v1"
     ready_ids = {item["capability_id"] for item in inventory["capabilities"]}
     assert ready_ids == existing_ids
-    assert protein_project_capabilities.protein_capability_record(
-        "protein.de_novo.local_redesign"
-    )["project_setup_state"] != "ready"
+    with pytest.raises(protein_project_capabilities.ProteinProjectCapabilityError):
+        protein_project_capabilities.protein_capability_record("protein.de_novo.local_redesign")
     for item in inventory["capabilities"]:
         assert set(item) == {
             "capability_id", "label", "state", "adapter_id", "native_owner_id",
@@ -282,7 +276,7 @@ def test_project_picker_rejects_disabled_canonical_workflow_publication(
     monkeypatch, tmp_path: Path
 ) -> None:
     capability = _ready_esmfold2_capability()
-    _, _, templates_dir = _de_novo_capabilities()
+    _, templates_dir = _de_novo_capabilities()
     disabled_templates_dir = tmp_path / "templates"
     shutil.copytree(templates_dir, disabled_templates_dir)
     structure_yaml = disabled_templates_dir / "structure_prediction.yaml"
@@ -634,7 +628,7 @@ async def test_resume_is_hydrated_but_create_stays_navigation_bounded(setup_stor
 
 
 @pytest.mark.asyncio
-async def test_task_first_read_model_projects_setup_relationship_and_actions(setup_store) -> None:
+async def test_setup_context_projects_relationship_and_reopen_route(setup_store) -> None:
     async with setup_store() as session:
         project = await _project(session)
         setup = await workflow_setups.create_workflow_setup(
@@ -644,30 +638,17 @@ async def test_task_first_read_model_projects_setup_relationship_and_actions(set
             capability_id="protein.structure_prediction.boltz2",
             idempotency_key="primary-task-read-0001",
         )
-        read_model = await build_project_manager_read_model(session, project_id=project.id)
-        task = next(item for item in read_model["tasks"] if item["setup_context_id"] == setup["setup_context_id"])
+        resumed = await workflow_setups.get_workflow_setup(
+            session, project_id=project.id, setup_context_id=setup["setup_context_id"],
+        )
         setup_row = await session.get(ExperimentWorkflowSetupContext, setup["setup_context_id"])
         assert setup_row is not None
-        assert task == {
-            "setup_context_id": setup["setup_context_id"],
-            "global_experiment_id": setup["global_experiment_id"],
-            "experiment_name": "Familiar experiment",
-            "workflow_id": setup_row.workflow_id,
-            "workflow_name": "Familiar experiment — Boltz-2 structure prediction",
-            "relationship_kind": "primary",
-            "workflow_label": "Boltz-2 structure prediction",
-            "setup_state": "open",
-            "validation_state": "incomplete",
-            "latest_run_state": None,
-            "result_count": 0,
-            "reopen_route": (
-                f"/submit?template=structure_prediction&pred_method=boltz"
-                f"&setup_context_id={setup['setup_context_id'].replace(':', '%3A')}"
-                f"&project_id={project.id}"
-            ),
-            "allowed_actions": ["resume", "edit", "delete"],
-        }
-        assert "tree" in read_model and "map" in read_model and "selection" in read_model
+        assert resumed["setup_context_id"] == setup["setup_context_id"]
+        assert resumed["global_experiment_id"] == setup["global_experiment_id"]
+        assert resumed["relationship_kind"] == "primary"
+        assert resumed["state"] == "open"
+        assert resumed["validation_state"] == "incomplete"
+        assert resumed["setup_destination"] == "/submit?template=structure_prediction&pred_method=boltz"
 
 
 @pytest.mark.asyncio

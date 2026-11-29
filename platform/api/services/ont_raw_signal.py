@@ -155,7 +155,7 @@ def raw_signal_runtime_identity() -> dict[str, Any]:
         or policy.get("schema") != "bms.ont-raw-signal-runtime-policy.v1"
         or policy.get("network") != "none"
         or not isinstance(tools, dict)
-        or tools != {"blue_crab": "0.5.0", "slow5tools": "1.4.0", "pyslow5": "1.4.0"}
+        or tools != {"blue_crab": "0.6.0", "slow5tools": "1.5.0", "pyslow5": "1.5.0"}
     ):
         raise RuntimeError("raw-signal runtime policy manifest is invalid")
     image, digest = local_image_identity(
@@ -1359,7 +1359,7 @@ async def _validate_external_registration_context(
     context: dict[str, Any] = {
         "experiment_group": experiment_group,
         "state_revision_id": domain.current_state_revision_id,
-        "binding_revision_id": domain.current_binding_revision_id,
+        "binding_revision_id": domain.binding_receipt_id,
         "head_generation": domain.head_generation,
         "sample_revision_id": None,
     }

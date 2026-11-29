@@ -61,7 +61,8 @@ def _setting_values(params):
         if detection.get('sensing', 'pressure') != 'capacitive':
             from .protocol_models import PRESSURE_LIMITS
             keys.extend(k for k in PRESSURE_LIMITS if k != 'hybrid_interval_ms' or detection.get('sensing') == 'hybrid')
-            values.update({k: v for k, v in (detection.get('pressure_overrides') or {}).items() if k in PRESSURE_LIMITS})
+            pressure = detection.get('pressure_settings') or detection.get('pressure_overrides') or {}
+            values.update({k: v for k, v in pressure.items() if k in PRESSURE_LIMITS})
     return values, keys
 
 

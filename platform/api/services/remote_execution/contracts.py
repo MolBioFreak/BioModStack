@@ -8,9 +8,10 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_serializer, field_validator, model_validator, model_serializer
 from schemas import JobCreate
-from services.shape_requests import SubmittedShapeRequest
 
 SHA256_PATTERN = r"^[0-9a-f]{64}$"
+ProviderName = Literal["vast", "colab"]
+REGISTERED_PROVIDERS: tuple[str, ...] = ("vast", "colab")
 
 
 def _clean_relative_posix_path(value: str, *, field: str) -> str:
@@ -51,7 +52,7 @@ class SSHEndpoint(StrictModel):
 
 
 class DiscoveredExecutionTarget(StrictModel):
-    provider: Literal["vast"]
+    provider: ProviderName
     provider_instance_id: str = Field(min_length=1, max_length=128)
     ssh_endpoints: list[SSHEndpoint] = Field(default_factory=list, max_length=2)
     name: str | None = Field(default=None, max_length=255)
@@ -65,6 +66,9 @@ class DiscoveredExecutionTarget(StrictModel):
     hourly_rate_usd: float | None = Field(default=None, ge=0)
     started_at: datetime | None = None
     verified: bool | None = None
+    accelerator: str | None = Field(default=None, max_length=64)
+    machine_shape: str | None = Field(default=None, max_length=64)
+    notebook_url: str | None = Field(default=None, max_length=512)
     raw: dict[str, Any] = Field(default_factory=dict)
 
 
@@ -155,14 +159,9 @@ class MolecularDynamicsProvisionWorkflow(StrictModel):
     request: MdLaunchPreviewRequest
 
 
-class ShapeProvisionWorkflow(StrictModel):
-    workflow_type: Literal["shape_blueprint"]
-    request: SubmittedShapeRequest
-
-
 class WorkflowProvisionSelection(StrictModel):
     kind: Literal["workflow"]
-    workflow_request: JobCreate | ConformationalMappingProvisionWorkflow | MolecularDynamicsProvisionWorkflow | ShapeProvisionWorkflow
+    workflow_request: JobCreate | ConformationalMappingProvisionWorkflow | MolecularDynamicsProvisionWorkflow
 
     @field_validator("workflow_request", mode="before")
     @classmethod
@@ -171,7 +170,6 @@ class WorkflowProvisionSelection(StrictModel):
             native_type = {
                 "conformational_mapping": ConformationalMappingProvisionWorkflow,
                 "molecular_dynamics": MolecularDynamicsProvisionWorkflow,
-                "shape_blueprint": ShapeProvisionWorkflow,
             }.get(value["workflow_type"])
             if native_type is None:
                 raise ValueError("Unsupported native workflow type")
@@ -332,7 +330,7 @@ class ExecutionTargetStatusFields(StrictModel):
     active_job_ids: list[str] = Field(default_factory=list)
     job_progress: list[RemoteArtifactProgress] = Field(default_factory=list)
     id: str
-    provider: Literal["vast"]
+    provider: ProviderName
     provider_instance_id: str
     name: str | None
     state: Literal["discovered", "probing", "ready", "unavailable", "inactive"]
@@ -379,7 +377,7 @@ class PreloadArtifactPage(ArtifactPageFields):
 
 
 class ExecutionTargetInventoryResponse(StrictModel):
-    provider: Literal["vast"]
+    provider: ProviderName
     available: bool
     credential_configured: bool
     message: str
@@ -387,7 +385,7 @@ class ExecutionTargetInventoryResponse(StrictModel):
 
 
 class ExecutionTargetActivateRequest(StrictModel):
-    provider: Literal["vast"] = "vast"
+    provider: ProviderName = "vast"
     provider_instance_id: str = Field(min_length=1, max_length=128)
     username: str | None = Field(default=None, min_length=1, max_length=64)
     remote_root: str = Field(default="/opt/biomodstack", min_length=1, max_length=500)
@@ -405,6 +403,38 @@ class ExecutionTargetActivateRequest(StrictModel):
         ):
             raise ValueError("remote_root must be an absolute normalized path")
         return value
+
+
+class ColabAccountUsage(StrictModel):
+    available: bool
+    credential_configured: bool
+    auth_mode: str
+    current_balance: float | None = None
+    consumption_rate_hourly: float | None = None
+    assignments_count: int = 0
+    message: str = ""
+
+
+class ColabCreateRuntimeRequest(StrictModel):
+    gpu: Literal["T4", "L4", "G4", "A100", "H100"]
+    high_mem: bool = False
+    name: str | None = Field(default=None, max_length=255)
+    confirm: bool = False
+
+
+class ColabStopRuntimeRequest(StrictModel):
+    confirm: bool = False
+
+
+class TargetPartitionPolicy(StrictModel):
+    max_vram_mb: int | None = Field(default=None, ge=512)
+    reserved_vram_mb: int = Field(default=0, ge=0)
+    max_concurrent_jobs: int | None = Field(default=None, ge=1, le=64)
+    target_vram_fill: float | None = Field(default=None, ge=0.05, le=0.99)
+
+
+class TargetPartitionPatchRequest(TargetPartitionPolicy):
+    pass
 
 
 class RemoteFileRecord(StrictModel):

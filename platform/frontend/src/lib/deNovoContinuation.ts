@@ -31,7 +31,7 @@ export function continuationHref(source: StructureSourceSelection, destination: 
     }
     if (destination === 'redesign') {
         query.set('template', 'protein_modification_experimental');
-        query.set('modification_mode', 'rfd3_local_redesign');
+        query.set('modification_mode', 'redesign_structure');
     } else if (destination.startsWith('rfd4_')) {
         query.set('template', 'protein_modification_experimental');
         query.set('modification_mode', 'de_novo_design');
@@ -60,23 +60,30 @@ export function continuationRoleDefaults(native: StructureMaterialization, desti
         } : {}
         : destination === 'sequence' && binder?.length ? {
             binder_chains: binder.join(','), design_chain: binder.join(','),
+            // LigandMPNN takes designed_chains as a list (fixed_chains is its exclusive alternative,
+            // so context is never labelled fixed here). ProtonPotts takes exactly one binder chain.
+            designed_chains: [...binder], ...(binder.length === 1 ? { binder_chain: binder[0] } : {}),
             ...(target === undefined ? {} : { target_chains: target.join(','), target_chain: target.join(',') }),
         } : {};
     return { ...defaults, ...draft }; // Own-property clears, nulls and edits win.
 }
 
-export function nativeSequenceInput(model: string, prepared: StructureMaterialization, native: StructureMaterialization = prepared): Record<string, unknown> {
-    return model === 'caliby_experimental'
-        ? { ensembles: [{ ensemble_id: 'selected-candidate', states: [{ state_id: 'selected-structure', path: native.path }] }] }
-        : model === 'ligandmpnn' || model === 'protonpottsmpnn'
-            ? (prepared.format === 'pdb' ? { input_pdb: prepared.path, target_pdb: prepared.path } : {})
-            : prepared.format === 'pdb' ? { input_pdb: prepared.path } : {};
+export function nativeSequenceInput(model: string, prepared: StructureMaterialization, native: StructureMaterialization = prepared, mode?: string): Record<string, unknown> {
+    if (model === 'caliby_experimental') {
+        const state = { state_id: 'selected-structure', path: native.path };
+        return mode === 'sidechain_pack'
+            ? { structures: [state] }
+            : { ensembles: [{ ensemble_id: 'selected-candidate', states: [state] }] };
+    }
+    return model === 'ligandmpnn' || model === 'protonpottsmpnn'
+        ? (prepared.format === 'pdb' ? { input_pdb: prepared.path, target_pdb: prepared.path } : {})
+        : prepared.format === 'pdb' ? { input_pdb: prepared.path } : {};
 }
 
 // Materialization retains immutable input only; never submits a scientific Job.
 export async function prepareDeNovoContinuation(source: StructureSourceSelection, destination: DeNovoDestination, state?: { path: string; sha256?: string; seed?: number }) {
     const native = await materializeExactStructure({ ...source, output_format: 'native' });
-    // RFD3 receives native CIF directly, including author identifiers and annotations.
+    // Redesign receives native CIF directly, including author identifiers and annotations.
     const prepared = native;
     const retainedSource = native.source_structure ?? source;
     const common = { ...continuationRoleDefaults(native, destination), source_structure: retainedSource, _source_prepared: prepared, _source_native_prepared: native };
@@ -89,7 +96,14 @@ export async function prepareDeNovoContinuation(source: StructureSourceSelection
             ...(destination === 'rfd4_state' && state ? { resume_slot: 'resume', ...(state.seed !== undefined ? { settings: { search: { resume_seed: state.seed } } } : {}) } : {}) },
         _rfd4_continuation: destination,
     };
-    if (destination === 'sequence') return { ...common, ...nativeSequenceInput('proteinmpnn', prepared) };
+    if (destination === 'sequence') {
+        const sequenceChains = native.native_recipe?.complex_components.flatMap(component => {
+            const entry = native.native_recipe?.entries.find(item => item.id === component.id);
+            return entry
+                ? [{ model_number: entry.model_number, id: component.id, auth_asym_id: entry.auth_asym_id, entity_type: component.type, sequence: component.sequence ?? '' }] : [];
+        }) ?? [];
+        return { ...common, ...(sequenceChains.length ? { _continuation_chains: sequenceChains } : {}), ...nativeSequenceInput('proteinmpnn', prepared, native, 'design') };
+    }
     if (destination === 'redesign') return { ...common, input_structure: prepared.path,
         model_number: prepared.model_number ?? source.model_number,
         source_model: prepared.model_number ?? source.model_number,

@@ -8,6 +8,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from database import get_session
 from services.remote_execution.contracts import (
+    ColabAccountUsage,
+    ColabCreateRuntimeRequest,
+    ColabStopRuntimeRequest,
     ExecutionTargetActivateRequest,
     PreloadRequest, ProvisionRequest, ProvisionSelection, ProvisionPreview, ObservedArtifactInventory,
     WorkflowProvisionSelection, WorkflowProvisionRequest, WorkflowPackSelection, WorkflowPackRequest, WorkflowPackCatalogEntry,
@@ -15,13 +18,20 @@ from services.remote_execution.contracts import (
     ExecutionTargetResponse, ExecutionTargetDetails, CachedArtifactPage, PreloadArtifactPage,
     HFAssetLinkStatus,
     HFAssetLinkCheckRequest,
+    TargetPartitionPatchRequest,
 )
 from services.remote_execution.targets import (
     ExecutionTargetError,
     active_remote_telemetry,
+    create_colab_runtime,
     deactivate_target, dismiss_target,
+    get_colab_usage,
     list_targets, get_target, observed_artifact_inventory,
-    refresh_vast_targets, target_status, artifact_page, _target_response,
+    refresh_colab_targets,
+    refresh_vast_targets,
+    stop_colab_runtime,
+    target_status, artifact_page, _target_response,
+    update_target_partition,
 )
 
 from services.remote_execution.managed_inventory import (
@@ -108,6 +118,61 @@ async def refresh_vast_inventory(session: AsyncSession = Depends(get_session)):
         raise HTTPException(status_code=503, detail=str(exc)) from exc
 
 
+@router.get(
+    "/providers/colab/usage",
+    response_model=ColabAccountUsage,
+)
+async def colab_account_usage():
+    try:
+        return await get_colab_usage()
+    except ExecutionTargetError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+
+@router.post(
+    "/providers/colab/refresh",
+    response_model=ExecutionTargetInventoryResponse,
+)
+async def refresh_colab_inventory(session: AsyncSession = Depends(get_session)):
+    try:
+        return await refresh_colab_targets(session)
+    except ExecutionTargetError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+
+@router.post(
+    "/providers/colab/runtimes",
+    response_model=ExecutionTargetResponse,
+    status_code=201,
+)
+async def create_colab_execution_runtime(
+    request: ColabCreateRuntimeRequest,
+    session: AsyncSession = Depends(get_session),
+):
+    try:
+        return await create_colab_runtime(session, request)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except ExecutionTargetError as exc:
+        detail = str(exc)
+        status_code = 503 if ("not configured" in detail.lower() or "request failed" in detail.lower()) else 409
+        raise HTTPException(status_code=status_code, detail=detail) from exc
+
+
+@router.post("/providers/colab/runtimes/{endpoint}/stop")
+async def stop_colab_execution_runtime(
+    endpoint: str,
+    request: ColabStopRuntimeRequest,
+    session: AsyncSession = Depends(get_session),
+):
+    try:
+        return await stop_colab_runtime(session, endpoint, request)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except ExecutionTargetError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
 @router.post("/activate", response_model=ExecutionTargetResponse, status_code=202)
 async def activate_execution_target(
     request: ExecutionTargetActivateRequest,
@@ -138,6 +203,18 @@ async def deactivate_execution_target(
 ):
     try:
         return await deactivate_target(session, execution_target_id)
+    except ExecutionTargetError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@router.patch("/{execution_target_id}/partition", response_model=ExecutionTargetResponse)
+async def patch_execution_target_partition(
+    execution_target_id: str,
+    request: TargetPartitionPatchRequest,
+    session: AsyncSession = Depends(get_session),
+):
+    try:
+        return await update_target_partition(session, execution_target_id, request)
     except ExecutionTargetError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 

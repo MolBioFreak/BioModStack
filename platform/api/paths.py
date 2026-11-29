@@ -280,6 +280,22 @@ def get_experiment_db_url() -> str:
     return os.getenv("BMS_EXPERIMENT_DATABASE_URL") or f"sqlite+aiosqlite:///{get_experiment_db_path()}"
 
 
+def get_molbio_db_path() -> Path:
+    """Return the independently configurable canonical Mol Bio SQLite path."""
+    configured = os.getenv("BMS_MOLBIO_DB_PATH")
+    if configured:
+        return _resolve_path(configured)
+    return (get_data_root() / "molbio.db").resolve()
+
+
+def get_scientific_artifact_root() -> Path:
+    """Return the configured root for immutable scientific Parquet artifacts."""
+    configured = os.getenv("BMS_SCIENTIFIC_ARTIFACT_ROOT")
+    if configured:
+        return _resolve_path(configured)
+    return (get_data_root() / "scientific_artifacts").resolve()
+
+
 def get_molbio_ngs_db_path() -> Path:
     """Return the dedicated MolBio/NGS domain scientific-state SQLite path."""
     configured = os.getenv("BMS_MOLBIO_NGS_DB_PATH")

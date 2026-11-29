@@ -28,20 +28,19 @@ from antibody_pipeline_contract import (
 from database import Design, Job
 from paths import get_data_root, resolve_allowed_path, to_allowed_relative
 from services.result_ingester import (
-    _apply_ppiflow_filter_fields,
-    _apply_ppiflow_score_fields,
-    _design_lineage_fields,
-    _inherit_source_design_metrics,
-    _parse_hlt_cdr_lengths,
-    _resolve_parent_design_lineage,
-    _job_stage_context,
+    apply_ppiflow_filter_fields,
+    apply_ppiflow_score_fields,
+    design_lineage_fields,
+    inherit_source_design_metrics,
+    parse_hlt_cdr_lengths,
+    resolve_parent_design_lineage,
+    job_stage_context,
     extract_plddt_from_pdb,
     parse_backbone_id,
     safe_float,
     safe_int,
 )
 from services.cdr_annotator import extract_sequence_from_pdb, identify_binder_chains
-from services.rfantibody_metadata import load_rfantibody_trb_summary
 from services.structure_utils import load_structure
 
 from services.plr_validator_scores import apply_validator_scores
@@ -85,7 +84,7 @@ def _review_stage_identity(stage: str | None, job: Job | None = None, payload: O
     normalized = str(stage or "").strip().lower()
     if normalized == "post_rfantibody":
         if _is_protein_local_redesign_job(job, payload):
-            return "protein_local_redesign", "post_rfd3"
+            return "protein_local_redesign", "post_backbone"
         return "rfantibody", normalized
     if normalized == "post_boltzgen":
         return "boltzgen", normalized
@@ -927,7 +926,7 @@ def _rfantibody_cdr_refresh_required(sample_pdb_path: str | None) -> bool:
         return False
 
     try:
-        return bool(_parse_hlt_cdr_lengths(Path(sample_pdb_path)))
+        return bool(parse_hlt_cdr_lengths(Path(sample_pdb_path)))
     except Exception:
         return False
 
@@ -967,30 +966,6 @@ def _rfantibody_review_metadata_refresh_required(
 
     structure_path = Path(sample_pdb_path)
     screening = screening_row_for_structure(structure_path, screening_by_name, screening_by_backbone)
-    rfa_trb = load_rfantibody_trb_summary(structure_path) or {}
-
-    trb_field_sources = {
-        "confidence_metrics": rfa_trb.get("rfa_metadata"),
-        "rfa_hotspot_min_distance": safe_float(rfa_trb.get("rfa_hotspot_min_distance")),
-        "rfa_hotspot_avg_min_distance": safe_float(rfa_trb.get("rfa_hotspot_avg_min_distance")),
-        "rfa_runtime_seconds": safe_float(rfa_trb.get("rfa_runtime_seconds")),
-        "rfa_device": rfa_trb.get("rfa_device"),
-        "rfa_diffusion_steps": safe_int(rfa_trb.get("rfa_diffusion_steps")),
-        "rfa_noise_scale_ca": safe_float(rfa_trb.get("rfa_noise_scale_ca")),
-        "rfa_noise_scale_frame": safe_float(rfa_trb.get("rfa_noise_scale_frame")),
-        "rfa_guide_scale": safe_float(rfa_trb.get("rfa_guide_scale")),
-        "rfa_plddt_initial": safe_float(rfa_trb.get("rfa_plddt_initial")),
-        "rfa_plddt_final": safe_float(rfa_trb.get("rfa_plddt_final")),
-        "rfa_plddt_delta": safe_float(rfa_trb.get("rfa_plddt_delta")),
-        "rfa_plddt_selected": safe_float(rfa_trb.get("rfa_plddt_selected")),
-        "rfa_plddt_nonselected": safe_float(rfa_trb.get("rfa_plddt_nonselected")),
-        "rfa_design_loops": rfa_trb.get("rfa_design_loops"),
-        "rfa_hotspots": rfa_trb.get("rfa_hotspots"),
-    }
-    for field_name, source_value in trb_field_sources.items():
-        if not _metadata_value_present(getattr(row, field_name, None)) and _metadata_value_present(source_value):
-            return True
-
     if not isinstance(screening, dict):
         return False
 
@@ -1362,7 +1337,7 @@ async def _ensure_stage_review_rows_owned(session: AsyncSession, job: Job, force
         return 0
 
     review_stage_family, review_stage_mode = _review_stage_identity(stage, job, repaired_payload)
-    job_context = _job_stage_context(job)
+    job_context = job_stage_context(job)
     lineage_cache: dict[str, Optional[Design]] = {}
     rows: list[Design] = []
     score_root = _resequence_gate_score_root(job, stage, repaired_payload)
@@ -1370,9 +1345,9 @@ async def _ensure_stage_review_rows_owned(session: AsyncSession, job: Job, force
     for artifact_group, structure_path in expected_files:
         design_name = structure_path.stem
         backbone_id = parse_backbone_id(design_name)
-        structure_cdr_lengths = _parse_hlt_cdr_lengths(structure_path)
+        structure_cdr_lengths = parse_hlt_cdr_lengths(structure_path)
         binder_length, antibody_type = _infer_binder_metrics(structure_path)
-        lineage = await _resolve_parent_design_lineage(
+        lineage = await resolve_parent_design_lineage(
             session,
             job_context,
             design_name,
@@ -1380,11 +1355,7 @@ async def _ensure_stage_review_rows_owned(session: AsyncSession, job: Job, force
             structure_path=structure_path,
             source_identity=_read_json(structure_path.with_suffix(".json")),
         )
-        rfa_trb = load_rfantibody_trb_summary(structure_path) if uses_rfantibody_review else {}
-        if uses_rfantibody_review:
-            avg_plddt = safe_float(rfa_trb.get("plddt_overall"))
-            residue_plddt = rfa_trb.get("residue_plddt")
-        elif stage in {"post_fampnn", "post_caliby", "post_ppiflow_generator"}:
+        if stage in {"post_fampnn", "post_caliby", "post_ppiflow_generator"}:
             # Refinement can retain the input's B-factor column. It does not
             # constitute fresh predictor confidence for this descendant.
             avg_plddt, residue_plddt = None, None
@@ -1517,39 +1488,19 @@ async def _ensure_stage_review_rows_owned(session: AsyncSession, job: Job, force
                 rfa_loop_metrics=_coerce_json_value((screening or {}).get("rfa_loop_metrics")),
                 rfa_hotspot_metrics=_coerce_json_value((screening or {}).get("rfa_hotspot_metrics")),
                 rfa_hotspot_covered_count=safe_int((screening or {}).get("rfa_hotspot_covered_count")),
-                rfa_hotspot_min_distance=safe_float(rfa_trb.get("rfa_hotspot_min_distance")),
-                rfa_hotspot_avg_min_distance=safe_float(rfa_trb.get("rfa_hotspot_avg_min_distance")),
-                rfa_runtime_seconds=safe_float(rfa_trb.get("rfa_runtime_seconds")),
-                rfa_device=rfa_trb.get("rfa_device"),
-                rfa_diffusion_steps=safe_int(rfa_trb.get("rfa_diffusion_steps")),
-                rfa_noise_scale_ca=safe_float(rfa_trb.get("rfa_noise_scale_ca")),
-                rfa_noise_scale_frame=safe_float(rfa_trb.get("rfa_noise_scale_frame")),
-                rfa_guide_scale=safe_float(rfa_trb.get("rfa_guide_scale")),
-                rfa_plddt_initial=safe_float(rfa_trb.get("rfa_plddt_initial")),
-                rfa_plddt_final=safe_float(rfa_trb.get("rfa_plddt_final")),
-                rfa_plddt_delta=safe_float(rfa_trb.get("rfa_plddt_delta")),
-                rfa_plddt_selected=safe_float(rfa_trb.get("rfa_plddt_selected")),
-                rfa_plddt_nonselected=safe_float(rfa_trb.get("rfa_plddt_nonselected")),
-                rfa_design_loops=rfa_trb.get("rfa_design_loops"),
-                rfa_hotspots=rfa_trb.get("rfa_hotspots"),
-                confidence_metrics=(
-                    rfa_trb.get("rfa_metadata")
-                    if uses_rfantibody_review
-                    else _coerce_json_value(
+                confidence_metrics=_coerce_json_value(
                         boltzgen_metrics.get("confidence_metrics")
                         if stage == "post_boltzgen"
                         else caliby_metrics.get("confidence_metrics") if stage == "post_caliby"
                         else None
-                    )
-                ),
+                    ),
                 cdr_h1_length=structure_cdr_lengths.get("H1"),
                 cdr_h2_length=structure_cdr_lengths.get("H2"),
                 cdr_h3_length=structure_cdr_lengths.get("H3"),
                 cdr_l1_length=structure_cdr_lengths.get("L1"),
                 cdr_l2_length=structure_cdr_lengths.get("L2"),
                 cdr_l3_length=structure_cdr_lengths.get("L3"),
-                producer_model_id=("rfd3" if review_stage_family == "protein_local_redesign"
-                                   else review_stage_family if review_stage_family != "validation" else None),
+                producer_model_id=(review_stage_family if review_stage_family not in {"protein_local_redesign", "validation"} else None),
                 stage_family=review_stage_family,
                 stage_mode=review_stage_mode,
                 source_stage=stage,
@@ -1558,14 +1509,14 @@ async def _ensure_stage_review_rows_owned(session: AsyncSession, job: Job, force
                 created_at=datetime.utcnow(),
         )
         if stage == "post_ppiflow_generator":
-            _apply_ppiflow_score_fields(review_row, ppiflow_metrics.get("score_data") or {})
-            _apply_ppiflow_filter_fields(review_row, ppiflow_metrics.get("filter_payload") or {})
+            apply_ppiflow_score_fields(review_row, ppiflow_metrics.get("score_data") or {})
+            apply_ppiflow_filter_fields(review_row, ppiflow_metrics.get("filter_payload") or {})
 
         rows.append(review_row)
-        for field_name, field_value in _design_lineage_fields(job_context, lineage).items():
+        for field_name, field_value in design_lineage_fields(job_context, lineage).items():
             if getattr(review_row, field_name, None) in (None, "", [], {}, ()):
                 setattr(review_row, field_name, field_value)
-        _inherit_source_design_metrics(
+        inherit_source_design_metrics(
             review_row,
             lineage.get("source_design"),
             structure_path=structure_path,

@@ -25,7 +25,6 @@ from schemas import JobCreate
 from services.md.chemistry_catalog import ChemistryCatalogError, ChemistryProfileSelectionError
 from services.md.launch_contract import MDLaunchError, normalize_md_job_spec
 from services.nextflow import normalize_plr_input_pdb_path, normalize_plr_structure_validators
-from services.rfd3_generation import GenerationContractError, normalize_generation_params
 from services.frustrampnn.settings import (
     RequestedSettingsPayloadError,
     default_settings as default_frustrampnn_settings,
@@ -127,7 +126,7 @@ def _should_normalize_antibody_job_params(
     if normalized_model_id in {"bindcraft2", "ligandmpnn"}:
         return False
     if (
-        normalized_model_id in {"boltz2", "protenix", "esmfold2", "esmfold2_experimental", "rf3", "template_structure_prediction"}
+        normalized_model_id in {"boltz2", "protenix", "esmfold2", "rf3", "template_structure_prediction"}
         and normalized_mode in {"predict", "complex", "structure_prediction"}
         and not _is_antibody_launch(model_id, params)
     ):
@@ -140,11 +139,7 @@ def _should_normalize_antibody_job_params(
         and normalized_mode == "region_redesign"
     ):
         return False
-    return not (
-        normalized_model_id == "protein_modification_experimental"
-        and normalized_mode == "de_novo_design"
-        and str((params or {}).get("generator") or "rfd3").strip().lower() == "rfd3"
-    )
+    return True
 
 
 def _normalize_antibody_job_params(params: Optional[Dict[str, Any]]) -> Dict[str, Any]:
@@ -412,7 +407,7 @@ def _default_structure_prediction_pred_method(model_id: str) -> str:
         return "rf3"
     if normalized_model_id == "protenix":
         return "protenix"
-    if normalized_model_id in {"esmfold2", "esmfold2_experimental"}:
+    if normalized_model_id == "esmfold2":
         return "esmfold2"
     return "boltz"
 
@@ -461,7 +456,7 @@ def _normalize_structure_prediction_pred_method(
         raise HTTPException(status_code=422, detail={"validation_errors": [
             f"Unsupported structure predictor: {requested_pred_method}; explicit selections are never replaced"
         ]})
-    if normalized_model_id in {"esmfold2", "esmfold2_experimental"} and requested_pred_method == "boltz_protenix":
+    if normalized_model_id == "esmfold2" and requested_pred_method == "boltz_protenix":
         raise HTTPException(status_code=422, detail={"validation_errors": [
             "ESMFold2 cannot execute boltz_protenix; use the Boltz or Protenix prediction route"
         ]})
@@ -621,9 +616,9 @@ def _normalize_boltz_cp_params_for_validation(
     )
     requested_cp = normalized.get("size_cp", normalized.get("bcp_size_cp"))
     if requested_cp not in (None, "") or cp_topology == "1d":
-        from services.nextflow import _derive_boltz_cp_gpu_launch_settings
+        from services.nextflow import derive_boltz_cp_gpu_launch_settings
         try:
-            gpu_ids, size_cp = _derive_boltz_cp_gpu_launch_settings(
+            gpu_ids, size_cp = derive_boltz_cp_gpu_launch_settings(
                 pinned_gpus=normalized.get("pinned_gpus"),
                 requested_size_cp=requested_cp,
                 fallback_gpu_ids=gpu_ids,
@@ -1255,23 +1250,6 @@ def normalize_job_request(job_data: JobCreate, *, registry=None, md_input_resolv
             job_data.params,
         ):
             job_data.params = _normalize_antibody_job_params(job_data.params)
-
-        if (
-            normalized_model_id == "protein_modification_experimental"
-            and normalized_mode == "de_novo_design"
-            and str(job_data.params.get("generator") or "rfd3").strip().lower() == "rfd3"
-        ):
-            try:
-                normalized_generation_params, _generation_request, _generation_digest = normalize_generation_params(
-                    job_data.params,
-                    job_name=job_data.name,
-                )
-            except GenerationContractError as exc:
-                raise HTTPException(
-                    status_code=422,
-                    detail={"rfd3_generation_contract_error": str(exc)},
-                ) from exc
-            job_data.params = normalized_generation_params
 
         if job_data.model_id == "molecular_dynamics" and job_data.mode == "simulate":
             try:

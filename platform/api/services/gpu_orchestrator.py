@@ -21,7 +21,7 @@ import re
 import shutil
 import subprocess
 import time
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from enum import Enum
 from pathlib import Path
 from types import SimpleNamespace
@@ -30,7 +30,6 @@ from dataclasses import dataclass, replace
 
 # Will be imported when integrated with FastAPI
 # from database import Job, async_session
-# from routers.gpu import get_gpu_stats
 # from services.nextflow import launch_nextflow_job
 
 logger = logging.getLogger(__name__)
@@ -229,6 +228,8 @@ class JobInfo:
     scheduler_reservation_mb: Optional[int] = None
     minimum_gpu_memory_mb: int = 0
     gpu_memory_mb: int = 0  # Native minimum reservation, not physical capacity.
+    cpu_threads: int = 1
+    dram_bytes: int = 1024 ** 3
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -244,7 +245,6 @@ VRAM_PROFILES = {
     'boltz_batch': {'base': 6000, 'scale': 25}, # Boltz-2 batch mode
     'boltzgen': {'base': 5000, 'scale': 20},    # BoltzGen design
     'rf3': {'base': 10000, 'scale': 55},        # RosettaFold3 (high VRAM)
-    'rfdiffusion': {'base': 5000, 'scale': 25}, # RFdiffusion
     'rfantibody': {'base': 6000, 'scale': 25},  # RFantibody antibody generation
     'rfantibody_child': {'base': 6000, 'scale': 25},  # RFantibody child (same as parent)
     # ──────────────────────────────────────────────────────────────────────────
@@ -264,24 +264,19 @@ VRAM_PROFILES = {
     'protenix_esm': {'base': 6000, 'scale': 60},      # Protenix ESM2-3B (no-MSA, heavier)
     'protenix_mini_esm': {'base': 5000, 'scale': 50}, # Protenix mini ESM (lighter no-MSA)
     # ──────────────────────────────────────────────────────────────────────────
-    'msa_batch': {'base': 3000, 'scale': 2},    # MSA Generation (GPU streaming, LOW VRAM)
     'antibody_child': {'base': 6000, 'scale': 25},  # Antibody validation (Boltz + scoring) ~6-8GB
     'maturation_child': {'base': 18500, 'scale': 25},  # PPIFlow child jobs need one-per-24/32GB GPU, not startup VRAM
     'esmfold2': {'base': 22000, 'scale': 35},  # Canonical ESMFold2 high-pressure profile
-    'esmfold2_experimental': {'base': 22000, 'scale': 35},  # Compatibility alias
 
-    'oligo_design': {'base': 7000, 'scale': 20},     # Oligo Designer (RFDpoly + NA-MPNN)
     'nanopore': {'base': 12288, 'scale': 0},        # Display estimate; packing books nanopore_vram_fraction of the card
     'default': {'base': 6000, 'scale': 25},     # Conservative fallback
 }
 
 # Models that need heavy GPUs (exclude 5060 Ti)
 HEAVY_MODELS = {
-    'rfdiffusion',
     'rf3',
     'maturation_child',
     'esmfold2',
-    'esmfold2_experimental',
 }
 PROTENIX_MODELS = {'protenix', 'protenix_esm', 'protenix_mini_esm'}
 
@@ -936,10 +931,10 @@ async def _finalize_recovered_success(
     if stamp:
         pass
     elif md_finalizer:
-        from services.nextflow import _finalize_local_md_job
+        from services.nextflow import finalize_local_md_job
 
         try:
-            await _finalize_local_md_job(job, session, result_output_dir)
+            await finalize_local_md_job(job, session, result_output_dir)
         except Exception as exc:
             if not snapshot_history:
                 raise
@@ -1178,9 +1173,9 @@ def md_root_vram_estimate(params, estimate, *, selected_plan=None):
     """
     if selected_plan is None:
         from model_registry import selected_execution_metadata
-        from services.nextflow import _native_plan_metadata_settings, MODEL_MODE_WORKFLOW_ENTRYPOINTS
+        from services.nextflow import native_plan_metadata_settings, MODEL_MODE_WORKFLOW_ENTRYPOINTS
         metadata = selected_execution_metadata('molecular_dynamics', 'simulate',
-            _native_plan_metadata_settings('molecular_dynamics', params),
+            native_plan_metadata_settings('molecular_dynamics', params),
             MODEL_MODE_WORKFLOW_ENTRYPOINTS[('molecular_dynamics', 'simulate')])
         declarations = [json.loads(row.resources_json) for row in
                         (*metadata.static_components, *metadata.dynamic_templates)]
@@ -1268,7 +1263,7 @@ def _running_job_reservation_mb(job: Any, live_vram_mb: Optional[int], *, gpu_fl
     live_surge = int(profile.get("live_surge_mb", 0))
     startup_grace = int(profile.get("startup_grace_seconds", 30))
 
-    started_at = getattr(job, "started_at", None)
+    started_at = _to_naive_utc(getattr(job, "started_at", None))
     if live_vram_mb is not None and live_vram_mb > 0:
         live_reserve = int(live_vram_mb) + live_surge
         return max(1, min(peak_estimate, max(startup_reserve, live_reserve)))
@@ -1447,9 +1442,9 @@ def _normalize_job_params(raw_params: Any) -> Dict[str, Any]:
 def _scheduler_gpu_uuid(gpu_id: int) -> str | None:
     """Resolve scheduler index to the current physical GPU UUID."""
 
-    from routers.gpu import _query_smi_gpu_map
+    from services.gpu_metadata import query_smi_gpu_map
 
-    metadata = _query_smi_gpu_map().get(int(gpu_id))
+    metadata = query_smi_gpu_map().get(int(gpu_id))
     if not isinstance(metadata, dict):
         return None
     gpu_uuid = metadata.get("uuid")
@@ -1493,7 +1488,7 @@ async def _claim_job_for_gpu(
     return await _claim_local_job(session, job, gpu_id, vram_estimate_mb, scheduler_params)
 
 
-async def _claim_local_job(session, job, gpu_id, vram_estimate_mb, scheduler_params, *, conditions=()):
+async def _claim_local_job(session, job, gpu_id, vram_estimate_mb, scheduler_params):
     """Publish the exclusive Job owner before either local handoff."""
     from sqlalchemy import update, func
     from database import Job
@@ -1512,7 +1507,6 @@ async def _claim_local_job(session, job, gpu_id, vram_estimate_mb, scheduler_par
     transition = await session.execute(
         update(Job)
         .where(
-            *conditions,
             (Job.provenance == provenance if getattr(job, "provenance", None) is not None
              else func.json_extract(Job.provenance, '$').is_(None)),
             Job.execution_target_id.is_(None),
@@ -1572,6 +1566,105 @@ def _remote_attributed_vram_mb(job, target, telemetry, index):
     return int(sum(row['memory_used_mb'] for row in matching)) if matching else None
 
 
+def _to_naive_utc(value: Any) -> Optional[datetime]:
+    """Normalize an ISO-8601 string or aware/naive datetime to naive UTC."""
+    if value is None:
+        return None
+    if isinstance(value, str):
+        raw = value.strip()
+        if not raw:
+            return None
+        try:
+            dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        except ValueError:
+            return None
+    elif isinstance(value, datetime):
+        dt = value
+    else:
+        return None
+    if dt.tzinfo is not None:
+        return dt.astimezone(timezone.utc).replace(tzinfo=None)
+    return dt
+
+
+def extract_partition_policy(provider_metadata: dict | None) -> dict[str, Any]:
+    """Normalize optional target.provider_metadata['partition'] policy."""
+    defaults: dict[str, Any] = {
+        "max_vram_mb": None,
+        "reserved_vram_mb": 0,
+        "max_concurrent_jobs": None,
+        "target_vram_fill": None,
+    }
+    if not isinstance(provider_metadata, dict):
+        return defaults
+    raw = provider_metadata.get("partition")
+    if not isinstance(raw, dict):
+        return defaults
+
+    def _parse_int(val: Any) -> int | None:
+        if val is None or isinstance(val, bool):
+            return None
+        if isinstance(val, float) and not math.isfinite(val):
+            return None
+        try:
+            return int(val)
+        except (TypeError, ValueError):
+            return None
+
+    max_vram = _parse_int(raw.get("max_vram_mb"))
+    reserved_vram = _parse_int(raw.get("reserved_vram_mb"))
+    max_concurrent = _parse_int(raw.get("max_concurrent_jobs"))
+
+    raw_fill = raw.get("target_vram_fill")
+    target_fill: float | None = None
+    if raw_fill is not None and not isinstance(raw_fill, bool):
+        try:
+            parsed_fill = float(raw_fill)
+            if math.isfinite(parsed_fill) and parsed_fill > 0:
+                target_fill = max(0.05, min(0.99, parsed_fill))
+        except (TypeError, ValueError):
+            target_fill = None
+
+    return {
+        "max_vram_mb": max_vram if max_vram is not None and max_vram > 0 else None,
+        "reserved_vram_mb": max(0, reserved_vram) if reserved_vram is not None else 0,
+        "max_concurrent_jobs": max_concurrent if max_concurrent is not None and max_concurrent > 0 else None,
+        "target_vram_fill": target_fill,
+    }
+
+
+async def _begin_immediate_if_sqlite(session: Any, *, release_clean_read_tx: bool = False) -> bool:
+    """Acquire SQLite BEGIN IMMEDIATE when starting a fresh write transaction.
+
+    Never disturbs an active nested savepoint or uncommitted ORM writes, and
+    never expires loaded objects on sessions with expire_on_commit=True.
+    """
+    if not hasattr(session, "in_transaction"):
+        return False
+    try:
+        bind = session.get_bind()
+    except Exception:
+        bind = getattr(session, "bind", None)
+    if getattr(getattr(bind, "dialect", None), "name", None) != "sqlite":
+        return False
+    if hasattr(session, "in_nested_transaction") and session.in_nested_transaction():
+        return False
+    if session.in_transaction():
+        if not release_clean_read_tx:
+            return False
+        sync_session = getattr(session, "sync_session", None)
+        if getattr(sync_session, "expire_on_commit", True):
+            return False
+        if session.new or session.dirty or session.deleted:
+            return False
+        await session.commit()
+    if not session.in_transaction():
+        from sqlalchemy import text
+        await session.execute(text("BEGIN IMMEDIATE"))
+        return True
+    return False
+
+
 async def _reserve_remote_capacity(
     session: Any, job: Any, target: Any, *, vram_estimate_mb: int,
     gpu_ids: List[int], admission_snapshot: Dict[str, Any] | None = None,
@@ -1597,6 +1690,7 @@ async def _reserve_remote_capacity(
     telemetry = snapshot.pop("telemetry", None)
     if vram_estimate_mb and telemetry is None:
         telemetry = await remote_target_telemetry(target)
+    await _begin_immediate_if_sqlite(session, release_clean_read_tx=False)
     now = datetime.utcnow()
     locked = await session.execute(update(ExecutionTarget).where(
         ExecutionTarget.id == str(target.id),
@@ -1612,16 +1706,52 @@ async def _reserve_remote_capacity(
     if locked.rowcount != 1:
         return None
 
+    fresh_metadata = (await session.execute(
+        select(ExecutionTarget.provider_metadata).where(ExecutionTarget.id == str(target.id))
+    )).scalar_one_or_none()
+    if fresh_metadata is None:
+        fresh_metadata = getattr(target, "provider_metadata", None)
+    partition = extract_partition_policy(fresh_metadata)
+
     selected = list(gpu_ids)
-    if vram_estimate_mb:
-        if not telemetry or not telemetry.get("available"):
-            return None
+    if vram_estimate_mb and (not telemetry or not telemetry.get("available")):
+        return None
+    claims: List[Any] = []
+    if vram_estimate_mb or partition["max_concurrent_jobs"] is not None:
         claims = (await session.execute(select(Job).where(
             Job.execution_target_id == str(target.id), Job.id != str(job.id),
             outstanding_claim_clause(),
         ).execution_options(populate_existing=True))).scalars().all()
+        if partition["max_concurrent_jobs"] is not None and len(claims) >= partition["max_concurrent_jobs"]:
+            return None
+
+    if vram_estimate_mb:
+        # Only target-qualified device overrides apply here; numeric keys,
+        # workflow pins and batch locks still belong to the controller GPUs.
+        policy = read_scheduler_config()
+        global_policy = policy.get("global", {})
+        config = {"global": {key: global_policy[key] for key in (
+            "target_vram_fill", "vram_safety_margin_mb", "capacity_weight", "emptiness_weight",
+            "busy_threshold", "cooldown_ms", "nanopore_vram_fraction") if key in global_policy}}
+        config["global"].setdefault("target_vram_fill", 0.75)
+        if partition["target_vram_fill"] is not None:
+            config["global"]["target_vram_fill"] = partition["target_vram_fill"]
+        max_vram_mb = partition["max_vram_mb"]
+        reserved_vram_mb = partition["reserved_vram_mb"]
+        if max_vram_mb is not None:
+            config["global"]["_partition_max_vram_mb"] = max_vram_mb
+
+        gpu_count = int((target.capabilities or {}).get("gpu_count") or 0)
+        rows = [row for row in telemetry.get("gpus", []) if isinstance(row, dict)
+                and isinstance(row.get("index"), int) and 0 <= row["index"] < gpu_count and row.get("uuid")]
+        rows_by_index = {row["index"]: row for row in rows}
+        config["overrides"] = {str(row["index"]): dict(
+            policy.get("overrides", {}).get(f'{target.id}:gpu:{row["index"]}', {}),
+            **policy.get("overrides", {}).get(f'{target.id}:gpu:{row["uuid"]}', {})) for row in rows}
+
         shortfall: Dict[int, int] = {}
         counts: Dict[int, int] = {}
+        bms_observed: Dict[int, int] = {}
         for owner in claims:
             assignment = (owner.provenance or {}).get("remote_execution_assignment") or {}
             indices = assignment.get("gpu_indices")
@@ -1631,35 +1761,44 @@ async def _reserve_remote_capacity(
                     [owner.assigned_gpu] if owner.assigned_gpu is not None else [])
             if owner.vram_estimate_mb == 0 or not indices:
                 continue
+            owner_model_type = _effective_job_model_type(owner)
             gpu_floor_mb = _running_job_gpu_floor_mb(owner)
+            admission_devices = {
+                device.get("gpu_index"): device
+                for device in (assignment.get("admission_snapshot") or {}).get("devices", [])
+                if isinstance(device, dict) and isinstance(device.get("gpu_index"), int)
+            }
             for index in set(indices):
                 counts[index] = counts.get(index, 0) + 1
                 live = _remote_attributed_vram_mb(owner, target, telemetry, index)
-                floor = int((assignment.get("admission_snapshot") or {}).get("required_per_gpu_mb") or 0)
-                reserve = max(_reservation_shortfall_mb(owner, live, gpu_floor_mb=gpu_floor_mb), max(0, floor - (live or 0)))
+                if live is not None and live > 0:
+                    bms_observed[index] = bms_observed.get(index, 0) + live
+                admission_floor = int((assignment.get("admission_snapshot") or {}).get("required_per_gpu_mb") or 0)
+                nanopore_floor = 0
+                if owner_model_type == "nanopore":
+                    row = rows_by_index.get(index)
+                    card_total_mb = int(row.get("memory_total_mb") or 0) if row else int(
+                        (admission_devices.get(index) or {}).get("memory_total_mb") or 0
+                    )
+                    if card_total_mb > 0:
+                        effective_card_mb = min(card_total_mb, max_vram_mb) if max_vram_mb is not None else card_total_mb
+                        nanopore_floor = max(1, int(effective_card_mb * _nanopore_vram_fraction(config)))
+                floor = max(admission_floor, nanopore_floor)
+                if owner_model_type == "nanopore" and nanopore_floor > 0:
+                    reserve = max(0, floor - (live or 0))
+                else:
+                    reserve = max(_reservation_shortfall_mb(owner, live, gpu_floor_mb=gpu_floor_mb), max(0, floor - (live or 0)))
                 shortfall[index] = shortfall.get(index, 0) + reserve
+
         requirements = job_gpu_capacity_requirements(job.model_id, _normalize_job_params(job.params))
         info = JobInfo(id=str(job.id), name=job.name or str(job.id),
             model_type=_effective_job_model_type(job), vram_estimate_mb=int(vram_estimate_mb),
             sequence_length=job.sequence_length or 300, priority=job.priority or 0,
-            pinned_gpu=None, created_at=job.created_at or now,
+            pinned_gpu=None, created_at=_to_naive_utc(job.created_at) or now,
             minimum_gpu_memory_mb=requirements["minimum_gpu_memory_mb"],
             gpu_memory_mb=requirements.get("gpu_memory_mb", 0))
         info.scheduler_reservation_mb = _pending_job_reservation_mb(info, {})
-        # Only target-qualified device overrides apply here; numeric keys,
-        # workflow pins and batch locks still belong to the controller GPUs.
-        policy = read_scheduler_config()
-        global_policy = policy.get("global", {})
-        config = {"global": {key: global_policy[key] for key in (
-            "target_vram_fill", "vram_safety_margin_mb", "capacity_weight", "emptiness_weight",
-            "busy_threshold", "cooldown_ms") if key in global_policy}}
-        config["global"].setdefault("target_vram_fill", 0.75)
-        gpu_count = int((target.capabilities or {}).get("gpu_count") or 0)
-        rows = [row for row in telemetry.get("gpus", []) if isinstance(row, dict)
-                and isinstance(row.get("index"), int) and 0 <= row["index"] < gpu_count and row.get("uuid")]
-        config["overrides"] = {str(row["index"]): dict(
-            policy.get("overrides", {}).get(f'{target.id}:gpu:{row["index"]}', {}),
-            **policy.get("overrides", {}).get(f'{target.id}:gpu:{row["uuid"]}', {})) for row in rows}
+
         # Released claims still contribute their last launch during cooldown.
         cooldown_ms = max(0, int(global_policy.get("cooldown_ms", 0) or 0))
         cutoff = now - timedelta(milliseconds=cooldown_ms)
@@ -1668,24 +1807,53 @@ async def _reserve_remote_capacity(
             or_(Job.started_at >= cutoff,
                 Job.provenance["remote_execution_assignment"]["claimed_at"].as_string() >= cutoff.isoformat()),
         ).execution_options(populate_existing=True))).scalars().all() if cooldown_ms else []
-        last_launch = {}
+        last_launch: Dict[int, datetime] = {}
         for owner in {str(owner.id): owner for owner in [*recent, *claims]}.values():
             assignment = (owner.provenance or {}).get("remote_execution_assignment") or {}
-            stamp = assignment.get("claimed_at")
-            try:
-                stamp = datetime.fromisoformat(stamp.replace('Z', '+00:00')).replace(tzinfo=None) if stamp else owner.started_at
-            except (ValueError, TypeError):
-                stamp = owner.started_at
+            claimed_dt = _to_naive_utc(assignment.get("claimed_at"))
+            started_dt = _to_naive_utc(owner.started_at)
+            stamps = [dt for dt in (claimed_dt, started_dt) if dt is not None]
+            stamp = max(stamps) if stamps else None
             devices = (assignment.get("admission_snapshot") or {}).get("devices", [])
             for row in rows:
                 matches = any(device.get("gpu_uuid") == row["uuid"] for device in devices) if devices else (
                     row["index"] in (assignment.get("gpu_indices") or [owner.assigned_gpu]))
                 if matches and stamp is not None:
                     last_launch[row["index"]] = max(last_launch.get(row["index"], stamp), stamp)
-        states = [GPUState(index=row["index"], name=str(row.get("name") or "remote"),
-            memory_used_mb=int(row.get("memory_used_mb") or 0) + shortfall.get(row["index"], 0),
-            memory_total_mb=int(row.get("memory_total_mb") or 0), memory_free_mb=0,
-            utilization=int(row.get("utilization") or 0), temperature=0) for row in rows]
+
+        states: List[GPUState] = []
+        eligible_states: List[GPUState] = []
+        for row in rows:
+            idx = row["index"]
+            raw_total_mb = int(row.get("memory_total_mb") or 0)
+            observed_used_mb = int(row.get("memory_used_mb") or 0)
+            bms_obs = bms_observed.get(idx, 0)
+            non_bms_obs = max(0, observed_used_mb - bms_obs)
+            effective_non_bms = max(non_bms_obs, reserved_vram_mb)
+            effective_used_mb = bms_obs + effective_non_bms + shortfall.get(idx, 0)
+            bms_projected_mb = bms_obs + shortfall.get(idx, 0)
+            state = GPUState(
+                index=idx,
+                name=str(row.get("name") or "remote"),
+                memory_used_mb=effective_used_mb,
+                memory_total_mb=raw_total_mb,
+                memory_free_mb=max(0, raw_total_mb - effective_used_mb),
+                utilization=int(row.get("utilization") or 0),
+                temperature=0,
+            )
+            states.append(state)
+            effective_card_mb = min(raw_total_mb, max_vram_mb) if max_vram_mb is not None else raw_total_mb
+            incoming_req = (
+                max(1, int(effective_card_mb * _nanopore_vram_fraction(config)))
+                if info.model_type == "nanopore"
+                else (info.scheduler_reservation_mb if info.scheduler_reservation_mb is not None else info.vram_estimate_mb)
+            )
+            if effective_used_mb + incoming_req > raw_total_mb:
+                continue
+            if max_vram_mb is not None and bms_projected_mb + incoming_req > max_vram_mb:
+                continue
+            eligible_states.append(state)
+
         limit = policy.get("concurrency_limits", {}).get(info.model_type)
         if isinstance(limit, str) and limit.lower() == "auto":
             limit = _compute_auto_limit(info.model_type, [info], states, config,
@@ -1696,18 +1864,26 @@ async def _reserve_remote_capacity(
         fill = config["global"]["target_vram_fill"]
         if selected:
             # Remote requested sets (not local allowlists) reserve every member.
-            if any(not pack_jobs_to_gpus([replace(info, pinned_gpu=index)], states, fill,
+            if any(not pack_jobs_to_gpus([replace(info, pinned_gpu=index)], eligible_states, fill,
                                         config, running_jobs_per_gpu=counts, gpu_last_launch_at=last_launch,
                                         gpu_capabilities={}) for index in selected):
                 return None
         else:
-            packed = pack_jobs_to_gpus([info], states, fill, config,
+            packed = pack_jobs_to_gpus([info], eligible_states, fill, config,
                 running_jobs_per_gpu=counts, gpu_last_launch_at=last_launch, gpu_capabilities={})
             if not packed:
                 return None
             selected = [packed[0][1]]
+        required_per_gpu_mb = info.scheduler_reservation_mb
+        if info.model_type == "nanopore":
+            selected_reqs = [
+                _job_required_mb(info, int(row.get("memory_total_mb") or 0), config)
+                for row in rows if row["index"] in selected
+            ]
+            if selected_reqs:
+                required_per_gpu_mb = max(selected_reqs)
         snapshot.update(schema="bms.remote-gpu-admission.v1", observed_at=telemetry.get("observed_at"),
-            required_per_gpu_mb=info.scheduler_reservation_mb,
+            required_per_gpu_mb=required_per_gpu_mb,
             minimum_gpu_memory_mb=info.minimum_gpu_memory_mb,
             devices=[dict(gpu_index=row["index"], gpu_uuid=row["uuid"],
                           memory_total_mb=row.get("memory_total_mb"), memory_used_mb=row.get("memory_used_mb"))
@@ -1715,7 +1891,7 @@ async def _reserve_remote_capacity(
     snapshot["target_identity"] = identity
     return dict(schema="bms.remote-execution-assignment.v1", execution_target_id=str(target.id),
         root_job_id=str(job.id), lease_id=uuid.uuid4().hex, target_identity=identity,
-        boot_id=(target.provider_metadata or {}).get("managed_boot_id"), policy=POLICY,
+        boot_id=(fresh_metadata or {}).get("managed_boot_id"), policy=POLICY,
         gpu_index=selected[0] if selected else None, gpu_indices=selected,
         admission_snapshot=snapshot, claimed_at=now.isoformat() + "Z")
 
@@ -1747,55 +1923,66 @@ async def _claim_remote_job(
     if vram_estimate_mb and "telemetry" not in snapshot:
         from services.remote_execution.targets import remote_target_telemetry
         snapshot["telemetry"] = await remote_target_telemetry(target)
-    async with session.begin_nested() as claim:
-        assignment = await _reserve_remote_capacity(
-            session, job, target, vram_estimate_mb=vram_estimate_mb,
-            gpu_ids=list(gpu_ids or ([] if gpu_id is None else [gpu_id])),
-            admission_snapshot=snapshot,
-        )
-        if assignment is None:
-            await claim.rollback()
-            return None
-        gpu_ids = assignment["gpu_indices"]
-        gpu_id = gpu_ids[0] if gpu_ids else None
-        original = _normalize_job_params(getattr(job, "params", None))
-        scheduler_params = (
-            attach_scheduler_gpu_assignment(original, int(gpu_id))
-            if gpu_id is not None
-            else original
-        )
-        provenance = dict(getattr(job, "provenance", None) or {})
-        provenance["remote_execution_assignment"] = assignment
-        transition = await session.execute(
-            update(Job)
-            .where(
-                Job.id == str(job.id),
-                Job.status == "queued",
-                Job.queue_status == "queued",
-                Job.paused.is_(False),
-                Job.assigned_gpu.is_(None),
-                Job.execution_target_id == target_id,
-                ~outstanding_claim_clause(),
-                Job.params == original,
-                Job.started_at.is_(None),
-                Job.nextflow_run_id.is_(None),
+    started_immediate = await _begin_immediate_if_sqlite(session, release_clean_read_tx=True)
+    claimed = False
+    try:
+        async with session.begin_nested() as claim:
+            assignment = await _reserve_remote_capacity(
+                session, job, target, vram_estimate_mb=vram_estimate_mb,
+                gpu_ids=list(gpu_ids or ([] if gpu_id is None else [gpu_id])),
+                admission_snapshot=snapshot,
             )
-            .values(
-                status="queued",
-                queue_status="preparing",
-                started_at=None,
-                assigned_gpu=gpu_id,
-                vram_estimate_mb=int(vram_estimate_mb),
-                params=scheduler_params,
-                provenance=provenance,
-                remote_state="preparing",
-                error_message=None,
+            if assignment is None:
+                await claim.rollback()
+                return None
+            gpu_ids = assignment["gpu_indices"]
+            gpu_id = gpu_ids[0] if gpu_ids else None
+            original = _normalize_job_params(getattr(job, "params", None))
+            scheduler_params = (
+                attach_scheduler_gpu_assignment(original, int(gpu_id))
+                if gpu_id is not None
+                else original
             )
-            .execution_options(synchronize_session=False)
-        )
-        if int(transition.rowcount or 0) != 1:
-            await claim.rollback()
-            return None
+            provenance = dict(getattr(job, "provenance", None) or {})
+            provenance["remote_execution_assignment"] = assignment
+            transition = await session.execute(
+                update(Job)
+                .where(
+                    Job.id == str(job.id),
+                    Job.status == "queued",
+                    Job.queue_status == "queued",
+                    Job.paused.is_(False),
+                    Job.assigned_gpu.is_(None),
+                    Job.execution_target_id == target_id,
+                    ~outstanding_claim_clause(),
+                    Job.params == original,
+                    Job.started_at.is_(None),
+                    Job.nextflow_run_id.is_(None),
+                )
+                .values(
+                    status="queued",
+                    queue_status="preparing",
+                    started_at=None,
+                    assigned_gpu=gpu_id,
+                    vram_estimate_mb=int(vram_estimate_mb),
+                    params=scheduler_params,
+                    provenance=provenance,
+                    remote_state="preparing",
+                    error_message=None,
+                )
+                .execution_options(synchronize_session=False)
+            )
+            if int(transition.rowcount or 0) != 1:
+                await claim.rollback()
+                return None
+        claimed = True
+    except BaseException:
+        if started_immediate and session.in_transaction():
+            await session.rollback()
+        raise
+    finally:
+        if started_immediate and not claimed and session.in_transaction():
+            await session.commit()
     job.status = "queued"
     job.queue_status = "preparing"
     job.started_at = None
@@ -2134,7 +2321,11 @@ def _job_required_mb(job: Any, gpu_capacity_mb: int, config: Dict[str, Any]) -> 
     the host card's VRAM (operator slider, default 75%) instead of a fixed floor.
     """
     if getattr(job, "model_type", None) == "nanopore":
-        return max(1, int(gpu_capacity_mb * _nanopore_vram_fraction(config)))
+        effective_capacity_mb = gpu_capacity_mb
+        partition_max_vram = config.get("global", {}).get("_partition_max_vram_mb")
+        if isinstance(partition_max_vram, int) and partition_max_vram > 0:
+            effective_capacity_mb = min(gpu_capacity_mb, partition_max_vram)
+        return max(1, int(effective_capacity_mb * _nanopore_vram_fraction(config)))
     return job.scheduler_reservation_mb if job.scheduler_reservation_mb is not None else job.vram_estimate_mb
 
 
@@ -2237,6 +2428,7 @@ def pack_jobs_to_gpus(
     gpu_last_launch_at: Optional[Dict[int, datetime]] = None,
     *,
     gpu_capabilities: Optional[Dict[int, Dict[str, Any]]] = None,
+    local_resource_used: Optional[Any] = None,
 ) -> List[Tuple[JobInfo, int]]:
     """
     First Fit Decreasing bin-packing for GPU job assignment.
@@ -2256,9 +2448,6 @@ def pack_jobs_to_gpus(
     ]
     active_gpu_ids = {g.index for g in active_gpus}
     global_config = config.get("global", {})
-    msa_preferred = _normalize_gpu_id_list(global_config.get("msa_preferred_gpu_ids")) or []
-    msa_preferred_active = [gpu_id for gpu_id in msa_preferred if gpu_id in active_gpu_ids]
-    msa_avoid_heavy = bool(global_config.get("msa_avoid_heavy_gpus", False))
     busy_threshold = max(0.0, min(1.0, float(global_config.get("busy_threshold", 0.5) or 0.0)))
     cooldown_ms = max(0, int(global_config.get("cooldown_ms", 0) or 0))
     cooldown_delta = timedelta(milliseconds=cooldown_ms)
@@ -2268,16 +2457,10 @@ def pack_jobs_to_gpus(
         g.index: (1 if _gpu_quick_enable(g.index, config) else 0)
         for g in active_gpus
     }
-    non_heavy_active_ids = {
-        g.index for g in active_gpus
-        if not capabilities.get(g.index, {'supports_heavy': True}).get('supports_heavy', True)
-    }
     
     if not active_gpus:
         logger.warning("[PACK] No active GPUs available (all disabled)")
         return []
-    if msa_preferred and not msa_preferred_active:
-        logger.warning(f"[PACK] MSA preferred GPUs {msa_preferred} are unavailable; using general GPU selection")
     
     # ═══════════════════════════════════════════════════════════════════════
     # 2. SORT JOBS - Priority first, then VRAM descending, then age
@@ -2303,8 +2486,18 @@ def pack_jobs_to_gpus(
     # 4. THE PACKING LOOP
     # ═══════════════════════════════════════════════════════════════════════
     assignments = []
+    current_local_used = local_resource_used
+    if current_local_used is not None:
+        from services.local_resource_placement import (
+            LocalResourceRequest,
+            fits_local_resource_budget,
+        )
     
     for job in sorted_jobs:
+        if current_local_used is not None:
+            req_local = LocalResourceRequest(job.cpu_threads, job.dram_bytes)
+            if not fits_local_resource_budget(current_local_used, req_local):
+                continue
         best_gpu = None
         best_score = -float('inf')
 
@@ -2381,11 +2574,6 @@ def pack_jobs_to_gpus(
                 if gpu.index not in job.pinned_gpus:
                     continue  # This GPU is not in the allowlist
 
-            # Check 1c: MSA preferred GPU allowlist from scheduler config (if active)
-            if job.model_type == 'msa_batch' and msa_preferred_active:
-                if gpu.index not in msa_preferred_active:
-                    continue
-            
             # Check 2: GPU lock exclusion (skip GPUs locked by other batches)
             job_batch_id = getattr(job, 'batch_id', None)
             if is_gpu_locked(gpu.index, job_batch_id, config):
@@ -2454,13 +2642,6 @@ def pack_jobs_to_gpus(
                 - gpu.index * 0.001  # Tie-breaker: prefer GPU 0
             )
 
-            # Keep MSA lightweight by favoring non-heavy GPUs when requested.
-            if job.model_type == 'msa_batch' and msa_avoid_heavy and non_heavy_active_ids:
-                if gpu.index in non_heavy_active_ids:
-                    score += 1000.0
-                else:
-                    score -= 1000.0
-            
             if score > best_score:
                 best_score = score
                 best_gpu = gpu.index
@@ -2472,6 +2653,11 @@ def pack_jobs_to_gpus(
             assignments.append((job, best_gpu))
             projected[best_gpu] += _job_required_mb(job, capacity[best_gpu], config)
             projected_jobs_per_gpu[best_gpu] = projected_jobs_per_gpu.get(best_gpu, 0) + 1
+            if current_local_used is not None:
+                current_local_used = LocalResourceRequest(
+                    current_local_used.cpu_threads + job.cpu_threads,
+                    current_local_used.dram_bytes + job.dram_bytes,
+                )
             if quick_enable_tokens.get(best_gpu, 0) > 0:
                 quick_enable_tokens[best_gpu] = 0
             
@@ -2622,9 +2808,6 @@ def build_queue_scheduler_diagnostics(
         if (not is_gpu_disabled(g.index, config)) or _gpu_force_available(g.index, config) or _gpu_quick_enable(g.index, config)
     ]
     active_gpu_ids = {g.index for g in active_gpus}
-    msa_preferred = _normalize_gpu_id_list(global_config.get("msa_preferred_gpu_ids")) or []
-    msa_preferred_active = [gpu_id for gpu_id in msa_preferred if gpu_id in active_gpu_ids]
-    msa_avoid_heavy = bool(global_config.get("msa_avoid_heavy_gpus", False))
     busy_threshold = max(0.0, min(1.0, float(global_config.get("busy_threshold", 0.5) or 0.0)))
     cooldown_ms = max(0, int(global_config.get("cooldown_ms", 0) or 0))
     cooldown_delta = timedelta(milliseconds=cooldown_ms)
@@ -2635,10 +2818,6 @@ def build_queue_scheduler_diagnostics(
     projected = {g.index: g.memory_used_mb for g in active_gpus}
     capacity = {g.index: g.memory_total_mb for g in active_gpus}
     projected_jobs_per_gpu = {g.index: running_jobs_per_gpu.get(g.index, 0) for g in active_gpus}
-    non_heavy_active_ids = {
-        g.index for g in active_gpus
-        if not GPU_CAPABILITIES.get(g.index, {'supports_heavy': True}).get('supports_heavy', True)
-    }
 
     concurrency_limits = config.get("concurrency_limits", {})
     auto_limits: Dict[str, int] = {}
@@ -2741,10 +2920,6 @@ def build_queue_scheduler_diagnostics(
             if job.pinned_gpus is not None and len(job.pinned_gpus) > 0 and gpu.index not in job.pinned_gpus:
                 continue
 
-            if job.model_type == 'msa_batch' and msa_preferred_active and gpu.index not in msa_preferred_active:
-                reason_buckets.setdefault("not in MSA preferred GPU set", []).append(gpu.index)
-                continue
-
             if is_gpu_locked(gpu.index, getattr(job, 'batch_id', None), config):
                 reason_buckets.setdefault("locked by another batch", []).append(gpu.index)
                 continue
@@ -2794,11 +2969,6 @@ def build_queue_scheduler_diagnostics(
                 base_tier = (capacity[gpu.index] / 10000) * capacity_weight
             emptiness_bonus = (1.0 - current_utilization) * emptiness_weight
             score = base_tier + emptiness_bonus - gpu.index * 0.001
-            if job.model_type == 'msa_batch' and msa_avoid_heavy and non_heavy_active_ids:
-                if gpu.index in non_heavy_active_ids:
-                    score += 1000.0
-                else:
-                    score -= 1000.0
             candidate_gpu_scores.append((score, gpu.index))
 
         if not candidate_gpu_scores:
@@ -2922,21 +3092,6 @@ class GPUOrchestrator:
             from sqlalchemy import select, and_, or_, func
             from database import Job
             
-            # ═══════════════════════════════════════════════════════════════════
-            # CRITICAL: MSA job limiting - only ONE MSA batch at a time
-            # Multiple MSA jobs in parallel can cause DRAM pressure.
-            # Concurrency is configurable via scheduler global.msa_concurrency_limit.
-            # ═══════════════════════════════════════════════════════════════════
-            msa_count_query = select(func.count()).select_from(Job).where(
-                Job.model_id == 'msa_batch', Job.queue_status.in_(('running', 'cancelling', 'canceling'))
-            ).correlate(None)
-            running_msa_count = await session.scalar(msa_count_query)
-            msa_concurrency_limit = config.get("global", {}).get("msa_concurrency_limit", 1)
-            try:
-                msa_concurrency_limit = max(1, int(msa_concurrency_limit))
-            except (TypeError, ValueError):
-                msa_concurrency_limit = 1
-            
             # Build the base query for queued jobs. A typed launch-context Job
             # stays fenced until its source binding receipt is committed and
             # projected back into the canonical core record.
@@ -2966,14 +3121,6 @@ class GPUOrchestrator:
                 # They get their queue_status changed from pending_msa -> queued only after MSA completes
                 or_(Job.parent_job_id.is_(None), Job.queue_status != "pending_msa")
             ]
-            
-            # If MSA concurrency limit is reached, exclude additional MSA jobs.
-            if running_msa_count >= msa_concurrency_limit:
-                base_conditions.append(Job.model_id != 'msa_batch')
-                logger.debug(
-                    "[ORCHESTRATOR] MSA concurrency reached "
-                    f"({running_msa_count}/{msa_concurrency_limit}); blocking additional MSA jobs"
-                )
             
             result = await session.execute(
                 select(Job).where(
@@ -3104,9 +3251,9 @@ class GPUOrchestrator:
                         requested_remote_gpus = [int(job.pinned_gpu)]
                     requested_remote_gpus = sorted(set(requested_remote_gpus or []))
                     if job.model_id == "boltz_cp_experimental":
-                        from services.nextflow import _derive_boltz_cp_gpu_launch_settings
+                        from services.nextflow import derive_boltz_cp_gpu_launch_settings
                         try:
-                            _derive_boltz_cp_gpu_launch_settings(
+                            derive_boltz_cp_gpu_launch_settings(
                                 pinned_gpus=requested_remote_gpus,
                                 requested_size_cp=job_params.get("bcp_size_cp", job_params.get("size_cp")),
                                 cp_topology=job_params.get("bcp_cp_topology", job_params.get("cp_topology", "2d")),
@@ -3194,23 +3341,50 @@ class GPUOrchestrator:
             cpu_only_jobs = [j for j in pending_jobs if j.vram_estimate_mb == 0]
             gpu_jobs = [j for j in pending_jobs if j.vram_estimate_mb != 0]
             
-            for job in cpu_only_jobs:
-                conditions = (msa_count_query.scalar_subquery() < msa_concurrency_limit,) if job.model_id == 'msa_batch' else ()
-                params = await _claim_local_job(session, job, None, 0, _normalize_job_params(job.params),
-                                                conditions=conditions)
+            if cpu_only_jobs:
+                from services.local_resource_placement import (
+                    DEFAULT_LOCAL_CPU_THREADS,
+                    DEFAULT_LOCAL_DRAM_BYTES,
+                    LocalResourceBudgetExceeded,
+                    LocalResourceRequest,
+                    active_local_resource_usage,
+                    extract_job_resource_request,
+                    fits_local_resource_budget,
+                )
+                from sqlalchemy import text
+
                 await session.commit()
-                if params is None:
-                    continue
-                try:
-                    await self.launch_nextflow_job(
-                        job_id=job.id, model_id=job.model_id, mode=job.mode, params=dict(params),
-                        output_dir=job.child_output_dir or job.output_dir,
-                    )
-                    logger.info("[LAUNCH CPU] %s", job.name)
-                except Exception as exc:
-                    logger.error("[LAUNCH CPU FAILED] %s: %s", job.name, exc)
-                    # Use the claimed snapshot, not a refreshed successor.
-                    await _persist_pre_spawn_launch_failure(session, job, error=exc, completed_at=datetime.utcnow())
+                for job in cpu_only_jobs:
+                    job_params = _normalize_job_params(job.params)
+                    try:
+                        local_req = extract_job_resource_request(
+                            job_params, execution_target_id=job.execution_target_id
+                        )
+                    except LocalResourceBudgetExceeded:
+                        local_req = LocalResourceRequest(
+                            cpu_threads=DEFAULT_LOCAL_CPU_THREADS,
+                            dram_bytes=DEFAULT_LOCAL_DRAM_BYTES,
+                        )
+                    # Serialize the capacity read and claim, as on the GPU path.
+                    await session.execute(text("BEGIN IMMEDIATE"))
+                    used_local = await active_local_resource_usage(session)
+                    if not fits_local_resource_budget(used_local, local_req):
+                        await session.commit()
+                        continue
+                    params = await _claim_local_job(session, job, None, 0, job_params)
+                    await session.commit()
+                    if params is None:
+                        continue
+                    try:
+                        await self.launch_nextflow_job(
+                            job_id=job.id, model_id=job.model_id, mode=job.mode, params=dict(params),
+                            output_dir=job.child_output_dir or job.output_dir,
+                        )
+                        logger.info("[LAUNCH CPU] %s", job.name)
+                    except Exception as exc:
+                        logger.error("[LAUNCH CPU FAILED] %s: %s", job.name, exc)
+                        # Use the claimed snapshot, not a refreshed successor.
+                        await _persist_pre_spawn_launch_failure(session, job, error=exc, completed_at=datetime.utcnow())
 
             pending_jobs = gpu_jobs
             if not pending_jobs:
@@ -3241,6 +3415,19 @@ class GPUOrchestrator:
                 pinned_gpus = _normalize_pinned_gpus(job_params.get('pinned_gpus'))
                 
                 effective_model = _effective_job_model_type(job)
+                from services.local_resource_placement import (
+                    DEFAULT_LOCAL_CPU_THREADS,
+                    DEFAULT_LOCAL_DRAM_BYTES,
+                    LocalResourceBudgetExceeded,
+                    extract_job_resource_request,
+                )
+                try:
+                    local_req = extract_job_resource_request(job_params)
+                except LocalResourceBudgetExceeded:
+                    local_req = SimpleNamespace(
+                        cpu_threads=DEFAULT_LOCAL_CPU_THREADS,
+                        dram_bytes=DEFAULT_LOCAL_DRAM_BYTES,
+                    )
 
                 job_infos.append(JobInfo(
                     id=job.id,
@@ -3256,6 +3443,8 @@ class GPUOrchestrator:
                     scheduler_reservation_mb=vram,
                     minimum_gpu_memory_mb=capacity_requirements["minimum_gpu_memory_mb"],
                     gpu_memory_mb=capacity_requirements.get("gpu_memory_mb", 0),
+                    cpu_threads=local_req.cpu_threads,
+                    dram_bytes=local_req.dram_bytes,
                 ))
             
             from sqlalchemy import text
@@ -3267,11 +3456,7 @@ class GPUOrchestrator:
                 # The writer lock covers the reservation read, placement and Job CAS,
                 # never a stagger, launcher or worker. No speculative budget ledger.
                 await session.execute(text("BEGIN IMMEDIATE"))
-                eligible = job_infos
-                if any(info.model_type == 'msa_batch' for info in eligible):
-                    if await session.scalar(msa_count_query) >= msa_concurrency_limit:
-                        eligible = [info for info in eligible if info.model_type != 'msa_batch']
-                assignments = await self._pack_local_gpu_jobs(session, eligible, config, target_fill)
+                assignments = await self._pack_local_gpu_jobs(session, job_infos, config, target_fill)
                 if not assignments:
                     break
                 job_info, gpu_id = assignments[0]
@@ -3416,6 +3601,10 @@ class GPUOrchestrator:
                 temperature=g.temperature
             ))
 
+        from services.local_resource_placement import (
+            active_local_resource_usage,
+        )
+        used_local = await active_local_resource_usage(session)
         limits = config.get("concurrency_limits", {})
         allowed = []
         auto_limits = {model: _compute_auto_limit(model, job_infos, gpu_states, config,
@@ -3426,7 +3615,7 @@ class GPUOrchestrator:
             if isinstance(limit, (float, int)) and running_by_model.get(info.model_type, 0) >= limit:
                 continue
             allowed.append(info)
-        # 4. Run bin-packing
+        # 4. Run bin-packing (charges local CPU/RAM only when a job actually fits a GPU)
         return pack_jobs_to_gpus(
             allowed,
             gpu_states,
@@ -3434,6 +3623,7 @@ class GPUOrchestrator:
             config,
             running_jobs_per_gpu=running_jobs_per_gpu,
             gpu_last_launch_at=gpu_last_launch_at,
+            local_resource_used=used_local,
         )
 
     async def _reconcile_remote_job(self, remote_id: str) -> None:

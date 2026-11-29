@@ -96,6 +96,15 @@ export interface CmAnalysisResult {
     sort_keys: Record<string, unknown>;
 }
 
+export interface CmStatsRunRef {
+    role?: string;
+    run_id: string;
+    workspace_id?: string;
+    tool_id?: string;
+    tool_version?: string;
+    method_version?: string | null;
+}
+
 export interface CmAnalysis {
     analysis_id: string;
     source_ensemble_sha256: string;
@@ -108,6 +117,9 @@ export interface CmAnalysis {
     support_records: Array<Record<string, unknown>>;
     ranking_policy: Record<string, unknown>;
     clash_records: Array<Record<string, unknown>>;
+    stats_status?: 'available' | 'unavailable';
+    stats_unavailable_reason?: string | null;
+    stats_runs?: CmStatsRunRef[];
 }
 
 export interface CmLandscapeResidue {

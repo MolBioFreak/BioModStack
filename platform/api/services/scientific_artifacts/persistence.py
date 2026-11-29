@@ -23,7 +23,6 @@ from .writer import (
 _TRANSACTION_ARTIFACTS_KEY = "scientific_artifacts_transaction_publications"
 _TRANSACTION_ID_KEY = "scientific_artifacts_transaction_id"
 
-
 @event.listens_for(Session, "after_commit")
 def _forget_committed_artifacts(session: Session) -> None:
     transaction = session.get_nested_transaction() or session.get_transaction()
@@ -47,21 +46,38 @@ def _cleanup_rolled_back_artifacts(session: Session) -> None:
         guarded_delete_new_artifact(artifact)
 
 
-def _track_new_artifact(session: AsyncSession, artifact: Any) -> None:
+@event.listens_for(Session, "after_transaction_end")
+def _cleanup_ended_uncommitted_artifacts(session: Session, transaction: Any) -> None:
+    publications = session.info.get(_TRANSACTION_ARTIFACTS_KEY)
+    artifacts = publications.pop(transaction, ()) if publications else ()
+    tx_ids = session.info.get(_TRANSACTION_ID_KEY)
+    if tx_ids:
+        tx_ids.pop(transaction, None)
+    for artifact in reversed(artifacts):
+        guarded_delete_new_artifact(artifact)
+
+
+def _track_new_artifact_sync(sync: Session, artifact: Any) -> None:
     if artifact.transaction_id is not None:
-        sync = session.sync_session
         transaction = sync.get_nested_transaction() or sync.get_transaction()
         sync.info.setdefault(_TRANSACTION_ARTIFACTS_KEY, {}).setdefault(
             transaction, []
         ).append(artifact)
 
 
-def _transaction_id(session: AsyncSession) -> str:
-    sync = session.sync_session
+def _track_new_artifact(session: AsyncSession, artifact: Any) -> None:
+    _track_new_artifact_sync(session.sync_session, artifact)
+
+
+def _transaction_id_sync(sync: Session) -> str:
     transaction = sync.get_nested_transaction() or sync.get_transaction() or sync.begin()
     return sync.info.setdefault(_TRANSACTION_ID_KEY, {}).setdefault(
         transaction, uuid.uuid4().hex
     )
+
+
+def _transaction_id(session: AsyncSession) -> str:
+    return _transaction_id_sync(session.sync_session)
 
 
 async def publish_json_payload(
@@ -143,7 +159,8 @@ async def _add_receipt(
     *,
     source_receipts: Mapping[str, Any] | None = None,
 ) -> None:
-    existing = await session.get(ScientificArtifactReceipt, artifact.artifact_id)
+    with session.no_autoflush:
+        existing = await session.get(ScientificArtifactReceipt, artifact.artifact_id)
     if existing is not None:
         if (
             existing.content_sha256 != artifact.content_sha256
@@ -185,3 +202,5 @@ async def _add_receipt(
             created_at=datetime.utcnow(),
         )
     )
+
+

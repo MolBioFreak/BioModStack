@@ -26,25 +26,16 @@ from experiment_models import (
     ExperimentDatasetRevisionMember,
     ExperimentDispatchOutbox,
     ExperimentDomainAdapterReceipt,
-    ExperimentDomainConnectorCommand,
-    ExperimentDomainConnectorConflict,
-    ExperimentDomainConnectorInbox,
-    ExperimentDomainConnectorStream,
     ExperimentExternalEntityReceipt,
     ExperimentIdempotencyClaim,
     ExperimentLineageEdge,
     ExperimentLaunchContext,
-    ExperimentLogChunk,
-    ExperimentLogStream,
     ExperimentOperationalReceipt,
     ExperimentResource,
-    ExperimentResourceAdmission,
-    ExperimentResourceAdmissionPolicy,
     ExperimentResearchRecord,
     ExperimentRevision,
     ExperimentRevisionEdge,
     ExperimentRunAttempt,
-    ExperimentRunControlCommand,
     ExperimentRunEvent,
     ExperimentRunGroup,
     ExperimentRunGroupPreparation,
@@ -69,10 +60,6 @@ class ExportNotFound(ExperimentOperationError):
     pass
 
 
-class BackupNotFound(ExperimentOperationError):
-    pass
-
-
 _WORKSPACE_TABLES: tuple[tuple[str, type[Any], str], ...] = (
     ("resources", ExperimentResource, "resource"),
     ("aggregate_heads", ExperimentAggregateHead, "workspace"),
@@ -83,7 +70,6 @@ _WORKSPACE_TABLES: tuple[tuple[str, type[Any], str], ...] = (
     ("dataset_revision_members", ExperimentDatasetRevisionMember, "revision"),
     ("workflow_preparations", ExperimentWorkflowPreparation, "workspace"),
     ("run_groups", ExperimentRunGroup, "workspace"),
-    ("run_control_commands", ExperimentRunControlCommand, "workspace"),
     ("run_group_preparations", ExperimentRunGroupPreparation, "run_group"),
     ("workflow_runs", ExperimentWorkflowRun, "workspace"),
     ("run_attempts", ExperimentRunAttempt, "workspace"),
@@ -96,17 +82,9 @@ _WORKSPACE_TABLES: tuple[tuple[str, type[Any], str], ...] = (
     ("workflow_revision_edges", ExperimentWorkflowRevisionEdge, "revision"),
     ("artifacts", ExperimentArtifact, "resource"),
     ("validations", ExperimentValidation, "resource"),
-    ("log_streams", ExperimentLogStream, "resource"),
-    ("log_chunks", ExperimentLogChunk, "none"),
     ("audit_events", ExperimentAuditEvent, "workspace"),
     ("research_records", ExperimentResearchRecord, "workspace"),
     ("domain_adapter_receipts", ExperimentDomainAdapterReceipt, "workspace"),
-    ("domain_connector_commands", ExperimentDomainConnectorCommand, "project"),
-    ("domain_connector_streams", ExperimentDomainConnectorStream, "domain_experiment"),
-    ("domain_connector_inbox", ExperimentDomainConnectorInbox, "domain_experiment"),
-    ("domain_connector_conflicts", ExperimentDomainConnectorConflict, "domain_experiment"),
-    ("resource_admissions", ExperimentResourceAdmission, "workspace"),
-    ("resource_admission_policy", ExperimentResourceAdmissionPolicy, "all"),
     ("operational_receipts", ExperimentOperationalReceipt, "workspace"),
     ("launch_contexts", ExperimentLaunchContext, "project"),
 )
@@ -148,54 +126,6 @@ def _consistent_database_digest(source: Path) -> tuple[str, int]:
         temporary.unlink(missing_ok=True)
 
 
-def _sqlite_object_counts(database_path: Path) -> dict[str, int]:
-    connection = sqlite3.connect(str(database_path), timeout=30)
-    try:
-        tables = [
-            str(row[0])
-            for row in connection.execute(
-                "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name"
-            )
-        ]
-        return {table: int(connection.execute(f'SELECT COUNT(*) FROM "{table}"').fetchone()[0]) for table in tables}
-    finally:
-        connection.close()
-
-
-def _sqlite_table_content_digests(database_path: Path) -> dict[str, str]:
-    connection = sqlite3.connect(str(database_path), timeout=30)
-    try:
-        tables = [
-            str(row[0])
-            for row in connection.execute(
-                "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name"
-            )
-        ]
-        result: dict[str, str] = {}
-        for table in tables:
-            quoted_table = table.replace('"', '""')
-            table_info = list(connection.execute(f'PRAGMA table_info("{quoted_table}")'))
-            columns = [str(row[1]) for row in table_info]
-            primary_key_columns = [
-                str(row[1]) for row in sorted(table_info, key=lambda item: int(item[5])) if int(row[5]) > 0
-            ]
-            ordering_columns = primary_key_columns or columns
-            order_by = ", ".join(f'"{column.replace(chr(34), chr(34) * 2)}"' for column in ordering_columns)
-            digest = hashlib.sha256()
-            digest.update((_canonical(columns) + "\n").encode("utf-8"))
-            cursor = connection.execute(f'SELECT * FROM "{quoted_table}" ORDER BY {order_by}')
-            for row in cursor:
-                normalized = [
-                    {"blob_hex": value.hex()} if isinstance(value, bytes) else value
-                    for value in row
-                ]
-                digest.update((_canonical(normalized) + "\n").encode("utf-8"))
-            result[table] = digest.hexdigest()
-        return result
-    finally:
-        connection.close()
-
-
 def _controlled_root(env_name: str, default_name: str) -> Path:
     configured = os.getenv(env_name)
     if configured:
@@ -211,232 +141,6 @@ def _safe_child(root: Path, name: str) -> Path:
     if candidate != root and root not in candidate.parents:
         raise ExperimentOperationError("operation path escapes the server-owned root")
     return candidate
-
-
-def _backup_paths(backup_id: str) -> tuple[Path, Path]:
-    root = _controlled_root("BMS_EXPERIMENT_BACKUP_ROOT", "experiment-backups")
-    if not backup_id or Path(backup_id).name != backup_id or backup_id != Path(backup_id).stem:
-        raise BackupNotFound("invalid backup identity")
-    return root / f"{backup_id}.db", root / f"{backup_id}.json"
-
-
-def create_online_backup() -> dict[str, Any]:
-    """Create an SQLite online backup and a hash-bound metadata receipt."""
-    source_revision, source_tree = deployed_source_identity()
-    source = get_experiment_db_path()
-    if not source.exists():
-        raise ExperimentOperationError("global experiment database does not exist")
-    backup_id = f"exp-{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S%fZ')}-{uuid.uuid4().hex[:12]}"
-    target, metadata_path = _backup_paths(backup_id)
-    source_connection = sqlite3.connect(str(source), timeout=30)
-    target_connection = sqlite3.connect(str(target), timeout=30)
-    try:
-        source_connection.backup(target_connection)
-        target_connection.execute("PRAGMA journal_mode=DELETE")
-        target_connection.commit()
-    finally:
-        target_connection.close()
-        source_connection.close()
-    source_health = health(target)
-    migration_info = source_health.get("migration")
-    schema_version = int(migration_info.get("version") or 0) if isinstance(migration_info, dict) else 0
-    object_counts = _sqlite_object_counts(target)
-    table_content_sha256 = _sqlite_table_content_digests(target)
-    artifact_manifest_snapshot = _artifact_snapshot(target)
-    database_sha256, size_bytes = _sha256_file(target)
-    metadata = {
-        "schema": "bms.experiment.backup.v1",
-        "schema_version": schema_version,
-        "source_revision": source_revision,
-        "source_tree": source_tree,
-        "backup_id": backup_id,
-        "database_sha256": database_sha256,
-        "size_bytes": size_bytes,
-        "object_counts": object_counts,
-        "table_content_sha256": table_content_sha256,
-        "created_at": now(),
-        "source_health": source_health,
-        "artifact_manifest_snapshot": artifact_manifest_snapshot,
-    }
-    metadata_path.write_text(_canonical(metadata) + "\n", encoding="utf-8")
-    return {"backup_id": backup_id, **metadata}
-
-
-def _artifact_snapshot(database_path: Path) -> dict[str, Any]:
-    connection = sqlite3.connect(str(database_path), timeout=30)
-    try:
-        rows = connection.execute(
-            "SELECT sha256, size_bytes, media_type, storage_key, state, verified_at "
-            "FROM artifact_blobs ORDER BY sha256"
-        ).fetchall()
-        return {
-            "count": len(rows),
-            "blobs": [
-                {
-                    "sha256": row[0],
-                    "size_bytes": row[1],
-                    "media_type": row[2],
-                    "storage_key": row[3],
-                    "state": row[4],
-                    "verified_at": row[5],
-                }
-                for row in rows
-            ],
-        }
-    finally:
-        connection.close()
-
-
-def verify_backup(
-    backup_id: str,
-    *,
-    verifier_id: str,
-    creation_receipt: Mapping[str, Any],
-    creation_receipt_sha256: str,
-) -> dict[str, Any]:
-    """Verify a backup in an isolated SQLite connection without activating it."""
-    if not verifier_id.strip():
-        raise ExperimentOperationError("authenticated backup verifier identity is required")
-    database_path, metadata_path = _backup_paths(backup_id)
-    if not database_path.exists() or not metadata_path.exists():
-        raise BackupNotFound(f"backup not found: {backup_id}")
-    metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
-    if (
-        type(creation_receipt) is not dict
-        or creation_receipt.get("backup_id") != backup_id
-        or creation_receipt != metadata
-        or type(creation_receipt_sha256) is not str
-        or len(creation_receipt_sha256) != 64
-        or any(char not in "0123456789abcdef" for char in creation_receipt_sha256)
-    ):
-        raise ExperimentOperationError("backup creation receipt does not bind the requested immutable backup")
-    actual_sha256, size_bytes = _sha256_file(database_path)
-    if actual_sha256 != metadata.get("database_sha256") or size_bytes != metadata.get("size_bytes"):
-        raise ExperimentOperationError("backup metadata does not match backup bytes")
-    connection = sqlite3.connect(str(database_path), timeout=30)
-    try:
-        register_sqlite_sha256(connection)
-        connection.execute("PRAGMA foreign_keys=ON")
-        quick_check = connection.execute("PRAGMA quick_check").fetchone()[0]
-        foreign_key_errors = [list(row) for row in connection.execute("PRAGMA foreign_key_check")]
-        schema = attest_schema(connection)
-        migration_rows = connection.execute(
-            "SELECT version, name, checksum, description, applied_at "
-            "FROM experiment_schema_migrations ORDER BY version"
-        ).fetchall()
-        actual_counts = _sqlite_object_counts(database_path)
-        actual_table_content_sha256 = _sqlite_table_content_digests(database_path)
-        provenance_valid = (
-            metadata.get("schema") == "bms.experiment.backup.v1"
-            and metadata.get("schema_version") == LATEST_MIGRATION_VERSION
-            and metadata.get("object_counts") == actual_counts
-            and metadata.get("table_content_sha256") == actual_table_content_sha256
-        )
-        result = {
-            "schema": "bms.experiment.backup-verification.v1",
-            "backup_id": backup_id,
-            "creation_receipt_sha256": creation_receipt_sha256,
-            "source_revision": metadata.get("source_revision"),
-            "source_tree": metadata.get("source_tree"),
-            "verifier_id": verifier_id,
-            "verification_authority": "authenticated_operator",
-            "database_sha256": actual_sha256,
-            "size_bytes": size_bytes,
-            "quick_check": quick_check,
-            "foreign_key_errors": foreign_key_errors,
-            "attestation": schema,
-            "migration_ledger": [list(row) for row in migration_rows],
-            "object_counts": actual_counts,
-            "table_content_sha256": actual_table_content_sha256,
-            "provenance_valid": provenance_valid,
-            "verified": quick_check == "ok" and not foreign_key_errors and bool(schema["ok"]) and provenance_valid,
-            "outcome": "pass" if quick_check == "ok" and not foreign_key_errors and bool(schema["ok"]) and provenance_valid else "fail",
-            "verified_at": now(),
-        }
-    finally:
-        connection.close()
-    if not result["verified"]:
-        raise ExperimentOperationError(f"backup verification failed: {result}")
-    return result
-
-
-def restore_backup_to_staging(
-    backup_id: str,
-    *,
-    verifier_id: str,
-    creation_receipt: Mapping[str, Any],
-    creation_receipt_sha256: str,
-) -> dict[str, Any]:
-    """Materialize and verify an isolated restore drill without activating it."""
-    if not verifier_id.strip():
-        raise ExperimentOperationError("authenticated restoration verifier identity is required")
-    verified_source = verify_backup(
-        backup_id,
-        verifier_id=verifier_id,
-        creation_receipt=creation_receipt,
-        creation_receipt_sha256=creation_receipt_sha256,
-    )
-    source_revision = str(verified_source["source_revision"])
-    source_tree = str(verified_source["source_tree"])
-    source_database, _source_metadata = _backup_paths(backup_id)
-    root = _controlled_root("BMS_EXPERIMENT_RESTORE_ROOT", "experiment-restores")
-    restore_id = f"restore-{backup_id}-{uuid.uuid4().hex[:12]}"
-    target = _safe_child(root, f"{restore_id}.db")
-    metadata_path = _safe_child(root, f"{restore_id}.json")
-    source_connection = sqlite3.connect(str(source_database), timeout=30)
-    target_connection = sqlite3.connect(str(target), timeout=30)
-    try:
-        source_connection.backup(target_connection)
-        target_connection.execute("PRAGMA journal_mode=DELETE")
-        target_connection.commit()
-    finally:
-        target_connection.close()
-        source_connection.close()
-    target_sha256, target_size = _sha256_file(target)
-    connection = sqlite3.connect(str(target), timeout=30)
-    try:
-        register_sqlite_sha256(connection)
-        connection.execute("PRAGMA foreign_keys=ON")
-        quick_check = connection.execute("PRAGMA quick_check").fetchone()[0]
-        foreign_key_errors = [list(row) for row in connection.execute("PRAGMA foreign_key_check")]
-        attestation = attest_schema(connection)
-    finally:
-        connection.close()
-    object_counts = _sqlite_object_counts(target)
-    table_content_sha256 = _sqlite_table_content_digests(target)
-    verified = (
-        quick_check == "ok"
-        and not foreign_key_errors
-        and bool(attestation.get("ok"))
-        and object_counts == verified_source["object_counts"]
-        and table_content_sha256 == verified_source["table_content_sha256"]
-    )
-    result = {
-        "schema": "bms.experiment.restoration.v1",
-        "restore_id": restore_id,
-        "backup_id": backup_id,
-        "backup_creation_receipt_sha256": creation_receipt_sha256,
-        "source_backup_sha256": verified_source["database_sha256"],
-        "restored_database_sha256": target_sha256,
-        "restored_size_bytes": target_size,
-        "quick_check": quick_check,
-        "foreign_key_errors": foreign_key_errors,
-        "attestation": attestation,
-        "object_counts": object_counts,
-        "table_content_sha256": table_content_sha256,
-        "activated": False,
-        "verified": verified,
-        "outcome": "pass" if verified else "fail",
-        "verifier_id": verifier_id,
-        "verification_authority": "authenticated_operator",
-        "source_revision": source_revision,
-        "source_tree": source_tree,
-        "verified_at": now(),
-    }
-    metadata_path.write_text(_canonical(result) + "\n", encoding="utf-8")
-    if not verified:
-        raise ExperimentOperationError(f"isolated restoration verification failed: {result}")
-    return result
 
 
 def _export_paths(export_id: str) -> tuple[Path, Path]:
@@ -502,14 +206,6 @@ async def build_workspace_export(session: AsyncSession, workspace_id: str) -> di
     for table_name, model, scope in _WORKSPACE_TABLES:
         rows = await _rows_for_scope(session, model, scope, resource_ids)
         tables[table_name] = sorted(rows, key=_canonical)
-    stream_ids = {row["resource_id"] for row in tables["log_streams"]}
-    if stream_ids:
-        log_chunks = (
-            await session.execute(
-                select(ExperimentLogChunk).where(ExperimentLogChunk.stream_id.in_(stream_ids))
-            )
-        ).scalars().all()
-        tables["log_chunks"] = sorted((_object_row(row) for row in log_chunks), key=_canonical)
     artifact_rows = tables["artifacts"]
     blob_ids = {row["blob_sha256"] for row in artifact_rows}
     if blob_ids:
@@ -575,157 +271,6 @@ async def build_workspace_export(session: AsyncSession, workspace_id: str) -> di
         "artifact_count": len(artifact_entries),
         "artifact_bytes_available": sum(1 for item in artifact_entries if item.get("available")),
         "relative_manifest": str(manifest_path.relative_to(directory.parent)),
-    }
-
-
-def verify_workspace_export(
-    export_id: str,
-    *,
-    verifier_id: str,
-    creation_receipt: Mapping[str, Any],
-    creation_receipt_sha256: str,
-) -> dict[str, Any]:
-    if not verifier_id.strip():
-        raise ExperimentOperationError("authenticated export verifier identity is required")
-    directory, manifest_path = _export_paths(export_id)
-    if not manifest_path.exists():
-        raise ExportNotFound(f"export not found: {export_id}")
-    encoded = manifest_path.read_bytes()
-    manifest_digest = _sha256_bytes(encoded)
-    recorded_digest = (directory / "manifest.sha256").read_text(encoding="ascii").strip()
-    if recorded_digest != manifest_digest:
-        raise ExperimentOperationError("workspace export manifest digest mismatch")
-    manifest = json.loads(encoded)
-    artifact_entries = manifest.get("artifacts")
-    creation_authority = {
-        "export_id": export_id,
-        "workspace_id": manifest.get("workspace_id"),
-        "manifest_sha256": manifest_digest,
-        "artifact_count": len(artifact_entries) if isinstance(artifact_entries, list) else -1,
-        "artifact_bytes_available": (
-            sum(1 for item in artifact_entries if isinstance(item, dict) and item.get("available"))
-            if isinstance(artifact_entries, list)
-            else -1
-        ),
-        "relative_manifest": str(manifest_path.relative_to(directory.parent)),
-    }
-    if (
-        type(creation_receipt) is not dict
-        or creation_receipt != creation_authority
-        or manifest.get("export_id") != export_id
-        or type(creation_receipt_sha256) is not str
-        or len(creation_receipt_sha256) != 64
-        or any(char not in "0123456789abcdef" for char in creation_receipt_sha256)
-    ):
-        raise ExperimentOperationError("export creation receipt does not bind the requested immutable export")
-    artifact_results: list[dict[str, Any]] = []
-    for entry in manifest.get("artifacts", []):
-        relative = entry.get("relative_path")
-        if not relative:
-            artifact_results.append({"sha256": entry.get("sha256"), "available": False, "verified": not entry.get("available")})
-            continue
-        artifact = _safe_child(directory, str(relative))
-        digest, size = _sha256_file(artifact) if artifact.is_file() else (None, None)
-        artifact_results.append({"sha256": entry.get("sha256"), "actual_sha256": digest, "size_bytes": size, "verified": digest == entry.get("sha256") and size == entry.get("size_bytes")})
-    tables = manifest.get("tables")
-    actual_counts = (
-        {table_name: len(rows) for table_name, rows in sorted(tables.items())}
-        if isinstance(tables, dict) and all(isinstance(rows, list) for rows in tables.values())
-        else None
-    )
-    database_digest = manifest.get("database_sha256")
-    provenance_valid = (
-        manifest.get("schema") == "bms.experiment.workspace-export.v1"
-        and manifest.get("schema_version") == LATEST_MIGRATION_VERSION
-        and isinstance(database_digest, str)
-        and len(database_digest) == 64
-        and all(char in "0123456789abcdef" for char in database_digest)
-        and isinstance(manifest.get("database_size_bytes"), int)
-        and manifest.get("object_counts") == actual_counts
-    )
-    verified = all(item["verified"] for item in artifact_results) and provenance_valid
-    result = {
-        "schema": "bms.experiment.workspace-export-verification.v1",
-        "export_id": export_id,
-        "creation_receipt_sha256": creation_receipt_sha256,
-        "workspace_id": manifest.get("workspace_id"),
-        "source_revision": manifest.get("source_revision"),
-        "source_tree": manifest.get("source_tree"),
-        "manifest_sha256": manifest_digest,
-        "artifact_count": len(artifact_results),
-        "verified_artifact_count": sum(1 for item in artifact_results if item["verified"]),
-        "artifact_results_sha256": _sha256_bytes(_canonical(artifact_results).encode("utf-8")),
-        "object_counts": actual_counts,
-        "provenance_valid": provenance_valid,
-        "verified": verified,
-        "outcome": "pass" if verified else "fail",
-        "verifier_id": verifier_id,
-        "verification_authority": "authenticated_operator",
-        "verified_at": now(),
-    }
-    if not verified:
-        raise ExperimentOperationError(f"workspace export verification failed: {result}")
-    return result
-
-
-async def workspace_analytics(session: AsyncSession, workspace_id: str, limit: int = 100) -> dict[str, Any]:
-    """Return bounded Plotly-ready dimensions from global authority only."""
-    if limit < 1 or limit > 1000:
-        raise ExperimentOperationError("analytics limit must be between 1 and 1000")
-    await _workspace_resource_ids(session, workspace_id)
-    resources = (
-        await session.execute(
-            select(ExperimentResource.kind, func.count(ExperimentResource.id))
-            .where((ExperimentResource.id == workspace_id) | (ExperimentResource.workspace_id == workspace_id))
-            .group_by(ExperimentResource.kind)
-            .limit(limit)
-        )
-    ).all()
-    runs = (
-        await session.execute(
-            select(ExperimentWorkflowRun.state, func.count(ExperimentWorkflowRun.resource_id))
-            .where(ExperimentWorkflowRun.workspace_id == workspace_id)
-            .group_by(ExperimentWorkflowRun.state)
-            .limit(limit)
-        )
-    ).all()
-    attempts = (
-        await session.execute(
-            select(ExperimentRunAttempt.state, func.count(ExperimentRunAttempt.resource_id))
-            .where(ExperimentRunAttempt.workspace_id == workspace_id)
-            .group_by(ExperimentRunAttempt.state)
-            .limit(limit)
-        )
-    ).all()
-    validations = (
-        await session.execute(
-            select(ExperimentValidation.outcome, func.count(ExperimentValidation.resource_id))
-            .join(ExperimentResource, ExperimentResource.id == ExperimentValidation.resource_id)
-            .where((ExperimentResource.id == workspace_id) | (ExperimentResource.workspace_id == workspace_id))
-            .group_by(ExperimentValidation.outcome)
-            .limit(limit)
-        )
-    ).all()
-    points: list[dict[str, Any]] = []
-    for kind, count in resources:
-        points.append({"dimension": "resource_kind", "key": kind, "value": int(count)})
-    for state, count in runs:
-        points.append({"dimension": "workflow_run_state", "key": state, "value": int(count)})
-    for state, count in attempts:
-        points.append({"dimension": "run_attempt_state", "key": state, "value": int(count)})
-    for outcome, count in validations:
-        points.append({"dimension": "validation_outcome", "key": outcome, "value": int(count)})
-    return {
-        "schema": "bms.experiment.analytics.v1",
-        "workspace_id": workspace_id,
-        "bounded": True,
-        "metric_registry": [
-            {"name": "resource_count", "type": "integer", "unit": "count", "source": "global.resources"},
-            {"name": "workflow_run_count", "type": "integer", "unit": "count", "source": "global.workflow_runs"},
-            {"name": "run_attempt_count", "type": "integer", "unit": "count", "source": "global.run_attempts"},
-            {"name": "validation_count", "type": "integer", "unit": "count", "source": "global.validations"},
-        ],
-        "points": points[:limit],
     }
 
 
@@ -872,13 +417,8 @@ async def register_external_entity_receipt(
 
 
 __all__ = [
-    "BackupNotFound",
     "ExportNotFound",
     "ExperimentOperationError",
     "build_workspace_export",
-    "create_online_backup",
     "register_external_entity_receipt",
-    "verify_backup",
-    "verify_workspace_export",
-    "workspace_analytics",
 ]

@@ -4,6 +4,7 @@ import {join} from 'node:path';
 import {act,create,type ReactTestRenderer} from 'react-test-renderer';
 import {afterEach,expect,it,vi} from 'vitest';
 import {QueryClient,QueryClientProvider} from '@tanstack/react-query';
+import {api} from '../../src/lib/api';
 import StructureViewerPane from '../../src/components/StructureViewerPane';
 import StructureViewerHost from '../../src/structureViewer/StructureViewerHost';
 import {parseScientificNativeMetric,parseScientificPae} from '../../src/lib/scientificViewerIdentity';
@@ -23,14 +24,23 @@ vi.mock('../../src/structureViewer/StructureWorkbench',()=>({StructureWorkbench:
 let mounted:ReactTestRenderer|undefined;
 let fullscreenOwner: HTMLElement | undefined;
 const text=(node:any):string=>typeof node==='string'?node:(node.children??[]).map(text).join('');
-afterEach(async()=>{if(mounted)await act(async()=>mounted!.unmount());mounted=undefined;vi.unstubAllGlobals();state.layers=[];});
+const originalAdapter = api.defaults.adapter;
+afterEach(async()=>{if(mounted)await act(async()=>mounted!.unmount());mounted=undefined;api.defaults.adapter=originalAdapter;vi.unstubAllGlobals();state.layers=[];});
 const openMetrics=async()=>{await act(async()=>mounted!.root.findAllByType('button').find(el=>text(el)==='Show metrics')!.props.onClick());};
 const settle=async()=>{await act(async()=>{await new Promise(resolve=>setTimeout(resolve,15));});};
 async function mount(payload=nativeAtomFixture(),extra:any={}) {
     const design:any={id:payload.document.candidateId,name:'Candidate',job_id:'job',pdb_path:'candidate.cif',review_profile_id:'structure_prediction',scientific_structure_document:payload.document,...extra.design};
     const props:any={selectedDesignId:design.id,selectedDesign:design,designs:[design],setSelectedDesignId:vi.fn(),colorMode:'plddt',setColorMode:vi.fn(),structureFormat:'cif',activeJob:{id:'job',model_id:'protenix'},getMetricColor:()=>'',viewerAnalyses:{paeMatrixRun:{status:'missing',result:null},onRunPaeMatrix:vi.fn()},...extra.props};
     const fetcher=vi.fn(async (url:string)=>({ok:true,json:async()=>url.includes('residue-metrics')?payload.confidence:url.includes('/pae?')?payload.pae:unavailable('chain_metrics')}));
-    vi.stubGlobal('fetch',extra.fetcher??fetcher);
+    const activeFetcher = extra.fetcher ?? fetcher;
+    vi.stubGlobal('fetch',activeFetcher);
+    api.defaults.adapter = async (config: any) => {
+        const params = config.params ? new URLSearchParams(Object.entries(config.params).filter(([, v]) => v !== undefined).map(([k, v]) => [k, String(v)])).toString() : '';
+        const fullUrl = `${config.url || ''}${params ? `?${params}` : ''}`;
+        const res = await activeFetcher(fullUrl, { signal: config.signal });
+        if (!res?.ok) throw new Error(`HTTP error for ${fullUrl}`);
+        return { data: await res.json(), status: 200, statusText: 'OK', headers: {}, config };
+    };
     await act(async()=>{mounted=create(<QueryClientProvider client={new QueryClient({defaultOptions:{queries:{retry:false}}})}><StructureViewerPane {...props}/></QueryClientProvider>,{createNodeMock:el=>typeof el.props.className === 'string' && el.props.className.startsWith('prediction-viewer-pane') ? (fullscreenOwner = document.createElement('div')) : el.type==='canvas'?{getContext:()=>({createImageData:(w:number,h:number)=>({data:new Uint8ClampedArray(w*h*4)}),putImageData(){}})}:null});});
     await settle(); await settle();
     return {fetcher,props};

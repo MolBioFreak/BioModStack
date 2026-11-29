@@ -60,7 +60,6 @@ def invocation(tmp_path, monkeypatch):
     monkeypatch.setenv('PATH', str(Path(sys.executable).parent) + os.pathsep + os.environ['PATH'])
     monkeypatch.setattr(nextflow, 'resolve_nextflow_executable', lambda: 'nextflow')
     monkeypatch.setattr('services.gpu_config.read_scheduler_config', lambda: {})
-    monkeypatch.setattr('services.msa_server.read_server_settings', lambda: {})
     return nextflow.compile_nextflow_invocation('protein_modification_experimental', 'region_redesign',
         dict(input_pdb=str(tmp_path / 'candidate_0007.pdb'), design_chains='H', context_chains='T',
              structure_validators=['protenix_v2'], msa_provider='colabfold_api',
@@ -74,7 +73,7 @@ def test_plr_actual_compiler_producer_consumer(invocation, tmp_path, provider):
     plan = invocation.execution_plan
     params = json.loads(plan.native_parameters_json)
     assert params['plr_validator_suite_active'] is True
-    assert invocation.entrypoint == 'workflows/protein_local_redesign.nf'
+    assert invocation.entrypoint == 'workflows/region_redesign.nf'
     assert invocation.command[invocation.command.index('--protenix_use_msa') + 1] == 'true'
     services = [s for s in plan.metadata.external_services if handoff.generated_msa_service_supported(s)]
     assert len(services) == 1
@@ -83,10 +82,10 @@ def test_plr_actual_compiler_producer_consumer(invocation, tmp_path, provider):
     # Reuse only the labelled PDB fixture; PLR's own producer builds the roster.
     r03.native_roster(tmp_path)
     pdb = tmp_path / 'candidate_0007.pdb'
-    module = (ROOT / 'workflows/protein_local_redesign.nf').read_text()
+    module = (ROOT / 'workflows/region_redesign.nf').read_text()
     helpers = module[module.index('def shellQuote('):module.index('def parseProteinLocalValidators')]
     params['code_root'] = str(ROOT)  # test-owned source relocation, not science
-    producer = render(tmp_path, 'workflows/protein_local_redesign.nf', 'PrepareProteinLocalValidatorInput',
+    producer = render(tmp_path, 'workflows/region_redesign.nf', 'PrepareProteinLocalValidatorInput',
         dict(params=params, producer_meta={'candidate_id': pdb.stem}, source_pdb=str(pdb)), helpers)
     result = subprocess.run(['bash', '-euo', 'pipefail', '-c', producer], cwd=tmp_path,
                             capture_output=True, text=True, timeout=20)
@@ -162,14 +161,12 @@ def test_plr_actual_compiler_producer_consumer(invocation, tmp_path, provider):
     ('protein_local_redesign', {'plr_structure_validators': ['protenix_v2']}, False),
     ('protein_local_redesign', {'plr_structure_validators': ['protenix_v2'], 'plr_validator_suite_active': True, 'protenix_prepared_msa_dir': '/supplied'}, False),
     ('protein_local_redesign', {'plr_structure_validators': ['protenix_v2'], 'plr_validator_suite_active': True, 'protenix_use_msa': False}, False),
-    ('confornets_experimental', {'cn_skip_msa': False}, True),
 ])
 def test_canonical_service_roster(workflow, params, supported):
     params = dict(msa_provider='colabfold_api', **params)
     model_id, mode = {
         'protein_local_redesign': ('protein_modification_experimental', 'region_redesign'),
         'conformational_mapping': ('conformational_mapping', 'map'),
-        'confornets_experimental': ('confornets_experimental', 'design'),
     }[workflow]
     plan = nextflow.build_selected_execution_plan(model_id=model_id, mode=mode,
         entrypoint='workflows/' + workflow + '.nf', requested=canonical_bytes(params),
@@ -178,7 +175,7 @@ def test_canonical_service_roster(workflow, params, supported):
 
 
 @pytest.mark.parametrize('authority', ['', 'modules/conformational_mapping_protenix.nf:CanonicalProtenixEnsemble:forged',
-    'modules/confornets_experimental.nf:RunConforNets:forged', 'modules/protenix.nf:ProtenixPredict',
+    'modules/conformational_mapping.nf:CMConforNets:forged', 'modules/protenix.nf:ProtenixPredict',
     'modules/protenix.nf:ProtenixFromComplex:forged'])
 def test_identifier_alone_never_grants_service(authority):
     assert not handoff.generated_msa_service_supported(dict(logical_id='protenix:generated_msa',

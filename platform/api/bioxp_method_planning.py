@@ -12,6 +12,7 @@ RECIPE_FIELDS = {
     'aspirate_speed_ul_s': ('aspiration_speed_ul_s',),
     'aspiration_top_speed_ul_s': ('aspiration_speed_ul_s',),
     'aspiration_delay_ms': ('aspiration_delay_ms',),
+    'dispense_delay_ms': ('dispense_delay_ms',),
     'dispense_segments': ('dispense_segments',),
     'blowout_leading_air_gap_ul': ('leading_air', 'volume_ul'),
     'carry_trailing_air_gap_ul': ('trailing_air', 'volume_ul'),
@@ -46,7 +47,6 @@ def liquid_field_matrix():
     from bioxp_method_native import SETTINGS, EXPORT
     reasons = {
         **UNMAPPED_REASONS,
-        'dispense_delay_ms': 'No Recipe dispense-delay field; author an ordered native delay in the intended phase. Single/multi placement is not inferred.',
         'dispense_top_speed_ul_s': 'Native dispense speed belongs to each ordered segment; no single speed replaces segmented/multi speeds.',
         'dispense_speed_ul_s': 'Native dispense speed belongs to each ordered segment; no segment volume/order is inferred.',
         'final_empty_tip': 'Boolean does not specify native final_empty_speed_ul_s or final_empty_before; author these explicitly.',
@@ -407,7 +407,7 @@ def default_transfer_timeout(recipe):
         if volume is None or speed is None:
             return
         seconds += volume / speed
-    expected_ms = seconds * 1000 + (number(recipe.get('aspiration_delay_ms')) or 0)
+    expected_ms = seconds * 1000 + (number(recipe.get('aspiration_delay_ms')) or 0) + (number(recipe.get('dispense_delay_ms')) or 0)
     timeout = max(2000, int((expected_ms * 2 + 1000).to_integral_value(rounding='ROUND_CEILING')))
     recipe['timeout_ms'] = timeout
     recipe.setdefault('liquid_settings', {})['timeout_default'] = {

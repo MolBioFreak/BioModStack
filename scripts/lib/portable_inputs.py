@@ -262,8 +262,6 @@ def native_reference_fields(document, format):
         # and requested_* settings are provenance, never fresh input reads.
         for i, source in enumerate(document.get("native_input_sources", [])):
             yield from field(source, "path", ("native_input_sources", i))
-    elif format == "rfd3-generation":
-        yield from field(document.get("source", {}), "path", ("source",), "structure")
     elif format == "laproteina-evaluation":
         for key in ("source_directory", "config_path"):
             yield from field(document, key, (), "native-snapshot")
@@ -310,14 +308,10 @@ def bind_native_document(document, format, *, owner=None):
 
 def _format(document, path):
     if isinstance(document, dict):
-        if document.get("schema") == "bms.rfd3.generation.request.v1":
-            return "rfd3-generation"
         if document.get("schema") == "laproteina_evaluation_request_v1":
             return "laproteina-evaluation"
         if document.get('schema_version') == 1 and 'native_request' in document and 'upstream_commit' in document:
             return 'bc2-compilation'
-        if document.get("schema") in {"bms_shape_design_request_v2", "bms_shape_design_request_v3"}:
-            return "shape-request"
         if str(document.get("schema", "")).startswith("bms.md.job."):
             return "md-job"
         if document.get("schema_name") == "cm_request" and "request_sha256" in document:
@@ -356,10 +350,6 @@ def prepared_generation_source_fields(model_id, mode, params):
                          mode == 'de_novo_design' and params.get('generator') == 'complexa'))
     if complexa_selected and params.get('complexa_request_dir'):
         return {'complexa_request', 'native_sources'}
-    if (model_id == 'protein_modification_experimental' and mode == 'shape_blueprint'
-            and params.get('shape_request_path')):
-        return {'shape_requested_sequence_settings', 'shape_requested_rfd3_settings',
-                'shape_requested_sequence_input_settings', 'shape_requested_validator_settings'}
     if (model_id == 'protonpottsmpnn' and mode == 'redesign'
             and params.get('protonpottsmpnn_design_request') and params.get('protonpottsmpnn_design_input')):
         return {'target_pdb', 'source_pdb_path', 'pdb_paths', 'source_identity_json',
@@ -523,9 +513,6 @@ def discover_native_input_references(model_id, mode, params, generated_inputs, *
     # The CAD compiler consumes the public names and emits pcad_* slots.
     # Discover the same immutable documents after compilation so nested FILE_
     # references reach the existing portable binding owner, not a JSON rewrite.
-    if (model_id == 'protein_modification_experimental' and mode == 'de_novo_design'
-            and params.get('generator', 'rfd3') == 'rfd3'):
-        keys.add('rfd3_generation_request_path')
     keys.update({'pcad_laproteina_motif_pdb', 'pcad_disco_input_json_path', 'pcad_disco_jobs_source_path',
                  'pcad_disco_ligand_sdf'})
     if model_id in {'antibody_denovo', 'template_antibody_denovo'} and mode in {
@@ -561,7 +548,7 @@ def discover_native_input_references(model_id, mode, params, generated_inputs, *
             else:
                 for i, state in enumerate(params.get('structures', [])):
                     visit(state['path'], None, ('structures', i, 'path'))
-    if model_id in {'esmfold2', 'esmfold2_experimental'}:
+    if model_id == 'esmfold2':
         # Preview sees public components before the compiler writes their native
         # document. Reuse its typed MSA fields and the existing visit/roots owner;
         # esmf_use_msa controls search, not explicitly supplied component inputs.
@@ -597,8 +584,6 @@ def discover_native_input_references(model_id, mode, params, generated_inputs, *
         # including native state companions. Preserve this relative tree; never
         # deserialize state or rediscover paths inside annotation/provenance.
         visit(params['rfd4_input_closure'], None, ('rfd4_input_closure',), 'native-snapshot')
-    if model_id == 'protein_modification_experimental' and mode == 'shape_blueprint':
-        keys.add('shape_request_path')
     # Prepared source trees are owned by the selected native generator, not
     # arbitrary params on another model or experimental workflow.
     generation_model = (params.get('generator')

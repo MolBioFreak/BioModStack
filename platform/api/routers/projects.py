@@ -18,8 +18,16 @@ from sqlalchemy import and_, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from experiment_database import get_experiment_session
+from database import get_session as get_core_session
+from molbio_database import get_molbio_session
 from molbio_ngs_database import get_molbio_ngs_session
-from molbio_ngs_models import MolBioNGSDomainState, MolBioNGSGlobalBinding
+from molbio_ngs_models import MolBioNGSDomainState
+from services.project_hub import (
+    get_project_hub_payload,
+    get_project_sequences_payload,
+    get_projects_summary_counts,
+    resolve_hub_capabilities,
+)
 from experiment_models import (
     ExperimentAggregateHead,
     ExperimentAuditEvent,
@@ -48,19 +56,31 @@ from experiment_services import (
     restore_aggregate,
     save_hierarchy_revision,
 )
-from routers.experiment_workspaces import _mutation_principal, _require_mutation_owner
-from services.global_experiments.worker import global_experiment_worker
-from services.ngs_molbio_connector import (
+from experiment_operations import ExperimentOperationError, register_external_entity_receipt
+from routers._project_auth import (
+    _APPLICATION_PROXY_HEADER,
+    _authenticated_principal,
+    _mutation_principal,
+    _operator_principal,
+    _require_mutation_owner,
+)
+from routers._projects_domain_ops import (
+    WorkflowSetupCreateRequest,
+    _edition_adapter,
+    _launch_context_document,
+    _service_error,
+    list_domain_adapters,
+    router as _domain_ops_router,
+)
+from services.ngs_molbio_binding import (
     ConnectorConflict,
     ConnectorUnavailable,
-    binding_status,
-    command_for_binding,
-    issue_binding_command,
-    migrated_binding_status,
+    bind_domain_to_hub,
+    get_binding_status,
 )
 
 
-router = APIRouter(prefix="/api/projects", tags=["projects"])
+_projects_router = APIRouter(prefix="/api/projects", tags=["projects"])
 
 
 class StrictRequestModel(BaseModel):
@@ -129,17 +149,6 @@ class ProjectPatchRequest(StrictRequestModel):
     external_references: list[ExternalReference] | None = None
     created_by: str | None = None
     change_summary: str | None = None
-
-
-class NgsMolBioProjectLinkRequest(StrictRequestModel):
-    local_project_id: str = Field(min_length=1, max_length=128)
-    experiment_ids: list[str] = Field(min_length=1, max_length=128)
-    result_ids: list[str] = Field(default_factory=list, max_length=256)
-    change_summary: str = Field(
-        default="Linked local NGS/MolBio Project",
-        min_length=1,
-        max_length=1000,
-    )
 
 
 class GlobalExperimentV1CreateRequest(StrictRequestModel):
@@ -337,14 +346,6 @@ class DomainExperimentUpgradeRequest(DomainExperimentV4CreateRequest):
     expected_head_generation: int = Field(ge=0)
 
 
-class BindingInitializeRequest(StrictRequestModel):
-    expected_domain_revision_id: str = Field(min_length=1, max_length=128)
-
-
-class BindingReverifyRequest(BindingInitializeRequest):
-    expected_binding_revision_id: str = Field(min_length=1, max_length=128)
-
-
 class LifecycleRequest(StrictRequestModel):
     expected_head_generation: int = Field(ge=0)
 
@@ -506,6 +507,11 @@ async def _head_json(
     if exposed_kind == "project":
         result["project_id"] = head.aggregate_id
         result["workspace_id"] = head.aggregate_id
+        result["project_scope"] = (
+            "ngs_molbio_local"
+            if payload.get("project_scope") == "ngs_molbio_local"
+            else "global"
+        )
     if exposed_kind == "global_experiment":
         result["experiment_id"] = head.aggregate_id
     if exposed_kind == "domain_experiment":
@@ -633,15 +639,17 @@ async def _records(
     cursor: str | None,
     limit: int,
     body_schema: str | None = None,
+    *, include_descendants: bool = False,
 ) -> dict[str, Any]:
-    filters = [ExperimentResearchRecord.subject_resource_id == subject_resource_id]
+    scope = ExperimentResearchRecord.workspace_id if include_descendants else ExperimentResearchRecord.subject_resource_id
+    filters = [scope == subject_resource_id]
     if kind is not None:
         filters.append(ExperimentResearchRecord.record_kind == kind)
     if body_schema is not None:
         filters.append(ExperimentResearchRecord.body.contains(f'"schema":"{body_schema}"'))
     if cursor is not None:
         anchor = await session.get(ExperimentResearchRecord, cursor)
-        if anchor is None or anchor.subject_resource_id != subject_resource_id:
+        if anchor is None or getattr(anchor, scope.key) != subject_resource_id:
             raise ValidationFailure("record cursor is invalid for this subject")
         filters.append(
             or_(
@@ -662,51 +670,16 @@ async def _records(
     ).scalars().all()
     has_more = len(rows) > limit
     page = rows[:limit]
-    return {"items": [_record_json(row) for row in page], "next_cursor": page[-1].resource_id if has_more else None}
-
-
-async def _activity(
-    session: AsyncSession,
-    subject_resource_id: str,
-    cursor: str | None,
-    limit: int,
-) -> dict[str, Any]:
-    filters = [ExperimentAuditEvent.resource_id == subject_resource_id]
-    if cursor is not None:
-        anchor = await session.get(ExperimentAuditEvent, cursor)
-        if anchor is None or anchor.resource_id != subject_resource_id:
-            raise ValidationFailure("activity cursor is invalid for this subject")
-        filters.append(
-            or_(
-                ExperimentAuditEvent.created_at < anchor.created_at,
-                and_(ExperimentAuditEvent.created_at == anchor.created_at, ExperimentAuditEvent.id < anchor.id),
-            )
-        )
-    rows = (
-        await session.execute(
-            select(ExperimentAuditEvent)
-            .where(*filters)
-            .order_by(ExperimentAuditEvent.created_at.desc(), ExperimentAuditEvent.id.desc())
-            .limit(limit + 1)
-        )
-    ).scalars().all()
-    has_more = len(rows) > limit
-    page = rows[:limit]
-    return {
-        "items": [
-            {
-                "id": row.id,
-                "workspace_id": row.workspace_id,
-                "resource_id": row.resource_id,
-                "event_type": row.event_type,
-                "generation": row.generation,
-                "payload": json.loads(row.payload_json),
-                "created_at": row.created_at,
-            }
-            for row in page
-        ],
-        "next_cursor": page[-1].id if has_more else None,
-    }
+    items = [_record_json(row) for row in page]
+    if include_descendants and items:
+        subjects = {key: (name, kind) for key, name, kind in (await session.execute(
+            select(ExperimentAggregateHead.aggregate_id, ExperimentAggregateHead.display_name, ExperimentAggregateHead.aggregate_kind)
+            .where(ExperimentAggregateHead.workspace_id == subject_resource_id,
+                   ExperimentAggregateHead.aggregate_id.in_({row.subject_resource_id for row in page}))
+        )).all()}
+        for item in items:
+            item["subject_name"], item["subject_kind"] = subjects.get(item["subject_resource_id"], (item["subject_resource_id"], "record"))
+    return {"items": items, "next_cursor": page[-1].resource_id if has_more else None}
 
 
 def _revision_json(revision: ExperimentRevision) -> dict[str, Any]:
@@ -781,14 +754,18 @@ def _complete_domain_v4_attestations(payload: dict[str, Any]) -> dict[str, Any]:
     return payload
 
 
-@router.get("")
+@_projects_router.get("")
 async def list_projects(
+    request: Request = None,
     cursor: str | None = Query(default=None),
     limit: int = Query(default=50, ge=1, le=100),
     project_scope: Literal["global", "ngs_molbio_local", "all"] = Query(default="all"),
     session: AsyncSession = Depends(get_experiment_session),
+    native_session: AsyncSession = Depends(get_molbio_ngs_session),
+    molbio_session: AsyncSession = Depends(get_molbio_session),
 ) -> dict[str, Any]:
     return await search_projects(
+        request=request,
         q="",
         status_filter=None,
         archive="all",
@@ -796,10 +773,12 @@ async def list_projects(
         limit=limit,
         project_scope=project_scope,
         session=session,
+        native_session=native_session,
+        molbio_session=molbio_session,
     )
 
 
-@router.post("", status_code=status.HTTP_201_CREATED)
+@_projects_router.post("", status_code=status.HTTP_201_CREATED)
 async def create_project_route(
     payload: ProjectCreateRequest,
     request: Request,
@@ -828,8 +807,9 @@ async def create_project_route(
         raise _error(exc) from exc
 
 
-@router.get("/search")
+@_projects_router.get("/search")
 async def search_projects(
+    request: Request = None,
     q: str = Query(default="", max_length=256),
     status_filter: str | None = Query(default=None, alias="status"),
     archive: Literal["active", "archived", "all"] = Query(default="active"),
@@ -837,6 +817,8 @@ async def search_projects(
     limit: int = Query(default=50, ge=1, le=100),
     project_scope: Literal["global", "ngs_molbio_local", "all"] = Query(default="all"),
     session: AsyncSession = Depends(get_experiment_session),
+    native_session: AsyncSession = Depends(get_molbio_ngs_session),
+    molbio_session: AsyncSession = Depends(get_molbio_session),
 ) -> dict[str, Any]:
     filters = [ExperimentAggregateHead.aggregate_kind == "workspace"]
     if project_scope == "global":
@@ -943,14 +925,18 @@ async def search_projects(
                 ExperimentLineageEdge.edge_key.like("ngs-molbio-project-link:%"),
             )
         )).scalars().all())
+    capabilities = resolve_hub_capabilities(request)
+    summary_counts = await get_projects_summary_counts(session, native_session if capabilities["has_ngs_ont"] else None, molbio_session, project_ids)
     for head, payload_text in page:
         item = await _head_json(session, head, exposed_kind="project", storage_kind="workspace", payload=json.loads(payload_text))
         item["has_ngs_molbio_links"] = head.aggregate_id in linked_project_ids
         item["active_experiment_count"] = int(active_counts.get(head.aggregate_id, 0))
         item["unresolved_failure_count"] = int(blocked_counts.get(head.aggregate_id, 0)) + int(failed_run_counts.get(head.aggregate_id, 0))
+        item["counts"] = summary_counts.get(head.aggregate_id, {"in_silico": 0, "molecular_sequences": 0, "molecular_operations": 0, "ngs_ont_and_alignments": 0})
         items.append(item)
     return {
         "items": items,
+        "capabilities": capabilities,
         "next_cursor": (
             _encode_cursor(
                 "project-search",
@@ -964,7 +950,7 @@ async def search_projects(
     }
 
 
-@router.get("/{project_id}")
+@_projects_router.get("/{project_id}")
 async def get_project(project_id: str, session: AsyncSession = Depends(get_experiment_session)) -> dict[str, Any]:
     try:
         head = await _project(session, project_id)
@@ -973,7 +959,60 @@ async def get_project(project_id: str, session: AsyncSession = Depends(get_exper
         raise _error(exc) from exc
 
 
-@router.post("/{project_id}/upgrade")
+@_projects_router.get("/{project_id}/hub")
+async def get_project_hub(
+    project_id: str,
+    request: Request,
+    experiment_id: str | None = Query(default=None),
+    limit: int = Query(default=100, ge=1, le=500),
+    cursor: str | None = Query(default=None),
+    session: AsyncSession = Depends(get_experiment_session),
+    core_session: AsyncSession = Depends(get_core_session),
+    native_session: AsyncSession = Depends(get_molbio_ngs_session),
+    molbio_session: AsyncSession = Depends(get_molbio_session),
+) -> dict[str, Any]:
+    payload = await get_project_hub_payload(
+        request,
+        session,
+        core_session,
+        native_session,
+        molbio_session,
+        project_id=project_id,
+        experiment_id=experiment_id,
+        limit=limit,
+        cursor=cursor,
+    )
+    if payload is None:
+        raise HTTPException(status_code=404, detail={"code": "not_found", "message": "Project not found"})
+    return payload
+
+
+@_projects_router.get("/{project_id}/sequences")
+async def get_project_sequences(
+    project_id: str,
+    request: Request = None,
+    domain_experiment_id: str | None = Query(default=None),
+    state_revision_id: str | None = Query(default=None),
+    experiment_id: str | None = Query(default=None),
+    session: AsyncSession = Depends(get_experiment_session),
+    native_session: AsyncSession = Depends(get_molbio_ngs_session),
+    molbio_session: AsyncSession = Depends(get_molbio_session),
+) -> dict[str, Any]:
+    payload = await get_project_sequences_payload(
+        session,
+        native_session if resolve_hub_capabilities(request)["has_ngs_ont"] else None,
+        molbio_session,
+        project_id=project_id,
+        domain_experiment_id=domain_experiment_id,
+        state_revision_id=state_revision_id,
+        experiment_id=experiment_id,
+    )
+    if payload is None:
+        raise HTTPException(status_code=404, detail={"code": "not_found", "message": "Project not found"})
+    return payload
+
+
+@_projects_router.post("/{project_id}/upgrade")
 async def upgrade_project_route(
     project_id: str,
     payload: ProjectUpgradeRequest,
@@ -1010,7 +1049,7 @@ async def upgrade_project_route(
         raise _error(exc) from exc
 
 
-@router.patch("/{project_id}")
+@_projects_router.patch("/{project_id}")
 async def patch_project(
     project_id: str,
     payload: ProjectPatchRequest,
@@ -1037,7 +1076,7 @@ async def patch_project(
         raise _error(exc) from exc
 
 
-@router.post("/{project_id}/archive")
+@_projects_router.post("/{project_id}/archive")
 async def archive_project(
     project_id: str,
     payload: LifecycleRequest,
@@ -1055,7 +1094,7 @@ async def archive_project(
         raise _error(exc) from exc
 
 
-@router.post("/{project_id}/restore")
+@_projects_router.post("/{project_id}/restore")
 async def restore_project(
     project_id: str,
     payload: LifecycleRequest,
@@ -1073,203 +1112,7 @@ async def restore_project(
         raise _error(exc) from exc
 
 
-def _project_link_json(edge: ExperimentLineageEdge) -> dict[str, Any]:
-    metadata = json.loads(edge.metadata_json)
-    return {
-        "schema": "bms.ngs-molbio-project-link.v1",
-        "link_id": edge.id,
-        "local_project_id": edge.target_resource_id,
-        "global_project_id": edge.source_resource_id,
-        "experiment_ids": metadata.get("experiment_ids", []),
-        "result_ids": metadata.get("result_ids", []),
-        "change_summary": metadata.get("change_summary", ""),
-        "created_at": edge.created_at,
-    }
-
-
-@router.get("/{project_id}/ngs-molbio-links")
-async def list_ngs_molbio_project_links(
-    project_id: str,
-    limit: int = Query(default=100, ge=1, le=100),
-    session: AsyncSession = Depends(get_experiment_session),
-) -> dict[str, Any]:
-    project = await _project(session, project_id)
-    project_payload = await _payload(session, project)
-    selector = (
-        ExperimentLineageEdge.target_resource_id == project_id
-        if project_payload.get("project_scope") == "ngs_molbio_local"
-        else ExperimentLineageEdge.source_resource_id == project_id
-    )
-    rows = (
-        await session.execute(
-            select(ExperimentLineageEdge)
-            .where(
-                selector,
-                ExperimentLineageEdge.edge_mode == "references",
-                ExperimentLineageEdge.edge_key.like("ngs-molbio-project-link:%"),
-            )
-            .order_by(ExperimentLineageEdge.created_at.desc(), ExperimentLineageEdge.id.desc())
-            .limit(limit)
-        )
-    ).scalars().all()
-    return {
-        "schema": "bms.ngs-molbio-project-link-list.v1",
-        "items": [_project_link_json(row) for row in rows],
-    }
-
-
-@router.get("/{project_id}/ngs-molbio-shareable-results")
-async def list_ngs_molbio_shareable_results(
-    project_id: str,
-    session: AsyncSession = Depends(get_experiment_session),
-) -> dict[str, Any]:
-    project = await _project(session, project_id)
-    project_payload = await _payload(session, project)
-    if project_payload.get("project_scope") != "ngs_molbio_local":
-        raise _error(ValidationFailure("Result sharing source must be an NGS/MolBio-local Project"))
-    rows = (
-        await session.execute(
-            select(ExperimentExternalEntityReceipt, ExperimentLineageEdge)
-            .join(
-                ExperimentLineageEdge,
-                ExperimentLineageEdge.target_resource_id == ExperimentExternalEntityReceipt.id,
-            )
-            .where(
-                ExperimentExternalEntityReceipt.workspace_id == project_id,
-                ExperimentLineageEdge.workspace_id == project_id,
-                ExperimentLineageEdge.edge_mode == "produced",
-            )
-            .order_by(
-                ExperimentExternalEntityReceipt.created_at.desc(),
-                ExperimentExternalEntityReceipt.id.desc(),
-            )
-            .limit(256)
-        )
-    ).all()
-    return {
-        "schema": "bms.ngs-molbio-shareable-result-list.v1",
-        "items": [
-            {
-                "result_receipt_id": receipt.id,
-                "experiment_id": edge.source_resource_id,
-                "store_id": receipt.store_id,
-                "entity_kind": receipt.entity_kind,
-                "entity_id": receipt.entity_id,
-                "generation_or_revision": receipt.generation_or_revision,
-                "content_digest": receipt.content_digest,
-                "availability": receipt.availability,
-                "created_at": receipt.created_at,
-            }
-            for receipt, edge in rows
-        ],
-    }
-
-
-@router.post("/{project_id}/ngs-molbio-links", status_code=status.HTTP_201_CREATED)
-async def create_ngs_molbio_project_link(
-    project_id: str,
-    payload: NgsMolBioProjectLinkRequest,
-    request: Request,
-    session: AsyncSession = Depends(get_experiment_session),
-) -> dict[str, Any]:
-    try:
-        if project_id == payload.local_project_id:
-            raise ValidationFailure("local and global Project identities must differ")
-        await _require_mutation_owner(request, session, resource_id=project_id)
-        await _require_mutation_owner(request, session, resource_id=payload.local_project_id)
-        global_project = await _project(session, project_id)
-        local_project = await _project(session, payload.local_project_id)
-        global_payload = await _payload(session, global_project)
-        local_payload = await _payload(session, local_project)
-        if local_payload.get("project_scope") != "ngs_molbio_local":
-            raise ValidationFailure("linked source must be an NGS/MolBio-local Project")
-        if global_payload.get("project_scope") == "ngs_molbio_local":
-            raise ValidationFailure("linked target must be a broader global Project")
-
-        experiment_ids = list(dict.fromkeys(payload.experiment_ids))
-        if len(experiment_ids) != len(payload.experiment_ids):
-            raise ValidationFailure("experiment_ids must be unique")
-        experiment_heads = (
-            await session.execute(
-                select(ExperimentAggregateHead).where(
-                    ExperimentAggregateHead.aggregate_id.in_(experiment_ids)
-                )
-            )
-        ).scalars().all()
-        if len(experiment_heads) != len(experiment_ids) or any(
-            head.workspace_id != payload.local_project_id
-            or head.aggregate_kind not in {"experiment", "domain_experiment"}
-            for head in experiment_heads
-        ):
-            raise ValidationFailure(
-                "every selected Experiment must be contained by the local NGS/MolBio Project"
-            )
-
-        result_ids = list(dict.fromkeys(payload.result_ids))
-        if len(result_ids) != len(payload.result_ids):
-            raise ValidationFailure("result_ids must be unique")
-        if result_ids:
-            produced_result_ids = set(
-                (
-                    await session.execute(
-                        select(ExperimentExternalEntityReceipt.id)
-                        .join(
-                            ExperimentLineageEdge,
-                            ExperimentLineageEdge.target_resource_id == ExperimentExternalEntityReceipt.id,
-                        )
-                        .where(
-                            ExperimentExternalEntityReceipt.id.in_(result_ids),
-                            ExperimentExternalEntityReceipt.workspace_id == payload.local_project_id,
-                            ExperimentLineageEdge.workspace_id == payload.local_project_id,
-                            ExperimentLineageEdge.edge_mode == "produced",
-                        )
-                    )
-                ).scalars().all()
-            )
-            if produced_result_ids != set(result_ids):
-                raise ValidationFailure(
-                    "every selected Result must be a governed produced native-Result receipt in the local NGS/MolBio Project"
-                )
-
-        link_id = new_id("ngs-molbio-project-link")
-        edge = ExperimentLineageEdge(
-            id=link_id,
-            workspace_id=project_id,
-            source_resource_id=project_id,
-            target_resource_id=payload.local_project_id,
-            edge_mode="references",
-            edge_key=f"ngs-molbio-project-link:{link_id}",
-            metadata_json=canonical_json(
-                {
-                    "schema": "bms.ngs-molbio-project-link.v1",
-                    "experiment_ids": experiment_ids,
-                    "result_ids": result_ids,
-                    "change_summary": payload.change_summary,
-                    "payload_ownership": "native-references-only",
-                }
-            ),
-        )
-        session.add(edge)
-        add_audit_event(
-            session,
-            workspace_id=project_id,
-            resource_id=project_id,
-            event_type="ngs_molbio_local_project_linked",
-            generation=0,
-            payload={
-                "local_project_id": payload.local_project_id,
-                "experiment_ids": experiment_ids,
-                "result_ids": result_ids,
-            },
-        )
-        await session.commit()
-        return _project_link_json(edge)
-    except ExperimentServiceError as exc:
-        await session.rollback()
-        raise _error(exc) from exc
-
-
-@router.get("/{project_id}/experiments")
+@_projects_router.get("/{project_id}/experiments")
 async def list_global_experiments(
     project_id: str,
     cursor: str | None = Query(default=None),
@@ -1293,7 +1136,7 @@ async def list_global_experiments(
         raise _error(exc) from exc
 
 
-@router.post("/{project_id}/experiments", status_code=status.HTTP_201_CREATED)
+@_projects_router.post("/{project_id}/experiments", status_code=status.HTTP_201_CREATED)
 async def create_global_experiment_route(
     project_id: str,
     payload: GlobalExperimentCreateRequest,
@@ -1317,7 +1160,7 @@ async def create_global_experiment_route(
         raise _error(exc) from exc
 
 
-@router.get("/{project_id}/experiments/{experiment_id}")
+@_projects_router.get("/{project_id}/experiments/{experiment_id}")
 async def get_global_experiment(
     project_id: str,
     experiment_id: str,
@@ -1336,7 +1179,7 @@ async def get_global_experiment(
         raise _error(exc) from exc
 
 
-@router.post("/{project_id}/experiments/{experiment_id}/upgrade")
+@_projects_router.post("/{project_id}/experiments/{experiment_id}/upgrade")
 async def upgrade_global_experiment_route(
     project_id: str,
     experiment_id: str,
@@ -1373,7 +1216,7 @@ async def upgrade_global_experiment_route(
         raise _error(exc) from exc
 
 
-@router.patch("/{project_id}/experiments/{experiment_id}")
+@_projects_router.patch("/{project_id}/experiments/{experiment_id}")
 async def patch_global_experiment(
     project_id: str,
     experiment_id: str,
@@ -1407,7 +1250,7 @@ async def patch_global_experiment(
         raise _error(exc) from exc
 
 
-@router.post("/{project_id}/experiments/{experiment_id}/archive")
+@_projects_router.post("/{project_id}/experiments/{experiment_id}/archive")
 async def archive_global_experiment(
     project_id: str,
     experiment_id: str,
@@ -1426,7 +1269,7 @@ async def archive_global_experiment(
         raise _error(exc) from exc
 
 
-@router.post("/{project_id}/experiments/{experiment_id}/restore")
+@_projects_router.post("/{project_id}/experiments/{experiment_id}/restore")
 async def restore_global_experiment(
     project_id: str,
     experiment_id: str,
@@ -1445,7 +1288,7 @@ async def restore_global_experiment(
         raise _error(exc) from exc
 
 
-@router.get("/{project_id}/experiments/{experiment_id}/domains")
+@_projects_router.get("/{project_id}/experiments/{experiment_id}/domains")
 async def list_domain_experiments(
     project_id: str,
     experiment_id: str,
@@ -1470,13 +1313,14 @@ async def list_domain_experiments(
         raise _error(exc) from exc
 
 
-@router.post("/{project_id}/experiments/{experiment_id}/domains", status_code=status.HTTP_201_CREATED)
+@_projects_router.post("/{project_id}/experiments/{experiment_id}/domains", status_code=status.HTTP_201_CREATED)
 async def create_domain_experiment_route(
     project_id: str,
     experiment_id: str,
     payload: DomainExperimentCreateRequest,
     request: Request,
     session: AsyncSession = Depends(get_experiment_session),
+    domain_session: AsyncSession = Depends(get_molbio_ngs_session),
 ) -> dict[str, Any]:
     try:
         actor = await _require_mutation_owner(request, session, resource_id=project_id)
@@ -1492,12 +1336,17 @@ async def create_domain_experiment_route(
             experiment_id,
             domain_payload,
         )
-        command = None
+        binding = None
         if domain_payload.get("domain_kind") in {"ngs_molbio", "protein_in_silico"}:
-            command = await issue_binding_command(
-                session, project_id=project_id, global_experiment_id=experiment_id,
-                domain_id=head.aggregate_id, expected_domain_revision_id=str(head.current_revision_id),
-                idempotency_key=f"domain-create:{head.aggregate_id}:{head.current_revision_id}", operation="initialize",
+            binding = await _bind_domain_revision(
+                session,
+                domain_session,
+                project_id=project_id,
+                experiment_id=experiment_id,
+                domain_id=head.aggregate_id,
+                domain_revision_id=str(head.current_revision_id),
+                idempotency_key=f"domain-create:{head.aggregate_id}:{head.current_revision_id}",
+                operation="initialize",
             )
         await session.commit()
         result = await _head_json(
@@ -1507,15 +1356,15 @@ async def create_domain_experiment_route(
             storage_kind="domain_experiment",
             parent_id=experiment_id,
         )
-        if command is not None:
-            result["binding"] = binding_status(command)
+        if binding is not None:
+            result["binding"] = binding
         return result
     except (ExperimentServiceError, ConnectorConflict, ConnectorUnavailable) as exc:
         await session.rollback()
         raise _error(exc) from exc
 
 
-@router.get("/{project_id}/experiments/{experiment_id}/domains/{domain_id}")
+@_projects_router.get("/{project_id}/experiments/{experiment_id}/domains/{domain_id}")
 async def get_domain_experiment(
     project_id: str,
     experiment_id: str,
@@ -1535,36 +1384,7 @@ async def get_domain_experiment(
         raise _error(exc) from exc
 
 
-async def _binding_status_response(
-    command: Any,
-    domain_session: AsyncSession,
-) -> dict[str, Any]:
-    state = await domain_session.get(MolBioNGSDomainState, command.domain_experiment_id)
-    return binding_status(
-        command,
-        local_state_id=state.global_domain_experiment_id if state is not None else None,
-        head_generation=state.head_generation if state is not None else 0,
-    )
-
-
-async def _current_local_binding(
-    domain_session: AsyncSession,
-    domain_id: str,
-) -> tuple[MolBioNGSDomainState, MolBioNGSGlobalBinding] | None:
-    state = await domain_session.get(MolBioNGSDomainState, domain_id)
-    binding = (
-        await domain_session.get(MolBioNGSGlobalBinding, state.current_binding_revision_id)
-        if state is not None
-        else None
-    )
-    if state is None or binding is None:
-        return None
-    if binding.global_domain_experiment_id != domain_id:
-        raise ConnectorConflict("local binding authority belongs to another Domain Experiment")
-    return state, binding
-
-
-async def _issue_domain_revision_reverification(
+async def _bind_domain_revision(
     session: AsyncSession,
     domain_session: AsyncSession,
     *,
@@ -1573,36 +1393,21 @@ async def _issue_domain_revision_reverification(
     domain_id: str,
     domain_revision_id: str,
     idempotency_key: str,
-) -> Any:
-    local = None
-    try:
-        prior_binding_revision_id = (
-            await command_for_binding(
-                session,
-                project_id=project_id,
-                global_experiment_id=experiment_id,
-                domain_id=domain_id,
-            )
-        ).binding_revision_id
-    except NotFound:
-        local = await _current_local_binding(domain_session, domain_id)
-        prior_binding_revision_id = local[1].binding_revision_id if local is not None else None
-    if prior_binding_revision_id is None:
-        raise NotFound("binding authority was not found")
-    return await issue_binding_command(
+    operation: str = "reverify",
+) -> dict[str, Any]:
+    return await bind_domain_to_hub(
         session,
+        domain_session,
         project_id=project_id,
         global_experiment_id=experiment_id,
         domain_id=domain_id,
         expected_domain_revision_id=domain_revision_id,
-        expected_binding_revision_id=prior_binding_revision_id,
-        current_local_binding=local[1] if local is not None else None,
         idempotency_key=idempotency_key,
-        operation="reverify",
+        operation=operation,
     )
 
 
-@router.get("/{project_id}/experiments/{experiment_id}/domains/{domain_id}/binding")
+@_projects_router.get("/{project_id}/experiments/{experiment_id}/domains/{domain_id}/binding")
 async def get_ngs_molbio_binding(
     project_id: str,
     experiment_id: str,
@@ -1611,120 +1416,18 @@ async def get_ngs_molbio_binding(
     domain_session: AsyncSession = Depends(get_molbio_ngs_session),
 ) -> dict[str, Any]:
     try:
-        command = await command_for_binding(
-            session, project_id=project_id, global_experiment_id=experiment_id, domain_id=domain_id
+        return await get_binding_status(
+            session,
+            domain_session,
+            project_id=project_id,
+            global_experiment_id=experiment_id,
+            domain_id=domain_id,
         )
-        return await _binding_status_response(command, domain_session)
-    except NotFound as exc:
-        local = await _current_local_binding(domain_session, domain_id)
-        if local is None or local[1].binding_state != "needs_reverification":
-            raise _error(exc) from exc
-        project = await _project(session, project_id)
-        experiment = await _global_experiment(session, project_id, experiment_id)
-        if not project.current_revision_id or not experiment.current_revision_id:
-            raise _error(exc) from exc
-        state, binding = local
-        if binding.project_id != project_id or binding.global_experiment_id != experiment_id:
-            raise _error(exc) from exc
-        return migrated_binding_status(
-            binding,
-            project_revision_id=project.current_revision_id,
-            global_experiment_revision_id=experiment.current_revision_id,
-            local_state_id=state.global_domain_experiment_id,
-            head_generation=state.head_generation,
-        )
-    except ExperimentServiceError as exc:
+    except (ExperimentServiceError, ConnectorConflict, ConnectorUnavailable) as exc:
         raise _error(exc) from exc
 
 
-async def _mutate_ngs_molbio_binding(
-    *,
-    request: Request,
-    session: AsyncSession,
-    domain_session: AsyncSession,
-    project_id: str,
-    experiment_id: str,
-    domain_id: str,
-    expected_domain_revision_id: str,
-    operation: str,
-    expected_binding_revision_id: str | None,
-) -> JSONResponse:
-    await _require_mutation_owner(request, session, resource_id=project_id)
-    worker = global_experiment_worker()
-    if worker is None or not worker.ensure_dispatcher_available():
-        raise HTTPException(status_code=503, detail={"code": "connector_unavailable", "message": "sole managed connector owner is unavailable"})
-    idempotency_key = request.headers.get("Idempotency-Key")
-    try:
-        local = await _current_local_binding(domain_session, domain_id) if operation == "reverify" else None
-        command = await issue_binding_command(
-            session, project_id=project_id, global_experiment_id=experiment_id, domain_id=domain_id,
-            expected_domain_revision_id=expected_domain_revision_id,
-            expected_binding_revision_id=expected_binding_revision_id,
-            current_local_binding=local[1] if local is not None else None,
-            idempotency_key=idempotency_key or "", operation=operation,
-        )
-        if command.status == "conflicted":
-            raise HTTPException(status_code=409, detail={"code": "connector_conflict", "message": command.last_error or "durable connector conflict"})
-        await session.commit()
-        body = await _binding_status_response(command, domain_session)
-        return JSONResponse(status_code=200 if command.status in {"applied", "duplicate"} else 202, content=body)
-    except RevisionConflict as exc:
-        await session.rollback()
-        raise HTTPException(status_code=409, detail={"code": "stale_revision", "message": str(exc)}) from exc
-    except IdempotencyConflict as exc:
-        await session.rollback()
-        raise HTTPException(status_code=409, detail={"code": "idempotency_conflict", "message": str(exc)}) from exc
-    except ConnectorConflict as exc:
-        await session.rollback()
-        raise HTTPException(status_code=409, detail={"code": exc.code, "message": str(exc)}) from exc
-    except ConnectorUnavailable as exc:
-        await session.rollback()
-        raise HTTPException(status_code=503, detail={"code": exc.code, "message": str(exc)}) from exc
-    except ValidationFailure as exc:
-        await session.rollback()
-        raise HTTPException(status_code=422, detail={"code": "validation_failed", "message": str(exc)}) from exc
-    except NotFound as exc:
-        await session.rollback()
-        raise HTTPException(status_code=404, detail={"code": "not_found", "message": str(exc)}) from exc
-
-
-@router.post("/{project_id}/experiments/{experiment_id}/domains/{domain_id}/initialize")
-async def initialize_ngs_molbio_binding(
-    project_id: str,
-    experiment_id: str,
-    domain_id: str,
-    payload: BindingInitializeRequest,
-    request: Request,
-    session: AsyncSession = Depends(get_experiment_session),
-    domain_session: AsyncSession = Depends(get_molbio_ngs_session),
-) -> JSONResponse:
-    return await _mutate_ngs_molbio_binding(
-        request=request, session=session, domain_session=domain_session,
-        project_id=project_id, experiment_id=experiment_id, domain_id=domain_id,
-        expected_domain_revision_id=payload.expected_domain_revision_id,
-        operation="initialize", expected_binding_revision_id=None,
-    )
-
-
-@router.post("/{project_id}/experiments/{experiment_id}/domains/{domain_id}/binding/reverify")
-async def reverify_ngs_molbio_binding(
-    project_id: str,
-    experiment_id: str,
-    domain_id: str,
-    payload: BindingReverifyRequest,
-    request: Request,
-    session: AsyncSession = Depends(get_experiment_session),
-    domain_session: AsyncSession = Depends(get_molbio_ngs_session),
-) -> JSONResponse:
-    return await _mutate_ngs_molbio_binding(
-        request=request, session=session, domain_session=domain_session,
-        project_id=project_id, experiment_id=experiment_id, domain_id=domain_id,
-        expected_domain_revision_id=payload.expected_domain_revision_id,
-        operation="reverify", expected_binding_revision_id=payload.expected_binding_revision_id,
-    )
-
-
-@router.post("/{project_id}/experiments/{experiment_id}/domains/{domain_id}/upgrade")
+@_projects_router.post("/{project_id}/experiments/{experiment_id}/domains/{domain_id}/upgrade")
 async def upgrade_domain_experiment(
     project_id: str,
     experiment_id: str,
@@ -1753,9 +1456,9 @@ async def upgrade_domain_experiment(
             expected_head_generation=payload.expected_head_generation,
             lifecycle_operation="domain_contract_upgrade",
         )
-        command = None
+        binding = None
         if successor.get("domain_kind") == "ngs_molbio":
-            command = await _issue_domain_revision_reverification(
+            binding = await _bind_domain_revision(
                 session,
                 domain_session,
                 project_id=project_id,
@@ -1773,15 +1476,15 @@ async def upgrade_domain_experiment(
             storage_kind="domain_experiment",
             parent_id=experiment_id,
         )
-        if command is not None:
-            result["binding"] = binding_status(command)
+        if binding is not None:
+            result["binding"] = binding
         return result
     except (ExperimentServiceError, ConnectorConflict, ConnectorUnavailable) as exc:
         await session.rollback()
         raise _error(exc) from exc
 
 
-@router.patch("/{project_id}/experiments/{experiment_id}/domains/{domain_id}")
+@_projects_router.patch("/{project_id}/experiments/{experiment_id}/domains/{domain_id}")
 async def patch_domain_experiment(
     project_id: str,
     experiment_id: str,
@@ -1803,10 +1506,10 @@ async def patch_domain_experiment(
             _complete_domain_v4_attestations(await _merge_patch(session, head, payload)),
             expected_head_generation=payload.expected_head_generation,
         )
-        command = None
+        binding = None
         refreshed_payload = await _payload(session, head)
         if refreshed_payload.get("domain_kind") == "ngs_molbio" and refreshed_payload.get("schema") == "bms.domain-experiment.v4":
-            command = await _issue_domain_revision_reverification(
+            binding = await _bind_domain_revision(
                 session,
                 domain_session,
                 project_id=project_id,
@@ -1824,15 +1527,15 @@ async def patch_domain_experiment(
             storage_kind="domain_experiment",
             parent_id=experiment_id,
         )
-        if command is not None:
-            result["binding"] = binding_status(command)
+        if binding is not None:
+            result["binding"] = binding
         return result
     except (ExperimentServiceError, ConnectorConflict, ConnectorUnavailable) as exc:
         await session.rollback()
         raise _error(exc) from exc
 
 
-@router.post("/{project_id}/experiments/{experiment_id}/domains/{domain_id}/archive")
+@_projects_router.post("/{project_id}/experiments/{experiment_id}/domains/{domain_id}/archive")
 async def archive_domain_experiment(
     project_id: str,
     experiment_id: str,
@@ -1851,9 +1554,9 @@ async def archive_domain_experiment(
             head.aggregate_id,
             expected_head_generation=payload.expected_head_generation,
         )
-        command = None
+        binding = None
         if domain_payload.get("domain_kind") == "ngs_molbio" and domain_payload.get("schema") == "bms.domain-experiment.v4":
-            command = await _issue_domain_revision_reverification(
+            binding = await _bind_domain_revision(
                 session,
                 domain_session,
                 project_id=project_id,
@@ -1870,15 +1573,15 @@ async def archive_domain_experiment(
             storage_kind="domain_experiment",
             parent_id=experiment_id,
         )
-        if command is not None:
-            result["binding"] = binding_status(command)
+        if binding is not None:
+            result["binding"] = binding
         return result
     except (ExperimentServiceError, ConnectorConflict, ConnectorUnavailable) as exc:
         await session.rollback()
         raise _error(exc) from exc
 
 
-@router.post("/{project_id}/experiments/{experiment_id}/domains/{domain_id}/restore")
+@_projects_router.post("/{project_id}/experiments/{experiment_id}/domains/{domain_id}/restore")
 async def restore_domain_experiment(
     project_id: str,
     experiment_id: str,
@@ -1897,9 +1600,9 @@ async def restore_domain_experiment(
             head.aggregate_id,
             expected_head_generation=payload.expected_head_generation,
         )
-        command = None
+        binding = None
         if domain_payload.get("domain_kind") == "ngs_molbio" and domain_payload.get("schema") == "bms.domain-experiment.v4":
-            command = await _issue_domain_revision_reverification(
+            binding = await _bind_domain_revision(
                 session,
                 domain_session,
                 project_id=project_id,
@@ -1916,8 +1619,8 @@ async def restore_domain_experiment(
             storage_kind="domain_experiment",
             parent_id=experiment_id,
         )
-        if command is not None:
-            result["binding"] = binding_status(command)
+        if binding is not None:
+            result["binding"] = binding
         return result
     except (ExperimentServiceError, ConnectorConflict, ConnectorUnavailable) as exc:
         await session.rollback()
@@ -1945,7 +1648,7 @@ async def _append_record_route(
     return _record_json(record)
 
 
-@router.get("/{project_id}/revisions")
+@_projects_router.get("/{project_id}/revisions")
 async def list_project_revisions(
     project_id: str,
     cursor: str | None = Query(default=None),
@@ -1959,7 +1662,7 @@ async def list_project_revisions(
         raise _error(exc) from exc
 
 
-@router.get("/{project_id}/experiments/{experiment_id}/revisions")
+@_projects_router.get("/{project_id}/experiments/{experiment_id}/revisions")
 async def list_global_experiment_revisions(
     project_id: str,
     experiment_id: str,
@@ -1974,7 +1677,7 @@ async def list_global_experiment_revisions(
         raise _error(exc) from exc
 
 
-@router.get("/{project_id}/ngs-data-records")
+@_projects_router.get("/{project_id}/ngs-data-records")
 async def list_ngs_data_records(
     project_id: str,
     cursor: str | None = Query(default=None),
@@ -1993,7 +1696,7 @@ async def list_ngs_data_records(
         raise _error(exc) from exc
 
 
-@router.post("/{project_id}/ngs-data-records", status_code=status.HTTP_201_CREATED)
+@_projects_router.post("/{project_id}/ngs-data-records", status_code=status.HTTP_201_CREATED)
 async def append_ngs_data_record(
     project_id: str,
     payload: NgsDataRecordRequest,
@@ -2034,9 +1737,10 @@ async def append_ngs_data_record(
         raise _error(exc) from exc
 
 
-@router.get("/{project_id}/records")
+@_projects_router.get("/{project_id}/records")
 async def list_project_records(
     project_id: str,
+    include_descendants: bool = False,
     kind: Literal["note", "observation", "decision", "conclusion"] | None = Query(default=None),
     cursor: str | None = Query(default=None),
     limit: int = Query(default=100, ge=1, le=500),
@@ -2044,12 +1748,12 @@ async def list_project_records(
 ) -> dict[str, Any]:
     try:
         await _project(session, project_id)
-        return await _records(session, project_id, kind, cursor, limit)
+        return await _records(session, project_id, kind, cursor, limit, include_descendants=include_descendants)
     except ExperimentServiceError as exc:
         raise _error(exc) from exc
 
 
-@router.post("/{project_id}/records", status_code=status.HTTP_201_CREATED)
+@_projects_router.post("/{project_id}/records", status_code=status.HTTP_201_CREATED)
 async def append_project_record(
     project_id: str,
     payload: ResearchRecordRequest,
@@ -2065,7 +1769,7 @@ async def append_project_record(
         raise _error(exc) from exc
 
 
-@router.get("/{project_id}/experiments/{experiment_id}/records")
+@_projects_router.get("/{project_id}/experiments/{experiment_id}/records")
 async def list_global_experiment_records(
     project_id: str,
     experiment_id: str,
@@ -2081,7 +1785,7 @@ async def list_global_experiment_records(
         raise _error(exc) from exc
 
 
-@router.post("/{project_id}/experiments/{experiment_id}/records", status_code=status.HTTP_201_CREATED)
+@_projects_router.post("/{project_id}/experiments/{experiment_id}/records", status_code=status.HTTP_201_CREATED)
 async def append_global_experiment_record(
     project_id: str,
     experiment_id: str,
@@ -2098,7 +1802,7 @@ async def append_global_experiment_record(
         raise _error(exc) from exc
 
 
-@router.get("/{project_id}/experiments/{experiment_id}/domains/{domain_id}/records")
+@_projects_router.get("/{project_id}/experiments/{experiment_id}/domains/{domain_id}/records")
 async def list_domain_experiment_records(
     project_id: str,
     experiment_id: str,
@@ -2115,7 +1819,7 @@ async def list_domain_experiment_records(
         raise _error(exc) from exc
 
 
-@router.post("/{project_id}/experiments/{experiment_id}/domains/{domain_id}/records", status_code=status.HTTP_201_CREATED)
+@_projects_router.post("/{project_id}/experiments/{experiment_id}/domains/{domain_id}/records", status_code=status.HTTP_201_CREATED)
 async def append_domain_experiment_record(
     project_id: str,
     experiment_id: str,
@@ -2133,49 +1837,77 @@ async def append_domain_experiment_record(
         raise _error(exc) from exc
 
 
-@router.get("/{project_id}/activity")
-async def list_project_activity(
+class StatsHandoffRequest(StrictRequestModel):
+    stats_run_id: str = Field(min_length=1, max_length=255)
+    toolkit_version: str = Field(min_length=1, max_length=128)
+    source_resource_ids: list[str] = Field(min_length=1)
+    source_content_digests: list[str] = Field(min_length=1)
+    result_content_digest: str = Field(min_length=64, max_length=64)
+    result_generation_or_revision: str = Field(min_length=1, max_length=255)
+    acknowledgement: dict[str, Any] = Field(default_factory=dict)
+
+
+@_projects_router.post("/{project_id}/analytics/stats-handoffs", status_code=status.HTTP_201_CREATED)
+async def register_stats_toolkit_handoff(
     project_id: str,
-    cursor: str | None = Query(default=None),
-    limit: int = Query(default=100, ge=1, le=500),
+    payload: StatsHandoffRequest,
+    request: Request,
     session: AsyncSession = Depends(get_experiment_session),
 ) -> dict[str, Any]:
     try:
-        await _project(session, project_id)
-        return await _activity(session, project_id, cursor, limit)
+        await _require_mutation_owner(request, session, resource_id=project_id)
+        if len(payload.source_resource_ids) != len(payload.source_content_digests):
+            raise ExperimentOperationError("Stats Toolkit source IDs and digests must have equal length")
+        for resource_id, digest in zip(payload.source_resource_ids, payload.source_content_digests):
+            resource = await session.get(ExperimentResource, resource_id)
+            if resource is None or resource.workspace_id not in {project_id, None} and resource.id != project_id:
+                raise ExperimentOperationError("Stats Toolkit source is not owned by this workspace")
+            if len(digest) != 64 or digest != digest.lower() or any(char not in "0123456789abcdef" for char in digest):
+                raise ExperimentOperationError("Stats Toolkit source digest must be lowercase SHA-256")
+        receipt = await register_external_entity_receipt(
+            session,
+            workspace_id=project_id,
+            store_id="stats-toolkit",
+            entity_kind="stats_toolkit_run",
+            entity_id=payload.stats_run_id,
+            generation_or_revision=payload.result_generation_or_revision,
+            content_digest=payload.result_content_digest,
+            availability="available",
+            acknowledgement={
+                "schema": "bms.experiment.stats-handoff.v1",
+                "toolkit_version": payload.toolkit_version,
+                "source_resource_ids": payload.source_resource_ids,
+                "source_content_digests": payload.source_content_digests,
+                **payload.acknowledgement,
+            },
+        )
+        await session.commit()
+        return {
+            "schema": "bms.experiment.stats-handoff.v1",
+            "receipt_id": receipt.id,
+            "project_id": project_id,
+            "workspace_id": project_id,
+            "stats_run_id": payload.stats_run_id,
+            "result_content_digest": receipt.content_digest,
+            "source_resource_ids": payload.source_resource_ids,
+            "toolkit_version": payload.toolkit_version,
+        }
     except ExperimentServiceError as exc:
+        await session.rollback()
         raise _error(exc) from exc
 
 
-@router.get("/{project_id}/experiments/{experiment_id}/activity")
-async def list_global_experiment_activity(
-    project_id: str,
-    experiment_id: str,
-    cursor: str | None = Query(default=None),
-    limit: int = Query(default=100, ge=1, le=500),
-    session: AsyncSession = Depends(get_experiment_session),
-) -> dict[str, Any]:
-    try:
-        await _global_experiment(session, project_id, experiment_id)
-        return await _activity(session, experiment_id, cursor, limit)
-    except ExperimentServiceError as exc:
-        raise _error(exc) from exc
+router = APIRouter(tags=["projects"])
+router.include_router(_projects_router)
+router.include_router(_domain_ops_router)
 
+__all__ = [
+    "router",
+    "WorkflowSetupCreateRequest",
+    "_edition_adapter",
+    "_launch_context_document",
+    "_service_error",
+    "get_core_session",
+    "list_domain_adapters",
+]
 
-@router.get("/{project_id}/experiments/{experiment_id}/domains/{domain_id}/activity")
-async def list_domain_experiment_activity(
-    project_id: str,
-    experiment_id: str,
-    domain_id: str,
-    cursor: str | None = Query(default=None),
-    limit: int = Query(default=100, ge=1, le=500),
-    session: AsyncSession = Depends(get_experiment_session),
-) -> dict[str, Any]:
-    try:
-        await _domain_experiment(session, project_id, experiment_id, domain_id)
-        return await _activity(session, domain_id, cursor, limit)
-    except ExperimentServiceError as exc:
-        raise _error(exc) from exc
-
-
-__all__ = ["router"]

@@ -542,61 +542,6 @@ def _ca_rmsd(path_a: Path, path_b: Path) -> float:
     return rmsd
 
 
-def _mds_coordinates(distance_matrix: list[list[float]]) -> list[dict[str, float]]:
-    n = len(distance_matrix)
-    if n == 0:
-        return []
-    if any(len(row) != n for row in distance_matrix):
-        raise ValueError("classical metric MDS requires a square distance matrix")
-    for row_index, row in enumerate(distance_matrix):
-        for column_index, value in enumerate(row):
-            if value is None:
-                raise ValueError("classical metric MDS cannot impute a missing distance")
-            if isinstance(value, bool) or not isinstance(value, (int, float)):
-                raise ValueError("classical metric MDS distances must be numeric")
-            if not math.isfinite(value) or value < 0.0:
-                raise ValueError("classical metric MDS requires finite nonnegative distances")
-            if row_index == column_index and value != 0.0:
-                raise ValueError("classical metric MDS requires a zero diagonal")
-            if not math.isclose(value, distance_matrix[column_index][row_index], rel_tol=0.0, abs_tol=1e-9):
-                raise ValueError("classical metric MDS requires a symmetric distance matrix")
-    if n == 1:
-        return [{"x": 0.0, "y": 0.0}]
-    if n == 2:
-        distance = float(distance_matrix[0][1])
-        return [{"x": round(-distance / 2.0, 6), "y": 0.0}, {"x": round(distance / 2.0, 6), "y": 0.0}]
-    try:
-        import numpy as np  # type: ignore
-    except ImportError as exc:
-        raise RuntimeError(
-            "classical metric MDS requires numpy; refusing index-position fallback"
-        ) from exc
-
-    d = np.asarray(distance_matrix, dtype=float)
-    j = np.eye(n) - np.ones((n, n)) / n
-    gram = -0.5 * j @ (d ** 2) @ j
-    values, vectors = np.linalg.eigh(gram)
-    order = np.argsort(values)[::-1]
-    coords = np.zeros((n, 2), dtype=float)
-    for out_idx, eig_idx in enumerate(order[:2]):
-        eig_value = max(float(values[eig_idx]), 0.0)
-        coords[:, out_idx] = vectors[:, eig_idx] * math.sqrt(eig_value)
-    # Eigenvectors are sign-ambiguous and equal eigenvalues admit arbitrary
-    # rotations. Canonicalize the 2-D frame from sample order so repeated runs
-    # do not change serialized coordinates while preserving all distances.
-    anchor = int(np.argmax(np.sum(coords * coords, axis=1)))
-    angle = math.atan2(float(coords[anchor, 1]), float(coords[anchor, 0]))
-    cosine, sine = math.cos(angle), math.sin(angle)
-    canonical = np.empty_like(coords)
-    canonical[:, 0] = coords[:, 0] * cosine + coords[:, 1] * sine
-    canonical[:, 1] = -coords[:, 0] * sine + coords[:, 1] * cosine
-    handedness_anchor = int(np.argmax(np.abs(canonical[:, 1])))
-    if float(canonical[handedness_anchor, 1]) < 0.0:
-        canonical[:, 1] *= -1.0
-    canonical[np.abs(canonical) < 5e-13] = 0.0
-    return [{"x": round(float(x), 6), "y": round(float(y), 6)} for x, y in canonical]
-
-
 def _normalize_outputs(request: dict[str, Any], raw_dir: Path, output_dir: Path) -> list[dict[str, Any]]:
     conformer_dir = output_dir / "conformers"
     states_dir = output_dir / "states"
@@ -704,7 +649,6 @@ def _normalize_outputs(request: dict[str, Any], raw_dir: Path, output_dir: Path)
 
     if compute_evaluation and references:
         reference_names = [str(ref.get("name") or Path(str(ref.get("staged_path"))).stem) for ref in references]
-        landscape_points = _mds_coordinates(pairwise_matrix)
         with reference_rmsd_path.open("w", newline="", encoding="utf-8") as handle:
             fieldnames = ["sample_id", "frame_index", *reference_names, "nearest_reference", "min_reference_rmsd", "success_at_1"]
             writer = csv.DictWriter(handle, fieldnames=fieldnames)
@@ -739,7 +683,7 @@ def _normalize_outputs(request: dict[str, Any], raw_dir: Path, output_dir: Path)
                         "max_pairwise_rmsd": None,
                     }
                 )
-                landscape_point = landscape_points[index] if index < len(landscape_points) else {"x": 0.0, "y": 0.0}
+                landscape_point = None
                 sample_eval = {
                     "sample_id": sample["sample_id"],
                     "frame_index": sample["frame_index"],
@@ -777,7 +721,8 @@ def _normalize_outputs(request: dict[str, Any], raw_dir: Path, output_dir: Path)
         evaluation_payload = {
             "schema_version": 1,
             "status": "computed",
-            "method": "authoritative_identity_ca_kabsch_rmsd+classical_metric_mds",
+            "method": "authoritative_identity_ca_kabsch_rmsd",
+            "pairwise_rmsd_csv": "evaluation/pairwise_rmsd_matrix.csv",
             "rmsd_method": {
                 "atom_selection": "CA",
                 "identity": "model+auth_chain+auth_residue_number+insertion_code+auth_residue_name+auth_atom_name",
@@ -787,10 +732,9 @@ def _normalize_outputs(request: dict[str, Any], raw_dir: Path, output_dir: Path)
                 "missingness": "identity mismatch, ambiguity, nonfinite coordinates, and absent atoms abort evaluation; no row-order matching or imputation",
             },
             "embedding_method": {
-                "name": "classical_metric_mds_eigendecomposition",
+                "status": "deferred_to_controller",
+                "tool_id": "multivariate.distance_clustering",
                 "distance_transform": "double_centered_squared_kabsch_rmsd",
-                "negative_eigenvalue_policy": "discard_nonpositive_components",
-                "orientation": "sample_order_canonicalized_rigid_frame",
                 "missingness": "missing or nonfinite distances abort embedding; no zero fill or index fallback",
             },
             "rmsd_threshold": rmsd_threshold,
@@ -809,26 +753,13 @@ def _normalize_outputs(request: dict[str, Any], raw_dir: Path, output_dir: Path)
         landscape_payload = {
             "schema_version": 1,
             "workflow": "confornets_experimental",
-            "status": "computed",
-            "method": "authoritative_identity_ca_kabsch_rmsd+classical_metric_mds",
-            "rmsd_method": {
-                "atom_selection": "CA",
-                "identity": "model+auth_chain+auth_residue_number+insertion_code+auth_residue_name+auth_atom_name",
-                "correspondence": "exact_identity_set",
-                "alignment": "proper_rotation_kabsch_svd",
-                "unit": "angstrom",
-                "missingness": "identity mismatch, ambiguity, nonfinite coordinates, and absent atoms abort evaluation; no row-order matching or imputation",
-            },
-            "embedding_method": {
-                "name": "classical_metric_mds_eigendecomposition",
-                "distance_transform": "double_centered_squared_kabsch_rmsd",
-                "negative_eigenvalue_policy": "discard_nonpositive_components",
-                "orientation": "sample_order_canonicalized_rigid_frame",
-                "missingness": "missing or nonfinite distances abort embedding; no zero fill or index fallback",
-            },
+            "status": "not_computed",
+            "reason": "MDS coordinates are computed controller-side via BioModStack Stats Toolkit multivariate.distance_clustering over evaluation/pairwise_rmsd_matrix.csv",
+            "method": "controller_stats_toolkit_multivariate_distance_clustering",
+            "pairwise_rmsd_csv": "evaluation/pairwise_rmsd_matrix.csv",
             "sample_count": len(samples),
             "reference_count": len(references),
-            "coordinates": evaluation_samples,
+            "coordinates": [],
         }
     else:
         landscape_payload = {

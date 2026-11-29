@@ -194,8 +194,8 @@ def test_molbio_path_and_metadata_are_independently_owned(tmp_path: Path, monkey
         "polymerase_presets",
         "polymerase_preset_revisions",
         "molbio_audit_events",
-        "molbio_outbox_events",
     }.issubset(MolBioBase.metadata.tables)
+    assert "molbio_outbox_events" not in MolBioBase.metadata.tables
 
 
 @pytest.mark.asyncio
@@ -222,6 +222,8 @@ async def test_initialization_applies_ordered_migrations_and_sqlite_invariants(t
             "0008_revision_digest_index",
             "0009_operation_edge_revision_indexes",
             "0010_digest_child_features",
+            "0011_m3_drop_outbox_and_udf_triggers",
+            "0012_restore_restriction_digest_geometry_check",
         ]
         async with engine.connect() as connection:
             foreign_keys = (await connection.execute(text("PRAGMA foreign_keys"))).scalar_one()
@@ -241,12 +243,12 @@ async def test_initialization_applies_ordered_migrations_and_sqlite_invariants(t
             "status": "healthy",
             "quick_check": "ok",
             "foreign_key_violations": 0,
-            "migration_count": 10,
-            "latest_migration": "0010_digest_child_features",
+            "migration_count": 12,
+            "latest_migration": "0012_restore_restriction_digest_geometry_check",
             "migrations_current": True,
             "database_schema_current": True,
             "database_schema_issue_count": 0,
-            "immutable_trigger_count": 24,
+            "immutable_trigger_count": 22,
             "immutable_triggers_current": True,
             "sequence_parent_foreign_key_current": True,
             "sequence_parent_cycle_count": 0,
@@ -685,7 +687,7 @@ async def test_existing_database_migration_adds_restricting_sequence_parent_fore
     try:
         await init_molbio_db(engine=engine)
         assert (await get_applied_molbio_migrations(engine=engine))[-1] == (
-            "0010_digest_child_features"
+            "0012_restore_restriction_digest_geometry_check"
         )
     finally:
         await engine.dispose()
@@ -730,7 +732,7 @@ async def test_health_rejects_counterfeit_immutable_trigger_with_matching_prefix
             )
 
         health = await molbio_health(engine=engine)
-        assert health["immutable_trigger_count"] == 24
+        assert health["immutable_trigger_count"] == 22
         assert health["immutable_triggers_current"] is False
         assert health["status"] == "degraded"
     finally:
@@ -759,7 +761,7 @@ async def test_health_rejects_same_name_noop_immutable_trigger(tmp_path: Path) -
             )
 
         health = await molbio_health(engine=engine)
-        assert health["immutable_trigger_count"] == 24
+        assert health["immutable_trigger_count"] == 22
         assert health["immutable_triggers_current"] is False
         assert health["status"] == "degraded"
     finally:

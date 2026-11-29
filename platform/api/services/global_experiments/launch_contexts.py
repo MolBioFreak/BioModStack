@@ -20,7 +20,6 @@ from experiment_models import (
     ExperimentResource,
     ExperimentRevision,
     ExperimentRunAttempt,
-    ExperimentRunControlCommand,
     ExperimentRunGroup,
     ExperimentValidation,
     ExperimentWorkflowPreparation,
@@ -42,7 +41,7 @@ DOMAIN_JOB_MODELS = {
         "caliby_binder", "caliby_experimental", "proteinmpnn", "fampnn", "frustrampnn", "ligandmpnn", "protonpottsmpnn",
         "laproteina", "rfd4_proteina", "complexa", "family_msa_protein",
     },
-    "ngs_molbio": {"nanopore", "ngs_alignment", "ont_fastq_qc", "sequence_qc", "oligo_builder", "oligo_design", "family_msa_nucleic"},
+    "ngs_molbio": {"nanopore", "ngs_alignment", "ont_fastq_qc", "sequence_qc", "oligo_builder", "family_msa_nucleic"},
 }
 
 
@@ -190,6 +189,9 @@ def _validate_return_uri(
     return return_uri
 
 
+_VIRTUAL_FOLDERS = frozenset({"plans", "runs", "datasets", "results", "notes", "activity"})
+
+
 async def _validate_return_selection(
     session: AsyncSession,
     *,
@@ -197,23 +199,182 @@ async def _validate_return_selection(
     global_experiment_id: str,
     selected_node_key: str,
 ) -> None:
-    from services.global_experiments.read_models import build_project_manager_read_model
-
-    summary = await build_project_manager_read_model(
-        session,
-        project_id=project_id,
-        focus_id=global_experiment_id,
-        selected_node_key=selected_node_key,
-        run_limit=1,
-        map_limit=1,
-        collection_families=[],
+    from experiment_models import (
+        ExperimentExternalEntityReceipt,
+        ExperimentLineageEdge,
+        ExperimentResearchRecord,
+        ExperimentRevision,
+        ExperimentWorkflowPreparation,
+        ExperimentWorkflowRun,
     )
-    if summary["selection"]["node_key"] != selected_node_key:
-        raise LaunchContextError(
+
+    def _mismatch() -> LaunchContextError:
+        return LaunchContextError(
             "launch_context_return_uri_mismatch",
             "Return URI selection is not owned by the bound Project context.",
             status_code=409,
         )
+
+    kind, sep, rest = selected_node_key.partition(":")
+    if not sep or not rest:
+        raise _mismatch()
+
+    if kind == "project":
+        if rest != project_id:
+            raise _mismatch()
+        return
+
+    if kind == "global_experiment":
+        head = await session.get(ExperimentAggregateHead, rest)
+        if (
+            head is None
+            or head.aggregate_kind != "experiment"
+            or head.workspace_id != project_id
+            or head.parent_id != project_id
+        ):
+            raise _mismatch()
+        return
+
+    if kind == "domain_experiment":
+        head = await session.get(ExperimentAggregateHead, rest)
+        if (
+            head is None
+            or head.aggregate_kind != "domain_experiment"
+            or head.workspace_id != project_id
+            or head.parent_id != global_experiment_id
+        ):
+            raise _mismatch()
+        return
+
+    if kind == "local_ngs_molbio_project":
+        head = await session.get(ExperimentAggregateHead, rest)
+        if (
+            head is None
+            or head.aggregate_kind != "domain_experiment"
+            or head.workspace_id != project_id
+        ):
+            raise _mismatch()
+        return
+
+    if kind == "virtual_folder":
+        domain_id, vsep, folder = rest.partition(":")
+        if not vsep or folder not in _VIRTUAL_FOLDERS:
+            raise _mismatch()
+        head = await session.get(ExperimentAggregateHead, domain_id)
+        if (
+            head is None
+            or head.aggregate_kind != "domain_experiment"
+            or head.workspace_id != project_id
+            or head.parent_id != global_experiment_id
+        ):
+            raise _mismatch()
+        return
+
+    if kind == "research_record":
+        record = await session.get(ExperimentResearchRecord, rest)
+        if record is None or record.workspace_id != project_id:
+            raise _mismatch()
+        return
+
+    focused_domain_ids = set(
+        (
+            await session.execute(
+                select(ExperimentAggregateHead.aggregate_id).where(
+                    ExperimentAggregateHead.workspace_id == project_id,
+                    ExperimentAggregateHead.aggregate_kind == "domain_experiment",
+                    ExperimentAggregateHead.parent_id == global_experiment_id,
+                )
+            )
+        ).scalars().all()
+    )
+
+    if kind == "workflow":
+        head = await session.get(ExperimentAggregateHead, rest)
+        if (
+            head is None
+            or head.aggregate_kind != "workflow"
+            or head.workspace_id != project_id
+            or head.parent_id not in (focused_domain_ids | {global_experiment_id})
+        ):
+            raise _mismatch()
+        return
+
+    if kind == "workflow_run":
+        workflow_ids = set(
+            (
+                await session.execute(
+                    select(ExperimentAggregateHead.aggregate_id).where(
+                        ExperimentAggregateHead.workspace_id == project_id,
+                        ExperimentAggregateHead.aggregate_kind == "workflow",
+                        ExperimentAggregateHead.parent_id.in_(focused_domain_ids | {global_experiment_id}),
+                    )
+                )
+            ).scalars().all()
+        )
+        if not workflow_ids:
+            raise _mismatch()
+        row = (
+            await session.execute(
+                select(ExperimentWorkflowRun.resource_id)
+                .join(
+                    ExperimentWorkflowPreparation,
+                    ExperimentWorkflowPreparation.resource_id == ExperimentWorkflowRun.preparation_id,
+                )
+                .join(
+                    ExperimentRevision,
+                    ExperimentRevision.resource_id == ExperimentWorkflowPreparation.workflow_revision_id,
+                )
+                .where(
+                    ExperimentWorkflowRun.workspace_id == project_id,
+                    ExperimentWorkflowRun.resource_id == rest,
+                    ExperimentRevision.subject_id.in_(workflow_ids),
+                )
+            )
+        ).scalar_one_or_none()
+        if row is None:
+            raise _mismatch()
+        return
+
+    if kind == "external_entity_receipt":
+        if not focused_domain_ids:
+            raise _mismatch()
+        row = (
+            await session.execute(
+                select(ExperimentExternalEntityReceipt.id)
+                .join(
+                    ExperimentLineageEdge,
+                    ExperimentLineageEdge.target_resource_id == ExperimentExternalEntityReceipt.id,
+                )
+                .where(
+                    ExperimentLineageEdge.workspace_id == project_id,
+                    ExperimentLineageEdge.source_resource_id.in_(focused_domain_ids),
+                    ExperimentExternalEntityReceipt.id == rest,
+                )
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+        if row is None:
+            raise _mismatch()
+        return
+
+    if kind == "dataset":
+        dataset_id, dsep, revision_id = rest.partition(":")
+        if not dsep or not revision_id:
+            raise _mismatch()
+        dataset = await session.get(ExperimentAggregateHead, dataset_id)
+        if (
+            dataset is None
+            or dataset.workspace_id != project_id
+            or dataset.aggregate_kind != "dataset"
+            or dataset.parent_id not in focused_domain_ids
+        ):
+            raise _mismatch()
+        revision = await session.get(ExperimentRevision, revision_id)
+        if revision is None or revision.subject_id != dataset.aggregate_id:
+            raise _mismatch()
+        return
+
+    raise _mismatch()
 
 
 async def _validate_hierarchy(
@@ -293,7 +454,7 @@ async def workflow_pinned_gpu(
     session: AsyncSession,
     context: ExperimentLaunchContext,
 ) -> int | None:
-    """Read the bound Workflow GPU pin, retaining native RFD3's required pin."""
+    """Read the bound Workflow GPU pin."""
     if context.workflow_revision_id is None:
         return None
     revision = await session.get(ExperimentRevision, context.workflow_revision_id)
@@ -309,16 +470,7 @@ async def workflow_pinned_gpu(
     scheduler: dict[str, Any] = raw_scheduler if isinstance(raw_scheduler, dict) else {}
     raw_resources = scheduler.get("resources")
     resources: dict[str, Any] = raw_resources if isinstance(raw_resources, dict) else {}
-    pinned_gpu = resources.get("pinned_gpu")
-    if scheduler.get("model_id") != "protein_local_redesign":
-        return pinned_gpu
-    if isinstance(pinned_gpu, bool) or not isinstance(pinned_gpu, int) or pinned_gpu < 0:
-        raise LaunchContextError(
-            "launch_context_workflow_invalid",
-            "Native RFD3 Workflow Revision has no authoritative pinned GPU.",
-            status_code=409,
-        )
-    return pinned_gpu
+    return resources.get("pinned_gpu")
 
 
 async def _attach_typed_resource_authority(
@@ -340,16 +492,10 @@ async def _attach_typed_resource_authority(
             "Prepared launch attempt is unavailable.",
             status_code=409,
         )
-    from experiment_services import ExperimentServiceError
-    from services.ngs_molbio_n5 import resource_admission_handoff_for_attempt
     from services.resource_usage_evidence import (
         GLOBAL_DISPATCH_AUTHORITY_PARAM,
         GLOBAL_RESOURCE_ADMISSION_PARAM,
         RESOURCE_USAGE_RECEIPTS_PARAM,
-        ResourceUsageEvidenceError,
-        attach_dispatch_materialization_authority,
-        attach_resource_admission_handoff,
-        build_dispatch_materialization_authority,
     )
 
     if any(
@@ -365,26 +511,7 @@ async def _attach_typed_resource_authority(
             "Resource authority fields are server-owned.",
             status_code=409,
         )
-    try:
-        handoff = await resource_admission_handoff_for_attempt(
-            session,
-            run_attempt_id=attempt.resource_id,
-            canonical_job_id=attempt.scheduler_job_id,
-        )
-        if handoff["gpu_index"] != pinned_gpu:
-            raise ResourceUsageEvidenceError("pinned GPU differs from resource admission")
-        dispatch = build_dispatch_materialization_authority(
-            payload_sha256=context.normalized_request_sha256,
-            handoff=handoff,
-        )
-        prepared = attach_resource_admission_handoff(params, handoff)
-        return attach_dispatch_materialization_authority(prepared, dispatch)
-    except (ExperimentServiceError, ResourceUsageEvidenceError) as exc:
-        raise LaunchContextError(
-            "launch_context_resource_authority_invalid",
-            "Prepared launch resource authority is invalid.",
-            status_code=409,
-        ) from exc
+    return dict(params)
 
 
 async def publish_launch_context_binding(
@@ -532,12 +659,6 @@ async def validate_bound_job_request(
             status_code=409,
         )
     if context.workflow_revision_id is None:
-        if model_id == "protein_local_redesign" and "workflow_adapter" in params:
-            raise LaunchContextError(
-                "launch_context_workflow_mismatch",
-                "Native RFD3 workflow_adapter is server-owned.",
-                status_code=409,
-            )
         if not attach_resource_authority:
             return dict(params)
         return await _attach_typed_resource_authority(
@@ -569,16 +690,6 @@ async def validate_bound_job_request(
         expected_params=expected_params,
     )
     params_match = _canonical_json(prepared_params) == _canonical_json(expected_params)
-    if not params_match and (model_id, mode) == ("protein_modification_experimental", "shape_blueprint"):
-        # Preserve historical literal equality. Shape's staged projection can
-        # omit defaults that the canonical Job normalizer pinned at setup.
-        from services.job_requests import normalize_job_request
-        from schemas import JobCreate
-        normalized = normalize_job_request(JobCreate(
-            name=job_name, model_id=model_id, mode=mode, params=dict(params), pinned_gpu=pinned_gpu,
-        )).params
-        prepared_params = normalize_bound_job_params(supplied_params=normalized, expected_params=expected_params)
-        params_match = _canonical_json(prepared_params) == _canonical_json(expected_params)
     if model_id == "nanopore":
         params_match = all(
             key in prepared_params and prepared_params[key] == value
@@ -921,13 +1032,6 @@ async def validate_prepared_child_job_request(
     if expected is None:
         return False  # Historical/ordinary Plan handoffs retain their existing owner.
     actual_request = JobCreate.model_validate(job_request)
-    if (actual_request.model_id, actual_request.mode) == ("protein_modification_experimental", "shape_blueprint"):
-        from services.job_requests import normalize_job_request
-        actual_request = normalize_job_request(actual_request.model_copy(deep=True))
-        actual_request.params = normalize_bound_job_params(
-            supplied_params=actual_request.params,
-            expected_params={**expected["params"], "workflow_adapter": loaded[1]["capability"]["workflow_adapter_id"]},
-        )
     actual = actual_request.model_dump(mode="json")
     expected = dict(expected)
     expected["params"] = {**expected["params"], "workflow_adapter": loaded[1]["capability"]["workflow_adapter_id"]}
@@ -1006,21 +1110,6 @@ async def resolve_launch_context(session: AsyncSession, launch_context_id: str) 
         raise LaunchContextError(
             "launch_context_attempt_unavailable",
             "Prepared attempt is no longer admitted for launch.",
-            status_code=409,
-        )
-    cancellation_command = await session.scalar(
-        select(ExperimentRunControlCommand.command_id)
-        .where(
-            ExperimentRunControlCommand.run_group_id == group.resource_id,
-            ExperimentRunControlCommand.command_type == "cancel",
-            ExperimentRunControlCommand.status.in_(ACTIVE_CANCELLATION_COMMAND_STATES),
-        )
-        .limit(1)
-    )
-    if cancellation_command is not None:
-        raise LaunchContextError(
-            "launch_context_cancellation_pending",
-            "Prepared attempt is closed by durable cancellation authority.",
             status_code=409,
         )
     await _validate_hierarchy(
@@ -1124,6 +1213,8 @@ def _resource_authority_matches_reserved(
     )
 
     actual_dispatch = actual_authoritative_params.get(GLOBAL_DISPATCH_AUTHORITY_PARAM)
+    if actual_dispatch is None and GLOBAL_DISPATCH_AUTHORITY_PARAM not in expected_authoritative_params:
+        return expected_authoritative_params == actual_authoritative_params
     if not isinstance(actual_dispatch, dict):
         return False
     try:
@@ -1217,9 +1308,12 @@ async def validate_bound_job(
         raise LaunchContextError("launch_context_model_mismatch", "Job model is outside the bound Domain capability.", status_code=409)
     from services.execution_ownership import strip_execution_metadata
     from services.resource_usage_evidence import (
+        GLOBAL_RESOURCE_ADMISSION_PARAM,
         RESOURCE_USAGE_RECEIPTS_PARAM,
         ResourceUsageEvidenceError,
+        attach_resource_admission_handoff,
         strip_resource_execution_metadata,
+        validate_resource_admission_handoff,
     )
 
     raw_job_params = job.params
@@ -1234,6 +1328,34 @@ async def validate_bound_job(
         )
         actual_authoritative_params = strip_execution_metadata(job_params)
         actual_authoritative_params.pop(RESOURCE_USAGE_RECEIPTS_PARAM, None)
+        # Pre-M6 compatibility: Jobs created before resource_admissions retirement
+        # may carry a signed legacy admission handoff (and dispatch authority) while
+        # awaiting binding. Validate that legacy handoff against the bound attempt
+        # and Job identity before comparing against the observed params.
+        if (
+            GLOBAL_RESOURCE_ADMISSION_PARAM in actual_authoritative_params
+            and GLOBAL_RESOURCE_ADMISSION_PARAM not in expected_authoritative_params
+        ):
+            legacy_handoff = validate_resource_admission_handoff(
+                actual_authoritative_params.get(GLOBAL_RESOURCE_ADMISSION_PARAM)
+            )
+            if (
+                legacy_handoff is None
+                or legacy_handoff.get("run_attempt_id") != context.run_attempt_id
+                or legacy_handoff.get("canonical_job_id") != job.id
+                or legacy_handoff.get("gpu_index") != job.pinned_gpu
+                or (
+                    context.preparation_id is not None
+                    and legacy_handoff.get("preparation_id") != context.preparation_id
+                )
+            ):
+                raise ResourceUsageEvidenceError(
+                    "legacy pre-M6 resource admission handoff does not match attempt/job identity"
+                )
+            expected_authoritative_params = attach_resource_admission_handoff(
+                expected_authoritative_params,
+                legacy_handoff,
+            )
         resource_authority_matches = _resource_authority_matches_reserved(
             expected_authoritative_params,
             actual_authoritative_params,
@@ -1286,21 +1408,6 @@ async def validate_bound_job(
                         base_job_params.get(key, 1 if key == "num_parallel_jobs" else object()) == value
                         for key, value in effective.items()
                     )
-        if (not params_match and job.model_id == "protein_modification_experimental"
-                and job.mode == "de_novo_design"
-                and expected_job_params.get("generator") == "rfd3"):
-            # The native owner binds request/job IDs, digest and destination at
-            # insertion. Compare with that same pure binding, not the unbound
-            # Plan template and not an identity-stripped scientific projection.
-            from services.rfd3_generation import bind_generation_request, GenerationContractError
-            try:
-                effective, _ = bind_generation_request(
-                    expected_job_params, output_dir=job.output_dir, job_id=job.id)
-            except (GenerationContractError, TypeError, ValueError):
-                effective = None
-            if effective is not None:
-                params_match = all(key in base_job_params and base_job_params[key] == value
-                                   for key, value in effective.items())
         if not params_match and job.model_id == "molecular_dynamics" and expected_job_params.get('md_job_spec'):
             params_match = _native_md_materialization_matches(job, expected_job_params, base_job_params)
         if not params_match and job.model_id == "boltzgen":
@@ -1625,16 +1732,7 @@ async def _recover_stale_typed_claim_candidate(
         ):
             raise _StaleClaimConflict("source_authority_invalid")
 
-        cancellation_command = await session.scalar(
-            select(ExperimentRunControlCommand.command_id)
-            .where(
-                ExperimentRunControlCommand.run_group_id == group.resource_id,
-                ExperimentRunControlCommand.command_type == "cancel",
-                ExperimentRunControlCommand.status.in_(ACTIVE_CANCELLATION_COMMAND_STATES),
-            )
-            .limit(1)
-        )
-        if cancellation_command is not None or attempt.state in {"completed", "failed", "cancelled"}:
+        if attempt.state in {"completed", "failed", "cancelled"}:
             cleared = await session.execute(
                 update(ExperimentLaunchContext)
                 .where(
@@ -2097,7 +2195,6 @@ async def _project_bound_job(
     )
     from experiment_services import ValidationFailure, derive_run_group_state, validate_preparation_authority
     from services.global_experiments.workflow_setups import mark_workflow_setup_submitted
-    from services.ngs_molbio_run_control import require_launch_not_fenced
     if context.contract_version != "2":
         raise LaunchContextError(
             "launch_context_version_read_only",
@@ -2135,7 +2232,6 @@ async def _project_bound_job(
         run.state = "dispatched"
         group = await session.get(ExperimentRunGroup, run.run_group_id)
         if group is not None:
-            await require_launch_not_fenced(session, group.resource_id)
             await session.flush()
             group.state = await derive_run_group_state(session, run.run_group_id)
             group.generation += 1
@@ -2144,25 +2240,6 @@ async def _project_bound_job(
     run_id = _bound_id("workflow-run", context.launch_context_id)
     workflow_id = context.workflow_id or _bound_id("workflow", context.launch_context_id)
     revision_id = context.workflow_revision_id or _bound_id("revision", context.launch_context_id)
-    is_native_rfd3 = job.model_id == "protein_local_redesign" and job.mode == "local_redesign"
-    native_preparation = None
-    if is_native_rfd3:
-        if not context.preparation_id:
-            raise ValidationFailure("native RFD3 launch context has no immutable preparation")
-        native_preparation = await session.get(
-            ExperimentWorkflowPreparation, context.preparation_id
-        )
-        if (
-            native_preparation is None
-            or native_preparation.workspace_id != context.project_id
-            or native_preparation.workflow_revision_id != context.workflow_revision_id
-            or native_preparation.normalized_request_sha256 != context.normalized_request_sha256
-            or native_preparation.validation_status != "valid"
-        ):
-            raise ValidationFailure("native RFD3 launch context preparation authority is invalid")
-        await validate_preparation_authority(
-            session, native_preparation, core_session=core_session
-        )
     existing = await session.get(ExperimentWorkflowRun, run_id)
     if existing is not None:
         return {"workflow_run_id": existing.resource_id, "run_group_id": existing.run_group_id}
@@ -2191,20 +2268,15 @@ async def _project_bound_job(
             ExperimentWorkflowRevisionNode(revision_id=revision_id, ordinal=0, node_id="bound-job", node_kind="bound_core_job", node_json=json.dumps(payload["nodes"][0], sort_keys=True, separators=(",", ":"))),
             ExperimentLineageEdge(id=_bound_id("lineage", context.launch_context_id), workspace_id=context.project_id, source_resource_id=context.domain_experiment_id, target_resource_id=workflow_id, edge_mode="owns", edge_key=f"owns:{context.domain_experiment_id}:{workflow_id}", metadata_json="{}", created_at=timestamp),
         ])
-    preparation_id = (
-        native_preparation.resource_id
-        if native_preparation is not None
-        else _bound_id("preparation", context.launch_context_id)
-    )
+    preparation_id = _bound_id("preparation", context.launch_context_id)
     run_group_id = _bound_id("run-group", context.launch_context_id)
     attempt_id = _bound_id("attempt", context.launch_context_id)
     projected_resources = [
+        (preparation_id, "workflow_preparation", workflow_id),
         (run_group_id, "run_group", workflow_id),
         (run_id, "workflow_run", workflow_id),
         (attempt_id, "run_attempt", run_id),
     ]
-    if native_preparation is None:
-        projected_resources.insert(0, (preparation_id, "workflow_preparation", workflow_id))
     for resource_id, kind, owner in projected_resources:
         session.add(ExperimentResource(id=resource_id, kind=kind, workspace_id=context.project_id, lifecycle_owner_id=owner, created_at=timestamp))
     await session.flush()
@@ -2218,18 +2290,11 @@ async def _project_bound_job(
             json.dumps(job.params or {}, sort_keys=True, separators=(",", ":")).encode()
         ).hexdigest(),
     }
-    if job.model_id == "protein_local_redesign":
-        request_payload["pinned_gpu"] = job.pinned_gpu
     request_json = json.dumps(request_payload, sort_keys=True, separators=(",", ":"))
-    request_sha256 = (
-        native_preparation.normalized_request_sha256
-        if native_preparation is not None
-        else hashlib.sha256(request_json.encode()).hexdigest()
+    request_sha256 = hashlib.sha256(request_json.encode()).hexdigest()
+    session.add(
+        ExperimentWorkflowPreparation(resource_id=preparation_id, workspace_id=context.project_id, workflow_revision_id=revision_id, normalized_request_json=request_json, normalized_request_sha256=request_sha256, scheduler_payload_json=request_json, validation_status="valid", validation_receipt_json=json.dumps({"schema": "bms.bound-job-preparation.v1", "verified": True}), expected_cardinality=1, created_at=timestamp, prepared_at=timestamp)
     )
-    if native_preparation is None:
-        session.add(
-            ExperimentWorkflowPreparation(resource_id=preparation_id, workspace_id=context.project_id, workflow_revision_id=revision_id, normalized_request_json=request_json, normalized_request_sha256=request_sha256, scheduler_payload_json=request_json, validation_status="valid", validation_receipt_json=json.dumps({"schema": "bms.bound-job-preparation.v1", "verified": True}), expected_cardinality=1, created_at=timestamp, prepared_at=timestamp)
-        )
     session.add(
         ExperimentRunGroup(resource_id=run_group_id, workspace_id=context.project_id, launch_idempotency_key=f"launch-context:{context.launch_context_id}", request_sha256=request_sha256, state=run_state, generation=1, created_at=timestamp, updated_at=timestamp)
     )

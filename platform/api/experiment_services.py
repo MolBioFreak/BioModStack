@@ -59,7 +59,6 @@ from experiment_models import (
     ExperimentRevision,
     ExperimentRevisionEdge,
     ExperimentRunAttempt,
-    ExperimentRunControlCommand,
     ExperimentWorkflowRevisionEdge,
     ExperimentWorkflowRevisionNode,
     ExperimentRunEvent,
@@ -1966,73 +1965,6 @@ async def save_workflow_revision(
     return revision
 
 
-async def clone_workflow(
-    session: AsyncSession,
-    source_workflow_id: str,
-    *,
-    source_revision_id: str | None = None,
-    name: str | None = None,
-) -> ExperimentAggregateHead:
-    source = await _head(session, source_workflow_id, "workflow")
-    revision_id = source_revision_id or source.current_revision_id
-    if revision_id is None:
-        raise ValidationFailure("workflow has no immutable revision to clone")
-    revision = await session.get(ExperimentRevision, revision_id)
-    if revision is None or revision.subject_id != source_workflow_id:
-        raise NotFound("source workflow revision not found")
-    workspace_id = await _resource_workspace(session, source_workflow_id)
-    clone = await create_workflow(
-        session,
-        workspace_id,
-        name or f"{source.display_name} (clone)",
-        json.loads(revision.canonical_payload).get("workflow_family", source.description),
-        experiment_id=source.parent_id,
-    )
-    draft = (
-        await session.execute(
-            select(ExperimentWorkflowDraft).where(ExperimentWorkflowDraft.workflow_id == clone.aggregate_id)
-        )
-    ).scalar_one()
-    draft.canonical_payload = revision.canonical_payload
-    draft.base_revision_id = revision.resource_id
-    draft.generation = 1
-    draft.updated_at = now()
-    clone_revision = await _save_revision(
-        session,
-        aggregate_id=clone.aggregate_id,
-        aggregate_kind="workflow",
-        payload=json.loads(revision.canonical_payload),
-        expected_head_generation=0,
-    )
-    draft.base_revision_id = clone_revision.resource_id
-    session.add(
-        ExperimentLineageEdge(
-            id=new_id("fork"),
-            workspace_id=workspace_id,
-            source_resource_id=clone.aggregate_id,
-            target_resource_id=revision.resource_id,
-            edge_mode="forked_from",
-            edge_key="origin-revision",
-            metadata_json=canonical_json({"source_workflow_id": source_workflow_id}),
-            created_at=now(),
-        )
-    )
-    add_audit_event(
-        session,
-        workspace_id=workspace_id,
-        resource_id=clone.aggregate_id,
-        event_type="workflow_cloned",
-        generation=clone.head_generation,
-        payload={
-            "source_workflow_id": source_workflow_id,
-            "source_revision_id": revision.resource_id,
-            "clone_revision_id": clone_revision.resource_id,
-        },
-    )
-    await session.flush()
-    return clone
-
-
 async def archive_aggregate(
     session: AsyncSession,
     aggregate_id: str,
@@ -3082,24 +3014,6 @@ LIVE_CORE_JOB_STATE_MAP = {
 LIVE_CORE_JOB_STATES = set(LIVE_CORE_JOB_STATE_MAP)
 
 
-async def _blocking_run_control_command(
-    session: AsyncSession,
-    run_group_id: str,
-) -> ExperimentRunControlCommand | None:
-    """Return durable launch/retry fence authority, excluding conflicts."""
-    return await session.scalar(
-        select(ExperimentRunControlCommand)
-        .where(
-            ExperimentRunControlCommand.run_group_id == run_group_id,
-            ExperimentRunControlCommand.command_type == "cancel",
-            ExperimentRunControlCommand.status.in_(
-                {"pending", "leased", "retryable", "applied"}
-            ),
-        )
-        .limit(1)
-    )
-
-
 def _public_runtime_metadata(value: Any) -> Any:
     """Remove filesystem/process launch details from durable public receipts."""
     if isinstance(value, dict):
@@ -3358,8 +3272,6 @@ async def reconcile_run_group(
     group = await session.get(ExperimentRunGroup, run_group_id)
     if group is None or group.workspace_id != workspace_id:
         raise NotFound("run group not found")
-    if await _blocking_run_control_command(session, run_group_id) is not None:
-        return group
     runs = (
         await session.execute(
             select(ExperimentWorkflowRun).where(ExperimentWorkflowRun.run_group_id == run_group_id)
@@ -3435,38 +3347,6 @@ async def reconcile_run_group(
             )
             resource_usage = None
             resource_evidence = None
-            try:
-                from services.ngs_molbio_n5 import (
-                    ResourceUsageEvidenceUnavailable,
-                    persist_producer_resource_usage_evidence,
-                )
-
-                resource_usage = await persist_producer_resource_usage_evidence(
-                    session,
-                    core_job=job,
-                    run_attempt_id=attempt.resource_id,
-                )
-            except ResourceUsageEvidenceUnavailable as exc:
-                pending_receipt = {
-                    "schema": "bms.experiment-resource-reconciliation.v1",
-                    "job_id": attempt.scheduler_job_id,
-                    "core_status": status,
-                    "state": "producer_resource_evidence_pending",
-                    "message": str(exc)[:512],
-                }
-                pending_json = canonical_json(pending_receipt)
-                if not native_protein:
-                    if attempt.runtime_identity_json != pending_json:
-                        attempt.runtime_identity_json = pending_json
-                        await session.flush()
-                    continue
-                # Native scheduler terminal state is authoritative. Missing
-                # accounting is reported as evidence, never as a running state
-                # or a retry/refusal gate inherited from the NGS workflow.
-                resource_evidence = pending_receipt
-                from services.ngs_molbio_n5 import release_attempt_admissions
-                await release_attempt_admissions(session, [attempt.resource_id],
-                    reason=f"native-core-terminal:{status}")
             receipt = {
                 "schema": "bms.experiment.terminal-receipt.v1",
                 "job_id": attempt.scheduler_job_id,
@@ -3541,26 +3421,9 @@ async def reconcile_run_group(
             continue
         expected_generation = int(run.generation)
         attempt.state = projected_state
-        from services.ngs_molbio_n5 import (
-            append_attempt_log_chunk,
-            persist_attempt_validation,
-        )
-
-        log_payload = {
-            "state": projected_state,
-            "scheduler_job_id": attempt.scheduler_job_id,
-            "terminal_receipt_sha256": attempt.terminal_receipt_sha256,
-            "runtime_identity_sha256": sha256_text(attempt.runtime_identity_json) if attempt.runtime_identity_json else None,
-            "event_type": event_type,
-        }
-        await append_attempt_log_chunk(
-            session,
-            attempt_id=attempt.resource_id,
-            stream_name="status",
-            content=canonical_json(log_payload or {"state": projected_state}),
-            close=projected_state in {"completed", "failed", "cancelled"},
-        )
         if projected_state in {"completed", "failed", "cancelled"}:
+            from services.ngs_molbio_n5 import persist_attempt_validation
+
             if receipt is not None:
                 preparation = await session.get(
                     ExperimentWorkflowPreparation,
@@ -3618,14 +3481,6 @@ async def reconcile_run_group(
     if changed:
         group.generation += 1
         group.updated_at = now()
-        add_audit_event(
-            session,
-            workspace_id=workspace_id,
-            resource_id=run_group_id,
-            event_type="run_group_reconciled",
-            generation=group.generation,
-            payload={"state": group.state},
-        )
         await session.flush()
     return group
 
@@ -3671,40 +3526,6 @@ async def _preparation_plan_scope(
     return str(domain.aggregate_id), str(global_experiment.aggregate_id), revision, plan
 
 
-def _bounded_canonical_authority(value: dict[str, Any], *, label: str) -> str:
-    encoded = canonical_json(value)
-    if len(encoded.encode("utf-8")) > MAX_REPLAY_AUTHORITY_BYTES:
-        raise ValidationFailure(f"{label} exceeds the bounded durable authority limit")
-    return encoded
-
-
-def _decode_canonical_claim_response(
-    claim: ExperimentIdempotencyClaim,
-    *,
-    schema: str,
-    label: str,
-) -> dict[str, Any]:
-    if (
-        not isinstance(claim.response_sha256, str)
-        or re.fullmatch(r"[0-9a-f]{64}", claim.response_sha256) is None
-        or sha256_text(claim.response_json) != claim.response_sha256
-    ):
-        raise DispatchFailure(f"{label} idempotency claim response digest is unavailable or invalid")
-    if len(claim.response_json.encode("utf-8")) > MAX_REPLAY_AUTHORITY_BYTES:
-        raise DispatchFailure(f"{label} idempotency authority exceeds its bounded limit")
-    try:
-        response = json.loads(claim.response_json)
-    except (TypeError, json.JSONDecodeError) as exc:
-        raise DispatchFailure(f"{label} idempotency claim response is malformed") from exc
-    if (
-        not isinstance(response, dict)
-        or response.get("schema") != schema
-        or canonical_json(response) != claim.response_json
-    ):
-        raise DispatchFailure(f"{label} idempotency claim response is not canonical {schema} authority")
-    return response
-
-
 async def _preparation_plan_launch_authority(
     session: AsyncSession,
     preparation: ExperimentWorkflowPreparation,
@@ -3743,218 +3564,6 @@ async def _preparation_plan_launch_authority(
         revision,
         plan,
     )
-
-
-def _attempt_identity_authority(attempt: ExperimentRunAttempt) -> dict[str, Any]:
-    return {
-        "attempt_id": str(attempt.resource_id),
-        "workflow_run_id": str(attempt.workflow_run_id),
-        "preparation_id": str(attempt.preparation_id),
-        "attempt_number": int(attempt.attempt_number),
-        "scheduler_job_id": str(attempt.scheduler_job_id),
-        "created_at": str(attempt.created_at),
-    }
-
-
-def _attempt_authority(attempt: ExperimentRunAttempt) -> dict[str, Any]:
-    return {
-        "attempt_id": str(attempt.resource_id),
-        "workflow_run_id": str(attempt.workflow_run_id),
-        "preparation_id": str(attempt.preparation_id),
-        "attempt_number": int(attempt.attempt_number),
-        "scheduler_job_id": str(attempt.scheduler_job_id),
-        "state": str(attempt.state),
-        "external_binding_receipt_json": attempt.external_binding_receipt_json,
-        "runtime_identity_json": attempt.runtime_identity_json,
-        "terminal_receipt_json": attempt.terminal_receipt_json,
-        "terminal_receipt_sha256": attempt.terminal_receipt_sha256,
-        "created_at": str(attempt.created_at),
-    }
-
-
-def _preparation_identity_authority(
-    preparation: ExperimentWorkflowPreparation,
-) -> dict[str, Any]:
-    return {
-        "preparation_id": str(preparation.resource_id),
-        "workflow_revision_id": str(preparation.workflow_revision_id),
-        "normalized_request_sha256": str(preparation.normalized_request_sha256),
-        "validation_resource_id": str(preparation.validation_resource_id),
-        "validation_receipt_sha256": sha256_text(preparation.validation_receipt_json),
-    }
-
-
-async def _attempt_preparation_plan_authority(
-    session: AsyncSession,
-    attempt: ExperimentRunAttempt,
-    *,
-    workspace_id: str,
-    source_domain_id: str,
-    core_session: AsyncSession | None,
-) -> dict[str, Any]:
-    preparation = await session.get(
-        ExperimentWorkflowPreparation,
-        attempt.preparation_id,
-    )
-    if preparation is None:
-        raise ValidationFailure("attempt preparation authority is unavailable")
-    await validate_preparation_authority(
-        session,
-        preparation,
-        core_session=core_session,
-    )
-    plan_authority, _revision, _plan = await _preparation_plan_launch_authority(
-        session,
-        preparation,
-        workspace_id=workspace_id,
-    )
-    if plan_authority["domain_id"] != source_domain_id:
-        raise ValidationFailure("attempt effective Plan belongs to another Domain")
-    return {
-        "attempt_id": str(attempt.resource_id),
-        "preparation_authority": _preparation_identity_authority(preparation),
-        "plan_authority": plan_authority,
-    }
-
-
-def _lineage_authority(edge: ExperimentLineageEdge) -> dict[str, Any]:
-    return {
-        "id": str(edge.id),
-        "workspace_id": str(edge.workspace_id),
-        "source_resource_id": str(edge.source_resource_id),
-        "target_resource_id": str(edge.target_resource_id),
-        "edge_mode": str(edge.edge_mode),
-        "edge_key": str(edge.edge_key),
-        "metadata_json": str(edge.metadata_json),
-        "created_at": str(edge.created_at),
-    }
-
-
-def _launch_context_authority(context: ExperimentLaunchContext) -> dict[str, Any]:
-    return {
-        "launch_context_id": str(context.launch_context_id),
-        "project_id": str(context.project_id),
-        "global_experiment_id": str(context.global_experiment_id),
-        "domain_experiment_id": str(context.domain_experiment_id),
-        "workflow_id": str(context.workflow_id),
-        "workflow_revision_id": str(context.workflow_revision_id),
-        "preparation_id": str(context.preparation_id),
-        "run_attempt_id": str(context.run_attempt_id),
-        "contract_version": str(context.contract_version),
-        "normalized_request_sha256": str(context.normalized_request_sha256),
-        "validation_receipt_id": str(context.validation_receipt_id),
-        "validation_receipt_sha256": str(context.validation_receipt_sha256),
-        "source_receipt_id": str(context.source_receipt_id),
-    }
-
-
-async def _cancellation_disposition(
-    session: AsyncSession,
-    *,
-    group: ExperimentRunGroup,
-    runs: list[ExperimentWorkflowRun],
-    attempts: list[ExperimentRunAttempt],
-) -> dict[str, Any]:
-    cancel_scope = f"run-group-cancel:{sha256_text(group.resource_id)}"
-    claims = list(
-        (
-            await session.execute(
-                select(ExperimentIdempotencyClaim)
-                .where(ExperimentIdempotencyClaim.scope == cancel_scope)
-                .order_by(ExperimentIdempotencyClaim.created_at, ExperimentIdempotencyClaim.idempotency_key)
-            )
-        ).scalars().all()
-    )
-    audits = list(
-        (
-            await session.execute(
-                select(ExperimentAuditEvent)
-                .where(
-                    ExperimentAuditEvent.workspace_id == group.workspace_id,
-                    ExperimentAuditEvent.resource_id == group.resource_id,
-                    ExperimentAuditEvent.event_type == "run_group_cancelled",
-                )
-                .order_by(ExperimentAuditEvent.created_at, ExperimentAuditEvent.id)
-            )
-        ).scalars().all()
-    )
-    commands = list(
-        (
-            await session.execute(
-                select(ExperimentRunControlCommand)
-                .where(
-                    ExperimentRunControlCommand.run_group_id == group.resource_id,
-                    ExperimentRunControlCommand.command_type == "cancel",
-                )
-                .order_by(
-                    ExperimentRunControlCommand.created_at,
-                    ExperimentRunControlCommand.command_id,
-                )
-            )
-        ).scalars().all()
-    )
-    if len(claims) + len(audits) + len(commands) > MAX_REPLAY_AUTHORITY_ROWS:
-        raise ValidationFailure("cancellation disposition exceeds the bounded durable authority limit")
-    return {
-        "group_cancelled": group.state == "cancelled",
-        "cancelled_run_ids": sorted(run.resource_id for run in runs if run.state == "cancelled"),
-        "cancelled_attempt_ids": sorted(
-            attempt.resource_id for attempt in attempts if attempt.state == "cancelled"
-        ),
-        "commands": [
-            {
-                "command_id": command.command_id,
-                "request_scope": command.request_scope,
-                "idempotency_key": command.idempotency_key,
-                "request_sha256": command.request_sha256,
-                "target_snapshot_sha256": command.target_snapshot_sha256,
-                "status": command.status,
-                "acknowledgement_sha256": command.acknowledgement_sha256,
-                "conflict_sha256": command.conflict_sha256,
-                "created_at": str(command.created_at),
-                "applied_at": str(command.applied_at) if command.applied_at else None,
-            }
-            for command in commands
-        ],
-        "claims": [
-            {
-                "scope": claim.scope,
-                "idempotency_key": claim.idempotency_key,
-                "request_sha256": claim.request_sha256,
-                "result_resource_id": claim.result_resource_id,
-                "response_json": claim.response_json,
-                "created_at": str(claim.created_at),
-            }
-            for claim in claims
-        ],
-        "audit_events": [
-            {
-                "id": event.id,
-                "generation": int(event.generation),
-                "payload_json": event.payload_json,
-                "created_at": str(event.created_at),
-            }
-            for event in audits
-        ],
-    }
-
-
-def _require_no_cancellation(disposition: dict[str, Any]) -> None:
-    blocking_commands = [
-        command
-        for command in disposition.get("commands", [])
-        if isinstance(command, dict)
-        and command.get("status") in {"pending", "leased", "retryable", "applied", "conflicted"}
-    ]
-    if (
-        disposition.get("group_cancelled") is not False
-        or disposition.get("cancelled_run_ids") != []
-        or disposition.get("cancelled_attempt_ids") != []
-        or blocking_commands
-        or disposition.get("claims") != []
-        or disposition.get("audit_events") != []
-    ):
-        raise ValidationFailure("cancellation permanently closes retry authority")
 
 
 async def _retry_launch_context(
@@ -4057,1405 +3666,6 @@ async def _validate_bound_launch_context(
     return context
 
 
-async def retry_failed_run_group(
-    session: AsyncSession,
-    workspace_id: str,
-    run_group_id: str,
-    *,
-    idempotency_key: str,
-    replacement_preparation_ids: dict[str, str] | None = None,
-    replacement_launch_context_ids: dict[str, str] | None = None,
-    expected_generation: int | None = None,
-    core_session: AsyncSession | None = None,
-    source_domain_id: str | None = None,
-) -> ExperimentRunGroup:
-    """Create fresh attempts for failed runs with replay-stable v2 authority."""
-    replacement_preparation_ids = {} if replacement_preparation_ids is None else replacement_preparation_ids
-    replacement_launch_context_ids = (
-        {} if replacement_launch_context_ids is None else replacement_launch_context_ids
-    )
-    if (
-        isinstance(expected_generation, bool)
-        or not isinstance(expected_generation, int)
-        or expected_generation < 0
-    ):
-        raise ValidationFailure("retry requires an explicit expected run-group generation")
-    if not isinstance(source_domain_id, str) or not source_domain_id:
-        raise ValidationFailure("retry requires an explicit exact source Domain")
-    if (
-        not isinstance(replacement_preparation_ids, dict)
-        or any(
-            not isinstance(run_id, str)
-            or not run_id
-            or not isinstance(preparation_id, str)
-            or not preparation_id
-            for run_id, preparation_id in replacement_preparation_ids.items()
-        )
-    ):
-        raise ValidationFailure("retry replacement preparation mapping is malformed")
-    if (
-        not isinstance(replacement_launch_context_ids, dict)
-        or any(
-            not isinstance(run_id, str)
-            or not run_id
-            or not isinstance(context_id, str)
-            or not context_id
-            for run_id, context_id in replacement_launch_context_ids.items()
-        )
-        or len(set(replacement_launch_context_ids.values()))
-        != len(replacement_launch_context_ids)
-    ):
-        raise ValidationFailure("retry replacement launch context mapping is malformed")
-
-    caller_request = {
-        "schema": "bms.experiment.retry-request.v2",
-        "workspace_id": workspace_id,
-        "run_group_id": run_group_id,
-        "expected_generation": expected_generation,
-        "source_domain_id": source_domain_id,
-        "replacement_preparation_ids": dict(replacement_preparation_ids),
-        "replacement_launch_context_ids": dict(replacement_launch_context_ids),
-    }
-    request_sha256 = sha256_text(canonical_json(caller_request))
-    scope = f"run_group_retry:{workspace_id}:{run_group_id}"
-    existing_claim = await session.get(
-        ExperimentIdempotencyClaim, (scope, idempotency_key)
-    )
-    if existing_claim is not None:
-        response = _decode_canonical_claim_response(
-            existing_claim,
-            schema="bms.experiment.retry-response.v2",
-            label="retry",
-        )
-        if (
-            existing_claim.request_sha256 != request_sha256
-            or response.get("caller_request") != caller_request
-            or existing_claim.result_resource_id != run_group_id
-            or response.get("result_run_group_id") != run_group_id
-            or set(response)
-            != {
-                "schema",
-                "caller_request",
-                "result_run_group_id",
-                "source",
-                "replacements",
-            }
-        ):
-            raise IdempotencyConflict("retry idempotency key was used for different authority")
-        group = await session.get(ExperimentRunGroup, run_group_id)
-        source = response.get("source")
-        replacements = response.get("replacements")
-        if (
-            group is None
-            or group.workspace_id != workspace_id
-            or not isinstance(source, dict)
-            or not isinstance(replacements, list)
-            or source.get("run_group_id") != run_group_id
-            or source.get("workspace_id") != workspace_id
-            or source.get("domain_id") != source_domain_id
-            or source.get("request_sha256") != group.request_sha256
-            or source.get("state") != "failed"
-            or source.get("generation") != expected_generation
-            or set(source)
-            != {
-                "run_group_id",
-                "workspace_id",
-                "domain_id",
-                "state",
-                "generation",
-                "request_sha256",
-                "eligible_failed_runs",
-                "all_run_disposition",
-                "cancellation_disposition",
-            }
-        ):
-            raise DispatchFailure("retry replay source/result identity is unavailable")
-        runs = list(
-            (
-                await session.execute(
-                    select(ExperimentWorkflowRun)
-                    .where(ExperimentWorkflowRun.run_group_id == run_group_id)
-                    .order_by(ExperimentWorkflowRun.created_at, ExperimentWorkflowRun.resource_id)
-                )
-            ).scalars().all()
-        )
-        attempts = list(
-            (
-                await session.execute(
-                    select(ExperimentRunAttempt)
-                    .where(
-                        ExperimentRunAttempt.workflow_run_id.in_(
-                            [run.resource_id for run in runs]
-                        )
-                    )
-                    .order_by(
-                        ExperimentRunAttempt.workflow_run_id,
-                        ExperimentRunAttempt.attempt_number,
-                    )
-                )
-            ).scalars().all()
-        ) if runs else []
-        stored_all_runs = source.get("all_run_disposition")
-        replay_replacement_by_run = {
-            item.get("run_id"): item for item in replacements if isinstance(item, dict)
-        }
-        if len(replay_replacement_by_run) != len(replacements):
-            raise DispatchFailure("retry replacement authority is malformed")
-        if (
-            not isinstance(stored_all_runs, list)
-            or len(stored_all_runs) != len(runs)
-            or len(stored_all_runs) > MAX_REPLAY_AUTHORITY_ROWS
-            or len(runs) + len(attempts) > MAX_REPLAY_AUTHORITY_ROWS
-        ):
-            raise DispatchFailure("retry complete source disposition is malformed")
-        stored_all_by_run = {
-            item.get("run_id"): item for item in stored_all_runs if isinstance(item, dict)
-        }
-        if len(stored_all_by_run) != len(runs):
-            raise DispatchFailure("retry complete source disposition is incomplete")
-        for run in runs:
-            stored_run = stored_all_by_run.get(run.resource_id)
-            stored_attempts = stored_run.get("attempts") if isinstance(stored_run, dict) else None
-            stored_attempt_plans = (
-                stored_run.get("attempt_plan_authorities")
-                if isinstance(stored_run, dict)
-                else None
-            )
-            stored_generation = stored_run.get("generation") if isinstance(stored_run, dict) else None
-            if (
-                not isinstance(stored_run, dict)
-                or set(stored_run)
-                != {
-                    "run_id",
-                    "preparation_id",
-                    "plan_authority",
-                    "state",
-                    "generation",
-                    "attempts",
-                    "attempt_plan_authorities",
-                }
-                or stored_run.get("preparation_id") != run.preparation_id
-                or not isinstance(stored_attempts, list)
-                or not isinstance(stored_attempt_plans, list)
-                or len(stored_attempt_plans) != len(stored_attempts)
-                or not isinstance(stored_generation, int)
-            ):
-                raise DispatchFailure("retry source run disposition changed")
-            current_attempt_rows = [
-                attempt for attempt in attempts if attempt.workflow_run_id == run.resource_id
-            ]
-            current_attempts = [_attempt_authority(attempt) for attempt in current_attempt_rows]
-            current_attempt_plans = [
-                await _attempt_preparation_plan_authority(
-                    session,
-                    attempt,
-                    workspace_id=workspace_id,
-                    source_domain_id=source_domain_id,
-                    core_session=core_session,
-                )
-                for attempt in current_attempt_rows
-            ]
-            if run.resource_id in replacement_preparation_ids:
-                replacement = replay_replacement_by_run.get(run.resource_id)
-                disposition_matches = (
-                    isinstance(replacement, dict)
-                    and stored_run.get("state") == "failed"
-                    and run.state == "dispatch_pending"
-                    and int(run.generation) == stored_generation + 1
-                    and len(current_attempts) == len(stored_attempts) + 1
-                    and current_attempts[:-1] == stored_attempts
-                    and current_attempt_plans[:-1] == stored_attempt_plans
-                    and current_attempt_plans[-1]
-                    == replacement.get("resulting_attempt_plan_authority")
-                )
-            else:
-                disposition_matches = (
-                    stored_run.get("state") == run.state
-                    and stored_run.get("generation") == int(run.generation)
-                    and current_attempts == stored_attempts
-                    and current_attempt_plans == stored_attempt_plans
-                )
-            if not disposition_matches:
-                raise DispatchFailure("retry original attempt history changed")
-            source_preparation = await session.get(
-                ExperimentWorkflowPreparation, run.preparation_id
-            )
-            if source_preparation is None:
-                raise DispatchFailure("retry source preparation authority is unavailable")
-            await validate_preparation_authority(
-                session,
-                source_preparation,
-                core_session=core_session,
-            )
-            current_plan, _revision, _plan = await _preparation_plan_launch_authority(
-                session,
-                source_preparation,
-                workspace_id=workspace_id,
-            )
-            if (
-                current_plan != stored_run.get("plan_authority")
-                or current_plan["domain_id"] != source_domain_id
-            ):
-                raise DispatchFailure("retry immutable all-run Domain/Plan authority changed")
-        _require_no_cancellation(
-            await _cancellation_disposition(
-                session, group=group, runs=runs, attempts=attempts
-            )
-        )
-        if source.get("cancellation_disposition") != {
-            "group_cancelled": False,
-            "cancelled_run_ids": [],
-            "cancelled_attempt_ids": [],
-            "commands": [],
-            "claims": [],
-            "audit_events": [],
-        }:
-            raise DispatchFailure("retry stored cancellation disposition is malformed")
-        runs_by_id = {run.resource_id: run for run in runs}
-        stored_eligible = source.get("eligible_failed_runs")
-        if (
-            not isinstance(stored_eligible, list)
-            or len(stored_eligible) != len(replacements)
-            or len(stored_eligible) > MAX_REPLAY_AUTHORITY_ROWS
-        ):
-            raise DispatchFailure("retry stored failed-run authority is malformed")
-        stored_by_run = {
-            item.get("run_id"): item for item in stored_eligible if isinstance(item, dict)
-        }
-        replacement_by_run = {
-            item.get("run_id"): item for item in replacements if isinstance(item, dict)
-        }
-        if (
-            len(stored_by_run) != len(stored_eligible)
-            or len(replacement_by_run) != len(replacements)
-            or set(stored_by_run) != set(replacement_preparation_ids)
-            or set(replacement_by_run) != set(replacement_preparation_ids)
-        ):
-            raise DispatchFailure("retry stored run/replacement authority is incomplete")
-        for run_id in sorted(stored_by_run):
-            stored_run = stored_by_run[run_id]
-            replacement = replacement_by_run[run_id]
-            run = runs_by_id.get(run_id)
-            if run is None or run.preparation_id != stored_run.get("source_preparation_id"):
-                raise DispatchFailure("retry source run lineage no longer matches")
-            source_preparation = await session.get(
-                ExperimentWorkflowPreparation, stored_run["source_preparation_id"]
-            )
-            prior = stored_run.get("prior_failed_attempt")
-            prior_attempt = await session.get(
-                ExperimentRunAttempt,
-                prior.get("attempt_id") if isinstance(prior, dict) else "",
-            )
-            if (
-                source_preparation is None
-                or prior_attempt is None
-                or prior_attempt.workflow_run_id != run_id
-                or prior_attempt.state != "failed"
-                or _attempt_authority(prior_attempt) != prior
-            ):
-                raise DispatchFailure("retry prior failed attempt is no longer exact historical authority")
-            source_plan, _source_revision, _source_head = (
-                await _preparation_plan_launch_authority(
-                    session, source_preparation, workspace_id=workspace_id
-                )
-            )
-            prior_preparation = await session.get(
-                ExperimentWorkflowPreparation, prior_attempt.preparation_id
-            )
-            if prior_preparation is None:
-                raise DispatchFailure("retry prior preparation authority is unavailable")
-            prior_plan, _prior_revision, _prior_head = (
-                await _preparation_plan_launch_authority(
-                    session, prior_preparation, workspace_id=workspace_id
-                )
-            )
-            if (
-                source_plan != stored_run.get("source_plan_authority")
-                or prior_plan != stored_run.get("prior_plan_authority")
-                or source_plan["domain_id"] != source_domain_id
-                or prior_plan["domain_id"] != source_domain_id
-            ):
-                raise DispatchFailure("retry immutable source Domain/Plan lineage changed")
-            preparation = await session.get(
-                ExperimentWorkflowPreparation, replacement.get("preparation_id", "")
-            )
-            if (
-                preparation is None
-                or preparation.resource_id
-                != replacement_preparation_ids.get(run_id)
-            ):
-                raise DispatchFailure("retry replacement preparation identity changed")
-            await validate_preparation_authority(
-                session, preparation, core_session=core_session
-            )
-            plan_authority, _revision, _plan = await _preparation_plan_launch_authority(
-                session, preparation, workspace_id=workspace_id
-            )
-            if (
-                plan_authority != replacement.get("plan_authority")
-                or plan_authority["domain_id"] != source_domain_id
-            ):
-                raise DispatchFailure("retry replacement Plan authority changed")
-            supersession = replacement.get("supersession")
-            if preparation.resource_id == prior_attempt.preparation_id:
-                if supersession is not None:
-                    raise DispatchFailure("retry stored an impossible supersession proof")
-            else:
-                edges = list(
-                    (
-                        await session.execute(
-                            select(ExperimentLineageEdge).where(
-                                ExperimentLineageEdge.source_resource_id == preparation.resource_id,
-                                ExperimentLineageEdge.target_resource_id == prior_attempt.preparation_id,
-                                ExperimentLineageEdge.edge_mode == "supersedes",
-                            )
-                        )
-                    ).scalars().all()
-                )
-                if len(edges) != 1 or _lineage_authority(edges[0]) != supersession:
-                    raise DispatchFailure("retry replacement supersession proof changed")
-            resulting = replacement.get("resulting_attempt")
-            attempt = await session.get(
-                ExperimentRunAttempt,
-                resulting.get("attempt_id") if isinstance(resulting, dict) else "",
-            )
-            retry_edges = list(
-                (
-                    await session.execute(
-                        select(ExperimentLineageEdge).where(
-                            ExperimentLineageEdge.source_resource_id
-                            == (attempt.resource_id if attempt is not None else ""),
-                            ExperimentLineageEdge.target_resource_id == prior_attempt.resource_id,
-                            ExperimentLineageEdge.edge_mode == "retried_from",
-                            ExperimentLineageEdge.edge_key == "immediate-prior-attempt",
-                        )
-                    )
-                ).scalars().all()
-            )
-            if (
-                attempt is None
-                or _attempt_identity_authority(attempt) != resulting
-                or len(retry_edges) != 1
-                or _lineage_authority(retry_edges[0]) != replacement.get("retry_lineage")
-            ):
-                raise DispatchFailure("retry resulting attempt/lineage authority changed")
-            resulting_attempt_plan_authority = await _attempt_preparation_plan_authority(
-                session,
-                attempt,
-                workspace_id=workspace_id,
-                source_domain_id=source_domain_id,
-                core_session=core_session,
-            )
-            if (
-                resulting_attempt_plan_authority
-                != replacement.get("resulting_attempt_plan_authority")
-            ):
-                raise DispatchFailure("retry resulting attempt Plan authority changed")
-            context_id = replacement.get("launch_context_id")
-            if plan_authority["launch_mode"] == TYPED_HANDOFF_LAUNCH_MODE:
-                if (
-                    context_id != replacement_launch_context_ids.get(run_id)
-                    or replacement.get("launch_context") is None
-                ):
-                    raise DispatchFailure("retry typed handoff context authority is incomplete")
-                context = await _validate_bound_launch_context(
-                    session,
-                    launch_context_id=context_id,
-                    preparation=preparation,
-                    workspace_id=workspace_id,
-                    authority=plan_authority,
-                    attempt=attempt,
-                )
-                if _launch_context_authority(context) != replacement["launch_context"]:
-                    raise DispatchFailure("retry launch context binding authority changed")
-            else:
-                if context_id is not None or replacement.get("launch_context") is not None:
-                    raise DispatchFailure("managed retry carries prohibited launch context authority")
-                outbox = await session.scalar(
-                    select(ExperimentDispatchOutbox).where(
-                        ExperimentDispatchOutbox.run_attempt_id == attempt.resource_id,
-                        ExperimentDispatchOutbox.event_type == "materialize_scheduler_job",
-                    )
-                )
-                if outbox is None:
-                    raise DispatchFailure("managed retry has no exact dispatch outbox authority")
-        return group
-
-    group = await session.get(ExperimentRunGroup, run_group_id)
-    if group is None or group.workspace_id != workspace_id:
-        raise NotFound("run group not found")
-    if group.state == "cancelled":
-        raise ValidationFailure("cancelled run groups are permanently ineligible for retry")
-    if group.state != "failed":
-        raise ValidationFailure("only reconciled failed run groups are eligible for retry")
-    if group.generation != expected_generation:
-        raise RevisionConflict("run group generation changed")
-    runs = list(
-        (
-            await session.execute(
-                select(ExperimentWorkflowRun)
-                .where(ExperimentWorkflowRun.run_group_id == run_group_id)
-                .order_by(ExperimentWorkflowRun.created_at, ExperimentWorkflowRun.resource_id)
-            )
-        ).scalars().all()
-    )
-    if not runs or len(runs) > MAX_REPLAY_AUTHORITY_ROWS:
-        raise ValidationFailure("run group has no bounded immutable run authority")
-    attempts_by_run: dict[str, list[ExperimentRunAttempt]] = {}
-    all_attempts: list[ExperimentRunAttempt] = []
-    for run in runs:
-        run_attempts = list(
-            (
-                await session.execute(
-                    select(ExperimentRunAttempt)
-                    .where(ExperimentRunAttempt.workflow_run_id == run.resource_id)
-                    .order_by(ExperimentRunAttempt.attempt_number)
-                )
-            ).scalars().all()
-        )
-        attempts_by_run[run.resource_id] = run_attempts
-        all_attempts.extend(run_attempts)
-    if len(runs) + len(all_attempts) > MAX_REPLAY_AUTHORITY_ROWS:
-        raise ValidationFailure("retry source history exceeds the bounded durable authority limit")
-    cancellation = await _cancellation_disposition(
-        session, group=group, runs=runs, attempts=all_attempts
-    )
-    _require_no_cancellation(cancellation)
-
-    eligible: list[dict[str, Any]] = []
-    source_domains: set[str] = set()
-    source_plans_by_run: dict[str, dict[str, Any]] = {}
-    attempt_plans_by_run: dict[str, list[dict[str, Any]]] = {}
-    latest_by_run: dict[str, ExperimentRunAttempt] = {}
-    for run in runs:
-        source_preparation = await session.get(
-            ExperimentWorkflowPreparation, run.preparation_id
-        )
-        if source_preparation is None:
-            raise ValidationFailure("run group source preparation authority is unavailable")
-        await validate_preparation_authority(
-            session,
-            source_preparation,
-            core_session=core_session,
-        )
-        source_plan, _source_revision, _source_head = (
-            await _preparation_plan_launch_authority(
-                session, source_preparation, workspace_id=workspace_id
-            )
-        )
-        source_domains.add(source_plan["domain_id"])
-        source_plans_by_run[run.resource_id] = source_plan
-        run_attempts = attempts_by_run[run.resource_id]
-        attempt_plan_authorities: list[dict[str, Any]] = []
-        for attempt in run_attempts:
-            attempt_authority = await _attempt_preparation_plan_authority(
-                session,
-                attempt,
-                workspace_id=workspace_id,
-                source_domain_id=source_domain_id,
-                core_session=core_session,
-            )
-            source_domains.add(attempt_authority["plan_authority"]["domain_id"])
-            attempt_plan_authorities.append(attempt_authority)
-        attempt_plans_by_run[run.resource_id] = attempt_plan_authorities
-        if run.state == "failed":
-            if not run_attempts or run_attempts[-1].state != "failed":
-                raise ValidationFailure("failed run has no exact latest failed attempt authority")
-            prior = run_attempts[-1]
-            prior_plan = attempt_plan_authorities[-1]["plan_authority"]
-            latest_by_run[run.resource_id] = prior
-            eligible.append(
-                {
-                    "run_id": run.resource_id,
-                    "source_preparation_id": source_preparation.resource_id,
-                    "source_plan_authority": source_plan,
-                    "prior_plan_authority": prior_plan,
-                    "prior_failed_attempt": _attempt_authority(prior),
-                }
-            )
-    if source_domains != {source_domain_id}:
-        raise NotFound("run group not found in the exact source Domain")
-    failed_run_ids = [item["run_id"] for item in eligible]
-    if not failed_run_ids:
-        raise ValidationFailure("run group has no reconciled failed runs eligible for retry")
-    if set(replacement_preparation_ids) != set(failed_run_ids):
-        raise ValidationFailure("retry replacements must identify every and only eligible failed run")
-
-    preparations_by_run: dict[str, ExperimentWorkflowPreparation] = {}
-    plans_by_run: dict[str, dict[str, Any]] = {}
-    contexts_by_run: dict[str, ExperimentLaunchContext] = {}
-    supersession_by_run: dict[str, dict[str, Any] | None] = {}
-    required_context_runs: set[str] = set()
-    for run_id in failed_run_ids:
-        previous = latest_by_run[run_id]
-        preparation = await session.get(
-            ExperimentWorkflowPreparation, replacement_preparation_ids[run_id]
-        )
-        if (
-            preparation is None
-            or preparation.workspace_id != workspace_id
-            or preparation.validation_status != "valid"
-        ):
-            raise ValidationFailure("failed run has no valid replacement preparation in this workspace")
-        await validate_preparation_authority(
-            session, preparation, core_session=core_session
-        )
-        plan_authority, revision, plan = await _preparation_plan_launch_authority(
-            session, preparation, workspace_id=workspace_id
-        )
-        if plan_authority["domain_id"] != source_domain_id:
-            raise ValidationFailure("replacement preparation belongs to another Domain")
-        supersession: dict[str, Any] | None = None
-        if preparation.resource_id != previous.preparation_id:
-            successors = list(
-                (
-                    await session.execute(
-                        select(ExperimentLineageEdge).where(
-                            ExperimentLineageEdge.source_resource_id == preparation.resource_id,
-                            ExperimentLineageEdge.target_resource_id == previous.preparation_id,
-                            ExperimentLineageEdge.edge_mode == "supersedes",
-                        )
-                    )
-                ).scalars().all()
-            )
-            if len(successors) != 1:
-                raise ValidationFailure("replacement_preparation_required")
-            supersession = _lineage_authority(successors[0])
-        if plan_authority["launch_mode"] == TYPED_HANDOFF_LAUNCH_MODE:
-            required_context_runs.add(run_id)
-            context_id = replacement_launch_context_ids.get(run_id)
-            if context_id is None:
-                raise ValidationFailure("typed handoff retry requires an exact v2 launch context")
-            contexts_by_run[run_id] = await _retry_launch_context(
-                session,
-                launch_context_id=context_id,
-                preparation=preparation,
-                workspace_id=workspace_id,
-                domain_id=source_domain_id,
-                global_experiment_id=plan_authority["global_experiment_id"],
-                revision=revision,
-                plan=plan,
-            )
-        preparations_by_run[run_id] = preparation
-        plans_by_run[run_id] = plan_authority
-        supersession_by_run[run_id] = supersession
-    if set(replacement_launch_context_ids) != required_context_runs:
-        raise ValidationFailure("retry contexts must identify every and only typed handoff run")
-
-    source_snapshot = {
-        "run_group_id": group.resource_id,
-        "workspace_id": workspace_id,
-        "domain_id": source_domain_id,
-        "state": group.state,
-        "generation": int(group.generation),
-        "request_sha256": group.request_sha256,
-        "eligible_failed_runs": eligible,
-        "all_run_disposition": [
-            {
-                "run_id": run.resource_id,
-                "preparation_id": run.preparation_id,
-                "plan_authority": source_plans_by_run[run.resource_id],
-                "state": run.state,
-                "generation": int(run.generation),
-                "attempts": [
-                    _attempt_authority(attempt)
-                    for attempt in attempts_by_run[run.resource_id]
-                ],
-                "attempt_plan_authorities": attempt_plans_by_run[run.resource_id],
-            }
-            for run in runs
-        ],
-        "cancellation_disposition": cancellation,
-    }
-    replacements: list[dict[str, Any]] = []
-    for run_id in failed_run_ids:
-        run = next(item for item in runs if item.resource_id == run_id)
-        previous = latest_by_run[run_id]
-        preparation = preparations_by_run[run_id]
-        plan_authority = plans_by_run[run_id]
-        attempt_resource = await _resource(
-            session,
-            kind="run_attempt",
-            workspace_id=workspace_id,
-            lifecycle_owner_id=run.resource_id,
-        )
-        scheduler_payload = json.loads(preparation.scheduler_payload_json)
-        attempt = ExperimentRunAttempt(
-            resource_id=attempt_resource.id,
-            workspace_id=workspace_id,
-            workflow_run_id=run.resource_id,
-            preparation_id=preparation.resource_id,
-            attempt_number=previous.attempt_number + 1,
-            scheduler_job_id=scheduler_job_identity(attempt_resource.id, scheduler_payload),
-            state="pending",
-            created_at=now(),
-        )
-        session.add(attempt)
-        await session.flush()
-        retry_edge = ExperimentLineageEdge(
-            id=new_id("retry-lineage"),
-            workspace_id=workspace_id,
-            source_resource_id=attempt.resource_id,
-            target_resource_id=previous.resource_id,
-            edge_mode="retried_from",
-            edge_key="immediate-prior-attempt",
-            metadata_json=canonical_json(
-                {
-                    "run_group_id": run_group_id,
-                    "previous_attempt_number": previous.attempt_number,
-                    "attempt_number": attempt.attempt_number,
-                }
-            ),
-            created_at=now(),
-        )
-        session.add(retry_edge)
-        context = contexts_by_run.get(run_id)
-        if plan_authority["launch_mode"] == TYPED_HANDOFF_LAUNCH_MODE:
-            if context is None:
-                raise ValidationFailure("typed handoff retry lost its launch context authority")
-            context.run_attempt_id = attempt.resource_id
-            context.state = "reserved"
-            await session.flush()
-        elif plan_authority["launch_mode"] in MANAGED_DISPATCH_LAUNCH_MODES:
-            outbox_payload = {
-                "schema": "bms.experiment.dispatch.v1",
-                "run_group_id": run_group_id,
-                "workflow_run_id": run.resource_id,
-                "attempt_id": attempt.resource_id,
-                "scheduler_job_id": attempt.scheduler_job_id,
-                "workflow_revision_id": preparation.workflow_revision_id,
-                "scheduler": scheduler_payload,
-            }
-            outbox_json = canonical_json(outbox_payload)
-            session.add(
-                ExperimentDispatchOutbox(
-                    id=new_id("dispatch"),
-                    workspace_id=workspace_id,
-                    run_attempt_id=attempt.resource_id,
-                    event_type="materialize_scheduler_job",
-                    payload_json=outbox_json,
-                    payload_sha256=sha256_text(outbox_json),
-                    status="pending",
-                    dispatch_attempts=0,
-                    created_at=now(),
-                    updated_at=now(),
-                )
-            )
-        else:
-            raise ValidationFailure("pinned Plan capability has an unknown launch mode")
-        run_expected_generation = int(run.generation)
-        run.state = "dispatch_pending"
-        run.generation = run_expected_generation + 1
-        sequence = int(
-            (
-                await session.execute(
-                    select(func.max(ExperimentRunEvent.sequence_number)).where(
-                        ExperimentRunEvent.workflow_run_id == run.resource_id
-                    )
-                )
-            ).scalar_one()
-            or 0
-        ) + 1
-        session.add(
-            ExperimentRunEvent(
-                workspace_id=workspace_id,
-                workflow_run_id=run.resource_id,
-                sequence_number=sequence,
-                expected_generation=run_expected_generation,
-                resulting_generation=run.generation,
-                idempotency_key=f"retry:{run_group_id}:{attempt.resource_id}",
-                event_type="run_attempt_retry_created",
-                payload_json=canonical_json(
-                    {
-                        "previous_attempt_id": previous.resource_id,
-                        "attempt_id": attempt.resource_id,
-                        "previous_preparation_id": previous.preparation_id,
-                        "replacement_preparation_id": preparation.resource_id,
-                    }
-                ),
-                created_at=now(),
-            )
-        )
-        await session.flush()
-        resulting_attempt_plan_authority = await _attempt_preparation_plan_authority(
-            session,
-            attempt,
-            workspace_id=workspace_id,
-            source_domain_id=source_domain_id,
-            core_session=core_session,
-        )
-        replacements.append(
-            {
-                "run_id": run_id,
-                "preparation_id": preparation.resource_id,
-                "plan_authority": plan_authority,
-                "supersession": supersession_by_run[run_id],
-                "launch_context_id": (
-                    context.launch_context_id if context is not None else None
-                ),
-                "launch_context": (
-                    _launch_context_authority(context) if context is not None else None
-                ),
-                "resulting_attempt": _attempt_identity_authority(attempt),
-                "resulting_attempt_plan_authority": resulting_attempt_plan_authority,
-                "retry_lineage": _lineage_authority(retry_edge),
-            }
-        )
-    await session.flush()
-    group.state = await derive_run_group_state(session, group.resource_id)
-    group.generation += 1
-    group.updated_at = now()
-    response = {
-        "schema": "bms.experiment.retry-response.v2",
-        "caller_request": caller_request,
-        "result_run_group_id": run_group_id,
-        "source": source_snapshot,
-        "replacements": replacements,
-    }
-    response_json = _bounded_canonical_authority(response, label="retry response")
-    session.add(
-        ExperimentIdempotencyClaim(
-            scope=scope,
-            idempotency_key=idempotency_key,
-            request_sha256=request_sha256,
-            result_resource_id=run_group_id,
-            response_json=response_json,
-            response_sha256=sha256_text(response_json),
-            created_at=now(),
-        )
-    )
-    add_audit_event(
-        session,
-        workspace_id=workspace_id,
-        resource_id=run_group_id,
-        event_type="run_group_retry_created",
-        generation=group.generation,
-        payload={"failed_run_ids": failed_run_ids, "idempotency_key": idempotency_key},
-    )
-    await session.flush()
-    return group
-
-async def resubmit_run_group(
-    session: AsyncSession,
-    workspace_id: str,
-    run_group_id: str,
-    *,
-    idempotency_key: str,
-    preparation_ids: list[str] | None = None,
-    launch_context_ids: dict[str, str] | None = None,
-    expected_generation: int | None = None,
-    core_session: AsyncSession | None = None,
-    source_domain_id: str | None = None,
-) -> ExperimentRunGroup:
-    """Create one lineage-linked run group with replay-stable source authority."""
-    if (
-        not isinstance(preparation_ids, list)
-        or not preparation_ids
-        or any(not isinstance(value, str) or not value for value in preparation_ids)
-        or len(set(preparation_ids)) != len(preparation_ids)
-    ):
-        raise ValidationFailure("resubmit requires explicit nonempty unique preparation IDs")
-    if (
-        isinstance(expected_generation, bool)
-        or not isinstance(expected_generation, int)
-        or expected_generation < 0
-    ):
-        raise ValidationFailure("resubmit requires an explicit expected run-group generation")
-    if not isinstance(source_domain_id, str) or not source_domain_id:
-        raise ValidationFailure("resubmit requires an explicit exact source Domain")
-    launch_context_ids = {} if launch_context_ids is None else launch_context_ids
-    if (
-        not isinstance(launch_context_ids, dict)
-        or any(
-            not isinstance(preparation_id, str)
-            or not preparation_id
-            or not isinstance(context_id, str)
-            or not context_id
-            for preparation_id, context_id in launch_context_ids.items()
-        )
-        or len(set(launch_context_ids.values())) != len(launch_context_ids)
-    ):
-        raise ValidationFailure("resubmit launch context mapping is malformed")
-    replacement_ids = list(preparation_ids)
-    launch_context_ids = dict(launch_context_ids)
-    caller_request = {
-        "schema": "bms.experiment.resubmit-request.v2",
-        "workspace_id": workspace_id,
-        "source_run_group_id": run_group_id,
-        "preparation_ids": replacement_ids,
-        "launch_context_ids": launch_context_ids,
-        "expected_generation": expected_generation,
-        "source_domain_id": source_domain_id,
-    }
-    request_sha256 = sha256_text(canonical_json(caller_request))
-    scope = f"run_group_resubmit:{workspace_id}:{run_group_id}"
-    existing_claim = await session.get(
-        ExperimentIdempotencyClaim, (scope, idempotency_key)
-    )
-    if existing_claim is not None:
-        response = _decode_canonical_claim_response(
-            existing_claim,
-            schema="bms.experiment.resubmit-response.v2",
-            label="resubmit",
-        )
-        if (
-            existing_claim.request_sha256 != request_sha256
-            or response.get("caller_request") != caller_request
-            or not isinstance(response.get("source"), dict)
-            or response["source"].get("run_group_id") != run_group_id
-            or existing_claim.result_resource_id != response.get("result_run_group_id")
-            or set(response)
-            != {
-                "schema",
-                "caller_request",
-                "source",
-                "replacements",
-                "result_run_group_id",
-                "result_request_sha256",
-                "lineage",
-            }
-        ):
-            raise IdempotencyConflict("resubmit idempotency key was used for different authority")
-        source_group = await session.get(ExperimentRunGroup, run_group_id)
-        result_group = await session.get(
-            ExperimentRunGroup, existing_claim.result_resource_id
-        )
-        source_snapshot = response.get("source")
-        replacements = response.get("replacements")
-        if (
-            source_group is None
-            or source_group.workspace_id != workspace_id
-            or result_group is None
-            or result_group.workspace_id != workspace_id
-            or result_group.resource_id == source_group.resource_id
-            or result_group.request_sha256 != response.get("result_request_sha256")
-            or not isinstance(source_snapshot, dict)
-            or not isinstance(replacements, list)
-            or source_snapshot.get("workspace_id") != workspace_id
-            or source_snapshot.get("domain_id") != source_domain_id
-            or source_snapshot.get("request_sha256") != source_group.request_sha256
-            or source_snapshot.get("state") not in {"completed", "failed", "cancelled"}
-            or source_snapshot.get("generation") != expected_generation
-            or set(source_snapshot)
-            != {
-                "run_group_id",
-                "workspace_id",
-                "domain_id",
-                "state",
-                "generation",
-                "request_sha256",
-                "runs",
-                "cancellation_disposition",
-            }
-        ):
-            raise DispatchFailure("resubmit replay source/result identity is unavailable")
-        source_runs = list(
-            (
-                await session.execute(
-                    select(ExperimentWorkflowRun)
-                    .where(ExperimentWorkflowRun.run_group_id == run_group_id)
-                    .order_by(ExperimentWorkflowRun.created_at, ExperimentWorkflowRun.resource_id)
-                )
-            ).scalars().all()
-        )
-        source_runs_by_id = {run.resource_id: run for run in source_runs}
-        stored_runs = source_snapshot.get("runs")
-        if (
-            not isinstance(stored_runs, list)
-            or len(stored_runs) != len(source_runs)
-            or len(stored_runs) > MAX_REPLAY_AUTHORITY_ROWS
-        ):
-            raise DispatchFailure("resubmit stored source history is malformed")
-        stored_run_ids = [
-            item.get("run_id") for item in stored_runs if isinstance(item, dict)
-        ]
-        if (
-            len(stored_run_ids) != len(stored_runs)
-            or len(set(stored_run_ids)) != len(stored_run_ids)
-            or set(stored_run_ids) != set(source_runs_by_id)
-        ):
-            raise DispatchFailure("resubmit stored source run inventory is incomplete")
-        current_attempts: list[ExperimentRunAttempt] = []
-        for stored_run in stored_runs:
-            if (
-                not isinstance(stored_run, dict)
-                or set(stored_run)
-                != {
-                    "run_id",
-                    "preparation_id",
-                    "plan_authority",
-                    "state",
-                    "generation",
-                    "attempts",
-                    "attempt_plan_authorities",
-                }
-                or not isinstance(stored_run.get("attempts"), list)
-                or not isinstance(stored_run.get("attempt_plan_authorities"), list)
-                or len(stored_run["attempt_plan_authorities"])
-                != len(stored_run["attempts"])
-            ):
-                raise DispatchFailure("resubmit stored source run is malformed")
-            run = source_runs_by_id.get(stored_run.get("run_id"))
-            if run is None or run.preparation_id != stored_run.get("preparation_id"):
-                raise DispatchFailure("resubmit source run lineage changed")
-            preparation = await session.get(
-                ExperimentWorkflowPreparation, run.preparation_id
-            )
-            if preparation is None:
-                raise DispatchFailure("resubmit source preparation authority is unavailable")
-            await validate_preparation_authority(
-                session,
-                preparation,
-                core_session=core_session,
-            )
-            plan_authority, _revision, _plan = await _preparation_plan_launch_authority(
-                session, preparation, workspace_id=workspace_id
-            )
-            if (
-                plan_authority != stored_run.get("plan_authority")
-                or plan_authority["domain_id"] != source_domain_id
-            ):
-                raise DispatchFailure("resubmit immutable source Domain/Plan lineage changed")
-            attempts = list(
-                (
-                    await session.execute(
-                        select(ExperimentRunAttempt)
-                        .where(ExperimentRunAttempt.workflow_run_id == run.resource_id)
-                        .order_by(ExperimentRunAttempt.attempt_number)
-                    )
-                ).scalars().all()
-            )
-            current_attempts.extend(attempts)
-            attempts_by_id = {attempt.resource_id: attempt for attempt in attempts}
-            current_attempt_plans = {
-                attempt.resource_id: await _attempt_preparation_plan_authority(
-                    session,
-                    attempt,
-                    workspace_id=workspace_id,
-                    source_domain_id=source_domain_id,
-                    core_session=core_session,
-                )
-                for attempt in attempts
-            }
-            stored_attempt_plans = {
-                item.get("attempt_id"): item
-                for item in stored_run["attempt_plan_authorities"]
-                if isinstance(item, dict)
-            }
-            if len(stored_attempt_plans) != len(stored_run["attempt_plan_authorities"]):
-                raise DispatchFailure("resubmit stored attempt Plan authority is malformed")
-            for stored_attempt in stored_run["attempts"]:
-                current_attempt = attempts_by_id.get(
-                    stored_attempt.get("attempt_id")
-                    if isinstance(stored_attempt, dict)
-                    else ""
-                )
-                stored_attempt_plan = stored_attempt_plans.get(
-                    current_attempt.resource_id if current_attempt is not None else ""
-                )
-                if (
-                    current_attempt is None
-                    or _attempt_authority(current_attempt) != stored_attempt
-                    or current_attempt_plans[current_attempt.resource_id]
-                    != stored_attempt_plan
-                ):
-                    raise DispatchFailure("resubmit source attempt history changed")
-        if len(source_runs) + len(current_attempts) > MAX_REPLAY_AUTHORITY_ROWS:
-            raise DispatchFailure("resubmit current source history exceeds its bounded limit")
-        current_cancellation = await _cancellation_disposition(
-            session,
-            group=source_group,
-            runs=source_runs,
-            attempts=current_attempts,
-        )
-        stored_cancellation = source_snapshot.get("cancellation_disposition")
-        if (
-            not isinstance(stored_cancellation, dict)
-            or set(stored_cancellation)
-            != {
-                "group_cancelled",
-                "cancelled_run_ids",
-                "cancelled_attempt_ids",
-                "commands",
-                "claims",
-                "audit_events",
-            }
-            or not isinstance(stored_cancellation.get("group_cancelled"), bool)
-            or any(
-                not isinstance(stored_cancellation.get(field), list)
-                for field in (
-                    "cancelled_run_ids",
-                    "cancelled_attempt_ids",
-                    "commands",
-                    "claims",
-                    "audit_events",
-                )
-            )
-        ):
-            raise DispatchFailure("resubmit stored cancellation disposition is malformed")
-        if (
-            not set(stored_cancellation.get("cancelled_run_ids", []))
-            <= set(current_cancellation["cancelled_run_ids"])
-            or not set(stored_cancellation.get("cancelled_attempt_ids", []))
-            <= set(current_cancellation["cancelled_attempt_ids"])
-            or any(
-                item not in current_cancellation["commands"]
-                for item in stored_cancellation.get("commands", [])
-            )
-            or any(item not in current_cancellation["claims"] for item in stored_cancellation.get("claims", []))
-            or any(item not in current_cancellation["audit_events"] for item in stored_cancellation.get("audit_events", []))
-            or (
-                stored_cancellation.get("group_cancelled") is True
-                and current_cancellation.get("group_cancelled") is not True
-                and not current_cancellation.get("audit_events")
-            )
-        ):
-            raise DispatchFailure("resubmit source cancellation proof changed")
-        result_runs = list(
-            (
-                await session.execute(
-                    select(ExperimentWorkflowRun)
-                    .where(ExperimentWorkflowRun.run_group_id == result_group.resource_id)
-                )
-            ).scalars().all()
-        )
-        result_runs_by_preparation = {run.preparation_id: run for run in result_runs}
-        if (
-            len(replacements) != len(replacement_ids)
-            or [item.get("preparation_id") for item in replacements if isinstance(item, dict)]
-            != replacement_ids
-            or len(result_runs_by_preparation) != len(replacement_ids)
-        ):
-            raise DispatchFailure("resubmit replacement/result authority is incomplete")
-        for stored in replacements:
-            preparation_id = stored["preparation_id"]
-            preparation = await session.get(
-                ExperimentWorkflowPreparation, preparation_id
-            )
-            if preparation is None:
-                raise DispatchFailure("resubmit replacement preparation disappeared")
-            await validate_preparation_authority(
-                session, preparation, core_session=core_session
-            )
-            plan_authority, _revision, _plan = await _preparation_plan_launch_authority(
-                session, preparation, workspace_id=workspace_id
-            )
-            if (
-                plan_authority != stored.get("plan_authority")
-                or plan_authority["domain_id"] != source_domain_id
-            ):
-                raise DispatchFailure("resubmit replacement Plan authority changed")
-            run = result_runs_by_preparation.get(preparation_id)
-            attempt_identity = stored.get("resulting_attempt")
-            attempt = await session.get(
-                ExperimentRunAttempt,
-                attempt_identity.get("attempt_id")
-                if isinstance(attempt_identity, dict)
-                else "",
-            )
-            if (
-                run is None
-                or run.resource_id != stored.get("resulting_run_id")
-                or attempt is None
-                or attempt.workflow_run_id != run.resource_id
-                or _attempt_identity_authority(attempt) != attempt_identity
-            ):
-                raise DispatchFailure("resubmit resulting run/attempt identity changed")
-            context_id = stored.get("launch_context_id")
-            if plan_authority["launch_mode"] == TYPED_HANDOFF_LAUNCH_MODE:
-                if (
-                    context_id != launch_context_ids.get(preparation_id)
-                    or stored.get("launch_context") is None
-                ):
-                    raise DispatchFailure("resubmit typed handoff context authority is incomplete")
-                context = await _validate_bound_launch_context(
-                    session,
-                    launch_context_id=context_id,
-                    preparation=preparation,
-                    workspace_id=workspace_id,
-                    authority=plan_authority,
-                    attempt=attempt,
-                )
-                if _launch_context_authority(context) != stored["launch_context"]:
-                    raise DispatchFailure("resubmit launch context binding authority changed")
-            else:
-                if context_id is not None or stored.get("launch_context") is not None:
-                    raise DispatchFailure("managed resubmit carries prohibited launch context authority")
-                outbox = await session.scalar(
-                    select(ExperimentDispatchOutbox).where(
-                        ExperimentDispatchOutbox.run_attempt_id == attempt.resource_id,
-                        ExperimentDispatchOutbox.event_type == "materialize_scheduler_job",
-                    )
-                )
-                if outbox is None:
-                    raise DispatchFailure("managed resubmit has no exact dispatch outbox authority")
-        edges = list(
-            (
-                await session.execute(
-                    select(ExperimentLineageEdge).where(
-                        ExperimentLineageEdge.source_resource_id == result_group.resource_id,
-                        ExperimentLineageEdge.target_resource_id == source_group.resource_id,
-                        ExperimentLineageEdge.edge_mode == "resubmitted_from",
-                    )
-                )
-            ).scalars().all()
-        )
-        if len(edges) != 1 or _lineage_authority(edges[0]) != response.get("lineage"):
-            raise DispatchFailure("resubmit exact one lineage edge authority changed")
-        return result_group
-
-    source = await session.get(ExperimentRunGroup, run_group_id)
-    if source is None or source.workspace_id != workspace_id:
-        raise NotFound("run group not found")
-    if source.generation != expected_generation:
-        raise RevisionConflict("run group generation changed")
-    if source.state not in {"completed", "failed", "cancelled"}:
-        raise ValidationFailure("only terminal run groups can be resubmitted")
-    source_runs = list(
-        (
-            await session.execute(
-                select(ExperimentWorkflowRun)
-                .where(ExperimentWorkflowRun.run_group_id == run_group_id)
-                .order_by(ExperimentWorkflowRun.created_at, ExperimentWorkflowRun.resource_id)
-            )
-        ).scalars().all()
-    )
-    if not source_runs:
-        raise ValidationFailure("run group has no immutable run intent to resubmit")
-    source_run_authority: list[dict[str, Any]] = []
-    source_attempts: list[ExperimentRunAttempt] = []
-    source_domains: set[str] = set()
-    for run in source_runs:
-        source_preparation = await session.get(
-            ExperimentWorkflowPreparation, run.preparation_id
-        )
-        if source_preparation is None:
-            raise ValidationFailure("run group source preparation authority is unavailable")
-        await validate_preparation_authority(
-            session,
-            source_preparation,
-            core_session=core_session,
-        )
-        plan_authority, _revision, _plan = await _preparation_plan_launch_authority(
-            session, source_preparation, workspace_id=workspace_id
-        )
-        source_domains.add(plan_authority["domain_id"])
-        attempts = list(
-            (
-                await session.execute(
-                    select(ExperimentRunAttempt)
-                    .where(ExperimentRunAttempt.workflow_run_id == run.resource_id)
-                    .order_by(ExperimentRunAttempt.attempt_number)
-                )
-            ).scalars().all()
-        )
-        attempt_plan_authorities: list[dict[str, Any]] = []
-        for attempt in attempts:
-            attempt_authority = await _attempt_preparation_plan_authority(
-                session,
-                attempt,
-                workspace_id=workspace_id,
-                source_domain_id=source_domain_id,
-                core_session=core_session,
-            )
-            source_domains.add(attempt_authority["plan_authority"]["domain_id"])
-            attempt_plan_authorities.append(attempt_authority)
-        source_attempts.extend(attempts)
-        source_run_authority.append(
-            {
-                "run_id": run.resource_id,
-                "preparation_id": run.preparation_id,
-                "plan_authority": plan_authority,
-                "state": run.state,
-                "generation": int(run.generation),
-                "attempts": [_attempt_authority(attempt) for attempt in attempts],
-                "attempt_plan_authorities": attempt_plan_authorities,
-            }
-        )
-    if source_domains != {source_domain_id}:
-        raise NotFound("run group not found in the exact source Domain")
-    if len(source_runs) + len(source_attempts) > MAX_REPLAY_AUTHORITY_ROWS:
-        raise ValidationFailure("resubmit source history exceeds the bounded durable authority limit")
-    cancellation = await _cancellation_disposition(
-        session,
-        group=source,
-        runs=source_runs,
-        attempts=source_attempts,
-    )
-    source_disposition = {
-        "run_group_id": source.resource_id,
-        "workspace_id": workspace_id,
-        "domain_id": source_domain_id,
-        "state": source.state,
-        "generation": int(source.generation),
-        "request_sha256": source.request_sha256,
-        "runs": source_run_authority,
-        "cancellation_disposition": cancellation,
-    }
-
-    replacement_plan_authorities: dict[str, dict[str, Any]] = {}
-    for preparation_id in replacement_ids:
-        preparation = await session.get(
-            ExperimentWorkflowPreparation, preparation_id
-        )
-        if preparation is None:
-            raise NotFound("one or more preparations were not found")
-        await validate_preparation_authority(
-            session, preparation, core_session=core_session
-        )
-        plan_authority, _revision, _plan = await _preparation_plan_launch_authority(
-            session, preparation, workspace_id=workspace_id
-        )
-        if plan_authority["domain_id"] != source_domain_id:
-            raise ValidationFailure("resubmit preparation belongs to another Domain")
-        replacement_plan_authorities[preparation_id] = plan_authority
-
-    resubmitted = await create_run_group(
-        session,
-        workspace_id,
-        replacement_ids,
-        idempotency_key=idempotency_key,
-        idempotency_authority={
-            "schema": "bms.experiment.resubmit-authority.v2",
-            "request_sha256": request_sha256,
-            "source_run_group_id": run_group_id,
-            "source_domain_id": source_domain_id,
-        },
-        launch_context_ids=launch_context_ids,
-        core_session=core_session,
-        source_domain_id=source_domain_id,
-    )
-    if resubmitted.resource_id == source.resource_id:
-        raise IdempotencyConflict("resubmit idempotency cannot resolve to its source run group")
-    result_runs = list(
-        (
-            await session.execute(
-                select(ExperimentWorkflowRun).where(
-                    ExperimentWorkflowRun.run_group_id == resubmitted.resource_id
-                )
-            )
-        ).scalars().all()
-    )
-    result_runs_by_preparation = {run.preparation_id: run for run in result_runs}
-    if len(result_runs_by_preparation) != len(replacement_ids):
-        raise DispatchFailure("resubmit result has incomplete run authority")
-    replacements: list[dict[str, Any]] = []
-    for preparation_id in replacement_ids:
-        preparation = await session.get(
-            ExperimentWorkflowPreparation, preparation_id
-        )
-        run = result_runs_by_preparation[preparation_id]
-        attempt = await session.scalar(
-            select(ExperimentRunAttempt)
-            .where(ExperimentRunAttempt.workflow_run_id == run.resource_id)
-            .order_by(ExperimentRunAttempt.attempt_number)
-        )
-        if preparation is None or attempt is None:
-            raise DispatchFailure("resubmit result has incomplete attempt authority")
-        plan_authority = replacement_plan_authorities[preparation_id]
-        context_id = launch_context_ids.get(preparation_id)
-        context: ExperimentLaunchContext | None = None
-        if plan_authority["launch_mode"] == TYPED_HANDOFF_LAUNCH_MODE:
-            if context_id is None:
-                raise DispatchFailure("typed resubmit result lost its launch context authority")
-            context = await _validate_bound_launch_context(
-                session,
-                launch_context_id=context_id,
-                preparation=preparation,
-                workspace_id=workspace_id,
-                authority=plan_authority,
-                attempt=attempt,
-            )
-        replacements.append(
-            {
-                "preparation_id": preparation_id,
-                "plan_authority": plan_authority,
-                "resulting_run_id": run.resource_id,
-                "resulting_attempt": _attempt_identity_authority(attempt),
-                "launch_context_id": context_id,
-                "launch_context": (
-                    _launch_context_authority(context) if context is not None else None
-                ),
-            }
-        )
-    existing_edges = list(
-        (
-            await session.execute(
-                select(ExperimentLineageEdge).where(
-                    ExperimentLineageEdge.source_resource_id == resubmitted.resource_id,
-                    ExperimentLineageEdge.target_resource_id == source.resource_id,
-                    ExperimentLineageEdge.edge_mode == "resubmitted_from",
-                )
-            )
-        ).scalars().all()
-    )
-    if len(existing_edges) > 1:
-        raise DispatchFailure("resubmit has more than one source lineage edge")
-    if existing_edges:
-        lineage = existing_edges[0]
-    else:
-        lineage = ExperimentLineageEdge(
-            id=new_id("resubmit-lineage"),
-            workspace_id=workspace_id,
-            source_resource_id=resubmitted.resource_id,
-            target_resource_id=source.resource_id,
-            edge_mode="resubmitted_from",
-            edge_key="source-run-group",
-            metadata_json=canonical_json(
-                {
-                    "schema": "bms.experiment.resubmit-lineage.v2",
-                    "request_sha256": request_sha256,
-                    "source_run_group_id": source.resource_id,
-                    "source_domain_id": source_domain_id,
-                    "source_state": source.state,
-                    "source_generation": int(source.generation),
-                    "source_request_sha256": source.request_sha256,
-                }
-            ),
-            created_at=now(),
-        )
-        session.add(lineage)
-    await session.flush()
-    response = {
-        "schema": "bms.experiment.resubmit-response.v2",
-        "caller_request": caller_request,
-        "source": source_disposition,
-        "replacements": replacements,
-        "result_run_group_id": resubmitted.resource_id,
-        "result_request_sha256": resubmitted.request_sha256,
-        "lineage": _lineage_authority(lineage),
-    }
-    response_json = _bounded_canonical_authority(response, label="resubmit response")
-    session.add(
-        ExperimentIdempotencyClaim(
-            scope=scope,
-            idempotency_key=idempotency_key,
-            request_sha256=request_sha256,
-            result_resource_id=resubmitted.resource_id,
-            response_json=response_json,
-            response_sha256=sha256_text(response_json),
-            created_at=now(),
-        )
-    )
-    add_audit_event(
-        session,
-        workspace_id=workspace_id,
-        resource_id=resubmitted.resource_id,
-        event_type="run_group_resubmitted",
-        generation=resubmitted.generation,
-        payload={
-            "source_run_group_id": source.resource_id,
-            "source_domain_id": source_domain_id,
-            "request_sha256": request_sha256,
-        },
-    )
-    await session.flush()
-    return resubmitted
-
-class DispatchMaterializer(Protocol):
-    async def materialize(self, attempt_id: str, payload: dict[str, Any]) -> dict[str, Any]: ...
-
-
 class _DeferredCommitCoreSession:
     """Hold managed materializer writes until Job resource authority is attached."""
 
@@ -5539,13 +3749,22 @@ class ExistingJobMaterializer:
         if not isinstance(params, dict):
             raise DispatchFailure("dispatch scheduler payload has no typed params")
         adapter_id = str(params.get("workflow_adapter") or "")
-        handoff, dispatch_authority = _materialization_resource_authority(attempt_id, payload)
-        authoritative_params = _attach_materialization_resource_authority(
-            params,
-            handoff,
-            dispatch_authority,
-        )
-        resource_binding = _public_materialization_resource_binding(handoff, dispatch_authority)
+        handoff: dict[str, Any] | None = None
+        dispatch_authority: dict[str, Any] | None = None
+        resource_binding: dict[str, Any] | None = None
+        if payload.get("resource_admission") is not None:
+            handoff, dispatch_authority = _materialization_resource_authority(attempt_id, payload)
+            authoritative_params = _attach_materialization_resource_authority(
+                params,
+                handoff,
+                dispatch_authority,
+            )
+            resource_binding = _public_materialization_resource_binding(handoff, dispatch_authority)
+        else:
+            authoritative_params = dict(params)
+            scheduler_resources = scheduler.get("resources")
+            if isinstance(scheduler_resources, Mapping) and "resources" not in authoritative_params:
+                authoritative_params["resources"] = dict(scheduler_resources)
         if (
             adapter_id in TYPED_CORE_JOB_ADAPTERS
             or adapter_id in PROJECT_SCHEDULED_TYPED_CORE_ADAPTERS
@@ -5563,15 +3782,23 @@ class ExistingJobMaterializer:
             expected_mode = str(scheduler.get("mode") or "run")
             if scheduler.get("model_id") != expected_model_id:
                 raise DispatchFailure("typed workflow adapter and scheduler model_id disagree")
-            pinned_gpu: int | None = handoff["gpu_index"]
+            raw_pinned_gpu = handoff["gpu_index"] if handoff is not None else scheduler.get("pinned_gpu")
+            pinned_gpu: int | None = (
+                raw_pinned_gpu
+                if isinstance(raw_pinned_gpu, int) and not isinstance(raw_pinned_gpu, bool)
+                else None
+            )
             existing_job = await self.core_session.get(Job, scheduler_job_id)
             if existing_job is not None:
                 existing_params = dict(existing_job.params or {})
-                # Replay binds the submitted payload, not server-enriched Job params.
-                params_match = (
-                    existing_params.get(GLOBAL_RESOURCE_ADMISSION_PARAM) == handoff
-                    and existing_params.get(GLOBAL_DISPATCH_AUTHORITY_PARAM) == dispatch_authority
-                )
+                if handoff is not None and dispatch_authority is not None:
+                    # Replay binds the submitted payload, not server-enriched Job params.
+                    params_match = (
+                        existing_params.get(GLOBAL_RESOURCE_ADMISSION_PARAM) == handoff
+                        and existing_params.get(GLOBAL_DISPATCH_AUTHORITY_PARAM) == dispatch_authority
+                    )
+                else:
+                    params_match = True
                 if (
                     existing_job.model_id != expected_model_id
                     or existing_job.mode != expected_mode
@@ -5605,20 +3832,22 @@ class ExistingJobMaterializer:
                 job = await self.core_session.get(Job, scheduler_job_id)
                 if job is None:
                     raise DispatchFailure("canonical typed Job creation did not persist the preallocated Job")
+            acknowledgement: dict[str, Any] = {
+                "schema": "bms.global.external-binding-receipt.v1",
+                "adapter_id": adapter_id,
+                "attempt_id": attempt_id,
+                "external_store": "core.jobs",
+                "external_job_id": job.id,
+                "external_model_id": job.model_id,
+                "external_mode": job.mode,
+                "external_state": job.status,
+                "pinned_gpu": job.pinned_gpu,
+            }
+            if resource_binding is not None:
+                acknowledgement["resource_authority"] = resource_binding
             return {
                 "external_job_id": job.id,
-                "acknowledgement": {
-                    "schema": "bms.global.external-binding-receipt.v1",
-                    "adapter_id": adapter_id,
-                    "attempt_id": attempt_id,
-                    "external_store": "core.jobs",
-                    "external_job_id": job.id,
-                    "external_model_id": job.model_id,
-                    "external_mode": job.mode,
-                    "external_state": job.status,
-                    "pinned_gpu": job.pinned_gpu,
-                    "resource_authority": resource_binding,
-                },
+                "acknowledgement": acknowledgement,
             }
         if adapter_id not in self._CM_MATERIALIZERS:
             raise DispatchFailure("no registered typed materializer accepts this workflow adapter")
@@ -5626,7 +3855,7 @@ class ExistingJobMaterializer:
         from services.conformational_mapping.global_adapter import materialize_preallocated_cm_job
 
         existing_job = await self.core_session.get(Job, attempt_id)
-        if existing_job is not None:
+        if existing_job is not None and handoff is not None and dispatch_authority is not None:
             existing_params = dict(existing_job.params or {})
             if RESOURCE_USAGE_RECEIPTS_PARAM in existing_params:
                 raise DispatchFailure("managed Job has resource receipts before dispatch acknowledgement")
@@ -5663,29 +3892,25 @@ class ExistingJobMaterializer:
         job = await self.core_session.get(Job, attempt_id)
         if job is None:
             raise DispatchFailure("managed materializer did not persist its canonical Job")
-        if getattr(job, "pinned_gpu", None) != handoff["gpu_index"]:
-            raise DispatchFailure("managed Job GPU authority differs from resource admission")
-        job.params = _attach_materialization_resource_authority(
-            job.params,
-            handoff,
-            dispatch_authority,
-        )
+        if handoff is not None and dispatch_authority is not None:
+            if getattr(job, "pinned_gpu", None) != handoff["gpu_index"]:
+                raise DispatchFailure("managed Job GPU authority differs from resource admission")
+            job.params = _attach_materialization_resource_authority(
+                job.params,
+                handoff,
+                dispatch_authority,
+            )
+        else:
+            scheduler_resources = scheduler.get("resources")
+            if isinstance(scheduler_resources, Mapping):
+                merged_params = dict(job.params or {})
+                if "resources" not in merged_params:
+                    merged_params["resources"] = dict(scheduler_resources)
+                    job.params = merged_params
         await self.core_session.commit()
-        return {**receipt, "resource_authority": resource_binding}
-
-
-def _outbox_values(**values: Any) -> dict[str, Any]:
-    """Use v8 lease columns when present while remaining compatible with v7."""
-    columns = ExperimentDispatchOutbox.__table__.columns
-    return {key: value for key, value in values.items() if key in columns}
-
-
-def _public_dispatch_failure_text(exc: Exception) -> str:
-    if isinstance(exc, ExperimentServiceError):
-        controlled = str(exc).strip() or "dispatch failed"
-    else:
-        controlled = "dispatch materialization failed"
-    return controlled[:512]
+        if resource_binding is not None:
+            return {**receipt, "resource_authority": resource_binding}
+        return dict(receipt)
 
 
 def _failed_outbox_materialization_evidence(
@@ -5769,8 +3994,6 @@ async def _failed_outbox_recovery_is_open(
         or group.state != expected_group_state
     ):
         return False
-    if await _blocking_run_control_command(session, group.resource_id) is not None:
-        return False
     cancel_scope = f"run-group-cancel:{sha256_text(group.resource_id)}"
     cancellation_claim = await session.scalar(
         select(ExperimentIdempotencyClaim.scope).where(
@@ -5785,6 +4008,24 @@ async def _failed_outbox_recovery_is_open(
         ).limit(1)
     )
     return cancellation_claim is None and cancellation_audit is None
+
+
+class DispatchMaterializer(Protocol):
+    async def materialize(self, attempt_id: str, payload: dict[str, Any]) -> dict[str, Any]: ...
+
+
+def _outbox_values(**values: Any) -> dict[str, Any]:
+    """Use v8 lease columns when present while remaining compatible with v7."""
+    columns = ExperimentDispatchOutbox.__table__.columns
+    return {key: value for key, value in values.items() if key in columns}
+
+
+def _public_dispatch_failure_text(exc: Exception) -> str:
+    if isinstance(exc, ExperimentServiceError):
+        controlled = str(exc).strip() or "dispatch failed"
+    else:
+        controlled = "dispatch materialization failed"
+    return controlled[:512]
 
 
 async def _require_dispatch_eligibility(
@@ -5826,8 +4067,6 @@ async def _require_dispatch_eligibility(
         or canonical_json(payload.get("scheduler")) != preparation.scheduler_payload_json
     ):
         raise DispatchFailure("dispatch lease is no longer exactly eligible for materialization")
-    if await _blocking_run_control_command(session, group.resource_id) is not None:
-        raise DispatchFailure("dispatch authority is permanently closed by cancellation command")
     cancel_scope = f"run-group-cancel:{sha256_text(group.resource_id)}"
     cancellation_claim = await session.scalar(
         select(ExperimentIdempotencyClaim.scope).where(
@@ -5852,7 +4091,9 @@ async def dispatch_pending_outbox(
     *,
     core_session: AsyncSession,
     lease_owner: str | None = None,
+    run_group_id: str | None = None,
 ) -> int:
+    """Materialize one eligible managed dispatch outbox row into its canonical Job."""
     lease_cutoff = (datetime.now(timezone.utc) - timedelta(minutes=5)).isoformat()
     standard_dispatchable = or_(
         ExperimentDispatchOutbox.status == "pending",
@@ -5867,39 +4108,60 @@ async def dispatch_pending_outbox(
             ),
         ),
     )
-    candidate = (
-        await session.execute(
-            select(ExperimentDispatchOutbox)
-            .where(standard_dispatchable)
-            .order_by(ExperimentDispatchOutbox.created_at)
-            .limit(1)
+    group_attempt_ids: list[str] | None = None
+    if run_group_id is not None:
+        group_attempt_ids = list(
+            (
+                await session.execute(
+                    select(ExperimentRunAttempt.resource_id)
+                    .join(
+                        ExperimentWorkflowRun,
+                        ExperimentWorkflowRun.resource_id == ExperimentRunAttempt.workflow_run_id,
+                    )
+                    .where(ExperimentWorkflowRun.run_group_id == run_group_id)
+                )
+            ).scalars().all()
         )
+        if not group_attempt_ids:
+            return 0
+
+    query = select(ExperimentDispatchOutbox).where(
+        ExperimentDispatchOutbox.event_type == "materialize_scheduler_job",
+        standard_dispatchable,
+    )
+    if group_attempt_ids is not None:
+        query = query.where(ExperimentDispatchOutbox.run_attempt_id.in_(group_attempt_ids))
+    candidate = (
+        await session.execute(query.order_by(ExperimentDispatchOutbox.created_at).limit(1))
     ).scalar_one_or_none()
+
     recovery_receipt_json: str | None = None
     if candidate is None and isinstance(materializer, ExistingJobMaterializer):
+        failed_query = select(ExperimentDispatchOutbox).where(
+            ExperimentDispatchOutbox.event_type == "materialize_scheduler_job",
+            ExperimentDispatchOutbox.status == "failed",
+            ExperimentDispatchOutbox.acknowledgement_json.is_not(None),
+        )
+        if group_attempt_ids is not None:
+            failed_query = failed_query.where(
+                ExperimentDispatchOutbox.run_attempt_id.in_(group_attempt_ids)
+            )
         failed_candidates = list(
             (
                 await session.execute(
-                    select(ExperimentDispatchOutbox)
-                    .where(
-                        ExperimentDispatchOutbox.status == "failed",
-                        ExperimentDispatchOutbox.acknowledgement_json.is_not(None),
-                    )
-                    .order_by(ExperimentDispatchOutbox.created_at)
-                    .limit(MAX_REPLAY_AUTHORITY_ROWS)
+                    failed_query.order_by(ExperimentDispatchOutbox.created_at).limit(MAX_REPLAY_AUTHORITY_ROWS)
                 )
             ).scalars().all()
         )
         for failed_candidate in failed_candidates:
             evidence = _failed_outbox_materialization_evidence(failed_candidate)
-            if evidence is not None and await _failed_outbox_recovery_is_open(
-                session, failed_candidate
-            ):
+            if evidence is not None and await _failed_outbox_recovery_is_open(session, failed_candidate):
                 candidate = failed_candidate
                 recovery_receipt_json = evidence
                 break
     if candidate is None:
         return 0
+
     lease_token = new_id("lease")
     claim_eligibility = (
         and_(
@@ -5911,10 +4173,7 @@ async def dispatch_pending_outbox(
     )
     claimed = await session.execute(
         update(ExperimentDispatchOutbox)
-        .where(
-            ExperimentDispatchOutbox.id == candidate.id,
-            claim_eligibility,
-        )
+        .where(ExperimentDispatchOutbox.id == candidate.id, claim_eligibility)
         .values(
             **_outbox_values(
                 status="dispatching",
@@ -5931,11 +4190,11 @@ async def dispatch_pending_outbox(
         await session.rollback()
         return 0
     await session.commit()
+
     row = await session.get(ExperimentDispatchOutbox, candidate.id)
     if row is None:
         raise DispatchFailure("outbox row disappeared after lease claim")
     row_id = str(row.id)
-    row_attempt_id = str(row.run_attempt_id)
     materialized_receipt_json: str | None = recovery_receipt_json
     try:
         payload = json.loads(row.payload_json)
@@ -5961,26 +4220,6 @@ async def dispatch_pending_outbox(
         )
         if attempt is None or preparation is None or run is None or group is None:
             raise DispatchFailure("outbox does not have complete attempt/run/group authority")
-
-        # This no-op CAS acquires the experiment-store write transaction before
-        # the external materializer runs. Cancellation either commits first and
-        # is observed below, or waits and must observe this dispatch transaction.
-        eligibility_lock = await session.execute(
-            update(ExperimentDispatchOutbox)
-            .where(
-                ExperimentDispatchOutbox.id == row.id,
-                ExperimentDispatchOutbox.status == "dispatching",
-                ExperimentDispatchOutbox.lease_token == lease_token,
-            )
-            .values(updated_at=ExperimentDispatchOutbox.updated_at)
-            .execution_options(synchronize_session=False)
-        )
-        if eligibility_lock.rowcount != 1:
-            raise DispatchFailure("dispatch lease changed before materialization")
-        await session.refresh(row)
-        await session.refresh(attempt)
-        await session.refresh(run)
-        await session.refresh(group)
         expected_group_state = await _require_dispatch_eligibility(
             session,
             row=row,
@@ -6006,22 +4245,14 @@ async def dispatch_pending_outbox(
         )
         if bound_context is not None:
             raise DispatchFailure("managed outbox attempt has prohibited external launch context authority")
-        await validate_preparation_authority(
-            session,
-            preparation,
-            core_session=core_session,
-        )
+        await validate_preparation_authority(session, preparation, core_session=core_session)
+
         receipt = await materializer.materialize(row.run_attempt_id, payload)
         replayed_receipt_json = canonical_json(_public_runtime_metadata(receipt))
-        if (
-            recovery_receipt_json is not None
-            and replayed_receipt_json != recovery_receipt_json
-        ):
+        if recovery_receipt_json is not None and replayed_receipt_json != recovery_receipt_json:
             raise DispatchFailure("recovered Job public receipt changed during idempotent replay")
         materialized_receipt_json = replayed_receipt_json
 
-        # Re-read every mutable authority row after the external side effect and
-        # before any acknowledgement or dispatched-state publication.
         await session.refresh(row)
         await session.refresh(attempt)
         await session.refresh(run)
@@ -6039,93 +4270,16 @@ async def dispatch_pending_outbox(
         )
         if confirmed_group_state != expected_group_state:
             raise DispatchFailure("dispatch group state changed before acknowledgement")
-        if materialized_receipt_json is None:
-            raise DispatchFailure("materializer returned no public receipt authority")
 
         expected_generation = int(run.generation)
-        attempt_update = await session.execute(
-            update(ExperimentRunAttempt)
-            .where(
-                ExperimentRunAttempt.resource_id == attempt.resource_id,
-                ExperimentRunAttempt.workspace_id == row.workspace_id,
-                ExperimentRunAttempt.workflow_run_id == run.resource_id,
-                ExperimentRunAttempt.preparation_id == preparation.resource_id,
-                ExperimentRunAttempt.scheduler_job_id == payload["scheduler_job_id"],
-                ExperimentRunAttempt.state == "pending",
-                ExperimentRunAttempt.external_binding_receipt_json.is_(None),
-                ExperimentRunAttempt.terminal_receipt_json.is_(None),
-                ExperimentRunAttempt.terminal_receipt_sha256.is_(None),
-            )
-            .values(
-                state="dispatched",
-                external_binding_receipt_json=materialized_receipt_json,
-            )
-            .execution_options(synchronize_session=False)
-        )
-        run_update = await session.execute(
-            update(ExperimentWorkflowRun)
-            .where(
-                ExperimentWorkflowRun.resource_id == run.resource_id,
-                ExperimentWorkflowRun.workspace_id == row.workspace_id,
-                ExperimentWorkflowRun.run_group_id == group.resource_id,
-                ExperimentWorkflowRun.state == "dispatch_pending",
-                ExperimentWorkflowRun.generation == expected_generation,
-            )
-            .values(state="dispatched", generation=expected_generation + 1)
-            .execution_options(synchronize_session=False)
-        )
-        post_group_state = await derive_run_group_state(session, group.resource_id)
-        group_generation = int(group.generation)
-        group_update = await session.execute(
-            update(ExperimentRunGroup)
-            .where(
-                ExperimentRunGroup.resource_id == group.resource_id,
-                ExperimentRunGroup.workspace_id == row.workspace_id,
-                ExperimentRunGroup.state == expected_group_state,
-                ExperimentRunGroup.generation == group_generation,
-            )
-            .values(
-                state=post_group_state,
-                generation=group_generation + 1,
-                updated_at=now(),
-            )
-            .execution_options(synchronize_session=False)
-        )
-        acknowledgement_guard = (
-            ExperimentDispatchOutbox.acknowledgement_json == recovery_receipt_json
-            if recovery_receipt_json is not None
-            else ExperimentDispatchOutbox.acknowledgement_json.is_(None)
-        )
-        acknowledged_update = await session.execute(
-            update(ExperimentDispatchOutbox)
-            .where(
-                ExperimentDispatchOutbox.id == row.id,
-                ExperimentDispatchOutbox.status == "dispatching",
-                ExperimentDispatchOutbox.lease_token == lease_token,
-                acknowledgement_guard,
-            )
-            .values(
-                **_outbox_values(
-                    status="acknowledged",
-                    lease_token=None,
-                    lease_owner=None,
-                    lease_acquired_at=None,
-                    lease_expires_at=None,
-                    acknowledgement_json=materialized_receipt_json,
-                    last_error=None,
-                    acknowledged_at=now(),
-                    updated_at=now(),
-                )
-            )
-            .execution_options(synchronize_session=False)
-        )
-        if (
-            attempt_update.rowcount != 1
-            or run_update.rowcount != 1
-            or group_update.rowcount != 1
-            or acknowledged_update.rowcount != 1
-        ):
-            raise DispatchFailure("dispatch authority changed during atomic acknowledgement")
+        attempt.state = "dispatched"
+        attempt.external_binding_receipt_json = materialized_receipt_json
+        run.state = "dispatched"
+        run.generation = expected_generation + 1
+        row.status = "acknowledged"
+        row.acknowledgement_json = materialized_receipt_json
+        row.last_error = None
+        row.updated_at = now()
         sequence = int(
             (
                 await session.execute(
@@ -6138,167 +4292,38 @@ async def dispatch_pending_outbox(
         ) + 1
         session.add(
             ExperimentRunEvent(
-                workspace_id=run.workspace_id,
+                workspace_id=row.workspace_id,
                 workflow_run_id=run.resource_id,
                 sequence_number=sequence,
                 expected_generation=expected_generation,
-                resulting_generation=expected_generation + 1,
-                idempotency_key=f"scheduler-materialized:{attempt.resource_id}",
+                resulting_generation=run.generation,
+                idempotency_key=f"dispatched:{attempt.resource_id}",
                 event_type="scheduler_job_materialized",
                 payload_json=materialized_receipt_json,
                 created_at=now(),
             )
         )
+        await session.flush()
+        group.state = await derive_run_group_state(session, group.resource_id)
+        group.generation += 1
+        group.updated_at = now()
         await session.commit()
         return 1
     except Exception as exc:
-        # Discard every uncommitted success projection before handling failure;
-        # stale ORM state must never flush over cancellation or terminal state.
         await session.rollback()
-        failure_values: dict[str, Any] = {
-            "status": "failed",
-            "lease_token": None,
-            "lease_owner": None,
-            "lease_acquired_at": None,
-            "lease_expires_at": None,
-            "last_error": _public_dispatch_failure_text(exc),
-            "updated_at": now(),
-        }
-        if materialized_receipt_json is not None:
-            failure_values["acknowledgement_json"] = materialized_receipt_json
-        failed_update = await session.execute(
-            update(ExperimentDispatchOutbox)
-            .where(
-                ExperimentDispatchOutbox.id == row_id,
-                ExperimentDispatchOutbox.status == "dispatching",
-                ExperimentDispatchOutbox.lease_token == lease_token,
-            )
-            .values(**_outbox_values(**failure_values))
-            .execution_options(synchronize_session=False)
-        )
-        if failed_update.rowcount == 1:
-            if materialized_receipt_json is None:
-                current_attempt = await session.get(ExperimentRunAttempt, row_attempt_id)
-                current_run = await session.get(
-                    ExperimentWorkflowRun,
-                    current_attempt.workflow_run_id if current_attempt is not None else "",
-                )
-                current_group = await session.get(
-                    ExperimentRunGroup,
-                    current_run.run_group_id if current_run is not None else "",
-                )
-                cancel_scope = (
-                    f"run-group-cancel:{sha256_text(current_group.resource_id)}"
-                    if current_group is not None
-                    else ""
-                )
-                cancellation_claim = await session.scalar(
-                    select(ExperimentIdempotencyClaim.scope).where(
-                        ExperimentIdempotencyClaim.scope == cancel_scope
-                    ).limit(1)
-                )
-                cancellation_audit = await session.scalar(
-                    select(ExperimentAuditEvent.id).where(
-                        ExperimentAuditEvent.workspace_id
-                        == (current_group.workspace_id if current_group is not None else ""),
-                        ExperimentAuditEvent.resource_id
-                        == (current_group.resource_id if current_group is not None else ""),
-                        ExperimentAuditEvent.event_type == "run_group_cancelled",
-                    ).limit(1)
-                )
-                cancellation_command = (
-                    await _blocking_run_control_command(session, current_group.resource_id)
-                    if current_group is not None
-                    else None
-                )
-                expected_group_state = (
-                    await derive_run_group_state(session, current_group.resource_id)
-                    if current_group is not None
-                    else None
-                )
-                if (
-                    current_attempt is not None
-                    and current_run is not None
-                    and current_group is not None
-                    and current_attempt.state == "pending"
-                    and current_attempt.external_binding_receipt_json is None
-                    and current_attempt.terminal_receipt_json is None
-                    and current_attempt.terminal_receipt_sha256 is None
-                    and current_run.state == "dispatch_pending"
-                    and expected_group_state
-                    in {"dispatch_pending", "partially_dispatched"}
-                    and current_group.state == expected_group_state
-                    and cancellation_command is None
-                    and cancellation_claim is None
-                    and cancellation_audit is None
-                ):
-                    attempt_failure = await session.execute(
-                        update(ExperimentRunAttempt)
-                        .where(
-                            ExperimentRunAttempt.resource_id == current_attempt.resource_id,
-                            ExperimentRunAttempt.workspace_id == current_attempt.workspace_id,
-                            ExperimentRunAttempt.workflow_run_id == current_run.resource_id,
-                            ExperimentRunAttempt.preparation_id
-                            == current_attempt.preparation_id,
-                            ExperimentRunAttempt.state == "pending",
-                            ExperimentRunAttempt.external_binding_receipt_json.is_(None),
-                            ExperimentRunAttempt.terminal_receipt_json.is_(None),
-                            ExperimentRunAttempt.terminal_receipt_sha256.is_(None),
-                        )
-                        .values(state="failed")
-                        .execution_options(synchronize_session=False)
-                    )
-                    run_generation = int(current_run.generation)
-                    run_failure = await session.execute(
-                        update(ExperimentWorkflowRun)
-                        .where(
-                            ExperimentWorkflowRun.resource_id == current_run.resource_id,
-                            ExperimentWorkflowRun.workspace_id == current_run.workspace_id,
-                            ExperimentWorkflowRun.run_group_id == current_group.resource_id,
-                            ExperimentWorkflowRun.state == "dispatch_pending",
-                            ExperimentWorkflowRun.generation == run_generation,
-                        )
-                        .values(
-                            state="failed",
-                            generation=run_generation + 1,
-                        )
-                        .execution_options(synchronize_session=False)
-                    )
-                    post_failure_group_state = await derive_run_group_state(
-                        session, current_group.resource_id
-                    )
-                    group_generation = int(current_group.generation)
-                    group_failure = await session.execute(
-                        update(ExperimentRunGroup)
-                        .where(
-                            ExperimentRunGroup.resource_id == current_group.resource_id,
-                            ExperimentRunGroup.workspace_id == current_group.workspace_id,
-                            ExperimentRunGroup.state == expected_group_state,
-                            ExperimentRunGroup.generation == group_generation,
-                        )
-                        .values(
-                            state=post_failure_group_state,
-                            generation=group_generation + 1,
-                            updated_at=now(),
-                        )
-                        .execution_options(synchronize_session=False)
-                    )
-                    if (
-                        attempt_failure.rowcount != 1
-                        or run_failure.rowcount != 1
-                        or group_failure.rowcount != 1
-                    ):
-                        await session.rollback()
-                        raise
+        current_row = await session.get(ExperimentDispatchOutbox, row_id)
+        if current_row is not None and current_row.lease_token == lease_token:
+            current_row.status = "failed"
+            current_row.last_error = _public_dispatch_failure_text(exc)
+            if materialized_receipt_json is not None:
+                current_row.acknowledgement_json = materialized_receipt_json
+            current_row.updated_at = now()
             await session.commit()
-        else:
-            await session.rollback()
         raise
 
 
 __all__ = [
     "DispatchFailure",
-    "DispatchMaterializer",
     "ExistingJobMaterializer",
     "ExperimentServiceError",
     "IdempotencyConflict",

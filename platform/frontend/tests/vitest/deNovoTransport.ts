@@ -10,7 +10,9 @@ export function isolateDeNovoTransport() {
         const url = config.url ?? '';
         // This legacy parent fixture deliberately has unavailable discovery.
         // The real SQLite HTTP parent suite covers successful native discovery.
-        if (url === '/api/models/protein_modification_experimental/generation-settings') throw new Error('Fixture: native discovery unavailable');
+        if (/^\/api\/models\/[^/]+\/generation-settings$/.test(url)) throw new Error('Fixture: native discovery unavailable');
+        // Results asks for the stored cohort summary; this parent fixture has none, which the page already handles.
+        if (/^\/api\/jobs\/[^/]+\/analyses\/job_metric_summary$/.test(url)) throw new Error('Fixture: stored summary unavailable');
         const known: Record<string, unknown> = {
             '/api/system/status': { gpus: [], gpu_error: null },
             '/api/execution-targets': [],
@@ -20,7 +22,7 @@ export function isolateDeNovoTransport() {
             '/api/input-presets': [],
             '/api/inputs/presets': [],
             '/api/shape-blueprint/geometries': { geometries: [] },
-            '/api/shape-blueprint/settings': { rfd3: { initial_values: {}, params: [] }, validators: {} },
+            '/api/shape-blueprint/settings': { validators: {} },
             '/api/shape-blueprint/sequence-settings/proteinmpnn': { engine: 'proteinmpnn', initial_values: {}, contextual_defaults: {}, params: [] },
         };
         if (!Object.hasOwn(known, url)) {

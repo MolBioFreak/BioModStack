@@ -23,7 +23,6 @@ from services.job_readback import _public_job_output_dir, _public_job_params, _r
 from runtime_policy import acquire_workflow_mutation_lease, run_with_workflow_mutation_lease
 from sqlalchemy import and_, func, or_, select
 from datetime import datetime
-from services.rfd3_generation import file_sha256
 from paths import get_code_root, get_work_dir, resolve_runtime_data_path, to_allowed_relative
 from services.binder_navigation_jobs import navigation_columns, navigation_job
 from services.job_stage_progress import project_execution_stages
@@ -95,8 +94,6 @@ def _terminal_closeout_design_count(output_path: Path) -> int:
             pass
 
     for relative_dir in (
-        Path("run") / "rfantibody",
-        Path("collected") / "rfantibody_raw",
         Path("results"),
     ):
         artifact_dir = output_path / relative_dir
@@ -107,20 +104,6 @@ def _terminal_closeout_design_count(output_path: Path) -> int:
                 pass
 
     return max(counts) if counts else 0
-
-
-def _has_terminal_closeout_completion(job: Job) -> bool:
-    """Return True when terminal artifacts prove a completed closeout despite history ERR.
-
-    Some RFantibody runs can finish artifact generation and then trip a terminal
-    closeout bookkeeping/self-copy error, leaving .nextflow/history as ERR. Do
-    not let response-time reconciliation demote a job once closeout artifacts
-    prove non-zero terminal designs were published.
-    """
-    output_path = resolve_output_dir(job.output_dir) if job.output_dir else None
-    if not output_path or not output_path.exists():
-        return False
-    return _terminal_closeout_design_count(output_path) > 0
 
 
 def _infer_gate_stage_from_files(job: Job) -> Optional[str]:
@@ -137,175 +120,6 @@ def _infer_gate_stage_from_files(job: Job) -> Optional[str]:
     if stem.startswith("gate_"):
         return stem[len("gate_"):]
     return None
-
-
-def _repair_job_for_response(job: Job) -> bool:
-    if job.execution_target_id and (job.awaiting_stage == "remote_results" or job.remote_state in {
-        "results_available", "returning", "result_pull_failed"
-    }):
-        return False
-    changed = False
-
-    gate_stage, gate_payload = load_review_gate_snapshot(job.output_dir, job.awaiting_stage)
-    gate_payload = _merge_preserved_gate_payload(gate_payload, job.awaiting_payload or {})
-    if gate_stage and job.awaiting_stage != gate_stage:
-        job.awaiting_stage = gate_stage
-        changed = True
-    if gate_payload and gate_payload != (job.awaiting_payload or {}):
-        job.awaiting_payload = gate_payload
-        changed = True
-
-    if job.parent_job_id and job.child_stage:
-        history_status = nextflow_history_status(job)
-        if history_status == "OK":
-            if job.status != JobStatus.COMPLETED.value:
-                job.status = JobStatus.COMPLETED.value
-                changed = True
-            if job.queue_status != "completed":
-                job.queue_status = "completed"
-                changed = True
-            if job.awaiting_input:
-                job.awaiting_input = False
-                changed = True
-            if job.awaiting_stage is not None:
-                job.awaiting_stage = None
-                changed = True
-            if job.awaiting_payload:
-                job.awaiting_payload = {}
-                changed = True
-            if not job.completed_at:
-                job.completed_at = datetime.utcnow()
-                changed = True
-            return changed
-        if history_status == "ERR":
-            if job.status != JobStatus.FAILED.value:
-                job.status = JobStatus.FAILED.value
-                changed = True
-            if job.queue_status != "failed":
-                job.queue_status = "failed"
-                changed = True
-            if job.awaiting_input:
-                job.awaiting_input = False
-                changed = True
-            if job.awaiting_stage is not None:
-                job.awaiting_stage = None
-                changed = True
-            if job.awaiting_payload:
-                job.awaiting_payload = {}
-                changed = True
-            if not job.completed_at:
-                job.completed_at = datetime.utcnow()
-                changed = True
-            return changed
-
-    if job.awaiting_payload:
-        repaired_payload = refresh_gate_payload(job.awaiting_payload or {}, job.output_dir)
-        if repaired_payload != (job.awaiting_payload or {}):
-            job.awaiting_payload = repaired_payload
-            changed = True
-
-    history_status = nextflow_history_status(job)
-    gate_present = has_stage_gate(job)
-    if not job.awaiting_stage and gate_present:
-        inferred_stage = _infer_gate_stage_from_files(job)
-        if inferred_stage:
-            job.awaiting_stage = inferred_stage
-            changed = True
-
-    if history_status == "ERR" and not gate_present and _has_terminal_closeout_completion(job):
-        if job.status != JobStatus.COMPLETED.value:
-            job.status = JobStatus.COMPLETED.value
-            changed = True
-        if job.queue_status != "completed":
-            job.queue_status = "completed"
-            changed = True
-        if job.current_stage != "Complete":
-            job.current_stage = "Complete"
-            changed = True
-        if job.stage_progress is not None:
-            job.stage_progress = None
-            changed = True
-        if job.awaiting_stage is not None:
-            job.awaiting_stage = None
-            changed = True
-        if job.awaiting_payload:
-            job.awaiting_payload = {}
-            changed = True
-        if job.awaiting_input:
-            job.awaiting_input = False
-            changed = True
-        if job.error_message:
-            job.error_message = None
-            changed = True
-        if not job.completed_at:
-            job.completed_at = datetime.utcnow()
-            changed = True
-        return changed
-
-    if history_status == "OK" and not gate_present and not job.awaiting_input:
-        if job.status != JobStatus.COMPLETED.value:
-            job.status = JobStatus.COMPLETED.value
-            changed = True
-        if job.queue_status != "completed":
-            job.queue_status = "completed"
-            changed = True
-        if job.current_stage != "Complete":
-            job.current_stage = "Complete"
-            changed = True
-        if job.stage_progress is not None:
-            job.stage_progress = None
-            changed = True
-        if job.awaiting_stage is not None:
-            job.awaiting_stage = None
-            changed = True
-        if job.awaiting_payload:
-            job.awaiting_payload = {}
-            changed = True
-        if job.error_message:
-            job.error_message = None
-            changed = True
-        if not job.completed_at:
-            job.completed_at = datetime.utcnow()
-            changed = True
-        return changed
-
-    stale_failed = str(job.error_message or "").startswith(
-        "Reconciled as failed: no active process and no terminal .nextflow/history status"
-    )
-    if history_status == "ERR":
-        if job.status != JobStatus.FAILED.value:
-            job.status = JobStatus.FAILED.value
-            changed = True
-        if job.queue_status != "failed":
-            job.queue_status = "failed"
-            changed = True
-        replacement_error = str(job.error_message or "").strip()
-        if not replacement_error or stale_failed:
-            replacement_error = "Reconciled as failed: terminal .nextflow/history status ERR"
-        if replacement_error != (job.error_message or ""):
-            job.error_message = replacement_error
-            changed = True
-        if not job.completed_at:
-            job.completed_at = datetime.utcnow()
-            changed = True
-        return changed
-    if history_status == "OK" and (job.awaiting_input or gate_present or stale_failed):
-        if not job.awaiting_input:
-            job.awaiting_input = True
-            changed = True
-        if job.awaiting_stage:
-            job.current_stage = job.awaiting_stage
-        if job.status != JobStatus.AWAITING_INPUT.value:
-            job.status = JobStatus.AWAITING_INPUT.value
-            changed = True
-        if job.queue_status != "paused":
-            job.queue_status = "paused"
-            changed = True
-        if job.error_message:
-            job.error_message = None
-            changed = True
-
-    return changed
 
 
 def _review_candidate_count_cached(job: Job) -> Optional[int]:
@@ -717,73 +531,6 @@ async def pull_remote_job_results(
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     await session.refresh(job)
     return JobResponse.model_validate(job)
-
-
-def _rfd3_generation_range(values: list[float]) -> dict[str, float | None]:
-    if not values:
-        return {"min": None, "mean": None, "max": None}
-    return {"min": min(values), "mean": round(sum(values) / len(values), 6), "max": max(values)}
-
-
-@router.get("/{job_id}/rfd3-generation")
-async def get_rfd3_generation_result(
-    job_id: str,
-    session: AsyncSession = Depends(get_session),
-    offset: int = 0,
-    limit: int | None = None,
-):
-    job = (await session.execute(select(Job).where(Job.id == job_id))).scalar_one_or_none()
-    if (
-        job is None
-        or str(job.model_id or "").strip().lower() != "protein_modification_experimental"
-        or str(job.mode or "").strip().lower() != "de_novo_design"
-    ):
-        raise HTTPException(status_code=404, detail="RFD3 generation job not found")
-    from services.rfd3_generation_results import read_generation_results
-    return await read_generation_results(job, session, offset=offset, limit=limit)
-
-
-@router.get("/{job_id}/rfd3-generation/artifacts/{candidate_id}/{role}")
-async def get_rfd3_generation_artifact(
-    job_id: str,
-    candidate_id: str,
-    role: str,
-    session: AsyncSession = Depends(get_session),
-):
-    if role not in {"candidate_structure", "candidate_metadata"}:
-        raise HTTPException(status_code=404, detail="RFD3 generation artifact role not found")
-    job = (await session.execute(select(Job).where(Job.id == job_id))).scalar_one_or_none()
-    design = (
-        await session.execute(select(Design).where(Design.job_id == job_id, Design.name == candidate_id))
-    ).scalar_one_or_none()
-    if job is None or design is None or not isinstance(design.provenance, dict):
-        raise HTTPException(status_code=404, detail="RFD3 generation artifact not found")
-    artifacts = design.provenance.get("artifacts")
-    descriptor = next(
-        (item for item in artifacts if isinstance(item, dict) and item.get("role") == role),
-        None,
-    ) if isinstance(artifacts, list) else None
-    if not isinstance(descriptor, dict):
-        raise HTTPException(status_code=404, detail="RFD3 generation artifact not found")
-    root = resolve_runtime_data_path(str(job.output_dir or ""))
-    relative = Path(str(descriptor.get("relative_path") or ""))
-    if relative.is_absolute() or any(part in {"", ".", ".."} for part in relative.parts):
-        raise HTTPException(status_code=409, detail="RFD3 generation artifact path is unsafe")
-    current = root
-    for part in relative.parts:
-        current = current / part
-        if current.is_symlink():
-            raise HTTPException(status_code=409, detail="RFD3 generation artifact path contains a symlink")
-    path = current.resolve()
-    if not path.is_relative_to(root.resolve()) or not path.is_file() or path.stat().st_size != descriptor.get("bytes"):
-        raise HTTPException(status_code=410, detail="RFD3 generation artifact is unavailable")
-    if file_sha256(path) != descriptor.get("sha256"):
-        raise HTTPException(status_code=409, detail="RFD3 generation artifact hash mismatch")
-    headers = {"Content-Encoding": "gzip"} if path.name.endswith(".gz") else None
-    media_type = "chemical/x-mmcif" if path.name.endswith(".cif.gz") else str(descriptor.get("media_type"))
-    # HTTP clients decode Content-Encoding before saving the attachment.
-    filename = path.name.removesuffix(".gz") if headers else path.name
-    return FileResponse(str(path), media_type=media_type, filename=filename, headers=headers)
 
 
 @router.get("/{job_id}", response_model=JobResponse | BinderNavigationJob)

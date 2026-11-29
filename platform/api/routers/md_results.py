@@ -11,13 +11,27 @@ from fastapi.responses import Response, StreamingResponse
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from database import Job, get_session
+from database import AnalysisRun, Job, get_session
+from datetime import datetime, timezone
+import uuid
 from routers.files import _guess_media_type, _parse_byte_range
 from schemas import JobCreate
 from scripts.bms_md.aggregate_children import publish_json_immutable
 from scripts.bms_md.spawn_analysis import QUALIFIED_RUNTIME_SHA256
 from services.md.lifecycle import reconcile_md_analysis_parent
-from services.md.results import MDResultError, analysis_report, artifact_inventory, open_verified_artifact, result_record, summary
+from services.md.results import (
+    MDResultError,
+    MIN_CONVERGENCE_FRAMES,
+    _compute_replica_convergence_diagnostics,
+    _extract_eligible_md_convergence_series,
+    analysis_report,
+    artifact_inventory,
+    md_convergence_input_signature,
+    open_verified_artifact,
+    read_persisted_md_convergence_diagnostics,
+    result_record,
+    summary,
+)
 
 from services.remote_execution.executor import _joined_thread, _join_mutation
 
@@ -84,10 +98,97 @@ async def get_md_artifacts(job_id: str, session: AsyncSession = Depends(get_sess
 
 
 @router.get("/{job_id}/md/analysis", description=f"Authorization scope: {MD_AUTHORIZATION_SCOPE}")
-async def get_md_analysis(job_id: str, session: AsyncSession = Depends(get_session)) -> dict:
+async def get_md_analysis(
+    job_id: str,
+    session: AsyncSession = Depends(get_session),
+    recompute: bool = False,
+) -> dict:
     try:
         job = await _job(job_id, session)
         report = await _joined_thread(analysis_report, result_record(job))
+        completed_reports = [
+            item for item in (report.get("reports") or [])
+            if isinstance(item, dict)
+            and item.get("status") == "completed"
+            and item.get("method") == "md_backbone_rmsd_v1"
+            and isinstance(item.get("summary"), dict)
+        ]
+        if _extract_eligible_md_convergence_series(completed_reports):
+            sig = md_convergence_input_signature(completed_reports)
+            existing_run = (
+                await session.execute(
+                    select(AnalysisRun)
+                    .where(
+                        AnalysisRun.subject_kind == "job",
+                        AnalysisRun.subject_id == job_id,
+                        AnalysisRun.analysis_type == "md_convergence_diagnostics",
+                        AnalysisRun.status == "completed",
+                    )
+                    .order_by(AnalysisRun.queued_at.desc())
+                    .limit(1)
+                )
+            ).scalar_one_or_none()
+            if (
+                existing_run is not None
+                and not recompute
+                and existing_run.input_signature == sig
+                and isinstance(existing_run.summary_json, dict)
+                and existing_run.summary_json.get("replica_runs")
+            ):
+                conv = await _joined_thread(read_persisted_md_convergence_diagnostics, existing_run.summary_json)
+                conv["analysis_run_id"] = existing_run.id
+                conv["stale"] = False
+                report["convergence_diagnostics"] = conv
+            else:
+                idem_prefix = None if recompute else f"bms:md-conv:{job_id}:{sig[:16]}"
+                conv = await _joined_thread(
+                    _compute_replica_convergence_diagnostics,
+                    completed_reports,
+                    idempotency_prefix=idem_prefix,
+                )
+                if conv is not None:
+                    if conv.get("status") == "available" and conv.get("stats_run"):
+                        now = datetime.now(timezone.utc)
+                        _params_obj = {"recompute": bool(recompute)}
+                        _params_hash = hashlib.sha256(json.dumps(_params_obj, sort_keys=True).encode("utf-8")).hexdigest()
+                        _code_ver = str(conv.get("stats_method_version") or "1.0.0")
+                        _cache_key = hashlib.sha256(f"md_convergence_diagnostics:{job_id}:{sig}:{_params_hash}:{_code_ver}".encode("utf-8")).hexdigest()
+                        run_row = AnalysisRun(
+                            id=str(uuid.uuid4()),
+                            subject_kind="job",
+                            subject_id=job_id,
+                            analysis_type="md_convergence_diagnostics",
+                            input_signature=sig,
+                            params_json=_params_obj,
+                            params_hash=_params_hash,
+                            code_version=_code_ver,
+                            cache_key=_cache_key,
+                            status="completed",
+                            supersedes_run_id=existing_run.id if existing_run is not None else None,
+                            summary_json={
+                                "stats_run": conv["stats_run"],
+                                "stats_runs": conv.get("stats_runs") or [],
+                                "stats_method_version": conv.get("stats_method_version"),
+                                "replica_runs": [
+                                    {"replica": r.get("replica"), "stats_run": r.get("stats_run")}
+                                    for r in conv.get("replicas") or []
+                                ],
+                            },
+                            result_inline_json=None,
+                            queued_at=now,
+                            started_at=now,
+                            completed_at=now,
+                        )
+                        session.add(run_row)
+                        await session.commit()
+                        conv["analysis_run_id"] = run_row.id
+                        conv["stale"] = False
+                    report["convergence_diagnostics"] = conv
+        elif completed_reports and all(len(r.get("points") or []) < MIN_CONVERGENCE_FRAMES for r in completed_reports):
+            report["convergence_diagnostics"] = {
+                "status": "unavailable", "reason": "insufficient_frames",
+                "minimum_frames": MIN_CONVERGENCE_FRAMES, "replicas": [],
+            }
         children = list(
             (
                 await session.execute(
@@ -380,15 +481,13 @@ async def retry_md_analysis(job_id: str, session: AsyncSession = Depends(get_ses
         if parent.status == "cancelled" or parent.awaiting_input:
             return {"schema": "bms.md.analysis-retry.v1", "status": "cancelled",
                 "created_child_ids": []}
-        provenance = dict(parent.provenance or {})
-        md = dict(provenance.get("md") or {})
-        md.update(schema="bms.md.lifecycle.v1", dynamics_state="completed",
-            analysis_state="retrying", result_state="partial",
+        from services.md.state import apply_remote_md_analysis_retrying
+        if not await apply_remote_md_analysis_retrying(
+            session,
+            parent,
             aggregate_manifest_sha256=current_aggregate_sha256,
-            replica_manifest_set_sha256=manifest_set_sha256)
-        provenance["md"] = md
-        from services.remote_execution.executor import _publish_remote_transition
-        if not await _publish_remote_transition(session, parent, {"provenance": provenance}, require_lease=False):
+            replica_manifest_set_sha256=manifest_set_sha256,
+        ):
             await session.refresh(parent)
             return {"schema": "bms.md.analysis-retry.v1", "status": "cancelled" if parent.status == "cancelled" else "ownership_changed",
                 "created_child_ids": []}
@@ -399,25 +498,17 @@ async def retry_md_analysis(job_id: str, session: AsyncSession = Depends(get_ses
             "scheduled_replica_indices": [selected_index],
             "remaining_replica_indices": [index for index in retry_indices if index != selected_index]}
 
-    provenance = dict(parent.provenance or {})
-    md = dict(provenance.get("md") or {})
-    md.update(
-        {
-            "schema": "bms.md.lifecycle.v1",
-            "dynamics_state": "completed",
-            "analysis_state": "retrying",
-            "result_state": "partial",
-            "aggregate_manifest_sha256": current_aggregate_sha256,
-            "replica_manifest_set_sha256": manifest_set_sha256,
-        }
+    from services.md.state import (
+        mark_md_analysis_retry_child_cancelled,
+        mark_md_analysis_retry_failed,
+        mark_md_analysis_retrying,
     )
-    provenance["md"] = md
-    parent.provenance = provenance
-    parent.status = "running"
-    parent.queue_status = "running"
-    parent.completed_at = None
-    parent.error_message = None
-    await session.commit()
+    await mark_md_analysis_retrying(
+        session,
+        parent,
+        aggregate_manifest_sha256=current_aggregate_sha256,
+        replica_manifest_set_sha256=manifest_set_sha256,
+    )
 
     from services.job_submission import submit_job
 
@@ -471,33 +562,15 @@ async def retry_md_analysis(job_id: str, session: AsyncSession = Depends(get_ses
                 )
             except Exception:
                 await session.rollback()
-                partial_child = await session.get(Job, created_id)
-                if partial_child is not None:
-                    partial_child.status = "cancelled"
-                    partial_child.queue_status = "cancelled"
-                    partial_child.error_message = "MD_ANALYSIS_RETRY_ADMISSION_ROLLED_BACK"
-                    await session.commit()
+                await mark_md_analysis_retry_child_cancelled(session, created_id)
         failed_parent = await _job(job_id, session)
-        failed_provenance = dict(failed_parent.provenance or {})
-        failed_md = dict(failed_provenance.get("md") or {})
-        failed_md.update(
-            {
-                "schema": "bms.md.lifecycle.v1",
-                "dynamics_state": "completed",
-                "analysis_state": "failed",
-                "result_state": "partial",
-                "aggregate_manifest_sha256": current_aggregate_sha256,
-                "replica_manifest_set_sha256": manifest_set_sha256,
-                "analysis_child_ids": created_ids,
-            }
+        await mark_md_analysis_retry_failed(
+            session,
+            failed_parent,
+            aggregate_manifest_sha256=current_aggregate_sha256,
+            replica_manifest_set_sha256=manifest_set_sha256,
+            created_child_ids=created_ids,
         )
-        failed_provenance["md"] = failed_md
-        failed_parent.provenance = failed_provenance
-        failed_parent.status = "failed"
-        failed_parent.queue_status = "failed"
-        failed_parent.current_stage = "MD Analysis Retry Scheduling Failed"
-        failed_parent.error_message = "MD_ANALYSIS_RETRY_SCHEDULING_FAILED"
-        await session.commit()
         raise HTTPException(
             status_code=500,
             detail={

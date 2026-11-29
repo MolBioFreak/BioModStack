@@ -162,8 +162,14 @@ async def verified_boltzgen_design(session, design):
         if unloaded:
             with session.no_autoflush:
                 await session.refresh(design, attribute_names=sorted(unloaded))
+    from services.core_protein_result_contract import _resolved_confidence_metrics
+    supplied_metrics = (
+        _resolved_confidence_metrics(design)
+        if isinstance(design.confidence_metrics, dict)
+        else design.confidence_metrics
+    )
     supplied = (design.id, design.job_id, design.name, design.pdb_path, design.json_path,
-                copy.deepcopy(design.confidence_metrics))
+                copy.deepcopy(supplied_metrics))
     with session.no_autoflush:
         job = await session.scalar(select(Job).where(Job.id == design.job_id).execution_options(populate_existing=True))
         if job is None or revision_for_job(job) != 1 or job.model_id not in {'boltzgen', 'boltzgen_child'}:
@@ -183,10 +189,15 @@ async def verified_boltzgen_design(session, design):
         for row in rows:
             item = prepared[row.name]
             block = await asyncio.to_thread(scalar_block, item, row.id)
-            if (row.confidence_metrics or {}).get('core_protein_scientific') != block:
+            row_metrics = (
+                _resolved_confidence_metrics(row)
+                if isinstance(row.confidence_metrics, dict)
+                else row.confidence_metrics
+            )
+            if (row_metrics or {}).get('core_protein_scientific') != block:
                 raise CandidateIntegrityError('candidate_replay_changed', 'persisted scalar block differs from native authority')
             if row.id == supplied[0]:
-                if supplied != (row.id, row.job_id, row.name, row.pdb_path, row.json_path, row.confidence_metrics):
+                if supplied != (row.id, row.job_id, row.name, row.pdb_path, row.json_path, row_metrics):
                     raise CandidateIntegrityError('foreign_candidate_id', 'supplied candidate differs from persisted owner')
                 selected = {'block': block, 'artifacts': item['artifacts']}
         if selected is None:
@@ -213,11 +224,12 @@ async def ingest(job, output, session, *, commit=True):
     for candidate, item in prepared.items():
         payload = item['payload']
         design_id = str(uuid.uuid4())
-        session.add(Design(id=design_id, job_id=job.id, name=candidate, producer_model_id='boltzgen',
+        design = Design(id=design_id, job_id=job.id, name=candidate, producer_model_id='boltzgen',
             pdb_path=item['artifacts']['structure']['path'], json_path=item['artifacts']['metrics']['path'],
             confidence_metrics={**payload, 'core_protein_scientific_contract': 1,
                                 'core_protein_scientific': scalar_block(item, design_id),
-                                'core_protein_candidate_artifacts': item['artifacts']}))
+                                'core_protein_candidate_artifacts': item['artifacts']})
+        session.add(design)
     job.provenance = {**(job.provenance or {}), 'core_protein_candidate_publication': receipt}
     await session.flush()
     if job.model_id == 'boltzgen':
@@ -271,10 +283,11 @@ async def _generation_publication(job, output, session, *, publish=False, offset
     with session.no_autoflush:
         designs = list((await session.scalars(select(Design).where(Design.job_id == job.id, Design.source_stage.is_(None)))).all())
         artifacts = list((await session.scalars(select(JobArtifact).where(JobArtifact.owner_job_id == job.id))).all())
+    from services.core_protein_result_contract import _resolved_confidence_metrics
     await asyncio.to_thread(validate_persisted_publication, job, designs, root, observations=observations)
     for design in designs:
         block = await asyncio.to_thread(scalar_block, prepared[design.name], design.id)
-        if (design.confidence_metrics or {}).get('core_protein_scientific') != block:
+        if _resolved_confidence_metrics(design).get('core_protein_scientific') != block:
             raise ValueError('BoltzGen persisted native scalars changed')
     previous = (job.provenance or {}).get('boltzgen_generation_publication')
     if previous is None and not publish:
@@ -416,8 +429,9 @@ async def read_published_generation_page(job, session, *, offset=0, limit=100):
                     if criterion['criterion'] in canonical and criterion['evidence'] != canonical[criterion['criterion']]:
                         raise ValueError('BoltzGen decisive native scalar changed')
             item = {'payload': payload, 'artifacts': evidence, 'native_bytes': contents.get('native')}
+            from services.core_protein_result_contract import _resolved_confidence_metrics
             block = scalar_block(item, design.id)
-            if (design.confidence_metrics or {}).get('core_protein_scientific') != block:
+            if _resolved_confidence_metrics(design).get('core_protein_scientific') != block:
                 raise ValueError('BoltzGen persisted native scalars changed')
             expected = _candidate_lineage_fields(job, design.name, artifact.id, payload)
             if any(getattr(design, k) != v for k, v in expected.items()):

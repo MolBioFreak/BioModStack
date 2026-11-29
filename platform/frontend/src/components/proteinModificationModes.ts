@@ -1,4 +1,10 @@
-export type ModificationMode = 'de_novo_design' | 'rfd3_iteration' | 'resequence' | 'shape_blueprint';
+export type ModificationMode = 'de_novo_design' | 'redesign_structure' | 'resequence';
+
+export function normalizeModificationMode(value: unknown): string | undefined {
+    if (typeof value !== 'string') return undefined;
+    if (value === 'rfd3_iteration' || value === 'rfd3_local_redesign') return 'redesign_structure';
+    return value;
+}
 
 export interface DeNovoModificationModeCard {
     id: ModificationMode;
@@ -17,9 +23,9 @@ export const DE_NOVO_MODIFICATION_MODE_CARDS: DeNovoModificationModeCard[] = [
         labelClassName: 'text-[var(--text-primary)]',
     },
     {
-        id: 'rfd3_iteration',
+        id: 'redesign_structure',
         label: 'Redesign structure',
-        description: 'Load or simulate a complex, select residue roles in Mol*, then choose native RFD3 output or downstream sequence design and validation.',
+        description: 'Load or simulate a complex, select residue roles in Mol*, then redesign with RFD4-Proteina or run downstream sequence design and validation.',
         cardClassName: 'border-[var(--border-primary)] bg-[var(--card-bg)] hover:border-[var(--accent-primary)]',
         labelClassName: 'text-[var(--text-primary)]',
     },
@@ -27,13 +33,6 @@ export const DE_NOVO_MODIFICATION_MODE_CARDS: DeNovoModificationModeCard[] = [
         id: 'resequence',
         label: 'Resequence',
         description: 'Resequence a design from any generator with a chosen engine and residue selection, then validate it.',
-        cardClassName: 'border-[var(--border-primary)] bg-[var(--card-bg)] hover:border-[var(--accent-primary)]',
-        labelClassName: 'text-[var(--text-primary)]',
-    },
-    {
-        id: 'shape_blueprint',
-        label: 'Shape',
-        description: 'Author a geometry blueprint using the existing shape workbench.',
         cardClassName: 'border-[var(--border-primary)] bg-[var(--card-bg)] hover:border-[var(--accent-primary)]',
         labelClassName: 'text-[var(--text-primary)]',
     },

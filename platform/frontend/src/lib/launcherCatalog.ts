@@ -19,11 +19,11 @@ export const launcherWorkflowTemplates = [
         {
             id: 'antibody_denovo',
             name: 'De Novo Binder Design',
-            description: 'Choose BC2, BoltzGen, PPIFlow or RFantibody with model-native inputs and settings, then review candidates for optional selected refinement or GROMACS MD.',
+            description: 'Choose BC2, BoltzGen, or PPIFlow with model-native inputs and settings, then review candidates for optional selected refinement or GROMACS MD.',
             icon: 'flask',
             color: '#14B8A6',
             stages: [
-                { tool: 'BindCraft2 / BoltzGen / PPIFlow / RFantibody' },
+                { tool: 'BindCraft2 / BoltzGen / PPIFlow' },
                 { tool: 'Candidate review' },
                 { tool: 'Compatible refinement (optional)' }
             ],
@@ -32,7 +32,7 @@ export const launcherWorkflowTemplates = [
         {
             id: 'protein_modification_experimental',
             name: 'De Novo Design',
-            description: 'Start with RFD4-Proteina, choose another generation engine, or open a redesign, resequencing or shape editor.',
+            description: 'Start with RFD4-Proteina, choose another generation engine, or open a redesign or resequencing editor.',
             icon: 'cube',
             color: '#22C55E',
             stages: [
@@ -43,21 +43,11 @@ export const launcherWorkflowTemplates = [
             ],
         },
 ];
-export const launcherExperimentalTemplates = [
-        {
-            id: 'oligo_design',
-            name: 'Oligo Designer',
-            description: 'Design nucleoprotein assemblies with validation.',
-            icon: 'dna',
-            color: '#6366F1',
-            experimental: true,
-            stages: [{ tool: 'RFDpoly' }, { tool: 'Boltz-2' }, { tool: 'Filtering' }],
-        },
-];
+export const launcherExperimentalTemplates: Array<{ id: string; name: string; description: string; icon: string; color: string; experimental: boolean; stages: Array<{ tool: string }> }> = [];
 
 export function visibleLauncherTemplates<T extends { id: string }>(templates: T[], debug = false): T[] {
   return templates.filter(t => ![
-    'structure_validation', 'structure_prediction', 'boltz_cp_experimental', 'binder_design',
-    'protein_cad_experimental', 'protein_local_redesign', 'protein_hunter_experimental', 'confornets_experimental',
+    'structure_validation', 'structure_prediction', 'boltz_cp_experimental',
+    'protein_cad_experimental', 'protein_local_redesign',
   ].includes(t.id) && (t.id !== 'dna_polymerase' || debug));
 }

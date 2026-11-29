@@ -66,7 +66,6 @@ def test_real_compiler_binds_acquired_layout_when_plain_path_is_absent(
     monkeypatch.setattr(SourceIdentity, 'from_checkout', classmethod(lambda cls, root: identity))
     monkeypatch.setattr(nextflow, 'resolve_nextflow_executable', lambda: 'nextflow')
     monkeypatch.setattr('services.gpu_config.read_scheduler_config', lambda: {})
-    monkeypatch.setattr('services.msa_server.read_server_settings', lambda: {})
     generation = tmp_path / 'layouts' / member / DIGEST_A
     generation.mkdir(parents=True)
     monkeypatch.setattr(paths, 'get_weights_root', lambda: tmp_path)
@@ -98,15 +97,6 @@ def test_workflow_adapter_prefers_the_installed_apptainer_without_reordering_pat
     assert 'export PATH="$_bms_apptainer_dir:$PATH"' in script
 
 
-def test_general_rfd3_request_is_read_from_the_staged_task_copy():
-    module = (REPO_ROOT / 'modules/rfd3.nf').read_text()
-    assert 'new File((generalGenerationRequest ? params.rfd3_generation_request_path : params.rfd3_request_path).toString()).name' in module
-    assert "--request '${requestPath}'" in module
-    # PrepareGeneralRFD3Input already stages the request next to the native input.
-    workflow = (REPO_ROOT / 'workflows/protein_design.nf').read_text()
-    assert "path({ [request_json, 'rfd3_sources'] })" in workflow
-
-
 def test_native_runners_set_the_environment_their_images_require():
     complexa = (REPO_ROOT / 'scripts/bms_complexa/run.py').read_text()
     assert 'env.setdefault("COMPLEXA_INIT", "bms")' in complexa
@@ -117,19 +107,21 @@ def test_native_runners_set_the_environment_their_images_require():
 
 
 def test_framed_native_log_scheduling_event_is_decoded_and_idempotent(tmp_path):
+    from database import Job
     from services import rf_filter_task_roster as roster
-    from test_rf_filter_task_roster import owner
-    job = owner(tmp_path)
+    job = Job(id='roster', name='roster', model_id='antibody_denovo', mode='nanobody_binder',
+              params={'pred_method': 'rf3', 'skip_rfd_seq': True}, output_dir=str(tmp_path),
+              status='running', provenance={'core_protein_scientific_contract': 1})
     assert roster.begin(job, job.params)
-    bare = '[30/cfa1c7] Submitted process > PROTEIN_LOCAL_REDESIGN:FilterRFD3 (1)'
+    bare = '[30/cfa1c7] Submitted process > FilterRF3 (1)'
     framed = 'Oct-29 14:06:17.649 [Task submitter] INFO  nextflow.Session - ' + bare
     assert roster.observe(job, bare)
     assert roster.observe(job, framed)
-    task = job.provenance[roster.KEY]['stages']['rfd3_backbone_filter']['tasks']['1']
+    task = job.provenance[roster.KEY]['stages']['rf3_prediction_filter']['tasks']['1']
     assert len(task['executions']) == 1
     with pytest.raises(ValueError, match='decoded'):
         roster.observe(job, 'Oct-29 14:06:17.649 [Task submitter] INFO  nextflow.Session - '
-                            '[30/cfa1c7] Submitted process > PROTEIN_LOCAL_REDESIGN:FilterRFD3 (bad)')
+                            '[30/cfa1c7] Submitted process > FilterRF3 (bad)')
 
 
 def test_filter_stage_label_never_replaces_canonical_candidate_identity(tmp_path):
@@ -163,7 +155,7 @@ def test_complexa_publishes_its_results_directory_where_the_reader_looks():
 
 
 def test_laproteina_sample_count_follows_requested_designs_unless_set_explicitly():
-    module = (REPO_ROOT / 'modules/protein_cad_experimental.nf').read_text()
+    module = (REPO_ROOT / 'modules/denovo_generation.nf').read_text()
     la = "params.pcad_laproteina_samples_per_length ?: params.laproteina_samples_per_length ?: params.pcad_num_designs ?: 8"
     assert la in module
     # DISCO's own count already follows the request the same way.
@@ -182,12 +174,10 @@ def test_compiled_laproteina_job_carries_requested_designs_and_no_invented_sampl
 
 
 def test_profile_does_not_pin_laproteina_samples_per_length_ahead_of_requested_designs():
-    import re
     config = (REPO_ROOT / 'nextflow.config').read_text()
-    profile = re.search(r"\n    protein_cad_experimental \{.*?\n    \}\n", config, re.S).group(0)
-    # A profile default would always win over the requested design count.
-    assert 'laproteina_samples_per_length' not in profile
-    assert 'pcad_num_designs = 8' in profile
+    assert 'protein_cad_experimental {' not in config
+    # A config default would always win over the requested design count.
+    assert 'pcad_laproteina_samples_per_length' not in config
 
 
 def test_complexa_container_points_the_af2_reward_at_the_acquired_parameters():

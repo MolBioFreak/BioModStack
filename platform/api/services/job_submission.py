@@ -41,7 +41,12 @@ from services.md.launch_contract import MDLaunchError, materialize_md_job_spec
 from services.md.results import expected_analysis_implementation_sha256
 from services.md.state import MdStateError, create_md_run, create_replica_attempt
 from services.nextflow import normalize_plr_input_pdb_path, normalize_plr_structure_validators
-from services.rfd3_generation import GenerationContractError, file_sha256, materialize_generation_request
+def file_sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with Path(path).open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
 from services.global_experiments.launch_contexts import (
     LaunchContextError,
     claim_launch_context,
@@ -87,6 +92,63 @@ logger = logging.getLogger(__name__)
 DEFAULT_FAMPNN_CHECKPOINT = "fampnn_0_0.pt"
 
 
+_NON_PROTEIN_COMPUTE_MODEL_IDS = frozenset({
+    "nanopore",
+    "family_msa_nucleic",
+    "family_msa_protein",
+    "molecular_dynamics",
+})
+_NON_PROTEIN_COMPUTE_PREFIXES = (
+    "ont",
+    "ngs",
+    "dorado",
+    "epi2me",
+    "nextflow_ngs",
+    "nanopore",
+    "minknow",
+    "family_msa",
+)
+_NON_PROTEIN_COMPUTE_CATEGORIES = frozenset({
+    "alignment",
+    "sequence_analysis",
+    "molecular_dynamics",
+})
+
+
+def is_protein_compute_model(model_id: str | None) -> bool:
+    """Return True when model_id launches a protein compute workflow."""
+    normalized = str(model_id or "").strip().lower()
+    if not normalized:
+        return False
+    if normalized in _NON_PROTEIN_COMPUTE_MODEL_IDS or normalized.startswith(_NON_PROTEIN_COMPUTE_PREFIXES):
+        return False
+    try:
+        model = get_registry().get_model(normalized)
+        category = str(getattr(model, "category", "") or "").strip().lower()
+        if category in _NON_PROTEIN_COMPUTE_CATEGORIES:
+            return False
+    except Exception:
+        pass
+    return True
+
+
+def require_protein_compute_feature(model_id: str | None) -> None:
+    """Block protein compute job submissions when BMS_FEATURE_PROTEIN_COMPUTE is disabled."""
+    if not is_protein_compute_model(model_id):
+        return
+    from biomodstack_runtime_profile import install_feature_enabled
+
+    if not install_feature_enabled("protein_compute"):
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "code": "PROTEIN_COMPUTE_DISABLED",
+                "message": "Protein compute module is disabled for this installation.",
+                "model_id": str(model_id or "").strip(),
+            },
+        )
+
+
 def _raise_if_workflow_launches_disabled(action: str) -> None:
     if workflow_launches_allowed():
         return
@@ -99,7 +161,7 @@ _MD_OUTPUT_SLUG = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _MD_SHA256 = re.compile(r"^[0-9a-f]{64}$")
 
 
-_MD_ANALYSIS_SIF_SHA256 = "3a74031e20dbd5012b7e532134f81816d596521dde47c4439fd1d6ae54fa5c68"
+_MD_ANALYSIS_SIF_SHA256 = "f9ecfc7067744c2e11ab3d4546377bb62a3fcf6b76c8083bb2a550352d49e3b5"
 
 
 _MD_TERMINAL_STATES = {"completed", "failed", "cancelled"}
@@ -640,48 +702,6 @@ def _validate_plr_validator_availability(registry, params: dict) -> None:
         )
 
 
-def _build_msa_batch_child_params(
-    source_params: Dict[str, Any],
-    sequences_for_msa: List[Dict[str, Any]],
-    source_model_id: Any = None,
-    source_mode: Any = None,
-) -> Dict[str, Any]:
-    child_params = {
-        'sequences': sequences_for_msa,
-        'sequences_json': json.dumps(sequences_for_msa),
-        'reference_sequence': source_params.get('msa_reference_sequence'),
-        'msa_force_refresh': source_params.get('msa_force_refresh', False),
-        'msa_cache_only': source_params.get('msa_cache_only', False),
-        'msa_use_gpu': source_params.get('msa_use_gpu', True),
-        'msa_max_seqs': source_params.get('msa_max_seqs'),
-        'msa_preset': source_params.get('msa_preset', 'fast'),
-        'msa_use_expand': source_params.get('msa_use_expand'),
-        'msa_use_env': source_params.get('msa_use_env'),
-        'msa_num_iterations': source_params.get('msa_num_iterations'),
-        'msa_evalue': source_params.get('msa_evalue'),
-        'msa_min_seq_id': source_params.get('msa_min_seq_id'),
-        'msa_min_coverage': source_params.get('msa_min_coverage'),
-        'msa_taxon_list': source_params.get('msa_taxon_list'),
-        'msa_min_depth_warning': source_params.get('msa_min_depth_warning'),
-        'msa_min_depth_fail': source_params.get('msa_min_depth_fail'),
-        'msa_gpu_mode': source_params.get('msa_gpu_mode'),
-        'msa_gpu_threshold': source_params.get('msa_gpu_threshold'),
-        'msa_preferred_gpus': source_params.get('msa_preferred_gpus'),
-        'msa_excluded_gpus': source_params.get('msa_excluded_gpus'),
-        'msa_gpu_server_mode': source_params.get('msa_gpu_server_mode'),
-        'msa_gpu_server_wait_timeout': source_params.get('msa_gpu_server_wait_timeout'),
-        'msa_gpu_server_db_load_mode': source_params.get('msa_gpu_server_db_load_mode'),
-        'msa_gpu_server_startup_wait': source_params.get('msa_gpu_server_startup_wait'),
-        'msa_local_db': source_params.get('msa_local_db'),
-        'msa_cache_dir': source_params.get('msa_cache_dir'),
-        'msa_threads': source_params.get('msa_threads'),
-        'msa_target_shard_mode': source_params.get('msa_target_shard_mode'),
-        'msa_target_shards': source_params.get('msa_target_shards'),
-        'msa_target_shard_min_size_gb': source_params.get('msa_target_shard_min_size_gb'),
-    }
-    return child_params
-
-
 def _standard_job_output_dir(name: str, timestamp: str, preallocated_job_id: str | None) -> Path:
     if preallocated_job_id is not None:
         return get_results_dir() / preallocated_job_id
@@ -1015,80 +1035,7 @@ async def _find_reusable_child(session, job_data):
 
 def _create_batch_msa_job(session, job_data, num_jobs, mutagenesis_variants, msa_provider,
                           base_output_dir, batch_id, batch_name, inherited_source_revision, inherited_source_tree):
-    msa_job = None
-    needs_msa = False
-    sequences_for_msa = []
-
-    # Logging MSA batch intent
-
-
-    # Mutagenesis: generate per-variant MSAs when using MSA
-    if mutagenesis_variants and num_jobs > 1 and msa_provider not in {'colabfold_api', 'neurosnap_api'}:
-        use_msa = job_data.params.get('boltz_use_msa', True) or job_data.params.get('rf3_use_msa', False)
-        if use_msa:
-            sequences_for_msa = []
-            for idx, variant in enumerate(mutagenesis_variants):
-                seq = variant.get('sequence')
-                if not seq:
-                    continue
-                name = variant.get('name', f'var_{idx + 1}')
-                sequences_for_msa.append({'name': name, 'sequence': seq})
-            # Always regenerate MSAs for mutagenesis variants
-            job_data.params['msa_force_refresh'] = True
-            # Ensure no shared reference MSA is used
-            job_data.params.pop('msa_reference_sequence', None)
-            needs_msa = len(sequences_for_msa) > 0
-            if needs_msa:
-                logger.info(f"[MSA BATCH] Mutagenesis mode: {len(sequences_for_msa)} per-variant MSAs")
-    # Legacy: single reference MSA for multi-sequence batches
-    if not needs_msa and job_data.params.get('msa_reference_sequence') and num_jobs > 1:
-        needs_msa = True
-        sequences_for_msa = [{
-            'name': 'reference_msa',
-            'sequence': job_data.params['msa_reference_sequence']
-        }]
-        logger.info(f"[MSA BATCH] Reference MSA for {num_jobs} variants")
-    elif num_jobs > 1 and 'sequence_input' in job_data.params:
-        # Multiple inference jobs with potentially different sequences
-        # For now, skip MSA batching if all use same sequence (normal parallel runs)
-        pass
-    elif 'boltz_use_msa' in job_data.params and job_data.params.get('boltz_use_msa', True):
-        # Single job that needs MSA - handled by normal flow (no separate MSA job)
-        pass
-
-    if needs_msa and sequences_for_msa:
-        msa_job_id = str(uuid.uuid4())
-        msa_output_dir = str(Path(base_output_dir) / "msa_batch")
-        os.makedirs(msa_output_dir, exist_ok=True)
-
-        msa_job = Job(
-            id=msa_job_id,
-            name=f"{job_data.name}_msa",
-            model_id='msa_batch',
-            mode='msa_generation',
-            params={**_build_msa_batch_child_params(
-                source_params=job_data.params,
-                sequences_for_msa=sequences_for_msa,
-                source_model_id=job_data.model_id,
-                source_mode=job_data.mode,
-            ), "remote_result_policy": job_data.execution_policy.remote_result_policy},
-            output_dir=msa_output_dir,
-            status=JobStatus.QUEUED.value,
-            batch_id=batch_id,
-            batch_name=batch_name,
-            queue_status='queued',
-            vram_estimate_mb=3000,  # MSA uses ~3GB VRAM
-            sequence_length=len(sequences_for_msa[0]['sequence']) if sequences_for_msa else 300,
-            priority=10,  # HIGH priority - unblocks inference jobs
-            job_phase='msa_generation',
-            msa_sequences=sequences_for_msa,
-            execution_target_id=job_data.execution_target_id,
-            execution_source_revision=inherited_source_revision,
-            execution_source_tree=inherited_source_tree,
-        )
-        session.add(msa_job)
-        logger.info(f"[MSA BATCH] Created MSA batch job {msa_job_id[:8]}... for {len(sequences_for_msa)} sequences")
-    return msa_job
+    return None
 
 
 async def _materialize_job_inputs(job_params, job_id, output_dir, normalized_model_id, normalized_mode,
@@ -1342,6 +1289,7 @@ async def _create_job(
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     require_molecular_dynamics_feature(job_data.model_id)
+    require_protein_compute_feature(job_data.model_id)
     _raise_if_workflow_launches_disabled("create new workflow jobs")
     md_input_resolver: Callable[[str], str] = (
         cast(Callable[[str], str], _md_input_resolver)
@@ -1721,13 +1669,13 @@ async def _create_job(
     from services.msa_policy import requires_msa_search
     if msa_provider in {"colabfold_api", "neurosnap_api"} and requires_msa_search(job_data.model_id, job_data.params):
         if not (_supports_colabfold_api_single_job(job_data.model_id, job_data.mode)
-                or (job_data.model_id in {"esmfold2", "esmfold2_experimental"}
+                or (job_data.model_id == "esmfold2"
                     and job_data.mode in {"predict", "complex"})):
             raise HTTPException(
                 status_code=422,
                 detail=(
                     "API MSA preparation is supported for "
-                    "structure launches (boltz2/rf3/protenix/esmfold2/esmfold2_experimental predict|complex, "
+                    "structure launches (boltz2/rf3/protenix/esmfold2 predict|complex, "
                     "boltz_cp_experimental design)."
                 ),
             )
@@ -1915,23 +1863,6 @@ async def _create_job(
             from services.gpu_orchestrator import md_root_vram_estimate
             vram_estimate = md_root_vram_estimate(job_params, vram_estimate,
                 selected_plan=execution_preview['plan'] if execution_preview is not None else None)
-
-        if (
-            normalized_model_id == "protein_modification_experimental"
-            and normalized_mode == "de_novo_design"
-            and str(job_params.get("generator") or "rfd3").strip().lower() == "rfd3"
-        ):
-            try:
-                job_params, _generation_request_path = materialize_generation_request(
-                    job_params,
-                    output_dir=output_dir,
-                    job_id=job_id,
-                )
-            except GenerationContractError as exc:
-                raise HTTPException(
-                    status_code=422,
-                    detail={"rfd3_generation_contract_error": str(exc)},
-                ) from exc
 
         if isinstance(job_params, dict):
             job_params = _ensure_job_resume_identity(
@@ -2581,15 +2512,6 @@ def _launch_context_http_error(exc: LaunchContextError) -> HTTPException:
     )
 
 
-async def _reserve_selected_run_group(experiment_session, *, group_id, domain_id):
-    from services.ngs_molbio_n5 import reserve_run_group, ResourceAdmissionDenied
-    try:
-        return await reserve_run_group(experiment_session, group_id=group_id,
-                                       domain_id=domain_id, actor='native-child-submission')
-    except ResourceAdmissionDenied as exc:
-        raise LaunchContextError(exc.code, exc.reason, status_code=409) from exc
-
-
 async def submit_selected_child_jobs(
     requests: list[JobCreate], background_tasks: BackgroundTasks,
     session: AsyncSession, experiment_session: AsyncSession, *,
@@ -2633,9 +2555,6 @@ async def submit_selected_child_jobs(
             responses = [await submit_job(item, background_tasks, session, _commit=False) for item in requests]
             await session.commit()
             return responses
-        destination = await resolve_launch_context_for_display(experiment_session, destination_launch_context_id)
-        await _reserve_selected_run_group(experiment_session, group_id=prepared['run_group_id'],
-                                          domain_id=destination.domain_experiment_id)
         return await _create_prepared_child_batch(requests, background_tasks, session, experiment_session)
     except LaunchContextError as exc:
         await session.rollback()
@@ -2799,10 +2718,6 @@ async def submit_job(
                             raise HTTPException(422, str(exc)) from exc
                         if retained_preview['approval_digest'] != job_data.execution_plan_approval:
                             raise HTTPException(409, 'Execution plan approval is stale; preview and approve the current request')
-                from experiment_models import ExperimentWorkflowRun
-                run = await experiment_session.get(ExperimentWorkflowRun, prepared_attempt.workflow_run_id)
-                await _reserve_selected_run_group(experiment_session, group_id=run.run_group_id,
-                    domain_id=preview_context.domain_experiment_id)
             job_data.params = await validate_bound_job_request(
                 experiment_session,
                 preview_context,
@@ -2982,6 +2897,7 @@ async def submit_job(
 
 async def preview_submission(job_data: JobCreate, session: AsyncSession, experiment_session: AsyncSession | None = None):
     """Prepare the request for its existing nonexecuting preview."""
+    require_protein_compute_feature(job_data.model_id)
     _managed_resume_output_dir(job_data.params.get("resume_source_dir"))
     job_data = job_data.model_copy(deep=True)
     await _prepare_selected_structure(job_data, session)

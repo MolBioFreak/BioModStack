@@ -90,32 +90,6 @@ CM_LANDSCAPE_SCHEMA = pa.schema(
         ("provenance_json", pa.string()),
     ]
 )
-DESIGN_ARTIFACT_FIELDS = (
-    "confidence_metrics",
-    "residue_plddt",
-    "rfa_loop_metrics",
-    "rfa_hotspot_metrics",
-    "provenance",
-    "review_artifact_manifest",
-    "review_role_map",
-    "chain_metrics",
-    "frustration_residues",
-    "rfa_design_loops",
-    "rfa_hotspots",
-    "ppiflow_loop_metrics",
-    "metric_provenance",
-    "metric_completeness",
-    "pair_chains_iptm",
-    "chains_ptm",
-)
-DESIGN_PAYLOAD_SCHEMA = pa.schema(
-    [
-        ("row_index", pa.int64()),
-        ("design_id", pa.string()),
-        ("field_name", pa.string()),
-        ("payload_json", pa.string()),
-    ]
-)
 TELEMETRY_SCHEMA = pa.schema(
     [
         ("row_index", pa.int64()),
@@ -185,23 +159,6 @@ def statistics_source_sha(payload: Mapping[str, Any], stored_sha256: Any) -> str
     if stored_sha256 not in (None, "") and str(stored_sha256) != computed:
         raise ValueError("stored FrustraMPNN statistics digest does not match RFC 8785 source bytes")
     return str(stored_sha256 or computed)
-
-
-def design_json_text(value: Any) -> str:
-    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=True)
-
-
-def design_field_rows(
-    design_id: str, field_name: str, payload: Any, *, row_index: int = 0
-) -> dict[str, Any]:
-    if not design_id or field_name not in DESIGN_ARTIFACT_FIELDS:
-        raise ValueError("invalid Design artifact field")
-    return {
-        "row_index": int(row_index),
-        "design_id": str(design_id),
-        "field_name": str(field_name),
-        "payload_json": design_json_text(payload),
-    }
 
 
 def digest_rows(rows: Iterable[Mapping[str, Any]]) -> str:
@@ -594,43 +551,6 @@ def backfill_frustrampnn_comparisons(
     return count
 
 
-def backfill_design_payloads(
-    source: sqlite3.Connection,
-    target: sqlite3.Connection,
-    root: Path,
-    source_artifact_root: Path | None = None,
-) -> int:
-    total = 0
-    for field_name in DESIGN_ARTIFACT_FIELDS:
-        source_rows = []
-        for design_id, raw in source.execute(f'SELECT id, "{field_name}" FROM designs WHERE "{field_name}" IS NOT NULL ORDER BY id'):
-            value = json_value(raw)
-            if isinstance(value, dict) and value.get("schema") in {
-                "bms.scientific-artifact-reference.v1",
-                "bms.scientific-artifact-row-reference.v1",
-            }:
-                continue
-            source_rows.append(
-                design_field_rows(
-                    str(design_id),
-                    field_name,
-                    value,
-                    row_index=len(source_rows),
-                )
-            )
-        if not source_rows:
-            continue
-        source_sha256 = digest_rows(source_rows)
-        artifact = install_parquet_rows(root=root, owner_kind="design_json_field", owner_id=field_name, role="payload", schema_id="bms.design-json-field.v1", schema_version=1, source_sha256=source_sha256, rows=source_rows, schema=DESIGN_PAYLOAD_SCHEMA)
-        artifact_rows = read_rows(artifact, root=root)
-        if artifact_rows != source_rows:
-            raise ValueError(f"Design field {field_name} artifact equivalence failed")
-        updates = [(f'UPDATE designs SET "{field_name}" = ? WHERE id = ?', (json_text(artifact_row_reference(artifact.reference(), int(row["row_index"]), value_field="payload_json")), str(row["design_id"]))) for row in source_rows]
-        publish_group(target, artifact=artifact, source_info=artifact_source_info(source_store="core", source_table="designs", source_column=field_name, source_key=f"field:{field_name}", source_sha256=source_sha256), equivalence_sha256=digest_rows(artifact_rows), updates=updates)
-        total += len(source_rows)
-    return total
-
-
 def backfill_frustrampnn_landscape(
     source: sqlite3.Connection,
     target: sqlite3.Connection,
@@ -842,16 +762,6 @@ def retire_legacy_landscape_rows(
             raise ValueError(
                 f"FrustraMPNN comparison {comparison_id} remains inline"
             )
-    for field_name in DESIGN_ARTIFACT_FIELDS:
-        for design_id, raw_payload in target.execute(
-            f'SELECT id, "{field_name}" FROM designs '
-            f'WHERE "{field_name}" IS NOT NULL'
-        ):
-            if not _is_compact_artifact_reference(raw_payload):
-                raise ValueError(
-                    f"Design {design_id} field {field_name} remains inline"
-                )
-
     before = {
         "conformational_mapping_landscape_rows": int(
             target.execute(
@@ -978,9 +888,6 @@ def main() -> int:
                     source, target, args.artifact_root, source_artifact_root
                 ),
                 "frustrampnn_comparisons": backfill_frustrampnn_comparisons(
-                    source, target, args.artifact_root, source_artifact_root
-                ),
-                "design_payload_rows": backfill_design_payloads(
                     source, target, args.artifact_root, source_artifact_root
                 ),
                 "frustrampnn_landscape_rows": backfill_frustrampnn_landscape(

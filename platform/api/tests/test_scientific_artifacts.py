@@ -71,77 +71,172 @@ def _install_transactional_artifact(root, transaction_id, *, value=1):
     )
 
 
-def test_small_design_scientific_array_is_externalized_before_flush(
-    tmp_path, monkeypatch: pytest.MonkeyPatch
-):
-    monkeypatch.setenv("BMS_DATA", str(tmp_path / "bms-data"))
-    engine = create_engine(f"sqlite:///{tmp_path / 'design.db'}")
+@pytest.mark.asyncio
+async def test_design_json_fields_persist_inline_for_small_and_oversized_payloads(tmp_path, monkeypatch):
+    from database import Job
+
+    artifact_dir = tmp_path / 'artifacts'
+    monkeypatch.setenv('BMS_SCIENTIFIC_ARTIFACT_ROOT', str(artifact_dir))
+    db_file = tmp_path / 'design_inline.db'
+    engine = create_async_engine(f'sqlite+aiosqlite:///{db_file}')
+    sessions = async_sessionmaker(engine, expire_on_commit=False)
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    try:
+        async with sessions() as session:
+            job = Job(id='job-inline', name='inline', model_id='boltzgen', mode='protein_design', status='completed', params={})
+            design = Design(
+                job_id=job.id,
+                name='inline_0',
+                pdb_path='/tmp/inline_0.pdb',
+                residue_plddt=[0.5, 0.9],
+                provenance={'blob': 'x' * 300_000, 'source': 'inline'},
+                confidence_metrics={'ptm': 0.88},
+            )
+            session.add_all([job, design])
+            await session.commit()
+            design_id = design.id
+            assert design_id
+
+        assert list(artifact_dir.rglob('*.parquet')) == []
+        async with sessions() as session:
+            reloaded = await session.get(Design, design_id)
+            assert reloaded is not None
+            assert reloaded.residue_plddt == [0.5, 0.9]
+            assert reloaded.confidence_metrics == {'ptm': 0.88}
+            assert len(reloaded.provenance['blob']) == 300_000
+            receipt_count = (await session.execute(text('SELECT COUNT(*) FROM scientific_artifact_receipts'))).scalar_one()
+            assert receipt_count == 0
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_uncommitted_session_close_cleans_up_orphan_parquet(tmp_path, monkeypatch):
+    artifact_dir = tmp_path / 'artifacts'
+    monkeypatch.setenv('BMS_SCIENTIFIC_ARTIFACT_ROOT', str(artifact_dir))
+    db_file = tmp_path / 'implicit_close.db'
+    engine = create_async_engine(f'sqlite+aiosqlite:///{db_file}')
+    sessions = async_sessionmaker(engine, expire_on_commit=False)
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    try:
+        async with sessions() as session:
+            installed = await publish_table_rows(
+                session,
+                owner_kind='close-test',
+                owner_id='orphan-1',
+                role='rows',
+                schema_id='bms.test.v1',
+                source_sha256='e' * 64,
+                rows=[{'value': 7}],
+                schema=pa.schema([('value', pa.int64())]),
+            )
+            staged_path = installed.storage_path
+            assert staged_path.exists()
+        assert not staged_path.exists()
+        async with sessions() as session:
+            cnt = (await session.execute(text('SELECT COUNT(*) FROM scientific_artifact_receipts'))).scalar_one()
+            assert cnt == 0
+    finally:
+        await engine.dispose()
+
+
+def test_migration_52_inlines_design_json_artifacts_and_nested_manifest_roles(tmp_path, monkeypatch):
+    from migrations.inline_design_json_artifacts import migrate as migrate_52
+
+    artifact_dir = tmp_path / 'scientific_artifacts'
+    monkeypatch.setenv('BMS_SCIENTIFIC_ARTIFACT_ROOT', str(artifact_dir))
+    db_path = tmp_path / 'biomodstack.db'
+    engine = create_engine(f'sqlite:///{db_path}')
     Base.metadata.create_all(engine)
-    with Session(engine) as session:
-        session.add(
-            Design(
-                id="design-small-dense",
-                job_id="job-small-dense",
-                name="small dense",
-                pdb_path="small.pdb",
-                residue_plddt=[0.5],
-            )
-        )
-        session.commit()
-    with engine.connect() as connection:
-        raw = connection.execute(
-            text("SELECT residue_plddt FROM designs WHERE id = :id"),
-            {"id": "design-small-dense"},
-        ).scalar_one()
-        receipts = connection.execute(
-            text(
-                "SELECT owner_kind, owner_id, role, row_count "
-                "FROM scientific_artifact_receipts"
-            )
-        ).all()
-    reference = json.loads(raw)
-    assert reference["schema"] == "bms.scientific-artifact-row-reference.v1"
-    assert receipts == [
-        (
-            "design_field",
-            "design-small-dense:residue_plddt",
-            "payload",
-            1,
-        )
-    ]
+    engine.dispose()
 
+    design_schema = pa.schema([
+        ('row_index', pa.int64()),
+        ('design_id', pa.string()),
+        ('field_name', pa.string()),
+        ('payload_json', pa.string()),
+    ])
+    role_payload = json.dumps({'A': 'target', 'B': 'binder'})
+    role_art = install_parquet_rows(
+        root=artifact_dir,
+        owner_kind='design_json_field',
+        owner_id='review_role_map',
+        role='payload',
+        schema_id='bms.design-json-field.v1',
+        schema_version=1,
+        source_sha256='1' * 64,
+        rows=[{'row_index': 0, 'design_id': 'd1', 'field_name': 'review_role_map', 'payload_json': role_payload}],
+        schema=design_schema,
+    )
+    role_ref = artifact_row_reference(role_art.reference(), 0, value_field='payload_json')
+    manifest_payload = json.dumps({
+        'schema': 'bms.review-artifacts.v1',
+        'artifacts': {},
+        'roles': {**role_ref, 'has_binder': False},
+    })
+    manifest_art = install_parquet_rows(
+        root=artifact_dir,
+        owner_kind='design_field',
+        owner_id='d1:review_artifact_manifest',
+        role='payload',
+        schema_id='bms.design.field.v1',
+        schema_version=1,
+        source_sha256='2' * 64,
+        rows=[{'row_index': 0, 'design_id': 'd1', 'field_name': 'review_artifact_manifest', 'payload_json': manifest_payload}],
+        schema=design_schema,
+    )
+    manifest_ref = artifact_row_reference(manifest_art.reference(), 0, value_field='payload_json')
+    kept_art = install_parquet_rows(
+        root=artifact_dir,
+        owner_kind='conformational_mapping_record',
+        owner_id='cm-1',
+        role='payload',
+        schema_id='bms.cm.v1',
+        schema_version=1,
+        source_sha256='3' * 64,
+        rows=[{'v': 1}],
+        schema=pa.schema([('v', pa.int64())]),
+    )
 
-def test_unrelated_design_update_keeps_existing_dense_artifact_receipt(
-    tmp_path, monkeypatch: pytest.MonkeyPatch
-):
-    monkeypatch.setenv("BMS_DATA", str(tmp_path / "bms-data"))
-    engine = create_engine(f"sqlite:///{tmp_path / 'design-update.db'}")
-    Base.metadata.create_all(engine)
-    with Session(engine) as session:
-        session.add(
-            Design(
-                id="design-update",
-                job_id="job-update",
-                name="before",
-                pdb_path="update.pdb",
-                residue_plddt=[0.5],
-            )
+    conn = sqlite3.connect(db_path)
+    conn.execute('INSERT INTO jobs (id, name, model_id, mode, status, queue_status, params) VALUES (?, ?, ?, ?, ?, ?, ?)', ('j1', 'j', 'boltzgen', 'design', 'completed', 'completed', '{}'))
+    conn.execute(
+        'INSERT INTO designs (id, job_id, name, pdb_path, review_role_map, review_artifact_manifest) VALUES (?, ?, ?, ?, ?, ?)',
+        ('d1', 'j1', 'cand1', 'c.pdb', json.dumps(role_ref), json.dumps(manifest_ref)),
+    )
+    now_val = '2026-11-28T00:00:00'
+    for art in (role_art, manifest_art, kept_art):
+        conn.execute(
+            'INSERT INTO scientific_artifact_receipts (artifact_id, owner_kind, owner_id, role, schema_id, artifact_schema_version, content_sha256, size_bytes, row_count, column_schema_sha256, storage_root, relative_path, media_type, availability, source_receipts_json, created_at) VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+            (art.artifact_id, art.owner_kind, art.owner_id, art.role, art.schema_id, art.content_sha256, art.size_bytes, art.row_count, art.column_schema_sha256, 'scientific_artifacts', art.relative_path, art.media_type, 'available', '{}', now_val),
         )
-        session.commit()
-        design = session.get(Design, "design-update")
-        assert design is not None
-        design.name = "after"
-        session.commit()
-    with engine.connect() as connection:
-        receipt_count = connection.execute(
-            text(
-                "SELECT COUNT(*) FROM scientific_artifact_receipts "
-                "WHERE owner_kind = 'design_field' AND owner_id = "
-                "'design-update:residue_plddt'"
-            )
-        ).scalar_one()
-    assert receipt_count == 1
+    conn.execute(
+        'INSERT INTO scientific_payload_migrations (migration_id, source_store, source_table, source_column, source_key, source_sha256, artifact_id, state, attempt_count, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)',
+        ('m-d1', 'core', 'designs', 'review_role_map', 'field:review_role_map', '1' * 64, role_art.artifact_id, 'completed', now_val, now_val),
+    )
+    conn.commit()
+    conn.close()
 
+    migrate_52(db_path)
+    migrate_52(db_path)
+
+    conn = sqlite3.connect(db_path)
+    raw_role, raw_manifest = conn.execute('SELECT review_role_map, review_artifact_manifest FROM designs WHERE id = ?', ('d1',)).fetchone()
+    assert json.loads(raw_role) == {'A': 'target', 'B': 'binder'}
+    assert json.loads(raw_manifest) == {
+        'schema': 'bms.review-artifacts.v1',
+        'artifacts': {},
+        'roles': {'A': 'target', 'B': 'binder', 'has_binder': True},
+    }
+    remaining_kinds = [r[0] for r in conn.execute('SELECT owner_kind FROM scientific_artifact_receipts').fetchall()]
+    assert remaining_kinds == ['conformational_mapping_record']
+    assert conn.execute('SELECT COUNT(*) FROM scientific_payload_migrations WHERE source_table = ?', ('designs',)).fetchone()[0] == 0
+    conn.close()
+    assert not role_art.storage_path.exists()
+    assert not manifest_art.storage_path.exists()
+    assert kept_art.storage_path.exists()
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
@@ -524,19 +619,6 @@ def test_landscape_retirement_migration_requires_empty_tables_and_blocks_repopul
 
 
 
-    assert migration.design_field_rows("design-1", "confidence_metrics", {"b": 2, "a": 1}) == {
-        "row_index": 0,
-        "design_id": "design-1",
-        "field_name": "confidence_metrics",
-        "payload_json": "{\"a\":1,\"b\":2}",
-    }
-
-
-def test_design_field_rows_preserve_nan_values():
-    row = migration.design_field_rows("design-1", "confidence_metrics", {"score": float("nan")})
-    assert row["payload_json"] == "{\"score\":NaN}"
-
-
 def test_statistics_source_sha_excludes_self_digest() -> None:
     payload = {"value": 3, "statistics_sha256": ""}
     payload["statistics_sha256"] = migration.statistics_source_sha(payload, None)
@@ -675,6 +757,7 @@ def test_artifact_verification_rejects_tampered_bytes(tmp_path):
         rows=[{"value": 1}],
         schema=schema,
     )
+    installed.storage_path.chmod(0o644)
     installed.storage_path.write_bytes(installed.storage_path.read_bytes() + b"tamper")
 
     with pytest.raises(ScientificArtifactError, match="do not match"):

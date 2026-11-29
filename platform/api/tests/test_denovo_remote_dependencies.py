@@ -37,7 +37,7 @@ def leaf(path):
     return path
 
 
-def plan(params, *, entrypoint='protein_cad_experimental', model=MODEL, mode='de_novo_design'):
+def plan(params, *, entrypoint='denovo_generation', model=MODEL, mode='de_novo_design'):
     entrypoint = 'workflows/' + entrypoint + '.nf'
     metadata = selected_execution_metadata(model, mode, params, entrypoint)
     return SelectedExecutionPlan(SourceIdentity('a' * 40, 'b' * 40),
@@ -62,13 +62,13 @@ async def test_existing_catalog_exposes_family_without_scientific_request():
 def test_family_union_exact_deduplicated_native_members_and_no_unrelated_assets(assets):
     refs = model_runtime_dependencies(MODEL)
     images = {r.relative_path for r in refs if r.kind == 'image'}
-    assert images == {'foundry.sif', 'shape_rfd3.sif', 'disco.sif', 'laproteina.sif',
-                      'pyrosetta_tools.sif', 'fampnn.sif', 'dl_binder_design.sif',
+    assert images == {'foundry.sif', 'disco.sif', 'laproteina.sif',
+                      'pyrosetta_tools.sif', 'fampnn.sif', 'proteinmpnn.sif',
                       'boltz2.sif', 'esmfold2.sif', 'protenix.sif', 'caliby.sif'}
-    protenix, blockers = native_checkpoint_dependencies('RunShapeProtenixValidator', {})
+    protenix, blockers = native_checkpoint_dependencies('ProtenixPredict', {})
     assert not blockers
     assert {r.relative_path for r in refs if r.kind == 'weights'} == {
-        'foundry/checkpoints/rfd3_latest.ckpt', 'disco', 'laproteina', 'esmfold2',
+        'disco', 'laproteina', 'esmfold2',
         'boltz/boltz2_conf.ckpt', 'boltz/boltz2_aff.ckpt', 'boltz/mols',
         'caliby/model_params/caliby/soluble_caliby_v1.ckpt',
         *(d.relative_path for d in protenix),
@@ -88,7 +88,6 @@ def test_family_union_exact_deduplicated_native_members_and_no_unrelated_assets(
     destinations = [entry.remote_destination for entry in entries]
     assert len(destinations) == len(set(destinations)) == len(refs)
     assert unrelated not in {entry.source for entry in entries}
-    assert 'weights/foundry/checkpoints/rfd3_latest.ckpt' in destinations
     assert not any('unselected' in item for item in destinations)
 
 
@@ -103,50 +102,26 @@ def test_nested_managed_ref_rejects_unsafe_spellings(value):
 @pytest.mark.parametrize('validator', ['boltz2', 'esmfold2', 'protenix_v2'])
 def test_validated_redesign_keeps_selected_designer_and_validator(designer, validator):
     params = {'plr_seq_method': designer, 'plr_structure_validators': [validator]}
-    selected = plan(params, mode='region_redesign', entrypoint='protein_local_redesign')
+    selected = plan(params, mode='region_redesign', entrypoint='region_redesign')
     images = {d.relative_path for d in selected.dependencies if d.kind == 'image'}
-    # No foundry.sif: the RFD3 region/prep stages were removed from Redesign (58af06d).
+    # No foundry.sif: region/prep stages are not part of Redesign.
     assert images == {'pyrosetta_tools.sif',
-        'fampnn.sif' if designer == 'fampnn' else 'dl_binder_design.sif',
+        'fampnn.sif' if designer == 'fampnn' else 'proteinmpnn.sif',
         {'boltz2': 'boltz2.sif', 'esmfold2': 'esmfold2.sif', 'protenix_v2': 'protenix.sif'}[validator]}
     family = {(d.kind, d.relative_path) for d in model_runtime_dependencies(MODEL)}
     assert {(d.kind, d.relative_path) for d in selected.dependencies
             if d.kind in {'image', 'weights'}} <= family
 
 
-@pytest.mark.parametrize('designer', ['proteinmpnn', 'fampnn'])
-@pytest.mark.parametrize('validators', [[], ['boltz2'], ['protenix_v2'], ['boltz2', 'protenix_v2']])
-def test_shape_selected_sequence_and_peers_are_subset_of_family(designer, validators):
-    params = {'shape_request': {'sequence_policy': 'auto', 'sequences_per_backbone': 1,
-              'sequence_engine': designer, 'validator_suite': validators}}
-    selected = plan(params, mode='shape_blueprint', entrypoint='shape_blueprint_design')
-    images = {d.relative_path for d in selected.dependencies if d.kind == 'image'}
-    assert images == {'shape_rfd3.sif', 'esmfold2.sif',
-        'fampnn.sif' if designer == 'fampnn' else 'dl_binder_design.sif',
-        *({'boltz2': 'boltz2.sif', 'protenix_v2': 'protenix.sif'}[v] for v in validators)}
-    family = {(d.kind, d.relative_path) for d in model_runtime_dependencies(MODEL)}
-    assert {(d.kind, d.relative_path) for d in selected.dependencies
-            if d.kind in {'image', 'weights'}} <= family
 
-
-def test_shape_skip_excludes_all_downstream_engines():
-    selected = plan({'shape_request': {'sequence_policy': 'skip'}},
-                    mode='shape_blueprint', entrypoint='shape_blueprint_design')
-    assert {d.relative_path for d in selected.dependencies if d.kind == 'image'} == {'shape_rfd3.sif'}
-    assert {d.relative_path for d in selected.dependencies if d.kind == 'weights'} == {
-        'foundry/checkpoints/rfd3_latest.ckpt'}
-
-
-def test_native_redesign_ignores_stray_rfd3_request_and_selects_no_generator():
-    # 58af06d removed the RFD3 region/prep stages from Redesign, so a leftover
-    # rfd3_request_path selects only the default FAMPNN designer + Boltz validator closure.
-    selected = plan({'rfd3_request_path': '/not-materialized/request.json'},
-                    model='protein_local_redesign', mode='local_redesign', entrypoint='protein_local_redesign')
+def test_native_redesign_selects_no_generator():
+    selected = plan({},
+                    model='protein_local_redesign', mode='local_redesign', entrypoint='region_redesign')
     assert {d.relative_path for d in selected.dependencies if d.kind == 'image'} == {
         'pyrosetta_tools.sif', 'fampnn.sif', 'boltz2.sif'}
     weights = {d.relative_path for d in selected.dependencies if d.kind == 'weights'}
     assert weights == {'boltz/boltz2_aff.ckpt', 'boltz/boltz2_conf.ckpt', 'boltz/mols'}
-    assert not any('foundry' in path or 'rfd3' in path for path in weights)
+    assert not any('foundry' in path for path in weights)
 
 
 @pytest.mark.parametrize('backend,override', [
@@ -193,14 +168,14 @@ def test_independent_nested_member_keeps_containment_owner(assets, tmp_path, mon
 
 @pytest.mark.parametrize('model,expected', [
     ('protenix', {('image', 'protenix.sif'), ('weights', 'protenix')}),
-    ('proteinmpnn', {('image', 'dl_binder_design.sif'), ('image', 'pyrosetta_tools.sif')}),
+    ('proteinmpnn', {('image', 'proteinmpnn.sif'), ('image', 'pyrosetta_tools.sif')}),
 ])
 def test_unrelated_independent_model_closures_unchanged(model, expected):
     assert {(d.kind, d.relative_path) for d in model_runtime_dependencies(model)} == expected
 
 
 def test_nested_managed_ref_retains_exact_member():
-    value = 'foundry/checkpoints/rfd3_latest.ckpt'
+    value = 'foundry/checkpoints/rf3_foundry_01_24_latest_remapped.ckpt'
     assert RuntimeDependencyRef(kind='weights', relative_path=value).relative_path == value
 
 
@@ -274,17 +249,6 @@ def test_laproteina_override_retains_existing_containment_owner(assets, tmp_path
         runtime({'pcad_backend': 'laproteina', 'pcad_laproteina_data_path': str(outside)})
 
 
-@pytest.mark.parametrize('model,mode,entrypoint,params,images', [
-    (MODEL, 'de_novo_design', 'protein_design',
-     {'run_rfd_only': True, 'run_frustrampnn': False}, {'foundry.sif', 'pyrosetta_tools.sif'}),
-])
-def test_selected_rfd3_generation_remains_narrow(model, mode, entrypoint, params, images):
-    selected = plan(params, model=model, mode=mode, entrypoint=entrypoint)
-    assert {d.relative_path for d in selected.dependencies if d.kind == 'image'} == images
-    assert {d.relative_path for d in selected.dependencies if d.kind == 'weights'} == {
-        'foundry/checkpoints/rfd3_latest.ckpt'}
-
-
 @pytest.mark.asyncio
 async def test_family_cold_install_and_warm_reuse(assets, tmp_path, local_transport, monkeypatch):
     """Real cache/install helpers; local transport and inert bytes, not science."""
@@ -337,9 +301,8 @@ async def test_family_cold_install_and_warm_reuse(assets, tmp_path, local_transp
     assert not (Path(connection.remote_root) / 'attempts').exists()
 
 
-@pytest.mark.parametrize('shape', [False, True])
 @pytest.mark.parametrize('custom', [False, True])
-def test_boltz_selected_bundle_and_family_manifest_native_closure(assets, shape, custom):
+def test_boltz_selected_bundle_and_family_manifest_native_closure(assets, custom):
     from services.remote_execution import managed_inventory
 
     for ref in model_runtime_dependencies(MODEL):
@@ -353,14 +316,10 @@ def test_boltz_selected_bundle_and_family_manifest_native_closure(assets, shape,
     for member in (*members, *extras):
         leaf(root / member)
         leaf(assets['weights'] / 'boltz' / member)
-    params: dict = ({'shape_request': {'sequence_policy': 'auto', 'sequences_per_backbone': 1,
-                                     'sequence_engine': 'fampnn',
-                               'validator_suite': ['boltz2']}} if shape else
-              {'plr_seq_method': 'fampnn', 'plr_structure_validators': ['boltz2']})
+    params: dict = {'plr_seq_method': 'fampnn', 'plr_structure_validators': ['boltz2']}
     if custom:
         params['boltz_models'] = str(root)
-    kwargs = ({'mode': 'shape_blueprint', 'entrypoint': 'shape_blueprint_design'} if shape else
-              {'mode': 'region_redesign', 'entrypoint': 'protein_local_redesign'})
+    kwargs = {'mode': 'region_redesign', 'entrypoint': 'region_redesign'}
     selected = plan(params, **kwargs)
     deps = [d for d in selected.dependencies if d.logical_id.startswith('weights:boltz')]
     assert {d.selector_subpath for d in deps} == {'boltz2_conf.ckpt', 'boltz2_aff.ckpt', 'mols'}
@@ -389,8 +348,3 @@ def test_boltz_native_cli_override_preserves_historical_closure():
     assert not blockers
     assert [(d.relative_path, d.selector, d.selector_subpath) for d in dependencies] == [
         ('boltz', 'boltz_models', None)]
-    # Shape does not forward this free-form setting to the native CLI.
-    dependencies, blockers = native_checkpoint_dependencies('RunShapeBoltzValidator',
-        {'boltz_extra_config': '--model boltz1'})
-    assert not blockers
-    assert {d.selector_subpath for d in dependencies} == {'boltz2_conf.ckpt', 'boltz2_aff.ckpt', 'mols'}

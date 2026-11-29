@@ -3,6 +3,7 @@ import { RemoteResultsPrompt } from './RemoteResultsPrompt';
 import { remoteResultsState, remoteResultQueryKeys } from './remoteResultsState';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { Link } from 'react-router-dom';
+import type { AxiosResponse } from 'axios';
 import {
     fetchQueue,
     pauseQueueJob,
@@ -15,6 +16,10 @@ import {
     fetchCancelledJobs,
     killActiveNextflowJobs,
     forceLaunchQueueJob,
+    formatProviderLabel,
+    inferExecutionTargetProvider,
+    type ExecutionTarget,
+    type ProviderName,
     type QueuedJob,
 } from '../lib/api';
 import { useSystemStatus } from '../lib/useSystemStatus';
@@ -95,7 +100,6 @@ function getDisplayBatchName(batchName?: string | null): string | null {
 function getModelBadge(modelId: string): string {
     const key = modelId.toLowerCase();
     if (key === 'md' || key === 'molecular_dynamics') return 'MD';
-    if (key === 'msa_batch') return 'MSA';
     if (key.includes('nanopore')) return 'NGS';
     if (key.includes('boltzgen')) return 'BG';
     if (key.includes('boltz')) return 'B2';
@@ -104,10 +108,6 @@ function getModelBadge(modelId: string): string {
     if (key.includes('diff')) return 'RD';
     if (key.includes('dock')) return 'DD';
     return 'JB';
-}
-
-function isMsaJob(modelId: string): boolean {
-    return modelId.toLowerCase() === 'msa_batch';
 }
 
 
@@ -283,12 +283,6 @@ function StageBadge({ stage, progress }: { stage: string | null; progress?: stri
         'wf_clone_validation': 'wf-clone-validation',
         'wf-clone-validation': 'wf-clone-validation',
         'rfantibody': 'RFAntibody',
-        'runrfd3': 'RFD3',
-        'filterrfd3': 'RFD3 Filter',
-        'rfdiffusion': 'RFdiffusion',
-        'rfdpoly': 'RFDpoly',
-        'nampnn': 'NA-MPNN',
-        'pyrosetta_rebuild': 'PyRosetta',
         'fampnn': 'FA-MPNN',
         'prepareproteinlocalvalidatorinput': 'Preparing Validators',
         'esmfold2frompdb': 'ESMFold2',
@@ -364,6 +358,16 @@ export function JobQueuePanel({ className = '' }: { className?: string }) {
         [systemData?.data.gpus]
     );
     const liveGpuOptions = useMemo(() => listGpuCatalogEntries(gpuCatalog), [gpuCatalog]);
+    const cachedExecutionTargets = queryClient.getQueryData<AxiosResponse<ExecutionTarget[]>>(['execution-targets'])?.data;
+    const targetProviderById = useMemo(() => {
+        const map = new Map<string, ProviderName>();
+        for (const target of cachedExecutionTargets ?? []) {
+            map.set(target.id, target.provider);
+        }
+        return map;
+    }, [cachedExecutionTargets]);
+    const providerForJob = (job: QueuedJob): ProviderName | null =>
+        job.execution_target_id ? targetProviderById.get(job.execution_target_id) ?? null : null;
 
     // Mutations
     const pauseMutation = useMutation({
@@ -627,7 +631,8 @@ export function JobQueuePanel({ className = '' }: { className?: string }) {
                                         {remoteTransitions.flatMap(group => group.jobs.map(job => (
                                             <JobRow key={job.id} job={job} onCancel={() => cancelMutation.mutate(job.id)}
                                                 isPending={isPending || group.phase === 'cancelling'}
-                                                elapsedNowMs={elapsedNowMs} gpuCatalog={gpuCatalog} liveGpuOptions={liveGpuOptions} />
+                                                elapsedNowMs={elapsedNowMs} gpuCatalog={gpuCatalog} liveGpuOptions={liveGpuOptions}
+                                                targetProvider={providerForJob(job)} />
                                         )))}
                                         {awaitingJobs.map(job => (
                                             <div key={job.id} className="bg-slate-700/30 rounded-lg p-3">
@@ -659,6 +664,7 @@ export function JobQueuePanel({ className = '' }: { className?: string }) {
                                                 elapsedNowMs={elapsedNowMs}
                                                 gpuCatalog={gpuCatalog}
                                                 liveGpuOptions={liveGpuOptions}
+                                                targetProvider={providerForJob(job)}
                                             />
                                         ))}
                                     </div>
@@ -686,6 +692,7 @@ export function JobQueuePanel({ className = '' }: { className?: string }) {
                                                 elapsedNowMs={elapsedNowMs}
                                                 gpuCatalog={gpuCatalog}
                                                 liveGpuOptions={liveGpuOptions}
+                                                targetProvider={providerForJob(job)}
                                             />
                                         ))}
                                     </div>
@@ -715,6 +722,7 @@ export function JobQueuePanel({ className = '' }: { className?: string }) {
                                                 elapsedNowMs={elapsedNowMs}
                                                 gpuCatalog={gpuCatalog}
                                                 liveGpuOptions={liveGpuOptions}
+                                                targetProvider={providerForJob(job)}
                                             />
                                         ))}
                                     </div>
@@ -745,6 +753,7 @@ export function JobQueuePanel({ className = '' }: { className?: string }) {
                                                 elapsedNowMs={elapsedNowMs}
                                                 gpuCatalog={gpuCatalog}
                                                 liveGpuOptions={liveGpuOptions}
+                                                targetProvider={providerForJob(job)}
                                             />
                                         ))}
                                     </div>
@@ -769,6 +778,7 @@ interface JobRowProps {
     elapsedNowMs: number;  // For elapsed time display
     gpuCatalog: GpuCatalogLike;
     liveGpuOptions: GpuCatalogEntry[];
+    targetProvider?: ProviderName | null;
 }
 
 function JobRow({
@@ -782,6 +792,7 @@ function JobRow({
     elapsedNowMs,
     gpuCatalog,
     liveGpuOptions,
+    targetProvider,
 }: JobRowProps) {
     const [showPinMenu, setShowPinMenu] = useState(false);
     const [showForceMenu, setShowForceMenu] = useState(false);
@@ -792,12 +803,17 @@ function JobRow({
     const launchGpuLabel = formatGpuList(job.display_gpu_ids, gpuCatalog);
     const isMd = isMolecularDynamicsJob(job.model_id, job.mode);
     const isRemoteJob = Boolean(job.execution_target_id);
+    const remoteProviderLabel = formatProviderLabel(
+        inferExecutionTargetProvider(
+            job.execution_target_id ? { id: job.execution_target_id, provider: targetProvider } : null,
+        ),
+    );
 
     return (
         <div className="bg-slate-700/30 rounded-lg p-3 hover:bg-slate-700/50 transition-colors">
             <div className="flex items-center justify-between">
                 <div className="flex items-center gap-3 min-w-0 flex-1">
-                    <span className={`px-1.5 py-0.5 rounded text-xs font-mono ${isMsaJob(job.model_id) ? 'bg-violet-600 text-white' : 'bg-slate-600 text-slate-300'}`}>{getModelBadge(job.model_id)}</span>
+                    <span className="px-1.5 py-0.5 rounded text-xs font-mono bg-slate-600 text-slate-300">{getModelBadge(job.model_id)}</span>
                     <div className="min-w-0">
                         <div className="flex items-center gap-2">
                             <span className="font-medium text-white truncate" title={job.name}>{displayName}</span>
@@ -826,7 +842,7 @@ function JobRow({
                                     className="px-2 py-0.5 rounded text-xs font-medium bg-emerald-500/20 text-emerald-300"
                                     title={job.execution_target_id ?? undefined}
                                 >
-                                    Vast · {job.remote_state || 'queued'}
+                                    {remoteProviderLabel} · {job.remote_state || 'queued'}
                                 </span>
                             ) : (
                                 <GPUBadge
