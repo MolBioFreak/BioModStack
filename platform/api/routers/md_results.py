@@ -18,14 +18,17 @@ from routers.files import _guess_media_type, _parse_byte_range
 from schemas import JobCreate
 from scripts.bms_md.aggregate_children import publish_json_immutable
 from scripts.bms_md.spawn_analysis import QUALIFIED_RUNTIME_SHA256
-from services.md.lifecycle import reconcile_md_analysis_parent
+from services.analysis_registry import MD_CONVERGENCE_DIAGNOSTICS_ANALYSIS
+from services.analysis_runs import _cache_key_for_subject, normalize_analysis_params, stable_json_hash
 from services.md.results import (
     MDResultError,
     MIN_CONVERGENCE_FRAMES,
     _compute_replica_convergence_diagnostics,
     _extract_eligible_md_convergence_series,
+    _job_root,
     analysis_report,
     artifact_inventory,
+    completed_rmsd_reports,
     md_convergence_input_signature,
     open_verified_artifact,
     read_persisted_md_convergence_diagnostics,
@@ -47,7 +50,7 @@ async def _job(job_id: str, session: AsyncSession) -> Job:
 
 
 def _current_dynamics_generation(job: Job) -> tuple[Path, dict[str, Any], list[tuple[int, str, Path]], str, str]:
-    parent_root = Path(job.child_output_dir or job.output_dir or "").expanduser().resolve()
+    parent_root = _job_root(result_record(job))
     aggregate_path = parent_root / "manifest.json"
     aggregate = json.loads(aggregate_path.read_text(encoding="utf-8"))
     replica_indices = sorted(int(item["replica_index"]) for item in aggregate.get("replicas") or [])
@@ -106,22 +109,26 @@ async def get_md_analysis(
     try:
         job = await _job(job_id, session)
         report = await _joined_thread(analysis_report, result_record(job))
-        completed_reports = [
-            item for item in (report.get("reports") or [])
-            if isinstance(item, dict)
-            and item.get("status") == "completed"
-            and item.get("method") == "md_backbone_rmsd_v1"
-            and isinstance(item.get("summary"), dict)
-        ]
+        completed_reports = completed_rmsd_reports(report.get("reports") or [])
         if _extract_eligible_md_convergence_series(completed_reports):
             sig = md_convergence_input_signature(completed_reports)
+            definition, normalized_params = normalize_analysis_params(MD_CONVERGENCE_DIAGNOSTICS_ANALYSIS, None)
+            params_hash = stable_json_hash(normalized_params)
+            cache_key = _cache_key_for_subject(
+                subject_kind="job",
+                subject_id=job_id,
+                analysis_type=definition.analysis_type,
+                params=normalized_params,
+                input_signature=sig,
+                code_version=definition.version,
+            )
             existing_run = (
                 await session.execute(
                     select(AnalysisRun)
                     .where(
                         AnalysisRun.subject_kind == "job",
                         AnalysisRun.subject_id == job_id,
-                        AnalysisRun.analysis_type == "md_convergence_diagnostics",
+                        AnalysisRun.analysis_type == MD_CONVERGENCE_DIAGNOSTICS_ANALYSIS,
                         AnalysisRun.status == "completed",
                     )
                     .order_by(AnalysisRun.queued_at.desc())
@@ -149,20 +156,16 @@ async def get_md_analysis(
                 if conv is not None:
                     if conv.get("status") == "available" and conv.get("stats_run"):
                         now = datetime.now(timezone.utc)
-                        _params_obj = {"recompute": bool(recompute)}
-                        _params_hash = hashlib.sha256(json.dumps(_params_obj, sort_keys=True).encode("utf-8")).hexdigest()
-                        _code_ver = str(conv.get("stats_method_version") or "1.0.0")
-                        _cache_key = hashlib.sha256(f"md_convergence_diagnostics:{job_id}:{sig}:{_params_hash}:{_code_ver}".encode("utf-8")).hexdigest()
                         run_row = AnalysisRun(
                             id=str(uuid.uuid4()),
                             subject_kind="job",
                             subject_id=job_id,
-                            analysis_type="md_convergence_diagnostics",
+                            analysis_type=definition.analysis_type,
                             input_signature=sig,
-                            params_json=_params_obj,
-                            params_hash=_params_hash,
-                            code_version=_code_ver,
-                            cache_key=_cache_key,
+                            params_json=normalized_params,
+                            params_hash=params_hash,
+                            code_version=definition.version,
+                            cache_key=cache_key,
                             status="completed",
                             supersedes_run_id=existing_run.id if existing_run is not None else None,
                             summary_json={
@@ -234,8 +237,8 @@ async def get_md_analysis(
             try:
                 roster = await _joined_thread(_retained_analysis_roster, dict(job.provenance or {}),
                     str(job.id), job.execution_target_id or "local",
-                    Path(job.child_output_dir or job.output_dir or "").expanduser().resolve())
-            except (OSError, ValueError, TypeError, KeyError):
+                    _job_root(result_record(job)))
+            except (OSError, ValueError, TypeError, KeyError, MDResultError):
                 roster = {}
             if roster:
                 active = any(row["status"] in {"queued", "running", "uncertain"} for row in roster.values())
@@ -595,16 +598,29 @@ def _iter_verified_handle(handle: BinaryIO, start: int, end: int) -> Iterator[by
         handle.close()
 
 
-def _stream_verified_artifact(handle: BinaryIO, *, name: str, size: int, request: Request) -> Response:
+def _stream_verified_artifact(
+    handle: BinaryIO,
+    *,
+    name: str,
+    size: int,
+    request: Request,
+    sha256: str | None = None,
+) -> Response:
+    etag = f'"sha256:{sha256}"' if sha256 else None
+    headers = {
+        "Accept-Ranges": "bytes",
+        "Cache-Control": "private, max-age=3600, immutable" if etag else "no-store, no-cache, must-revalidate",
+        "X-Content-Type-Options": "nosniff",
+    }
+    if etag:
+        headers["ETag"] = etag
+        if_none_match = request.headers.get("if-none-match")
+        if if_none_match and etag in {token.strip() for token in if_none_match.split(",")}:
+            handle.close()
+            return Response(status_code=304, headers=headers)
     range_header = request.headers.get("range")
     status_code = 200
     start, end = 0, size - 1
-    headers = {
-        "Accept-Ranges": "bytes",
-        "Cache-Control": "no-store, no-cache, must-revalidate",
-        "Pragma": "no-cache",
-        "Expires": "0",
-    }
     if range_header:
         try:
             start, end = _parse_byte_range(range_header, size)
@@ -637,6 +653,12 @@ async def get_md_artifact_content(job_id: str, artifact_id: str, request: Reques
             if not task.cancelled() and task.exception() is None:
                 task.result()[1].close()
             raise
-        return _stream_verified_artifact(handle, name=artifact.name, size=artifact.bytes, request=request)
+        return _stream_verified_artifact(
+            handle,
+            name=artifact.path.name,
+            size=artifact.bytes,
+            request=request,
+            sha256=artifact.sha256,
+        )
     except MDResultError as exc:
         _raise(exc)

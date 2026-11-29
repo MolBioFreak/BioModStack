@@ -2334,7 +2334,7 @@ async def _validated_typed_md_project_params(
             "stages",
             "execution",
         }
-        or md_job_spec.get("schema") != "bms.md.job.v2"
+        or md_job_spec.get("schema") != "bms.md.job.v3"
         or md_job_spec.get("job_id") != "assigned-by-server"
         or not isinstance(spec_input, dict)
         or set(spec_input) != {"structure"}
@@ -2354,11 +2354,12 @@ async def _validated_typed_md_project_params(
         or md_job_spec.get("replicas") != effective_request.get("replicas")
         or md_job_spec.get("random_seed") != effective_request.get("random_seed")
         or md_job_spec.get("preparation") != effective_request.get("preparation")
-        or md_job_spec.get("stages") != effective_request.get("stages")
+        or not isinstance(md_job_spec.get("stages"), list)
+        or not md_job_spec.get("stages")
         or md_job_spec.get("execution") != expected_execution
     ):
         raise _typed_md_adapter_error(
-            "Server-compiled MD v2 authority does not match the current typed preview."
+            "Server-compiled MD v3 authority does not match the current typed preview."
         )
 
     if native:

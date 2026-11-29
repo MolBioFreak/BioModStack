@@ -941,6 +941,26 @@ async def _finalize_recovered_success(
             if md_parent:
                 fail("MD Completion Blocked", f"{getattr(exc, 'code', 'md_completion_invalid')}: {exc}")
                 logger.warning("[COMPLETION] MD barrier rejected %s: %s", job.name, exc)
+                # Transition MdRun to terminal 'failed' first so _commit_reconciled_job_mutations
+                # does not expunge the parent Job's failed projection as lifecycle-owned.
+                from database import MdRun
+                from services.md.state import TERMINAL_PHASES, append_event_cas
+                with session.no_autoflush:
+                    md_run = await session.get(MdRun, str(job.id), populate_existing=True)
+                if md_run is not None and str(md_run.phase) not in TERMINAL_PHASES:
+                    try:
+                        await append_event_cas(
+                            session,
+                            job_id=str(job.id),
+                            idempotency_key=f"completion-barrier-failed:{job.id}:{md_run.state_version}",
+                            event_type="completion_barrier_failed",
+                            expected_version=md_run.state_version,
+                            next_phase="failed",
+                            block_controls=False,
+                            payload={"code": str(getattr(exc, "code", "md_completion_invalid")), "message": str(exc)[:500]},
+                        )
+                    except Exception:
+                        logger.warning("[COMPLETION] Could not transition MdRun %s to failed", job.id, exc_info=True)
             else:
                 fail("MD Result Validation Failed", f"MD history completion validation failed: {exc}")
             await _commit_reconciled_job_mutations(session)

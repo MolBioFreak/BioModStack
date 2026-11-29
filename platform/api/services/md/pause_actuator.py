@@ -289,13 +289,16 @@ async def _register_checkpoint(
 async def _pause_shared_run(session: AsyncSession, *, run: MdRun, parent: Job,
                             expected_version: int, idempotency_key: str,
                             receipt_timeout_seconds: float) -> MdRun:
-    from services.remote_execution.executor import pause_md_production
+    from services.remote_execution.executor import RemoteExecutionError, pause_md_production
     from .state import append_event_cas
     await request_pause(session, job_id=run.job_id, expected_version=expected_version,
                         idempotency_key=idempotency_key)
     await session.commit()
-    observation = await pause_md_production(session, parent, operation_id=idempotency_key,
-                                          timeout_seconds=receipt_timeout_seconds)
+    try:
+        observation = await pause_md_production(session, parent, operation_id=idempotency_key,
+                                              timeout_seconds=receipt_timeout_seconds)
+    except RemoteExecutionError as exc:
+        raise MdStateError("MD_PAUSE_ACTUATION_FAILED", f"MD_PAUSE_ACTUATION_FAILED: {exc}") from exc
     replicas = list((await session.scalars(select(MdReplicaRun).where(
         MdReplicaRun.md_job_id == run.job_id, MdReplicaRun.active.is_(True)))).all())
     by_component = {}
@@ -342,7 +345,7 @@ async def resume_shared_md_run(session: AsyncSession, *, job_id: str,
     """Parent state.resume_run seam: durable segments before root continuation."""
     from .state import _replay_event, append_event_cas, resume_replica
     from .artifacts import resolve_resume_checkpoint_artifacts
-    from services.remote_execution.executor import resume_md_production
+    from services.remote_execution.executor import RemoteExecutionError, resume_md_production
     event = await _replay_event(session, job_id=job_id, idempotency_key=idempotency_key,
                                event_type='resume_requested', expected_version=expected_version)
     parent = await session.get(Job, job_id)
@@ -374,7 +377,10 @@ async def resume_shared_md_run(session: AsyncSession, *, job_id: str,
             event_type='resume_requested', expected_version=expected_version, next_phase='replicas_queued',
             payload={'segment_ids':[segment.id for segment in segments], 'component_segments':mapping})
         await session.commit()
-    await resume_md_production(session, parent, operation_id=idempotency_key, checkpoints=mapping)
+    try:
+        await resume_md_production(session, parent, operation_id=idempotency_key, checkpoints=mapping)
+    except RemoteExecutionError as exc:
+        raise MdStateError("MD_RESUME_ACTUATION_FAILED", f"MD_RESUME_ACTUATION_FAILED: {exc}") from exc
     return segments
 
 

@@ -42,12 +42,76 @@ def _schema_validator(name: str) -> Draft202012Validator:
 
 
 SHA256 = re.compile(r"^[0-9a-f]{64}$")
+_GPU_INDEX_RE = re.compile(r"^\d+$")
+RMSD_ANALYSIS_METHODS = frozenset({"md_backbone_rmsd_v1", "md_selection_rmsd_v1"})
+MIN_CONVERGENCE_EFFECTIVE_SAMPLES = 5.0
 MAX_REPLICAS = 64
 MAX_ARTIFACTS = 1024
 MAX_ANALYSIS_POINTS = 10_000
 # minItems for timeseries.convergence_diagnostics (per replica, never pooled).
 MIN_CONVERGENCE_FRAMES = 12
 MAX_RESIDUE_METRICS = 10_000
+
+
+def completed_rmsd_reports(
+    reports: Any,
+    *,
+    biased_replicas: set[int] | frozenset[int] | None = None,
+) -> list[dict[str, Any]]:
+    """Filter validated completed RMSD reports (backbone or custom selection).
+
+    When ``biased_replicas`` is supplied, biased/umbrella-sampling window lanes are
+    excluded so ensemble summaries never average across distinct biasing potentials.
+    """
+    if not isinstance(reports, list):
+        return []
+    excluded = biased_replicas or frozenset()
+    result: list[dict[str, Any]] = []
+    for item in reports:
+        if (
+            isinstance(item, Mapping)
+            and item.get("status") == "completed"
+            and item.get("method") in RMSD_ANALYSIS_METHODS
+            and isinstance(item.get("summary"), Mapping)
+        ):
+            replica = item.get("replica")
+            if isinstance(replica, int) and replica in excluded:
+                continue
+            if item.get("window_id") is not None and excluded:
+                continue
+            result.append(dict(item))
+    return result
+
+
+def _execution_placement_matches(
+    requested_execution: Any,
+    observed_execution: Any,
+    *,
+    qualified_gpu_offload: str | None = None,
+) -> bool:
+    if not isinstance(requested_execution, Mapping) or not isinstance(observed_execution, Mapping):
+        return False
+    if observed_execution == requested_execution:
+        return True
+    # The replica container exposes one scheduler-selected GPU as CUDA 0 and records
+    # the host scheduler GPU index as placement metadata (`scheduler_gpu_id`). Any
+    # non-negative integer GPU index assigned by the scheduler is valid placement.
+    scheduler_gpu_id = observed_execution.get("scheduler_gpu_id")
+    if scheduler_gpu_id is not None and (
+        not isinstance(scheduler_gpu_id, str) or _GPU_INDEX_RE.fullmatch(scheduler_gpu_id) is None
+    ):
+        return False
+    expected_execution = dict(requested_execution)
+    if scheduler_gpu_id is not None:
+        expected_execution["gpu_id"] = "0"
+        expected_execution["scheduler_gpu_id"] = scheduler_gpu_id
+    if observed_execution == expected_execution:
+        return True
+    if qualified_gpu_offload is not None:
+        expected_with_policy = {**expected_execution, "gpu_offload": qualified_gpu_offload}
+        if observed_execution == expected_with_policy:
+            return True
+    return False
 
 
 def _replica_protocol_matches(
@@ -63,8 +127,8 @@ def _replica_protocol_matches(
     if observed == requested:
         return True
     if requested.get("schema") in {"bms.md.job.v1", "bms.md.job.v3"} and isinstance(observed, Mapping):
-        # v1 has the same immutable snapshot identities as the verified-copy
-        # reader. Only placement fields may differ; protocol/settings may not.
+        # Immutable snapshot identities must match; only placement fields (and
+        # preparation-qualified GPU offload on v3) may differ.
         wanted = requested.get("input")
         actual = observed.get("input")
         if not isinstance(wanted, Mapping) or not isinstance(actual, Mapping):
@@ -104,15 +168,13 @@ def _replica_protocol_matches(
         relocated = {**observed, "input": normalized}
         if relocated == requested:
             return True
-        execution = requested.get("execution")
-        if not isinstance(execution, Mapping) or not isinstance(execution.get("gpu_id"), str):
+        if not _execution_placement_matches(
+            requested.get("execution"),
+            relocated.get("execution"),
+            qualified_gpu_offload=qualified_gpu_offload if requested.get("schema") == "bms.md.job.v3" else None,
+        ):
             return False
-        # The replica module exposes one scheduler-selected device as CUDA 0.
-        # No v2 preparation-policy override is valid for a v1 protocol.
-        return relocated == {
-            **requested,
-            "execution": {**execution, "gpu_id": "0", "scheduler_gpu_id": execution["gpu_id"]},
-        }
+        return {**relocated, "execution": requested.get("execution")} == requested
     if requested.get("schema") != "bms.md.job.v2" or not isinstance(observed, Mapping):
         return False
     if observed.get("schema") != "bms.md.job.v2":
@@ -143,28 +205,17 @@ def _replica_protocol_matches(
     }
     if normalized_observed == requested:
         return True
-    requested_execution = requested.get("execution")
-    observed_execution = observed.get("execution")
-    if not isinstance(requested_execution, Mapping) or not isinstance(observed_execution, Mapping):
+    if not _execution_placement_matches(
+        requested.get("execution"),
+        observed.get("execution"),
+        qualified_gpu_offload=qualified_gpu_offload,
+    ):
         return False
-    scheduler_gpu_id = requested_execution.get("gpu_id")
-    if not isinstance(scheduler_gpu_id, str):
-        return False
-    expected_execution = {
-        **requested_execution,
-        "gpu_id": "0",
-        "scheduler_gpu_id": scheduler_gpu_id,
-    }
-    if qualified_gpu_offload is not None:
-        expected_execution["gpu_offload"] = qualified_gpu_offload
-    expected_observed = dict(requested)
-    expected_observed["input"] = normalized_observed["input"]
-    expected_observed["execution"] = expected_execution
-    return normalized_observed == expected_observed
+    return {**normalized_observed, "execution": requested.get("execution")} == requested
 
 
 def _qualified_gpu_offload(root: Path, requested: Mapping[str, Any]) -> str | None:
-    if requested.get("schema") != "bms.md.job.v2" or requested.get("engine") != "gromacs":
+    if requested.get("schema") not in {"bms.md.job.v2", "bms.md.job.v3"} or requested.get("engine") != "gromacs":
         return None
     manifest_path = root / "preparation" / "preparation_bundle" / "preparation_manifest.json"
     if not manifest_path.is_file():
@@ -709,13 +760,29 @@ def _analysis_report(job: MDJobRecord, *, _inventory=None, _digests=None) -> dic
         states.append({"replica": index, "status": report.get("status", "failed"),
                        "failure": report.get("failure"), "reason": report.get("reason"),
                        "pull_error": report.get("pull_error")})
-    completed_reports = [report for report in reports if report.get("status") == "completed" and report.get("method") == "md_backbone_rmsd_v1" and isinstance(report.get("summary"), Mapping)]
+    biased_replicas: set[int] = set()
+    job_spec = (job.params or {}).get("md_job_spec") if isinstance(job.params, Mapping) else None
+    if isinstance(job_spec, Mapping) and isinstance(job_spec.get("windows"), list) and job_spec["windows"]:
+        for aggregate_replica in aggregate["replicas"]:
+            biased_replicas.add(int(aggregate_replica["replica_index"]))
+    else:
+        for aggregate_replica in aggregate["replicas"]:
+            idx = int(aggregate_replica["replica_index"])
+            replica_manifest_path = root / "replicas" / f"replica_{idx}" / "manifest.json"
+            try:
+                replica_manifest = _load_json(replica_manifest_path, "MD_REPLICA_MANIFEST_INVALID")
+            except MDResultError:
+                replica_manifest = {}
+            if replica_manifest.get("window_id") is not None or (replica_manifest.get("config") or {}).get("window_id") is not None:
+                biased_replicas.add(idx)
+    completed_reports = completed_rmsd_reports(reports, biased_replicas=biased_replicas)
     replica_means = [float(report["summary"]["mean"]) for report in completed_reports]
     replica_finals = [float(report["summary"]["final"]) for report in completed_reports]
     ensemble = {
         "statistical_unit": "replica",
         "frame_pooling": False,
         "completed_replicas": len(completed_reports),
+        "excluded_biased_windows": len(completed_rmsd_reports(reports)) - len(completed_reports),
         "mean_of_replica_mean_rmsd_angstrom": statistics.fmean(replica_means) if replica_means else None,
         "sample_stdev_of_replica_mean_rmsd_angstrom": statistics.stdev(replica_means) if len(replica_means) >= 2 else None,
         "mean_of_replica_final_rmsd_angstrom": statistics.fmean(replica_finals) if replica_finals else None,
@@ -778,12 +845,31 @@ def _format_convergence_replica(
     diag: Mapping[str, Any],
     stats_run: dict[str, Any] | None,
 ) -> dict[str, Any]:
+    raw_converged = diag.get("converged")
+    std_val = diag.get("std")
+    n_eff = diag.get("effective_sample_size")
+    caveat: str | None = None
+    converged = bool(raw_converged) if isinstance(raw_converged, bool) else None
+    # Guard against frozen (zero-variance) trajectories or severely underpowered
+    # effective sample sizes being misreported as converged=True.
+    if isinstance(std_val, (int, float)) and not isinstance(std_val, bool) and float(std_val) <= 0.0:
+        converged = False
+        caveat = "constant_series"
+    elif (
+        isinstance(n_eff, (int, float))
+        and not isinstance(n_eff, bool)
+        and float(n_eff) < MIN_CONVERGENCE_EFFECTIVE_SAMPLES
+    ):
+        converged = False
+        caveat = "insufficient_effective_sample_size"
     return {
         "replica": replica,
         "n_frames": diag.get("n"),
+        "std": std_val,
         "tau_int": diag.get("tau_int"),
+        "tau_int_frames": diag.get("tau_int"),
         "statistical_inefficiency": diag.get("statistical_inefficiency"),
-        "effective_sample_size": diag.get("effective_sample_size"),
+        "effective_sample_size": n_eff,
         "block_sem": diag.get("block_sem"),
         "naive_sem": diag.get("naive_sem"),
         "geweke_z": diag.get("geweke_z"),
@@ -792,7 +878,8 @@ def _format_convergence_replica(
         "equilibrated_after_index": diag.get("equilibrated_after_index"),
         "drift_slope_angstrom_per_ps": diag.get("drift_slope"),
         "drift_p_value": diag.get("drift_p_value"),
-        "converged": diag.get("converged"),
+        "converged": converged,
+        "convergence_caveat": caveat,
         "stats_run": stats_run,
     }
 
@@ -820,6 +907,11 @@ def _extract_eligible_md_convergence_series(
             times.append(float(t_val))
             values.append(float(r_val))
         if valid:
+            # Drop the deterministic frame-0 reference transient (RMSD == 0.0) when enough
+            # subsequent frames remain so it does not skew Geweke/drift/ACF estimates.
+            if len(values) > MIN_CONVERGENCE_FRAMES and values[0] == 0.0:
+                values = values[1:]
+                times = times[1:]
             eligible.append((report.get("replica"), values, times))
     return eligible
 
@@ -848,6 +940,7 @@ def _compute_replica_convergence_diagnostics(
     client = get_stats_toolkit_client()
     per_replica: list[dict[str, Any]] = []
     stats_runs: list[dict[str, Any]] = []
+    replica_errors: list[dict[str, Any]] = []
     tool_version: str | None = None
     for replica, values, times in eligible:
         idem = f"{idempotency_prefix}:r{replica}" if idempotency_prefix else None
@@ -869,14 +962,25 @@ def _compute_replica_convergence_diagnostics(
                 "stats_runs": [],
                 "replicas": [],
             }
-        except StatsToolkitError:
+        except StatsToolkitError as exc:
+            replica_errors.append({"replica": replica, "error": str(exc)})
             continue
         tool_version = tool_version or run_ref.get("method_version") or diag.get("method_version")
         stats_runs.append(run_ref)
         per_replica.append(_format_convergence_replica(replica, diag, run_ref))
     if not per_replica:
-        return None
-    return {
+        return {
+            "status": "failed",
+            "reason": "convergence_computation_failed",
+            "stats_backend": "stats_toolkit",
+            "stats_tool_id": "timeseries.convergence_diagnostics",
+            "stats_method_version": tool_version,
+            "stats_run": None,
+            "stats_runs": [],
+            "replicas": [],
+            "errors": replica_errors,
+        }
+    result: dict[str, Any] = {
         "status": "available",
         "stats_backend": "stats_toolkit",
         "stats_tool_id": "timeseries.convergence_diagnostics",
@@ -885,6 +989,9 @@ def _compute_replica_convergence_diagnostics(
         "stats_runs": stats_runs,
         "replicas": per_replica,
     }
+    if replica_errors:
+        result["errors"] = replica_errors
+    return result
 
 
 def read_persisted_md_convergence_diagnostics(
@@ -904,7 +1011,8 @@ def read_persisted_md_convergence_diagnostics(
     all_refs = [r for r in (summary_json.get("stats_runs") or []) if isinstance(r, dict)]
     if not isinstance(replica_runs, list) or not replica_runs:
         if primary_ref is not None:
-            replica_runs = [{"replica": 0, "stats_run": primary_ref}]
+            fallback_replica = summary_json.get("replica") if isinstance(summary_json.get("replica"), int) else 0
+            replica_runs = [{"replica": fallback_replica, "stats_run": primary_ref}]
         else:
             return {
                 "status": "unavailable",
@@ -918,6 +1026,7 @@ def read_persisted_md_convergence_diagnostics(
             }
     client = get_stats_toolkit_client()
     per_replica: list[dict[str, Any]] = []
+    replica_errors: list[dict[str, Any]] = []
     tool_version = summary_json.get("stats_method_version")
     primary_id = str(primary_ref.get("run_id")) if primary_ref and primary_ref.get("run_id") else None
     for entry in replica_runs:
@@ -943,11 +1052,12 @@ def read_persisted_md_convergence_diagnostics(
                 "stats_runs": all_refs,
                 "replicas": [],
             }
-        except StatsToolkitError:
+        except StatsToolkitError as exc:
+            replica_errors.append({"replica": entry.get("replica"), "error": str(exc)})
             continue
         tool_version = tool_version or (run_ref.get("method_version") if run_ref else None) or diag.get("method_version")
         per_replica.append(_format_convergence_replica(entry.get("replica"), diag, run_ref))
-    return {
+    result: dict[str, Any] = {
         "status": "available" if per_replica else "unavailable",
         "stats_backend": "stats_toolkit",
         "stats_tool_id": "timeseries.convergence_diagnostics",
@@ -956,6 +1066,9 @@ def read_persisted_md_convergence_diagnostics(
         "stats_runs": all_refs,
         "replicas": per_replica,
     }
+    if replica_errors:
+        result["errors"] = replica_errors
+    return result
 
 
 def optional_analysis(job_spec) -> bool:
@@ -1180,7 +1293,7 @@ def apply_completion_barrier(job: MDJobRecord, *, _snapshot=None) -> dict[str, A
     return snapshot
 
 
-def _trajectory_playback(inventory: list[ResolvedMDArtifact], *, native: bool = False) -> dict[str, Any]:
+def _trajectory_playback(root: Path, inventory: list[ResolvedMDArtifact], *, native: bool = False) -> dict[str, Any]:
     by_replica: dict[int, list[ResolvedMDArtifact]] = {}
     for artifact in inventory:
         by_replica.setdefault(artifact.replica_index, []).append(artifact)
@@ -1198,9 +1311,20 @@ def _trajectory_playback(inventory: list[ResolvedMDArtifact], *, native: bool = 
             raise MDResultError("MD_TRAJECTORY_PLAYBACK_ATOM_ORDER_INVALID", "MD playback topology and trajectory atom order are not identical")
         if frame_map.source_trajectory_sha256 != trajectory.sha256:
             raise MDResultError("MD_TRAJECTORY_PLAYBACK_PROVENANCE_INVALID", "MD playback frame map is not bound to the governed trajectory")
-        if frame_map.path.stat().st_size != frame_map.bytes or _digest(frame_map.path) != frame_map.sha256:
-            raise MDResultError("MD_TRAJECTORY_PLAYBACK_FRAME_MAP_CHECKSUM_MISMATCH", "MD playback frame map no longer matches its immutable manifest", 409)
-        payload = _load_json(frame_map.path, "MD_TRAJECTORY_PLAYBACK_FRAME_MAP_INVALID")
+        try:
+            _verified, handle = _open_verified_descriptor(root, frame_map)
+        except MDResultError as exc:
+            if exc.code in {"MD_ARTIFACT_SIZE_MISMATCH", "MD_ARTIFACT_HASH_MISMATCH"}:
+                raise MDResultError("MD_TRAJECTORY_PLAYBACK_FRAME_MAP_CHECKSUM_MISMATCH", "MD playback frame map no longer matches its immutable manifest", 409) from exc
+            raise
+        try:
+            with handle:
+                payload = json.loads(handle.read().decode("utf-8"))
+        except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+            raise MDResultError("MD_TRAJECTORY_PLAYBACK_FRAME_MAP_INVALID", "MD playback frame map is unavailable or invalid", 404) from exc
+        if not isinstance(payload, dict):
+            raise MDResultError("MD_TRAJECTORY_PLAYBACK_FRAME_MAP_INVALID", "MD playback frame map must be an object")
+        _assert_finite_json(payload, "MD_TRAJECTORY_PLAYBACK_FRAME_MAP_INVALID")
         if payload.get("schema") != "bms.md.trajectory-frame-map.v1" or payload.get("replica") != replica_index or payload.get("trajectory_sha256") != trajectory.sha256:
             raise MDResultError("MD_TRAJECTORY_PLAYBACK_FRAME_MAP_INVALID", "MD playback frame map identity is invalid")
         frames = payload.get("frames")
@@ -1254,7 +1378,7 @@ def summary(job: MDJobRecord) -> dict[str, Any]:
     lifecycle = (job.provenance or {}).get("md") if isinstance(job.provenance, Mapping) else None
     native = ((job.params or {}).get("md_job_spec") or {}).get("schema") == "bms.md.job.v3"
     try:
-        playback = _trajectory_playback(inventory, native=native)
+        playback = _trajectory_playback(root, inventory, native=native)
     except MDResultError as exc:
         if not native:
             raise
