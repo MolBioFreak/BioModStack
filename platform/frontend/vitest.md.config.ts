@@ -12,6 +12,7 @@ export default defineConfig({
             './tests/vitest/projectHubPage.test.tsx',
             './tests/vitest/landingPagesRefactorMounted.test.tsx',
             './tests/vitest/molBioShelfProjectPicker.test.tsx',
+            './tests/vitest/molBioMapSettings.test.ts',
             './tests/vitest/atomworksStudioMounted.test.tsx',
             ...(process.env.BMS_PARENT_RECEIPT_WIRE ? ['./tests/vitest/parentNativeReceivingMounted.test.tsx'] : []),
             './tests/vitest/alignmentPage.test.tsx',

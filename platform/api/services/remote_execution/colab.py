@@ -437,18 +437,20 @@ async def _bounded_request(
     params: dict[str, str] | None = None,
     data: dict[str, str] | None = None,
     max_bytes: int = MAX_RESPONSE_BYTES,
+    timeout: float | None = None,
 ) -> tuple[int, bytes]:
     parsed = urllib.parse.urlsplit(url)
     if parsed.scheme != "https":
         raise ColabInventoryError("Refused non-HTTPS Colab request")
     try:
-        async with client.stream(
-            method,
-            url,
-            headers=headers,
-            params=params,
-            data=data,
-        ) as response:
+        stream_kwargs: dict[str, Any] = {
+            "headers": headers,
+            "params": params,
+            "data": data,
+        }
+        if timeout is not None:
+            stream_kwargs["timeout"] = httpx.Timeout(timeout)
+        async with client.stream(method, url, **stream_kwargs) as response:
             if 300 <= response.status_code < 400:
                 raise ColabInventoryError("Colab API redirect refused")
             chunks = bytearray()
@@ -814,16 +816,36 @@ async def create_runtime(
             xsrf_token = preflight.get("token") or preflight.get("xsrfToken")
             if not isinstance(xsrf_token, str) or not xsrf_token.strip():
                 raise ColabInventoryError("Colab assign preflight did not return an XSRF token")
-            post_status, post_body = await _bounded_request(
-                client,
-                "POST",
-                f"{domain}/tun/m/assign",
-                headers=_colab_headers(access_token, xsrf_token=xsrf_token),
-                params=params,
-            )
-            if post_status != 200:
-                raise ColabInventoryError(f"Colab runtime creation failed with HTTP {post_status}")
-            assigned = _parse_colab_json(post_body)
+            try:
+                post_status, post_body = await _bounded_request(
+                    client,
+                    "POST",
+                    f"{domain}/tun/m/assign",
+                    headers=_colab_headers(access_token, xsrf_token=xsrf_token),
+                    params=params,
+                    timeout=90.0,
+                )
+            except ColabInventoryError as exc:
+                if not isinstance(exc.__cause__, (httpx.TimeoutException, TimeoutError)):
+                    raise
+                rec_status, rec_body = await _bounded_request(
+                    client,
+                    "GET",
+                    f"{domain}/tun/m/assign",
+                    headers=_colab_headers(access_token),
+                    params=params,
+                    timeout=30.0,
+                )
+                if rec_status != 200:
+                    raise
+                reconciled = _parse_colab_json(rec_body)
+                if not (isinstance(reconciled, dict) and reconciled.get("endpoint")):
+                    raise
+                assigned = reconciled
+            else:
+                if post_status != 200:
+                    raise ColabInventoryError(f"Colab runtime creation failed with HTTP {post_status}")
+                assigned = _parse_colab_json(post_body)
             if not isinstance(assigned, dict):
                 raise ColabInventoryError("Colab runtime creation response was malformed")
 
@@ -869,6 +891,21 @@ async def stop_runtime(endpoint: str) -> None:
             headers=_colab_headers(access_token),
             params={"authuser": "0"},
         )
+        if get_status == 404:
+            chk_status, chk_body = await _bounded_request(
+                client,
+                "GET",
+                f"{domain}/tun/m/assignments",
+                headers=_colab_headers(access_token),
+                params={"authuser": "0"},
+            )
+            if chk_status == 200:
+                chk_data = _parse_colab_json(chk_body)
+                rows = chk_data.get("assignments") if isinstance(chk_data, dict) else (chk_data if isinstance(chk_data, list) else [])
+                still_present = any(isinstance(r, dict) and str(r.get("endpoint") or "").strip() == clean_endpoint for r in (rows or []))
+                if not still_present:
+                    remove_proxy_credentials(clean_endpoint)
+                    return
         if get_status != 200:
             raise ColabInventoryError(f"Colab unassign preflight failed with HTTP {get_status}")
         preflight = _parse_colab_json(get_body)

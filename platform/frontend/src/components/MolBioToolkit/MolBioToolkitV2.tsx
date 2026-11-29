@@ -39,6 +39,8 @@ import {
     type MobileMolBioWorkupStatus,
 } from './MobileMolBioWorkspace';
 import { VisibilityPanel } from './VisibilityPanel';
+import { MapSettingsPanel } from './MapSettingsPanel';
+import { useMapSettings } from './mapSettings';
 import { createHistoryState, reconcileSavedHistory, useSequenceHistory, type HistoryState } from './hooks/useSequenceHistory';
 import { useSequenceOperations } from './hooks/useSequenceOperations';
 import { FragmentChooser, fragmentFromRevision, loadChooserFragment } from './FragmentChooser';
@@ -421,6 +423,7 @@ const BASE_PANELS: { id: ActivePanel; label: string }[] = [
     { id: 'pcr', label: 'PCR' },
     { id: 'primers', label: 'Primers' },
     { id: 'features', label: 'Features' },
+    { id: 'settings', label: '\u2699 Settings' },
 ];
 
 const DEFAULT_DNA_TM_SETTINGS: PrimerTmSettings = {
@@ -439,7 +442,7 @@ const DEFAULT_DNA_TM_SETTINGS: PrimerTmSettings = {
 };
 
 // Digest, PCR and Assembly read the viewed revision as their source; none of them writes it.
-const EXACT_REVISION_ALLOWED_PANELS = new Set<ActivePanel>(['view', 'history', 'search', 'digest', 'pcr', 'assembly']);
+const EXACT_REVISION_ALLOWED_PANELS = new Set<ActivePanel>(['view', 'history', 'search', 'digest', 'pcr', 'assembly', 'settings']);
 
 function PanelTabs({ active, onChange, sequenceType, readOnlyAuthority = false }: PanelTabsProps) {
     const panels = sequenceType === 'rna'
@@ -803,6 +806,7 @@ export function MolBioToolkitV2() {
     const [workspaceRestoreNotice, setWorkspaceRestoreNotice] = useState<string | null>(null);
     const [workspaceRestoreComplete, setWorkspaceRestoreComplete] = useState(false);
     const browserLeaveApprovedRef = useRef(false);
+    const { settings: mapSettings, update: updateMapSettings, reset: resetMapSettings } = useMapSettings();
     const [colorPalette, setColorPalette] = useState<ColorPaletteName>('classic');
     const [visibleFrames, setVisibleFrames] = useState<Set<1 | 2 | 3 | -1 | -2 | -3>>(new Set([1]));
     const [derivedTranslations, setDerivedTranslations] = useState<SequenceData['translations']>([]);
@@ -3417,6 +3421,7 @@ export function MolBioToolkitV2() {
                     colorPalette={colorPalette}
                     visibleFrames={visibleFrames}
                     activeDisplayStrand={activeDisplayStrand}
+                    mapSettings={mapSettings}
                 />
             </div>
         );
@@ -3823,6 +3828,7 @@ export function MolBioToolkitV2() {
                                                 colorPalette={colorPalette}
                                                 visibleFrames={visibleFrames}
                                                 activeDisplayStrand={activeDisplayStrand}
+                                                mapSettings={mapSettings}
                                             />
                                         </div>
                                         {rnaStructureResult && (
@@ -3851,6 +3857,7 @@ export function MolBioToolkitV2() {
                                             colorPalette={colorPalette}
                                             visibleFrames={visibleFrames}
                                             activeDisplayStrand={activeDisplayStrand}
+                                            mapSettings={mapSettings}
                                         />
                                     </div>
                                 )}
@@ -3971,6 +3978,15 @@ export function MolBioToolkitV2() {
                                 onColorPaletteChange={setColorPalette}
                                 visibleFrames={visibleFrames}
                                 onVisibleFramesChange={setVisibleFrames}
+                            />
+                        )}
+                        {activePanel === 'settings' && (
+                            <MapSettingsPanel
+                                settings={mapSettings}
+                                onChange={updateMapSettings}
+                                onReset={resetMapSettings}
+                                complementStrand={visibility.reverseComplement}
+                                onToggleComplementStrand={() => handleVisibilityChange('reverseComplement')}
                             />
                         )}
                         {activePanel === 'search' && (

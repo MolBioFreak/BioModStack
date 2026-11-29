@@ -1267,8 +1267,7 @@ def telemetry_eligible(target):
 
 async def fail_setup(session, identifier, started_at, message: str, *, revoke_attachment=False) -> None:
     """End only this setup attempt; retain inventory-owned state and errors."""
-    if not session.is_active:
-        await session.rollback()
+    await session.rollback()
     probing = ExecutionTarget.state == "probing"
     now = datetime.utcnow()
     started_match = (
@@ -1490,6 +1489,9 @@ async def finish_activation(session: AsyncSession, identifier: str) -> Execution
                 or (target.host, target.port, target.username, target.remote_root) !=
                    (connection.host, connection.port, connection.username, connection.remote_root)):
             raise ExecutionTargetError(f"{provider_label} inventory or endpoint changed during attachment")
+        # Release the read-only SQLite WAL snapshot before network I/O so concurrent
+        # inventory refreshes cannot trigger SQLITE_BUSY_SNAPSHOT on the next write.
+        await session.commit()
 
     async def checked_io(operation, *args, **kwargs):
         async with session_lock:
@@ -1570,7 +1572,7 @@ async def finish_activation(session: AsyncSession, identifier: str) -> Execution
             raise ExecutionTargetError(f"{provider_label} inventory or endpoint changed during attachment")
         await session.commit()
         if hasattr(provider, "prepare_host_runtime"):
-            await checked_io(provider.prepare_host_runtime, connection)
+            await checked_io(provider.prepare_host_runtime, connection, runner=run_remote)
         script = Path(__file__).with_name("bootstrap_worker.sh").read_bytes()
         await checked_io(run_remote, connection, ["bash", "-s", "--", "check", connection.remote_root], input_bytes=script, timeout=60)
         await set_setup(session, target, "installing", "Installing missing worker tools (up to 30 minutes)", expected_started_at=started_at)
