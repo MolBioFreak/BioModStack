@@ -1,13 +1,7 @@
 import { defineConfig } from 'vitest/config';
-import { fileURLToPath } from 'node:url';
 
 export default defineConfig({
     cacheDir: process.env.BMS_VITE_CACHE_DIR ?? process.env.BMS_SCIENTIFIC_VITE_CACHE,
-    // Root-owned MD cases use the same locked frontend dependencies.
-    resolve: { alias: Object.fromEntries(
-        ['react', 'react-dom', 'react-router-dom', '@tanstack/react-query', 'vitest']
-            .map(name => [name, fileURLToPath(new URL(`./node_modules/${name}`, import.meta.url))]),
-    ) },
     test: {
         environment: 'jsdom',
         setupFiles: ['./tests/vitest/setup.ts'],
@@ -112,7 +106,6 @@ export default defineConfig({
             './tests/vitest/deNovoGap*.test.tsx',
             './tests/vitest/discoImportMounted.test.tsx',
             ...(process.env.BMS_RESULTS_POPULATION_WIRE ? ['./tests/vitest/deNovoV15ResultsPopulations.test.tsx'] : []),
-            './tests/vitest/denovoMdReviewRepairMounted.test.tsx',
             './tests/vitest/nativeBinderGenerationMounted.test.tsx',
             './tests/vitest/binderSelectedControlsMounted.test.tsx',
             './tests/vitest/binderDiagnosticSelection.test.tsx',
@@ -155,15 +148,8 @@ export default defineConfig({
             ...(process.env.BMS_STRUCTURE_BYTES_WIRE ? ['./tests/vitest/scientificStructureBytesMounted.test.tsx'] : []),
             './tests/vitest/scientificViewerIdentity.test.ts',
             './tests/vitest/scientificViewerMounted.test.tsx',
-            './tests/vitest/mdTrimMounted.test.tsx',
-            './tests/vitest/mdTrimContract.test.ts',
-            './tests/vitest/mdIntegrationReceivingMounted.test.tsx',
-            './tests/vitest/mdIntegrationControlsMounted.test.tsx',
-            './tests/vitest/mdResultsMolstarMounted.test.tsx',
-            './tests/vitest/mdNativeResultsMounted.test.tsx',
-            './tests/vitest/molecularDynamicsNativeAuthoring.test.tsx',
-            './tests/molecularDynamicsNativeCatalog.test.tsx',
-            './tests/vitest/mdTrajectoryFrameControls.test.tsx',
+            './tests/vitest/mdLauncher.mounted.test.tsx',
+            './tests/vitest/mdResultsAndPlayback.mounted.test.tsx',
             './tests/vitest/deNovoV15*.test.{ts,tsx}',
             './tests/vitest/deNovoDocumentCapture.test.ts',
             './tests/vitest/deNovoCaptureReceivingMounted.test.tsx',
@@ -181,8 +167,6 @@ export default defineConfig({
             './tests/vitest/deNovoContextInputMounted.test.tsx',
             './tests/vitest/laProteinaEvaluationMounted.test.tsx',
             './tests/vitest/laProteinaMotifInputMounted.test.tsx',
-            './tests/vitest/mdFailedLaunchMounted.test.tsx',
-            './tests/vitest/mdQueuePanel.test.tsx',
             './tests/vitest/remoteExecutionSurfaces.test.tsx',
             './tests/vitest/remoteDiagnosticsMounted.test.tsx',
             './tests/vitest/structureReorchestrateRemoteMounted.test.tsx',
@@ -192,9 +176,6 @@ export default defineConfig({
             './tests/vitest/compactExecutionTargetMounted.test.tsx',
             './tests/vitest/independentProvisionMounted.test.tsx',
             './tests/vitest/managedRuntimeInventoryMounted.test.tsx',
-            './tests/vitest/molecularDynamicsGen2Mounted.test.tsx',
-            '../../scripts/bms_md/test_complete_md_20261023.test.tsx',
-            './tests/vitest/molecularDynamicsGen2ShellRoundTrip.test.tsx',
             './tests/vitest/molstarViewerLoadStateMounted.test.tsx',
             './tests/vitest/quickViewerDefaultStructureMounted.test.tsx',
             './tests/vitest/molstarWebglInitRetryMounted.test.ts',
@@ -265,7 +246,6 @@ export default defineConfig({
             './tests/vitest/projectManagerApi.test.ts',
             './tests/vitest/molecularProjectExport.test.tsx',
             './tests/vitest/projectReturnBanner.test.tsx',
-            './tests/vitest/projectWorkflowSetup.test.tsx',
             './tests/vitest/projectNativeOwnersMounted.test.tsx',
             './tests/vitest/devIssueLedgerScreenshot.test.tsx',
             './tests/vitest/ngsArtifacts.test.ts',

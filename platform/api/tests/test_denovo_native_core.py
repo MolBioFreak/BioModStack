@@ -104,7 +104,7 @@ def test_named_pack_separate_from_exact_request():
     refs = workflow_pack_dependencies('de_novo_design')
     assert len(refs) == len(set(refs))
     paths = {ref.relative_path for ref in refs}
-    assert {'rfd4_proteina.sif', 'complexa.sif', 'rfd4-proteina', 'gromacs-md-2025.3.sif',
+    assert {'rfd4_proteina.sif', 'complexa.sif', 'rfd4-proteina', 'gromacs-md-2026.2.sif',
             'disco.sif', 'laproteina.sif', 'foundry.sif'} <= paths
     assert 'protenix/mmcif' not in paths
 

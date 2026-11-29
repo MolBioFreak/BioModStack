@@ -326,7 +326,7 @@ async def test_completed_projection_cannot_replace_failed_native_segment(store, 
 
 @pytest.mark.asyncio
 async def test_full_native_completion_and_reopened_idempotence(store, tmp_path, monkeypatch):
-    from test_md_analysis_results import test_replica_reporting_never_pools_frames_as_biological_replicates
+    from test_md_results_and_convergence import test_replica_reporting_never_pools_frames_as_biological_replicates
     from services.md.completion import validate_and_finalize_md_job
     from services.md.read_model import md_run_snapshot
     from database import JobArtifact

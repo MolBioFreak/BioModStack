@@ -17,7 +17,7 @@ from services.frustrampnn import statistics_jobs as statistics
 from services.md import reconcile as md
 from services.md.state import create_md_run, create_replica_attempt
 from test_frustrampnn_persistence import _v3_bundle, _seed_v3_child_job, _persistence
-from test_md_reconcile import _request
+from md_test_helpers import _request
 
 
 @pytest_asyncio.fixture

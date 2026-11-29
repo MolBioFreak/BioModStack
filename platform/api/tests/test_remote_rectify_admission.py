@@ -20,53 +20,8 @@ from tests.test_msa_bundle_integration import offline_bundle
 
 @pytest.fixture
 def remote_project_store(monkeypatch, tmp_path):
-    from tests import test_md_typed_launch as typed
-    from tests.test_md_job_v2_contract import _catalog
-    catalog = _catalog()
-    view = catalog.view()
-    profile = view.get_profile('gmx_amber99sb_ildn_tip3p_smoke_v1')
-    assert profile is not None
-    original = typed._intent_payload
-    monkeypatch.setattr(typed, '_Catalog', lambda: catalog)
-    monkeypatch.setattr(typed, '_profile', lambda: profile)
-    monkeypatch.setattr(typed, '_intent_payload', lambda: {**original(),
-        'chemistry_profile_id': profile['id'], 'chemistry_profile_sha256': profile['profile_sha256'],
-        'catalog_digest': view.catalog_digest})
-    # Existing real Project DB producer, now with its full catalog rather than
-    # the old preview-only profile double (which lacks native preparation).
-    for store in typed.project_context_preview_store.__wrapped__(monkeypatch, tmp_path, SimpleNamespace(param=None)):
-        import asyncio, json, hashlib
-        from experiment_models import (ExperimentRevision, ExperimentWorkflowPreparation,
-            ExperimentValidation, ExperimentLaunchContext, ExperimentRunGroup)
-        canonical = lambda value: json.dumps(value, sort_keys=True, separators=(',', ':'), ensure_ascii=True)
-        sha = lambda value: hashlib.sha256(value.encode()).hexdigest()
-        async def qualify_catalog_authority():
-            async with store['experiment_sessions']() as session:
-                ids = store['ids']
-                revision = await session.get(ExperimentRevision, ids['workflow_revision'])
-                preparation = await session.get(ExperimentWorkflowPreparation, ids['preparation'])
-                validation = await session.get(ExperimentValidation, ids['validation'])
-                context = await session.get(ExperimentLaunchContext, ids['context'])
-                group = await session.get(ExperimentRunGroup, ids['run_group'])
-                workflow = json.loads(revision.canonical_payload)
-                workflow['scheduler']['params'].update(chemistry_profile_id=profile['id'],
-                    chemistry_profile_sha256=profile['profile_sha256'], catalog_digest=view.catalog_digest)
-                revision.canonical_payload = canonical(workflow)
-                revision.payload_sha256 = sha(revision.canonical_payload)
-                normalized = json.loads(preparation.normalized_request_json)
-                normalized['workflow'] = workflow
-                preparation.normalized_request_json = canonical(normalized)
-                preparation.normalized_request_sha256 = sha(preparation.normalized_request_json)
-                preparation.scheduler_payload_json = canonical(workflow['scheduler'])
-                receipt = json.loads(validation.receipt_json)
-                receipt['normalized_request_sha256'] = preparation.normalized_request_sha256
-                preparation.validation_receipt_json = validation.receipt_json = canonical(receipt)
-                validation.receipt_sha256 = sha(validation.receipt_json)
-                context.normalized_request_sha256 = group.request_sha256 = preparation.normalized_request_sha256
-                context.validation_receipt_sha256 = validation.receipt_sha256
-                await session.commit()
-        asyncio.run(qualify_catalog_authority())
-        yield store
+    from md_test_helpers import build_project_context_preview_store
+    yield from build_project_context_preview_store(monkeypatch, tmp_path)
 
 
 def test_remote_typed_project_uses_validated_approval_handoff(remote_project_store, monkeypatch):
@@ -74,14 +29,15 @@ def test_remote_typed_project_uses_validated_approval_handoff(remote_project_sto
     from component_runtime import SourceIdentity
     from services.remote_execution import bundle
     from services.md import launch_contract
-    from tests.test_md_typed_launch import _Catalog, _intent_payload
+    from md_test_helpers import _catalog, _intent_payload
     store = remote_project_store
     monkeypatch.setenv('BMS_FEATURE_MOLECULAR_DYNAMICS', '1')
     monkeypatch.setattr(job_submission, '_raise_if_workflow_launches_disabled', lambda *_: None)
-    monkeypatch.setattr(launch_contract, 'get_chemistry_catalog', lambda: _Catalog())
+    catalog = store['catalog']
+    monkeypatch.setattr(launch_contract, 'get_chemistry_catalog', lambda: catalog)
     # Admission authority is independent of installed engine bytes.
     monkeypatch.setattr(launch_contract, '_bound_engine_runtime_identity',
-        lambda: {'image_name': 'gromacs.sif', 'sif_sha256': 'a' * 64})
+        lambda: {'image_name': 'gromacs-md-2026.2.sif', 'sif_sha256': 'a' * 64})
     source = SourceIdentity('1' * 40, '2' * 40)
     monkeypatch.setattr(SourceIdentity, 'from_checkout', lambda *_: source)
     monkeypatch.setattr(bundle, 'current_source_identity', lambda: (source.revision, source.tree))
@@ -93,7 +49,7 @@ def test_remote_typed_project_uses_validated_approval_handoff(remote_project_sto
                     'status': 'complete', 'present': True, 'running': True}}))
             await session.commit()
     asyncio.run(target())
-    intent = {**_intent_payload(), 'name': 'Typed-MD-launch', 'execution_target_id': 'vast:project',
+    intent = {**_intent_payload(catalog), 'name': 'Typed-MD-launch', 'execution_target_id': 'vast:project',
         'launch_context_id': store['ids']['context'],
         'source_ref': {'kind': 'design', 'id': store['expected_design_id']}}
     client = store['client']
@@ -479,8 +435,7 @@ async def test_unsupported_plan_and_forged_parent_do_not_enqueue(admission):
 async def test_md_native_preview_binds_shared_plan_without_second_approval(admission, monkeypatch):
     from routers import molecular_dynamics as md
     from services.md import native_launch
-    from tests.test_md_typed_launch import _intent_payload
-    from tests.test_md_job_v2_contract import _catalog
+    from md_test_helpers import _catalog, _intent_payload
     from services.md import launch_contract
     monkeypatch.setenv('BMS_FEATURE_MOLECULAR_DYNAMICS', '1')
     catalog = _catalog()
@@ -489,11 +444,11 @@ async def test_md_native_preview_binds_shared_plan_without_second_approval(admis
     monkeypatch.setattr(launch_contract, 'get_chemistry_catalog', lambda: catalog)
     # Admission authority is independent of installed engine bytes.
     monkeypatch.setattr(launch_contract, '_bound_engine_runtime_identity',
-        lambda: {'image_name': 'gromacs.sif', 'sif_sha256': 'a' * 64})
+        lambda: {'image_name': 'gromacs-md-2026.2.sif', 'sif_sha256': 'a' * 64})
     view = catalog.view()
     profile = view.get_profile('gmx_amber99sb_ildn_tip3p_smoke_v1')
     client, factory = admission
-    intent = {**_intent_payload(), 'name': 'typed-md-admission', 'execution_target_id': 'vast:one',
+    intent = {**_intent_payload(catalog), 'name': 'typed-md-admission', 'execution_target_id': 'vast:one',
         'chemistry_profile_id': profile['id'], 'chemistry_profile_sha256': profile['profile_sha256'],
         'catalog_digest': view.catalog_digest}
     response = await client.post('/api/molecular-dynamics/launch-preview', json={

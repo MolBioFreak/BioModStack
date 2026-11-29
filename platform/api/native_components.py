@@ -812,7 +812,7 @@ def append_native_workflow_metadata(model_id, mode, params, entrypoint, componen
         prep = a.chain(['MD_PREPARE_CONFIG']) if workflow == 'orchestrator' and not retry else ()
         from scripts.bms_md.chemistry.prepare import preparation_owner
         if prep and (not isinstance(cfg, dict) or preparation_owner(cfg) == 'amber'):
-            a.asset('runtime_data', 'md-preparation/env-v1-explicit.txt', 'nextflow.config:params.md_preparation_runtime_lock', 'md_preparation_runtime_lock')
+            a.asset('runtime_data', 'md-preparation/env-v2-explicit.txt', 'nextflow.config:params.md_preparation_runtime_lock', 'md_preparation_runtime_lock')
         spawn = a.chain(['MD_SPAWN_REPLICAS'], prep) if prep else ()
         for selected_engine in engines:
             process = 'MD_GROMACS_REPLICA'
