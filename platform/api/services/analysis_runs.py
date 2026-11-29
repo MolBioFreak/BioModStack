@@ -116,12 +116,13 @@ def is_stats_toolkit_unavailable_run(run: AnalysisRun | None) -> bool:
     return summary.get("reason") == STATS_TOOLKIT_UNAVAILABLE_REASON
 
 
-def _normalize_scope_tuple(params_json: dict[str, Any] | None) -> tuple[bool, tuple[str, ...]]:
+def _normalize_scope_tuple(params_json: dict[str, Any] | None) -> tuple[bool, tuple[str, ...], str]:
     params = params_json if isinstance(params_json, dict) else {}
     include_children = bool(params.get("include_children", True))
     raw_ids = params.get("design_ids") or []
     design_ids = tuple(sorted({str(item).strip() for item in raw_ids if str(item).strip()}))
-    return include_children, design_ids
+    cid = str(params.get("candidate_id") or "").strip()
+    return include_children, design_ids, cid
 
 
 def _order_superseding_runs(runs: list[AnalysisRun]) -> list[AnalysisRun]:
@@ -417,7 +418,7 @@ async def validate_job_analysis_request(
     analysis_type: str,
     raw_params: Optional[dict[str, Any]],
 ) -> None:
-    from services.analysis_registry import CONFORNETS_MDS_ANALYSIS, MD_CONVERGENCE_DIAGNOSTICS_ANALYSIS
+    from services.analysis_registry import CONFORNETS_MDS_ANALYSIS, FRUSTRATOMETER_SUMMARY_ANALYSIS, MD_CONVERGENCE_DIAGNOSTICS_ANALYSIS
     definition = get_analysis_definition(analysis_type)
     if definition is None or definition.subject_kind != "job":
         raise ValueError(f"Unknown job analysis type: {analysis_type}")
@@ -428,6 +429,15 @@ async def validate_job_analysis_request(
     if definition.analysis_type == MD_CONVERGENCE_DIAGNOSTICS_ANALYSIS:
         if str(job.model_id or "") not in {"molecular_dynamics", "md"}:
             raise ValueError("MD convergence diagnostics requires a molecular_dynamics job")
+        return
+    if definition.analysis_type == FRUSTRATOMETER_SUMMARY_ANALYSIS:
+        from fastapi import HTTPException
+        from services.frustratometer.jobs import load_frustratometer_job_output_root
+        from services.frustratometer.reader import FrustratometerReadError
+        cid = definition.normalize_params(raw_params).get("candidate_id") or None
+        try: await load_frustratometer_job_output_root(session, str(job.id), cid)
+        except (HTTPException, FrustratometerReadError, ValueError, OSError) as exc:
+            raise ValueError(f"Frustratometer summary unavailable: {getattr(exc, 'detail', None) or exc}") from exc
         return
     params = definition.normalize_params(raw_params)
     job_ids = [str(job.id)]
@@ -662,6 +672,9 @@ def _assemble_toolkit_analysis_result(run: AnalysisRun, raw_outputs: Any) -> Any
         merged_summary.update(summary_inner)
     if stats_run is not None and "stats_run" not in merged_summary:
         merged_summary["stats_run"] = stats_run
+
+    if run.analysis_type == "frustratometer_summary":
+        return {**raw_outputs, "candidate_id": merged_summary.get("candidate_id", ""), "histogram_bins": merged_summary.get("histogram_bins", 20), "shared_bins": merged_summary.get("shared_bins", False), "stats_run": stats_run}
 
     if run.analysis_type == "md_convergence_diagnostics":
         from services.md.results import read_persisted_md_convergence_diagnostics

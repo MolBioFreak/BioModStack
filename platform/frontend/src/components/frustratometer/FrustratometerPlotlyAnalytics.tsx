@@ -24,6 +24,7 @@ export interface FrustratometerPlotlyAnalyticsProps {
     residues: readonly FrustratometerResidueRow[];
     selectedResidueKey?: string | null;
     onSelectResidue?: (residueKey: string) => void;
+    isRecomputingSummary?: boolean;
     onRecomputeSummary?: (options: SummaryRecomputeOptions) => void;
 }
 
@@ -32,6 +33,7 @@ function FrustratometerPlotlyAnalytics({
     residues,
     selectedResidueKey,
     onSelectResidue,
+    isRecomputingSummary,
     onRecomputeSummary,
 }: FrustratometerPlotlyAnalyticsProps) {
     const [preferredDensityMode, setPreferredDensityMode] = useState<'mutational' | 'configurational'>('mutational');
@@ -207,10 +209,12 @@ function FrustratometerPlotlyAnalytics({
                         <StatsPanelControls
                             kind="summary"
                             statsRunId={summary?.stats_run?.run_id}
+                            stale={summary?.stale}
                             status={summary?.stats_status}
                             reason={summary?.stats_unavailable_reason}
                             histogramBins={summary?.histogram_bins}
                             sharedBins={summary?.shared_bins}
+                            isRecomputing={isRecomputingSummary}
                             onRecompute={onRecomputeSummary}
                         />
                     </div>

@@ -512,85 +512,40 @@ def _summarize_counts(rows: Iterable[dict[str, Any]]) -> tuple[dict[str, Any], l
     }, scores)
 
 
-def _populate_toolkit_summaries(
-    mode_scores: dict[str, list[float]],
-    mode_summaries: dict[str, dict[str, Any]],
-    *,
-    identity_seed: str,
-    histogram_bins: int = 20,
-    shared_bins: bool = False,
-    recompute: bool = False,
-) -> dict[str, Any]:
-    from services.stats_toolkit_client import (
-        STATS_TOOLKIT_UNAVAILABLE_REASON,
-        StatsToolkitError,
-        StatsToolkitUnavailableError,
-        get_stats_toolkit_client,
-    )
+def extract_mode_scores(root: Path) -> tuple[dict[str, list[float]], str]:
+    layout = _resolve_layout(root)
+    rm, _ = _load_repair_map(layout)
+    cols: dict[str, list[float]] = {}
+    sr = _parse_singleresidue(layout, rm)
+    if sr:
+        v = [float(r["frst_index"]) for r in sr if r.get("frst_index") is not None and math.isfinite(float(r["frst_index"]))]
+        if v: cols["singleresidue"] = v
+    for m in ("mutational", "configurational", "smooth"):
+        cr = _parse_contacts(layout, m, rm)
+        if cr:
+            v = [float(r["frst_index"]) for r in cr if r.get("frst_index") is not None and math.isfinite(float(r["frst_index"]))]
+            if v: cols[m] = v
+    rec = layout["receipt"] or {}
+    arts = list_native_artifacts(root)
+    sp = {"prefix": layout["prefix"], "receipt_artifacts": rec.get("artifacts"), "artifacts": [{"relative_path": i["relative_path"], "size_bytes": i["size_bytes"]} for i in arts]}
+    return cols, hashlib.sha256(json.dumps(sp, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
-    columns = {mode: vals for mode, vals in mode_scores.items() if vals}
-    bins = max(2, min(200, int(histogram_bins)))
-    shared = bool(shared_bins)
-    if not columns:
-        return {
-            'stats_status': 'ready',
-            'stats_unavailable_reason': None,
-            'stats_run': None,
-            'histogram_bins': bins,
-            'shared_bins': shared,
-        }
-
-    idem_key: str | None = None
-    if not recompute:
-        digest_src = json.dumps(
-            {'seed': identity_seed, 'bins': bins, 'shared': shared, 'counts': {k: len(v) for k, v in sorted(columns.items())}},
-            sort_keys=True,
-        )
-        idem_key = 'frustratometer-summary-' + hashlib.sha256(digest_src.encode('utf-8')).hexdigest()[:24]
-
-    try:
-        client = get_stats_toolkit_client()
-        run_ref, outputs = client.run_tool(
-            None,
-            'descriptive.summary',
-            {'columns': columns, 'histogram_bins': bins, 'shared_bins': shared},
-            idempotency_key=idem_key,
-        )
-    except (StatsToolkitUnavailableError, StatsToolkitError):
-        return {
-            'stats_status': 'unavailable',
-            'stats_unavailable_reason': STATS_TOOLKIT_UNAVAILABLE_REASON,
-            'stats_run': None,
-            'histogram_bins': bins,
-            'shared_bins': shared,
-        }
-
-    out_cols = outputs.get('columns') if isinstance(outputs, dict) else None
-    if isinstance(out_cols, dict):
-        for mode, col in out_cols.items():
-            if mode not in mode_summaries or not isinstance(col, dict):
-                continue
-            target = mode_summaries[mode]
-            target['mean_frst_index'] = _round_opt(col.get('mean'))
-            target['median_frst_index'] = _round_opt(col.get('median'))
-            target['std_frst_index'] = _round_opt(col.get('std'))
-            target['min_frst_index'] = _round_opt(col.get('min'))
-            target['max_frst_index'] = _round_opt(col.get('max'))
-            target['q1_frst_index'] = _round_opt(col.get('q1'))
-            target['q3_frst_index'] = _round_opt(col.get('q3'))
-            target['iqr_frst_index'] = _round_opt(col.get('iqr'))
-            hist = col.get('histogram')
-            if isinstance(hist, dict):
-                target['histogram'] = hist
-
-    return {
-        'stats_status': 'ready',
-        'stats_unavailable_reason': None,
-        'stats_run': run_ref,
-        'histogram_bins': bins,
-        'shared_bins': shared,
-    }
-
+def apply_toolkit_summary_outputs(summary, raw_outputs, *, stats_status, stats_run=None, stats_unavailable_reason=None, stale=False, analysis_run_id=None, histogram_bins=20, shared_bins=False):
+    bins = max(2, min(200, int(histogram_bins))); shared = bool(shared_bins)
+    ms = summary.get("mode_summaries") or {}
+    oc = raw_outputs.get("columns") if isinstance(raw_outputs, dict) else None
+    if isinstance(oc, dict):
+        for m, col in oc.items():
+            if m not in ms or not isinstance(col, dict): continue
+            t = ms[m]
+            for k in ("mean", "median", "std", "min", "max", "q1", "q3", "iqr"): t[f"{k}_frst_index"] = _round_opt(col.get(k))
+            h = col.get("histogram")
+            if isinstance(h, dict):
+                re_raw = h.get("edges") if h.get("edges") is not None else h.get("bin_edges")
+                edges = [float(x) for x in (re_raw or [])]; counts = [int(x) for x in (h.get("counts") or [])]
+                t["histogram"] = {"edges": edges, "bin_edges": edges, "counts": counts}
+    summary.update({"stats_status": stats_status, "stats_unavailable_reason": stats_unavailable_reason, "stats_run": stats_run, "stale": bool(stale), "analysis_run_id": analysis_run_id, "histogram_bins": bins, "shared_bins": shared})
+    return summary
 
 def list_native_artifacts(root: Path) -> list[dict[str, Any]]:
     layout = _resolve_layout(root)
@@ -629,14 +584,7 @@ def resolve_structure_path(root: Path) -> Path:
     raise FrustratometerReadError(f"No repaired structure file found in {fd_dir}")
 
 
-def read_summary(
-    root: Path,
-    *,
-    hotspot_limit: int = 20,
-    histogram_bins: int = 20,
-    shared_bins: bool = False,
-    recompute: bool = False,
-) -> dict[str, Any]:
+def read_summary(root: Path, *, hotspot_limit: int = 20) -> dict[str, Any]:
     layout = _resolve_layout(root)
     repair_by_key, repair_rows = _load_repair_map(layout)
     repair_info = _parse_repair_log(layout, repair_rows)
@@ -688,18 +636,16 @@ def read_summary(
     }
 
     receipt = layout['receipt'] or {}
-    seed_src = json.dumps(receipt.get('artifacts') or str(layout['pkg_dir']), sort_keys=True)
-    stats_meta = _populate_toolkit_summaries(
-        mode_scores,
-        mode_summaries,
-        identity_seed=seed_src,
-        histogram_bins=histogram_bins,
-        shared_bins=shared_bins,
-        recompute=recompute,
-    )
+    has_any = any(bool(v) for v in mode_scores.values())
     return {
-        'contract': RESULT_CONTRACT,
-        **stats_meta,
+        "contract": RESULT_CONTRACT,
+        "stats_status": "not_computed" if has_any else "ready",
+        "stats_unavailable_reason": None,
+        "stats_run": None,
+        "stale": False,
+        "analysis_run_id": None,
+        "histogram_bins": 20,
+        "shared_bins": False,
         "model_id": MODEL_ID,
         "prefix": layout["prefix"],
         "settings": receipt.get("settings"),

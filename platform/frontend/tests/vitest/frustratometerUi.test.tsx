@@ -381,3 +381,68 @@ it('starts a separate analysis of the selected saved structure only on request',
         await act(async () => root.unmount()); client.clear(); submit.mockRestore(); targets.mockRestore();
     }
 });
+
+it('does not compute stats on GET and polls queued compute runs', async () => {
+    const host = document.body.appendChild(document.createElement('div'));
+    const root = createRoot(host);
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    let phase: 'not_computed' | 'queued' | 'ready' = 'not_computed';
+    const getSpy = vi.spyOn(api, 'get').mockImplementation(async (url: string) => {
+        if (url.includes('/summary')) {
+            const data = {
+                job_name: '1UBQ',
+                available_modes: ['singleresidue'],
+                available_scans: {},
+                prefix: '1UBQ.pdb',
+                chains: ['A'],
+                mode_summaries: {
+                    singleresidue: {
+                        total: 3,
+                        scored: 2,
+                        highly_count: 1,
+                        neutral_count: 0,
+                        minimally_count: 1,
+                        median_frst_index: phase === 'ready' ? 0.424 : null,
+                    },
+                },
+                repair: {},
+                passes: [],
+                hotspots: [],
+                artifacts: [],
+                stats_status: phase,
+                stats_run: phase === 'ready' ? { run_id: 'tk-99' } : null,
+                analysis_run_id: phase === 'not_computed' ? null : 'ar-1',
+                stale: false,
+                histogram_bins: 20,
+                shared_bins: false,
+            };
+            if (phase === 'queued') phase = 'ready';
+            return { data };
+        }
+        if (url.includes('/residues')) return { data: { residues: sampleResidues() } };
+        return { data: [] };
+    });
+    const postSpy = vi.spyOn(api, 'post').mockImplementation(async () => {
+        phase = 'queued';
+        return { data: { run_id: 'ar-1', status: 'queued' } };
+    });
+    const job = { id: 'j-stats', name: '1UBQ', model_id: 'pytorch_frustratometer', mode: 'analyze', status: 'completed', params: {} } as never;
+    try {
+        await act(async () => root.render(<QueryClientProvider client={client}><MemoryRouter><FrustratometerResultsViewer job={job} /></MemoryRouter></QueryClientProvider>));
+        await vi.waitFor(() => expect(host.textContent).toContain('Not computed'));
+        expect(postSpy).not.toHaveBeenCalled();
+        const computeBtn = Array.from(host.querySelectorAll('button')).find((b) => b.textContent?.trim() === 'Compute');
+        expect(computeBtn).toBeDefined();
+        await act(async () => computeBtn!.click());
+        expect(postSpy).toHaveBeenCalledWith('/api/frustratometer/jobs/j-stats/summary/recompute', { histogram_bins: 20, shared_bins: false });
+        await vi.waitFor(() => expect(host.textContent).toContain('Open in Stats'), { timeout: 4000 });
+        const statsLink = Array.from(host.querySelectorAll('a')).find((a) => a.textContent?.includes('Open in Stats'));
+        expect(statsLink?.getAttribute('href')).toContain('run_id=tk-99');
+    } finally {
+        await act(async () => root.unmount());
+        client.clear();
+        getSpy.mockRestore();
+        postSpy.mockRestore();
+        host.remove();
+    }
+});

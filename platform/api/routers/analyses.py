@@ -88,12 +88,14 @@ def _job_analysis_params_from_query(
     p_adjust_method: Optional[str] = None,
     histogram_bins: Optional[int] = None,
     shared_bins: Optional[bool] = None,
+    candidate_id: Optional[str] = None,
 ) -> tuple[dict[str, Any], frozenset[str]]:
     include_children = bool(_unwrap_param(include_children))
     method = _unwrap_param(method)
     p_adjust_method = _unwrap_param(p_adjust_method)
     histogram_bins = _unwrap_param(histogram_bins)
     shared_bins = _unwrap_param(shared_bins)
+    candidate_id = _unwrap_param(candidate_id)
     params: dict[str, Any] = {
         "include_children": include_children,
         "design_ids": _normalize_design_ids_query(design_ids),
@@ -111,6 +113,8 @@ def _job_analysis_params_from_query(
     if shared_bins is not None:
         params["shared_bins"] = shared_bins
         explicit.add("shared_bins")
+    if candidate_id is not None:
+        params["candidate_id"] = str(candidate_id).strip()
     return params, frozenset(explicit)
 
 
@@ -208,6 +212,7 @@ async def get_job_analysis(
     p_adjust_method: Optional[str] = Query(None, description="Optional p-value adjustment method filter"),
     histogram_bins: Optional[int] = Query(None, description="Optional histogram bin count filter"),
     shared_bins: Optional[bool] = Query(None, description="Optional shared histogram edges filter"),
+    candidate_id: Optional[str] = Query(None, description="Optional candidate identifier"),
     session: AsyncSession = Depends(get_session),
 ):
     result = await session.execute(select(Job).where(Job.id == job_id))
@@ -222,6 +227,7 @@ async def get_job_analysis(
         p_adjust_method=p_adjust_method,
         histogram_bins=histogram_bins,
         shared_bins=shared_bins,
+        candidate_id=candidate_id,
     )
     try:
         await validate_job_analysis_request(session, job, analysis_type, params)

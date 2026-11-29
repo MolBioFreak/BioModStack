@@ -1,6 +1,6 @@
 import { lazy, Suspense, useEffect, useMemo, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
-import { useMutation, useQuery } from '@tanstack/react-query';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import type { Job } from '../../lib/api';
 import {
     cloneDefaultFrustratometerSettings,
@@ -17,6 +17,7 @@ import {
     hydrateFrustratometerSettings,
     inferStructureFormat,
     reanalyzeFrustratometerJob,
+    recomputeFrustratometerSummary,
     type FrustratometerContactMode,
     type FrustratometerContactMutationCell,
     type FrustratometerContactRow,
@@ -89,25 +90,25 @@ function PublicationViewer({
     );
     const [reanalyzeName, setReanalyzeName] = useState('');
     const [reanalyzeTarget, setReanalyzeTarget] = useState<string | null>(null);
-    const [summaryStatsOpts, setSummaryStatsOpts] = useState<(SummaryRecomputeOptions & { recomputeNonce?: number }) | undefined>(undefined);
-
+    const queryClient = useQueryClient();
+    const [summaryFilterOpts, setSummaryFilterOpts] = useState<SummaryRecomputeOptions | undefined>(undefined);
+    useEffect(() => { setSummaryFilterOpts(undefined); }, [job.id, candidateId]);
     const isCompleted = Boolean(candidateId) || job.status === 'completed';
-
     const summaryQuery = useQuery({
-        queryKey: summaryStatsOpts ? ['frustratometer-summary', address, summaryStatsOpts] : ['frustratometer-summary', address],
-        queryFn: ({ signal }) => fetchFrustratometerSummary(
-            address,
-            20,
-            signal,
-            summaryStatsOpts
-                ? {
-                    histogram_bins: summaryStatsOpts.histogram_bins,
-                    shared_bins: summaryStatsOpts.shared_bins,
-                    recompute: Boolean(summaryStatsOpts.recomputeNonce),
-                }
-                : undefined,
-        ),
+        queryKey: summaryFilterOpts ? ['frustratometer-summary', address, summaryFilterOpts] : ['frustratometer-summary', address],
+        queryFn: ({ signal }) => fetchFrustratometerSummary(address, 20, signal, summaryFilterOpts),
         enabled: isCompleted,
+        refetchInterval: (query) => {
+            const st = query.state.data?.stats_status;
+            return st === 'queued' || st === 'running' ? 1500 : false;
+        },
+    });
+    const recomputeSummaryMutation = useMutation({
+        mutationFn: (opts: SummaryRecomputeOptions) => recomputeFrustratometerSummary(address, opts),
+        onSuccess: (_d, opts) => {
+            setSummaryFilterOpts(opts);
+            void queryClient.invalidateQueries({ queryKey: ['frustratometer-summary', address] });
+        },
     });
 
     const residuesQuery = useQuery({
@@ -538,11 +539,13 @@ function PublicationViewer({
                             <StatsPanelControls
                                 kind="summary"
                                 statsRunId={summary.stats_run?.run_id}
+                                stale={summary.stale}
                                 status={summary.stats_status}
                                 reason={summary.stats_unavailable_reason}
                                 histogramBins={summary.histogram_bins}
                                 sharedBins={summary.shared_bins}
-                                onRecompute={(opts) => setSummaryStatsOpts({ ...opts, recomputeNonce: Date.now() })}
+                                isRecomputing={recomputeSummaryMutation.isPending || summary.stats_status === 'queued' || summary.stats_status === 'running'}
+                                onRecompute={(opts) => recomputeSummaryMutation.mutate(opts)}
                             />
                         </div>
                         <div className="space-y-1.5 text-xs">
@@ -790,7 +793,8 @@ function PublicationViewer({
                         summary={summary}
                         residues={filteredResidues}
                         selectedResidueKey={effectiveResidueKey}
-                        onRecomputeSummary={(opts) => setSummaryStatsOpts({ ...opts, recomputeNonce: Date.now() })}
+                        isRecomputingSummary={recomputeSummaryMutation.isPending || summary.stats_status === 'queued' || summary.stats_status === 'running'}
+                        onRecomputeSummary={(opts) => recomputeSummaryMutation.mutate(opts)}
                         onSelectResidue={(rKey) => {
                             setSelectedResidueKey(rKey);
                             setSelectedContact(null);

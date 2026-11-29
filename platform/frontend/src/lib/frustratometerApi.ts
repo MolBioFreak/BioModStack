@@ -393,9 +393,11 @@ export interface FrustratometerRepairSummary {
 export interface FrustratometerSummary {
     contract: string;
     model_id: string;
-    stats_status?: 'ready' | 'unavailable' | string;
+    stats_status?: 'not_computed' | 'queued' | 'running' | 'ready' | 'unavailable' | string;
     stats_unavailable_reason?: string | null;
     stats_run?: FrustratometerStatsRun | null;
+    stale?: boolean;
+    analysis_run_id?: string | null;
     histogram_bins?: number;
     shared_bins?: boolean;
     job_id?: string;
@@ -662,7 +664,6 @@ export async function fetchFrustratometerCandidates(jobId: string, signal?: Abor
 export interface FrustratometerSummaryQueryOptions {
     histogram_bins?: number;
     shared_bins?: boolean;
-    recompute?: boolean;
 }
 
 export async function fetchFrustratometerSummary(
@@ -674,10 +675,17 @@ export async function fetchFrustratometerSummary(
     const params: Record<string, unknown> = { hotspot_limit: hotspotLimit };
     if (options?.histogram_bins !== undefined) params.histogram_bins = options.histogram_bins;
     if (options?.shared_bins !== undefined) params.shared_bins = options.shared_bins;
-    if (options?.recompute) params.recompute = true;
-    const { data } = await api.get<FrustratometerSummary>(resultUrl(address, 'summary'), {
-        params,
-        signal,
+    const { data } = await api.get<FrustratometerSummary>(resultUrl(address, 'summary'), { params, signal });
+    return data;
+}
+
+export async function recomputeFrustratometerSummary(
+    address: FrustratometerResultAddress,
+    options: { histogram_bins: number; shared_bins: boolean },
+): Promise<{ run_id: string; status: string }> {
+    const { data } = await api.post<{ run_id: string; status: string }>(resultUrl(address, 'summary/recompute'), {
+        histogram_bins: options.histogram_bins,
+        shared_bins: options.shared_bins,
     });
     return data;
 }

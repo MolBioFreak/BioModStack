@@ -28,6 +28,7 @@ from services.frustratometer.jobs import (
 )
 from services.frustratometer.reader import (
     FrustratometerReadError,
+    apply_toolkit_summary_outputs,
     read_contact_mutations,
     read_contacts,
     read_density,
@@ -354,33 +355,81 @@ async def get_parent_fanout(job_id: str, session: AsyncSession = Depends(get_ses
     return await list_published_candidates(session, job_id)
 
 
-@router.get('/jobs/{job_id}/summary')
+class SummaryRecomputeRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    histogram_bins: int = Field(default=20, ge=2, le=200)
+    shared_bins: bool = False
+
+@router.get("/jobs/{job_id}/summary")
 async def get_job_summary(
     job_id: str,
     hotspot_limit: int = Query(default=20, ge=1, le=200),
-    histogram_bins: int = Query(default=20, ge=2, le=200),
-    shared_bins: bool = Query(default=False),
-    recompute: bool = Query(default=False),
+    histogram_bins: Optional[int] = Query(default=None, ge=2, le=200),
+    shared_bins: Optional[bool] = Query(default=None),
     candidate_id: str | None = None,
     session: AsyncSession = Depends(get_session),
 ):
-    job, root = await load_frustratometer_job_output_root(session, job_id, candidate_id)
+    from fastapi.params import Param
+    from services.analysis_registry import FRUSTRATOMETER_SUMMARY_ANALYSIS
+    from services.analysis_runs import extract_stats_run, get_latest_job_analysis_run_for_scope, is_stats_toolkit_unavailable_run
+    from services.stats_toolkit_client import STATS_TOOLKIT_UNAVAILABLE_REASON, StatsToolkitError, StatsToolkitUnavailableError, get_stats_toolkit_client
+    hl = 20 if isinstance(hotspot_limit, Param) else int(hotspot_limit)
+    hb = None if isinstance(histogram_bins, Param) else histogram_bins
+    sb = None if isinstance(shared_bins, Param) else shared_bins
+    cv = None if isinstance(candidate_id, Param) else candidate_id
+    tjob, root = await load_frustratometer_job_output_root(session, job_id, cv)
     try:
-        summary = await asyncio.to_thread(
-            read_summary,
-            root,
-            hotspot_limit=hotspot_limit,
-            histogram_bins=histogram_bins,
-            shared_bins=shared_bins,
-            recompute=recompute,
-        )
-        summary['job_id'] = job.id
-        summary['job_status'] = job.status
-        summary['job_name'] = job.name
-        return summary
+        summary = await asyncio.to_thread(read_summary, root, hotspot_limit=hl)
     except FrustratometerReadError as exc:
         raise HTTPException(409, str(exc)) from exc
+    ecand = "" if str(tjob.id) != str(job_id) else str(cv or "").strip()
+    raw_p: dict[str, Any] = {"candidate_id": ecand}
+    ek: set[str] = set()
+    if hb is not None:
+        raw_p["histogram_bins"] = int(hb); ek.add("histogram_bins")
+    if sb is not None:
+        raw_p["shared_bins"] = bool(sb); ek.add("shared_bins")
+    run, _d, np_p, _ck, is_stale = await get_latest_job_analysis_run_for_scope(session, tjob, FRUSTRATOMETER_SUMMARY_ANALYSIS, raw_params=raw_p, explicit_option_keys=frozenset(ek))
+    eb = int((np_p or {}).get("histogram_bins", 20))
+    es = bool((np_p or {}).get("shared_bins", False))
+    if run is not None:
+        if run.status in {"queued", "running"}:
+            apply_toolkit_summary_outputs(summary, None, stats_status=run.status, analysis_run_id=str(run.id), histogram_bins=eb, shared_bins=es)
+        elif is_stats_toolkit_unavailable_run(run) or run.status == "failed":
+            apply_toolkit_summary_outputs(summary, None, stats_status="unavailable", stats_unavailable_reason=STATS_TOOLKIT_UNAVAILABLE_REASON, analysis_run_id=str(run.id), histogram_bins=eb, shared_bins=es)
+        elif run.status == "completed":
+            sr = extract_stats_run(run)
+            if sr and sr.get("run_id"):
+                try:
+                    ro = await asyncio.to_thread(get_stats_toolkit_client().read_run_outputs, str(sr["run_id"]))
+                    apply_toolkit_summary_outputs(summary, ro if isinstance(ro, dict) else None, stats_status="ready", stats_run=sr, stale=is_stale, analysis_run_id=str(run.id), histogram_bins=eb, shared_bins=es)
+                except (StatsToolkitUnavailableError, StatsToolkitError):
+                    apply_toolkit_summary_outputs(summary, None, stats_status="unavailable", stats_unavailable_reason=STATS_TOOLKIT_UNAVAILABLE_REASON, stats_run=sr, stale=is_stale, analysis_run_id=str(run.id), histogram_bins=eb, shared_bins=es)
+            else:
+                apply_toolkit_summary_outputs(summary, None, stats_status="ready", stale=is_stale, analysis_run_id=str(run.id), histogram_bins=eb, shared_bins=es)
+    summary["job_id"] = tjob.id
+    summary["job_status"] = tjob.status
+    summary["job_name"] = tjob.name
+    return summary
 
+@router.post("/jobs/{job_id}/summary/recompute")
+async def recompute_job_summary(
+    job_id: str,
+    payload: SummaryRecomputeRequest,
+    candidate_id: str | None = None,
+    session: AsyncSession = Depends(get_session),
+):
+    from fastapi.params import Param
+    from services.analysis_registry import FRUSTRATOMETER_SUMMARY_ANALYSIS
+    from services.analysis_runs import request_job_analysis, serialize_analysis_run
+    cv = None if isinstance(candidate_id, Param) else candidate_id
+    tjob, _r = await load_frustratometer_job_output_root(session, job_id, cv)
+    ecand = "" if str(tjob.id) != str(job_id) else str(cv or "").strip()
+    try:
+        run, hit = await request_job_analysis(session, tjob, FRUSTRATOMETER_SUMMARY_ANALYSIS, raw_params={"candidate_id": ecand, "histogram_bins": payload.histogram_bins, "shared_bins": payload.shared_bins}, force_refresh=True, requested_by="ui")
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    return serialize_analysis_run(run, analysis_type=run.analysis_type, subject_kind="job", subject_id=str(tjob.id), params=run.params_json or {}, cache_hit=hit, include_result=False)
 
 @router.get('/jobs/{job_id}/residues')
 async def get_job_residues(

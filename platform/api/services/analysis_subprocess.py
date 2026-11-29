@@ -17,6 +17,7 @@ from services.analysis_registry import (
     ANTIBODY_ANNOTATION_PACK_ANALYSIS,
     CHAIN_METRICS_ANALYSIS,
     CONFORNETS_MDS_ANALYSIS,
+    FRUSTRATOMETER_SUMMARY_ANALYSIS,
     CONTACT_MAP_ANALYSIS,
     MD_CONVERGENCE_DIAGNOSTICS_ANALYSIS,
     FAMPNN_PSCE_PROFILE_ANALYSIS,
@@ -34,6 +35,7 @@ from services.analysis_registry import (
     build_analysis_input_signature,
     get_analysis_definition,
 )
+import services.analysis_runs as _analysis_runs_mod
 from services.analysis_runs import build_artifact_manifest_for_run, validate_job_analysis_request, validate_owned_design_analysis_request
 from services.aligned_error_utils import load_aligned_error_artifact
 from services.ipsae import compute_ipsae_interface
@@ -1149,6 +1151,21 @@ async def _compute_selection_batch_summary(
     return None, summary, None, stats_run
 
 
+async def _compute_job_frustratometer_summary(session, job, params, *, bms_run_id):
+    from services.frustratometer.jobs import load_frustratometer_job_output_root
+    from services.frustratometer.reader import extract_mode_scores
+    from services.stats_toolkit_client import get_stats_toolkit_client
+    cid = str((params or {}).get("candidate_id") or "").strip()
+    bins = max(2, min(200, int((params or {}).get("histogram_bins") or 20)))
+    shared = bool((params or {}).get("shared_bins", False))
+    _j, root = await load_frustratometer_job_output_root(session, str(job.id), cid or None)
+    cols, _sig = await asyncio.to_thread(extract_mode_scores, root)
+    if not cols:
+        return None, {"job_id": str(job.id), "candidate_id": cid, "mode_count": 0, "modes": [], "histogram_bins": bins, "shared_bins": shared, "stats_backend": "stats_toolkit", "empty": True}, None, None
+    cl = get_stats_toolkit_client(); ws = cl.resolve_workspace_id()
+    sr, _o = cl.run_tool(ws, "descriptive.summary", {"columns": cols, "histogram_bins": bins, "shared_bins": shared}, idempotency_key=f"bms-analysis-{bms_run_id}")
+    return None, {"job_id": str(job.id), "candidate_id": cid, "mode_count": len(cols), "modes": sorted(cols.keys()), "histogram_bins": bins, "shared_bins": shared, "stats_backend": "stats_toolkit", "stats_tool_id": "descriptive.summary"}, None, sr
+
 async def _mark_failed(
     run_id: str,
     message: str,
@@ -1187,13 +1204,13 @@ async def _run_analysis_with_session(session, run_id: str) -> int:
             return 0
 
         if not isinstance(run.artifact_manifest, dict):
-            run.artifact_manifest = build_artifact_manifest_for_run(run)
+            run.artifact_manifest = _analysis_runs_mod.build_artifact_manifest_for_run(run)
         manifest = dict(run.artifact_manifest or {})
-        cache_dir_rel = manifest.get("cache_dir")
+        cache_dir_rel = manifest.get("cache_dir") or manifest.get("root")
         if not cache_dir_rel:
-            manifest = build_artifact_manifest_for_run(run)
+            manifest = _analysis_runs_mod.build_artifact_manifest_for_run(run)
             run.artifact_manifest = manifest
-            cache_dir_rel = manifest["cache_dir"]
+            cache_dir_rel = manifest.get("cache_dir") or manifest["root"]
         cache_dir = resolve_allowed_path(str(cache_dir_rel))
         cache_dir.mkdir(parents=True, exist_ok=True)
 
@@ -1301,6 +1318,10 @@ async def _run_analysis_with_session(session, run_id: str) -> int:
                 )
             elif run.analysis_type == MD_CONVERGENCE_DIAGNOSTICS_ANALYSIS:
                 result_payload, summary_payload, inline_payload, stats_run = await _compute_job_md_convergence_diagnostics(
+                    session, job, params, bms_run_id=str(run.id)
+                )
+            elif run.analysis_type == FRUSTRATOMETER_SUMMARY_ANALYSIS:
+                result_payload, summary_payload, inline_payload, stats_run = await _compute_job_frustratometer_summary(
                     session, job, params, bms_run_id=str(run.id)
                 )
             else:

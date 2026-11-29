@@ -66,6 +66,7 @@ JOB_AA_COMPOSITION_ANALYSIS = "job_aa_composition"
 JOB_CDR_LOGO_PACK_ANALYSIS = "job_cdr_logo_pack"
 MD_CONVERGENCE_DIAGNOSTICS_ANALYSIS = "md_convergence_diagnostics"
 CONFORNETS_MDS_ANALYSIS = "confornets_mds"
+FRUSTRATOMETER_SUMMARY_ANALYSIS = "frustratometer_summary"
 SELECTION_METRIC_SUMMARY_ANALYSIS = "selection_metric_summary"
 SELECTION_BATCH_SUMMARY_ANALYSIS = "selection_batch_summary"
 
@@ -74,6 +75,7 @@ TOOLKIT_BACKED_ANALYSIS_TYPES = frozenset({
     JOB_CORRELATION_MATRIX_ANALYSIS,
     SELECTION_METRIC_SUMMARY_ANALYSIS,
     SELECTION_BATCH_SUMMARY_ANALYSIS,
+    FRUSTRATOMETER_SUMMARY_ANALYSIS,
 })
 
 _VALID_CORRELATION_METHODS = frozenset({"pearson", "spearman", "kendall"})
@@ -777,6 +779,12 @@ ANALYSIS_DEFINITIONS: Dict[str, AnalysisDefinition] = {
         build_input_signature=lambda job, params, session: build_md_convergence_job_signature(job, params, session),
         toolkit_backed=True,
     ),
+    FRUSTRATOMETER_SUMMARY_ANALYSIS: AnalysisDefinition(
+        analysis_type=FRUSTRATOMETER_SUMMARY_ANALYSIS, subject_kind="job", version="2026-11-28-v1", resource_class="cpu_light",
+        normalize_params=lambda raw: normalize_frustratometer_summary_params(raw),
+        build_input_signature=lambda job, params, session: build_frustratometer_summary_job_signature(job, params, session),
+        toolkit_backed=True,
+    ),
     CONFORNETS_MDS_ANALYSIS: AnalysisDefinition(
         analysis_type=CONFORNETS_MDS_ANALYSIS,
         subject_kind="job",
@@ -868,3 +876,25 @@ async def build_md_convergence_job_signature(job: Job, params: dict[str, Any], s
     if existing:
         return str(existing)
     return _json_hash({"job_id": str(job.id), "analysis_type": MD_CONVERGENCE_DIAGNOSTICS_ANALYSIS, "missing": True})
+
+def normalize_frustratometer_summary_params(raw):
+    p = dict(raw or {}); cid = str(p.get("candidate_id") or "").strip()
+    try: b = int(p.get("histogram_bins", 20))
+    except (TypeError, ValueError): b = 20
+    return {"candidate_id": cid, "histogram_bins": max(2, min(200, b)), "shared_bins": _normalize_bool(p.get("shared_bins"), False)}
+
+async def build_frustratometer_summary_job_signature(job, params, session):
+    import asyncio
+    from database import AnalysisRun
+    from services.frustratometer.jobs import load_frustratometer_job_output_root
+    from services.frustratometer.reader import extract_mode_scores
+    cid = str((params or {}).get("candidate_id") or "").strip() or None
+    try:
+        _j, root = await load_frustratometer_job_output_root(session, str(job.id), cid)
+        _c, sig = await asyncio.to_thread(extract_mode_scores, root)
+        return sig
+    except Exception: pass
+    rows = (await session.execute(select(AnalysisRun).where(AnalysisRun.subject_kind == "job", AnalysisRun.subject_id == str(job.id), AnalysisRun.analysis_type == FRUSTRATOMETER_SUMMARY_ANALYSIS, AnalysisRun.status == "completed").order_by(AnalysisRun.queued_at.desc()))).scalars().all()
+    for r in rows:
+        if str((r.params_json or {}).get("candidate_id") or "").strip() == (cid or ""): return str(r.input_signature)
+    return _json_hash({"job_id": str(job.id), "candidate_id": cid or "", "analysis_type": FRUSTRATOMETER_SUMMARY_ANALYSIS, "missing": True})

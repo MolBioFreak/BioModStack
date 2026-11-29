@@ -700,66 +700,66 @@ def test_absent_repair_identity_is_not_an_observed_author_residue(tmp_path):
     assert second['is_observed'] and second['auth_seq'] == 2
 
 
-def test_read_summary_stats_toolkit_wiring_and_unavailable_degradation(tmp_path, monkeypatch):
-    from services import stats_toolkit_client
-
-    pub = _stage_fixture_publication(tmp_path, 'pdb')
-    captured = {}
-
+@pytest.mark.asyncio
+async def test_summary_is_side_effect_free_and_uses_durable_stats_toolkit_analysis_runs(tmp_path, monkeypatch):
+    from database import AnalysisRun
+    import routers.analyses as analyses_router
+    import routers.frustratometer as frustra_router
+    from services import analysis_autorun, analysis_runs, analysis_subprocess, stats_toolkit_client
+    data_root = tmp_path / "data"; results_dir = data_root / "results"; results_dir.mkdir(parents=True)
+    monkeypatch.setenv("BMS_DATA", str(data_root))
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'stats_frst.db'}")
+    async with engine.begin() as conn: await conn.run_sync(Base.metadata.create_all)
+    sf = async_sessionmaker(engine, expire_on_commit=False)
+    jid = str(uuid.uuid4()); jout = results_dir / jid; jout.mkdir(parents=True)
+    _stage_fixture_publication(jout, "pdb")
+    rt_calls, ro_calls = [], []
+    stored = {"run-frst-1": {"columns": {"singleresidue": {"mean": 0.123456, "median": 0.424242, "std": 0.345678, "min": -2.5, "max": 2.5, "q1": -0.5, "q3": 0.8, "iqr": 1.3, "histogram": {"bin_edges": [-2.5, 0.0, 2.5], "counts": [30, 46]}}}}}
     class FakeClient:
+        def resolve_workspace_id(self): return "ws-1"
         def run_tool(self, workspace_id, tool_name, inputs, *, idempotency_key=None):
-            captured['tool_name'] = tool_name
-            captured['inputs'] = inputs
-            captured['idempotency_key'] = idempotency_key
-            return (
-                {'run_id': 'run-frst-1', 'workspace_id': 'ws-1', 'tool_name': tool_name},
-                {
-                    'columns': {
-                        'singleresidue': {
-                            'mean': 0.123456,
-                            'median': 0.234567,
-                            'std': 0.345678,
-                            'min': -2.5,
-                            'max': 2.5,
-                            'q1': -0.5,
-                            'q3': 0.8,
-                            'iqr': 1.3,
-                            'histogram': {'bin_edges': [-2.5, 0.0, 2.5], 'counts': [30, 46]},
-                        }
-                    }
-                },
-            )
-
-    monkeypatch.setattr(stats_toolkit_client, 'get_stats_toolkit_client', lambda: FakeClient())
-    s_ok = frustra_reader.read_summary(pub, histogram_bins=16, shared_bins=True)
-    assert s_ok['stats_status'] == 'ready'
-    assert s_ok['stats_run']['run_id'] == 'run-frst-1'
-    assert captured['tool_name'] == 'descriptive.summary'
-    assert captured['inputs']['histogram_bins'] == 16
-    assert captured['inputs']['shared_bins'] is True
-    assert str(captured['idempotency_key']).startswith('frustratometer-summary-')
-    sr = s_ok['mode_summaries']['singleresidue']
-    assert sr['median_frst_index'] == 0.234567
-    assert sr['q1_frst_index'] == -0.5
-    assert sr['histogram'] == {'bin_edges': [-2.5, 0.0, 2.5], 'counts': [30, 46]}
-
-    # Recompute omits idempotency_key so Stats Toolkit executes fresh
-    s_re = frustra_reader.read_summary(pub, recompute=True)
-    assert s_re['stats_status'] == 'ready'
-    assert captured['idempotency_key'] is None
-
-    # Unavailable Stats Toolkit degrades cleanly without inventing local medians
-    class DownClient:
-        def run_tool(self, *args, **kwargs):
-            raise stats_toolkit_client.StatsToolkitUnavailableError('offline')
-
-    monkeypatch.setattr(stats_toolkit_client, 'get_stats_toolkit_client', lambda: DownClient())
-    s_down = frustra_reader.read_summary(pub)
-    assert s_down['stats_status'] == 'unavailable'
-    assert s_down['stats_run'] is None
-    assert s_down['mode_summaries']['singleresidue']['total'] == 76
-    assert s_down['mode_summaries']['singleresidue']['median_frst_index'] is None
-
+            rt_calls.append({"ws": workspace_id, "tool": tool_name, "inputs": inputs, "idem": idempotency_key})
+            return ({"run_id": "run-frst-1", "workspace_id": workspace_id, "tool_name": tool_name}, stored["run-frst-1"])
+        def read_run_outputs(self, rid): ro_calls.append(rid); return stored[rid]
+    monkeypatch.setattr(stats_toolkit_client, "get_stats_toolkit_client", lambda: FakeClient())
+    monkeypatch.setattr(analysis_subprocess, "async_session", sf)
+    monkeypatch.setattr(analysis_subprocess, "resolve_allowed_path", lambda p: Path(p))
+    monkeypatch.setattr(analysis_runs, "build_artifact_manifest_for_run", lambda run: {"root": str(tmp_path / "acache" / str(run.id)), "summary_json": str(tmp_path / "acache" / str(run.id) / "summary.json"), "result_json": str(tmp_path / "acache" / str(run.id) / "result.json")})
+    try:
+        async with sf() as s:
+            s.add(Job(id=jid, name="1UBQ", model_id="pytorch_frustratometer", mode="analyze", params={}, status="completed", output_dir=str(jout)))
+            await s.commit()
+            s0 = await frustra_router.get_job_summary(jid, session=s)
+            assert s0["stats_status"] == "not_computed" and s0["stats_run"] is None and len(rt_calls) == 0
+            assert s0["mode_summaries"]["singleresidue"]["total"] == 76 and s0["mode_summaries"]["singleresidue"]["median_frst_index"] is None
+            qr = await frustra_router.recompute_job_summary(jid, frustra_router.SummaryRecomputeRequest(histogram_bins=16, shared_bins=True), session=s)
+            rid = qr["run_id"]; assert qr["status"] == "queued"
+            sq = await frustra_router.get_job_summary(jid, session=s)
+            assert sq["stats_status"] == "queued" and sq["analysis_run_id"] == rid and len(rt_calls) == 0
+        async with sf() as s2:
+            erc = await analysis_subprocess.execute_analysis_run_in_session(s2, rid)
+        assert erc == 0 and len(rt_calls) == 1 and rt_calls[0]["inputs"]["histogram_bins"] == 16 and rt_calls[0]["idem"] == f"bms-analysis-{rid}"
+        async with sf() as s:
+            ar = await s.get(AnalysisRun, rid)
+            assert ar is not None and ar.result_inline_json is None and ar.summary_json["stats_run"]["run_id"] == "run-frst-1"
+            sr = await frustra_router.get_job_summary(jid, session=s)
+            assert sr["stats_status"] == "ready" and sr["stale"] is False and sr["mode_summaries"]["singleresidue"]["median_frst_index"] == 0.424242
+            assert len(rt_calls) == 1 and ro_calls == ["run-frst-1"]
+            an = await analyses_router.get_analysis_run(rid, session=s)
+            assert an.status == "completed" and an.result["stats_run"]["run_id"] == "run-frst-1"
+            monkeypatch.setattr(analysis_autorun, "async_session", sf)
+            await analysis_autorun.ensure_viewer_minimum_analyses_for_job(jid)
+            jrow = await s.get(Job, jid)
+            ares = await analysis_autorun._ensure_job_stats_analyses(s, jrow)
+            assert ares["reused"] == 1 and ares["queued"] == 0
+            class DownClient:
+                def read_run_outputs(self, _r): raise stats_toolkit_client.StatsToolkitUnavailableError("offline")
+            monkeypatch.setattr(stats_toolkit_client, "get_stats_toolkit_client", lambda: DownClient())
+            sd = await frustra_router.get_job_summary(jid, histogram_bins=16, shared_bins=True, session=s)
+            assert sd["stats_status"] == "unavailable" and sd["stats_unavailable_reason"] == "stats_toolkit_unavailable"
+            assert sd["mode_summaries"]["singleresidue"]["total"] == 76 and sd["mode_summaries"]["singleresidue"]["median_frst_index"] is None
+    finally:
+        await engine.dispose()
 
 @pytest.mark.asyncio
 async def test_analyze_loop_candidates_design_binding_heavy_atoms_pre_ingestion_and_batch_review(tmp_path, monkeypatch):

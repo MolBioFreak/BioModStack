@@ -13,6 +13,7 @@ from services.analysis_registry import (
     ANTIBODY_ANNOTATION_PACK_ANALYSIS,
     CHAIN_METRICS_ANALYSIS,
     FAMPNN_PSCE_PROFILE_ANALYSIS,
+    FRUSTRATOMETER_SUMMARY_ANALYSIS,
     IPSAE_INTERFACE_ANALYSIS,
     JOB_CORRELATION_MATRIX_ANALYSIS,
     JOB_METRIC_SUMMARY_ANALYSIS,
@@ -119,26 +120,37 @@ _JOB_STATS_ANALYSIS_TYPES = (
 
 
 async def _ensure_job_stats_analyses(session, job: Job) -> dict[str, int]:
-    """Queue job-level stats analyses once per completed design/prediction/binder job (R09)."""
-    queued = 0
-    reused = 0
-    skipped = 0
-    for analysis_type in _JOB_STATS_ANALYSIS_TYPES:
+    queued = reused = skipped = 0
+    if str(job.model_id or "").strip().lower() == "pytorch_frustratometer":
         try:
-            _run, was_reused = await request_job_analysis(
-                session,
-                job,
-                analysis_type,
-                requested_by="system:auto",
-            )
-            if was_reused:
-                reused += 1
-            else:
-                queued += 1
+            _r, wr = await request_job_analysis(session, job, FRUSTRATOMETER_SUMMARY_ANALYSIS, requested_by="system:auto")
+            reused += int(bool(wr)); queued += int(not wr)
         except ValueError:
             skipped += 1
+        return {"queued": queued, "reused": reused, "skipped": skipped}
+    for analysis_type in _JOB_STATS_ANALYSIS_TYPES:
+        try:
+            _r, wr = await request_job_analysis(session, job, analysis_type, requested_by="system:auto")
+            reused += int(bool(wr)); queued += int(not wr)
+        except ValueError:
+            skipped += 1
+    try:
+        from services.frustratometer.jobs import list_published_candidates, load_frustratometer_job_output_root
+        cp = await list_published_candidates(session, str(job.id))
+        for cand in (cp.get("candidates") or []):
+            cid = str((cand or {}).get("candidate_id") or "").strip()
+            if not cid or (cand or {}).get("status") != "completed":
+                continue
+            try:
+                tj, _rt = await load_frustratometer_job_output_root(session, str(job.id), cid)
+                ec = "" if str(tj.id) != str(job.id) else cid
+                _r, wr = await request_job_analysis(session, tj, FRUSTRATOMETER_SUMMARY_ANALYSIS, raw_params={"candidate_id": ec}, requested_by="system:auto")
+                reused += int(bool(wr)); queued += int(not wr)
+            except Exception:
+                skipped += 1
+    except Exception:
+        pass
     return {"queued": queued, "reused": reused, "skipped": skipped}
-
 
 async def ensure_viewer_minimum_analyses_for_job(job_id: str) -> dict[str, int]:
     async with async_session() as session:
@@ -150,6 +162,7 @@ async def ensure_viewer_minimum_analyses_for_job(job_id: str) -> dict[str, int]:
         # Prioritize top-level/results-view jobs to avoid duplicating auto work on
         # every transient child shard that also writes structures.
         if (job.parent_job_id and not _is_binder_round_prediction(job)
+                and str(job.model_id or "").strip().lower() != "pytorch_frustratometer"
                 and str(job.status or "").strip().lower() != "awaiting_input"):
             return {"designs": 0, "queued": 0, "reused": 0, "skipped": 0}
 
