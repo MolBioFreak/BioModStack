@@ -7,7 +7,7 @@ export interface MDTrajectoryArtifactRef {
     readonly atomOrderIdentity: string;
     readonly topologySha256: string;
     readonly trajectorySha256: string;
-    readonly trajectoryFormat: 'xtc' | 'dcd';
+    readonly trajectoryFormat: 'xtc';
 }
 
 export interface MDSourceFrameRef {

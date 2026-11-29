@@ -428,7 +428,7 @@ def test_run_tool_on_local_parquet_propagates_503_without_fallback(
 async def test_md_convergence_uses_local_parquet_when_mapped_and_falls_back_when_unmapped(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from test_md_analysis_results import _completed_md_report_tree
+    from test_md_results_and_convergence import _completed_md_report_tree
 
     clear_workspace_cache()
     record, _, _, _ = _completed_md_report_tree(tmp_path, monkeypatch, point_count=16)
@@ -558,8 +558,9 @@ async def test_md_convergence_uses_local_parquet_when_mapped_and_falls_back_when
     assert conv_inline["stats_run"]["run_id"] == "run_md_inline_1"
     assert len(inline_runs) == 1
     assert "inputs" in inline_runs[0]
-    assert len(inline_runs[0]["inputs"]["values"]) == 16
-    assert len(inline_runs[0]["inputs"]["times"]) == 16
+    # Frame 0 (deterministic RMSD == 0.0 reference transient) is dropped before convergence estimation.
+    assert len(inline_runs[0]["inputs"]["values"]) == 15
+    assert len(inline_runs[0]["inputs"]["times"]) == 15
 
 
 def test_run_tool_on_dataset_error_semantics_and_timeout(

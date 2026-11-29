@@ -1267,6 +1267,8 @@ def telemetry_eligible(target):
 
 async def fail_setup(session, identifier, started_at, message: str, *, revoke_attachment=False) -> None:
     """End only this setup attempt; retain inventory-owned state and errors."""
+    if not session.is_active:
+        await session.rollback()
     probing = ExecutionTarget.state == "probing"
     now = datetime.utcnow()
     started_match = (
@@ -1567,6 +1569,8 @@ async def finish_activation(session: AsyncSession, identifier: str) -> Execution
             await session.rollback()
             raise ExecutionTargetError(f"{provider_label} inventory or endpoint changed during attachment")
         await session.commit()
+        if hasattr(provider, "prepare_host_runtime"):
+            await checked_io(provider.prepare_host_runtime, connection)
         script = Path(__file__).with_name("bootstrap_worker.sh").read_bytes()
         await checked_io(run_remote, connection, ["bash", "-s", "--", "check", connection.remote_root], input_bytes=script, timeout=60)
         await set_setup(session, target, "installing", "Installing missing worker tools (up to 30 minutes)", expected_started_at=started_at)
@@ -1646,6 +1650,11 @@ async def finish_activation(session: AsyncSession, identifier: str) -> Execution
         await fail_setup(session, identifier, started_at, message,
             revoke_attachment=isinstance(exc, RemoteConnectionError)
                 or "SSH host key changed" in str(exc))
+        if provider_name == "colab":
+            try:
+                await provider.on_target_deactivated(target)
+            except Exception:
+                pass
         raise ExecutionTargetError(message) from exc
 
 

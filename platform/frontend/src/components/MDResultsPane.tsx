@@ -1,5 +1,6 @@
 import { mountedApplicationBase } from '../lib/sourceResultReturn';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { resolveApiResourceUrl } from '../runtime/tailnetEnvironment';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useNavigate } from 'react-router-dom';
 import Plot from 'react-plotly.js';
@@ -25,6 +26,41 @@ import MolstarViewer from './MolstarViewer';
 import { requireMolecularDynamicsReturn } from './gen2StartingStructureState';
 import MDNativeAnalysis, { mdLaneLabel } from './MDNativeAnalysis';
 import type { MDSceneState } from '../structureViewer/contracts/mdTrajectory';
+
+const formatApiError = (error: unknown, fallback: string): string => {
+    if (error && typeof error === 'object') {
+        const detail = (error as { response?: { data?: { detail?: unknown } } }).response?.data?.detail;
+        if (typeof detail === 'string' && detail.trim()) return detail;
+        if (detail && typeof detail === 'object' && !Array.isArray(detail) && 'message' in detail && typeof (detail as { message: unknown }).message === 'string') {
+            return (detail as { message: string }).message;
+        }
+        if (Array.isArray(detail) && detail.length > 0) {
+            return detail
+                .map((entry) => {
+                    if (entry && typeof entry === 'object' && 'msg' in entry) {
+                        const loc = Array.isArray((entry as { loc?: unknown[] }).loc)
+                            ? (entry as { loc: unknown[] }).loc.filter((part) => part !== 'body').join('.')
+                            : '';
+                        return loc ? `${loc}: ${String((entry as { msg: unknown }).msg)}` : String((entry as { msg: unknown }).msg);
+                    }
+                    return String(entry);
+                })
+                .join('; ');
+        }
+    }
+    return error instanceof Error ? error.message : fallback;
+};
+
+const formatFailure = (failure: unknown): string | null => {
+    if (!failure) return null;
+    if (typeof failure === 'string') return failure;
+    if (typeof failure === 'object') {
+        const record = failure as { code?: unknown; message?: unknown };
+        const parts = [record.code, record.message].filter((v): v is string => typeof v === 'string' && v.trim().length > 0);
+        return parts.length ? parts.join(': ') : null;
+    }
+    return null;
+};
 
 const layout: Partial<Layout> = {
     autosize: true,
@@ -149,6 +185,7 @@ export default function MDResultsPane({ jobId, returnTo }: { jobId: string; retu
                 navigate(`/designs/${newJobId}`);
             } else {
                 queryClient.removeQueries({ queryKey: ['md-run', jobId] });
+                navigate('/');
             }
         },
     });
@@ -164,7 +201,7 @@ export default function MDResultsPane({ jobId, returnTo }: { jobId: string; retu
         enabled: trajectoryRequested && Boolean(frameMapArtifact) && Boolean(playbackCapability?.supported),
         retry: false,
         queryFn: async ({ signal }): Promise<MDTrajectoryFrameMap> => {
-            const response = await fetch(frameMapArtifact!.content_url, { credentials: 'same-origin', signal });
+            const response = await fetch(resolveApiResourceUrl(frameMapArtifact!.content_url), { credentials: 'same-origin', signal });
             if (!response.ok) throw new Error(`MD trajectory frame map request failed with HTTP ${response.status}`);
             return response.json() as Promise<MDTrajectoryFrameMap>;
         },
@@ -178,27 +215,43 @@ export default function MDResultsPane({ jobId, returnTo }: { jobId: string; retu
     const viewerReplicas = [...new Set([...finalStructures.map(item => item.replica), ...(playbackCapability?.supported ? playbackCapability.replicas.map(item => item.replica) : [])])];
     const hasWindows = lanes.some(lane => lane.window_id != null) || reports.some(report => report.window_id != null || report.pull_coordinates?.some(pull => pull.window != null)) || Boolean(nativeAnalysis?.wham?.request.windows.length);
     const playbackFrames = trajectoryRequested && !frameMap.isError ? frameMap.data?.frames ?? [] : [];
-    useEffect(() => {
-        if (playbackState !== 'playing' || playbackFrames.length === 0) return undefined;
-        const timer = window.setInterval(() => {
-            setSelection((current) => {
-                const currentIndex = Math.max(0, playbackFrames.findIndex((frame) => current?.kind === 'display'
-                    ? frame.display_frame === current.displayFrame
-                    : current?.kind === 'point' && frame.source_frame === current.point.source_frame));
-                const nextIndex = currentIndex + 1;
-                if (nextIndex < playbackFrames.length) return { kind: 'display', displayFrame: playbackFrames[nextIndex].display_frame };
-                if (loopPlayback) return { kind: 'display', displayFrame: playbackFrames[0].display_frame };
-                setPlaybackState('paused');
-                return { kind: 'display', displayFrame: playbackFrames[currentIndex].display_frame };
-            });
-        }, 500);
-        return () => window.clearInterval(timer);
-    }, [loopPlayback, playbackFrames, playbackState]);
     const selectedFrame = selection?.kind === 'point'
         ? playbackFrames.find((frame) => selection.point.replica === activeReplica && frame.source_frame === selection.point.source_frame)
         : selection?.kind === 'display'
             ? playbackFrames.find((frame) => frame.display_frame === selection.displayFrame)
             : playbackCapability?.supported ? playbackFrames[0] : undefined;
+    const selectedFrameIndex = selectedFrame
+        ? Math.max(0, playbackFrames.findIndex((frame) => frame.display_frame === selectedFrame.display_frame))
+        : 0;
+    const selectedFrameIndexRef = useRef(selectedFrameIndex);
+    selectedFrameIndexRef.current = selectedFrameIndex;
+    useEffect(() => {
+        if (playbackState !== 'playing' || playbackFrames.length === 0) return undefined;
+        const timer = window.setInterval(() => {
+            const nextIndex = selectedFrameIndexRef.current + 1;
+            if (nextIndex < playbackFrames.length) {
+                setSelection({ kind: 'display', displayFrame: playbackFrames[nextIndex].display_frame });
+            } else if (loopPlayback) {
+                setSelection({ kind: 'display', displayFrame: playbackFrames[0].display_frame });
+            } else {
+                setPlaybackState('paused');
+            }
+        }, 500);
+        return () => window.clearInterval(timer);
+    }, [loopPlayback, playbackFrames, playbackState]);
+    const handleTraceClick = useCallback((event: PlotMouseEvent) => {
+        const raw = event.points[0]?.customdata;
+        if (!Array.isArray(raw)) return;
+        const point = reports.flatMap((report) => report.points ?? []).find(
+            (candidate) => candidate.replica === Number(raw[0]) && candidate.source_frame === Number(raw[1]),
+        );
+        if (point) {
+            setTrajectoryJobId(jobId);
+            setPlaybackState('paused');
+            setSelection({ kind: 'point', point: { replica: point.replica, source_frame: point.source_frame } });
+            setSelectedReplica(point.replica);
+        }
+    }, [jobId, reports]);
     const selectedPoint = reports.flatMap((report) => report.points ?? [])
         .find((point) => point.replica === activeReplica && point.source_frame === (selection?.kind === 'point' ? selection.point.source_frame : selectedFrame?.source_frame));
     const molecularDynamics = useMemo<MDSceneState | undefined>(() => {
@@ -273,18 +326,28 @@ export default function MDResultsPane({ jobId, returnTo }: { jobId: string; retu
         <div className="flex flex-wrap items-start justify-between gap-3">
             <div><div className="text-xs uppercase tracking-wide text-cyan-300">Dynamics lifecycle</div><div className="mt-1 text-lg font-semibold text-white">{lifecycle.data.data.phase.replaceAll('_', ' ')}</div><div className="mt-1 text-xs text-slate-400">{lifecycle.data.data.engine} · {lifecycle.data.data.chemistry.profile_id} · {lifecycle.data.data.simulated_time_ps.toFixed(2)} / {lifecycle.data.data.requested_time_ps.toFixed(2)} ps</div></div>
             <div className="flex flex-wrap gap-2">{lifecycle.data.data.allowed_actions.filter((action): action is 'pause' | 'resume_dynamics' | 'cancel' => action === 'pause' || action === 'resume_dynamics' || action === 'cancel').map((action) => <button key={action} type="button" disabled={!lifecycleReady || lifecycleCommand.isPending} onClick={() => lifecycleCommand.mutate({ action })} className="rounded-lg border border-cyan-400/40 bg-cyan-500/10 px-3 py-2 text-sm font-medium text-cyan-100 disabled:opacity-50">{action === 'resume_dynamics' ? 'Resume dynamics' : action[0].toUpperCase() + action.slice(1)}</button>)}
-            {lifecycle.data.data.allowed_actions.includes('view_logs') && <button type="button" onClick={() => logs.refetch()} className="rounded-lg border border-slate-500 px-3 py-2 text-sm text-slate-100">View logs</button>}
+            {lifecycle.data.data.allowed_actions.includes('view_logs') || ['failed', 'partial', 'cancelled'].includes(lifecycle.data.data.phase) || lifecycle.data.data.replicas.some((r) => ['failed', 'orphaned'].includes(r.state)) ? <button type="button" onClick={() => logs.refetch()} className="rounded-lg border border-slate-500 px-3 py-2 text-sm text-slate-100">View logs</button> : null}
             {lifecycle.data.data.allowed_actions.includes('reorchestrate') && <button type="button" disabled={!lifecycleReady || failedLaunchCommand.isPending} onClick={() => window.confirm('Create a fresh MD launch from this failed setup?') && failedLaunchCommand.mutate('reorchestrate')} className="rounded-lg border border-cyan-400/40 px-3 py-2 text-sm text-cyan-100">Re-orchestrate</button>}
             {lifecycle.data.data.allowed_actions.includes('delete_failed_launch') && <button type="button" disabled={!lifecycleReady || failedLaunchCommand.isPending} onClick={() => window.confirm('Delete this failed MD launch permanently?') && failedLaunchCommand.mutate('delete_failed_launch')} className="rounded-lg border border-rose-400/40 px-3 py-2 text-sm text-rose-200">Delete failed launch</button>}
             {['failed', 'cancelled'].includes(lifecycle.data.data.phase) && lifecycle.data.data.replicas.length === 0 && <><button type="button" disabled title={lifecycle.data.data.action_explanations?.resume_dynamics} className="rounded-lg border border-cyan-400/40 bg-cyan-500/10 px-3 py-2 text-sm font-medium text-cyan-100 disabled:cursor-not-allowed disabled:opacity-50">Resume dynamics</button><button type="button" disabled title={lifecycle.data.data.action_explanations?.retry_dynamics} className="rounded-lg border border-cyan-400/40 bg-cyan-500/10 px-3 py-2 text-sm font-medium text-cyan-100 disabled:cursor-not-allowed disabled:opacity-50">Retry dynamics</button></>}</div>
         </div>
-        <div className="mt-3 flex flex-wrap gap-2">{lifecycle.data.data.replicas.map((replica) => <span key={replica.id} className="flex items-center gap-2 rounded border border-slate-700 px-2 py-1 text-xs text-slate-300">Replica {replica.replica_index} · attempt {replica.attempt} · {replica.state}{lifecycle.data.data.allowed_actions.includes('retry_dynamics') && replica.retry_eligible && <button type="button" disabled={!lifecycleReady || lifecycleCommand.isPending} onClick={() => lifecycleCommand.mutate({ action: 'retry_dynamics', replicaIndex: replica.replica_index })} className="rounded border border-amber-400/40 px-2 py-1 text-amber-200 disabled:opacity-50">Retry dynamics</button>}</span>)}</div>
+        <div className="mt-3 flex flex-wrap gap-2">{lifecycle.data.data.replicas.map((replica) => {
+            const failureText = formatFailure(replica.failure);
+            return <span key={replica.id} className="flex flex-wrap items-center gap-2 rounded border border-slate-700 px-2 py-1 text-xs text-slate-300">
+                <span>{replica.window_id != null ? `Window ${replica.window_id} · ` : ''}Replica {replica.replica_index} · attempt {replica.attempt} · {replica.state}</span>
+                {failureText && <span className="text-rose-300">({failureText})</span>}
+                {lifecycle.data.data.allowed_actions.includes('retry_dynamics') && replica.retry_eligible && <button type="button" disabled={!lifecycleReady || lifecycleCommand.isPending} onClick={() => lifecycleCommand.mutate({ action: 'retry_dynamics', replicaIndex: replica.replica_index })} className="rounded border border-amber-400/40 px-2 py-1 text-amber-200 disabled:opacity-50">Retry dynamics</button>}
+            </span>;
+        })}</div>
+        {lifecycle.data.data.controls_blocked && <div role="status" className="mt-2 rounded border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-200">Lifecycle controls are temporarily paused while a state transition or shared retry reconciles.</div>}
+        {lifecycle.data.data.pending_retry && <div role="status" className="mt-2 rounded border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-200">Shared retry pending reconciliation{lifecycle.data.data.pending_retry.replica_index != null ? ` for replica ${lifecycle.data.data.pending_retry.replica_index}` : ''} (operation {lifecycle.data.data.pending_retry.operation_id}).</div>}
         <div className="mt-2 text-xs text-slate-500">State version {lifecycle.data.data.state_version} · accepted checkpoints {lifecycle.data.data.checkpoints.length} · dynamics retry and analysis retry are independent operations.</div>
         {!lifecycle.data.data.allowed_actions.includes('resume_dynamics') && lifecycle.data.data.action_explanations?.resume_dynamics && <div className="mt-2 text-xs text-slate-400">Resume dynamics disabled: {lifecycle.data.data.action_explanations.resume_dynamics}</div>}
         {!lifecycle.data.data.allowed_actions.includes('retry_dynamics') && lifecycle.data.data.action_explanations?.retry_dynamics && <div className="mt-1 text-xs text-slate-400">Retry dynamics disabled: {lifecycle.data.data.action_explanations.retry_dynamics}</div>}
         {['failed', 'cancelled'].includes(lifecycle.data.data.phase) && lifecycle.data.data.replicas.length === 0 && <div className="mt-3 rounded border border-rose-500/30 bg-rose-500/10 p-3 text-sm text-rose-100">This launch failed before any replica began. Results and analysis are unavailable; use the job-owned log to diagnose the launch.</div>}
         {logs.data?.data && <div className="mt-3"><div className="mb-1 text-xs text-slate-400">Log source: {logs.data.data.nextflow_log_source === 'job_output' ? 'job output' : 'no job-owned Nextflow log'}</div><pre className="max-h-64 overflow-auto rounded bg-slate-950 p-3 text-xs text-slate-200">{logs.data.data.nextflow_log || logs.data.data.command_err || logs.data.data.parsed_error || 'No job-owned logs are available.'}</pre></div>}
-        {lifecycleCommand.isError && <div className="mt-2 text-xs text-rose-300">The lifecycle command was rejected because durable state changed or a safety precondition was not met. Refresh before retrying.</div>}
+        {lifecycleCommand.isError && <div role="alert" className="mt-2 text-xs text-rose-300">{formatApiError(lifecycleCommand.error, 'The lifecycle command was rejected because durable state changed or a safety precondition was not met. Refresh before retrying.')}</div>}
+        {failedLaunchCommand.isError && <div role="alert" className="mt-2 text-xs text-rose-300">{formatApiError(failedLaunchCommand.error, 'The failed-launch action was rejected. Refresh before retrying.')}</div>}
     </div> : null;
     const loading = !lifecycle.data && lifecycle.isLoading;
     if (loading) return <section className="space-y-4" data-bms-result-pane="molecular-dynamics">{lifecyclePanel}<div className="rounded-xl border border-slate-800 bg-slate-900/70 p-8 text-slate-300">Loading MD results…</div></section>;
@@ -307,7 +370,12 @@ export default function MDResultsPane({ jobId, returnTo }: { jobId: string; retu
             {summaryData?.analysis_error && <p role="alert" className="text-amber-200">Optional analysis: {summaryData.analysis_error.message}</p>}
             {summaryData?.replicas.map(lane => Object.entries(lane.publication_errors ?? {}).map(([artifact, message]) => <p role="alert" className="text-amber-200" key={`${lane.replica}:${artifact}`}>{mdLaneLabel(lane)} publication · {artifact}: {message}</p>))}
             <MDNativeAnalysis analysis={analysisData && { ...analysisData, reports }} />
-            {retry.isError && <div className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-4 py-3 text-sm text-rose-200">Analysis retry was rejected. Refresh the job state before retrying.</div>}
+            {retry.isError && <div role="alert" className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-4 py-3 text-sm text-rose-200">{formatApiError(retry.error, 'Analysis retry was rejected. Refresh the job state before retrying.')}</div>}
+            {retry.data?.data.remaining_replica_indices && retry.data.data.remaining_replica_indices.length > 0 && (
+                <div role="status" className="rounded-lg border border-cyan-500/30 bg-cyan-500/10 px-4 py-3 text-xs text-cyan-100">
+                    Scheduled analysis retry for replica {(retry.data.data.scheduled_replica_indices ?? []).join(', ')}. Remaining failed analysis lane(s): {retry.data.data.remaining_replica_indices.join(', ')} — click Retry analysis again once this lane finishes.
+                </div>
+            )}
             {analysisData && !hasWindows && <div className="rounded-xl border border-amber-500/20 bg-amber-500/5 p-4 text-sm text-amber-100">
                 <div className="font-semibold">{analysisData.evidence.status.replace('_', ' ')}</div>
                 <div className="mt-1 text-xs text-amber-200/80">{analysisData.evidence.reason} Frames are not treated as independent biological replicates.</div>
@@ -317,32 +385,56 @@ export default function MDResultsPane({ jobId, returnTo }: { jobId: string; retu
                 <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-4">
                     <div className="mb-3 flex items-center justify-between"><h2 className="font-semibold text-white">{structuralLabel} RMSD</h2><span className="text-xs text-slate-400">Server-produced bounded points</span></div>
                     {!analysisData ? <div className="py-20 text-center text-amber-300">{analysis.isError ? 'Analysis unavailable: report validation or read failed. Independent dynamics remain available.' : 'Loading analysis…'}</div> : analysisData.status === 'absent' ? <div className="py-20 text-center text-slate-400">Analysis has not been produced for this dynamics run.</div>
-                        : traces.length === 0 ? <div className="py-20 text-center text-amber-300">No structural RMSD samples published. See optional analysis states and reasons below.</div>
+                        : traces.length === 0 ? <div className="py-20 text-center text-amber-300">No structural RMSD samples published. See analysis states and reasons above.</div>
                             : <Plot data={traces} layout={{ ...layout, yaxis: { title: { text: `${structuralLabel} RMSD (Å)` }, gridcolor: '#334155' } }} config={{ responsive: true, displaylogo: false }} useResizeHandler className="w-full"
-                                onClick={(event: PlotMouseEvent) => { const raw = event.points[0]?.customdata; if (Array.isArray(raw)) { const point = reports.flatMap((report) => report.points ?? []).find((candidate) => candidate.replica === Number(raw[0]) && candidate.source_frame === Number(raw[1])); if (point) { setTrajectoryJobId(jobId); setPlaybackState('paused'); setSelection({ kind: 'point', point: { replica: point.replica, source_frame: point.source_frame } }); setSelectedReplica(point.replica); } } }} />}
+                                onClick={handleTraceClick} />}
                     {selectedPoint && <div className="mt-2 rounded-lg border border-cyan-500/20 bg-cyan-500/5 px-3 py-2 text-xs text-cyan-100">Replica {selectedPoint.replica} · source frame {selectedPoint.source_frame} · {selectedPoint.time_ps.toFixed(2)} ps · {selectedPoint.rmsd_angstrom.toFixed(3)} Å</div>}
                     <div className="mt-3 flex flex-wrap gap-2">{analysisData?.replica_states.map((state) => <span key={state.replica} className="rounded border border-slate-700 px-2 py-1 text-xs text-slate-300">Replica {state.replica}: {state.status}</span>)}</div>
                 </div>
                 <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-4">
                     <div className="mb-3 flex items-center justify-between"><h2 className="font-semibold text-white">{molecularDynamics ? 'Selected trajectory frame' : 'Replica final structure'}</h2>{viewerReplicas.length > 1 && <select aria-label="Trajectory or structure lane" value={activeReplica ?? ''} onChange={(event) => { setPlaybackState('paused'); setSelection(null); setSelectedReplica(Number(event.target.value)); }} className="rounded border border-slate-700 bg-slate-950 px-2 py-1 text-sm">{viewerReplicas.map(replica => <option key={replica} value={replica}>{laneLabel(replica)}</option>)}</select>}</div>
-                    {(finalStructure || molecularDynamics) ? <MolstarViewer structureUrl={finalStructure?.content_url ?? ''} format={finalStructure ? (finalStructure.format === 'cif' || finalStructure.format === 'mmcif' ? 'cif' : 'pdb') : 'pdb'} height={460} label={molecularDynamics && selectedFrame ? `${laneLabel(activeReplica)} · source frame ${selectedFrame.source_frame} · ${selectedFrame.time_ps} ps · step ${selectedFrame.step}` : finalStructure ? `MD replica ${finalStructure.replica} final structure` : 'MD GRO+XTC trajectory'} showMetricWorkbench={false} molecularDynamics={molecularDynamics} artifactJobId={jobId} /> : <div className="py-20 text-center text-slate-400">No checksum-bound PDB/mmCIF final structure or GRO+XTC trajectory is available.</div>}
+                    {(finalStructure || molecularDynamics) ? <MolstarViewer structureUrl={finalStructure ? resolveApiResourceUrl(finalStructure.content_url) : ''} format={finalStructure ? (finalStructure.format === 'cif' || finalStructure.format === 'mmcif' ? 'cif' : 'pdb') : 'pdb'} height={460} label={molecularDynamics && selectedFrame ? `${laneLabel(activeReplica)} · source frame ${selectedFrame.source_frame} · ${selectedFrame.time_ps} ps · step ${selectedFrame.step}` : finalStructure ? `MD replica ${finalStructure.replica} final structure` : 'MD GRO+XTC trajectory'} showMetricWorkbench={false} molecularDynamics={molecularDynamics} artifactJobId={jobId} /> : <div className="py-20 text-center text-slate-400">No checksum-bound PDB/mmCIF final structure or GRO+XTC trajectory is available.</div>}
                     {summaryData?.trajectory_playback.supported && !trajectoryRequested && <button type="button" data-bms-md-activate-trajectory onClick={() => setTrajectoryJobId(jobId)} className="mt-3 rounded border border-cyan-400/50 px-3 py-2 text-cyan-100">Load trajectory playback</button>}
                     {summaryData?.trajectory_playback.supported && playbackFrames.length > 0 && selectedFrame && <div className="mt-3 rounded-lg border border-cyan-500/20 bg-cyan-500/5 px-3 py-3 text-xs text-cyan-100">
-                        <div className="mb-2 flex flex-wrap gap-2" aria-label="Governed trajectory playback controls">
+                        <div className="mb-2 flex flex-wrap items-center gap-2" aria-label="Governed trajectory playback controls">
                             {playbackState === 'playing'
                                 ? <button type="button" data-bms-md-playback="pause" onClick={() => setPlaybackState('paused')} className="rounded border border-cyan-400/50 bg-cyan-500/10 px-3 py-1 font-medium text-cyan-50">Pause</button>
                                 : <button type="button" data-bms-md-playback="play" onClick={() => setPlaybackState('playing')} className="rounded border border-cyan-400/50 bg-cyan-500/10 px-3 py-1 font-medium text-cyan-50">Play</button>}
+                            <button type="button" disabled={selectedFrameIndex <= 0} onClick={() => { setPlaybackState('paused'); setSelection({ kind: 'display', displayFrame: playbackFrames[Math.max(0, selectedFrameIndex - 1)].display_frame }); }} className="rounded border border-slate-600 bg-slate-950/50 px-2.5 py-1 text-slate-200 disabled:opacity-40">Prev</button>
+                            <button type="button" disabled={selectedFrameIndex >= playbackFrames.length - 1} onClick={() => { setPlaybackState('paused'); setSelection({ kind: 'display', displayFrame: playbackFrames[Math.min(playbackFrames.length - 1, selectedFrameIndex + 1)].display_frame }); }} className="rounded border border-slate-600 bg-slate-950/50 px-2.5 py-1 text-slate-200 disabled:opacity-40">Next</button>
                             <button type="button" aria-pressed={loopPlayback} onClick={() => setLoopPlayback((enabled) => !enabled)} className="rounded border border-slate-600 bg-slate-950/50 px-3 py-1 text-slate-200">Loop {loopPlayback ? 'on' : 'off'}</button>
+                            <span className="ml-auto text-slate-300">Frame {selectedFrameIndex + 1} / {playbackFrames.length}</span>
                         </div>
-                        <div className="flex flex-wrap gap-2" aria-label="Governed trajectory display frames">
-                            {playbackFrames.map((frame) => <button
-                                key={frame.display_frame}
-                                type="button"
-                                data-bms-md-display-frame={frame.display_frame}
-                                aria-pressed={frame.display_frame === selectedFrame.display_frame}
-                                onClick={() => { setPlaybackState('paused'); setSelection({ kind: 'display', displayFrame: frame.display_frame }); }}
-                                className={`rounded border px-2 py-1 ${frame.display_frame === selectedFrame.display_frame ? 'border-cyan-300 bg-cyan-400/20 text-white' : 'border-slate-600 bg-slate-950/50 text-slate-300 hover:border-cyan-500/60'}`}
-                            >{frame.display_frame}</button>)}
+                        <div className="flex items-center gap-3" aria-label="Governed trajectory display frames">
+                            <input
+                                type="range"
+                                aria-label="Trajectory frame scrubber"
+                                data-bms-md-frame-scrubber="true"
+                                min={0}
+                                max={Math.max(0, playbackFrames.length - 1)}
+                                step={1}
+                                value={selectedFrameIndex}
+                                onChange={(event) => {
+                                    const nextIdx = Math.max(0, Math.min(playbackFrames.length - 1, Number(event.target.value)));
+                                    setPlaybackState('paused');
+                                    setSelection({ kind: 'display', displayFrame: playbackFrames[nextIdx].display_frame });
+                                }}
+                                className="w-full accent-cyan-400"
+                            />
+                            <input
+                                type="number"
+                                aria-label="Jump to display frame"
+                                min={0}
+                                max={Math.max(0, playbackFrames.length - 1)}
+                                value={selectedFrameIndex}
+                                onChange={(event) => {
+                                    const raw = Number(event.target.value);
+                                    if (!Number.isInteger(raw) || raw < 0 || raw >= playbackFrames.length) return;
+                                    setPlaybackState('paused');
+                                    setSelection({ kind: 'display', displayFrame: playbackFrames[raw].display_frame });
+                                }}
+                                className="w-20 rounded border border-slate-600 bg-slate-950 px-2 py-1 text-right text-slate-100"
+                            />
                         </div>
                         <div className="mt-2 font-medium" data-bms-md-frame-receipt="true">
                             Display frame {selectedFrame.display_frame} · source {selectedFrame.source_frame} / {selectedFrame.time_ps} ps / step {selectedFrame.step}
@@ -358,13 +450,91 @@ export default function MDResultsPane({ jobId, returnTo }: { jobId: string; retu
             <div className="grid gap-4 xl:grid-cols-2">
                 <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-4">
                     <h2 className="mb-3 font-semibold text-white">Radius of gyration</h2>
-                    {rgTraces.length ? <Plot data={rgTraces} layout={{ ...layout, yaxis: { title: { text: `${structuralLabel} Rg (Å)` }, gridcolor: '#334155' } }} config={{ responsive: true, displaylogo: false }} useResizeHandler className="w-full" /> : <div className="py-16 text-center text-slate-400">No completed radius-of-gyration series.</div>}
+                    {rgTraces.length ? <Plot data={rgTraces} layout={{ ...layout, yaxis: { title: { text: `${structuralLabel} Rg (Å)` }, gridcolor: '#334155' } }} config={{ responsive: true, displaylogo: false }} useResizeHandler className="w-full" onClick={handleTraceClick} /> : <div className="py-16 text-center text-slate-400">No completed radius-of-gyration series.</div>}
                 </div>
                 <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-4">
                     <h2 className="mb-3 font-semibold text-white">Residue {structuralLabel.toLowerCase()} RMSF</h2>
                     {rmsfTraces.length ? <Plot data={rmsfTraces} layout={{ ...layout, xaxis: { title: { text: 'Residue' }, gridcolor: '#334155' }, yaxis: { title: { text: `${structuralLabel} RMSF (Å)` }, gridcolor: '#334155' } }} config={{ responsive: true, displaylogo: false }} useResizeHandler className="w-full" /> : <div className="py-16 text-center text-slate-400">No completed residue RMSF table.</div>}
                 </div>
             </div>
+            {analysisData?.convergence_diagnostics && (
+                <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-4" data-bms-md-convergence="true">
+                    <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+                        <h2 className="font-semibold text-white">Convergence diagnostics (Stats Toolkit)</h2>
+                        <div className="flex flex-wrap items-center gap-2 text-xs">
+                            {analysisData.convergence_diagnostics.stale && <span className="rounded border border-amber-400/50 bg-amber-500/10 px-1.5 py-0.5 text-amber-200">stale</span>}
+                            {analysisData.convergence_diagnostics.stats_run?.run_id && (
+                                <a
+                                    href={`${mountedApplicationBase()}stats?run_id=${encodeURIComponent(analysisData.convergence_diagnostics.stats_run.run_id)}`}
+                                    className="rounded border border-cyan-400/40 bg-cyan-500/10 px-2 py-0.5 text-cyan-200 hover:bg-cyan-500/20"
+                                >
+                                    Open in Stats
+                                </a>
+                            )}
+                            <button
+                                type="button"
+                                disabled={recomputeConvergence.isPending}
+                                onClick={() => recomputeConvergence.mutate()}
+                                className="rounded border border-slate-600 bg-slate-900 px-2 py-0.5 text-slate-200 hover:border-cyan-400/50 disabled:opacity-50"
+                            >
+                                {recomputeConvergence.isPending ? 'Recomputing…' : 'Recompute'}
+                            </button>
+                        </div>
+                    </div>
+                    {recomputeConvergence.isError && <p role="alert" className="mb-2 text-xs text-rose-300">{formatApiError(recomputeConvergence.error, 'Convergence recomputation failed.')}</p>}
+                    {analysisData.convergence_diagnostics.status === 'unavailable' ? (
+                        <p className="text-xs text-amber-200" data-bms-stats-unavailable="true">
+                            {analysisData.convergence_diagnostics.reason === 'insufficient_frames'
+                                ? `Convergence needs at least ${analysisData.convergence_diagnostics.minimum_frames} frames in one replica.`
+                                : 'Stats Toolkit convergence diagnostics unavailable.'}
+                        </p>
+                    ) : analysisData.convergence_diagnostics.status === 'failed' ? (
+                        <div role="alert" className="text-xs text-rose-300">
+                            Convergence diagnostics failed.{analysisData.convergence_diagnostics.errors?.length ? ` ${analysisData.convergence_diagnostics.errors.map((e) => `Replica ${e.replica ?? '?'}: ${e.error}`).join('; ')}` : ''}
+                        </div>
+                    ) : analysisData.convergence_diagnostics.replicas.length > 0 ? (
+                        <div className="overflow-x-auto">
+                            <table className="w-full text-left text-xs text-slate-200">
+                                <thead>
+                                    <tr className="border-b border-slate-700 text-slate-400">
+                                        <th className="py-1 pr-2">Replica</th>
+                                        <th className="py-1 pr-2">Block SEM (Å)</th>
+                                        <th className="py-1 pr-2">Naive SEM (Å)</th>
+                                        <th className="py-1 pr-2">ESS</th>
+                                        <th className="py-1 pr-2">τ_int (frames)</th>
+                                        <th className="py-1 pr-2">Equilibration</th>
+                                        <th className="py-1 pr-2">Geweke z (p)</th>
+                                        <th className="py-1">Converged</th>
+                                    </tr>
+                                </thead>
+                                <tbody>
+                                    {analysisData.convergence_diagnostics.replicas.map((row, idx) => {
+                                        const tauFrames = row.tau_int_frames ?? row.tau_int;
+                                        const equilibrated = row.equilibrated_after_index != null && row.equilibrated_after_index > 0;
+                                        return (
+                                            <tr key={row.replica ?? idx} className="border-b border-slate-800/80">
+                                                <td className="py-1 pr-2">{row.replica ?? idx}</td>
+                                                <td className="py-1 pr-2">{typeof row.block_sem === 'number' ? row.block_sem.toFixed(4) : 'n/a'}</td>
+                                                <td className="py-1 pr-2">{typeof row.naive_sem === 'number' ? row.naive_sem.toFixed(4) : 'n/a'}</td>
+                                                <td className="py-1 pr-2">{typeof row.effective_sample_size === 'number' ? row.effective_sample_size.toFixed(1) : 'n/a'}</td>
+                                                <td className="py-1 pr-2">{typeof tauFrames === 'number' ? tauFrames.toFixed(2) : 'n/a'}</td>
+                                                <td className="py-1 pr-2">{equilibrated ? (row.changepoint_time_ps != null ? `${Number(row.changepoint_time_ps).toFixed(1)} ps (idx ${row.equilibrated_after_index})` : `idx ${row.equilibrated_after_index}`) : 'none detected'}</td>
+                                                <td className="py-1 pr-2">{typeof row.geweke_z === 'number' ? `${row.geweke_z.toFixed(2)} (${typeof row.geweke_p_value === 'number' ? row.geweke_p_value.toFixed(3) : 'n/a'})` : 'n/a'}</td>
+                                                <td className="py-1">
+                                                    {row.converged == null ? 'n/a' : (row.converged ? 'yes' : 'no')}
+                                                    {row.convergence_caveat && <span className="ml-1.5 rounded border border-amber-500/40 bg-amber-500/10 px-1 py-0.5 text-[10px] text-amber-200">{row.convergence_caveat.replaceAll('_', ' ')}</span>}
+                                                </td>
+                                            </tr>
+                                        );
+                                    })}
+                                </tbody>
+                            </table>
+                        </div>
+                    ) : (
+                        <p className="text-xs text-slate-400">No convergence diagnostics published.</p>
+                    )}
+                </div>
+            )}
             <div className="grid gap-4 xl:grid-cols-2">
                 <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-4">
                     <h2 className="mb-3 font-semibold text-white">{hasWindows ? 'Window / replicate comparison' : 'Replica comparison'}</h2>{hasWindows && <p className="text-xs text-slate-400">Execution lanes retain window and replicate identity; biased windows are not independent replica estimates.</p>}
@@ -375,73 +545,9 @@ export default function MDResultsPane({ jobId, returnTo }: { jobId: string; retu
                     <div className="space-y-2">{summaryData?.replicas.map((replica) => <div key={replica.replica} className="rounded-lg border border-slate-800 bg-slate-950/60 p-3 text-sm"><div className="flex justify-between"><span className="font-medium text-white">{laneLabel(replica.replica)}</span><span className="text-slate-300">{replica.status}</span></div><div className="mt-1 text-xs text-slate-400">{replica.engine.name ?? 'unknown engine'} {replica.engine.version ?? ''} · {replica.engine.platform ?? 'unknown platform'}</div><div className="mt-1 text-xs text-slate-500">{Object.entries(replica.performance).length ? Object.entries(replica.performance).map(([key, value]) => `${key}: ${value}`).join(' · ') : 'No bounded engine performance metrics reported'}</div></div>)}</div>
                 </div>
             </div>
-            <details className="rounded-xl border border-slate-700 bg-slate-900/60 p-3"><summary className="cursor-pointer text-sm font-medium">Native artifacts and analysis evidence</summary>
+            <details className="rounded-xl border border-slate-700 bg-slate-900/60 p-3"><summary className="cursor-pointer text-sm font-medium">Native artifacts ({(artifacts.isError ? [] : artifacts.data?.data.artifacts ?? []).length})</summary>
                 <div className="mt-2 space-y-2">
-                {(artifacts.isError ? [] : artifacts.data?.data.artifacts ?? []).map(item => <a key={item.id} href={item.content_url} className="block text-xs text-cyan-300 underline">{item.name} · {item.id}</a>)}
-                {analysisData?.convergence_diagnostics && (
-                    <div className="mt-3 rounded-lg border border-slate-700/80 bg-slate-950/60 p-3" data-bms-md-convergence="true">
-                        <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
-                            <div className="text-xs font-semibold text-slate-200">Convergence diagnostics (Stats Toolkit)</div>
-                            <div className="flex flex-wrap items-center gap-2 text-xs">
-                                {analysisData.convergence_diagnostics.stale && <span className="rounded border border-amber-400/50 bg-amber-500/10 px-1.5 py-0.5 text-amber-200">stale</span>}
-                                {analysisData.convergence_diagnostics.stats_run?.run_id && (
-                                    <a
-                                        href={`${mountedApplicationBase()}stats?run_id=${encodeURIComponent(analysisData.convergence_diagnostics.stats_run.run_id)}`}
-                                        className="rounded border border-cyan-400/40 bg-cyan-500/10 px-2 py-0.5 text-cyan-200 hover:bg-cyan-500/20"
-                                    >
-                                        Open in Stats
-                                    </a>
-                                )}
-                                <button
-                                    type="button"
-                                    disabled={recomputeConvergence.isPending}
-                                    onClick={() => recomputeConvergence.mutate()}
-                                    className="rounded border border-slate-600 bg-slate-900 px-2 py-0.5 text-slate-200 hover:border-cyan-400/50 disabled:opacity-50"
-                                >
-                                    {recomputeConvergence.isPending ? 'Recomputing…' : 'Recompute'}
-                                </button>
-                            </div>
-                        </div>
-                        {analysisData.convergence_diagnostics.status === 'unavailable' ? (
-                            <p className="text-xs text-amber-200" data-bms-stats-unavailable="true">
-                                {analysisData.convergence_diagnostics.reason === 'insufficient_frames'
-                                    ? `Convergence needs at least ${analysisData.convergence_diagnostics.minimum_frames} frames in one replica.`
-                                    : 'Stats Toolkit convergence diagnostics unavailable.'}
-                            </p>
-                        ) : analysisData.convergence_diagnostics.replicas.length > 0 ? (
-                            <table className="w-full text-left text-xs text-slate-200">
-                                <thead>
-                                    <tr className="border-b border-slate-700 text-slate-400">
-                                        <th className="py-1 pr-2">Replica</th>
-                                        <th className="py-1 pr-2">Block SEM (Å)</th>
-                                        <th className="py-1 pr-2">Naive SEM (Å)</th>
-                                        <th className="py-1 pr-2">ESS</th>
-                                        <th className="py-1 pr-2">τ_int</th>
-                                        <th className="py-1 pr-2">Equilibration</th>
-                                        <th className="py-1 pr-2">Geweke z (p)</th>
-                                        <th className="py-1">Converged</th>
-                                    </tr>
-                                </thead>
-                                <tbody>
-                                    {analysisData.convergence_diagnostics.replicas.map((row, idx) => (
-                                        <tr key={row.replica ?? idx} className="border-b border-slate-800/80">
-                                            <td className="py-1 pr-2">{row.replica ?? idx}</td>
-                                            <td className="py-1 pr-2">{typeof row.block_sem === 'number' ? row.block_sem.toFixed(4) : 'n/a'}</td>
-                                            <td className="py-1 pr-2">{typeof row.naive_sem === 'number' ? row.naive_sem.toFixed(4) : 'n/a'}</td>
-                                            <td className="py-1 pr-2">{typeof row.effective_sample_size === 'number' ? row.effective_sample_size.toFixed(1) : 'n/a'}</td>
-                                            <td className="py-1 pr-2">{typeof row.tau_int === 'number' ? row.tau_int.toFixed(2) : 'n/a'}</td>
-                                            <td className="py-1 pr-2">{row.changepoint_time_ps != null ? `${Number(row.changepoint_time_ps).toFixed(1)} ps` : (row.equilibrated_after_index != null ? `idx ${row.equilibrated_after_index}` : 'n/a')}</td>
-                                            <td className="py-1 pr-2">{typeof row.geweke_z === 'number' ? `${row.geweke_z.toFixed(2)} (${typeof row.geweke_p_value === 'number' ? row.geweke_p_value.toFixed(3) : 'n/a'})` : 'n/a'}</td>
-                                            <td className="py-1">{row.converged == null ? 'n/a' : (row.converged ? 'yes' : 'no')}</td>
-                                        </tr>
-                                    ))}
-                                </tbody>
-                            </table>
-                        ) : (
-                            <p className="text-xs text-slate-400">No convergence diagnostics published.</p>
-                        )}
-                    </div>
-                )}
+                    {(artifacts.isError ? [] : artifacts.data?.data.artifacts ?? []).map(item => <a key={item.id} href={resolveApiResourceUrl(item.content_url)} className="block text-xs text-cyan-300 underline">{item.name} · {item.id}</a>)}
                 </div>
             </details>
         </section>

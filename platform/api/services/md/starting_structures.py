@@ -348,7 +348,7 @@ class MdLaunchRequest(_ClosedModel):
 
 
 class MdPublicPreparation(_ClosedModel):
-    box_type: Literal["dodecahedron"] = "dodecahedron"
+    box_type: Literal["cubic", "triclinic", "dodecahedron", "octahedron"] = "dodecahedron"
     padding_nm: float
     salt_molar: float
     neutralize: bool
@@ -394,8 +394,8 @@ class MdPublicStages(_ClosedModel):
 class MdPublicExecution(_ClosedModel):
     ntmpi: Literal[1] = 1
     ntomp: int
-    gpu_offload: Literal["full"] = "full"
-    pin: Literal["on"] = "on"
+    gpu_offload: Literal["full", "full_forces", "auto", "none"] = "auto"
+    pin: Literal["on", "off", "auto"] = "auto"
     placement_authority: Literal["global_scheduler"] = "global_scheduler"
 
 
@@ -623,9 +623,18 @@ def _suffix_structure_format(suffix: str) -> PUBLIC_STRUCTURE_FORMAT | None:
     )
 
 
-def _read_structure_metadata_descriptor(
-    descriptor: int, *, suffix: str
-) -> _StructureMetadata:
+def _scan_structure_descriptor(
+    descriptor: int,
+    *,
+    suffix: str,
+    collect_bytes: bool = False,
+    copy_to: Any = None,
+) -> tuple[PUBLIC_STRUCTURE_FORMAT, int, str, bytes]:
+    """Single streaming PDB/mmCIF validator & hasher for descriptors.
+
+    Checks archive magics BEFORE UTF-8 decoding so compressed archives receive a
+    clear format error instead of a spurious UTF-8 decode failure.
+    """
     info = os.fstat(descriptor)
     if not stat.S_ISREG(info.st_mode):
         raise _error(
@@ -645,7 +654,10 @@ def _read_structure_metadata_descriptor(
             "MD_STARTING_STRUCTURE_FORMAT_UNSUPPORTED",
             "The starting structure must use .pdb, .cif, or .mmcif.",
         )
+
     decoder = codecs.getincrementaldecoder("utf-8")("strict")
+    digest = hashlib.sha256()
+    chunks: list[bytes] = []
     pending_text = ""
     first_non_comment = ""
     pdb_content = False
@@ -679,6 +691,11 @@ def _read_structure_metadata_descriptor(
             )
         if len(leading_bytes) < 8:
             leading_bytes = (leading_bytes + chunk)[:8]
+            if leading_bytes.startswith(_ARCHIVE_MAGICS):
+                raise _error(
+                    "MD_STARTING_STRUCTURE_FORMAT_UNSUPPORTED",
+                    "Archives and compressed starting structures are not supported.",
+                )
         if b"\x00" in chunk:
             raise _error(
                 "MD_STARTING_STRUCTURE_FORMAT_UNSUPPORTED",
@@ -703,6 +720,11 @@ def _read_structure_metadata_descriptor(
                 )
         for line in lines:
             observe_line(line)
+        digest.update(chunk)
+        if collect_bytes:
+            chunks.append(chunk)
+        if copy_to is not None:
+            copy_to.write(chunk)
     try:
         pending_text += decoder.decode(b"", final=True)
     except UnicodeDecodeError as exc:
@@ -718,6 +740,8 @@ def _read_structure_metadata_descriptor(
             "The starting-structure bytes changed during verification.",
             409,
         )
+    if consumed == 0:
+        raise _error("MD_STARTING_STRUCTURE_EMPTY", "The starting structure is empty.")
     if leading_bytes.startswith(_ARCHIVE_MAGICS):
         raise _error(
             "MD_STARTING_STRUCTURE_FORMAT_UNSUPPORTED",
@@ -735,71 +759,31 @@ def _read_structure_metadata_descriptor(
             "MD_STARTING_STRUCTURE_FORMAT_MISMATCH",
             "The starting-structure suffix does not match its actual content.",
         )
+    return detected, consumed, digest.hexdigest(), (b"".join(chunks) if collect_bytes else b"")
+
+
+def _read_structure_metadata_descriptor(
+    descriptor: int, *, suffix: str
+) -> _StructureMetadata:
+    detected, consumed, _sha, _data = _scan_structure_descriptor(descriptor, suffix=suffix)
     return _StructureMetadata(format=detected, size_bytes=consumed)
 
 
 def _read_structure_descriptor(descriptor: int, *, suffix: str) -> StructureFile:
-    digest = hashlib.sha256()
-    consumed = 0
-    chunks: list[bytes] = []
-    info = os.fstat(descriptor)
-    if not stat.S_ISREG(info.st_mode):
-        raise _error(
-            "MD_STARTING_STRUCTURE_UNSAFE",
-            "The starting structure is not a regular file.",
-            409,
-        )
-    if info.st_size > MAX_STARTING_STRUCTURE_BYTES:
-        raise _error(
-            "MD_STARTING_STRUCTURE_TOO_LARGE",
-            "The starting structure exceeds 100 MiB.",
-            413,
-        )
-    offset = 0
-    while True:
-        chunk = os.pread(descriptor, HASH_CHUNK_BYTES, offset)
-        if not chunk:
-            break
-        offset += len(chunk)
-        consumed += len(chunk)
-        if consumed > MAX_STARTING_STRUCTURE_BYTES:
-            raise _error(
-                "MD_STARTING_STRUCTURE_TOO_LARGE",
-                "The starting structure exceeds 100 MiB.",
-                413,
-            )
-        digest.update(chunk)
-        chunks.append(chunk)
-    if consumed != info.st_size:
-        raise _error(
-            "MD_STARTING_STRUCTURE_CHANGED",
-            "The starting-structure bytes changed during verification.",
-            409,
-        )
-    data = b"".join(chunks)
-    detected = _detect_structure_format(data)
-    suffix_format = _suffix_structure_format(suffix)
-    if suffix_format is None:
-        raise _error(
-            "MD_STARTING_STRUCTURE_FORMAT_UNSUPPORTED",
-            "The starting structure must use .pdb, .cif, or .mmcif.",
-        )
-    if suffix_format != detected:
-        raise _error(
-            "MD_STARTING_STRUCTURE_FORMAT_MISMATCH",
-            "The starting-structure suffix does not match its actual content.",
-        )
+    detected, consumed, actual_sha256, data = _scan_structure_descriptor(
+        descriptor, suffix=suffix, collect_bytes=True
+    )
     return StructureFile(
         data=data,
         format=detected,
         media_type="chemical/x-pdb" if detected == "pdb" else "chemical/x-mmcif",
         canonical_suffix=".pdb" if detected == "pdb" else ".cif",
-        sha256=digest.hexdigest(),
+        sha256=actual_sha256,
         size_bytes=consumed,
     )
 
 
-def read_structure_file(path: Path) -> StructureFile:
+def _open_structure_nofollow(path: Path) -> int:
     lexical = Path(path)
     if lexical.is_symlink():
         raise _error(
@@ -809,7 +793,7 @@ def read_structure_file(path: Path) -> StructureFile:
         )
     flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
     try:
-        descriptor = os.open(lexical, flags)
+        return os.open(lexical, flags)
     except (FileNotFoundError, NotADirectoryError) as exc:
         raise _error(
             "MD_STARTING_STRUCTURE_NOT_FOUND",
@@ -822,8 +806,12 @@ def read_structure_file(path: Path) -> StructureFile:
             "The starting structure cannot be opened safely.",
             409,
         ) from exc
+
+
+def read_structure_file(path: Path) -> StructureFile:
+    descriptor = _open_structure_nofollow(path)
     try:
-        return _read_structure_descriptor(descriptor, suffix=lexical.suffix)
+        return _read_structure_descriptor(descriptor, suffix=Path(path).suffix)
     finally:
         os.close(descriptor)
 
@@ -832,145 +820,17 @@ def open_verified_structure_snapshot(
     path: Path, *, expected_sha256: str
 ) -> VerifiedStructureSnapshot:
     lexical = Path(path)
-    if lexical.is_symlink():
-        raise _error(
-            "MD_STARTING_STRUCTURE_UNSAFE",
-            "Symlinked starting structures are not supported.",
-            409,
-        )
-    suffix = lexical.suffix.lower()
-    suffix_format: PUBLIC_STRUCTURE_FORMAT | None = (
-        "pdb" if suffix == ".pdb" else "cif" if suffix in {".cif", ".mmcif"} else None
-    )
-    if suffix_format is None:
+    if _suffix_structure_format(lexical.suffix) is None:
         raise _error(
             "MD_STARTING_STRUCTURE_FORMAT_UNSUPPORTED",
             "The starting structure must use .pdb, .cif, or .mmcif.",
         )
-    flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
-    try:
-        descriptor = os.open(lexical, flags)
-    except (FileNotFoundError, NotADirectoryError) as exc:
-        raise _error(
-            "MD_STARTING_STRUCTURE_NOT_FOUND",
-            "The starting structure is unavailable.",
-            404,
-        ) from exc
-    except OSError as exc:
-        raise _error(
-            "MD_STARTING_STRUCTURE_UNSAFE",
-            "The starting structure cannot be opened safely.",
-            409,
-        ) from exc
+    descriptor = _open_structure_nofollow(lexical)
     snapshot = tempfile.TemporaryFile(mode="w+b")
-    digest = hashlib.sha256()
-    consumed = 0
-    decoder = codecs.getincrementaldecoder("utf-8")("strict")
-    pending_text = ""
-    pdb_content = False
-    cif_atom_content = False
-    first_non_comment = ""
-    leading_bytes = b""
-
-    def observe_line(line: str) -> None:
-        nonlocal pdb_content, cif_atom_content, first_non_comment
-        logical = line.rstrip("\r\n")
-        if _is_pdb_atom_record(logical):
-            pdb_content = True
-        stripped = logical.strip()
-        if not first_non_comment and stripped and not logical.lstrip().startswith("#"):
-            first_non_comment = stripped
-        if logical.lstrip().lower().startswith("_atom_site."):
-            cif_atom_content = True
-
     try:
-        info = os.fstat(descriptor)
-        if not stat.S_ISREG(info.st_mode):
-            raise _error(
-                "MD_STARTING_STRUCTURE_UNSAFE",
-                "The starting structure is not a regular file.",
-                409,
-            )
-        if info.st_size > MAX_STARTING_STRUCTURE_BYTES:
-            raise _error(
-                "MD_STARTING_STRUCTURE_TOO_LARGE",
-                "The starting structure exceeds 100 MiB.",
-                413,
-            )
-        with os.fdopen(descriptor, "rb", closefd=True) as source:
-            descriptor = -1
-            while True:
-                chunk = source.read(HASH_CHUNK_BYTES)
-                if not chunk:
-                    break
-                consumed += len(chunk)
-                if consumed > MAX_STARTING_STRUCTURE_BYTES:
-                    raise _error(
-                        "MD_STARTING_STRUCTURE_TOO_LARGE",
-                        "The starting structure exceeds 100 MiB.",
-                        413,
-                    )
-                if len(leading_bytes) < 8:
-                    leading_bytes = (leading_bytes + chunk)[:8]
-                if b"\x00" in chunk:
-                    raise _error(
-                        "MD_STARTING_STRUCTURE_FORMAT_UNSUPPORTED",
-                        "The starting structure is not supported safe text content.",
-                    )
-                try:
-                    decoded = decoder.decode(chunk)
-                except UnicodeDecodeError as exc:
-                    raise _error(
-                        "MD_STARTING_STRUCTURE_FORMAT_UNSUPPORTED",
-                        "The starting structure is not valid supported text content.",
-                    ) from exc
-                pending_text += decoded
-                lines = pending_text.splitlines(keepends=True)
-                pending_text = ""
-                if lines and not lines[-1].endswith(("\n", "\r")):
-                    pending_text = lines.pop()
-                    if len(pending_text) > MAX_STRUCTURE_LINE_CHARS:
-                        raise _error(
-                            "MD_STARTING_STRUCTURE_FORMAT_UNSUPPORTED",
-                            "The starting structure contains an overlong text record.",
-                        )
-                for line in lines:
-                    observe_line(line)
-                digest.update(chunk)
-                snapshot.write(chunk)
-            try:
-                pending_text += decoder.decode(b"", final=True)
-            except UnicodeDecodeError as exc:
-                raise _error(
-                    "MD_STARTING_STRUCTURE_FORMAT_UNSUPPORTED",
-                    "The starting structure is not valid supported text content.",
-                ) from exc
-            if pending_text:
-                observe_line(pending_text)
-        if consumed != info.st_size:
-            raise _error(
-                "MD_STARTING_STRUCTURE_CHANGED",
-                "The starting-structure bytes changed during verification.",
-                409,
-            )
-        if leading_bytes.startswith(_ARCHIVE_MAGICS):
-            raise _error(
-                "MD_STARTING_STRUCTURE_FORMAT_UNSUPPORTED",
-                "Archives and compressed starting structures are not supported.",
-            )
-        cif_content = first_non_comment.lower().startswith("data_") and cif_atom_content
-        if pdb_content == cif_content:
-            raise _error(
-                "MD_STARTING_STRUCTURE_FORMAT_UNSUPPORTED",
-                "The starting-structure format is empty, ambiguous, or unsupported.",
-            )
-        detected: PUBLIC_STRUCTURE_FORMAT = "pdb" if pdb_content else "cif"
-        if suffix_format != detected:
-            raise _error(
-                "MD_STARTING_STRUCTURE_FORMAT_MISMATCH",
-                "The starting-structure suffix does not match its actual content.",
-            )
-        actual_sha256 = digest.hexdigest()
+        detected, consumed, actual_sha256, _data = _scan_structure_descriptor(
+            descriptor, suffix=lexical.suffix, copy_to=snapshot
+        )
         if actual_sha256 != expected_sha256:
             raise _error(
                 "MD_STARTING_STRUCTURE_CHANGED",
@@ -991,8 +851,7 @@ def open_verified_structure_snapshot(
         snapshot.close()
         raise
     finally:
-        if descriptor >= 0:
-            os.close(descriptor)
+        os.close(descriptor)
 
 
 def read_resolved_structure(resolved: ResolvedStartingStructure) -> StructureFile:
@@ -1556,7 +1415,8 @@ async def _resolve_source(
         from services.binder_source_materialization import StructureSourceRequest, resolve_structure_source
         from services.binder_diagnostic_selection import CandidateDocument
         ref = source_ref.candidate_ref
-        assert ref is not None
+        if ref is None:
+            raise _error("MD_STARTING_STRUCTURE_SOURCE_INVALID", "Candidate source requires a candidate_ref.")
         document = ref.document
         selected = CandidateDocument(
             artifact_id=document.artifact_id if document else ref.artifact_id,
@@ -2104,39 +1964,31 @@ def normalize_typed_launch_settings(
         )
     warnings: list[MdLaunchNotice] = []
     blockers: list[MdLaunchNotice] = []
-    fixed_fields = {
-        "replicas": int(_profile_number(constraints, "replicas", requested.replicas)),
-        "padding_nm": float(_profile_number(constraints, "padding_nm", requested.padding_nm)),
-        "salt_molar": float(_profile_number(constraints, "salt_molar", requested.salt_molar)),
-        "temperature_k": float(
-            _profile_number(constraints, "temperature_k", requested.temperature_k)
-        ),
-        "pressure_bar": float(
-            _profile_number(constraints, "pressure_bar", requested.pressure_bar)
-        ),
-        "timestep_fs": float(
-            _profile_number(constraints, "timestep_fs", requested.timestep_fs)
-        ),
-    }
-    for field, effective_value in fixed_fields.items():
-        if getattr(requested, field) != effective_value:
-            raise _error(
-                "MD_SETTING_FIXED_BY_PROFILE",
-                f"{field} must equal the value fixed by the selected chemistry profile.",
-                422,
+    max_replicas = int(_profile_number(constraints, "replicas", 8))
+    if requested.replicas < 1 or requested.replicas > max_replicas:
+        blockers.append(
+            MdLaunchNotice(
+                code="MD_RESOURCE_CONTRACT_VIOLATION",
+                message=f"Replicas ({requested.replicas}) exceeds the profile maximum ({max_replicas}).",
             )
+        )
+    if not (0.5 <= requested.padding_nm <= 5.0):
+        raise _error("MD_RESOURCE_CONTRACT_VIOLATION", "padding_nm must be between 0.5 and 5.0 nm.", 422)
+    if not (0.0 <= requested.salt_molar <= 2.0):
+        raise _error("MD_RESOURCE_CONTRACT_VIOLATION", "salt_molar must be between 0.0 and 2.0 M.", 422)
+    if not (200.0 <= requested.temperature_k <= 500.0):
+        raise _error("MD_RESOURCE_CONTRACT_VIOLATION", "temperature_k must be between 200 and 500 K.", 422)
+    if not (0.1 <= requested.pressure_bar <= 1000.0):
+        raise _error("MD_RESOURCE_CONTRACT_VIOLATION", "pressure_bar must be between 0.1 and 1000 bar.", 422)
+    if not (0.5 <= requested.timestep_fs <= 2.0):
+        raise _error("MD_RESOURCE_CONTRACT_VIOLATION", "Guided timestep_fs must be between 0.5 and 2.0 fs (use native mode with HMR for >2 fs).", 422)
 
-    nvt_steps = _step_count(requested.nvt_ps, 1000.0, fixed_fields["timestep_fs"])
-    npt_steps = _step_count(requested.npt_ps, 1000.0, fixed_fields["timestep_fs"])
-    production_steps = _step_count(
-        requested.production_ns, 1_000_000.0, fixed_fields["timestep_fs"]
-    )
-    trajectory_steps = _step_count(
-        requested.trajectory_interval_ps, 1000.0, fixed_fields["timestep_fs"]
-    )
-    energy_steps = _step_count(
-        requested.energy_interval_ps, 1000.0, fixed_fields["timestep_fs"]
-    )
+    timestep_fs = float(requested.timestep_fs)
+    nvt_steps = _step_count(requested.nvt_ps, 1000.0, timestep_fs)
+    npt_steps = _step_count(requested.npt_ps, 1000.0, timestep_fs)
+    production_steps = _step_count(requested.production_ns, 1_000_000.0, timestep_fs)
+    trajectory_steps = _step_count(requested.trajectory_interval_ps, 1000.0, timestep_fs)
+    energy_steps = _step_count(requested.energy_interval_ps, 1000.0, timestep_fs)
     step_values = {
         "minimization": requested.minimization_steps,
         "nvt": nvt_steps,
@@ -2182,30 +2034,34 @@ def normalize_typed_launch_settings(
                 message="Production output intervals must be positive and cannot exceed production.",
             )
         )
+    box_type: Literal["cubic", "triclinic", "dodecahedron", "octahedron"] = (
+        "octahedron" if profile_preparation_owner(str(profile["id"])) == "amber" else "dodecahedron"
+    )
     effective = MdPublicEffectiveRequest(
-        replicas=fixed_fields["replicas"],
+        replicas=requested.replicas,
         random_seed=requested.random_seed,
         preparation=MdPublicPreparation(
-            padding_nm=fixed_fields["padding_nm"],
-            salt_molar=fixed_fields["salt_molar"],
+            box_type=box_type,
+            padding_nm=float(requested.padding_nm),
+            salt_molar=float(requested.salt_molar),
             neutralize=requested.neutralize,
         ),
         stages=MdPublicStages(
             minimization=MdPublicMinimization(steps=requested.minimization_steps),
             nvt=MdPublicNvt(
                 steps=nvt_steps,
-                temperature_k=fixed_fields["temperature_k"],
+                temperature_k=float(requested.temperature_k),
             ),
             npt=MdPublicNpt(
                 steps=npt_steps,
-                temperature_k=fixed_fields["temperature_k"],
-                pressure_bar=fixed_fields["pressure_bar"],
+                temperature_k=float(requested.temperature_k),
+                pressure_bar=float(requested.pressure_bar),
             ),
             production=MdPublicProduction(
                 steps=production_steps,
-                timestep_fs=fixed_fields["timestep_fs"],
-                temperature_k=fixed_fields["temperature_k"],
-                pressure_bar=fixed_fields["pressure_bar"],
+                timestep_fs=timestep_fs,
+                temperature_k=float(requested.temperature_k),
+                pressure_bar=float(requested.pressure_bar),
                 checkpoint_interval_minutes=requested.checkpoint_interval_minutes,
                 trajectory_interval_steps=trajectory_steps,
                 energy_interval_steps=energy_steps,
@@ -2234,7 +2090,8 @@ def compile_launch_preview(
         intent=intent, profile=profile, current_catalog_digest=current_catalog_digest,
     )
     requested = intent.requested_settings
-    assert isinstance(profile, Mapping)
+    if not isinstance(profile, Mapping):
+        raise _error("MD_CHEMISTRY_PROFILE_UNAVAILABLE", "The selected chemistry profile is unavailable.", 409)
     # Profile fixture identity describes its acceptance evidence, not which
     # operator-selected coordinates GROMACS may simulate.
     admitted = True
@@ -2294,26 +2151,50 @@ def compile_launch_preview(
     )
 
 
-def compile_md_job_v2(
+def compile_guided_md_job_v3(
     *,
     preview: MdLaunchPreview,
     profile: Mapping[str, Any],
     job_id: str,
     source_token: str,
 ) -> dict[str, Any]:
+    """Compile a guided launch preview straight into canonical bms.md.job.v3."""
     if preview.blockers:
         raise _error(
             "MD_LAUNCH_BLOCKED",
             "The molecular-dynamics launch preview contains blockers.",
             409,
         )
+    from scripts.bms_md.native_config import build_guided_v3_stages
+
     scope = profile["scientific_validation"]["scope"]["launch_scope"]
     effective = preview.effective_request.model_dump(mode="json")
+    stages_cfg = effective["stages"]
+    min_cfg = stages_cfg["minimization"]
+    nvt_cfg = stages_cfg["nvt"]
+    npt_cfg = stages_cfg["npt"]
+    prod_cfg = stages_cfg["production"]
+    v3_stages = build_guided_v3_stages(
+        minimization_steps=int(min_cfg["steps"]),
+        minimization_emtol=float(min_cfg.get("force_tolerance_kj_mol_nm", 1000.0)),
+        nvt_steps=int(nvt_cfg["steps"]),
+        npt_steps=int(npt_cfg["steps"]),
+        production_steps=int(prod_cfg["steps"]),
+        timestep_fs=float(prod_cfg["timestep_fs"]),
+        temperature_k=float(prod_cfg["temperature_k"]),
+        pressure_bar=float(prod_cfg["pressure_bar"]),
+        trajectory_interval_steps=int(prod_cfg["trajectory_interval_steps"]),
+        energy_interval_steps=int(prod_cfg["energy_interval_steps"]),
+        checkpoint_interval_minutes=float(prod_cfg["checkpoint_interval_minutes"]),
+        random_seed=int(effective["random_seed"]),
+        replica_index=0,
+        force_field_family=str(profile.get("family") or "amber"),
+    )
     execution = dict(effective["execution"])
     execution.pop("placement_authority", None)
     execution["gpu_id"] = "0"
     return {
-        "schema": "bms.md.job.v2",
+        "schema": "bms.md.job.v3",
         "job_id": job_id,
         "engine": effective["engine"],
         "replicas": effective["replicas"],
@@ -2326,7 +2207,7 @@ def compile_md_job_v2(
             "requested_scope": scope,
         },
         "preparation": effective["preparation"],
-        "stages": effective["stages"],
+        "stages": v3_stages,
         "execution": execution,
     }
 

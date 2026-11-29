@@ -8,7 +8,7 @@ from component_runtime import ComponentRequest
 from services import nextflow
 from scripts.lib.component_adapter import resource_bound_command
 from test_remote_bundle_path_gaps import roots
-from test_md_native_orchestration import _native, _context
+from md_test_helpers import _native, _context
 
 
 @pytest.mark.parametrize('config_flag', [None, '-c', '-C'])

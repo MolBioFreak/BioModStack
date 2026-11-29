@@ -1,16 +1,17 @@
 id: molecular_dynamics
-name: Molecular Dynamics (Experimental)
-version: "1.0"
+name: Molecular Dynamics
+version: "2.0"
 category: molecular_dynamics
 description: >-
-  Default-off CUDA-first molecular dynamics with engine-neutral contracts,
-  deterministic replicas, checkpoint/restart, checksummed artifacts, and
-  runtime provenance. GROMACS is the only engine;
-  enabling this workflow does not imply production or scientific approval.
-container: gromacs-md-2025.3.sif
+  CUDA-first molecular dynamics built on GROMACS 2026.2 with canonical
+  bms.md.job.v3 contracts, native AMBER19SB+OPC protein preparation,
+  AmberTools 26.0 + ParmEd 4.3.1 protein-DNA preparation with CMAP parity
+  verification, deterministic replicas, checkpoint/restart, checksummed
+  artifacts, and MDAnalysis + Stats Toolkit convergence diagnostics.
+container: gromacs-md-2026.2.sif
 workflow: molecular_dynamics
 engine_containers:
-  gromacs: gromacs-md-2025.3.sif
+  gromacs: gromacs-md-2026.2.sif
 capabilities:
   engines:
     - gromacs
@@ -20,13 +21,15 @@ capabilities:
     count_per_replica: 1
   input_formats:
     - pdb
+    - cif
     - gro
     - top
+    - tpr
 
 modes:
   - id: simulate
-    name: Experimental CUDA simulation
-    description: Validate one structured bms.md.job.v1 request and launch bounded preparation, replica, and finalization children.
+    name: CUDA molecular dynamics simulation
+    description: Validate one structured bms.md.job.v3 request and launch bounded preparation, replica, analysis, and finalization children.
     params:
       - md_job_spec
   - id: replica
@@ -46,11 +49,11 @@ modes:
 params:
   - name: md_job_spec
     type: object
-    description: Structured bms.md.job.v1 request compiled by the first-class MD launcher.
+    description: Structured bms.md.job.v3 request compiled by the first-class MD launcher.
     required: true
   - name: md_job_config
     type: file
-    description: Materialized bms.md.job.v1 JSON document used by durable replica children.
+    description: Materialized bms.md.job.v3 JSON document used by durable replica children.
     required: false
     file_type: json
   - name: md_replica_index
@@ -74,19 +77,21 @@ params:
 inputs:
   - json
   - pdb
+  - cif
   - gro
   - top
+  - tpr
 outputs:
   - json
   - xtc
-  - dcd
   - gro
   - pdb
+  - tpr
   - edr
   - cpt
-  - chk
+  - parquet
 
 ui_icon: activity
 ui_color: "#0EA5E9"
 enabled: true
-experimental: true
+experimental: false

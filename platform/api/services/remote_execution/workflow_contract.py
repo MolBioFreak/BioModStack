@@ -317,6 +317,7 @@ class MolecularDynamicsWorkflowAdapter(WorkflowLifecycleAdapter):
         context: dict[str, Any],
         path_map: dict[str, str],
     ) -> None:
+        from scripts.bms_md.native_config import INPUT_FILE_FIELDS
         from .bundle import _rewrite, _rewrite_md_source_provenance
 
         placed = deepcopy(context["parent"]["params"])
@@ -324,10 +325,23 @@ class MolecularDynamicsWorkflowAdapter(WorkflowLifecycleAdapter):
             placed["md_source_provenance"] = json.loads(
                 _rewrite_md_source_provenance(json.dumps(placed["md_source_provenance"]), path_map)
             )
+        for top_key in ("md_job_config", "md_input_root"):
+            if isinstance(placed.get(top_key), str) and placed[top_key]:
+                placed[top_key] = _rewrite(placed[top_key], path_map)
         spec = placed.get("md_job_spec")
-        if isinstance(spec, dict) and isinstance(spec.get("input"), dict):
-            if isinstance(spec["input"].get("structure"), str):
-                spec["input"]["structure"] = _rewrite(spec["input"]["structure"], path_map)
+        if isinstance(spec, dict):
+            spec_input = spec.get("input")
+            if isinstance(spec_input, dict):
+                for field in INPUT_FILE_FIELDS:
+                    if isinstance(spec_input.get(field), str) and spec_input[field]:
+                        spec_input[field] = _rewrite(spec_input[field], path_map)
+                closure = spec_input.get("topology_closure")
+                if isinstance(closure, dict) and isinstance(closure.get("root"), str) and closure["root"]:
+                    closure["root"] = _rewrite(closure["root"], path_map)
+            if isinstance(spec.get("windows"), list):
+                for window in spec["windows"]:
+                    if isinstance(window, dict) and isinstance(window.get("coordinates"), str) and window["coordinates"]:
+                        window["coordinates"] = _rewrite(window["coordinates"], path_map)
         context["parent"]["params"] = placed
 
     async def validate_pulled_outputs(

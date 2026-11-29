@@ -168,7 +168,7 @@ def test_md_replica_convergence_diagnostics_delegates_durable_run(monkeypatch: p
                     "n": len(body["inputs"]["values"]),
                     "tau_int": 1.2,
                     "statistical_inefficiency": 3.4,
-                    "effective_sample_size": 4.7,
+                    "effective_sample_size": 12.5,
                     "block_sem": 0.03,
                     "naive_sem": 0.015,
                     "geweke_z": 0.4,

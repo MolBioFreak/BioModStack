@@ -1,7 +1,7 @@
 schema: bms.md.chemistry-profile.v1
 id: amber_ff19sb_opc_protein_v1
-version: 1.0.0
-display_name: AMBER ff19SB + OPC protein
+version: 2.0.0
+display_name: AMBER ff19SB + OPC protein (native GROMACS 2026)
 family: amber
 assurance: curated_profile
 legacy: false
@@ -13,48 +13,44 @@ operator_enabled: true
 supported_engines:
   - gromacs
 v1_preparation:
-  force_field: ff19SB
+  force_field: amber19sb
   water_model: opc
 launch_constraints:
   input_mode: structure
-  structure_sha256: c75d7a689617248cdd92dc6633531d2506fb9bef1e6e21e26c8f579ae6955abb
-  replicas: 1
+  replicas: 8
   engine: gromacs
-  force_field: ff19SB
+  force_field: amber19sb
   water_model: opc
   timestep_fs: 2.0
   temperature_k: 300.0
   pressure_bar: 1.0
   salt_molar: 0.15
   padding_nm: 1.0
-  max_production_steps: 5000
-  max_minimization_steps: 50000
-  max_nvt_steps: 50000
-  max_npt_steps: 50000
+  max_production_steps: 50000000
+  max_minimization_steps: 100000
+  max_nvt_steps: 250000
+  max_npt_steps: 250000
 asset_probe:
-  runtime_id: md-preparation-v1
+  runtime_id: gromacs-2026.2
   required_runtime_identity:
-    runtime_id: md-preparation-v1
-    runtime_version: "1"
-    sif_sha256: 625d81608118af006295601b8275389e7681a1d98a6fb0622e6241c5d101df4b
+    runtime_id: gromacs-2026.2
+    runtime_version: "2026.2"
   required_asset_ids:
-    - amber/ff19SB
-    - water/opc
-    - ions/opc-monovalent-pinned
+    - amber19sb.ff
 scientific_validation:
   validated: true
-  lane: gromacs_1aki_protein_v1
-  version: 1.0.0
+  lane: gromacs_2026_amber19sb_opc_protein_v2
+  version: 2.0.0
   scope:
     launch_scope: modern_protein
     system_classes:
       - soluble_folded_protein
-    composition: protein with supported canonical residues and no ligand, nucleic acid, membrane, or catalytic metal
-    protocol: governed 1AKI short-GPU preparation, 0-10 ps trajectory, lifecycle, artifact, provenance, and playback acceptance
-    ionic_conditions: pinned OPC-compatible monovalent-ion preparation and runtime accepted
+    composition: canonical single- or multi-chain protein without nucleic acids, small-molecule ligands, membranes, or catalytic metals
+    protocol: native GROMACS 2026.2 pdb2gmx (amber19sb + 4-point OPC water + OPC ions, residue-aware per-amino-acid CMAPs)
+    ionic_conditions: monovalent Na+/Cl- neutralization plus configurable ionic strength
     observables:
       - folded-state ensemble stability
-      - replica-aware structural quality controls
+      - replica-aware structural & convergence diagnostics
 explicit_exclusions:
-  - long-timescale or production-science claims beyond the accepted short-GPU lane
-  - nucleic acids, ligands, membranes, and catalytic metals
+  - nucleic acids (use amber_ff19sb_ol15_opc_protein_dna_v1)
+  - small-molecule ligands, membranes, and catalytic metals

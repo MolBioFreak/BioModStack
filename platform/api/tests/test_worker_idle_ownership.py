@@ -15,7 +15,7 @@ from database import (Base, Job, MdAttemptSegment,
                       MdReconcilerLease, MdRun)
 from services.md import reconcile as md
 from services.md.state import create_md_run, create_replica_attempt
-from test_md_reconcile import _request
+from md_test_helpers import _request
 
 
 @pytest_asyncio.fixture

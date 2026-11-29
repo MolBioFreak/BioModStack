@@ -184,9 +184,25 @@ export default function MolstarViewer({
         return [primary, ...overlays];
     }, [absoluteUrl, format, overlayStructures, structureDocumentId, structureContentSha256]);
 
+    const latestMolecularDynamicsRef = useRef(molecularDynamics);
+    latestMolecularDynamicsRef.current = molecularDynamics;
+
+    // Exclude playback frame/state ticks from the heavy scene-load key so scrubbing
+    // or playing frames updates the XTC modelIndex in place without reloading Mol*
+    // or flashing the loading overlay.
+    const molecularDynamicsLoadKey = useMemo(() => {
+        if (!molecularDynamics) return '';
+        return JSON.stringify({
+            activeReplica: molecularDynamics.activeReplica,
+            supported: molecularDynamics.playbackCapability.supported,
+            replicas: molecularDynamics.replicas,
+        });
+    }, [molecularDynamics?.activeReplica, molecularDynamics?.playbackCapability.supported, molecularDynamics?.replicas]);
+
     const buildRequestedScene = useCallback(() => {
         const primaryDocument = documents[0];
-        if (!primaryDocument && molecularDynamics?.playbackCapability.supported !== true) return undefined;
+        const currentMd = latestMolecularDynamicsRef.current;
+        if (!primaryDocument && currentMd?.playbackCapability.supported !== true) return undefined;
         const presentation = latestScenePresentationRef.current;
         return createStructureSceneState({
             ref: {
@@ -217,9 +233,9 @@ export default function MolstarViewer({
                 ...presentation,
                 measurements: latestMeasurementsRef.current ?? presentation?.measurements,
             },
-            molecularDynamics,
+            molecularDynamics: currentMd,
         });
-    }, [documents, molecularDynamics]);
+    }, [documents, molecularDynamicsLoadKey]);
 
     const hasStructure = Boolean(absoluteUrl) || molecularDynamics?.playbackCapability.supported === true;
     const adapterSignature = useMemo(() => JSON.stringify({
@@ -254,7 +270,7 @@ export default function MolstarViewer({
             alphafoldView: options.effectiveAlphafoldView,
             backgroundColor: normalizeBackgroundColor(latestBackgroundRef.current),
             resolveViewerArtifactUrl: options.artifactJobId
-                ? (artifactId) => `/api/jobs/${encodeURIComponent(options.artifactJobId!)}/${options.hasGovernedMDPlayback ? 'md' : 'viewer'}/artifacts/${encodeURIComponent(artifactId)}/content`
+                ? (artifactId) => toAbsoluteStructureUrl(`/api/jobs/${encodeURIComponent(options.artifactJobId!)}/${options.hasGovernedMDPlayback ? 'md' : 'viewer'}/artifacts/${encodeURIComponent(artifactId)}/content`) ?? `/api/jobs/${encodeURIComponent(options.artifactJobId!)}/${options.hasGovernedMDPlayback ? 'md' : 'viewer'}/artifacts/${encodeURIComponent(artifactId)}/content`
                 : undefined,
         });
         const controller = new StructureSceneController(new MolstarDirectSceneEngineAdapter(adapter));
@@ -392,6 +408,30 @@ export default function MolstarViewer({
             cancelled = true;
         };
     }, [adapterEpoch, buildRequestedScene, measurements, scenePresentation]);
+
+    const selectedMdFrame = molecularDynamics?.playback.selectedFrame;
+    useEffect(() => {
+        const controller = controllerRef.current;
+        if (!controller || adapterEpoch === 0 || status !== 'ready' || !selectedMdFrame) return undefined;
+        if (!controller.currentScene?.molecularDynamics?.playbackCapability.supported) return undefined;
+        let cancelled = false;
+        void controller.selectMDSourceFrame(selectedMdFrame).then((result) => {
+            if (cancelled || controllerRef.current !== controller || result.status === 'cancelled') return;
+            if (result.status !== 'ok') {
+                const error = result.status === 'error' ? result.error : new Error(result.reason);
+                console.warn('Unable to select MD trajectory frame:', error);
+            }
+        });
+        return () => {
+            cancelled = true;
+        };
+    }, [
+        adapterEpoch,
+        status,
+        selectedMdFrame?.replica,
+        selectedMdFrame?.displayFrame,
+        selectedMdFrame?.sourceFrame,
+    ]);
 
     useEffect(() => {
         if (status !== 'ready' || cameraResetToken === undefined || cameraResetToken === appliedCameraResetTokenRef.current) return;

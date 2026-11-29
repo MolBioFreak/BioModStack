@@ -10,8 +10,8 @@ from fastapi import BackgroundTasks, HTTPException
 from services.md.chemistry_catalog import ChemistryCatalogError, ChemistryProfileSelectionError, get_chemistry_catalog
 from schemas import JobCreate
 from services.global_experiments.launch_contexts import LaunchContextError
-from services.md.launch_contract import MDLaunchError, V2_SERVER_RESOLVED_CHEMISTRY_FIELDS, native_input_identity, normalize_md_job_spec
-from services.md.starting_structures import MdGuidedNativeInput, MdLaunchIntent, MdLaunchRequest, MdLaunchSourceIdentity, MdNativeLaunchIntent, MdNativeLaunchPreview, StartingStructureError, StartingStructureSourceRef, compile_native_job_intent, normalize_typed_launch_settings, read_resolved_structure, resolve_source, resolved_runtime_path
+from services.md.launch_contract import MDLaunchError, SERVER_RESOLVED_CHEMISTRY_FIELDS, native_input_identity, normalize_md_job_spec
+from services.md.starting_structures import MdGuidedNativeInput, MdLaunchIntent, MdLaunchRequest, MdLaunchSourceIdentity, MdNativeLaunchIntent, MdNativeLaunchPreview, StartingStructureError, StartingStructureSourceRef, _structure_summary, compile_native_job_intent, normalize_typed_launch_settings, read_resolved_structure, resolve_source, resolved_runtime_path
 from services.workflow_request_types import NativeWorkflowDependencyRequest
 from experiment_database import experiment_session_factory
 from services.md.feature_gate import require_molecular_dynamics_feature
@@ -323,6 +323,7 @@ async def _compile_native_preview(intent: MdNativeLaunchIntent, session: AsyncSe
             structure = read_resolved_structure(resolved)
             if structure.sha256 != intent.input.expected_source_sha256:
                 raise StartingStructureError("MD_STARTING_STRUCTURE_CHANGED", "The selected source bytes changed.", status_code=409)
+            _structure_summary(structure)
             source = MdLaunchSourceIdentity(
                 source_ref=resolved.source_ref, label=resolved.label, format=structure.format,
                 size_bytes=structure.size_bytes, sha256=structure.sha256, pdb_id=resolved.pdb_id,
@@ -343,11 +344,12 @@ async def _compile_native_preview(intent: MdNativeLaunchIntent, session: AsyncSe
         )
         identity = native_input_identity(normalized)
         if resolved is not None and resolved.original_runtime_path:
-            assert resolved.source_provenance is not None
+            if resolved.source_provenance is None or "original_sha256" not in resolved.source_provenance:
+                raise StartingStructureError("MD_STARTING_STRUCTURE_SOURCE_INVALID", "Original structure provenance is missing.", status_code=409)
             identity["original_structure"] = resolved.source_provenance["original_sha256"]
         if source is not None:
             normalized["input"]["structure"] = source_token
-        for field in V2_SERVER_RESOLVED_CHEMISTRY_FIELDS:
+        for field in SERVER_RESOLVED_CHEMISTRY_FIELDS:
             normalized.get("chemistry", {}).pop(field, None)
         preimage = {
             "effective_request": normalized, "input_identity": identity,
@@ -391,7 +393,8 @@ def _native_md_job_request(request, preview, resolved, *, md_input_resolver=None
     provenance: dict[str, Any] = {}
     if resolved is not None:
         provenance.update(copy.deepcopy(resolved.source_provenance or {}))
-        assert preview.source is not None
+        if preview.source is None:
+            raise StartingStructureError("MD_STARTING_STRUCTURE_SOURCE_INVALID", "Resolved starting structure is missing preview source identity.", status_code=409)
         provenance.update(source_ref=resolved.source_ref.model_dump(mode="json"), source_sha256=preview.source.sha256)
     provenance["native_input_identity"] = preview.input_identity
     params = {"md_job_spec": preview.effective_request, "md_source_provenance": provenance,
@@ -422,7 +425,8 @@ async def _launch_native_md_job(request: MdLaunchRequest, session: AsyncSession,
     from services.job_requests import ApprovedExecutionPlan
     from component_runtime import canonical_bytes
 
-    assert isinstance(request.intent, MdNativeLaunchIntent)
+    if not isinstance(request.intent, MdNativeLaunchIntent):
+        raise StartingStructureError("MD_JOB_CONTRACT_INVALID", "Native MD launch requires a native launch intent.", status_code=422)
     preview, resolved, resolver = await _compile_native_preview(request.intent, session)
     try:
         if preview.preview_digest != request.preview_digest:

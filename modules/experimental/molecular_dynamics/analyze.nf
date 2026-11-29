@@ -14,8 +14,8 @@ process MD_ANALYZE_REPLICA {
     output:
     tuple val(replica_index), path("md_analysis_replica_${replica_index}.json"), emit: reports
     tuple val(replica_index), path("md_analysis_replica_${replica_index}.artifacts.json"), emit: artifact_manifests
-    tuple val(replica_index), path("md_analysis_replica_${replica_index}.timeseries.parquet"), emit: timeseries
-    tuple val(replica_index), path("md_analysis_replica_${replica_index}.residue_metrics.parquet"), emit: residue_metrics
+    tuple val(replica_index), path("md_analysis_replica_${replica_index}.timeseries.parquet"), optional: true, emit: timeseries
+    tuple val(replica_index), path("md_analysis_replica_${replica_index}.residue_metrics.parquet"), optional: true, emit: residue_metrics
 
     script:
     """

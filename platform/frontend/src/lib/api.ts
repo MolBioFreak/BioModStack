@@ -342,7 +342,9 @@ export interface MDAnalysisReplicaReport {
 export interface MDConvergenceReplica {
     replica: number | null;
     n_frames?: number | null;
+    std?: number | null;
     tau_int?: number | null;
+    tau_int_frames?: number | null;
     statistical_inefficiency?: number | null;
     effective_sample_size?: number | null;
     block_sem?: number | null;
@@ -354,12 +356,13 @@ export interface MDConvergenceReplica {
     drift_slope_angstrom_per_ps?: number | null;
     drift_p_value?: number | null;
     converged?: boolean | null;
+    convergence_caveat?: string | null;
     stats_run?: StatsRunRef | null;
 }
 
 export interface MDConvergenceDiagnostics {
     minimum_frames?: number;
-    status?: 'available' | 'unavailable';
+    status?: 'available' | 'unavailable' | 'failed';
     reason?: string | null;
     stats_backend?: string;
     stats_tool_id?: string;
@@ -368,6 +371,7 @@ export interface MDConvergenceDiagnostics {
     stats_runs?: StatsRunRef[];
     analysis_run_id?: string | null;
     stale?: boolean;
+    errors?: Array<{ replica?: number | null; error: string }>;
     replicas: MDConvergenceReplica[];
 }
 
@@ -453,13 +457,15 @@ export const fetchMDAnalysis = async (jobId: string, options?: { recompute?: boo
     const response = await api.get<unknown>(`/api/jobs/${jobId}/md/analysis`, options?.recompute ? { params: { recompute: true } } : undefined);
     return { ...response, data: parseMDAnalysisReportSet(response.data) };
 };
-export const retryMDAnalysis = (jobId: string) => api.post<{ schema: 'bms.md.analysis-retry.v1'; status: string; created_child_ids: string[] }>(`/api/jobs/${jobId}/md/analysis/retry`);
+export const retryMDAnalysis = (jobId: string) => api.post<{ schema: 'bms.md.analysis-retry.v1'; status: string; created_child_ids: string[]; scheduled_replica_indices?: number[]; remaining_replica_indices?: number[] }>(`/api/jobs/${jobId}/md/analysis/retry`);
 
 export interface MDRunDetail {
     schema: 'bms.md.run-detail.v1'; job_id: string; job_status: string; queue_status: string; phase: string; state_version: number;
     chemistry: { profile_id: string; profile_sha256: string; assurance: string; verification_status: string; requested_scope?: string | null };
     engine: 'gromacs'; replica_count: number; replica_summary: Record<string, number>;
     simulated_time_ps: number; requested_time_ps: number; checkpoint_available: boolean;
+    controls_blocked?: boolean;
+    pending_retry?: { operation_id: string; expected_state_version: number; replica_index?: number | null } | null;
     allowed_actions: Array<'pause' | 'resume_dynamics' | 'retry_dynamics' | 'cancel' | 'view_logs' | 'reorchestrate' | 'delete_failed_launch'>;
     action_explanations?: Partial<Record<'resume_dynamics' | 'retry_dynamics', string>>;
     replicas: Array<{ id: string; replica_index: number; window_id?: string | null; replicate_index?: number | null; attempt: number; state: string; active: boolean; engine: string; failure: unknown; retry_eligible: boolean }>;

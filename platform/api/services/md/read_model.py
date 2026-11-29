@@ -14,7 +14,16 @@ from services.md.pause_actuator import _checkpoint_roots
 from schemas import ExecutionPolicy
 
 
-def _actions(phase: str, has_checkpoint: bool, retryable: bool, *, pre_replica_terminal: bool = False, pause_ready: bool = False, shared_running: bool = False) -> list[str]:
+def _actions(
+    phase: str,
+    has_checkpoint: bool,
+    retryable: bool,
+    *,
+    pre_replica_terminal: bool = False,
+    can_reorchestrate: bool = True,
+    pause_ready: bool = False,
+    shared_running: bool = False,
+) -> list[str]:
     actions: list[str] = []
     if pause_ready and (phase == "replicas_running" or
             (shared_running and phase in {"validating", "preparing", "replicas_queued"})):
@@ -26,7 +35,10 @@ def _actions(phase: str, has_checkpoint: bool, retryable: bool, *, pre_replica_t
     if phase not in {"completed", "partial", "failed", "cancelled", "cancelling"}:
         actions.append("cancel")
     if pre_replica_terminal:
-        actions.extend(["view_logs", "reorchestrate", "delete_failed_launch"])
+        actions.append("view_logs")
+        if can_reorchestrate:
+            actions.append("reorchestrate")
+        actions.append("delete_failed_launch")
     return actions
 
 
@@ -75,7 +87,8 @@ def _requested_time_ps(request: dict) -> float:
         for stage in stages:
             mdp = stage.get("mdp", {})
             try:
-                if mdp.get("integrator") in {"md", "md-vv", "md-vv-avek", "sd", "bd"}:
+                # GROMACS defaults integrator to 'md' when omitted in an MDP.
+                if str(mdp.get("integrator", "md")).strip().lower() in {"md", "md-vv", "md-vv-avek", "sd", "bd"}:
                     total += max(0, int(mdp["nsteps"])) * float(mdp["dt"])
             except (KeyError, TypeError, ValueError):
                 pass
@@ -338,6 +351,18 @@ async def md_run_snapshot(session: AsyncSession, job_id: str) -> dict | None:
     latest_replica_ids = {item.id for item in latest_by_index.values()}
     completed_ps = max((float(item.end_time_ps or 0.0) for item in segments
                         if item.replica_run_id in latest_replica_ids), default=0.0)
+    lane_metadata: dict[int, dict[str, Any]] = {}
+    if run.normalized_request.get("schema") == "bms.md.job.v3":
+        from scripts.bms_md.native_config import lane_config
+        for item in replicas:
+            if item.replica_index not in lane_metadata:
+                try:
+                    lane = lane_config(run.normalized_request, item.replica_index)
+                    lane_metadata[item.replica_index] = {
+                        key: lane[key] for key in ("window_id", "replicate_index") if key in lane
+                    }
+                except (KeyError, IndexError, ValueError):
+                    lane_metadata[item.replica_index] = {}
     return {
         "schema": "bms.md.run-detail.v1",
         "job_id": job_id,
@@ -366,6 +391,7 @@ async def md_run_snapshot(session: AsyncSession, job_id: str) -> dict | None:
             run.phase, checkpoint_available and not run.controls_blocked,
             retryable and not run.controls_blocked,
             pre_replica_terminal=run.phase in {"failed", "cancelled"} and not replicas and not segments and not checkpoints and not artifact_count and not child_count,
+            can_reorchestrate=run.normalized_request.get("schema") == "bms.md.job.v3",
             pause_ready=pause_ready and not run.controls_blocked,
             shared_running=_shared_root(job) and job.status == "running",
         ),
@@ -377,6 +403,7 @@ async def md_run_snapshot(session: AsyncSession, job_id: str) -> dict | None:
             "id": item.id, "replica_index": item.replica_index, "attempt": item.attempt,
             "state": item.state, "active": item.active, "engine": item.engine,
             "failure": item.failure,
+            **lane_metadata.get(item.replica_index, {}),
             "retry_eligible": (
                 not run.controls_blocked and item.id in latest_replica_ids
                 and not item.active

@@ -51,7 +51,7 @@ def test_binder_union_matches_native_generator_and_consumer_members():
         'bindcraft2.sif', 'boltzgen.sif', 'ppiflow.sif', 'antibody_tools.sif',
         'proteinmpnn.sif', 'fampnn.sif', 'caliby.sif', 'pyrosetta_tools.sif',
         'boltz2.sif', 'protenix.sif', 'esmfold2.sif', 'foundry.sif', 'pytorch_frustratometer.sif',
-        'md-preparation-v1.sif', 'gromacs-md-2025.3.sif', 'md-analysis-1.0.0.sif',
+        'md-preparation-v2.sif', 'gromacs-md-2026.2.sif', 'md-analysis-1.0.0.sif',
     }
     groups = workflow_pack_weight_groups('antibody_denovo')
     assert set(groups) == {'bindcraft2', 'antifold', 'boltzgen', 'caliby_binder',

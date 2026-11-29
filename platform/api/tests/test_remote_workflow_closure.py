@@ -738,13 +738,14 @@ def test_selected_native_family_graphs_are_typed_not_placeholders(model, mode, e
 
 
 @pytest.mark.parametrize('engine,process,image,cpus', [
-    ('gromacs', 'MD_GROMACS_REPLICA', 'gromacs-md-2025.3.sif', 8),
+    ('gromacs', 'MD_GROMACS_REPLICA', 'gromacs-md-2026.2.sif', 8),
 ])
 @pytest.mark.parametrize('preparation,extra', [
     ('prepared', {}),
-    ('gromacs', {'schema': 'bms.md.job.v1', 'input': {'structure': '/logical/source.pdb'}}),
-    ('amber', {'schema': 'bms.md.job.v2', 'input': {'structure': '/logical/source.pdb'},
-               'chemistry': {'profile_id': 'amber_ff19sb_opc_protein_v1'}}),
+    ('gromacs', {'schema': 'bms.md.job.v3', 'input': {'kind': 'guided', 'structure': '/logical/source.pdb'},
+                 'chemistry': {'profile_id': 'amber_ff19sb_opc_protein_v1'}}),
+    ('amber', {'schema': 'bms.md.job.v3', 'input': {'kind': 'guided', 'structure': '/logical/source.pdb'},
+               'chemistry': {'profile_id': 'amber_ff19sb_ol15_opc_protein_dna_v1'}}),
 ])
 def test_selected_md_replicas_require_analysis_and_preserve_engine(engine, process, image, cpus, preparation, extra):
     from model_registry import selected_execution_metadata
@@ -761,9 +762,9 @@ def test_selected_md_replicas_require_analysis_and_preserve_engine(engine, proce
     assert dynamic['MD_ANALYZE_REPLICA'].requiredness == 'required'
     assert json.loads(dynamic['MD_ANALYZE_REPLICA'].lifecycle_json)['max_retries'] == 2
     images = {row.relative_path for row in metadata.dependencies if row.kind == 'image'}
-    preparation_image = 'md-preparation-v1.sif' if preparation == 'amber' else 'gromacs-md-2025.3.sif'
+    preparation_image = 'md-preparation-v2.sif' if preparation == 'amber' else 'gromacs-md-2026.2.sif'
     assert images == {image, preparation_image, 'md-analysis-1.0.0.sif'}
-    assert ('md-preparation-v1.sif' in images) == (preparation == 'amber')
+    assert ('md-preparation-v2.sif' in images) == (preparation == 'amber')
     assert not any(row.field == 'computational_closure' for row in metadata.blockers)
     assert any(row.kind == 'support_tool' and row.relative_path == 'scripts/lib/component_adapter.py'
                for row in metadata.dependencies)

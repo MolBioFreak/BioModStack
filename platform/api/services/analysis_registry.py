@@ -844,18 +844,17 @@ async def build_confornets_mds_job_signature(job: Job, params: dict[str, Any], s
 async def build_md_convergence_job_signature(job: Job, params: dict[str, Any], session: AsyncSession) -> str:
     del params
     from database import AnalysisRun
-    if job.output_dir:
+    if job.child_output_dir or job.output_dir:
         try:
-            from services.md.results import analysis_report, md_convergence_input_signature, result_record
+            from services.md.results import (
+                analysis_report,
+                completed_rmsd_reports,
+                md_convergence_input_signature,
+                result_record,
+            )
             from starlette.concurrency import run_in_threadpool
             report = await run_in_threadpool(analysis_report, result_record(job))
-            completed_reports = [
-                item for item in (report.get("reports") or [])
-                if isinstance(item, dict)
-                and item.get("status") == "completed"
-                and item.get("method") == "md_backbone_rmsd_v1"
-                and isinstance(item.get("summary"), dict)
-            ]
+            completed_reports = completed_rmsd_reports(report.get("reports") or [])
             if completed_reports:
                 return md_convergence_input_signature(completed_reports)
         except Exception:

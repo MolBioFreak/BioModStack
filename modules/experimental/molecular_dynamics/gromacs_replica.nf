@@ -29,11 +29,13 @@ import json
 import sys
 from pathlib import Path
 config = json.loads(Path(sys.argv[1]).read_text())
-if config['schema'] == 'bms.md.job.v2':
-    manifest = json.loads((Path(sys.argv[2]) / 'preparation_manifest.json').read_text())
-    print(manifest['preparation']['gromacs_gpu_offload'])
+requested = config['execution']['gpu_offload']
+manifest_path = Path(sys.argv[2]) / 'preparation_manifest.json'
+if manifest_path.is_file() and requested == 'full':
+    manifest = json.loads(manifest_path.read_text())
+    print(manifest.get('preparation', {}).get('gromacs_gpu_offload') or 'full_forces')
 else:
-    print(config['execution']['gpu_offload'])
+    print(requested)
 PY
     )"
     python3 -m scripts.bms_md.cli validate \

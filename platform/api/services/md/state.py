@@ -4,6 +4,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import math
 import uuid
 from datetime import datetime
 from pathlib import Path
@@ -186,7 +187,7 @@ async def accept_checkpoint(
         raise MdStateError("MD_SEGMENT_NOT_FOUND", "checkpoint segment was not found")
     if segment.compatibility_key != compatibility_key:
         raise MdStateError("MD_CHECKPOINT_INCOMPATIBLE", "checkpoint compatibility key differs")
-    if len(sha256) != 64 or bytes_ <= 0 or step < 0 or time_ps < 0:
+    if len(sha256) != 64 or bytes_ <= 0 or step < 0 or isinstance(time_ps, bool) or not math.isfinite(float(time_ps)):
         raise MdStateError("MD_CHECKPOINT_INVALID", "checkpoint metadata is invalid")
     checkpoint = MdCheckpoint(
         id=str(uuid.uuid4()), segment_id=segment_id, logical_role=logical_role,

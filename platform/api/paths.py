@@ -57,8 +57,14 @@ def get_data_root() -> Path:
 
 
 def get_md_preparation_runtime_lock() -> Path:
-    """Installation-owned preparation identity; never a scientific setting."""
-    return get_data_root() / "md-preparation/env-v1-explicit.txt"
+    """Checked-in preparation lockfile; never a scientific setting."""
+    override = str(os.getenv("BMS_MD_PREPARATION_RUNTIME_LOCK") or "").strip()
+    if override:
+        return Path(override).expanduser()
+    repo_lock = Path(__file__).resolve().parents[2] / "containers" / "md-preparation" / "env-v2-explicit.txt"
+    if repo_lock.is_file():
+        return repo_lock
+    return get_data_root() / "md-preparation/env-v2-explicit.txt"
 
 
 def resolve_runtime_data_path(path: str | Path) -> Path:

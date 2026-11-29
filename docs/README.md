@@ -12,6 +12,7 @@ under `docs/plans/` and should not be mistaken for the product truth.
 - [Nonproduction Installation](Nonproduction_Installation.md)
 - [Desktop Runtime and Shell Architecture](Desktop_Runtime_and_Shell_Architecture.md)
 - [Structure Design and Refinement](Structure_Design_and_Refinement.md)
+- [Molecular Dynamics Suite](Molecular_Dynamics_Suite.md)
 - [Lab Automation, Mol Bio, and Sequencing](Lab_Automation_MolBio_and_Sequencing.md)
 - [Results and Analysis](Results_and_Analysis.md)
 - [Model Configuration, Operator Control, and Agent Parity](Model_Configuration_Operator_Control_and_Agent_Parity.md)

@@ -1,12 +1,10 @@
 from __future__ import annotations
 
 import errno
-import hashlib
 import json
 import os
 import re
 import shutil
-import stat
 import subprocess
 import sys
 import tempfile
@@ -14,6 +12,8 @@ from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
+
+from scripts.bms_md._io import canonical_digest, fsync_directory, sha256_file
 
 MAX_SOURCE_BYTES = 100 * 1024 * 1024
 REQUIRED_OUTPUTS = (
@@ -25,6 +25,12 @@ REQUIRED_OUTPUTS = (
     "system.top",
     "posre.itp",
 )
+OPTIONAL_OUTPUTS = ("system.g96",)
+ENERGY_PARITY_TOLERANCE_KJ = {
+    "angle": 0.5,
+    "dihedral": 0.5,
+    "cmap": 0.5,
+}
 
 
 class PreparationError(RuntimeError):
@@ -40,28 +46,31 @@ class PreparationProfile:
 
 
 _PROFILES = {
-    "amber_ff19sb_opc_protein_v1": PreparationProfile(
-        "amber_ff19sb_opc_protein_v1", ("leaprc.protein.ff19SB", "leaprc.water.opc")),
-    "amber_ff19sb_opc_lifecycle_v1": PreparationProfile(
-        "amber_ff19sb_opc_lifecycle_v1", ("leaprc.protein.ff19SB", "leaprc.water.opc")),
     "amber_ff19sb_ol15_opc_protein_dna_v1": PreparationProfile(
         "amber_ff19sb_ol15_opc_protein_dna_v1",
-        ("leaprc.protein.ff19SB", "leaprc.DNA.OL15", "leaprc.water.opc")),
-    "amber_ff19sb_bsc1_opc_protein_dna_v1": PreparationProfile(
-        "amber_ff19sb_bsc1_opc_protein_dna_v1",
-        ("leaprc.protein.ff19SB", "leaprc.DNA.bsc1", "leaprc.water.opc")),
-    "amber_ff19sb_ol21_opc_protein_dna_v1": PreparationProfile(
-        "amber_ff19sb_ol21_opc_protein_dna_v1",
-        ("leaprc.protein.ff19SB", "leaprc.DNA.OL21", "leaprc.water.opc")),
+        ("leaprc.protein.ff19SB", "leaprc.DNA.OL15", "leaprc.water.opc"),
+    ),
 }
+
+# Native GROMACS 2026.2 owns protein-only AMBER19SB+OPC (zero ParmEd CMAP conversion)
+# as well as the legacy AMBER99SB-ILDN+TIP3P smoke profile.
+NATIVE_GROMACS_PROFILES = frozenset(
+    {
+        "amber_ff19sb_opc_protein_v1",
+        "gmx_amber99sb_ildn_tip3p_smoke_v1",
+    }
+)
 
 
 def profile_preparation_owner(profile_id: str | None) -> str:
-    return "gromacs" if profile_id == "gmx_amber99sb_ildn_tip3p_smoke_v1" else "amber"
+    pid = str(profile_id or "").strip()
+    if not pid or pid in NATIVE_GROMACS_PROFILES:
+        return "gromacs"
+    return "amber"
 
 
 def preparation_owner(config: dict[str, Any]) -> str | None:
-    """Recipe owner, independent of ordered-stage contract version."""
+    """Recipe owner, independent of job schema version."""
     if not config.get("input", {}).get("structure"):
         return None
     if config.get("schema") == "bms.md.job.v1":
@@ -73,41 +82,14 @@ def preparation_profile(profile_id: str) -> PreparationProfile:
     try:
         return _PROFILES[str(profile_id).strip()]
     except KeyError as exc:
-        raise ValueError(f"unsupported preparation profile: {profile_id}") from exc
-
-
-def _canonical_digest(payload: dict[str, Any]) -> str:
-    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
-    return hashlib.sha256(encoded).hexdigest()
-
-
-def _sha256(path: Path, *, maximum: int | None = None) -> str:
-    digest = hashlib.sha256(); consumed = 0
-    with path.open("rb") as handle:
-        metadata = os.fstat(handle.fileno())
-        if not stat.S_ISREG(metadata.st_mode) or path.is_symlink():
-            raise PreparationError("preparation input must be a non-symlink regular file")
-        if maximum is not None and metadata.st_size > maximum:
-            raise PreparationError("preparation input exceeds its bounded size")
-        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-            consumed += len(chunk)
-            if maximum is not None and consumed > maximum:
-                raise PreparationError("preparation input exceeds its bounded size")
-            digest.update(chunk)
-    return digest.hexdigest()
+        raise ValueError(f"unsupported Amber preparation profile: {profile_id}") from exc
 
 
 def _artifact(root: Path, relative: str) -> dict[str, Any]:
     path = root / relative
     if not path.is_file() or path.is_symlink():
         raise PreparationError(f"required preparation artifact is absent: {relative}")
-    return {"path": relative, "bytes": path.stat().st_size, "sha256": _sha256(path)}
-
-
-def _fsync_directory(path: Path) -> None:
-    descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
-    try: os.fsync(descriptor)
-    finally: os.close(descriptor)
+    return {"path": relative, "bytes": path.stat().st_size, "sha256": sha256_file(path)}
 
 
 def validate_amber_solvent(*, box_type: str, padding_nm: float, salt_molar: float, neutralize: bool) -> None:
@@ -122,31 +104,50 @@ def validate_amber_solvent(*, box_type: str, padding_nm: float, salt_molar: floa
 
 
 def build_preparation_bundle(
-    *, source_structure: Path, destination: Path, profile_id: str, profile_sha256: str,
-    runtime_lock: Path, padding_nm: float = 1.0, salt_molar: float = 0.15,
-    neutralize: bool = True, box_type: str = "octahedron", python_executable: str = sys.executable,
-    worker_command: Sequence[str] | None = None, runtime_image: Path | None = None,
+    *,
+    source_structure: Path,
+    destination: Path,
+    profile_id: str,
+    profile_sha256: str,
+    runtime_lock: Path,
+    padding_nm: float = 1.0,
+    salt_molar: float = 0.15,
+    neutralize: bool = True,
+    box_type: str = "octahedron",
+    python_executable: str = sys.executable,
+    worker_command: Sequence[str] | None = None,
+    runtime_image: Path | None = None,
     runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
 ) -> dict[str, Any]:
     profile = preparation_profile(profile_id)
-    source_structure = Path(source_structure); destination = Path(destination); runtime_lock = Path(runtime_lock)
+    source_structure = Path(source_structure)
+    destination = Path(destination)
+    runtime_lock = Path(runtime_lock)
     runtime_image = Path(runtime_image) if runtime_image is not None else None
     if len(profile_sha256) != 64 or any(char not in "0123456789abcdef" for char in profile_sha256):
         raise ValueError("profile_sha256 must be a lowercase SHA-256")
-    validate_amber_solvent(box_type=box_type, padding_nm=padding_nm, salt_molar=salt_molar, neutralize=neutralize)
+    validate_amber_solvent(
+        box_type=box_type, padding_nm=padding_nm, salt_molar=salt_molar, neutralize=neutralize
+    )
     if destination.exists():
         raise PreparationError("preparation bundle destination already exists")
-    source_digest = _sha256(source_structure, maximum=MAX_SOURCE_BYTES)
-    runtime_digest = _sha256(runtime_lock, maximum=10 * 1024 * 1024)
-    runtime_image_digest = _sha256(runtime_image) if runtime_image is not None else None
+    try:
+        source_digest = sha256_file(source_structure, maximum=MAX_SOURCE_BYTES)
+        runtime_digest = sha256_file(runtime_lock, maximum=10 * 1024 * 1024)
+        runtime_image_digest = sha256_file(runtime_image) if runtime_image is not None else None
+    except ValueError as exc:
+        raise PreparationError(str(exc)) from exc
     destination.parent.mkdir(parents=True, exist_ok=True)
     temporary = Path(tempfile.mkdtemp(prefix=f".{destination.name}.", dir=destination.parent))
     published = False
     try:
         shutil.copyfile(source_structure, temporary / "source.pdb")
         request = {
-            "schema": "bms.md.preparation-request.v1", "profile": asdict(profile),
-            "padding_nm": float(padding_nm), "salt_molar": float(salt_molar), "neutralize": bool(neutralize),
+            "schema": "bms.md.preparation-request.v1",
+            "profile": asdict(profile),
+            "padding_nm": float(padding_nm),
+            "salt_molar": float(salt_molar),
+            "neutralize": bool(neutralize),
         }
         request_path = temporary / "request.json"
         request_path.write_text(json.dumps(request, sort_keys=True) + "\n", encoding="utf-8")
@@ -154,9 +155,19 @@ def build_preparation_bundle(
             prefix = list(worker_command) if worker_command is not None else [python_executable]
             if not prefix or not all(isinstance(item, str) and item for item in prefix):
                 raise ValueError("worker_command must contain non-empty command arguments")
-            completed = runner([*prefix, str(Path(__file__).with_name("amber_prepare_worker.py")),
-                                "--request", "request.json"], cwd=temporary, check=False,
-                               capture_output=True, text=True, timeout=900)
+            completed = runner(
+                [
+                    *prefix,
+                    str(Path(__file__).with_name("amber_prepare_worker.py")),
+                    "--request",
+                    "request.json",
+                ],
+                cwd=temporary,
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=900,
+            )
         except (OSError, subprocess.SubprocessError) as exc:
             raise PreparationError("chemistry preparation runtime failed") from exc
         if completed.returncode != 0:
@@ -169,10 +180,12 @@ def build_preparation_bundle(
             raise PreparationError("preparation worker produced no report")
         report = json.loads(report_path.read_text(encoding="utf-8"))
         restraint_outputs = tuple(
-            path.name for path in sorted(temporary.glob("posre_*.itp"))
+            path.name
+            for path in sorted(temporary.glob("posre_*.itp"))
             if re.fullmatch(r"posre_[1-9][0-9]*\.itp", path.name)
         )
-        output_names = (*REQUIRED_OUTPUTS, *restraint_outputs)
+        optional_present = tuple(name for name in OPTIONAL_OUTPUTS if (temporary / name).is_file())
+        output_names = (*REQUIRED_OUTPUTS, *optional_present, *restraint_outputs)
         for relative in output_names:
             path = temporary / relative
             if not path.is_file() or path.is_symlink():
@@ -186,14 +199,17 @@ def build_preparation_bundle(
             "preparation": report,
             "files": [_artifact(temporary, name) for name in output_names],
         }
-        manifest["bundle_sha256"] = _canonical_digest(manifest)
+        manifest["bundle_sha256"] = canonical_digest(manifest)
         (temporary / "preparation_manifest.json").write_text(
-            json.dumps(manifest, sort_keys=True, separators=(",", ":")) + "\n"
+            json.dumps(manifest, sort_keys=True, separators=(",", ":")) + "\n", encoding="utf-8"
         )
         os.chmod(temporary / "preparation_manifest.json", 0o444)
-        request_path.unlink(); report_path.unlink()
-        _fsync_directory(temporary); os.replace(temporary, destination); published = True
-        _fsync_directory(destination.parent)
+        request_path.unlink()
+        report_path.unlink()
+        fsync_directory(temporary)
+        os.replace(temporary, destination)
+        published = True
+        fsync_directory(destination.parent)
         return manifest
     except Exception:
         if not published:
@@ -201,14 +217,129 @@ def build_preparation_bundle(
         raise
 
 
-def retain_prepared_file(source: Path, destination: Path) -> None:
-    """Retain a verified preparation leaf, never an engine output.
+def verify_gromacs_energy_parity(
+    bundle_dir: Path,
+    manifest: dict[str, Any],
+    *,
+    gmx_executable: str = "gmx",
+    runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+) -> dict[str, Any]:
+    """Validate dynamics grompp + single-point GROMACS rerun energy parity against Amber sander."""
+    amber_sp = (manifest.get("preparation") or {}).get("amber_single_point_kj_mol")
+    if not isinstance(amber_sp, dict):
+        return {"status": "skipped", "reason": "no_amber_reference_energy"}
 
-    The bundle writer completion-publishes read-only regular files; GROMACS
-    grompp only reads these inputs. Legacy writable bundles and
-    cross-filesystem placements keep independent bytes. Replace the local name
-    atomically so a preparation retry cannot truncate another replica's input.
-    """
+    bundle_dir = Path(bundle_dir)
+    gro_coords = bundle_dir / "system.gro"
+    sp_coords = bundle_dir / "system.g96" if (bundle_dir / "system.g96").is_file() else gro_coords
+    top = bundle_dir / "system.top"
+    with tempfile.TemporaryDirectory(prefix="bms-gmx-parity-") as tmp:
+        work = Path(tmp)
+        # Copy topology and restraint includes so grompp resolves relative #include "posre*.itp"
+        shutil.copy2(top, work / "system.top")
+        shutil.copy2(gro_coords, work / gro_coords.name)
+        if sp_coords != gro_coords:
+            shutil.copy2(sp_coords, work / sp_coords.name)
+        for itp in bundle_dir.glob("posre*.itp"):
+            shutil.copy2(itp, work / itp.name)
+
+        # 1. Verify dynamics grompp with h-bonds + POSRES (-maxwarn 0) against system.gro
+        dyn_mdp = work / "dyn_check.mdp"
+        dyn_mdp.write_text(
+            "integrator = md\ndt = 0.002\nnsteps = 10\ndefine = -DPOSRES\n"
+            "cutoff-scheme = Verlet\ncoulombtype = PME\nrcoulomb = 1.0\n"
+            "vdwtype = Cut-off\nrvdw = 1.0\nDispCorr = EnerPres\n"
+            "tcoupl = V-rescale\ntc-grps = System\ntau_t = 1.0\nref_t = 300.0\n"
+            "constraints = h-bonds\nconstraint_algorithm = lincs\n"
+            "pbc = xyz\nrefcoord_scaling = com\n",
+            encoding="utf-8",
+        )
+        dyn = runner(
+            [
+                gmx_executable, "grompp", "-f", str(dyn_mdp), "-c", str(work / gro_coords.name),
+                "-r", str(work / gro_coords.name), "-p", str(work / "system.top"),
+                "-o", str(work / "dyn_check.tpr"), "-maxwarn", "0",
+            ],
+            cwd=work, check=False, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120,
+        )
+        if dyn.returncode != 0:
+            raise PreparationError(
+                "GROMACS dynamics grompp check failed: " + ((dyn.stderr or dyn.stdout or "").strip()[-1000:])
+            )
+
+        # 2. Single-point rerun with constraints = none matching sander (full precision .g96 when present)
+        sp_mdp = work / "sp.mdp"
+        sp_mdp.write_text(
+            "integrator = md\nnsteps = 0\ncutoff-scheme = Verlet\ncoulombtype = PME\n"
+            "rcoulomb = 1.0\nvdwtype = Cut-off\nrvdw = 1.0\nDispCorr = EnerPres\n"
+            "constraints = none\npbc = xyz\n",
+            encoding="utf-8",
+        )
+        gpp = runner(
+            [
+                gmx_executable, "grompp", "-f", str(sp_mdp), "-c", str(work / sp_coords.name),
+                "-p", str(work / "system.top"), "-o", str(work / "sp.tpr"), "-maxwarn", "2",
+            ],
+            cwd=work, check=False, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120,
+        )
+        if gpp.returncode != 0:
+            raise PreparationError(
+                "GROMACS single-point grompp failed: " + ((gpp.stderr or gpp.stdout or "").strip()[-1000:])
+            )
+        rerun = runner(
+            [
+                gmx_executable, "mdrun", "-s", str(work / "sp.tpr"), "-rerun", str(work / sp_coords.name),
+                "-e", str(work / "sp.edr"), "-g", str(work / "sp.log"), "-ntmpi", "1", "-ntomp", "2",
+            ],
+            cwd=work, check=False, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=180,
+        )
+        if rerun.returncode != 0:
+            raise PreparationError(
+                "GROMACS single-point rerun failed: " + ((rerun.stderr or rerun.stdout or "").strip()[-1000:])
+            )
+        energy = runner(
+            [gmx_executable, "energy", "-f", str(work / "sp.edr")],
+            input="Bond\nAngle\nProper-Dih.\nPer.-Imp.-Dih.\nCMAP-Dih.\nPotential\n0\n",
+            cwd=work, check=False, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60,
+        )
+        parsed: dict[str, float] = {}
+        for line in (energy.stdout or "").splitlines():
+            for gmx_label, key in (
+                ("Bond", "bond"),
+                ("Angle", "angle"),
+                ("Proper Dih.", "proper_dih"),
+                ("Per. Imp. Dih.", "imp_dih"),
+                ("CMAP Dih.", "cmap"),
+                ("Potential", "potential"),
+            ):
+                if line.startswith(gmx_label):
+                    tail = line[len(gmx_label) :].split()
+                    if tail:
+                        try:
+                            parsed[key] = float(tail[0])
+                        except ValueError:
+                            pass
+        if "proper_dih" in parsed or "imp_dih" in parsed:
+            parsed["dihedral"] = parsed.get("proper_dih", 0.0) + parsed.get("imp_dih", 0.0)
+
+        # Higher tolerance only if fallback .gro (3-decimal truncation) was used instead of .g96 (9-decimal)
+        coord_scale = 1.0 if sp_coords.suffix == ".g96" else 100.0
+        deltas: dict[str, float] = {}
+        for key, tol in ENERGY_PARITY_TOLERANCE_KJ.items():
+            if key in amber_sp and key in parsed:
+                delta = abs(parsed[key] - float(amber_sp[key]))
+                deltas[key] = round(delta, 4)
+                if delta > tol * coord_scale:
+                    raise PreparationError(
+                        f"Amber-to-GROMACS energy parity mismatch on {key}: "
+                        f"amber={amber_sp[key]:.3f} kJ/mol, gmx={parsed[key]:.3f} kJ/mol "
+                        f"(|delta|={delta:.3f} > {tol * coord_scale:.3f} kJ/mol)"
+                    )
+        return {"status": "passed", "coordinates": sp_coords.name, "gmx_kj_mol": parsed, "deltas_kj_mol": deltas}
+
+
+def retain_prepared_file(source: Path, destination: Path) -> None:
+    """Retain a verified preparation leaf, never an engine output."""
     source = Path(source)
     destination.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".prepared-", dir=destination.parent) as directory:
@@ -246,7 +377,7 @@ def verify_preparation_bundle(
     claimed = manifest.get("bundle_sha256")
     unsigned = dict(manifest)
     unsigned.pop("bundle_sha256", None)
-    if not isinstance(claimed, str) or claimed != _canonical_digest(unsigned):
+    if not isinstance(claimed, str) or claimed != canonical_digest(unsigned):
         raise PreparationError("preparation bundle digest mismatch")
     profile = manifest.get("profile")
     if not isinstance(profile, dict):
@@ -257,13 +388,13 @@ def verify_preparation_bundle(
         raise PreparationError("preparation profile digest mismatch")
     files = manifest.get("files")
     file_names = {record.get("path") for record in files if isinstance(record, dict)} if isinstance(files, list) else set()
+    allowed_fixed = set(REQUIRED_OUTPUTS) | set(OPTIONAL_OUTPUTS)
     if (
         not isinstance(files, list)
         or not set(REQUIRED_OUTPUTS).issubset(file_names)
         or any(
-            name not in REQUIRED_OUTPUTS and not (
-                isinstance(name, str) and re.fullmatch(r"posre_[1-9][0-9]*\.itp", name)
-            )
+            name not in allowed_fixed
+            and not (isinstance(name, str) and re.fullmatch(r"posre_[1-9][0-9]*\.itp", name))
             for name in file_names
         )
     ):
@@ -275,6 +406,6 @@ def verify_preparation_bundle(
         path = root / name
         if not path.is_file() or path.is_symlink():
             raise PreparationError(f"preparation bundle artifact is unavailable: {name}")
-        if path.stat().st_size != record.get("bytes") or _sha256(path) != record.get("sha256"):
+        if path.stat().st_size != record.get("bytes") or sha256_file(path) != record.get("sha256"):
             raise PreparationError(f"preparation bundle artifact digest mismatch: {name}")
     return manifest

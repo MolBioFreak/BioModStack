@@ -507,6 +507,12 @@ export class MolstarDirectAdapter {
         const generation = this.sceneGeneration;
         const plugin = this.requirePlugin();
         try {
+            // Clear any previously loaded static structure or replica trajectory
+            // so switching replicas never stacks multiple models on top of each other.
+            await plugin.clear();
+            this.documentStructures = new WeakMap<Structure, string>();
+            this.molecularDynamics = undefined;
+            this.assertSceneCurrent(generation);
             const topologyData = await plugin.builders.data.download({
                 url: Asset.Url(this.resolveViewerArtifactUrl(replica.topologyArtifactId)),
                 isBinary: false,

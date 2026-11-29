@@ -669,6 +669,8 @@ async def capture_colab_host_key(
     )
 
     clean_endpoint = _validate_endpoint(endpoint)
+    if ws_connector is None:
+        await colab_control_master.close_master(clean_endpoint)
     try:
         creds = await ensure_fresh_proxy_credentials(clean_endpoint)
     except ColabInventoryError as exc:

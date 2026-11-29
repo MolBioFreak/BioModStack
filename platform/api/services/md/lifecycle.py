@@ -116,7 +116,7 @@ async def reconcile_md_analysis_parent(parent_job_id: str, session: AsyncSession
         "child_output_dirs": [str(child.child_output_dir or child.output_dir) for child in completed],
     }
     from paths import get_container_dir
-    image = (parent.params or {}).get("md_gromacs_container") or str(get_container_dir() / "gromacs-md-2025.3.sif")
+    image = (parent.params or {}).get("md_gromacs_container") or str(get_container_dir() / "gromacs-md-2026.2.sif")
     collection = await _joined_thread(_collect, parent_root, aggregate_path, status_payload, image)
     await session.refresh(parent)
     if parent.status == "cancelled" or parent.awaiting_input or parent.paused:

@@ -1463,19 +1463,14 @@ async def _compute_job_md_convergence_diagnostics(
     from services.md.results import (
         _compute_replica_convergence_diagnostics,
         analysis_report,
+        completed_rmsd_reports,
         resolve_md_analysis_dir,
         result_record,
     )
     from services.stats_toolkit_client import STATS_TOOLKIT_UNAVAILABLE_REASON, StatsToolkitUnavailableError
     record = result_record(job)
     report = await run_in_threadpool(analysis_report, record)
-    completed_reports = [
-        item for item in (report.get("reports") or [])
-        if isinstance(item, dict)
-        and item.get("status") == "completed"
-        and item.get("method") == "md_backbone_rmsd_v1"
-        and isinstance(item.get("summary"), dict)
-    ]
+    completed_reports = completed_rmsd_reports(report.get("reports") or [])
     conv = await run_in_threadpool(
         lambda: _compute_replica_convergence_diagnostics(
             completed_reports,

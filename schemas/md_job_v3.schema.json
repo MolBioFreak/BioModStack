@@ -114,48 +114,6 @@
           "type": "string",
           "minLength": 1
         },
-        "approved_pack_ids": {
-          "type": "array",
-          "maxItems": 8,
-          "uniqueItems": true,
-          "items": {
-            "type": "string",
-            "minLength": 1,
-            "maxLength": 128,
-            "pattern": "^[a-z0-9][a-z0-9._-]*$"
-          }
-        },
-        "resolved_approved_packs": {
-          "type": "array",
-          "maxItems": 8,
-          "items": {
-            "type": "object",
-            "additionalProperties": false,
-            "required": [
-              "id",
-              "version",
-              "pack_sha256",
-              "snapshot"
-            ],
-            "properties": {
-              "id": {
-                "type": "string",
-                "minLength": 1
-              },
-              "version": {
-                "type": "string",
-                "minLength": 1
-              },
-              "pack_sha256": {
-                "type": "string",
-                "pattern": "^[0-9a-f]{64}$"
-              },
-              "snapshot": {
-                "type": "object"
-              }
-            }
-          }
-        },
         "assurance": {
           "type": "string",
           "minLength": 1
@@ -590,9 +548,14 @@
         "pattern": "^[A-Za-z0-9_-]+$"
       },
       "additionalProperties": {
-        "type": [
-          "string",
-          "number"
+        "oneOf": [
+          {
+            "type": "string",
+            "minLength": 1
+          },
+          {
+            "type": "number"
+          }
         ]
       }
     },
