@@ -573,7 +573,7 @@ class GroupingPlan:
         # the full adapter-native input closure through candidate_authority_sha256.
         logical = dict(self.payload)
         logical.pop("candidate_authority_sha256")
-        return f"frustrampnn:{digest(logical)}:{ordinal}"
+        return f"component:{digest(logical)}:{ordinal}"
 
     def require_groups(self, observed: Sequence[Sequence[str]]) -> None:
         expected = [[member.candidate_id for member in group] for group in self.groups]
@@ -581,7 +581,7 @@ class GroupingPlan:
             raise ValueError("component grouping/order does not match required exact join")
 
 
-def plan_frustrampnn(records: Sequence[Mapping[str, Any]], settings: Mapping[str, Any]) -> GroupingPlan:
+def plan_component_groups(records: Sequence[Mapping[str, Any]], settings: Mapping[str, Any]) -> GroupingPlan:
     ordered = ordered_candidates(records, lambda record: record)
     if not ordered:
         raise ValueError("terminal structure dataset is empty")
@@ -590,7 +590,7 @@ def plan_frustrampnn(records: Sequence[Mapping[str, Any]], settings: Mapping[str
         if any(record.get(key) != first.get(key) for key in ("parent_job_id", "parent_workflow_id")):
             raise ValueError("candidates mix parent authority")
         if record.get("requiredness") != "required":
-            raise ValueError("FrustraMPNN grouping requires explicit required candidates")
+            raise ValueError("Component grouping requires explicit required candidates")
         if "requested_settings" in record and record["requested_settings"] != settings:
             raise ValueError("candidates mix requested settings authority")
     if not first.get("parent_job_id") or not first.get("parent_workflow_id"):

@@ -17,8 +17,7 @@ from paths import get_db_path
 # These tables have no CREATE authority in the registered migration history.
 # Additive migrations may extend them; their idempotent column checks are retained.
 BASE_TABLES = (
-    "analysis_runs", "designs", "frustrampnn_comparison_rows",
-    "frustrampnn_comparisons", "frustrampnn_guidance_plans", "input_files",
+    "analysis_runs", "designs", "input_files",
     "jobs", "user_sequences", "user_templates",
 )
 

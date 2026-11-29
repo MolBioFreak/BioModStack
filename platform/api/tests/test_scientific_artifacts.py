@@ -619,10 +619,6 @@ def test_landscape_retirement_migration_requires_empty_tables_and_blocks_repopul
 
 
 
-def test_statistics_source_sha_excludes_self_digest() -> None:
-    payload = {"value": 3, "statistics_sha256": ""}
-    payload["statistics_sha256"] = migration.statistics_source_sha(payload, None)
-    assert migration.statistics_source_sha(payload, payload["statistics_sha256"]) == payload["statistics_sha256"]
 
 
 def test_cm_landscape_backfill_publishes_complete_rows(tmp_path):
@@ -696,47 +692,6 @@ def test_cm_landscape_backfill_publishes_complete_rows(tmp_path):
     }]
 
 
-def test_frustrampnn_comparison_backfill_replaces_inline_payload(tmp_path):
-    source = sqlite3.connect(":memory:")
-    target = sqlite3.connect(":memory:")
-    ddl = """
-        CREATE TABLE frustrampnn_comparisons (
-            comparison_id TEXT PRIMARY KEY,
-            comparison_sha256 TEXT NOT NULL,
-            payload_json TEXT NOT NULL
-        );
-    """
-    source.executescript(ddl)
-    target.executescript(ddl)
-    migration.ensure_receipt_tables(target)
-    payload = {
-        "schema_name": "frustrampnn_comparison",
-        "schema_version": 1,
-        "comparison_id": "comparison-1",
-        "rows": [{"residue": index} for index in range(3)],
-    }
-    digest = migration.canonical_sha256(payload)
-    source.execute(
-        "INSERT INTO frustrampnn_comparisons VALUES (?, ?, ?)",
-        ("comparison-1", digest, json.dumps(payload)),
-    )
-    target.execute(
-        "INSERT INTO frustrampnn_comparisons VALUES (?, ?, ?)",
-        ("comparison-1", digest, json.dumps(payload)),
-    )
-    source.commit()
-    target.commit()
-
-    assert migration.backfill_frustrampnn_comparisons(
-        source, target, tmp_path
-    ) == 1
-    raw_reference = json.loads(
-        target.execute(
-            "SELECT payload_json FROM frustrampnn_comparisons"
-        ).fetchone()[0]
-    )
-    assert raw_reference["schema"] == "bms.scientific-artifact-reference.v1"
-    assert resolve_json_value(raw_reference, root=tmp_path) == payload
 
 
 def test_envelope_reconstructs_empty_lists():

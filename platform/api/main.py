@@ -28,11 +28,10 @@ from molbio_ngs_database import (
 from build_identity import current_build_identity
 from readiness import collect_runtime_readiness, http_readiness
 from dev_issue_screenshot_upload_limit import DevIssueScreenshotUploadLimitMiddleware
-from frustrampnn_upload_limit import FrustraMPNNUploadLimitMiddleware
 from routers import atomworks_studio, molecular_construction, molecular_geometry
 from routers import binder_blind_pose, binder_continuation
 from routers import ligandmpnn_interface_context, sequence_native, protonpottsmpnn, protonpottsmpnn_prediction
-from routers import analyses, analytics, boltz_api_jobs, boltzgen, conformational_mapping, designs, dev_issues, execution_targets, external_imports, files, frameworks, frustrampnn, frustratometer, gpu, inputs, jobs, md_results, mobile_apk_updates, mobile_ui_updates, models, molecular_dynamics, molbio_end_operations, molbio_ngs_experiments, molbio_ops, molbio_restriction, msa, ngs_alignment_sessions, ngs_molbio_n5, nucleotide_sequences, ont_devices, ont_runs, ont_signal_workbench, plr_results, projects, queue, rcsb, ribocentre, rna_structure, sequence_qc, smiles_converter, system, telemetry, templates, user_sequences, user_templates, viewer_resources
+from routers import analyses, analytics, boltz_api_jobs, boltzgen, conformational_mapping, designs, dev_issues, execution_targets, external_imports, files, frameworks, frustratometer, gpu, inputs, jobs, md_results, mobile_apk_updates, mobile_ui_updates, models, molecular_dynamics, molbio_end_operations, molbio_ngs_experiments, molbio_ops, molbio_restriction, msa, ngs_alignment_sessions, ngs_molbio_n5, nucleotide_sequences, ont_devices, ont_runs, ont_signal_workbench, plr_results, projects, queue, rcsb, ribocentre, rna_structure, sequence_qc, smiles_converter, system, telemetry, templates, user_sequences, user_templates, viewer_resources
 from runtime_policy import (
     WorkflowAdmissionBlocked,
     workflow_launch_block_detail,
@@ -95,7 +94,7 @@ async def lifespan(app: FastAPI):
         set_molbio_ngs_startup_error(None)
 
     # Background scheduling, MD reconciliation, remote telemetry/inventory, analysis,
-    # external imports, Boltz API, FrustraMPNN statistics, and launch-context
+    # external imports, Boltz API, and launch-context
     # recovery/publication run in biomodstack-worker (R31/R35).
     if not workflow_launches_allowed():
         _ont_raw_signal_worker = None
@@ -213,7 +212,6 @@ if _NGS_ONT_ENABLED:
         ngs_alignment_sessions.ont_ngs_route_error_handler,
     )
 
-app.add_middleware(FrustraMPNNUploadLimitMiddleware)
 app.add_middleware(DevIssueScreenshotUploadLimitMiddleware)
 
 
@@ -321,7 +319,6 @@ if _PROTEIN_COMPUTE_ENABLED:
     app.include_router(frameworks.router)  # /api/frameworks/* - SAbDab integration
     app.include_router(boltzgen.router)
     app.include_router(msa.router)
-    app.include_router(frustrampnn.router)  # /api/frustrampnn/* - Energetic frustration analysis
     app.include_router(frustratometer.router)
 else:
     # Keep retained protein result readers mounted while blocking protein compute launches.
@@ -329,7 +326,6 @@ else:
     app.include_router(_read_only_router(binder_continuation.router), prefix="/api/binder-continuation", tags=["binder-continuation"])
     app.include_router(_read_only_router(ligandmpnn_interface_context.router))
     app.include_router(_read_only_router(conformational_mapping.router))
-    app.include_router(_read_only_router(frustrampnn.router))
     app.include_router(_read_only_router(frustratometer.router))
 app.include_router(
     execution_targets.router,

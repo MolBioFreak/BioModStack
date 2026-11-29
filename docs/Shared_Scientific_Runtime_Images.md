@@ -55,7 +55,7 @@ Publish a complete lane selection with:
 python scripts/publish_runtime_images.py --store-root PATH --lane development --manifest FILE
 ```
 
-The JSON maps supported keys (`BMS_NGS_RUNTIME_SIF`, `BMS_CM_CONFORNETS_CONTAINER_PATH`, `BMS_PROTENIX_CONTAINER_PATH`, `BMS_FRUSTRAMPNN_SIF`, `BMS_FOLD_CP_CONTAINER_PATH`, and any semantic selector of the form `BMS_RUNTIME_IMAGE_<NAME>_SIF`, e.g. `BMS_RUNTIME_IMAGE_BOLTZ2_SIF` for `boltz2.sif`) to `{ "source": "...", "sha256": "..." }`. A transaction records versioned retained lane releases in `references/state.json` before updating `references/development.env` or `production.env`. Valid legacy projections are retained during migration; unknown legacy references fail closed. Old generations remain protected until explicitly unretained. This is deliberate retention, not automatic indefinite backup copying: each digest still has one object.
+The JSON maps supported keys (`BMS_NGS_RUNTIME_SIF`, `BMS_CM_CONFORNETS_CONTAINER_PATH`, `BMS_PROTENIX_CONTAINER_PATH`, `BMS_FOLD_CP_CONTAINER_PATH`, and any semantic selector of the form `BMS_RUNTIME_IMAGE_<NAME>_SIF`, e.g. `BMS_RUNTIME_IMAGE_BOLTZ2_SIF` for `boltz2.sif`) to `{ "source": "...", "sha256": "..." }`. A transaction records versioned retained lane releases in `references/state.json` before updating `references/development.env` or `production.env`. Valid legacy projections are retained during migration; unknown legacy references fail closed. Old generations remain protected until explicitly unretained. This is deliberate retention, not automatic indefinite backup copying: each digest still has one object.
 
 Managed Development API/adapter units consume the selected store's Development reference projection. Runtime-specific settings explicitly selected by a supported caller are resolved at execution rather than prematurely freezing Nextflow defaults. Publication alone never restarts services, migrates production, removes originals or proves live adoption.
 
@@ -101,14 +101,6 @@ weight tree, not a duplicate asset set. The image-only selection is unchanged.
 This declaration enumerates managed assets for preparation; it adds no launch,
 weight-readiness or scientific-acceptance check. Configured workflow preparation
 continues to resolve the selected request through its existing owners.
-
-### FrustraMPNN canonical reader
-
-`BMS_FRUSTRAMPNN_SIF` is an installation-owned path selector. Set it to the existing shared store's `objects/sha256/c4bd2ad605d49eee37d836f718d3d826d52c8b237a37e6081be2952ac3be72da/runtime.sif`, with `BMS_RUNTIME_IMAGE_STORE` identifying that store (default `${BMS_CONTAINER_DIR}/.image-store`). The selector is snapshotted into the existing runtime identity at process startup; restart through the normal managed release process after changing it. It does not select a new model digest, executable or checkpoint. No public request parameter or digest override is added.
-
-Without this selector, the existing exact `${BMS_CONTAINER_DIR}/frustrampnn.sif` regular-file contract remains. With it, existing component/grouped/CM callers may supply that registered semantic name; the central validator returns the configured canonical path without reading or resolving the alias. Arbitrary alternate paths are rejected. The scientific reader verifies the shared store's immutable-object constraints, compares the verified generation with its no-follow descriptor, and retains that descriptor for executable/checkpoint authentication and inference. Opening a symlink directly remains forbidden.
-
-The registered `run_frustrampnn` workflow stage uses the ordinary shared worker image transport for prewarm and launch. Bundles select the canonical worker object through the existing authenticated envelope's `BMS_FRUSTRAMPNN_SIF` environment entry, alongside `BMS_RUNTIME_IMAGE_STORE`; the existing runtime-image manifest authenticates bytes and compatibility aliases. No Frustra-specific store, cache kind or reference schema exists. Same-digest names, provisioning and repeated attempts reuse one worker object rather than retaining ordinary-cache and per-attempt SIF copies. Public standalone model launch/provisioning availability is unchanged.
 
 The Protenix and canonical Confornets Nextflow labels defer their container selection until task evaluation, respecting `protenix_container_path` / `cm_confornets_container_path` (including their existing environment defaults) before semantic-name fallback.
 

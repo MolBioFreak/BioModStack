@@ -1227,9 +1227,6 @@ def compile_remote_dependencies(
              if row.kind == 'image' and row.relative_path in IMAGE_SELECTORS}
     for name in sorted(names):
         flag, selector = IMAGE_SELECTORS[name]
-        if name == 'frustrampnn.sif' and flag not in params and not os.environ.get(selector):
-            # The default is inventoried/verified below; no override to compile.
-            continue
         try:
             selected = str(image_reference(name, get_container_dir().resolve(), params)[0])
         except (OSError, RuntimeError, ValueError, KeyError) as exc:

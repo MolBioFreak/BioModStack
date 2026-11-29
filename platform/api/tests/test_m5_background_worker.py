@@ -117,7 +117,6 @@ def test_worker_runtime_starts_and_stops_cleanly_within_timeout(tmp_path: Path, 
     monkeypatch.setattr(bms_worker.remote_telemetry, "run", _slow_poll)
     monkeypatch.setattr(bms_worker, "ExternalImportWorker", lambda *a, **k: _DummyWorker("ext"))
     monkeypatch.setattr(bms_worker, "BoltzApiJobWorker", lambda *a, **k: _DummyWorker("boltz"))
-    monkeypatch.setattr(bms_worker, "FrustraMPNNStatisticsWorker", lambda *a, **k: _DummyWorker("frustra"))
     monkeypatch.setattr(bms_worker, "MdReconcilerWorker", lambda *a, **k: _DummyWorker("md"))
     monkeypatch.setattr(bms_worker, "GPUOrchestrator", lambda *a, **k: _DummyWorker("orch"))
     monkeypatch.setattr(bms_worker, "AnalysisWorker", lambda *a, **k: _DummyWorker("analysis"))
@@ -131,7 +130,7 @@ def test_worker_runtime_starts_and_stops_cleanly_within_timeout(tmp_path: Path, 
 
     elapsed = asyncio.run(_run())
     assert elapsed < 2.0
-    for name in ("ext", "boltz", "frustra", "md", "orch", "analysis"):
+    for name in ("ext", "boltz", "md", "orch", "analysis"):
         assert f"start:{name}" in events
         assert f"stop:{name}" in events
 

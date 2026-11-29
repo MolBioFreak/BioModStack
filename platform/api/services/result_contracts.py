@@ -130,8 +130,8 @@ _RESULT_CONTRACT_DEFINITIONS: List[ResultContractDefinition] = [
     ),
     ResultContractDefinition(
         contract_id="frustration_analysis_v1",
-        model_ids=["frustrampnn"],
-        stage_families=["frustrampnn"],
+        model_ids=["pytorch_frustratometer"],
+        stage_families=["pytorch_frustratometer"],
         supported_analyzers=["frustration_landscape"],
         viewer_capabilities=[
             "structure_viewer",
@@ -150,7 +150,7 @@ _RESULT_CONTRACT_DEFINITIONS: List[ResultContractDefinition] = [
             "execution_receipt",
             "result_manifest",
         ],
-        notes="FrustraMPNN residue-frustration mapping and complete substitution-landscape analysis; not sequence design.",
+        notes="PyTorch Frustratometer AWSEM energetic frustration and deep mutational frustration scanning analysis; not sequence design.",
     ),
     ResultContractDefinition(
         contract_id="binder_design_v1",

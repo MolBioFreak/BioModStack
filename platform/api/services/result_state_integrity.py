@@ -431,13 +431,6 @@ async def finalize_successful_job(
     if generation_key == 'boltzgen_generation_publication':
         generation_prior_publication = generation_prior_publication or bool(
             (job.provenance or {}).get('core_protein_candidate_publication'))
-    optional_attachment = (
-        default_ingester
-        and str(job.model_id or '').strip().lower() not in {'frustrampnn', 'pytorch_frustratometer', 'conformational_mapping'}
-        and isinstance(job.stage_outputs, dict)
-        and any(str(stage).strip().lower() in {'frustrampnn', 'canonical_frustrampnn'}
-                for stage in job.stage_outputs)
-    )
     try:
         strict_revision = revision_for_job(job)
         # Interactive gates returned above. A terminal full antibody root must
@@ -456,20 +449,10 @@ async def finalize_successful_job(
             from services.result_ingester import ingest_component_projection
             await ingest_component_projection(job, output_dir, session)
         session.info.setdefault("protein_design_primary_prevalidated", set()).discard(job_id)
-        if optional_attachment:
-            # The public ingester's commit=False contract includes the optional
-            # attachment in the caller's transaction. Run its same primary owner
-            # first, so no optional failure can decide primary publication.
-            from services.result_ingester import publish_primary_results
-
-            ingested_count = await publish_primary_results(
-                job_id, job, output_dir, session, epitope_residues, antibody_closeout,
-            )
-        else:
-            ingested_count = await ingest_fn(
-                job_id, output_dir, session,
-                epitope_residues=epitope_residues, commit=False,
-            )
+        ingested_count = await ingest_fn(
+            job_id, output_dir, session,
+            epitope_residues=epitope_residues, commit=False,
+        )
         if antibody_closeout is not None:
             expected_count = antibody_closeout['candidate_count']
             direct_count = int(await session.scalar(select(func.count(Design.id)).where(
@@ -633,57 +616,6 @@ async def finalize_successful_job(
         await session.commit()
         await session.refresh(job)
         return FinalizationResult(False, count, "no_candidates" if no_candidates else "ingestion_failed")
-
-    if optional_attachment:
-        from services.result_ingester import ingest_explicit_frustrampnn_results
-        from paths import resolve_runtime_data_path, get_data_root
-
-        root = Path(output_dir)
-        root = resolve_runtime_data_path(root) if root.is_absolute() else get_data_root() / root
-        try:
-            # A savepoint contains partial component writes. Primary rows remain
-            # pending until the terminal failure CAS succeeds in the same commit.
-            async with session.begin_nested():
-                await ingest_explicit_frustrampnn_results(job, root, session, commit=False)
-        except Exception as exc:
-            session.info.setdefault('component_projection_verified', {}).pop(job_id, None)
-            session.info.setdefault('protein_design_primary_prevalidated', set()).discard(job_id)
-            # Manual return has the same primary publication boundary as local
-            # completion. The savepoint already removed the invalid attachment;
-            # retain verified primary rows with the explicit partial failure.
-            await session.refresh(job)
-            message = str(exc) or exc.__class__.__name__
-            count = await _authoritative_result_count(session, job)
-            provenance = _integrity_provenance(job, {
-                'state': 'ingestion_failed', 'partial': True,
-                'design_count': count, 'result_count': count,
-                'result_kind': result_kind, 'error': message,
-                'primary_validated': True, 'failed_stage': 'frustrampnn',
-                'idempotent_prior_results': idempotent_prior_results,
-            })
-            failure = await session.execute(update(Job).where(
-                Job.id == job_id, *remote_authority,
-                Job.status == 'running', Job.queue_status == 'running',
-                Job.awaiting_input.is_(False),
-            ).values(
-                status='failed', queue_status='failed', paused=False,
-                assigned_gpu=None, current_stage='FrustraMPNN Result Ingestion Failed',
-                stage_progress=None, completed_at=datetime.utcnow(),
-                error_message=f'FrustraMPNN result ingestion failed: {message}',
-                provenance=provenance,
-                **({'remote_state': 'returned_ingestion_failed'} if remote_authority else {}),
-            ))
-            if failure.rowcount != 1:
-                await session.rollback()
-                job = await session.get(Job, job_id)
-                state = 'cancelled' if job is not None and job.status == 'cancelled' else 'awaiting_input'
-                return FinalizationResult(False, await _authoritative_result_count(session, job), state)
-            if job.execution_target_id:
-                from services.remote_execution.executor import _release_remote_target_lease
-                await _release_remote_target_lease(session, job)
-            await session.commit()
-            await session.refresh(job)
-            return FinalizationResult(False, count, 'ingestion_failed')
 
     # Ingesters may commit internally.  Publish completion with a conditional DB
     # update: a cancellation or review gate committed after ingestion wins.

@@ -2,7 +2,7 @@
 
 The worker's **Prepare → Workflow components → Structure Prediction** controls
 select provisioning assets, not inference settings. Fresh structure preparation
-selects **Protenix and FrustraMPNN**. ESMFold2, Boltz-2 and Fold-CP can each be
+selects **Protenix and PyTorch Frustratometer**. ESMFold2, Boltz-2 and Fold-CP can each be
 selected or deselected, as can the initial two components. **All components
 (full workflow)** retains the existing whole-pack operation. Binder and De Novo
 whole-pack defaults are unchanged.
@@ -28,7 +28,7 @@ POST the following selection to
 {
   "kind": "workflow_pack",
   "workflow_id": "structure_prediction",
-  "component_ids": ["protenix", "frustrampnn"]
+  "component_ids": ["protenix", "pytorch_frustratometer"]
 }
 ```
 

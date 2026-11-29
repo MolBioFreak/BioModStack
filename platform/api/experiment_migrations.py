@@ -3563,7 +3563,6 @@ def _migrate_classifiable_domain_ownership(connection: sqlite3.Connection) -> No
     cm_adapter_ids = (
         "bms.cm.protenix_v2.adapter.v1",
         "bms.cm.confornets.adapter.v1",
-        "bms.cm.frustrampnn.adapter.v1",
         "bms.cm.comparison.adapter.v1",
     )
     placeholders = ",".join("?" for _ in cm_adapter_ids)

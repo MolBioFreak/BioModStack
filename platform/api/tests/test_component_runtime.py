@@ -11,7 +11,7 @@ import pytest
 
 from component_runtime import (
     GroupingLedger, ResultReference, canonical_bytes, ordered_candidates,
-    partition_ordered, plan_frustrampnn,
+    partition_ordered, plan_component_groups,
 )
 
 
@@ -46,7 +46,7 @@ SETTINGS = dict(batching_enabled=True, structures_per_job=2)
 
 
 def plan():
-    return plan_frustrampnn(records(), SETTINGS)
+    return plan_component_groups(records(), SETTINGS)
 
 
 def reference(value, ordinal=0):
@@ -57,9 +57,9 @@ def reference(value, ordinal=0):
     (False, 25, [["a"], ["c"], ["b"]]), (True, 1, [["a"], ["c"], ["b"]]),
     (True, 3, [["a", "c", "b"]])])
 def test_shared_order_and_grouping_preserve_local_authority(enabled, size, expected):
-    value = plan_frustrampnn(records(), dict(batching_enabled=enabled, structures_per_job=size))
+    value = plan_component_groups(records(), dict(batching_enabled=enabled, structures_per_job=size))
     value.require_groups(expected)
-    assert value == plan_frustrampnn(list(reversed(records())), dict(batching_enabled=enabled, structures_per_job=size))
+    assert value == plan_component_groups(list(reversed(records())), dict(batching_enabled=enabled, structures_per_job=size))
 
 
 @pytest.mark.parametrize("observed", [[["a"], ["c", "b"]], [["a", "c"]],
@@ -75,13 +75,13 @@ def test_grouping_rejects_missing_duplicate_optional_and_mixed_authority():
         changed = records()
         changed[0][field] = value
         with pytest.raises(ValueError):
-            plan_frustrampnn(changed, SETTINGS)
+            plan_component_groups(changed, SETTINGS)
     with pytest.raises(ValueError, match="duplicate ordering"):
-        plan_frustrampnn(records() + records()[:1], SETTINGS)
+        plan_component_groups(records() + records()[:1], SETTINGS)
     changed = records()
     changed[0]["candidate_id"] = "a"
     with pytest.raises(ValueError, match="duplicate candidate"):
-        plan_frustrampnn(changed, SETTINGS)
+        plan_component_groups(changed, SETTINGS)
     with pytest.raises(ValueError, match="ordering authority"):
         ordered_candidates([{"candidate_id": "id"}], lambda r: r)
 
@@ -188,7 +188,7 @@ def test_ledger_restart_exact_replay_result_refs_and_attempt_fence(tmp_path):
     with pytest.raises(ValueError, match="conflicts"):
         GroupingLedger(path, attempt_id="attempt-2", plan=value)
     with pytest.raises(ValueError, match="conflicts"):
-        GroupingLedger(path, attempt_id="attempt-1", plan=plan_frustrampnn(records(), {**SETTINGS, "structures_per_job": 3}))
+        GroupingLedger(path, attempt_id="attempt-1", plan=plan_component_groups(records(), {**SETTINGS, "structures_per_job": 3}))
     assert restarted.join() == (reference(value), reference(value, 1))
 
 
@@ -246,37 +246,6 @@ def test_result_ref_relocates_and_rejects_tampering_and_symlink_escape(tmp_path)
         ref.resolve(host)
 
 
-def test_real_worker_planner_preserves_native_request_bytes_and_local_groups(tmp_path):
-    from test_remote_frustrampnn_self_contained import prepared, remote
-    planner = importlib.import_module("scripts.plan_frustrampnn_groups")
-    directories = [tmp_path / f"input-{index}" for index in (2, 0, 1)]
-    native = [prepared(directory, index) for directory, index in zip(directories, (2, 0, 1))]
-    local_metadata = [dict(candidate_id=r["candidate_id"],
-        producer_candidate_key=r["source_artifact"]["relative_path"], parent_job_id=r["parent_job_id"],
-        parent_workflow_id=r["parent_workflow_id"], requiredness=r["requiredness"]) for r in native]
-    local = plan_frustrampnn(local_metadata, native[0]["requested_settings"])
-    worker = planner.materialize_groups(directories, tmp_path / "groups", attempt_id="worker-attempt")
-    assert worker.groups == local.groups
-    assert worker.settings_sha256 == local.settings_sha256
-    assert [worker.component_id(i) for i in range(len(worker.groups))] == [local.component_id(i) for i in range(len(local.groups))]
-    original = {r["candidate_id"]: canonical_bytes(r) for r in native}
-    observed = []
-    for group_root in sorted((tmp_path / "groups").glob("group_*")):
-        members = sorted(group_root.iterdir())
-        group_ids = []
-        for member in members:
-            payload = (member / remote.FILES[0]).read_bytes()
-            candidate = json.loads(payload)["candidate_id"]
-            assert payload == original[candidate]
-            group_ids.append(candidate)
-        observed.append(group_ids)
-        if len(members) > 1:
-            _, batch = remote.materialize_batch(list(reversed(members)), tmp_path / "authority")
-            assert [r["candidate_id"] for r in batch["records"]] == group_ids
-    local.require_groups(observed)
-    ledger = GroupingLedger(tmp_path / "groups/components.sqlite", attempt_id="worker-attempt", plan=worker)
-    with pytest.raises(RuntimeError, match="incomplete"):
-        ledger.join()  # Expansion is not inference success.
 
 
 @pytest.fixture

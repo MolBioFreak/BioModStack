@@ -10,11 +10,6 @@ from typing import Annotated, Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, WithJsonSchema, field_validator
 from schemas import ExecutionPolicy
 from services.conformational_mapping.contracts import FeaturePolicy, validate_feature_policy
-from services.frustrampnn.settings import (
-    FrustraMPNNRequestedSettings,
-    default_settings as default_frustrampnn_settings,
-    validate_complete_requested_settings,
-)
 
 
 class SubmitRequest(BaseModel):
@@ -43,22 +38,12 @@ class SubmitRequest(BaseModel):
     registered_transfer_id: str | None = None
     confornets: dict[str, Any] | None = None
     state_landscape_comparison: dict[str, Any] | None = None
-    frustrampnn_settings: FrustraMPNNRequestedSettings = Field(
-        default_factory=default_frustrampnn_settings
-    )
 
     @field_validator("feature_policy")
     @classmethod
     def _feature_policy(cls, value: dict[str, Any]) -> dict[str, Any]:
         validate_feature_policy(value)
         return value  # Validation/discovery must not rewrite immutable request bytes.
-
-    @field_validator("frustrampnn_settings", mode="before")
-    @classmethod
-    def _complete_frustrampnn_settings(
-        cls, value: Any,
-    ) -> FrustraMPNNRequestedSettings:
-        return validate_complete_requested_settings(value)
 
 @dataclass(frozen=True)
 class NativeWorkflowDependencyRequest:

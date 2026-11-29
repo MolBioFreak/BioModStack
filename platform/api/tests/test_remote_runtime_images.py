@@ -46,7 +46,7 @@ def test_selected_native_runtime_binds_local_context_only_when_needed(package, m
     monkeypatch.setattr(SourceIdentity, 'from_checkout', lambda *_: SourceIdentity('a'*40, 'b'*40))
     job.provenance = {}
     job.params = dict(sequence='AAAA', protenix_use_msa=False,
-                      msa_provider='colabfold_api', run_frustrampnn=dynamic, gpu_id=0)
+                      msa_provider='colabfold_api', run_frustratometer=dynamic, gpu_id=0)
     invocation = nextflow.compile_job_nextflow_invocation(job, dict(job.params), job.output_dir)
     environment = {'BMS_WORK': str(roots['data'] / 'work')}
     original = list(invocation.command)
@@ -86,7 +86,7 @@ async def test_actual_local_compiler_image_pin_replays_retained_bytes_and_reject
     monkeypatch.setattr(SourceIdentity, 'from_checkout', lambda *_: SourceIdentity('a'*40, 'b'*40))
     job.provenance = {}
     job.params = dict(sequence='AAAA', protenix_use_msa=False,
-                      msa_provider='colabfold_api', run_frustrampnn=False, gpu_id=0)
+                      msa_provider='colabfold_api', run_frustratometer=False, gpu_id=0)
     invocation = nextflow.compile_job_nextflow_invocation(job, dict(job.params), job.output_dir)
     registered, expected = {}, {}
     for dependency in invocation.execution_plan.dependencies:
@@ -296,7 +296,6 @@ def test_generic_selected_release_local_binding_without_conventional_image(tmp_p
 @pytest.mark.parametrize('name,selector', [
     ('protenix.sif', 'BMS_PROTENIX_CONTAINER_PATH'),
     ('confornets-canonical.sif', 'BMS_CM_CONFORNETS_CONTAINER_PATH'),
-    ('frustrampnn.sif', 'BMS_FRUSTRAMPNN_SIF'),
     ('dorado.sif', 'BMS_NGS_RUNTIME_SIF'),
 ])
 def test_local_binding_emits_native_explicit_image_selectors(tmp_path, monkeypatch, name, selector):
@@ -478,7 +477,7 @@ async def test_actual_job_compiler_no_original_prewarm_provision_and_repeated_ex
     monkeypatch.setenv('BMS_PROTENIX_CONTAINER_PATH', str(explicit))
     # Actual persisted Job compiler, not a hand-written selector-bearing argv.
     job.params = dict(sequence='AAAA', protenix_use_msa=False,
-                      msa_provider='colabfold_api', run_frustrampnn=False,
+                      msa_provider='colabfold_api', run_frustratometer=False,
                       literal='$(touch NOT_EXECUTED); with spaces')
     monkeypatch.setattr(SourceIdentity, 'from_checkout', lambda *_: SourceIdentity('a'*40, 'b'*40))
     invocations = []
@@ -763,83 +762,3 @@ async def test_dorado_typed_selector_passes_actual_strict_sif_gate(package, loca
         native.build_preflight(runtime_sif=alias, **kwargs)
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize('controller_alias', [False, True])
-async def test_frustrampnn_shared_canonical_reader(
-        package, local_transport, tmp_path, monkeypatch, controller_alias):
-    from services.frustrampnn import runtime as strict
-    from dataclasses import replace
-    roots, release, job, target, command = package
-    source = roots['containers'] / 'frustrampnn.sif'
-    # Same bytes under two model names: transport identity, not inference evidence.
-    data = (roots['containers'] / 'protenix.sif').read_bytes()
-    source.write_bytes(data)
-    if controller_alias:
-        from lib.shared_runtime_images import publish_image
-        store = roots['containers'] / '.image-store'
-        backing = publish_image(source, store, hashlib.sha256(data).hexdigest())
-        source.unlink()
-        monkeypatch.setenv('BMS_FRUSTRAMPNN_SIF', str(backing))
-        monkeypatch.setenv('BMS_RUNTIME_IMAGE_STORE', str(store))
-    else:
-        backing = source
-    monkeypatch.setattr(strict, 'FRUSTRAMPNN_RUNTIME_IDENTITY', replace(
-        strict.FRUSTRAMPNN_RUNTIME_IDENTITY, configured_sif_path=str(backing),
-        sif_sha256=hashlib.sha256(data).hexdigest()))
-    command += ['--run_frustrampnn', 'true']
-    # Explicit runtime-reader fixture retains one coherent typed handoff.
-    from component_runtime import SelectedDependency
-    fixture_metadata = replace(job.native_invocation.execution_plan.metadata,
-        dependencies=job.native_invocation.execution_plan.dependencies + (
-            SelectedDependency('fixture:frustra', 'image', 'frustrampnn.sif', __file__),))
-    native = {**job.native_invocation.native_parameters, 'run_frustrampnn': True}
-    job.native_invocation = replace(job.native_invocation, command=tuple(command), execution_plan=None,
-        requested_json=canonical_bytes(native), effective_json=canonical_bytes(native),
-        native_parameters_json=canonical_bytes(native))
-    job.native_invocation = attach_selected_plan(job.native_invocation, roots, fixture_metadata=fixture_metadata)
-    monkeypatch.setattr(cache, 'get_code_root', lambda: roots['repo'])
-    monkeypatch.setattr(cache, 'get_data_root', lambda: roots['data'])
-    monkeypatch.setattr(cache, 'current_source_identity', lambda *_: ('a' * 40, 'b' * 40))
-    await cache.prewarm_cache(connection=target, job=job, command=command,
-                             native_invocation=job.native_invocation, source_revision='a' * 40,
-                             source_tree='b' * 40, operation_id=str(uuid.uuid4()),
-                             progress=cache._noop, check_fence=cache._noop)
-    before = len(local_transport[1])
-    prepared_attempts = []
-    for _ in range(2):
-        prepared = bundle.prepare_remote_bundle(job=job, target=target, command=command,
-                                                native_invocation=job.native_invocation)
-        assert not [r for r in prepared.envelope.files if r.relative_path.endswith('.sif')]
-        assert len(prepared.runtime_images) == 1
-        await cache.provision_cache(connection=target, entries=prepared.runtime_images,
-            operation_id=str(uuid.uuid4()), progress=cache._noop, check_fence=cache._noop)
-        await cache.stage_cached_bundle(connection=target, bundle=prepared)
-        prepared_attempts.append(prepared)
-    assert not any(path.endswith('.sif') for path in local_transport[1][before:])
-    inode = None
-    for prepared in prepared_attempts:
-        image = prepared.runtime_images[0]
-        canonical = Path(prepared.envelope.environment['BMS_FRUSTRAMPNN_SIF'])
-        assert str(canonical) == image.remote_destination
-        alias = Path(prepared.remote_runtime_dir) / 'containers/frustrampnn.sif'
-        assert alias.is_symlink() and alias.resolve() == canonical
-        assert canonical.is_file() and not canonical.is_symlink()
-        identity = replace(strict.FRUSTRAMPNN_RUNTIME_IDENTITY,
-                           configured_sif_path=str(canonical), sif_sha256=image.sha256)
-        with monkeypatch.context() as env:
-            for key, value in prepared.envelope.environment.items():
-                env.setenv(key, value)
-            env.setattr(strict, 'get_container_path', lambda name: alias.parent / name)
-            env.setattr(strict, 'get_container_dir', lambda: alias.parent)
-            selected = strict.validate_configured_container_path(alias, identity=identity)
-            assert selected == str(canonical)
-            with strict.open_verified_container(selected, identity.sif_sha256) as pinned:
-                current = os.fstat(pinned.fd).st_ino
-                assert inode is None or inode == current
-                inode = current
-                assert os.pread(pinned.fd, len(data), 0) == data
-        with pytest.raises(strict.RuntimeValidationError, match='without following symlinks'):
-            strict.open_verified_container(alias, image.sha256)
-    objects = Path(target.remote_root) / 'cache/runtime-images/objects'
-    assert len(list(objects.rglob('runtime.sif'))) == 1
-    assert not list((Path(target.remote_root) / 'cache/artifacts/v1/objects').rglob(image.sha256))

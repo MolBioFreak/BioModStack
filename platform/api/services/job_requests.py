@@ -25,11 +25,6 @@ from schemas import JobCreate
 from services.md.chemistry_catalog import ChemistryCatalogError, ChemistryProfileSelectionError
 from services.md.launch_contract import MDLaunchError, normalize_md_job_spec
 from services.nextflow import normalize_plr_input_pdb_path, normalize_plr_structure_validators
-from services.frustrampnn.settings import (
-    RequestedSettingsPayloadError,
-    default_settings as default_frustrampnn_settings,
-    validate_complete_requested_settings,
-)
 from services.frustratometer.settings import (
     default_settings as default_frustratometer_settings,
     normalize_settings as normalize_frustratometer_settings,
@@ -478,101 +473,6 @@ def _normalize_structure_prediction_pred_method(
             )
 
     normalized["pred_method"] = requested_pred_method
-    return normalized
-
-
-def _frustrampnn_param_error(
-    field: str,
-    message: str,
-    *,
-    error_type: str,
-    suffix: tuple[str | int, ...] = (),
-) -> HTTPException:
-    return HTTPException(
-        status_code=422,
-        detail=[
-            {
-                "type": error_type,
-                "loc": ["body", "params", field, *suffix],
-                "msg": message,
-            }
-        ],
-    )
-
-
-def _normalize_frustrampnn_settings(
-    model_id: str,
-    mode: str,
-    params: Optional[Dict[str, Any]],
-) -> Dict[str, Any]:
-    """Normalize the global typed FrustraMPNN contract before Job persistence."""
-
-    normalized = {} if params is None else dict(params)
-    fields = {
-        "run_frustrampnn",
-        "frustrampnn_requiredness",
-        "frustrampnn_settings",
-        "frustrampnn_settings_value_origin",
-    }
-    if not fields.intersection(normalized):
-        return normalized
-    if "frustrampnn_settings_value_origin" in normalized:
-        raise _frustrampnn_param_error(
-            "frustrampnn_settings_value_origin",
-            "frustrampnn_settings_value_origin is server-authored",
-            error_type="value_error.frustrampnn_origin",
-        )
-
-    enabled = normalized.get("run_frustrampnn", False)
-    if type(enabled) is not bool:
-        raise _frustrampnn_param_error(
-            "run_frustrampnn",
-            "run_frustrampnn must be a boolean",
-            error_type="bool_type",
-        )
-    normalized["run_frustrampnn"] = enabled
-    requiredness = normalized.get("frustrampnn_requiredness", "required")
-    if requiredness != "required":
-        raise _frustrampnn_param_error(
-            "frustrampnn_requiredness",
-            "frustrampnn_requiredness must remain required",
-            error_type="literal_error",
-        )
-    normalized["frustrampnn_requiredness"] = "required"
-    supplied = "frustrampnn_settings" in normalized
-    if not enabled:
-        if supplied:
-            raise _frustrampnn_param_error(
-                "frustrampnn_settings",
-                "frustrampnn_settings requires run_frustrampnn=true",
-                error_type="value_error.frustrampnn_disabled",
-            )
-        return normalized
-    if not supplied:
-        settings = default_frustrampnn_settings()
-    else:
-        try:
-            settings = validate_complete_requested_settings(
-                normalized["frustrampnn_settings"]
-            )
-        except RequestedSettingsPayloadError as exc:
-            raise _frustrampnn_param_error(
-                "frustrampnn_settings",
-                str(exc),
-                error_type="value_error.frustrampnn_settings",
-                suffix=exc.location,
-            ) from exc
-        except ValidationError as exc:
-            error = exc.errors(include_url=False, include_context=False)[0]
-            raise _frustrampnn_param_error(
-                "frustrampnn_settings",
-                str(error["msg"]),
-                error_type=str(error["type"]),
-                suffix=tuple(error["loc"]),
-            ) from exc
-    normalized["frustrampnn_settings"] = settings.model_dump(
-        mode="json", exclude_none=False
-    )
     return normalized
 
 
@@ -1077,13 +977,6 @@ def normalize_job_request(job_data: JobCreate, *, registry=None, md_input_resolv
         return job_data
     from services.sequence_designer_settings import normalize_historical_sequence_settings
     job_data.params = normalize_historical_sequence_settings(normalized_model_id, job_data.params)
-    if normalized_model_id == 'frustrampnn':
-        from services.frustrampnn.jobs import load_prepared_child
-        try:
-            load_prepared_child(job_data)
-        except ValueError as exc:
-            raise HTTPException(422, str(exc)) from exc
-        return job_data
     if normalized_model_id == 'protonpottsmpnn':
         from services.protonpottsmpnn_design import normalize_design_params, REQUEST_FIELD
         try:
@@ -1275,11 +1168,6 @@ def normalize_job_request(job_data: JobCreate, *, registry=None, md_input_resolv
             job_data.params,
         )
         job_data.params = _normalize_structure_prediction_pred_method(
-            job_data.model_id,
-            job_data.mode,
-            job_data.params,
-        )
-        job_data.params = _normalize_frustrampnn_settings(
             job_data.model_id,
             job_data.mode,
             job_data.params,

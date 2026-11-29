@@ -49,27 +49,6 @@ ENVELOPE_SCHEMA = pa.schema(
         ("payload_json", pa.string()),
     ]
 )
-FRUSTRA_LANDSCAPE_SCHEMA = pa.schema(
-    [
-        ("row_index", pa.int64()),
-        ("id", pa.string()),
-        ("target_id", pa.string()),
-        ("entity_instance_id", pa.string()),
-        ("auth_asym_id", pa.string()),
-        ("auth_seq_id", pa.string()),
-        ("insertion_code", pa.string()),
-        ("sequence_index", pa.int64()),
-        ("wt", pa.string()),
-        ("mutation_aa", pa.string()),
-        ("score", pa.float64()),
-        ("score_class", pa.string()),
-        ("scoreable", pa.bool_()),
-        ("status", pa.string()),
-        ("reason", pa.string()),
-        ("row_json", pa.string()),
-        ("provenance_json", pa.string()),
-    ]
-)
 CM_LANDSCAPE_SCHEMA = pa.schema(
     [
         ("row_index", pa.int64()),
@@ -149,16 +128,6 @@ def resolved_json_value_cached(
     value_field = str(value.get("f", value.get("value_field", "payload_json")))
     selected = cache[artifact_id][row_index][value_field]
     return json_value(selected)
-
-
-def statistics_source_sha(payload: Mapping[str, Any], stored_sha256: Any) -> str:
-    """Return FrustraMPNN's hash of statistics excluding its self-digest field."""
-    without_self = dict(payload)
-    without_self.pop("statistics_sha256", None)
-    computed = hashlib.sha256(rfc8785.dumps(without_self)).hexdigest()
-    if stored_sha256 not in (None, "") and str(stored_sha256) != computed:
-        raise ValueError("stored FrustraMPNN statistics digest does not match RFC 8785 source bytes")
-    return str(stored_sha256 or computed)
 
 
 def digest_rows(rows: Iterable[Mapping[str, Any]]) -> str:
@@ -465,160 +434,6 @@ def backfill_cm_records(
     return count
 
 
-def backfill_frustrampnn_statistics(
-    source: sqlite3.Connection,
-    target: sqlite3.Connection,
-    root: Path,
-    source_artifact_root: Path | None = None,
-) -> int:
-    count = 0
-    for row in source.execute("SELECT parent_job_id, invocation_id, statistics_sha256, statistics_json FROM frustrampnn_results WHERE statistics_json IS NOT NULL ORDER BY parent_job_id, invocation_id"):
-        raw_payload = json_value(row[3])
-        if isinstance(raw_payload, dict) and raw_payload.get("schema") in {
-            "bms.scientific-artifact-reference.v1",
-            "bms.scientific-artifact-row-reference.v1",
-        }:
-            continue
-        payload = raw_payload
-        if not isinstance(payload, dict):
-            raise ValueError(f"FrustraMPNN statistics {row[0]}:{row[1]} is not an object")
-        source_sha256 = statistics_source_sha(payload, row[2])
-        source_info = artifact_source_info(source_store="core", source_table="frustrampnn_results", source_column="statistics_json", source_key=f"{row[0]}:{row[1]}", source_sha256=source_sha256)
-        artifact = install_parquet_rows(root=root, owner_kind="frustrampnn_result", owner_id=f"{row[0]}:{row[1]}", role="statistics", schema_id="bms.frustrampnn-statistics-envelope.v1", schema_version=1, source_sha256=source_sha256, rows=envelope_rows(payload), schema=ENVELOPE_SCHEMA)
-        reconstructed = reconstruct_envelope(read_rows(artifact, root=root))
-        if canonical_json_bytes(reconstructed) != canonical_json_bytes(payload):
-            raise ValueError(f"FrustraMPNN statistics {row[0]}:{row[1]} artifact equivalence failed")
-        publish_group(target, artifact=artifact, source_info=source_info, equivalence_sha256=canonical_sha256(reconstructed), updates=[("UPDATE frustrampnn_results SET statistics_json = ? WHERE parent_job_id = ? AND invocation_id = ?", (json_text(artifact.reference()), row[0], row[1]))])
-        count += 1
-    return count
-
-
-def backfill_frustrampnn_comparisons(
-    source: sqlite3.Connection,
-    target: sqlite3.Connection,
-    root: Path,
-    source_artifact_root: Path | None = None,
-) -> int:
-    count = 0
-    for comparison_id, comparison_sha256, raw_payload in source.execute(
-        "SELECT comparison_id, comparison_sha256, payload_json "
-        "FROM frustrampnn_comparisons ORDER BY comparison_id"
-    ):
-        parsed_payload = json_value(raw_payload)
-        if isinstance(parsed_payload, dict) and parsed_payload.get("schema") in {
-            "bms.scientific-artifact-reference.v1",
-            "bms.scientific-artifact-row-reference.v1",
-        }:
-            continue
-        payload = parsed_payload
-        if not isinstance(payload, dict):
-            raise ValueError(f"FrustraMPNN comparison {comparison_id} is not an object")
-        source_sha256 = str(comparison_sha256)
-        artifact = install_parquet_rows(
-            root=root,
-            owner_kind="frustrampnn_comparison",
-            owner_id=str(comparison_id),
-            role="payload",
-            schema_id="bms.frustrampnn-comparison.v1",
-            schema_version=1,
-            source_sha256=source_sha256,
-            rows=envelope_rows(payload),
-            schema=ENVELOPE_SCHEMA,
-        )
-        reconstructed = reconstruct_envelope(read_rows(artifact, root=root))
-        if canonical_json_bytes(reconstructed) != canonical_json_bytes(payload):
-            raise ValueError(
-                f"FrustraMPNN comparison {comparison_id} artifact equivalence failed"
-            )
-        publish_group(
-            target,
-            artifact=artifact,
-            source_info=artifact_source_info(
-                source_store="core",
-                source_table="frustrampnn_comparisons",
-                source_column="payload_json",
-                source_key=str(comparison_id),
-                source_sha256=source_sha256,
-            ),
-            equivalence_sha256=canonical_sha256(reconstructed),
-            updates=[(
-                "UPDATE frustrampnn_comparisons SET payload_json = ? "
-                "WHERE comparison_id = ?",
-                (json_text(artifact.reference()), str(comparison_id)),
-            )],
-        )
-        count += 1
-    return count
-
-
-def backfill_frustrampnn_landscape(
-    source: sqlite3.Connection,
-    target: sqlite3.Connection,
-    root: Path,
-    source_artifact_root: Path | None = None,
-) -> int:
-    groups: dict[tuple[str, str], list[sqlite3.Row]] = defaultdict(list)
-    source.row_factory = sqlite3.Row
-    for row in source.execute("SELECT * FROM frustrampnn_landscape_rows ORDER BY parent_job_id, invocation_id, id"):
-        groups[(str(row["parent_job_id"]), str(row["invocation_id"]))].append(row)
-    checked = 0
-    artifact_cache: dict[str, list[dict[str, Any]]] = {}
-    for (parent_job_id, invocation_id), group in groups.items():
-        owner_id = f"{parent_job_id}:{invocation_id}"
-        covered = target.execute(
-            """
-            SELECT row_count FROM scientific_artifact_receipts
-            WHERE owner_id = ? AND schema_id = 'bms.frustrampnn-landscape.v1'
-              AND availability = 'available'
-              AND ((owner_kind = 'frustrampnn_landscape' AND role = 'rows')
-                   OR (owner_kind = 'frustrampnn_result' AND role = 'landscape'))
-            """,
-            (owner_id,),
-        ).fetchall()
-        if any(int(receipt[0]) == len(group) for receipt in covered):
-            checked += 1
-            continue
-        rows = []
-        for index, row in enumerate(group):
-            row_payload = resolved_json_value_cached(
-                row["row_json"], source_artifact_root or root, artifact_cache
-            )
-            provenance = resolved_json_value_cached(
-                row["provenance_json"], source_artifact_root or root, artifact_cache
-            )
-            rows.append({
-                "row_index": index,
-                "id": str(row["id"]),
-                "target_id": str(row["target_id"]),
-                "entity_instance_id": str(row["entity_instance_id"]),
-                "auth_asym_id": str(row["auth_asym_id"]),
-                "auth_seq_id": str(row["auth_seq_id"]),
-                "insertion_code": str(row["insertion_code"]),
-                "sequence_index": int(row["sequence_index"]),
-                "wt": str(row["wt"]),
-                "mutation_aa": str(row["mutation_aa"]),
-                "score": None if row["score"] is None else float(row["score"]),
-                "score_class": None if row["score_class"] is None else str(row["score_class"]),
-                "scoreable": bool(row["scoreable"]),
-                "status": str(row["status"]),
-                "reason": None if row["reason"] is None else str(row["reason"]),
-                "row_json": json_text(row_payload),
-                "provenance_json": json_text(provenance),
-            })
-        source_sha256 = digest_rows(rows)
-        artifact = install_parquet_rows(root=root, owner_kind="frustrampnn_landscape", owner_id=f"{parent_job_id}:{invocation_id}", role="rows", schema_id="bms.frustrampnn-landscape.v1", schema_version=1, source_sha256=source_sha256, rows=rows, schema=FRUSTRA_LANDSCAPE_SCHEMA)
-        if read_rows(artifact, root=root) != rows:
-            raise ValueError(f"FrustraMPNN landscape {parent_job_id}:{invocation_id} artifact equivalence failed")
-        updates = []
-        for row in rows:
-            row_reference = json_text(artifact_row_reference(artifact.reference(), row["row_index"], value_field="row_json"))
-            provenance_reference = json_text(artifact_row_reference(artifact.reference(), row["row_index"], value_field="provenance_json"))
-            updates.append(("UPDATE frustrampnn_landscape_rows SET row_json = ?, provenance_json = ? WHERE id = ?", (row_reference, provenance_reference, row["id"])))
-        publish_group(target, artifact=artifact, source_info=artifact_source_info(source_store="core", source_table="frustrampnn_landscape_rows", source_column="row_json+provenance_json", source_key=f"{parent_job_id}:{invocation_id}", source_sha256=source_sha256), equivalence_sha256=source_sha256, updates=updates)
-        checked += len(rows)
-    return checked
-
-
 def backfill_cm_landscape_provenance(
     source: sqlite3.Connection,
     target: sqlite3.Connection,
@@ -716,34 +531,16 @@ def retire_legacy_landscape_rows(
             "bms.cm-landscape.v1",
             "request_id || ':' || candidate_id",
         ),
-        (
-            "frustrampnn_landscape_rows",
-            "frustrampnn_landscape",
-            "rows",
-            "bms.frustrampnn-landscape.v1",
-            "parent_job_id || ':' || invocation_id",
-        ),
     ):
         for owner_id, source_count in source.execute(
             f"SELECT {owner_expression}, COUNT(*) FROM {table} GROUP BY 1"
         ):
-            if table == "frustrampnn_landscape_rows":
-                receipts = target.execute(
-                    """
-                    SELECT row_count FROM scientific_artifact_receipts
-                    WHERE owner_id = ? AND schema_id = ? AND availability = 'available'
-                      AND ((owner_kind = 'frustrampnn_landscape' AND role = 'rows')
-                           OR (owner_kind = 'frustrampnn_result' AND role = 'landscape'))
-                    """,
-                    (str(owner_id), schema_id),
-                ).fetchall()
-            else:
-                receipts = target.execute(
-                    "SELECT row_count FROM scientific_artifact_receipts "
-                    "WHERE owner_kind = ? AND owner_id = ? AND role = ? "
-                    "AND schema_id = ? AND availability = 'available'",
-                    (owner_kind, str(owner_id), role, schema_id),
-                ).fetchall()
+            receipts = target.execute(
+                "SELECT row_count FROM scientific_artifact_receipts "
+                "WHERE owner_kind = ? AND owner_id = ? AND role = ? "
+                "AND schema_id = ? AND availability = 'available'",
+                (owner_kind, str(owner_id), role, schema_id),
+            ).fetchall()
             matched = next(
                 (row for row in receipts if int(row[0]) == int(source_count)),
                 None,
@@ -755,27 +552,16 @@ def retire_legacy_landscape_rows(
                     f"source={source_count}, receipts={observed}"
                 )
 
-    for comparison_id, raw_payload in target.execute(
-        "SELECT comparison_id, payload_json FROM frustrampnn_comparisons"
-    ):
-        if not _is_compact_artifact_reference(raw_payload):
-            raise ValueError(
-                f"FrustraMPNN comparison {comparison_id} remains inline"
-            )
     before = {
         "conformational_mapping_landscape_rows": int(
             target.execute(
                 "SELECT COUNT(*) FROM conformational_mapping_landscape_rows"
             ).fetchone()[0]
         ),
-        "frustrampnn_landscape_rows": int(
-            target.execute("SELECT COUNT(*) FROM frustrampnn_landscape_rows").fetchone()[0]
-        ),
     }
     target.execute("BEGIN IMMEDIATE")
     try:
         target.execute("DELETE FROM conformational_mapping_landscape_rows")
-        target.execute("DELETE FROM frustrampnn_landscape_rows")
         target.commit()
     except Exception:
         target.rollback()
@@ -882,15 +668,6 @@ def main() -> int:
         if args.store == "core":
             counts: dict[str, Any] = {
                 "cm_records": backfill_cm_records(
-                    source, target, args.artifact_root, source_artifact_root
-                ),
-                "frustrampnn_statistics": backfill_frustrampnn_statistics(
-                    source, target, args.artifact_root, source_artifact_root
-                ),
-                "frustrampnn_comparisons": backfill_frustrampnn_comparisons(
-                    source, target, args.artifact_root, source_artifact_root
-                ),
-                "frustrampnn_landscape_rows": backfill_frustrampnn_landscape(
                     source, target, args.artifact_root, source_artifact_root
                 ),
                 "cm_landscape_rows": backfill_cm_landscape_provenance(
