@@ -183,7 +183,7 @@ def test_standalone_frustratometer_to_pinned_apptainer_and_digest_rejection(tmp_
     inputs = tmp_path / 'inputs'
     inputs.mkdir(parents=True, exist_ok=True)
     pdb = inputs / 'synthetic.pdb'
-    pdb.write_bytes((REPO / 'platform/api/tests/fixtures/md/1AKI.pdb').read_bytes())
+    pdb.write_bytes((REPO / 'platform/api/assets/md/admitted_structures/1AKI.pdb').read_bytes())
     output_dir = tmp_path / 'output'
     output_dir.mkdir(parents=True, exist_ok=True)
     prepared = prepare_for_job('analyze', {'target_pdb': str(pdb)}, output_dir / 'prepared', allowed_roots=(tmp_path,))

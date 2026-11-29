@@ -24,7 +24,7 @@ def test_native_full_root_publication_and_readback(tmp_path, monkeypatch, valida
     source = output / 'collected/rfantibody' if not validation else tmp_path / 'prediction'
     source.mkdir(parents=True)
     pdb = source / ('candidate_boltzpred.pdb' if validation else 'candidate.pdb')
-    pdb.write_bytes((ROOT / 'platform/api/tests/fixtures/md/1AKI.pdb').read_bytes())
+    pdb.write_bytes((ROOT / 'platform/api/assets/md/admitted_structures/1AKI.pdb').read_bytes())
     expected = hashlib.sha256(pdb.read_bytes()).hexdigest()
     scores = source / pdb.with_suffix('.json').name
     scores.write_text(json.dumps({'plddt': 85.0, 'ptm': 0.8}))
