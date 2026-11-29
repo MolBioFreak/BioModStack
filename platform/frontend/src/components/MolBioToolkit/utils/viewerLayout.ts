@@ -10,6 +10,7 @@ export type MolBioActivePanel =
     | 'features'
     | 'edit'
     | 'search'
+    | 'settings'
     | null;
 
 export interface MolBioPanelWidthBounds {

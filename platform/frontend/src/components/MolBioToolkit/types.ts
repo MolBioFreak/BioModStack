@@ -117,6 +117,7 @@ export type ActivePanel =
     | 'features'
     | 'edit'
     | 'search'
+    | 'settings'
     | null;
 
 export interface HighlightedRegion {

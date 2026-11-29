@@ -27,6 +27,8 @@ import {
     shouldEnableSeqVizTouchBridge,
 } from './utils/seqVizTouch';
 import { useSequencePalette } from './useSequencePalette';
+import { applyCircularMapSettings } from './circularMapGeometry';
+import { DEFAULT_MAP_SETTINGS, type MapSettings } from './mapSettings';
 import {
     displayStrandForMoleculeOrientation,
     sequenceForDisplayStrand,
@@ -517,6 +519,7 @@ interface SequenceViewerProps {
     colorPalette?: ColorPaletteName;
     visibleFrames?: Set<1 | 2 | 3 | -1 | -2 | -3>;
     activeDisplayStrand?: NucleotideDisplayStrand;
+    mapSettings?: MapSettings;
 }
 
 // ═══════════════════════════════════════════════════════════════════════════════
@@ -555,6 +558,7 @@ export function SequenceViewer({
     colorPalette = 'classic',
     visibleFrames = new Set([1]),
     activeDisplayStrand,
+    mapSettings = DEFAULT_MAP_SETTINGS,
 }: SequenceViewerProps) {
     const normalizedSequenceType = sequenceData.sequenceType.toLowerCase();
     const nucleotideSequenceType = normalizedSequenceType === 'rna' ? 'rna' : 'dna';
@@ -1060,10 +1064,43 @@ export function SequenceViewer({
         }));
     };
 
+    // Circular-map display settings. SeqViz re-renders replace its paths, so observe and re-apply (idempotent).
+    useEffect(() => {
+        const viewer = viewerRef.current;
+        if (!viewer || resolvedViewerMode === 'linear') return undefined;
+        let frame = 0;
+        const observer = typeof MutationObserver === 'undefined' ? null : new MutationObserver(() => schedule());
+        const apply = () => {
+            frame = 0;
+            const svg = viewer.querySelector<SVGSVGElement>('svg.la-vz-viewer-circular');
+            if (!svg) return;
+            observer?.disconnect();
+            try {
+                applyCircularMapSettings(svg, mapSettings);
+            } finally {
+                observe();
+            }
+        };
+        function observe() {
+            observer?.observe(viewer!, { subtree: true, childList: true, attributes: true, attributeFilter: ['d', 'transform'] });
+        }
+        function schedule() {
+            if (!frame) frame = window.requestAnimationFrame(apply);
+        }
+        schedule();
+        observe();
+        return () => {
+            observer?.disconnect();
+            if (frame) window.cancelAnimationFrame(frame);
+        };
+    }, [mapSettings, resolvedViewerMode, viewerSequenceKey, viewerSize.width, viewerSize.height]);
+
     return (
         <div
             ref={viewerRef}
             className={`sequence-viewer ${className || ''}`}
+            data-ring-bases={mapSettings.showRingBases ? 'true' : undefined}
+            data-hide-linear-break={mapSettings.showLinearBreak ? undefined : 'true'}
             style={{
                 height: '100%',
                 width: '100%',
@@ -1166,7 +1203,7 @@ export function SequenceViewer({
                 showComplement={visibility.reverseComplement}
                 rotateOnScroll
                 disableExternalFonts
-                zoom={{ linear: 62 }}
+                zoom={{ linear: mapSettings.linearZoom }}
 
                 // Base pair colors from selected palette
                 bpColors={activePaletteColors}
