@@ -3,6 +3,8 @@ name: Remote bridge review
 on:
   push:
     branches: [test]
+  pull_request:
+    branches: [test]
   workflow_dispatch:
 
 # No deployment, provider credentials, rental operations, or repository writes.
@@ -31,7 +33,7 @@ jobs:
           version: '0.12.17'
           python-version: '3.12'
           enable-cache: false
-      - name: Run locked provisioning, transport and multiworker tests
+      - name: Run locked provisioning, transport, lifecycle, and multiworker tests
         working-directory: platform/api
         shell: bash
         run: |
@@ -61,6 +63,21 @@ jobs:
             tests/test_vast_ssh_endpoint_selection.py \
             tests/test_hf_worker_acquisition.py \
             tests/test_remote_telemetry.py \
+            tests/test_remote_lifecycle_authority.py \
+            tests/test_remote_manual_result_pull.py \
+            tests/test_remote_diagnostics_backend.py \
+            tests/test_remote_execution_bridge.py \
+            tests/test_remote_workflow_closure.py \
+            tests/test_vast_inventory_reconciliation.py \
+            tests/test_remote_worker_dismissal.py \
+            tests/test_remote_compact_status.py \
+            tests/test_workflow_pack_provision_owners.py \
+            tests/test_binder_workflow_pack.py \
+            tests/test_remote_bridge_phase0_core.py \
+            tests/test_remote_bridge_phase0_transport_executor.py \
+            tests/test_remote_bridge_phase0_cache_hf.py \
+            tests/test_remote_bridge_phase0_api_family_msa.py \
+            tests/test_remote_bridge_phase1_contracts.py \
             --junitxml="$RUNNER_TEMP/remote-bridge-evidence/junit-review.xml"
       - name: Preserve revision and case-level evidence even on failure
         if: always()
@@ -70,3 +87,40 @@ jobs:
           path: ${{ runner.temp }}/remote-bridge-evidence/
           retention-days: 14
           if-no-files-found: error
+
+  frontend-remote-bridge:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '26.13.0'
+      - name: Install pinned package manager and frozen frontend workspace
+        run: |
+          npm install --prefix "$RUNNER_TEMP/frontend-tools" --no-audit --no-fund --ignore-scripts pnpm@10.11.0
+          echo "$RUNNER_TEMP/frontend-tools/node_modules/.bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/frontend-tools/node_modules/.bin/pnpm" --filter 'frontend...' install --frozen-lockfile --ignore-scripts --ignore-pnpmfile
+      - name: Typecheck complete app source
+        working-directory: platform/frontend
+        run: pnpm exec tsc -p tsconfig.app.json --noEmit
+      - name: Run remote bridge Vitest suites
+        working-directory: platform/frontend
+        env:
+          BMS_VITE_CACHE_DIR: ${{ runner.temp }}/frontend-vite
+          NODE_OPTIONS: --no-experimental-webstorage
+        run: |
+          set -euo pipefail
+          pnpm exec vitest run --config vitest.md.config.ts --configLoader runner --no-file-parallelism \
+            tests/vitest/remoteExecutionSurfaces.test.tsx \
+            tests/vitest/remoteTelemetryHistory.test.tsx \
+            tests/vitest/remoteDiagnosticsMounted.test.tsx \
+            tests/vitest/compactExecutionTargetMounted.test.tsx \
+            tests/vitest/fleetTelemetryMounted.test.tsx \
+            tests/vitest/foldCpPlacementMounted.test.tsx \
+            tests/vitest/jobQuickSummaryMounted.test.tsx \
+            tests/vitest/alignmentEditor.test.tsx \
+            tests/vitest/alignmentEditorProject.test.tsx \
+            tests/vitest/alignmentPage.test.tsx

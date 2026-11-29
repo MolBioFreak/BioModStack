@@ -527,7 +527,7 @@ export interface CatalogProvisionSelection {
 }
 export interface WorkflowPackSelection {
     kind: 'workflow_pack';
-    workflow_id: 'structure_prediction' | 'antibody_denovo' | 'de_novo_design';
+    workflow_id: 'structure_prediction' | 'antibody_denovo' | 'de_novo_design' | 'nanopore' | 'conformational_mapping' | 'molecular_dynamics';
     component_ids?: string[] | null;
 }
 export interface WorkflowPackCatalogEntry extends WorkflowPackSelection {

@@ -210,48 +210,9 @@ def _execution_plan_result_contract(execution_plan: Any) -> dict[str, Any] | Non
 
 def resolve_job_result_contract(job: Any) -> dict[str, Any]:
     """Resolve the exact local ingestion contract bound into a remote attempt."""
-    persisted_contract = (
-        (job.provenance or {}).get("execution_plan_result_contract")
-        if isinstance(getattr(job, "provenance", None), dict)
-        else None
-    )
-    if isinstance(persisted_contract, dict) and persisted_contract:
-        return dict(persisted_contract)
-    if job.model_id in {'family_msa_protein', 'family_msa_nucleic'}:
-        from services.family_msa.remote import family_msa_result_contract
-        return family_msa_result_contract(job.model_id)
-    if job.model_id == 'nanopore':
-        from services.ont_ngs_completion import ont_native_result_contract
-        params = job.params if isinstance(job.params, dict) else json.loads(job.params or '{}')
-        return ont_native_result_contract(job.model_id, job.mode, params)
-    if job.model_id == 'caliby_experimental':
-        from services.caliby_native import SUPPORTED_MODES, result_contract
-        if job.mode in SUPPORTED_MODES:
-            return result_contract(job.mode)
-    if (job.model_id, job.mode) == ('protonpottsmpnn', 'redesign'):
-        from services.protonpottsmpnn_design import result_contract
-        return result_contract(job.mode)
-    if job.model_id == 'ligandmpnn':
-        from services.ligandmpnn_design import MODES, result_contract
-        if job.mode in MODES:
-            return result_contract(job.mode)
-    if job.model_id == 'ppiflow':
-        from services.ppiflow_generation import generation_result_contract
-        native = generation_result_contract(job.mode)
-        if native is not None:
-            return native
-    if (job.model_id in {'antibody_denovo', 'template_antibody_denovo'}
-            and job.mode in {'antibody_denovo_pipeline', 'antibody_refinement_pipeline'}):
-        # These fields describe the selected INPUT stage, not the root result.
-        # Bind the aggregate job contract; Design rows keep their own profiles.
-        return resolve_result_contract(model_type=job.model_id, stage_mode=job.mode).model_dump(mode='json')
-    return resolve_result_contract(
-        model_type=job.model_id,
-        stage_family=job.stage_family,
-        stage_mode=job.stage_mode or job.mode,
-        artifact_class=job.selected_input_artifact_class,
-        provenance=dict(job.provenance or {}),
-    ).model_dump(mode="json")
+    from .workflow_contract import get_workflow_adapter
+
+    return get_workflow_adapter(getattr(job, "model_id", None), getattr(job, "mode", None)).resolve_result_contract(job)
 
 
 def _source_archive_members(archive_path: Path) -> tuple[RemoteFileRecord, ...]:
@@ -874,10 +835,13 @@ def _input_assets(
                     "weights_root", "container_dir", "msa_cache_dir", "cm_api_runtime_dir",
                     "runtime_image_store", "wf_clone_nxf_home", "md_source_provenance",
                     *(flag for flag, _ in IMAGE_SELECTORS.values())}
-    if native_invocation.model_id == 'bindcraft2':
-        # The prepared tree is one native input. Its campaign destination is
-        # writable output, never the read-only transported compilation folder.
-        destinations.add('bc2_campaign_dir')
+    from .workflow_contract import get_workflow_adapter
+
+    destinations.update(
+        get_workflow_adapter(native_invocation.model_id, native_invocation.mode).extra_destination_keys(
+            native_invocation.model_id, native_invocation.mode, params
+        )
+    )
     from scripts.lib.portable_inputs import prepared_generation_source_fields
     destinations.update(prepared_generation_source_fields(
         native_invocation.model_id, native_invocation.mode, params))
@@ -1947,17 +1911,12 @@ def prepare_remote_bundle(
          "weights": weight_entries}
     )).hexdigest()
 
-    if job.model_id == "nanopore":
-        from services.ont_submission_trust import verify_launch_input_snapshots
-        verify_launch_input_snapshots(dict(job.params or {}))
+    from .workflow_contract import get_workflow_adapter
+
+    workflow_adapter = get_workflow_adapter(str(job.model_id), str(job.mode))
+    workflow_adapter.verify_bundle_inputs(job)
     native_references: list[dict[str, Any]] = []
-    input_discovery_params = effective_params
-    custody = effective_params.get('ont_input_provenance') or {}
-    if job.model_id == 'nanopore' and custody.get('source') == 'managed_fastq_launch_snapshot':
-        # The immutable launch snapshot is the input. Historical import location
-        # is provenance, not a second live acquisition/transfer of the FASTQ.
-        input_discovery_params = dict(effective_params, ont_input_provenance={
-            key: value for key, value in custody.items() if key != 'submitted_path'})
+    input_discovery_params = workflow_adapter.prepare_input_discovery_params(job, effective_params)
     if native_work_attempt != remote_attempt:
         # These locate retained worker state, not controller-side input trees.
         input_discovery_params = {key: value for key, value in input_discovery_params.items()
@@ -2009,14 +1968,12 @@ def prepare_remote_bundle(
     verify_selected_preparation_inputs(native_invocation.execution_plan, input_hashes)
     source_records = _source_archive_records(archive_copy, source_archive_sha256)
     remote_results = f"{remote_attempt}/results"
-    from scripts.lib.portable_inputs import selected_ngs_input_fields
     bindings_transfer, bindings_record = _write_portable_bindings(
         staging_root=staging_root, remote_attempt=remote_attempt,
         references=native_references, input_transfers=input_transfers,
         input_records=input_records, remote_runtime=remote_runtime,
         remote_results=remote_results, shared_weights=shared_weights if weight_entries else None,
-        selected_inputs=selected_ngs_input_fields(job.mode, input_discovery_params)
-        if job.model_id == 'nanopore' else None)
+        selected_inputs=workflow_adapter.selected_portable_inputs(job, input_discovery_params))
     input_transfers.append(bindings_transfer)
     input_records.append(bindings_record)
     path_map: dict[str, str] = {
@@ -2036,21 +1993,9 @@ def prepare_remote_bundle(
             path_map[command[command.index(flag) + 1]] = destination
     nextflow_executable = str(command[0]) if command else ""
     translated_command = [_rewrite(str(value), path_map) for value in command]
-    if job.model_id == 'molecular_dynamics':
-        for flag in ('--md_source_provenance_json',):
-            if flag in command:
-                position = command.index(flag) + 1
-                translated_command[position] = _rewrite_md_source_provenance(
-                    str(command[position]), path_map)
-    if job.model_id == 'bindcraft2' and '--bc2_campaign_dir' in command:
-        # The same local prefix names both prepared inputs and native output.
-        # Only the compilation argument follows the transported input mapping.
-        position = command.index('--bc2_campaign_dir') + 1
-        translated_command[position] = f'{remote_results}/bindcraft2'
-    if (job.mode == 'maturation_child' or job.model_id in {'binder_refinement', 'caliby_binder'}) and '--pdb_paths' in command:
-        position = command.index('--pdb_paths') + 1
-        translated_command[position] = _rewrite_maturation_pdb_paths(
-            str(command[position]), path_map)
+    translated_command = workflow_adapter.rewrite_remote_command(
+        job, list(command), translated_command, path_map
+    )
     if job.mode == 'blind_pose' and job.model_id == 'esmfold2' and '--blind_pose_candidate_pdbs' in command:
         position = command.index('--blind_pose_candidate_pdbs') + 1
         translated_command[position] = _rewrite_maturation_pdb_paths(str(command[position]), path_map)
@@ -2162,19 +2107,14 @@ def prepare_remote_bundle(
 
     if binding:
         effective_environment.update(binding["environment"])
-    from services.native_generation_sources import selected_model
-    if selected_model(job) == 'rfd4_proteina':
-        # The ordinary cache_root owner reads XDG_CACHE_HOME. Keep mutable JIT
-        # files worker-local across attempts, after selected binding overrides.
-        effective_environment.setdefault('XDG_CACHE_HOME', f'{remote_root}/cache')
-        from services.rfd4_proteina import resolve_oracle_runtime
-        # Inventory/worker CAS owners have already resolved the selected bytes.
-        # Do not recursively rewrite retained request provenance/controller state.
-        oracle_assets = {relative: runtime_path_map[str(path)] for path, relative in runtime_assets
-                         if str(path) in runtime_path_map}
-        native_mode = job.mode if job.model_id == 'rfd4_proteina' else 'generate'
-        effective_environment['BMS_RFD4_ORACLE_RUNTIME'] = json.dumps(
-            resolve_oracle_runtime(native_mode, effective_params, resolved_assets=oracle_assets), sort_keys=True)
+    workflow_adapter.prepare_remote_environment(
+        job,
+        effective_params,
+        runtime_assets,
+        runtime_path_map,
+        remote_root,
+        effective_environment,
+    )
     # Envelope-bound execution membership, not an assertion of a full Git tree.
     effective_environment['BMS_SOURCE_MEMBERSHIP_POLICY'] = SOURCE_MEMBERSHIP_POLICY
 
@@ -2223,20 +2163,7 @@ def prepare_remote_bundle(
             attempt_id=attempt_id, target_id=target.id,
             lease_id=assignment['lease_id'],
             resources={**resources, 'gpu_id': job.assigned_gpu})
-        if job.model_id == 'molecular_dynamics':
-            # The callback owner consumes typed parent params, independently of
-            # root argv. Keep the immutable selected plan unchanged while binding
-            # only executable MD snapshot leaves in this worker placement copy.
-            from copy import deepcopy
-            placed = deepcopy(context['parent']['params'])
-            if isinstance(placed.get('md_source_provenance'), dict):
-                placed['md_source_provenance'] = json.loads(_rewrite_md_source_provenance(
-                    json.dumps(placed['md_source_provenance']), path_map))
-            spec = placed.get('md_job_spec')
-            if isinstance(spec, dict) and isinstance(spec.get('input'), dict):
-                if isinstance(spec['input'].get('structure'), str):
-                    spec['input']['structure'] = _rewrite(spec['input']['structure'], path_map)
-            context['parent']['params'] = placed
+        workflow_adapter.rewrite_component_context(job, context, path_map)
         context['resource_lock_path'] = resource_lock
         context.update(ledger_path=f'{remote_attempt}/component-runtime.sqlite',
                        root_state_path=f'{remote_attempt}/component-state.json',

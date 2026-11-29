@@ -240,7 +240,9 @@ async def apply_remote_stage_receipts(*, session: Any, job: Any, attempt_id: str
     if Path(output_root).resolve() != expected_root:
         raise ValueError("remote stage receipt root does not match current job")
     # Domain-specific lifecycle anchors must not be replaced by generic metadata.
-    if job.model_id in {"nanopore", "molecular_dynamics"}:
+    from services.remote_execution.workflow_contract import get_workflow_adapter
+
+    if not get_workflow_adapter(getattr(job, "model_id", None), getattr(job, "mode", None)).uses_generic_stage_receipts:
         raise ValueError("remote generic stage receipts cannot authorize domain lifecycle anchors")
     receipts = validate_remote_stage_receipts(output_root=output_root, job_id=str(job.id),
                                                attempt_id=attempt_id, manifest=manifest)

@@ -244,14 +244,20 @@ async def preload_execution_target(
 
 @router.get("/provision/catalog", response_model=list[ProvisionSelection | WorkflowPackCatalogEntry])
 async def provision_catalog():
-    from model_registry import INDEPENDENT_RUNTIME_MODELS, INDEPENDENT_RUNTIME_IMAGES, get_registry, workflow_pack_components
+    from model_registry import (
+        INDEPENDENT_RUNTIME_IMAGES,
+        INDEPENDENT_RUNTIME_MODELS,
+        WORKFLOW_PACK_IDS,
+        get_registry,
+        workflow_pack_components,
+    )
     return [ProvisionSelection(kind=kind, model_id=model_id)
         for kind, models in (("model", INDEPENDENT_RUNTIME_MODELS), ("image", INDEPENDENT_RUNTIME_IMAGES))
         for model_id in sorted(models)
         if get_registry().get_model(model_id) is not None] + [
             WorkflowPackCatalogEntry(kind="workflow_pack", workflow_id=workflow_id,
                                      components=list(workflow_pack_components(workflow_id)))
-            for workflow_id in ("structure_prediction", "antibody_denovo", "de_novo_design")]
+            for workflow_id in WORKFLOW_PACK_IDS]
 
 
 @router.post("/{execution_target_id}/provision/preview", response_model=ProvisionPreview)

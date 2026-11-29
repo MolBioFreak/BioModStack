@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { CatalogProvisionPanel, WorkflowProvisionPanel } from './dashboard/IndependentProvisionPanel';
+import { useExecutionPlacement } from '../contexts/ExecutionPlacementContext';
 
 import {
     EXECUTION_TARGET_STORAGE_KEY,
@@ -21,6 +22,7 @@ interface ExecutionTargetPickerProps {
 }
 
 export function ExecutionTargetPicker({ value, onChange, disabled = false, compact = false, workflowRequest, preloadSelection, submissionOptions }: ExecutionTargetPickerProps = {}) {
+    const placementContext = useExecutionPlacement();
     const [, policyChanged] = useState(0);
     useEffect(() => {
         const changed = () => policyChanged(version => version + 1);
@@ -29,22 +31,26 @@ export function ExecutionTargetPicker({ value, onChange, disabled = false, compa
     }, []);
     const controlled = value !== undefined;
     const [storedTargetId, setSelectedTargetId] = useState(() => (
-        controlled || typeof window === 'undefined'
+        controlled || placementContext !== null || typeof window === 'undefined'
             ? ''
             : window.sessionStorage.getItem(EXECUTION_TARGET_STORAGE_KEY) || ''
     ));
     useEffect(() => {
-        if (controlled) return;
+        if (controlled || placementContext !== null) return;
         const changed = () => setSelectedTargetId(window.sessionStorage.getItem(EXECUTION_TARGET_STORAGE_KEY) || '');
         window.addEventListener('bms:execution-target-change', changed);
         return () => window.removeEventListener('bms:execution-target-change', changed);
-    }, [controlled]);
-    const selectedTargetId = controlled ? value ?? '' : storedTargetId;
-    const targetsQuery = useQuery({
+    }, [controlled, placementContext]);
+    const selectedTargetId = controlled
+        ? value ?? ''
+        : (placementContext ? placementContext.executionTargetId : storedTargetId);
+    const localTargetsQuery = useQuery({
         queryKey: ['execution-targets'],
         queryFn: fetchExecutionTargets,
         refetchInterval: 15_000,
+        enabled: placementContext === null,
     });
+    const targetsQuery = placementContext ? placementContext.targetsQuery : localTargetsQuery;
 
     const targets = targetsQuery.isError ? [] : (targetsQuery.data?.data ?? []);
     const activeTargets = useMemo(() => targets.filter(target => target.active), [targets]);
@@ -55,6 +61,7 @@ export function ExecutionTargetPicker({ value, onChange, disabled = false, compa
 
     const selectTarget = (targetId: string) => {
         if (controlled) { onChange?.(targetId || null); return; }
+        if (placementContext) { placementContext.setExecutionTargetId(targetId); return; }
         setSelectedTargetId(targetId);
         if (targetId) {
             window.sessionStorage.setItem(EXECUTION_TARGET_STORAGE_KEY, targetId);

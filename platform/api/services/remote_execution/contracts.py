@@ -101,7 +101,14 @@ class PreloadRequest(StrictModel):
 
 class WorkflowPackSelection(StrictModel):
     kind: Literal["workflow_pack"]
-    workflow_id: Literal["structure_prediction", "antibody_denovo", "de_novo_design"]
+    workflow_id: Literal[
+        "structure_prediction",
+        "antibody_denovo",
+        "de_novo_design",
+        "nanopore",
+        "conformational_mapping",
+        "molecular_dynamics",
+    ]
     component_ids: list[str] | None = Field(default=None, description=(
         "Preparation components from provision/catalog. Omitted or null selects the full pack; "
         "an explicit list selects only those components and their native dependencies. "
