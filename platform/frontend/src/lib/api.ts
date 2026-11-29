@@ -339,6 +339,13 @@ export interface MDAnalysisReplicaReport {
     inputs: { manifest_sha256: string | null; topology_sha256?: string; trajectory_sha256?: string; atom_order_identity?: string };
 }
 
+export interface MDConvergenceBlockCurvePoint {
+    block_size: number;
+    n_blocks?: number | null;
+    block_sem: number;
+    sem_error?: number | null;
+}
+
 export interface MDConvergenceReplica {
     replica: number | null;
     n_frames?: number | null;
@@ -358,6 +365,8 @@ export interface MDConvergenceReplica {
     converged?: boolean | null;
     convergence_caveat?: string | null;
     stats_run?: StatsRunRef | null;
+    block_curve?: MDConvergenceBlockCurvePoint[] | null;
+    acf_lags?: number[] | null;
 }
 
 export interface MDConvergenceDiagnostics {

@@ -1,5 +1,6 @@
 import { mountedApplicationBase } from '../lib/sourceResultReturn';
 import { useState } from 'react';
+import { InlineStatsToolkitEmbed } from './InlineStatsToolkitEmbed';
 
 export interface SummaryRecomputeOptions {
     histogram_bins: number;
@@ -71,7 +72,7 @@ export function StatsPanelControls(props: StatsPanelControlsProps) {
     };
 
     return (
-        <div className="flex flex-wrap items-center gap-2 text-xs" data-stats-panel-controls={props.kind}>
+        <div className="flex flex-wrap items-center gap-2 text-xs has-[[data-inline-stats-panel=true]]:w-full" data-stats-panel-controls={props.kind}>
             {props.stale && (
                 <span
                     className="rounded border border-amber-500/40 bg-amber-500/15 px-1.5 py-0.5 font-medium text-amber-300"
@@ -106,6 +107,12 @@ export function StatsPanelControls(props: StatsPanelControlsProps) {
                 >
                     Open in Stats
                 </a>
+            )}
+            {props.statsRunId && (
+                <InlineStatsToolkitEmbed
+                    runId={props.statsRunId}
+                    title={props.kind === 'correlation' ? 'Correlation analysis in Stats Toolkit' : 'Summary statistics in Stats Toolkit'}
+                />
             )}
             {props.onRecompute && (
                 <div className="inline-flex flex-wrap items-center gap-1.5">

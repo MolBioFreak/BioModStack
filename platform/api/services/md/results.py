@@ -50,6 +50,8 @@ MAX_ARTIFACTS = 1024
 MAX_ANALYSIS_POINTS = 10_000
 # minItems for timeseries.convergence_diagnostics (per replica, never pooled).
 MIN_CONVERGENCE_FRAMES = 12
+MAX_CONVERGENCE_BLOCK_CURVE_POINTS = 64
+MAX_CONVERGENCE_ACF_LAGS = 64
 MAX_RESIDUE_METRICS = 10_000
 
 
@@ -840,6 +842,66 @@ def md_convergence_input_signature(completed_reports: list[dict[str, Any]]) -> s
     return hashlib.sha256(raw).hexdigest()
 
 
+def _finite_float(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    fval = float(value)
+    return fval if math.isfinite(fval) else None
+
+
+def _positive_int(value: Any) -> int | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value if value >= 1 else None
+    if isinstance(value, float) and math.isfinite(value) and value >= 1.0 and value.is_integer():
+        return int(value)
+    return None
+
+
+def _sanitize_convergence_block_curve(raw: Any) -> list[dict[str, Any]] | None:
+    if not isinstance(raw, list) or not raw:
+        return None
+    curve: list[dict[str, Any]] = []
+    for entry in raw[:MAX_CONVERGENCE_BLOCK_CURVE_POINTS]:
+        if not isinstance(entry, Mapping):
+            continue
+        block_size = _positive_int(entry.get("block_size"))
+        block_sem = _finite_float(entry.get("block_sem"))
+        if block_size is None or block_sem is None or block_sem < 0.0:
+            continue
+        point: dict[str, Any] = {
+            "block_size": block_size,
+            "block_sem": block_sem,
+        }
+        raw_n_blocks = entry.get("n_blocks")
+        if raw_n_blocks is not None:
+            n_blocks = _positive_int(raw_n_blocks)
+            if n_blocks is None:
+                continue
+            point["n_blocks"] = n_blocks
+        raw_sem_error = entry.get("sem_error")
+        if raw_sem_error is not None:
+            sem_error = _finite_float(raw_sem_error)
+            if sem_error is None or sem_error < 0.0:
+                continue
+            point["sem_error"] = sem_error
+        curve.append(point)
+    return curve or None
+
+
+def _sanitize_convergence_acf_lags(raw: Any) -> list[float] | None:
+    if not isinstance(raw, list) or not raw:
+        return None
+    lags: list[float] = []
+    for value in raw[:MAX_CONVERGENCE_ACF_LAGS]:
+        fval = _finite_float(value)
+        if fval is None:
+            break
+        lags.append(fval)
+    return lags or None
+
+
 def _format_convergence_replica(
     replica: Any,
     diag: Mapping[str, Any],
@@ -862,7 +924,7 @@ def _format_convergence_replica(
     ):
         converged = False
         caveat = "insufficient_effective_sample_size"
-    return {
+    payload: dict[str, Any] = {
         "replica": replica,
         "n_frames": diag.get("n"),
         "std": std_val,
@@ -882,6 +944,13 @@ def _format_convergence_replica(
         "convergence_caveat": caveat,
         "stats_run": stats_run,
     }
+    block_curve = _sanitize_convergence_block_curve(diag.get("block_curve"))
+    if block_curve is not None:
+        payload["block_curve"] = block_curve
+    acf_lags = _sanitize_convergence_acf_lags(diag.get("acf_lags"))
+    if acf_lags is not None:
+        payload["acf_lags"] = acf_lags
+    return payload
 
 
 def resolve_md_analysis_dir(job: MDJobRecord) -> Path | None:

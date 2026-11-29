@@ -28,6 +28,12 @@ import {
     type CorrelationRecomputeOptions,
     type SummaryRecomputeOptions,
 } from './StatsPanelControls';
+import {
+    applyFigureInspectorToPlot,
+    createDefaultFigureInspectorState,
+    type FigureInspectorState,
+} from '../lib/plotlyFigureTools';
+import { PlotlyFigureTools, usePlotlyLabFigureContext } from './PlotlyFigureTools';
 
 export interface CohortInitialMetrics { x?: string; y?: string; distribution?: string; headline?: string[] }
 
@@ -89,12 +95,47 @@ export function usePlotTheme() {
 }
 
 /** Observe the actual panel, including side-panel and tab layout changes, not just window resizes. */
-export function CohortPlot({ label, data, layout, onClick, onSelected, height = 350 }: {
+export function CohortPlot({ label, data, layout, onClick, onSelected, height = 350, disableFigureTools = false }: {
     label: string; data: Data[]; layout: Partial<Layout>; height?: number;
     onClick?: (event: PlotMouseEvent) => void; onSelected?: (event: PlotSelectionEvent) => void;
+    disableFigureTools?: boolean;
 }) {
     const host = useRef<HTMLDivElement>(null);
     const [width, setWidth] = useState<number>();
+    const labContext = usePlotlyLabFigureContext();
+    const initialScaleBaseline = useMemo<Partial<FigureInspectorState>>(
+        () => ({
+            xScale: layout.xaxis?.type === 'log' ? 'log' : 'linear',
+            yScale: layout.yaxis?.type === 'log' ? 'log' : 'linear',
+        }),
+        [layout.xaxis?.type, layout.yaxis?.type],
+    );
+    const [localFigureState, setLocalFigureState] = useState<FigureInspectorState>(
+        () => createDefaultFigureInspectorState(initialScaleBaseline),
+    );
+    const isManagedByLab = Boolean(labContext) && !disableFigureTools;
+    const activeFigureState = isManagedByLab && labContext ? labContext.state : localFigureState;
+    const applied = useMemo(
+        () => (disableFigureTools ? { data, layout, warnings: [] as string[] } : applyFigureInspectorToPlot(data, layout, activeFigureState)),
+        [disableFigureTools, data, layout, activeFigureState],
+    );
+    const effectiveLayout = useMemo<Partial<Layout>>(
+        () => ({ ...applied.layout, autosize: true, width, height }),
+        [applied.layout, width, height],
+    );
+    const hideScales = useMemo(
+        () => data.length > 0 && data.every((trace) => trace.type === 'pie'),
+        [data],
+    );
+    useEffect(() => {
+        if (!isManagedByLab || !labContext) return;
+        labContext.registerExportFigure({ data: applied.data, layout: effectiveLayout });
+        labContext.reportWarnings(applied.warnings);
+        return () => {
+            labContext.registerExportFigure(null);
+            labContext.reportWarnings([]);
+        };
+    }, [isManagedByLab, labContext, applied.data, effectiveLayout, applied.warnings]);
     useEffect(() => {
         const element = host.current;
         if (!element) return;
@@ -105,7 +146,20 @@ export function CohortPlot({ label, data, layout, onClick, onSelected, height = 
         return () => observer.disconnect();
     }, []);
     return <div ref={host} role="region" aria-label={label} className="min-w-0 overflow-hidden">
-        <Plot data={data} layout={{ ...layout, autosize: true, width, height }} config={CONFIG}
+        {!disableFigureTools && !isManagedByLab && (
+            <PlotlyFigureTools
+                figureLabel={label}
+                state={localFigureState}
+                onChange={setLocalFigureState}
+                onReset={() => setLocalFigureState(createDefaultFigureInspectorState(initialScaleBaseline))}
+                plotContainerRef={host}
+                exportData={applied.data}
+                exportLayout={effectiveLayout}
+                warnings={applied.warnings}
+                hideScales={hideScales}
+            />
+        )}
+        <Plot data={applied.data} layout={effectiveLayout} config={CONFIG}
             useResizeHandler style={{ width: '100%', height }} onClick={onClick} onSelected={onSelected} />
     </div>;
 }

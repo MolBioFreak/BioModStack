@@ -25,6 +25,8 @@ import {
 import MolstarViewer from './MolstarViewer';
 import { requireMolecularDynamicsReturn } from './gen2StartingStructureState';
 import MDNativeAnalysis, { mdLaneLabel } from './MDNativeAnalysis';
+import { CohortPlot } from './CohortAnalytics';
+import { InlineStatsToolkitEmbed } from './InlineStatsToolkitEmbed';
 import type { MDSceneState } from '../structureViewer/contracts/mdTrajectory';
 
 const formatApiError = (error: unknown, fallback: string): string => {
@@ -61,6 +63,8 @@ const formatFailure = (failure: unknown): string | null => {
     }
     return null;
 };
+
+const CONVERGENCE_REPLICA_COLORS = ['#22d3ee', '#f59e0b', '#a78bfa', '#34d399', '#fb7185', '#60a5fa'];
 
 const layout: Partial<Layout> = {
     autosize: true,
@@ -319,6 +323,133 @@ export default function MDResultsPane({ jobId, returnTo }: { jobId: string; retu
             customdata: report.residue_metrics!.map((residue) => [residue.resname, report.method === 'md_selection_rmsd_v1' ? residue.atom_count ?? null : residue.backbone_atom_count ?? null]),
             hovertemplate: '%{x} %{customdata[0]}<br>RMSF %{y:.3f} Å<br>%{customdata[1]} selected atoms<extra></extra>',
         })), [reports]);
+    const convergenceReplicas = useMemo(
+        () => nativeAnalysis?.convergence_diagnostics?.replicas ?? [],
+        [nativeAnalysis?.convergence_diagnostics?.replicas],
+    );
+    const blockSemTraces = useMemo<Data[]>(() => {
+        const built: Data[] = [];
+        convergenceReplicas.forEach((row, idx) => {
+            const rawCurve = Array.isArray(row.block_curve) ? row.block_curve : [];
+            const points = rawCurve.filter(
+                (pt) =>
+                    typeof pt.block_size === 'number'
+                    && Number.isFinite(pt.block_size)
+                    && pt.block_size > 0
+                    && typeof pt.block_sem === 'number'
+                    && Number.isFinite(pt.block_sem)
+                    && pt.block_sem >= 0,
+            );
+            if (points.length === 0) return;
+            const color = CONVERGENCE_REPLICA_COLORS[idx % CONVERGENCE_REPLICA_COLORS.length];
+            const name = mdLaneLabel(lanes.find((lane) => lane.replica === row.replica) ?? { replica: row.replica ?? idx });
+            const hasSemError = points.some((pt) => typeof pt.sem_error === 'number' && Number.isFinite(pt.sem_error) && pt.sem_error >= 0);
+            built.push({
+                type: 'scatter',
+                mode: 'lines+markers',
+                name: `${name} Block SEM`,
+                x: points.map((pt) => pt.block_size),
+                y: points.map((pt) => pt.block_sem),
+                ...(hasSemError ? {
+                    error_y: {
+                        type: 'data' as const,
+                        array: points.map((pt) => (typeof pt.sem_error === 'number' && Number.isFinite(pt.sem_error) && pt.sem_error >= 0 ? pt.sem_error : 0)),
+                        visible: true,
+                    },
+                } : {}),
+                line: { color, width: 2 },
+                marker: { color, size: 6 },
+                customdata: points.map((pt) => [pt.n_blocks ?? null, pt.sem_error ?? null]),
+                hovertemplate: `${name}<br>Block size %{x}<br>Block SEM %{y:.4f} Å<br>Blocks %{customdata[0]}<extra></extra>`,
+            });
+            if (typeof row.naive_sem === 'number' && Number.isFinite(row.naive_sem)) {
+                const sizes = points.map((pt) => pt.block_size);
+                const minSize = Math.min(...sizes);
+                const maxSize = Math.max(...sizes);
+                built.push({
+                    type: 'scatter',
+                    mode: 'lines',
+                    name: `${name} Naive SEM`,
+                    x: [minSize, maxSize],
+                    y: [row.naive_sem, row.naive_sem],
+                    line: { color, width: 1.5, dash: 'dash' },
+                    hovertemplate: `${name} Naive SEM %{y:.4f} Å<extra></extra>`,
+                });
+            }
+        });
+        return built;
+    }, [convergenceReplicas, lanes]);
+    const blockSemLayout = useMemo<Partial<Layout>>(() => ({
+        margin: { l: 64, r: 20, t: 24, b: 56 },
+        paper_bgcolor: '#0f172a',
+        plot_bgcolor: '#0f172a',
+        font: { color: '#cbd5e1' },
+        legend: { orientation: 'h', y: -0.26 },
+        xaxis: { title: { text: 'Block size (frames)' }, type: 'log', gridcolor: '#334155' },
+        yaxis: { title: { text: 'Block SEM (Å)' }, gridcolor: '#334155', rangemode: 'tozero' },
+    }), []);
+    const { acfTraces, acfConfidenceBound } = useMemo(() => {
+        const built: Data[] = [];
+        const validFrameCounts: number[] = [];
+        convergenceReplicas.forEach((row, idx) => {
+            if (!Array.isArray(row.acf_lags) || row.acf_lags.length === 0) return;
+            const lags: number[] = [];
+            for (const value of row.acf_lags) {
+                if (typeof value !== 'number' || !Number.isFinite(value)) break;
+                lags.push(value);
+            }
+            if (lags.length === 0) return;
+            if (typeof row.n_frames === 'number' && Number.isFinite(row.n_frames) && row.n_frames > 0) {
+                validFrameCounts.push(row.n_frames);
+            }
+            const color = CONVERGENCE_REPLICA_COLORS[idx % CONVERGENCE_REPLICA_COLORS.length];
+            const name = mdLaneLabel(lanes.find((lane) => lane.replica === row.replica) ?? { replica: row.replica ?? idx });
+            built.push({
+                type: 'bar',
+                name: `${name} ACF`,
+                x: lags.map((_, lag) => lag),
+                y: lags,
+                marker: { color },
+                hovertemplate: `${name}<br>Lag %{x}<br>ACF %{y:.3f}<extra></extra>`,
+            });
+        });
+        const nFrames = validFrameCounts.length > 0 ? Math.min(...validFrameCounts) : null;
+        const bound = nFrames != null ? 1.96 / Math.sqrt(nFrames) : null;
+        return {
+            acfTraces: built,
+            acfConfidenceBound: nFrames != null && bound != null ? { nFrames, bound } : null,
+        };
+    }, [convergenceReplicas, lanes]);
+    const acfLayout = useMemo<Partial<Layout>>(() => ({
+        margin: { l: 58, r: 20, t: 24, b: 56 },
+        paper_bgcolor: '#0f172a',
+        plot_bgcolor: '#0f172a',
+        font: { color: '#cbd5e1' },
+        barmode: 'group',
+        legend: { orientation: 'h', y: -0.26 },
+        xaxis: { title: { text: 'Lag (frames)' }, gridcolor: '#334155' },
+        yaxis: { title: { text: 'Autocorrelation (ACF)' }, range: [-1.05, 1.05], gridcolor: '#334155', zeroline: true, zerolinecolor: '#475569' },
+        shapes: acfConfidenceBound ? [
+            {
+                type: 'line',
+                xref: 'paper',
+                x0: 0,
+                x1: 1,
+                y0: acfConfidenceBound.bound,
+                y1: acfConfidenceBound.bound,
+                line: { color: '#94a3b8', width: 1.5, dash: 'dash' },
+            },
+            {
+                type: 'line',
+                xref: 'paper',
+                x0: 0,
+                x1: 1,
+                y0: -acfConfidenceBound.bound,
+                y1: -acfConfidenceBound.bound,
+                line: { color: '#94a3b8', width: 1.5, dash: 'dash' },
+            },
+        ] : [],
+    }), [acfConfidenceBound]);
     const lifecyclePanel = lifecycle.isError ? <div role="alert" className="rounded-xl border border-amber-500/30 bg-amber-500/10 p-4 text-amber-100">
         Dynamics lifecycle is unavailable. Lifecycle commands are disabled. Available independent results are shown below.
         <button type="button" disabled={lifecycle.isFetching} onClick={() => lifecycle.refetch()} className="ml-3 underline disabled:opacity-50">Retry lifecycle read</button>
@@ -461,15 +592,22 @@ export default function MDResultsPane({ jobId, returnTo }: { jobId: string; retu
                 <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-4" data-bms-md-convergence="true">
                     <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
                         <h2 className="font-semibold text-white">Convergence diagnostics (Stats Toolkit)</h2>
-                        <div className="flex flex-wrap items-center gap-2 text-xs">
+                        <div className="flex flex-wrap items-center gap-2 text-xs has-[[data-inline-stats-panel=true]]:w-full">
                             {analysisData.convergence_diagnostics.stale && <span className="rounded border border-amber-400/50 bg-amber-500/10 px-1.5 py-0.5 text-amber-200">stale</span>}
                             {analysisData.convergence_diagnostics.stats_run?.run_id && (
                                 <a
                                     href={`${mountedApplicationBase()}stats?run_id=${encodeURIComponent(analysisData.convergence_diagnostics.stats_run.run_id)}`}
+                                    data-open-in-stats="true"
                                     className="rounded border border-cyan-400/40 bg-cyan-500/10 px-2 py-0.5 text-cyan-200 hover:bg-cyan-500/20"
                                 >
                                     Open in Stats
                                 </a>
+                            )}
+                            {analysisData.convergence_diagnostics.stats_run?.run_id && (
+                                <InlineStatsToolkitEmbed
+                                    runId={analysisData.convergence_diagnostics.stats_run.run_id}
+                                    title="MD convergence diagnostics in Stats Toolkit"
+                                />
                             )}
                             <button
                                 type="button"
@@ -493,6 +631,7 @@ export default function MDResultsPane({ jobId, returnTo }: { jobId: string; retu
                             Convergence diagnostics failed.{analysisData.convergence_diagnostics.errors?.length ? ` ${analysisData.convergence_diagnostics.errors.map((e) => `Replica ${e.replica ?? '?'}: ${e.error}`).join('; ')}` : ''}
                         </div>
                     ) : analysisData.convergence_diagnostics.replicas.length > 0 ? (
+                        <>
                         <div className="overflow-x-auto">
                             <table className="w-full text-left text-xs text-slate-200">
                                 <thead>
@@ -530,6 +669,43 @@ export default function MDResultsPane({ jobId, returnTo }: { jobId: string; retu
                                 </tbody>
                             </table>
                         </div>
+                        {(blockSemTraces.length > 0 || acfTraces.length > 0) && (
+                            <div className="mt-4 grid gap-4 xl:grid-cols-2" data-bms-md-convergence-charts="true">
+                                {blockSemTraces.length > 0 && (
+                                    <div className="rounded-lg border border-slate-800 bg-slate-950/50 p-3" data-bms-md-block-sem-chart="true">
+                                        <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+                                            <h3 className="text-xs font-semibold text-slate-200">Flyvbjerg-Petersen Block-SEM curve</h3>
+                                            <span className="text-[11px] text-slate-400">Dashed line: naive SEM</span>
+                                        </div>
+                                        <CohortPlot
+                                            label="Flyvbjerg-Petersen Block-SEM curve"
+                                            data={blockSemTraces}
+                                            layout={blockSemLayout}
+                                            height={300}
+                                        />
+                                    </div>
+                                )}
+                                {acfTraces.length > 0 && (
+                                    <div className="rounded-lg border border-slate-800 bg-slate-950/50 p-3" data-bms-md-acf-chart="true">
+                                        <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+                                            <h3 className="text-xs font-semibold text-slate-200">Autocorrelation function (ACF)</h3>
+                                            {acfConfidenceBound && (
+                                                <span className="text-[11px] text-slate-400">
+                                                    95% CI ±{acfConfidenceBound.bound.toFixed(3)} (±1.96/√{acfConfidenceBound.nFrames})
+                                                </span>
+                                            )}
+                                        </div>
+                                        <CohortPlot
+                                            label="Autocorrelation function (ACF) by lag"
+                                            data={acfTraces}
+                                            layout={acfLayout}
+                                            height={300}
+                                        />
+                                    </div>
+                                )}
+                            </div>
+                        )}
+                        </>
                     ) : (
                         <p className="text-xs text-slate-400">No convergence diagnostics published.</p>
                     )}
