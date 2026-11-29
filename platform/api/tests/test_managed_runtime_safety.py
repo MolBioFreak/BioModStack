@@ -726,7 +726,7 @@ def production_release_manifest(count=88037):
             for row in production_weight_rows(count)]
     rows.append(dict(name='containers/fold-cp.sif', sha256='7' * 64, size_bytes=10446983168,
                      mode=0o444, kind='runtime_image'))
-    rows.append(dict(name='containers/frustrampnn.sif', sha256='8' * 64, size_bytes=10201653248,
+    rows.append(dict(name='containers/pytorch_frustratometer.sif', sha256='8' * 64, size_bytes=10201653248,
                      mode=0o444, kind='runtime_image'))
     return dict(selection=dict(kind='workflow', model_id='a' * 64),
                 source_revision='b' * 40, source_tree='c' * 40, artifacts=rows)

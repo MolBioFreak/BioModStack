@@ -16,7 +16,7 @@ from model_registry import ModelRegistry
 import routers.jobs as jobs
 from services import job_requests
 from services.nextflow import build_nextflow_command
-from services.frustrampnn.settings import default_settings
+from services.frustratometer.settings import default_settings
 from template_registry import TemplateRegistry
 
 
@@ -62,41 +62,35 @@ def test_structure_template_owns_fold_cp_predictor_and_oem_controls() -> None:
         assert condition["values"] == ["fold_cp"]
 
 
-def test_fold_cp_runtime_uses_structure_frustrampnn_parent_fanout() -> None:
+def test_fold_cp_runtime_uses_frustratometer_parent_fanout() -> None:
     workflow = (API_ROOT.parents[1] / "workflows" / "boltz_cp_experimental.nf").read_text(encoding="utf-8")
 
-    assert "SchedulerFrustraMPNNParentFanout" in workflow
-    assert "Channel.value('structure_prediction')" in workflow
-    assert "params.run_frustrampnn != false" in workflow
+    assert "FrustratometerParentFanout" in workflow
+    assert "Channel.value('boltz_cp_experimental')" in workflow
+    assert "params.get('run_frustratometer', false) == true" in workflow
 
 
-def test_build_nextflow_command_threads_fold_cp_frustrampnn_authority(tmp_path: Path) -> None:
-    settings = default_settings().model_dump(mode="json", exclude_none=False)
+def test_build_nextflow_command_threads_fold_cp_frustratometer_authority(tmp_path: Path) -> None:
+    settings = default_settings()
     cmd = build_nextflow_command(
         "boltz_cp_experimental",
         "design",
         {
             "sequence": "MKTIIALSYIFCLVFADYKDDDDA",
-            "sequence_name": "fold_cp_frustrampnn",
+            "sequence_name": "fold_cp_frustratometer",
             "pinned_gpus": [0],
             "gpu_id": 0,
-            "run_frustrampnn": True,
-            "frustrampnn_requiredness": "required",
-            "frustrampnn_settings": settings,
+            "run_frustratometer": True,
+            "frustratometer_settings": settings,
         },
         str(tmp_path / "out"),
-        job_id="job-fold-cp-frustrampnn",
+        job_id="job-fold-cp-frustratometer",
     )
 
-    assert _flag_value(cmd, "--job_id") == "job-fold-cp-frustrampnn"
-    assert _flag_value(cmd, "--run_frustrampnn") == "true"
-    assert _flag_value(cmd, "--frustrampnn_requiredness") == "required"
-    assert _flag_value(cmd, "--frustrampnn_settings_value_origin") == "bms_default"
-    assert _flag_value(cmd, "--frustrampnn_physical_gpu_id") == "0"
-    transported = json.loads(_flag_value(cmd, "--frustrampnn_settings"))
-    assert "settings_value_origin" not in transported
-    assert transported["schema_name"] == "frustrampnn_settings"
-    assert transported["schema_version"] == 2
+    assert _flag_value(cmd, "--job_id") == "job-fold-cp-frustratometer"
+    assert _flag_value(cmd, "--run_frustratometer") == "true"
+    transported = json.loads(_flag_value(cmd, "--frustratometer_settings"))
+    assert transported == settings
 
 
 def test_build_nextflow_command_maps_boltz_cp_experimental_params(tmp_path: Path) -> None:

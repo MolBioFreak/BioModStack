@@ -149,7 +149,7 @@ def test_generated_launcher_runner_selects_one_shared_body(installation, tmp_pat
     index.chmod(0o444)
     if binding == 'absent':
         monkeypatch.delenv(KEY)
-    params = dict(sequence='AAAA', boltz_use_msa=False, run_frustrampnn=False)
+    params = dict(sequence='AAAA', boltz_use_msa=False, run_frustratometer=False)
     plan = build_selected_execution_plan(model_id='boltz2', mode='predict',
         entrypoint='structure_prediction.nf', requested=canonical_bytes(params),
         effective=canonical_bytes(params), native_parameters=params,

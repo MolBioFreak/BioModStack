@@ -21,21 +21,21 @@ def _compile(model, mode, params, output):
 
 @pytest.mark.parametrize('selected', [False, True])
 def test_actual_selected_frustra_parent_admits_waiter_overlap(tmp_path, selected):
-    invocation = _compile('boltz2', 'predict', dict(sequence='AAAA', run_frustrampnn=selected,
+    invocation = _compile('boltz2', 'predict', dict(sequence='AAAA', run_frustratometer=selected,
         boltz_use_msa=False), tmp_path)
     plan = invocation.execution_plan
     resources = selected_plan_target_resources(SimpleNamespace(id='local'), plan, gpu_ids=[0], scratch_bytes=0)
     retained = selected_plan_target_resources(SimpleNamespace(id='local'), plan.to_dict(), gpu_ids=[0], scratch_bytes=0)
     assert resources == retained
     waiters = [c for c in plan.metadata.static_components
-               if c.authority.endswith(':SpawnWaitFrustraMPNNParentChildren')]
+               if c.authority.endswith(':SubmitAndWaitFrustratometerChildren')]
     assert len(waiters) == int(selected)
     assert bool(resources['coordinator_overlap']['cpus']) == selected
     assert resources['required']['cpus'] == resources['compute']['cpus'] + resources['coordinator_overlap']['cpus']
     from scripts.lib.component_adapter import native_resource_config
     config = native_resource_config(plan.to_dict(), resources, str(tmp_path/'compute.lock'), nextflow.PROJECT_ROOT)
     if selected:
-        block = config.split("withName: 'SpawnWaitFrustraMPNNParentChildren'",1)[1].split('}',1)[0]
+        block = config.split("withName: 'SubmitAndWaitFrustratometerChildren'",1)[1].split('}',1)[0]
         assert 'maxForks = 1' in block and 'flock' not in block
     assert 'flock -x 198' in config
 
@@ -253,7 +253,7 @@ async def test_process_loss_md_recovery_invokes_native_component_completion(tmp_
     async def native(current, session, output_dir):
         calls.append((current.id, output_dir))
         current.status=current.queue_status='completed'
-    monkeypatch.setattr(nextflow, '_finalize_local_md_job', native)
+    monkeypatch.setattr(nextflow, 'finalize_local_md_job', native)
     try:
         await orchestrator.GPUOrchestrator(sessions, lambda: [], AsyncMock()).check_job_completions()
         assert calls == [('md-recover-child', str(tmp_path/'child'))]

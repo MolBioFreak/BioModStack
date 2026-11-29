@@ -11,10 +11,9 @@ from sqlalchemy import select
 
 from database import Design, Job, get_session
 from experiment_database import get_experiment_session
-from routers import frustrampnn as fr
-from services.frustrampnn import jobs as children
+from routers import frustratometer as fr
+from services.frustratometer import jobs as children
 from services.plr_validator_scores import validator_scores
-from test_frustrampnn_child_jobs import child_db, _pdb
 from prep_boltz_yaml import process_pdb_files
 
 
@@ -59,6 +58,42 @@ def test_protenix_declared_percent_not_value_autodetected(tmp_path, value):
     assert columns['conf_score'] == 0 and columns['has_clash'] is False
 
 
+import pytest_asyncio
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+from database import Base
+
+
+def _pdb() -> bytes:
+    return (
+        'ATOM      1  N   GLY A   1       0.000   0.000   0.000  1.00 20.00           N  \n'
+        'ATOM      2  CA  GLY A   1       1.458   0.000   0.000  1.00 20.00           C  \n'
+        'ATOM      3  C   GLY A   1       2.009   1.420   0.000  1.00 20.00           C  \n'
+        'ATOM      4  O   GLY A   1       1.251   2.390   0.000  1.00 20.00           O  \n'
+        'END\n'
+    ).encode('utf-8')
+
+
+@pytest_asyncio.fixture
+async def child_db(tmp_path, monkeypatch):
+    import paths
+    from services import job_submission
+    results = tmp_path / 'results'; results.mkdir()
+    inputs = tmp_path / 'inputs'; inputs.mkdir()
+    allowed = {'data': tmp_path, 'inputs': inputs, 'results': results}
+    for mod in (paths, children, job_submission):
+        monkeypatch.setattr(mod, 'get_data_root', lambda: tmp_path)
+        monkeypatch.setattr(mod, 'get_inputs_dir', lambda: inputs)
+        monkeypatch.setattr(mod, 'get_results_dir', lambda: results)
+        monkeypatch.setattr(mod, 'get_allowed_roots', lambda: allowed)
+    engine = create_async_engine(f'sqlite+aiosqlite:///{tmp_path / "child.db"}')
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    try:
+        yield async_sessionmaker(engine, expire_on_commit=False), results
+    finally:
+        await engine.dispose()
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize('placement', ['omitted', 'local', 'worker'])
 @pytest.mark.parametrize('published', [True, False])
@@ -66,9 +101,7 @@ async def test_loop_route_real_child_lineage_placement_and_copy(child_db, monkey
     from datetime import datetime
     from database import ExecutionTarget
     from routers import jobs as jobs_route
-    import paths
     sessions, results = child_db
-    monkeypatch.setattr(paths, 'get_results_dir', lambda: results)
     source_root = results / 'loop'
     review = source_root / '.bms-review-import/test/candidate'
     review.mkdir(parents=True)
@@ -98,16 +131,12 @@ async def test_loop_route_real_child_lineage_placement_and_copy(child_db, monkey
         if placement != 'omitted':
             body['execution_target_id'] = 'vast:fixture' if placement == 'worker' else None
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test') as client:
-            response = await client.post('/api/frustrampnn/jobs/loop/analyze-loop-candidates', json=body)
+            response = await client.post('/api/frustratometer/jobs/loop/analyze-loop-candidates', json=body)
             if placement == 'worker':
                 assert response.status_code == 409, response.text
                 detail = response.json()['detail']
                 assert detail['code'] == 'remote_prepared_job_review_required'
-                # Inspect the actual standard prepared requests, not a mocked creator.
-                prepared = list(results.glob('frustrampnn_*/inputs/frustrampnn_job.json'))
-                assert len(prepared) == 1
-                child = Job(**json.loads(prepared[0].read_text()))
-                payload = children.prepared_child_request(child).model_dump(mode='json')
+                payload = detail['job_request']
                 preview = await client.post('/api/jobs/execution-plan/preview', json=payload)
                 assert preview.status_code == 200, preview.text
                 assert preview.json()['admissible'], preview.text
@@ -117,21 +146,20 @@ async def test_loop_route_real_child_lineage_placement_and_copy(child_db, monkey
             else:
                 assert response.status_code == 202, response.text
                 assert response.json()['analyses'][0]['candidate'] == candidate.name
-        ids = list((await session.execute(select(Job.id).where(Job.model_id == 'frustrampnn'))).scalars())
+        ids = list((await session.execute(select(Job.id).where(Job.model_id == 'pytorch_frustratometer'))).scalars())
         assert len(ids) == 1
         child_id = ids[0]
     # Reopen the private store and read the persisted source lineage and bytes.
     async with sessions() as session:
         child = await session.get(Job, child_id)
-        assert child.parent_job_id == 'loop'
-        assert child.selection_source_job_id == 'loop'
-        assert child.selection_source_type == ('selected_designs' if published else 'selected_native_artifacts')
         assert child.execution_target_id == ('vast:fixture' if placement == 'worker' else None)
-        selected = child.params[children.ENVELOPE_KEY]['selection'][0]
-        assert selected['source_job_id'] == 'loop'
-        assert selected['design_id'] == ('exact-design' if published else None)
-        assert selected['producer_coordinates']['original_source_sha256'] == hashlib.sha256(original).hexdigest()
-        copied = (Path(child.output_dir) / selected['snapshot_relative_path']).read_bytes()
-        assert copied == fr._heavy_atoms_only(original)
-        assert selected['sha256'] == hashlib.sha256(copied).hexdigest()
+        assert child.params['source_job_id'] == 'loop'
+        assert child.params['selection_source_job_id'] == 'loop'
+        assert child.params['selection_source_type'] == ('selected_designs' if published else 'resequence_loop_candidate')
+        assert child.params.get('source_design_id') == ('exact-design' if published else None)
+        meta = child.params['source_metadata']
+        assert meta['original_source_sha256'] == hashlib.sha256(original).hexdigest()
+        copied = Path(child.params['target_pdb']).read_bytes()
+        assert copied == children._heavy_atoms_only(original)
+        assert meta['copied_source_sha256'] == hashlib.sha256(copied).hexdigest()
     assert candidate.read_bytes() == original

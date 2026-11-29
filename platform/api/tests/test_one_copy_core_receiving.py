@@ -24,11 +24,11 @@ def test_weight_object_classification_resolves_only_selected_store_alias(tmp_pat
 def test_selected_frustra_metadata_keeps_remote_packing_source_owner():
     from model_registry import selected_execution_metadata
     from native_components import PROCESS_CONTRACTS
-    metadata = selected_execution_metadata('frustrampnn', 'analyze', {}, 'workflows/frustrampnn_analysis.nf')
-    assert any(d.relative_path == 'scripts/stage_frustrampnn_parent_candidate.py'
+    metadata = selected_execution_metadata('pytorch_frustratometer', 'analyze', {}, 'workflows/frustratometer_analysis.nf')
+    assert any(d.relative_path == 'scripts/run_frustratometer.py'
                for d in metadata.dependencies if d.kind == 'support_tool')
-    contract = PROCESS_CONTRACTS['modules/frustrampnn_parent_fanout.nf:SpawnWaitFrustraMPNNParentChildren']
-    assert 'scripts/stage_frustrampnn_parent_candidate.py' in contract[3]
+    contract = PROCESS_CONTRACTS['modules/frustratometer_parent.nf:SubmitAndWaitFrustratometerChildren']
+    assert 'scripts/run_frustratometer_parent_fanout.py' in contract[3]
 
 
 @pytest.mark.asyncio
@@ -103,7 +103,7 @@ async def test_cm_jobs_http_preview_binds_exact_installed_checkpoint(roots, tmp_
         async with AsyncClient(transport=ASGITransport(app=app), base_url='http://fixture') as client:
             response = await client.post('/api/jobs/execution-plan/preview', json={
                 'name': 'tiny CM preview', 'model_id': 'conformational_mapping', 'mode': 'map',
-                'params': {**request.launch_params, 'run_frustrampnn': True},
+                'params': {**request.launch_params, 'run_frustratometer': True},
             })
         assert response.status_code == 200, response.text
         result = response.json()

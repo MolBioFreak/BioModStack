@@ -27,7 +27,7 @@ def binder_assets(assets, monkeypatch):
     from services.remote_execution import images
     original = images.image_reference
     def image_reference(name, root, params=None):
-        return (root / name, None) if name == 'frustrampnn.sif' else original(name, root, params)
+        return (root / name, None) if name == 'pytorch_frustratometer.sif' else original(name, root, params)
     monkeypatch.setattr(cache, 'image_reference', image_reference)
     monkeypatch.setattr(images, 'image_reference', image_reference)
     for ref in workflow_pack_dependencies('antibody_denovo'):
@@ -45,13 +45,13 @@ def test_binder_union_matches_native_generator_and_consumer_members():
         ('image', 'bindcraft2.sif'), ('weights', 'alphafold/params')}
     assert len(refs) == len(workflow_pack_dependencies('antibody_denovo'))
     assert {p for k, p in refs if k == 'image'} == {
-        'bindcraft2.sif', 'boltzgen.sif', 'ppiflow.sif', 'rfantibody.sif',
+        'bindcraft2.sif', 'boltzgen.sif', 'ppiflow.sif',
         'proteinmpnn.sif', 'fampnn.sif', 'caliby.sif', 'pyrosetta_tools.sif',
-        'boltz2.sif', 'protenix.sif', 'esmfold2.sif', 'foundry.sif', 'frustrampnn.sif',
+        'boltz2.sif', 'protenix.sif', 'esmfold2.sif', 'foundry.sif', 'pytorch_frustratometer.sif',
         'md-preparation-v1.sif', 'gromacs-md-2025.3.sif', 'md-analysis-1.0.0.sif',
     }
     groups = workflow_pack_weight_groups('antibody_denovo')
-    assert set(groups) == {'bindcraft2', 'rfantibody', 'boltzgen', 'caliby_binder',
+    assert set(groups) == {'bindcraft2', 'boltzgen', 'caliby_binder',
                            'boltz2', 'esmfold2', 'ppiflow_protein_binder',
                            'ppiflow_antibody_binder', 'ppiflow_nanobody_binder',
                            'protenix'}

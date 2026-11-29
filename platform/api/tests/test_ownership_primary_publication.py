@@ -24,7 +24,7 @@ async def _primary_rows(tmp_path: Path, name: str, root: Path, publish):
         async with factory() as session:
             job = Job(id='primary-owner', name='primary-owner', model_id='rfantibody', mode='design',
                       params={}, status='running', queue_status='running', awaiting_input=False,
-                      output_dir=str(root), stage_outputs={'frustrampnn': ['manifest']})
+                      output_dir=str(root))
             session.add(job)
             await session.commit()
             await publish(job, session)
@@ -48,11 +48,6 @@ async def test_ingester_and_finalizer_publish_same_primary_rows(tmp_path, monkey
     for name in ('candidate_a', 'candidate_b'):
         (root / 'results' / 'best_designs' / f'{name}.pdb').write_text(
             'ATOM      1  CA  ALA A   1       0.000   0.000   0.000  1.00 90.00           C\nEND\n')
-
-    async def no_attachment(*_args, **_kwargs):
-        return 0
-    # The selected optional stage sends the finalizer down its own primary path.
-    monkeypatch.setattr(result_ingester, '_ingest_explicit_frustrampnn_results', no_attachment)
 
     async def ingest(job, session):
         assert await result_ingester.ingest_job_results(job.id, str(root), session) == 2

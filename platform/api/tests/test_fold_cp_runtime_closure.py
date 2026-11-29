@@ -139,7 +139,7 @@ def test_fold_cp_workflow_scope_provision_enumerates_image_and_weights(installat
                         lambda: (identity.revision, identity.tree))
     request = JobCreate(name='fold-cp closure', model_id=MODEL, mode='design', params={
         'sequence': 'MKTIIALSYIFCLVFADYKDDDDA', 'sequence_name': 'closure',
-        'pinned_gpus': [0, 1, 2, 3], 'boltz_use_msa': False, 'run_frustrampnn': False})
+        'pinned_gpus': [0, 1, 2, 3], 'boltz_use_msa': False, 'run_frustratometer': False})
     selection = WorkflowProvisionSelection(kind='workflow', workflow_request=request)
     preview, entries = cache.independent_preview(selection, target())
     assert preview.blockers == [], preview.blockers

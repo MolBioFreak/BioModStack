@@ -47,7 +47,7 @@ def compile_request():
         name='image fixture', model_id=MODEL, mode='design', params={
             'sequence': 'MKTIIALSYIFCLVFADYKDDDDA',
             'sequence_name': 'image_selection', 'pinned_gpus': [0, 1, 2, 3],
-            'boltz_use_msa': False, 'run_frustrampnn': False,
+            'boltz_use_msa': False, 'run_frustratometer': False,
         }))
 
 
@@ -90,7 +90,7 @@ def test_real_compiler_preflight_and_bundle_share_one_registered_object(installa
         native = []
         argv = nextflow.build_nextflow_command(MODEL, 'design', {
             'sequence': 'MKTIIALSYIFCLVFADYKDDDDA', 'pinned_gpus': [0, 1, 2, 3],
-            'boltz_use_msa': False, 'run_frustrampnn': False,
+            'boltz_use_msa': False, 'run_frustratometer': False,
         }, str(containers.parent / 'out'), job_id='fixture-bundle', native_invocations=native)
         invocation = native[0]
         assert argv[argv.index('--bcp_container_path') + 1] == str(image)
@@ -153,7 +153,7 @@ def test_explicit_retained_selection_precedes_new_lane_and_environment(installat
     native = []
     argv = nextflow.build_nextflow_command(MODEL, 'design', {
         'sequence': 'MKTIIALSYIFCLVFADYKDDDDA', 'pinned_gpus': [0],
-        'bcp_container_path': str(retained), 'boltz_use_msa': False, 'run_frustrampnn': False,
+        'bcp_container_path': str(retained), 'boltz_use_msa': False, 'run_frustratometer': False,
     }, str(containers.parent / 'out'), job_id='fixture-retained', native_invocations=native)
     assert argv[argv.index('--bcp_container_path') + 1] == str(retained)
     assert images.resolve_image('fold-cp.sif', containers) == newer
@@ -178,7 +178,7 @@ def test_public_workflow_preparation_uses_real_compiler(installation):
     image = publish(installation)
     request = JobCreate(name='image fixture', model_id=MODEL, mode='design', params={
         'sequence': 'MKTIIALSYIFCLVFADYKDDDDA', 'pinned_gpus': [0, 1, 2, 3],
-        'boltz_use_msa': False, 'run_frustrampnn': False,
+        'boltz_use_msa': False, 'run_frustratometer': False,
     })
     entries, plan = cache.workflow_plan(SimpleNamespace(workflow_request=request))
     assert json.loads(plan.native_parameters_json)['bcp_container_path'] == str(image)

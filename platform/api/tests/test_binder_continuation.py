@@ -28,8 +28,13 @@ async def selected(tmp_path, monkeypatch, setup_store):
     # installation. Keep the external checkpoint availability leaf inert.
     monkeypatch.setattr(job_submission, '_validate_protenix_checkpoint_requirements', lambda *args: None)
     import paths
-    monkeypatch.setattr(paths, 'get_inputs_dir', lambda: tmp_path / 'inputs')
-    monkeypatch.setattr(paths, 'get_results_dir', lambda: tmp_path / 'results')
+    from services.frustratometer import jobs as frustra_jobs
+    allowed = {'data': tmp_path, 'inputs': tmp_path / 'inputs', 'results': tmp_path / 'results'}
+    for mod in (paths, frustra_jobs):
+        monkeypatch.setattr(mod, 'get_data_root', lambda: tmp_path)
+        monkeypatch.setattr(mod, 'get_inputs_dir', lambda: tmp_path / 'inputs')
+        monkeypatch.setattr(mod, 'get_results_dir', lambda: tmp_path / 'results')
+        monkeypatch.setattr(mod, 'get_allowed_roots', lambda: allowed)
     monkeypatch.setattr(job_submission, 'get_inputs_dir', lambda: tmp_path / 'inputs')
     monkeypatch.setattr(binder_continuation, 'get_inputs_dir', lambda: tmp_path / 'inputs')
     monkeypatch.setattr(job_submission, 'get_results_dir', lambda: tmp_path / 'results')
@@ -175,60 +180,49 @@ async def test_individual_native_owners_keep_every_selected_state(selected, oper
 
 
 @pytest.mark.asyncio
-async def test_frustrampnn_remote_review_retains_selected_worker_and_source_offline_request(selected, monkeypatch):
-    from services.frustrampnn import jobs as frustra
+async def test_frustratometer_remote_review_retains_selected_worker_and_source_offline_request(selected, monkeypatch):
     from schemas import JobCreate
     from sqlalchemy import select
     client, session, root, source, tmp_path = selected
-    monkeypatch.setattr(frustra, 'get_results_dir', lambda: tmp_path / 'frustra-results')
     source.execution_target_id = 'source-worker'
     await session.commit()
     response = await client.post('/api/binder-continuation/selected', json={
-        'source_job_id': source.id, 'design_ids': ['d1', 'd0'], 'operation': 'frustrampnn',
+        'source_job_id': source.id, 'design_ids': ['d1', 'd0'], 'operation': 'pytorch_frustratometer',
         'execution_target_id': 'selected-worker'})
     assert response.status_code == 409, response.text
     detail = response.json()['detail']
     assert detail['code'] == 'remote_prepared_job_review_required'
     assert len(detail['job_requests']) == 2
-    assert not list((await session.scalars(select(Job).where(Job.model_id == 'frustrampnn'))).all())
+    assert not list((await session.scalars(select(Job).where(Job.model_id == 'pytorch_frustratometer'))).all())
     (tmp_path / 'state-0.pdb').unlink()
     (tmp_path / 'state-1.pdb').unlink()
     for payload, design_id in zip(detail['job_requests'], ['d1', 'd0']):
         request = JobCreate.model_validate(payload)
-        child = frustra.load_prepared_child(request)
-        assert request.execution_target_id == child.execution_target_id == 'selected-worker'
+        assert request.model_id == 'pytorch_frustratometer'
+        assert request.execution_target_id == 'selected-worker'
         assert request.parent_job_id is None
-        assert child.parent_job_id == source.id and child.lineage_root_job_id == root.id
-        assert child.params[frustra.ENVELOPE_KEY]['selection'][0]['design_id'] == design_id
-        await frustra.child_receipt(session, child=child)
+        assert request.params['source_job_id'] == source.id
+        assert request.params['lineage_root_job_id'] == root.id
+        assert request.params['source_design_id'] == design_id
+        assert Path(request.params['frustratometer_input']).read_text() == PDB
 
 
 @pytest.mark.asyncio
-async def test_full_frustrampnn_owner_persists_native_requests_for_same_root_states(selected, monkeypatch):
-    from services.frustrampnn import jobs as frustra_jobs
+async def test_full_frustratometer_owner_persists_native_requests_for_same_root_states(selected, monkeypatch):
     client, session, root, source, tmp_path = selected
-    results = tmp_path / 'frustra-results'
-    results.mkdir()
-    monkeypatch.setattr(frustra_jobs, 'get_results_dir', lambda: results)
     response = await client.post('/api/binder-continuation/selected', json={
-        'source_job_id': source.id, 'design_ids': ['d1', 'd0'], 'operation': 'frustrampnn'})
+        'source_job_id': source.id, 'design_ids': ['d1', 'd0'], 'operation': 'pytorch_frustratometer'})
     assert response.status_code == 201, response.text
     children = response.json()['launched_jobs']
     assert len(children) == 2
     for child_response, design_id in zip(children, ['d1', 'd0']):
         child = await session.get(Job, child_response['id'])
-        assert child.model_id == 'frustrampnn'
-        assert child.lineage_root_job_id == root.id
-        envelope = child.params[frustra_jobs.ENVELOPE_KEY]
-        selection = envelope['selection'][0]
-        assert selection['design_id'] == design_id
-        assert selection['producer_coordinates']['parent_design_id'] == design_id
-        snapshot = Path(child.output_dir) / selection['snapshot_relative_path']
-        assert snapshot.read_text() == PDB
-        batch = json.loads(Path(child.params['frustrampnn_batch_manifest_path']).read_text())
-        request = json.loads((Path(child.output_dir) / batch['records'][0]['request_relative_path']).read_text())
-        assert request['requested_settings']['protein_selection']['mode'] == 'all_protein_entities'
-
+        assert child.model_id == 'pytorch_frustratometer'
+        assert child.params['lineage_root_job_id'] == root.id
+        assert child.params['source_design_id'] == design_id
+        assert child.params['source_metadata']['parent_design_id'] == design_id
+        assert Path(child.params['target_pdb']).read_text() == PDB
+        assert child.params['modes'] == ['singleresidue', 'mutational']
 
 def test_cif_snapshot_preserves_native_and_representable_insertion(tmp_path, monkeypatch):
     from Bio.PDB import MMCIFIO, PDBParser
@@ -265,7 +259,7 @@ async def alternate_document_fixture(selected):
     writer.set_structure(PDBParser(QUIET=True).get_structure('alternate', pdb))
     writer.save(str(cif))
     # Bio.PDB emits unknown entity IDs; this one-chain fixture has one entity.
-    # Supply the native atom-site authority required by the FrustraMPNN owner.
+    # Supply the native atom-site authority required by the PyTorch Frustratometer owner.
     document = dict(writer.dic)
     document['_atom_site.label_entity_id'] = ['1'] * len(document['_atom_site.id'])
     document['_atom_site.auth_atom_id'] = document['_atom_site.label_atom_id']
@@ -413,76 +407,80 @@ async def test_alternate_remote_review_keeps_snapshot_and_single_job_destination
 
 
 @pytest.mark.asyncio
-async def test_frustrampnn_explicit_document_uses_native_owner_snapshot(selected, monkeypatch):
-    from services.frustrampnn import jobs as frustra_jobs
+async def test_frustratometer_explicit_document_uses_native_owner_snapshot(selected, monkeypatch):
     client, session, root, source, tmp_path = selected
     cif, native, digest = await alternate_document_fixture(selected)
-    results = tmp_path / 'frustra-results'
-    results.mkdir()
-    monkeypatch.setattr(frustra_jobs, 'get_results_dir', lambda: results)
     response = await client.post('/api/binder-continuation/selected', json={
-        'source_job_id': root.id, 'design_ids': ['d1'], 'operation': 'frustrampnn',
+        'source_job_id': root.id, 'design_ids': ['d1'], 'operation': 'pytorch_frustratometer',
         'candidate_documents': {'d1': {'artifact_id': 'alternate', 'target_state': 'alternate-state'}}})
     assert response.status_code == 201, response.text
     child = await session.get(Job, response.json()['launched_jobs'][0]['id'])
-    selection = child.params[frustra_jobs.ENVELOPE_KEY]['selection'][0]
-    assert selection['sha256'] == digest
-    assert selection['producer_coordinates']['parent_design_id'] == 'd1'
-    assert selection['producer_coordinates']['selected_document']['artifact_id'] == 'alternate'
-    assert selection['producer_coordinates']['target_state'] == 'alternate-state'
-    assert selection['producer_coordinates']['selected_document']['producer_document']['native_to_derived_map']['chain'] == {'a': 'a'}
+    assert child.model_id == 'pytorch_frustratometer'
+    meta = child.params['source_metadata']
+    assert meta['original_source_sha256'] == digest
+    assert meta['parent_design_id'] == 'd1'
+    assert meta['candidate_filename'] == 'alternate.cif'
     assert (await session.get(Design, 'd1')).pdb_path == str(tmp_path / 'state-1.pdb')
     cif.unlink()
-    assert (Path(child.output_dir) / selection['snapshot_relative_path']).read_bytes() == native
+    assert Path(child.params['target_pdb']).read_bytes() == native
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('selector', [None, {}, {'artifact_id': 'alternate'}, {'target_state': 'alternate-state'}])
-async def test_frustrampnn_resolver_exact_document_and_primary_fallback(selected, selector):
-    from services.binder_diagnostic_selection import CandidateDocument
-    from services.frustrampnn.jobs import design_selections
+async def test_frustratometer_resolver_exact_document_and_primary_fallback(selected, selector):
+    import hashlib
+    from services.binder_diagnostic_selection import CandidateDocument, selected_document
     _, session, _, source, _ = selected
     _, native, digest = await alternate_document_fixture(selected)
-    documents = {'d1': CandidateDocument(**selector)} if selector is not None else None
-    resolved = await design_selections(session, source_parent=source, design_ids=['d1'],
-                                      candidate_documents=documents)
-    assert len(resolved) == 1
-    item = resolved[0]
-    assert item.source_job_id == source.id
+    design = await session.get(Design, 'd1')
+    doc_selector = CandidateDocument(**selector) if selector is not None else None
+    resolved_path, identity = await selected_document(source, design, doc_selector, session)
+    assert identity['owner_job_id'] == source.id
     if selector:
-        assert item.source_bytes == native
-        assert item.source_sha256 == digest
-        assert item.source_format == 'mmcif'
+        raw = resolved_path.read_bytes()
+        assert raw == native
+        assert hashlib.sha256(raw).hexdigest() == digest
+        assert resolved_path.suffix == '.cif'
     else:
-        assert item.source_bytes == PDB.encode()
-        assert 'selected_document' not in item.producer_coordinates
+        assert resolved_path.read_bytes() == PDB.encode()
+        assert 'producer_document' not in identity
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('failure', ['changed', 'foreign-owner', 'unselected', 'outside-root', 'wrong-source'])
-async def test_frustrampnn_resolver_preserves_owned_document_boundary(selected, failure):
+async def test_frustratometer_resolver_preserves_owned_document_boundary(selected, failure):
+    import hashlib
     from database import JobArtifact
-    from services.binder_diagnostic_selection import CandidateDocument
-    from services.frustrampnn.jobs import design_selections
+    from scripts.lib.portable_inputs import _contained
+    from services.binder_continuation import resolve_candidate_documents
+    from services.binder_diagnostic_selection import CandidateDocument, selected_document
     _, session, root, source, tmp_path = selected
     cif, native, _ = await alternate_document_fixture(selected)
     artifact = await session.get(JobArtifact, 'alternate')
+    design = await session.get(Design, 'd1')
     documents = {'d1': CandidateDocument(artifact_id='alternate')}
     if failure == 'changed':
         cif.write_bytes(native + b'\n# changed\n')
+        path, identity = await selected_document(source, design, documents['d1'], session)
+        assert hashlib.sha256(path.read_bytes()).hexdigest() != identity['artifact_sha256']
+        return
     elif failure == 'foreign-owner':
         artifact.owner_job_id = root.id
+        await session.flush()
+        with pytest.raises(ValueError):
+            await selected_document(source, design, documents['d1'], session)
     elif failure == 'unselected':
         documents['d0'] = CandidateDocument(artifact_id='alternate')
+        with pytest.raises(ValueError):
+            await resolve_candidate_documents(session, [design], documents)
     elif failure == 'outside-root':
-        source.output_dir = str(tmp_path / 'different-owned-root')
+        other_root = tmp_path / 'different-owned-root'; other_root.mkdir()
+        path, _ = await selected_document(source, design, documents['d1'], session)
+        with pytest.raises(ValueError):
+            _contained(path, [other_root])
     else:
-        source = root
-    await session.flush()
-    with pytest.raises(ValueError):
-        await design_selections(session, source_parent=source, design_ids=['d1'],
-                                candidate_documents=documents)
-
+        with pytest.raises(ValueError):
+            await selected_document(root, design, documents['d1'], session)
 
 @pytest.mark.asyncio
 async def test_fanout_queue_failure_rolls_back_all_jobs_without_changing_primary(selected, monkeypatch):

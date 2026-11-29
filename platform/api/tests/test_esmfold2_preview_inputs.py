@@ -36,7 +36,7 @@ def request_for(model, components, form):
     if form != 'list':
         components = {form: components}
     return JobCreate(name='nested-input-parity', model_id=model, mode='predict', params={
-        'model_variant': 'full', 'esmf_use_msa': False, 'run_frustrampnn': False,
+        'model_variant': 'full', 'esmf_use_msa': False, 'run_frustratometer': False,
         'complex_components': components,
     })
 

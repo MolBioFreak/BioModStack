@@ -2,7 +2,7 @@
 
 Under the component runtime a local gate writes its review files into the job's result root as checkpoint artifacts.
 The HTTP gate route that used to publish review rows refuses component gates, so a local Resequence gate listed 0
-designs and Continue / FrustraMPNN had nothing to act on.
+designs and Continue / PyTorch Frustratometer had nothing to act on.
 """
 import pytest
 import pytest_asyncio
