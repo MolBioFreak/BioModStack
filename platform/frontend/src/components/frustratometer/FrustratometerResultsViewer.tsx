@@ -89,6 +89,7 @@ function PublicationViewer({
         hydrateFrustratometerSettings(job.params ?? cloneDefaultFrustratometerSettings()),
     );
     const [reanalyzeName, setReanalyzeName] = useState('');
+    const [reanalyzeOpen, setReanalyzeOpen] = useState(false);
     const [reanalyzeTarget, setReanalyzeTarget] = useState<string | null>(null);
     const queryClient = useQueryClient();
     const [summaryFilterOpts, setSummaryFilterOpts] = useState<SummaryRecomputeOptions | undefined>(undefined);
@@ -824,7 +825,7 @@ function PublicationViewer({
                     </div>
                 </details>
 
-                {!candidateId && <details className="rounded-xl border border-slate-800 bg-slate-900/60 p-3 text-xs">
+                {!candidateId && <details open={reanalyzeOpen} onToggle={(e) => setReanalyzeOpen(e.currentTarget.open)} className="rounded-xl border border-slate-800 bg-slate-900/60 p-3 text-xs">
                     <summary className="cursor-pointer font-semibold text-slate-200">
                         Reanalyze this structure with updated settings
                     </summary>
@@ -845,7 +846,7 @@ function PublicationViewer({
                             availableChains={summary.chains}
                             title="Reanalysis settings"
                         />
-                        <ExecutionTargetPicker value={reanalyzeTarget} onChange={setReanalyzeTarget} />
+                        {reanalyzeOpen && <ExecutionTargetPicker value={reanalyzeTarget} onChange={setReanalyzeTarget} />}
                         <div className="flex flex-wrap items-center gap-3">
                             <button
                                 type="button"

@@ -29,6 +29,7 @@ process StageFrustratometerParentCandidate {
 process SubmitAndWaitFrustratometerChildren {
     tag "frustratometer-fanout:${parent_workflow_id}"
     label 'CPU'
+    maxForks 1
     errorStrategy 'terminate'
     maxRetries 0
     publishDir "${params.out_dir}", mode: 'copy', pattern: 'frustratometer_parent_receipt.json'

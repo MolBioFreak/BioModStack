@@ -816,7 +816,16 @@ async def analyze_loop_candidates(
                 'response_context': response_context,
             },
         )
-    responses = [await submit_job(item, background_tasks, session, _commit=False) for item in requests]
+    responses = [
+        await submit_job(
+            item,
+            background_tasks,
+            session,
+            _commit=False,
+            _preallocated_job_id=str(uuid.uuid5(uuid.NAMESPACE_URL, f"bms:frustratometer:selected:{source_job.id}:{idx}:{uuid.uuid4().hex}")),
+        )
+        for idx, item in enumerate(requests)
+    ]
     await session.commit()
     return responses
 

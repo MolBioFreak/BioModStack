@@ -66,10 +66,10 @@ workflow STRUCTURE_PREDICTION {
             def canonical_candidates = structure_prediction_wf.out.canonical_structures.map { producer_meta, predicted ->
                 def method = producer_meta.producer_method?.toString()
                 def artifactKey = producer_meta.producer_artifact_key?.toString()
-                if (!(method ==" /[a-z0-9][a-z0-9_-]*/)) {
+                if (!(method ==~ /[a-z0-9][a-z0-9_-]*/)) {
                     error("structure prediction emitted an invalid producer method")
                 }
-                if (!(artifactKey ==" /[A-Za-z0-9][A-Za-z0-9._-]*/)) {
+                if (!(artifactKey ==~ /[A-Za-z0-9][A-Za-z0-9._-]*/)) {
                     error("structure prediction emitted an unsafe producer artifact key")
                 }
                 def producerIdentity = producerIdentitySha256(producer_meta)

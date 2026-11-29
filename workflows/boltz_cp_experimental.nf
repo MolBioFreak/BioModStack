@@ -61,7 +61,7 @@ workflow BOLTZ_CP_EXPERIMENTAL {
                 .flatten()
                 .map { structureFile ->
                     def relativePath = structureFile.toString().split('/published/', 2).last()
-                    def stem = relativePath.replaceFirst(/\.['.]+$/, '').replaceAll(/['A-Za-z0-9._-]/, '_')
+                    def stem = relativePath.replaceFirst(/\.[^.]+$/, '').replaceAll(/[^A-Za-z0-9._-]/, '_')
                     def digest = java.security.MessageDigest.getInstance('SHA-256').digest(relativePath.getBytes('UTF-8')).encodeHex().toString().take(12)
                     def candidateId = "foldcp_${stem.take(100)}_${digest}"
                     tuple([
