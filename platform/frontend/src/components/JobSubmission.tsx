@@ -464,13 +464,6 @@ export function JobSubmission() {
         setClonedValues(undefined);
     };
 
-    const openMdStructurePrediction = (values: Record<string, unknown>) => {
-        setWizardMode('templates');
-        setClonedValues(values as Record<string, UntypedApiValue>);
-        setSelectedTemplateId('structure_prediction');
-        setDedicatedTemplateVersion((version) => version + 1);
-    };
-
     const handleTemplateCardSelect = (templateId: string) => {
         const retainedDeNovo = templateId === DE_NOVO_TEMPLATE ? deNovoDraftRef.current : undefined;
         const projectTemplate = projectSetup.setup
@@ -1908,7 +1901,6 @@ export function JobSubmission() {
                                     initialValues={molecularDynamicsInitialValues}
                                     onDraftChange={projectSetup.active ? setProjectDraftValues : undefined}
                                     launchContextId={launchContextId}
-                                    onOpenStructurePrediction={openMdStructurePrediction}
                                 />
                             ) : selectedTemplateId === 'conformational_mapping' ? (
                                 <ConformationalMappingLauncher

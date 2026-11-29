@@ -23,7 +23,6 @@ export function BinderMdInvocationEditor({ call, onChange, nativeDraft, modeDraf
     const change = (value: MolecularDynamicsNativeDraft) => onChange({ ...call.params, intent: serializeMolecularDynamicsNativeDraft(value) }, value);
     return <section aria-label={`MD invocation draft ${call.invocation_id}`}>
         <p>Invocation-local native MD draft. Guided input is bound by the round owner to the exact selected structure. Placement remains with this invocation / round. This editor does not launch a Job.</p>
-        <label>Name<input aria-label="MD invocation name" value={draft.name} onChange={e => change({ ...draft, name: e.target.value })} /></label>
         <label>Input kind<select aria-label="MD invocation input kind" value={draft.input.kind} onChange={e => {
             const kind = e.target.value as MolecularDynamicsNativeDraft['input']['kind'];
             const next = modeDrafts[kind] ?? { ...draft, input: { kind }, stages: kind === 'compiled' ? [] : draft.stages };
@@ -32,7 +31,7 @@ export function BinderMdInvocationEditor({ call, onChange, nativeDraft, modeDraf
         {draft.input.kind === 'guided' && <><label>Chemistry profile<select aria-label="MD invocation chemistry profile" value={draft.input.chemistry_profile_id ?? ''} onChange={e => {
             const profile = catalog.data?.profiles.find(p => p.id === e.target.value);
             change({ ...draft, input: { ...draft.input, chemistry_profile_id: profile?.id, chemistry_profile_sha256: profile?.profile_sha256, catalog_digest: catalog.data?.catalog_digest } });
-        }}><option value="">Choose chemistry profile</option>{draft.input.chemistry_profile_id && !catalog.data?.profiles.some(p => p.id === draft.input.chemistry_profile_id) && <option value={draft.input.chemistry_profile_id}>{draft.input.chemistry_profile_id} (retained)</option>}{catalog.data?.profiles.map(p => <option key={p.id} value={p.id}>{p.id}</option>)}</select></label>{catalog.isError && <p role="status">Chemistry inventory unavailable; retained chemistry is unchanged.</p>}</>}
+        }}><option value="">Choose chemistry profile</option>{draft.input.chemistry_profile_id && !catalog.data?.profiles.some(p => p.id === draft.input.chemistry_profile_id) && <option value={draft.input.chemistry_profile_id}>{draft.input.chemistry_profile_id} (retained)</option>}{catalog.data?.profiles.map(p => <option key={p.id} value={p.id} disabled={!p.states.selectable}>{p.display_name}{p.states.selectable ? '' : ' (unavailable)'}</option>)}</select></label>{catalog.isError && <p role="status">Chemistry inventory unavailable; retained chemistry is unchanged.</p>}</>}
         <MolecularDynamicsNativeSettings value={draft} onChange={change} />
         <details><summary>Invocation native intent readback</summary><BindCraft2SettingsReadback value={call.params.intent ?? draft} /></details>
     </section>;

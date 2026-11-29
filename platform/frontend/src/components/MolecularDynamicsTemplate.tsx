@@ -46,21 +46,13 @@ interface MolecularDynamicsTemplateProps {
     initialValues?: Record<string, unknown>;
     launchContextId?: string | null;
     onDraftChange?: (draft: Record<string, unknown>) => void;
-    onOpenStructurePrediction?: (initialValues: Record<string, unknown>) => void;
 }
 
 const DEFAULT_FORM: MolecularDynamicsForm = {
     jobName: 'molecular_dynamics',
-    engine: 'gromacs',
-    inputMode: 'structure',
-    structurePath: '',
-    coordinatesPath: '',
-    topologyPath: '',
     replicas: 1,
     productionNs: 0.001,
     randomSeed: 20260717,
-    forceField: 'profile-owned',
-    waterModel: 'profile-owned',
     paddingNm: 1,
     saltMolar: 0.15,
     temperatureK: 300,
@@ -86,10 +78,23 @@ const displayError = (error: unknown, fallback: string): string => {
     if (error && typeof error === 'object') {
         const response = (error as { response?: { data?: { detail?: unknown } } }).response;
         const detail = response?.data?.detail;
-        if (detail && typeof detail === 'object' && 'message' in detail && typeof detail.message === 'string') {
+        if (detail && typeof detail === 'object' && !Array.isArray(detail) && 'message' in detail && typeof detail.message === 'string') {
             return detail.message;
         }
-        if (typeof detail === 'string') return detail;
+        if (typeof detail === 'string' && detail.trim()) return detail;
+        if (Array.isArray(detail) && detail.length > 0) {
+            return detail
+                .map((entry) => {
+                    if (entry && typeof entry === 'object' && 'msg' in entry) {
+                        const loc = Array.isArray((entry as { loc?: unknown[] }).loc)
+                            ? (entry as { loc: unknown[] }).loc.filter((part) => part !== 'body').join('.')
+                            : '';
+                        return loc ? `${loc}: ${String((entry as { msg: unknown }).msg)}` : String((entry as { msg: unknown }).msg);
+                    }
+                    return String(entry);
+                })
+                .join('; ');
+        }
     }
     return error instanceof Error ? error.message : fallback;
 };
@@ -98,7 +103,10 @@ const initialForm = (initialValues?: Record<string, unknown>): MolecularDynamics
     const initialSpec = (initialValues?.md_job_spec ?? initialValues?.md_job_config) as Record<string, unknown> | undefined;
     const intent = initialValues?.intent as Record<string, unknown> | undefined;
     const requested = intent?.requested_settings as Record<string, unknown> | undefined;
-    const stages = initialSpec?.stages as Record<string, Record<string, unknown>> | undefined;
+    const rawStages = initialSpec?.stages;
+    const stages = rawStages && typeof rawStages === 'object' && !Array.isArray(rawStages)
+        ? rawStages as Record<string, Record<string, unknown>>
+        : undefined;
     const preparation = initialSpec?.preparation as Record<string, unknown> | undefined;
     const execution = initialSpec?.execution as Record<string, unknown> | undefined;
     const production = stages?.production;
@@ -136,66 +144,12 @@ const initialForm = (initialValues?: Record<string, unknown>): MolecularDynamics
             const value = record[key];
             if (typeof value === typeof result[key]) (result as unknown as Record<string, unknown>)[key] = value;
         });
-        // Handoff drafts already remove paths at their owner; Project drafts
-        // retain the exact operator-selected inputs for cold reopen.
     }
     return result;
 };
 
 function SectionTitle({ children, note }: { children: string; note?: string }) {
     return <div className="mb-4"><h2 className="text-base font-semibold text-slate-100">{children}</h2>{note && <p className="mt-1 text-xs text-slate-500">{note}</p>}</div>;
-}
-
-function NumberField({
-    label, value, onChange, min, max, step = 1, unit, description, fixed = false, slider = false, setting,
-}: {
-    label: string;
-    value: number;
-    onChange: (value: number) => void;
-    min?: number;
-    max?: number;
-    step?: number;
-    unit?: string;
-    description?: string;
-    fixed?: boolean;
-    slider?: boolean;
-    setting?: string;
-}) {
-    const number = (
-        <input
-            className={inputClass}
-            type="number"
-            value={value}
-            min={min}
-            max={max}
-            step={step}
-            disabled={fixed}
-            data-md-setting={setting}
-            onChange={(event) => onChange(Number(event.target.value))}
-        />
-    );
-    return (
-        <label className={labelClass}>
-            <span className="flex items-center justify-between gap-2"><span>{label}{unit ? ` (${unit})` : ''}</span>{fixed && <span className="normal-case tracking-normal text-cyan-300">Fixed by profile</span>}</span>
-            {slider && min !== undefined && max !== undefined ? (
-                <div className="grid grid-cols-[minmax(0,1fr)_7rem] items-center gap-3">
-                    <input
-                        className="mt-2 w-full accent-cyan-400"
-                        type="range"
-                        value={value}
-                        min={min}
-                        max={max}
-                        step={step}
-                        disabled={fixed}
-                        aria-label={`${label} slider`}
-                        onChange={(event) => onChange(Number(event.target.value))}
-                    />
-                    {number}
-                </div>
-            ) : number}
-            {description && <span className="mt-1 block normal-case tracking-normal text-[11px] font-normal text-slate-500">{description}</span>}
-        </label>
-    );
 }
 
 export function MolecularDynamicsTemplate({
@@ -539,7 +493,9 @@ export function MolecularDynamicsTemplate({
         if (loadedReturnedPredictionRef.current === routeGeneration) return;
         loadedReturnedPredictionRef.current = routeGeneration;
         if (initialValues?.source_ref) {
-            void inspectSource(initialValues.source_ref as MolecularDynamicsStartingStructureRef, undefined, returnedPredictionJobId);
+            const ref = initialValues.source_ref as MolecularDynamicsStartingStructureRef;
+            setSourceMode(ref.kind === 'managed_fixture' ? 'fixture' : ref.kind);
+            void inspectSource(ref, undefined, returnedPredictionJobId);
         } else if (routedDesignId) {
             // An exact ResultsViewer Design may come from any producer. The
             // existing Design resolver owns its bytes and source Job identity.
@@ -578,9 +534,6 @@ export function MolecularDynamicsTemplate({
                 form: {
                     ...form,
                     native_intent: nativeEnabled ? native : undefined,
-                    structurePath: undefined,
-                    coordinatesPath: undefined,
-                    topologyPath: undefined,
                 },
                 sequenceSnapshot: exact, sequenceSource,
                 ...(initialValues?.complex_components !== undefined ? { complex_components: JSON.parse(JSON.stringify(initialValues.complex_components)) } : {}),
@@ -626,7 +579,7 @@ export function MolecularDynamicsTemplate({
     };
 
     const formErrors = useMemo(() => {
-        if (nativeEnabled) return [];
+        if (nativeEnabled && native?.input.kind !== 'guided') return [];
         const chemistryErrors = chemistryCatalogQuery.isPending
             ? ['Loading the deployed chemistry profile catalog.']
             : chemistryCatalogQuery.isError
@@ -634,14 +587,13 @@ export function MolecularDynamicsTemplate({
                 : !selectedProfileId
                     ? ['Select a chemistry profile after promoting a starting structure.']
                     : validateMolecularDynamicsChemistryProfile(selectedProfile, 'gromacs', true, selectedProfileDigest);
-        const typedForm = { ...form, engine: 'gromacs' as const, structurePath: inspection ? 'typed-source' : '' };
-        return [...validateMolecularDynamicsForm(typedForm, selectedProfile), ...chemistryErrors];
-    }, [nativeEnabled, chemistryCatalogQuery.isError, chemistryCatalogQuery.isPending, form, inspection, selectedProfile, selectedProfileDigest, selectedProfileId]);
+        if (nativeEnabled) return chemistryErrors;
+        return [...validateMolecularDynamicsForm(form, selectedProfile, Boolean(inspection)), ...chemistryErrors];
+    }, [nativeEnabled, native?.input.kind, chemistryCatalogQuery.isError, chemistryCatalogQuery.isPending, form, inspection, selectedProfile, selectedProfileDigest, selectedProfileId]);
     const scope = useMemo(() => estimateMolecularDynamicsScope(form), [form]);
 
-    const typedReady = nativeEnabled ? Boolean(native && (native.input.kind !== 'guided' || inspection && selectedProfile)) : form.inputMode === 'structure'
-        && formErrors.length === 0
-        && !sourceBusy
+    const guidedStructureReady = Boolean(
+        !sourceBusy
         && inspection?.admission.state === 'admitted'
         && inspection.admission.profile_id === selectedProfileId
         && admissionAuthority?.sourceSha256 === inspection.identity.sha256
@@ -649,10 +601,15 @@ export function MolecularDynamicsTemplate({
         && admissionAuthority.profileDigest === selectedProfileDigest
         && selectedProfile?.id === selectedProfileId
         && selectedProfile.profile_sha256 === selectedProfileDigest
+        && selectedProfile.states.selectable
         && viewerState === 'loaded'
         && viewerLoadedSha256 === inspection?.identity.sha256
         && promotedSha256 === inspection?.identity.sha256
-        && !profileDigestIsStale;
+        && !profileDigestIsStale,
+    );
+    const typedReady = nativeEnabled
+        ? Boolean(native && (native.input.kind !== 'guided' || (formErrors.length === 0 && guidedStructureReady)))
+        : formErrors.length === 0 && guidedStructureReady;
     const previewIsCurrent = Boolean(
         typedReady
         && preview
@@ -669,7 +626,7 @@ export function MolecularDynamicsTemplate({
         }
         if (!inspection || !selectedProfile || !chemistryCatalogQuery.data) throw new Error('Inspect and admit one starting structure before preview.');
         return buildMolecularDynamicsLaunchIntent({
-            form: { ...form, engine: 'gromacs', inputMode: 'structure' },
+            form,
             source: inspection,
             profile: selectedProfile,
             catalogDigest: chemistryCatalogQuery.data.catalog_digest,
@@ -796,7 +753,14 @@ export function MolecularDynamicsTemplate({
 
     return (
         <div className="mx-auto w-full space-y-5" data-bms-md-launcher="gen2">
-            <ExecutionTargetPicker {...(nativeEnabled ? { value: placement.execution_target_id, onChange: (execution_target_id: string | null) => { invalidatePreview(); setPlacement(current => ({ ...current, execution_target_id })); } } : {})} workflowRequest={nativeProvisionRequest ? { workflow_type: 'molecular_dynamics', request: nativeProvisionRequest } : null} />
+            <ExecutionTargetPicker
+                value={placement.execution_target_id}
+                onChange={(execution_target_id: string | null) => {
+                    invalidatePreview();
+                    setPlacement((current) => ({ ...current, execution_target_id }));
+                }}
+                workflowRequest={nativeProvisionRequest ? { workflow_type: 'molecular_dynamics', request: nativeProvisionRequest } : null}
+            />
 
             <header className="flex flex-wrap items-start justify-between gap-4">
                 <div>
@@ -898,27 +862,27 @@ export function MolecularDynamicsTemplate({
                     </section>
                     {nativeEnabled && native && <MolecularDynamicsNativeSettings value={native} onChange={value => { invalidatePreview(); setNative(value); }} />}
                     {!nativeEnabled && <section className={panelClass}>
-                        <SectionTitle children="Simulation" note="Profile-fixed values remain visible; editable values are preserved in the request." />
+                        <SectionTitle children="Simulation" note="Compiles straight into a canonical bms.md.job.v3 GROMACS 2026 protocol within profile bounds." />
                         <h3 className="mb-3 text-sm text-slate-300">Run</h3><div className="grid gap-4 md:grid-cols-3">
-                            <Gen2WorkflowControl label="Independent replicas" value={form.replicas} min={constraints?.replicas ?? 1} max={constraints?.replicas ?? 8} fixed={Boolean(constraints)} onChange={(value) => update('replicas', value)} description="Fixed by the selected validated profile." />
-                            <NumberField label="Base random seed" value={form.randomSeed} min={1} max={2147483647} step={1} setting="random_seed" onChange={(value) => update('randomSeed', value)} description="Replica i derives a deterministic independent seed." />
-                            <NumberField label="Production per replica" unit="ns" value={form.productionNs} min={0.001} max={constraints ? constraints.max_production_steps * constraints.timestep_fs / 1_000_000 : 100} step={0.001} slider onChange={(value) => update('productionNs', value)} description="Recommended default: 0.001 ns for bounded launch acceptance; scientific campaigns require separate qualification." />
+                            <Gen2WorkflowControl label="Independent replicas" value={form.replicas} min={1} max={constraints?.replicas ?? 8} step={1} onChange={(value) => update('replicas', value)} description={`Up to ${constraints?.replicas ?? 8} independent replicas for the selected profile.`} />
+                            <Gen2WorkflowControl label="Base random seed" value={form.randomSeed} min={1} max={2147483647} step={1} setting="random_seed" onChange={(value) => update('randomSeed', value)} description="Replica i derives a deterministic independent seed." />
+                            <Gen2WorkflowControl label="Production per replica" unit="ns" value={form.productionNs} min={0.001} max={constraints ? constraints.max_production_steps * form.timestepFs / 1_000_000 : 100} step={0.001} slider onChange={(value) => update('productionNs', value)} description="Production duration per replica within the selected profile's step cap." />
                         </div><h3 className="my-3 text-sm text-slate-300">Preparation</h3><div className="grid gap-4 md:grid-cols-3">
-                            <NumberField label="Box padding" unit="nm" value={form.paddingNm} min={constraints?.padding_nm ?? 0.5} max={constraints?.padding_nm ?? 5} step={0.1} fixed={Boolean(constraints)} onChange={(value) => update('paddingNm', value)} />
-                            <NumberField label="Salt" unit="M" value={form.saltMolar} min={constraints?.salt_molar ?? 0} max={constraints?.salt_molar ?? 2} step={0.01} fixed={Boolean(constraints)} onChange={(value) => update('saltMolar', value)} />
-                            <label className={labelClass}>Neutralize system<span className="mt-3 flex items-center gap-2 normal-case tracking-normal text-slate-300"><input type="checkbox" checked={form.neutralize !== false} disabled /> Add counterions to neutralize net charge · Fixed by profile (on)</span>{form.neutralize === false && <span role="alert" className="block normal-case tracking-normal text-amber-200">Saved OFF conflicts with profile policy. <button type="button" onClick={() => update('neutralize', true)} className="underline">Use profile neutralization</button></span>}</label>
+                            <Gen2WorkflowControl label="Box padding" unit="nm" value={form.paddingNm} min={0.5} max={5} step={0.1} onChange={(value) => update('paddingNm', value)} />
+                            <Gen2WorkflowControl label="Salt" unit="M" value={form.saltMolar} min={0} max={2} step={0.01} onChange={(value) => update('saltMolar', value)} />
+                            <label className={labelClass}>Neutralize system<span className="mt-3 flex items-center gap-2 normal-case tracking-normal text-slate-300"><input type="checkbox" checked={form.neutralize !== false} disabled /> Add counterions to neutralize net charge · Required by profile</span>{form.neutralize === false && <span role="alert" className="block normal-case tracking-normal text-amber-200">Saved OFF conflicts with profile policy. <button type="button" onClick={() => update('neutralize', true)} className="underline">Use profile neutralization</button></span>}</label>
                         </div><h3 className="my-3 text-sm text-slate-300">Equilibration</h3><div className="grid gap-4 md:grid-cols-3">
-                            <NumberField label="Temperature" unit="K" value={form.temperatureK} min={constraints?.temperature_k ?? 1} max={constraints?.temperature_k ?? 500} fixed={Boolean(constraints)} onChange={(value) => update('temperatureK', value)} />
-                            <NumberField label="Pressure" unit="bar" value={form.pressureBar} min={constraints?.pressure_bar ?? 0.1} max={constraints?.pressure_bar ?? 100} step={0.1} fixed={Boolean(constraints)} onChange={(value) => update('pressureBar', value)} />
-                            <NumberField label="Timestep" unit="fs" value={form.timestepFs} min={constraints?.timestep_fs ?? 0.5} max={constraints?.timestep_fs ?? 4} step={0.5} fixed={Boolean(constraints)} onChange={(value) => update('timestepFs', value)} />
-                            <NumberField label="Minimization" unit="steps" value={form.minimizationSteps} min={1} max={constraints?.max_minimization_steps ?? 5_000_000} step={1000} slider onChange={(value) => update('minimizationSteps', value)} />
-                            <NumberField label="NVT equilibration" unit="ps" value={form.nvtPs} min={0.002} max={constraints ? constraints.max_nvt_steps * form.timestepFs / 1000 : 10_000} step={1} slider onChange={(value) => update('nvtPs', value)} />
-                            <NumberField label="NPT equilibration" unit="ps" value={form.nptPs} min={0.002} max={constraints ? constraints.max_npt_steps * form.timestepFs / 1000 : 10_000} step={1} slider onChange={(value) => update('nptPs', value)} />
+                            <Gen2WorkflowControl label="Temperature" unit="K" value={form.temperatureK} min={200} max={500} step={1} onChange={(value) => update('temperatureK', value)} />
+                            <Gen2WorkflowControl label="Pressure" unit="bar" value={form.pressureBar} min={0.1} max={1000} step={0.1} onChange={(value) => update('pressureBar', value)} />
+                            <Gen2WorkflowControl label="Timestep" unit="fs" value={form.timestepFs} min={0.5} max={2.0} step={0.5} onChange={(value) => update('timestepFs', value)} />
+                            <Gen2WorkflowControl label="Minimization" unit="steps" value={form.minimizationSteps} min={1} max={constraints?.max_minimization_steps ?? 5_000_000} step={100} slider onChange={(value) => update('minimizationSteps', value)} />
+                            <Gen2WorkflowControl label="NVT equilibration" unit="ps" value={form.nvtPs} min={0.002} max={constraints ? constraints.max_nvt_steps * form.timestepFs / 1000 : 10_000} step={0.5} slider onChange={(value) => update('nvtPs', value)} />
+                            <Gen2WorkflowControl label="NPT equilibration" unit="ps" value={form.nptPs} min={0.002} max={constraints ? constraints.max_npt_steps * form.timestepFs / 1000 : 10_000} step={0.5} slider onChange={(value) => update('nptPs', value)} />
                         </div><h3 className="my-3 text-sm text-slate-300">Output and resources</h3><div className="grid gap-4 md:grid-cols-3">
-                            <NumberField label="Trajectory interval" unit="ps" value={form.trajectoryIntervalPs} min={0.002} max={form.productionNs * 1000} step={0.002} slider onChange={(value) => update('trajectoryIntervalPs', value)} />
-                            <NumberField label="Energy/log interval" unit="ps" value={form.energyIntervalPs} min={0.002} max={form.productionNs * 1000} step={0.002} slider onChange={(value) => update('energyIntervalPs', value)} />
-                            <NumberField label="Checkpoint interval" unit="minutes" value={form.checkpointIntervalMinutes} min={1} max={1440} step={1} slider onChange={(value) => update('checkpointIntervalMinutes', value)} />
-                            <NumberField label="CPU threads per replica" value={form.ntomp} min={1} max={128} step={1} onChange={(value) => update('ntomp', value)} description="Provider-neutral CPU request; GPU placement remains scheduler-owned." />
+                            <Gen2WorkflowControl label="Trajectory interval" unit="ps" value={form.trajectoryIntervalPs} min={0.002} max={form.productionNs * 1000} step={0.002} slider onChange={(value) => update('trajectoryIntervalPs', value)} />
+                            <Gen2WorkflowControl label="Energy/log interval" unit="ps" value={form.energyIntervalPs} min={0.002} max={form.productionNs * 1000} step={0.002} slider onChange={(value) => update('energyIntervalPs', value)} />
+                            <Gen2WorkflowControl label="Checkpoint interval" unit="minutes" value={form.checkpointIntervalMinutes} min={1} max={1440} step={1} slider onChange={(value) => update('checkpointIntervalMinutes', value)} />
+                            <Gen2WorkflowControl label="CPU threads per replica" value={form.ntomp} min={1} max={128} step={1} onChange={(value) => update('ntomp', value)} description="Provider-neutral CPU request; GPU placement remains scheduler-owned." />
                         </div>
                         {selectedProfile && <div className="mt-4 rounded-lg border border-slate-700 bg-slate-950/50 p-3 text-xs text-slate-400">Engine <span className="text-slate-200">GROMACS</span> · profile chemistry <span className="text-slate-200">{constraints?.force_field} + {constraints?.water_model}</span> · scope <span className="text-slate-200">{selectedProfile.scientific_validation.scope.launch_scope}</span></div>}
                     </section>}

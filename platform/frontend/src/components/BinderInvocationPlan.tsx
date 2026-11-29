@@ -136,8 +136,15 @@ export function BinderInvocationPlan({ stages: original, onChange, candidates, c
                                 <select aria-label={`Route ${id}`} className={selectControl} value={call.route ?? 'job'} onChange={event => callPatch(index, id, { route: event.target.value as 'job' | 'boltz_api' })}><option value="job">Ordinary Job</option><option value="boltz_api">Paid Boltz API (explicit estimate approval)</option></select>
                             </label>}
                         </div>
-                        {specialized && <button type="button" className={control} onClick={() => setEditingCall(id)}>{invocationNames[call.model_id] ?? call.model_id} settings</button>}
-                        <details open={editingCall === id || undefined} className="rounded-lg border border-slate-800 bg-[#111726] px-3 py-2">
+                        {specialized && <button type="button" className={control} onClick={() => setEditingCall(editingCall === id ? undefined : id)}>{editingCall === id ? 'Hide' : 'Configure'} {invocationNames[call.model_id] ?? call.model_id} settings</button>}
+                        <details
+                            open={specialized ? editingCall === id : undefined}
+                            onToggle={specialized ? (event) => {
+                                const isOpen = (event.currentTarget as HTMLDetailsElement).open;
+                                setEditingCall((current) => (isOpen ? id : current === id ? undefined : current));
+                            } : undefined}
+                            className="rounded-lg border border-slate-800 bg-[#111726] px-3 py-2"
+                        >
                             <summary className="cursor-pointer text-xs font-medium text-slate-200">Settings</summary>
                             <div className="mt-3">
                                 {specialized ? (editingCall === id ? <><button type="button" className={control} onClick={() => setEditingCall(undefined)}>Back to round</button>{specialized}</> : null) : <InvocationNativeSettings call={call} fields={fields} prediction={item.stage.kind === 'prediction'} onChange={params => callPatch(index, id, { params })} />}

@@ -16,9 +16,15 @@ function Chart({ title, x, y, data }: { title: string; x: string; y: string; dat
 export default function MDNativeAnalysis({ analysis }: { analysis?: NativeAnalysis }) {
     if (!analysis) return null;
     const wham = analysis.wham;
+    const hasDetails = Boolean(
+        wham
+        || analysis.collection?.collection_errors?.length
+        || analysis.reports.some(report => report.specialized_analyzers?.length || report.pull_coordinates?.length || report.pull_error || report.failure || report.reason),
+    );
+    if (!hasDetails && analysis.status === 'completed') return null;
     return <section aria-label="Native and selected-group analysis" className="space-y-4 rounded-xl border border-slate-800 bg-slate-900/70 p-4 text-sm text-slate-300">
-        <h2 className="font-semibold text-white">Optional analysis · {analysis.status}</h2>
-        <p>Analysis availability does not change dynamics status. Missing measurements are not zero.</p>
+        <h2 className="font-semibold text-white">Trajectory &amp; specialized analysis · {analysis.status}</h2>
+        <p className="text-xs text-slate-400">Analysis status is tracked independently of dynamics completion. Missing measurements are never coerced to zero.</p>
         {analysis.collection && <p>Collection: {analysis.collection.status} · completed {analysis.collection.completed_analysis_children} · failed {analysis.collection.failed_analysis_children} · cancelled {analysis.collection.cancelled_analysis_children}</p>}
         {analysis.collection?.collection_errors?.map((error, index) => <p role="alert" key={index}>Collection: {error.code} · {error.message}</p>)}
         {analysis.execution?.map(child => <p key={child.job_id}>{mdLaneLabel({ replica: child.replica })} analysis execution: {child.status}{child.error && ` · ${typeof child.error === 'string' ? child.error : child.error.message}`}</p>)}
@@ -43,15 +49,14 @@ export default function MDNativeAnalysis({ analysis }: { analysis?: NativeAnalys
                 </div>
             </div>)}
         </div>)}
-        <div className="border-t border-slate-700 pt-3"><h3>Native 1D WHAM</h3>
-            {!wham ? <p>No WHAM result published.</p> : <><p>{wham.method} · {wham.status} · Selected coordinate across windows; not a joint 2D PMF.</p>
-                <p>{wham.request.windows.map(w => `Window ${w.window} · lane ${w.replica} · coordinate ${w.coordinate}/${w.coordinate_count}`).join('; ')}</p>
-                {wham.error && <p role="alert">{wham.error.message}{wham.returncode != null && ` · exit ${wham.returncode}`}</p>}
-                {wham.status === 'completed' && <div className="grid gap-4 xl:grid-cols-2">
-                    <Chart title="Native potential of mean force" x={`Coordinate (${wham.coordinate_unit})`} y={`PMF (${wham.energy_unit})`} data={[{ type: 'scatter', mode: 'lines', name: '1D PMF', x: wham.points?.map(p => p.coordinate) ?? [], y: wham.points?.map(p => p.pmf_kj_mol) ?? [] }]} />
-                    <Chart title="Native window histograms" x={`Coordinate (${wham.coordinate_unit})`} y="Native histogram count" data={wham.histograms?.columns.map((window, i) => ({ type: 'scatter', mode: 'lines', name: `Window ${window.window} · lane ${window.replica} · coordinate ${window.coordinate}`, x: wham.histograms!.rows.map(row => row[0]), y: wham.histograms!.rows.map(row => row[i + 1] ?? null) })) ?? []} />
-                </div>}
-            </>}
-        </div>
+        {wham && <div className="border-t border-slate-700 pt-3"><h3>Native 1D WHAM</h3>
+            <p>{wham.method} · {wham.status} · Selected coordinate across windows; not a joint 2D PMF.</p>
+            <p>{wham.request.windows.map(w => `Window ${w.window} · lane ${w.replica} · coordinate ${w.coordinate}/${w.coordinate_count}`).join('; ')}</p>
+            {wham.error && <p role="alert">{wham.error.message}{wham.returncode != null && ` · exit ${wham.returncode}`}</p>}
+            {wham.status === 'completed' && <div className="grid gap-4 xl:grid-cols-2">
+                <Chart title="Native potential of mean force" x={`Coordinate (${wham.coordinate_unit})`} y={`PMF (${wham.energy_unit})`} data={[{ type: 'scatter', mode: 'lines', name: '1D PMF', x: wham.points?.map(p => p.coordinate) ?? [], y: wham.points?.map(p => p.pmf_kj_mol) ?? [] }]} />
+                <Chart title="Native window histograms" x={`Coordinate (${wham.coordinate_unit})`} y="Native histogram count" data={wham.histograms?.columns.map((window, i) => ({ type: 'scatter', mode: 'lines', name: `Window ${window.window} · lane ${window.replica} · coordinate ${window.coordinate}`, x: wham.histograms!.rows.map(row => row[0]), y: wham.histograms!.rows.map(row => row[i + 1] ?? null) })) ?? []} />
+            </div>}
+        </div>}
     </section>;
 }
