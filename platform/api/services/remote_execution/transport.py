@@ -235,7 +235,10 @@ def _ssh_semaphore(connection: RemoteConnection) -> asyncio.Semaphore | None:
         return None
     loop = asyncio.get_running_loop()
     bucket = _SSH_SEMAPHORES.setdefault(loop, {})
-    key = (str(host), int(port), limit)
+    provider_name = str(getattr(connection, "provider", "vast") or "vast").strip().lower()
+    colab_ep = str(getattr(connection, "colab_endpoint", "") or "").strip()
+    key_host = f"colab:{colab_ep}" if provider_name == "colab" and colab_ep else str(host)
+    key = (key_host, int(port), limit)
     sem = bucket.get(key)
     if sem is None:
         sem = asyncio.Semaphore(limit)

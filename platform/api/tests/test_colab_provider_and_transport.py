@@ -1174,7 +1174,7 @@ async def test_capture_colab_host_key_rewrites_host_token_and_pins(
     assert server_info["host"] == "127.0.0.1"
     assert server_info["port"] == 0
     assert server_info["closed"] is True
-    assert scan_argvs == [["ssh-keyscan", "-t", "ed25519", "-p", "43210", "-T", "10", "127.0.0.1"]]
+    assert scan_argvs == [["ssh-keyscan", "-t", "ed25519", "-p", "43210", "-T", "25", "127.0.0.1"]]
     assert line == f"colab.m-s-scan1 {key_type} {key_b64}"
     assert fingerprint == expected_fp
 
@@ -1559,3 +1559,25 @@ async def test_capture_colab_host_key_error_paths(
 
     with pytest.raises(expected_exc):
         await bridge_module.capture_colab_host_key("m-s-err")
+
+
+@pytest.mark.asyncio
+async def test_colab_prepare_host_runtime_writes_escaped_ldconfig_line():
+    from services.remote_execution.providers import ColabProviderAdapter
+    captured = []
+    async def fake_runner(conn, argv, *, input_bytes=None, timeout=30):
+        captured.append((argv, input_bytes))
+    conn = RemoteConnection(target_id="colab:ep1", host="h1.colab.dev", port=443, username="root", remote_root="/opt/biomodstack", provider="colab", colab_endpoint="ep1")
+    await ColabProviderAdapter().prepare_host_runtime(conn, runner=fake_runner)
+    assert len(captured) == 1
+    script = captured[0][1]
+    assert b"printf '/usr/lib64-nvidia\\n' > /etc/ld.so.conf.d/00-colab-nvidia.conf\n" in script
+
+
+@pytest.mark.asyncio
+async def test_ssh_semaphore_isolates_colab_endpoints():
+    from services.remote_execution.transport import _ssh_semaphore
+    c1 = RemoteConnection(target_id="colab:ep-a", host="shared.colab.dev", port=443, username="root", remote_root="/opt/biomodstack", provider="colab", colab_endpoint="ep-a")
+    c2 = RemoteConnection(target_id="colab:ep-b", host="shared.colab.dev", port=443, username="root", remote_root="/opt/biomodstack", provider="colab", colab_endpoint="ep-b")
+    assert _ssh_semaphore(c1) is not _ssh_semaphore(c2)
+    assert _ssh_semaphore(c1) is _ssh_semaphore(c1)

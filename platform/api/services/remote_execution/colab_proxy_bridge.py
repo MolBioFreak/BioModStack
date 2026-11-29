@@ -130,7 +130,7 @@ async def _open_colab_websocket(
                 )
                 break
             except aiohttp.WSServerHandshakeError as exc:
-                if exc.status != 429 or attempt >= len(retry_delays):
+                if exc.status not in {429, 502, 503, 504} or attempt >= len(retry_delays):
                     raise
                 await asyncio.sleep(retry_delays[attempt])
         assert ws is not None
@@ -657,7 +657,7 @@ async def capture_colab_host_key(
     endpoint: str,
     *,
     identity: Path | None = None,
-    connect_timeout: float = 15.0,
+    connect_timeout: float = 30.0,
     ws_connector: Callable[[str, dict[str, str]], Any] | None = None,
 ) -> tuple[str, str]:
     from .transport import (
@@ -729,7 +729,7 @@ async def capture_colab_host_key(
         port = int(server.sockets[0].getsockname()[1])
         try:
             scan = await _run(
-                ["ssh-keyscan", "-t", "ed25519", "-p", str(port), "-T", "10", "127.0.0.1"],
+                ["ssh-keyscan", "-t", "ed25519", "-p", str(port), "-T", "25", "127.0.0.1"],
                 timeout=connect_timeout,
             )
         except RemoteTransportError as exc:
