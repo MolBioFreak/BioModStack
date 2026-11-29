@@ -78,20 +78,20 @@ const mountNativeCatalog = async () => {
 it('sends exact native catalog checkbox defaults, edits and full-pack through Axios preview and provision', async () => {
   await mountNativeCatalog();
   expect(component('protenix').checked).toBe(true);
-  expect(component('frustrampnn').checked).toBe(true);
+  expect(component('pytorch_frustratometer').checked).toBe(true);
   expect(component('esmfold2').checked).toBe(false);
   expect(component('boltz2').checked).toBe(false);
   expect(component('boltz_cp_experimental').checked).toBe(false);
   expect(posts).toEqual([]);
   await click('Preview artifact downloads');
-  const defaults = { kind: 'workflow_pack', workflow_id: 'structure_prediction', component_ids: ['frustrampnn', 'protenix'] };
+  const defaults = { kind: 'workflow_pack', workflow_id: 'structure_prediction', component_ids: ['protenix', 'pytorch_frustratometer'] };
   expect(posts[0].body).toEqual(defaults);
   expect(button('Start provision').disabled).toBe(false);
   await toggleComponent('esmfold2');
   expect(button('Start provision').disabled).toBe(true);
   expect(container.querySelector('[aria-label="Provision preview"]')).toBeNull();
   await click('Preview artifact downloads');
-  expect(posts.at(-1)?.body).toEqual({ ...defaults, component_ids: ['esmfold2', 'frustrampnn', 'protenix'] });
+  expect(posts.at(-1)?.body).toEqual({ ...defaults, component_ids: ['esmfold2', 'protenix', 'pytorch_frustratometer'] });
   await toggleComponent('esmfold2');
   await click('Prepare selected components', true);
   expect(posts.slice(-2).map(item => item.body)).toEqual([defaults, { ...defaults, preview_sha256: 'b'.repeat(64) }]);
@@ -104,13 +104,13 @@ it('sends exact native catalog checkbox defaults, edits and full-pack through Ax
   ]);
   await toggleComponent('esmfold2');
   await click('Preview artifact downloads');
-  expect(posts.at(-1)?.body).toEqual({ ...defaults, component_ids: ['boltz2', 'boltz_cp_experimental', 'frustrampnn', 'protenix'] });
+  expect(posts.at(-1)?.body).toEqual({ ...defaults, component_ids: ['boltz2', 'boltz_cp_experimental', 'protenix', 'pytorch_frustratometer'] });
   if (process.env.BMS_PROVISION_COMPONENT_WIRE) writeFileSync(process.env.BMS_PROVISION_COMPONENT_WIRE, JSON.stringify(posts.map(item => item.body)));
 });
 
 it('keeps an explicitly cleared component choice empty without preview or transmission', async () => {
   await mountNativeCatalog();
-  await toggleComponent('protenix'); await toggleComponent('frustrampnn');
+  await toggleComponent('protenix'); await toggleComponent('pytorch_frustratometer');
   expect(container.textContent).toContain('Select at least one component to prepare.');
   expect(button('Preview artifact downloads').disabled).toBe(true);
   expect(button('Start provision').disabled).toBe(true);
@@ -124,7 +124,7 @@ it.each(['late edit', 'wrong subset'])('does not start a %s component preview', 
   await click('Prepare selected components');
   if (mode === 'late edit') await toggleComponent('esmfold2');
   await act(async () => { finish(response(preview({ kind: 'workflow_pack', workflow_id: 'structure_prediction',
-    component_ids: mode === 'late edit' ? ['frustrampnn', 'protenix'] : ['esmfold2'] }))); await settle(); });
+    component_ids: mode === 'late edit' ? ['protenix', 'pytorch_frustratometer'] : ['esmfold2'] }))); await settle(); });
   expect(post).toHaveBeenCalledTimes(1);
   expect(posts).toEqual([]);
   expect(button('Start provision').disabled).toBe(true);

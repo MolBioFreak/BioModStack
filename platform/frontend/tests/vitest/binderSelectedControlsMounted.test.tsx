@@ -78,25 +78,25 @@ it('keeps modified model settings across operation switches without binder MD sh
     expect(posted).toHaveLength(0);
 });
 
-it('keeps complete FrustraMPNN settings, selected placement and Project destination together', async () => {
+it('keeps complete PyTorch Frustratometer settings, selected placement and Project destination together', async () => {
     await mount(undefined, 'destination-attempt');
     const worker = renderer!.root.findAllByType('button').find(node => node.children.join('') === 'Vast · Selected worker')!;
     await act(async () => worker.props.onClick());
-    await act(async () => renderer!.root.findByProps({ 'aria-label': 'Binder continuation operation' }).props.onChange({ target: { value: 'frustrampnn' } }));
+    await act(async () => renderer!.root.findByProps({ 'aria-label': 'Binder continuation operation' }).props.onChange({ target: { value: 'pytorch_frustratometer' } }));
     expect(renderer!.root.findAllByType('button').find(node => node.children.join('') === 'Vast · Selected worker')!.props['aria-pressed']).toBe(true);
     await act(async () => button('Run selected operation').props.onClick());
-    expect(posted[0].operation).toBe('frustrampnn');
-    expect(posted[0].frustrampnn_settings).toHaveProperty('protein_selection');
-    expect(posted[0].frustrampnn_settings).toHaveProperty('source_structure');
+    expect(posted[0].operation).toBe('pytorch_frustratometer');
+    expect(posted[0].frustratometer_settings).toHaveProperty('modes');
+    expect(posted[0].frustratometer_settings).toHaveProperty('singleresidue_scan');
     expect(posted[0].design_ids).toEqual(['page-1-state-a', 'page-2-state-b']);
     expect(posted[0].execution_target_id).toBe('vast:selected');
     expect(posted[0].launch_context_id).toBe('destination-attempt');
     expect(posted[0]).not.toHaveProperty('params');
-    expect(posted[0].frustrampnn_settings).not.toHaveProperty('execution_target_id');
+    expect(posted[0].frustratometer_settings).not.toHaveProperty('execution_target_id');
     await act(async () => button('Local').props.onClick());
     await act(async () => button('Run selected operation').props.onClick());
     expect(posted[1].execution_target_id).toBeNull();
-    expect(posted[1].frustrampnn_settings).toEqual(posted[0].frustrampnn_settings);
+    expect(posted[1].frustratometer_settings).toEqual(posted[0].frustratometer_settings);
 });
 
 it('shows queue errors without a fabricated child success', async () => {
@@ -142,13 +142,13 @@ it('never falls back to primary inspection when an alternate download fails, and
     vi.stubGlobal('fetch', fetcher);
     const selector = renderer!.root.findByProps({ 'aria-label': 'Document for page-1-state-a' });
     await act(async () => selector.props.onChange({ target: { value: selector.findAllByType('option')[1].props.value } }));
-    await act(async () => renderer!.root.findByProps({ 'aria-label': 'Binder continuation operation' }).props.onChange({ target: { value: 'frustrampnn' } }));
+    await act(async () => renderer!.root.findByProps({ 'aria-label': 'Binder continuation operation' }).props.onChange({ target: { value: 'pytorch_frustratometer' } }));
     expect(fetcher).toHaveBeenCalledWith('/api/files/download/inputs/alternate.cif', expect.anything());
     expect(fetcher.mock.calls.every(call => call[0] === '/api/files/download/inputs/alternate.cif')).toBe(true);
     expect(JSON.stringify(renderer!.toJSON())).toContain('Source inspection unavailable');
     await act(async () => button('Run selected operation').props.onClick());
     expect(posted[0].candidate_documents['page-1-state-a'].target_state).toBe('alternate-state');
-    expect(posted[0].frustrampnn_settings).toHaveProperty('protein_selection');
+    expect(posted[0].frustratometer_settings).toHaveProperty('modes');
 });
 
 it('uses mounted shared remote approval with the retained exact document request and destination, not endpoint replay', async () => {

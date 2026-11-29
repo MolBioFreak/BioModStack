@@ -28,7 +28,7 @@ afterEach(async () => {
     vi.restoreAllMocks(); vi.unstubAllGlobals(); close.mockClear();
 });
 
-const models = ['ppiflow', 'boltzgen', 'bindcraft2', 'esmfold2', 'antibody_denovo', 'molecular_dynamics', 'frustrampnn', 'future_model'];
+const models = ['ppiflow', 'boltzgen', 'bindcraft2', 'esmfold2', 'antibody_denovo', 'molecular_dynamics', 'pytorch_frustratometer', 'future_model'];
 const statuses = ['completed', 'running', 'queued', 'awaiting_input', 'failed', 'cancelled'] as const;
 it.each(models.flatMap(model => statuses.map(status => [model, status] as const)))('%s / %s stays a job-only summary without candidate requests', async (model_id, status) => {
     await mount({ ...base, model_id, status });
@@ -62,10 +62,10 @@ it('retains partial/failure evidence without declaring successful publication', 
     expect(host.querySelector('[role="alert"]')?.textContent).toContain('Some results were not imported');
     expect(host.textContent).not.toContain('Publication validated');
 });
-it('reports FrustraMPNN results rather than requested designs', async () => {
-    await mount({ ...base, model_id: 'frustrampnn', frustrampnn_result_count: 3, design_count: 0 });
+it('reports PyTorch Frustratometer results rather than requested designs', async () => {
+    await mount({ ...base, model_id: 'pytorch_frustratometer', native_result_count: 3, design_count: 0 });
     const values = Object.fromEntries([...host.querySelectorAll('dl > div')].map(el => [el.querySelector('dt')!.textContent, el.querySelector('dd')!.textContent]));
-    expect(values['FrustraMPNN results']).toBe('3'); expect(values['Stored designs']).toBeUndefined();
+    expect(values['Frustration results']).toBe('3'); expect(values['Stored designs']).toBeUndefined();
 });
 it('keeps zero-design native publications reachable in the full Results view', async () => {
     await mount({ ...base, model_id: 'bindcraft2', design_count: 0 });

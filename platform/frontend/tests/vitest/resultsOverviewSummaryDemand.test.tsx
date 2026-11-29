@@ -39,7 +39,7 @@ const setup = async (status = 'completed', historical = false, failFull = false,
                 summary: historical ? null : absentPair && type === 'ipsae_interface' ? { ipsae: 0.75 } : summaries[type], result: status === 'completed' && params.include_result !== false ? detail[type] : null, artifacts: { result_json: `exact/${type}.json` }, error_message: status === 'failed' ? 'TEST scientific failure' : null };
         } else if (url === '/api/jobs') data = { jobs: [job], total: 1 };
         else if (url === '/api/jobs/parent') data = job;
-        else if (url === '/api/models/frustrampnn/integration') data = { model_id: 'frustrampnn', enabled: false };
+        else if (url === '/api/models/pytorch_frustratometer/integration') data = { model_id: 'pytorch_frustratometer', enabled: false };
         else if (url === '/api/designs') data = { designs: [design], total: 1, model_counts: { rfdiffusion: 1 } };
         else if (url === `/api/designs/${design.id}`) data = design;
         else if (url.includes('/backbones')) data = { backbones: [] };

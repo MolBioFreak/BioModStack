@@ -22,10 +22,6 @@ export function isFrustratometerOutputJob(job: Job): boolean {
     return job.model_id === 'pytorch_frustratometer';
 }
 
-export function isFrustraMpnnOutputJob(job: Job): boolean {
-    return isFrustratometerOutputJob(job);
-}
-
 export function getJobOutputSummary(job: Job): JobOutputSummary {
     if (isFrustratometerOutputJob(job)) {
         const count = job.status === 'completed' ? Math.max(1, job.native_result_count ?? 0) : 0;

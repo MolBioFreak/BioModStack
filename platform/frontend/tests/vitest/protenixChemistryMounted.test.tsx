@@ -23,7 +23,7 @@ const oldAdapter = api.defaults.adapter;
 const peptide: ProtenixComponent = { id: 'P', type: 'peptide', sequence: 'YAQGTFTSDYSILLDKKAQAAFIEYLLEGG', count: 2, copy_ids: ['P1', 'P2'],
     modifications: [{ ptmPosition: 2, ptmType: 'CCD_AIB' }, { ptmPosition: 13, ptmType: 'CCD_2ML' }, { ptmPosition: 20, ptmType: 'CCD_AIB' }],
     pairedMsa: '', unpairedMsa: '>query\nYAQGTFTSDYSILLDKKAQAAFIEYLLEGG', pairedMsaPath: 'inputs/paired.a3m', unpairedMsaPath: 'inputs/unpaired.a3m', msa: { precomputed_msa_dir: 'inputs/msa' }, templatesPath: 'inputs/hits.hhr' };
-const fixture = { pred_method: 'protenix', sequence: peptide.sequence, primary_chain_id: 'P', protenix_use_msa: false, run_frustrampnn: false,
+const fixture = { pred_method: 'protenix', sequence: peptide.sequence, primary_chain_id: 'P', protenix_use_msa: false, run_frustratometer: false,
     complex_components: [
         { id: 'L', type: 'ligand', ligand_file: 'inputs/ligand.sdf', count: 15, copy_ids: Array.from({ length: 15 }, (_, i) => `L${i + 1}`) },
         peptide,
@@ -124,7 +124,7 @@ it('keeps chemistry and supplied alignments independent of MSA settings, and inv
 });
 
 it('does not expose Protenix-only chemistry controls or task fields for Boltz', async () => {
-    await mount({ pred_method: 'boltz', sequence: peptide.sequence, boltz_use_msa: false, run_frustrampnn: false, covalent_bonds: fixture.covalent_bonds });
+    await mount({ pred_method: 'boltz', sequence: peptide.sequence, boltz_use_msa: false, run_frustratometer: false, covalent_bonds: fixture.covalent_bonds });
     expect(renderer.root.findAllByProps({ 'aria-label': 'Protenix chemistry' })).toHaveLength(0);
     expect(preview()).not.toHaveProperty('covalent_bonds');
 });

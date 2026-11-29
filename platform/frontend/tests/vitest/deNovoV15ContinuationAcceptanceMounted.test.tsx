@@ -96,7 +96,7 @@ beforeEach(() => {
         else if (url === '/api/files/materialize-structure') data = materialized;
         else if (url === '/api/jobs' && config.method === 'post') throw Error('Offline capture: no Job created');
         else if (['/api/templates', '/api/user-templates'].includes(url)) data = [];
-        else if (url === '/api/models/frustrampnn/integration') data = { workflows: {} };
+        else if (url === '/api/models/pytorch_frustratometer/integration') data = { workflows: {} };
         else if (url === '/api/models/protenix') data = { id: 'protenix', params: [], modes: [{ id: 'complex', parameter_schema: protenixSchema }] };
         else if (url === '/api/models/boltz2') data = { id: 'boltz2', params: [], modes: [] };
         else if (url === `/api/designs/by-job/${jobId}/binder-evidence`) data = { records: [], total: 0, offset: 0, limit: 100 };
@@ -287,13 +287,13 @@ it.each(['/', '/bms/'])('handoff receipt: actual Results MD action opens the exa
 it.each([true, false])('handoff receipt: skip analysis only for continuation=%s', async scoped => {
     let draft: any;
     const previous = api.defaults.adapter as any;
-    api.defaults.adapter = async config => config.url === '/api/models/frustrampnn/integration'
+    api.defaults.adapter = async config => config.url === '/api/models/pytorch_frustratometer/integration'
         ? { config, status: 200, statusText: 'OK', headers: {}, data: { workflows: { structure_prediction: { default_enabled: true } } } }
         : previous(config);
     await mount(<StructurePredictionTemplate onBack={() => {}} onDraftChange={d => { draft = d; }}
-        initialValues={{ sequence: 'AG', pred_method: 'esmfold2', run_frustrampnn: true, ...(scoped ? { _continuation_chains: [] } : {}) }} />);
+        initialValues={{ sequence: 'AG', pred_method: 'esmfold2', run_frustratometer: true, ...(scoped ? { _continuation_chains: [] } : {}) }} />);
     await vi.waitFor(async () => { await settle(); expect(draft?.native_job_request).toBeTruthy(); });
-    expect(draft.editor_state.run_frustrampnn).toBe(!scoped);
-    expect(draft.native_job_request.params.run_frustrampnn).toBe(!scoped);
+    expect(draft.editor_state.run_frustratometer).toBe(!scoped);
+    expect(draft.native_job_request.params.run_frustratometer).toBe(!scoped);
     expect(posts.filter(p => p.url === '/api/jobs')).toEqual([]);
 });

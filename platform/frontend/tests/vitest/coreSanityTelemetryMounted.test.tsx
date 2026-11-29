@@ -151,7 +151,7 @@ it.each([null, 'vast:one'])('provider-only prediction removes local/remote GPU p
     if (target) sessionStorage.setItem(EXECUTION_TARGET_STORAGE_KEY, target);
     const draft = vi.fn();
     const intervals = vi.spyOn(globalThis, 'setInterval');
-    await render(<StructurePredictionTemplate onBack={() => {}} initialValues={{ pred_method: 'boltz_api', sequence: 'ACDE', boltz_use_msa: false, boltz_num_samples: 2, run_frustrampnn: false }} onDraftChange={draft} />);
+    await render(<StructurePredictionTemplate onBack={() => {}} initialValues={{ pred_method: 'boltz_api', sequence: 'ACDE', boltz_use_msa: false, boltz_num_samples: 2, run_frustratometer: false }} onDraftChange={draft} />);
     expect(count('/api/jobs/boltz-api/status')).toBe(1);
     expect(count('/api/gpu/status')).toBe(0);
     expect(count('/api/execution-targets/active/telemetry')).toBe(0);
@@ -163,7 +163,7 @@ it.each([null, 'vast:one'])('provider-only prediction removes local/remote GPU p
     expect(count('/api/gpu/status')).toBe(0);
     expect(count('/api/execution-targets/active/telemetry')).toBe(0);
     expect(draft).toHaveBeenCalledTimes(before);
-    expect((draft.mock.lastCall![0] as { editor_state: unknown }).editor_state).toMatchObject({ pred_method: 'boltz_api', sequence: 'ACDE', boltz_use_msa: false, boltz_num_samples: 2, run_frustrampnn: false });
+    expect((draft.mock.lastCall![0] as { editor_state: unknown }).editor_state).toMatchObject({ pred_method: 'boltz_api', sequence: 'ACDE', boltz_use_msa: false, boltz_num_samples: 2, run_frustratometer: false });
     await click('Boltz');
     expect(intervals.mock.calls.filter(call => call[1] === 1000)).toHaveLength(1);
     expect(count('/api/gpu/status')).toBe(1);
@@ -180,7 +180,7 @@ it.each([null, 'vast:one'])('provider-only prediction removes local/remote GPU p
 });
 
 it('provider-only prediction does not stop another mounted native status consumer', async () => {
-    await render(<><StructurePredictionTemplate onBack={() => {}} initialValues={{ pred_method: 'boltz_api', run_frustrampnn: false }} /><StatusConsumer /></>);
+    await render(<><StructurePredictionTemplate onBack={() => {}} initialValues={{ pred_method: 'boltz_api', run_frustratometer: false }} /><StatusConsumer /></>);
     expect(count('/api/gpu/status')).toBe(1);
     await tick(10100);
     expect(count('/api/gpu/status')).toBe(3);

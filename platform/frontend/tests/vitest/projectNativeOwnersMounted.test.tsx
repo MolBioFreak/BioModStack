@@ -48,7 +48,7 @@ test('mounted structure owner hydrates and reports Project ESMFold2 values', asy
             onBack={() => undefined}
             initialValues={{
                 sequence: 'MQLK', sequence_name: 'target', pred_method: 'esmfold2',
-                num_parallel_jobs: 2, run_frustrampnn: false, frustrampnn_requiredness: 'required',
+                num_parallel_jobs: 2, run_frustratometer: false,
                 model_variant: 'full', local_files_only: true,
             }}
             onDraftChange={(draft) => drafts.push(draft)}
@@ -58,7 +58,7 @@ test('mounted structure owner hydrates and reports Project ESMFold2 values', asy
     const draft = drafts.at(-1)!;
     const expected = {
         sequence: 'MQLK', sequence_name: 'target', pred_method: 'esmfold2', num_parallel_jobs: 2,
-        run_frustrampnn: false, frustrampnn_requiredness: 'required', model_variant: 'full', local_files_only: true,
+        run_frustratometer: false, model_variant: 'full', local_files_only: true,
         esmf_use_msa: false, quality_preset: 'custom', num_loops: 3, num_sampling_steps: 50, num_diffusion_samples: 1,
     };
     // The common draft also includes launcher/provider metadata; assert the full

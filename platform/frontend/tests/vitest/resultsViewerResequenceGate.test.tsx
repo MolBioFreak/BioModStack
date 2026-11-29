@@ -12,11 +12,11 @@ describe('ResultsViewer review panel at the Resequence loop gate', () => {
         expect(text).toContain('const showReviewWorkingSetPanel = isAntibodyContext || isResequenceReviewContext;');
     });
 
-    it('keeps antibody wording for antibody jobs and offers Continue Workflow plus the optional FrustraMPNN action otherwise', () => {
+    it('keeps antibody wording for antibody jobs and offers Continue Workflow plus the optional Frustratometer action otherwise', () => {
         const text = source();
         expect(text).toContain("isAntibodyContext ? 'Antibody Refinement' : 'Review Working Set'");
         expect(text).toContain('continueProteinLocalReviewMutation.mutate()');
-        expect(text).toContain('Analyze with FrustraMPNN');
+        expect(text).toContain('Analyze with Frustratometer');
         expect(text).toContain("!isAntibodyContext && activeJob?.awaiting_stage === 'post_structure_validation'");
     });
 });

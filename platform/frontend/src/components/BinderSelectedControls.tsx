@@ -110,7 +110,6 @@ export function BinderOperationEditor({ sourceJobId, selectedDesignIds, selected
     const [model, setModel] = useState<UntypedApiValue | null>(null);
     const [settings, setSettings] = useState<Record<string, Record<string, UntypedApiValue>>>({});
     const [frustra, setFrustra] = useState(() => hydrateFrustratometerSettings(undefined));
-    const [inspectionSource, setInspectionSource] = useState<File | null>(null);
     const [inspectionError, setInspectionError] = useState<string | null>(null);
     const nativeSourceKey = (source: NativeCandidateSource) => JSON.stringify([source.job_id, source.artifact_id]);
     const firstSelectedId = inspectId ?? selectedDesignIds[0] ?? (selectedNativeSources[0] && nativeSourceKey(selectedNativeSources[0]));
@@ -120,7 +119,7 @@ export function BinderOperationEditor({ sourceJobId, selectedDesignIds, selected
     const inspectedRow = sourceRows[firstSelectedId];
     useEffect(() => {
         const controller = new AbortController();
-        setInspectionSource(null); setInspectionDocument(null); setInspectionModel(null); setCdrChain(''); setInspectionResidues(new Set()); setInspectionError(null);
+        setInspectionDocument(null); setInspectionModel(null); setCdrChain(''); setInspectionResidues(new Set()); setInspectionError(null);
         if ((!inspectId && operation !== 'pytorch_frustratometer') || !firstSelectedId) return;
         void (async () => {
             const data = inspectedNative ? null : (await fetchDesignById(firstSelectedId)).data;
@@ -136,7 +135,6 @@ export function BinderOperationEditor({ sourceJobId, selectedDesignIds, selected
             const bytes = await response.arrayBuffer();
             const suffix = /\.(cif|mmcif)$/i.test(inspectedNative ? inspectedNative.document?.logical_path ?? '' : explicit ? matches[0]?.logical_path ?? '' : data?.pdb_path ?? '') ? '.cif' : '.pdb';
             const file = new File([bytes], `${firstSelectedId}${suffix}`);
-            if (!controller.signal.aborted) setInspectionSource(file);
             const parsed = await parseBC2Document(new TextDecoder().decode(bytes), file.name);
             if (!controller.signal.aborted) setInspectionDocument(parsed);
         })().catch(reason => { if (!controller.signal.aborted) setInspectionError(String(reason)); });
@@ -267,7 +265,7 @@ export function BinderOperationEditor({ sourceJobId, selectedDesignIds, selected
         </select></label><p>Choose one model-owned action. Repack, anchors, flow and redesign switches remain independently editable in Settings.</p></div>
         <div hidden={section !== 'settings'}>{editor && operation.startsWith('predict_') && <p>Blind prediction retains native bond chemistry and supported affinity requests. Templates, Protenix pose constraints, Boltz pocket/contact restraints and ESMFold2 distogram conditioning are excluded by the existing source-binding receiver; historical drafts are retained, not applied to the child.</p>}{operation === 'pytorch_frustratometer' ? <>
             <FrustratometerSettingsPanel value={frustra} onChange={setFrustra}
-                governedSource={inspectionSource ? { kind: 'upload', file: inspectionSource } : null} />
+                availableChains={inspectedModel?.chains.map(chain => chain.id)} />
             {inspectionError && <p role="status">Source inspection unavailable: {inspectionError}. The model owner resolves the selected inputs at submission.</p>}
         </> : operation === 'protonpottsmpnn' ? <Suspense fallback={<p>Loading native redesign settings…</p>}><ProtonPottsSettings selected parameters={fields.filter((p: UntypedApiValue) => p.name !== 'target_pdb')} values={params} onChange={updateParam}
             renderScalar={param => <ParamField key={param.name} param={displayParameter(param)} params={params} updateParam={updateParam} setShowFileBrowser={setFileField} setActiveSequenceField={setSequenceField} setShowSequenceManager={setShowSequences} ligandPresets={[]} />} /></Suspense> : <>

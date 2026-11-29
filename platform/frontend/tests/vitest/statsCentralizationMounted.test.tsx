@@ -3,7 +3,7 @@ import { createRoot } from 'react-dom/client';
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { CohortAnalytics } from '../../src/components/CohortAnalytics';
-import { FrustraMpnnStatisticsSummary } from '../../src/components/FrustraMpnnResultAuthoritySurface';
+import FrustratometerPlotlyAnalytics from '../../src/components/frustratometer/FrustratometerPlotlyAnalytics';
 import { NativeScalarControls } from '../../src/components/predictionScalarEvidence';
 import { api } from '../../src/lib/api';
 import type { CohortRow } from '../../src/lib/cohortAnalytics';
@@ -233,7 +233,7 @@ test('waits for explicit Compute click on not_computed historical jobs without a
     expect(host.querySelector('a[data-open-in-stats="true"]')?.getAttribute('href')).toBe('/stats?run_id=sr-hist-1');
 });
 
-test('FrustraMpnnStatisticsSummary uses mountedApplicationBase and NativeScalarControls wires R13 selection-summary on click', async () => {
+test('FrustratometerPlotlyAnalytics uses mountedApplicationBase and NativeScalarControls wires R13 selection-summary on click', async () => {
     window.history.replaceState(null, '', '/bms/designs/job-sel');
     let selectionPosts = 0;
     api.defaults.adapter = async config => {
@@ -267,12 +267,16 @@ test('FrustraMpnnStatisticsSummary uses mountedApplicationBase and NativeScalarC
         throw new Error(`Unexpected ${config.method} ${url}`);
     };
 
-    const fakeFrustraStats: any = {
+    const fakeFrustraSummary: any = {
         stats_run: { run_id: 'frustra-tk-7' },
-        support: { selected_residue_count: 10, scoreable_residue_count: 10, scoreable_slot_count: 200, missing_residue_count: 0, missing_slot_count: 0 },
-        distributions: { overall: { mean: -0.25 } },
-        class_burden: { all: { counts: { high: 12 } } },
-        ranked_non_native_alternatives: { best_to_worst: [] },
+        stats_status: 'completed',
+        mode_summaries: {
+            singleresidue: {
+                total: 10, scored: 10, unavailable: 0,
+                highly_count: 2, neutral_count: 5, minimally_count: 3,
+                mean_frst_index: -0.25, median_frst_index: -0.1, min_frst_index: -1.5, max_frst_index: 1.2,
+            },
+        },
     };
     const fakeNativeResult: any = {
         query: {}, population_count: 2, evaluated_count: 2, matching_count: 2,
@@ -292,7 +296,7 @@ test('FrustraMpnnStatisticsSummary uses mountedApplicationBase and NativeScalarC
     await act(async () => {
         root!.render(
             <QueryClientProvider client={client}>
-                <FrustraMpnnStatisticsSummary statistics={fakeFrustraStats} />
+                <FrustratometerPlotlyAnalytics summary={fakeFrustraSummary} residues={[]} />
                 <NativeScalarControls query={{}} result={fakeNativeResult} onChange={() => {}} />
             </QueryClientProvider>,
         );

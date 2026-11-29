@@ -11,8 +11,8 @@ import {
 } from '../src/components/modelIntegrationControlState.js';
 
 const integration: ModelIntegrationPresentation = {
-    model_name: 'FrustraMPNN',
-    checkpoint_label: 'MegaScale-trained checkpoint',
+    model_name: 'PyTorch Frustratometer',
+    checkpoint_label: 'AWSEM energy model',
     model_summary: 'Maps residue-level energetic frustration.',
     workflows: {
         structure_prediction: {
@@ -24,8 +24,8 @@ const integration: ModelIntegrationPresentation = {
 test('model integration details stay hidden while disabled and show model, checkpoint, and workflow context while enabled', () => {
     assert.equal(getModelIntegrationDetails(false, integration, 'structure_prediction'), null);
     assert.deepEqual(getModelIntegrationDetails(true, integration, 'structure_prediction'), {
-        modelName: 'FrustraMPNN',
-        checkpointLabel: 'MegaScale-trained checkpoint',
+        modelName: 'PyTorch Frustratometer',
+        checkpointLabel: 'AWSEM energy model',
         summary: 'Analyze each predicted structure for interpretation and mutation planning.',
     });
 

@@ -171,9 +171,7 @@ export interface Job {
     awaiting_stage?: string | null;
     awaiting_payload?: Record<string, UntypedApiValue> | null;
     decision_history?: Array<Record<string, UntypedApiValue>> | null;
-    frustrampnn_result_count?: number;
     native_result_count?: number;
-    frustrampnn_reopen_destination?: Record<string, UntypedApiValue> | null;
     conformational_mapping_request_id?: string | null;
     selected_cdr_loops?: string[] | null;
 }
@@ -2308,31 +2306,6 @@ export interface RfaConfidenceScope {
     status?: string | null;
 }
 
-export interface DesignFrustraMPNNCanonicalProjection {
-    contract_version?: string | null;
-    status?: string | null;
-    source_sha256?: string | null;
-    manifest_relpath?: string | null;
-    landscape_relpath?: string | null;
-    summary_relpath?: string | null;
-    runtime_sha256?: string | null;
-    failure_class?: string | null;
-    failure_detail?: string | null;
-}
-
-export interface DesignFrustraMPNNLegacySummaryProjection {
-    high_count?: number | null;
-    min_count?: number | null;
-    pct_high?: number | null;
-    csv_relpath?: string | null;
-}
-
-export interface DesignFrustraMPNNProjection {
-    authority: 'canonical' | 'legacy_summary';
-    canonical?: DesignFrustraMPNNCanonicalProjection | null;
-    legacy_summary?: DesignFrustraMPNNLegacySummaryProjection | null;
-}
-
 export interface Design {
     native_sample?: { producer_method?: string; producer_sample?: string; producer_rank?: number; producer_output_key?: string; producer_partition?: string; [key: string]: UntypedApiValue } | null;
     core_protein_scientific_contract?: 1 | null;
@@ -2499,14 +2472,13 @@ export interface Design {
     de_loop: string | null;       // IMGT 72-75
     fr3_contacts: string | null;  // IMGT 82-87
     fr4_contacts: string | null;  // IMGT 101-103
-    // Frustration analysis (FrustraMPNN)
+    // Frustration analysis (PyTorch Frustratometer)
     frustration_high_count: number | null;
     frustration_min_count: number | null;
     frustration_pct_high: number | null;
     frustration_residues: Array<{ pos: number; chain: string; frust: number; frustClass: string }> | null;
     frustration_csv_path: string | null;
     frustration_csv_relpath?: string | null;
-    frustrampnn?: DesignFrustraMPNNProjection | null;
     // PPIFlow maturation metrics
     maturation_delta_interface: number | null;
     maturation_interface_score: number | null;

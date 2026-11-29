@@ -89,7 +89,7 @@ beforeEach(() => {
         else if (url === '/api/files/materialize-structure') data = { ...materialized, model_number: body.model_number, source_structure: body };
         else if (url === '/api/jobs' && config.method === 'post') throw Error('Offline capture: no Job created');
         else if (['/api/templates', '/api/user-templates'].includes(url)) data = [];
-        else if (url === '/api/models/frustrampnn/integration') data = { workflows: {} };
+        else if (url === '/api/models/pytorch_frustratometer/integration') data = { workflows: {} };
         else if (url === '/api/models/protenix') data = { id: 'protenix', params: [], modes: [{ id: 'complex', parameter_schema: {} }] };
         else if (url === '/api/models/boltz2') data = { id: 'boltz2', params: [], modes: [] };
         else if (url === `/api/designs/by-job/${jobId}/binder-evidence`) data = { records: [], total: 0, offset: 0, limit: 100 };

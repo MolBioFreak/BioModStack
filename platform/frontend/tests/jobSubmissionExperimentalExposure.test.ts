@@ -66,7 +66,7 @@ describe('workflow-only capability boundaries', () => {
         assert.equal(inventory.includes("id: 'boltzgen_design'"), false);
         assert.equal(inventory.includes("id: 'boltzgen_ligand'"), false);
         assert.equal(inventory.includes("id: 'esmfold2'"), false);
-        assert.equal(inventory.includes("modelTopics: ['boltz2', 'fold_cp', 'protenix', 'esmfold2', 'frustrampnn']"), true);
+        assert.equal(inventory.includes("modelTopics: ['boltz2', 'fold_cp', 'protenix', 'esmfold2', 'pytorch_frustratometer']"), true);
         assert.equal(inventory.includes("workflowId: 'boltz_cp_experimental'"), false);
     });
 

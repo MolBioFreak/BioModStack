@@ -36,12 +36,12 @@ it('real loop Results sends explicit independent placement/context/settings and 
         else if (url === '/api/binder-continuation/loop/round') data = { selected_rounds: [] };
         else if (url.includes('/integration')) data = { enabled: false };
         else if (url.includes('/backbones')) data = { backbones: [] };
-        else if (url === '/api/frustrampnn/jobs/loop/analyze-loop-candidates') {
+        else if (url === '/api/frustratometer/jobs/loop-candidates') {
             if (body.execution_target_id) {
-                const job_requests = body.names.map((candidate: string) => ({ name: candidate, model_id: 'frustrampnn', mode: 'analysis', execution_target_id: body.execution_target_id, launch_context_id: body.launch_context_id, params: { _frustrampnn_child_v1: { selection: [{ producer_coordinates: { candidate_filename: candidate } }] } } }));
-                throw new AxiosError('review required', '409', config, undefined, { config, status: 409, statusText: 'Conflict', headers: {}, data: { detail: { code: 'remote_prepared_job_review_required', job_requests, response_context: { candidates: body.names } } } });
+                const job_requests = body.design_ids.map((candidate: string) => ({ name: candidate, model_id: 'pytorch_frustratometer', mode: 'analyze', execution_target_id: body.execution_target_id, launch_context_id: body.launch_context_id, params: { source_design_id: candidate, frustratometer_settings: body.settings } }));
+                throw new AxiosError('review required', '409', config, undefined, { config, status: 409, statusText: 'Conflict', headers: {}, data: { detail: { code: 'remote_prepared_job_review_required', job_requests, response_context: { source_job_id: 'loop', design_ids: body.design_ids } } } });
             }
-            data = { loop_job_id: 'loop', analyses: body.names.map((candidate: string) => ({ job_id: `local-${candidate}`, candidate })) };
+            data = { source_job_id: 'loop', launched_jobs: body.design_ids.map((candidate: string) => ({ id: `local-${candidate}`, name: candidate, model_id: 'pytorch_frustratometer', mode: 'analyze', status: 'queued' })) };
         } else if (url === '/api/jobs/execution-plan/preview') data = { approval_digest: 'a'.repeat(64), admissible: true, request: body };
         else if (url === '/api/jobs' && config.method === 'post') data = { ...body, id: `remote-${body.name}` };
         else { unexpected.push(url); throw Error(`Unexpected ${url}`); }
@@ -50,10 +50,10 @@ it('real loop Results sends explicit independent placement/context/settings and 
     const host = document.createElement('div'); document.body.append(host); root = createRoot(host);
     client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } });
     await act(async () => root!.render(<MemoryRouter initialEntries={['/designs/loop?launch_context_id=destination']}><QueryClientProvider client={client}><ThemeProvider><Routes><Route path="/designs/:jobId" element={<ResultsViewer />} /></Routes></ThemeProvider></QueryClientProvider></MemoryRouter>));
-    await click('Data Table'); await click('Add Visible Rows'); await click('Analyze with FrustraMPNN');
-    expect(calls.find(call => call.url.endsWith('analyze-loop-candidates'))!.body).toMatchObject({ names: ['first.pdb', 'second.pdb'], execution_target_id: null, launch_context_id: 'destination', frustrampnn_settings: { schema_version: 2 } });
-    await act(async () => (button('Analyze with FrustraMPNN')!.previousElementSibling as HTMLButtonElement).click()); await flush(); await click('Analyze with FrustraMPNN');
+    await click('Data Table'); await click('Add Visible Rows'); await click('Analyze with Frustratometer');
+    expect(calls.find(call => call.url.endsWith('loop-candidates'))!.body).toMatchObject({ source_job_id: 'loop', design_ids: ['first', 'second'], execution_target_id: null, launch_context_id: 'destination', settings: { modes: ['singleresidue', 'mutational'] } });
+    await act(async () => (button('Analyze with Frustratometer')!.previousElementSibling as HTMLButtonElement).click()); await flush(); await click('Analyze with Frustratometer');
     await vi.waitFor(async () => { await flush(); expect(calls.filter(call => call.url === '/api/jobs/execution-plan/preview')).toHaveLength(2); });
-    expect(calls.filter(call => call.url === '/api/jobs' && call.body).map(call => call.body.params._frustrampnn_child_v1.selection[0].producer_coordinates.candidate_filename)).toEqual(['first.pdb', 'second.pdb']);
-    expect(document.body.textContent).toContain('FrustraMPNN analysis queued for 2 design(s).');
+    expect(calls.filter(call => call.url === '/api/jobs' && call.body).map(call => call.body.params.source_design_id)).toEqual(['first', 'second']);
+    expect(document.body.textContent).toContain('PyTorch Frustratometer analysis queued for 2 design(s).');
 }, 30000);

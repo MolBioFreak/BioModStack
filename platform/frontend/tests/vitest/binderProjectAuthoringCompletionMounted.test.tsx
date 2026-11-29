@@ -129,7 +129,7 @@ it.each(['none', 'fampnn', 'caliby'])('RFantibody real parent with %s preserves 
         binder_round: { schema_version: 1, enabled: seqDesigner !== 'none',
             sequence_design: { model_id: roundDesigner, params: seqDesigner === 'caliby' ? calibySettings : {} },
             prediction: { model_id: 'protenix', params: {} }, binder_chains: [], target_chains: [] },
-        denovo_generator: 'rfantibody', job_name: 'RF Project', framework_type: 'custom', custom_framework_path: 'inputs/framework.pdb', custom_framework_source: { type: 'preset', name: 'Saved framework', path: 'inputs/framework.pdb', document: { artifact_id: 'framework-doc' } }, run_structure_validation: false, run_frustrampnn: false };
+        denovo_generator: 'rfantibody', job_name: 'RF Project', framework_type: 'custom', custom_framework_path: 'inputs/framework.pdb', custom_framework_source: { type: 'preset', name: 'Saved framework', path: 'inputs/framework.pdb', document: { artifact_id: 'framework-doc' } }, run_structure_validation: false, run_frustratometer: false };
     await mount();
     const input = document.querySelector<HTMLInputElement>('input[type="file"][accept*=".pdb"]')!;
     expect(input).toBeTruthy();

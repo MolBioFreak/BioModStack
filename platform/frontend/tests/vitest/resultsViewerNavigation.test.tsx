@@ -273,7 +273,7 @@ const setup = async (entry: string, children = false, suppliedRows = rows, selec
         else if (url.endsWith('/generation-results')) data = { records: [], total: 0, offset: 0, limit: 100, publication: {}, receipt: {} };
         else if (url.endsWith('/workflow-results')) data = { job: selectedJob, composition: { sha256: 'c'.repeat(64) }, tabs: [], source: { artifacts: [{ artifact_id: 'source', label: 'Source structure', content_url: '/api/jobs/parent/workflow-results/artifacts/source', bytes: 100 }] }, artifacts: [], receipt: { schema_version: 1, validator_summaries: [{ validator: 'esmfold2', state: 'complete' }] }, counts: { persisted_design_rows: suppliedRows.length } };
         else if (url.startsWith('/api/jobs/') && !url.includes('/backbones')) data = jobs.find(item => item.id === url.split('/').pop()) ?? job;
-        else if (url === '/api/models/frustrampnn/integration') data = { model_id: 'frustrampnn', enabled: false };
+        else if (url === '/api/models/pytorch_frustratometer/integration') data = { model_id: 'pytorch_frustratometer', enabled: false };
         else if (url === '/api/launch-contexts/context') data = { schema: 'bms.launch-context.v1', launch_context_id: 'context', project_id: 'p', global_experiment_id: 'g', domain_experiment_id: 'd', workflow_id: null, workflow_revision_id: null, pinned_gpu: null, return_uri: returnUri, source_receipt_id: 'r', state: 'issued', issued_at: '2026-08-09T00:00:00Z', expires_at: '2026-08-09T00:30:00Z' };
         else if ((url === '/api/designs' && config.method === 'get') || (url === '/api/designs/query' && config.method === 'post')) {
             const modelOf = (row: typeof suppliedRows[number]) => (row.provenance as Record<string, unknown>).producer_model_id;

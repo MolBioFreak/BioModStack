@@ -29,7 +29,7 @@ vi.mock('../../src/components/NativeSequenceResults', async (importOriginal) => 
 vi.mock('../../src/components/NativeBinderGenerationResults', () => ({
     NativeBinderGenerationResults: ({ jobId }: { jobId: string }) => <div data-native-gen-viewer={jobId}>Native Gen Viewer</div>,
 }));
-vi.mock('../../src/components/frustrampnn/FrustraMpnnWorkbench', () => ({
+vi.mock('../../src/components/frustratometer/FrustratometerResultsViewer', () => ({
     default: ({ job }: { job: Job }) => <div data-frustra-viewer={job.id}>Frustra Viewer</div>,
 }));
 vi.mock('../../src/components/BinderSelectedControls', () => ({
@@ -147,9 +147,9 @@ describe('ResultsViewer reader selection above generic Design workbench', () => 
             marker: 'data-md-viewer',
         },
         {
-            label: 'frustrampnn',
-            job: baseJob({ id: 'frustra-1', model_id: 'frustrampnn', mode: 'analyze' }),
-            route: '/designs/frustra-1?result_model=frustrampnn',
+            label: 'pytorch_frustratometer',
+            job: baseJob({ id: 'frustra-1', model_id: 'pytorch_frustratometer', mode: 'analyze' }),
+            route: '/designs/frustra-1?result_model=pytorch_frustratometer',
             marker: 'data-frustra-viewer',
         },
         {

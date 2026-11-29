@@ -46,13 +46,13 @@ const expectedUniqueTopics: ModelDocumentationTopic[] = [
   'esmfold2',
   'fampnn',
   'fold_cp',
-  'frustrampnn',
   'laproteina',
   'ligandmpnn',
   'ppiflow',
   'proteinmpnn',
   'protenix',
   'protonpottsmpnn',
+  'pytorch_frustratometer',
   'rf3',
   'rfd4_proteina',
 ];
@@ -138,14 +138,14 @@ test('workflow model inventory is source-grounded and exposes the total unique m
 
   const workflowsById = new Map(WORKFLOW_MODEL_INVENTORY.map((entry) => [entry.workflowId, entry]));
   assert.deepEqual(workflowsById.get('mutagenesis')?.modelTopics, ['boltz2', 'esmfold2']);
-  assert.deepEqual(workflowsById.get('structure_prediction')?.modelTopics, ['boltz2', 'fold_cp', 'protenix', 'esmfold2', 'frustrampnn']);
+  assert.deepEqual(workflowsById.get('structure_prediction')?.modelTopics, ['boltz2', 'fold_cp', 'protenix', 'esmfold2', 'pytorch_frustratometer']);
   assert.equal(workflowsById.has('antibody_child'), false);
   assert.deepEqual(workflowsById.get('antibody_denovo')?.modelTopics, ['boltzgen', 'ppiflow', 'bindcraft2', 'fampnn', 'caliby', 'proteinmpnn', 'protonpottsmpnn', 'protenix', 'boltz2', 'esmfold2']);
   assert.deepEqual(workflowsById.get('protein_modification_experimental')?.modelTopics, ['rfd4_proteina', 'disco', 'laproteina', 'complexa', 'proteinmpnn', 'fampnn', 'ligandmpnn', 'caliby', 'protonpottsmpnn', 'protenix', 'boltz2', 'esmfold2']);
   assert.equal(workflowsById.has('protein_local_redesign'), false);
   assert.equal(workflowsById.has('protein_cad_experimental'), false);
   assert.equal(workflowsById.has('esmfold2'), false);
-  assert.deepEqual(getWorkflowModelTopics('esmfold2'), ['boltz2', 'fold_cp', 'protenix', 'esmfold2', 'frustrampnn']);
+  assert.deepEqual(getWorkflowModelTopics('esmfold2'), ['boltz2', 'fold_cp', 'protenix', 'esmfold2', 'pytorch_frustratometer']);
 
   for (const workflow of WORKFLOW_MODEL_INVENTORY) {
     assert.ok(workflow.sourceFiles.length > 0, `${workflow.workflowId} should name source files`);
