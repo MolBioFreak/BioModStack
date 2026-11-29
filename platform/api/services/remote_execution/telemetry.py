@@ -250,8 +250,7 @@ class RemoteTelemetry:
         sample['collection_duration_ms'] = round((time.monotonic() - started) * 1000, 2)
         self.sequence += 1
         sample['sequence'] = self.sequence
-        wall_observed = time.time() - max(0.0, time.monotonic() - observed)
-        entry['history'].append((self.sequence, observed, wall_observed, sample))
+        entry['history'].append((self.sequence, observed, sample))
         self._prune(entry, time.monotonic())
         self._write_snapshot()
         # Success: period is INTERVAL from collection START (collection time

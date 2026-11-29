@@ -304,7 +304,7 @@ export function ColabWorkerFleet({
     ]);
 
     const detachColabMutation = useMutation({
-        mutationFn: deactivateExecutionTarget,
+        mutationFn: (executionTargetId: string) => deactivateExecutionTarget(executionTargetId),
         onSuccess: (response) => {
             clearSelectedTargetStorage(response.data.id);
             return queryClient.invalidateQueries({ queryKey: ['execution-targets'] });
