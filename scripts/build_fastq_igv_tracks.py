@@ -91,7 +91,7 @@ def build_alignment_evidence(
     softclip_counts = [0] * (ref_len + 1)
     mapped_records = 0
 
-    samtools_view_cmd = [*samtools_cmd, "view", "-F", "4", str(bam)]
+    samtools_view_cmd = [*samtools_cmd, "view", "-F", "260", str(bam)]
     proc = subprocess.Popen(
         samtools_view_cmd,
         stdout=subprocess.PIPE,
@@ -114,6 +114,9 @@ def build_alignment_evidence(
             flag = int(cols[1])
             pos = int(cols[3])
         except ValueError:
+            continue
+
+        if (flag & 0x104) != 0:
             continue
 
         if pos <= 0 or pos > ref_len:

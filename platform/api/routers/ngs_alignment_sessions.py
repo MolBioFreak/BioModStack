@@ -1434,7 +1434,12 @@ async def get_ngs_read_report(
     poly_a_tsv: bool = Query(False),
 ):
     """Yield, length, quality, mapping and modification summary from the job's reads BAM."""
-    from services.ont_read_report import OntReadReportError, build_read_report, poly_a_tsv_text, select_reads_bam
+    from services.ont_read_report import (
+        OntReadReportError,
+        load_or_build_read_report,
+        poly_a_tsv_text,
+        select_reads_bam,
+    )
 
     try:
         async with _validated_pinned_result_root(authorized_job) as pinned_root:
@@ -1464,9 +1469,35 @@ async def get_ngs_read_report(
                 return Response(content=text, media_type="text/tab-separated-values",
                                 headers={"Content-Disposition": 'attachment; filename="poly_a_tail_lengths.tsv"'})
             molecule = (authorized_job.params or {}).get("ont_molecule_type") if isinstance(authorized_job.params, dict) else None
+            bam_path = Path(path)
+            precomputed_candidates: list[Path] = []
+            if metadata.get("owner_scope") != "managed_input_snapshot":
+                precomputed_candidates.append(bam_path.parent / "read_report.json")
+            chosen_rel = str(chosen.get("relative_path") or "")
+            chosen_dir = Path(chosen_rel).parent.as_posix() if chosen_rel else ""
+            for item in artifacts:
+                if item.get("state") != "present":
+                    continue
+                rel = str(item.get("relative_path") or "")
+                fname = str(item.get("filename") or Path(rel).name)
+                if fname != "read_report.json" or not rel:
+                    continue
+                rel_path = Path(rel)
+                if rel_path.is_absolute() or any(part in {"", ".", ".."} for part in rel_path.parts):
+                    continue
+                candidate = pinned_root / rel_path
+                if chosen_dir and rel_path.parent.as_posix() == chosen_dir:
+                    precomputed_candidates.insert(0, candidate)
+                else:
+                    precomputed_candidates.append(candidate)
+            for subdir in ("align", "basecall"):
+                precomputed_candidates.append(pinned_root / subdir / "read_report.json")
             report = await run_in_threadpool(
-                build_read_report, Path(path), artifact=public,
+                load_or_build_read_report,
+                bam_path,
+                artifact=public,
                 molecule_type=str(molecule) if molecule else None,
+                precomputed_paths=precomputed_candidates,
             )
             # The quick squiggle reads this run's own POD5; say whether it can before the page offers it.
             report["quick_squiggle"] = quick_squiggle_availability(authorized_job, artifacts)

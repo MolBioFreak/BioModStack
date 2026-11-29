@@ -6,6 +6,8 @@ import { OntReadSquigglePanel } from './OntReadSquigglePanel';
 
 export interface OntReadReport {
     schema: 'bms.ngs.read-report.v1';
+    report_version?: number;
+    source_bam_sha256?: string | null;
     source_artifact: { artifact_id: string | null; kind: string | null; filename: string | null; sha256: string | null; size_bytes: number | null; url: string | null };
     truncated_at_reads: number | null;
     reads: number;
@@ -14,6 +16,8 @@ export interface OntReadReport {
     n50_read_length_bp: number;
     longest_read_bp: number;
     mean_qscore: number | null;
+    unweighted_mean_qscore?: number | null;
+    qscore_method?: string;
     median_qscore: number | null;
     reads_q10_or_better: number;
     reads_q20_or_better: number;
