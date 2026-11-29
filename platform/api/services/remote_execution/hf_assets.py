@@ -254,7 +254,17 @@ async def _invoke(request: dict, *, check_fence, timeout: float = 3600) -> dict:
     process = None
     task = None
     state = tempfile.TemporaryDirectory(prefix='bms-hf-owned-')
-    environment = dict(os.environ, BMS_HF_SDK_STATE=state.name)
+    allowed_env_keys = {
+        'PATH', 'HOME', 'USER', 'LANG', 'LC_ALL', 'TMPDIR', 'TZ',
+        'PYTHONPATH', 'VIRTUAL_ENV', 'PYTHONHOME',
+        'SSL_CERT_FILE', 'SSL_CERT_DIR', 'REQUESTS_CA_BUNDLE', 'CURL_CA_BUNDLE',
+        'BMS_HOME', 'BMS_DATA', 'BMS_DATA_ROOT',
+    }
+    environment = {
+        k: v for k, v in os.environ.items()
+        if k in allowed_env_keys or k.startswith('BMS_HF_')
+    }
+    environment['BMS_HF_SDK_STATE'] = state.name
     try:
         spawning = asyncio.create_task(asyncio.create_subprocess_exec(
             sys.executable, str(Path(__file__).with_name('hf_assets_worker.py')),
@@ -388,7 +398,7 @@ async def prepare_sources(entries, *, check_fence, _release=False) -> dict:
         if entry.size_bytes < MIN_BYTES and not _release:
             continue
         if entry.size_bytes > config.max_bytes:
-            raise HFAssetError('HF asset exceeds configured byte limit')
+            raise HFAssetError(ERROR_MESSAGES['byte_limit'])
         source = await _invoke(dict(action='release' if _release else 'prepare', role=entry.role, sha256=entry.sha256,
                                     size_bytes=entry.size_bytes, path=str(entry.source)),
                                check_fence=check_fence)

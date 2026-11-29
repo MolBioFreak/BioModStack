@@ -193,8 +193,30 @@ def current_source_identity(source_root: Path | None = None) -> tuple[str, str]:
     return revision, tree
 
 
+def _execution_plan_result_contract(execution_plan: Any) -> dict[str, Any] | None:
+    plan_meta = getattr(execution_plan, "metadata", None) if execution_plan is not None else None
+    raw_plan_contract = plan_meta.get("result_contract_json") if isinstance(plan_meta, dict) else None
+    if isinstance(raw_plan_contract, str) and raw_plan_contract.strip():
+        try:
+            parsed = json.loads(raw_plan_contract)
+            if isinstance(parsed, dict) and parsed:
+                return parsed
+        except ValueError:
+            pass
+    elif isinstance(raw_plan_contract, dict) and raw_plan_contract:
+        return dict(raw_plan_contract)
+    return None
+
+
 def resolve_job_result_contract(job: Any) -> dict[str, Any]:
     """Resolve the exact local ingestion contract bound into a remote attempt."""
+    persisted_contract = (
+        (job.provenance or {}).get("execution_plan_result_contract")
+        if isinstance(getattr(job, "provenance", None), dict)
+        else None
+    )
+    if isinstance(persisted_contract, dict) and persisted_contract:
+        return dict(persisted_contract)
     if job.model_id == 'nanopore':
         from services.ont_ngs_completion import ont_native_result_contract
         params = job.params if isinstance(job.params, dict) else json.loads(job.params or '{}')
@@ -2059,7 +2081,11 @@ def prepare_remote_bundle(
                               "--execute-runtime", manifest_destination,
                               "--manifest-sha256", manifest_sha256, "--", *translated_command]
 
-    result_contract = resolve_job_result_contract(job)
+    is_nextflow_command = bool(
+        translated_command
+        and Path(nextflow_executable).name == "nextflow"
+    )
+    result_contract = _execution_plan_result_contract(native_invocation.execution_plan) or resolve_job_result_contract(job)
     assignment = (
         dict(job.provenance.get("remote_execution_assignment") or {})
         if isinstance(job.provenance, dict)
@@ -2101,7 +2127,9 @@ def prepare_remote_bundle(
             'executable': (binding or {}).get('environment', {}).get('BMS_CONTAINER_EXECUTABLE', 'apptainer')}))
     input_records.append(_record_file(resource_file, f'inputs/{resource_file.name}', 'input'))
     input_transfers.append(TransferPlan(resource_file, resource_destination))
-    translated_command = [*translated_command, '-c', resource_destination]
+    if is_nextflow_command:
+        if "-c" not in translated_command or resource_destination not in translated_command:
+            translated_command = [*translated_command, '-c', resource_destination]
     effective_environment = {
         "BMS_TARGET_RESOURCES": json.dumps(resources, sort_keys=True),
         "BMS_HOME": remote_source,

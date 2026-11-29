@@ -363,8 +363,7 @@ def prepared_generation_source_fields(model_id, mode, params):
     if (model_id == 'ppiflow' and mode in {'protein_binder', 'antibody_binder', 'nanobody_binder'}
             and params.get('ppiflow_generation_request')):
         return {'target_pdb', 'framework_pdb', 'input_csv'}
-    if (model_id == 'boltzgen' and mode in {'protein_binder', 'peptide_binder', 'nanobody_binder'}
-            and params.get('boltzgen_yaml_config')):
+    if model_id in {'boltzgen', 'boltzgen_child'} and params.get('boltzgen_yaml_config'):
         return {'target_pdb', 'input_pdb', 'ligand_pdb', 'dna_structure', 'scaffold_path',
                 'boltzgen_target_pdb_path', 'boltzgen_input_pdb', 'boltzgen_ligand_pdb',
                 'boltzgen_dna_structure', 'boltzgen_scaffold_path', 'boltzgen_nanobody_scaffold_specs'}

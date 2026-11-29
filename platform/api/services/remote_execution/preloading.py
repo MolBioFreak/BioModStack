@@ -22,6 +22,7 @@ from .progress import PRELOAD_ACTIVE_PHASES, preload_idle_clause
 from .claims import has_target_claims, target_idle_clause
 from .targets import (ExecutionTargetError, INVENTORY_MAX_AGE_SECONDS, get_target,
     inventory_fresh, _target_response, target_status, artifact_summary, _has_preparation_conflicts)
+from . import hf_assets
 from .transport import RemoteConnection, RemoteHelperError
 
 
@@ -33,6 +34,7 @@ SAFE_FAILURE_REASONS = frozenset({
     "Remote transport timed out",
     "Remote SSH host key changed",
     "Prewarm source identity does not match current committed source",
+    *hf_assets.ERROR_MESSAGES.values(),
 })
 
 
@@ -283,6 +285,15 @@ class PreloadController:
 
     async def _publish(self, session, target_id, progress, expected_endpoint=None, *, delta=None,
                        summary=None, reset=False):
+        fence = []
+        if expected_endpoint is not None:
+            host, port, username, root, key = expected_endpoint
+            fence = [ExecutionTarget.host == host, ExecutionTarget.port == port,
+                ExecutionTarget.username == username, ExecutionTarget.remote_root == root,
+                ExecutionTarget.host_key_sha256 == key, ExecutionTarget.active.is_(True),
+                ExecutionTarget.state == "ready"]
+        if not progress.cancel_requested:
+            fence.append(func.coalesce(ExecutionTarget.provider_metadata["preload"]["cancel_requested"].as_boolean(), False).is_(False))
         if delta is None:
             metadata = func.json_set(ExecutionTarget.provider_metadata, "$.preload", func.json(progress.model_dump_json()))
         else:
@@ -299,6 +310,7 @@ class PreloadController:
                 changed = await session.execute(update(ExecutionTarget).where(
                     ExecutionTarget.id == target_id,
                     ExecutionTarget.provider_metadata['preload']['operation_id'].as_string() == progress.operation_id,
+                    *fence,
                 ).values(provider_metadata=metadata).execution_options(synchronize_session=False))
                 if changed.rowcount != 1:
                     await session.rollback()
@@ -319,15 +331,6 @@ class PreloadController:
                 artifacts=[r.model_dump() for r in progress.artifacts],
                 endpoint_sha256=hashlib.sha256(json.dumps(expected_endpoint).encode()).hexdigest())
             metadata = func.json_set(metadata, "$.artifact_inventory", func.json(json.dumps(observed)))
-        fence = []
-        if expected_endpoint is not None:
-            host, port, username, root, key = expected_endpoint
-            fence = [ExecutionTarget.host == host, ExecutionTarget.port == port,
-                ExecutionTarget.username == username, ExecutionTarget.remote_root == root,
-                ExecutionTarget.host_key_sha256 == key, ExecutionTarget.active.is_(True),
-                ExecutionTarget.state == "ready"]
-        if not progress.cancel_requested:
-            fence.append(func.coalesce(ExecutionTarget.provider_metadata["preload"]["cancel_requested"].as_boolean(), False).is_(False))
         changed = await session.execute(update(ExecutionTarget).where(
             *fence, ExecutionTarget.id == target_id,
             ExecutionTarget.provider_metadata["preload"]["operation_id"].as_string() == progress.operation_id,
@@ -469,8 +472,11 @@ class PreloadController:
                     **download_options)
                 receipt = dict(source_revision=progress.source_revision, source_tree=progress.source_tree,
                     artifacts=prepared['artifacts'] if isinstance(prepared, dict) else prepared)
-                if isinstance(prepared, dict) and 'preparation' in prepared:
-                    receipt['preparation'] = prepared['preparation']
+                if isinstance(prepared, dict):
+                    if 'preparation' in prepared:
+                        receipt['preparation'] = prepared['preparation']
+                    if 'source_artifact' in prepared:
+                        receipt['source_artifact'] = prepared['source_artifact']
             else:
                 prewarm = self.prewarm
                 if prewarm is None:

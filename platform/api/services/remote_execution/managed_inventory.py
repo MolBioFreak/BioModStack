@@ -343,9 +343,13 @@ def project_native_readiness(release, *, current, critical_ready, boot=None):
         else:
             names = {a.name for a in release.artifacts if a.state == 'verified'}
             for dependency in dependencies:
-                prefix = ('containers/' if dependency.kind == 'image' else 'weights/') + dependency.relative_path
-                if not any(name == prefix if dependency.kind == 'image' else
-                           name.startswith(prefix + '/') for name in names):
+                prefix = (
+                    'containers/' if dependency.kind == 'image'
+                    else 'data/' if dependency.kind == 'runtime_data'
+                    else 'weights/'
+                ) + dependency.relative_path
+                if not any(name == prefix if dependency.kind in {'image', 'runtime_data'} else
+                           name == prefix or name.startswith(prefix + '/') for name in names):
                     result.blockers.append('dependency_not_verified:' + prefix)
     result.state = ('stale' if not current else 'blocked' if result.blockers else 'unverified')
     probe = release.native_readiness.probe if release.native_readiness else None
@@ -435,8 +439,14 @@ async def read_inventory_summary(session, target_id, *, header=None):
             if release.selection.kind == 'model':
                 from model_registry import model_runtime_dependencies
                 try:
-                    prefixes = [('containers/' if d.kind == 'image' else 'weights/') + d.relative_path
-                                for d in model_runtime_dependencies(release.selection.model_id)]
+                    prefixes = [
+                        (
+                            'containers/' if d.kind == 'image'
+                            else 'data/' if d.kind == 'runtime_data'
+                            else 'weights/'
+                        ) + d.relative_path
+                        for d in model_runtime_dependencies(release.selection.model_id)
+                    ]
                 except ValueError:
                     pass
             witnesses = []

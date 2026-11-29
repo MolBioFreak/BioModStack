@@ -172,7 +172,13 @@ def _execute(request):
         from huggingface_hub import HfApi, set_client_factory
         set_client_factory(lambda: httpx.Client(timeout=60, follow_redirects=False, trust_env=False))
         api = HfApi(endpoint=ENDPOINT, token=token)
-        with os.fdopen(_open_regular(config.token_file), 'rb') as lock:
+        lock_fd = None
+        try:
+            lock_path = config.token_file.with_name(config.token_file.name + '.publish.lock')
+            lock_fd = os.open(str(lock_path), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        except OSError:
+            lock_fd = _open_regular(config.token_file)
+        with os.fdopen(lock_fd, 'rb') as lock:
             # Presence checks and signed reads do not mutate the bucket and
             # must not wait behind an unrelated upload. _prepare locks misses.
             if request.get('action') == 'check':
