@@ -1,5 +1,6 @@
 """Remote attempt staging, durable control, collection, and local finalization."""
 from __future__ import annotations
+from dataclasses import replace as _replace_dc
 
 import asyncio
 import fcntl
@@ -764,14 +765,11 @@ def _connection_for_attempt(target: ExecutionTarget, job: Job) -> tuple[RemoteCo
             binding = dict(paths=dict(runner=receipt_root + '/runner/bms_remote_worker.py',
                 nextflow=receipt_root + '/runner/nextflow', python='python3'),
                 sha256=dict(runner=receipt['runner_sha256'], nextflow=receipt['nextflow_launcher_sha256']))
-        connection = RemoteConnection(
-            target_id=connection.target_id,
-            host=connection.host,
-            port=connection.port,
-            username=connection.username,
+        # Preserve provider/colab_endpoint/transport metadata while pinning
+        # the receipt's remote_root and original runtime binding generation.
+        connection = _replace_dc(
+            connection,
             remote_root=receipt_root,
-            # Control the original pinned generation, never a later attachment.
-            # A legacy receipt intentionally keeps its legacy runner path.
             runtime_binding=binding,
         )
         return connection, receipt_attempt_dir

@@ -1664,3 +1664,40 @@ async def test_colab_create_runtime_reconciles_and_retries_503_and_rejects_412(
     with pytest.raises(colab_module.ColabInventoryError, match="too many active assignments"):
         await colab_module.create_runtime(gpu="T4", high_mem=False)
     assert calls3 == ["GET", "POST"]
+
+
+def test_connection_for_attempt_preserves_colab_provider_and_endpoint() -> None:
+    from types import SimpleNamespace
+    from services.remote_execution.executor import _connection_for_attempt
+
+    target = SimpleNamespace(
+        id="colab:gpu-t4-hm-test",
+        provider="colab",
+        provider_instance_id="gpu-t4-hm-test",
+        host="8080-gpu-t4-hm-test.prod.r.colab.dev",
+        port=443,
+        username="root",
+        remote_root="/opt/biomodstack",
+        capabilities={},
+    )
+    job = SimpleNamespace(
+        remote_attempt_id="att-123",
+        provenance={
+            "remote_execution_receipt": {
+                "attempt_id": "att-123",
+                "execution_target_id": "colab:gpu-t4-hm-test",
+                "provider_instance_id": "gpu-t4-hm-test",
+                "ssh_host": "8080-gpu-t4-hm-test.prod.r.colab.dev",
+                "ssh_port": 443,
+                "ssh_username": "root",
+                "remote_root": "/opt/biomodstack",
+                "remote_attempt_dir": "/opt/biomodstack/attempts/att-123",
+                "critical_runtime_binding": {"paths": {"runner": "/opt/r", "python": "/opt/p"}},
+            }
+        },
+    )
+    conn, attempt_dir = _connection_for_attempt(target, job)
+    assert attempt_dir == "/opt/biomodstack/attempts/att-123"
+    assert conn.provider == "colab"
+    assert conn.colab_endpoint == "gpu-t4-hm-test"
+    assert conn.runtime_binding == {"paths": {"runner": "/opt/r", "python": "/opt/p"}}
