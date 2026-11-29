@@ -78,7 +78,7 @@ def test_native_full_root_publication_and_readback(tmp_path, monkeypatch, valida
         try:
             async with factory() as db:
                 job = Job(id='root', name='root', model_id=model, mode='antibody_refinement_pipeline',
-                    params={'run_structure_validation': validation, 'run_frustrampnn': False},
+                    params={'run_structure_validation': validation, 'run_frustratometer': False},
                     status='running', queue_status='running', output_dir=str(output), provenance={})
                 db.add(job); await db.commit()
                 from services.result_state_integrity import finalize_successful_job
@@ -157,7 +157,8 @@ def test_native_full_root_publication_and_readback(tmp_path, monkeypatch, valida
                     job = await db.get(Job, 'root')
                     assert job.status == 'failed'
                     for p, content in saved_pdbs.items():
-                        p.write_bytes(content)
+                        if not p.exists():
+                            p.write_bytes(content)
         finally:
             await engine.dispose()
     asyncio.run(verify())

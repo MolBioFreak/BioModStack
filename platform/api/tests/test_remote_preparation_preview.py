@@ -101,10 +101,9 @@ async def test_scoped_image_catalog_is_not_composed_model_closure(assets, monkey
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('model, settings', [
-    ('protenix', {'protenix_use_msa': False, 'run_frustrampnn': False, 'seeds': [7]}),
+    ('protenix', {'protenix_use_msa': False, 'run_frustratometer': False, 'seeds': [7]}),
     ('esmfold2', {'pred_method': 'esmfold2', 'structure_validator': 'esmfold2',
-                 'model_variant': 'fast', 'local_files_only': True, 'run_frustrampnn': False,
-                 'frustrampnn_requiredness': 'required'}),
+                 'model_variant': 'fast', 'local_files_only': True, 'run_frustratometer': False}),
 ])
 async def test_unsaved_workflow_missing_assets_keeps_native_settings(assets, monkeypatch, model, settings):
     from services.remote_execution import cache, bundle
@@ -156,7 +155,7 @@ async def test_hf_weight_aliases_prepare_without_duplicate_objects(store, assets
     target = SimpleNamespace(id='one', host='worker', port=22, username='root', remote_root='/worker', host_key_sha256='c'*64)
     selection = {'kind': 'model', 'model_id': 'esmfold2'} if kind == 'model' else {
         'kind': 'workflow', 'workflow_request': {'name': 'Unsaved HF', 'model_id': 'esmfold2', 'mode': 'predict',
-        'params': {'sequence': 'ACDE', 'pred_method': 'esmfold2', 'model_variant': 'fast', 'local_files_only': True, 'run_frustrampnn': False}}}
+        'params': {'sequence': 'ACDE', 'pred_method': 'esmfold2', 'model_variant': 'fast', 'local_files_only': True, 'run_frustratometer': False}}}
     from services.remote_execution.contracts import WorkflowProvisionSelection
     selected = ProvisionSelection(**selection) if kind == 'model' else WorkflowProvisionSelection(**selection)
     preview, entries = cache.independent_preview(selected, target)

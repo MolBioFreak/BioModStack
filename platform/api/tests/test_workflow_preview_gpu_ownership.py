@@ -21,11 +21,12 @@ def compiler_infrastructure(monkeypatch):
 
 
 def scientific_request():
+    from services.frustratometer.settings import default_settings
     return dict(sequence='ACDEFGHIKLMNPQRSTVWY', pred_method='protenix',
                 protenix_model_weights='protenix-v2', protenix_seeds='42',
                 protenix_n_sample=5, protenix_n_cycle=10, protenix_n_step=200,
                 protenix_use_msa=True, msa_provider='neurosnap_api',
-                run_frustrampnn=True, frustrampnn_requiredness='required')
+                run_frustratometer=True, frustratometer_settings=default_settings())
 
 
 def test_unsaved_full_structure_preview_is_nonexecutable_and_preserves_science(tmp_path):
@@ -47,9 +48,9 @@ def test_unsaved_full_structure_preview_is_nonexecutable_and_preserves_science(t
     assert approval['admissible'], approval['blockers']
     assert approval['deferred_preparation'] == ['protenix:msa']
     assert _execution_plan_preview(payload) == approval
-    assert preview.native_parameters['run_frustrampnn'] is True
-    assert preview.native_parameters['frustrampnn_requiredness'] == 'required'
-    assert 'frustrampnn_physical_gpu_id' not in preview.native_parameters
+    assert preview.native_parameters['run_frustratometer'] is True
+    assert preview.native_parameters['frustratometer_settings'] == requested['frustratometer_settings']
+    assert 'gpu_id' not in preview.native_parameters
     for key, value in requested.items():
         assert json.loads(preview.effective_json)[key] == value, key
     assert not Path(preview.native_parameters['out_dir']).exists()
@@ -67,8 +68,8 @@ def test_same_compiler_preserves_plan_and_science_at_real_reservation(tmp_path):
     execution = nextflow.compile_nextflow_invocation('protenix', 'predict', params, output,
                                                     job_id='fixture', execution_context=reservation)
     assert isinstance(execution, NativeInvocation)
-    assert execution.command[execution.command.index('--frustrampnn_physical_gpu_id') + 1] == '7'
-    assert execution.native_parameters['frustrampnn_physical_gpu_id'] == 7
+    assert execution.command[execution.command.index('--run_frustratometer') + 1] == 'true'
+    assert execution.native_parameters['run_frustratometer'] is True
     assert preview.execution_plan is not None and execution.execution_plan is not None
     assert preview.execution_plan.metadata == execution.execution_plan.metadata
     for key, value in preview.native_parameters.items():
@@ -78,11 +79,18 @@ def test_same_compiler_preserves_plan_and_science_at_real_reservation(tmp_path):
 
 
 @pytest.mark.parametrize('injected', [{}, {'_preview_only': True}, {'preview_only': True}])
-def test_real_compilation_cannot_skip_required_gpu_by_request_parameter(tmp_path, injected):
-    with pytest.raises(ValueError, match='scheduler-assigned physical GPU ID'):
-        nextflow.compile_nextflow_invocation('protenix', 'predict',
-            {**scientific_request(), **injected}, str(tmp_path / 'not-created'), job_id='fixture')
-    assert not list(tmp_path.iterdir())
+def test_real_compilation_cannot_skip_required_gpu_by_request_parameter(tmp_path, monkeypatch, injected):
+    import paths
+    inputs = tmp_path / 'inputs'
+    inputs.mkdir()
+    monkeypatch.setattr(paths, 'get_inputs_dir', lambda: inputs)
+    req = inputs / 'cm_request_v1.json'
+    req.write_text(json.dumps({'backend': 'external_import', 'feature_policy': {'mode': 'features_disabled_control_v1'}}))
+    with pytest.raises(ValueError, match='gpu_id must be a non-negative integer|fail closed'):
+        nextflow.compile_nextflow_invocation('conformational_mapping', 'map',
+            {'cm_request_path': str(req), 'run_frustratometer': True, **injected},
+            str(tmp_path / 'not-created'), job_id='fixture')
+    assert not (tmp_path / 'not-created').exists()
 
 
 def test_preview_cannot_accept_execution_context(tmp_path):
@@ -92,7 +100,7 @@ def test_preview_cannot_accept_execution_context(tmp_path):
             execution_context=nextflow.NativeCompilerExecutionContext(0, (0,), 'cpu'))
 
 
-@pytest.mark.parametrize('key,value', [('gpu_id', 0), ('gpu_ids', [0]), ('frustrampnn_physical_gpu_id', 0)])
+@pytest.mark.parametrize('key,value', [('gpu_id', 0), ('gpu_ids', [0])])
 def test_preview_rejects_physical_bindings_in_request(tmp_path, key, value):
     with pytest.raises(ValueError, match='preview cannot carry physical GPU bindings'):
         nextflow.compile_workflow_provision_request(JobCreate.model_validate(dict(
@@ -101,10 +109,17 @@ def test_preview_rejects_physical_bindings_in_request(tmp_path, key, value):
 
 
 @pytest.mark.parametrize('value', [None, True, -1, 'not-a-gpu', '1.1'])
-def test_runtime_invalid_gpu_rejection_is_unchanged(tmp_path, value):
-    with pytest.raises(ValueError, match='scheduler-assigned physical GPU ID'):
-        nextflow.compile_nextflow_invocation('protenix', 'predict',
-            {**scientific_request(), 'gpu_id': value}, str(tmp_path / 'not-created'))
+def test_runtime_invalid_gpu_rejection_is_unchanged(tmp_path, monkeypatch, value):
+    import paths
+    inputs = tmp_path / 'inputs'
+    inputs.mkdir()
+    monkeypatch.setattr(paths, 'get_inputs_dir', lambda: inputs)
+    req = inputs / 'cm_request_v1.json'
+    req.write_text(json.dumps({'backend': 'external_import', 'feature_policy': {'mode': 'features_disabled_control_v1'}}))
+    with pytest.raises(ValueError, match='gpu_id must be a non-negative integer'):
+        nextflow.compile_nextflow_invocation('conformational_mapping', 'map',
+            {'cm_request_path': str(req), 'run_frustratometer': True, 'gpu_id': value},
+            str(tmp_path / 'not-created'))
 
 
 def test_preview_never_calls_executable_prepared_msa_binder(monkeypatch):
@@ -166,10 +181,14 @@ async def test_full_workflow_preview_post_persists_approval_without_gpu_assignme
             assert job.params[key] == value, key
         assert job.provenance['execution_plan_approval']['approval_digest'] == preview['approval_digest']
         verify_approved_native_inputs(job, {})
-        # Admission has not fabricated an allocation; actual dispatch still
-        # requires the scheduler to supply one for the enabled analysis stage.
-        with pytest.raises(ValueError, match='scheduler-assigned physical GPU ID'):
-            nextflow.compile_job_nextflow_invocation(job, job.params, job.output_dir)
+        # Admission has not fabricated an allocation; physical GPU authority
+        # belongs to the scheduler reservation and rejects conflicting bindings.
+        assert job.assigned_gpu is None
+        assert 'gpu_id' not in job.params
+        with pytest.raises(ValueError, match='conflicts with reservation'):
+            nextflow.compile_nextflow_invocation('protenix', 'predict',
+                {**job.params, 'gpu_id': 1}, job.output_dir, job_id=job.id,
+                execution_context=nextflow.NativeCompilerExecutionContext(0, (0,), 'cpu'))
 
 
 @pytest.mark.asyncio

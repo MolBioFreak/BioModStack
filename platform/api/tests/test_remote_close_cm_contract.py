@@ -31,7 +31,7 @@ def test_canonical_confornets_root_compiles(placement):
     controls['feature_policy']['msa_settings'] = dict(msa_provider='colabfold_api', colabfold_use_env=False)
     materialized = materialize_trusted_internal_request(controls, output_dir=roots['inputs']/'canonical', request_id='9d0a1104-01bf-4a12-8e2e-5d9a2baec3cb', principal_id='offline-operator')
     before = materialized.request_path.read_bytes()
-    job.params = dict(materialized.launch_params, gpu_id=0, run_frustrampnn=True)
+    job.params = dict(materialized.launch_params, gpu_id=0, run_frustratometer=True)
     invocation = compile_installed(placement, 'conformational_mapping', 'map')
     assert invocation.execution_plan.complete, invocation.execution_plan.blockers
     assert materialized.request_path.read_bytes() == before

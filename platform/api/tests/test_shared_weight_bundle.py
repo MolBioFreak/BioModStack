@@ -9,7 +9,7 @@ def test_selected_custom_weight_root_is_relocated_not_copied_as_input(package):
     custom = roots['weights'] / 'custom installed weights'
     original.rename(custom)
     params = dict(job.params, protenix_weights=str(custom), protenix_use_msa=False,
-                  protenix_msa_backend="colabfold_api", run_frustrampnn=False)
+                  protenix_msa_backend="colabfold_api", run_frustratometer=False)
     command = compile_native(job, params)
     prepared = prepare_remote_bundle(job=job, target=target, command=command,
                                      native_invocation=job.native_invocation)

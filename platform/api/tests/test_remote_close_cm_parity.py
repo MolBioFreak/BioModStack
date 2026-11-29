@@ -20,6 +20,13 @@ from services import nextflow
 from component_runtime import SourceIdentity
 
 
+@pytest.fixture(autouse=True)
+def _isolated_bms_inputs(tmp_path, monkeypatch):
+    inputs = tmp_path / 'bms_inputs'
+    inputs.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv('BMS_INPUTS', str(inputs))
+
+
 def settings(provider):
     return {'msa_provider': provider, **{k: v['default'] for group in ('colabfold_settings', 'neurosnap_settings') for k,v in POLICY[group].items()},
         'colabfold_use_env': False, 'colabfold_use_filter': False,
@@ -65,7 +72,7 @@ def test_typed_json_persistence_clone_retry_materializer_compiler(tmp_path, monk
     wire = SubmitRequest(name='CM parity', backend='protenix_v2_ensemble', ordered_seeds=controls['ordered_seeds'],
         samples_per_seed=controls['samples_per_seed'], feature_policy=controls['feature_policy'],
         runtime_policy=controls['runtime_policy'], analysis_policy=controls['analysis_policy'])
-    readback = SubmitRequest.model_validate_json(wire.model_dump_json(exclude={"frustrampnn_settings"}))
+    readback = SubmitRequest.model_validate_json(wire.model_dump_json(exclude={"frustratometer_settings"}))
     assert readback.feature_policy == wire.feature_policy == controls['feature_policy']
     root = Path(os.environ['BMS_INPUTS']) / tmp_path.name
     materialized = materialize_trusted_internal_request(controls, output_dir=root, request_id='9d0a1104-01bf-4a12-8e2e-5d9a2baec3cb', principal_id='fixture-operator')

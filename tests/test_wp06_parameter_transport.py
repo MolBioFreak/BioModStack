@@ -195,7 +195,7 @@ workflow {{
         input_settings = {'sequence': 'ACDE', 'model_variant': 'fast',
                           'esmf_use_msa': False, 'num_loops': 3,
                           'num_sampling_steps': 50, 'num_diffusion_samples': 1,
-                          'seed': 42, 'local_files_only': True, 'run_frustrampnn': False}
+                          'seed': 42, 'local_files_only': True, 'run_frustratometer': False}
     original = {'seed': 0, **input_settings}
     preparation = None
     if component_mode in {'hosted', 'hosted-wire'}:
@@ -301,7 +301,7 @@ workflow {{
             assert captured['parsed'][key] == original[key]
             assert receipt['settings'][key]['requested'] == original[key]
         assert receipt['settings']['msa_path']['origin'] == 'workflow_default'
-        assert original['run_frustrampnn'] is False
+        assert original['run_frustratometer'] is False
         return
     damaged = {**receipt, 'sources': []}
     damaged_path = captures[0].parent / 'missing_sources.json'

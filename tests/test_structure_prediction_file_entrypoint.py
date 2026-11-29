@@ -26,7 +26,7 @@ def test_direct_entrypoint_native_input(tmp_path, source, predictor, accepted):
     component_file = tmp_path / 'components.json'
     original = json.dumps(components).encode()
     component_file.write_bytes(original)
-    params = {'pred_method': predictor, 'run_frustrampnn': False, 'job_id': 'entrypoint-fixture',
+    params = {'pred_method': predictor, 'run_frustratometer': False, 'job_id': 'entrypoint-fixture',
               'out_dir': str(tmp_path / 'out'), 'esmf_model_variant': 'full',
               'esmf_seed': 42, 'esmf_num_diffusion_samples': 1}
     if source in {'matching', 'conflicting'}:

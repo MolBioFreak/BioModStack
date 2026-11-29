@@ -219,7 +219,7 @@ def test_launch_request_translates_container_paths_for_host_adapter(monkeypatch:
 async def test_core_scheduler_explicitly_allows_durably_prestarted_job_handoff(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    import main
+    import worker
 
     captured: list[dict[str, object]] = []
     monkeypatch.setattr(
@@ -228,7 +228,7 @@ async def test_core_scheduler_explicitly_allows_durably_prestarted_job_handoff(
         lambda **payload: captured.append(payload),
     )
 
-    await main._orchestrator_launch_job(
+    await worker._orchestrator_launch_job(
         "job-123",
         "conformational_mapping",
         "map",
@@ -256,11 +256,12 @@ async def test_scheduler_admission_waits_for_configured_adapter_readiness(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     import main
+    import worker
 
     outcomes = iter([(False, "unavailable"), (True, "http_200")])
     probes: list[str] = []
     sleeps: list[float] = []
-    monkeypatch.setattr(main, "workflow_adapter_base_url", lambda: "http://127.0.0.1:18001")
+    monkeypatch.setattr(worker, "workflow_adapter_base_url", lambda: "http://127.0.0.1:18001")
 
     async def probe(url: str) -> tuple[bool, str]:
         probes.append(url)
@@ -269,8 +270,8 @@ async def test_scheduler_admission_waits_for_configured_adapter_readiness(
     async def sleep(seconds: float) -> None:
         sleeps.append(seconds)
 
-    monkeypatch.setattr(main, "http_readiness", probe)
-    monkeypatch.setattr(main.asyncio, "sleep", sleep)
+    monkeypatch.setattr(worker, "http_readiness", probe)
+    monkeypatch.setattr(worker.asyncio, "sleep", sleep)
 
     await main.wait_for_workflow_adapter_admission(timeout_seconds=1.0, poll_interval_seconds=0.01)
 
@@ -286,9 +287,10 @@ async def test_scheduler_admission_fails_before_launch_when_adapter_stays_unread
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     import main
+    import worker
 
-    monkeypatch.setattr(main, "workflow_adapter_base_url", lambda: "http://127.0.0.1:18001")
-    monkeypatch.setattr(main, "http_readiness", lambda _url: _async_readiness(False, "unavailable"))
+    monkeypatch.setattr(worker, "workflow_adapter_base_url", lambda: "http://127.0.0.1:18001")
+    monkeypatch.setattr(worker, "http_readiness", lambda _url: _async_readiness(False, "unavailable"))
 
     with pytest.raises(RuntimeError, match="workflow adapter is not ready"):
         await main.wait_for_workflow_adapter_admission(timeout_seconds=0.0, poll_interval_seconds=0.0)
@@ -745,6 +747,12 @@ class _FakeSessionResult:
     def __init__(self, job: SimpleNamespace | None) -> None:
         self._job = job
 
+    def scalars(self):
+        return self
+
+    def all(self) -> list[object]:
+        return []
+
     def scalar_one_or_none(self) -> SimpleNamespace | None:
         return self._job
 
@@ -770,9 +778,16 @@ class _FakeAsyncSession:
         return None
 
 
+class _FakeColumn:
+    def in_(self, _values): return self
+    def isnot(self, _value): return self
+
 class _FakeJobModel:
     id = "id"
     nextflow_run_id = "nextflow_run_id"
+    batch_id = _FakeColumn()
+    queue_status = _FakeColumn()
+    assigned_gpu = _FakeColumn()
 
 
 class _FakeRunningJobQueryModel:
@@ -829,7 +844,7 @@ async def test_launch_nextflow_job_routes_to_adapter_before_local_subprocess(mon
 
     job = SimpleNamespace(
         id="job-123",
-        model_id="frustrampnn",
+        model_id="pytorch_frustratometer",
         mode="analyze",
         status="queued",
         started_at=None,
@@ -877,7 +892,7 @@ async def test_launch_nextflow_job_routes_to_adapter_before_local_subprocess(mon
 
     await nextflow.launch_nextflow_job(
         job_id="job-123",
-        model_id="frustrampnn",
+        model_id="pytorch_frustratometer",
         mode="analyze",
         params={"gpu_id": 1, "allow_retries": True},
         output_dir=str(output_dir),
@@ -886,7 +901,7 @@ async def test_launch_nextflow_job_routes_to_adapter_before_local_subprocess(mon
     assert adapter_calls == [
         {
             "job_id": "job-123",
-            "model_id": "frustrampnn",
+            "model_id": "pytorch_frustratometer",
             "mode": "analyze",
             "params": {"gpu_id": 1, "allow_retries": True},
             "output_dir": str(output_dir),
@@ -906,7 +921,7 @@ async def test_launch_nextflow_job_does_not_block_event_loop_during_adapter_requ
 
     job = SimpleNamespace(
         id="job-nonblocking-adapter",
-        model_id="frustrampnn",
+        model_id="pytorch_frustratometer",
         status="running",
         started_at=datetime.utcnow(),
         params={},
@@ -1028,16 +1043,16 @@ async def test_conformational_mapping_handoff_omits_generic_dynamic_cpu_hint(
 
 
 @pytest.mark.asyncio
-async def test_frustrampnn_handoff_omits_generic_dynamic_cpu_hint(
+async def test_family_msa_handoff_omits_generic_dynamic_cpu_hint(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
     monkeypatch.setenv("BMS_WORKFLOW_ADAPTER_URL", "http://host.docker.internal:8001")
 
     job = SimpleNamespace(
-        id="frustrampnn-job-123",
-        model_id="frustrampnn",
-        mode="analyze",
+        id="family-msa-job-123",
+        model_id="family_msa_protein",
+        mode="align",
         status="running",
         started_at=datetime.utcnow(),
         params={},
@@ -1069,23 +1084,19 @@ async def test_frustrampnn_handoff_omits_generic_dynamic_cpu_hint(
 
     def fake_adapter_launch(**payload):
         adapter_calls.append(payload)
-        return {"accepted": True, "nextflow_run_id": "frustrampnn-adapter-run-42"}
+        return {"accepted": True, "nextflow_run_id": "family-msa-adapter-run-42"}
 
     monkeypatch.setattr(nextflow, "prepare_boltzgen_params_for_launch", fake_prepare)
     monkeypatch.setattr(nextflow, "_is_protenix_job", lambda *_args, **_kwargs: False)
     monkeypatch.setattr(nextflow, "_resolve_dynamic_gpu_cpu_share", fake_dynamic_gpu)
     monkeypatch.setattr(nextflow, "launch_via_workflow_adapter", fake_adapter_launch, raising=False)
 
-    output_dir = tmp_path / "frustrampnn-job-123"
-    launch_params = {
-        "frustrampnn_batch_manifest_path": str(output_dir / "inputs" / "frustrampnn_scheduler_batch_v1.json"),
-        "_frustrampnn_child_v1": {"schema_name": "bms.frustrampnn.scheduler-child.v1"},
-        "gpu_id": 3,
-    }
+    output_dir = tmp_path / "family-msa-job-123"
+    launch_params = {"gpu_id": 3}
     await nextflow.launch_nextflow_job(
-        job_id="frustrampnn-job-123",
-        model_id="frustrampnn",
-        mode="analyze",
+        job_id="family-msa-job-123",
+        model_id="family_msa_protein",
+        mode="align",
         params=launch_params,
         output_dir=str(output_dir),
         allow_running_job=True,
@@ -1094,9 +1105,9 @@ async def test_frustrampnn_handoff_omits_generic_dynamic_cpu_hint(
     assert dynamic_cpu_calls == []
     assert adapter_calls == [
         {
-            "job_id": "frustrampnn-job-123",
-            "model_id": "frustrampnn",
-            "mode": "analyze",
+            "job_id": "family-msa-job-123",
+            "model_id": "family_msa_protein",
+            "mode": "align",
             "params": launch_params,
             "output_dir": str(output_dir),
         }
@@ -1104,7 +1115,7 @@ async def test_frustrampnn_handoff_omits_generic_dynamic_cpu_hint(
     adapter_params = adapter_calls[0]["params"]
     assert isinstance(adapter_params, dict)
     assert "cpus_per_gpu" not in adapter_params
-    assert job.nextflow_run_id == "frustrampnn-adapter-run-42"
+    assert job.nextflow_run_id == "family-msa-adapter-run-42"
 
 
 @pytest.mark.asyncio
@@ -1394,7 +1405,7 @@ async def test_launch_nextflow_job_allows_shared_db_prestarted_jobs_when_explici
 
     job = SimpleNamespace(
         id="job-123",
-        model_id="frustrampnn",
+        model_id="pytorch_frustratometer",
         mode="predict",
         status="running",
         started_at=datetime.utcnow(),
@@ -1432,12 +1443,16 @@ async def test_launch_nextflow_job_allows_shared_db_prestarted_jobs_when_explici
         launch_calls.append((_job.id, model_id, dict(msa_params), prepared_dir))
         raise _LaunchContinued()
 
+    async def fake_dynamic_gpu(*_args, **_kwargs):
+        return None
+
+    monkeypatch.setattr(nextflow, "_resolve_dynamic_gpu_cpu_share", fake_dynamic_gpu)
     monkeypatch.setattr(nextflow, "_prepare_launch_msa_on_controller", fake_prepare_launch_msa_on_controller)
 
     output_dir = tmp_path / "job-123"
     await nextflow.launch_nextflow_job(
         job_id="job-123",
-        model_id="frustrampnn",
+        model_id="pytorch_frustratometer",
         mode="predict",
         params={"gpu_id": 1},
         output_dir=str(output_dir),
@@ -1448,14 +1463,14 @@ async def test_launch_nextflow_job_allows_shared_db_prestarted_jobs_when_explici
     with pytest.raises(_LaunchContinued):
         await nextflow.launch_nextflow_job(
             job_id="job-123",
-            model_id="frustrampnn",
+            model_id="pytorch_frustratometer",
             mode="predict",
             params={"gpu_id": 1},
             output_dir=str(output_dir),
             allow_running_job=True,
         )
 
-    assert launch_calls == [("job-123", "frustrampnn", {"gpu_id": 1}, output_dir / "prepared-msa")]
+    assert launch_calls == [("job-123", "pytorch_frustratometer", {"gpu_id": 1}, output_dir / "prepared-msa")]
 
 
 def test_workflow_adapter_cancel_endpoint_resolves_job_handle_to_native_run_id(

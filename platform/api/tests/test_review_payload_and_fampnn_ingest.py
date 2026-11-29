@@ -1384,7 +1384,7 @@ def test_build_antibody_iteration_job_accepts_rfantibody_review_rows_with_source
             "run_ppiflow_maturation": False,
             "run_maturation": False,
             "run_structure_validation": False,
-            "run_frustrampnn": False,
+            "run_frustratometer": False,
             "ppiflow_stage_mode": "post_rfantibody",
             "interactive_swa": False,
             "interactive_gating": False,

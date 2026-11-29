@@ -3,28 +3,20 @@
   "sequence_name": "saved-protein",
   "pred_method": "esmfold2",
   "num_parallel_jobs": 1,
-  "run_frustrampnn": true,
-  "frustrampnn_requiredness": "required",
-  "frustrampnn_settings": {
-    "schema_name": "frustrampnn_settings",
-    "schema_version": 2,
-    "batching_enabled": false,
-    "structures_per_job": 1,
-    "protein_selection": {
-      "mode": "all_protein_entities",
-      "entities": [],
-      "regions": [],
-      "residues": []
-    },
-    "source_structure": {
-      "selected_model_number": 1,
-      "preferred_altloc": ""
-    },
-    "classification_policy": {
-      "mode": "canonical",
-      "high_max": -1,
-      "minimal_min": 0.58
-    }
+  "run_frustratometer": true,
+  "frustratometer_settings": {
+    "modes": [
+      "singleresidue",
+      "mutational"
+    ],
+    "singleresidue_scan": true,
+    "mutational_contact_scan": false,
+    "min_seq_sep": 3,
+    "electrostatics": 4.15,
+    "cutoff": 9.5,
+    "decoys": 100000,
+    "decoy_distribution": "sequence",
+    "chains": null
   },
   "model_variant": "full",
   "quality_preset": "custom",

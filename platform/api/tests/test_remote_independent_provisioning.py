@@ -256,7 +256,7 @@ def test_launch_and_independent_resolve_identical_reviewed_assets(assets, monkey
     monkeypatch.setattr(bundle,'get_data_root',lambda: data)
     from component_runtime import SourceIdentity
     from services.nextflow import build_selected_execution_plan
-    settings = {'pred_method': 'protenix', 'protenix_use_msa': False, 'run_frustrampnn': False}
+    settings = {'pred_method': 'protenix', 'protenix_use_msa': False, 'run_frustratometer': False}
     plan = build_selected_execution_plan(model_id='protenix', mode='predict',
         entrypoint='workflows/structure_prediction.nf', requested=settings,
         effective=settings, native_parameters={}, source_identity=SourceIdentity('a'*40, 'b'*40))

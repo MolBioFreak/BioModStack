@@ -64,7 +64,7 @@ def invocation(tmp_path, monkeypatch):
         dict(input_pdb=str(tmp_path / 'candidate_0007.pdb'), design_chains='H', context_chains='T',
              structure_validators=['protenix_v2'], msa_provider='colabfold_api',
              protenix_use_msa=True, protenix_seeds='7,9', colabfold_pairing_mode='unpaired',
-             colabfold_use_env=False, run_frustrampnn=False), str(tmp_path / 'results'), 'root',
+             colabfold_use_env=False, run_frustratometer=False), str(tmp_path / 'results'), 'root',
         source_identity=SourceIdentity('a' * 40, 'b' * 40),
         execution_context=nextflow.NativeCompilerExecutionContext(0, (0,), 'cpu'))
 
@@ -96,8 +96,7 @@ def test_plr_actual_compiler_producer_consumer(invocation, tmp_path, provider):
     contract = json.loads((tmp_path / (pdb.stem + '.validator_contract.json')).read_text())
     assert [c['chain_id'] for c in contract['components']] == ['H', 'T']
     module = (ROOT / 'modules/protenix.nf').read_text()
-    helpers = module[module.index('def normalizeGpuCsvValue'):module.index('// ─', module.index('def normalizeGpuCsvValue'))]
-    helpers += module[module.index('def protenixComplexFinalizesGeometry'):module.index('process ProtenixFromComplex')]
+    helpers = module[module.index('def protenixComplexFinalizesGeometry'):module.index('process ProtenixFromComplex')]
     consumer = render(tmp_path, 'modules/protenix.nf', 'ProtenixFromComplex',
         dict(params=params, input_sample={'candidate_id': pdb.stem}, complex_json=pdb.stem + '.protenix.json',
              prepared_msa=[], task={'cpus': 2}), helpers)
@@ -157,15 +156,15 @@ def test_plr_actual_compiler_producer_consumer(invocation, tmp_path, provider):
 
 
 @pytest.mark.parametrize('workflow,params,supported', [
-    ('protein_local_redesign', {'plr_structure_validators': ['protenix_v2'], 'plr_validator_suite_active': True}, True),
-    ('protein_local_redesign', {'plr_structure_validators': ['protenix_v2']}, False),
-    ('protein_local_redesign', {'plr_structure_validators': ['protenix_v2'], 'plr_validator_suite_active': True, 'protenix_prepared_msa_dir': '/supplied'}, False),
-    ('protein_local_redesign', {'plr_structure_validators': ['protenix_v2'], 'plr_validator_suite_active': True, 'protenix_use_msa': False}, False),
+    ('region_redesign', {'plr_structure_validators': ['protenix_v2'], 'plr_validator_suite_active': True}, True),
+    ('region_redesign', {'plr_structure_validators': ['protenix_v2']}, False),
+    ('region_redesign', {'plr_structure_validators': ['protenix_v2'], 'plr_validator_suite_active': True, 'protenix_prepared_msa_dir': '/supplied'}, False),
+    ('region_redesign', {'plr_structure_validators': ['protenix_v2'], 'plr_validator_suite_active': True, 'protenix_use_msa': False}, False),
 ])
 def test_canonical_service_roster(workflow, params, supported):
     params = dict(msa_provider='colabfold_api', **params)
     model_id, mode = {
-        'protein_local_redesign': ('protein_modification_experimental', 'region_redesign'),
+        'region_redesign': ('protein_modification_experimental', 'region_redesign'),
         'conformational_mapping': ('conformational_mapping', 'map'),
     }[workflow]
     plan = nextflow.build_selected_execution_plan(model_id=model_id, mode=mode,
@@ -190,8 +189,7 @@ def test_actual_native_flag_has_exact_caller_guard(invocation, tmp_path, active,
     params = json.loads(invocation.execution_plan.native_parameters_json)
     params['plr_validator_suite_active'] = active
     module = (ROOT / 'modules/protenix.nf').read_text()
-    helpers = module[module.index('def normalizeGpuCsvValue'):module.index('// ─', module.index('def normalizeGpuCsvValue'))]
-    helpers += module[module.index('def protenixComplexFinalizesGeometry'):module.index('process ProtenixFromComplex')]
+    helpers = module[module.index('def protenixComplexFinalizesGeometry'):module.index('process ProtenixFromComplex')]
     script = render(tmp_path, 'modules/protenix.nf', 'ProtenixFromComplex',
         dict(params=params, input_sample={'candidate_id': 'candidate'}, complex_json='native.json',
              prepared_msa=prepared, task={'cpus': 2}), helpers)
@@ -225,7 +223,10 @@ def test_cm_native_producer_and_canonical_provider_authority(tmp_path, monkeypat
         backend='protenix_v2_ensemble', targets=[{'target_id': snapshot['target_id']}], ordered_seeds=[7, 9],
         feature_policy=dict(mode='regenerate_mutated_protein_v1', protein_msa_enabled=True,
                             templates_enabled=False, rna_msa_enabled=False))
-    managed = Path(os.environ['BMS_INPUTS']) / ('cm-roster-' + str(case_index))
+    inputs_root = tmp_path / 'bms_inputs'
+    inputs_root.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv('BMS_INPUTS', str(inputs_root))
+    managed = inputs_root / ('cm-roster-' + str(case_index))
     managed.mkdir()
     request_path, snapshots = managed / 'request.json', managed / 'snapshots.json'
     request_path.write_text(json.dumps(request))
@@ -239,7 +240,7 @@ def test_cm_native_producer_and_canonical_provider_authority(tmp_path, monkeypat
     assert handoff.generated_protenix_request(payload) == payload
     assert payload[0]['modelSeeds'] == [7, 9]
     assert original == (request_path.read_bytes(), snapshots.read_bytes())
-    params = dict(cm_request_path=str(request_path), gpu_id=0, run_frustrampnn=True)
+    params = dict(cm_request_path=str(request_path), gpu_id=0, run_frustratometer=True)
     invocation = nextflow.compile_nextflow_invocation('conformational_mapping', 'map', params,
         str(tmp_path / 'cm-results'), 'cm-job', source_identity=SourceIdentity('a'*40, 'b'*40))
     services = [s for s in invocation.execution_plan.metadata.external_services if s.logical_id == 'protenix:generated_msa']

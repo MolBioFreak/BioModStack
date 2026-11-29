@@ -82,15 +82,15 @@ def test_exact_pack_refs_exclude_bulk_templates():
     refs = [(r.kind, r.relative_path) for r in workflow_pack_dependencies('structure_prediction')]
     assert len(refs) == len(set(refs))
     assert {p for k, p in refs if k == 'image'} == {
-        'boltz2.sif', 'fold-cp.sif', 'protenix.sif', 'esmfold2.sif', 'frustrampnn.sif'}
+        'boltz2.sif', 'fold-cp.sif', 'protenix.sif', 'esmfold2.sif', 'pytorch_frustratometer.sif'}
     anchored, _ = native_checkpoint_dependencies('ProtenixFromComplex', {
         'protenix_anchor_target': True, 'protenix_use_template': False})
     assert {p for k, p in refs if k == 'weights'} == {
         'boltz', 'esmfold2', *(d.relative_path for d in anchored)}
     assert ('weights', 'protenix/mmcif') not in refs
     assert ('weights', 'protenix/search_database/pdb_seqres_2022_09_28.fasta') not in refs
-    assert get_registry().get_model('frustrampnn') is None
-    assert get_registry().get_internal_model_definition('frustrampnn').enabled
+    assert get_registry().get_model('pytorch_frustratometer').enabled
+    assert get_registry().get_model('rfantibody') is None
     with pytest.raises(ValueError):
         workflow_pack_dependencies('unknown')
 
@@ -115,7 +115,8 @@ async def test_catalog_advertises_pack_not_internal_model():
     expected = WorkflowPackCatalogEntry(kind='workflow_pack', workflow_id='structure_prediction',
         components=list(workflow_pack_components('structure_prediction'))).model_dump()
     assert expected in rows
-    assert not any(row.get('model_id') == 'frustrampnn' for row in rows)
+    assert {'kind': 'model', 'model_id': 'pytorch_frustratometer'} in rows
+    assert not any(row.get('model_id') == 'rfantibody' for row in rows)
     assert {'kind': 'image', 'model_id': 'boltz_cp_experimental'} in rows
     assert {'kind': 'model', 'model_id': 'boltz_cp_experimental'} in rows
 

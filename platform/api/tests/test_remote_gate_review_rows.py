@@ -2,7 +2,7 @@
 
 Remote gates carry candidates only as checkpoint artifacts on the worker, so the host-side publisher
 (which scans a local candidate directory) saw nothing and the gate listed 0 designs, leaving the
-Continue and FrustraMPNN actions with nothing to act on.
+Continue and PyTorch Frustratometer actions with nothing to act on.
 """
 import json
 from types import SimpleNamespace

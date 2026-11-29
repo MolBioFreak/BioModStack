@@ -18,7 +18,7 @@ def test_consumed_structure_input(tmp_path, source, contract):
         pytest.skip('offline Nextflow distribution not installed')
     components = [{'type': 'protein', 'id': chain, 'sequence': seq}
                   for chain, seq in zip('ABCDE', ['ACDE', 'FGHI', 'KLMN', 'PQRS', 'TVWY'])]
-    params = {'pred_method': 'esmfold2', 'run_frustrampnn': False, 'job_id': 'consumed-fixture',
+    params = {'pred_method': 'esmfold2', 'run_frustratometer': False, 'job_id': 'consumed-fixture',
               'sequence_name': 'five-chain', 'out_dir': str(tmp_path / 'out'),
               'code_root': str(ROOT), 'esmf_model_variant': 'full', 'esmf_seed': 42,
               'esmf_num_diffusion_samples': 1}
@@ -135,4 +135,4 @@ workflow {{
         import hashlib
         assert meta['producer_artifact_sha256'] == hashlib.sha256((captures[0].parent / 'fixture.cif').read_bytes()).hexdigest()
     else:
-        assert list((tmp_path / 'out/frustrampnn').glob('*terminal_manifest.json'))
+        assert not (tmp_path / 'out/frustratometer_parent_receipt.json').exists()
