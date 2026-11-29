@@ -55,7 +55,8 @@ import { ModelIntegrationControl, useModelIntegrationConfig } from './ModelInteg
 import { FrustraMpnnSettingsPanel } from './frustrampnn/FrustraMpnnSettingsPanel.js';
 import { ExecutionTargetPicker } from './ExecutionTargetPicker';
 import { ExecutionPolicyControl } from './ExecutionPolicyControl';
-import { initialExecutionPolicy, normalizeResultPolicy } from '../lib/executionPolicy';
+import { JobLauncherRecentRunsStrip, JobLauncherSavedTemplatesRail, useLauncherSavedTemplates } from './JobLauncherQuickStart';
+import { initialExecutionPolicy, newJobExecutionPolicy, normalizeResultPolicy } from '../lib/executionPolicy';
 import { ProjectTechnicalDetails, ProjectWorkflowSetupBanner, useProjectWorkflowSetup } from './project-manager/ProjectWorkflowSetup';
 import {
     hydrateFrustraMpnnSettings,
@@ -98,6 +99,7 @@ const getTemplateDocumentationTopics = (
     if (identity.includes('antibody_denovo') || identity.includes('nanobody') || identity.includes('rfantibody')) return ['boltzgen', 'ppiflow', 'bindcraft2', 'fampnn', 'caliby', 'proteinmpnn', 'protonpottsmpnn', 'protenix', 'boltz2', 'esmfold2'];
 
     if (identity.includes('structure_prediction') || identity.includes('structure prediction')) return ['boltz2', 'fold_cp', 'protenix', 'esmfold2'];
+    if (identity.includes('molecular_dynamics') || identity.includes('gromacs')) return ['gromacs'];
     if (identity.includes('boltz')) return ['boltz2'];
     return [];
 };
@@ -513,6 +515,174 @@ export function JobSubmission() {
         setSelectedTemplateId(templateId);
     };
 
+    const [cloningJobId, setCloningJobId] = useState<string | null>(null);
+
+    const applyClonedJobData = useCallback((rawData: UntypedApiValue) => {
+        const data = { ...rawData };
+        // A saved Local choice must clear any unrelated launcher target.
+        if (data.execution_target_id) {
+            sessionStorage.setItem(EXECUTION_TARGET_STORAGE_KEY, data.execution_target_id);
+        } else {
+            sessionStorage.removeItem(EXECUTION_TARGET_STORAGE_KEY);
+        }
+        window.dispatchEvent(new Event('bms:execution-target-change'));
+        data.params = fampnnUserParams(data.params || {});
+        if (['bindcraft2', 'boltzgen', 'ppiflow', 'antibody_denovo', 'template_antibody_denovo'].includes(data.model_id)) data.params.binder_round = data.binder_round ?? null;
+        else if (data.binder_round) data.params.binder_round = data.binder_round;
+        if (data.sequence_design) data.params.sequence_design = data.sequence_design;
+        if (data.source_structure) data.params.source_structure = data.source_structure;
+        delete data.params.remote_result_policy;
+        console.log('Loading cloned job data:', data);
+
+        // Set common fields
+        if (data.name) setJobName(data.name);
+
+        // Determine routing
+        if (data.model_id === 'bindcraft2') {
+            setWizardMode('templates');
+            setSelectedTemplateId('antibody_denovo');
+            setClonedValues({ ...data.params, name: data.name, job_name: data.name, model_id: data.model_id, denovo_generator: 'bindcraft2', mode: data.mode });
+        }
+        else if (data.model_id === 'antibody_denovo' || data.model_id === 'template_antibody_denovo' || data.mode === 'antibody_denovo' || isAntibodyPipelineMode(data.mode) || data.params?.antibody_pipeline_steps) {
+            setWizardMode('templates');
+            setSelectedTemplateId('antibody_denovo');
+            setClonedValues({ ...data.params, name: data.name, ...(data.mode !== undefined ? { mode: data.mode } : {}) });
+        }
+        else if ((data.params?.mutagenesis_variants || data.params?.mutation_variant)
+            && ['boltz2', 'esmfold2'].includes(data.model_id)) {
+            setWizardMode('templates');
+            setSelectedTemplateId('mutagenesis');
+            // Expanded child Jobs retain only their own sequence and components, not the library.
+            const variants = data.params.mutation_variant && data.params.sequence
+                ? [{ ...data.params.mutation_variant, name: data.params.sequence_name || data.params.mutation_variant.name,
+                    sequence: data.params.sequence, mutations: [], complex_components: data.params.complex_components }]
+                : data.params.mutagenesis_variants;
+            setClonedValues({ ...data.params, name: data.name, model_id: data.model_id,
+                pred_method: data.model_id === 'esmfold2' ? 'esmfold2' : 'boltz',
+                mutagenesis_variants: variants });
+            setDedicatedTemplateVersion(version => version + 1);
+        }
+        // 3. Fold-CP reopens as a predictor inside Structure Prediction.
+        else if (data.model_id === 'boltz_cp_experimental') {
+            setWizardMode('templates');
+            setSelectedTemplateId('structure_prediction');
+            setClonedValues({
+                ...data.params,
+                name: data.name,
+                pred_method: 'fold_cp',
+                execution_target_id: data.execution_target_id ?? null,
+            });
+        }
+        // 4. ESMFold2 compatibility IDs reopen the parent Structure Prediction workflow.
+        else if (data.model_id === 'esmfold2') {
+            setWizardMode('templates');
+            setSelectedTemplateId('structure_prediction');
+            setClonedValues({
+                ...data.params,
+                name: data.name,
+                pred_method: 'esmfold2',
+            });
+        }
+
+        else if (data.model_id === 'molecular_dynamics') {
+            setWizardMode('templates');
+            setSelectedTemplateId('molecular_dynamics');
+            setClonedValues({
+                ...data.params,
+                name: data.name,
+                job_name: data.name,
+                source_job_id: data.source_job_id,
+                execution_target_id: data.execution_target_id ?? null,
+                execution_policy: data.execution_policy ?? { remote_result_policy: 'manual' },
+            });
+        }
+        else if (data.model_id === 'boltzgen' && data.mode === 'nanobody_binder' && !data.params?.native_generation_authoring) {
+            setWizardMode('templates');
+            setSelectedTemplateId('antibody_denovo');
+            setClonedValues({ ...data.params, name: data.name, denovo_generator: 'boltzgen' });
+        }
+
+        // 6. Canonical conformational-mapping jobs reopen the one published canonical launcher.
+        else if (data.model_id === 'conformational_mapping') {
+            sessionStorage.removeItem('bms.conformational-mapping.launcher.v1');
+            setWizardMode('templates');
+            setSelectedTemplateId('conformational_mapping');
+            setClonedValues({
+                ...(getDedicatedTemplateInitialValues('conformational_mapping') || {}),
+                ...data.params,
+                name: data.name || data.params?.name || 'Conformational mapping',
+            });
+            setJobName(data.name || 'Conformational mapping');
+        }
+        else if (isDeNovoModel(data.model_id) || isDeNovoModel(data.params?.template_model_id)) {
+            const draft = deNovoSavedValues(data.model_id, data.mode, {
+                ...data.params, pinned_gpu: data.pinned_gpu,
+                ...(Object.hasOwn(data, 'sequence_design') ? { sequence_design: data.sequence_design } : {}),
+                ...(!Object.hasOwn(data, 'sequence_design') && !Object.hasOwn(data.params, 'sequence_design') ? { sequence_design_omitted: true } : {}),
+                ...(Object.hasOwn(data, 'native_sources') ? { native_sources: data.native_sources } : {}),
+                ...(Object.hasOwn(data, 'source_structure') ? { source_structure: data.source_structure } : {}),
+                ...(Object.hasOwn(data, 'execution_policy') ? { execution_policy: data.execution_policy } : {}),
+                execution_target_id: data.execution_target_id ?? null,
+                name: data.name, job_name: data.name,
+            });
+            setWizardMode('templates');
+            pendingTemplateRoute.current = DE_NOVO_TEMPLATE;
+            setSelectedTemplateIdInternal(DE_NOVO_TEMPLATE);
+            setSelectedModelId(null); setSelectedModeId(null);
+            if (data.execution_policy) setInitialReturnPolicy({ remote_result_policy: normalizeResultPolicy(data.execution_policy.remote_result_policy) });
+            setClonedValues(draft);
+            setDedicatedTemplateVersion(version => version + 1);
+            navigateDeNovo(deNovoNavigation(draft), true);
+        }
+        else if (['boltz2', 'protenix'].includes(data.model_id) && (data.source_structure || ['predict', 'complex'].includes(data.mode))) {
+            setWizardMode('templates'); setSelectedTemplateId('structure_prediction');
+            setClonedValues({ ...data.params, name: data.name, pred_method: data.params.pred_method ?? (data.model_id === 'boltz2' ? 'boltz' : 'protenix') });
+        }
+        // 7. Manual Mode
+        else {
+            setWizardMode('manual');
+            setSelectedTemplateId(null);
+            setSelectedModelId(data.model_id);
+            setSelectedModeId(data.mode);
+            setClonedValues(data.params);
+            setParams(data.params);
+        }
+    }, [navigateDeNovo, setSelectedTemplateId]);
+
+    const handleCloneRecentJob = useCallback(async (job: Job) => {
+        setCloningJobId(job.id);
+        try {
+            let detailedJob: Job = job;
+            if (api && typeof api.get === 'function') {
+                try {
+                    const res = await api.get<Job>(`/api/jobs/${encodeURIComponent(job.id)}`);
+                    if (res?.data) detailedJob = res.data;
+                } catch {
+                    // Fall back to summary job payload if detail hydration fails.
+                }
+            }
+            const cloneData = {
+                name: `${detailedJob.name}_clone`,
+                model_id: detailedJob.model_id,
+                mode: detailedJob.mode,
+                source_job_id: detailedJob.id,
+                source_structure: detailedJob.source_structure,
+                execution_target_id: detailedJob.execution_target_id ?? null,
+                execution_policy: detailedJob.execution_policy ?? { remote_result_policy: 'manual' },
+                params: detailedJob.params || {},
+                binder_round: detailedJob.binder_round,
+                sequence_design: detailedJob.sequence_design,
+                pinned_gpu: detailedJob.pinned_gpu ?? null,
+            };
+            if (cloneData.execution_policy) {
+                setInitialReturnPolicy({ remote_result_policy: normalizeResultPolicy(cloneData.execution_policy.remote_result_policy) });
+            }
+            applyClonedJobData(cloneData);
+        } finally {
+            setCloningJobId(null);
+        }
+    }, [applyClonedJobData]);
+
     // Check for cloned job data on mount
     useEffect(() => {
         if (continuationSource) return;
@@ -520,142 +690,14 @@ export function JobSubmission() {
         if (stored) {
             try {
                 const data = JSON.parse(stored);
-                // A saved Local choice must clear any unrelated launcher target.
-                if (data.execution_target_id) {
-                    sessionStorage.setItem(EXECUTION_TARGET_STORAGE_KEY, data.execution_target_id);
-                } else {
-                    sessionStorage.removeItem(EXECUTION_TARGET_STORAGE_KEY);
-                }
-                window.dispatchEvent(new Event('bms:execution-target-change'));
-                data.params = fampnnUserParams(data.params || {});
-                if (['bindcraft2', 'boltzgen', 'ppiflow', 'antibody_denovo', 'template_antibody_denovo'].includes(data.model_id)) data.params.binder_round = data.binder_round ?? null;
-                else if (data.binder_round) data.params.binder_round = data.binder_round;
-                if (data.sequence_design) data.params.sequence_design = data.sequence_design;
-                if (data.source_structure) data.params.source_structure = data.source_structure;
-                delete data.params.remote_result_policy;
-                console.log('Loading cloned job data:', data);
-
-                // Set common fields
-                if (data.name) setJobName(data.name);
-
-                // Determine routing
-                if (data.model_id === 'bindcraft2') {
-                    setWizardMode('templates');
-                    setSelectedTemplateId('antibody_denovo');
-                    setClonedValues({ ...data.params, name: data.name, job_name: data.name, model_id: data.model_id, denovo_generator: 'bindcraft2', mode: data.mode });
-                }
-                else if (data.model_id === 'antibody_denovo' || data.model_id === 'template_antibody_denovo' || data.mode === 'antibody_denovo' || isAntibodyPipelineMode(data.mode) || data.params?.antibody_pipeline_steps) {
-                    setWizardMode('templates');
-                    setSelectedTemplateId('antibody_denovo');
-                    setClonedValues({ ...data.params, name: data.name, ...(data.mode !== undefined ? { mode: data.mode } : {}) });
-                }
-                else if ((data.params?.mutagenesis_variants || data.params?.mutation_variant)
-                    && ['boltz2', 'esmfold2'].includes(data.model_id)) {
-                    setWizardMode('templates');
-                    setSelectedTemplateId('mutagenesis');
-                    // Expanded child Jobs retain only their own sequence and components, not the library.
-                    const variants = data.params.mutation_variant && data.params.sequence
-                        ? [{ ...data.params.mutation_variant, name: data.params.sequence_name || data.params.mutation_variant.name,
-                            sequence: data.params.sequence, mutations: [], complex_components: data.params.complex_components }]
-                        : data.params.mutagenesis_variants;
-                    setClonedValues({ ...data.params, name: data.name, model_id: data.model_id,
-                        pred_method: data.model_id === 'esmfold2' ? 'esmfold2' : 'boltz',
-                        mutagenesis_variants: variants });
-                    setDedicatedTemplateVersion(version => version + 1);
-                }
-                // 3. Fold-CP reopens as a predictor inside Structure Prediction.
-                else if (data.model_id === 'boltz_cp_experimental') {
-                    setWizardMode('templates');
-                    setSelectedTemplateId('structure_prediction');
-                    setClonedValues({
-                        ...data.params,
-                        name: data.name,
-                        pred_method: 'fold_cp',
-                        execution_target_id: data.execution_target_id ?? null,
-                    });
-                }
-                // 4. ESMFold2 compatibility IDs reopen the parent Structure Prediction workflow.
-                else if (data.model_id === 'esmfold2') {
-                    setWizardMode('templates');
-                    setSelectedTemplateId('structure_prediction');
-                    setClonedValues({
-                        ...data.params,
-                        name: data.name,
-                        pred_method: 'esmfold2',
-                    });
-                }
-
-                else if (data.model_id === 'molecular_dynamics') {
-                    setWizardMode('templates');
-                    setSelectedTemplateId('molecular_dynamics');
-                    setClonedValues({
-                        ...data.params,
-                        name: data.name,
-                        job_name: data.name,
-                        source_job_id: data.source_job_id,
-                        execution_target_id: data.execution_target_id ?? null,
-                        execution_policy: data.execution_policy ?? { remote_result_policy: 'manual' },
-                    });
-                }
-                else if (data.model_id === 'boltzgen' && data.mode === 'nanobody_binder' && !data.params?.native_generation_authoring) {
-                    setWizardMode('templates');
-                    setSelectedTemplateId('antibody_denovo');
-                    setClonedValues({ ...data.params, name: data.name, denovo_generator: 'boltzgen' });
-                }
-
-                // 6. Canonical conformational-mapping jobs reopen the one published canonical launcher.
-                else if (data.model_id === 'conformational_mapping') {
-                    sessionStorage.removeItem('bms.conformational-mapping.launcher.v1');
-                    setWizardMode('templates');
-                    setSelectedTemplateId('conformational_mapping');
-                    setClonedValues({
-                        ...(getDedicatedTemplateInitialValues('conformational_mapping') || {}),
-                        ...data.params,
-                        name: data.name || data.params?.name || 'Conformational mapping',
-                    });
-                    setJobName(data.name || 'Conformational mapping');
-                }
-                else if (isDeNovoModel(data.model_id) || isDeNovoModel(data.params?.template_model_id)) {
-                    const draft = deNovoSavedValues(data.model_id, data.mode, {
-                        ...data.params, pinned_gpu: data.pinned_gpu,
-                        ...(Object.hasOwn(data, 'sequence_design') ? { sequence_design: data.sequence_design } : {}),
-                        ...(!Object.hasOwn(data, 'sequence_design') && !Object.hasOwn(data.params, 'sequence_design') ? { sequence_design_omitted: true } : {}),
-                        ...(Object.hasOwn(data, 'native_sources') ? { native_sources: data.native_sources } : {}),
-                        ...(Object.hasOwn(data, 'source_structure') ? { source_structure: data.source_structure } : {}),
-                        ...(Object.hasOwn(data, 'execution_policy') ? { execution_policy: data.execution_policy } : {}),
-                        execution_target_id: data.execution_target_id ?? null,
-                        name: data.name, job_name: data.name,
-                    });
-                    setWizardMode('templates');
-                    pendingTemplateRoute.current = DE_NOVO_TEMPLATE;
-                    setSelectedTemplateIdInternal(DE_NOVO_TEMPLATE);
-                    setSelectedModelId(null); setSelectedModeId(null);
-                    if (data.execution_policy) setInitialReturnPolicy({ remote_result_policy: normalizeResultPolicy(data.execution_policy.remote_result_policy) });
-                    setClonedValues(draft);
-                    setDedicatedTemplateVersion(version => version + 1);
-                    navigateDeNovo(deNovoNavigation(draft), true);
-                }
-                else if (['boltz2', 'protenix'].includes(data.model_id) && (data.source_structure || ['predict', 'complex'].includes(data.mode))) {
-                    setWizardMode('templates'); setSelectedTemplateId('structure_prediction');
-                    setClonedValues({ ...data.params, name: data.name, pred_method: data.params.pred_method ?? (data.model_id === 'boltz2' ? 'boltz' : 'protenix') });
-                }
-                // 7. Manual Mode
-                else {
-                    setWizardMode('manual');
-                    setSelectedTemplateId(null);
-                    setSelectedModelId(data.model_id);
-                    setSelectedModeId(data.mode);
-                    setClonedValues(data.params);
-                    setParams(data.params);
-                }
-
+                applyClonedJobData(data);
                 // Clear storage
                 localStorage.removeItem('clonedJobData');
             } catch (e) {
                 console.error("Failed to parse cloned job data", e);
             }
         }
-    }, [setSelectedTemplateId]);
+    }, [applyClonedJobData, continuationSource]);
 
     useEffect(() => {
         setExplicitRunFrustrampnn(
@@ -689,10 +731,22 @@ export function JobSubmission() {
     const visibleApiTemplates = useMemo(() => visibleLauncherTemplates(
         templatesData?.data ?? [], Boolean((window as UntypedApiValue).__DEBUG_MODE__)
     ), [templatesData]);
-    const workflowTemplateCards = useMemo(
-        () => [...visibleApiTemplates.filter((t: UntypedApiValue) => !t.experimental), ...launcherWorkflowTemplates],
-        [launcherWorkflowTemplates, visibleApiTemplates]
-    );
+    const workflowTemplateCards = useMemo(() => {
+        const preferredOrder = [
+            'structure_prediction',
+            'antibody_denovo',
+            'protein_modification_experimental',
+            'conformational_mapping',
+            'molecular_dynamics',
+            'mutagenesis',
+        ];
+        const combined = [...visibleApiTemplates.filter((t: UntypedApiValue) => !t.experimental), ...launcherWorkflowTemplates];
+        return combined.sort((left: UntypedApiValue, right: UntypedApiValue) => {
+            const leftIdx = preferredOrder.indexOf(left.id);
+            const rightIdx = preferredOrder.indexOf(right.id);
+            return (leftIdx === -1 ? 999 : leftIdx) - (rightIdx === -1 ? 999 : rightIdx);
+        });
+    }, [launcherWorkflowTemplates, visibleApiTemplates]);
     const experimentalTemplateCards = useMemo(
         () => [...visibleApiTemplates.filter((t: UntypedApiValue) => t.experimental), ...launcherExperimentalTemplates],
         [launcherExperimentalTemplates, visibleApiTemplates]
@@ -1101,10 +1155,9 @@ export function JobSubmission() {
     };
 
     const getTemplateIconLabel = (template: UntypedApiValue) => {
-
-
         if (template.id === 'boltz_cp_experimental') return 'CP';
         if (template.id === 'conformational_mapping') return 'CM';
+        if (template.id === 'molecular_dynamics') return 'MD';
 
         return template.icon === 'target' ? 'TG'
             : template.icon === 'flask' ? 'RF'
@@ -1120,85 +1173,100 @@ export function JobSubmission() {
         const isSelected = selectedTemplateId === template.id;
         const docTopics = getTemplateDocumentationTopics(template);
         const docLinks = getModelDocumentationLinks(docTopics);
+        const accentColor = template.id === 'molecular_dynamics' ? '#38BDF8' : (template.color || '#83A7FF');
         return (
             <div
                 key={template.id}
                 onClick={() => handleTemplateCardSelect(template.id)}
-                className={`cursor-pointer rounded-lg border-2 p-4 transition-all ${
+                className={`group flex min-h-[215px] min-w-0 cursor-pointer flex-col rounded-xl border border-t-2 p-4 transition-all ${
                     template.experimental
                         ? isSelected
                             ? 'border-orange-400/60 bg-orange-500/10 shadow-xl'
                             : 'border-orange-500/25 bg-orange-500/5 hover:border-orange-400/50 hover:shadow-lg'
                         : isSelected
-                            ? 'scale-[1.02] border-[var(--accent-primary)] shadow-xl'
-                            : 'border-[var(--border-primary)] hover:scale-[1.01] hover:border-[var(--border-secondary)] hover:shadow-lg'
+                            ? 'border-[var(--accent-primary)] shadow-xl'
+                            : 'border-[var(--border-primary)] hover:-translate-y-0.5 hover:border-[var(--border-secondary)] hover:bg-[var(--card-hover)] hover:shadow-lg'
                 } bg-[var(--card-bg)] text-[var(--text-primary)]`}
                 style={{
+                    borderTopColor: accentColor,
                     boxShadow: isSelected
                         ? template.experimental
                             ? '0 10px 34px rgba(251, 146, 60, 0.18)'
                             : '0 8px 30px color-mix(in srgb, var(--accent-primary) 35%, transparent)'
-                        : undefined
+                        : 'var(--shadow-card)',
                 }}
             >
-                <div className="mb-2 flex items-center justify-between gap-3">
-                    <div className="flex items-center gap-3">
+                <div className="mb-2.5 flex items-start justify-between gap-2.5">
+                    <div className="flex min-w-0 items-center gap-2.5">
                         <div
-                            className="flex h-10 w-10 items-center justify-center rounded text-sm font-bold"
-                            style={{ backgroundColor: `${template.color}20`, color: template.color }}
+                            className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border text-xs font-extrabold tracking-wide"
+                            style={{ backgroundColor: `${accentColor}20`, color: accentColor, borderColor: `${accentColor}40` }}
                         >
                             {getTemplateIconLabel(template)}
                         </div>
-                        <h3 className="font-bold text-base" style={{ color: template.color }}>{template.name}</h3>
+                        <h3 className="text-[15.5px] font-bold leading-snug text-[var(--text-primary)]">
+                            {template.name}
+                        </h3>
                     </div>
-                    {template.experimental && (
-                        <span className="rounded-full border border-orange-400/25 bg-orange-500/10 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-[0.14em] text-orange-300">
-                            Experimental Alpha
-                        </span>
-                    )}
-                </div>
-                <p className="mb-2 text-xs opacity-70 line-clamp-2">{getCompactTemplateDescription(template)}</p>
-                {docLinks.length > 0 && (
-                    <div className="group/docs relative mb-2 inline-block" onClick={(event) => event.stopPropagation()}>
-                        <span
-                            className="inline-flex rounded-md border border-slate-600/80 bg-slate-900/70 px-2 py-1 text-[10px] font-semibold uppercase tracking-[0.14em] text-slate-300 transition-colors group-hover/docs:border-blue-400/60 group-hover/docs:text-blue-200"
-                            aria-haspopup="true"
-                        >
-                            Docs ({docLinks.length})
-                        </span>
-                        <div
-                            data-bms-workflow-doc-hover="true"
-                            className="pointer-events-none absolute left-0 top-full z-30 mt-1 hidden min-w-56 max-w-[min(28rem,80vw)] flex-wrap gap-1 rounded-lg border border-slate-700/80 bg-slate-950/95 p-2 shadow-2xl group-hover/docs:flex group-hover/docs:pointer-events-auto"
-                        >
-                            {docLinks.map((link) => (
-                                <a
-                                    key={link.href}
-                                    href={link.href}
-                                    target="_blank"
-                                    rel="noreferrer"
-                                    onClick={(event) => event.stopPropagation()}
-                                    className="inline-flex rounded-md border border-slate-600 bg-slate-900 px-2 py-1 text-[10px] font-medium text-slate-200 transition-colors hover:border-blue-400/60 hover:text-blue-200"
-                                >
-                                    {link.label}
-                                </a>
-                            ))}
-                        </div>
-                    </div>
-                )}
-                <div className="flex items-center gap-0.5 flex-wrap text-[10px]">
-                    {template.stages.map((stage: UntypedApiValue, idx: number) => (
-                        <div key={idx} className="flex items-center">
-                            <span
-                                className="rounded px-1.5 py-0.5 font-medium"
-                                style={{ backgroundColor: `${template.color}15`, color: template.color }}
-                            >
-                                {stage.tool}
+                    <div className="flex shrink-0 items-center gap-1.5">
+                        {template.experimental && (
+                            <span className="whitespace-nowrap rounded-full border border-orange-400/25 bg-orange-500/10 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-[0.14em] text-orange-300">
+                                Experimental Alpha
                             </span>
-                            {idx < template.stages.length - 1 && (
-                                <span className="mx-0.5 opacity-40" style={{ color: template.color }}>→</span>
-                            )}
-                        </div>
-                    ))}
+                        )}
+                        {docLinks.length > 0 && (
+                            <div className="group/docs relative inline-block" onClick={(event) => event.stopPropagation()}>
+                                <span
+                                    className="inline-flex whitespace-nowrap rounded-md border border-[var(--border-primary)] bg-[var(--bg-primary)]/70 px-2 py-0.5 text-[10px] font-bold uppercase tracking-[0.06em] text-[var(--text-secondary)] transition-colors group-hover/docs:border-blue-400/60 group-hover/docs:text-blue-200"
+                                    aria-haspopup="true"
+                                >
+                                    Docs ({docLinks.length})
+                                </span>
+                                <div
+                                    data-bms-workflow-doc-hover="true"
+                                    className="pointer-events-none absolute right-0 top-full z-30 mt-1 hidden min-w-56 max-w-[min(28rem,80vw)] flex-wrap gap-1 rounded-lg border border-slate-700/80 bg-slate-950/95 p-2 shadow-2xl group-hover/docs:flex group-hover/docs:pointer-events-auto"
+                                >
+                                    {docLinks.map((link) => (
+                                        <a
+                                            key={link.href}
+                                            href={link.href}
+                                            target="_blank"
+                                            rel="noreferrer"
+                                            onClick={(event) => event.stopPropagation()}
+                                            className="inline-flex rounded-md border border-slate-600 bg-slate-900 px-2 py-1 text-[10px] font-medium text-slate-200 transition-colors hover:border-blue-400/60 hover:text-blue-200"
+                                        >
+                                            {link.label}
+                                        </a>
+                                    ))}
+                                </div>
+                            </div>
+                        )}
+                    </div>
+                </div>
+                <p className="mb-3.5 text-xs leading-relaxed text-[var(--text-secondary)]">
+                    {getCompactTemplateDescription(template)}
+                </p>
+                <div className="mt-auto flex flex-col gap-2.5 border-t border-[var(--border-primary)]/60 pt-2.5">
+                    <div className="flex flex-wrap items-center gap-1 text-[11px]">
+                        {template.stages.map((stage: UntypedApiValue, idx: number) => (
+                            <div key={idx} className="flex items-center gap-1">
+                                <span
+                                    className="rounded border px-1.5 py-0.5 font-semibold leading-tight"
+                                    style={{ backgroundColor: `${accentColor}1a`, color: accentColor, borderColor: `${accentColor}33` }}
+                                >
+                                    {stage.tool}
+                                </span>
+                                {idx < template.stages.length - 1 && (
+                                    <span className="text-[var(--text-muted)]">→</span>
+                                )}
+                            </div>
+                        ))}
+                    </div>
+                    <div className="flex justify-end">
+                        <span className="text-xs font-semibold text-[var(--accent-primary)] transition-colors group-hover:text-[var(--link-hover)]">
+                            Configure workflow &rarr;
+                        </span>
+                    </div>
                 </div>
             </div>
         );
@@ -1528,6 +1596,13 @@ export function JobSubmission() {
     // Dedicated templates that handle their own header/navigation
     const dedicatedTemplates = ['mutagenesis', 'antibody_denovo', 'structure_prediction', 'protein_modification_experimental', 'molecular_dynamics', 'conformational_mapping'];
     const showMainHeader = !isNativeBinderGeneration && (!selectedTemplateId || !dedicatedTemplates.includes(selectedTemplateId));
+    const hasPendingCloneOrRoute = Boolean(
+        routeTemplateId
+        || continuationSource
+        || (typeof window !== 'undefined' && window.localStorage.getItem('clonedJobData'))
+    );
+    const isChooserLanding = showMainHeader && !selectedTemplateId && wizardMode !== 'manual' && !isSequenceContinuation && !hasPendingCloneOrRoute;
+    const savedTemplatesQuery = useLauncherSavedTemplates(isChooserLanding && !projectSetup.active);
 
     const preparedStructureModelId = launchContextQuery.data?.pinned_scheduler?.model_id;
     const isPreparedStructureFamily = ['boltz2', 'protenix'].includes(String(preparedStructureModelId));
@@ -1641,9 +1716,13 @@ export function JobSubmission() {
         return <div role="alert" className="min-h-screen bg-slate-950 p-6 text-red-200">Project workflow setup is unavailable or invalid.</div>;
     }
 
+    const browserDefaultPolicy = newJobExecutionPolicy().remote_result_policy;
+    const savedTemplates = savedTemplatesQuery.data ?? [];
+
     return (
         <Suspense fallback={<p role="status">Loading selected editor…</p>}>
-        <div className="min-h-screen bg-slate-950 p-6">
+        <div className="min-h-screen px-4 py-5 sm:px-6">
+            <div className={`${selectedTemplateId === 'protein_modification_experimental' ? 'max-w-none' : 'max-w-[2240px]'} mx-auto w-full`}>
             {!isSequenceContinuation && sourceResultReturn(searchParams.get('return_to')) && (
                 <button type="button" onClick={handleDedicatedTemplateBack} className="mb-3 rounded-lg border border-slate-700 bg-[#151d2e] px-3 py-2 text-sm font-medium text-slate-200 transition-colors hover:border-slate-500 hover:bg-slate-800">Back to selected result</button>
             )}
@@ -1671,7 +1750,7 @@ export function JobSubmission() {
                 />
             )}
             {isSequenceContinuation && (sequencePreparationError || continuationQuery.error) && <p role="alert">{sequencePreparationError || String(continuationQuery.error)}</p>}
-            {projectSetup.setup && <><ProjectWorkflowSetupBanner setup={projectSetup.setup}/><section className="mx-auto mb-4 mt-4 flex max-w-[104rem] flex-wrap items-center gap-2 rounded-xl border border-blue-500/30 bg-blue-950/20 p-3"><button type="button" className="rounded-lg border border-blue-400 px-3 py-2 text-xs font-semibold text-blue-200" disabled={projectActionBusy} onClick={async () => {
+            {projectSetup.setup && <><ProjectWorkflowSetupBanner setup={projectSetup.setup}/><section className="mb-4 mt-4 flex flex-wrap items-center gap-2 rounded-xl border border-blue-500/30 bg-blue-950/20 p-3"><button type="button" className="rounded-lg border border-blue-400 px-3 py-2 text-xs font-semibold text-blue-200" disabled={projectActionBusy} onClick={async () => {
                 setProjectActionBusy(true); setProjectActionError(null);
                 try { await projectSetup.saveDraft((selectedTemplateId === DE_NOVO_TEMPLATE ? await prepareDeNovoDraft() : isSequenceContinuation ? sequenceDraft() : selectedModelId === 'protonpottsmpnn' ? { ...projectDraftValues, execution_target_id: sessionStorage.getItem(EXECUTION_TARGET_STORAGE_KEY) || null } : projectDraftValues) as JsonObject); }
                 catch (error) { setProjectActionError(error instanceof Error ? error.message : String(error)); }
@@ -1685,8 +1764,8 @@ export function JobSubmission() {
                     catch (error) { setProjectActionError(error instanceof Error ? error.message : String(error)); }
                     finally { setProjectActionBusy(false); }
                 }}>Start run</button>}{projectActionError && <p role="alert">{projectActionError}</p>}<ProjectTechnicalDetails setup={projectSetup.setup}/></section></>}
-            {!isNativeBinderGeneration && !(isTemplateMode && ['structure_prediction', 'mutagenesis', 'antibody_denovo', 'protein_modification_experimental', 'molecular_dynamics', 'conformational_mapping'].includes(selectedTemplateId ?? '')) && <ExecutionTargetPicker workflowRequest={workflowRequest} />}
-            {!isNativeBinderGeneration && selectedTemplateId !== DE_NOVO_TEMPLATE && selectedTemplateId !== 'antibody_denovo' && <ExecutionPolicyControl initialPolicy={initialReturnPolicy} />}
+            {!isChooserLanding && !isNativeBinderGeneration && !(isTemplateMode && ['structure_prediction', 'mutagenesis', 'antibody_denovo', 'protein_modification_experimental', 'molecular_dynamics', 'conformational_mapping'].includes(selectedTemplateId ?? '')) && <ExecutionTargetPicker workflowRequest={workflowRequest} />}
+            {!isChooserLanding && !isNativeBinderGeneration && selectedTemplateId !== DE_NOVO_TEMPLATE && selectedTemplateId !== 'antibody_denovo' && <ExecutionPolicyControl initialPolicy={initialReturnPolicy} />}
             {launchContextId && (
                 <aside className="mb-4 rounded-lg border border-blue-500/40 bg-blue-950/40 px-4 py-3 text-sm text-blue-100" aria-label="Project launch destination">
                     {launchContextQuery.isLoading && 'Resolving Project launch destination…'}
@@ -1708,25 +1787,93 @@ export function JobSubmission() {
             )}
             {/* Main header - hidden when dedicated templates are active */}
             {showMainHeader && (
-                <header className="mb-8 flex items-center gap-4">
-                    <Link
-                        to="/"
-                        className="inline-flex items-center rounded-lg border border-slate-700 px-3 py-2 text-sm font-medium text-slate-300 transition-colors hover:bg-slate-800 hover:text-white"
-                    >
-                        Back
-                    </Link>
-                    <div>
-                        <h1 className="text-2xl font-bold bg-gradient-to-r from-blue-400 to-accent bg-clip-text text-transparent">
-                            New Experiment
-                        </h1>
-                        <p className="text-slate-400 text-sm">Configure and launch a new job</p>
+                <header className="mb-4 flex flex-wrap items-center justify-between gap-3">
+                    <div className="flex min-w-0 items-center gap-3.5">
+                        <Link
+                            to="/"
+                            className="inline-flex items-center whitespace-nowrap rounded-lg border border-[var(--border-primary)] bg-[var(--bg-secondary)]/80 px-3 py-1.5 text-xs font-medium text-[var(--text-secondary)] transition-colors hover:border-[var(--border-secondary)] hover:text-[var(--text-primary)]"
+                        >
+                            &larr; Dashboard
+                        </Link>
+                        <div className="min-w-0">
+                            <h1 className="text-2xl font-bold tracking-tight text-[var(--text-primary)]">
+                                New Experiment
+                            </h1>
+                            <p className="mt-0.5 text-sm text-[var(--text-secondary)]">
+                                Choose a workflow to configure inputs and launch a job.
+                            </p>
+                        </div>
+                    </div>
+                    {/* 2. Mode Toggle: workflow cards only; the raw model-picker tab stays hidden for now. */}
+                    <div className="flex flex-wrap items-center gap-2.5">
+                        <div
+                            className="inline-flex items-center gap-0.5 rounded-lg border border-[var(--border-primary)] bg-[var(--bg-primary)]/75 p-0.5 text-xs font-semibold"
+                            role="group"
+                            aria-label="Launcher mode"
+                        >
+                            <button
+                                type="button"
+                                data-count={workflowTemplateCards.length}
+                                onClick={() => {
+                                    setWizardMode('templates');
+                                    setSelectedModelId(null);
+                                    setSelectedModeId(null);
+                                    setSelectedTemplateId(null);
+                                    setClonedValues(undefined);
+                                }}
+                                className={`inline-flex items-center whitespace-nowrap rounded-md px-3 py-1.5 transition-colors after:ml-1.5 after:rounded-full after:bg-[var(--accent-primary)]/20 after:px-1.5 after:py-0.5 after:text-[11px] after:tabular-nums after:text-[var(--text-primary)] after:content-[attr(data-count)] ${wizardMode === 'templates'
+                                    ? 'bg-[var(--accent-primary)]/18 text-[#a9c2ff] ring-1 ring-inset ring-[var(--accent-primary)]/45'
+                                    : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                                    }`}
+                            >
+                                Workflows
+                            </button>
+                            <button
+                                type="button"
+                                data-count={experimentalTemplateCards.length}
+                                onClick={() => {
+                                    setWizardMode('experimental');
+                                    setSelectedModelId(null);
+                                    setSelectedModeId(null);
+                                    setSelectedTemplateId(null);
+                                    setClonedValues(undefined);
+                                }}
+                                className={`inline-flex items-center whitespace-nowrap rounded-md px-3 py-1.5 transition-colors after:ml-1.5 after:rounded-full after:bg-slate-400/15 after:px-1.5 after:py-0.5 after:text-[11px] after:tabular-nums after:text-[var(--text-secondary)] after:content-[attr(data-count)] ${wizardMode === 'experimental'
+                                    ? 'bg-orange-500/15 text-orange-200 ring-1 ring-inset ring-orange-400/45'
+                                    : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                                    }`}
+                            >
+                                Experimental
+                            </button>
+                        </div>
+                        {isChooserLanding && (
+                            <button
+                                type="button"
+                                data-count={!savedTemplatesQuery.isLoading ? savedTemplates.length : undefined}
+                                onClick={() => openTemplateManager({})}
+                                className={`inline-flex items-center whitespace-nowrap rounded-lg border border-[var(--border-secondary)] bg-[var(--bg-secondary)] px-3 py-1.5 text-xs font-semibold text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-tertiary)] ${!savedTemplatesQuery.isLoading
+                                    ? 'after:ml-1.5 after:rounded-full after:bg-slate-400/15 after:px-1.5 after:py-0.5 after:text-[11px] after:tabular-nums after:text-[var(--text-secondary)] after:content-[attr(data-count)]'
+                                    : ''}`}
+                            >
+                                Template Manager
+                            </button>
+                        )}
                     </div>
                 </header>
             )}
 
-            <main className={`${selectedTemplateId === 'protein_modification_experimental'
-                ? 'max-w-none'
-                : 'max-w-[104rem]'} mx-auto space-y-8`}>
+            {isChooserLanding && !isNativeBinderGeneration && (
+                <div
+                    aria-label="Execution defaults"
+                    className="mb-5 flex flex-wrap items-center justify-between gap-4 rounded-xl border border-[var(--border-primary)] bg-[var(--bg-secondary)]/92 px-4 py-2.5"
+                >
+                    <ExecutionTargetPicker compact workflowRequest={workflowRequest} />
+                    <div className="hidden h-6 w-px bg-[var(--border-primary)] xl:block" aria-hidden="true" />
+                    <ExecutionPolicyControl compact initialPolicy={initialReturnPolicy} />
+                </div>
+            )}
+
+            <main className="w-full space-y-6">
 
                 {wizardMode === 'manual' && selectedModelId && (!selectedModel || selectedNativeModelQuery.isError) && (
                     <div role={selectedNativeModelQuery.isError ? 'alert' : 'status'}>
@@ -1734,41 +1881,7 @@ export function JobSubmission() {
                         {selectedNativeModelQuery.isError && <button type="button" onClick={() => void selectedNativeModelQuery.refetch()}>Retry model settings</button>}
                     </div>
                 )}
-                {/* 2. Mode Toggle: workflow cards only; the raw model-picker tab stays hidden for now. */}
                 <section>
-                    <div className="flex gap-2 mb-4">
-                        <button
-                            onClick={() => {
-                                setWizardMode('templates');
-                                setSelectedModelId(null);
-                                setSelectedModeId(null);
-                                setSelectedTemplateId(null);
-                                setClonedValues(undefined);
-                            }}
-                            className={`min-w-[9.5rem] rounded-lg border px-4 py-2.5 text-sm font-medium transition-all ${wizardMode === 'templates'
-                                ? 'border-blue-500/40 bg-blue-500/15 text-blue-300'
-                                : 'border-slate-700 bg-slate-900/60 text-slate-300 hover:bg-slate-800'
-                                }`}
-                        >
-                            Workflows
-                        </button>
-                        <button
-                            onClick={() => {
-                                setWizardMode('experimental');
-                                setSelectedModelId(null);
-                                setSelectedModeId(null);
-                                setSelectedTemplateId(null);
-                                setClonedValues(undefined);
-                            }}
-                            className={`min-w-[9.5rem] rounded-lg border px-4 py-2.5 text-sm font-medium transition-all ${wizardMode === 'experimental'
-                                ? 'border-orange-400/40 bg-orange-500/12 text-orange-300'
-                                : 'border-slate-700 bg-slate-900/60 text-slate-300 hover:bg-slate-800'
-                                }`}
-                        >
-                            Experimental
-                        </button>
-                    </div>
-
                     {/* Templates Mode */}
                     {(wizardMode === 'templates' || wizardMode === 'experimental') && (
                         <div className="space-y-4">
@@ -1921,27 +2034,66 @@ export function JobSubmission() {
                                     }}
                                     onDraftChange={projectSetup.active ? setProjectDraftValues : undefined}
                                 />
-                            ) : (
+                            ) : wizardMode === 'experimental' ? (
                                 <>
-                                    <p className="text-slate-300 text-base font-medium mb-4">
-                                        {wizardMode === 'experimental'
-                                            ? 'Choose active alpha:'
-                                            : 'Choose workflow:'}
-                                    </p>
-                                    {wizardMode === 'experimental' && (
-                                        <div className="rounded-xl border border-orange-400/20 bg-orange-500/8 px-4 py-3 text-sm text-orange-100">
-                                            <span className="font-semibold text-orange-200">Alpha:</span> launch controls here; method docs linked.
-                                        </div>
-                                    )}
-                                    <div className="grid grid-cols-2 gap-3">
-                                        {(wizardMode === 'experimental' ? experimentalTemplateCards : workflowTemplateCards).map((template: UntypedApiValue) =>
+                                    <div className="flex flex-wrap items-center justify-between gap-2">
+                                        <p className="text-xs font-bold uppercase tracking-[0.06em] text-[var(--text-secondary)]">
+                                            Choose active alpha:
+                                        </p>
+                                        <span className="text-xs text-[var(--text-muted)]">
+                                            Alpha: launch controls here; method docs linked.
+                                        </span>
+                                    </div>
+                                    <div data-bms-workflow-cards-grid="true" className="grid grid-cols-1 gap-3.5 md:grid-cols-2 xl:grid-cols-3">
+                                        {experimentalTemplateCards.map((template: UntypedApiValue) =>
                                             renderTemplateCard(template)
                                         )}
                                     </div>
-                                    {wizardMode === 'experimental' && experimentalTemplateCards.length === 0 && (
-                                        <div className="rounded-xl border border-slate-700 bg-slate-900/50 px-4 py-5 text-sm text-slate-400">
+                                    {experimentalTemplateCards.length === 0 && (
+                                        <div className="rounded-xl border border-[var(--border-primary)] bg-[var(--card-bg)] px-4 py-6 text-sm text-[var(--text-secondary)]">
                                             No experimental workflows are currently exposed in this branch.
                                         </div>
+                                    )}
+                                </>
+                            ) : (
+                                <>
+                                    <div className={projectSetup.active
+                                        ? 'grid grid-cols-1 gap-4'
+                                        : 'grid grid-cols-1 items-stretch gap-4 xl:grid-cols-[minmax(0,1fr)_330px] 2xl:grid-cols-[minmax(0,1fr)_390px]'}
+                                    >
+                                        <div className="flex min-w-0 flex-col">
+                                            <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+                                                <span className="text-xs font-bold uppercase tracking-[0.06em] text-[var(--text-secondary)]">
+                                                    Workflows ({workflowTemplateCards.length})
+                                                </span>
+                                                <span className="text-xs text-[var(--text-muted)]">
+                                                    Click a workflow to open its native configuration form
+                                                </span>
+                                            </div>
+                                            <div data-bms-workflow-cards-grid="true" className="grid grid-cols-1 gap-3.5 md:grid-cols-2 xl:grid-cols-3">
+                                                {workflowTemplateCards.map((template: UntypedApiValue) =>
+                                                    renderTemplateCard(template)
+                                                )}
+                                            </div>
+                                            <div className="mt-3 rounded-lg border border-[var(--border-primary)]/80 bg-[var(--bg-primary)]/50 px-3 py-2 text-[11.5px] leading-relaxed text-[var(--text-muted)]">
+                                                <strong className="text-[var(--text-secondary)]">(i) Remote transfer policy:</strong> Browser default is <strong className="text-[var(--text-secondary)]">{browserDefaultPolicy}</strong>. Saved per job; failed transfers require explicit retry and failure diagnostics are always manual. Clones and retries preserve the saved job policy without altering scientific settings.
+                                            </div>
+                                        </div>
+                                        {!projectSetup.active && (
+                                            <JobLauncherSavedTemplatesRail
+                                                templates={savedTemplates}
+                                                isLoading={savedTemplatesQuery.isLoading}
+                                                onSelectTemplate={routeUserTemplate}
+                                                onOpenTemplateManager={() => openTemplateManager({})}
+                                            />
+                                        )}
+                                    </div>
+                                    {!projectSetup.active && (
+                                        <JobLauncherRecentRunsStrip
+                                            enabled={isChooserLanding && wizardMode === 'templates'}
+                                            cloningJobId={cloningJobId}
+                                            onCloneJob={handleCloneRecentJob}
+                                        />
                                     )}
                                 </>
                             )}
@@ -2222,8 +2374,8 @@ export function JobSubmission() {
                     <ExecutionPolicyControl initialPolicy={initialReturnPolicy} />
                 </section>}
 
-                {/* Submit Button - Hide if Mutagenesis, Antibody De Novo, or Structure Prediction Template is active (they have their own) */}
-                {!isDedicatedLauncherTemplate(selectedTemplateId) && (
+                {/* Submit Button - Hide on workflow chooser landing and dedicated templates (they have their own) */}
+                {!isDedicatedLauncherTemplate(selectedTemplateId) && !isChooserLanding && (
                     <div className="flex justify-end gap-3 pt-4 pb-12">
                         {/* Save as Template Button */}
                         {(isTemplateMode || (wizardMode === 'manual' && selectedModelId)) && (
@@ -2256,6 +2408,7 @@ export function JobSubmission() {
                     </div>
                 )}
             </main>
+            </div>
 
             {/* Loading Overlay for Batch Submission */}
             {submitMutation.isPending && selectedTemplateId === 'mutagenesis' && (

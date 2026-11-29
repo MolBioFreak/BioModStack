@@ -12,12 +12,13 @@ interface ExecutionTargetPickerProps {
     value?: string | null;
     onChange?: (targetId: string | null) => void;
     disabled?: boolean;
+    compact?: boolean;
     workflowRequest?: WorkflowProvisionRequest | null;
     preloadSelection?: CatalogProvisionSelection | WorkflowPackSelection;
     submissionOptions?: { launchContext?: boolean };
 }
 
-export function ExecutionTargetPicker({ value, onChange, disabled = false, workflowRequest, preloadSelection, submissionOptions }: ExecutionTargetPickerProps = {}) {
+export function ExecutionTargetPicker({ value, onChange, disabled = false, compact = false, workflowRequest, preloadSelection, submissionOptions }: ExecutionTargetPickerProps = {}) {
     const [, policyChanged] = useState(0);
     useEffect(() => {
         const changed = () => policyChanged(version => version + 1);
@@ -44,11 +45,11 @@ export function ExecutionTargetPicker({ value, onChange, disabled = false, workf
     });
 
     const targets = targetsQuery.isError ? [] : (targetsQuery.data?.data ?? []);
+    const activeTargets = useMemo(() => targets.filter(target => target.active), [targets]);
     const readyTargets = useMemo(
-        () => targets.filter((target) => target.active && target.state === 'ready'),
-        [targets],
+        () => activeTargets.filter((target) => target.state === 'ready'),
+        [activeTargets],
     );
-
 
     const selectTarget = (targetId: string) => {
         if (controlled) { onChange?.(targetId || null); return; }
@@ -61,12 +62,104 @@ export function ExecutionTargetPicker({ value, onChange, disabled = false, workf
         window.dispatchEvent(new Event('bms:execution-target-change'));
     };
 
+    if (compact) {
+        const selectedReady = selectedTargetId ? readyTargets.find(target => target.id === selectedTargetId) : undefined;
+        const selectedAny = selectedTargetId ? targets.find(item => item.id === selectedTargetId) : undefined;
+        return (
+            <section className="flex min-w-0 flex-wrap items-center gap-2.5" aria-label="Execution target">
+                <span className="whitespace-nowrap text-[11px] font-bold uppercase tracking-[0.05em] text-[var(--text-muted)]">
+                    Execution Target
+                </span>
+                <div className="flex flex-wrap items-center gap-2">
+                    <button
+                        type="button"
+                        onClick={() => selectTarget('')}
+                        aria-pressed={selectedTargetId === ''}
+                        disabled={disabled}
+                        className={`inline-flex items-center gap-2 whitespace-nowrap rounded-lg border px-3 py-1.5 text-xs font-semibold transition-colors ${selectedTargetId === ''
+                            ? 'border-[var(--accent-primary)]/60 bg-[var(--accent-primary)]/16 text-[var(--text-primary)]'
+                            : 'border-[var(--border-primary)] bg-[var(--bg-primary)] text-[var(--text-secondary)] hover:border-[var(--border-secondary)]'}`}
+                    >
+                        <span
+                            aria-hidden="true"
+                            className={`h-2 w-2 rounded-full ${selectedTargetId === '' ? 'bg-[var(--success)] shadow-[0_0_0_3px_rgba(84,216,162,0.18)]' : 'bg-slate-500'}`}
+                        />
+                        Local
+                    </button>
+                    {activeTargets.map((target) => (
+                        <button
+                            key={target.id}
+                            type="button"
+                            onClick={() => selectTarget(target.id)}
+                            aria-pressed={selectedTargetId === target.id}
+                            disabled={disabled || target.state !== 'ready'}
+                            title={target.state !== 'ready' ? target.last_error || target.setup?.message || 'Runtime not ready' : undefined}
+                            className={`inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg border px-3 py-1.5 text-xs font-semibold transition-colors ${selectedTargetId === target.id
+                                ? 'border-[var(--accent-primary)]/60 bg-[var(--accent-primary)]/16 text-[var(--text-primary)]'
+                                : 'border-[var(--border-primary)] bg-[var(--bg-primary)] text-[var(--text-secondary)] hover:border-[var(--border-secondary)]'}`}
+                        >
+                            Vast · {target.name ?? target.provider_instance_id}
+                            {target.state !== 'ready' && (
+                                <span className="text-[11px] font-normal text-[var(--text-muted)]">
+                                    (not ready)
+                                </span>
+                            )}
+                        </button>
+                    ))}
+                </div>
+                {selectedReady ? (
+                    <span className="whitespace-nowrap text-xs text-[var(--text-secondary)]">
+                        {String(selectedReady.capabilities.gpu_count ?? '?')} × {String(selectedReady.capabilities.gpu_name ?? 'GPU')}
+                    </span>
+                ) : selectedTargetId ? (
+                    <span role="alert" className="text-xs text-[var(--text-error)]">
+                        Selected worker {selectedTargetId} is unavailable. Choose Local or a ready worker.
+                    </span>
+                ) : (
+                    <span className="whitespace-nowrap text-xs text-[var(--text-muted)]">
+                        {readyTargets.length === 0
+                            ? '0 remote workers ready · jobs and history stay on this host'
+                            : `${readyTargets.length} remote ${readyTargets.length === 1 ? 'worker' : 'workers'} ready`}
+                    </span>
+                )}
+                {targetsQuery.error && (
+                    <p role="alert" className="w-full text-xs text-[var(--text-error)]">
+                        Execution targets could not be refreshed. The selected placement is preserved; unavailable remote capacity cannot fall back to Local.
+                    </p>
+                )}
+                {workflowRequest && selectedAny && (
+                    <div className="w-full pt-1">
+                        <WorkflowProvisionPanel
+                            target={selectedAny}
+                            workflowRequest={'workflow_type' in workflowRequest
+                                ? workflowRequest.workflow_type === 'molecular_dynamics'
+                                    ? { ...workflowRequest, request: { ...workflowRequest.request, intent: prepareExecutionPlacement({ ...workflowRequest.request.intent, execution_target_id: selectedAny.id }) } }
+                                    : { ...workflowRequest, request: prepareExecutionPlacement({ ...workflowRequest.request, execution_target_id: selectedAny.id }) }
+                                : prepareJobSubmission({ ...workflowRequest, execution_target_id: selectedAny.id }, submissionOptions)}
+                            onChanged={() => targetsQuery.refetch()}
+                        />
+                    </div>
+                )}
+                {preloadSelection && selectedAny && (
+                    <div className="w-full pt-1">
+                        <CatalogProvisionPanel
+                            target={selectedAny}
+                            selection={preloadSelection}
+                            showStatus={!workflowRequest}
+                            onChanged={() => targetsQuery.refetch()}
+                        />
+                    </div>
+                )}
+            </section>
+        );
+    }
+
     return (
         <section className="mb-5 rounded-xl border border-[var(--border-primary)] bg-[var(--bg-secondary)] p-4" aria-label="Execution target">
             <div>
                 <h2 className="text-sm font-semibold text-[var(--text-primary)]">Execution target</h2>
                 <p className="mt-1 text-xs text-[var(--text-secondary)]">
-                    BNS keeps jobs, history and results on this system. A selected worker runs the analysis.
+                    BioModStack keeps jobs, history and results on this system. A selected worker runs the analysis.
                 </p>
             </div>
 
@@ -82,7 +175,7 @@ export function ExecutionTargetPicker({ value, onChange, disabled = false, workf
                 >
                     Local
                 </button>
-                {targets.filter(target => target.active).map((target) => (
+                {activeTargets.map((target) => (
                     <button
                         key={target.id}
                         type="button"
