@@ -20,9 +20,17 @@ process FastqAlign {
     path "reference.fasta", emit: reference_copy
     path "reference.fasta.fai", emit: reference_index
     path "fastq_align.log", emit: log
+    path "read_report.json", emit: read_report, optional: true
 
     script:
 
+    def codeRoot = params.code_root ?: projectDir
+    def minReadLength = (params.min_fastq_read_length ?: 0) as Integer
+    if (minReadLength < 0) {
+        throw new IllegalArgumentException('min_fastq_read_length must be >= 0')
+    }
+    def rawMoleculeType = ((params.ont_molecule_type ?: '') as String).trim().toLowerCase()
+    def moleculeType = (rawMoleculeType in ['dna', 'rna']) ? rawMoleculeType : ''
     def retainedReference = (params.managed_reference_snapshot_sha256 || params.molbio_revision_binding?.binding_source in ['server_consumed_receipt', 'pooled_reference_set_receipt'] || params.comparison_panel_binding?.binding_source == 'server_approved_panel_receipt') ? 'true' : 'false'
     def minimapPreset = ((params.fastq_minimap2_preset ?: 'map-ont') as String).trim()
     def allowSecondary = (params.fastq_minimap2_allow_secondary == true) ? 'true' : 'false'
@@ -65,13 +73,49 @@ process FastqAlign {
         MM2_ARGS+=(--secondary=no)
     fi
 
+    align_fastq="${fastq}"
+    if [[ ${minReadLength} -gt 0 ]]; then
+        if [[ "${fastq}" == *.gz ]]; then
+            reader="zcat"
+        else
+            reader="cat"
+        fi
+        \${reader} "${fastq}" | awk -v minlen=${minReadLength} '
+            NR % 4 == 1 { h = \$0 }
+            NR % 4 == 2 { s = \$0 }
+            NR % 4 == 3 { p = \$0 }
+            NR % 4 == 0 {
+                q = \$0
+                if (length(s) >= minlen) {
+                    printf "%s\\n%s\\n%s\\n%s\\n", h, s, p, q
+                }
+            }
+            END {
+                if (NR > 0 && NR % 4 != 0) exit 86
+            }
+        ' > filtered_reads.fastq
+        align_fastq="filtered_reads.fastq"
+    fi
+
     minimap2 "\${MM2_ARGS[@]}" \\
-        reference.snapshot.fasta "${fastq}" 2>fastq_align.log \\
+        reference.snapshot.fasta "\${align_fastq}" 2>fastq_align.log \\
         | samtools sort -@ ${task.cpus} -o aligned.bam
+    rm -f -- filtered_reads.fastq
 
     samtools quickcheck -v aligned.bam 2>>fastq_align.log
     samtools index aligned.bam
     chmod 0444 aligned.bam aligned.bam.bai
+    if command -v python3 >/dev/null 2>&1 && [[ -f "${codeRoot}/scripts/build_ont_read_report.py" ]]; then
+        if python3 "${codeRoot}/scripts/build_ont_read_report.py" \\
+            --bam aligned.bam \\
+            --output read_report.json \\
+            --artifact-kind alignment_bam \\
+            --molecule-type "${moleculeType}" >> fastq_align.log 2>&1; then
+            chmod 0444 read_report.json
+        else
+            rm -f read_report.json
+        fi
+    fi
     samtools idxstats aligned.bam > /dev/null 2>>fastq_align.log
     reference_raw_sha256_after="\$(ngs_snapshot_sha256_after reference.snapshot.fasta "\${reference_version_before}" "\${reference_raw_sha256_before}")"
     if [[ "\${reference_raw_sha256_before}" != "\${reference_raw_sha256_after}" ]]; then

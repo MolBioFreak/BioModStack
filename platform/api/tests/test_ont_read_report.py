@@ -1,11 +1,31 @@
 from __future__ import annotations
 
+import asyncio
+import json
+import math
+import stat
+import subprocess
+import sys
+import types
 from pathlib import Path
 
 import pysam
 import pytest
 
-from services.ont_read_report import build_read_report, select_reads_bam
+import paths
+import services.ont_read_report as ont_read_report
+from services.ont_read_report import (
+    QSCORE_METHOD,
+    REPORT_VERSION,
+    build_read_report,
+    load_or_build_read_report,
+    poly_a_tsv_text,
+    select_reads_bam,
+    sha256_file,
+)
+
+REPO_ROOT = Path(__file__).resolve().parents[3]
+BUILD_REPORT_SCRIPT = REPO_ROOT / "scripts" / "build_ont_read_report.py"
 
 
 def _write_bam(path: Path, *, aligned: bool) -> None:
@@ -56,10 +76,17 @@ def test_read_report_summarises_yield_quality_mapping_and_modifications(tmp_path
     _write_bam(bam, aligned=aligned)
     report = build_read_report(bam, artifact={"filename": "calls.bam"})
     assert report["schema"] == "bms.ngs.read-report.v1"
+    assert report["report_version"] == REPORT_VERSION
+    assert report["truncated_at_reads"] is None
     assert report["reads"] == 3
     assert report["total_bases"] == 100 + 200 + 20
     assert report["n50_read_length_bp"] == 200
-    assert report["mean_qscore"] == 21.0
+    expected_p_err = (100 * 10 ** (-20.0 / 10) + 200 * 10 ** (-21.0 / 10) + 20 * 10 ** (-22.0 / 10)) / 320
+    expected_unweighted_p_err = (10 ** (-20.0 / 10) + 10 ** (-21.0 / 10) + 10 ** (-22.0 / 10)) / 3
+    assert report["mean_qscore"] == round(-10.0 * math.log10(expected_p_err), 3)
+    assert report["unweighted_mean_qscore"] == round(-10.0 * math.log10(expected_unweighted_p_err), 3)
+    assert report["qscore_method"] == QSCORE_METHOD
+    assert report["median_qscore"] == 21.0
     assert report["reads_q20_or_better"] == 3
     assert report["move_tagged_reads"] == 1
     assert report["alignment"]["secondary_records"] == 1
@@ -150,6 +177,10 @@ def _motifs(report: dict) -> dict:
     return {f"{row['code']}@{row['motif']}": (row["called_sites"], row["modified_sites"]) for row in report["modifications"]["by_motif"]}
 
 
+def _codes(report: dict) -> dict:
+    return {row["code"]: (row["called_sites"], row["modified_sites"]) for row in report["modifications"]["by_code"]}
+
+
 @pytest.mark.parametrize("motif", ["CCAGG", "CCTGG"])
 def test_dcm_counts_only_the_second_c_of_ccwgg(tmp_path: Path, motif: str) -> None:
     # C at 2, 3 (motif; 3 is the Dcm target), 8, 9 (motif; 9 is the target) and 14 (outside any motif).
@@ -182,15 +213,16 @@ def test_5hmc_is_kept_apart_from_dcm(tmp_path: Path) -> None:
     _one_read_bam(bam, "TTCCAGGT", "C+h?,0,0;C+m?,0,0;", [5, 250, 5, 5])
     report = build_read_report(bam, artifact={})
     assert _motifs(report) == {"C+5mC@CCWGG": (1, 0)}
-    by_code = {row["code"]: (row["called_sites"], row["modified_sites"]) for row in report["modifications"]["by_code"]}
-    assert by_code == {"C+5hmC": (2, 1), "C+5mC": (2, 0)}
+    assert _codes(report) == {"C+5hmC": (2, 1), "C+5mC": (2, 0)}
 
 
 def test_opposite_strand_dcm_call_is_read_at_the_paired_g(tmp_path: Path) -> None:
     bam = tmp_path / "calls.bam"
     # G at 5 and 6; index 5 pairs with the other strand's target C.
     _one_read_bam(bam, "TTCCAGGT", "G-m?,0,0;", [250, 5])
-    assert _motifs(build_read_report(bam, artifact={})) == {"G+5mC@CCWGG": (1, 1)}
+    report = build_read_report(bam, artifact={})
+    assert _motifs(report) == {"G-5mC@CCWGG": (1, 1)}
+    assert _codes(report) == {"G-5mC": (2, 1)}
 
 
 @pytest.mark.parametrize("how", ["job", "model"])
@@ -238,3 +270,455 @@ def test_modification_block_states_its_own_method(tmp_path: Path) -> None:
         "source": "read MM/ML tags", "population": "primary reads",
         "denominator": "called bases of the modified base type", "filter": "none",
     }
+
+
+# --- NGS-01: Zero 200k truncation across multi-contig coordinate-sorted BAMs ---
+
+
+def test_coordinate_sorted_bam_past_200k_counts_all_contigs_and_unmapped_tail(tmp_path: Path) -> None:
+    assert not hasattr(ont_read_report, "MAX_READS")
+    bam = tmp_path / "sorted_full.bam"
+    header = {
+        "HD": {"VN": "1.6", "SO": "coordinate"},
+        "SQ": [{"SN": "contig_a", "LN": 1000}, {"SN": "contig_b", "LN": 1000}],
+    }
+    with pysam.AlignmentFile(str(bam), "wb", header=header) as handle:
+        read = pysam.AlignedSegment(handle.header)
+        read.query_sequence = "ACGTACGT"
+        read.query_qualities = pysam.qualitystring_to_array("5" * 8)
+        read.reference_id = 0
+        read.reference_start = 0
+        read.cigarstring = "8M"
+        read.set_tag("qs", 20.0)
+        read.set_tag("pt", 42, "i")
+        for index in range(200_005):
+            read.query_name = f"r{index}"
+            if index == 200_000:
+                read.reference_id = 1
+            elif index == 200_003:
+                read.flag = 4
+                read.reference_id = -1
+                read.cigarstring = None
+            handle.write(read)
+
+    report = build_read_report(bam, artifact={"filename": "sorted_full.bam"})
+    assert report["truncated_at_reads"] is None
+    assert report["reads"] == 200_005
+    assert report["total_bases"] == 200_005 * 8
+    assert report["modifications"]["method"]["population"] == "primary reads"
+    alignment = report["alignment"]
+    assert alignment["mapped_reads"] == 200_003
+    assert alignment["unmapped_reads"] == 2
+    assert alignment["reads_per_reference"] == {"contig_a": 200_000, "contig_b": 3}
+    assert alignment["mapped_reads"] / report["reads"] == pytest.approx(200_003 / 200_005)
+    assert report["poly_a"]["reads"] == 200_005
+    assert report["poly_a"]["estimated_reads"] == 200_005
+    tsv_lines = poly_a_tsv_text(bam).splitlines()
+    assert len(tsv_lines) == 200_006
+    assert tsv_lines[-1] == "r200004\t42\testimated"
+
+
+# --- NGS-02: Base-weighted error-probability Q-scores and even-count median ---
+
+
+def test_error_probability_qscore_averaging_and_even_count_median(tmp_path: Path) -> None:
+    bam = tmp_path / "qscores.bam"
+    header = {"HD": {"VN": "1.6"}}
+    with pysam.AlignmentFile(str(bam), "wb", header=header) as handle:
+        for idx, (length, qs) in enumerate([(1000, 5.0), (100, 25.0)]):
+            read = pysam.AlignedSegment(handle.header)
+            read.query_name = f"q{idx}"
+            read.flag = 4
+            read.query_sequence = "A" * length
+            read.query_qualities = pysam.qualitystring_to_array("5" * length)
+            read.set_tag("qs", qs)
+            handle.write(read)
+
+    report = build_read_report(bam, artifact={})
+    p_err_weighted = (1000 * 10 ** (-5.0 / 10.0) + 100 * 10 ** (-25.0 / 10.0)) / 1100
+    p_err_unweighted = (10 ** (-5.0 / 10.0) + 10 ** (-25.0 / 10.0)) / 2.0
+    assert report["qscore_method"] == "base_weighted_error_probability"
+    assert report["mean_qscore"] == round(-10.0 * math.log10(p_err_weighted), 3)
+    assert report["unweighted_mean_qscore"] == round(-10.0 * math.log10(p_err_unweighted), 3)
+    assert report["mean_qscore"] < 6.0  # dominated by long Q5 read, never arithmetic 15.0
+    assert report["median_qscore"] == 15.0
+
+
+def test_even_count_median_qscore_and_zero_error_probability_guard(tmp_path: Path) -> None:
+    even_bam = tmp_path / "even.bam"
+    with pysam.AlignmentFile(str(even_bam), "wb", header={"HD": {"VN": "1.6"}}) as handle:
+        for idx, qs in enumerate([30.0, 10.0, 20.0, 12.0]):
+            read = pysam.AlignedSegment(handle.header)
+            read.query_name = f"r{idx}"
+            read.flag = 4
+            read.query_sequence = "ACGT" * 10
+            read.query_qualities = pysam.qualitystring_to_array("5" * 40)
+            read.set_tag("qs", qs)
+            handle.write(read)
+    even_report = build_read_report(even_bam, artifact={})
+    assert even_report["median_qscore"] == 16.0
+
+    extreme_bam = tmp_path / "extreme.bam"
+    with pysam.AlignmentFile(str(extreme_bam), "wb", header={"HD": {"VN": "1.6"}}) as handle:
+        read = pysam.AlignedSegment(handle.header)
+        read.query_name = "r0"
+        read.flag = 4
+        read.query_sequence = "ACGT" * 5
+        read.query_qualities = pysam.qualitystring_to_array("I" * 20)
+        read.set_tag("qs", 5000.0)  # 10**(-500) underflows float64 to 0.0
+        handle.write(read)
+    extreme_report = build_read_report(extreme_bam, artifact={})
+    assert extreme_report["mean_qscore"] == 120.0
+    assert extreme_report["unweighted_mean_qscore"] == 120.0
+
+
+# --- NGS-03: Opposite-strand Dam T-6mA, Dcm G-5mC, mixed implicit/explicit strands ---
+
+
+def test_opposite_strand_dam_and_dcm_motifs_preserve_strand_sign(tmp_path: Path) -> None:
+    bam = tmp_path / "both_strands.bam"
+    # Forward GATC at 2..5 (A at 3, T at 4) and CCWGG at 8..12 (C at 9, G at 11).
+    # Boundary traps: A at 0 (no preceding G), T at 1 (index < 2).
+    sequence = "ATGATCTACCAGGT"
+    header = {"HD": {"VN": "1.6", "SO": "unknown"}, "SQ": [{"SN": "plasmid", "LN": 100}]}
+    with pysam.AlignmentFile(str(bam), "wb", header=header) as handle:
+        # Forward read with both A+a (A at 0,3,7,10) and T-a (T at 1,4,6,13) + C+m (C at 5,8,9) and G-m (G at 2,11,12)
+        read = pysam.AlignedSegment(handle.header)
+        read.query_name = "fwd"
+        read.flag = 0
+        read.reference_id = 0
+        read.reference_start = 0
+        read.cigarstring = f"{len(sequence)}M"
+        read.query_sequence = sequence
+        read.query_qualities = pysam.qualitystring_to_array("5" * len(sequence))
+        read.set_tag("MM", "A+a?,0,0,0,0;T-a?,0,0,0,0;C+m?,0,0,0;G-m?,0,0,0;")
+        read.set_tag("ML", [250, 250, 5, 5, 250, 250, 5, 5, 5, 5, 250, 5, 250, 5])
+        handle.write(read)
+
+    report = build_read_report(bam, artifact={})
+    assert _codes(report) == {
+        "A+6mA": (4, 2),
+        "T-6mA": (4, 2),
+        "C+5mC": (3, 1),
+        "G-5mC": (3, 1),
+    }
+    assert _motifs(report) == {
+        "A+6mA@GATC": (1, 1),
+        "T-6mA@GATC": (1, 1),
+        "C+5mC@CCWGG": (1, 1),
+        "G-5mC@CCWGG": (1, 1),
+    }
+
+
+def test_mixed_implicit_and_explicit_strands_do_not_bleed_across_strand(tmp_path: Path) -> None:
+    bam = tmp_path / "mixed.bam"
+    # Four Cs at indices 2, 3, 7, 8 (2 Dcm target Cs at 3 and 8).
+    # C+m. is implicit (all 4 Cs called), C-m? is explicit (only 1st C listed).
+    _one_read_bam(bam, "TTCCAGGCCAGGT", "C+m.,1;C-m?,0;", [250, 250])
+    report = build_read_report(bam, artifact={})
+    assert _codes(report) == {
+        "C+5mC": (4, 1),
+        "C-5mC": (1, 1),
+    }
+    assert _motifs(report) == {"C+5mC@CCWGG": (2, 1)}
+
+    # Reverse combination: C+m? explicit (only 1 C), C-m. implicit (all 4 Cs).
+    bam2 = tmp_path / "mixed2.bam"
+    _one_read_bam(bam2, "TTCCAGGCCAGGT", "C+m?,1;C-m.,0;", [250, 250])
+    report2 = build_read_report(bam2, artifact={})
+    assert _codes(report2) == {
+        "C+5mC": (1, 1),
+        "C-5mC": (4, 1),
+    }
+    assert _motifs(report2) == {"C+5mC@CCWGG": (1, 1)}
+
+
+# --- NGS-01: Standalone script pysam vs samtools streaming parity & cache reuse/invalidation ---
+
+
+def _write_pysam_samtools_shim(path: Path) -> None:
+    """Minimal samtools-view shim backed by pysam for host test environments without samtools binary."""
+    path.write_text(
+        f"#!{sys.executable}\n"
+        "import sys, pysam\n"
+        "args = sys.argv[1:]\n"
+        "if not args or args[0] != 'view':\n"
+        "    raise SystemExit(2)\n"
+        "header_only = '-H' in args\n"
+        "bam = args[-1]\n"
+        "with pysam.AlignmentFile(bam, 'rb', check_sq=False) as h:\n"
+        "    if header_only:\n"
+        "        sys.stdout.write(str(h.header))\n"
+        "    else:\n"
+        "        for r in h.fetch(until_eof=True):\n"
+        "            print(r.to_string())\n",
+        encoding="utf-8",
+    )
+    path.chmod(0o755)
+
+
+def test_standalone_build_ont_read_report_pysam_and_samtools_parity(tmp_path: Path) -> None:
+    bam = tmp_path / "rich.bam"
+    header = {
+        "HD": {"VN": "1.6", "SO": "coordinate"},
+        "SQ": [{"SN": "c1", "LN": 500}, {"SN": "c2", "LN": 500}],
+        "PG": [{"ID": "dorado", "PN": "dorado", "VN": "2.1.2", "CL": "dorado basecaller hac --modified-bases 6mA 5mCG_5hmCG"}],
+        "RG": [{"ID": "rg1", "DS": "runid=r1 basecall_model=dna_r10.4.1_e8.2_400bps_hac@v6.0.0"}],
+    }
+    with pysam.AlignmentFile(str(bam), "wb", header=header) as handle:
+        # Mapped forward read with qs, mv, pt, multi-code C+mh?, forward Dam A+a.
+        r0 = pysam.AlignedSegment(handle.header)
+        r0.query_name = "r0"
+        r0.flag = 0
+        r0.reference_id = 0
+        r0.reference_start = 10
+        r0.cigarstring = "14M"
+        r0.query_sequence = "TTGATCTTCCAGGT"
+        r0.query_qualities = pysam.qualitystring_to_array("5" * 14)
+        r0.set_tag("qs", 25.0)
+        r0.set_tag("mv", [5, 1, 0, 1])
+        r0.set_tag("pt", 40, "i")
+        r0.set_tag("MM", "A+a.,0;C+mh?,1,0;")
+        r0.set_tag("ML", [250, 10, 20, 240, 250])
+        handle.write(r0)
+
+        # Mapped reverse-complement read (flag=16) on contig c2 with T-a and G-m and QUAL-only (no qs).
+        # Forward sequence = TTGATCTTCCAGGT -> stored revcomp = ACCTGGAAGATCAA.
+        r1 = pysam.AlignedSegment(handle.header)
+        r1.query_name = "r1"
+        r1.flag = 16
+        r1.reference_id = 1
+        r1.reference_start = 20
+        r1.cigarstring = "14M"
+        r1.query_sequence = "ACCTGGAAGATCAA"
+        r1.query_qualities = pysam.qualitystring_to_array("&" * 14)  # Q5
+        r1.set_tag("pt", -1, "i")
+        r1.set_tag("MM", "T-a?,2;G-m?,1;")
+        r1.set_tag("ML", [250, 240])
+        handle.write(r1)
+
+        # Secondary and supplementary records (excluded from primary read counts).
+        sec = pysam.AlignedSegment(handle.header)
+        sec.query_name = "r0"
+        sec.flag = 256
+        sec.reference_id = 0
+        sec.reference_start = 10
+        sec.cigarstring = "14M"
+        sec.query_sequence = "TTGATCTTCCAGGT"
+        handle.write(sec)
+
+        sup = pysam.AlignedSegment(handle.header)
+        sup.query_name = "r0"
+        sup.flag = 2048
+        sup.reference_id = 1
+        sup.reference_start = 5
+        sup.cigarstring = "14M"
+        sup.query_sequence = "TTGATCTTCCAGGT"
+        handle.write(sup)
+
+        # Unmapped tail read with qs
+        u0 = pysam.AlignedSegment(handle.header)
+        u0.query_name = "u0"
+        u0.flag = 4
+        u0.query_sequence = "ACGT" * 5
+        u0.query_qualities = pysam.qualitystring_to_array("5" * 20)
+        u0.set_tag("qs", 12.0)
+        handle.write(u0)
+
+    bam_sha = sha256_file(bam)
+    service_report = build_read_report(
+        bam,
+        artifact={
+            "artifact_id": None,
+            "kind": "alignment_bam",
+            "filename": bam.name,
+            "sha256": bam_sha,
+            "size_bytes": bam.stat().st_size,
+            "url": None,
+        },
+    )
+
+    out_pysam = tmp_path / "report_pysam.json"
+    out_samtools = tmp_path / "report_samtools.json"
+    shim = tmp_path / "samtools_shim.py"
+    _write_pysam_samtools_shim(shim)
+
+    subprocess.run(
+        [sys.executable, str(BUILD_REPORT_SCRIPT), "--bam", str(bam), "--output", str(out_pysam), "--backend", "pysam"],
+        check=True, capture_output=True, text=True,
+    )
+    subprocess.run(
+        [
+            sys.executable, str(BUILD_REPORT_SCRIPT),
+            "--bam", str(bam), "--output", str(out_samtools),
+            "--backend", "samtools", "--samtools-cmd", str(shim),
+        ],
+        check=True, capture_output=True, text=True,
+    )
+
+    pysam_doc = json.loads(out_pysam.read_text(encoding="utf-8"))
+    samtools_doc = json.loads(out_samtools.read_text(encoding="utf-8"))
+    assert pysam_doc == service_report
+    assert samtools_doc == service_report
+    assert pysam_doc["source_bam_sha256"] == bam_sha
+    assert _motifs(samtools_doc) == {
+        "A+6mA@GATC": (1, 1),
+        "C+5mC@CCWGG": (1, 1),
+        "G-5mC@CCWGG": (1, 1),
+        "T-6mA@GATC": (1, 1),
+    }
+
+    # Non-BAM mock fixture must fail cleanly without creating output.
+    mock_bam = tmp_path / "mock.bam"
+    mock_bam.write_text("aligned-bam-fixture\n", encoding="utf-8")
+    mock_out = tmp_path / "mock_report.json"
+    bad = subprocess.run(
+        [sys.executable, str(BUILD_REPORT_SCRIPT), "--bam", str(mock_bam), "--output", str(mock_out), "--backend", "samtools", "--samtools-cmd", str(shim)],
+        capture_output=True, text=True, check=False,
+    )
+    assert bad.returncode != 0
+    assert not mock_out.exists()
+
+
+def test_precomputed_and_cached_read_report_reuse_and_sha256_invalidation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    job_dir = tmp_path / "published_job" / "align"
+    job_dir.mkdir(parents=True)
+    cache_root = tmp_path / "analysis_cache"
+    monkeypatch.setattr(paths, "get_analysis_cache_dir", lambda: cache_root)
+
+    bam = job_dir / "aligned.bam"
+    _write_bam(bam, aligned=True)
+    bam_sha = sha256_file(bam)
+    precomputed_path = job_dir / "read_report.json"
+    artifact = {
+        "artifact_id": "art-123",
+        "kind": "alignment_bam",
+        "filename": "aligned.bam",
+        "sha256": bam_sha,
+        "size_bytes": bam.stat().st_size,
+        "url": "/api/jobs/j1/ngs-artifacts/art-123",
+    }
+
+    # 1. Valid adjacent read_report.json is reused without recomputing.
+    precomputed_doc = build_read_report(bam, artifact={"filename": "aligned.bam", "sha256": bam_sha})
+    precomputed_path.write_text(json.dumps(precomputed_doc), encoding="utf-8")
+    with monkeypatch.context() as mp:
+        mp.setattr(ont_read_report, "build_read_report", lambda *a, **k: pytest.fail("should reuse precomputed report"))
+        loaded = load_or_build_read_report(bam, artifact=artifact, precomputed_paths=[precomputed_path])
+    assert loaded["reads"] == 3
+    assert loaded["source_artifact"]["artifact_id"] == "art-123"
+    assert loaded["source_artifact"]["url"] == "/api/jobs/j1/ngs-artifacts/art-123"
+    assert not (cache_root / "ont_read_reports").exists()
+
+    # 2. Stale SHA-256 or old report_version invalidates precomputed file; computes once and caches in writable analysis_cache without writing to read-only job dir.
+    stale_doc = {**precomputed_doc, "source_bam_sha256": "0" * 64, "source_artifact": {**precomputed_doc["source_artifact"], "sha256": "0" * 64}}
+    precomputed_path.write_text(json.dumps(stale_doc), encoding="utf-8")
+    job_dir.chmod(0o555)
+    try:
+        recomputed = load_or_build_read_report(bam, artifact=artifact, precomputed_paths=[precomputed_path])
+        assert recomputed["reads"] == 3
+        assert recomputed["source_artifact"]["sha256"] == bam_sha
+        cache_files = list((cache_root / "ont_read_reports").glob("*.json"))
+        assert len(cache_files) == 1
+        assert stat.S_IMODE(cache_files[0].stat().st_mode) == 0o444
+
+        # 3. Subsequent call hits analysis_cache without touching build_read_report.
+        with monkeypatch.context() as mp:
+            mp.setattr(ont_read_report, "build_read_report", lambda *a, **k: pytest.fail("should hit analysis cache"))
+            cached = load_or_build_read_report(
+                bam,
+                artifact={**artifact, "artifact_id": "art-999", "url": "/api/jobs/j2/ngs-artifacts/art-999"},
+                precomputed_paths=[precomputed_path],
+            )
+        assert cached["reads"] == 3
+        assert cached["source_artifact"]["artifact_id"] == "art-999"
+
+        # 4. Different molecule_type uses a distinct cache key and computes cleanly.
+        rna_report = load_or_build_read_report(bam, artifact=artifact, molecule_type="rna", precomputed_paths=[precomputed_path])
+        assert rna_report["molecule_type"] == "rna"
+        assert len(list((cache_root / "ont_read_reports").glob("*.json"))) == 2
+    finally:
+        job_dir.chmod(0o755)
+
+    # 5. Old report_version is also invalidated even if sha256 matches.
+    old_version_doc = {**precomputed_doc, "report_version": REPORT_VERSION - 1}
+    precomputed_path.write_text(json.dumps(old_version_doc), encoding="utf-8")
+    fresh_cache = tmp_path / "fresh_cache"
+    calls = []
+    orig_build = ont_read_report.build_read_report
+
+    def tracking_build(*args, **kwargs):
+        calls.append(1)
+        return orig_build(*args, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(ont_read_report, "build_read_report", tracking_build)
+        load_or_build_read_report(bam, artifact=artifact, precomputed_paths=[precomputed_path], cache_dir=fresh_cache)
+    assert len(calls) == 1
+
+
+def test_router_get_ngs_read_report_reuses_precomputed_and_caches_historical(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from routers import ngs_alignment_sessions as router_mod
+
+    job_root = tmp_path / "job_out"
+    align_dir = job_root / "align"
+    align_dir.mkdir(parents=True)
+    bam = align_dir / "aligned.bam"
+    _write_bam(bam, aligned=True)
+    bam_sha = sha256_file(bam)
+    cache_root = tmp_path / "analysis_cache"
+    monkeypatch.setattr(paths, "get_analysis_cache_dir", lambda: cache_root)
+
+    fake_job = types.SimpleNamespace(
+        id="job-read-report-1",
+        output_dir=str(job_root),
+        params={"ont_molecule_type": "dna"},
+        provenance={},
+    )
+    art_id = "a" * 64
+    bam_artifact = {
+        "artifact_id": art_id,
+        "state": "present",
+        "kind": "alignment_bam",
+        "relative_path": "align/aligned.bam",
+        "filename": "aligned.bam",
+        "sha256": bam_sha,
+        "size_bytes": bam.stat().st_size,
+        "url": f"/api/jobs/{fake_job.id}/ngs-artifacts/{art_id}",
+    }
+
+    monkeypatch.setattr(router_mod, "_job_output_dir", lambda _job: job_root)
+    monkeypatch.setattr(router_mod, "_job_package_authority", lambda _job: {})
+    monkeypatch.setattr(router_mod.service, "build_ngs_package_artifacts", lambda *a, **k: [bam_artifact])
+    monkeypatch.setattr(
+        router_mod.service,
+        "resolve_ngs_package_artifact",
+        lambda _job_id, _aid, **kw: (Path(kw["job_output_dir"]) / "align/aligned.bam", dict(bam_artifact)),
+    )
+
+    # Historical job without adjacent read_report.json -> computes once & caches in analysis_cache.
+    align_dir.chmod(0o555)
+    try:
+        first = asyncio.run(router_mod.get_ngs_read_report(fake_job.id, authorized_job=fake_job, poly_a_tsv=False))
+        assert first["reads"] == 3
+        assert first["source_artifact"]["sha256"] == bam_sha
+        assert first["quick_squiggle"]["available"] is False
+        assert len(list((cache_root / "ont_read_reports").glob("*.json"))) == 1
+
+        # Second call reuses cache without invoking build_read_report.
+        with monkeypatch.context() as mp:
+            mp.setattr(ont_read_report, "build_read_report", lambda *a, **k: pytest.fail("router should use cache"))
+            second = asyncio.run(router_mod.get_ngs_read_report(fake_job.id, authorized_job=fake_job, poly_a_tsv=False))
+        assert second == first
+    finally:
+        align_dir.chmod(0o755)
+
+    # Precomputed adjacent read_report.json takes priority over fresh cache.
+    precomputed = build_read_report(bam, artifact={"filename": "aligned.bam", "sha256": bam_sha})
+    (align_dir / "read_report.json").write_text(json.dumps(precomputed), encoding="utf-8")
+    monkeypatch.setattr(paths, "get_analysis_cache_dir", lambda: tmp_path / "empty_cache")
+    with monkeypatch.context() as mp:
+        mp.setattr(ont_read_report, "build_read_report", lambda *a, **k: pytest.fail("router should use precomputed file"))
+        third = asyncio.run(router_mod.get_ngs_read_report(fake_job.id, authorized_job=fake_job, poly_a_tsv=False))
+    assert third["reads"] == 3
+    assert third["source_artifact"]["url"] == bam_artifact["url"]

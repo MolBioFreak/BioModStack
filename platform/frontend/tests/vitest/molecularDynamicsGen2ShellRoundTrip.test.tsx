@@ -241,7 +241,7 @@ describe('mounted JobSubmission same-route MD handoff ownership', () => {
             await vi.waitFor(() => expect(container.textContent).toContain('Choose active alpha:'));
         });
 
-        const cards = container.querySelector('.grid.grid-cols-2.gap-3');
+        const cards = container.querySelector('[data-bms-workflow-cards-grid="true"]');
         expect(cards?.children).toHaveLength(2);
         expect(cards?.textContent).toContain('Oligo Designer');
         expect(cards?.textContent).not.toContain('De Novo Design');
