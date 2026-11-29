@@ -1,6 +1,7 @@
 /** Dashboard row expansion: job-level summary only; candidate review lives in Results. */
 import { Link, useLocation } from 'react-router-dom';
-import type { Job } from '../lib/api';
+import { useQuery } from '@tanstack/react-query';
+import { fetchJobById, type Job } from '../lib/api';
 import { getModeDisplayName, getModelDisplayName } from '../constants/displayNames';
 import { isFrustratometerOutputJob } from '../lib/jobOutputSummary';
 import { CandidateAccountingStatus } from './CandidateAccountingStatus';
@@ -12,7 +13,18 @@ interface JobDetailsPanelProps {
     onClose: () => void;
 }
 
-export function JobDetailsPanel({ job, onClose }: JobDetailsPanelProps) {
+export function JobDetailsPanel({ job: initialJob, onClose }: JobDetailsPanelProps) {
+    const needsRemoteDiagnosticsDetail = initialJob.provenance === undefined
+        && Boolean(initialJob.execution_target_id)
+        && Boolean(initialJob.remote_attempt_id)
+        && (initialJob.status === 'failed' || initialJob.status === 'cancelled');
+    const detailQuery = useQuery({
+        queryKey: ['job', initialJob.id],
+        queryFn: async () => (await fetchJobById(initialJob.id)).data,
+        enabled: needsRemoteDiagnosticsDetail,
+        retry: false,
+    });
+    const job = detailQuery.data ?? initialJob;
     const launchContextId = new URLSearchParams(useLocation().search).get('launch_context_id');
     const contextSearch = launchContextId ? `?${new URLSearchParams({ launch_context_id: launchContextId })}` : '';
     const isMolecularDynamicsJob = job.model_id === 'molecular_dynamics' ||

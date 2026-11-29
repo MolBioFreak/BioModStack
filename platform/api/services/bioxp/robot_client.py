@@ -45,6 +45,7 @@ DEFAULT_ROBOT_ROUTES: Mapping[str, tuple[str, str, float]] = {
     "tip_offsets": ("GET", "/liquid/pipette/tip-offsets", 10.0),
     "save_tip_offset": ("PUT", "/liquid/pipette/tip-offsets", 10.0),
     "set_loaded_tip_type": ("POST", "/liquid/pipette/tip-type", 15.0),
+    "confirm_tip_removal": ("POST", "/liquid/confirm-tip-removal", 125.0),
     "lld_profiles": ("GET", "/liquid/pipette/lld-profiles", 10.0),
     "save_lld_profile": ("PUT", "/liquid/pipette/lld-profiles", 10.0),
     "depth_offsets": ("GET", "/liquid/pipette/depth-offsets", 10.0),
@@ -634,7 +635,7 @@ class BioXpRobotClient:
             raise RobotTransportError(f"Unknown BioXP robot route key: {route_name}") from exc
         path = _render_route_path(path_template, path_params)
         headers: dict[str, str] = {}
-        if route_name in {"pipette_readback", "pipette_application_plan", "pipette_request_lookup"}:
+        if route_name in {"pipette_readback", "pipette_application_plan", "pipette_request_lookup", "confirm_tip_removal"}:
             # The connection lease carries this request-scoped identity unchanged.
             # It is transport metadata, never part of the robot's liquid body.
             json_data = dict(json_data or {})

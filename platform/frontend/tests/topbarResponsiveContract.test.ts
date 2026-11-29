@@ -82,7 +82,7 @@ test('Dashboard owns local, Vast, and combined analytics without a separate navi
     assert.ok(app.includes('<Route path="/infra" element={<Navigate replace to="/" />} />'), 'historical analytics URLs must redirect to Dashboard');
     assert.ok(!app.includes('InfraMonitorPage'), 'the separate analytics page must not remain in the application bundle');
     assert.ok(telemetry.includes('aria-label="Telemetry source"'), 'Dashboard analytics must expose source tabs');
-    assert.ok(telemetry.includes('Vast · {activeVastLabel}'), 'Dashboard analytics must identify the active Vast instance');
+    assert.ok(telemetry.includes('{activeTargetProviderLabel} · {activeVastLabel}'), 'Dashboard analytics must identify the active remote worker with its provider label');
     assert.ok(telemetry.includes('Combined'), 'Dashboard analytics must expose a combined active-source view');
     assert.ok(telemetry.includes('data-bms-telemetry-combined="true"'), 'combined view must mount local and remote telemetry together');
 });

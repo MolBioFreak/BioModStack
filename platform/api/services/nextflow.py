@@ -557,6 +557,8 @@ MODEL_MODE_WORKFLOW_ENTRYPOINTS: Dict[Tuple[str, str], str] = {
     ("molecular_dynamics", "replica"): "workflows/experimental/molecular_dynamics/replica.nf",
     ("molecular_dynamics", "analyze"): "workflows/experimental/molecular_dynamics/analyze.nf",
     ("conformational_mapping", "map"): "workflows/conformational_mapping.nf",
+    ("family_msa_protein", "family_msa"): "workflows/family_msa.nf",
+    ("family_msa_nucleic", "family_msa"): "workflows/family_msa.nf",
 }
 
 
@@ -6169,6 +6171,38 @@ def compile_nextflow_invocation(
             finish_command=finish_command,
             _preview_only=_preview_only,
         )
+
+    if str(model_id or "").strip() in {"family_msa_protein", "family_msa_nucleic"}:
+        from services.family_msa.remote import REQUEST_SUBDIR, build_remote_family_msa_inputs
+
+        if str(mode or "").strip() != "family_msa":
+            raise ValueError(f"{model_id} supports only mode=family_msa")
+        staged_files, _ = build_remote_family_msa_inputs(params)
+        request_dir = Path(os.path.abspath(str(output_dir))) / REQUEST_SUBDIR
+        for relative_name, payload_bytes in sorted(staged_files.items()):
+            plan_input(request_dir / relative_name, payload_bytes)
+        family_entrypoint = MODEL_MODE_WORKFLOW_ENTRYPOINTS[(str(model_id).strip(), "family_msa")]
+        family_cmd = [
+            resolve_nextflow_executable(),
+            "run",
+            family_entrypoint,
+            "-profile",
+            "workstation_ryzen7960x",
+            "-w",
+            str(get_work_dir()),
+            "--out_dir",
+            str(output_dir),
+            "--family_msa_request_dir",
+            str(request_dir),
+        ]
+        if job_id:
+            family_cmd.extend(["--job_id", str(job_id)])
+        native_parameters.update(
+            out_dir=str(output_dir),
+            family_msa_request_dir=str(request_dir),
+            **({"job_id": str(job_id)} if job_id else {}),
+        )
+        return finish_command(family_cmd, entrypoint=family_entrypoint)
 
     normalized_model_id = str(model_id or "").strip().lower()
     normalized_mode = str(mode or "").strip().lower()

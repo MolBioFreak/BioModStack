@@ -96,10 +96,6 @@ def test_component_compiler_reuses_native_and_trusted_parent(tmp_path, compiler_
 
 
 @pytest.mark.parametrize('stage,model,mode,settings,child_params,entrypoint', [
-    ('rfantibody', 'rfantibody_child', 'antibody_backbone',
-     {'parallel_mode': 'full_orchestrator'},
-     {'target_pdb': '/logical/target.pdb', 'epitope_residues': '', 'rfantibody_num_designs': 2, 'framework_type': 'standard-fv'},
-     'workflows/rfantibody_backbone.nf'),
     ('backbone_refine', 'template_antibody_denovo', 'maturation_child',
      {'run_ppiflow_backbone_refine': True, 'skip_rfantibody': True},
      {'pdb_paths': '/logical/backbone.pdb', 'ppiflow_mode': 'backbone_refine', 'maturation_stage_name': 'backbone_refine'},

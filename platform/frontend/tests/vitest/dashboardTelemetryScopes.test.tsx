@@ -16,6 +16,15 @@ vi.mock('../../src/components/RemoteGpuTelemetry', () => ({
 }));
 
 const response = (data: unknown) => ({ data, status: 200, statusText: 'OK', headers: {}, config: {} });
+const unconfiguredColabUsage = {
+    available: false,
+    credential_configured: false,
+    auth_mode: 'adc',
+    current_balance: null,
+    consumption_rate_hourly: null,
+    assignments_count: 0,
+    message: 'Colab credentials not configured',
+};
 const defaultApiAdapter = api.defaults.adapter;
 let unexpectedRequests: string[] = [];
 function unexpected(config: { method?: string; url?: string }): never {
@@ -25,6 +34,7 @@ function unexpected(config: { method?: string; url?: string }): never {
 beforeEach(() => {
     unexpectedRequests = [];
     api.defaults.adapter = async config => {
+        if (config.method === 'get' && config.url === '/api/execution-targets/providers/colab/usage') return response(unconfiguredColabUsage);
         if (config.method === 'get' && config.url === '/api/execution-targets/vast%3A123/runtime-inventory') return response(null);
         return unexpected(config);
     };
@@ -106,6 +116,7 @@ describe('Dashboard telemetry source tabs', () => {
         client.setQueryData(['remote-provision-catalog'], []);
         client.setQueryData(['execution-targets'], response(scenario === 'initial pair' ? [readyTarget, secondTarget] : [readyTarget]));
         api.defaults.adapter = async config => {
+            if (config.method === 'get' && config.url === '/api/execution-targets/providers/colab/usage') return response(unconfiguredColabUsage);
             if (config.method === 'get' && ['/api/execution-targets/vast%3A123/runtime-inventory', '/api/execution-targets/vast%3A456/runtime-inventory'].includes(config.url ?? '')) return response(null);
             return unexpected(config);
         };
@@ -163,6 +174,7 @@ describe('Dashboard telemetry source tabs', () => {
                 target = { ...target, preload: { artifact_summary: { total_count: 0, verified_count: 0, total_bytes: 0, verified_bytes: 0 }, cached_artifact_count: 0, operation_id: 'op', job_id: 'saved-job', source_revision: 'a'.repeat(40), source_tree: 'b'.repeat(40), request_sha256: 'c'.repeat(64), phase: 'transferring', artifact: 'esmfold2.sif', message: 'Transferring runtime', started_at: '2026-09-06', updated_at: '2026-09-06' } };
                 return response(target);
             }
+            if (config.method === 'get' && config.url === '/api/execution-targets/providers/colab/usage') return response(unconfiguredColabUsage);
             if (config.method === 'get' && config.url === '/api/execution-targets/vast%3A123/runtime-inventory') return response(null);
             if (config.method === 'get' && config.url === '/api/execution-targets') return response([target]);
             return unexpected(config);
@@ -215,6 +227,7 @@ describe('Dashboard telemetry source tabs', () => {
         } };
         const post = vi.spyOn(api, 'post').mockRejectedValue({ isAxiosError: true, message: 'Request failed with status code 409', response: { data: { detail: 'Worker has active execution' } } });
         api.defaults.adapter = async config => {
+            if (config.method === 'get' && config.url === '/api/execution-targets/providers/colab/usage') return response(unconfiguredColabUsage);
             if (config.method === 'get' && config.url === '/api/execution-targets/vast%3A123/runtime-inventory') return response(null);
             if (config.method === 'get' && config.url === '/api/execution-targets') return response([target]);
             return unexpected(config);
@@ -278,6 +291,7 @@ describe('Dashboard telemetry source tabs', () => {
         expect(container.querySelectorAll('[data-testid="remote-telemetry"]')).toHaveLength(1);
 
         api.defaults.adapter = async config => {
+            if (config.method === 'get' && config.url === '/api/execution-targets/providers/colab/usage') return response(unconfiguredColabUsage);
             if (config.method === 'get' && config.url === '/api/execution-targets/vast%3A123/runtime-inventory') return response(null);
             if (config.method === 'get' && config.url === '/api/execution-targets') return outcome === 'empty' ? response([]) : Promise.reject(new Error('offline'));
             return unexpected(config);

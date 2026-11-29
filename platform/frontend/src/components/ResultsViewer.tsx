@@ -11,6 +11,8 @@ import { hashKey, useMutation, useQuery, useQueryClient } from '@tanstack/react-
 import { Link, useParams, useNavigate, useLocation } from 'react-router-dom';
 
 import { CheckpointReview } from './CheckpointReview';
+import { RemoteResultsPrompt } from './RemoteResultsPrompt';
+import { RemoteDiagnosticsPrompt } from './RemoteDiagnosticsPrompt';
 import { buildFileDownloadUrl, buildFileStreamUrl, fetchJobs, fetchJobById, fetchDesignById, fetchDesigns, exportNativeResults, fetchDesignAnalysis, triggerDesignAnalysis, fetchBackboneSummary, launchAntibodyIteration, launchManualMutagenesis, saveReviewFilterSet, deleteReviewFilterSet, continueProteinLocalReview, analyzeLoopCandidates, fetchChainPairIptm } from '../lib/api';
 import { ExecutionTargetPicker } from './ExecutionTargetPicker';
 import { isNgsJob, ngsResultHref } from '../lib/ngsResultRouting';
@@ -5458,6 +5460,13 @@ function ResultsViewerContent() {
                         )}
                     </div>
                 </div>
+
+                {activeJob && (
+                    <>
+                        <RemoteResultsPrompt job={activeJob} />
+                        <RemoteDiagnosticsPrompt job={activeJob} />
+                    </>
+                )}
 
                 {!activeJob && routedJobError && (
                     <DataViewerQueryError

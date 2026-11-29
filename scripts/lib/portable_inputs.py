@@ -363,8 +363,7 @@ def prepared_generation_source_fields(model_id, mode, params):
     if (model_id == 'ppiflow' and mode in {'protein_binder', 'antibody_binder', 'nanobody_binder'}
             and params.get('ppiflow_generation_request')):
         return {'target_pdb', 'framework_pdb', 'input_csv'}
-    if (model_id == 'boltzgen' and mode in {'protein_binder', 'peptide_binder', 'nanobody_binder'}
-            and params.get('boltzgen_yaml_config')):
+    if model_id in {'boltzgen', 'boltzgen_child'} and params.get('boltzgen_yaml_config'):
         return {'target_pdb', 'input_pdb', 'ligand_pdb', 'dna_structure', 'scaffold_path',
                 'boltzgen_target_pdb_path', 'boltzgen_input_pdb', 'boltzgen_ligand_pdb',
                 'boltzgen_dna_structure', 'boltzgen_scaffold_path', 'boltzgen_nanobody_scaffold_specs'}
@@ -601,6 +600,8 @@ def discover_native_input_references(model_id, mode, params, generated_inputs, *
             # provenance, not another native document/path discovery surface.
             visit(params['complexa_request_dir'], None, ('complexa_request_dir',), 'native-snapshot')
         keys.add('complexa_request_dir')
+    if model_id in {'family_msa_protein', 'family_msa_nucleic'} and params.get('family_msa_request_dir'):
+        visit(params['family_msa_request_dir'], None, ('family_msa_request_dir',), 'native-snapshot')
     if model_id == 'bindcraft2':
         keys.add('bc2_compilation')
     if model_id == 'ppiflow' and mode in {'protein_binder', 'antibody_binder', 'nanobody_binder'}:

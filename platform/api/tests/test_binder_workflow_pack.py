@@ -30,9 +30,12 @@ def binder_assets(assets, monkeypatch):
         return (root / name, None) if name == 'pytorch_frustratometer.sif' else original(name, root, params)
     monkeypatch.setattr(cache, 'image_reference', image_reference)
     monkeypatch.setattr(images, 'image_reference', image_reference)
+    data_root = containers.parent / 'data'
+    monkeypatch.setattr(paths, 'get_data_root', lambda *args, **kwargs: data_root)
     for ref in workflow_pack_dependencies('antibody_denovo'):
-        path = (containers if ref.kind == 'image' else weights) / ref.relative_path
-        if ref.relative_path in {'rfantibody', 'boltz', 'esmfold2'}:
+        root = containers if ref.kind == 'image' else (data_root if ref.kind == 'runtime_data' else weights)
+        path = root / ref.relative_path
+        if ref.relative_path in {'antifold', 'boltz', 'esmfold2'}:
             path /= 'fixture.bin'
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(('inert: ' + ref.relative_path).encode())
@@ -45,13 +48,13 @@ def test_binder_union_matches_native_generator_and_consumer_members():
         ('image', 'bindcraft2.sif'), ('weights', 'alphafold/params')}
     assert len(refs) == len(workflow_pack_dependencies('antibody_denovo'))
     assert {p for k, p in refs if k == 'image'} == {
-        'bindcraft2.sif', 'boltzgen.sif', 'ppiflow.sif',
+        'bindcraft2.sif', 'boltzgen.sif', 'ppiflow.sif', 'antibody_tools.sif',
         'proteinmpnn.sif', 'fampnn.sif', 'caliby.sif', 'pyrosetta_tools.sif',
         'boltz2.sif', 'protenix.sif', 'esmfold2.sif', 'foundry.sif', 'pytorch_frustratometer.sif',
         'md-preparation-v1.sif', 'gromacs-md-2025.3.sif', 'md-analysis-1.0.0.sif',
     }
     groups = workflow_pack_weight_groups('antibody_denovo')
-    assert set(groups) == {'bindcraft2', 'boltzgen', 'caliby_binder',
+    assert set(groups) == {'bindcraft2', 'antifold', 'boltzgen', 'caliby_binder',
                            'boltz2', 'esmfold2', 'ppiflow_protein_binder',
                            'ppiflow_antibody_binder', 'ppiflow_nanobody_binder',
                            'protenix'}

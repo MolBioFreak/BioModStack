@@ -1,5 +1,6 @@
 """Fixed-path settings relay, retaining the full native projection."""
-from fastapi import APIRouter, Depends, Query
+from uuid import uuid4
+from fastapi import APIRouter, Depends, HTTPException, Header, Query, Request
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, field_validator, model_validator
 from typing import Annotated, Literal
 from services.bioxp.calibration_models import CalibrationSettingsRequest
@@ -128,6 +129,45 @@ async def set_loaded_tip_type(request: LoadedTipTypeRequest, runtime: BioXpRunti
         return await runtime.connection.request_active(
             "set_loaded_tip_type", expected_generation=request.expected_connection_generation, require_fresh=False,
             json_data=request.model_dump(mode="json", exclude={"expected_connection_generation"}))
+    except (ConnectionStateError, RobotResponseError, RobotTransportError) as exc:
+        raise _translate_robot_error(exc) from exc
+
+
+class ConfirmTipRemovalRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    expected_connection_generation: Annotated[int, Field(strict=True, ge=0)]
+    channels: list[Annotated[int, Field(strict=True, ge=0, le=3)]] = Field(min_length=1, max_length=4)
+
+    @field_validator("channels")
+    @classmethod
+    def unique_channels(cls, value: list[int]) -> list[int]:
+        if len(set(value)) != len(value):
+            raise ValueError("channels must not contain duplicates")
+        return value
+
+
+@router.post("/confirm-tip-removal")
+async def confirm_tip_removal(
+    request: ConfirmTipRemovalRequest,
+    http_request: Request,
+    idempotency_key: str | None = Header(
+        default=None,
+        alias="Idempotency-Key",
+        pattern=r"^[A-Za-z0-9][A-Za-z0-9._:/-]{7,199}$",
+    ),
+    runtime: BioXpRuntime = Depends(get_bioxp_runtime),
+):
+    """Record intentional manual tip removal using a fresh robot tip query. No motion."""
+    if len(http_request.headers.getlist("idempotency-key")) > 1:
+        raise HTTPException(status_code=422, detail="Duplicate Idempotency-Key headers are not allowed")
+    resolved_key = idempotency_key or f"confirm-tip-removal:{uuid4().hex}"
+    try:
+        return await runtime.connection.request_active(
+            "confirm_tip_removal",
+            expected_generation=request.expected_connection_generation,
+            require_fresh=False,
+            json_data={"channels": request.channels, "idempotency_key": resolved_key},
+        )
     except (ConnectionStateError, RobotResponseError, RobotTransportError) as exc:
         raise _translate_robot_error(exc) from exc
 

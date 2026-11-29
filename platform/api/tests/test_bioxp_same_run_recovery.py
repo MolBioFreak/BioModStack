@@ -198,3 +198,27 @@ def test_preview_selects_only_exact_attempt_pressure(monkeypatch, refs, wanted, 
     assert reply.json()['pressure_traces'] == wanted
     assert bool(reply.json().get('pressure_trace_warning')) == warn
     assert [call[0] for call in runtime.connection.client.calls] == ['protocol_job']
+
+
+@pytest.mark.parametrize('detection_extra,expected_threshold', [
+    ({'pressure_settings': {'plld_threshold_adc': 27}}, 27),
+    ({'pressure_overrides': {'plld_threshold_adc': 13}}, 13),
+    ({'pressure_settings': {'plld_threshold_adc': 27}, 'pressure_overrides': {'plld_threshold_adc': 13}}, 27),
+])
+def test_preview_reads_pressure_settings_with_legacy_pressure_overrides_fallback(
+    monkeypatch, detection_extra, expected_threshold
+):
+    client, runtime = make_client(monkeypatch, mutations=False)
+    job = held_bundle()
+    recipe = job['protocol']['document']['stages'][0]['actions'][0]['params']['recipe']
+    recipe['liquid_detection'].update(mode='on_contact', sensing='pressure', **detection_extra)
+    runtime.connection.client.responses['protocol_job'] = job
+    response = client.post(
+        f'/api/bioxp/methods/runs/{JOB}/recovery-preview',
+        json=recovery(overrides={'plld_threshold_adc': 42}),
+    )
+    assert response.status_code == 200, response.text
+    data = response.json()
+    assert data['previous_settings']['plld_threshold_adc'] == expected_threshold
+    assert data['proposed_settings']['plld_threshold_adc'] == 42
+    assert [call[0] for call in runtime.connection.client.calls] == ['protocol_job']

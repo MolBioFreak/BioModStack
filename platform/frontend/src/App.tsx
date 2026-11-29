@@ -2,6 +2,7 @@ import { lazy, Suspense } from 'react';
 import { Navigate, Routes, Route, useLocation, useParams } from 'react-router-dom';
 import { HotkeysProvider } from '@blueprintjs/core';
 import { Layout } from './components/Layout';
+import { ExecutionPlacementProvider } from './contexts/ExecutionPlacementContext';
 import { GlobalExperimentProvider } from './components/experiments/GlobalExperimentContext';
 import NgsMolBioProjectHub from './components/molbio-ngs/NgsMolBioProjectHub';
 import { useResolvedBmsFeatures } from './runtime/installFeatures';
@@ -78,8 +79,9 @@ function App() {
 
   return (
     <HotkeysProvider>
-      <GlobalExperimentProvider>
-        <Layout>
+      <ExecutionPlacementProvider>
+        <GlobalExperimentProvider>
+          <Layout>
           <Suspense fallback={<RouteLoadingFallback />}>
             <Routes>
             <Route path="/" element={<Dashboard />} />
@@ -169,8 +171,9 @@ function App() {
             />
             </Routes>
           </Suspense>
-        </Layout>
-      </GlobalExperimentProvider>
+          </Layout>
+        </GlobalExperimentProvider>
+      </ExecutionPlacementProvider>
     </HotkeysProvider>
   );
 }

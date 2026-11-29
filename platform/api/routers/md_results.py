@@ -29,6 +29,7 @@ from services.md.results import (
     md_convergence_input_signature,
     open_verified_artifact,
     read_persisted_md_convergence_diagnostics,
+    resolve_md_analysis_dir,
     result_record,
     summary,
 )
@@ -105,7 +106,8 @@ async def get_md_analysis(
 ) -> dict:
     try:
         job = await _job(job_id, session)
-        report = await _joined_thread(analysis_report, result_record(job))
+        record = result_record(job)
+        report = await _joined_thread(analysis_report, record)
         completed_reports = [
             item for item in (report.get("reports") or [])
             if isinstance(item, dict)
@@ -145,6 +147,7 @@ async def get_md_analysis(
                     _compute_replica_convergence_diagnostics,
                     completed_reports,
                     idempotency_prefix=idem_prefix,
+                    analysis_dir=resolve_md_analysis_dir(record),
                 )
                 if conv is not None:
                     if conv.get("status") == "available" and conv.get("stats_run"):

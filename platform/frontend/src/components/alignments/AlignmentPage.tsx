@@ -11,7 +11,9 @@ import AlignmentOperationResult from './AlignmentOperationResult';
 import { useEffect, useMemo, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { jobPollingInterval } from '../../lib/queryPolling';
-import { api } from '../../lib/api';
+import { api, type Job } from '../../lib/api';
+import { RemoteResultsPrompt } from '../RemoteResultsPrompt';
+import { RemoteDiagnosticsPrompt } from '../RemoteDiagnosticsPrompt';
 import type { AlignmentDocument, AlignmentMolecule, AlignmentOutputCheck, AlignmentSimilarity } from '../../lib/alignmentCoordinates';
 import { ProjectWorkflowSetupBanner, useProjectWorkflowSetup } from '../project-manager/ProjectWorkflowSetup';
 import { projectManagerErrorMessage, listGlobalExperiments, listDomainExperiments } from '../../lib/projectManager';
@@ -67,7 +69,7 @@ export default function AlignmentPage() {
     const [selection, setSelection] = useState<{base: string | null; id: string}>({base: null, id: ''});
     const job = useQuery({
         queryKey: ['alignment-result-job', jobId],
-        queryFn: async ({ signal }) => (await api.get<{status: string; model_id?: string; name?: string; params?: {managed_operation?: {project_id: string; request: {operation: string}}}}>(`/api/jobs/${encodeURIComponent(jobId!)}`, { signal })).data,
+        queryFn: async ({ signal }) => (await api.get<Job & {params?: {managed_operation?: {project_id: string; request: {operation: string}}}}>(`/api/jobs/${encodeURIComponent(jobId!)}`, { signal })).data,
         enabled: Boolean(jobId && !(projectId && receiptId)), retry: false,
         refetchInterval: q => !q.state.data || ['queued', 'running'].includes(q.state.data.status) ? jobPollingInterval(3000, q) : false,
         refetchIntervalInBackground: false,
@@ -130,6 +132,10 @@ export default function AlignmentPage() {
         {saveSource && <ProjectAttachmentDialog open={saveOpen} source={saveSource} initialProjectId={projectId || undefined} onClose={() => setSaveOpen(false)} onAttached={(savedReceipt, _revision, destination) => {
             if (savedReceipt && destination) { setSaveOpen(false); navigate(`/alignments/results/${encodeURIComponent(savedReceipt)}?project_id=${encodeURIComponent(destination.projectId)}`); }
         }}/>}
+        {jobId && job.data && <>
+            <RemoteResultsPrompt job={{ ...job.data, id: job.data.id || jobId }} />
+            <RemoteDiagnosticsPrompt job={{ ...job.data, id: job.data.id || jobId }} />
+        </>}
         {base && !manifest.data && !error && <p role="status">Waiting for alignment result{job.data?.status ? ` (Job ${job.data.status})` : ''}…</p>}
         {base && manifest.data && !alignments.length && <p role="status">This result has no alignment file. <button onClick={() => void manifest.refetch()}>Retry</button></p>}
         {error && <div role="alert">Alignment result unavailable: {errorText(error)} <button onClick={() => { if (job.error) void job.refetch(); if (manifest.error) void manifest.refetch(); if (documentQuery.error) void documentQuery.refetch(); }}>Retry</button></div>}

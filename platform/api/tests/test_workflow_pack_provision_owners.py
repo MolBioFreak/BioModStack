@@ -38,10 +38,15 @@ def pack(request, assets, monkeypatch):
     containers, weights = assets
     monkeypatch.setenv('BMS_CONTAINER_DIR', str(containers))
     monkeypatch.setenv('BMS_WEIGHTS', str(weights))
+    data_root = containers.parent / 'data'
+    monkeypatch.setenv('BMS_DATA', str(data_root))
+    import paths
+    monkeypatch.setattr(paths, 'get_data_root', lambda *args, **kwargs: data_root)
     refs = model_registry.workflow_pack_dependencies(selection.workflow_id)
     for ref in refs:
-        path = (containers if ref.kind == 'image' else weights) / ref.relative_path
-        if ref.relative_path in {'boltz', 'esmfold2', 'rfantibody', 'protenix/mmcif', 'alphafold/params'}:
+        root = containers if ref.kind == 'image' else (data_root if ref.kind == 'runtime_data' else weights)
+        path = root / ref.relative_path
+        if ref.relative_path in {'boltz', 'esmfold2', 'antifold', 'protenix/mmcif', 'alphafold/params'}:
             path /= 'fixture.bin'
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(('inert ' + ref.relative_path).encode())
@@ -90,14 +95,18 @@ def test_full_pack_records_keep_leaf_owners_and_pinned_bytes(pack, monkeypatch):
         return original(path, prefix, publication, **kwargs)
     monkeypatch.setattr(cache, '_declared_runtime_records', records)
     entries = cache.independent_plan(selection, publication={})
-    assert set(observed) == {('containers/' if ref.kind == 'image' else 'weights/') + ref.relative_path for ref in refs}
+    assert set(observed) == {
+        ('containers/' if ref.kind == 'image' else 'data/' if ref.kind == 'runtime_data' else 'weights/') + ref.relative_path
+        for ref in refs
+    }
     assert observed['weights/boltz'] == 'boltz2'
     assert observed['weights/esmfold2'] == 'esmfold2'
     assert all(owner == 'protenix' for name, owner in observed.items() if name.startswith('weights/protenix/'))
     if selection.workflow_id == 'antibody_denovo':
         assert observed['weights/alphafold/params'] == 'bindcraft2'
+        assert observed['weights/antifold'] == 'antifold'
         assert observed['weights/caliby/model_params/caliby/soluble_caliby_v1.ckpt'] == 'caliby_binder'
-        assert observed['weights/ppiflow/binder.ckpt'] == 'ppiflow_protein_binder'
+        assert observed['weights/ppiflow/binder.ckpt'] == 'ppiflow'
     pinned = next(row for row in entries if row.remote_destination == 'weights/boltz/native.ckpt')
     assert pinned.source == obj and pinned.sha256 == obj.parent.name
     assert pinned.link_target is None
@@ -141,8 +150,10 @@ async def test_mounted_whole_pack_preview_with_pinned_acquisition(store, pack, m
         assert body['scientific_ready'] is False and body['effective_params'] is None
         names = {row['name'] for row in body['artifacts']}
         assert not any('/mmcif/' in name or '/search_database/' in name for name in names)
-        assert all(any(name == ('containers/' if ref.kind == 'image' else 'weights/') + ref.relative_path or
-            name.startswith('weights/' + ref.relative_path + '/') for name in names) for ref in refs)
+        assert all(any(
+            name == ('containers/' if ref.kind == 'image' else 'data/' if ref.kind == 'runtime_data' else 'weights/') + ref.relative_path
+            or name.startswith('weights/' + ref.relative_path + '/')
+            for name in names) for ref in refs)
         assert next(row for row in body['artifacts'] if row['name'] == 'weights/boltz/native.ckpt')['sha256'] == obj.parent.name
         assert await jobs() == before
         assert not controller.tasks

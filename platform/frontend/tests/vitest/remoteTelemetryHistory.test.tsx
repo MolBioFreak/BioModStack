@@ -12,6 +12,9 @@ beforeEach(() => {
     api.defaults.adapter = async config => {
         let data: unknown;
         if (config.method === 'get' && config.url === '/api/execution-targets/provision/catalog') data = [];
+        else if (config.method === 'get' && config.url === '/api/execution-targets/providers/colab/usage') {
+            data = { available: false, credential_configured: false, auth_mode: 'adc', current_balance: null, consumption_rate_hourly: null, assignments_count: 0, message: 'Colab credentials not configured' };
+        }
         else if (config.method === 'get' && config.url === '/api/execution-targets/vast%3A8/runtime-inventory') data = null;
         else { unexpectedRequests.push(`${config.method} ${config.url}`); throw new Error('Unexpected request'); }
         return { data, status: 200, statusText: 'OK', headers: {}, config };

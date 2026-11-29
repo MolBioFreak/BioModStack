@@ -99,9 +99,9 @@ async def _async_result(ready: bool, status: str):
 
 async def _async_migration_result(ready: bool, status: str):
     return ready, status, {
-        "expected_version": 53, "expected_name": "drop_frustrampnn_tables",
-        "applied_version": 53 if ready else 52,
-        "applied_name": "drop_frustrampnn_tables" if ready else "inline_design_json_artifacts",
+        "expected_version": 54, "expected_name": "drop_frustrampnn_tables",
+        "applied_version": 54 if ready else 53,
+        "applied_name": "drop_frustrampnn_tables" if ready else "enable_colab_execution_targets",
     }
 
 
@@ -155,7 +155,7 @@ async def test_runtime_readiness_degrades_when_core_migrations_are_behind(monkey
     assert result["ready"] is False
     assert result["checks"]["core_database"]["ready"] is True
     assert result["checks"]["core_schema_migrations"]["status"] == "behind"
-    assert result["checks"]["core_schema_migrations"]["expected_version"] == 53
+    assert result["checks"]["core_schema_migrations"]["expected_version"] == 54
 
 
 @pytest.mark.asyncio

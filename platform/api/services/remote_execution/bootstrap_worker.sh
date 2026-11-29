@@ -3,17 +3,20 @@
 set -euo pipefail
 fail() { printf 'BMS_SETUP_ERROR:%s\n' "$1"; exit 20; }
 priv=()
-if [ "$(id -u)" != 0 ]; then
-    command -v sudo >/dev/null && sudo -n true || fail 'Root or noninteractive sudo is required'
+has_priv=0
+if [ "$(id -u)" = 0 ]; then
+    has_priv=1
+elif command -v sudo >/dev/null && sudo -n true 2>/dev/null; then
     priv=(sudo -n)
+    has_priv=1
 fi
+require_priv() { [ "$has_priv" = 1 ] || fail 'Root or noninteractive sudo is required'; }
 # Namespace availability is not a setup prerequisite. The managed actor
 # qualifies execution with the real selected backend before activation.
 nvidia-smi >/dev/null || fail 'NVIDIA driver unavailable; automatic setup does not change drivers'
 [ "$(uname -m)" = x86_64 ] || fail 'Automatic setup supports x86_64 only'
 . /etc/os-release
 case "$ID" in ubuntu|debian) ;; *) fail 'Automatic setup supports Ubuntu or Debian only';; esac
-command -v apt-get >/dev/null || fail 'apt-get is required'
 # The managed/cache helpers and provisioning envelope run under system python3,
 # before the support runtime exists. 3.11 is the qualified stdlib helper floor;
 # command presence (or the boot path's 3.9 dict union alone) is not qualification.
@@ -25,7 +28,7 @@ packages=()
 for pair in 'rsync:rsync' 'tar:tar' 'sha256sum:coreutils' 'curl:curl' 'unsquashfs:squashfs-tools'; do
     command -v "${pair%%:*}" >/dev/null || packages+=("${pair#*:}")
 done
-if ! java -version 2>&1 | grep -Eq 'version "(17|18|19|2[0-5])\.'; then
+if ! java -version 2>&1 | grep -Eq 'version "(17|18|19|2[0-9])(\.|")'; then
     command -v java >/dev/null && java -version >/dev/null 2>&1 && fail 'Existing Java is unsupported; Java 17-25 required'
     packages+=(openjdk-17-jre-headless)
 fi
@@ -34,13 +37,21 @@ if ! apptainer --version >/dev/null 2>&1; then
     need_apptainer=1
     packages+=(ca-certificates)
 fi
+if [ "${#packages[@]}" -gt 0 ] || [ "$need_apptainer" = 1 ]; then
+    require_priv
+    command -v apt-get >/dev/null || fail 'apt-get is required'
+fi
 [ "${1:-}" != check ] || exit 0
 case "${2:-}" in /*) ;; *) fail 'Explicit absolute worker root is required';; esac
 # Only create the explicitly requested worker root; never take over an existing tree.
 if [ -n "${2:-}" ]; then
     if [ ! -e "$2" ]; then
-        "${priv[@]}" mkdir -p -- "$2" || fail 'Worker root creation failed'
-        "${priv[@]}" chown "$(id -u):$(id -g)" -- "$2" || fail 'Worker root ownership setup failed'
+        if [ "$has_priv" = 1 ]; then
+            "${priv[@]}" mkdir -p -- "$2" || fail 'Worker root creation failed'
+            "${priv[@]}" chown "$(id -u):$(id -g)" -- "$2" || fail 'Worker root ownership setup failed'
+        else
+            mkdir -p -- "$2" 2>/dev/null || fail 'Root or noninteractive sudo is required'
+        fi
     fi
     [ -d "$2" ] && [ -w "$2" ] && [ ! -L "$2" ] || fail 'Worker root is not a writable directory'
 fi
@@ -129,8 +140,20 @@ if not installed():
         (stage / 'bin').mkdir(parents=True)
         for name, url, digest, size in assets:
             path = tmp / name
-            with urllib.request.urlopen(url, timeout=180) as response, path.open('wb') as out:
-                shutil.copyfileobj(response, out)
+            last_err = None
+            for attempt in range(3):
+                try:
+                    with urllib.request.urlopen(url, timeout=180) as response, path.open('wb') as out:
+                        shutil.copyfileobj(response, out)
+                    last_err = None
+                    break
+                except OSError as exc:
+                    last_err = exc
+                    if attempt < 2:
+                        import time as _time
+                        _time.sleep(2 ** attempt)
+            if last_err is not None:
+                raise last_err
             with path.open('rb') as stream:
                 if path.stat().st_size != size or hashlib.file_digest(stream, 'sha256').hexdigest() != digest:
                     raise ValueError('upstream checksum mismatch')

@@ -159,4 +159,5 @@ params:
     required: false
 
 enabled: true
+public_launch: false
 experimental: true

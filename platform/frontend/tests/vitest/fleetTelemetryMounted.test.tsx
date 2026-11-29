@@ -26,6 +26,9 @@ it.each(['ready', 'unavailable'])('requires fleet selection and isolates telemet
         else if (config.method === 'get' && config.url === '/api/execution-targets/providers/huggingface') {
             data = { configured: false, available: false, bucket: null, mode: 'ssh', credential_configured: false, allow_publish: false, message: 'fixture' };
         }
+        else if (config.method === 'get' && config.url === '/api/execution-targets/providers/colab/usage') {
+            data = { available: false, credential_configured: false, auth_mode: 'adc', current_balance: null, consumption_rate_hourly: null, assignments_count: 0, message: 'Colab credentials not configured' };
+        }
         else if (config.method === 'get' && /\/vast%3A[12]\/runtime-inventory\/summary$/.test(config.url ?? '')) {
             inventory.push(config.url!); data = null;
         } else if (config.method === 'get' && config.url === '/api/execution-targets/active/telemetry') {

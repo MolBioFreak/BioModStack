@@ -692,9 +692,11 @@ class Cache:
         stage = self.archive_root(item) / ('stage-' + uuid.uuid4().hex)
         with directory(stage, create=True):
             pass
-        # Member data can never exceed the declared size of the archive itself, so
-        # any subset of the tree is acceptable and a larger stream is not.
-        budget = item['size_bytes']
+        # Uncompressed payloads of compressed weight tarballs can exceed the
+        # compressed archive byte count; bound against the declared layout sum
+        # plus the bounded unmatched-member allowance.
+        expected_total = sum(int(row['size_bytes']) for row in expected.values())
+        budget = max(int(item['size_bytes']), expected_total + MAX_UNMATCHED_ARCHIVE_BYTES)
         extracted, unmatched_members, unmatched_bytes = 0, 0, 0
         matched = set()
         try:
@@ -762,9 +764,11 @@ class Cache:
 
     def _publish_archive_object(self, row, staged, stage):
         """Move hashed staging bytes to the digest that names them, atomically."""
-        with self.objects(row) as parent:
+        with self.locked(row), self.objects(row) as parent:
             if self.object_present(row):
-                # Identical content already published by an earlier pass.
+                if self.state(parent, row) != 'cache_hit':
+                    raise ValueError('corrupt_cached_object')
+                # Identical verified content already published by an earlier pass.
                 self._discard(stage, staged)
                 return False
             with directory(stage) as staging:
@@ -916,6 +920,8 @@ class Cache:
                 view = memoryview(data)
                 while view:
                     count = os.write(fd, view)
+                    if count <= 0:
+                        raise ValueError('copy_write_failed')
                     view = view[count:]
                 self.emit(item, 'transferring', transferred_bytes=done)
             if done != item['size_bytes'] or digest.hexdigest() != item['sha256']:
@@ -1151,12 +1157,18 @@ class Cache:
         path = self.incoming_batch(operation_id, batch_id)
         with directory(path) as parent:
             for name in os.listdir(parent):
-                # Only task-owned digest files, never recursively delete trees.
-                if not re.fullmatch('[0-9a-f]{64}', name):
+                # Only task-owned digest files (or interrupted rsync temp files), never recursively delete trees.
+                if not (re.fullmatch(r'[0-9a-f]{64}', name)
+                        or re.fullmatch(r'\.[0-9a-f]{64}\.[A-Za-z0-9]{6}', name)):
                     raise ValueError('unexpected_incoming_file')
                 os.unlink(name, dir_fd=parent)
         with directory(path.parent) as parent:
             os.rmdir(path.name, dir_fd=parent)
+        try:
+            with directory(path.parent.parent) as incoming_root:
+                os.rmdir(path.parent.name, dir_fd=incoming_root)
+        except OSError:
+            pass
         return {'state': 'ready'}
 
     def extract_source(self, value, destination, *, immutable=False):
@@ -1171,11 +1183,34 @@ class Cache:
         if not destination.is_absolute() or '..' in destination.parts or destination.is_relative_to(self.root):
             raise ValueError('unsafe_source_destination')
         marker = Path(self.root) / 'archives' / ('source-' + item['sha256'] + '.json')
+        max_source_bytes = 2 * 1024 * 1024 * 1024
         with self.locked(item), self.objects(item) as parent:
+            rows = None
             try:
-                rows = json.loads(read_document(marker))['members']
-            except FileNotFoundError:
+                loaded = json.loads(read_document(marker))
+                if isinstance(loaded, dict) and isinstance(loaded.get('members'), list):
+                    valid = True
+                    for entry in loaded['members']:
+                        if not isinstance(entry, dict) or not isinstance(entry.get('name'), str):
+                            valid = False
+                            break
+                        entry_path = PurePosixPath(entry['name'])
+                        if entry_path.is_absolute() or '..' in entry_path.parts or not entry_path.parts:
+                            valid = False
+                            break
+                        if not entry.get('directory'):
+                            if (not isinstance(entry.get('sha256'), str)
+                                    or not isinstance(entry.get('size_bytes'), int)
+                                    or not isinstance(entry.get('mode'), int)):
+                                valid = False
+                                break
+                    if valid:
+                        rows = loaded['members']
+            except (FileNotFoundError, ValueError, json.JSONDecodeError, KeyError, TypeError):
+                rows = None
+            if rows is None:
                 rows = []
+                extracted_total = 0
                 member_prefix = '.source-member-' + item['sha256'] + '-'
                 # The archive lock owns only this archive's interrupted stages.
                 with directory(marker.parent) as staging:
@@ -1195,6 +1230,9 @@ class Cache:
                             if member.isdir():
                                 rows.append(dict(name=member.name, directory=True))
                                 continue
+                            extracted_total += int(member.size)
+                            if member.size < 0 or extracted_total > max_source_bytes:
+                                raise ValueError('source_archive_exceeds_budget')
                             # The archive is already verified. Stream its member
                             # once into an unpublished inode, then adopt that exact
                             # hashed body under the usual content lock. Reopening a
@@ -1243,7 +1281,12 @@ class Cache:
                         try: os.unlink(name, dir_fd=out)
                         except FileNotFoundError: pass
         for row in rows:
-            target = destination / row['name']
+            rel = PurePosixPath(row['name'])
+            if rel.is_absolute() or '..' in rel.parts:
+                raise ValueError('unsafe_source_destination')
+            target = destination / rel
+            if not target.is_relative_to(destination):
+                raise ValueError('unsafe_source_destination')
             if row.get('directory'):
                 with directory(target, create=True):
                     pass
@@ -1432,10 +1475,13 @@ if __name__ == '__main__':
     except Exception as exc:
         # Paths, request contents and transport URLs never enter diagnostic output.
         # Declared-budget failures report their closed-set code, never a bare type.
-        if __package__:
-            from .bms_hf_transfer import TransferError
-        else:
-            from bms_hf_transfer import TransferError
+        try:
+            if __package__:
+                from .bms_hf_transfer import TransferError
+            else:
+                from bms_hf_transfer import TransferError
+        except ModuleNotFoundError:
+            TransferError = ()
         error = (exc.code if isinstance(exc, (RequestBudgetError, TransferError))
                  else type(exc).__name__)
         print(json.dumps({'state': 'failed', 'error': error}), file=sys.stderr)

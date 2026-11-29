@@ -1,10 +1,13 @@
 import { useEffect, useMemo, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { CatalogProvisionPanel, WorkflowProvisionPanel } from './dashboard/IndependentProvisionPanel';
+import { useExecutionPlacement } from '../contexts/ExecutionPlacementContext';
 
 import {
     EXECUTION_TARGET_STORAGE_KEY,
     fetchExecutionTargets,
+    formatProviderLabel,
+    inferExecutionTargetProvider,
     prepareJobSubmission, prepareExecutionPlacement, type WorkflowProvisionRequest, type CatalogProvisionSelection, type WorkflowPackSelection,
 } from '../lib/api';
 
@@ -19,6 +22,7 @@ interface ExecutionTargetPickerProps {
 }
 
 export function ExecutionTargetPicker({ value, onChange, disabled = false, compact = false, workflowRequest, preloadSelection, submissionOptions }: ExecutionTargetPickerProps = {}) {
+    const placementContext = useExecutionPlacement();
     const [, policyChanged] = useState(0);
     useEffect(() => {
         const changed = () => policyChanged(version => version + 1);
@@ -27,22 +31,26 @@ export function ExecutionTargetPicker({ value, onChange, disabled = false, compa
     }, []);
     const controlled = value !== undefined;
     const [storedTargetId, setSelectedTargetId] = useState(() => (
-        controlled || typeof window === 'undefined'
+        controlled || placementContext !== null || typeof window === 'undefined'
             ? ''
             : window.sessionStorage.getItem(EXECUTION_TARGET_STORAGE_KEY) || ''
     ));
     useEffect(() => {
-        if (controlled) return;
+        if (controlled || placementContext !== null) return;
         const changed = () => setSelectedTargetId(window.sessionStorage.getItem(EXECUTION_TARGET_STORAGE_KEY) || '');
         window.addEventListener('bms:execution-target-change', changed);
         return () => window.removeEventListener('bms:execution-target-change', changed);
-    }, [controlled]);
-    const selectedTargetId = controlled ? value ?? '' : storedTargetId;
-    const targetsQuery = useQuery({
+    }, [controlled, placementContext]);
+    const selectedTargetId = controlled
+        ? value ?? ''
+        : (placementContext ? placementContext.executionTargetId : storedTargetId);
+    const localTargetsQuery = useQuery({
         queryKey: ['execution-targets'],
         queryFn: fetchExecutionTargets,
         refetchInterval: 15_000,
+        enabled: placementContext === null,
     });
+    const targetsQuery = placementContext ? placementContext.targetsQuery : localTargetsQuery;
 
     const targets = targetsQuery.isError ? [] : (targetsQuery.data?.data ?? []);
     const activeTargets = useMemo(() => targets.filter(target => target.active), [targets]);
@@ -53,6 +61,7 @@ export function ExecutionTargetPicker({ value, onChange, disabled = false, compa
 
     const selectTarget = (targetId: string) => {
         if (controlled) { onChange?.(targetId || null); return; }
+        if (placementContext) { placementContext.setExecutionTargetId(targetId); return; }
         setSelectedTargetId(targetId);
         if (targetId) {
             window.sessionStorage.setItem(EXECUTION_TARGET_STORAGE_KEY, targetId);
@@ -98,7 +107,7 @@ export function ExecutionTargetPicker({ value, onChange, disabled = false, compa
                                 ? 'border-[var(--accent-primary)]/60 bg-[var(--accent-primary)]/16 text-[var(--text-primary)]'
                                 : 'border-[var(--border-primary)] bg-[var(--bg-primary)] text-[var(--text-secondary)] hover:border-[var(--border-secondary)]'}`}
                         >
-                            Vast · {target.name ?? target.provider_instance_id}
+                            {formatProviderLabel(inferExecutionTargetProvider(target))} · {target.name ?? target.provider_instance_id}
                             {target.state !== 'ready' && (
                                 <span className="text-[11px] font-normal text-[var(--text-muted)]">
                                     (not ready)
@@ -187,7 +196,7 @@ export function ExecutionTargetPicker({ value, onChange, disabled = false, compa
                             ? 'border-[var(--accent-primary)] bg-[color-mix(in_srgb,var(--accent-primary)_12%,var(--bg-secondary))] text-[var(--text-primary)]'
                             : 'border-[var(--border-primary)] bg-[var(--bg-primary)] text-[var(--text-secondary)]'}`}
                     >
-                        Vast · {target.name ?? target.provider_instance_id}
+                        {formatProviderLabel(inferExecutionTargetProvider(target))} · {target.name ?? target.provider_instance_id}
                         {target.state !== 'ready' && <span className="block text-xs">Runtime not ready: {target.last_error || target.setup?.message || 'Setup required'}</span>}
                     </button>
                 ))}
@@ -195,9 +204,13 @@ export function ExecutionTargetPicker({ value, onChange, disabled = false, compa
 
             {selectedTargetId && (() => {
                 const selected = readyTargets.find((target) => target.id === selectedTargetId);
-                return selected ? (
-                    <p className="mt-3 text-xs text-[var(--text-secondary)]">{String(selected.capabilities.gpu_count ?? '?')} × {String(selected.capabilities.gpu_name ?? 'GPU')}</p>
-                ) : (
+                if (selected) {
+                    return <p className="mt-3 text-xs text-[var(--text-secondary)]">{String(selected.capabilities.gpu_count ?? '?')} × {String(selected.capabilities.gpu_name ?? 'GPU')}</p>;
+                }
+                if (targetsQuery.isLoading) {
+                    return <p role="status" className="mt-3 text-xs text-[var(--text-secondary)]">Checking execution target {selectedTargetId}…</p>;
+                }
+                return (
                     <p role="alert" className="mt-3 text-xs text-[var(--text-error)]">Selected worker {selectedTargetId} is unavailable. Choose Local or a ready worker, or wait for inventory recovery.</p>
                 );
             })()}

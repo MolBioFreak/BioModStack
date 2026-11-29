@@ -98,3 +98,49 @@ def test_inherited_unmappable_field_is_advisory_not_emitted():
     assert 'retract_distance_mm' not in str({k: v for k, v in r.items() if k != 'liquid_settings'})
     assert res['fields']['retract_distance_mm']['emitted'] == {'status': 'not_emitted'}
     assert any(i['code'] == 'liquid_field_not_mapped' for i in res['issues'])
+
+
+@pytest.mark.parametrize('source', ['requested', 'liquid_class', 'water'])
+def test_dispense_delay_ms_compiles_through_real_schema_and_native_document(source):
+    from test_bioxp_method_finish import recipe, compile_nodes, node, actions
+    from bioxp_method_planning import liquid_field_matrix, liquid_selection_schema
+    assert 'dispense_delay_ms' in liquid_selection_schema()['properties']['requested']['properties']
+    row = next(r for r in liquid_field_matrix() if r['field'] == 'dispense_delay_ms')
+    assert row['status'] == 'mapped' and row['native_paths'] == ['/recipe/dispense_delay_ms']
+    raw = recipe()
+    selection = {'context': deepcopy(CONTEXT), 'requested': {}}
+    if source == 'requested':
+        selection['requested']['dispense_delay_ms'] = '250'
+    else:
+        selection[source] = entry(source, {'dispense_delay_ms': 250},
+                                  'manufacturer' if source == 'water' else 'authored')
+    inputs = {'recipe': raw, 'liquid': selection}
+    original = deepcopy(inputs)
+    result = compile_nodes(node('liquid_recipe', inputs))
+    native = actions(result)[0]['params']['recipe']
+    assert native['dispense_delay_ms'] == 250
+    field = result['resolved']['liquids'][0]['fields']['dispense_delay_ms']
+    assert field['emitted']['status'] == 'emitted' and field['emitted']['value'] == 250
+    assert field['emitted']['native_path'] == '/recipe/dispense_delay_ms'
+    assert field['applied'] == {'status': 'unknown'}
+    assert inputs == original
+
+
+def test_dispense_delay_ms_never_overwrites_authored_recipe_delay():
+    cls = entry('cls', {'dispense_delay_ms': 250})
+    water = entry('water', {'dispense_delay_ms': 300}, 'manufacturer')
+    # Authored recipe delay (including explicit 0 or null) wins over class and Water.
+    for authored in (100, 0, None):
+        res, r = run({'dispense_delay_ms': authored}, cls=cls, water=water)
+        assert r['dispense_delay_ms'] == authored
+        assert not res['water_substitutions']
+        assert res['fields']['dispense_delay_ms']['requested'] == {'present': True, 'value': authored}
+    # Conflicting explicit requested value refuses to overwrite authored recipe delay.
+    with pytest.raises(ValueError, match='conflicts with explicitly authored recipe dispense_delay_ms'):
+        run({'dispense_delay_ms': 100}, requested={'dispense_delay_ms': 250})
+    with pytest.raises(ValueError, match='conflicts with explicitly authored recipe dispense_delay_ms'):
+        run({'dispense_delay_ms': 0}, requested={'dispense_delay_ms': 250})
+    # Agreeing numeric spelling is accepted.
+    res, r = run({'dispense_delay_ms': 100}, requested={'dispense_delay_ms': '100.0'})
+    assert r['dispense_delay_ms'] == '100.0'
+    assert res['fields']['dispense_delay_ms']['emitted']['native_path'] == '/recipe/dispense_delay_ms'
