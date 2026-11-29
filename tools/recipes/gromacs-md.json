@@ -6,18 +6,19 @@
   "modules": ["molecular_dynamics"],
   "upstream": {
     "homepage": "https://www.gromacs.org",
-    "also": ["https://catalog.ngc.nvidia.com/orgs/hpc/containers/gromacs"]
+    "also": ["https://catalog.ngc.nvidia.com/orgs/nvidia/containers/gromacs"]
   },
   "license": {"id": "LGPL-2.1-or-later", "url": "https://manual.gromacs.org/current/index.html#license"},
-  "notes": "Stock NVIDIA-published GROMACS 2025.3 image, pinned by digest, with nothing added. No weights. The preparation and analysis images for the MD workflow are separate tools.",
+  "notes": "NVIDIA-published GROMACS 2026.2 CUDA image pinned by digest with avx2_256 PATH pin and native AMBER19SB/AMBER14SB + OPC/OPC3 force-field support. No weights.",
   "images": [
     {
-      "filename": "gromacs-md-2025.3.sif",
-      "def": "containers/gromacs-md/gromacs-md-2025.3.def",
+      "filename": "gromacs-md-2026.2.sif",
+      "def": "containers/gromacs-md/gromacs-md-2026.2.def",
       "approx_size_gb": 1,
-      "sources": ["nvcr.io/nvidia/gromacs@sha256:8ee1822b8a34ace738e000a6c9cf8bc9a8abdbbf49e84506238a427b89ee6daf"],
+      "sources": ["nvcr.io/nvidia/gromacs@sha256:0e52e3ae971453898956379952b9ea606f5400cbdb4d439773ecbae4d8f5ad59"],
       "smoke": [
-        {"name": "gmx-version", "argv": ["gmx", "--version"]}
+        {"name": "gmx-version", "argv": ["gmx", "--version"]},
+        {"name": "amber19sb-present", "argv": ["test", "-d", "/usr/local/gromacs/avx2_256/share/gromacs/top/amber19sb.ff"]}
       ]
     }
   ],

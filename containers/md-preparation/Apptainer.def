@@ -1,18 +1,17 @@
 Bootstrap: docker
-From: ubuntu:24.04
+From: mambaorg/micromamba@sha256:e3797091302382ea841498bc93a7b0a50f7c1448333d5e946d2d1608d0c5f43d
 
 %files
-    md-preparation-v1.tar.gz /opt/md-preparation-v1.tar.gz
+    env-v2-explicit.txt /opt/md-preparation-env-v2-explicit.txt
 
 %post
-    mkdir -p /opt/md-preparation
-    tar -xzf /opt/md-preparation-v1.tar.gz -C /opt/md-preparation
-    /opt/md-preparation/bin/python /opt/md-preparation/bin/conda-unpack
-    rm -f /opt/md-preparation-v1.tar.gz
+    set -eu
+    micromamba create -y -p /opt/md-preparation --file /opt/md-preparation-env-v2-explicit.txt
+    micromamba clean -a -y
 
 %environment
-    export PATH=/opt/md-preparation/bin:$PATH
-    export AMBERHOME=/opt/md-preparation
+    export PATH="/opt/md-preparation/bin:${PATH}"
+    export AMBERHOME="/opt/md-preparation"
     export PYTHONNOUSERSITE=1
 
 %runscript
@@ -20,15 +19,15 @@ From: ubuntu:24.04
 
 %test
     /opt/md-preparation/bin/python - <<'PY'
-import openmm, parmed
-assert openmm.__version__ == '8.3.1'
-assert parmed.__version__ == '4.3.0'
+import Bio, parmed
+assert parmed.__version__ == '4.3.1', parmed.__version__
 PY
     /opt/md-preparation/bin/tleap -h >/dev/null 2>&1 || test $? -eq 1
-    /opt/md-preparation/bin/gmx --version | grep -F 'GROMACS version:     2025.3'
+    command -v /opt/md-preparation/bin/pdb4amber
+    command -v /opt/md-preparation/bin/sander
 
 %labels
-    org.opencontainers.image.title "BioModStack MD preparation runtime"
-    org.opencontainers.image.version "1"
-    org.biomodstack.runtime.id "md-preparation-v1"
-    org.biomodstack.runtime.lock.sha256 "9ef655773364c6ca18378e5a3e0d34c69eef403c1b79d8e6dc2fb1ffe823be65"
+    org.opencontainers.image.title "BioModStack MD preparation runtime (AmberTools + ParmEd)"
+    org.opencontainers.image.version "2"
+    org.biomodstack.runtime.id "md-preparation-v2"
+    org.biomodstack.runtime.lock.sha256 "d88b5693ddf8b336778cd8bf062f19c986abed6fabea654225dd3134d01e45e9"

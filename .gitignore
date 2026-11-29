@@ -63,6 +63,9 @@ dogfood-output/
 # Large local container images
 apptainer/*.sif
 apptainer/*.sif.*
+containers/**/*.sif
+containers/**/*.sif.*
+containers/md-preparation/*.tar.gz
 ngs_runtime_fixtures/
 
 # Private environment/configuration; retain intentionally sanitized examples.
