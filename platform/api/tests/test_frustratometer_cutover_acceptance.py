@@ -1082,7 +1082,7 @@ def test_c7_10a_antibody_denovo_workflow_contract_and_iteration_builder(tmp_path
     assert _cli_flag_value(ab_inv.command, '--run_frustratometer') == 'true'
     _assert_custom_settings(json.loads(_cli_flag_value(ab_inv.command, '--frustratometer_settings')))
     assert _cli_flag_value(ab_inv.command, '--pytorch_frustratometer_container_path').endswith('pytorch_frustratometer.sif')
-    assert 'SubmitAndWaitFrustratometerChildren' in {c.component_key for c in ab_inv.execution_plan.metadata.dynamic_templates}
+    assert 'RunPyTorchFrustratometerCandidate' in {c.component_key for c in ab_inv.execution_plan.metadata.dynamic_templates}
     ab_nf = (REPO_ROOT / 'workflows' / 'antibody_denovo.nf').read_text(encoding='utf-8')
     assert 'FrustratometerParentFanout' in ab_nf and 'CheckFrustraYield' in ab_nf
 

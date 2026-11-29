@@ -991,6 +991,8 @@ async def submit_selected_binder_frustratometer(
             },
         }
         label = design.name or resolved_path.stem
+        if len(designs) > 1:
+            label = f"{label} ({str(design.id)[:8]})"
         req = normalize_job_request(JobCreate(
             name=f"Frustratometer ({source_job.name}): {label}"[:255],
             model_id=MODEL_ID,
