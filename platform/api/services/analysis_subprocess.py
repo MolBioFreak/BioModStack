@@ -1442,10 +1442,12 @@ async def _compute_job_md_convergence_diagnostics(
     from services.md.results import (
         _compute_replica_convergence_diagnostics,
         analysis_report,
+        resolve_md_analysis_dir,
         result_record,
     )
     from services.stats_toolkit_client import STATS_TOOLKIT_UNAVAILABLE_REASON, StatsToolkitUnavailableError
-    report = await run_in_threadpool(analysis_report, result_record(job))
+    record = result_record(job)
+    report = await run_in_threadpool(analysis_report, record)
     completed_reports = [
         item for item in (report.get("reports") or [])
         if isinstance(item, dict)
@@ -1457,6 +1459,7 @@ async def _compute_job_md_convergence_diagnostics(
         lambda: _compute_replica_convergence_diagnostics(
             completed_reports,
             idempotency_prefix=f"bms:md-conv:{job.id}:{bms_run_id}",
+            analysis_dir=resolve_md_analysis_dir(record),
         )
     )
     if conv is None:

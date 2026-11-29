@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
+import re
+import stat
 import threading
 import time
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 import httpx
@@ -15,7 +19,10 @@ DEFAULT_STATS_TOOLKIT_READ_TIMEOUT_SECONDS = 2.0
 DEFAULT_BMS_WORKSPACE_NAME = "BioModStack analyses"
 DEFAULT_BMS_WORKSPACE_DESCRIPTION = "BioModStack centralized statistical analyses"
 STATS_TOOLKIT_UNAVAILABLE_REASON = "stats_toolkit_unavailable"
+BMS_STATS_PARQUET_ROOT_MAP_ENV = "BMS_STATS_PARQUET_ROOT_MAP"
 
+_SHA256_HEX_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+_SHA256_CHUNK_BYTES = 1024 * 1024
 _NON_TERMINAL_RUN_STATUSES = frozenset({"accepted", "validating", "prepared", "queued", "running"})
 _WORKSPACE_CACHE_LOCK = threading.Lock()
 _WORKSPACE_ID_CACHE: dict[tuple[str, str], str] = {}
@@ -23,6 +30,10 @@ _WORKSPACE_ID_CACHE: dict[tuple[str, str], str] = {}
 
 class StatsToolkitError(RuntimeError):
     """Base error for Stats Toolkit service interactions."""
+
+    def __init__(self, message: str, *, status_code: int | None = None) -> None:
+        super().__init__(message)
+        self.status_code = status_code
 
 
 class StatsToolkitUnavailableError(StatsToolkitError):
@@ -41,6 +52,67 @@ def clear_workspace_cache() -> None:
     """Clear the process-local workspace ID cache (primarily for tests)."""
     with _WORKSPACE_CACHE_LOCK:
         _WORKSPACE_ID_CACHE.clear()
+
+
+def translate_local_parquet_path(local_path: str | Path) -> str | None:
+    """Translate a host Parquet path to a container path using BMS_STATS_PARQUET_ROOT_MAP.
+
+    BMS_STATS_PARQUET_ROOT_MAP accepts semicolon-separated host_prefix=container_prefix
+    entries. Resolved realpath containment is enforced to reject symlink escapes and
+    path traversal outside host_prefix.
+    """
+    raw_map = (os.environ.get(BMS_STATS_PARQUET_ROOT_MAP_ENV) or "").strip()
+    if not raw_map:
+        return None
+    raw_local = str(local_path)
+    if not raw_local or chr(0) in raw_local:
+        return None
+    candidate = Path(raw_local)
+    if not candidate.is_absolute():
+        return None
+    resolved_target = Path(os.path.realpath(candidate))
+
+    mappings: list[tuple[Path, str]] = []
+    for entry in raw_map.split(";"):
+        item = entry.strip()
+        if not item or "=" not in item:
+            continue
+        host_raw, container_raw = item.split("=", 1)
+        host_prefix = host_raw.strip()
+        container_prefix = container_raw.strip()
+        if not host_prefix or not container_prefix or chr(0) in host_prefix or chr(0) in container_prefix:
+            continue
+        if not Path(host_prefix).is_absolute() or not PurePosixPath(container_prefix).is_absolute():
+            continue
+        host_root_real = Path(os.path.realpath(host_prefix))
+        mappings.append((host_root_real, container_prefix))
+
+    mappings.sort(key=lambda pair: (len(pair[0].parts), len(str(pair[0]))), reverse=True)
+    for host_root_real, container_prefix in mappings:
+        if resolved_target != host_root_real and resolved_target.is_relative_to(host_root_real):
+            rel = resolved_target.relative_to(host_root_real)
+            mapped = PurePosixPath(container_prefix) / PurePosixPath(*rel.parts)
+            return str(mapped)
+    return None
+
+
+def _stream_sha256(local_path: Path) -> str:
+    try:
+        with local_path.open("rb") as handle:
+            meta = os.fstat(handle.fileno())
+            if not stat.S_ISREG(meta.st_mode):
+                raise StatsToolkitValidationError(f"Local Parquet path is not a regular file: {local_path}")
+            hasher = hashlib.sha256()
+            while True:
+                chunk = handle.read(_SHA256_CHUNK_BYTES)
+                if not chunk:
+                    break
+                hasher.update(chunk)
+            return hasher.hexdigest()
+    except StatsToolkitValidationError:
+        raise
+    except OSError as exc:
+        raise StatsToolkitValidationError(f"Local Parquet file is not readable: {local_path}") from exc
 
 
 def _resolve_base_url(base_url: str | None = None) -> str:
@@ -130,16 +202,24 @@ class StatsToolkitClient:
             raise
 
         if response.status_code == 404:
-            raise StatsToolkitNotFoundError(self._extract_detail(response, f"Not found: {path}"))
+            raise StatsToolkitNotFoundError(
+                self._extract_detail(response, f"Not found: {path}"),
+                status_code=404,
+            )
         if response.status_code == 422:
-            raise StatsToolkitValidationError(self._extract_detail(response, f"Validation failed for {path}"))
+            raise StatsToolkitValidationError(
+                self._extract_detail(response, f"Validation failed for {path}"),
+                status_code=422,
+            )
         if response.status_code >= 500:
             raise StatsToolkitUnavailableError(
-                f"Stats Toolkit returned HTTP {response.status_code}: {self._extract_detail(response, 'server error')}"
+                f"Stats Toolkit returned HTTP {response.status_code}: {self._extract_detail(response, 'server error')}",
+                status_code=response.status_code,
             )
         if response.status_code >= 400:
             raise StatsToolkitError(
-                f"Stats Toolkit returned HTTP {response.status_code}: {self._extract_detail(response, 'request error')}"
+                f"Stats Toolkit returned HTTP {response.status_code}: {self._extract_detail(response, 'request error')}",
+                status_code=response.status_code,
             )
         try:
             data = response.json()
@@ -268,24 +348,15 @@ class StatsToolkitClient:
             timeout=DEFAULT_STATS_TOOLKIT_READ_TIMEOUT_SECONDS,
         )
 
-    def run_tool(
+    def _finalize_run(
         self,
-        workspace_id: str | None,
-        tool_id: str,
-        inputs: dict[str, Any],
-        idempotency_key: str | None = None,
+        envelope: dict[str, Any],
         *,
+        tool_id: str,
+        resolved_ws: str,
         poll_timeout: float | None = None,
         poll_interval: float = 0.05,
     ) -> tuple[dict[str, Any], dict[str, Any]]:
-        """Create a durable Toolkit run, verify completion, and return (run_ref, outputs)."""
-        resolved_ws = str(workspace_id).strip() if workspace_id else self.resolve_workspace_id()
-        envelope = self.create_run(
-            resolved_ws,
-            tool_id,
-            inputs,
-            idempotency_key=idempotency_key,
-        )
         run_id = str(envelope.get("run_id") or "").strip()
         if not run_id:
             raise StatsToolkitUnavailableError(f"Stats Toolkit run for {tool_id} missing run_id")
@@ -332,6 +403,225 @@ class StatsToolkitClient:
         }
         return run_ref, result
 
+    def run_tool(
+        self,
+        workspace_id: str | None,
+        tool_id: str,
+        inputs: dict[str, Any],
+        idempotency_key: str | None = None,
+        *,
+        poll_timeout: float | None = None,
+        poll_interval: float = 0.05,
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        """Create a durable Toolkit run, verify completion, and return (run_ref, outputs)."""
+        resolved_ws = str(workspace_id).strip() if workspace_id else self.resolve_workspace_id()
+        envelope = self.create_run(
+            resolved_ws,
+            tool_id,
+            inputs,
+            idempotency_key=idempotency_key,
+        )
+        return self._finalize_run(
+            envelope,
+            tool_id=tool_id,
+            resolved_ws=resolved_ws,
+            poll_timeout=poll_timeout,
+            poll_interval=poll_interval,
+        )
+
+    def register_local_parquet(
+        self,
+        *,
+        local_path: str | Path,
+        name: str,
+        workspace_id: str | None = None,
+        expected_sha256: str | None = None,
+    ) -> dict[str, Any]:
+        """Register a host-side Parquet file zero-copy via POST /api/v1/datasets/import."""
+        mapped_path = translate_local_parquet_path(local_path)
+        if mapped_path is None:
+            raise StatsToolkitValidationError(
+                f"Local Parquet path is not within configured {BMS_STATS_PARQUET_ROOT_MAP_ENV} roots: {local_path}"
+            )
+        if expected_sha256 is None:
+            digest = _stream_sha256(Path(os.path.realpath(local_path)))
+        else:
+            digest = str(expected_sha256).strip().lower()
+            if not _SHA256_HEX_RE.fullmatch(digest):
+                raise StatsToolkitValidationError("expected_sha256 must be a 64-character hex string")
+        resolved_ws = str(workspace_id).strip() if workspace_id else self.resolve_workspace_id()
+        return self._request(
+            "POST",
+            "/api/v1/datasets/import",
+            json_body={
+                "workspace_id": resolved_ws,
+                "name": str(name),
+                "local_path": mapped_path,
+                "expected_sha256": digest,
+            },
+        )
+
+    def run_tool_on_dataset(
+        self,
+        tool_id: str,
+        *,
+        dataset_version_id: str,
+        variables: dict[str, list[str]],
+        parameters: dict[str, Any] | None = None,
+        workspace_id: str | None = None,
+        idempotency_key: str | None = None,
+        poll_timeout: float | None = None,
+        poll_interval: float = 0.05,
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        """Submit a canonical DatasetCreateRunRequest to POST /api/v1/runs and return (run_ref, outputs)."""
+        resolved_dsv = str(dataset_version_id or "").strip()
+        if not resolved_dsv:
+            raise StatsToolkitValidationError("dataset_version_id must be a non-empty string")
+        if not isinstance(variables, dict) or not variables:
+            raise StatsToolkitValidationError("variables must be a non-empty mapping of role to column IDs")
+        normalized_vars: dict[str, list[str]] = {}
+        for role, col_ids in variables.items():
+            if not isinstance(role, str) or not role.strip():
+                raise StatsToolkitValidationError("variable role names must be non-empty strings")
+            if not isinstance(col_ids, list) or not col_ids:
+                raise StatsToolkitValidationError(f"variable role '{role}' must map to a non-empty list of column IDs")
+            cleaned = [str(cid).strip() for cid in col_ids]
+            if any(not cid for cid in cleaned):
+                raise StatsToolkitValidationError(f"variable role '{role}' contains an empty column ID")
+            normalized_vars[role] = cleaned
+        resolved_ws = str(workspace_id).strip() if workspace_id else self.resolve_workspace_id()
+        body = {
+            "schema_version": "1.0",
+            "workspace_id": resolved_ws,
+            "tool_id": tool_id,
+            "dataset_version_id": resolved_dsv,
+            "variables": normalized_vars,
+            "parameters": dict(parameters) if parameters is not None else {},
+        }
+        headers = {"Idempotency-Key": idempotency_key} if idempotency_key else None
+        envelope = self._request("POST", "/api/v1/runs", json_body=body, headers=headers)
+        return self._finalize_run(
+            envelope,
+            tool_id=tool_id,
+            resolved_ws=resolved_ws,
+            poll_timeout=poll_timeout,
+            poll_interval=poll_interval,
+        )
+
+    def run_tool_on_local_parquet(
+        self,
+        tool_id: str,
+        *,
+        local_path: str | Path,
+        dataset_name: str,
+        column_bindings: dict[str, list[str]],
+        parameters: dict[str, Any] | None = None,
+        inline_fallback_payload: dict[str, Any] | None = None,
+        workspace_id: str | None = None,
+        expected_sha256: str | None = None,
+        idempotency_key: str | None = None,
+        poll_timeout: float | None = None,
+        poll_interval: float = 0.05,
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        """Run a Toolkit tool against a zero-copy local Parquet file with automatic inline fallback."""
+        mapped_path = translate_local_parquet_path(local_path)
+        if mapped_path is None:
+            if inline_fallback_payload is not None:
+                return self.run_tool(
+                    workspace_id,
+                    tool_id,
+                    inline_fallback_payload,
+                    idempotency_key=idempotency_key,
+                    poll_timeout=poll_timeout,
+                    poll_interval=poll_interval,
+                )
+            raise StatsToolkitValidationError(
+                f"Local Parquet path is not within configured {BMS_STATS_PARQUET_ROOT_MAP_ENV} roots: {local_path}"
+            )
+
+        resolved_ws = str(workspace_id).strip() if workspace_id else self.resolve_workspace_id()
+        try:
+            dataset = self.register_local_parquet(
+                local_path=local_path,
+                name=dataset_name,
+                workspace_id=resolved_ws,
+                expected_sha256=expected_sha256,
+            )
+        except StatsToolkitValidationError:
+            if inline_fallback_payload is not None:
+                return self.run_tool(
+                    resolved_ws,
+                    tool_id,
+                    inline_fallback_payload,
+                    idempotency_key=idempotency_key,
+                    poll_timeout=poll_timeout,
+                    poll_interval=poll_interval,
+                )
+            raise
+        except StatsToolkitError as exc:
+            if exc.status_code == 403 and inline_fallback_payload is not None:
+                return self.run_tool(
+                    resolved_ws,
+                    tool_id,
+                    inline_fallback_payload,
+                    idempotency_key=idempotency_key,
+                    poll_timeout=poll_timeout,
+                    poll_interval=poll_interval,
+                )
+            raise
+
+        dataset_version_id = str(dataset.get("dataset_version_id") or "").strip()
+        if not dataset_version_id:
+            raise StatsToolkitUnavailableError(
+                "Stats Toolkit dataset import response missing dataset_version_id"
+            )
+        columns = dataset.get("columns")
+        if not isinstance(columns, list):
+            raise StatsToolkitUnavailableError(
+                "Stats Toolkit dataset import response missing columns list"
+            )
+
+        name_to_id: dict[str, str] = {}
+        for col in columns:
+            if not isinstance(col, dict):
+                continue
+            col_id = str(col.get("column_id") or "").strip()
+            if not col_id:
+                continue
+            display = col.get("display_name")
+            source = col.get("source_name")
+            if isinstance(display, str) and display and display not in name_to_id:
+                name_to_id[display] = col_id
+            if isinstance(source, str) and source and source not in name_to_id:
+                name_to_id[source] = col_id
+
+        resolved_variables: dict[str, list[str]] = {}
+        for role, col_names in column_bindings.items():
+            if not isinstance(col_names, list) or not col_names:
+                raise StatsToolkitValidationError(
+                    f"column_bindings role '{role}' must be a non-empty list of column names"
+                )
+            bound_ids: list[str] = []
+            for col_name in col_names:
+                col_id = name_to_id.get(col_name)
+                if not col_id:
+                    raise StatsToolkitValidationError(
+                        f"Column '{col_name}' for role '{role}' not found in registered dataset {dataset_version_id}"
+                    )
+                bound_ids.append(col_id)
+            resolved_variables[role] = bound_ids
+
+        return self.run_tool_on_dataset(
+            tool_id,
+            dataset_version_id=dataset_version_id,
+            variables=resolved_variables,
+            parameters=parameters,
+            workspace_id=resolved_ws,
+            idempotency_key=idempotency_key,
+            poll_timeout=poll_timeout,
+            poll_interval=poll_interval,
+        )
+
     def read_run_outputs(self, run_id: str) -> dict[str, Any]:
         """Read persisted outputs for a completed Toolkit run via GET /api/v1/runs/{run_id}."""
         envelope = self.get_run(run_id)
@@ -363,6 +653,7 @@ def resolve_stats_toolkit_workspace_id(
 
 
 __all__ = [
+    "BMS_STATS_PARQUET_ROOT_MAP_ENV",
     "DEFAULT_BMS_WORKSPACE_DESCRIPTION",
     "DEFAULT_BMS_WORKSPACE_NAME",
     "DEFAULT_STATS_TOOLKIT_TIMEOUT_SECONDS",
@@ -376,4 +667,5 @@ __all__ = [
     "clear_workspace_cache",
     "get_stats_toolkit_client",
     "resolve_stats_toolkit_workspace_id",
+    "translate_local_parquet_path",
 ]

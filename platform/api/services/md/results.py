@@ -797,10 +797,52 @@ def _format_convergence_replica(
     }
 
 
-def _extract_eligible_md_convergence_series(
+def resolve_md_analysis_dir(job: MDJobRecord) -> Path | None:
+    """Return the validated on-disk MD analysis directory for a job, or None if unavailable."""
+    try:
+        return _job_root(job) / "analysis"
+    except MDResultError:
+        return None
+
+
+def _resolve_replica_timeseries_parquet(
+    report: Mapping[str, Any],
+    analysis_dir: Path | None,
+) -> tuple[Path, str | None] | None:
+    derived = report.get("derived_artifacts")
+    if not isinstance(derived, Mapping):
+        return None
+    ts_record = derived.get("timeseries")
+    if not isinstance(ts_record, Mapping):
+        return None
+    raw_path = ts_record.get("path")
+    if not isinstance(raw_path, str) or not raw_path.strip():
+        return None
+    raw_sha = ts_record.get("sha256")
+    expected_sha = (
+        raw_sha.strip().lower()
+        if isinstance(raw_sha, str) and SHA256.fullmatch(raw_sha.strip().lower())
+        else None
+    )
+    candidate = Path(raw_path)
+    if candidate.is_absolute():
+        resolved = candidate
+    elif analysis_dir is not None:
+        try:
+            resolved = _contained(analysis_dir, raw_path)
+        except MDResultError:
+            return None
+    else:
+        return None
+    if not resolved.is_file() or resolved.suffix.lower() != ".parquet":
+        return None
+    return resolved, expected_sha
+
+
+def _extract_eligible_md_convergence_entries(
     completed_reports: list[dict[str, Any]],
-) -> list[tuple[Any, list[float], list[float]]]:
-    eligible: list[tuple[Any, list[float], list[float]]] = []
+) -> list[tuple[Mapping[str, Any], Any, list[float], list[float]]]:
+    eligible: list[tuple[Mapping[str, Any], Any, list[float], list[float]]] = []
     for report in completed_reports:
         points = report.get("points")
         if not isinstance(points, list) or len(points) < MIN_CONVERGENCE_FRAMES:
@@ -820,14 +862,24 @@ def _extract_eligible_md_convergence_series(
             times.append(float(t_val))
             values.append(float(r_val))
         if valid:
-            eligible.append((report.get("replica"), values, times))
+            eligible.append((report, report.get("replica"), values, times))
     return eligible
+
+
+def _extract_eligible_md_convergence_series(
+    completed_reports: list[dict[str, Any]],
+) -> list[tuple[Any, list[float], list[float]]]:
+    return [
+        (replica, values, times)
+        for _, replica, values, times in _extract_eligible_md_convergence_entries(completed_reports)
+    ]
 
 
 def _compute_replica_convergence_diagnostics(
     completed_reports: list[dict[str, Any]],
     *,
     idempotency_prefix: str | None = None,
+    analysis_dir: str | Path | None = None,
 ) -> dict[str, Any] | None:
     """Compute per-replica RMSD convergence diagnostics as durable BioModStack Stats Toolkit runs."""
     if not completed_reports:
@@ -836,7 +888,7 @@ def _compute_replica_convergence_diagnostics(
 
     if not install_feature_enabled("stats"):
         return None
-    eligible = _extract_eligible_md_convergence_series(completed_reports)
+    eligible = _extract_eligible_md_convergence_entries(completed_reports)
     if not eligible:
         return None
     from services.stats_toolkit_client import (
@@ -846,18 +898,34 @@ def _compute_replica_convergence_diagnostics(
         get_stats_toolkit_client,
     )
     client = get_stats_toolkit_client()
+    resolved_analysis_dir = Path(analysis_dir) if analysis_dir is not None else None
     per_replica: list[dict[str, Any]] = []
     stats_runs: list[dict[str, Any]] = []
     tool_version: str | None = None
-    for replica, values, times in eligible:
+    for report, replica, values, times in eligible:
         idem = f"{idempotency_prefix}:r{replica}" if idempotency_prefix else None
+        inline_payload = {"values": values, "times": times}
+        parquet_info = _resolve_replica_timeseries_parquet(report, resolved_analysis_dir)
         try:
-            run_ref, diag = client.run_tool(
-                None,
-                "timeseries.convergence_diagnostics",
-                {"values": values, "times": times},
-                idempotency_key=idem,
-            )
+            if parquet_info is not None and hasattr(client, "run_tool_on_local_parquet"):
+                parquet_path, expected_sha = parquet_info
+                job_label = str(report.get("job_id") or "md").strip() or "md"
+                run_ref, diag = client.run_tool_on_local_parquet(
+                    "timeseries.convergence_diagnostics",
+                    local_path=parquet_path,
+                    dataset_name=f"md_{job_label}_replica_{replica}_timeseries",
+                    column_bindings={"values": ["rmsd_angstrom"], "times": ["time_ps"]},
+                    inline_fallback_payload=inline_payload,
+                    expected_sha256=expected_sha,
+                    idempotency_key=idem,
+                )
+            else:
+                run_ref, diag = client.run_tool(
+                    None,
+                    "timeseries.convergence_diagnostics",
+                    inline_payload,
+                    idempotency_key=idem,
+                )
         except StatsToolkitUnavailableError:
             return {
                 "status": "unavailable",
