@@ -431,6 +431,9 @@ vi.mock('../../src/lib/bioxpClient', async (importOriginal) => {
     useBioXpTipTrays: () => ({ data: undefined, isLoading: false, isError: false }),
     useRecordBioXpDeck: () => ({ isPending: false, mutateAsync: vi.fn() }),
     useBioXpWorkflowJob: () => ({ data: undefined, isError: false }),
+    useBioXpWorkflowFeedback: () => ({ data: undefined, isError: false, error: null }),
+    useBioXpChildEvidence: () => [],
+    isActiveBioXpWorkflow: real.isActiveBioXpWorkflow,
     useSubmitBioXpProtocol: () => nativeMetadataMode.protocols ? real.useSubmitBioXpProtocol() : ({ isPending: false, mutateAsync: vi.fn() }),
     BIOXP_Y_RELATIVE_MIN_STEPS: -2_147_483_648,
     BIOXP_Y_RELATIVE_MAX_STEPS: 2_147_483_647,
@@ -513,7 +516,7 @@ vi.mock('../../src/lib/bioxpClient', async (importOriginal) => {
     useInvokeBioXpOperatorAction: (lane = 'normal') => lane === 'stop' ? ({
         data: state.componentStopData, error: null, isPending: state.componentStopPending,
         mutate: (payload: Record<string, unknown>) => state.componentStopCalls.push(payload), reset: state.stableReset,
-    }) : ({
+    }) : nativeMetadataMode.mutations ? real.useInvokeBioXpOperatorAction(lane) : ({
         data: state.invokeData,
         error: null,
         isPending: state.invokePending,
@@ -1591,6 +1594,173 @@ describe('L3 rapid submission and receipt reconciliation', () => {
             await render();
             expect(container.textContent).not.toContain(commandId);
             expect(api.post).toHaveBeenCalledTimes(1);
+        } finally { await act(async () => root.unmount()); client.clear(); root = createRoot(container); }
+    });
+
+    it('queues rapid X/Y/Z manual clicks FIFO without clobbering active/queued receipts, and Stop clears queued state', async () => {
+        nativeMetadataMode.mutations = true;
+        const deferred: Array<{ url: string; body: Record<string, unknown>; resolve: (value: unknown) => void }> = [];
+        vi.mocked(api.post).mockImplementation((url, body) => new Promise(resolve => {
+            deferred.push({ url: String(url), body: (body ?? {}) as Record<string, unknown>, resolve });
+        }));
+        const client = new QueryClient({ defaultOptions: { mutations: { retry: false }, queries: { retry: false } } });
+        try {
+            await act(async () => root.render(<QueryClientProvider client={client}><BioXpCockpit /></QueryClientProvider>));
+            await act(async () => {
+                positive('x').click();
+                positive('x').click();
+                positive('y').click();
+                await settle();
+            });
+            expect(deferred).toHaveLength(1);
+            expect(deferred[0].url).toContain('/v2/actions/oem.x.move_steps');
+            expect(container.querySelector('[data-testid="manual-command-queue"]')?.textContent).toContain('2 awaiting send');
+
+            await act(async () => {
+                deferred[0].resolve({ data: { ...manualReport, command_id: 'fifo-x-1', action_id: 'oem.x.move_steps', status: 'dispatched', terminal: false } });
+                await settle();
+            });
+            expect(deferred).toHaveLength(2);
+            expect(deferred[1].url).toContain('/v2/actions/oem.x.move_steps');
+
+            await act(async () => {
+                deferred[1].resolve({ data: { ...manualReport, command_id: 'fifo-x-2', action_id: 'oem.x.move_steps', status: 'queued', terminal: false } });
+                await settle();
+            });
+            expect(deferred).toHaveLength(3);
+            expect(deferred[2].url).toContain('/v2/actions/oem.y.move_steps');
+
+            await act(async () => {
+                deferred[2].resolve({ data: { ...manualReport, command_id: 'fifo-y-3', action_id: 'oem.y.move_steps', status: 'queued', terminal: false } });
+                await settle();
+            });
+            expect(new Set(deferred.map(call => call.body.idempotency_key)).size).toBe(3);
+            const queueText = container.querySelector('[data-testid="manual-command-queue"]')?.textContent ?? '';
+            expect(queueText).toContain('fifo-x-1');
+            expect(queueText).toContain('fifo-x-2');
+            expect(queueText).toContain('fifo-y-3');
+            expect(positive('z').disabled).toBe(false);
+
+            // Rapid follow-up clicks while earlier commands remain non-terminal, then Stop clears pending queued moves.
+            await act(async () => {
+                positive('z').click();
+                positive('x').click();
+                await settle();
+            });
+            expect(deferred).toHaveLength(4);
+            expect(deferred[3].url).toContain('/v2/actions/oem.z.move_steps');
+            const stopX = [...moveFor('x')].find(button => button.textContent === 'Stop')!;
+            expect(stopX.disabled).toBe(false);
+            await act(async () => { stopX.click(); await settle(); });
+            expect(state.yInterruptCalls.at(-1)).toMatchObject({ actionId: 'oem.x.stop' });
+            const afterStopText = container.querySelector('[data-testid="manual-command-queue"]')?.textContent ?? '';
+            expect(afterStopText).toContain('fifo-x-1');
+            expect(afterStopText).not.toContain('fifo-x-2');
+            expect(afterStopText).not.toContain('fifo-y-3');
+            expect(afterStopText).not.toContain('awaiting send');
+
+            // Late resolution of the pre-Stop POST must not drain the cancelled local click.
+            await act(async () => {
+                deferred[3].resolve({ data: { ...manualReport, command_id: 'fifo-z-4', action_id: 'oem.z.move_steps', status: 'queued', terminal: false } });
+                await settle();
+            });
+            expect(deferred).toHaveLength(4);
+        } finally { await act(async () => root.unmount()); client.clear(); root = createRoot(container); }
+    });
+
+    it('queues rapid gripper and door manual clicks FIFO in order without clobbering receipts and clears on component Stop', async () => {
+        nativeMetadataMode.mutations = true;
+        vi.stubGlobal('crypto', webcrypto);
+        state.catalog.data.actions.push(
+            { ...xMoveAction(), action_id: 'gripper-open', informational_path: '/motion/gripper/open', safety_class: 'motion', enabled: true },
+            { ...xMoveAction(), action_id: 'gripper-close', informational_path: '/motion/gripper/close', safety_class: 'motion', enabled: true },
+            { ...xMoveAction(), action_id: 'door-open', informational_path: '/motion/thermal_door/open', safety_class: 'motion', enabled: true },
+            { ...xMoveAction(), action_id: 'component-stop', informational_path: '/motion/diagnostics/stop', safety_class: 'stop', enabled: true },
+        );
+        const deferred: Array<{ url: string; resolve: (value: unknown) => void }> = [];
+        vi.mocked(api.post).mockImplementation(url => new Promise(resolve => {
+            deferred.push({ url: String(url), resolve });
+        }));
+        const client = new QueryClient({ defaultOptions: { mutations: { retry: false }, queries: { retry: false } } });
+        try {
+            await act(async () => root.render(<QueryClientProvider client={client}><BioXpCockpit /></QueryClientProvider>));
+            const panelButton = (panelName: string, label: string) => {
+                const panel = [...container.querySelectorAll('article')].find(node => node.querySelector('h3')?.textContent === panelName)!;
+                return [...panel.querySelectorAll('button')].find(b => (b.getAttribute('aria-label') ?? b.textContent) === label)!;
+            };
+            await act(async () => {
+                panelButton('Gripper', 'Open').click();
+                panelButton('Gripper', 'Close').click();
+                panelButton('Thermal Door', 'Open').click();
+                await settle();
+            });
+            expect(deferred).toHaveLength(1);
+            expect(deferred[0].url).toContain('/actions/gripper-open');
+
+            await act(async () => {
+                deferred[0].resolve({ data: { ...xReceipt('dispatched', 1), command_id: 'fifo-g-1', action_id: 'gripper-open' } });
+                await settle();
+            });
+            expect(deferred).toHaveLength(2);
+            expect(deferred[1].url).toContain('/actions/gripper-close');
+
+            await act(async () => {
+                deferred[1].resolve({ data: { ...xReceipt('queued', 2), command_id: 'fifo-g-2', action_id: 'gripper-close' } });
+                await settle();
+            });
+            expect(deferred).toHaveLength(3);
+            expect(deferred[2].url).toContain('/actions/door-open');
+
+            await act(async () => {
+                deferred[2].resolve({ data: { ...xReceipt('queued', 3), command_id: 'fifo-d-3', action_id: 'door-open' } });
+                await settle();
+            });
+            const queueText = container.querySelector('[data-testid="manual-command-queue"]')?.textContent ?? '';
+            expect(queueText).toContain('fifo-g-1');
+            expect(queueText).toContain('fifo-g-2');
+            expect(queueText).toContain('fifo-d-3');
+
+            await act(async () => { panelButton('Gripper', 'Stop').click(); await settle(); });
+            expect(state.componentStopCalls).toHaveLength(1);
+            const afterStop = container.querySelector('[data-testid="manual-command-queue"]')?.textContent ?? '';
+            expect(afterStop).toContain('fifo-g-1');
+            expect(afterStop).not.toContain('fifo-g-2');
+            expect(afterStop).not.toContain('fifo-d-3');
+        } finally { vi.unstubAllGlobals(); await act(async () => root.unmount()); client.clear(); root = createRoot(container); }
+    });
+
+    it('queues rapid combined XY manual clicks FIFO in order without clobbering active/queued receipts', async () => {
+        nativeMetadataMode.mutations = true;
+        const deferred: Array<{ url: string; resolve: (value: unknown) => void }> = [];
+        vi.mocked(api.post).mockImplementation(url => new Promise(resolve => {
+            deferred.push({ url: String(url), resolve });
+        }));
+        const client = new QueryClient({ defaultOptions: { mutations: { retry: false }, queries: { retry: false } } });
+        try {
+            await act(async () => root.render(<QueryClientProvider client={client}><BioXpCockpit /></QueryClientProvider>));
+            const panel = container.querySelector('[data-testid="serial206-xy-oem-panel"]')!;
+            const move = [...panel.querySelectorAll('button')].find(b => b.textContent === 'Move X + Y together')!;
+            const home = [...panel.querySelectorAll('button')].find(b => b.textContent === 'Home X + Y')!;
+            await act(async () => {
+                move.click();
+                home.click();
+                await settle();
+            });
+            expect(deferred).toHaveLength(1);
+            expect(deferred[0].url).toContain('/v2/actions/oem.xy.move_absolute');
+            await act(async () => {
+                deferred[0].resolve({ data: { ...manualReport, command_id: 'fifo-xy-1', action_id: 'oem.xy.move_absolute', status: 'dispatched', terminal: false } });
+                await settle();
+            });
+            expect(deferred).toHaveLength(2);
+            expect(deferred[1].url).toContain('/v2/actions/oem.xy.home');
+            await act(async () => {
+                deferred[1].resolve({ data: { ...manualReport, command_id: 'fifo-xy-2', action_id: 'oem.xy.home', status: 'queued', terminal: false } });
+                await settle();
+            });
+            const queueText = container.querySelector('[data-testid="manual-command-queue"]')?.textContent ?? '';
+            expect(queueText).toContain('fifo-xy-1');
+            expect(queueText).toContain('fifo-xy-2');
         } finally { await act(async () => root.unmount()); client.clear(); root = createRoot(container); }
     });
 });

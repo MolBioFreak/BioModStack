@@ -3088,3 +3088,31 @@ export const useRecordBioXpDeck = () => {
         },
     });
 };
+
+export interface BioXpConfirmTipRemovalRequest {
+    expected_connection_generation: number;
+    channels: number[];
+}
+
+export interface BioXpConfirmTipRemovalResult {
+    ok?: boolean;
+    channels_requested?: number[];
+    reconciled_empty_channels?: number[];
+    still_loaded_channels?: number[];
+    physical_effect_verified?: boolean;
+    error?: unknown;
+    detail?: unknown;
+    [key: string]: unknown;
+}
+
+export async function confirmBioXpTipRemoval(
+    request: BioXpConfirmTipRemovalRequest,
+): Promise<BioXpConfirmTipRemovalResult> {
+    const uniqueChannels = [...new Set(request.channels)].filter(
+        (channel): channel is number => Number.isInteger(channel) && channel >= 0 && channel <= 3,
+    );
+    return (await api.post<BioXpConfirmTipRemovalResult>('/api/bioxp/confirm-tip-removal', {
+        expected_connection_generation: request.expected_connection_generation,
+        channels: uniqueChannels.length > 0 ? uniqueChannels : [0, 1, 2, 3],
+    })).data;
+}

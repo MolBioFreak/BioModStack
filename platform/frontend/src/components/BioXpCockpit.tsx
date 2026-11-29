@@ -1,5 +1,5 @@
 import { BioXpUnknownTipGuard } from './BioXpUnknownTipGuard';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import { useBioXpDocumentVisible } from './BioXpObservationVisibility';
 import { BioXpServiceRestart } from './BioXpServiceRestart';
@@ -36,7 +36,7 @@ import {
     type BioXpOperatorDashboardXAxis,
 
     type BioXpOperatorInputSpec,
-
+    type BioXpOperatorLiveActionReceipt,
     type BioXpOperatorReceiptV2,
 } from '../lib/bioxpClient';
 
@@ -107,6 +107,59 @@ function DeckSubmissionRow({ item, generation, active, onSelect, onTerminal }: {
         {!current && ' · earlier connection'}
         {query.error != null && ' · receipt unavailable; waiting for a robot update'}
         {item.error != null && ` · ${bioXpErrorText(item.error)}`}
+        {bioXpReceiptFailureText(receipt)}
+    </p>;
+}
+
+type QueuedManualCommand =
+    | { kind: 'v2'; key: string; generation: number; actionId: string; request: BioXpOperatorActionV2Request }
+    | { kind: 'xy'; key: string; generation: number; actionId: 'oem.xy.move_absolute' | 'oem.xy.home'; request: BioXpOperatorActionV2Request }
+    | { kind: 'v1'; key: string; generation: number; actionId: string; ownershipGeneration: number; inputs: Record<string, unknown> };
+
+interface BioXpManualSubmission {
+    key: string;
+    generation: number;
+    kind: 'v2' | 'xy' | 'v1';
+    actionId: string;
+    state: 'queued_local' | 'submitting' | 'accepted';
+    commandId?: string;
+    receipt?: BioXpOperatorReceiptV2 | BioXpOperatorLiveActionReceipt;
+}
+
+const NON_TERMINAL_MANUAL_STATUSES = new Set([
+    'queued', 'dispatched', 'issued_pending', 'interrupting', 'acknowledged', 'admission_pending', 'running',
+]);
+
+const isManualReceiptTerminal = (
+    receipt: BioXpOperatorReceiptV2 | BioXpOperatorLiveActionReceipt | null | undefined,
+): boolean => {
+    if (!receipt) return false;
+    if ('terminal' in receipt && typeof receipt.terminal === 'boolean') return receipt.terminal;
+    return typeof receipt.status === 'string' && !NON_TERMINAL_MANUAL_STATUSES.has(receipt.status);
+};
+
+function ManualSubmissionRow({ item, generation, active, onTerminal }: {
+    item: BioXpManualSubmission; generation: number; active: boolean;
+    onTerminal: (key: string, receipt: BioXpOperatorReceiptV2) => void;
+}) {
+    const documentVisible = useBioXpDocumentVisible();
+    const current = active && item.generation === generation;
+    const commandId = item.commandId ?? item.receipt?.command_id ?? null;
+    const observe = current && documentVisible && item.state === 'accepted'
+        && commandId !== null && !isManualReceiptTerminal(item.receipt);
+    const query = useBioXpOperatorReceiptV2(commandId, item.generation, observe);
+    const receipt = query.data?.command_id === commandId ? query.data : item.receipt;
+    useEffect(() => {
+        if (current && !query.error && query.data?.terminal && query.data.command_id === commandId) {
+            onTerminal(item.key, query.data);
+        }
+    }, [current, query.data, query.error, commandId, item.key, onTerminal]);
+    const label = item.state === 'queued_local' ? 'queued locally'
+        : item.state === 'submitting' ? 'submitting'
+        : receipt?.status ?? 'queued';
+    return <p data-manual-request-key={item.key}>
+        <span className="font-mono">{item.actionId}</span> · <span className="font-mono">{label}</span>
+        {commandId && <> · <span className="font-mono">{commandId}</span></>}
         {bioXpReceiptFailureText(receipt)}
     </p>;
 }
@@ -327,17 +380,32 @@ export function BioXpCockpit({ initialTab = 'robot' }: { initialTab?: ControlTab
     const configured = connection?.configured === true;
     const generation = connection?.generation ?? 0;
     const currentGenerationRef = useRef(generation);
-    // React mutation state updates on the next render. Reserve submission now,
-    // so multiple clicks in one event batch cannot become waiting HTTP calls.
-    const normalSubmissionRef = useRef<object | null>(null);
+    // Lifecycle activation/deactivation uses a single-slot lock; manual moves
+    // drain sequentially through the FIFO manual queue so rapid clicks stay ordered.
+    const lifecycleSubmissionRef = useRef<object | null>(null);
     const recoverySubmissionRef = useRef(false);
-    const reserveNormalSubmission = () => {
-        if (normalSubmissionRef.current !== null) return null;
+    const manualQueueRef = useRef<QueuedManualCommand[]>([]);
+    const manualInFlightRef = useRef<{ token: object; generation: number; kind: QueuedManualCommand['kind'] } | null>(null);
+    const manualQueueEpochRef = useRef(0);
+    const [manualPendingCount, setManualPendingCount] = useState(0);
+    const [manualSubmissions, setManualSubmissions] = useState<BioXpManualSubmission[]>([]);
+    const retireManualSubmission = useCallback((key: string, receipt: BioXpOperatorReceiptV2) => {
+        if (!receipt.terminal) return;
+        setManualSubmissions(items => {
+            const settled = items.find(item => item.key === key && item.state === 'accepted');
+            if (!settled || settled.receipt === receipt) return items;
+            return receipt.status === 'completed'
+                ? items.filter(item => item !== settled)
+                : items.map(item => item === settled ? { ...item, commandId: receipt.command_id, receipt } : item);
+        });
+    }, []);
+    const reserveLifecycleSubmission = () => {
+        if (lifecycleSubmissionRef.current !== null) return null;
         const token = {};
-        normalSubmissionRef.current = token;
+        lifecycleSubmissionRef.current = token;
         return () => {
-            if (normalSubmissionRef.current !== token) return false;
-            normalSubmissionRef.current = null;
+            if (lifecycleSubmissionRef.current !== token) return false;
+            lifecycleSubmissionRef.current = null;
             return true;
         };
     };
@@ -459,8 +527,8 @@ export function BioXpCockpit({ initialTab = 'robot' }: { initialTab?: ControlTab
     const axisReceipt = currentAxisSubmission == null ? null
         : axisReceiptQuery.data?.command_id === currentAxisSubmission.commandId
             && axisReceiptQuery.data.action_id === currentAxisSubmission.actionId ? axisReceiptQuery.data : currentAxisSubmission.receipt;
-    const axisOutcomeUnresolved = currentAxisSubmission != null
-        && (axisReceipt == null || !axisReceipt.terminal || axisReceipt.status === 'ambiguous');
+    const axisOutcomeUncertain = currentAxisSubmission != null
+        && (axisReceipt == null || axisReceipt.status === 'ambiguous');
     const invokeDeckAction = useInvokeBioXpDeckActionV2(generation, active);
     const interruptXStop = useInterruptBioXpOperatorActionV1();
     const interruptYStop = useInterruptBioXpOperatorActionV1();
@@ -546,7 +614,12 @@ export function BioXpCockpit({ initialTab = 'robot' }: { initialTab?: ControlTab
         resetComponentStop();
     }, [generation, active, resetInvokeOperatorAction, resetComponentStop]);
     useEffect(() => {
-        normalSubmissionRef.current = null;
+        lifecycleSubmissionRef.current = null;
+        manualQueueEpochRef.current += 1;
+        manualQueueRef.current = [];
+        manualInFlightRef.current = null;
+        setManualPendingCount(0);
+        setManualSubmissions([]);
         setAxisSubmission(null);
         setYCommandId(null);
         setZHomeCommandId(null);
@@ -748,7 +821,7 @@ export function BioXpCockpit({ initialTab = 'robot' }: { initialTab?: ControlTab
         // A cached enabled row is not reserved admission or an OEM submission queue.
         // Keep independent Stop buttons outside this normal-action check.
         const pendingReadOnly = operatorActionById(invokeOperatorAction.variables?.actionId ?? '')?.safety_class === 'read_only';
-        const conflictingSubmission = normalSubmissionRef.current !== null || interruptAnyPending || componentStop.isPending || xyPending || invokeLifecycleActionMutation.isPending
+        const conflictingSubmission = lifecycleSubmissionRef.current !== null || interruptAnyPending || componentStop.isPending || xyPending || invokeLifecycleActionMutation.isPending
             || invokeDeckAction.isPending || invokeYAction.isPending
             || (invokeOperatorAction.isPending && !pendingReadOnly);
         if (conflictingSubmission) return 'A command submission is in flight; wait for its response.';
@@ -823,6 +896,146 @@ export function BioXpCockpit({ initialTab = 'robot' }: { initialTab?: ControlTab
         mutation.mutate({ actionId, connectionGeneration: generation, ownershipGeneration, inputs });
     };
 
+    const currentManualSubmissions = active
+        ? manualSubmissions.filter(item => item.generation === generation)
+        : [];
+
+    const clearManualQueue = (clearDeckLane = false) => {
+        manualQueueEpochRef.current += 1;
+        manualQueueRef.current = [];
+        manualInFlightRef.current = null;
+        setManualPendingCount(0);
+        setYPendingActionId(null);
+        if (clearDeckLane) setDeckLanePending(null);
+        setManualSubmissions(items => items.filter(item =>
+            item.state === 'accepted'
+            && item.receipt?.status !== 'queued'
+            && !isManualReceiptTerminal(item.receipt),
+        ));
+        setAxisSubmission(current => current?.receipt?.status === 'queued' ? null : current);
+        setXYSubmission(current => current?.receipt?.status === 'queued' ? null : current);
+    };
+
+    const dispatchManualItem = (item: QueuedManualCommand) => {
+        const epoch = manualQueueEpochRef.current;
+        const token = {};
+        manualInFlightRef.current = { token, generation: item.generation, kind: item.kind };
+        setManualSubmissions(items => items.map(row => row.key === item.key ? { ...row, state: 'submitting' } : row));
+        const finishAndDrain = (ok: boolean) => {
+            if (manualQueueEpochRef.current !== epoch || currentGenerationRef.current !== item.generation) return false;
+            if (manualInFlightRef.current?.token === token) manualInFlightRef.current = null;
+            if (!ok) {
+                manualQueueRef.current = [];
+                setManualPendingCount(0);
+                setManualSubmissions(items => items.filter(row => row.state !== 'queued_local' && row.key !== item.key));
+                return true;
+            }
+            const next = manualQueueRef.current.shift();
+            setManualPendingCount(manualQueueRef.current.length);
+            if (next && next.generation === currentGenerationRef.current) {
+                dispatchManualItem(next);
+            }
+            return true;
+        };
+        if (item.kind === 'v2') {
+            const { request } = item;
+            const tracksY = request.action_id.startsWith('oem.y.');
+            const tracksZHome = request.action_id === 'oem.z.manual_home';
+            setYMutationGeneration(item.generation);
+            if (tracksY) setYPendingActionId(request.action_id);
+            if (tracksZHome) setZHomeMutationGeneration(item.generation);
+            invokeYAction.mutate({ request }, {
+                onSuccess: (receipt) => {
+                    if (manualQueueEpochRef.current !== epoch || currentGenerationRef.current !== item.generation) return;
+                    setAxisSubmission({ generation: item.generation, commandId: receipt.command_id, actionId: request.action_id, receipt });
+                    if (tracksY) {
+                        setYCommandId(receipt.command_id);
+                        setYPendingActionId(null);
+                    }
+                    if (tracksZHome) setZHomeCommandId(receipt.command_id);
+                    const terminal = isManualReceiptTerminal(receipt);
+                    setManualSubmissions(items => terminal && receipt.status === 'completed'
+                        ? items.filter(row => row.key !== item.key)
+                        : items.map(row => row.key === item.key
+                            ? { ...row, state: 'accepted', commandId: receipt.command_id, receipt }
+                            : row));
+                    finishAndDrain(true);
+                },
+                onError: (error) => {
+                    if (!finishAndDrain(false)) return;
+                    const identity = bioXpPostDispatchCommandIdentity(error);
+                    if (identity !== null) {
+                        setAxisSubmission({ generation: item.generation, commandId: identity.commandId, actionId: request.action_id, receipt: null });
+                        if (tracksY) setYCommandId(identity.commandId);
+                        if (tracksZHome) setZHomeCommandId(identity.commandId);
+                    }
+                    if (tracksY) setYPendingActionId(null);
+                },
+            });
+            return;
+        }
+        if (item.kind === 'xy') {
+            invokeXYAction.mutate({ request: item.request }, {
+                onSuccess: (receipt) => {
+                    if (manualQueueEpochRef.current !== epoch || currentGenerationRef.current !== item.generation) return;
+                    acceptXYSubmission(receipt);
+                    const terminal = isManualReceiptTerminal(receipt);
+                    setManualSubmissions(items => terminal && receipt.status === 'completed'
+                        ? items.filter(row => row.key !== item.key)
+                        : items.map(row => row.key === item.key
+                            ? { ...row, state: 'accepted', commandId: receipt.command_id, receipt }
+                            : row));
+                    finishAndDrain(true);
+                },
+                onError: (error) => {
+                    if (!finishAndDrain(false)) return;
+                    retainXYUncertainty(error);
+                },
+            });
+            return;
+        }
+        invokeOperatorAction.mutate(
+            {
+                actionId: item.actionId,
+                connectionGeneration: item.generation,
+                ownershipGeneration: item.ownershipGeneration,
+                inputs: item.inputs,
+            },
+            {
+                onSuccess: (receipt) => {
+                    if (manualQueueEpochRef.current !== epoch || currentGenerationRef.current !== item.generation) return;
+                    const terminal = isManualReceiptTerminal(receipt);
+                    setManualSubmissions(items => terminal && receipt.status === 'completed'
+                        ? items.filter(row => row.key !== item.key)
+                        : items.map(row => row.key === item.key
+                            ? { ...row, state: 'accepted', commandId: receipt.command_id, receipt }
+                            : row));
+                    finishAndDrain(true);
+                },
+                onError: () => {
+                    finishAndDrain(false);
+                },
+            },
+        );
+    };
+
+    const enqueueManual = (item: QueuedManualCommand) => {
+        const entry: BioXpManualSubmission = {
+            key: item.key,
+            generation: item.generation,
+            kind: item.kind,
+            actionId: item.actionId,
+            state: manualInFlightRef.current === null ? 'submitting' : 'queued_local',
+        };
+        setManualSubmissions(items => [...items, entry]);
+        if (manualInFlightRef.current === null) {
+            dispatchManualItem(item);
+        } else {
+            manualQueueRef.current.push(item);
+            setManualPendingCount(manualQueueRef.current.length);
+        }
+    };
+
     // An operator may request normal preparation even when automatic recovery is
     // not indicated. Only that exact native condition selects Activate; all other
     // native denials (including power, latch, Stop and ownership) remain intact.
@@ -851,7 +1064,7 @@ export function BioXpCockpit({ initialTab = 'robot' }: { initialTab?: ControlTab
         const releaseSubmission = recoveryRequested ? (() => {
             recoverySubmissionRef.current = true;
             return () => { recoverySubmissionRef.current = false; return true; };
-        })() : reserveNormalSubmission();
+        })() : reserveLifecycleSubmission();
         if (!releaseSubmission) return;
         const submittedGeneration = generation;
         const submittedOwnershipGeneration = envelope.expected_ownership_generation;
@@ -893,7 +1106,14 @@ export function BioXpCockpit({ initialTab = 'robot' }: { initialTab?: ControlTab
     const invokeOperatorPath = (path: string, inputs: Record<string, unknown>) => {
         const action = operatorActionForPath(path);
         if (!action) return;
-        invokeAction(action.action_id, inputs);
+        enqueueManual({
+            kind: 'v1',
+            key: nextIdempotencyKey('bioxp-manual'),
+            generation,
+            actionId: action.action_id,
+            ownershipGeneration,
+            inputs,
+        });
     };
 
     const runControl = (axis: Axis, operation: Operation) => {
@@ -972,6 +1192,7 @@ export function BioXpCockpit({ initialTab = 'robot' }: { initialTab?: ControlTab
     ) => {
         if (!linkConnected || generation <= 0 || interruptPending(actionId)) return;
         if (actionId === 'oem.abort_all' && v2InterruptActionById(actionId)?.enabled !== true) return;
+        clearManualQueue(true);
         const idempotencyKey = nextIdempotencyKey('bioxp-stop');
         interruptMutation(actionId).mutate({
             actionId,
@@ -992,6 +1213,7 @@ export function BioXpCockpit({ initialTab = 'robot' }: { initialTab?: ControlTab
             : (() => {
                 const action = operatorActionForPath('/motion/diagnostics/stop');
                 if (!linkConnected || generation <= 0 || componentStop.isPending || action?.enabled !== true || action.safety_class !== 'stop') return;
+                clearManualQueue(false);
                 invokeAction(action.action_id, { axis }, componentStop);
             })();
 
@@ -999,44 +1221,12 @@ export function BioXpCockpit({ initialTab = 'robot' }: { initialTab?: ControlTab
 
     const submitV2 = (request: BioXpOperatorActionV2Request) => {
         if (v2ActionDisabledReason(request.action_id) !== null) return;
-        const releaseSubmission = reserveNormalSubmission();
-        if (!releaseSubmission) return;
-        setAxisSubmission(null);
-        const submittedGeneration = generation;
-        const tracksY = request.action_id.startsWith('oem.y.');
-        const tracksZHome = request.action_id === 'oem.z.manual_home';
-        setYMutationGeneration(submittedGeneration);
-        if (tracksY) {
-            setYCommandId(null);
-            setYPendingActionId(request.action_id);
-        }
-        if (tracksZHome) {
-            setZHomeMutationGeneration(submittedGeneration);
-            setZHomeCommandId(null);
-        }
-        invokeYAction.mutate({ request }, {
-            onSuccess: (receipt) => {
-                if (!releaseSubmission() || currentGenerationRef.current !== submittedGeneration) return;
-                setAxisSubmission({ generation: submittedGeneration, commandId: receipt.command_id, actionId: request.action_id, receipt });
-                if (tracksY) {
-                    setYCommandId(receipt.command_id);
-                    setYPendingActionId(null);
-                }
-                if (tracksZHome) setZHomeCommandId(receipt.command_id);
-            },
-            onError: (error) => {
-                if (!releaseSubmission() || currentGenerationRef.current !== submittedGeneration) return;
-                const identity = bioXpPostDispatchCommandIdentity(error);
-                if (identity !== null) {
-                    setAxisSubmission({ generation: submittedGeneration, commandId: identity.commandId, actionId: request.action_id, receipt: null });
-                    if (tracksY) setYCommandId(identity.commandId);
-                }
-                if (tracksY) setYPendingActionId(null);
-                if (tracksZHome) {
-                    const identity = bioXpPostDispatchCommandIdentity(error);
-                    if (identity !== null) setZHomeCommandId(identity.commandId);
-                }
-            },
+        enqueueManual({
+            kind: 'v2',
+            key: request.idempotency_key,
+            generation,
+            actionId: request.action_id,
+            request,
         });
     };
     const submitDeckV2 = (request: BioXpOperatorActionV2Request) => {
@@ -1261,23 +1451,34 @@ export function BioXpCockpit({ initialTab = 'robot' }: { initialTab?: ControlTab
     const invokeXYMove = () => {
         const envelope = v2NormalEnvelope();
         if (!envelope || xyMoveDisabled) return;
-        const releaseSubmission = reserveNormalSubmission();
-        if (!releaseSubmission) return;
-        setXYSubmission(null);
-        invokeXYAction.mutate({ request: { ...envelope, action_id: 'oem.xy.move_absolute',
-            inputs: { x: absoluteTargets.x, y: yTargetInput } } },
-        { onSuccess: receipt => { if (releaseSubmission()) acceptXYSubmission(receipt); },
-            onError: error => { if (releaseSubmission()) retainXYUncertainty(error); } });
+        const request: BioXpOperatorActionV2Request = {
+            ...envelope,
+            action_id: 'oem.xy.move_absolute',
+            inputs: { x: absoluteTargets.x, y: yTargetInput },
+        };
+        enqueueManual({
+            kind: 'xy',
+            key: request.idempotency_key,
+            generation,
+            actionId: 'oem.xy.move_absolute',
+            request,
+        });
     };
     const invokeXYHome = () => {
         const envelope = v2NormalEnvelope();
         if (!envelope || xyHomeDisabled) return;
-        const releaseSubmission = reserveNormalSubmission();
-        if (!releaseSubmission) return;
-        setXYSubmission(null);
-        invokeXYAction.mutate({ request: { ...envelope, action_id: 'oem.xy.home', inputs: {} } },
-            { onSuccess: receipt => { if (releaseSubmission()) acceptXYSubmission(receipt); },
-                onError: error => { if (releaseSubmission()) retainXYUncertainty(error); } });
+        const request: BioXpOperatorActionV2Request = {
+            ...envelope,
+            action_id: 'oem.xy.home',
+            inputs: {},
+        };
+        enqueueManual({
+            kind: 'xy',
+            key: request.idempotency_key,
+            generation,
+            actionId: 'oem.xy.home',
+            request,
+        });
     };
     const yMutationDisabled = (actionId: string) =>
         v2ActionDisabledReason(actionId) !== null
@@ -1829,10 +2030,20 @@ export function BioXpCockpit({ initialTab = 'robot' }: { initialTab?: ControlTab
                 {axisErrorLabel && submittedAxis !== 'y' && <YOperatorError label={axisErrorLabel} error={currentYInvokeError} reconcileAmbiguousOutcome />}
                 {currentAxisSubmission && <p role="status" className="mt-2 text-sm text-[var(--text-secondary)]">
                     {currentAxisSubmission.actionId} · {axisReceipt?.status ?? 'receipt unavailable / outcome uncertain'} · {currentAxisSubmission.commandId}
-                    {axisOutcomeUnresolved && ' · Do not resubmit; checking the command receipt.'}
+                    {axisOutcomeUncertain && ' · Do not resubmit; checking the command receipt.'}
                     {bioXpReceiptFailureText(axisReceipt)}
                 </p>}
                 {currentAxisSubmission && <YOperatorError label="Manual command receipt" error={axisReceiptQuery.error} />}
+                {(currentManualSubmissions.length > 0 || (currentDashboardV2?.command_queue?.items.length ?? 0) > 0) && (
+                    <div data-testid="manual-command-queue" role="status" className="mt-2 space-y-1 text-xs text-[var(--text-secondary)]">
+                        <p className="font-semibold">
+                            Manual move queue{currentManualSubmissions.length > 0 ? ` (${currentManualSubmissions.length}` : ''}{manualPendingCount > 0 ? ` · ${manualPendingCount} awaiting send` : ''}{currentManualSubmissions.length > 0 ? ')' : ''}{(currentDashboardV2?.command_queue?.items.length ?? 0) > 0 ? ` · Robot queue: ${currentDashboardV2!.command_queue!.items.length} pending` : ''}
+                        </p>
+                        {currentManualSubmissions.map(item => (
+                            <ManualSubmissionRow key={item.key} item={item} generation={generation} active={active} onTerminal={retireManualSubmission} />
+                        ))}
+                    </div>
+                )}
                 {operatorCatalog.isError && (
                     <p className="mt-1 break-words text-sm text-[var(--text-secondary)]">Robot manual-control catalog unavailable: {bioXpErrorText(operatorCatalog.error)}</p>
                 )}

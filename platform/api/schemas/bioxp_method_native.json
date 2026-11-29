@@ -1,5 +1,5 @@
 {
-  "source_commit": "6329a731b2316e0c71dab2509fdee5b6751228fd",
+  "source_commit": "e426f45218c37520dfae00fb2a51c80cd4ec9ac7",
   "application": {
     "$defs": {
       "AccountingContext": {
@@ -1188,6 +1188,13 @@
             ],
             "title": "Sensing",
             "type": "string"
+          },
+          "pressure_settings": {
+            "additionalProperties": {
+              "type": "integer"
+            },
+            "title": "Pressure Settings",
+            "type": "object"
           },
           "expected_channels": {
             "anyOf": [
@@ -5311,6 +5318,13 @@
             "title": "Detection Id",
             "type": "string"
           },
+          "pressure_settings": {
+            "additionalProperties": {
+              "type": "integer"
+            },
+            "title": "Pressure Settings",
+            "type": "object"
+          },
           "sensing": {
             "default": "pressure",
             "enum": [
@@ -5443,6 +5457,13 @@
             ],
             "title": "Sensing",
             "type": "string"
+          },
+          "pressure_settings": {
+            "additionalProperties": {
+              "type": "integer"
+            },
+            "title": "Pressure Settings",
+            "type": "object"
           },
           "expected_channels": {
             "anyOf": [
@@ -8482,6 +8503,19 @@
         "title": "Aspiration Delay Ms",
         "type": "integer"
       },
+      "dispense_delay_ms": {
+        "anyOf": [
+          {
+            "minimum": 0,
+            "type": "integer"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "title": "Dispense Delay Ms"
+      },
       "leading_air": {
         "anyOf": [
           {
@@ -10230,6 +10264,13 @@
               ],
               "title": "Sensing",
               "type": "string"
+            },
+            "pressure_settings": {
+              "additionalProperties": {
+                "type": "integer"
+              },
+              "title": "Pressure Settings",
+              "type": "object"
             },
             "expected_channels": {
               "anyOf": [
@@ -14841,6 +14882,18 @@
               "default": null,
               "title": "Holder Row"
             },
+            "offset_steps": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Offset Steps"
+            },
             "operation": {
               "const": "lower",
               "title": "Operation",
@@ -17297,6 +17350,13 @@
               ],
               "title": "Sensing",
               "type": "string"
+            },
+            "pressure_settings": {
+              "additionalProperties": {
+                "type": "integer"
+              },
+              "title": "Pressure Settings",
+              "type": "object"
             },
             "expected_channels": {
               "anyOf": [
@@ -21420,6 +21480,13 @@
               "title": "Detection Id",
               "type": "string"
             },
+            "pressure_settings": {
+              "additionalProperties": {
+                "type": "integer"
+              },
+              "title": "Pressure Settings",
+              "type": "object"
+            },
             "sensing": {
               "default": "pressure",
               "enum": [
@@ -21552,6 +21619,13 @@
               ],
               "title": "Sensing",
               "type": "string"
+            },
+            "pressure_settings": {
+              "additionalProperties": {
+                "type": "integer"
+              },
+              "title": "Pressure Settings",
+              "type": "object"
             },
             "expected_channels": {
               "anyOf": [
@@ -24591,6 +24665,19 @@
           "title": "Aspiration Delay Ms",
           "type": "integer"
         },
+        "dispense_delay_ms": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Dispense Delay Ms"
+        },
         "leading_air": {
           "anyOf": [
             {
@@ -26339,6 +26426,13 @@
                 ],
                 "title": "Sensing",
                 "type": "string"
+              },
+              "pressure_settings": {
+                "additionalProperties": {
+                  "type": "integer"
+                },
+                "title": "Pressure Settings",
+                "type": "object"
               },
               "expected_channels": {
                 "anyOf": [
