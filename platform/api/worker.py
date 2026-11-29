@@ -342,6 +342,26 @@ class WorkerRuntime:
                 await _orchestrator.stop()
                 _orchestrator = None
                 logger.info("[WORKER] GPU Orchestrator stopped")
+            # Drain in-flight remote result pulls and detached launches before
+            # releasing the single-owner worker lock.
+            try:
+                from services.remote_execution import executor as _remote_executor
+                from services import nextflow as _nextflow_service
+                raw_return_tasks = getattr(_remote_executor, "_result_return_tasks", ())
+                raw_launch_tasks = getattr(_nextflow_service, "_detached_launch_tasks", ())
+                return_iter = raw_return_tasks.values() if isinstance(raw_return_tasks, dict) else raw_return_tasks
+                launch_iter = raw_launch_tasks.values() if isinstance(raw_launch_tasks, dict) else raw_launch_tasks
+                background_tasks = [
+                    task
+                    for task in (*list(return_iter), *list(launch_iter))
+                    if task is not None and not task.done()
+                ]
+                for task in background_tasks:
+                    task.cancel()
+                if background_tasks:
+                    await asyncio.gather(*background_tasks, return_exceptions=True)
+            except Exception:
+                logger.warning("[WORKER] Failed draining background remote tasks on shutdown", exc_info=True)
             if _md_reconciler is not None:
                 await _md_reconciler.stop()
                 _md_reconciler = None

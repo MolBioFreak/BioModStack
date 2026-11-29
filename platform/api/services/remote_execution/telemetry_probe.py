@@ -112,13 +112,13 @@ def snapshot(root):
     allocation = len(os.sched_getaffinity(0))
     quota = read(cg / 'cpu.max') if v2 else None
     if quota:
-        q, period = quota.split()
-        if number(q) is not None and number(period):
-            allocation = min(allocation, float(q) / float(period))
+        parts = quota.split()
+        if len(parts) == 2 and number(parts[0]) is not None and number(parts[1]):
+            allocation = min(allocation, float(parts[0]) / float(parts[1]))
     cpu = {'allocated_cores': allocation, 'scope': 'cgroup' if v2 else 'host', 'usage_seconds': None}
     stats = read(cg / 'cpu.stat') if v2 else None
     if stats:
-        entries = dict(line.split() for line in stats.splitlines())
+        entries = {parts[0]: parts[1] for line in stats.splitlines() if len(parts := line.split()) == 2}
         usage = number(entries.get('usage_usec'))
         cpu['usage_seconds'] = usage / 1e6 if usage is not None else None
     else:
@@ -129,22 +129,31 @@ def snapshot(root):
             cpu['host_idle_ticks'] = ticks[3] + ticks[4]
     result['cpu'] = cpu
     mem = read('/proc/meminfo') or ''
-    mem = {line.split(':')[0]: int(line.split()[1]) * 1024 for line in mem.splitlines()}
+    mem = {line.split(':')[0]: int(line.split()[1]) * 1024 for line in mem.splitlines() if ':' in line and len(line.split()) >= 2}
     limit = number(read(cg / 'memory.max')) if v2 else None
     used = number(read(cg / 'memory.current')) if v2 else None
+    ram_scope = 'cgroup' if v2 and used is not None else 'host'
     if v2 and used is not None:
-        mem_stat = read(cg / 'memory.stat')
-        if mem_stat:
-            inactive_file = None
-            for line in mem_stat.splitlines():
-                parts = line.split()
-                if len(parts) == 2 and parts[0] == 'inactive_file':
-                    inactive_file = number(parts[1])
-                    break
-            if inactive_file is not None:
-                used = max(0, used - inactive_file)
-    result['ram'] = {'scope': 'cgroup' if v2 and used is not None else 'host',
-                     'limit_bytes': (min(limit, mem['MemTotal']) if 'MemTotal' in mem else limit) if limit is not None else mem.get('MemTotal'),
+        # Subtract reclaimable file page cache (inactive_file) so staging SIFs/weights
+        # does not trigger false cgroup RAM exhaustion.
+        mem_stat_raw = read(cg / 'memory.stat') or ''
+        mem_stat = {parts[0]: number(parts[1]) for line in mem_stat_raw.splitlines() if len(parts := line.split()) == 2}
+        reclaimable = mem_stat.get('inactive_file') or 0.0
+        used = max(0.0, used - reclaimable)
+    elif not v2:
+        cg1_mem = cg / 'memory'
+        cg1_limit = number(read(cg1_mem / 'memory.limit_in_bytes'))
+        cg1_used = number(read(cg1_mem / 'memory.usage_in_bytes'))
+        host_total = mem.get('MemTotal')
+        if cg1_limit is not None and cg1_used is not None and (host_total is None or cg1_limit < host_total):
+            cg1_stat_raw = read(cg1_mem / 'memory.stat') or ''
+            cg1_stat = {parts[0]: number(parts[1]) for line in cg1_stat_raw.splitlines() if len(parts := line.split()) == 2}
+            reclaimable = cg1_stat.get('total_inactive_file') or cg1_stat.get('inactive_file') or 0.0
+            limit = cg1_limit
+            used = max(0.0, cg1_used - reclaimable)
+            ram_scope = 'cgroup'
+    result['ram'] = {'scope': ram_scope,
+                     'limit_bytes': min(limit, mem['MemTotal']) if limit is not None and 'MemTotal' in mem else (limit if limit is not None else mem.get('MemTotal')),
                      'used_bytes': used if used is not None else
                          mem.get('MemTotal', 0) - mem.get('MemAvailable', 0) if 'MemAvailable' in mem else None}
     try:

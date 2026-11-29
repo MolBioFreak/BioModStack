@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import asynccontextmanager
 import fcntl
 import logging
 import hashlib
@@ -12,7 +13,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Literal, cast, overload
 
-from sqlalchemy import Integer, case, func, or_, select, update, text
+from sqlalchemy import Integer, case, exists, func, or_, select, update, text
 from types import SimpleNamespace
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -156,6 +157,87 @@ def _has_fresh_empty_inventory() -> bool:
     return False
 
 
+def _inventory_state_files(session: AsyncSession) -> tuple[Path | None, Path | None]:
+    """Return DB-scoped (state_json, lock_file) shared across API and worker processes."""
+    try:
+        bind = session.get_bind()
+        url = getattr(bind, "url", None)
+        database = getattr(url, "database", None) if url is not None else None
+        if not database or database == ":memory:":
+            return None, None
+        db_path = Path(database)
+        base = db_path.parent
+        prefix = f".{db_path.name}.remote_inventory"
+        return base / f"{prefix}_state.json", base / f"{prefix}.lock"
+    except Exception:
+        return None, None
+
+
+def _read_empty_inventory_checked_at(session: AsyncSession) -> datetime | None:
+    state_path, _ = _inventory_state_files(session)
+    if state_path is not None:
+        try:
+            payload = json.loads(state_path.read_text(encoding="utf-8"))
+            raw = payload.get("empty_checked_at")
+            if isinstance(raw, str) and raw:
+                return datetime.fromisoformat(raw)
+            if "empty_checked_at" in payload and raw is None:
+                return None
+        except (OSError, ValueError, TypeError, json.JSONDecodeError):
+            pass
+    return _empty_inventory_checked_at
+
+
+def _write_session_empty_inventory_checked_at(session: AsyncSession, value: datetime | None) -> None:
+    global _empty_inventory_checked_at
+    _empty_inventory_checked_at = value
+    state_path, _ = _inventory_state_files(session)
+    if state_path is None:
+        return
+    tmp: Path | None = None
+    try:
+        state_path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {"empty_checked_at": value.isoformat() if value is not None else None}
+        tmp = state_path.with_name(f"{state_path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
+        tmp.write_text(json.dumps(payload, separators=(",", ":")), encoding="utf-8")
+        tmp.replace(state_path)
+    except OSError:
+        if tmp is not None:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+@asynccontextmanager
+async def _cross_process_inventory_lock(session: AsyncSession):
+    """Serialize Vast inventory refresh both within a process and across API/worker."""
+    async with _inventory_refresh_lock:
+        _, lock_path = _inventory_state_files(session)
+        if lock_path is None:
+            yield
+            return
+        fd: int | None = None
+        try:
+            def _acquire() -> int:
+                lock_path.parent.mkdir(parents=True, exist_ok=True)
+                handle = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+                try:
+                    fcntl.flock(handle, fcntl.LOCK_EX)
+                except BaseException:
+                    os.close(handle)
+                    raise
+                return handle
+            fd = await asyncio.to_thread(_acquire)
+            yield
+        finally:
+            if fd is not None:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                finally:
+                    os.close(fd)
+
+
 def inventory_fresh(target: ExecutionTarget) -> bool:
     inventory = (target.provider_metadata or {}).get("inventory", {})
     try:
@@ -174,8 +256,7 @@ def target_eligible(target: ExecutionTarget) -> bool:
 
 async def invalidate_vast_inventory(session: AsyncSession) -> None:
     """Invalidate current knowledge, never historical presence or attempt evidence."""
-    global _empty_inventory_checked_at
-    _empty_inventory_checked_at = None
+    _write_session_empty_inventory_checked_at(session, None)
     metadata = ExecutionTarget.provider_metadata
     # Only the small inventory object changes. Historical workers keep tens of MB of
     # attempt evidence in the same JSON column, so it is patched in SQL, one row per
@@ -638,8 +719,14 @@ def _optional_float(value: str) -> float | None:
 async def list_targets(session: AsyncSession) -> list[ExecutionTargetResponse]:
     rows = await _status_rows(session, order=True)
     any_row = bool(rows) or (await session.scalar(select(ExecutionTarget.id).limit(1))) is not None
-    if not any_row and not _has_fresh_empty_inventory():
-        raise ExecutionTargetError("Vast inventory is unknown or expired; placement is unavailable")
+    if not any_row:
+        checked_at = _read_empty_inventory_checked_at(session)
+        db_fresh = (
+            checked_at is not None
+            and 0 <= (datetime.utcnow() - checked_at).total_seconds() <= INVENTORY_MAX_AGE_SECONDS
+        )
+        if not db_fresh and not _has_fresh_empty_inventory():
+            raise ExecutionTargetError("Vast inventory is unknown or expired; placement is unavailable")
     # A stale/unreachable member cannot hide the rest of the fleet or retained
     # ownership. Per-target admission remains fail-closed in get_ready_target.
     return [_target_response(row) for row in rows if row.active or row.leased_job_id or row.active_job_ids
@@ -740,12 +827,11 @@ async def _has_preparation_conflicts(session: AsyncSession, execution_target_id:
 
 async def refresh_vast_targets(session: AsyncSession) -> ExecutionTargetInventoryResponse:
     # Fetch and publication are one ordered operation shared by Discover/attach/lifespan.
-    async with _inventory_refresh_lock:
+    async with _cross_process_inventory_lock(session):
         return await _refresh_vast_targets(session)
 
 
 async def _refresh_vast_targets(session: AsyncSession) -> ExecutionTargetInventoryResponse:
-    global _empty_inventory_checked_at
     try:
         inventory = await list_owned_instances()
     except VastInventoryError as exc:
@@ -766,59 +852,101 @@ async def _refresh_vast_targets(session: AsyncSession) -> ExecutionTargetInvento
             active=False, state="inactive", last_error="Absent from complete owned Vast inventory",
         ).execution_options(synchronize_session=False))
         await session.commit()
-    _empty_inventory_checked_at = now
+    _write_session_empty_inventory_checked_at(session, now)
     for instance in inventory.instances:
         identifier = target_id("vast", instance.provider_instance_id)
-        target = await session.get(ExecutionTarget, identifier)
-        if target is None:
+        existing_row = (await session.execute(
+            select(
+                ExecutionTarget.id,
+                ExecutionTarget.host,
+                ExecutionTarget.port,
+                ExecutionTarget.active,
+            ).where(ExecutionTarget.id == identifier)
+        )).one_or_none()
+        inventory_payload = {
+            "status": "complete",
+            "present": True,
+            "ssh_endpoints": [e.model_dump() for e in instance.ssh_endpoints],
+            "running": instance.provider_state in RUNNING_PROVIDER_STATES,
+            "checked_at": now.isoformat(),
+        }
+        if existing_row is None:
             target = ExecutionTarget(
                 id=identifier,
                 provider="vast",
                 provider_instance_id=instance.provider_instance_id,
+                name=instance.name,
                 state="discovered",
                 active=False,
+                host=instance.host,
+                port=instance.port,
+                username=instance.username or "root",
+                capabilities=_capabilities(instance),
+                pricing=_pricing(instance),
+                provider_metadata={"inventory": inventory_payload},
+                last_seen_at=now,
                 created_at=now,
                 updated_at=now,
+                last_error=(
+                    f"Provider state is {instance.provider_state}"
+                    if instance.provider_state not in RUNNING_PROVIDER_STATES
+                    else None
+                ),
             )
             session.add(target)
-            target.host = instance.host
-            target.port = instance.port
-            target.username = instance.username or "root"
+            await session.commit()
+            continue
+
+        current_host, current_port, current_active = existing_row.host, existing_row.port, existing_row.active
         # A provider-advertised selected route remains authoritative across
         # refreshes. Do not reset a successfully selected proxy to dead direct SSH.
-        if (target.host, target.port) in {(e.host, e.port) for e in instance.ssh_endpoints}:
-            instance.host, instance.port = target.host, target.port
-        endpoint_changed = (target.host, target.port) != (instance.host, instance.port)
-        if target not in session.new:
-            # Evaluate the lease in the endpoint write itself, not a stale ORM read.
-            unleased = target_idle_clause()
-            await session.execute(update(ExecutionTarget).where(ExecutionTarget.id == identifier).values(
-                host=case((unleased, instance.host), else_=ExecutionTarget.host),
-                port=case((unleased, instance.port), else_=ExecutionTarget.port),
-                username=case((unleased, func.coalesce(ExecutionTarget.username, instance.username or "root")),
-                              else_=ExecutionTarget.username),
-            ).execution_options(synchronize_session=False))
-            await session.refresh(target)
-        target.name = instance.name
-        if endpoint_changed and target.host is not None:
-            target.active = False
-            target.state = "unavailable"
-            target.last_error = "Provider SSH endpoint changed; attachment required"
-        target.capabilities = {
-            **dict(target.capabilities or {}),
-            **_capabilities(instance),
+        if (current_host, current_port) in {(e.host, e.port) for e in instance.ssh_endpoints}:
+            instance.host, instance.port = current_host, current_port
+        endpoint_changed = (current_host, current_port) != (instance.host, instance.port)
+        # Evaluate leases and JSON merges in SQL so concurrent API/worker writes
+        # (setup, attachment, preload, managed_inventory, partition) are never clobbered.
+        unleased = target_idle_clause()
+        values: dict[str, Any] = {
+            "host": case((unleased, instance.host), else_=ExecutionTarget.host),
+            "port": case((unleased, instance.port), else_=ExecutionTarget.port),
+            "username": case((unleased, func.coalesce(ExecutionTarget.username, instance.username or "root")),
+                             else_=ExecutionTarget.username),
+            "name": instance.name,
+            "capabilities": func.json_patch(
+                func.coalesce(ExecutionTarget.capabilities, "{}"),
+                func.json(json.dumps(_capabilities(instance))),
+            ),
+            "pricing": _pricing(instance),
+            "provider_metadata": func.json_set(
+                func.json_remove(func.coalesce(ExecutionTarget.provider_metadata, "{}"), "$.dismissed_from_list"),
+                "$.inventory",
+                func.json(json.dumps(inventory_payload)),
+            ),
+            "last_seen_at": now,
+            "updated_at": now,
         }
-        target.pricing = _pricing(instance)
-        target.provider_metadata = {**dict(target.provider_metadata or {}), "inventory": {
-            "status": "complete", "present": True,
-            "ssh_endpoints": [e.model_dump() for e in instance.ssh_endpoints],
-            "running": instance.provider_state in RUNNING_PROVIDER_STATES, "checked_at": now.isoformat()}}
-        target.last_seen_at = now
-        target.updated_at = now
+        if endpoint_changed and (instance.host is not None or current_active):
+            values["active"] = False
+            values["state"] = "unavailable"
+            values["last_error"] = (
+                "Provider SSH endpoint changed; attachment required"
+                if instance.host is not None
+                else "Provider SSH endpoint unavailable; attachment required"
+            )
         if instance.provider_state not in RUNNING_PROVIDER_STATES:
-            target.state = "unavailable" if target.active else "discovered"
-            target.last_error = f"Provider state is {instance.provider_state}"
-    await session.commit()
+            values["state"] = (
+                "unavailable"
+                if values.get("active") is False and endpoint_changed
+                else case((ExecutionTarget.active.is_(True), "unavailable"), else_="discovered")
+            )
+            values["last_error"] = f"Provider state is {instance.provider_state}"
+        await session.execute(
+            update(ExecutionTarget)
+            .where(ExecutionTarget.id == identifier)
+            .values(**values)
+            .execution_options(synchronize_session=False)
+        )
+        await session.commit()
     return inventory
 
 
@@ -1141,16 +1269,25 @@ async def fail_setup(session, identifier, started_at, message: str, *, revoke_at
     """End only this setup attempt; retain inventory-owned state and errors."""
     probing = ExecutionTarget.state == "probing"
     now = datetime.utcnow()
+    started_match = (
+        ExecutionTarget.provider_metadata["setup"]["started_at"].as_string().is_(None)
+        if started_at is None
+        else ExecutionTarget.provider_metadata["setup"]["started_at"].as_string() == started_at
+    )
+    attachment_match = (
+        ExecutionTarget.provider_metadata["attachment"]["started_at"].as_string().is_(None)
+        if started_at is None
+        else ExecutionTarget.provider_metadata["attachment"]["started_at"].as_string() == started_at
+    )
     await session.execute(update(ExecutionTarget).where(
         ExecutionTarget.id == identifier, target_idle_clause(),
-        ExecutionTarget.provider_metadata["setup"]["started_at"].as_string() == started_at,
+        started_match,
         or_(probing, ExecutionTarget.provider_metadata["setup"]["phase"].as_string().in_(SETUP_ACTIVE_PHASES)),
     ).values(
-        provider_metadata=func.json_set(ExecutionTarget.provider_metadata,
+        provider_metadata=func.json_set(func.coalesce(ExecutionTarget.provider_metadata, "{}"),
             "$.setup.phase", "failed", "$.setup.message", message, "$.setup.updated_at", now.isoformat()),
         state=case((probing, "unavailable"), else_=ExecutionTarget.state),
-        active=case((or_(probing,
-            ExecutionTarget.provider_metadata["attachment"]["started_at"].as_string() == started_at),
+        active=case((or_(probing, attachment_match),
             False if revoke_attachment else case((attachment_clause(now), True), else_=False)),
             else_=ExecutionTarget.active),
         last_error=case((probing, message), else_=ExecutionTarget.last_error),
@@ -1398,7 +1535,7 @@ async def finish_activation(session: AsyncSession, identifier: str) -> Execution
         # strict SSH and prove the requested root is usable before attachment.
         try:
             attached = await checked_io(run_remote, connection, ["sh", "-s", "--", connection.remote_root],
-                input_bytes=b'set -eu\nmkdir -p -- "$1"\ntest -r "$1" && test -x "$1"\np=$(mktemp "$1/.bms-attach.XXXXXXXX")\nrm -- "$p"\nprintf "BMS_ATTACHED\\n"\nif command -v python3 >/dev/null; then printf "BMS_TELEMETRY\\n"; fi\n', timeout=60)
+                input_bytes=b'set -eu\nif [ ! -d "$1" ]; then mkdir -p -- "$1" 2>/dev/null || (command -v sudo >/dev/null && sudo -n mkdir -p -- "$1" && sudo -n chown "$(id -u):$(id -g)" -- "$1"); fi\ntest -r "$1" && test -x "$1"\np=$(mktemp "$1/.bms-attach.XXXXXXXX")\nrm -- "$p"\nprintf "BMS_ATTACHED\\n"\nif command -v python3 >/dev/null; then printf "BMS_TELEMETRY\\n"; fi\n', timeout=60)
         except RemoteConnectionError:
             raise
         except RemoteTransportError as exc:
@@ -1524,6 +1661,16 @@ async def finish_activation(session: AsyncSession, identifier: str) -> Execution
         "message": "Remote worker ready; analytics available",
         "updated_at": now.isoformat(),
     }
+    managed_inv_payload = dict(
+        manifests=manifests,
+        observation=readback.model_dump(mode="json"),
+        endpoint_sha256=endpoint_sha256,
+    )
+    caps_patch = {
+        "readiness": probe,
+        "critical_runtime": critical_release.model_dump(mode="json"),
+        "critical_runtime_binding": binding,
+    }
     published = await session.execute(
         update(ExecutionTarget).where(
             ExecutionTarget.id == identifier,
@@ -1549,18 +1696,15 @@ async def finish_activation(session: AsyncSession, identifier: str) -> Execution
                 "$.attachment", func.json(json.dumps({**attachment, "telemetry": True})),
                 "$.managed_boot_id", boot,
                 "$.critical_runtime_manifest", func.json(json.dumps(manifest)),
-                "$.managed_inventory", func.json(json.dumps(dict(
-                    manifests=manifests,
-                    observation=readback.model_dump(mode="json"),
-                    endpoint_sha256=endpoint_sha256,
-                ))),
+                "$.managed_inventory", func.json(json.dumps(managed_inv_payload)),
                 "$.critical_runtime_endpoint_sha256", endpoint_sha256,
                 "$.setup", func.json(json.dumps(ready_setup)),
             ),
             host_key_sha256=fingerprint,
-            capabilities={**dict(target.capabilities or {}), "readiness": probe,
-                          "critical_runtime": critical_release.model_dump(mode="json"),
-                          "critical_runtime_binding": binding},
+            capabilities=func.json_patch(
+                func.coalesce(ExecutionTarget.capabilities, "{}"),
+                func.json(json.dumps(caps_patch)),
+            ),
         ).execution_options(synchronize_session=False)
     )
     if published.rowcount != 1:
@@ -1604,15 +1748,48 @@ async def dismiss_target(session: AsyncSession, execution_target_id: str) -> Exe
 async def deactivate_target(
     session: AsyncSession,
     execution_target_id: str,
+    *,
+    force: bool = False,
 ) -> ExecutionTargetResponse:
     target = await get_target(session, execution_target_id)
     if await _has_nonterminal_jobs(session, execution_target_id):
         raise ExecutionTargetError(
             "Execution target has nonterminal Jobs and cannot be detached"
         )
+    returning_job = await session.scalar(
+        select(Job.id).where(
+            Job.execution_target_id == execution_target_id,
+            or_(
+                Job.remote_state == "returning",
+                Job.provenance["remote_diagnostics"]["state"].as_string() == "returning",
+            ),
+        ).limit(1)
+    )
+    if returning_job is not None:
+        raise ExecutionTargetError(
+            "Execution target has an active result pull in progress; wait or cancel the pull before detaching"
+        )
+    if not force:
+        unpulled_job = await session.scalar(
+            select(Job.id).where(
+                Job.execution_target_id == execution_target_id,
+                Job.remote_state.in_(("results_available", "result_pull_failed")),
+            ).limit(1)
+        )
+        if unpulled_job is not None:
+            raise ExecutionTargetError(
+                "Execution target has unpulled remote results; pull results first or confirm detach with force=true"
+            )
+    no_blocking_jobs = ~exists(
+        select(Job.id).where(
+            Job.execution_target_id == ExecutionTarget.id,
+            blocking_job_clause(),
+        )
+    )
     changed = await session.execute(update(ExecutionTarget).where(
         ExecutionTarget.id == execution_target_id, target_idle_clause(),
         ExecutionTarget.state != "probing", preload_idle_clause(),
+        no_blocking_jobs,
     ).values(active=False, state="inactive", updated_at=datetime.utcnow()).execution_options(synchronize_session=False))
     if changed.rowcount != 1:
         await session.rollback()

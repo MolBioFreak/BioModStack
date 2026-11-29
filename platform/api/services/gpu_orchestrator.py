@@ -1207,6 +1207,14 @@ def _profile_startup_reserve(profile: Dict[str, Any], peak_estimate: int) -> int
     return max(1, min(peak_estimate, startup_reserve))
 
 
+def _naive_utc(value: Any) -> datetime | None:
+    if not isinstance(value, datetime):
+        return None
+    if value.tzinfo is not None:
+        return value.astimezone(timezone.utc).replace(tzinfo=None)
+    return value
+
+
 def _effective_job_model_type(job: Any) -> str:
     mode = str(getattr(job, "mode", "") or "").strip().lower()
     if mode == "maturation_child":
@@ -1270,7 +1278,8 @@ def _running_job_reservation_mb(job: Any, live_vram_mb: Optional[int], *, gpu_fl
 
     if started_at is not None:
         try:
-            age_seconds = max(0.0, (datetime.utcnow() - started_at).total_seconds())
+            naive_started = _naive_utc(started_at)
+            age_seconds = max(0.0, (datetime.utcnow() - naive_started).total_seconds()) if naive_started is not None else 0.0
         except Exception:
             age_seconds = 0.0
         if age_seconds <= startup_grace:
@@ -1874,11 +1883,13 @@ async def _reserve_remote_capacity(
             if not packed:
                 return None
             selected = [packed[0][1]]
+        selected_rows = [row for row in rows if row["index"] in selected]
         required_per_gpu_mb = info.scheduler_reservation_mb
         if info.model_type == "nanopore":
             selected_reqs = [
                 _job_required_mb(info, int(row.get("memory_total_mb") or 0), config)
-                for row in rows if row["index"] in selected
+                for row in selected_rows
+                if int(row.get("memory_total_mb") or 0) > 0
             ]
             if selected_reqs:
                 required_per_gpu_mb = max(selected_reqs)
@@ -1887,7 +1898,7 @@ async def _reserve_remote_capacity(
             minimum_gpu_memory_mb=info.minimum_gpu_memory_mb,
             devices=[dict(gpu_index=row["index"], gpu_uuid=row["uuid"],
                           memory_total_mb=row.get("memory_total_mb"), memory_used_mb=row.get("memory_used_mb"))
-                     for row in rows if row["index"] in selected])
+                     for row in selected_rows])
     snapshot["target_identity"] = identity
     return dict(schema="bms.remote-execution-assignment.v1", execution_target_id=str(target.id),
         root_job_id=str(job.id), lease_id=uuid.uuid4().hex, target_identity=identity,
@@ -2593,7 +2604,8 @@ def pack_jobs_to_gpus(
             last_launch_at = gpu_last_launch_at.get(gpu.index)
             if cooldown_ms > 0 and last_launch_at is not None and not availability_override:
                 try:
-                    if datetime.utcnow() - last_launch_at < cooldown_delta:
+                    naive_launch = _naive_utc(last_launch_at)
+                    if naive_launch is not None and datetime.utcnow() - naive_launch < cooldown_delta:
                         continue
                 except Exception:
                     pass
@@ -3712,6 +3724,7 @@ class GPUOrchestrator:
                     leased_owner
                     | Job.params["permanent_delete_cleanup"].as_boolean().is_(True)
                     | (Job.remote_state == "results_available")
+                    | (Job.remote_state == "returning")
                     | (
                         Job.status.in_(("failed", "cancelled"))
                         & (Job.provenance["remote_diagnostics"]["state"].as_string() == "returning")

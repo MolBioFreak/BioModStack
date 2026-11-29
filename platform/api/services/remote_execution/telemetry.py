@@ -7,6 +7,7 @@ from copy import deepcopy
 from datetime import datetime, timezone, timedelta
 import json
 import logging
+import os
 from pathlib import Path
 import time
 import uuid
@@ -62,6 +63,7 @@ class RemoteTelemetry:
         self.epoch = uuid.uuid4().hex
         self.sequence = 0
         self._persist = persist
+        self._snapshot_cache: tuple[str, int, int, dict] | None = None
 
     @staticmethod
     def _snapshot_path() -> Path:
@@ -75,38 +77,58 @@ class RemoteTelemetry:
     def _write_snapshot(self) -> None:
         if not self._persist:
             return
+        tmp: Path | None = None
         try:
             path = self._snapshot_path()
             path.parent.mkdir(parents=True, exist_ok=True)
+            now_mono = time.monotonic()
+            now_wall = time.time()
+            entries_payload = {}
+            for key, entry in self.entries.items():
+                history = entry.get("history")
+                if not history:
+                    continue
+                serialized = []
+                for item in history:
+                    if len(item) == 4:
+                        seq, _mono, wall_ts, sample = item
+                    else:
+                        seq, mono_ts, sample = item
+                        wall_ts = now_wall - max(0.0, now_mono - float(mono_ts))
+                    serialized.append([seq, wall_ts, sample])
+                entries_payload[self._key_str(key)] = {
+                    "epoch": entry.get("epoch", self.epoch),
+                    "history": serialized,
+                }
             payload = {
                 "epoch": self.epoch,
                 "sequence": self.sequence,
-                "entries": {
-                    self._key_str(key): {
-                        "epoch": entry.get("epoch", self.epoch),
-                        "history": [
-                            [seq, wall_ts, sample]
-                            for seq, _mono, wall_ts, sample in entry["history"]
-                        ],
-                    }
-                    for key, entry in self.entries.items()
-                    if entry.get("history")
-                },
+                "entries": entries_payload,
             }
-            tmp = path.with_suffix(".json.tmp")
+            tmp = path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
             tmp.write_text(json.dumps(payload, separators=(",", ":")), encoding="utf-8")
             tmp.replace(path)
-        except OSError:
-            pass
+            self._snapshot_cache = None
+        except (OSError, RuntimeError, ValueError, TypeError):
+            logging.getLogger(__name__).warning("Failed to persist remote telemetry snapshot", exc_info=True)
+            if tmp is not None:
+                try:
+                    tmp.unlink(missing_ok=True)
+                except OSError:
+                    pass
 
     def _load_shared_entry(self, key: tuple) -> tuple[dict | None, int | None]:
         if not self._persist:
             return None, None
         try:
             path = self._snapshot_path()
-            if not path.is_file():
-                return None, None
-            payload = json.loads(path.read_text(encoding="utf-8"))
+            stat_result = path.stat()
+            cache_sig = (str(path), stat_result.st_mtime_ns, stat_result.st_size)
+            if self._snapshot_cache is not None and self._snapshot_cache[:3] == cache_sig:
+                payload = self._snapshot_cache[3]
+            else:
+                payload = json.loads(path.read_text(encoding="utf-8"))
+                self._snapshot_cache = (*cache_sig, payload)
             raw_entry = (payload.get("entries") or {}).get(self._key_str(key))
             if not isinstance(raw_entry, dict) or not raw_entry.get("history"):
                 return None, None
@@ -224,6 +246,7 @@ class RemoteTelemetry:
                 sample['error'] = 'Remote telemetry execution timed out'
             else:
                 sample['error'] = 'Remote collection failed or timed out'
+                logging.getLogger(__name__).warning('Remote telemetry collection failed for target %s (%s)', target.id, type(exc).__name__)
         sample['collection_duration_ms'] = round((time.monotonic() - started) * 1000, 2)
         self.sequence += 1
         sample['sequence'] = self.sequence
