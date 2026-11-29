@@ -227,6 +227,7 @@ export function ColabWorkerFleet({
 }) {
     const queryClient = useQueryClient();
     const [showStartForm, setShowStartForm] = useState(false);
+    const [forceDetachTargetId, setForceDetachTargetId] = useState<string | null>(null);
     const [selectedGpu, setSelectedGpu] = useState<ColabCreateRuntimeRequest['gpu']>('T4');
     const [highMem, setHighMem] = useState(false);
     const [runtimeName, setRuntimeName] = useState('');
@@ -304,10 +305,18 @@ export function ColabWorkerFleet({
     ]);
 
     const detachColabMutation = useMutation({
-        mutationFn: (executionTargetId: string) => deactivateExecutionTarget(executionTargetId),
+        mutationFn: ({ targetId, force = false }: { targetId: string; force?: boolean }) =>
+            deactivateExecutionTarget(targetId, force ? { force: true } : undefined),
         onSuccess: (response) => {
+            setForceDetachTargetId(null);
             clearSelectedTargetStorage(response.data.id);
             return queryClient.invalidateQueries({ queryKey: ['execution-targets'] });
+        },
+        onError: (error, variables) => {
+            const message = colabOperationErrorMessage(error);
+            if (!variables.force && /unpulled|force=true/i.test(message)) {
+                setForceDetachTargetId(variables.targetId);
+            }
         },
     });
 
@@ -622,14 +631,26 @@ export function ColabWorkerFleet({
                                         className="flex max-w-full shrink-0 flex-wrap items-center justify-end gap-2 sm:ml-auto"
                                     >
                                         {target.active && (
-                                            <button
-                                                type="button"
-                                                onClick={() => detachColabMutation.mutate(target.id)}
-                                                disabled={detachColabMutation.isPending || isAttaching}
-                                                className="shrink-0 whitespace-nowrap rounded-xl border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs font-semibold text-amber-200 disabled:opacity-50"
-                                            >
-                                                {detachColabMutation.isPending && detachColabMutation.variables === target.id ? 'Detaching…' : 'Detach'}
-                                            </button>
+                                            <>
+                                                <button
+                                                    type="button"
+                                                    onClick={() => detachColabMutation.mutate({ targetId: target.id })}
+                                                    disabled={(detachColabMutation.isPending && detachColabMutation.variables?.targetId === target.id) || isAttaching}
+                                                    className="shrink-0 whitespace-nowrap rounded-xl border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs font-semibold text-amber-200 disabled:opacity-50"
+                                                >
+                                                    {detachColabMutation.isPending && detachColabMutation.variables?.targetId === target.id ? 'Detaching…' : 'Detach'}
+                                                </button>
+                                                {forceDetachTargetId === target.id && (
+                                                    <button
+                                                        type="button"
+                                                        onClick={() => detachColabMutation.mutate({ targetId: target.id, force: true })}
+                                                        disabled={detachColabMutation.isPending && detachColabMutation.variables?.targetId === target.id}
+                                                        className="shrink-0 whitespace-nowrap rounded-xl border border-red-500/50 bg-red-500/15 px-3 py-2 text-xs font-semibold text-red-200 disabled:opacity-50"
+                                                    >
+                                                        Force detach
+                                                    </button>
+                                                )}
+                                            </>
                                         )}
                                         {target.can_remove_from_list && (
                                             <button

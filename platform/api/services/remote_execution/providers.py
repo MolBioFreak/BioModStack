@@ -94,7 +94,7 @@ class ColabProviderAdapter:
         script = (
             b"set -eu\n"
             b"if [ -f /usr/lib64-nvidia/libcuda.so.1 ] && ! ldconfig -p 2>/dev/null | grep -q libcuda[.]so[.]1; then\n"
-            b"  printf /usr/lib64-nvidia\n > /etc/ld.so.conf.d/00-colab-nvidia.conf\n"
+            b"  printf '/usr/lib64-nvidia\\n' > /etc/ld.so.conf.d/00-colab-nvidia.conf\n"
             b"  ldconfig\n"
             b"fi\n"
         )
