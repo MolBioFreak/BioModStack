@@ -14,7 +14,7 @@ def private_cm_images(placement, monkeypatch):
     from services.remote_execution import images
     original = images.image_reference
     def reference(name, root, params=None):
-        return ((roots['containers'] / name, None) if name == 'frustrampnn.sif'
+        return ((roots['containers'] / name, None) if name == 'pytorch_frustratometer.sif'
                 else original(name, root, params))
     monkeypatch.setattr(bundle, 'image_reference', reference)
     monkeypatch.setattr(images, 'image_reference', reference)
@@ -50,7 +50,7 @@ def test_canonical_root_preview_and_bundle(placement, monkeypatch, backend):
     materialized = materialize_trusted_internal_request(controls, output_dir=roots['results']/'canonical', request_id='9d0a1104-01bf-4a12-8e2e-5d9a2baec3cb', principal_id='offline-operator')
     (materialized.request_path.parent / "cm_runtime_registry_v1.json").write_text(json.dumps({"schema_name":"cm_runtime_registry", "schema_version":1}))
     before = materialized.request_path.read_bytes()
-    job.params = dict(materialized.launch_params, gpu_id=0, run_frustrampnn=True)
+    job.params = dict(materialized.launch_params, gpu_id=0, run_frustratometer=True)
     invocation = compile_installed(placement, 'conformational_mapping', 'map')
     assert invocation.execution_plan.complete, invocation.execution_plan.blockers
     if backend == "confornets":
@@ -71,7 +71,7 @@ def test_canonical_root_preview_and_bundle(placement, monkeypatch, backend):
     from services.remote_execution import bundle
     real_resolve = bundle.resolve_image
     monkeypatch.setattr(bundle, 'resolve_image', lambda name, root, params:
-        root / name if name == 'frustrampnn.sif' else real_resolve(name, root, params))
+        root / name if name == 'pytorch_frustratometer.sif' else real_resolve(name, root, params))
     result = pack(placement, invocation)
     assert result.envelope is not None
     assert materialized.request_path.read_bytes() == before
@@ -102,7 +102,7 @@ async def test_actual_cm_operator_route_stored_job_bundle(placement, monkeypatch
     monkeypatch.setattr(submission, '_server_confornets_identity', lambda: dict(identity))
     monkeypatch.setattr(cm, '_runtime_registry', lambda _: {'schema_name':'cm_runtime_registry', 'schema_version':1, 'offline_fixture':True})
     real_resolve = bundle.resolve_image
-    monkeypatch.setattr(bundle, 'resolve_image', lambda name, root, params: root / name if name == 'frustrampnn.sif' else real_resolve(name, root, params))
+    monkeypatch.setattr(bundle, 'resolve_image', lambda name, root, params: root / name if name == 'pytorch_frustratometer.sif' else real_resolve(name, root, params))
     controls = _request_params(backend)
     controls['feature_policy'].update(rna_msa_enabled=False, msa_settings=dict(msa_provider='colabfold_api', colabfold_use_env=False))
     if backend == 'protenix_v2_ensemble':

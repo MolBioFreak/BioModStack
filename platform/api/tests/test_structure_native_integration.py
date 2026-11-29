@@ -18,7 +18,7 @@ def test_boltz_seed_catalog_and_compiler_preserve_native_default(mode, seed, tmp
     field = next(p for p in definition.params if p.name == 'boltz_seed')
     assert field.default is None and field.required is False
     assert 'boltz_seed' in next(m for m in definition.modes if m.id == mode).params
-    params = {'sequence': 'ACG', 'boltz_use_msa': False, 'run_frustrampnn': False,
+    params = {'sequence': 'ACG', 'boltz_use_msa': False, 'run_frustratometer': False,
               'boltz_seed': seed}
     assert registry.validate_job_params('boltz2', mode, params) == []
     invocation = nextflow.compile_nextflow_invocation('boltz2', mode, params, str(tmp_path))

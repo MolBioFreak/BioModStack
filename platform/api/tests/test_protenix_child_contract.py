@@ -17,7 +17,7 @@ def test_child_compilation_retains_native_validator_and_dependencies(tmp_path, m
                   protenix_use_msa=msa, protenix_msa_backend='colabfold_api',
                   protenix_seeds='0,17', protenix_n_sample=3,
                   protenix_use_template=False, protenix_anchor_target=False,
-                  run_frustrampnn=False, run_immunogenicity_scoring=False)
+                  run_frustratometer=False, run_immunogenicity_scoring=False)
     invocation = nextflow.compile_nextflow_invocation('antibody_child', 'validation_batch', params, str(tmp_path / 'out'))
     assert invocation.entrypoint == 'workflows/antibody_child.nf'
     assert invocation.execution_plan is not None
@@ -62,7 +62,7 @@ def test_generic_templates_do_not_invent_target_anchoring():
 
 def test_parent_protenix_selector_reaches_selected_component():
     metadata = selected_execution_metadata('antibody_denovo', 'antibody_denovo_pipeline',
-        {'structure_validator': 'protenix', 'protenix_use_msa': False, 'run_frustrampnn': False},
+        {'structure_validator': 'protenix', 'protenix_use_msa': False, 'run_frustratometer': False},
         'workflows/antibody_denovo.nf')
     assert 'BatchProtenixValidation' in {c.component_key for c in metadata.static_components}
     assert not any('Unsupported native structure_validator: protenix' in b.reason for b in metadata.blockers)

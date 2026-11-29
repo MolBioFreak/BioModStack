@@ -33,7 +33,7 @@ def bundle_metadata_fixture(*, runtime_assets=False):
     """
     from model_registry import selected_execution_metadata
     metadata = selected_execution_metadata('protenix', 'complex', {
-        'pred_method': 'protenix', 'protenix_use_msa': False, 'run_frustrampnn': False,
+        'pred_method': 'protenix', 'protenix_use_msa': False, 'run_frustratometer': False,
     }, 'workflows/complex_prediction.nf')
     component = next(row for row in metadata.static_components if row.component_key == 'PrepProtenixComplex')
     dependencies = set(component.dependency_ids)
@@ -51,7 +51,7 @@ def bundle_metadata_fixture(*, runtime_assets=False):
 def isolated_image_selection(tmp_path, monkeypatch):
     # Compiler tests must never discover a host installation release or image.
     for key in ('BMS_PROTENIX_CONTAINER_PATH', 'BMS_CM_CONFORNETS_CONTAINER_PATH',
-                'BMS_FRUSTRAMPNN_SIF', 'BMS_RUNTIME_IMAGE_LANE'):
+                'BMS_RUNTIME_IMAGE_PYTORCH_FRUSTRATOMETER_SIF', 'BMS_RUNTIME_IMAGE_LANE'):
         monkeypatch.delenv(key, raising=False)
     monkeypatch.setenv('BMS_RUNTIME_IMAGE_STORE', str(tmp_path / 'isolated-store'))
     monkeypatch.setattr(bundle, 'get_container_dir', lambda: tmp_path / 'isolated-containers')
@@ -90,17 +90,9 @@ def package(tmp_path, monkeypatch):
     launcher.chmod(0o755)
     monkeypatch.setenv('BMS_NEXTFLOW_BIN', str(launcher))
     for key in ('BMS_PROTENIX_CONTAINER_PATH', 'BMS_CM_CONFORNETS_CONTAINER_PATH',
-                'BMS_FRUSTRAMPNN_SIF', 'BMS_RUNTIME_IMAGE_STORE', 'BMS_RUNTIME_IMAGE_LANE'):
+                'BMS_RUNTIME_IMAGE_PYTORCH_FRUSTRATOMETER_SIF', 'BMS_RUNTIME_IMAGE_STORE', 'BMS_RUNTIME_IMAGE_LANE'):
         monkeypatch.delenv(key, raising=False)
-    from services.frustrampnn import runtime as strict
-    from dataclasses import replace
-    import hashlib
-    monkeypatch.setattr(strict, 'FRUSTRAMPNN_RUNTIME_IDENTITY', replace(
-        strict.FRUSTRAMPNN_RUNTIME_IDENTITY,
-        configured_sif_path=str(roots['containers'] / 'frustrampnn.sif'),
-        sif_sha256=hashlib.sha256(b'fixture-image-not-executed').hexdigest()))
-    monkeypatch.setattr(strict, 'get_container_dir', lambda: roots['containers'])
-    monkeypatch.setattr(strict, 'get_container_path', lambda name: roots['containers'] / name)
+    (roots['containers'] / 'pytorch_frustratometer.sif').write_bytes(b'fixture-image-not-executed')
     monkeypatch.setenv('BMS_CM_API_RUNTIME_DIR', str(roots['runtime']))
     monkeypatch.setenv('BMS_API_PYTHON', str(current/'venv/bin/python'))
     monkeypatch.setenv('BMS_REMOTE_API_BASE_URL', 'https://bms.example.invalid')

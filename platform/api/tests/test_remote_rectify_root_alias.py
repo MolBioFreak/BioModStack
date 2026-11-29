@@ -50,7 +50,7 @@ async def test_real_native_root_plan_retains_identity_and_full_authority(admissi
     # normalization nor either native compiler/metadata resolver is replaced.
     params = {'selected_input_dir': str(tmp_path), 'skip_rfantibody': True,
               'run_structure_validation': True, 'structure_validator': 'boltz2',
-              'boltz_use_msa': False, 'run_frustrampnn': False,
+              'boltz_use_msa': False, 'run_frustratometer': False,
               'seq_design_fampnn': False, 'seq_design_antifold': False,
               'seq_design_proteinmpnn': False}
     request = JobCreate(name='boundary', model_id='template_antibody_denovo',
@@ -90,7 +90,7 @@ def test_root_aggregate_preserves_specific_candidate_and_unknown_result_identity
     root = dict(model_type='template_antibody_denovo', stage_mode=ANTIBODY_REFINEMENT_PIPELINE)
     assert resolve_result_contract(**root, result_set='unknown').analysis_contract_id is None
     assert resolve_result_contract(**root, artifact_class='validated_complex').analysis_contract_id == 'structure_prediction_v1'
-    assert resolve_result_contract(**root, artifact_class='backbone_complex').analysis_contract_id == 'antibody_backbone_v1'
+    assert resolve_result_contract(**root, artifact_class='backbone_complex').analysis_contract_id is None
     assert resolve_result_contract(**root).supported_analyzers == []
 
 
@@ -105,7 +105,7 @@ async def test_typed_root_inputs_and_public_preview(admission, tmp_path, monkeyp
     source.mkdir()
     pdb = source / 'input.pdb'
     pdb.write_bytes((Path(__file__).parent / 'fixtures/md/1AKI.pdb').read_bytes())
-    params = {'run_structure_validation': False, 'run_frustrampnn': False,
+    params = {'run_structure_validation': False, 'run_frustratometer': False,
               'seq_design_fampnn': False, 'seq_design_antifold': False,
               'seq_design_proteinmpnn': False}
     if mode == ANTIBODY_REFINEMENT_PIPELINE:

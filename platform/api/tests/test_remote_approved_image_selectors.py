@@ -16,7 +16,7 @@ def selector_invocation(model, command, native=None):
     """Explicit lower-layer selector fixture; not a native compiler proof."""
     from services.nextflow import build_selected_execution_plan
     native = {'pred_method': 'protenix', 'protenix_use_msa': False,
-              'run_frustrampnn': False, **(native or {})}
+              'run_frustratometer': False, **(native or {})}
     invocation = NativeInvocation.capture(model_id=model, mode="predict", command=command,
         requested=native, effective=native, native_parameters=native,
         entrypoint="workflows/structure_prediction.nf")
@@ -166,10 +166,10 @@ def test_standalone_provisioning_preserves_semantic_name_without_original(approv
 
 def test_public_image_binding_does_not_restore_retired_model(approved):
     from model_registry import get_registry
-    for model in ('frustrampnn', 'conformational_mapping'):
+    for model in ('rfantibody', 'conformational_mapping'):
         with pytest.raises(ValueError, match='Independent image binding is not available'):
             cache.independent_plan(SimpleNamespace(kind='image', model_id=model))
-    assert get_registry().get_model('frustrampnn') is None
+    assert get_registry().get_model('rfantibody') is None
     containers, _, _, _ = approved
     # Experimental image provisioning is separate from canonical CM execution.
     assert images.resolve_image('confornets.sif', containers) == containers / 'confornets.sif'
@@ -178,22 +178,22 @@ def test_public_image_binding_does_not_restore_retired_model(approved):
 def test_disabled_optional_image_selector_does_not_add_transport_or_input(approved, monkeypatch, tmp_path):
     """Saved off-stage selectors are not selected assets (offline fixture only)."""
     containers, _, _, _ = approved
-    missing = str(containers / 'missing-frustra.sif')
+    missing = str(containers / 'missing-frustratometer.sif')
     argv = ['nextflow', 'run', 'workflows/structure_prediction.nf',
-            '--frustrampnn_container_path', missing]
+            '--pytorch_frustratometer_container_path', missing]
     invocation = selector_invocation('protenix', argv, {
-        'run_frustrampnn': False, 'frustrampnn_container_path': missing})
+        'run_frustratometer': False, 'pytorch_frustratometer_container_path': missing})
     assert invocation.execution_plan is not None
-    assert not any(d.relative_path == 'frustrampnn.sif'
+    assert not any(d.relative_path == 'pytorch_frustratometer.sif'
                    for d in invocation.execution_plan.dependencies)
     command, effective = bundle.compile_remote_dependencies('protenix', 'predict', argv,
         native_invocation=invocation)
     assert command[:len(argv)] == argv
     assert command[command.index('--protenix_container_path') + 1] == str(approved[2])
-    assert effective['frustrampnn_container_path'] == missing
+    assert effective['pytorch_frustratometer_container_path'] == missing
     assets = bundle._runtime_assets('protenix', 'predict', effective, native_invocation=invocation)
     assert (approved[2], 'containers/protenix.sif') in assets
-    assert all(relative != 'containers/frustrampnn.sif' for _, relative in assets)
+    assert all(relative != 'containers/pytorch_frustratometer.sif' for _, relative in assets)
     monkeypatch.setattr(bundle, 'get_data_root', lambda: tmp_path)
     monkeypatch.setattr(bundle, 'get_inputs_dir', lambda: tmp_path)
     monkeypatch.setattr(bundle, 'get_results_dir', lambda: tmp_path)
@@ -227,23 +227,23 @@ def test_recording_rejects_changed_cas_bytes_instead_of_approving_new_hash(appro
         bundle._record_file(image, 'runtime/containers/protenix.sif', 'runtime')
 
 
-def test_frustra_central_digest_not_arbitrary_release_membership(approved, monkeypatch):
-    from dataclasses import replace
-    from services.frustrampnn import runtime
+def test_frustratometer_selector_requires_retained_approved_release(approved, monkeypatch):
     containers, root, image, digest = approved
-    monkeypatch.setenv('BMS_FRUSTRAMPNN_SIF', str(image))
-    monkeypatch.setattr(runtime, 'get_container_dir', lambda: containers)
-    monkeypatch.setattr(runtime, 'get_container_path', lambda name: containers / name)
-    monkeypatch.setattr(runtime, 'FRUSTRAMPNN_RUNTIME_IDENTITY', replace(
-        runtime.FRUSTRAMPNN_RUNTIME_IDENTITY, configured_sif_path=str(image), sif_sha256=digest))
-    assert images.resolve_image('frustrampnn.sif', containers) == image
-    assert not (containers / 'frustrampnn.sif').exists()
-    source = root / 'wrong-science.sif'
-    source.write_bytes(b'wrong scientific image')
-    wrong_digest = hashlib.sha256(source.read_bytes()).hexdigest()
-    wrong = publish_image(source, root, wrong_digest)
+    selector = 'BMS_RUNTIME_IMAGE_PYTORCH_FRUSTRATOMETER_SIF'
     with transaction(root):
-        commit_release(root, 'production', {'BMS_FRUSTRAMPNN_SIF': dict(path=str(wrong), sha256=wrong_digest)})
-    monkeypatch.setenv('BMS_FRUSTRAMPNN_SIF', str(wrong))
+        commit_release(root, 'production', {selector: dict(path=str(image), sha256=digest)})
+    monkeypatch.setenv(selector, str(image))
+    assert images.resolve_image('pytorch_frustratometer.sif', containers) == image
+    assert not (containers / 'pytorch_frustratometer.sif').exists()
+    source = root / 'unregistered-frustra.sif'
+    source.write_bytes(b'unregistered scientific image')
+    unregistered = publish_image(source, root, hashlib.sha256(source.read_bytes()).hexdigest())
+    monkeypatch.setenv(selector, str(unregistered))
     with pytest.raises((OSError, RuntimeError, ValueError)):
-        images.resolve_image('frustrampnn.sif', containers)
+        images.resolve_image('pytorch_frustratometer.sif', containers)
+    monkeypatch.setenv(selector, str(image))
+    image.chmod(0o600)
+    image.write_bytes(b'tampered scientific image')
+    image.chmod(0o400)
+    with pytest.raises((OSError, RuntimeError, ValueError)):
+        images.resolve_image('pytorch_frustratometer.sif', containers)

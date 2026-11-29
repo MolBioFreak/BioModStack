@@ -26,6 +26,13 @@ spec.loader.exec_module(roster)
 provider = roster.provider
 
 
+@pytest.fixture(autouse=True)
+def _isolated_bms_inputs(tmp_path, monkeypatch):
+    inputs = tmp_path / 'bms_inputs'
+    inputs.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv('BMS_INPUTS', str(inputs))
+
+
 @pytest.fixture
 def cm(tmp_path, monkeypatch):
     monkeypatch.setenv('PATH', str(Path(sys.executable).parent) + os.pathsep + os.environ['PATH'])
@@ -51,7 +58,7 @@ def cm(tmp_path, monkeypatch):
 
 def compile_cm(tmp_path, path, **extra):
     return nextflow.compile_nextflow_invocation('conformational_mapping', 'map',
-        dict(cm_request_path=str(path), gpu_id=0, run_frustrampnn=True, **extra),
+        dict(cm_request_path=str(path), gpu_id=0, run_frustratometer=True, **extra),
         str(tmp_path / 'results'), 'cm-job', source_identity=SourceIdentity('a'*40, 'b'*40))
 
 
@@ -217,7 +224,7 @@ def test_cm_canonical_materializer_preserves_requested_settings(tmp_path, monkey
     invocation = compile_cm(tmp_path, materialized.request_path)
     assert invocation.native_parameters['colabfold_use_env'] is False
     assert invocation.native_parameters['msa_provider'] == 'colabfold_api'
-    assert invocation.native_parameters['run_frustrampnn'] is True
+    assert invocation.native_parameters['run_frustratometer'] is True
     assert materialized.request_path.read_bytes() == original_bytes
     assert json.loads(invocation.requested_json) == dict(materialized.launch_params, gpu_id=0)
 

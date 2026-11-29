@@ -142,6 +142,13 @@ async def admission(tmp_path, monkeypatch):
     identity = SourceIdentity('a' * 40, 'b' * 40)
     monkeypatch.setattr(SourceIdentity, 'from_checkout', lambda *_: identity)
     monkeypatch.setattr(bundle, 'current_source_identity', lambda *_: (identity.revision, identity.tree))
+    bms_root = tmp_path / 'bms_isolated'
+    for env_key, sub in (('BMS_DATA', 'data'), ('BMS_INPUTS', 'inputs'),
+                         ('BMS_RESULTS_DIR', 'results'), ('BMS_WEIGHTS', 'weights'),
+                         ('BMS_CONTAINER_DIR', 'apptainer')):
+        d = bms_root / sub
+        d.mkdir(parents=True, exist_ok=True)
+        monkeypatch.setenv(env_key, str(d))
     engine = create_async_engine(f'sqlite+aiosqlite:///{tmp_path / "admission.sqlite"}')
     async with engine.begin() as connection:
         await connection.run_sync(Base.metadata.create_all)
@@ -169,7 +176,7 @@ async def admission(tmp_path, monkeypatch):
 
 def request(model='boltz2', msa=False):
     return dict(name='admission', model_id=model, mode='predict', execution_target_id='vast:one',
-        params={'sequence': 'ACDEFGHIKLMNPQRSTVWY', 'run_frustrampnn': False,
+        params={'sequence': 'ACDEFGHIKLMNPQRSTVWY', 'run_frustratometer': False,
                 ('protenix_use_msa' if model == 'protenix' else 'boltz_use_msa'): msa})
 
 
@@ -461,10 +468,18 @@ async def test_extra_blocker_on_msa_service_remains_visible(admission, monkeypat
 
 
 @pytest.mark.asyncio
-async def test_unsupported_plan_and_forged_parent_do_not_enqueue(admission):
+async def test_unsupported_plan_and_forged_parent_do_not_enqueue(admission, monkeypatch):
+    from dataclasses import replace
+    import model_registry
+    from component_runtime import UnresolvedField
+    original = model_registry.selected_execution_metadata
+    def with_unsupported_settings(*args, **kwargs):
+        metadata = original(*args, **kwargs)
+        return replace(metadata, blockers=metadata.blockers + (
+            UnresolvedField('boltz2', 'effective_settings', 'unsupported setting', 'Unsupported setting blocks admission'),))
+    monkeypatch.setattr(model_registry, 'selected_execution_metadata', with_unsupported_settings)
     client, factory = admission
     payload = request()
-    payload['params'].pop('run_frustrampnn')
     preview = (await client.post('/jobs/execution-plan/preview', json=payload)).json()
     assert preview['admissible'] is False
     assert any(row['field'] == 'effective_settings' for row in preview['blockers'])

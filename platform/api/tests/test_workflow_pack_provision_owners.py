@@ -38,10 +38,6 @@ def pack(request, assets, monkeypatch):
     containers, weights = assets
     monkeypatch.setenv('BMS_CONTAINER_DIR', str(containers))
     monkeypatch.setenv('BMS_WEIGHTS', str(weights))
-    from dataclasses import replace
-    from services.frustrampnn import runtime
-    monkeypatch.setattr(runtime, 'FRUSTRAMPNN_RUNTIME_IDENTITY', replace(
-        runtime.FRUSTRAMPNN_RUNTIME_IDENTITY, configured_sif_path=str(containers / 'frustrampnn.sif')))
     refs = model_registry.workflow_pack_dependencies(selection.workflow_id)
     for ref in refs:
         path = (containers if ref.kind == 'image' else weights) / ref.relative_path
@@ -100,7 +96,7 @@ def test_full_pack_records_keep_leaf_owners_and_pinned_bytes(pack, monkeypatch):
     assert all(owner == 'protenix' for name, owner in observed.items() if name.startswith('weights/protenix/'))
     if selection.workflow_id == 'antibody_denovo':
         assert observed['weights/alphafold/params'] == 'bindcraft2'
-        assert observed['weights/rfantibody'] == 'rfantibody'
+        assert observed['weights/caliby/model_params/caliby/soluble_caliby_v1.ckpt'] == 'caliby_binder'
         assert observed['weights/ppiflow/binder.ckpt'] == 'ppiflow_protein_binder'
     pinned = next(row for row in entries if row.remote_destination == 'weights/boltz/native.ckpt')
     assert pinned.source == obj and pinned.sha256 == obj.parent.name

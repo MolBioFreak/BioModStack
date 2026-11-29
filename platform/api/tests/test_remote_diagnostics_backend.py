@@ -183,26 +183,35 @@ async def test_launch_cache_progress_is_durable_and_fenced_without_ssh_transacti
         assert j.status == ('cancelled' if supersede == 'cancel' else 'queued')
 
 
-@pytest.mark.parametrize('candidate_id', [None, 'candidate-1'])
-def test_worker_parent_candidate_preserves_authority_and_rejects_null(tmp_path, monkeypatch, candidate_id):
+@pytest.mark.parametrize('valid_settings', [False, True])
+def test_worker_parent_candidate_preserves_authority_and_rejects_invalid_settings(tmp_path, monkeypatch, valid_settings):
     import base64
+    import hashlib
     import json
-    import runpy
-    script = Path(__file__).resolve().parents[3] / 'scripts/stage_frustrampnn_parent_candidate.py'
-    metadata = dict(candidate_id=candidate_id, parent_job_id='parent-job',
+    scripts_dir = Path(__file__).resolve().parents[3] / 'scripts'
+    monkeypatch.syspath_prepend(str(scripts_dir))
+    import run_frustratometer_parent_fanout as fanout
+    metadata = dict(candidate_id='candidate-1', parent_job_id='parent-job',
         parent_workflow_id='parent-workflow', producer_stage='structure_prediction',
-        producer_candidate_key='candidate-key', requiredness='required')
+        producer_candidate_key='candidate-key')
     source = tmp_path / 'source.cif'
     source.write_text('unchanged science')
-    monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr('sys.argv', [str(script), '--source', str(source), '--metadata-base64',
-        base64.b64encode(json.dumps(metadata).encode()).decode()])
-    if candidate_id is None:
-        with pytest.raises(ValueError, match='terminal candidate authority is invalid'):
-            runpy.run_path(str(script), run_name='__main__')
-        assert not list(tmp_path.glob('candidate_*'))
+    request_out = tmp_path / 'prepared_request.json'
+    settings = {} if valid_settings else {'modes': ['invalid_mode']}
+    argv = [
+        '--mode', 'prepare-remote',
+        '--meta-base64', base64.b64encode(json.dumps(metadata).encode()).decode(),
+        '--settings-base64', base64.b64encode(json.dumps(settings).encode()).decode(),
+        '--input', str(source),
+        '--request-out', str(request_out),
+    ]
+    if not valid_settings:
+        with pytest.raises(ValueError):
+            fanout.main(argv)
+        assert not request_out.exists()
     else:
-        runpy.run_path(str(script), run_name='__main__')
-        destination = tmp_path / ('candidate_' + candidate_id)
-        assert json.loads((destination / 'metadata.json').read_text()) == metadata
-        assert (destination / 'source.cif').read_bytes() == source.read_bytes()
+        assert fanout.main(argv) == 0
+        doc = json.loads(request_out.read_text())
+        assert doc['source']['metadata'] == metadata
+        assert doc['source']['sha256'] == hashlib.sha256(source.read_bytes()).hexdigest()
+        assert doc['source']['size_bytes'] == len(source.read_bytes())

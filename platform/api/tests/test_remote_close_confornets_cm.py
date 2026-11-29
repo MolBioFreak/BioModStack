@@ -36,7 +36,7 @@ def test_canonical_selected_service_and_native_features(placement, tmp_path, mon
     materialized = materialize_trusted_internal_request(controls, output_dir=root,
         request_id='9d0a1104-01bf-4a12-8e2e-5d9a2baec3cb', principal_id='offline-operator')
     original = materialized.request_path.read_bytes()
-    job.params = dict(materialized.launch_params, gpu_id=0, run_frustrampnn=True)
+    job.params = dict(materialized.launch_params, gpu_id=0, run_frustratometer=True)
     job.model_id, job.mode = 'conformational_mapping', 'map'
     invocation = nextflow.compile_job_nextflow_invocation(job, job.params, job.output_dir)
     plan = invocation.execution_plan

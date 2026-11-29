@@ -188,8 +188,8 @@ async def test_mounted_post_only_progress_and_no_job_mutation(store):
     calls = []
     async def prewarm(**kw):
         calls.append(kw)
-        await kw['progress']({'phase':'transferring','artifact':'containers/frustrampnn.sif',
-            'message':'Uploading containers/frustrampnn.sif'})
+        await kw['progress']({'phase':'transferring','artifact':'containers/pytorch_frustratometer.sif',
+            'message':'Uploading containers/pytorch_frustratometer.sif'})
         reached.set()
         await gate.wait()
         await kw['check_fence']()
@@ -212,7 +212,7 @@ async def test_mounted_post_only_progress_and_no_job_mutation(store):
         assert result.status_code == 202, result.text
         await reached.wait()
         rows = (await client.get('/execution-targets')).json()
-        assert rows[0]['preload']['artifact'] == 'containers/frustrampnn.sif'
+        assert rows[0]['preload']['artifact'] == 'containers/pytorch_frustratometer.sif'
         assert (await client.post('/execution-targets/vast:1/preload',json={'job_id':'recipe'})).status_code == 409
         async with store() as s:
             with pytest.raises(ExecutionTargetError):

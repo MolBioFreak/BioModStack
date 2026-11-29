@@ -143,7 +143,7 @@ def test_selected_native_aliases_keep_inputs_and_public_boundary(stage, model, m
     registry = get_registry()
     assert registry.validate_job_params(model, mode, payload['params'])
     assert registry.validate_job_params(model, mode, {}, native_entrypoint=entrypoint)
-    assert registry.validate_job_params(model, mode, {**payload['params'], 'rfantibody_num_designs': 0}, native_entrypoint=entrypoint)
+    assert registry.validate_job_params(model, mode, {**payload['params'], 'seqs_per_design': 0}, native_entrypoint=entrypoint)
     assert registry.validate_job_params(model, mode, payload['params'], native_entrypoint='workflows/protein_design.nf')
     # Internal authority never enables a disabled backing model.
     definition = registry.get_internal_model_definition('antibody_denovo')
@@ -205,26 +205,26 @@ def _job(output, params, identity, *, model_id='protenix', mode='predict'):
 ])
 def test_commands_without_native_plan_rejected_without_disabling_science(workflow):
     """A command alone is not a plan; callback filenames are not admission gates."""
-    command = ['nextflow', 'run', f'workflows/{workflow}.nf', '--run_frustrampnn', 'true']
+    command = ['nextflow', 'run', f'workflows/{workflow}.nf', '--run_frustratometer', 'true']
     invocation = NativeInvocation.capture(
         model_id='protenix', mode='predict', command=command,
-        requested={'run_frustrampnn': True}, effective={'run_frustrampnn': True},
-        native_parameters={'run_frustrampnn': True}, entrypoint=f'workflows/{workflow}.nf',
+        requested={'run_frustratometer': True}, effective={'run_frustratometer': True},
+        native_parameters={'run_frustratometer': True}, entrypoint=f'workflows/{workflow}.nf',
     )
     original = list(command)
     with pytest.raises(RemoteBundleError, match='complete selected native execution plan; no local fallback'):
         compile_remote_dependencies('protenix', 'predict', command, native_invocation=invocation)
     assert command == original
-    assert invocation.native_parameters['run_frustrampnn'] is True
+    assert invocation.native_parameters['run_frustratometer'] is True
 
 
 @pytest.mark.parametrize('mode', ['predict', 'complex'])
 def test_self_contained_prediction_keeps_required_stage(mode, tmp_path, compiler_environment, monkeypatch):
-    from services.frustrampnn.settings import FrustraMPNNRequestedSettings
+    from services.frustratometer.settings import default_settings
     requested = {
-        'sequence': 'ACDEFG', 'run_frustrampnn': True, 'gpu_id': 0,
+        'sequence': 'ACDEFG', 'run_frustratometer': True, 'gpu_id': 0,
         'protenix_use_msa': False,
-        'frustrampnn_settings': FrustraMPNNRequestedSettings().model_dump(mode='json'),
+        'frustratometer_settings': default_settings(),
     }
     job = _job(tmp_path / 'output', requested, compiler_environment, mode=mode)
     invocation = nextflow.compile_job_nextflow_invocation(job, requested, job.output_dir)
@@ -233,21 +233,20 @@ def test_self_contained_prediction_keeps_required_stage(mode, tmp_path, compiler
     assert invocation.execution_plan.complete, invocation.execution_plan.metadata.blockers
     compiled, params = compile_remote_dependencies(
         'protenix', mode, list(invocation.command), native_invocation=invocation)
-    assert params['run_frustrampnn'] is True
-    assert params['frustrampnn_physical_gpu_id'] == 0
-    assert compiled[compiled.index('--run_frustrampnn') + 1] == 'true'
+    assert params['run_frustratometer'] is True
+    assert compiled[compiled.index('--run_frustratometer') + 1] == 'true'
     assert not (tmp_path / 'output').exists()
 
 
 def test_real_compiler_preserves_typed_snapshots_and_supported_nested_values(tmp_path, compiler_environment):
     settings = {
-        'settings_value_origin': 'operator_request',
-        'protein_selection': {'chains': ['A'], 'regions': []},
-        'batching_enabled': False, 'structures_per_job': 1,
+        'modes': ['singleresidue', 'mutational'],
+        'singleresidue_scan': True,
+        'chains': ['A'],
     }
     params = {'sequence': 'ACDEFG', 'protenix_seeds': [0, 7],
               'protenix_use_msa': False, 'protenix_oom_retry_attempts': 0,
-              'frustrampnn_settings': settings}
+              'frustratometer_settings': settings}
     expected_request = json.loads(json.dumps(params))
     invocation = nextflow.compile_nextflow_invocation('protenix', 'predict', params, str(tmp_path / 'out'))
     native = invocation.native_parameters
@@ -255,16 +254,14 @@ def test_real_compiler_preserves_typed_snapshots_and_supported_nested_values(tmp
     assert native['protenix_use_msa'] is False
     assert type(native['protenix_oom_retry_attempts']) is int
     assert native['protenix_oom_retry_attempts'] == 0
-    assert native['frustrampnn_settings']['protein_selection'] == settings['protein_selection']
-    assert native['frustrampnn_settings']['batching_enabled'] is False
-    assert native['frustrampnn_settings_value_origin'] == 'operator_request'
-    assert 'settings_value_origin' not in native['frustrampnn_settings']
+    assert native['frustratometer_settings']['chains'] == ['A']
+    assert native['frustratometer_settings']['singleresidue_scan'] is True
     params['protenix_seeds'].append(99)
-    settings['protein_selection']['chains'].append('B')
-    native['frustrampnn_settings']['protein_selection']['chains'].clear()
+    settings['chains'].append('B')
+    native['frustratometer_settings']['chains'].clear()
     assert json.loads(invocation.requested_json) == expected_request
     assert json.loads(invocation.effective_json)['protenix_seeds'] == [0, 7]
-    assert invocation.native_parameters['frustrampnn_settings']['protein_selection']['chains'] == ['A']
+    assert invocation.native_parameters['frustratometer_settings']['chains'] == ['A']
     with pytest.raises(FrozenInstanceError):
         setattr(invocation, 'command', ('changed',))
 
@@ -276,9 +273,8 @@ def test_selected_plan_preserves_identity_and_detached_settings(tmp_path, compil
 
     params = {'sequence': 'ACDEFG', 'protenix_use_msa': False,
               'protenix_seeds': [0, 7], 'protenix_oom_retry_attempts': 0,
-              'frustrampnn_settings': {'batching_enabled': False, 'structures_per_job': 1,
-                  'settings_value_origin': 'operator_request',
-                  'protein_selection': {'chains': ['A'], 'regions': []}}}
+              'frustratometer_settings': {'modes': ['singleresidue'],
+                  'singleresidue_scan': True, 'chains': ['A']}}
     # Native compilation must not materialize or call the MSA preparation owner.
     monkeypatch.setattr(NativeInvocation, 'materialize_inputs',
                         lambda *args: pytest.fail('compile materialized inputs'))
@@ -564,13 +560,13 @@ def test_conformational_command_without_plan_retains_selected_science(tmp_path, 
             'protein_msa_enabled': True, 'templates_enabled': False, 'rna_msa_enabled': False}}))
     invocation = nextflow.compile_nextflow_invocation('conformational_mapping', 'map', {
         'cm_request_path': str(tmp_path / 'request.json'), 'gpu_id': 0,
-        'run_frustrampnn': True,
+        'run_frustratometer': True,
     }, str(tmp_path / 'out'), job_id='native-job')
     assert invocation.entrypoint == 'workflows/conformational_mapping.nf'
     assert invocation.execution_plan is not None and invocation.execution_plan.complete
     _, projected = compile_remote_dependencies('conformational_mapping', 'map',
         list(invocation.command), native_invocation=invocation)
-    assert projected['run_frustrampnn'] is True
+    assert projected['run_frustratometer'] is True
     # The CM root contract now completes this plan; exercise the missing-plan
     # negative explicitly rather than relying on that former implementation gap.
     from dataclasses import replace
@@ -578,7 +574,7 @@ def test_conformational_command_without_plan_retains_selected_science(tmp_path, 
     with pytest.raises(RemoteBundleError, match='complete selected native execution plan; no local fallback'):
         compile_remote_dependencies('conformational_mapping', 'map', list(invocation.command),
                                     native_invocation=without_plan)
-    assert invocation.native_parameters['run_frustrampnn'] is True
+    assert invocation.native_parameters['run_frustratometer'] is True
     assert not (tmp_path / 'out').exists()
 
 
@@ -609,12 +605,12 @@ def test_real_batch_compiler_captures_ordered_json_and_csv(tmp_path, compiler_en
 async def test_real_boltz_authority_transport_is_sealed_without_science_mutation(
         mode, tmp_path, compiler_environment, monkeypatch):
     from services import boltz_launch_authority as native
-    from services.frustrampnn.settings import FrustraMPNNRequestedSettings
+    from services.frustratometer.settings import default_settings
     params = {'sequence': 'ACDEFG', 'sequence_name': 'native-input', 'boltz_use_msa': False}
     if mode == 'predict':
         # The native prediction workflow selects this stage by default. Supply
         # its real typed settings rather than silently disabling it in a test.
-        params['frustrampnn_settings'] = FrustraMPNNRequestedSettings().model_dump(mode='json')
+        params['frustratometer_settings'] = default_settings()
     if mode == 'complex':
         params['complex_components'] = [{'type': 'protein', 'id': 'A', 'sequence': 'ACDEFG'}]
     output = tmp_path / 'boltz-output'
@@ -716,7 +712,7 @@ def test_launch_callers_structurally_share_helper_and_forward_command():
 @pytest.mark.parametrize('model,mode,entrypoint,params,expected', [
     ('protein_modification_experimental', 'de_novo_design', 'denovo_generation', {'pcad_backend': 'disco'}, {'PrepProteinCadRequest', 'RunDISCO'}),
     ('protein_modification_experimental', 'de_novo_design', 'denovo_generation', {'pcad_backend': 'laproteina'}, {'PrepProteinCadRequest', 'RunLaProteina'}),
-    ('boltz_cp_experimental', 'design', 'boltz_cp_experimental', {'run_frustrampnn': False}, {'RunBoltzCPExperimental', 'FinalizeBoltzCPExperimental'}),
+    ('boltz_cp_experimental', 'design', 'boltz_cp_experimental', {'run_frustratometer': False}, {'RunBoltzCPExperimental', 'FinalizeBoltzCPExperimental'}),
     ('antibody_child', 'validation_batch', 'antibody_child', {'structure_validator': 'boltz2'}, {'BatchBoltzValidation', 'AlignBoltzValidation'}),
     ('protein_modification_experimental', 'region_redesign', 'region_redesign', {'plr_seq_method': 'mpnn'}, {'PrepProteinLocalMPNN', 'RunMPNN', 'ExportProteinLocalMPNNResults'}),
     ('nanopore', 'fastq_qc', 'ngs/ont_fastq_qc', {'ont_workflow_id': 'ont_fastq_qc', 'ont_input_mode': 'fastq', 'fastq_path': '/logical/reads.fastq', 'reference_fasta': '/logical/ref.fasta'}, {'FastqAlign', 'FastqDimerAnalysis', 'BuildDimerCanonicalOutputs', 'FastqPlasmidQC', 'ConstructVerify'}),
@@ -789,7 +785,7 @@ def test_selected_cm_requires_native_request_snapshot_not_path_guessing():
         'workflows/conformational_mapping.nf')
     assert any(row.component_key == 'CanonicalConformationalImport' for row in imported.static_components)
     assert not any(row.relative_path == 'protenix.sif' for row in imported.dependencies)
-    assert any(row.component_key == 'CanonicalConformationalAnalysisPlaneV2' for row in imported.static_components)
+    assert any(row.component_key == 'CanonicalConformationalAnalysisPlane' for row in imported.static_components)
     assert imported.dynamic_templates
 
 
@@ -827,7 +823,7 @@ def test_selected_descriptor_roster_matches_actual_compiler_dispatch():
         params = {'md_config': {'engine': 'gromacs', 'replicas': 2},
                   'cm_request': {'backend': 'external_import'},
                   'pred_method': 'rf3' if model == 'rf3' else 'protenix',
-                  'protenix_use_msa': False, 'run_frustrampnn': False,
+                  'protenix_use_msa': False, 'run_frustratometer': False,
                   'bam_path': '/logical/reads.bam', 'reference_fasta': '/logical/reference.fasta'}
         metadata = selected_execution_metadata(model, mode, params, path)
         assert metadata.descriptors_reviewed, (model, mode, path)
@@ -863,7 +859,7 @@ def test_protein_design_sequence_branch_reuses_native_prediction(predictor, expe
     from model_registry import selected_execution_metadata
     params = {'sequence_input': 'ACDEFG', 'pred_method': predictor,
               'boltz_use_msa': False, 'protenix_use_msa': False,
-              'run_frustrampnn': False}
+              'run_frustratometer': False}
     before = dict(params)
     metadata = selected_execution_metadata('boltz2', 'predict', params,
                                            'workflows/protein_design.nf')
@@ -878,7 +874,7 @@ def test_protein_design_sequence_branch_reuses_native_prediction(predictor, expe
 def test_rf3_sequence_is_unsupported_but_pdb_checkpoint_member_is_known():
     from model_registry import selected_execution_metadata, native_checkpoint_dependencies
     metadata = selected_execution_metadata('rf3', 'predict',
-        {'sequence_input': 'ACDEFG', 'pred_method': 'rf3', 'run_frustrampnn': False},
+        {'sequence_input': 'ACDEFG', 'pred_method': 'rf3', 'run_frustratometer': False},
         'workflows/protein_design.nf')
     assert not metadata.dependency_closure_complete
     assert not any(row.component_key == 'RunRF3' for row in metadata.static_components)

@@ -394,7 +394,7 @@ def test_cm_real_compiler_preserves_request_siblings_and_trusted_owner(roots, tm
     monkeypatch.setattr(nextflow, 'resolve_nextflow_executable', lambda: 'nextflow')
     invocations = []
     nextflow.build_nextflow_command('conformational_mapping', 'map',
-        {'cm_request_path': str(request), 'gpu_id': 0, 'run_frustrampnn': True},
+        {'cm_request_path': str(request), 'gpu_id': 0, 'run_frustratometer': True},
         str(roots['results']/'job'), job_id='job', materialize_inputs=False,
         native_invocations=invocations)
     assert len(invocations) == 1

@@ -29,7 +29,7 @@ def keys(deps):
 def test_every_structure_subset_native_closure_and_full_compatibility():
     components = model_registry.workflow_pack_components('structure_prediction')
     ids = [item['model_id'] for item in components]
-    assert {item['model_id'] for item in components if item['selected_by_default']} == {'protenix', 'frustrampnn'}
+    assert {item['model_id'] for item in components if item['selected_by_default']} == {'protenix', 'pytorch_frustratometer'}
     assert keys(refs(ids)) == keys(refs())
     for count in range(len(ids) + 1):
         for subset in combinations(ids, count):
@@ -38,9 +38,9 @@ def test_every_structure_subset_native_closure_and_full_compatibility():
             assert keys(actual) == expected
             assert len(actual) == len(expected)
             assert not any('mmcif' in item.relative_path or 'search_database' in item.relative_path for item in actual)
-    assert keys(refs(['frustrampnn'])) == keys(model_registry.model_runtime_dependencies('frustrampnn', internal=True))
+    assert keys(refs(['pytorch_frustratometer'])) == keys(model_registry.model_runtime_dependencies('pytorch_frustratometer'))
     assert keys(refs(['boltz_cp_experimental'])) == keys(model_registry.model_runtime_dependencies('boltz_cp_experimental'))
-    assert not any('esm' in item.relative_path for item in refs(['protenix', 'frustrampnn']))
+    assert not any('esm' in item.relative_path for item in refs(['protenix', 'pytorch_frustratometer']))
     with pytest.raises(ValueError, match='Unknown workflow'):
         WorkflowPackSelection(kind='workflow_pack', workflow_id='structure_prediction', component_ids=['made_up'])
 
@@ -53,20 +53,11 @@ def pack_assets(assets, monkeypatch):
             path /= 'fixture.bin'
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(('inert selected preparation ' + ref.relative_path).encode())
-    # Frustra's central pin is import-bound, unlike conventional image roots.
-    # Keep the real identity/path validator with an explicitly inert private pin.
-    import hashlib
-    from dataclasses import replace
-    from services.frustrampnn import runtime
-    path = assets[0] / 'frustrampnn.sif'
-    monkeypatch.setattr(runtime, 'FRUSTRAMPNN_RUNTIME_IDENTITY', replace(
-        runtime.FRUSTRAMPNN_RUNTIME_IDENTITY, configured_sif_path=str(path),
-        sif_sha256=hashlib.sha256(path.read_bytes()).hexdigest()))
     return assets
 
 
 def test_selected_layouts_never_publish_partial_combined_consumers(pack_assets):
-    selection = WorkflowPackSelection(kind='workflow_pack', workflow_id='structure_prediction', component_ids=['protenix', 'frustrampnn'])
+    selection = WorkflowPackSelection(kind='workflow_pack', workflow_id='structure_prediction', component_ids=['protenix', 'pytorch_frustratometer'])
     entries = cache.independent_plan(selection, publication={})
     groups = cache.workflow_pack_weight_layouts(selection, entries)
     assert set(groups) == {'protenix', 'protenix_anchored'}

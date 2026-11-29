@@ -35,7 +35,7 @@ def placement(offline_bundle, monkeypatch):
     # Exercise real selected runtime resolution; only support interpreter provisioning is out of scope.
     monkeypatch.setattr(bundle, '_runtime_assets', lambda *args, **kwargs:
         RUNTIME_ASSETS(*args, **{**kwargs, 'include_support': False}))
-    job.params = dict(sequence='ACDE', sequence_name='ordered', run_frustrampnn=False,
+    job.params = dict(sequence='ACDE', sequence_name='ordered', run_frustratometer=False,
                       boltz_use_msa=False)
     return roots, job, target
 

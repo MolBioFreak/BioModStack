@@ -403,9 +403,9 @@ def test_remote_reporter_does_not_call_http_or_require_credentials(remote, monke
     def forbidden(*args, **kwargs):
         pytest.fail("remote stage reporter attempted HTTP")
     monkeypatch.setattr("requests.post", forbidden)
-    monkeypatch.setattr("sys.argv", [str(reporter_path), "job-one", "frustrampnn", "not_requested"])
+    monkeypatch.setattr("sys.argv", [str(reporter_path), "job-one", "pytorch_frustratometer", "not_requested"])
     reporter.main()
-    assert (remote[0] / RECEIPT_DIRECTORY / "frustrampnn.terminal.json").exists()
+    assert (remote[0] / RECEIPT_DIRECTORY / "pytorch_frustratometer.terminal.json").exists()
 
 
 def test_worker_manifest_includes_stage_receipts(remote):
@@ -430,10 +430,8 @@ async def test_apply_uses_exact_session_and_preserves_scientific_ingestion(remot
     from unittest.mock import AsyncMock
     import sqlalchemy
     from services.remote_stage_receipts import apply_remote_stage_receipts
-    from services.result_ingester import _ingest_explicit_frustrampnn_results
-
     root, attempt = remote
-    write(stage="frustrampnn", status="not_requested")
+    write(stage="pytorch_frustratometer", status="not_requested")
     job = SimpleNamespace(id="job-one", remote_attempt_id=attempt,
         execution_target_id="target", remote_state="returning", status="awaiting_input",
         nextflow_run_id=f"remote:{attempt}", output_dir=str(root), child_output_dir=None,
@@ -444,8 +442,7 @@ async def test_apply_uses_exact_session_and_preserves_scientific_ingestion(remot
     args = dict(session=session, job=job, attempt_id=attempt, output_root=root, manifest=manifest(root, attempt))
     assert await apply_remote_stage_receipts(**args) == 1
     assert job.completed_stages == []
-    assert job.stage_outputs == {"frustrampnn": []}
-    assert await _ingest_explicit_frustrampnn_results(job, root, session, commit=False) is None
+    assert job.stage_outputs == {"pytorch_frustratometer": []}
     assert job.status == "awaiting_input"
     assert "stage_report_token_sha256" not in job.provenance
     job.remote_state = "results_available"
