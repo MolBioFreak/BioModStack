@@ -99,8 +99,10 @@ export interface ProjectHubItem {
     status: string;
     experiment_id: string | null;
     updated_at: string | null;
-    open_href: string;
+    open_href: string | null;
     detach: ProjectHubDetachTarget | null;
+    unavailable?: boolean;
+    unavailable_reason?: string | null;
 }
 
 export interface ProjectHubExperimentSummary {

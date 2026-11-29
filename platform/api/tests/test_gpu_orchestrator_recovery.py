@@ -219,7 +219,7 @@ async def test_overlapping_local_cycles(tmp_path, monkeypatch, mb, devices, mode
             if not selected.is_set() and 'ORDER BY jobs.priority DESC' in str(statement):
                 selected.set()
                 await asyncio.wait_for(resume.wait(), 5)
-            if str(statement) == 'BEGIN IMMEDIATE' and not lock_held.is_set():
+            if mb and str(statement) == 'BEGIN IMMEDIATE' and not lock_held.is_set():
                 lock_held.set()
                 await asyncio.wait_for(contender.wait(), 5)
             return result
@@ -252,6 +252,48 @@ async def test_overlapping_local_cycles(tmp_path, monkeypatch, mb, devices, mode
     if len(devices) == expected == 2:
         assert {row[3] for row in launches} == set(devices)
     await engine.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('peer_gib, second_runs', [(16, False), (8, True)])
+async def test_cpu_cycle_rechecks_durable_budget_after_peer_handoff(tmp_path, monkeypatch, peer_gib, second_runs):
+    from services import local_resource_placement as placement
+
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'cpu-budget.db'}")
+    factory = sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+    monkeypatch.setattr(placement, 'applied_local_policy', lambda: SimpleNamespace(cpu_threads=16, memory_bytes=32 * 1024**3))
+    monkeypatch.setattr(gpu_module, 'read_scheduler_config', lambda: {})
+
+    def queued(key, gib, priority):
+        return Job(id=key, name=key, model_id='cpu-only', mode='run', status='queued', queue_status='queued',
+                   params={'resources': {'cpu_threads': 1, 'dram_gb': gib}}, priority=priority, vram_estimate_mb=0)
+
+    handoffs = []
+    async def launch(job_id, **kwargs):
+        async with factory() as reader:
+            row = await reader.get(Job, job_id)
+            handoffs.append((job_id, row.queue_status))
+        if job_id == 'first':
+            # A new high-priority peer claims capacity while the first scheduler is in handoff.
+            async with factory() as peer:
+                peer.add(queued('peer', peer_gib, 100))
+                await peer.commit()
+            await GPUOrchestrator(factory, lambda: [], launch)._process_cycle()
+
+    try:
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+        async with factory() as seed:
+            seed.add_all([queued('first', 8, 2), queued('second', 16, 1)])
+            await seed.commit()
+        await GPUOrchestrator(factory, lambda: [], launch)._process_cycle()
+        expected = ['first', 'peer'] + (['second'] if second_runs else [])
+        assert handoffs == [(key, 'running') for key in expected]
+        async with factory() as check:
+            assert (await check.get(Job, 'second')).queue_status == ('running' if second_runs else 'queued')
+            assert (await placement.active_local_resource_usage(check)).dram_bytes <= 32 * 1024**3
+    finally:
+        await engine.dispose()
 
 
 @pytest.mark.asyncio

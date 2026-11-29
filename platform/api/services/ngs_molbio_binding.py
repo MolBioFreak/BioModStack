@@ -165,11 +165,20 @@ def format_binding_status(
     state: MolBioNGSDomainState,
     receipt_id: str | None = None,
     receipt_sha256: str | None = None,
+    hub_receipt_present: bool | None = None,
 ) -> dict[str, Any]:
-    effective_receipt_id = receipt_id or state.binding_receipt_id
-    effective_receipt_sha256 = receipt_sha256 or state.binding_receipt_sha256
+    effective_receipt_id = receipt_id if receipt_id else None
+    effective_receipt_sha256 = (
+        (receipt_sha256 or state.binding_receipt_sha256)
+        if effective_receipt_id is not None
+        else None
+    )
+    hub_linked = bool(effective_receipt_id) and (
+        True if hub_receipt_present is None else bool(hub_receipt_present)
+    )
     in_sync = (
-        state.project_id == project_id
+        hub_linked
+        and state.project_id == project_id
         and state.global_experiment_id == global_experiment_id
         and state.global_domain_experiment_revision_id == domain_revision_id
     )
@@ -219,10 +228,7 @@ async def bind_domain_to_hub(
         global_experiment_id=global_experiment_id,
         domain_id=domain_id,
     )
-    if domain.current_revision_id != expected_domain_revision_id:
-        raise RevisionConflict("expected_domain_revision_id does not match current Domain revision")
 
-    domain_payload = json.loads(domain_rev.canonical_payload)
     request_scope = f"ngs_molbio_binding:{project_id}:{global_experiment_id}:{domain_id}"
     request_sha256 = _digest(
         canonical_json(
@@ -253,6 +259,11 @@ async def bind_domain_to_hub(
                     return cached
             except json.JSONDecodeError:
                 pass
+
+    if domain.current_revision_id != expected_domain_revision_id:
+        raise RevisionConflict("expected_domain_revision_id does not match current Domain revision")
+
+    domain_payload = json.loads(domain_rev.canonical_payload)
 
     # Step 1: Commit domain state first in molbio_ngs.db (idempotent by domain_id).
     timestamp = _utc_now()
@@ -348,7 +359,7 @@ async def bind_domain_to_hub(
             "availability": "available",
             "source_build_revision": "m6-direct-binding",
             "verified_at": timestamp,
-            "reopen_uri": f"/molbio-ngs/{domain_id}",
+            "reopen_uri": f"/molbio-ngs/domain-experiments/{domain_id}",
             "binding_receipt": json.loads(receipt_json),
         },
     )
@@ -362,6 +373,7 @@ async def bind_domain_to_hub(
         state=state,
         receipt_id=hub_receipt.resource_id,
         receipt_sha256=receipt_sha256,
+        hub_receipt_present=True,
     )
     if existing_claim is None:
         global_session.add(
@@ -410,6 +422,12 @@ async def get_binding_status(
         )
         .order_by(ExperimentExternalEntityReceipt.created_at.desc())
     )
+    hub_receipt_matches = (
+        hub_receipt is not None
+        and hub_receipt.generation_or_revision == domain_rev.resource_id
+        and hub_receipt.content_digest == state.binding_receipt_sha256
+        and hub_receipt.availability == "available"
+    )
     return format_binding_status(
         project_id=project_id,
         project_revision_id=project_rev.resource_id,
@@ -418,8 +436,9 @@ async def get_binding_status(
         domain_id=domain_id,
         domain_revision_id=domain_rev.resource_id,
         state=state,
-        receipt_id=hub_receipt.resource_id if hub_receipt is not None else state.binding_receipt_id,
-        receipt_sha256=state.binding_receipt_sha256,
+        receipt_id=hub_receipt.resource_id if hub_receipt is not None else None,
+        receipt_sha256=hub_receipt.content_digest if hub_receipt is not None else None,
+        hub_receipt_present=hub_receipt_matches,
     )
 
 

@@ -93,7 +93,11 @@ from migrations.remove_ont_terminal_manifest_hash_udfs import (
     migrate as migrate_remove_ont_terminal_manifest_hash_udfs,
 )
 from migrations.drop_retired_and_legacy_molbio_tables import (
+    _RETIRED_AND_LEGACY_TABLES as _MIGRATION_51_RETIRED_TABLES,
     migrate_drop_retired_and_legacy_molbio_tables,
+)
+from migrations.inline_design_json_artifacts import (
+    migrate as migrate_inline_design_json_artifacts,
 )
 
 
@@ -176,6 +180,7 @@ MIGRATIONS: List[Migration] = [
     Migration(49, "allow_ont_job_move_source_fresh_attempts", allow_ont_job_move_source_fresh_attempts),
     Migration(50, "remove_ont_terminal_manifest_hash_udfs", migrate_remove_ont_terminal_manifest_hash_udfs),
     Migration(51, "drop_retired_and_legacy_molbio_tables", migrate_drop_retired_and_legacy_molbio_tables),
+    Migration(52, "inline_design_json_artifacts", migrate_inline_design_json_artifacts),
 ]
 
 
@@ -480,7 +485,40 @@ def _transition_exact_null_migration_33_checksum(conn: sqlite3.Connection) -> No
         raise
 
 
+_MIGRATION_51_COMPATIBLE_CONTENT_SHA256 = frozenset({
+    "72fd77ba1747cf7bac07b6575ed9026c7b1d8b368d1ec48ee1ad08537bd7d2a7",
+})
+
+
+def _reconcile_migration_51_content_checksum(conn: sqlite3.Connection) -> None:
+    row = conn.execute(
+        "SELECT name, content_sha256 FROM schema_migrations WHERE version = 51"
+    ).fetchone()
+    if row is None:
+        return
+    name, recorded = str(row[0]), (None if row[1] is None else str(row[1]))
+    if name != "drop_retired_and_legacy_molbio_tables":
+        return
+    migration_51 = next((m for m in MIGRATIONS if m.version == 51), None)
+    if migration_51 is None:
+        return
+    observed = _migration_content_sha256(migration_51)
+    if recorded == observed or recorded not in _MIGRATION_51_COMPATIBLE_CONTENT_SHA256:
+        return
+    existing_tables = {
+        str(r[0]) for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+    }
+    if not existing_tables.isdisjoint(_MIGRATION_51_RETIRED_TABLES):
+        raise RuntimeError("migration 51 checksum reconciliation found retired tables still present")
+    conn.execute(
+        "UPDATE schema_migrations SET content_sha256 = ? WHERE version = 51 AND content_sha256 = ?",
+        (observed, recorded),
+    )
+    conn.commit()
+
+
 def _validate_applied_migration_content(conn: sqlite3.Connection) -> None:
+    _reconcile_migration_51_content_checksum(conn)
     expected_by_version = {migration.version: migration for migration in MIGRATIONS}
     rows = conn.execute(
         "SELECT version, content_sha256 FROM schema_migrations ORDER BY version"

@@ -97,6 +97,10 @@ class StatsToolkitClient:
         headers: dict[str, str] | None = None,
         timeout: float | None = None,
     ) -> dict[str, Any]:
+        from biomodstack_runtime_profile import install_feature_enabled
+
+        if not install_feature_enabled("stats"):
+            raise StatsToolkitUnavailableError("Stats Toolkit module is disabled for this installation")
         if self.base_url.lower() in {"", "off", "disabled", "none"}:
             raise StatsToolkitUnavailableError("Stats Toolkit client disabled by configuration")
         effective_timeout = self.timeout if timeout is None else float(timeout)

@@ -73,7 +73,13 @@ def extract_job_resource_request(
         return LocalResourceRequest(cpu_threads=0, dram_bytes=0)
     normalized = _normalize_params(params)
     resources = normalized.get("resources")
-    res_map = resources if isinstance(resources, Mapping) else {}
+    res_map = resources if isinstance(resources, Mapping) and resources else {}
+    if not res_map:
+        scheduler = normalized.get("scheduler")
+        if isinstance(scheduler, Mapping):
+            sched_resources = scheduler.get("resources")
+            if isinstance(sched_resources, Mapping):
+                res_map = sched_resources
 
     if "cpu_threads" in res_map and res_map["cpu_threads"] is not None:
         cpu_threads = _positive_int(res_map["cpu_threads"], field="resources.cpu_threads")
@@ -90,8 +96,12 @@ def extract_job_resource_request(
         dram_bytes = _positive_int(res_map["memory_bytes"], field="resources.memory_bytes")
     elif "dram_gib" in res_map and res_map["dram_gib"] is not None:
         dram_bytes = _positive_bytes(res_map["dram_gib"], field="resources.dram_gib", scale=GIB)
+    elif "dram_gb" in res_map and res_map["dram_gb"] is not None:
+        dram_bytes = _positive_bytes(res_map["dram_gb"], field="resources.dram_gb", scale=GIB)
     elif "memory_gib" in res_map and res_map["memory_gib"] is not None:
         dram_bytes = _positive_bytes(res_map["memory_gib"], field="resources.memory_gib", scale=GIB)
+    elif "memory_gb" in res_map and res_map["memory_gb"] is not None:
+        dram_bytes = _positive_bytes(res_map["memory_gb"], field="resources.memory_gb", scale=GIB)
     else:
         dram_bytes = DEFAULT_LOCAL_DRAM_BYTES
 

@@ -1987,9 +1987,7 @@ def attest_schema(
             if expected_objects[key] != actual_objects[key]
         ]
     else:
-        missing_objects = []
-        extra_objects = []
-        changed_objects = []
+        missing_objects = extra_objects = changed_objects = None  # not checked
     try:
         ledger_rows = connection.execute(
             "SELECT version, name, checksum FROM molbio_ngs_schema_migrations ORDER BY version"
@@ -2145,7 +2143,7 @@ def health(db_path: str | Path, *, deep: bool = True) -> dict[str, object]:
     connection: sqlite3.Connection | None = None
     try:
         connection = _connect(path, read_only=True)
-        attestation = attest_schema(connection, verify_data=deep, verify_definitions=True)
+        attestation = attest_schema(connection, verify_data=deep, verify_definitions=deep)
         migration = connection.execute(
             "SELECT version, name, checksum, description, applied_at "
             "FROM molbio_ngs_schema_migrations ORDER BY version DESC LIMIT 1"

@@ -136,17 +136,39 @@ def test_protein_compute_disabled_keeps_core_molecular_and_job_routes(monkeypatc
     monkeypatch.setenv("BMS_FEATURE_PROTEIN_COMPUTE", "0")
     monkeypatch.setenv("BMS_FEATURE_NGS_ONT", "1")
     bms_main = _reload_main()
-    paths = set(bms_main.app.openapi()["paths"])
+    openapi_paths = bms_main.app.openapi()["paths"]
+    paths = set(openapi_paths)
 
-    assert not any(p.startswith(("/api/frustrampnn", "/api/boltzgen", "/api/jobs/boltz-api", "/api/msa", "/api/blind-pose")) for p in paths)
+    # Launch-only protein routers are unmounted.
+    assert not any(p.startswith(("/api/boltzgen", "/api/jobs/boltz-api", "/api/msa", "/api/frameworks")) for p in paths)
+    # Mixed protein compute+readback routers keep GET/HEAD retained readers only (no POST/PUT/PATCH/DELETE).
+    for prefix in ("/api/conformational-mapping", "/api/frustrampnn", "/api/blind-pose", "/api/binder-continuation", "/api/ligandmpnn"):
+        matched = {p: set(openapi_paths[p].keys()) for p in paths if p.startswith(prefix)}
+        assert matched, f"expected retained readback routes for {prefix}"
+        for route_path, methods in matched.items():
+            assert methods.issubset({"get", "head"}), f"unexpected write method on {route_path}: {methods}"
     assert any(p.startswith("/api/jobs") for p in paths)
     assert any(p.startswith("/api/sequences") for p in paths)
     assert any(p.startswith("/api/designs") for p in paths)
     assert bms_main.app.state.mounted_features["protein_compute"] is False
 
+    # C28: Generic job submission rejects protein compute models while permitting non-protein models.
+    from services.job_submission import is_protein_compute_model, require_protein_compute_feature
+    assert is_protein_compute_model("boltz2") is True
+    assert is_protein_compute_model("rfd3") is True
+    assert is_protein_compute_model("molecular_dynamics") is False
+    assert is_protein_compute_model("nanopore") is False
+    require_protein_compute_feature("molecular_dynamics")
+    require_protein_compute_feature("nanopore")
+    with pytest.raises(HTTPException) as exc_info:
+        require_protein_compute_feature("boltz2")
+    assert exc_info.value.status_code == 503
+    assert exc_info.value.detail["code"] == "PROTEIN_COMPUTE_DISABLED"
+
 
 def test_stats_disabled_blocks_stats_toolkit_endpoint_and_keeps_readback(monkeypatch) -> None:
     monkeypatch.setenv("BMS_FEATURE_STATS", "0")
+    monkeypatch.setenv("BMS_STATS_TOOLKIT_URL", "http://127.0.0.1:19999")
     bms_main = _reload_main()
     assert bms_main.app.state.mounted_features["stats"] is False
     paths = set(bms_main.app.openapi()["paths"])
@@ -157,6 +179,68 @@ def test_stats_disabled_blocks_stats_toolkit_endpoint_and_keeps_readback(monkeyp
     with pytest.raises(HTTPException) as exc_info:
         asyncio.run(get_stats_toolkit_status(request))
     assert exc_info.value.status_code == 404
+
+    # C29: Outbound Stats Toolkit HTTP clients must short-circuit without network calls when stats=false.
+    import httpx
+    from services.stats_toolkit_client import StatsToolkitClient, StatsToolkitUnavailableError
+    from services.md import results as md_results
+
+    def _forbid_http(*args, **kwargs):
+        raise AssertionError("unexpected outbound HTTP request while stats=false")
+
+    monkeypatch.setattr(httpx.Client, "request", _forbid_http)
+    client = StatsToolkitClient(base_url="http://127.0.0.1:19999")
+    with pytest.raises(StatsToolkitUnavailableError):
+        client._request("GET", "/health")
+    assert md_results._compute_replica_convergence_diagnostics([{"job_id": "j1"}]) is None
+
+
+def test_ngs_enabled_but_broken_blocks_all_ngs_routes_via_guard(monkeypatch) -> None:
+    import molbio_ngs_database
+
+    molbio_ngs_database.reset_molbio_ngs_state()
+    monkeypatch.setenv("BMS_FEATURE_NGS_ONT", "1")
+    molbio_ngs_database.set_molbio_ngs_startup_error("corrupted ngs store")
+    try:
+        # C48: Route-level dependency guard returns 503 even on routes that do not open molbio_ngs_session.
+        with pytest.raises(HTTPException) as exc_info:
+            molbio_ngs_database.require_molbio_ngs_available()
+        assert exc_info.value.status_code == 503
+        assert "corrupted ngs store" in str(exc_info.value.detail)
+
+        # Verify every ONT/NGS route registered on app carries the dependency guard.
+        bms_main = _reload_main()
+        ngs_routes: list[tuple[str, list[Any]]] = []
+        for route in bms_main.app.routes:
+            if hasattr(route, "include_context") and hasattr(route, "original_router"):
+                ctx = route.include_context
+                ctx_deps = [d.dependency for d in (ctx.dependencies or [])]
+                for subroute in route.original_router.routes:
+                    full_path = (ctx.prefix or "") + (getattr(subroute, "path", "") or "")
+                    if full_path.startswith(("/api/ont", "/api/sequence-qc", "/api/ngs", "/api/molbio-ngs")):
+                        sr_deps = [
+                            dep.call
+                            for dep in getattr(subroute, "dependant", SimpleNamespace(dependencies=[])).dependencies
+                        ]
+                        ngs_routes.append((full_path, ctx_deps + sr_deps))
+            else:
+                path = getattr(route, "path", "") or ""
+                if path.startswith(("/api/ont", "/api/sequence-qc", "/api/ngs", "/api/molbio-ngs")):
+                    sr_deps = [
+                        dep.call
+                        for dep in getattr(route, "dependant", SimpleNamespace(dependencies=[])).dependencies
+                    ]
+                    ngs_routes.append((path, sr_deps))
+        assert ngs_routes, "expected mounted NGS/ONT routes"
+        for route_path, dep_calls in ngs_routes:
+            assert molbio_ngs_database.require_molbio_ngs_available in dep_calls, f"missing guard on {route_path}"
+
+        client = TestClient(bms_main.app, raise_server_exceptions=False)
+        resp = client.get("/api/molbio-ngs/experiments/test-exp/samples")
+        assert resp.status_code == 503
+        assert "corrupted ngs store" in resp.text
+    finally:
+        molbio_ngs_database.reset_molbio_ngs_state()
 
 
 def test_workflow_adapter_offline_to_online_starts_orchestrator_once_and_cancels_cleanly(monkeypatch) -> None:

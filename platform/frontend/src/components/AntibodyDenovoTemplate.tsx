@@ -1119,9 +1119,10 @@ export const AntibodyDenovoTemplate: React.FC<AntibodyDenovoTemplateProps> = ({ 
             throw new Error('Failed to determine PDB file path');
         }
 
-        if (false && /\.(cif|mmcif)$/i.test(pdbPath)) {
-            const prepared = await preparePdbStructureSource({ ...targetSource, path: pdbPath,
-                name: targetSource?.name || pdbPath, modelNumber: selectedTargetModel ?? undefined });
+        if (false && /\.(cif|mmcif)$/i.test(String(pdbPath))) {
+            const resolvedPath = String(pdbPath);
+            const prepared = await preparePdbStructureSource({ ...targetSource, path: resolvedPath,
+                name: targetSource?.name || resolvedPath, modelNumber: selectedTargetModel ?? undefined });
             pdbPath = prepared.path;
             setTargetSource(previous => ({ ...previous, ...portableNativeSource(prepared.document.source!),
                 type: previous?.type ?? 'upload', name: previous?.name ?? 'Target', path: prepared.path }));
@@ -3144,14 +3145,15 @@ export const AntibodyDenovoTemplate: React.FC<AntibodyDenovoTemplateProps> = ({ 
             {false && showRfSourceHandoff && <section hidden={sectionHidden('sources')} aria-label="BindCraft2 source handoff" className="mb-4 space-y-3 rounded-xl border p-4" style={themedPanelStyle}>
                 <h3>Reuse BindCraft2 sources</h3>
                 <p>Choose a source deliberately. Existing RFantibody sources and selections are kept until you replace them; select RF chains and hotspots in the target workspace.</p>
-                {(Array.isArray(bc2Settings.targets) ? bc2Settings.targets : []).map((target, index) => {
+                {(Array.isArray(bc2Settings.targets) ? (bc2Settings.targets as Array<Record<string, unknown>>) : []).map((target: Record<string, unknown>, index: number) => {
                     const path = typeof target.target_path === 'string' ? target.target_path : '';
+                    const targetName = typeof target.name === 'string' ? target.name : '';
                     return <button type="button" key={index} onClick={async () => {
                         setRfSourceHandoffError(null);
                         const token = targetLoadControllerRef.current.begin();
                         try {
                             const entry = retainedDraft.bc2_source_references?.[`target:${index}`];
-                            const source = entry?.path === path ? entry.source : { name: target.name || `Target ${index + 1}`, path };
+                            const source = entry?.path === path ? entry.source : { name: targetName || `Target ${index + 1}`, path };
                             const prepared = await preparePdbStructureSource({ ...source, path });
                             if (!targetLoadControllerRef.current.isCurrent(token)) return;
                             const file = new File([prepared.document.content], 'target.pdb', { type: 'chemical/x-pdb' });
@@ -3160,14 +3162,15 @@ export const AntibodyDenovoTemplate: React.FC<AntibodyDenovoTemplateProps> = ({ 
                             setTargetSource({ ...portableNativeSource(prepared.document.source || source), name: source.name, type: source.designId ? 'run' : 'upload', path: prepared.path, modelNumber });
                             setSelectedChain(null); setSelectedResidues(new Set()); setSelectedTargetModel(modelNumber);
                         } catch (error) { if (targetLoadControllerRef.current.isCurrent(token)) setRfSourceHandoffError(error instanceof Error ? error.message : String(error)); }
-                    }}>Use BC2 target {index + 1}: {target.name || path || 'Choose native source'}</button>;
+                    }}>Use BC2 target {index + 1}: {targetName || path || 'Choose native source'}</button>;
                 })}
-                {typeof bc2Settings.binder_scaffold === 'string' && bc2Settings.binder_scaffold && <button type="button" onClick={async () => {
+                {Boolean(typeof bc2Settings.binder_scaffold === 'string' && bc2Settings.binder_scaffold) && (<button type="button" onClick={async () => {
+                    const scaffoldPath = String(bc2Settings.binder_scaffold);
                     const token = frameworkLoadControllerRef.current.begin(); setRfSourceHandoffError(null);
                     try {
                         const entry = retainedDraft.bc2_source_references?.scaffold;
-                        const source = entry?.path === bc2Settings.binder_scaffold ? entry.source : { name: 'BC2 scaffold', path: bc2Settings.binder_scaffold };
-                        const prepared = await preparePdbStructureSource({ ...source, path: bc2Settings.binder_scaffold as string });
+                        const source = entry?.path === scaffoldPath ? entry.source : { name: 'BC2 scaffold', path: scaffoldPath };
+                        const prepared = await preparePdbStructureSource({ ...source, path: scaffoldPath });
                         if (!frameworkLoadControllerRef.current.isCurrent(token)) return;
                         setFrameworkType('custom'); setCustomFrameworkPath(prepared.path);
                         setCustomFrameworkSource({ ...portableNativeSource(prepared.document.source || source), name: source.name, path: prepared.path, type: 'upload', modelNumber: prepared.document.models[0]?.number ?? source.modelNumber });
@@ -3175,7 +3178,7 @@ export const AntibodyDenovoTemplate: React.FC<AntibodyDenovoTemplateProps> = ({ 
                         setParsedFrameworkChains(prepared.document.models[0]?.chains ?? []); setDetectedCDRs(null);
                         replaceFrameworkPdbUrl(buildFilesApiUrl('download', prepared.path));
                     } catch (error) { if (frameworkLoadControllerRef.current.isCurrent(token)) setRfSourceHandoffError(error instanceof Error ? error.message : String(error)); }
-                }}>Use BC2 scaffold as RF framework</button>}
+                }}>Use BC2 scaffold as RF framework</button>)}
                 <button type="button" onClick={() => { targetLoadControllerRef.current.begin(); frameworkLoadControllerRef.current.begin(); setShowRfSourceHandoff(false); }}>Keep RF sources / finish source selection</button>
                 {rfSourceHandoffError && <p role="alert">{rfSourceHandoffError}</p>}
             </section>}

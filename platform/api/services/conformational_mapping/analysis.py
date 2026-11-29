@@ -208,6 +208,10 @@ def _rank_stability(
         outer_ids = list(expected)
         ranked_outer_ids = [outer for outer in outer_ids if outer in rank_scores]
         if 2 <= len(ranked_outer_ids) <= 50:
+            from biomodstack_runtime_profile import install_feature_enabled
+
+            if not install_feature_enabled("stats"):
+                return _RankStability(None, common, [], excluded, unavailable=True)
             from services.stats_toolkit_client import (
                 StatsToolkitUnavailableError,
                 get_stats_toolkit_client,

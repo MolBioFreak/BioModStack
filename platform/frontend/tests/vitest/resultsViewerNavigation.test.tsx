@@ -185,15 +185,12 @@ test('bound native document reads direct PAE without saved-analysis GET or queue
         scientific_structure_document:{documentId:'native-doc',candidateId:'native',contentSha256:'a'.repeat(64),sourceKind:'mmcif'},
         supported_analyzers:['pae_matrix']};
     native.review_artifact_manifest.artifacts.aligned_error={state:'ready'};
-    const fetcher=vi.fn(async()=>({ok:false}));vi.stubGlobal('fetch',fetcher);
-    try {
-        await setup('/designs/parent?design_id=native',false,[native]);
-        const pane=renderer!.root.findByType(StructureViewerPane);
-        expect(pane.props.viewerAnalyses.onRunPaeMatrix).toBeUndefined();
-        expect(pane.props.viewerAnalyses.paeMatrixData).toBeNull();
-        expect(calls.some(call=>call.url.includes('/analyses/pae_matrix'))).toBe(false);
-        expect(fetcher.mock.calls.some(call=>String(call[0]).includes('/pae?max_size=1024'))).toBe(true);
-    } finally {vi.unstubAllGlobals();}
+    await setup('/designs/parent?design_id=native',false,[native]);
+    const pane=renderer!.root.findByType(StructureViewerPane);
+    expect(pane.props.viewerAnalyses.onRunPaeMatrix).toBeUndefined();
+    expect(pane.props.viewerAnalyses.paeMatrixData).toBeNull();
+    expect(calls.some(call=>call.url.includes('/analyses/pae_matrix'))).toBe(false);
+    expect(calls.some(call=>call.url==='/api/designs/native/pae' && call.params.max_size===1024)).toBe(true);
 });
 test.each([null, 'context'])('Results MD handoff preserves explicit destination %s through the real receiving parser', async destination => {
     const sourceId = '11111111-1111-4111-8111-111111111111';

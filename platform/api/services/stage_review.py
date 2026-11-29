@@ -1522,8 +1522,6 @@ async def _ensure_stage_review_rows_owned(session: AsyncSession, job: Job, force
             structure_path=structure_path,
         )
         _apply_resequence_gate_scores(review_row, job, score_root)
-        from services.scientific_artifacts import externalize_design_fields
-        await externalize_design_fields(session, review_row)
 
     session.add_all(rows)
     await session.flush()

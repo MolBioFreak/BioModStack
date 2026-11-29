@@ -108,6 +108,7 @@ def test_warm_receipt_rejects_mutation_and_no_follow(tmp_path, change, io_counts
     if change == "write":
         data = bytearray(path.read_bytes())
         data[len(data) // 2] ^= 1
+        os.chmod(path, 0o644)
         path.write_bytes(data)
         os.utime(path, ns=(old_stat.st_atime_ns, old_stat.st_mtime_ns))
     elif change == "replace":

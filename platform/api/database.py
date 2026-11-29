@@ -14,6 +14,7 @@ import asyncio
 import json
 import os
 import sqlite3
+import uuid
 from paths import get_db_path, get_db_url
 from migrations.sqlite_sha256 import register_sqlite_sha256
 
@@ -110,6 +111,8 @@ if engine.dialect.name == "sqlite":
         cursor = dbapi_connection.cursor()
         try:
             cursor.execute("PRAGMA foreign_keys=ON")
+            cursor.execute("PRAGMA synchronous=FULL")
+            cursor.execute("PRAGMA busy_timeout=30000")
         finally:
             cursor.close()
 
@@ -1238,7 +1241,7 @@ class Design(Base):
     """Individual protein design result."""
     __tablename__ = "designs"
     
-    id = Column(String(36), primary_key=True)
+    id = Column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
     job_id = Column(String(36), ForeignKey("jobs.id"), nullable=False, index=True)
     name = Column(String(255), nullable=False)
     # Native producer authority, independent of offloaded provenance and workflow stages.
@@ -1266,10 +1269,10 @@ class Design(Base):
     review_profile_id = Column(String(64), nullable=True, index=True)
     review_contract_version = Column(Integer, nullable=True)
     review_contract_source = Column(String(32), nullable=True)
-    review_artifact_manifest = Column(ScientificArtifactJSON, nullable=True)
-    review_role_map = Column(ScientificArtifactJSON, nullable=True)
+    review_artifact_manifest = Column(JSON, nullable=True)
+    review_role_map = Column(JSON, nullable=True)
     selected_loop_scope = Column(JSON, nullable=True)
-    provenance = Column(ScientificArtifactJSON, nullable=True)
+    provenance = Column(JSON, nullable=True)
     
     # Structural metrics (predicted structures)
     num_helices = Column(Integer, nullable=True)
@@ -1303,12 +1306,12 @@ class Design(Base):
     protein_iptm = Column(Float, nullable=True)  # Protein-protein interface
     complex_iplddt = Column(Float, nullable=True)  # Interface pLDDT
     complex_ipde = Column(Float, nullable=True)  # Interface PDE
-    chains_ptm = Column(ScientificArtifactJSON, nullable=True)  # {"0": 0.76, "1": 0.51} per-chain pTM
-    pair_chains_iptm = Column(ScientificArtifactJSON, nullable=True)  # NxN chain matrix for heatmap
+    chains_ptm = Column(JSON, nullable=True)  # {"0": 0.76, "1": 0.51} per-chain pTM
+    pair_chains_iptm = Column(JSON, nullable=True)  # NxN chain matrix for heatmap
     disorder = Column(Float, nullable=True)  # Protenix disorder score/probability
     num_recycles = Column(Integer, nullable=True)  # Recycling iterations reported by model
     has_clash = Column(Boolean, nullable=True)  # Steric clash flag from confidence output
-    confidence_metrics = Column(ScientificArtifactJSON, nullable=True)  # Raw model confidence JSON payload
+    confidence_metrics = Column(JSON, nullable=True)  # Raw model confidence JSON payload
     aligned_error_path = Column(String(500), nullable=True)
     aligned_error_format = Column(String(64), nullable=True)
     aligned_error_key = Column(String(128), nullable=True)
@@ -1327,8 +1330,8 @@ class Design(Base):
     
     # Per-residue metrics (stored as JSON arrays)
     # Analytics
-    chain_metrics = Column(ScientificArtifactJSON, nullable=True)  # {"A": {"type": "protein", ...}}
-    residue_plddt = Column(ScientificArtifactJSON, nullable=True)  # [85.2, 91.3, ...] per residue
+    chain_metrics = Column(JSON, nullable=True)  # {"A": {"type": "protein", ...}}
+    residue_plddt = Column(JSON, nullable=True)  # [85.2, 91.3, ...] per residue
     pae_matrix = Column(JSON, nullable=True)     # [[0.2, ...], ...]
     
     # User annotations
@@ -1365,8 +1368,8 @@ class Design(Base):
     screening_reason = Column(String(255), nullable=True)     # RFantibody screening pass/fail summary
     source_stage = Column(String(64), nullable=True, index=True)   # review-stage rows (e.g. post_rfantibody)
     artifact_group = Column(String(64), nullable=True)             # candidate/raw/filtered/final
-    rfa_loop_metrics = Column(ScientificArtifactJSON, nullable=True)
-    rfa_hotspot_metrics = Column(ScientificArtifactJSON, nullable=True)
+    rfa_loop_metrics = Column(JSON, nullable=True)
+    rfa_hotspot_metrics = Column(JSON, nullable=True)
     rfa_hotspot_covered_count = Column(Integer, nullable=True)
     rfa_hotspot_min_distance = Column(Float, nullable=True)
     rfa_hotspot_avg_min_distance = Column(Float, nullable=True)
@@ -1381,8 +1384,8 @@ class Design(Base):
     rfa_plddt_delta = Column(Float, nullable=True)
     rfa_plddt_selected = Column(Float, nullable=True)
     rfa_plddt_nonselected = Column(Float, nullable=True)
-    rfa_design_loops = Column(ScientificArtifactJSON, nullable=True)
-    rfa_hotspots = Column(ScientificArtifactJSON, nullable=True)
+    rfa_design_loops = Column(JSON, nullable=True)
+    rfa_hotspots = Column(JSON, nullable=True)
 
     # ═══════════════════════════════════════════════════════════════════════════
     # ANTIBODY / DISCOVERY METRICS
@@ -1430,7 +1433,7 @@ class Design(Base):
     frustration_high_count = Column(Integer, nullable=True)
     frustration_min_count = Column(Integer, nullable=True)
     frustration_pct_high = Column(Float, nullable=True)        # 0..100 percentage
-    frustration_residues = Column(ScientificArtifactJSON, nullable=True)         # Historical read-only per-residue projection
+    frustration_residues = Column(JSON, nullable=True)         # Historical read-only per-residue projection
     frustration_csv_path = Column(String(500), nullable=True)  # Historical read-only CSV path
     # Canonical manifest-first FrustraMPNN authority fields. The three scalar
     # columns above are deterministic summary projections; these retain the
@@ -1465,11 +1468,11 @@ class Design(Base):
     ppiflow_objective_score = Column(Float, nullable=True)
     ppiflow_filter_passed = Column(Boolean, nullable=True)
     ppiflow_filter_reason = Column(String(255), nullable=True)
-    ppiflow_loop_metrics = Column(ScientificArtifactJSON, nullable=True)
+    ppiflow_loop_metrics = Column(JSON, nullable=True)
 
     # Metric provenance/completeness: explicit source/formula/direction for model and BMS-derived scores.
-    metric_provenance = Column(ScientificArtifactJSON, nullable=True)
-    metric_completeness = Column(ScientificArtifactJSON, nullable=True)
+    metric_provenance = Column(JSON, nullable=True)
+    metric_completeness = Column(JSON, nullable=True)
         
     created_at = Column(DateTime, default=datetime.utcnow)
     

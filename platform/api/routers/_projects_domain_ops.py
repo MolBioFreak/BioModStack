@@ -45,12 +45,14 @@ from experiment_models import (
 from experiment_services import (
     add_audit_event,
     canonical_json,
+    ExistingJobMaterializer,
     ExperimentServiceError,
     IdempotencyConflict,
     NotFound,
     RevisionConflict,
     ValidationFailure,
     create_run_group,
+    dispatch_pending_outbox,
     create_workflow,
     load_workflow_plan_authority,
     new_id,
@@ -1852,6 +1854,27 @@ async def _launch_authority(
     return preparation_ids, contexts
 
 
+async def _drain_managed_run_group_dispatch(
+    session: AsyncSession,
+    core_session: AsyncSession,
+    run_group_id: str,
+) -> None:
+    """Best-effort eager materialization of managed outbox rows; worker recovery remains the safety net."""
+    for _ in range(16):
+        try:
+            dispatched = await dispatch_pending_outbox(
+                session,
+                ExistingJobMaterializer(core_session),
+                core_session=core_session,
+                lease_owner="api:run_group_launch",
+                run_group_id=run_group_id,
+            )
+        except Exception:
+            break
+        if dispatched == 0:
+            break
+
+
 @router.post("/api/projects/{project_id}/experiments/{experiment_id}/domains/{domain_id}/run-groups", status_code=201)
 async def launch_domain_run_group(project_id: str, experiment_id: str, domain_id: str, payload: RunGroupLaunchRequest, request: Request, session: AsyncSession = Depends(get_experiment_session), core_session: AsyncSession = Depends(get_core_session), domain_session: AsyncSession = Depends(get_molbio_ngs_session)) -> dict:
     actor = ""
@@ -1889,6 +1912,8 @@ async def launch_domain_run_group(project_id: str, experiment_id: str, domain_id
                     session, project_id=project_id, workflow_id=revision.subject_id
                 )
         await session.commit()
+        await _drain_managed_run_group_dispatch(session, core_session, group.resource_id)
+        group = await session.get(ExperimentRunGroup, group.resource_id) or group
         return await _run_group_document(session, group)
     except ExperimentServiceError as exc:
         await session.rollback()

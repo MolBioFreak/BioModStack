@@ -2231,6 +2231,7 @@ def pack_jobs_to_gpus(
     gpu_last_launch_at: Optional[Dict[int, datetime]] = None,
     *,
     gpu_capabilities: Optional[Dict[int, Dict[str, Any]]] = None,
+    local_resource_used: Optional[Any] = None,
 ) -> List[Tuple[JobInfo, int]]:
     """
     First Fit Decreasing bin-packing for GPU job assignment.
@@ -2288,8 +2289,18 @@ def pack_jobs_to_gpus(
     # 4. THE PACKING LOOP
     # ═══════════════════════════════════════════════════════════════════════
     assignments = []
+    current_local_used = local_resource_used
+    if current_local_used is not None:
+        from services.local_resource_placement import (
+            LocalResourceRequest,
+            fits_local_resource_budget,
+        )
     
     for job in sorted_jobs:
+        if current_local_used is not None:
+            req_local = LocalResourceRequest(job.cpu_threads, job.dram_bytes)
+            if not fits_local_resource_budget(current_local_used, req_local):
+                continue
         best_gpu = None
         best_score = -float('inf')
 
@@ -2445,6 +2456,11 @@ def pack_jobs_to_gpus(
             assignments.append((job, best_gpu))
             projected[best_gpu] += _job_required_mb(job, capacity[best_gpu], config)
             projected_jobs_per_gpu[best_gpu] = projected_jobs_per_gpu.get(best_gpu, 0) + 1
+            if current_local_used is not None:
+                current_local_used = LocalResourceRequest(
+                    current_local_used.cpu_threads + job.cpu_threads,
+                    current_local_used.dram_bytes + job.dram_bytes,
+                )
             if quick_enable_tokens.get(best_gpu, 0) > 0:
                 quick_enable_tokens[best_gpu] = 0
             
@@ -3128,21 +3144,50 @@ class GPUOrchestrator:
             cpu_only_jobs = [j for j in pending_jobs if j.vram_estimate_mb == 0]
             gpu_jobs = [j for j in pending_jobs if j.vram_estimate_mb != 0]
             
-            for job in cpu_only_jobs:
-                params = await _claim_local_job(session, job, None, 0, _normalize_job_params(job.params))
+            if cpu_only_jobs:
+                from services.local_resource_placement import (
+                    DEFAULT_LOCAL_CPU_THREADS,
+                    DEFAULT_LOCAL_DRAM_BYTES,
+                    LocalResourceBudgetExceeded,
+                    LocalResourceRequest,
+                    active_local_resource_usage,
+                    extract_job_resource_request,
+                    fits_local_resource_budget,
+                )
+                from sqlalchemy import text
+
                 await session.commit()
-                if params is None:
-                    continue
-                try:
-                    await self.launch_nextflow_job(
-                        job_id=job.id, model_id=job.model_id, mode=job.mode, params=dict(params),
-                        output_dir=job.child_output_dir or job.output_dir,
-                    )
-                    logger.info("[LAUNCH CPU] %s", job.name)
-                except Exception as exc:
-                    logger.error("[LAUNCH CPU FAILED] %s: %s", job.name, exc)
-                    # Use the claimed snapshot, not a refreshed successor.
-                    await _persist_pre_spawn_launch_failure(session, job, error=exc, completed_at=datetime.utcnow())
+                for job in cpu_only_jobs:
+                    job_params = _normalize_job_params(job.params)
+                    try:
+                        local_req = extract_job_resource_request(
+                            job_params, execution_target_id=job.execution_target_id
+                        )
+                    except LocalResourceBudgetExceeded:
+                        local_req = LocalResourceRequest(
+                            cpu_threads=DEFAULT_LOCAL_CPU_THREADS,
+                            dram_bytes=DEFAULT_LOCAL_DRAM_BYTES,
+                        )
+                    # Serialize the capacity read and claim, as on the GPU path.
+                    await session.execute(text("BEGIN IMMEDIATE"))
+                    used_local = await active_local_resource_usage(session)
+                    if not fits_local_resource_budget(used_local, local_req):
+                        await session.commit()
+                        continue
+                    params = await _claim_local_job(session, job, None, 0, job_params)
+                    await session.commit()
+                    if params is None:
+                        continue
+                    try:
+                        await self.launch_nextflow_job(
+                            job_id=job.id, model_id=job.model_id, mode=job.mode, params=dict(params),
+                            output_dir=job.child_output_dir or job.output_dir,
+                        )
+                        logger.info("[LAUNCH CPU] %s", job.name)
+                    except Exception as exc:
+                        logger.error("[LAUNCH CPU FAILED] %s: %s", job.name, exc)
+                        # Use the claimed snapshot, not a refreshed successor.
+                        await _persist_pre_spawn_launch_failure(session, job, error=exc, completed_at=datetime.utcnow())
 
             pending_jobs = gpu_jobs
             if not pending_jobs:
@@ -3360,9 +3405,7 @@ class GPUOrchestrator:
             ))
 
         from services.local_resource_placement import (
-            LocalResourceRequest,
             active_local_resource_usage,
-            fits_local_resource_budget,
         )
         used_local = await active_local_resource_usage(session)
         limits = config.get("concurrency_limits", {})
@@ -3374,15 +3417,8 @@ class GPUOrchestrator:
             limit = auto_limits.get(info.model_type, limits.get(info.model_type))
             if isinstance(limit, (float, int)) and running_by_model.get(info.model_type, 0) >= limit:
                 continue
-            req_local = LocalResourceRequest(info.cpu_threads, info.dram_bytes)
-            if not fits_local_resource_budget(used_local, req_local):
-                continue
-            used_local = LocalResourceRequest(
-                used_local.cpu_threads + req_local.cpu_threads,
-                used_local.dram_bytes + req_local.dram_bytes,
-            )
             allowed.append(info)
-        # 4. Run bin-packing
+        # 4. Run bin-packing (charges local CPU/RAM only when a job actually fits a GPU)
         return pack_jobs_to_gpus(
             allowed,
             gpu_states,
@@ -3390,6 +3426,7 @@ class GPUOrchestrator:
             config,
             running_jobs_per_gpu=running_jobs_per_gpu,
             gpu_last_launch_at=gpu_last_launch_at,
+            local_resource_used=used_local,
         )
 
     async def _reconcile_remote_job(self, remote_id: str) -> None:

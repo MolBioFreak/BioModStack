@@ -832,6 +832,10 @@ def _compute_replica_convergence_diagnostics(
     """Compute per-replica RMSD convergence diagnostics as durable BioModStack Stats Toolkit runs."""
     if not completed_reports:
         return None
+    from biomodstack_runtime_profile import install_feature_enabled
+
+    if not install_feature_enabled("stats"):
+        return None
     eligible = _extract_eligible_md_convergence_series(completed_reports)
     if not eligible:
         return None

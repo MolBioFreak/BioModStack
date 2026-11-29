@@ -70,6 +70,20 @@ def get_molbio_ngs_startup_error() -> str | None:
     return _molbio_ngs_startup_error
 
 
+def require_molbio_ngs_available() -> None:
+    """FastAPI route guard so all mounted NGS/ONT routes fail consistently with 503 when unavailable."""
+    if not install_feature_enabled("ngs_ont"):
+        raise HTTPException(
+            status_code=503,
+            detail="NGS/ONT module is disabled for this installation",
+        )
+    if _molbio_ngs_startup_error is not None:
+        raise HTTPException(
+            status_code=503,
+            detail=f"MolBio/NGS store is unavailable: {_molbio_ngs_startup_error}",
+        )
+
+
 def reset_molbio_ngs_state() -> None:
     """Reset cached lazy engine/factory and startup error (used by tests)."""
     global _molbio_ngs_engine, _molbio_ngs_session_factory, _molbio_ngs_startup_error
@@ -116,6 +130,8 @@ class _LazyMolBioNgsSession:
     def __init__(self) -> None:
         self._session: AsyncSession | None = None
         self._cm = None
+        self._pending_adds: list[tuple[object, bool]] = []
+        self._pending_info: dict[object, object] = {}
 
     async def _ensure_session(self) -> AsyncSession:
         if self._session is not None:
@@ -140,7 +156,57 @@ class _LazyMolBioNgsSession:
             ) from exc
         self._cm = cm
         self._session = session
+        if self._pending_info:
+            session.info.update(self._pending_info)
+            self._pending_info.clear()
+        if self._pending_adds:
+            pending = list(self._pending_adds)
+            self._pending_adds.clear()
+            for instance, warn in pending:
+                session.add(instance, _warn=warn)
         return session
+
+    def add(self, instance: object, _warn: bool = True) -> None:
+        if self._session is not None:
+            self._session.add(instance, _warn=_warn)
+        else:
+            self._pending_adds.append((instance, _warn))
+
+    def add_all(self, instances) -> None:
+        for instance in instances:
+            self.add(instance)
+
+    def expire(self, instance: object, attribute_names=None) -> None:
+        if self._session is not None:
+            self._session.expire(instance, attribute_names=attribute_names)
+
+    def expunge(self, instance: object) -> None:
+        if self._session is not None:
+            self._session.expunge(instance)
+
+    def expunge_all(self) -> None:
+        self._pending_adds.clear()
+        if self._session is not None:
+            self._session.expunge_all()
+
+    def in_transaction(self) -> bool:
+        if self._session is not None:
+            return bool(self._session.in_transaction())
+        return False
+
+    @property
+    def no_autoflush(self):
+        if self._session is not None:
+            return self._session.no_autoflush
+        from contextlib import nullcontext
+
+        return nullcontext()
+
+    @property
+    def info(self):
+        if self._session is not None:
+            return self._session.info
+        return self._pending_info
 
     def __getattr__(self, name: str):
         async def _async_delegate(*args, **kwargs):

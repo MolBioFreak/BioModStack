@@ -72,6 +72,41 @@ def _attest_sqlite_connection(
             and descriptors_before_open.get(descriptor) != expected_identity
         ):
             return
+    # SQLite's POSIX VFS parks closed FDs in a per-inode pUnused list while another
+    # connection in the same process holds the same inode (to preserve POSIX fcntl
+    # locks) and reuses a parked FD without calling open() when the same inode is
+    # reopened. Accept pUnused reuse only when PRAGMA database_list resolves to the
+    # pinned inode, that inode was already open before and remains open after, and
+    # no newly opened FD points to an unrelated file.
+    db_list = connection.execute("PRAGMA database_list").fetchall()
+    main_path_str = next((str(row[2]) for row in db_list if row[1] == "main" and row[2]), "")
+    if main_path_str:
+        main_path = Path(main_path_str)
+        main_stat = _lstat(main_path)
+        if (
+            main_stat is not None
+            and _identity(main_stat) == expected_identity
+            and expected_identity in descriptors_before_open.values()
+            and expected_identity in descriptors_after_open.values()
+        ):
+            sidecar_paths = {
+                str(main_path.with_name(f"{main_path.name}-wal")),
+                str(main_path.with_name(f"{main_path.name}-shm")),
+                str(main_path.with_name(f"{main_path.name}-journal")),
+            }
+            unexpected_new_fd = False
+            for descriptor, descriptor_identity in descriptors_after_open.items():
+                if descriptors_before_open.get(descriptor) == descriptor_identity:
+                    continue
+                try:
+                    target = os.readlink(f"/proc/self/fd/{descriptor}")
+                except OSError:
+                    continue
+                if target not in sidecar_paths and not target.startswith(("pipe:", "socket:", "anon_inode:")):
+                    unexpected_new_fd = True
+                    break
+            if not unexpected_new_fd:
+                return
     raise RuntimeError(f"SQLite {label} connection identity does not match its pinned file")
 
 

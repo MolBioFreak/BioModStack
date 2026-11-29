@@ -503,7 +503,11 @@ def summarize(rows, *, include_pairs=True, summary_columns=None, correlation_loo
     resolved_columns = summary_columns
     resolved_corrs = correlation_lookup
 
-    if resolved_columns is None and columns:
+    from biomodstack_runtime_profile import install_feature_enabled
+    stats_enabled = install_feature_enabled('stats')
+    if resolved_columns is None and columns and not stats_enabled:
+        resolved_columns = {}
+    elif resolved_columns is None and columns:
         from services.stats_toolkit_client import StatsToolkitUnavailableError, get_stats_toolkit_client
         try:
             res = get_stats_toolkit_client().execute_tool(
@@ -515,7 +519,7 @@ def summarize(rows, *, include_pairs=True, summary_columns=None, correlation_loo
             resolved_columns = {}
 
     eligible_specs = [(x, y, pts) for x, y, pts in pair_specs if len(pts) >= 3]
-    if resolved_corrs is None and eligible_specs:
+    if resolved_corrs is None and eligible_specs and stats_enabled:
         from services.stats_toolkit_client import StatsToolkitUnavailableError, get_stats_toolkit_client
         try:
             client = get_stats_toolkit_client()

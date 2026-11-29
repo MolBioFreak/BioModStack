@@ -734,6 +734,8 @@ async def resubmit_failed_job(job_id, session, placement, *, authorize, grant_ac
 
     if not original_job:
         raise HTTPException(status_code=404, detail="Job not found")
+    from services.job_submission import require_protein_compute_feature
+    require_protein_compute_feature(original_job.model_id)
     if original_job.model_id == "nanopore":
         if not authorize(original_job.id, original_job.provenance):
             raise HTTPException(status_code=403, detail="alignment access denied")
@@ -778,6 +780,8 @@ async def resume_workflow_job(job_id, session, request, from_stage, background_t
 
     if not job:
         raise HTTPException(status_code=404, detail="Job not found")
+    from services.job_submission import require_protein_compute_feature
+    require_protein_compute_feature(job.model_id)
     if job.model_id == "nanopore":
         if not authorize(job.id, job.provenance):
             raise HTTPException(status_code=403, detail="alignment access denied")
@@ -1122,12 +1126,11 @@ async def cancel_project_run_group(
             ).scalars().all()
         )
     attempt_ids = [attempt.resource_id for attempt in attempts]
-    bound_job_ids: list[str] = []
-    seen_job_ids: set[str] = set()
-    for attempt in attempts:
-        if attempt.scheduler_job_id and attempt.scheduler_job_id not in seen_job_ids:
-            seen_job_ids.add(attempt.scheduler_job_id)
-            bound_job_ids.append(attempt.scheduler_job_id)
+    from database import Job
+    from experiment_models import ExperimentDispatchOutbox
+    from experiment_services import derive_run_group_state
+
+    contexts_by_attempt: dict[str, ExperimentLaunchContext] = {}
     if attempt_ids:
         contexts = (
             await experiment_session.execute(
@@ -1135,42 +1138,150 @@ async def cancel_project_run_group(
             )
         ).scalars().all()
         for ctx in contexts:
-            if ctx.canonical_job_id and ctx.canonical_job_id not in seen_job_ids:
-                seen_job_ids.add(ctx.canonical_job_id)
-                bound_job_ids.append(ctx.canonical_job_id)
+            if ctx.run_attempt_id:
+                contexts_by_attempt[ctx.run_attempt_id] = ctx
+
+    attempt_job_ids: dict[str, str] = {}
+    candidate_job_ids: set[str] = set()
+    for attempt in attempts:
+        ctx = contexts_by_attempt.get(attempt.resource_id)
+        jid = (ctx.canonical_job_id if ctx and ctx.canonical_job_id else None) or attempt.scheduler_job_id
+        if jid:
+            attempt_job_ids[attempt.resource_id] = jid
+            candidate_job_ids.add(jid)
+
+    jobs_by_id: dict[str, Job] = {}
+    if candidate_job_ids:
+        core_jobs = (
+            await core_session.execute(select(Job).where(Job.id.in_(sorted(candidate_job_ids))))
+        ).scalars().all()
+        jobs_by_id = {job.id: job for job in core_jobs}
+
+    _CANONICAL_TERMINAL_MAP = {
+        "completed": "completed",
+        "succeeded": "completed",
+        "awaiting_input": "completed",
+        "failed": "failed",
+        "cancelled": "cancelled",
+        "canceled": "cancelled",
+    }
 
     cancel_message = (reason or "").strip() or "Cancelled from Project"
     cancelled_job_ids: list[str] = []
     skipped_job_ids: list[str] = []
-    for job_id in bound_job_ids:
-        try:
-            await cancel_job_lineage(job_id, core_session, error_message=cancel_message)
-            cancelled_job_ids.append(job_id)
-        except HTTPException as exc:
-            if exc.status_code in {400, 404}:
-                skipped_job_ids.append(job_id)
-                continue
-            raise
-
+    terminal_job_states: dict[str, str] = {}
+    cancelled_unmaterialized = 0
+    state_synced = False
     now_iso = datetime.now(timezone.utc).isoformat()
     terminal_states = {"completed", "failed", "cancelled"}
+
+    seen_handled_jobs: set[str] = set()
     for attempt in attempts:
-        if attempt.state not in terminal_states:
-            attempt.state = "cancelled"
+        ctx = contexts_by_attempt.get(attempt.resource_id)
+        jid = attempt_job_ids.get(attempt.resource_id)
+        core_job = jobs_by_id.get(jid) if jid else None
+
+        if core_job is not None:
+            raw_status = str(core_job.status or "").strip().lower()
+            mapped_terminal = _CANONICAL_TERMINAL_MAP.get(raw_status)
+            if mapped_terminal is not None:
+                terminal_job_states[core_job.id] = mapped_terminal
+                if core_job.id not in seen_handled_jobs:
+                    skipped_job_ids.append(core_job.id)
+                    seen_handled_jobs.add(core_job.id)
+                if attempt.state != mapped_terminal:
+                    attempt.state = mapped_terminal
+                    state_synced = True
+                continue
+            if core_job.id not in seen_handled_jobs:
+                seen_handled_jobs.add(core_job.id)
+                try:
+                    await cancel_job_lineage(core_job.id, core_session, error_message=cancel_message)
+                    cancelled_job_ids.append(core_job.id)
+                    attempt.state = "cancelled"
+                except HTTPException as exc:
+                    if exc.status_code in {400, 404}:
+                        skipped_job_ids.append(core_job.id)
+                        refreshed = await core_session.get(Job, core_job.id)
+                        refreshed_terminal = _CANONICAL_TERMINAL_MAP.get(
+                            str(getattr(refreshed, "status", "") or "").strip().lower()
+                        )
+                        if refreshed_terminal is not None:
+                            terminal_job_states[core_job.id] = refreshed_terminal
+                            if attempt.state != refreshed_terminal:
+                                attempt.state = refreshed_terminal
+                                state_synced = True
+                        continue
+                    raise
+            elif core_job.id in cancelled_job_ids:
+                attempt.state = "cancelled"
+        else:
+            # No canonical Job exists in biomodstack.db for this attempt.
+            is_bound = bool(
+                attempt.external_binding_receipt_json
+                or (ctx is not None and ctx.canonical_job_id)
+            )
+            if is_bound:
+                if jid and jid not in seen_handled_jobs:
+                    skipped_job_ids.append(jid)
+                    seen_handled_jobs.add(jid)
+                # Do not fabricate cancellation for a missing previously-bound Job.
+                continue
+            if attempt.state not in terminal_states:
+                attempt.state = "cancelled"
+                cancelled_unmaterialized += 1
+                if (
+                    ctx is not None
+                    and str(getattr(ctx, "contract_version", "1")) == "1"
+                    and ctx.state in {"issued", "reserved", "claimed"}
+                ):
+                    ctx.state = "expired"
+                    ctx.updated_at = now_iso
+                pending_outboxes = (
+                    await experiment_session.execute(
+                        select(ExperimentDispatchOutbox).where(
+                            ExperimentDispatchOutbox.run_attempt_id == attempt.resource_id,
+                            ExperimentDispatchOutbox.status.in_(("pending", "dispatching")),
+                        )
+                    )
+                ).scalars().all()
+                for outbox in pending_outboxes:
+                    outbox.status = "failed"
+                    outbox.last_error = cancel_message
+                    outbox.updated_at = now_iso
+
+    attempts_by_run: dict[str, list[ExperimentRunAttempt]] = {}
+    for attempt in attempts:
+        attempts_by_run.setdefault(attempt.workflow_run_id, []).append(attempt)
     for run in runs:
-        if run.state not in terminal_states:
-            run.state = "cancelled"
-    if group.state not in terminal_states:
-        group.state = "cancelled"
-    group.generation += 1
-    group.updated_at = now_iso
+        run_attempts = sorted(
+            attempts_by_run.get(run.resource_id, []),
+            key=lambda item: item.attempt_number,
+        )
+        if run_attempts:
+            latest_state = run_attempts[-1].state
+            if latest_state in terminal_states and run.state != latest_state:
+                run.state = latest_state
+                state_synced = True
+
+    await experiment_session.flush()
+    new_group_state = await derive_run_group_state(experiment_session, group.resource_id)
+    applied = bool(cancelled_job_ids or cancelled_unmaterialized > 0)
+    if group.state != new_group_state:
+        group.state = new_group_state
+        state_synced = True
+    if applied or state_synced:
+        group.generation += 1
+        group.updated_at = now_iso
     await experiment_session.commit()
     return {
-        "status": "applied",
+        "status": "applied" if applied else "already_terminal",
+        "state": group.state,
         "run_group_id": group.resource_id,
         "workspace_id": group.workspace_id,
         "generation": group.generation,
         "cancelled_job_ids": cancelled_job_ids,
         "skipped_job_ids": skipped_job_ids,
+        "terminal_job_states": terminal_job_states,
         "reason": cancel_message,
     }

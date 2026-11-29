@@ -92,6 +92,63 @@ logger = logging.getLogger(__name__)
 DEFAULT_FAMPNN_CHECKPOINT = "fampnn_0_0.pt"
 
 
+_NON_PROTEIN_COMPUTE_MODEL_IDS = frozenset({
+    "nanopore",
+    "family_msa_nucleic",
+    "family_msa_protein",
+    "molecular_dynamics",
+})
+_NON_PROTEIN_COMPUTE_PREFIXES = (
+    "ont",
+    "ngs",
+    "dorado",
+    "epi2me",
+    "nextflow_ngs",
+    "nanopore",
+    "minknow",
+    "family_msa",
+)
+_NON_PROTEIN_COMPUTE_CATEGORIES = frozenset({
+    "alignment",
+    "sequence_analysis",
+    "molecular_dynamics",
+})
+
+
+def is_protein_compute_model(model_id: str | None) -> bool:
+    """Return True when model_id launches a protein compute workflow."""
+    normalized = str(model_id or "").strip().lower()
+    if not normalized:
+        return False
+    if normalized in _NON_PROTEIN_COMPUTE_MODEL_IDS or normalized.startswith(_NON_PROTEIN_COMPUTE_PREFIXES):
+        return False
+    try:
+        model = get_registry().get_model(normalized)
+        category = str(getattr(model, "category", "") or "").strip().lower()
+        if category in _NON_PROTEIN_COMPUTE_CATEGORIES:
+            return False
+    except Exception:
+        pass
+    return True
+
+
+def require_protein_compute_feature(model_id: str | None) -> None:
+    """Block protein compute job submissions when BMS_FEATURE_PROTEIN_COMPUTE is disabled."""
+    if not is_protein_compute_model(model_id):
+        return
+    from biomodstack_runtime_profile import install_feature_enabled
+
+    if not install_feature_enabled("protein_compute"):
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "code": "PROTEIN_COMPUTE_DISABLED",
+                "message": "Protein compute module is disabled for this installation.",
+                "model_id": str(model_id or "").strip(),
+            },
+        )
+
+
 def _raise_if_workflow_launches_disabled(action: str) -> None:
     if workflow_launches_allowed():
         return
@@ -1232,6 +1289,7 @@ async def _create_job(
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     require_molecular_dynamics_feature(job_data.model_id)
+    require_protein_compute_feature(job_data.model_id)
     _raise_if_workflow_launches_disabled("create new workflow jobs")
     md_input_resolver: Callable[[str], str] = (
         cast(Callable[[str], str], _md_input_resolver)
@@ -2839,6 +2897,7 @@ async def submit_job(
 
 async def preview_submission(job_data: JobCreate, session: AsyncSession, experiment_session: AsyncSession | None = None):
     """Prepare the request for its existing nonexecuting preview."""
+    require_protein_compute_feature(job_data.model_id)
     _managed_resume_output_dir(job_data.params.get("resume_source_dir"))
     job_data = job_data.model_copy(deep=True)
     await _prepare_selected_structure(job_data, session)

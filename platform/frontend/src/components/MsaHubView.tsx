@@ -4,6 +4,8 @@ import {
     type MsaHubProvider,
 } from './msaHubTypes';
 
+void React;
+
 export interface MsaHubViewProps {
     isOpen: boolean;
     onToggle: () => void;

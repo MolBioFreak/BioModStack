@@ -9,6 +9,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const ngsApiMocks = vi.hoisted(() => ({
     fetchFullJob: vi.fn(),
+    fetchJobById: vi.fn(),
     fetchJobStages: vi.fn(),
     fetchJobs: vi.fn(),
 }));
@@ -614,6 +615,18 @@ describe('completed NGS result routing', () => {
         const received = { id: 'job-123', name: 'AAZ605 FASTQ QC', model_id: 'nanopore', mode: 'ont_fastq_qc', status: 'completed', created_at: '2026-08-10T00:00:00Z', params: {} };
         ngsApiMocks.fetchJobs.mockResolvedValue({ data: { jobs: [received], total: 1 } });
         ngsApiMocks.fetchFullJob.mockResolvedValue(received);
+        ngsApiMocks.fetchJobById.mockResolvedValue({
+            data: {
+                id: 'job-123',
+                name: 'AAZ605 FASTQ QC',
+                model_id: 'nanopore',
+                mode: 'ont_fastq_qc',
+                status: 'completed',
+                created_at: '2026-08-10T00:00:00Z',
+                output_dir: '/results/job-123',
+                params: {},
+            },
+        });
         ngsApiMocks.fetchJobStages.mockResolvedValue({ data: { job_id: received.id, stages: [] } });
         const requested: string[] = [];
         vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {

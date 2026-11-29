@@ -356,27 +356,87 @@ async def run_launch_context_recovery_once(
     *,
     limit: int = 10,
 ) -> tuple[int, int, int]:
-    """Recover stale launch-context claims and publish consumed bindings once."""
+    """Recover stale launch-context claims, drain managed dispatches, and reconcile active run groups."""
+    from sqlalchemy import select
+    from experiment_models import ExperimentRunGroup
+    from experiment_services import (
+        ExistingJobMaterializer,
+        dispatch_pending_outbox,
+        reconcile_run_group,
+    )
     from services.global_experiments.launch_contexts import (
         publish_consumed_launch_context_bindings,
         recover_stale_typed_launch_context_claims,
     )
 
+    bounded = max(1, min(limit, 100))
     async with experiment_session_factory() as experiment_session:
         async with async_session() as core_session:
             report = await recover_stale_typed_launch_context_claims(
                 experiment_session,
                 core_session,
                 claimed_before=datetime.now(timezone.utc) - _LAUNCH_CONTEXT_CLAIM_STALE_AFTER,
-                limit=max(1, min(limit, 100)),
+                limit=bounded,
             )
             await experiment_session.commit()
             binding_report = await publish_consumed_launch_context_bindings(
                 experiment_session,
                 core_session,
                 priority_context_ids=tuple(report["consumed_launch_context_ids"]),
-                limit=max(1, min(limit, 100)),
+                limit=bounded,
             )
+    # Drain any pending or interrupted managed-materialization outbox rows (R35).
+    lease_owner = f"bms-worker:{os.getpid()}"
+    for _ in range(bounded):
+        async with experiment_session_factory() as experiment_session:
+            async with async_session() as core_session:
+                try:
+                    dispatched = await dispatch_pending_outbox(
+                        experiment_session,
+                        ExistingJobMaterializer(core_session),
+                        core_session=core_session,
+                        lease_owner=lease_owner,
+                    )
+                except Exception as exc:
+                    logger.warning("[WORKER] Managed dispatch materialization failed: %s", exc)
+                    break
+        if dispatched == 0:
+            break
+    # Reconcile active run groups against canonical Job truth (zero writes when unchanged).
+    async with experiment_session_factory() as experiment_session:
+        active_groups = list(
+            (
+                await experiment_session.execute(
+                    select(ExperimentRunGroup.workspace_id, ExperimentRunGroup.resource_id)
+                    .where(
+                        ExperimentRunGroup.state.in_(
+                            ("dispatch_pending", "partially_dispatched", "dispatched", "queued", "running")
+                        )
+                    )
+                    .order_by(ExperimentRunGroup.updated_at.asc())
+                    .limit(bounded)
+                )
+            ).all()
+        )
+    for workspace_id, run_group_id in active_groups:
+        async with experiment_session_factory() as experiment_session:
+            async with async_session() as core_session:
+                try:
+                    before_gen = await experiment_session.scalar(
+                        select(ExperimentRunGroup.generation).where(
+                            ExperimentRunGroup.resource_id == run_group_id
+                        )
+                    )
+                    updated_group = await reconcile_run_group(
+                        experiment_session,
+                        core_session,
+                        workspace_id,
+                        run_group_id,
+                    )
+                    if updated_group.generation != before_gen:
+                        await experiment_session.commit()
+                except Exception as exc:
+                    logger.warning("[WORKER] Run group reconciliation failed for %s: %s", run_group_id, exc)
     return (
         int(report["scanned_count"]),
         int(binding_report["published_count"]),

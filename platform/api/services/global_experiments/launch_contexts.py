@@ -1308,9 +1308,12 @@ async def validate_bound_job(
         raise LaunchContextError("launch_context_model_mismatch", "Job model is outside the bound Domain capability.", status_code=409)
     from services.execution_ownership import strip_execution_metadata
     from services.resource_usage_evidence import (
+        GLOBAL_RESOURCE_ADMISSION_PARAM,
         RESOURCE_USAGE_RECEIPTS_PARAM,
         ResourceUsageEvidenceError,
+        attach_resource_admission_handoff,
         strip_resource_execution_metadata,
+        validate_resource_admission_handoff,
     )
 
     raw_job_params = job.params
@@ -1325,6 +1328,34 @@ async def validate_bound_job(
         )
         actual_authoritative_params = strip_execution_metadata(job_params)
         actual_authoritative_params.pop(RESOURCE_USAGE_RECEIPTS_PARAM, None)
+        # Pre-M6 compatibility: Jobs created before resource_admissions retirement
+        # may carry a signed legacy admission handoff (and dispatch authority) while
+        # awaiting binding. Validate that legacy handoff against the bound attempt
+        # and Job identity before comparing against the observed params.
+        if (
+            GLOBAL_RESOURCE_ADMISSION_PARAM in actual_authoritative_params
+            and GLOBAL_RESOURCE_ADMISSION_PARAM not in expected_authoritative_params
+        ):
+            legacy_handoff = validate_resource_admission_handoff(
+                actual_authoritative_params.get(GLOBAL_RESOURCE_ADMISSION_PARAM)
+            )
+            if (
+                legacy_handoff is None
+                or legacy_handoff.get("run_attempt_id") != context.run_attempt_id
+                or legacy_handoff.get("canonical_job_id") != job.id
+                or legacy_handoff.get("gpu_index") != job.pinned_gpu
+                or (
+                    context.preparation_id is not None
+                    and legacy_handoff.get("preparation_id") != context.preparation_id
+                )
+            ):
+                raise ResourceUsageEvidenceError(
+                    "legacy pre-M6 resource admission handoff does not match attempt/job identity"
+                )
+            expected_authoritative_params = attach_resource_admission_handoff(
+                expected_authoritative_params,
+                legacy_handoff,
+            )
         resource_authority_matches = _resource_authority_matches_reserved(
             expected_authoritative_params,
             actual_authoritative_params,

@@ -108,8 +108,8 @@ async def test_native_batch_publication_survives_fresh_process_http(tmp_path):
     with sqlite3.connect(path) as connection:
         rows = connection.execute("SELECT producer_model_id, provenance FROM designs WHERE id NOT IN ('reference','future')").fetchall()
         assert len(rows) == 5
-        assert all(json.loads(raw)['schema'] == 'bms.scientific-artifact-row-reference.v1' for _, raw in rows)
-        assert connection.execute("SELECT count(*) FROM scientific_artifact_receipts WHERE owner_kind='design_field'").fetchone()[0] >= 5
+        assert all('schema' not in json.loads(raw) and json.loads(raw)['model_id'] == model for model, raw in rows)
+        assert connection.execute("SELECT count(*) FROM scientific_artifact_receipts WHERE owner_kind IN ('design_field', 'design_json_field')").fetchone()[0] == 0
     await reopen_http(path)
     # A brand-new interpreter has no Session identity map or artifact resolver cache.
     code = "import asyncio,sys; sys.path.insert(0, 'tests'); from test_design_producer_identity import reopen_http; asyncio.run(reopen_http(sys.argv[1]))"
@@ -160,6 +160,7 @@ def test_registered_structural_upgrade_does_not_infer_data(tmp_path):
     with sqlite3.connect(path) as connection:
         connection.execute('ALTER TABLE designs DROP COLUMN producer_model_id')
         connection.execute('DELETE FROM schema_migrations WHERE version>=47')
+        connection.execute("INSERT INTO jobs(id,name,model_id,mode,status,queue_status,params) VALUES('job','j','fampnn','design','completed','completed','{}')")
         connection.execute("INSERT INTO designs(id,job_id,name,pdb_path,provenance) VALUES('unattributed','job','name','source.pdb','{\"model_id\":\"fampnn\"}')")
     result = run(tmp_path)
     assert result.returncode == 0, result.stdout + result.stderr

@@ -18,7 +18,7 @@ from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, AsyncSession, c
 from sqlalchemy.orm import sessionmaker
 
 from molbio_models import IMMUTABLE_TABLES, MolBioBase, MolecularImportBatch, ProjectPlasmidMetadata
-from paths import get_data_root
+from paths import get_data_root, get_molbio_db_path
 from services.sqlite_schema_attestation import sqlite_master_sql_identity
 
 
@@ -356,10 +356,7 @@ def _sequence_parent_cycles(
 def get_molbio_path() -> Path:
     """Resolve the independently configurable canonical Mol Bio database path."""
 
-    configured = os.getenv("BMS_MOLBIO_DB_PATH")
-    if configured:
-        return Path(configured).expanduser().resolve()
-    return (get_data_root() / "molbio.db").resolve()
+    return get_molbio_db_path()
 
 
 def get_molbio_database_url(path: Path | None = None) -> str:
@@ -422,6 +419,7 @@ def create_molbio_engine(database_url: str | None = None) -> AsyncEngine:
         cursor = dbapi_connection.cursor()
         try:
             cursor.execute("PRAGMA foreign_keys=ON")
+            cursor.execute("PRAGMA synchronous=FULL")
             cursor.execute(f"PRAGMA busy_timeout={MOLBIO_BUSY_TIMEOUT_MS}")
         finally:
             cursor.close()
@@ -642,6 +640,14 @@ async def _migration_m3_drop_outbox_and_udf_triggers(connection: AsyncConnection
     await apply_m3_drop_outbox_and_udf_triggers_migration(connection)
 
 
+async def _migration_restore_restriction_digest_geometry_check(connection: AsyncConnection) -> None:
+    """Restore pure-SQLite JSON geometry equality check in restriction digest integrity trigger."""
+
+    from molbio_migrations import apply_restore_restriction_digest_geometry_check_migration
+
+    await apply_restore_restriction_digest_geometry_check_migration(connection)
+
+
 MOLBIO_MIGRATIONS: tuple[Migration, ...] = (
     ("0001_initial", "create Mol Bio owned schema", _migration_initial),
     ("0002_append_only_guards", "enforce append-only scientific history", _migration_append_only_guards),
@@ -689,6 +695,11 @@ MOLBIO_MIGRATIONS: tuple[Migration, ...] = (
         "0011_m3_drop_outbox_and_udf_triggers",
         "drop unused molbio outbox table and remove UDF calls from restriction digest trigger",
         _migration_m3_drop_outbox_and_udf_triggers,
+    ),
+    (
+        "0012_restore_restriction_digest_geometry_check",
+        "restore pure-SQLite JSON geometry equality check in restriction digest trigger",
+        _migration_restore_restriction_digest_geometry_check,
     ),
 )
 
@@ -763,9 +774,11 @@ async def run_molbio_migrations(*, engine: AsyncEngine) -> list[str]:
                 f"Mol Bio database migration ledger mismatch: {sorted(changed)}"
             )
 
+        ran_migration = False
         for version, description, apply_migration in MOLBIO_MIGRATIONS:
             if version in applied:
                 continue
+            ran_migration = True
             rebuilds_parent_table = version == "0004_sequence_parent_foreign_key"
             if rebuilds_parent_table:
                 # SQLite cannot toggle FK enforcement inside a transaction. Its documented
@@ -797,11 +810,28 @@ async def run_molbio_migrations(*, engine: AsyncEngine) -> list[str]:
                     await connection.commit()
             applied.add(version)
 
-        schema_issues = await _molbio_schema_issues(connection)
-        if schema_issues:
-            raise RuntimeError(
-                "Mol Bio schema drift detected after migration: " + "; ".join(schema_issues)
+        if ran_migration:
+            schema_issues = await _molbio_schema_issues(connection)
+            if schema_issues:
+                raise RuntimeError(
+                    "Mol Bio schema drift detected after migration: " + "; ".join(schema_issues)
+                )
+        else:
+            tables = set(
+                (
+                    await connection.execute(
+                        text("SELECT name FROM sqlite_master WHERE type='table'")
+                    )
+                ).scalars()
             )
+            missing_tables = [
+                name for name in MolBioBase.metadata.tables if name not in tables
+            ]
+            if missing_tables:
+                raise RuntimeError(
+                    "Mol Bio schema drift detected: missing required table(s): "
+                    + ", ".join(sorted(missing_tables))
+                )
 
     return sorted(applied)
 

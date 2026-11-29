@@ -118,12 +118,21 @@ function HubItemRow({ item, kindLabel, detachingId, onDetach }: HubItemRowProps)
             </div>
             <div className="flex shrink-0 items-center gap-2">
                 <span className="text-xs text-slate-300">{formatShortDate(item.updated_at)}</span>
-                <Link
-                    to={item.open_href}
-                    className="rounded-lg border border-cyan-500/60 bg-cyan-950/60 px-3 py-1 text-xs font-semibold text-cyan-200 hover:bg-cyan-900/70"
-                >
-                    Open
-                </Link>
+                {item.unavailable || !item.open_href ? (
+                    <span
+                        title={item.unavailable_reason || undefined}
+                        className="rounded-lg border border-amber-500/50 bg-amber-950/40 px-3 py-1 text-xs font-semibold text-amber-200"
+                    >
+                        Unavailable
+                    </span>
+                ) : (
+                    <Link
+                        to={item.open_href}
+                        className="rounded-lg border border-cyan-500/60 bg-cyan-950/60 px-3 py-1 text-xs font-semibold text-cyan-200 hover:bg-cyan-900/70"
+                    >
+                        Open
+                    </Link>
+                )}
                 {item.detach && onDetach && (
                     <button
                         type="button"
@@ -228,7 +237,7 @@ export function ProjectHubPage({ projectId }: { projectId: string }) {
             ...(hub.capabilities.has_in_silico ? filteredInSilico.map((item) => ({ item, kindLabel: 'In silico' })) : []),
             ...(hub.capabilities.has_molbio ? filteredSequences.map((item) => ({ item, kindLabel: 'Sequence' })) : []),
             ...(hub.capabilities.has_molbio ? filteredOperations.map((item) => ({ item, kindLabel: 'Operation' })) : []),
-            ...(hub.capabilities.has_ngs_ont ? filteredNgsAlign.map((item) => ({ item, kindLabel: 'NGS / Alignment' })) : []),
+            ...((hub.capabilities.has_ngs_ont || filteredNgsAlign.length > 0) ? filteredNgsAlign.map((item) => ({ item, kindLabel: 'NGS / Alignment' })) : []),
         ];
         const byExp = new Map<string, Array<{ item: ProjectHubItem; kindLabel: string }>>();
         const unassigned: Array<{ item: ProjectHubItem; kindLabel: string }> = [];
@@ -461,7 +470,7 @@ export function ProjectHubPage({ projectId }: { projectId: string }) {
                         </CollapsibleSection>
                     )}
 
-                    {capabilities.has_ngs_ont && (
+                    {(capabilities.has_ngs_ont || filteredNgsAlign.length > 0) && (
                         <CollapsibleSection
                             id="section-ngs-align"
                             title="NGS / ONT & alignments"

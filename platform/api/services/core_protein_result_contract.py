@@ -256,20 +256,34 @@ def prepare_esmfold2_publication(job, root, existing):
         validate_persisted_publication(job, existing, root)
         from services.esmfold2_scientific_consumer import canonical_bytes
         for row in existing:
-            if receipt.get('execution_settings') and canonical_bytes((row.confidence_metrics or {}).get('core_protein_execution_settings')) != canonical_bytes(receipt['execution_settings']):
+            metrics = _resolved_confidence_metrics(row)
+            if receipt.get('execution_settings') and canonical_bytes(metrics.get('core_protein_execution_settings')) != canonical_bytes(receipt['execution_settings']):
                 raise CandidateIntegrityError('candidate_replay_changed', 'execution receipt replay changed')
-            if canonical_bytes((row.confidence_metrics or {}).get('core_protein_scientific')) != canonical_bytes(prepared[row.name]['block']):
+            if canonical_bytes(metrics.get('core_protein_scientific')) != canonical_bytes(prepared[row.name]['block']):
                 raise CandidateIntegrityError('candidate_replay_changed', 'canonical scalar replay changed')
     return prepared, receipt
+
+
+def _resolved_confidence_metrics(row) -> dict:
+    """Resolve an in-session Parquet reference without weakening artifact verification."""
+    raw = row.confidence_metrics
+    if isinstance(raw, dict) and raw.get('schema') in {
+        'bms.scientific-artifact-reference.v1',
+        'bms.scientific-artifact-row-reference.v1',
+    }:
+        from services.scientific_artifacts import resolve_json_value
+        raw = resolve_json_value(raw)
+    return raw if isinstance(raw, dict) else {}
 
 
 def retained_usable_candidate_count(rows, root) -> int:
     """Failure partialness is retained usable evidence, not mere row existence."""
     from pathlib import Path
+    from services.scientific_artifacts import ScientificArtifactError
     count = 0
     for row in rows:
-        evidence = (row.confidence_metrics or {}).get('core_protein_candidate_artifacts')
         try:
+            evidence = _resolved_confidence_metrics(row).get('core_protein_candidate_artifacts')
             if evidence:
                 for artifact in evidence.values():
                     current, _ = _artifact(Path(root), artifact['path'])
@@ -278,7 +292,7 @@ def retained_usable_candidate_count(rows, root) -> int:
             else:
                 _artifact(Path(root), row.pdb_path)
             count += 1
-        except (CandidateIntegrityError, OSError, KeyError, TypeError):
+        except (CandidateIntegrityError, ScientificArtifactError, OSError, KeyError, TypeError, ValueError):
             continue
     return count
 
@@ -286,7 +300,7 @@ def retained_usable_candidate_count(rows, root) -> int:
 def _persisted_candidate_artifacts(receipt, row):
     """One persisted candidate binding policy for publication and selected reads."""
     artifacts = receipt['candidates'].get(row.name)
-    if not isinstance(artifacts, dict) or (row.confidence_metrics or {}).get('core_protein_candidate_artifacts') != artifacts:
+    if not isinstance(artifacts, dict) or _resolved_confidence_metrics(row).get('core_protein_candidate_artifacts') != artifacts:
         raise CandidateIntegrityError('candidate_replay_changed', 'persisted candidate artifact evidence changed')
     for role, evidence in artifacts.items():
         native_extra = (receipt['summary'].get('stage_id') == 'boltz'

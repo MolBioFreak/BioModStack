@@ -495,8 +495,27 @@ _RESTRICTION_DIGEST_INTEGRITY_TRIGGER_SQL_0011 = (
 assert "bms_restriction_digest_" not in _RESTRICTION_DIGEST_INTEGRITY_TRIGGER_SQL_0011
 
 
+# 0012: Restore pure-SQLite JSON geometry equality check dropped in 0011 when removing Python UDFs.
+_RESTRICTION_DIGEST_INTEGRITY_TRIGGER_SQL_0012 = (
+    _RESTRICTION_DIGEST_INTEGRITY_TRIGGER_SQL_0011.replace(
+        "OR json_extract(revision.provenance, '$.fragment_index')\n"
+        "             IS NOT CAST(identity.key AS INTEGER)\n",
+        "OR json_extract(revision.provenance, '$.fragment_index')\n"
+        "             IS NOT CAST(identity.key AS INTEGER)\n"
+        "          OR json(json_extract(revision.provenance, '$.geometry'))\n"
+        "             IS NOT json(json_extract(\n"
+        "               NEW.result,\n"
+        "               '$.simulation.fragments[' || CAST(identity.key AS INTEGER) || ']'\n"
+        "             ))\n",
+        1,
+    )
+)
+assert _RESTRICTION_DIGEST_INTEGRITY_TRIGGER_SQL_0012 != _RESTRICTION_DIGEST_INTEGRITY_TRIGGER_SQL_0011
+assert "bms_restriction_digest_" not in _RESTRICTION_DIGEST_INTEGRITY_TRIGGER_SQL_0012
+
+
 def restriction_digest_integrity_trigger_sql() -> str:
-    return _RESTRICTION_DIGEST_INTEGRITY_TRIGGER_SQL_0011
+    return _RESTRICTION_DIGEST_INTEGRITY_TRIGGER_SQL_0012
 
 
 def _restriction_digest_expected_triggers() -> dict[str, str]:
@@ -508,7 +527,7 @@ def _restriction_digest_expected_triggers() -> dict[str, str]:
             _restriction_digest_immutable_trigger_sql("UPDATE")
         ),
         "molbio_restriction_digest_results_integrity_insert": (
-            _RESTRICTION_DIGEST_INTEGRITY_TRIGGER_SQL_0011
+            _RESTRICTION_DIGEST_INTEGRITY_TRIGGER_SQL_0012
         ),
     }
 
@@ -521,6 +540,15 @@ async def apply_m3_drop_outbox_and_udf_triggers_migration(connection: AsyncConne
         text("DROP TRIGGER IF EXISTS molbio_restriction_digest_results_integrity_insert")
     )
     await connection.execute(text(_RESTRICTION_DIGEST_INTEGRITY_TRIGGER_SQL_0011))
+
+
+async def apply_restore_restriction_digest_geometry_check_migration(connection: AsyncConnection) -> None:
+    """Restore pure-SQLite JSON geometry equality check in restriction digest integrity trigger."""
+
+    await connection.execute(
+        text("DROP TRIGGER IF EXISTS molbio_restriction_digest_results_integrity_insert")
+    )
+    await connection.execute(text(_RESTRICTION_DIGEST_INTEGRITY_TRIGGER_SQL_0012))
 
 
 def restriction_digest_physical_schema_issues(  # noqa: ANN001

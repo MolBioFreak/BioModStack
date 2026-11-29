@@ -329,13 +329,26 @@ async def get_project_sequences_payload(
             "items": [],
         }
 
-    states = (
-        await native_session.execute(
-            select(MolBioNGSDomainState).where(
-                MolBioNGSDomainState.global_domain_experiment_id.in_(domain_ids)
+    try:
+        states = (
+            await native_session.execute(
+                select(MolBioNGSDomainState).where(
+                    MolBioNGSDomainState.global_domain_experiment_id.in_(domain_ids)
+                )
             )
-        )
-    ).scalars().all()
+        ).scalars().all()
+    except HTTPException as exc:
+        if exc.status_code != 503:
+            raise
+        return {
+            "project_id": project_id,
+            "project_name": project_payload.get("name") or project_head.display_name,
+            "project_scope": project_scope,
+            "domains": [],
+            "items": [],
+            "ngs_unavailable": True,
+            "ngs_unavailable_reason": str(exc.detail),
+        }
     state_by_domain = {s.global_domain_experiment_id: s for s in states}
 
     domains_summary: list[dict[str, Any]] = []
@@ -569,81 +582,85 @@ async def get_projects_summary_counts(
     ref_ids: dict[str, set[str]] = defaultdict(set)
 
     if all_dom_ids and native_session is not None:
-        states = (
-            await native_session.execute(
-                select(
-                    MolBioNGSDomainState.global_domain_experiment_id,
-                    MolBioNGSDomainState.current_state_revision_id,
-                ).where(MolBioNGSDomainState.global_domain_experiment_id.in_(all_dom_ids))
-            )
-        ).all()
-        srev_to_ws = {
-            srev: dom_to_ws[did]
-            for did, srev in states
-            if srev and did in dom_to_ws
-        }
-        if srev_to_ws:
-            mem_rows = (
+        try:
+            states = (
                 await native_session.execute(
                     select(
-                        MolBioNGSDomainStateMember.state_revision_id,
-                        MolBioNGSMemberReceipt.entity_kind,
-                        MolBioNGSMemberReceipt.entity_id,
+                        MolBioNGSDomainState.global_domain_experiment_id,
+                        MolBioNGSDomainState.current_state_revision_id,
+                    ).where(MolBioNGSDomainState.global_domain_experiment_id.in_(all_dom_ids))
+                )
+            ).all()
+            srev_to_ws = {
+                srev: dom_to_ws[did]
+                for did, srev in states
+                if srev and did in dom_to_ws
+            }
+            if srev_to_ws:
+                mem_rows = (
+                    await native_session.execute(
+                        select(
+                            MolBioNGSDomainStateMember.state_revision_id,
+                            MolBioNGSMemberReceipt.entity_kind,
+                            MolBioNGSMemberReceipt.entity_id,
+                        )
+                        .join(
+                            MolBioNGSMemberReceipt,
+                            MolBioNGSMemberReceipt.receipt_id == MolBioNGSDomainStateMember.receipt_id,
+                        )
+                        .where(
+                            MolBioNGSDomainStateMember.state_revision_id.in_(list(srev_to_ws.keys())),
+                            MolBioNGSMemberReceipt.entity_kind.in_(("molecular_revision", "molecular_operation")),
+                        )
                     )
-                    .join(
-                        MolBioNGSMemberReceipt,
-                        MolBioNGSMemberReceipt.receipt_id == MolBioNGSDomainStateMember.receipt_id,
+                ).all()
+                mol_rev_ids = list({eid for _srev, ek, eid in mem_rows if ek == "molecular_revision"})
+                rev_to_doc: dict[str, str] = {}
+                if mol_rev_ids:
+                    rev_to_doc = dict(
+                        (
+                            await molbio_session.execute(
+                                select(MolecularRevision.id, MolecularRevision.document_id).where(
+                                    MolecularRevision.id.in_(mol_rev_ids)
+                                )
+                            )
+                        ).all()
                     )
-                    .where(
-                        MolBioNGSDomainStateMember.state_revision_id.in_(list(srev_to_ws.keys())),
-                        MolBioNGSMemberReceipt.entity_kind.in_(("molecular_revision", "molecular_operation")),
+                for srev, ek, eid in mem_rows:
+                    wid = srev_to_ws[srev]
+                    if ek == "molecular_revision":
+                        seq_ids[wid].add(rev_to_doc.get(eid, eid))
+                    elif ek == "molecular_operation":
+                        op_ids[wid].add(eid)
+
+            samp_rows = (
+                await native_session.execute(
+                    select(MolBioNGSSample.global_domain_experiment_id, MolBioNGSSample.id).where(
+                        MolBioNGSSample.global_domain_experiment_id.in_(all_dom_ids),
+                        MolBioNGSSample.archived_at.is_(None),
                     )
                 )
             ).all()
-            mol_rev_ids = list({eid for _srev, ek, eid in mem_rows if ek == "molecular_revision"})
-            rev_to_doc: dict[str, str] = {}
-            if mol_rev_ids:
-                rev_to_doc = dict(
-                    (
-                        await molbio_session.execute(
-                            select(MolecularRevision.id, MolecularRevision.document_id).where(
-                                MolecularRevision.id.in_(mol_rev_ids)
-                            )
-                        )
-                    ).all()
-                )
-            for srev, ek, eid in mem_rows:
-                wid = srev_to_ws[srev]
-                if ek == "molecular_revision":
-                    seq_ids[wid].add(rev_to_doc.get(eid, eid))
-                elif ek == "molecular_operation":
-                    op_ids[wid].add(eid)
+            for did, sid in samp_rows:
+                sample_ids[dom_to_ws[did]].add(sid)
 
-        samp_rows = (
-            await native_session.execute(
-                select(MolBioNGSSample.global_domain_experiment_id, MolBioNGSSample.id).where(
-                    MolBioNGSSample.global_domain_experiment_id.in_(all_dom_ids),
-                    MolBioNGSSample.archived_at.is_(None),
+            ref_rows = (
+                await native_session.execute(
+                    select(
+                        MolBioNGSReferenceResource.global_domain_experiment_id,
+                        MolBioNGSReferenceResource.id,
+                    ).where(
+                        MolBioNGSReferenceResource.global_domain_experiment_id.in_(all_dom_ids),
+                        MolBioNGSReferenceResource.archived_at.is_(None),
+                    )
                 )
-            )
-        ).all()
-        for did, sid in samp_rows:
-            sample_ids[dom_to_ws[did]].add(sid)
+            ).all()
+            for did, rid in ref_rows:
+                ref_ids[dom_to_ws[did]].add(rid)
 
-        ref_rows = (
-            await native_session.execute(
-                select(
-                    MolBioNGSReferenceResource.global_domain_experiment_id,
-                    MolBioNGSReferenceResource.id,
-                ).where(
-                    MolBioNGSReferenceResource.global_domain_experiment_id.in_(all_dom_ids),
-                    MolBioNGSReferenceResource.archived_at.is_(None),
-                )
-            )
-        ).all()
-        for did, rid in ref_rows:
-            ref_ids[dom_to_ws[did]].add(rid)
-
+        except HTTPException as exc:
+            if exc.status_code != 503:
+                raise
     for pid in project_ids:
         # Avoid double counting sample/ref receipts when native table rows exist
         total_samples = len(sample_ids[pid]) if sample_ids[pid] else len(sample_ids_from_rcpt[pid])
@@ -676,8 +693,15 @@ async def get_project_hub_payload(
     project_head, project_payload = loaded
     project_scope = _normalize_scope(project_payload)
     capabilities = resolve_hub_capabilities(request)
+    from molbio_ngs_database import get_molbio_ngs_startup_error
+
+    ngs_unavailable_reason: str | None = None
     if not capabilities["has_ngs_ont"]:
         native_session = None
+        ngs_unavailable_reason = (
+            get_molbio_ngs_startup_error()
+            or "NGS/ONT module is disabled for this installation"
+        )
 
     # Load experiments and domain experiments
     child_heads = (
@@ -898,12 +922,19 @@ async def get_project_hub_payload(
                 in_silico_items.append(item_obj)
 
     # Molecular sequences (using the exact same server helper as /sequences)
-    seq_payload = await get_project_sequences_payload(
-        session,
-        native_session,
-        molbio_session,
-        project_id=project_id,
-    )
+    if capabilities.get("has_ngs_ont", True) and native_session is not None:
+        seq_payload = await get_project_sequences_payload(
+            session,
+            native_session,
+            molbio_session,
+            project_id=project_id,
+        )
+        if isinstance(seq_payload, dict) and seq_payload.get("ngs_unavailable"):
+            ngs_unavailable_reason = str(
+                seq_payload.get("ngs_unavailable_reason") or "MolBio/NGS store is unavailable"
+            )
+    else:
+        seq_payload = {"items": []}
     raw_sequences = (seq_payload or {}).get("items", [])
     molecular_sequence_items: list[dict[str, Any]] = []
     for seq in raw_sequences:
@@ -936,134 +967,139 @@ async def get_project_hub_payload(
         )
 
     # Native NGS samples, references, and molecular_operation members from molbio_ngs.db
-    if domain_ids and native_session is not None:
-        states = (
-            await native_session.execute(
-                select(MolBioNGSDomainState).where(
-                    MolBioNGSDomainState.global_domain_experiment_id.in_(domain_ids)
-                )
-            )
-        ).scalars().all()
-        srev_to_dom = {
-            s.current_state_revision_id: s.global_domain_experiment_id
-            for s in states
-            if s.current_state_revision_id
-        }
-        if srev_to_dom:
-            op_members = (
+    if domain_ids and native_session is not None and ngs_unavailable_reason is None:
+        try:
+            states = (
                 await native_session.execute(
-                    select(
-                        MolBioNGSDomainStateMember.state_revision_id,
-                        MolBioNGSMemberReceipt.entity_id,
-                        MolBioNGSMemberReceipt.created_at,
+                    select(MolBioNGSDomainState).where(
+                        MolBioNGSDomainState.global_domain_experiment_id.in_(domain_ids)
                     )
-                    .join(
-                        MolBioNGSMemberReceipt,
-                        MolBioNGSMemberReceipt.receipt_id == MolBioNGSDomainStateMember.receipt_id,
+                )
+            ).scalars().all()
+            srev_to_dom = {
+                s.current_state_revision_id: s.global_domain_experiment_id
+                for s in states
+                if s.current_state_revision_id
+            }
+            if srev_to_dom:
+                op_members = (
+                    await native_session.execute(
+                        select(
+                            MolBioNGSDomainStateMember.state_revision_id,
+                            MolBioNGSMemberReceipt.entity_id,
+                            MolBioNGSMemberReceipt.created_at,
+                        )
+                        .join(
+                            MolBioNGSMemberReceipt,
+                            MolBioNGSMemberReceipt.receipt_id == MolBioNGSDomainStateMember.receipt_id,
+                        )
+                        .where(
+                            MolBioNGSDomainStateMember.state_revision_id.in_(list(srev_to_dom.keys())),
+                            MolBioNGSMemberReceipt.entity_kind == "molecular_operation",
+                        )
                     )
+                ).all()
+                for srev, op_id, created_at in op_members:
+                    if op_id not in op_receipt_meta:
+                        dom_id = srev_to_dom[srev]
+                        op_receipt_meta[op_id] = (domain_to_exp.get(dom_id), _iso(created_at))
+
+            samples = (
+                await native_session.execute(
+                    select(MolBioNGSSample)
                     .where(
-                        MolBioNGSDomainStateMember.state_revision_id.in_(list(srev_to_dom.keys())),
-                        MolBioNGSMemberReceipt.entity_kind == "molecular_operation",
+                        MolBioNGSSample.global_domain_experiment_id.in_(domain_ids),
+                        MolBioNGSSample.archived_at.is_(None),
                     )
+                    .order_by(MolBioNGSSample.updated_at.desc())
                 )
-            ).all()
-            for srev, op_id, created_at in op_members:
-                if op_id not in op_receipt_meta:
-                    dom_id = srev_to_dom[srev]
-                    op_receipt_meta[op_id] = (domain_to_exp.get(dom_id), _iso(created_at))
-
-        samples = (
-            await native_session.execute(
-                select(MolBioNGSSample)
-                .where(
-                    MolBioNGSSample.global_domain_experiment_id.in_(domain_ids),
-                    MolBioNGSSample.archived_at.is_(None),
+            ).scalars().all()
+            samp_rev_ids = [s.current_revision_id for s in samples if s.current_revision_id]
+            samp_revs = (
+                await native_session.execute(
+                    select(MolBioNGSSampleRevision).where(MolBioNGSSampleRevision.id.in_(samp_rev_ids))
                 )
-                .order_by(MolBioNGSSample.updated_at.desc())
-            )
-        ).scalars().all()
-        samp_rev_ids = [s.current_revision_id for s in samples if s.current_revision_id]
-        samp_revs = (
-            await native_session.execute(
-                select(MolBioNGSSampleRevision).where(MolBioNGSSampleRevision.id.in_(samp_rev_ids))
-            )
-        ).scalars().all() if samp_rev_ids else []
-        samp_rev_by_id = {sr.id: sr for sr in samp_revs}
-        for s in samples:
-            sr = samp_rev_by_id.get(s.current_revision_id) if s.current_revision_id else None
-            spayload = _safe_json(sr.canonical_payload) if sr else {}
-            dom_id = s.global_domain_experiment_id
-            exp_id = domain_to_exp.get(dom_id)
-            title = str(spayload.get("name") or spayload.get("sample_name") or spayload.get("label") or s.id)
-            desc = str(spayload.get("description") or spayload.get("platform") or "")
-            ngs_params = urlencode({
-                k: v for k, v in (
-                    ("workspace_id", project_id),
-                    ("global_experiment_id", exp_id),
-                    ("domain_experiment_id", dom_id),
-                    ("sample_id", s.id),
-                ) if v
-            })
-            ngs_ont_items.append(
-                {
-                    "id": s.id,
-                    "title": title,
-                    "subtitle": desc[:140],
-                    "kind": "ngs_sample",
-                    "badges": ["ONT sample"],
-                    "status": "active",
-                    "experiment_id": exp_id,
-                    "updated_at": _iso(s.updated_at or s.created_at),
-                    "open_href": f"/ngs?{ngs_params}",
-                    "detach": None,
-                }
-            )
-
-        refs = (
-            await native_session.execute(
-                select(MolBioNGSReferenceResource)
-                .where(
-                    MolBioNGSReferenceResource.global_domain_experiment_id.in_(domain_ids),
-                    MolBioNGSReferenceResource.archived_at.is_(None),
+            ).scalars().all() if samp_rev_ids else []
+            samp_rev_by_id = {sr.id: sr for sr in samp_revs}
+            for s in samples:
+                sr = samp_rev_by_id.get(s.current_revision_id) if s.current_revision_id else None
+                spayload = _safe_json(sr.canonical_payload) if sr else {}
+                dom_id = s.global_domain_experiment_id
+                exp_id = domain_to_exp.get(dom_id)
+                title = str(spayload.get("name") or spayload.get("sample_name") or spayload.get("label") or s.id)
+                desc = str(spayload.get("description") or spayload.get("platform") or "")
+                ngs_params = urlencode({
+                    k: v for k, v in (
+                        ("workspace_id", project_id),
+                        ("global_experiment_id", exp_id),
+                        ("domain_experiment_id", dom_id),
+                        ("sample_id", s.id),
+                    ) if v
+                })
+                ngs_ont_items.append(
+                    {
+                        "id": s.id,
+                        "title": title,
+                        "subtitle": desc[:140],
+                        "kind": "ngs_sample",
+                        "badges": ["ONT sample"],
+                        "status": "active",
+                        "experiment_id": exp_id,
+                        "updated_at": _iso(s.updated_at or s.created_at),
+                        "open_href": f"/ngs?{ngs_params}",
+                        "detach": None,
+                    }
                 )
-                .order_by(MolBioNGSReferenceResource.updated_at.desc())
-            )
-        ).scalars().all()
-        ref_rev_ids = [r.current_revision_id for r in refs if r.current_revision_id]
-        ref_revs = (
-            await native_session.execute(
-                select(MolBioNGSReferenceRevision).where(MolBioNGSReferenceRevision.id.in_(ref_rev_ids))
-            )
-        ).scalars().all() if ref_rev_ids else []
-        ref_rev_by_id = {rr.id: rr for rr in ref_revs}
-        for ref in refs:
-            rr = ref_rev_by_id.get(ref.current_revision_id) if ref.current_revision_id else None
-            rpayload = _safe_json(rr.canonical_payload) if rr else {}
-            dom_id = ref.global_domain_experiment_id
-            exp_id = domain_to_exp.get(dom_id)
-            ngs_params = urlencode({
-                k: v for k, v in (
-                    ("workspace_id", project_id),
-                    ("global_experiment_id", exp_id),
-                    ("domain_experiment_id", dom_id),
-                    ("reference_id", ref.id),
-                ) if v
-            })
-            ngs_ont_items.append(
-                {
-                    "id": ref.id,
-                    "title": ref.name or ref.id,
-                    "subtitle": str(rpayload.get("description") or rpayload.get("format") or "Read-alignment reference")[:140],
-                    "kind": "ngs_reference",
-                    "badges": ["Reference"],
-                    "status": "active",
-                    "experiment_id": exp_id,
-                    "updated_at": _iso(ref.updated_at or ref.created_at),
-                    "open_href": f"/ngs?{ngs_params}",
-                    "detach": None,
-                }
-            )
 
+            refs = (
+                await native_session.execute(
+                    select(MolBioNGSReferenceResource)
+                    .where(
+                        MolBioNGSReferenceResource.global_domain_experiment_id.in_(domain_ids),
+                        MolBioNGSReferenceResource.archived_at.is_(None),
+                    )
+                    .order_by(MolBioNGSReferenceResource.updated_at.desc())
+                )
+            ).scalars().all()
+            ref_rev_ids = [r.current_revision_id for r in refs if r.current_revision_id]
+            ref_revs = (
+                await native_session.execute(
+                    select(MolBioNGSReferenceRevision).where(MolBioNGSReferenceRevision.id.in_(ref_rev_ids))
+                )
+            ).scalars().all() if ref_rev_ids else []
+            ref_rev_by_id = {rr.id: rr for rr in ref_revs}
+            for ref in refs:
+                rr = ref_rev_by_id.get(ref.current_revision_id) if ref.current_revision_id else None
+                rpayload = _safe_json(rr.canonical_payload) if rr else {}
+                dom_id = ref.global_domain_experiment_id
+                exp_id = domain_to_exp.get(dom_id)
+                ngs_params = urlencode({
+                    k: v for k, v in (
+                        ("workspace_id", project_id),
+                        ("global_experiment_id", exp_id),
+                        ("domain_experiment_id", dom_id),
+                        ("reference_id", ref.id),
+                    ) if v
+                })
+                ngs_ont_items.append(
+                    {
+                        "id": ref.id,
+                        "title": ref.name or ref.id,
+                        "subtitle": str(rpayload.get("description") or rpayload.get("format") or "Read-alignment reference")[:140],
+                        "kind": "ngs_reference",
+                        "badges": ["Reference"],
+                        "status": "active",
+                        "experiment_id": exp_id,
+                        "updated_at": _iso(ref.updated_at or ref.created_at),
+                        "open_href": f"/ngs?{ngs_params}",
+                        "detach": None,
+                    }
+                )
+
+        except HTTPException as exc:
+            if exc.status_code != 503:
+                raise
+            ngs_unavailable_reason = str(exc.detail)
     # Fallback for receipt-only samples/references when no native rows exist
     if not any(i["kind"] == "ngs_sample" for i in ngs_ont_items) and rcpt_sample_rows:
         seen_s: set[str] = set()
@@ -1107,6 +1143,31 @@ async def get_project_hub_payload(
                     "detach": None,
                 }
             )
+
+    if ngs_unavailable_reason is not None:
+        if domains and not ngs_ont_items:
+            for dom in domains:
+                ngs_ont_items.append(
+                    {
+                        "id": dom.aggregate_id,
+                        "title": dom.display_name or dom.aggregate_id,
+                        "subtitle": ngs_unavailable_reason,
+                        "kind": "ngs_domain",
+                        "badges": ["NGS/ONT"],
+                        "status": "unavailable",
+                        "unavailable": True,
+                        "unavailable_reason": ngs_unavailable_reason,
+                        "experiment_id": dom.parent_id,
+                        "updated_at": _iso(dom.updated_at or dom.created_at),
+                        "open_href": None,
+                        "detach": None,
+                    }
+                )
+        for item in ngs_ont_items:
+            item["status"] = "unavailable"
+            item["unavailable"] = True
+            item["unavailable_reason"] = ngs_unavailable_reason
+            item["open_href"] = None
 
     # Resolve MolecularOperation details from molbio.db
     molecular_operation_items: list[dict[str, Any]] = []

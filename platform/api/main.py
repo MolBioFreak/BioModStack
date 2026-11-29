@@ -4,7 +4,8 @@ BioModStack Control Platform - FastAPI Backend
 Main application entry point.
 """
 
-from fastapi import FastAPI, Request
+from fastapi import APIRouter, Depends, FastAPI, Request
+from fastapi.routing import APIRoute
 from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 from contextlib import asynccontextmanager
@@ -21,6 +22,7 @@ from molbio_ngs_database import (
     init_molbio_ngs_db,
     molbio_ngs_health,
     molbio_ngs_session_factory,
+    require_molbio_ngs_available,
     set_molbio_ngs_startup_error,
 )
 from build_identity import current_build_identity
@@ -291,6 +293,15 @@ async def launch_context_provenance(request: Request, call_next):
     finally:
         current_launch_context_id.reset(token)
 
+def _read_only_router(source: APIRouter) -> APIRouter:
+    """Expose only GET/HEAD routes from a mixed compute+readback router when compute is disabled."""
+    ro = APIRouter(tags=list(getattr(source, "tags", []) or []))
+    for route in source.routes:
+        if isinstance(route, APIRoute) and route.methods and set(route.methods).issubset({"GET", "HEAD"}):
+            ro.routes.append(route)
+    return ro
+
+
 # Include routers
 app.include_router(models.router, prefix="/api/models", tags=["models"])
 app.include_router(molecular_dynamics.router)
@@ -298,9 +309,10 @@ app.include_router(templates.router, prefix="/api/templates", tags=["templates"]
 app.include_router(inputs.router, prefix="/api/inputs", tags=["inputs"])
 app.include_router(jobs.router, prefix="/api/jobs", tags=["jobs"])
 app.include_router(sequence_native.router, prefix="/api", tags=["native-sequence-results"])
+# Retained result reader stays mounted even when protein_compute launches are disabled.
+app.include_router(protonpottsmpnn.router, prefix="/api/jobs", tags=["protonpottsmpnn"])
 if _PROTEIN_COMPUTE_ENABLED:
     app.include_router(boltz_api_jobs.router, prefix="/api/jobs/boltz-api", tags=["boltz-api-jobs"])
-    app.include_router(protonpottsmpnn.router, prefix="/api/jobs", tags=["protonpottsmpnn"])
     app.include_router(protonpottsmpnn_prediction.router, prefix="/api/jobs", tags=["protonpottsmpnn"])
     app.include_router(binder_blind_pose.router, prefix="/api/blind-pose", tags=["blind-pose"])
     app.include_router(binder_continuation.router, prefix="/api/binder-continuation", tags=["binder-continuation"])
@@ -310,6 +322,13 @@ if _PROTEIN_COMPUTE_ENABLED:
     app.include_router(boltzgen.router)
     app.include_router(msa.router)
     app.include_router(frustrampnn.router)  # /api/frustrampnn/* - Energetic frustration analysis
+else:
+    # Keep retained protein result readers mounted while blocking protein compute launches.
+    app.include_router(_read_only_router(binder_blind_pose.router), prefix="/api/blind-pose", tags=["blind-pose"])
+    app.include_router(_read_only_router(binder_continuation.router), prefix="/api/binder-continuation", tags=["binder-continuation"])
+    app.include_router(_read_only_router(ligandmpnn_interface_context.router))
+    app.include_router(_read_only_router(conformational_mapping.router))
+    app.include_router(_read_only_router(frustrampnn.router))
 app.include_router(
     execution_targets.router,
     prefix="/api/execution-targets",
@@ -362,15 +381,16 @@ if _BIOXP_ENABLED:
 
     app.include_router(bioxp.router, prefix="/api/bioxp", tags=["bioxp"])
 if _NGS_ONT_ENABLED:
-    app.include_router(molbio_ngs_experiments.router)
-    app.include_router(ngs_molbio_n5.router)
-    app.include_router(sequence_qc.router, prefix="/api/sequence-qc", tags=["sequence-qc"])
-    app.include_router(ngs_alignment_sessions.router, prefix="/api", tags=["ngs-alignment"])
+    _ngs_deps = [Depends(require_molbio_ngs_available)]
+    app.include_router(molbio_ngs_experiments.router, dependencies=_ngs_deps)
+    app.include_router(ngs_molbio_n5.router, dependencies=_ngs_deps)
+    app.include_router(sequence_qc.router, prefix="/api/sequence-qc", tags=["sequence-qc"], dependencies=_ngs_deps)
+    app.include_router(ngs_alignment_sessions.router, prefix="/api", tags=["ngs-alignment"], dependencies=_ngs_deps)
     ngs_alignment_sessions.install_governed_ngs_openapi(app)
-    app.include_router(ont_devices.router, prefix="/api/ont", tags=["ont-devices"])
-    app.include_router(ont_runs.router, prefix="/api/ont", tags=["ont-runs"])
-    app.include_router(ont_signal_workbench.router, prefix="/api/ont/signal-workbench", tags=["ont-signal-workbench"])
-    app.include_router(ont_runs.barcode_router, prefix="/api/jobs", tags=["ont-barcode-units"])
+    app.include_router(ont_devices.router, prefix="/api/ont", tags=["ont-devices"], dependencies=_ngs_deps)
+    app.include_router(ont_runs.router, prefix="/api/ont", tags=["ont-runs"], dependencies=_ngs_deps)
+    app.include_router(ont_signal_workbench.router, prefix="/api/ont/signal-workbench", tags=["ont-signal-workbench"], dependencies=_ngs_deps)
+    app.include_router(ont_runs.barcode_router, prefix="/api/jobs", tags=["ont-barcode-units"], dependencies=_ngs_deps)
 app.include_router(mobile_apk_updates.router, prefix="/api")
 app.include_router(mobile_ui_updates.router, prefix="/api")
 

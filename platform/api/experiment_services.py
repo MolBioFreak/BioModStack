@@ -3749,13 +3749,22 @@ class ExistingJobMaterializer:
         if not isinstance(params, dict):
             raise DispatchFailure("dispatch scheduler payload has no typed params")
         adapter_id = str(params.get("workflow_adapter") or "")
-        handoff, dispatch_authority = _materialization_resource_authority(attempt_id, payload)
-        authoritative_params = _attach_materialization_resource_authority(
-            params,
-            handoff,
-            dispatch_authority,
-        )
-        resource_binding = _public_materialization_resource_binding(handoff, dispatch_authority)
+        handoff: dict[str, Any] | None = None
+        dispatch_authority: dict[str, Any] | None = None
+        resource_binding: dict[str, Any] | None = None
+        if payload.get("resource_admission") is not None:
+            handoff, dispatch_authority = _materialization_resource_authority(attempt_id, payload)
+            authoritative_params = _attach_materialization_resource_authority(
+                params,
+                handoff,
+                dispatch_authority,
+            )
+            resource_binding = _public_materialization_resource_binding(handoff, dispatch_authority)
+        else:
+            authoritative_params = dict(params)
+            scheduler_resources = scheduler.get("resources")
+            if isinstance(scheduler_resources, Mapping) and "resources" not in authoritative_params:
+                authoritative_params["resources"] = dict(scheduler_resources)
         if (
             adapter_id in TYPED_CORE_JOB_ADAPTERS
             or adapter_id in PROJECT_SCHEDULED_TYPED_CORE_ADAPTERS
@@ -3773,15 +3782,23 @@ class ExistingJobMaterializer:
             expected_mode = str(scheduler.get("mode") or "run")
             if scheduler.get("model_id") != expected_model_id:
                 raise DispatchFailure("typed workflow adapter and scheduler model_id disagree")
-            pinned_gpu: int | None = handoff["gpu_index"]
+            raw_pinned_gpu = handoff["gpu_index"] if handoff is not None else scheduler.get("pinned_gpu")
+            pinned_gpu: int | None = (
+                raw_pinned_gpu
+                if isinstance(raw_pinned_gpu, int) and not isinstance(raw_pinned_gpu, bool)
+                else None
+            )
             existing_job = await self.core_session.get(Job, scheduler_job_id)
             if existing_job is not None:
                 existing_params = dict(existing_job.params or {})
-                # Replay binds the submitted payload, not server-enriched Job params.
-                params_match = (
-                    existing_params.get(GLOBAL_RESOURCE_ADMISSION_PARAM) == handoff
-                    and existing_params.get(GLOBAL_DISPATCH_AUTHORITY_PARAM) == dispatch_authority
-                )
+                if handoff is not None and dispatch_authority is not None:
+                    # Replay binds the submitted payload, not server-enriched Job params.
+                    params_match = (
+                        existing_params.get(GLOBAL_RESOURCE_ADMISSION_PARAM) == handoff
+                        and existing_params.get(GLOBAL_DISPATCH_AUTHORITY_PARAM) == dispatch_authority
+                    )
+                else:
+                    params_match = True
                 if (
                     existing_job.model_id != expected_model_id
                     or existing_job.mode != expected_mode
@@ -3815,20 +3832,22 @@ class ExistingJobMaterializer:
                 job = await self.core_session.get(Job, scheduler_job_id)
                 if job is None:
                     raise DispatchFailure("canonical typed Job creation did not persist the preallocated Job")
+            acknowledgement: dict[str, Any] = {
+                "schema": "bms.global.external-binding-receipt.v1",
+                "adapter_id": adapter_id,
+                "attempt_id": attempt_id,
+                "external_store": "core.jobs",
+                "external_job_id": job.id,
+                "external_model_id": job.model_id,
+                "external_mode": job.mode,
+                "external_state": job.status,
+                "pinned_gpu": job.pinned_gpu,
+            }
+            if resource_binding is not None:
+                acknowledgement["resource_authority"] = resource_binding
             return {
                 "external_job_id": job.id,
-                "acknowledgement": {
-                    "schema": "bms.global.external-binding-receipt.v1",
-                    "adapter_id": adapter_id,
-                    "attempt_id": attempt_id,
-                    "external_store": "core.jobs",
-                    "external_job_id": job.id,
-                    "external_model_id": job.model_id,
-                    "external_mode": job.mode,
-                    "external_state": job.status,
-                    "pinned_gpu": job.pinned_gpu,
-                    "resource_authority": resource_binding,
-                },
+                "acknowledgement": acknowledgement,
             }
         if adapter_id not in self._CM_MATERIALIZERS:
             raise DispatchFailure("no registered typed materializer accepts this workflow adapter")
@@ -3836,7 +3855,7 @@ class ExistingJobMaterializer:
         from services.conformational_mapping.global_adapter import materialize_preallocated_cm_job
 
         existing_job = await self.core_session.get(Job, attempt_id)
-        if existing_job is not None:
+        if existing_job is not None and handoff is not None and dispatch_authority is not None:
             existing_params = dict(existing_job.params or {})
             if RESOURCE_USAGE_RECEIPTS_PARAM in existing_params:
                 raise DispatchFailure("managed Job has resource receipts before dispatch acknowledgement")
@@ -3873,15 +3892,25 @@ class ExistingJobMaterializer:
         job = await self.core_session.get(Job, attempt_id)
         if job is None:
             raise DispatchFailure("managed materializer did not persist its canonical Job")
-        if getattr(job, "pinned_gpu", None) != handoff["gpu_index"]:
-            raise DispatchFailure("managed Job GPU authority differs from resource admission")
-        job.params = _attach_materialization_resource_authority(
-            job.params,
-            handoff,
-            dispatch_authority,
-        )
+        if handoff is not None and dispatch_authority is not None:
+            if getattr(job, "pinned_gpu", None) != handoff["gpu_index"]:
+                raise DispatchFailure("managed Job GPU authority differs from resource admission")
+            job.params = _attach_materialization_resource_authority(
+                job.params,
+                handoff,
+                dispatch_authority,
+            )
+        else:
+            scheduler_resources = scheduler.get("resources")
+            if isinstance(scheduler_resources, Mapping):
+                merged_params = dict(job.params or {})
+                if "resources" not in merged_params:
+                    merged_params["resources"] = dict(scheduler_resources)
+                    job.params = merged_params
         await self.core_session.commit()
-        return {**receipt, "resource_authority": resource_binding}
+        if resource_binding is not None:
+            return {**receipt, "resource_authority": resource_binding}
+        return dict(receipt)
 
 
 def _failed_outbox_materialization_evidence(
@@ -3981,6 +4010,318 @@ async def _failed_outbox_recovery_is_open(
     return cancellation_claim is None and cancellation_audit is None
 
 
+class DispatchMaterializer(Protocol):
+    async def materialize(self, attempt_id: str, payload: dict[str, Any]) -> dict[str, Any]: ...
+
+
+def _outbox_values(**values: Any) -> dict[str, Any]:
+    """Use v8 lease columns when present while remaining compatible with v7."""
+    columns = ExperimentDispatchOutbox.__table__.columns
+    return {key: value for key, value in values.items() if key in columns}
+
+
+def _public_dispatch_failure_text(exc: Exception) -> str:
+    if isinstance(exc, ExperimentServiceError):
+        controlled = str(exc).strip() or "dispatch failed"
+    else:
+        controlled = "dispatch materialization failed"
+    return controlled[:512]
+
+
+async def _require_dispatch_eligibility(
+    session: AsyncSession,
+    *,
+    row: ExperimentDispatchOutbox,
+    lease_token: str,
+    payload: dict[str, Any],
+    attempt: ExperimentRunAttempt,
+    preparation: ExperimentWorkflowPreparation,
+    run: ExperimentWorkflowRun,
+    group: ExperimentRunGroup,
+    recovery_receipt_json: str | None,
+) -> str:
+    expected_group_state = await derive_run_group_state(session, group.resource_id)
+    if (
+        row.status != "dispatching"
+        or row.lease_token != lease_token
+        or row.run_attempt_id != attempt.resource_id
+        or row.acknowledgement_json != recovery_receipt_json
+        or attempt.state != "pending"
+        or attempt.external_binding_receipt_json is not None
+        or attempt.terminal_receipt_json is not None
+        or attempt.terminal_receipt_sha256 is not None
+        or run.state != "dispatch_pending"
+        or expected_group_state not in {"dispatch_pending", "partially_dispatched"}
+        or group.state != expected_group_state
+        or row.workspace_id != attempt.workspace_id
+        or attempt.workspace_id != preparation.workspace_id
+        or run.workspace_id != row.workspace_id
+        or group.workspace_id != row.workspace_id
+        or run.resource_id != attempt.workflow_run_id
+        or run.run_group_id != group.resource_id
+        or payload.get("run_group_id") != group.resource_id
+        or payload.get("workflow_run_id") != run.resource_id
+        or payload.get("attempt_id") != attempt.resource_id
+        or payload.get("scheduler_job_id") != attempt.scheduler_job_id
+        or payload.get("workflow_revision_id") != preparation.workflow_revision_id
+        or canonical_json(payload.get("scheduler")) != preparation.scheduler_payload_json
+    ):
+        raise DispatchFailure("dispatch lease is no longer exactly eligible for materialization")
+    cancel_scope = f"run-group-cancel:{sha256_text(group.resource_id)}"
+    cancellation_claim = await session.scalar(
+        select(ExperimentIdempotencyClaim.scope).where(
+            ExperimentIdempotencyClaim.scope == cancel_scope
+        ).limit(1)
+    )
+    cancellation_audit = await session.scalar(
+        select(ExperimentAuditEvent.id).where(
+            ExperimentAuditEvent.workspace_id == group.workspace_id,
+            ExperimentAuditEvent.resource_id == group.resource_id,
+            ExperimentAuditEvent.event_type == "run_group_cancelled",
+        ).limit(1)
+    )
+    if cancellation_claim is not None or cancellation_audit is not None:
+        raise DispatchFailure("dispatch authority is permanently closed by cancellation history")
+    return expected_group_state
+
+
+async def dispatch_pending_outbox(
+    session: AsyncSession,
+    materializer: DispatchMaterializer,
+    *,
+    core_session: AsyncSession,
+    lease_owner: str | None = None,
+    run_group_id: str | None = None,
+) -> int:
+    """Materialize one eligible managed dispatch outbox row into its canonical Job."""
+    lease_cutoff = (datetime.now(timezone.utc) - timedelta(minutes=5)).isoformat()
+    standard_dispatchable = or_(
+        ExperimentDispatchOutbox.status == "pending",
+        and_(
+            ExperimentDispatchOutbox.status == "dispatching",
+            or_(
+                ExperimentDispatchOutbox.lease_expires_at < now(),
+                and_(
+                    ExperimentDispatchOutbox.lease_expires_at.is_(None),
+                    ExperimentDispatchOutbox.updated_at < lease_cutoff,
+                ),
+            ),
+        ),
+    )
+    group_attempt_ids: list[str] | None = None
+    if run_group_id is not None:
+        group_attempt_ids = list(
+            (
+                await session.execute(
+                    select(ExperimentRunAttempt.resource_id)
+                    .join(
+                        ExperimentWorkflowRun,
+                        ExperimentWorkflowRun.resource_id == ExperimentRunAttempt.workflow_run_id,
+                    )
+                    .where(ExperimentWorkflowRun.run_group_id == run_group_id)
+                )
+            ).scalars().all()
+        )
+        if not group_attempt_ids:
+            return 0
+
+    query = select(ExperimentDispatchOutbox).where(
+        ExperimentDispatchOutbox.event_type == "materialize_scheduler_job",
+        standard_dispatchable,
+    )
+    if group_attempt_ids is not None:
+        query = query.where(ExperimentDispatchOutbox.run_attempt_id.in_(group_attempt_ids))
+    candidate = (
+        await session.execute(query.order_by(ExperimentDispatchOutbox.created_at).limit(1))
+    ).scalar_one_or_none()
+
+    recovery_receipt_json: str | None = None
+    if candidate is None and isinstance(materializer, ExistingJobMaterializer):
+        failed_query = select(ExperimentDispatchOutbox).where(
+            ExperimentDispatchOutbox.event_type == "materialize_scheduler_job",
+            ExperimentDispatchOutbox.status == "failed",
+            ExperimentDispatchOutbox.acknowledgement_json.is_not(None),
+        )
+        if group_attempt_ids is not None:
+            failed_query = failed_query.where(
+                ExperimentDispatchOutbox.run_attempt_id.in_(group_attempt_ids)
+            )
+        failed_candidates = list(
+            (
+                await session.execute(
+                    failed_query.order_by(ExperimentDispatchOutbox.created_at).limit(MAX_REPLAY_AUTHORITY_ROWS)
+                )
+            ).scalars().all()
+        )
+        for failed_candidate in failed_candidates:
+            evidence = _failed_outbox_materialization_evidence(failed_candidate)
+            if evidence is not None and await _failed_outbox_recovery_is_open(session, failed_candidate):
+                candidate = failed_candidate
+                recovery_receipt_json = evidence
+                break
+    if candidate is None:
+        return 0
+
+    lease_token = new_id("lease")
+    claim_eligibility = (
+        and_(
+            ExperimentDispatchOutbox.status == "failed",
+            ExperimentDispatchOutbox.acknowledgement_json == recovery_receipt_json,
+        )
+        if recovery_receipt_json is not None
+        else standard_dispatchable
+    )
+    claimed = await session.execute(
+        update(ExperimentDispatchOutbox)
+        .where(ExperimentDispatchOutbox.id == candidate.id, claim_eligibility)
+        .values(
+            **_outbox_values(
+                status="dispatching",
+                dispatch_attempts=ExperimentDispatchOutbox.dispatch_attempts + 1,
+                lease_token=lease_token,
+                lease_owner=lease_owner,
+                lease_acquired_at=now(),
+                lease_expires_at=(datetime.now(timezone.utc) + timedelta(minutes=5)).isoformat(),
+                updated_at=now(),
+            )
+        )
+    )
+    if claimed.rowcount != 1:
+        await session.rollback()
+        return 0
+    await session.commit()
+
+    row = await session.get(ExperimentDispatchOutbox, candidate.id)
+    if row is None:
+        raise DispatchFailure("outbox row disappeared after lease claim")
+    row_id = str(row.id)
+    materialized_receipt_json: str | None = recovery_receipt_json
+    try:
+        payload = json.loads(row.payload_json)
+        if (
+            not isinstance(payload, dict)
+            or payload.get("schema") != "bms.experiment.dispatch.v1"
+            or canonical_json(payload) != row.payload_json
+            or sha256_text(row.payload_json) != row.payload_sha256
+        ):
+            raise DispatchFailure("dispatch payload does not match canonical durable outbox authority")
+        attempt = await session.get(ExperimentRunAttempt, row.run_attempt_id)
+        preparation = await session.get(
+            ExperimentWorkflowPreparation,
+            attempt.preparation_id if attempt is not None else "",
+        )
+        run = await session.get(
+            ExperimentWorkflowRun,
+            attempt.workflow_run_id if attempt is not None else "",
+        )
+        group = await session.get(
+            ExperimentRunGroup,
+            run.run_group_id if run is not None else "",
+        )
+        if attempt is None or preparation is None or run is None or group is None:
+            raise DispatchFailure("outbox does not have complete attempt/run/group authority")
+        expected_group_state = await _require_dispatch_eligibility(
+            session,
+            row=row,
+            lease_token=lease_token,
+            payload=payload,
+            attempt=attempt,
+            preparation=preparation,
+            run=run,
+            group=group,
+            recovery_receipt_json=recovery_receipt_json,
+        )
+        launch_authority, _revision, _plan = await _preparation_plan_launch_authority(
+            session,
+            preparation,
+            workspace_id=row.workspace_id,
+        )
+        if launch_authority["launch_mode"] not in MANAGED_DISPATCH_LAUNCH_MODES:
+            raise DispatchFailure("outbox materialization is prohibited by the pinned Plan launch mode")
+        bound_context = await session.scalar(
+            select(ExperimentLaunchContext).where(
+                ExperimentLaunchContext.run_attempt_id == attempt.resource_id
+            )
+        )
+        if bound_context is not None:
+            raise DispatchFailure("managed outbox attempt has prohibited external launch context authority")
+        await validate_preparation_authority(session, preparation, core_session=core_session)
+
+        receipt = await materializer.materialize(row.run_attempt_id, payload)
+        replayed_receipt_json = canonical_json(_public_runtime_metadata(receipt))
+        if recovery_receipt_json is not None and replayed_receipt_json != recovery_receipt_json:
+            raise DispatchFailure("recovered Job public receipt changed during idempotent replay")
+        materialized_receipt_json = replayed_receipt_json
+
+        await session.refresh(row)
+        await session.refresh(attempt)
+        await session.refresh(run)
+        await session.refresh(group)
+        confirmed_group_state = await _require_dispatch_eligibility(
+            session,
+            row=row,
+            lease_token=lease_token,
+            payload=payload,
+            attempt=attempt,
+            preparation=preparation,
+            run=run,
+            group=group,
+            recovery_receipt_json=recovery_receipt_json,
+        )
+        if confirmed_group_state != expected_group_state:
+            raise DispatchFailure("dispatch group state changed before acknowledgement")
+
+        expected_generation = int(run.generation)
+        attempt.state = "dispatched"
+        attempt.external_binding_receipt_json = materialized_receipt_json
+        run.state = "dispatched"
+        run.generation = expected_generation + 1
+        row.status = "acknowledged"
+        row.acknowledgement_json = materialized_receipt_json
+        row.last_error = None
+        row.updated_at = now()
+        sequence = int(
+            (
+                await session.execute(
+                    select(func.max(ExperimentRunEvent.sequence_number)).where(
+                        ExperimentRunEvent.workflow_run_id == run.resource_id
+                    )
+                )
+            ).scalar_one()
+            or 0
+        ) + 1
+        session.add(
+            ExperimentRunEvent(
+                workspace_id=row.workspace_id,
+                workflow_run_id=run.resource_id,
+                sequence_number=sequence,
+                expected_generation=expected_generation,
+                resulting_generation=run.generation,
+                idempotency_key=f"dispatched:{attempt.resource_id}",
+                event_type="scheduler_job_materialized",
+                payload_json=materialized_receipt_json,
+                created_at=now(),
+            )
+        )
+        await session.flush()
+        group.state = await derive_run_group_state(session, group.resource_id)
+        group.generation += 1
+        group.updated_at = now()
+        await session.commit()
+        return 1
+    except Exception as exc:
+        await session.rollback()
+        current_row = await session.get(ExperimentDispatchOutbox, row_id)
+        if current_row is not None and current_row.lease_token == lease_token:
+            current_row.status = "failed"
+            current_row.last_error = _public_dispatch_failure_text(exc)
+            if materialized_receipt_json is not None:
+                current_row.acknowledgement_json = materialized_receipt_json
+            current_row.updated_at = now()
+            await session.commit()
+        raise
+
+
 __all__ = [
     "DispatchFailure",
     "ExistingJobMaterializer",
@@ -4000,6 +4341,7 @@ __all__ = [
     "create_run_group",
     "create_workflow",
     "derive_run_group_state",
+    "dispatch_pending_outbox",
     "now",
     "prepare_workflow",
     "restore_aggregate",

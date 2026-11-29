@@ -3030,7 +3030,13 @@ def _load_derived_package(
             if declared.get("size_bytes") != size:
                 return None
             declared_mtime_ns = declared.get("mtime_ns")
-            if declared_mtime_ns is not None and str(declared_mtime_ns) != str(file_stat.st_mtime_ns):
+            if declared_mtime_ns is None:
+                actual_digest, _ = _sha256_file_and_size(path)
+                if actual_digest != digest:
+                    return None
+            elif isinstance(declared_mtime_ns, bool) or not isinstance(declared_mtime_ns, (int, str)):
+                return None
+            elif str(declared_mtime_ns) != str(file_stat.st_mtime_ns):
                 return None
             metadata[key] = _derived_metadata(
                 path,
