@@ -10,6 +10,11 @@ from typing import Annotated, Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, WithJsonSchema, field_validator
 from schemas import ExecutionPolicy
 from services.conformational_mapping.contracts import FeaturePolicy, validate_feature_policy
+from services.conformational_mapping.frustratometer_adapter import (
+    FrustratometerAdapterError,
+    default_cm_frustratometer_settings,
+    normalize_cm_frustratometer_settings,
+)
 
 
 class SubmitRequest(BaseModel):
@@ -38,12 +43,23 @@ class SubmitRequest(BaseModel):
     registered_transfer_id: str | None = None
     confornets: dict[str, Any] | None = None
     state_landscape_comparison: dict[str, Any] | None = None
+    frustratometer_settings: dict[str, Any] = Field(
+        default_factory=default_cm_frustratometer_settings
+    )
 
     @field_validator("feature_policy")
     @classmethod
     def _feature_policy(cls, value: dict[str, Any]) -> dict[str, Any]:
         validate_feature_policy(value)
         return value  # Validation/discovery must not rewrite immutable request bytes.
+
+    @field_validator('frustratometer_settings', mode='before')
+    @classmethod
+    def _validate_frustratometer_settings(cls, value: Any) -> dict[str, Any]:
+        try:
+            return normalize_cm_frustratometer_settings(value)
+        except FrustratometerAdapterError as exc:
+            raise ValueError(str(exc)) from exc
 
 @dataclass(frozen=True)
 class NativeWorkflowDependencyRequest:

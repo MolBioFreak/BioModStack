@@ -31,12 +31,12 @@ from experiment_services import ValidationFailure
 from services.global_experiments.result_surfaces import result_surface_for_receipt
 PROTEIN_TYPED_CORE_JOB_MODELS = {
     "boltz2", "boltz_cp_experimental", "boltzgen", "esmfold2", "ppiflow",
-    "protein_modification_experimental", "protenix", "rf3", "template_antibody_denovo",
+    "protein_modification_experimental", "protenix", "pytorch_frustratometer", "rf3", "template_antibody_denovo",
 }
 NATIVE_BINDER_MODELS = {
     "bindcraft2", "boltzgen", "caliby_experimental", "complexa", "esmfold2", "fampnn",
     "laproteina", "ligandmpnn", "ppiflow", "protein_cad_experimental",
-    "protein_modification_experimental", "proteinmpnn", "protonpottsmpnn", "rfd4_proteina",
+    "protein_modification_experimental", "proteinmpnn", "protonpottsmpnn", "pytorch_frustratometer", "rfd4_proteina",
 }
 # Historical normalized child Plans keep their launch adapter ID as a result adapter.
 NATIVE_BINDER_CORE_JOB_ALIASES = {

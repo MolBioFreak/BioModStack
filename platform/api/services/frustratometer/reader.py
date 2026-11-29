@@ -8,6 +8,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import re
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -210,79 +211,143 @@ def _load_source_residue_map(path: Path | None) -> dict[int, dict[str, Any]]:
     return out
 
 
-def _load_repair_map(layout: dict[str, Any]) -> tuple[dict[tuple[str, int], dict[str, Any]], list[dict[str, Any]]]:
+_RES_TOKEN_RE = re.compile(r"^(-?\d+)([A-Za-z]?)$")
+
+
+def _parse_res_token(raw: str | None) -> tuple[int | None, str]:
+    if raw is None:
+        return None, ""
+    text = str(raw).strip()
+    if not text or text.lower() in {"nan", "none", "null", ".", "?"}:
+        return None, ""
+    m = _RES_TOKEN_RE.match(text)
+    if m:
+        return int(m.group(1)), m.group(2)
+    val = _safe_int(text)
+    return val, ""
+
+
+def _load_repair_map(layout: dict[str, Any]) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     source_map = _load_source_residue_map(layout["source_map_path"])
     rm_path = _file_path(layout, ".repair_map.tsv")
-    by_key: dict[tuple[str, int], dict[str, Any]] = {}
+    by_res_idx: dict[tuple[str, int], dict[str, Any]] = {}
+    by_pdb_auth: dict[tuple[str, int], list[dict[str, Any]]] = {}
+    by_pdb_auth_ins: dict[tuple[str, int, str], dict[str, Any]] = {}
     all_rows: list[dict[str, Any]] = []
-    if rm_path is None:
-        return by_key, all_rows
-    lines = rm_path.read_text(encoding="utf-8").splitlines()
-    if not lines:
-        return by_key, all_rows
-    header = lines[0].split("\t")
-    idx_map = {name.strip(): i for i, name in enumerate(header)}
-    for line in lines[1:]:
-        if not line.strip():
-            continue
-        parts = line.split("\t")
+    has_raw_auth_seq = False
+    if rm_path is not None:
+        lines = rm_path.read_text(encoding="utf-8").splitlines()
+        if lines:
+            header = lines[0].split("	")
+            idx_map = {name.strip(): i for i, name in enumerate(header)}
+            for line in lines[1:]:
+                if not line.strip():
+                    continue
+                parts = line.split("	")
 
-        def _col(name: str) -> str:
-            pos = idx_map.get(name)
-            return parts[pos].strip() if pos is not None and pos < len(parts) else ""
+                def _col(name: str) -> str:
+                    pos = idx_map.get(name)
+                    return parts[pos].strip() if pos is not None and pos < len(parts) else ""
 
-        new_idx = _safe_int(_col("new_idx"))
-        orig_idx = _safe_int(_col("orig_idx"))
-        chain = _col("chain")
-        res_idx = _safe_int(_col("res_idx"))
-        auth_seq = _safe_int(_col("auth_seq"))
-        ins_code = _col("ins_code")
-        if ins_code in {".", "?"}:
-            ins_code = ""
-        status = _col("status") or "original"
-        auth_chain = chain
-        label_chain: str | None = None
-        label_seq: int | None = None
-        if orig_idx is not None and orig_idx in source_map:
-            src = source_map[orig_idx]
-            if src.get("auth_chain"):
-                auth_chain = src["auth_chain"]
-            if auth_seq is None and src.get("auth_seq") is not None:
-                auth_seq = src["auth_seq"]
-            if not ins_code and src.get("ins_code"):
-                ins_code = src["ins_code"]
-            label_chain = src.get("label_chain")
-            label_seq = src.get("label_seq")
-        is_observed = status == "original"
-        entry = {
-            "new_idx": new_idx,
-            "orig_idx": orig_idx,
-            "chain": chain,
-            "res_idx": res_idx,
-            "auth_chain": auth_chain,
-            "auth_seq": auth_seq if is_observed else None,
-            "ins_code": ins_code if is_observed else "",
-            "label_chain": label_chain if is_observed else None,
-            "label_seq": label_seq if is_observed else None,
-            "status": status,
-            "is_observed": is_observed,
-        }
-        all_rows.append(entry)
-        if res_idx is not None and chain:
-            by_key[(chain, res_idx)] = entry
-    return by_key, all_rows
+                new_idx = _safe_int(_col("new_idx"))
+                orig_idx = _safe_int(_col("orig_idx"))
+                chain = _col("chain")
+                res_idx = _safe_int(_col("res_idx"))
+                raw_auth_seq = _safe_int(_col("auth_seq"))
+                raw_ins_code = _col("ins_code")
+                if raw_ins_code in {".", "?"}:
+                    raw_ins_code = ""
+                if raw_auth_seq is not None:
+                    has_raw_auth_seq = True
+                auth_seq = raw_auth_seq
+                ins_code = raw_ins_code
+                status = _col("status") or "original"
+                auth_chain = chain
+                label_chain: str | None = None
+                label_seq: int | None = None
+                if orig_idx is not None and orig_idx in source_map:
+                    src_row = source_map[orig_idx]
+                    if src_row.get("auth_chain"):
+                        auth_chain = src_row["auth_chain"]
+                    if auth_seq is None and src_row.get("auth_seq") is not None:
+                        auth_seq = src_row["auth_seq"]
+                    if not ins_code and src_row.get("ins_code"):
+                        ins_code = src_row["ins_code"]
+                    label_chain = src_row.get("label_chain")
+                    label_seq = src_row.get("label_seq")
+                is_observed = status == "original"
+                entry = {
+                    "new_idx": new_idx,
+                    "orig_idx": orig_idx,
+                    "chain": chain,
+                    "res_idx": res_idx,
+                    "auth_chain": auth_chain,
+                    "auth_seq": auth_seq if is_observed else None,
+                    "ins_code": ins_code if is_observed else "",
+                    "label_chain": label_chain if is_observed else None,
+                    "label_seq": label_seq if is_observed else None,
+                    "status": status,
+                    "is_observed": is_observed,
+                    "_raw_auth_seq": raw_auth_seq,
+                    "_raw_ins_code": raw_ins_code,
+                }
+                all_rows.append(entry)
+                if res_idx is not None and chain:
+                    by_res_idx[(chain, res_idx)] = entry
+                if raw_auth_seq is not None and chain:
+                    by_pdb_auth.setdefault((chain, raw_auth_seq), []).append(entry)
+                    by_pdb_auth_ins.setdefault((chain, raw_auth_seq, raw_ins_code), entry)
+    prefix_lower = str(layout.get("prefix") or "").lower()
+    pdb_auth_mode = has_raw_auth_seq and (prefix_lower.endswith(".pdb") or not prefix_lower.endswith(".cif"))
+    if pdb_auth_mode:
+        sample_keys: list[tuple[str, int]] = []
+        for suffix, min_cols, r_col, c_col in (
+            ("_singleresidue", 8, "Res", "ChainRes"),
+            ("_singleresidue_mutations", 7, "Res", "ChainRes"),
+            ("_mutational_5adens", 9, "Res", "ChainRes"),
+            ("_mutational", 14, "Res1", "ChainRes1"),
+        ):
+            sp = _file_path(layout, suffix)
+            if sp is None:
+                continue
+            slines = sp.read_text(encoding="utf-8").splitlines()
+            if len(slines) <= 1:
+                continue
+            hdr = {name: idx for idx, name in enumerate(slines[0].split())}
+            ri = hdr.get(r_col, 0)
+            ci = hdr.get(c_col, 1)
+            for sl in slines[1:200]:
+                sparts = sl.split()
+                if len(sparts) < min_cols:
+                    continue
+                rn, _ = _parse_res_token(sparts[ri])
+                if rn is not None:
+                    sample_keys.append((sparts[ci], rn))
+            if sample_keys:
+                break
+        if sample_keys:
+            auth_hits = sum(1 for k in sample_keys if k in by_pdb_auth)
+            res_idx_hits = sum(1 for k in sample_keys if k in by_res_idx)
+            if res_idx_hits > auth_hits:
+                pdb_auth_mode = False
+    repair_index = {
+        "by_res_idx": by_res_idx,
+        "by_pdb_auth": by_pdb_auth,
+        "by_pdb_auth_ins": by_pdb_auth_ins,
+        "pdb_auth_mode": pdb_auth_mode,
+    }
+    return repair_index, all_rows
 
 
-def _resolve_residue_identity(
+def _format_residue_identity(
     chain: str,
-    res_idx: int,
-    repair_by_key: dict[tuple[str, int], dict[str, Any]],
+    fallback_res_num: int,
+    mapped: dict[str, Any] | None,
 ) -> dict[str, Any]:
-    mapped = repair_by_key.get((chain, res_idx))
     if mapped is None:
         return {
             "chain": chain,
-            "res_idx": res_idx,
+            "res_idx": fallback_res_num,
             "auth_chain": chain,
             "auth_seq": None,
             "ins_code": "",
@@ -290,8 +355,9 @@ def _resolve_residue_identity(
             "label_seq": None,
             "status": "unmapped",
             "is_observed": False,
-            "label": f"{chain}:[unmapped:{res_idx}]",
+            "label": f"{chain}:[unmapped:{fallback_res_num}]",
         }
+    res_idx = mapped["res_idx"] if mapped.get("res_idx") is not None else fallback_res_num
     auth_chain = mapped["auth_chain"] or chain
     auth_seq = mapped["auth_seq"]
     ins_code = mapped["ins_code"] or ""
@@ -317,6 +383,70 @@ def _resolve_residue_identity(
     }
 
 
+def _resolve_residue_identity(
+    chain: str,
+    res_num: int,
+    repair_index: dict[str, Any],
+    *,
+    ins_code: str = "",
+    occurrence: int | None = None,
+    aa: str | None = None,
+    density_res: float | None = None,
+    sr_lookup: dict[tuple[str, int], dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    if "by_res_idx" not in repair_index:
+        return _format_residue_identity(chain, res_num, repair_index.get((chain, res_num)))
+
+    by_res_idx = repair_index["by_res_idx"]
+    if not repair_index["pdb_auth_mode"]:
+        return _format_residue_identity(chain, res_num, by_res_idx.get((chain, res_num)))
+
+    by_pdb_auth_ins = repair_index["by_pdb_auth_ins"]
+    by_pdb_auth = repair_index["by_pdb_auth"]
+
+    if ins_code:
+        exact = by_pdb_auth_ins.get((chain, res_num, ins_code))
+        if exact is not None:
+            return _format_residue_identity(chain, res_num, exact)
+
+    cands = by_pdb_auth.get((chain, res_num), [])
+    if not cands:
+        cand_by_idx = by_res_idx.get((chain, res_num))
+        if cand_by_idx is not None and cand_by_idx.get("_raw_auth_seq") is None:
+            return _format_residue_identity(chain, res_num, cand_by_idx)
+        return _format_residue_identity(chain, res_num, None)
+
+    if len(cands) == 1:
+        return _format_residue_identity(chain, res_num, cands[0])
+
+    active_cands = [c for c in cands if c.get("status") != "excluded"] or cands
+    if len(active_cands) == 1:
+        return _format_residue_identity(chain, res_num, active_cands[0])
+
+    if occurrence is not None:
+        if 0 <= occurrence < len(active_cands):
+            return _format_residue_identity(chain, res_num, active_cands[occurrence])
+        exact_blank = by_pdb_auth_ins.get((chain, res_num, ""))
+        return _format_residue_identity(chain, res_num, exact_blank or active_cands[-1])
+
+    if sr_lookup and (aa is not None or density_res is not None):
+        scored: list[tuple[tuple[int, float], dict[str, Any]]] = []
+        for cand in active_cands:
+            sr_row = sr_lookup.get((chain, cand["res_idx"]))
+            if sr_row is None:
+                continue
+            aa_miss = 0 if (aa is None or sr_row.get("aa") == aa) else 1
+            d_val = sr_row.get("density_res")
+            d_diff = abs(float(d_val) - float(density_res)) if (density_res is not None and d_val is not None) else 0.0
+            scored.append(((aa_miss, d_diff), cand))
+        if scored:
+            scored.sort(key=lambda item: item[0])
+            return _format_residue_identity(chain, res_num, scored[0][1])
+
+    exact_blank = by_pdb_auth_ins.get((chain, res_num, ""))
+    return _format_residue_identity(chain, res_num, exact_blank or active_cands[0])
+
+
 def _parse_repair_log(layout: dict[str, Any], repair_rows: list[dict[str, Any]]) -> dict[str, Any]:
     log_path = _file_path(layout, ".repair.log")
     lines: list[str] = []
@@ -339,7 +469,7 @@ def _parse_repair_log(layout: dict[str, Any], repair_rows: list[dict[str, Any]])
 
 def _parse_singleresidue(
     layout: dict[str, Any],
-    repair_by_key: dict[tuple[str, int], dict[str, Any]],
+    repair_index: dict[str, Any],
 ) -> list[dict[str, Any]]:
     path = _file_path(layout, "_singleresidue")
     if path is None:
@@ -350,15 +480,22 @@ def _parse_singleresidue(
     header = lines[0].split()
     col = {name: i for i, name in enumerate(header)}
     out: list[dict[str, Any]] = []
+    seen_counts: dict[tuple[str, int], int] = {}
     for line in lines[1:]:
         parts = line.split()
         if len(parts) < 8:
             continue
-        res_idx = _safe_int(parts[col.get("Res", 0)])
+        res_num, ins_tok = _parse_res_token(parts[col.get("Res", 0)])
         chain = parts[col.get("ChainRes", 1)]
-        if res_idx is None:
+        if res_num is None:
             continue
-        ident = _resolve_residue_identity(chain, res_idx, repair_by_key)
+        occ = None
+        if not ins_tok:
+            occ = seen_counts.get((chain, res_num), 0)
+            seen_counts[(chain, res_num)] = occ + 1
+        ident = _resolve_residue_identity(
+            chain, res_num, repair_index, ins_code=ins_tok, occurrence=occ
+        )
         frst_index = _safe_float(parts[col.get("FrstIndex", 7)])
         effective_index = frst_index if ident["is_observed"] else None
         frst_state = classify_frustration_index("singleresidue", effective_index)
@@ -379,7 +516,7 @@ def _parse_singleresidue(
 def _parse_5adens(
     layout: dict[str, Any],
     mode: str,
-    repair_by_key: dict[tuple[str, int], dict[str, Any]],
+    repair_index: dict[str, Any],
 ) -> list[dict[str, Any]]:
     if mode not in ("mutational", "configurational"):
         return []
@@ -392,15 +529,22 @@ def _parse_5adens(
     header = lines[0].split()
     col = {name: i for i, name in enumerate(header)}
     out: list[dict[str, Any]] = []
+    seen_counts: dict[tuple[str, int], int] = {}
     for line in lines[1:]:
         parts = line.split()
         if len(parts) < 9:
             continue
-        res_idx = _safe_int(parts[col.get("Res", 0)])
+        res_num, ins_tok = _parse_res_token(parts[col.get("Res", 0)])
         chain = parts[col.get("ChainRes", 1)]
-        if res_idx is None:
+        if res_num is None:
             continue
-        ident = _resolve_residue_identity(chain, res_idx, repair_by_key)
+        occ = None
+        if not ins_tok:
+            occ = seen_counts.get((chain, res_num), 0)
+            seen_counts[(chain, res_num)] = occ + 1
+        ident = _resolve_residue_identity(
+            chain, res_num, repair_index, ins_code=ins_tok, occurrence=occ
+        )
         out.append({
             **ident,
             "mode": mode,
@@ -418,7 +562,8 @@ def _parse_5adens(
 def _parse_contacts(
     layout: dict[str, Any],
     mode: str,
-    repair_by_key: dict[tuple[str, int], dict[str, Any]],
+    repair_index: dict[str, Any],
+    sr_lookup: dict[tuple[str, int], dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     if mode not in ("mutational", "configurational", "smooth"):
         raise FrustratometerReadError(f"Unsupported contact frustration mode: {mode!r}")
@@ -428,6 +573,11 @@ def _parse_contacts(
     lines = path.read_text(encoding="utf-8").splitlines()
     if not lines:
         return []
+    if sr_lookup is None and isinstance(repair_index, dict) and repair_index.get("pdb_auth_mode"):
+        has_dups = any(len(v) > 1 for v in repair_index.get("by_pdb_auth", {}).values())
+        if has_dups:
+            sr_rows = _parse_singleresidue(layout, repair_index)
+            sr_lookup = {(r["chain"], r["res_idx"]): r for r in sr_rows}
     header = lines[0].split()
     col = {name: i for i, name in enumerate(header)}
     out: list[dict[str, Any]] = []
@@ -435,14 +585,24 @@ def _parse_contacts(
         parts = line.split()
         if len(parts) < 14:
             continue
-        res1 = _safe_int(parts[col.get("Res1", 0)])
-        res2 = _safe_int(parts[col.get("Res2", 1)])
+        raw_r1 = parts[col.get("Res1", 0)]
+        raw_r2 = parts[col.get("Res2", 1)]
+        res1_num, ins1 = _parse_res_token(raw_r1)
+        res2_num, ins2 = _parse_res_token(raw_r2)
         ch1 = parts[col.get("ChainRes1", 2)]
         ch2 = parts[col.get("ChainRes2", 3)]
-        if res1 is None or res2 is None:
+        if res1_num is None or res2_num is None:
             continue
-        id1 = _resolve_residue_identity(ch1, res1, repair_by_key)
-        id2 = _resolve_residue_identity(ch2, res2, repair_by_key)
+        density_res1 = _safe_float(parts[col.get("DensityRes1", 4)])
+        density_res2 = _safe_float(parts[col.get("DensityRes2", 5)])
+        aa1 = parts[col.get("AA1", 6)]
+        aa2 = parts[col.get("AA2", 7)]
+        id1 = _resolve_residue_identity(
+            ch1, res1_num, repair_index, ins_code=ins1, aa=aa1, density_res=density_res1, sr_lookup=sr_lookup
+        )
+        id2 = _resolve_residue_identity(
+            ch2, res2_num, repair_index, ins_code=ins2, aa=aa2, density_res=density_res2, sr_lookup=sr_lookup
+        )
         frst_index = _safe_float(parts[col.get("FrstIndex", 11)])
         welltype = parts[col.get("Welltype", 12)]
         raw_state = parts[col.get("FrstState", 13)]
@@ -451,16 +611,18 @@ def _parse_contacts(
         frst_state = classify_frustration_index(mode, effective_index)
         out.append({
             "mode": mode,
-            "res1": res1,
-            "res2": res2,
+            "res1": id1["res_idx"],
+            "res2": id2["res_idx"],
+            "raw_res1": raw_r1,
+            "raw_res2": raw_r2,
             "chain1": ch1,
             "chain2": ch2,
             "residue1": id1,
             "residue2": id2,
-            "density_res1": _safe_float(parts[col.get("DensityRes1", 4)]),
-            "density_res2": _safe_float(parts[col.get("DensityRes2", 5)]),
-            "aa1": parts[col.get("AA1", 6)],
-            "aa2": parts[col.get("AA2", 7)],
+            "density_res1": density_res1,
+            "density_res2": density_res2,
+            "aa1": aa1,
+            "aa2": aa2,
             "native_energy": _safe_float(parts[col.get("NativeEnergy", 8)]),
             "decoy_energy": _safe_float(parts[col.get("DecoyEnergy", 9)]),
             "sd_energy": _safe_float(parts[col.get("SDEnergy", 10)]),
@@ -739,14 +901,14 @@ def read_singleresidue_mutations(
         parts = line.split()
         if len(parts) < 7:
             continue
-        r_idx = _safe_int(parts[col.get("Res", 0)])
+        r_num, r_ins = _parse_res_token(parts[col.get("Res", 0)])
         ch = parts[col.get("ChainRes", 1)]
-        if r_idx is None:
+        if r_num is None:
             continue
-        ident = _resolve_residue_identity(ch, r_idx, repair_by_key)
+        ident = _resolve_residue_identity(ch, r_num, repair_by_key, ins_code=r_ins)
         if chain and ident["auth_chain"] != chain and ident["chain"] != chain:
             continue
-        if res_idx is not None and r_idx != res_idx:
+        if res_idx is not None and ident["res_idx"] != res_idx:
             continue
         if auth_seq is not None and ident["auth_seq"] != auth_seq:
             continue
@@ -891,10 +1053,12 @@ def read_contact_mutations(
     if contact is None:
         raise FrustratometerReadError(f"Contact ({chain1}:{res1}, {chain2}:{res2}) not found in mutational table")
 
-    target_r1 = str(contact["res1"])
-    target_r2 = str(contact["res2"])
+    target_r1 = str(contact.get("raw_res1", contact["res1"]))
+    target_r2 = str(contact.get("raw_res2", contact["res2"]))
     target_c1 = str(contact["chain1"])
     target_c2 = str(contact["chain2"])
+    target_aa1 = str(contact.get("aa1") or "")
+    target_aa2 = str(contact.get("aa2") or "")
     decoy_energy = contact.get("decoy_energy")
     sd_energy = contact.get("sd_energy")
     can_compute_fi = (
@@ -933,6 +1097,8 @@ def read_contact_mutations(
                 and parts[i_r2] == target_r2
                 and parts[i_c1] == target_c1
                 and parts[i_c2] == target_c2
+                and (not target_aa1 or parts[i_aa1_nat] == target_aa1)
+                and (not target_aa2 or parts[i_aa2_nat] == target_aa2)
             ):
                 matched_block = True
                 nat_e = _safe_float(parts[i_nat_e])

@@ -932,6 +932,7 @@ async def submit_selected_binder_frustratometer(
     """Launch one independent PyTorch Frustratometer Job per selected binder Design or native source."""
     from services.job_requests import normalize_job_request
     from services.job_submission import _require_prepared_remote_review, submit_job, submit_selected_child_jobs
+    from scripts.lib.portable_inputs import _contained
     from services.caliby_native_publication import regular_bytes
 
     roots = [Path(p).resolve() for p in _default_allowed_roots()]
