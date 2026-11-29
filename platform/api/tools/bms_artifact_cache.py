@@ -1432,10 +1432,13 @@ if __name__ == '__main__':
     except Exception as exc:
         # Paths, request contents and transport URLs never enter diagnostic output.
         # Declared-budget failures report their closed-set code, never a bare type.
-        if __package__:
-            from .bms_hf_transfer import TransferError
-        else:
-            from bms_hf_transfer import TransferError
+        try:
+            if __package__:
+                from .bms_hf_transfer import TransferError
+            else:
+                from bms_hf_transfer import TransferError
+        except ModuleNotFoundError:
+            TransferError = ()
         error = (exc.code if isinstance(exc, (RequestBudgetError, TransferError))
                  else type(exc).__name__)
         print(json.dumps({'state': 'failed', 'error': error}), file=sys.stderr)

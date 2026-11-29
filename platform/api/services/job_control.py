@@ -264,6 +264,60 @@ async def retry_job(job_id: str, session: AsyncSession) -> Job:
     if job.retry_count >= job.max_retries:
         raise HTTPException(status_code=400, detail=f"Max retries ({job.max_retries}) exceeded")
 
+    if getattr(job, "execution_target_id", None):
+        from database import ExecutionTarget
+        from services.remote_execution.claims import job_has_claim
+        from services.remote_execution.executor import _controller_attempt_guard
+
+        with _controller_attempt_guard(str(job.id)) as owned:
+            if not owned:
+                raise HTTPException(
+                    status_code=409,
+                    detail="Remote attempt controller is busy; wait for active pull or reconciliation before retrying",
+                )
+            await session.refresh(job)
+            if job.queue_status != 'failed':
+                raise HTTPException(status_code=409, detail="Job state changed before retry could be committed")
+            if job.retry_count >= job.max_retries:
+                raise HTTPException(status_code=400, detail=f"Max retries ({job.max_retries}) exceeded")
+            target = await session.get(ExecutionTarget, str(job.execution_target_id), populate_existing=True)
+            if job_has_claim(target, job):
+                raise HTTPException(
+                    status_code=409,
+                    detail="Remote Job still holds a worker GPU claim; wait for terminal reconciliation before retrying",
+                )
+            diagnostics = (job.provenance or {}).get("remote_diagnostics") or {}
+            if diagnostics.get("state") == "returning":
+                raise HTTPException(
+                    status_code=409,
+                    detail="Remote diagnostic archive pull is currently in progress; wait before retrying",
+                )
+            job.retry_count += 1
+            job.status = 'queued'
+            job.queue_status = 'queued'
+            job.paused = False
+            job.error_message = None
+            job.assigned_gpu = None
+            job.started_at = None
+            job.completed_at = None
+            job.current_stage = None
+            job.stage_progress = None
+            provenance = dict(getattr(job, "provenance", None) or {})
+            prior_receipt = provenance.pop("remote_execution_receipt", None)
+            provenance.pop("remote_execution_assignment", None)
+            if isinstance(prior_receipt, dict):
+                history = list(provenance.get("remote_execution_attempt_history") or [])
+                history.append(prior_receipt)
+                provenance["remote_execution_attempt_history"] = history
+            job.provenance = provenance
+            job.nextflow_run_id = None
+            job.remote_attempt_id = None
+            job.execution_bundle_sha256 = None
+            job.remote_state = "queued"
+            job.params = release_scheduler_gpu_assignment(job.params)
+            await session.commit()
+            return job
+
     job.retry_count += 1
     job.status = 'queued'
     job.queue_status = 'queued'
@@ -274,20 +328,6 @@ async def retry_job(job_id: str, session: AsyncSession) -> Job:
     job.completed_at = None
     job.current_stage = None
     job.stage_progress = None
-    if getattr(job, "execution_target_id", None):
-        provenance = dict(getattr(job, "provenance", None) or {})
-        prior_receipt = provenance.pop("remote_execution_receipt", None)
-        provenance.pop("remote_execution_assignment", None)
-        if isinstance(prior_receipt, dict):
-            history = list(provenance.get("remote_execution_attempt_history") or [])
-            history.append(prior_receipt)
-            provenance["remote_execution_attempt_history"] = history
-        job.provenance = provenance
-        job.nextflow_run_id = None
-        job.remote_attempt_id = None
-        job.execution_bundle_sha256 = None
-        job.remote_state = "queued"
-        job.params = release_scheduler_gpu_assignment(job.params)
     await session.commit()
     return job
 

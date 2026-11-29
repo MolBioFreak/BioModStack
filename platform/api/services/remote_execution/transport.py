@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import fcntl
 import hashlib
 import json
 import os
@@ -12,6 +13,7 @@ import signal
 import tempfile
 import sys
 import time
+import weakref
 
 from .result_generation import durable_json, transfer_marker, transfer_handoff, launch_generation
 from .transfer_supervisor import SCHEMA, process_identity
@@ -22,6 +24,7 @@ from typing import Sequence
 
 from paths import get_data_root
 from tools.bms_artifact_cache import REQUEST_CODES as CACHE_REQUEST_CODES
+from tools.bms_hf_transfer import SAFE_ERROR_CODES as HF_TRANSFER_CODES
 from tools.bms_managed_runtime import REQUEST_CODES as MANAGED_REQUEST_CODES
 
 
@@ -38,15 +41,37 @@ _HELPER_FAILURE_ADVICE = {
     'document_identity_mismatch': 'Document integrity verification failed; investigate the changed bytes and re-preview before retrying.',
     'invalid_weight_layout_document': 'The weight-layout document is incompatible; verify the source and helper versions.',
     'invalid_request_document': 'The referenced document is invalid; verify the source and helper versions.',
+    'hf_source_expired': 'The signed Hugging Face asset URL expired during transfer; retry to issue a fresh URL.',
+    'hf_invalid_source': 'The Hugging Face asset URL failed capability validation; verify controller HF configuration.',
+    'hf_source_lifetime_exceeded': 'The Hugging Face asset URL exceeded its allowed lifetime; retry to issue a fresh URL.',
+    'hf_transfer_timeout': 'The Hugging Face transfer exceeded its inactivity timeout; verify worker egress and retry.',
+    'hf_transport_timeout': 'A Hugging Face range request timed out; verify worker egress and retry.',
+    'hf_transport_failed': 'The Hugging Face transport failed; verify worker HTTPS egress and retry.',
+    'hf_authorization_failed': 'Hugging Face rejected the asset request; verify controller HF credentials and repository access.',
+    'hf_range_response_invalid': 'Hugging Face returned an unexpected range response; retry the transfer.',
+    'hf_range_length_mismatch': 'Hugging Face returned an unexpected range byte count; retry the transfer.',
+    'hf_artifact_too_large': 'The Hugging Face artifact exceeds the permitted transfer size budget.',
+    'hf_partial_size_mismatch': 'The partial Hugging Face download size disagreed with the declared artifact size; retry to restart cleanly.',
+    'hf_write_failed': 'Writing the downloaded Hugging Face artifact failed on the worker; check free disk space.',
+    'hf_identity_mismatch': 'The downloaded Hugging Face artifact digest did not match the declared identity; verify asset publication.',
+    'hf_unsafe_incoming_file': 'The worker incoming staging path failed safety validation; inspect worker root permissions.',
+    'hf_acquisition_busy': 'Another process on the worker is currently downloading the same Hugging Face artifact; retry shortly.',
+    'hf_incoming_identity_changed': 'The worker incoming staging file changed during download; retry cleanly.',
+    'hf_acquisition_failed': 'Hugging Face asset acquisition failed on the worker; inspect egress and retry.',
 }
 
 # Accepted codes are owned by the independently installed helpers. Advice may
 # refine their fixed text but cannot admit an undeclared diagnostic. Newly
 # declared codes retain a safe message even before operator advice is added;
 # the parity regression requires that advice to be reviewed before integration.
+_ALL_HELPER_CODES = {
+    **{code: _HELPER_FAILURE_ADVICE.get(code, code) for code in HF_TRANSFER_CODES},
+    **CACHE_REQUEST_CODES,
+    **MANAGED_REQUEST_CODES,
+}
 HELPER_FAILURE_MESSAGES = {
     code: _HELPER_FAILURE_ADVICE.get(code, message)
-    for code, message in (CACHE_REQUEST_CODES | MANAGED_REQUEST_CODES).items()
+    for code, message in _ALL_HELPER_CODES.items()
 }
 
 
@@ -192,6 +217,38 @@ def private_key_path() -> Path:
     return path
 
 
+_SSH_SEMAPHORES: weakref.WeakKeyDictionary[
+    asyncio.AbstractEventLoop, dict[tuple[str, int, int], asyncio.Semaphore]
+] = weakref.WeakKeyDictionary()
+
+
+def _ssh_semaphore(connection: RemoteConnection) -> asyncio.Semaphore | None:
+    host = getattr(connection, "host", None)
+    port = getattr(connection, "port", None)
+    if not host or not isinstance(port, int):
+        return None
+    try:
+        limit = int(os.getenv("BMS_REMOTE_SSH_MAX_CONCURRENT", "6"))
+    except ValueError:
+        limit = 6
+    if limit <= 0:
+        return None
+    loop = asyncio.get_running_loop()
+    bucket = _SSH_SEMAPHORES.setdefault(loop, {})
+    key = (str(host), int(port), limit)
+    sem = bucket.get(key)
+    if sem is None:
+        sem = asyncio.Semaphore(limit)
+        bucket[key] = sem
+    return sem
+
+
+def _rsync_host(host: str) -> str:
+    if ":" in host and not (host.startswith("[") and host.endswith("]")):
+        return f"[{host}]"
+    return host
+
+
 def _ssh_base(connection: RemoteConnection) -> list[str]:
     return [
         "ssh",
@@ -202,6 +259,8 @@ def _ssh_base(connection: RemoteConnection) -> list[str]:
         "-o", "GlobalKnownHostsFile=/dev/null",
         "-o", "ControlMaster=no",
         "-o", "ControlPath=none",
+        "-o", "ServerAliveInterval=30",
+        "-o", "ServerAliveCountMax=3",
         "-i",
         str(private_key_path()),
         "-p",
@@ -387,11 +446,20 @@ async def _run(argv: Sequence[str], *, input_bytes: bytes | None = None, timeout
             command_started = time.monotonic()
             establishing = False
             async def communicate():
-                if input_bytes is not None:
-                    process.stdin.write(input_bytes)
-                    await process.stdin.drain()
-                    process.stdin.close()
-                stdout = await process.stdout.read()
+                async def _feed_stdin():
+                    if input_bytes is None:
+                        return
+                    try:
+                        process.stdin.write(input_bytes)
+                        await process.stdin.drain()
+                    except (BrokenPipeError, ConnectionResetError):
+                        pass
+                    finally:
+                        try:
+                            process.stdin.close()
+                        except Exception:
+                            pass
+                _, stdout = await asyncio.gather(_feed_stdin(), process.stdout.read())
                 await process.wait()
                 return stdout, await stderr_task
             stdout, stderr = await asyncio.wait_for(communicate(), timeout)
@@ -495,21 +563,77 @@ async def target_host_key_is_pinned(connection: RemoteConnection) -> bool:
 
 async def persist_host_key(line: str, fingerprint: str) -> None:
     path = known_hosts_path()
-    existing = path.read_text(encoding="utf-8").splitlines()
-    host_token = line.split()[0]
-    matching = [value for value in existing if value.split(maxsplit=1)[0] == host_token]
-    if matching:
-        existing_fingerprints = {
-            _host_key_digest(value.split()[2])
-            for value in matching
-            if len(value.split()) >= 3
-        }
-        if existing_fingerprints != {fingerprint}:
-            raise RemoteTransportError("Remote SSH host key changed")
-        return
-    with path.open("a", encoding="utf-8") as handle:
-        handle.write(line.rstrip() + "\n")
-    os.chmod(path, 0o600)
+    lock_path = path.with_name(path.name + ".lock")
+
+    def _update() -> None:
+        lock_fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX)
+            existing = path.read_text(encoding="utf-8").splitlines()
+            host_token = line.split()[0]
+            matching = []
+            for value in existing:
+                stripped = value.strip()
+                if not stripped or stripped.startswith("#"):
+                    continue
+                if stripped.split(maxsplit=1)[0] == host_token:
+                    matching.append(stripped)
+            if matching:
+                existing_fingerprints = {
+                    _host_key_digest(value.split()[2])
+                    for value in matching
+                    if len(value.split()) >= 3
+                }
+                if existing_fingerprints != {fingerprint}:
+                    raise RemoteTransportError("Remote SSH host key changed")
+                return
+            with path.open("a", encoding="utf-8") as handle:
+                handle.write(line.rstrip() + "\n")
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.chmod(path, 0o600)
+        finally:
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            finally:
+                os.close(lock_fd)
+
+    await asyncio.to_thread(_update)
+
+
+async def prune_host_key(host: str, port: int) -> bool:
+    """Remove pinned known_hosts entries for an endpoint whose VM is confirmed gone."""
+    path = known_hosts_path()
+    lock_path = path.with_name(path.name + ".lock")
+    token = host if port == 22 else f"[{host}]:{port}"
+
+    def _prune() -> bool:
+        lock_fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX)
+            lines = path.read_text(encoding="utf-8").splitlines()
+            kept = []
+            removed = False
+            for line in lines:
+                stripped = line.strip()
+                if stripped and not stripped.startswith("#") and stripped.split(maxsplit=1)[0] == token:
+                    removed = True
+                    continue
+                kept.append(line)
+            if not removed:
+                return False
+            tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+            tmp.write_text(("\n".join(kept) + "\n") if kept else "", encoding="utf-8")
+            os.chmod(tmp, 0o600)
+            os.replace(tmp, path)
+            return True
+        finally:
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            finally:
+                os.close(lock_fd)
+
+    return await asyncio.to_thread(_prune)
 
 
 # Only fixed messages from our checked-in bootstrap script, never remote logs.
@@ -582,12 +706,22 @@ async def run_remote(
         remote_command = "printf 'BMS_COMMAND_READY\\n'; exec " + remote_command
         options['establishment_timeout'] = establishment_timeout
     ssh_base = await _ssh_base_for_connection(connection)
-    result = await _run(
-        [*ssh_base, remote_command],
-        input_bytes=input_bytes,
-        timeout=timeout,
-        **options,
-    )
+    sem = _ssh_semaphore(connection)
+    if sem is not None:
+        async with sem:
+            result = await _run(
+                [*ssh_base, remote_command],
+                input_bytes=input_bytes,
+                timeout=timeout,
+                **options,
+            )
+    else:
+        result = await _run(
+            [*ssh_base, remote_command],
+            input_bytes=input_bytes,
+            timeout=timeout,
+            **options,
+        )
     if result.returncode == 255:
         raise RemoteConnectionError("Remote SSH connection or authentication failed")
     if result.returncode != 0:
@@ -629,7 +763,7 @@ async def rsync_to_remote(
     remote_spec = (
         f'{ssh_base[-1]}:{destination}'
         if _is_colab_connection(connection)
-        else f'{connection.username}@{connection.host}:{destination}'
+        else f'{connection.username}@{_rsync_host(connection.host)}:{destination}'
     )
     argv = [*rsync_options, '--rsh', ssh_command,
             str(source) + ('/' if source.is_dir() else ''),
@@ -653,7 +787,7 @@ async def rsync_from_remote(
     remote_source = (
         f"{ssh_base[-1]}:{source.rstrip('/')}/"
         if _is_colab_connection(connection)
-        else f"{connection.username}@{connection.host}:{source.rstrip('/')}/"
+        else f"{connection.username}@{_rsync_host(connection.host)}:{source.rstrip('/')}/"
     )
     result = await _run(
         [
@@ -687,7 +821,7 @@ async def rsync_selected_from_remote(
     remote_source = (
         f"{ssh_base[-1]}:{source.rstrip('/')}/"
         if _is_colab_connection(connection)
-        else f"{connection.username}@{connection.host}:{source.rstrip('/')}/"
+        else f"{connection.username}@{_rsync_host(connection.host)}:{source.rstrip('/')}/"
     )
     list_path: Path | None = None
     result: CommandResult | None = None
@@ -732,12 +866,12 @@ async def probe_readiness(connection: RemoteConnection) -> dict[str, object]:
         "set -eu; "
         f"mkdir -p {shlex.quote(root)}/{{revisions,runtimes,attempts,incoming,cache}}; "
         f"test -w {shlex.quote(root)}; "
-        "for c in python3 bash rsync tar sha256sum java apptainer nvidia-smi; do command -v \"$c\" >/dev/null || { echo \"missing:$c\"; exit 20; }; done; "
-        "python3 -c 'import json,platform,shutil,subprocess; "
+        "for c in python3 bash rsync tar sha256sum java apptainer unsquashfs nvidia-smi; do command -v \"$c\" >/dev/null || { echo \"missing:$c\"; exit 20; }; done; "
+        "python3 -c 'import json,platform,shutil,subprocess,sys; "
         "g=subprocess.run([\"nvidia-smi\",\"--query-gpu=index,uuid,name,memory.total\",\"--format=csv,noheader,nounits\"],capture_output=True,text=True,check=True); "
-        "print(json.dumps({\"architecture\":platform.machine(),\"free_bytes\":shutil.disk_usage(\"/\").free,\"gpus\":[x.strip() for x in g.stdout.splitlines() if x.strip()]}))'"
+        f"print(json.dumps({{\"architecture\":platform.machine(),\"free_bytes\":shutil.disk_usage(sys.argv[1]).free,\"gpus\":[x.strip() for x in g.stdout.splitlines() if x.strip()]}}))' {shlex.quote(root)}"
     )
-    result = await run_remote(connection, ["bash", "-lc", script], timeout=45)
+    result = await run_remote(connection, ["bash", "-c", script], timeout=45)
     try:
         payload = json.loads(result.stdout.strip().splitlines()[-1])
     except (IndexError, json.JSONDecodeError) as exc:

@@ -149,7 +149,6 @@ async def test_live_staging_producer_is_not_expired(store, monkeypatch, shared):
     monkeypatch.setattr(ex.RemoteConnection, 'from_target', lambda *_: None)
     monkeypatch.setattr(ex, '_verify_remote_runner', noop)
     monkeypatch.setattr(ex, '_stage_bundle', staging)
-    monkeypatch.setattr(ex, '_stage_secret_environment', noop)
     monkeypatch.setattr(ex, '_archive_envelope', lambda *_: None)
     monkeypatch.setattr(ex, '_cleanup_local_bundle', lambda *_: None)
     monkeypatch.setattr(ex, '_worker_argv', lambda *_: [])

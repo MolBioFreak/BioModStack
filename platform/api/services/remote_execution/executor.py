@@ -290,32 +290,6 @@ async def _stage_bundle(
     )
 
 
-async def _stage_secret_environment(
-    connection: RemoteConnection,
-    bundle: PreparedRemoteBundle,
-    secret_environment: dict[str, str] | None,
-) -> None:
-    secrets = dict(secret_environment or {})
-    if not secrets:
-        return
-    if set(secrets) != {stage_reporting.ENV_TOKEN_KEY}:
-        raise RemoteExecutionError("Remote attempt secret environment contains an unsupported key")
-    if any(not isinstance(value, str) or not value for value in secrets.values()):
-        raise RemoteExecutionError("Remote attempt secret environment is invalid")
-    payload = json.dumps(secrets, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    secret_path = f"{bundle.remote_attempt_dir}/secret-env.json"
-    writer = (
-        "import os,sys; p=sys.argv[1]; data=sys.stdin.buffer.read(); "
-        "fd=os.open(p,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600); "
-        "os.write(fd,data); os.fsync(fd); os.close(fd)"
-    )
-    await run_remote(
-        connection,
-        ["python3", "-c", writer, secret_path],
-        input_bytes=payload,
-    )
-
-
 async def _cached_ont_work_attempt(session, job):
     """Find the existing native cache owner, not its lease/process authority.
 
@@ -907,14 +881,18 @@ async def _release_remote_target_lease(session: AsyncSession, job: Job, *, flush
 
 
 def _preparation_expired(job: Job) -> bool:
+    from datetime import timezone as _tz
+
     assignment = dict((job.provenance or {}).get("remote_execution_assignment") or {})
     raw = assignment.get("claimed_at")
     try:
-        origin = datetime.fromisoformat(str(raw).replace("Z", "+00:00")).replace(tzinfo=None) if raw else None
+        origin = datetime.fromisoformat(str(raw).replace("Z", "+00:00")) if raw else None
     except ValueError:
         origin = None
     # Legacy rows use their persisted age, never a new clock on every poll.
     origin = origin or job.started_at or job.created_at
+    if origin is not None and origin.tzinfo is not None:
+        origin = origin.astimezone(_tz.utc).replace(tzinfo=None)
     grace = max(0, int(os.environ.get("BMS_REMOTE_STAGING_RECOVERY_GRACE_SECONDS", "900")))
     return origin is None or (datetime.utcnow() - origin).total_seconds() >= grace
 
@@ -922,6 +900,21 @@ def _preparation_expired(job: Job) -> bool:
 async def pause_md_production(session: AsyncSession, job: Job, *, operation_id: str,
                               timeout_seconds: float = 125.0) -> dict:
     """Stop the existing root owner; return native checkpoint custody, not review."""
+    if job.execution_target_id:
+        with _controller_attempt_guard(str(job.id)) as owned:
+            if not owned:
+                raise RemoteExecutionError('Remote attempt controller is busy; retry MD pause')
+            await session.refresh(job)
+            return await _pause_md_production_unlocked(
+                session, job, operation_id=operation_id, timeout_seconds=timeout_seconds
+            )
+    return await _pause_md_production_unlocked(
+        session, job, operation_id=operation_id, timeout_seconds=timeout_seconds
+    )
+
+
+async def _pause_md_production_unlocked(session: AsyncSession, job: Job, *, operation_id: str,
+                                        timeout_seconds: float = 125.0) -> dict:
     from scripts.lib.component_adapter import runtime_from_environment
     provenance = dict(job.provenance or {})
     local_path = provenance.get('component_context_path')
@@ -1043,6 +1036,21 @@ async def _reacquire_remote_claim(session, job, target, resources):
 async def resume_md_production(session: AsyncSession, job: Job, *, operation_id: str,
                                checkpoints: dict) -> dict:
     """Reacquire the original root reservation, never queue projected replicas."""
+    if job.execution_target_id:
+        with _controller_attempt_guard(str(job.id)) as owned:
+            if not owned:
+                raise RemoteExecutionError('Remote attempt controller is busy; retry MD resume')
+            await session.refresh(job)
+            return await _resume_md_production_unlocked(
+                session, job, operation_id=operation_id, checkpoints=checkpoints
+            )
+    return await _resume_md_production_unlocked(
+        session, job, operation_id=operation_id, checkpoints=checkpoints
+    )
+
+
+async def _resume_md_production_unlocked(session: AsyncSession, job: Job, *, operation_id: str,
+                                         checkpoints: dict) -> dict:
     provenance = dict(job.provenance or {})
     pause = provenance.get('md_production_pause') or {}
     observation = pause.get('observation') or {}
@@ -1127,7 +1135,13 @@ async def resume_md_production(session: AsyncSession, job: Job, *, operation_id:
         if (edge.get('operation_id') != operation_id or edge.get('continuation_lease_id') != intent['continuation_lease_id']
                 or edge.get('md_resume') != intent['checkpoints']):
             raise RemoteExecutionError('MD worker continuation response conflicts')
-        observed = await remote_status(session, job, include_activity=False)
+        observed = await remote_status(
+            session,
+            job,
+            include_activity=False,
+            expected_generation=state['generation'],
+            expected_continuation_lease_id=intent['continuation_lease_id'],
+        )
         if (observed.generation != state['generation'] or observed.continuation_lease_id != intent['continuation_lease_id']
                 or observed.plan_sha256 != edge['plan_sha256']):
             raise RemoteExecutionError('MD worker continuation outer owner remains unresolved')
@@ -1913,8 +1927,15 @@ async def publish_remote_review_rows(session: AsyncSession, job: Job) -> int:
         return 0
 
 
-async def remote_status(session: AsyncSession, job: Job, *, recover_staging: bool = True,
-                        include_activity: bool = True) -> RemoteAttemptStatus:
+async def remote_status(
+    session: AsyncSession,
+    job: Job,
+    *,
+    recover_staging: bool = True,
+    include_activity: bool = True,
+    expected_generation: int | None = None,
+    expected_continuation_lease_id: str | None = None,
+) -> RemoteAttemptStatus:
     if not job.execution_target_id or not job.remote_attempt_id:
         raise RemoteExecutionError("Job has no complete remote attempt identity")
     target = await session.get(ExecutionTarget, str(job.execution_target_id), populate_existing=True)
@@ -1958,9 +1979,15 @@ async def remote_status(session: AsyncSession, job: Job, *, recover_staging: boo
     # A checkpoint may have advanced while the controller was offline. Its
     # generation cannot authorize science/replay, but stop owns the *entire*
     # attempt and must still reach its newly running writer.
-    if not cancelling and status.generation != receipt.get("generation", 0):
+    target_generation = receipt.get("generation", 0) if expected_generation is None else expected_generation
+    target_continuation_lease_id = (
+        receipt.get("continuation_lease_id")
+        if expected_continuation_lease_id is None
+        else expected_continuation_lease_id
+    )
+    if not cancelling and status.generation != target_generation:
         raise RemoteExecutionError("Component generation observation is stale; retain attempt ownership")
-    if not cancelling and receipt.get("continuation_lease_id") and status.continuation_lease_id != receipt["continuation_lease_id"]:
+    if not cancelling and target_continuation_lease_id and status.continuation_lease_id != target_continuation_lease_id:
         raise RemoteExecutionError("Checkpoint generation observation is stale; retain lease")
     if prior_boot and status.boot_id != prior_boot and status.state not in TERMINAL_REMOTE_STATES:
         raise RemoteExecutionError("Attempt boot epoch changed without lost/terminal reconciliation")
@@ -2078,6 +2105,78 @@ def _verify_result_package(
     return manifest
 
 
+def _prepare_local_result_staging(
+    incoming: Path,
+    job: Job,
+    manifest: RemoteResultManifest,
+    manifest_bytes: bytes,
+) -> None:
+    import re
+    from .result_generation import checked, committed_payloads, move, prepare_transfer, reuse_payload
+
+    checked(incoming)
+    prepare_transfer(incoming)
+    if incoming.exists():
+        saved = checked(incoming / "result-manifest.json")
+        if saved.exists() and saved.read_bytes() != manifest_bytes:
+            raise RemoteExecutionError("Retained result staging manifest identity changed")
+        if not saved.exists() and any(incoming.iterdir()):
+            raise RemoteExecutionError("Retained result staging has no manifest identity")
+    else:
+        incoming.mkdir(parents=True, exist_ok=False)
+    # Reject unsafe/undeclared retained files. Reclaim only declared incomplete
+    # files under the matching manifest; complete files survive explicit retry.
+    declared = {a.relative_path: a for a in manifest.artifacts}
+    for path in incoming.rglob("*"):
+        checked(path)
+        if path.is_file() and path != incoming / "result-manifest.json":
+            relative = path.relative_to(incoming).as_posix()
+            if relative not in declared:
+                # rsync's unrenamed temporary file can survive machine death.
+                # Only reclaim its exact declared sibling pattern, never relax
+                # the final complete-package inventory/hash check.
+                match = re.fullmatch(r"\.(.+)\.[A-Za-z0-9]{6}", path.name, re.DOTALL)
+                temporary_for = match is not None and (
+                    relative[:-len(path.name)] + match.group(1) in declared
+                )
+                if temporary_for:
+                    path.unlink()
+                else:
+                    raise RemoteExecutionError("Retained result staging contains undeclared files")
+    previous = committed_payloads(job)
+    missing = []
+    for artifact in manifest.artifacts:
+        path = _safe_result_path(incoming, artifact.relative_path)
+        if path.exists():
+            if path.is_file() and path.stat().st_size == artifact.size_bytes and _sha256_file(path) == artifact.sha256:
+                continue
+            if not path.is_file():
+                raise RemoteExecutionError("Retained artifact is not a regular file")
+            path.unlink()
+        missing.append(artifact)
+    total_bytes = sum(int(artifact.size_bytes) for artifact in manifest.artifacts)
+    configured_limit = int(os.environ.get("BMS_REMOTE_MAX_RETURN_BYTES", DEFAULT_MAX_RESULT_BYTES))
+    if total_bytes > configured_limit:
+        raise RemoteExecutionError("Remote result package exceeds the local return-byte budget")
+    # A deterministic sibling temp cannot pollute the declared payload inventory.
+    temporary = checked(incoming.with_name(incoming.name + ".manifest-tmp"))
+    with temporary.open("wb") as handle:
+        handle.write(manifest_bytes)
+        handle.flush()
+        os.fsync(handle.fileno())
+    move(temporary, incoming / "result-manifest.json")
+    for relative in manifest.directories:
+        directory = checked(_safe_result_path(incoming, relative))
+        directory.mkdir(parents=True, exist_ok=True)
+    for artifact in missing:
+        reuse_payload(job, artifact, previous, _safe_result_path(incoming, artifact.relative_path))
+    missing_bytes = sum(int(artifact.size_bytes) for artifact in missing
+                        if not _safe_result_path(incoming, artifact.relative_path).is_file())
+    free_budget = max(0, shutil.disk_usage(incoming.parent).free - RESULT_DISK_RESERVE_BYTES)
+    if missing_bytes > free_budget:
+        raise RemoteExecutionError("Remote result package exceeds the local return-byte budget")
+
+
 async def _fetch_result_manifest(
     connection: RemoteConnection,
     remote_results_dir: str,
@@ -2118,78 +2217,7 @@ async def _fetch_result_manifest(
         raise RemoteExecutionError("Remote result manifest identity does not match the BMS Job")
     if len(manifest.artifacts) > MAX_RESULT_ARTIFACTS:
         raise RemoteExecutionError("Remote result manifest exceeds the artifact-count limit")
-    from .result_generation import checked, prepare_transfer
-
-    checked(incoming)
-    prepare_transfer(incoming)
-    if incoming.exists():
-        saved = checked(incoming / "result-manifest.json")
-        if saved.exists() and saved.read_bytes() != manifest_bytes:
-            raise RemoteExecutionError("Retained result staging manifest identity changed")
-        if not saved.exists() and any(incoming.iterdir()):
-            raise RemoteExecutionError("Retained result staging has no manifest identity")
-    else:
-        incoming.mkdir(parents=True, exist_ok=False)
-    # Reject unsafe/undeclared retained files. Reclaim only declared incomplete
-    # files under the matching manifest; complete files survive explicit retry.
-    declared = {a.relative_path: a for a in manifest.artifacts}
-    for path in incoming.rglob("*"):
-        checked(path)
-        if path.is_file() and path != incoming / "result-manifest.json":
-            relative = path.relative_to(incoming).as_posix()
-            if relative not in declared:
-                # rsync's unrenamed temporary file can survive machine death.
-                # Only reclaim its exact declared sibling pattern, never relax
-                # the final complete-package inventory/hash check.
-                import re
-
-                # Decode the exact rsync sibling once, then use the existing
-                # manifest index. Scanning every declared artifact for every
-                # interrupted temporary file made retry quadratic.
-                match = re.fullmatch(r"\.(.+)\.[A-Za-z0-9]{6}", path.name, re.DOTALL)
-                temporary_for = match is not None and (
-                    relative[:-len(path.name)] + match.group(1) in declared
-                )
-                if temporary_for:
-                    path.unlink()
-                else:
-                    raise RemoteExecutionError("Retained result staging contains undeclared files")
-    from .result_generation import committed_payloads, reuse_payload
-
-    previous = committed_payloads(job)
-    missing = []
-    for artifact in manifest.artifacts:
-        path = _safe_result_path(incoming, artifact.relative_path)
-        if path.exists():
-            if path.is_file() and path.stat().st_size == artifact.size_bytes and _sha256_file(path) == artifact.sha256:
-                continue
-            if not path.is_file():
-                raise RemoteExecutionError("Retained artifact is not a regular file")
-            path.unlink()
-        missing.append(artifact)
-    total_bytes = sum(int(artifact.size_bytes) for artifact in manifest.artifacts)
-    configured_limit = int(os.environ.get("BMS_REMOTE_MAX_RETURN_BYTES", DEFAULT_MAX_RESULT_BYTES))
-    if total_bytes > configured_limit:
-        raise RemoteExecutionError("Remote result package exceeds the local return-byte budget")
-    # A deterministic sibling temp cannot pollute the declared payload inventory.
-    from .result_generation import move
-
-    temporary = checked(incoming.with_name(incoming.name + ".manifest-tmp"))
-    with temporary.open("wb") as handle:
-        handle.write(manifest_bytes)
-        handle.flush()
-        os.fsync(handle.fileno())
-    move(temporary, incoming / "result-manifest.json")
-    for relative in manifest.directories:
-        directory = checked(_safe_result_path(incoming, relative))
-        directory.mkdir(parents=True, exist_ok=True)
-    for artifact in missing:
-        reuse_payload(job, artifact, previous, _safe_result_path(incoming, artifact.relative_path))
-    missing_bytes = sum(int(artifact.size_bytes) for artifact in missing
-                        if not _safe_result_path(incoming, artifact.relative_path).is_file())
-    free_budget = max(0, shutil.disk_usage(incoming.parent).free - RESULT_DISK_RESERVE_BYTES)
-    if missing_bytes > free_budget:
-        raise RemoteExecutionError("Remote result package exceeds the local return-byte budget")
+    await asyncio.to_thread(_prepare_local_result_staging, incoming, job, manifest, manifest_bytes)
     return manifest
 
 
@@ -2240,7 +2268,14 @@ async def collect_remote_results(
                     [artifact.relative_path for artifact in missing],
                     max_file_bytes=max(int(artifact.size_bytes) for artifact in missing),
                 )
-            except (RemoteTransportError, asyncio.CancelledError):
+            except asyncio.CancelledError:
+                # Never allow GenerationError from end_transfer to mask cancellation.
+                try:
+                    end_transfer(incoming)
+                except Exception:
+                    pass
+                raise
+            except BaseException:
                 # Durable result transport must prove descendant quiescence.
                 # A timeout/exception alone cannot authorize marker removal;
                 # end_transfer retains the fence if its receipt is missing.
@@ -2530,6 +2565,20 @@ async def _reconcile_remote_job_owned(session: AsyncSession, job: Job) -> bool:
         identity = _pull_identity(job)
         try:
             observed = await remote_status(session, job)
+        except RemoteStagingIncomplete:
+            if job.status != "cancelled":
+                raise
+            # Cancelled while staging before any remote attempt ever prepared:
+            # confirm local transfer quiescence and release the stale claim.
+            if not await cancel_local_result_transfer(job, guard_owned=True):
+                return changed
+            return await _publish_remote_transition(session, job, {
+                "status": "cancelled", "queue_status": "cancelled", "remote_state": "cancelled",
+                "assigned_gpu": None, "params": release_scheduler_gpu_assignment(job.params),
+                "completed_at": job.completed_at or datetime.utcnow(),
+                "error_message": job.error_message or "Cancelled by user",
+                "awaiting_input": False, "awaiting_stage": None, "awaiting_payload": {},
+            }, release_lease=True) or changed
         except RemoteExecutionError:
             if job.status != "cancelled":
                 raise
@@ -2681,17 +2730,25 @@ async def _reconcile_remote_job_owned(session: AsyncSession, job: Job) -> bool:
             raise RemoteExecutionError('Prepared recovery physical target devices changed')
         if not await _publish_remote_transition(session, job, {"remote_state": "launch_requested"}):
             return False
-        response = await run_remote(
-            connection,
-            _worker_argv(connection, "run", attempt_dir),
-            timeout=60,
-        )
-        status = _parse_status(response.stdout)
-        if status.job_id != str(job.id) or status.attempt_id != str(job.remote_attempt_id):
-            raise RemoteExecutionError("Resumed remote attempt does not match the BMS Job")
-        if status.state not in {"running", *TERMINAL_REMOTE_STATES} or status.started_at is None:
-            raise RemoteExecutionError("Resumed remote attempt has no valid started receipt")
-        return await _publish_started_receipt(session, job, status)
+        await session.commit()
+        try:
+            response = await run_remote(
+                connection,
+                _worker_argv(connection, "run", attempt_dir),
+                timeout=60,
+            )
+            status = _parse_status(response.stdout)
+            if status.job_id != str(job.id) or status.attempt_id != str(job.remote_attempt_id):
+                raise RemoteExecutionError("Resumed remote attempt does not match the BMS Job")
+            if status.state not in {"running", *TERMINAL_REMOTE_STATES} or status.started_at is None:
+                raise RemoteExecutionError("Resumed remote attempt has no valid started receipt")
+        except Exception:
+            await _publish_remote_transition(session, job, {"remote_state": "launch_uncertain"})
+            raise
+        started = await _publish_started_receipt(session, job, status)
+        if not started:
+            await cancel_remote_job(job, guard_owned=True)
+        return started
     if job.queue_status == "preparing":
         if status.state in TERMINAL_REMOTE_STATES and status.quiescent and status.started_at is None:
             return await _publish_remote_transition(session, job, {
@@ -2756,13 +2813,19 @@ async def _reconcile_remote_job_owned(session: AsyncSession, job: Job) -> bool:
         result_manifest_sha256=status.result_manifest_sha256, error=status.error)
     provenance["remote_execution_receipt"] = receipt
     if status.state != "succeeded" or status.exit_code != 0:
-        return await _publish_remote_transition(session, job, {
+        published = await _publish_remote_transition(session, job, {
             "status": "failed", "queue_status": "failed", "remote_state": "failed",
             "provenance": provenance,
             "error_message": status.error or f"Remote workflow exited with code {status.exit_code}",
             "assigned_gpu": None, "params": release_scheduler_gpu_assignment(job.params),
             "completed_at": datetime.utcnow(),
         }, release_lease=True)
+        if published and str(job.model_id or "").lower() == "conformational_mapping":
+            from services.conformational_mapping.persistence import terminalize_failed_request_for_job
+
+            await terminalize_failed_request_for_job(session, job_id=str(job.id))
+            await session.commit()
+        return published
     return await _publish_remote_transition(session, job, {
         "status": "awaiting_input", "queue_status": "completed",
         "awaiting_input": True, "awaiting_stage": "remote_results",
@@ -3064,6 +3127,16 @@ async def request_remote_diagnostic_pull(session, job, background_tasks):
         raise RemoteExecutionError("Remote attempt controller is busy")
     scheduled = False
     try:
+        await session.refresh(job)
+        if (
+            _pull_identity(job) != identity
+            or job.status not in {"failed", "cancelled"}
+            or dict((job.provenance or {}).get("remote_execution_receipt") or {}).get("result_manifest_sha256") != digest
+        ):
+            raise RemoteExecutionError("Remote diagnostic attempt changed; refresh the Job")
+        prior = dict((job.provenance or {}).get("remote_diagnostics") or {})
+        if prior.get("state") == "returned" and prior.get("identity") == identity and prior.get("result_manifest_sha256") == digest:
+            return
         record = dict(state="returning", identity=identity, result_manifest_sha256=digest,
                       error=None, output_dir=None)
         provenance = dict(job.provenance or {}, remote_diagnostics=record)
@@ -3550,7 +3623,7 @@ async def _finalize_pulled_results(session, job, status, manifest, incoming):
         if job.model_id in {'molecular_dynamics', 'nanopore'} and job.status == 'completed':
             from services.result_state_integrity import finalize_component_projection
             await finalize_component_projection(job, session)
-        job.remote_state = "ingested"
+        job.remote_state = "awaiting_input" if job.awaiting_input else "ingested"
         job.error_message = None
     else:
         job.status = JobStatus.FAILED.value
@@ -3566,7 +3639,8 @@ async def _finalize_pulled_results(session, job, status, manifest, incoming):
             await terminalize_failed_request_for_job(session, job_id=str(job.id))
     job.assigned_gpu = None
     job.params = release_scheduler_gpu_assignment(job.params)
-    job.completed_at = job.completed_at or datetime.utcnow()
+    if not job.awaiting_input:
+        job.completed_at = job.completed_at or datetime.utcnow()
     await _release_remote_target_lease(session, job)
     await session.commit()
     await _recover_result_generation(session, job)
