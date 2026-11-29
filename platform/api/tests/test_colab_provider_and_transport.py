@@ -430,7 +430,7 @@ async def test_colab_oauth_refresh_xssi_usage_and_error_redaction(
                 200,
                 json={"access_token": "SUPER_SECRET_ACCESS_TOKEN", "expires_in": 3600},
             )
-        if str(request.url) == "https://colab.research.google.com/tun/m/ccu-info":
+        if str(request.url) == "https://colab.research.google.com/tun/m/ccu-info?authuser=0":
             assert request.headers["authorization"] == "Bearer SUPER_SECRET_ACCESS_TOKEN"
             assert request.headers["x-colab-client-agent"] == "colab-cli"
             return httpx.Response(
@@ -604,7 +604,7 @@ async def test_colab_list_owned_instances_filters_tpus_maps_vram_and_persists_06
     def handler(request: httpx.Request) -> httpx.Response:
         if str(request.url) == colab_module.OAUTH2_TOKEN_URL:
             return httpx.Response(200, json={"access_token": "ACCESS_SECRET", "expires_in": 3600})
-        if str(request.url) == "https://colab.research.google.com/tun/m/assignments":
+        if str(request.url) == "https://colab.research.google.com/tun/m/assignments?authuser=0":
             return httpx.Response(
                 200,
                 content=b")]}'\n" + json.dumps(assignments_payload).encode("utf-8"),

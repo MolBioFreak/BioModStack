@@ -655,6 +655,7 @@ async def get_account_usage() -> ColabAccountUsage:
             "GET",
             f"{domain}/tun/m/ccu-info",
             headers=_colab_headers(access_token),
+            params={"authuser": "0"},
         )
     if status != 200:
         raise ColabInventoryError(f"Colab account usage request failed with HTTP {status}")
@@ -708,6 +709,7 @@ async def list_owned_instances() -> ExecutionTargetInventoryResponse:
             "GET",
             f"{domain}/tun/m/assignments",
             headers=_colab_headers(access_token),
+            params={"authuser": "0"},
         )
     if status != 200:
         raise ColabInventoryError(f"Colab assignments request failed with HTTP {status}")
@@ -778,8 +780,10 @@ async def create_runtime(
         raise ColabInventoryError("Colab credentials are not configured in the API runtime")
 
     domain = colab_domain()
-    nbh = hashlib.sha256(f"biomodstack:{uuid.uuid4().hex}".encode("utf-8")).hexdigest()
+    raw_uuid = str(uuid.uuid4())
+    nbh = raw_uuid.replace("-", "_") + "." * max(0, 44 - len(raw_uuid))
     params: dict[str, str] = {
+        "authuser": "0",
         "nbh": nbh,
         "variant": "GPU",
         "accelerator": gpu_upper,
@@ -863,6 +867,7 @@ async def stop_runtime(endpoint: str) -> None:
             "GET",
             unassign_url,
             headers=_colab_headers(access_token),
+            params={"authuser": "0"},
         )
         if get_status != 200:
             raise ColabInventoryError(f"Colab unassign preflight failed with HTTP {get_status}")
@@ -877,6 +882,7 @@ async def stop_runtime(endpoint: str) -> None:
             "POST",
             unassign_url,
             headers=_colab_headers(access_token, xsrf_token=xsrf_token),
+            params={"authuser": "0"},
         )
         if not (200 <= post_status < 300):
             raise ColabInventoryError(f"Colab runtime stop failed with HTTP {post_status}")
@@ -930,7 +936,7 @@ async def ensure_fresh_proxy_credentials(
             "GET",
             f"{domain}/tun/m/runtime-proxy-token",
             headers=_colab_headers(access_token),
-            params={"endpoint": clean_endpoint, "port": "8080"},
+            params={"authuser": "0", "endpoint": clean_endpoint, "port": "8080"},
         )
     if status != 200:
         raise ColabInventoryError("Unable to refresh Colab proxy credentials")

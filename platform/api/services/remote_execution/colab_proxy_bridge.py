@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import fcntl
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -492,6 +493,25 @@ class ColabControlMasterManager:
             return True
         return parsed <= datetime.now(timezone.utc)
 
+    @staticmethod
+    def _acquire_file_lock(lock_path: Path) -> int:
+        lock_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            os.fchmod(fd, 0o600)
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            return fd
+        except BaseException:
+            os.close(fd)
+            raise
+
+    @staticmethod
+    def _release_file_lock(fd: int) -> None:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
     async def ensure_master(
         self,
         connection: RemoteConnection,
@@ -503,12 +523,36 @@ class ColabControlMasterManager:
         endpoint = _validate_endpoint(str(getattr(connection, "colab_endpoint", "") or ""))
         username = str(getattr(connection, "username", "") or "root").strip() or "root"
         async with self._lock_for(endpoint):
+            socket_path = self.socket_path_for(endpoint)
+            lock_path = socket_path.with_name(f"{socket_path.name}.lock")
+            lock_fd = await asyncio.to_thread(self._acquire_file_lock, lock_path)
+            try:
+                return await self._ensure_master_locked(
+                    connection,
+                    endpoint=endpoint,
+                    username=username,
+                    socket_path=socket_path,
+                    connect_timeout=connect_timeout,
+                )
+            finally:
+                await asyncio.to_thread(self._release_file_lock, lock_fd)
+
+    async def _ensure_master_locked(
+        self,
+        connection: RemoteConnection,
+        *,
+        endpoint: str,
+        username: str,
+        socket_path: Path,
+        connect_timeout: float,
+    ) -> Path:
+        from .transport import RemoteConnectionError, private_key_path
+        if True:
             try:
                 creds = await ensure_fresh_proxy_credentials(endpoint)
             except ColabInventoryError as exc:
                 raise RemoteConnectionError(str(exc)) from exc
 
-            socket_path = self.socket_path_for(endpoint)
             record = self._masters.get(endpoint)
             if socket_path.exists() and await self._is_master_alive(socket_path, username):
                 needs_recycle = (
@@ -569,18 +613,23 @@ class ColabControlMasterManager:
             return
         clean_endpoint = _validate_endpoint(endpoint)
         async with self._lock_for(clean_endpoint):
-            record = self._masters.pop(clean_endpoint, None)
-            if record is not None:
-                await self._stop_process_and_socket(
-                    record.socket_path,
-                    record.process,
-                    username=record.username,
-                    drain_tasks=record.drain_tasks,
-                )
-                return
             socket_path = self.socket_path_for(clean_endpoint)
-            if socket_path.exists():
-                await self._stop_process_and_socket(socket_path, None)
+            lock_path = socket_path.with_name(f"{socket_path.name}.lock")
+            lock_fd = await asyncio.to_thread(self._acquire_file_lock, lock_path)
+            try:
+                record = self._masters.pop(clean_endpoint, None)
+                if record is not None:
+                    await self._stop_process_and_socket(
+                        record.socket_path,
+                        record.process,
+                        username=record.username,
+                        drain_tasks=record.drain_tasks,
+                    )
+                    return
+                if socket_path.exists():
+                    await self._stop_process_and_socket(socket_path, None)
+            finally:
+                await asyncio.to_thread(self._release_file_lock, lock_fd)
 
     async def close_all(self) -> None:
         for endpoint in list(self._masters.keys()):
