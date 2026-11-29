@@ -63,13 +63,6 @@ PROTEIN_DATASET_KINDS: dict[str, dict[str, frozenset[str]]] = {
     "protein.md_replica_analysis_cohort.v1": {
         "bms.md.result-reference.adapter.v1": frozenset({"protein_md_run_result"}),
     },
-    "protein.frustrampnn_landscape_guidance_cohort.v1": {
-        "bms.frustrampnn.result-reference.adapter.v1": frozenset({"protein_frustrampnn_landscape"}),
-        "bms.frustrampnn.guidance-reference.adapter.v1": frozenset({"protein_frustrampnn_guidance"}),
-    },
-    "protein.compatible_comparison_cohort.v1": {
-        "bms.frustrampnn.comparison-reference.adapter.v1": frozenset({"protein_compatible_comparison"}),
-    },
 }
 
 UNAVAILABLE_PROTEIN_DATASET_KINDS = frozenset(

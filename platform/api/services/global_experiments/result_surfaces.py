@@ -175,15 +175,6 @@ def _md_surface(payload: dict[str, Any]) -> dict[str, Any]:
     return _base_surface(payload, surface_kind="molecular_dynamics", readiness=_completed(payload["metadata"].get("result_state")))
 
 
-def _frustrampnn_surface(payload: dict[str, Any]) -> dict[str, Any]:
-    state = payload["metadata"].get("canonical_state")
-    return _base_surface(
-        payload,
-        surface_kind="frustrampnn",
-        readiness="ready" if state == "immutable" else _completed(state),
-    )
-
-
 def _molbio_revision_surface(payload: dict[str, Any]) -> dict[str, Any]:
     return _base_surface(payload, surface_kind="molbio", readiness="ready")
 
@@ -319,9 +310,6 @@ _SURFACE_BUILDERS: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
     "family_msa_job_result": _exact_ngs_member_surface,
     "conformational_mapping_request": _cm_surface,
     "md_result": _md_surface,
-    "frustrampnn_result": _frustrampnn_surface,
-    "frustrampnn_comparison": _frustrampnn_surface,
-    "frustrampnn_guidance": _frustrampnn_surface,
     "molbio_revision": _molbio_revision_surface,
     "molbio_construct_revision": _molbio_revision_surface,
     "molbio_operation": _molbio_revision_surface,
@@ -352,7 +340,6 @@ _EXPLICITLY_UNSUPPORTED_COMPARISON_REASONS = {
     "native_binder_job_result": "Native campaigns and diagnostics retain their model-owned comparison semantics.",
     "conformational_mapping_request": "CM cross-request and cross-backend comparison requires a separate immutable compatibility authority.",
     "md_result": "MD runs have no registered Project comparison adapter with replica, units, and analysis compatibility.",
-    "frustrampnn_result": "Attach an immutable FrustraMPNN comparison receipt to compare exact landscapes.",
 }
 
 
@@ -369,36 +356,8 @@ def _comparison_projection(
         "typed_core_job_result",
         "conformational_mapping_request",
         "md_result",
-        "frustrampnn_result",
-        "frustrampnn_comparison",
-        "frustrampnn_guidance",
     }:
         actions.append("attach_evidence")
-    if entity_kind == "frustrampnn_comparison":
-        metadata = _metadata_payload(payload)
-        compatibility = metadata.get("compatibility")
-        status = compatibility.get("status") if isinstance(compatibility, dict) else None
-        if status == "comparable" and readiness == "ready":
-            actions.append("compare")
-            return {
-                "state": "available",
-                "reason": None,
-                "authority": {
-                    "adapter_id": str(payload["verifier_id"]),
-                    "adapter_version": str(metadata.get("adapter_version") or "1"),
-                    "receipt_id": receipt.id,
-                    "receipt_sha256": hashlib.sha256(
-                        receipt.acknowledgement_json.encode("utf-8")
-                    ).hexdigest(),
-                },
-            }, actions
-        reasons = compatibility.get("reasons") if isinstance(compatibility, dict) else None
-        reason = "; ".join(str(item) for item in reasons or [] if str(item).strip())
-        return {
-            "state": "incompatible",
-            "reason": reason[:2048] or "Native FrustraMPNN compatibility authority marks these landscapes incompatible.",
-            "authority": None,
-        }, actions
     unsupported_reason = _EXPLICITLY_UNSUPPORTED_COMPARISON_REASONS.get(entity_kind)
     if unsupported_reason is not None:
         return {

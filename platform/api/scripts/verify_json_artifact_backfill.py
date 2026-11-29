@@ -84,50 +84,6 @@ def verify_envelopes(
     return count
 
 
-def verify_frustrampnn_landscape(source: sqlite3.Connection, target: sqlite3.Connection, root: Path) -> int:
-    source.row_factory = sqlite3.Row
-    target.row_factory = sqlite3.Row
-    source_groups: dict[tuple[str, str], list[sqlite3.Row]] = defaultdict(list)
-    for row in source.execute("SELECT * FROM frustrampnn_landscape_rows ORDER BY parent_job_id, invocation_id, id"):
-        source_groups[(str(row["parent_job_id"]), str(row["invocation_id"]))].append(row)
-    checked = 0
-    for group, source_rows in source_groups.items():
-        target_rows = target.execute(
-            "SELECT * FROM frustrampnn_landscape_rows WHERE parent_job_id = ? AND invocation_id = ? ORDER BY id",
-            group,
-        ).fetchall()
-        if len(target_rows) != len(source_rows):
-            raise AssertionError(f"landscape count mismatch {group}")
-        refs = [dict(json_value(row["row_json"])) for row in target_rows]
-        provenance_refs = [dict(json_value(row["provenance_json"])) for row in target_rows]
-        if {ref["artifact_id"] for ref in refs} != {provenance_refs[0]["artifact_id"]}:
-            raise AssertionError(f"landscape artifact identity mismatch {group}")
-        for ref in refs + provenance_refs:
-            require_row_reference(ref)
-        reference = refs[0]
-        receipt = verify_receipt(target, reference, root)
-        artifact_rows = read_rows(reference, root=root)
-        if len(artifact_rows) != len(source_rows):
-            raise AssertionError(f"landscape artifact row count mismatch {group}")
-        by_id = {str(row["id"]): row for row in artifact_rows}
-        for source_row, target_row, row_ref, provenance_ref in zip(source_rows, target_rows, refs, provenance_refs, strict=True):
-            artifact_row = by_id.get(str(source_row["id"]))
-            if artifact_row is None:
-                raise AssertionError(f"missing landscape artifact row {source_row['id']}")
-            if int(artifact_row["row_index"]) != int(row_ref["row_locator"]):
-                raise AssertionError(f"landscape row locator mismatch {source_row['id']}")
-            if json_value(artifact_row["row_json"]) != json_value(source_row["row_json"]):
-                raise AssertionError(f"landscape row payload mismatch {source_row['id']}")
-            if json_value(artifact_row["provenance_json"]) != json_value(source_row["provenance_json"]):
-                raise AssertionError(f"landscape provenance mismatch {source_row['id']}")
-            if provenance_ref["artifact_id"] != reference["artifact_id"]:
-                raise AssertionError(f"landscape provenance artifact mismatch {source_row['id']}")
-            checked += 1
-        if receipt["row_count"] != len(source_rows):
-            raise AssertionError(f"receipt count mismatch {group}")
-    return checked
-
-
 def verify_cm_provenance(source: sqlite3.Connection, target: sqlite3.Connection, root: Path) -> int:
     source.row_factory = sqlite3.Row
     target.row_factory = sqlite3.Row
@@ -183,8 +139,6 @@ def main() -> int:
     try:
         checks = {
             "cm_records": verify_envelopes(source, target, args.artifact_root, "conformational_mapping_records", ("id",), "payload_json"),
-            "frustrampnn_statistics": verify_envelopes(source, target, args.artifact_root, "frustrampnn_results", ("parent_job_id", "invocation_id"), "statistics_json"),
-            "frustrampnn_landscape_rows": verify_frustrampnn_landscape(source, target, args.artifact_root),
             "cm_landscape_provenance_rows": verify_cm_provenance(source, target, args.artifact_root),
             "design_payload_rows": verify_design_payloads(source, target, args.artifact_root),
         }

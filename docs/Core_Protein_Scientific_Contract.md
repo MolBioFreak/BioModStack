@@ -83,7 +83,7 @@ records and mounted UI tests establish software behavior; model inference,
 image qualification and deployment require separate approval.
 
 Historical repair and image changes remain outside this implementation.
-Existing FrustraMPNN and conformational-mapping owners retain their native
+Existing PyTorch Frustratometer and conformational-mapping owners retain their native
 contracts. The supported caller inventory defines this contract's scope,
 not a rollout allowlist. Unrelated models do not acquire protein-specific
 semantics, and unsupported generated FA-MPNN routes remain explicitly rejected.

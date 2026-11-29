@@ -4,7 +4,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, func
 from typing import Optional, List, Dict, Any, Literal
 from pathlib import Path
-from database import Job, Design, FrustraMPNNResult, ConformationalMappingRequest
+from database import Job, Design, ConformationalMappingRequest
 from services.job_stage_progress import project_execution_stages
 from paths import get_data_root, to_allowed_relative
 from schemas import JobResponse, JobStatus
@@ -473,9 +473,6 @@ async def read_job(
     if (design_count or 0) == 0 and job.status in {JobStatus.COMPLETED.value, JobStatus.AWAITING_INPUT.value}:
         from services.rfd4_proteina_results import native_result_counts
         native_result_count = (await native_result_counts(session, [job.id])).get(job.id, 0)
-    frustrampnn_result_count = int((await session.execute(
-        select(func.count(FrustraMPNNResult.invocation_id)).where(FrustraMPNNResult.parent_job_id == job.id)
-    )).scalar_one())
     conformational_mapping_request_id = None
     if job.model_id == "conformational_mapping":
         conformational_mapping_request_id = await session.scalar(
@@ -533,12 +530,7 @@ async def read_job(
         awaiting_stage=job.awaiting_stage,
         awaiting_payload=job.awaiting_payload,
         decision_history=job.decision_history,
-        frustrampnn_result_count=frustrampnn_result_count,
         native_result_count=native_result_count,
-        frustrampnn_reopen_destination=(
-            {"surface": "frustrampnn-workbench", "params": {"job_id": job.id}}
-            if frustrampnn_result_count else None
-        ),
         conformational_mapping_request_id=conformational_mapping_request_id,
     )
 

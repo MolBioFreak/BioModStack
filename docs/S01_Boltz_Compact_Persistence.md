@@ -3,11 +3,7 @@
 `ingest_job_results(job_id, output_dir, session, commit=...)` routes trusted
 `Job.provenance.core_protein_scientific_contract == 1` (integer, not Boolean)
 Boltz2 predict/complex results to the private
-`services.boltz_scientific_persistence.ingest_verified_boltz` adapter. Existing
-FrustraMPNN terminal results attach only after native Boltz publication, in the
-same transaction. Their normalized source Designs are derived representations
-with an exact `parent_design_id` link to the native predictor Design. The link
-requires matching producer method/sample/rank/document and original source hash.
+`services.boltz_scientific_persistence.ingest_verified_boltz` adapter. Downstream frustration analysis uses native PyTorch Frustratometer artifacts rather than legacy frustration tables.
 CM is not routed here.
 New supported Boltz jobs receive revision 1 automatically; no rollout flag is required.
 
@@ -213,7 +209,7 @@ flushes without committing; caller rollback removes the new publication.
 Identical replay returns zero and retains IDs/bytes. Changed source evidence,
 changed canonical blocks, missing rows and equal-count substitutions fail.
 The entire canonical block and publication receipt compare canonical JSON bytes
-using the existing `services.frustrampnn.contracts.canonical_json_bytes` owner
+using the existing `services.canonical_json.canonical_json_bytes` owner
 (the same owner used by `result_ingester._strict_canonical_json_equal`), not
 Python container equality. SQLite-persisted Boolean substitutions for schema
 version `1`, native scalar `0.0`, or receipt count `1` are rejected without

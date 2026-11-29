@@ -141,12 +141,9 @@ class ConformationalMappingProvisionWorkflow(StrictModel):
     request: SubmitRequest
 
     # Persist/replay an actual caller request, not server-authored provenance.
-    # SubmitRequest's native validator deliberately rejects supplied origin.
     @field_serializer("request")
     def serialize_request(self, value):
-        excluded = ({"frustrampnn_settings": {"settings_value_origin"}}
-                    if "frustrampnn_settings" in value.model_fields_set else {"frustrampnn_settings": True})
-        return value.model_dump(mode="json", exclude=excluded)
+        return value.model_dump(mode="json")
 
 
 class MolecularDynamicsProvisionWorkflow(StrictModel):

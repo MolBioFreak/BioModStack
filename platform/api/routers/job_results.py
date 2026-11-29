@@ -12,7 +12,7 @@ from typing import Any, Dict, List, Literal, Optional
 from sqlalchemy.ext.asyncio import AsyncSession
 from schemas import BC2NavigationResponse, BinderNavigationJob, BinderNavigationJobList, ExecutionPolicy, JobList, JobResponse, JobStatus, JobSummaryList, JobSummaryResponse
 from fastapi import BackgroundTasks, Depends, HTTPException, Query, Request, Response
-from database import ConformationalMappingRequest, Design, FrustraMPNNResult, Job, get_session
+from database import ConformationalMappingRequest, Design, Job, get_session
 from services.core_protein_execution_settings import ExecutionSettings
 from fastapi.responses import FileResponse
 from pathlib import Path
@@ -348,17 +348,6 @@ async def list_jobs(
         rows = result.all()
 
     listed_job_ids = [job.id for job, _design_count in rows]
-    frustrampnn_count_by_job: dict[str, int] = {}
-    if listed_job_ids:
-        frustrampnn_counts = await session.execute(
-            select(FrustraMPNNResult.parent_job_id, func.count(FrustraMPNNResult.invocation_id))
-            .where(FrustraMPNNResult.parent_job_id.in_(listed_job_ids))
-            .group_by(FrustraMPNNResult.parent_job_id)
-        )
-        frustrampnn_count_by_job = {
-            str(parent_job_id): int(result_count)
-            for parent_job_id, result_count in frustrampnn_counts.all()
-        }
     from services.rfd4_proteina_results import native_result_counts
     native_count_by_job = await native_result_counts(session, [
         job.id for job, count in rows
@@ -398,7 +387,6 @@ async def list_jobs(
     
     job_responses = []
     for job, design_count in rows:
-        frustrampnn_result_count = frustrampnn_count_by_job.get(job.id, 0)
         completed_stages = _dedupe_preserve_order(list(job.completed_stages or []))
         if not summary and job.status in {JobStatus.COMPLETED.value, JobStatus.AWAITING_INPUT.value}:
             review_count = _review_candidate_count_cached(job)
@@ -452,12 +440,7 @@ async def list_jobs(
             completed_stages=completed_stages,
             awaiting_input=job.awaiting_input,
             awaiting_stage=job.awaiting_stage,
-            frustrampnn_result_count=frustrampnn_result_count,
             native_result_count=native_count_by_job.get(job.id, 0),
-            frustrampnn_reopen_destination=(
-                {"surface": "frustrampnn-workbench", "params": {"job_id": job.id}}
-                if frustrampnn_result_count else None
-            ),
             conformational_mapping_request_id=conformational_mapping_request_id_by_job.get(str(job.id)),
         )
         if summary:

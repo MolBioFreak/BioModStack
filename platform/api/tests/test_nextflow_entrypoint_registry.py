@@ -199,7 +199,7 @@ def test_conformational_mapping_resume_uses_only_authoritative_work_dir(tmp_path
     fresh_cmd = build_nextflow_command(
         "conformational_mapping",
         "map",
-        {"cm_request_path": str(request), "run_frustrampnn": True, "gpu_id": 0},
+        {"cm_request_path": str(request), "gpu_id": 0},
         "/tmp/out",
         job_id="job-cm-fresh",
     )
@@ -208,7 +208,7 @@ def test_conformational_mapping_resume_uses_only_authoritative_work_dir(tmp_path
         "conformational_mapping",
         "map",
         {
-            "cm_request_path": str(request), "run_frustrampnn": True, "gpu_id": 0,
+            "cm_request_path": str(request), "gpu_id": 0,
             "resume_work_dir": authoritative_work_dir,
         },
         "/tmp/out",
@@ -223,7 +223,7 @@ def test_conformational_mapping_resume_uses_only_authoritative_work_dir(tmp_path
             "conformational_mapping",
             "map",
             {
-                "cm_request_path": str(request), "run_frustrampnn": True, "gpu_id": 0,
+                "cm_request_path": str(request), "gpu_id": 0,
                 "resume_work_dir": "/tmp/not-the-authoritative-work-dir",
             },
             "/tmp/out",

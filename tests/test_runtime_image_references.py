@@ -9,7 +9,7 @@ from publish_runtime_images import publish_references
 
 
 @pytest.mark.parametrize('selector', [
-    'BMS_PROTENIX_CONTAINER_PATH', 'BMS_FRUSTRAMPNN_SIF',
+    'BMS_PROTENIX_CONTAINER_PATH',
     'BMS_NGS_RUNTIME_SIF', 'BMS_CM_CONFORNETS_CONTAINER_PATH',
     'BMS_FOLD_CP_CONTAINER_PATH', 'BMS_PROTONPOTTSMPNN_CONTAINER_PATH',
 ])
@@ -34,7 +34,7 @@ def test_model_names_do_not_create_separate_stores_or_objects(tmp_path):
     source = tmp_path / 'source.sif'
     source.write_bytes(b'explicit synthetic shared runtime')
     digest = hashlib.sha256(source.read_bytes()).hexdigest()
-    keys = ['BMS_PROTENIX_CONTAINER_PATH', 'BMS_FRUSTRAMPNN_SIF',
+    keys = ['BMS_PROTENIX_CONTAINER_PATH',
             'BMS_NGS_RUNTIME_SIF', 'BMS_CM_CONFORNETS_CONTAINER_PATH']
     store = tmp_path / 'store'
     spec = {key: {'source': str(source), 'sha256': digest} for key in keys}

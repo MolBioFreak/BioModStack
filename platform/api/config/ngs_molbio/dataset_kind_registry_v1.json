@@ -1,6 +1,6 @@
 {
   "baseline_source_commit": "d2fc413d6d0224fe9fbecb1cb1797e0456ca1517",
-  "content_sha256": "5d29bbf147d0434373abceadbfafc62276e23b808880f39588314407c30f2a5e",
+  "content_sha256": "09f80fb9866ee8f79ff0edc41243aba93cf4923fdd9625eb5dc14913ecfd7fa9",
   "entries": [
     {
       "allowed_domain_kinds": [
@@ -478,70 +478,6 @@
       "dataset_kind": "protein.md_replica_analysis_cohort.v1",
       "enabled": false,
       "label": "MD replica or analysis cohort",
-      "maximum_members": 10000,
-      "minimum_members": 0,
-      "owner_contract_state": "closed"
-    },
-    {
-      "allowed_domain_kinds": [
-        "protein_in_silico"
-      ],
-      "allowed_members": [
-        {
-          "adapter_id": "bms.frustrampnn.result-reference.adapter.v1",
-          "allowed_roles": [
-            "protein_frustrampnn_landscape"
-          ],
-          "compatibility_rule": "exact_immutable_revision_only",
-          "receipt_kind": "frustrampnn_result"
-        },
-        {
-          "adapter_id": "bms.frustrampnn.guidance-reference.adapter.v1",
-          "allowed_roles": [
-            "protein_frustrampnn_guidance"
-          ],
-          "compatibility_rule": "exact_immutable_revision_only",
-          "receipt_kind": "frustrampnn_guidance"
-        }
-      ],
-      "compatibility_rules": [
-        "same_project_domain_authority",
-        "exact_immutable_revision_only",
-        "adapter_role_intersection",
-        "no_current_head_resolution_during_preparation",
-        "exact_historical_reopen"
-      ],
-      "dataset_kind": "protein.frustrampnn_landscape_guidance_cohort.v1",
-      "enabled": false,
-      "label": "FrustraMPNN landscape or guidance cohort",
-      "maximum_members": 10000,
-      "minimum_members": 0,
-      "owner_contract_state": "closed"
-    },
-    {
-      "allowed_domain_kinds": [
-        "protein_in_silico"
-      ],
-      "allowed_members": [
-        {
-          "adapter_id": "bms.frustrampnn.comparison-reference.adapter.v1",
-          "allowed_roles": [
-            "protein_compatible_comparison"
-          ],
-          "compatibility_rule": "exact_immutable_revision_only",
-          "receipt_kind": "frustrampnn_comparison"
-        }
-      ],
-      "compatibility_rules": [
-        "same_project_domain_authority",
-        "exact_immutable_revision_only",
-        "adapter_role_intersection",
-        "no_current_head_resolution_during_preparation",
-        "exact_historical_reopen"
-      ],
-      "dataset_kind": "protein.compatible_comparison_cohort.v1",
-      "enabled": false,
-      "label": "Compatible comparison cohort",
       "maximum_members": 10000,
       "minimum_members": 0,
       "owner_contract_state": "closed"

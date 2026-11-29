@@ -102,11 +102,6 @@ acquisition metadata.** Explicit resolvable artifact blockers:
 | esmfold2 | image `esmfold2.sif`; weights `esmfold2` |
 | fampnn | image `fampnn.sif` |
 
-`frustrampnn` is in the incremental independent-closure allowlist, but public
-registry lookup currently excludes it; its YAML names `frustrampnn.sif` without
-acquisition metadata. The API correctly reports closure unavailable rather than
-bypassing that availability gate.
-
 Other closure-unavailable entries (also no approved acquisition metadata):
 `af2`, `antibody_child`, `antibody_denovo`, `boltz2`, `boltz_cp_experimental`,
 `boltzgen`, `boltzgen_child`, `caliby_experimental`, `conformational_mapping`,

@@ -9,12 +9,6 @@ from database import get_session, Job
 from pydantic import BaseModel, ConfigDict, Field, JsonValue
 
 from model_registry import get_registry, ModelDefinition
-from services.frustrampnn.settings import (
-    FrustraMPNNRequestedSettings,
-    complete_requested_settings_schema,
-    default_settings,
-    load_capability_inventory,
-)
 
 
 router = APIRouter()
@@ -37,247 +31,6 @@ class ModelIntegrationResponse(BaseModel):
     model_summary: str
     semantic_roles: list[str]
     workflows: dict[str, ModelIntegrationWorkflowResponse]
-
-
-class FrustraMPNNProductControlResponse(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    status: str
-    control_kind: str | None = None
-    api_type: str | None = None
-
-
-class FrustraMPNNPublicPredictOptionResponse(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    option_key: str
-    ownership_class: str
-    scientific_or_inference_setting: bool
-    product_control: FrustraMPNNProductControlResponse
-    model_native_default: str | None = None
-    disposition: str
-
-
-class FrustraMPNNCapabilityInventoryResponse(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    schema_name: str
-    schema_version: int = Field(ge=1)
-    content_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
-    predict_options: list[FrustraMPNNPublicPredictOptionResponse]
-
-
-class FrustraMPNNParameterDescriptorResponse(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    field: str
-    api_type: str
-    ownership: str
-    control_kind: str
-    backing: str
-    default_source: str
-    minimum: int | None = None
-    maximum: int | None = None
-    applicability: JsonValue | None = None
-
-
-class FrustraMPNNCompatibilityRuleResponse(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    rule_id: str
-    fields: list[str]
-    requirement: str
-
-
-class FrustraMPNNIntegrationResponse(ModelIntegrationResponse):
-    capability_inventory: FrustraMPNNCapabilityInventoryResponse
-    capability_inventory_byte_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
-    capability_inventory_content_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
-    settings_schema: JsonValue
-    canonical_defaults: FrustraMPNNRequestedSettings
-    parameter_descriptors: list[FrustraMPNNParameterDescriptorResponse]
-    field_ownership: dict[str, str]
-    control_kind_hints: dict[str, str]
-    compatibility_rules: list[FrustraMPNNCompatibilityRuleResponse]
-
-
-def _frustrampnn_discovery_metadata() -> dict:
-    inventory, byte_sha256 = load_capability_inventory()
-    public_options = [
-        {
-            "option_key": option["option_key"],
-            "ownership_class": option["ownership_class"],
-            "scientific_or_inference_setting": option["scientific_or_inference_setting"],
-            "product_control": option["product_control"],
-            "model_native_default": option["model_native_default"],
-            "disposition": option["disposition"],
-        }
-        for option in inventory["predict_options"]
-        if option["product_control"]["status"] == "typed_product_control"
-    ]
-    descriptors = [
-        {
-            "field": "source_artifact",
-            "api_type": "governed_artifact_reference",
-            "ownership": "workflow_source",
-            "control_kind": "governed_source_selector_or_upload",
-            "backing": "pdb",
-            "default_source": "owned_source",
-        },
-        {
-            "field": "batching_enabled",
-            "api_type": "boolean",
-            "ownership": "workflow_structure_grouping",
-            "control_kind": "checkbox",
-            "backing": "predict_batch",
-            "default_source": "bms_default",
-        },
-        {
-            "field": "structures_per_job",
-            "api_type": "integer",
-            "ownership": "workflow_structure_grouping",
-            "control_kind": "slider_with_numeric_input",
-            "backing": "predict_batch",
-            "default_source": "bms_default",
-            "minimum": 1,
-            "maximum": 250,
-            "applicability": {
-                "field": "batching_enabled",
-                "equals": True,
-            },
-        },
-        {
-            "field": "protein_selection.mode",
-            "api_type": "closed_string",
-            "ownership": "scientific_operator",
-            "control_kind": "selection_mode",
-            "backing": "chains",
-            "default_source": "bms_default",
-        },
-        {
-            "field": "protein_selection.entities",
-            "api_type": "array_of_stable_entity_references",
-            "ownership": "scientific_operator",
-            "control_kind": "entity_multi_selector",
-            "backing": "chains",
-            "default_source": "bms_default",
-        },
-        {
-            "field": "protein_selection.regions",
-            "api_type": "array_of_stable_entity_sequence_ranges",
-            "ownership": "scientific_operator",
-            "control_kind": "region_range_editor",
-            "backing": "positions",
-            "default_source": "bms_default",
-        },
-        {
-            "field": "protein_selection.residues",
-            "api_type": "array_of_stable_residue_references",
-            "ownership": "scientific_operator",
-            "control_kind": "residue_multi_selector",
-            "backing": "positions",
-            "default_source": "bms_default",
-        },
-        {
-            "field": "source_structure.selected_model_number",
-            "api_type": "integer",
-            "ownership": "bms_source_interpretation",
-            "control_kind": "source_model_selector",
-            "backing": "bms_source_interpretation",
-            "default_source": "source_metadata",
-        },
-        {
-            "field": "source_structure.preferred_altloc",
-            "api_type": "closed_string",
-            "ownership": "bms_source_interpretation",
-            "control_kind": "alternate_location_selector",
-            "backing": "bms_source_interpretation",
-            "default_source": "source_metadata",
-        },
-        {
-            "field": "classification_policy.mode",
-            "api_type": "closed_string",
-            "ownership": "bms_classification_interpretation",
-            "control_kind": "classification_mode_selector",
-            "backing": "bms_classification_interpretation",
-            "default_source": "bms_default",
-        },
-        {
-            "field": "classification_policy.high_max",
-            "api_type": "finite_number",
-            "ownership": "bms_classification_interpretation",
-            "control_kind": "numeric_input",
-            "backing": "bms_classification_interpretation",
-            "default_source": "bms_default",
-        },
-        {
-            "field": "classification_policy.minimal_min",
-            "api_type": "finite_number",
-            "ownership": "bms_classification_interpretation",
-            "control_kind": "numeric_input",
-            "backing": "bms_classification_interpretation",
-            "default_source": "bms_default",
-        },
-    ]
-    return {
-        "capability_inventory": {
-            "schema_name": inventory["schema_name"],
-            "schema_version": inventory["schema_version"],
-            "content_sha256": inventory["content_sha256"],
-            "predict_options": public_options,
-        },
-        "capability_inventory_byte_sha256": byte_sha256,
-        "capability_inventory_content_sha256": inventory["content_sha256"],
-        "settings_schema": complete_requested_settings_schema(),
-        "canonical_defaults": default_settings().model_dump(mode="json"),
-        "parameter_descriptors": descriptors,
-        "field_ownership": {
-            descriptor["field"]: descriptor["ownership"] for descriptor in descriptors
-        },
-        "control_kind_hints": {
-            descriptor["field"]: descriptor["control_kind"]
-            for descriptor in descriptors
-        },
-        "compatibility_rules": [
-            {
-                "rule_id": "structure_map_schema",
-                "fields": ["structure_map.schema_name", "structure_map.schema_version"],
-                "requirement": "frustrampnn_structure_map_v1",
-            },
-            {
-                "rule_id": "source_model_exact_match",
-                "fields": ["source_structure.selected_model_number"],
-                "requirement": "exact_structure_map_match",
-            },
-            {
-                "rule_id": "preferred_altloc_exact_match",
-                "fields": ["source_structure.preferred_altloc"],
-                "requirement": "exact_structure_map_match",
-            },
-            {
-                "rule_id": "selector_exact_coverage",
-                "fields": [
-                    "protein_selection.entities",
-                    "protein_selection.regions",
-                    "protein_selection.residues",
-                ],
-                "requirement": "complete_source_identity_match",
-            },
-            {
-                "rule_id": "mapped_residues_only",
-                "fields": ["protein_selection"],
-                "requirement": "status_mapped",
-            },
-            {
-                "rule_id": "classification_threshold_order",
-                "fields": [
-                    "classification_policy.high_max",
-                    "classification_policy.minimal_min",
-                ],
-                "requirement": "finite_high_max_less_than_minimal_min",
-            },
-            {
-                "rule_id": "queue_reresolution_required",
-                "fields": ["source_artifact"],
-                "requirement": "phase3_must_re_resolve_exact_owned_source",
-            },
-        ],
-    }
 
 
 def _native_parameter_schema(model_id: str, mode_id: str) -> dict | None:
@@ -569,7 +322,7 @@ async def get_model(model_id: str):
 
 @router.get(
     "/{model_id}/integration",
-    response_model=FrustraMPNNIntegrationResponse | ModelIntegrationResponse,
+    response_model=ModelIntegrationResponse,
 )
 async def get_model_integration(model_id: str):
     """Return the shared, non-launchable workflow-integration contract for a model."""
@@ -594,8 +347,6 @@ async def get_model_integration(model_id: str):
             for workflow_id, workflow in model.integration.workflows.items()
         },
     }
-    if model.id == "frustrampnn" and model.version == "MegaScale":
-        payload.update(_frustrampnn_discovery_metadata())
     return payload
 
 

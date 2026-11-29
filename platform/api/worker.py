@@ -1,7 +1,7 @@
 """BioModStack standalone background worker entry point (R31).
 
 Owns the background loops separated from the HTTP API process:
-1. ExternalImportWorker, BoltzApiJobWorker, FrustraMPNNStatisticsWorker
+1. ExternalImportWorker, BoltzApiJobWorker
 2. Vast inventory refresh and remote telemetry sampling
 3. GPUOrchestrator (with workflow-adapter readiness wait) and MdReconcilerWorker
 4. AnalysisWorker
@@ -34,7 +34,6 @@ from runtime_policy import workflow_launch_block_detail, workflow_launches_allow
 from services.analysis_worker import AnalysisWorker
 from services.boltz_api_jobs import BoltzApiJobWorker
 from services.external_imports.worker import ExternalImportWorker
-from services.frustrampnn.statistics_jobs import FrustraMPNNStatisticsWorker
 from services.gpu_orchestrator import GPUOrchestrator
 from services.gpu_stats import get_gpu_stats
 from services.md.reconcile import MdReconcilerWorker
@@ -56,7 +55,6 @@ _analysis_worker: AnalysisWorker | None = None
 _external_import_worker: ExternalImportWorker | None = None
 _boltz_api_job_worker: BoltzApiJobWorker | None = None
 _md_reconciler: MdReconcilerWorker | None = None
-_frustrampnn_statistics_worker: FrustraMPNNStatisticsWorker | None = None
 _adapter_wait_task: asyncio.Task[None] | None = None
 
 
@@ -185,7 +183,6 @@ class WorkerRuntime:
         global _external_import_worker
         global _boltz_api_job_worker
         global _md_reconciler
-        global _frustrampnn_statistics_worker
         global _adapter_wait_task
 
         if self._started:
@@ -199,7 +196,7 @@ class WorkerRuntime:
 
             protein_compute_enabled = install_feature_enabled("protein_compute")
 
-            # Loop group 1: external-import, Boltz API, and FrustraMPNN statistics.
+            # Loop group 1: external-import and Boltz API.
             _external_import_worker = ExternalImportWorker(async_session, poll_interval=2.0)
             await _external_import_worker.start()
             logger.info("[WORKER] External result import worker started")
@@ -209,12 +206,8 @@ class WorkerRuntime:
                 await _boltz_api_job_worker.start()
                 logger.info("[WORKER] Boltz API submission worker started")
 
-                _frustrampnn_statistics_worker = FrustraMPNNStatisticsWorker(async_session)
-                await _frustrampnn_statistics_worker.start()
-                logger.info("[WORKER] FrustraMPNN statistics worker started")
             else:
                 _boltz_api_job_worker = None
-                _frustrampnn_statistics_worker = None
 
             # Loop group 2: Vast inventory refresh and remote telemetry sampling.
             async with async_session() as inventory_session:
@@ -286,7 +279,6 @@ class WorkerRuntime:
         global _external_import_worker
         global _boltz_api_job_worker
         global _md_reconciler
-        global _frustrampnn_statistics_worker
         global _adapter_wait_task
 
         try:
@@ -332,10 +324,6 @@ class WorkerRuntime:
                 await _analysis_worker.stop()
                 _analysis_worker = None
                 logger.info("[WORKER] Analysis worker stopped")
-            if _frustrampnn_statistics_worker is not None:
-                await _frustrampnn_statistics_worker.stop()
-                _frustrampnn_statistics_worker = None
-                logger.info("[WORKER] FrustraMPNN statistics worker stopped")
             if _boltz_api_job_worker is not None:
                 await _boltz_api_job_worker.stop()
                 _boltz_api_job_worker = None

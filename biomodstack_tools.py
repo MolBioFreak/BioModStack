@@ -358,7 +358,6 @@ _STORE_SELECTORS = {
     "fold-cp.sif": "BMS_FOLD_CP_CONTAINER_PATH",
     "protenix.sif": "BMS_PROTENIX_CONTAINER_PATH",
     "confornets-canonical.sif": "BMS_CM_CONFORNETS_CONTAINER_PATH",
-    "frustrampnn.sif": "BMS_FRUSTRAMPNN_SIF",
     "dorado.sif": "BMS_NGS_RUNTIME_SIF",
 }
 

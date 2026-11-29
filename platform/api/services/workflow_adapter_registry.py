@@ -32,7 +32,6 @@ TYPED_CORE_JOB_MODELS = {
     "proteinmpnn",
     "protonpottsmpnn",
     "fampnn",
-    "frustrampnn",
     "pytorch_frustratometer",
     "ligandmpnn",
     "laproteina",

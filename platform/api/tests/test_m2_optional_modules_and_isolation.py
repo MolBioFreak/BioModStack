@@ -142,7 +142,7 @@ def test_protein_compute_disabled_keeps_core_molecular_and_job_routes(monkeypatc
     # Launch-only protein routers are unmounted.
     assert not any(p.startswith(("/api/boltzgen", "/api/jobs/boltz-api", "/api/msa", "/api/frameworks")) for p in paths)
     # Mixed protein compute+readback routers keep GET/HEAD retained readers only (no POST/PUT/PATCH/DELETE).
-    for prefix in ("/api/conformational-mapping", "/api/frustrampnn", "/api/blind-pose", "/api/binder-continuation", "/api/ligandmpnn"):
+    for prefix in ("/api/conformational-mapping", "/api/frustratometer", "/api/blind-pose", "/api/binder-continuation", "/api/ligandmpnn"):
         matched = {p: set(openapi_paths[p].keys()) for p in paths if p.startswith(prefix)}
         assert matched, f"expected retained readback routes for {prefix}"
         for route_path, methods in matched.items():

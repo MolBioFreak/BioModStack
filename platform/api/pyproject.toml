@@ -22,7 +22,7 @@ dependencies = [
     "numpy>=2.2.6",
     "pod5==0.3.35",
     "pysam>=0.23,<0.24",
-    "pandas>=2.0.0",  # Required for FrustraMPNN API
+    "pandas>=2.0.0",
     "pyarrow>=22.0.0,<23",
     "duckdb>=1.4.0,<2",
     "biotite>=0.42.0",  # Structure analysis (PDB/CIF parsing, RMSD, SSE, etc.)

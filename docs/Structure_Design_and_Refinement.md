@@ -15,10 +15,7 @@ and exports must use global reusable mechanisms where applicable. Workflow cards
 may add context. They do not receive permission to hide supported model settings
 or create reduced parallel result authorities.
 
-The active FrustraMPNN global tranche is specified in
-[FrustraMPNN global configuration and analysis workbench](specs/frustrampnn-global-configuration-analysis-workbench.md).
-It must reach 100% before workflow-specific Structure Prediction and CM
-consumer tranches are considered seamless integration work.
+Frustration analysis across Structure Prediction, binder/design, and Conformational Mapping workflows uses the native PyTorch Frustratometer (`pytorch_frustratometer`).
 
 ## Main workflow families
 
@@ -150,7 +147,7 @@ Product placement:
 
 - selected as `NVIDIA Fold-CP` inside the normal Structure Prediction workflow
 - reuses Structure sequence, complex, MSA, GPU, launch, result, and template controls
-- can send its terminal structures into the same required FrustraMPNN parent fanout
+- can send its terminal structures into optional PyTorch Frustratometer frustration analysis
 - retains a dedicated workflow entrypoint only as the BioModStack adapter to the
   pinned OEM runtime
 
@@ -189,7 +186,7 @@ Surface includes:
 - FAMPNN
 - AntiFold
 - ProteinMPNN
-- FrustraMPNN
+- PyTorch Frustratometer
 - Caliby Experimental
 
 ### Prediction and validation

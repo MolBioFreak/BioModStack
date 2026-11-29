@@ -256,7 +256,6 @@ VRAM_PROFILES = {
     'mpnn': {'base': 2000, 'scale': 5},         # Alias for ProteinMPNN
     'protonpottsmpnn': {'base': 2000, 'scale': 5},  # CUDA preparation estimate, not measured VRAM.
     'ligandmpnn': {'base': 2500, 'scale': 8},   # LigandMPNN (ligand-aware sequence design)
-    'frustrampnn': {'base': 2500, 'scale': 8},  # FrustraMPNN (frustration analysis)
     'pytorch_frustratometer': {'base': 600, 'scale': 12},  # Measured RTX 5060 Ti: 506 MiB @ 76 res (1UBQ), 1502 MiB @ 1014 res (1HTY)
     # ──────────────────────────────────────────────────────────────────────────
     # PROTENIX VARIANTS - measured from docs: 6GB@500tok → 78GB@4000tok

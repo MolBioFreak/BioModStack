@@ -42,7 +42,6 @@ DEFAULT_NEXTFLOW_LOG_READ_BYTES = 256 * 1024
 NEXTFLOW_LOG_TAIL_MAX_LINES = 2_048
 NEXTFLOW_ATTEMPT_LOG_MAX_LINES = 1_024
 NEXTFLOW_LOG_MAX_LINE_CHARS = 16_384
-FRUSTRAMPNN_SETTINGS_MAX_BYTES = 64 * 1024
 GPU_REQUIRED_MODEL_IDS: Set[str] = set()
 
 
@@ -552,7 +551,6 @@ MODEL_MODE_WORKFLOW_ENTRYPOINTS: Dict[Tuple[str, str], str] = {
     ("fampnn_child", "sequence_design"): "workflows/fampnn_child.nf",
     **{('boltzgen_child', mode): 'workflows/boltzgen_child.nf'
        for mode in ('nanobody_binder', 'peptide_binder', 'protein_binder')},
-    ("frustrampnn", "analyze"): "workflows/frustrampnn_analysis.nf",
     ("protein_modification_experimental", "de_novo_design"): "workflows/rfd4_proteina.nf",
     ("protein_modification_experimental", "region_redesign"): "workflows/region_redesign.nf",
     ("molecular_dynamics", "simulate"): "workflows/experimental/molecular_dynamics/orchestrator.nf",
@@ -2594,7 +2592,7 @@ def _map_nextflow_process_to_stage(raw_stage: str) -> str:
     # Order matters: most specific first, generic last
     # ──────────────────────────────────────────────────────────────
     elif 'frustra' in stage_clean:
-        stage = 'frustrampnn'  # FrustraMPNN (frustration analysis)
+        stage = 'pytorch_frustratometer'  # PyTorch Frustratometer (frustration analysis)
     elif 'ligandmpnn' in stage_clean or 'ligand_mpnn' in stage_clean:
         stage = 'ligandmpnn'   # LigandMPNN (ligand-aware design)
     elif 'proteinmpnn' in stage_clean or ('mpnn' in stage_clean and 'fa' not in stage_clean):
@@ -3184,7 +3182,7 @@ async def launch_nextflow_job(
             logger.info(f"Job {job_id} was cancelled just before spawn, aborting")
             return
 
-        # Canonical conformational-mapping and FrustraMPNN launch parameters
+        # Canonical conformational-mapping launch parameters
         # are intentionally closed. Their request/manifest is authority and
         # gpu_id is the only scheduler-owned addition. Generic CPU-share hints
         # must not weaken those boundaries or make valid requests fail closed;
@@ -3203,7 +3201,7 @@ async def launch_nextflow_job(
             and launch_workflow_id == "ont_fastq_qc"
             and launch_input_mode == "fastq"
         )
-        if model_id not in {"conformational_mapping", "frustrampnn", "family_msa_protein", "family_msa_nucleic"} and not is_fastq_only_ont_launch:
+        if model_id not in {"conformational_mapping", "family_msa_protein", "family_msa_nucleic"} and not is_fastq_only_ont_launch:
             dynamic_gpu_cpus = await _resolve_dynamic_gpu_cpu_share(session, job, launch_params)
         if dynamic_gpu_cpus is not None:
             launch_params["cpus_per_gpu"] = dynamic_gpu_cpus
@@ -4359,21 +4357,6 @@ def compile_workflow_provision_request(request):
     typed = JobCreate.model_validate(payload)
     original = deepcopy(typed.params)
     registry = get_registry()
-    if (typed.model_id, typed.mode) == ('frustrampnn', 'analyze'):
-        from services.frustrampnn.jobs import load_prepared_child
-        errors = registry.validate_job_params(typed.model_id, typed.mode, typed.params,
-            native_entrypoint=MODEL_MODE_WORKFLOW_ENTRYPOINTS[(typed.model_id, typed.mode)])
-        if errors:
-            raise ValueError('; '.join(errors))
-        # The immutable batch embeds its retained Job ID and output root.
-        # Review reopens that construction; it must not invent a preview owner.
-        child = load_prepared_child(typed)
-        child.provenance = {**(child.provenance or {}), 'core_protein_requested_params': original}
-        invocation = compile_job_nextflow_invocation(
-            child, typed.params, child.output_dir, _preview_only=True)
-        if invocation.requested_json != canonical_bytes(original):
-            raise ValueError('Workflow provision changed requested scientific identity')
-        return invocation
     model = registry.get_model(typed.model_id)
     native_entrypoint = None
     if (typed.model_id == 'template_antibody_denovo'
@@ -4781,33 +4764,25 @@ def compile_component_nextflow_invocation(request, context: dict):
             raise ValueError('BoltzGen child roster conflicts with parent partition')
         payload = deepcopy(payload)
         payload['params'] = {**inherited, **requested}
-    if model_id == 'frustrampnn':
-        # The internal scheduler manifest/envelope is not a public JobCreate.
-        # Its canonical native adapter and compiler retain all byte/owner guards.
-        params = deepcopy(requested)
-        if 'frustrampnn_component_group' in params:
-            from scripts.run_frustrampnn_parent_fanout import prepare_runtime_child
-            params = prepare_runtime_child(payload, child_id=request.component_id, output_root=output_dir)
-    else:
-        from schemas import JobCreate
-        from services.job_requests import normalize_job_request
-        normalized = normalize_job_request(JobCreate.model_validate(payload),
-            native_entrypoint=MODEL_MODE_WORKFLOW_ENTRYPOINTS.get((model_id, mode)))
-        revision = science.admission_revision(model_id, mode, parent=parent, scientific_child=True)
-        declaration = (compile_declaration(model_id, mode, normalized.params,
-            normalized.fampnn_analysis_overrides.model_dump() if normalized.fampnn_analysis_overrides else None,
-            parent=parent) if revision is not None else None)
-        if model_id == 'fampnn_child' and declaration and 'materialization' in declaration:
-            settings = declaration['materialization']['settings']
-            for key, value in settings.items():
-                if key in normalized.params and normalized.params[key] != value:
-                    raise ValueError(f'child {key} conflicts with parent declaration')
-            normalized.params.update(settings)
-            normalized.params['fampnn_constraint_mode'] = 'antibody'
-        params, provenance = science.admitted_payload(normalized.params, {}, revision)
-        if declaration is not None:
-            provenance['fampnn_analysis_declaration'] = declaration
-        params = science.workflow_params(SimpleNamespace(model_id=model_id, provenance=provenance), params)
+    from schemas import JobCreate
+    from services.job_requests import normalize_job_request
+    normalized = normalize_job_request(JobCreate.model_validate(payload),
+        native_entrypoint=MODEL_MODE_WORKFLOW_ENTRYPOINTS.get((model_id, mode)))
+    revision = science.admission_revision(model_id, mode, parent=parent, scientific_child=True)
+    declaration = (compile_declaration(model_id, mode, normalized.params,
+        normalized.fampnn_analysis_overrides.model_dump() if normalized.fampnn_analysis_overrides else None,
+        parent=parent) if revision is not None else None)
+    if model_id == 'fampnn_child' and declaration and 'materialization' in declaration:
+        settings = declaration['materialization']['settings']
+        for key, value in settings.items():
+            if key in normalized.params and normalized.params[key] != value:
+                raise ValueError(f'child {key} conflicts with parent declaration')
+        normalized.params.update(settings)
+        normalized.params['fampnn_constraint_mode'] = 'antibody'
+    params, provenance = science.admitted_payload(normalized.params, {}, revision)
+    if declaration is not None:
+        provenance['fampnn_analysis_declaration'] = declaration
+    params = science.workflow_params(SimpleNamespace(model_id=model_id, provenance=provenance), params)
 
     if (model_id, mode) == ('molecular_dynamics', 'replica'):
         # Retain production bytes outside Nextflow task staging, including a
@@ -5026,139 +5001,6 @@ def compile_component_checkpoint_continuation(context, checkpoint, decision):
 
 
 
-def _compile_frustrampnn_invocation(
-    *,
-    model_id: str,
-    mode: str,
-    params: Dict[str, Any],
-    output_dir: str,
-    job_id: Optional[str],
-    native_parameters: Dict[str, Any],
-    finish_command,
-    _preview_only: bool,
-):
-    """Compile Nextflow invocation for FrustraMPNN analysis jobs."""
-    if str(mode or "").strip() != "analyze":
-        raise ValueError("frustrampnn supports only mode=analyze")
-    unknown = sorted(set(params) - {
-        "frustrampnn_batch_manifest_path", "_frustrampnn_child_v1", "gpu_id",
-        "workflow_adapter", "_global_resource_admission", "_global_dispatch_authority",
-    })
-    if unknown:
-        raise ValueError(
-            "scheduler-owned FrustraMPNN launch parameters fail closed: "
-            + ", ".join(unknown)
-        )
-    batch_manifest_path = str(params.get("frustrampnn_batch_manifest_path") or "").strip()
-    if not batch_manifest_path:
-        raise ValueError("frustrampnn_batch_manifest_path is required")
-    if not job_id:
-        raise ValueError("FrustraMPNN scheduler launch requires job_id")
-    output_root = Path(os.path.abspath(str(output_dir)))
-    expected_manifest = output_root / "inputs" / "frustrampnn_scheduler_batch_v3.json"
-    manifest_path = Path(os.path.abspath(batch_manifest_path))
-    if manifest_path != expected_manifest or manifest_path.is_symlink() or not manifest_path.is_file():
-        raise ValueError("FrustraMPNN batch manifest is not the job-owned immutable authority")
-    envelope = params.get("_frustrampnn_child_v1")
-    if not isinstance(envelope, dict) or envelope.get("schema_name") != "bms.frustrampnn.scheduler-child.v1":
-        raise ValueError("FrustraMPNN scheduler-child envelope is required")
-    if envelope.get("execution_owner_job_id") != str(job_id):
-        raise ValueError("FrustraMPNN execution owner does not match job_id")
-    if envelope.get("batch_manifest_relative_path") != "inputs/frustrampnn_scheduler_batch_v3.json":
-        raise ValueError("FrustraMPNN manifest relative authority is invalid")
-    manifest_payload = manifest_path.read_bytes()
-    if len(manifest_payload) != envelope.get("batch_manifest_size_bytes"):
-        raise ValueError("FrustraMPNN batch manifest size binding is invalid")
-    if hashlib.sha256(manifest_payload).hexdigest() != envelope.get("batch_manifest_sha256"):
-        raise ValueError("FrustraMPNN batch manifest digest binding is invalid")
-    try:
-        batch = json.loads(manifest_payload)
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise ValueError("FrustraMPNN batch manifest is invalid JSON") from exc
-    records = batch.get("records") if isinstance(batch, dict) else None
-    batching_enabled = batch.get("batching_enabled") if isinstance(batch, dict) else None
-    structures_per_job = batch.get("structures_per_job") if isinstance(batch, dict) else None
-    if (
-        not isinstance(batch, dict)
-        or set(batch) != {
-            "schema_name",
-            "schema_version",
-            "execution_owner_job_id",
-            "batching_enabled",
-            "structures_per_job",
-            "settings_sha256",
-            "expected_cardinality",
-            "records",
-        }
-        or batch.get("schema_name") != "bms_frustrampnn_scheduler_batch"
-        or batch.get("schema_version") != 3
-        or batch.get("execution_owner_job_id") != str(job_id)
-        or not isinstance(batching_enabled, bool)
-        or isinstance(structures_per_job, bool)
-        or not isinstance(structures_per_job, int)
-        or not 1 <= structures_per_job <= 250
-        or batch.get("settings_sha256") != envelope.get("settings_sha256")
-        or not isinstance(records, list)
-        or not records
-        or batch.get("expected_cardinality") != len(records)
-        or len(records) > structures_per_job
-        or (not batching_enabled and len(records) != 1)
-        or len(records) != len(envelope.get("component_invocation_ids") or [])
-    ):
-        raise ValueError("FrustraMPNN batch manifest authority is invalid")
-    for record in records:
-        if not isinstance(record, dict):
-            raise ValueError("FrustraMPNN batch record is invalid")
-        for kind, expected_prefix in (("request", ("inputs", "requests")), ("source", ("inputs", "sources"))):
-            relative = record.get(f"{kind}_relative_path")
-            relative_path = Path(str(relative or ""))
-            if (
-                not relative
-                or relative_path.is_absolute()
-                or ".." in relative_path.parts
-                or relative_path.parts[:2] != expected_prefix
-            ):
-                raise ValueError(f"FrustraMPNN {kind} path authority is invalid")
-            artifact = output_root / relative_path
-            if artifact.is_symlink() or not artifact.is_file():
-                raise ValueError(f"FrustraMPNN {kind} snapshot is missing or unsafe")
-            payload = artifact.read_bytes()
-            if len(payload) != record.get(f"{kind}_size_bytes"):
-                raise ValueError(f"FrustraMPNN {kind} size binding is invalid")
-            if hashlib.sha256(payload).hexdigest() != record.get(f"{kind}_sha256"):
-                raise ValueError(f"FrustraMPNN {kind} digest binding is invalid")
-    gpu_id = params.get("gpu_id")
-    if not _preview_only and (isinstance(gpu_id, bool) or not isinstance(gpu_id, int) or gpu_id < 0):
-        raise ValueError("FrustraMPNN requires a non-negative scheduler-assigned gpu_id")
-    workflow_entrypoint = resolve_nextflow_entrypoint(
-        effective_profile="frustrampnn",
-        model_id="frustrampnn",
-        mode="analyze",
-        params=params,
-    )
-    command = [
-        resolve_nextflow_executable(),
-        "run",
-        workflow_entrypoint,
-        "-profile",
-        "workstation_ryzen7960x",
-        "-w",
-        str(get_work_dir()),
-        "--out_dir",
-        str(output_dir),
-        "--frustrampnn_batch_manifest_path",
-        batch_manifest_path,
-    ]
-    if not _preview_only:
-        command.extend(["--frustrampnn_physical_gpu_id", str(gpu_id)])
-        native_parameters['frustrampnn_physical_gpu_id'] = gpu_id
-    if job_id:
-        command.extend(["--job_id", str(job_id)])
-    native_parameters.update(out_dir=str(output_dir), job_id=str(job_id),
-        frustrampnn_batch_manifest_path=batch_manifest_path)
-    return finish_command(command, entrypoint=workflow_entrypoint)
-
-
 def _compile_conformational_mapping_invocation(
     *,
     model_id: str,
@@ -5180,7 +5022,8 @@ def _compile_conformational_mapping_invocation(
         raise ValueError("cm_request_path is required")
     msa_params = canonical_msa_params(cm_request)
     unknown = sorted(set(params) - {
-        "cm_request_path", "gpu_id", "resume_work_dir", "run_frustrampnn",
+        "cm_request_path", "gpu_id", "resume_work_dir", "run_frustratometer",
+        "pytorch_frustratometer_container_path",
         *msa_params,
     })
     if unknown:
@@ -5196,8 +5039,6 @@ def _compile_conformational_mapping_invocation(
     request_path = str(params.get("cm_request_path") or "").strip()
     if not request_path:
         raise ValueError("cm_request_path is required")
-    if params.get("run_frustrampnn") is not True:
-        raise ValueError("conformational_mapping requires canonical FrustraMPNN")
     canonical_work_dir = Path(get_work_dir()).resolve()
     resume_work_dir = params.get("resume_work_dir")
     if resume_work_dir not in (None, ""):
@@ -5243,14 +5084,18 @@ def _compile_conformational_mapping_invocation(
     command.extend(["--cm_request_path", request_path])
     for key, value in msa_params.items():
         command.extend(['--' + key, str(value).lower() if isinstance(value, bool) else str(value)])
-    command.extend(["--run_frustrampnn", "true"])
-    native_parameters.update(out_dir=str(output_dir), cm_request_path=request_path,
-        run_frustrampnn=True)
+    native_parameters.update(out_dir=str(output_dir), cm_request_path=request_path)
+    if "run_frustratometer" in params:
+        run_fm = bool(params.get("run_frustratometer"))
+        command.extend(["--run_frustratometer", str(run_fm).lower()])
+        native_parameters["run_frustratometer"] = run_fm
+    fm_sif = str(params.get("pytorch_frustratometer_container_path") or os.environ.get("BMS_RUNTIME_IMAGE_PYTORCH_FRUSTRATOMETER_SIF", "")).strip()
+    if fm_sif:
+        command.extend(["--pytorch_frustratometer_container_path", fm_sif])
+        native_parameters["pytorch_frustratometer_container_path"] = fm_sif
     if not _preview_only:
-        command.extend(["--gpu_id", str(normalized_gpu_id),
-            "--frustrampnn_physical_gpu_id", str(normalized_gpu_id)])
-        native_parameters.update(gpu_id=normalized_gpu_id,
-            frustrampnn_physical_gpu_id=normalized_gpu_id)
+        command.extend(["--gpu_id", str(normalized_gpu_id)])
+        native_parameters.update(gpu_id=normalized_gpu_id)
     if cm_request.get('backend') == 'protenix_v2_ensemble':
         weights = Path(os.environ.get('BMS_PROTENIX_WEIGHTS') or get_weights_root() / 'protenix')
         # Pin an installed generation, not a mutable activation alias beneath
@@ -6112,13 +5957,6 @@ def _append_nextflow_cli_parameters(
             cmd.extend([f'--{key}', wire])
             native_parameters[key] = deepcopy(value)
             continue
-        # Physical GPU assignment is exclusively scheduler-owned.  Never pass a
-        # request-supplied component override through the generic parameter lane.
-        if key in {
-            "frustrampnn_physical_gpu_id",
-            "frustrampnn_settings_value_origin",
-        }:
-            continue
         if value is not None:
             # Skip empty strings - they would become valueless flags interpreted as boolean true
             if value == '':
@@ -6154,57 +5992,6 @@ def _append_nextflow_cli_parameters(
                         raise ValueError(f"frustratometer_settings contains invalid canonical JSON: {exc}") from exc
                     cmd.extend(["--frustratometer_settings", serialized])
                     native_parameters["frustratometer_settings"] = deepcopy(value)
-                elif key == "frustrampnn_settings":
-                    transport_value = dict(value)
-                    protein_selection = transport_value.get("protein_selection")
-                    if (
-                        isinstance(protein_selection, dict)
-                        and "regions" not in protein_selection
-                    ):
-                        transport_value["protein_selection"] = {
-                            **protein_selection,
-                            "regions": [],
-                        }
-                    settings_value_origin = transport_value.pop(
-                        "settings_value_origin", None
-                    )
-                    if settings_value_origin not in {
-                        "bms_default",
-                        "operator_request",
-                    }:
-                        raise ValueError(
-                            "frustrampnn_settings_value_origin must be "
-                            "bms_default or operator_request"
-                        )
-                    separate_origin = params.get(
-                        "frustrampnn_settings_value_origin"
-                    )
-                    if separate_origin is not None and separate_origin != settings_value_origin:
-                        raise ValueError(
-                            "frustrampnn_settings_value_origin disagrees with durable settings"
-                        )
-                    try:
-                        serialized = canonical_json_bytes(transport_value)
-                    except ValueError as exc:
-                        raise ValueError(
-                            "frustrampnn_settings contains invalid canonical JSON: "
-                            f"{exc}"
-                        ) from exc
-                    if len(serialized) > FRUSTRAMPNN_SETTINGS_MAX_BYTES:
-                        raise ValueError(
-                            "frustrampnn_settings exceeds "
-                            f"{FRUSTRAMPNN_SETTINGS_MAX_BYTES} byte limit"
-                        )
-                    cmd.extend(
-                        [
-                            "--frustrampnn_settings_value_origin",
-                            settings_value_origin,
-                            f"--{nf_key}",
-                            serialized.decode("utf-8"),
-                        ]
-                    )
-                    native_parameters['frustrampnn_settings_value_origin'] = settings_value_origin
-                    native_parameters[nf_key] = transport_value
                 else:
                     # Unsupported nested values are not broadened into generic
                     # JSON transport or included in the native projection.
@@ -6255,7 +6042,7 @@ def compile_nextflow_invocation(
     if type(_preview_only) is not bool or (_preview_only and execution_context is not None):
         raise ValueError('native preview cannot carry an execution reservation')
     if _preview_only and any(params.get(key) not in (None, [], ())
-            for key in ('gpu_id', 'gpu_ids', 'frustrampnn_physical_gpu_id')):
+            for key in ('gpu_id', 'gpu_ids')):
         raise ValueError('native preview cannot carry physical GPU bindings')
     requested_snapshot = deepcopy(params if requested_params is None else requested_params)
     params = deepcopy(params)
@@ -6369,18 +6156,6 @@ def compile_nextflow_invocation(
         and str(mode or "").strip().lower() == "region_redesign"
     ):
         params = normalize_plr_structure_validators(params)
-
-    if str(model_id or "").strip() == "frustrampnn":
-        return _compile_frustrampnn_invocation(
-            model_id=model_id,
-            mode=mode,
-            params=params,
-            output_dir=output_dir,
-            job_id=job_id,
-            native_parameters=native_parameters,
-            finish_command=finish_command,
-            _preview_only=_preview_only,
-        )
 
     if str(model_id or "").strip() == "conformational_mapping":
         return _compile_conformational_mapping_invocation(
@@ -7079,14 +6854,6 @@ def compile_nextflow_invocation(
             if env_sif:
                 cmd.extend(["--pytorch_frustratometer_container_path", env_sif])
                 native_parameters["pytorch_frustratometer_container_path"] = env_sif
-    if params.get("run_frustrampnn") is True and not _preview_only:
-        component_gpu = params.get("gpu_id")
-        if isinstance(component_gpu, bool) or not str(component_gpu).isdigit():
-            raise ValueError(
-                "Enabled FrustraMPNN requires a scheduler-assigned physical GPU ID"
-            )
-        cmd.extend(["--frustrampnn_physical_gpu_id", str(component_gpu)])
-        native_parameters['frustrampnn_physical_gpu_id'] = int(str(component_gpu))
 
     return finish_command(cmd)
 

@@ -44,7 +44,7 @@ def effective_runtime_features(request: Any, configured: Mapping[str, object]) -
             effective["protein_compute"] = bool(mounted_features["protein_compute"])
         else:
             effective["protein_compute"] = any(
-                path.startswith(("/api/frustrampnn", "/api/conformational-mapping", "/api/boltzgen", "/api/jobs/boltz-api", "/api/msa", "/api/blind-pose"))
+                path.startswith(("/api/frustratometer", "/api/conformational-mapping", "/api/boltzgen", "/api/jobs/boltz-api", "/api/msa", "/api/blind-pose"))
                 for path in all_paths
             )
     if "stats" in effective:

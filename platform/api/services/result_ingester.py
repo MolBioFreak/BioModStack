@@ -37,7 +37,6 @@ from antibody_pipeline_contract import (
 )
 from database import (
     Design,
-    FrustraMPNNResult,
     ConformationalMappingRequest,
     Job,
 )
@@ -52,26 +51,13 @@ def file_sha256(path: Path) -> str:
         for chunk in iter(lambda: handle.read(1024 * 1024), b""):
             digest.update(chunk)
     return digest.hexdigest()
-from .conformational_mapping.persistence import (
-    ConformationalPersistenceError,
-    ingest_result_bundle as ingest_cm_result_bundle,
-)
-from .frustrampnn.contracts import canonical_json_bytes, canonical_json_loads, validate_schema
-from .frustrampnn.identity import deterministic_candidate_id
-from .frustrampnn.manifests import (
-    MANIFEST_PATH,
-    V2_MANIFEST_PATH,
-    V3_MANIFEST_PATH,
-    _read_regular as read_frustrampnn_regular,
-    result_manifest_path,
-)
-from .frustrampnn.structure import StructureNormalizationError, read_structure_bytes
-from .frustrampnn.persistence import (
-    FrustraMPNNPersistenceError,
-    _exact_design_link,
-    ingest_result_bundle as ingest_frustrampnn_result_bundle,
-    load_and_validate_result_bundle as validate_frustrampnn_result_bundle,
-)
+from .canonical_json import canonical_json_bytes, canonical_json_loads, deterministic_candidate_id
+
+
+class CanonicalPublicationError(ValueError):
+    """Raised when canonical workflow publication metadata or artifacts fail validation."""
+
+
 from .structure_utils import calculate_epitope_contacts, compute_contact_geometry_metrics, compute_gyration_radius
 
 
@@ -1983,43 +1969,6 @@ async def ingest_esmfold2_results(
     return created
 
 
-_FRUSTRAMPNN_TERMINAL_STAGES = frozenset({"frustrampnn", "canonical_frustrampnn"})
-_FRUSTRAMPNN_TERMINAL_RESULT = "workflow_component_result_v1.json"
-_FRUSTRAMPNN_TERMINAL_RESULTS = frozenset(
-    {
-        _FRUSTRAMPNN_TERMINAL_RESULT,
-        "workflow_component_result_v2.json",
-        "workflow_component_result_v3.json",
-    }
-)
-_FRUSTRAMPNN_RESULT_MANIFESTS = frozenset(
-    {MANIFEST_PATH, V2_MANIFEST_PATH, V3_MANIFEST_PATH}
-)
-_FRUSTRAMPNN_RESULT_PAIRS = {
-    MANIFEST_PATH: _FRUSTRAMPNN_TERMINAL_RESULT,
-    V2_MANIFEST_PATH: "workflow_component_result_v2.json",
-    V3_MANIFEST_PATH: "workflow_component_result_v3.json",
-}
-
-
-def _explicit_stage_paths(value: Any) -> list[str]:
-    """Flatten only values persisted under an explicit FrustraMPNN stage key."""
-
-    if isinstance(value, (str, Path)):
-        return [str(value)]
-    if isinstance(value, (list, tuple)):
-        paths: list[str] = []
-        for item in value:
-            paths.extend(_explicit_stage_paths(item))
-        return paths
-    if isinstance(value, dict):
-        paths = []
-        for item in value.values():
-            paths.extend(_explicit_stage_paths(item))
-        return paths
-    return []
-
-
 def _open_absolute_no_symlinks(path: Path, *, directory: bool | None) -> int:
     """Open an absolute path component-by-component without following symlinks."""
 
@@ -2058,66 +2007,20 @@ def _stage_path(path: str, output_path: Path) -> Path:
     try:
         candidate.relative_to(job_root)
     except ValueError as exc:
-        raise FrustraMPNNPersistenceError(
-            "FrustraMPNN terminal stage output escapes the exact job root"
+        raise CanonicalPublicationError(
+            "canonical terminal stage output escapes the exact job root"
         ) from exc
     descriptor = -1
     try:
         descriptor = _open_absolute_no_symlinks(candidate, directory=None)
     except OSError as exc:
-        raise FrustraMPNNPersistenceError(
-            "FrustraMPNN terminal stage output is missing, unsafe, or traverses a symlink"
+        raise CanonicalPublicationError(
+            "canonical terminal stage output is missing, unsafe, or traverses a symlink"
         ) from exc
     finally:
         if descriptor >= 0:
             os.close(descriptor)
     return candidate
-
-
-def _read_explicit_terminal_envelope(
-    bundle_root: Path, terminal_result_name: str = _FRUSTRAMPNN_TERMINAL_RESULT
-) -> dict[str, Any]:
-    """Read the exact terminal child without following root or leaf symlinks."""
-
-    if terminal_result_name not in _FRUSTRAMPNN_TERMINAL_RESULTS:
-        raise FrustraMPNNPersistenceError(
-            "FrustraMPNN explicit terminal result generation is unsupported"
-        )
-
-    leaf_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
-    root_fd = -1
-    terminal_fd = -1
-    try:
-        root_fd = _open_absolute_no_symlinks(bundle_root, directory=True)
-        terminal_fd = os.open(terminal_result_name, leaf_flags, dir_fd=root_fd)
-        metadata = os.fstat(terminal_fd)
-        if not stat.S_ISREG(metadata.st_mode):
-            raise FrustraMPNNPersistenceError(
-                "FrustraMPNN explicit terminal result is not a regular file"
-            )
-        with os.fdopen(terminal_fd, "rb", closefd=True) as handle:
-            terminal_fd = -1
-            payload = handle.read()
-    except OSError as exc:
-        raise FrustraMPNNPersistenceError(
-            "FrustraMPNN explicit terminal result is missing or unsafe"
-        ) from exc
-    finally:
-        if terminal_fd >= 0:
-            os.close(terminal_fd)
-        if root_fd >= 0:
-            os.close(root_fd)
-    try:
-        terminal = canonical_json_loads(payload)
-    except Exception as exc:
-        raise FrustraMPNNPersistenceError(
-            "FrustraMPNN explicit terminal result is invalid JSON"
-        ) from exc
-    if not isinstance(terminal, dict) or canonical_json_bytes(terminal) != payload:
-        raise FrustraMPNNPersistenceError(
-            "FrustraMPNN explicit terminal result is not canonical JSON"
-        )
-    return terminal
 
 
 _PROTEIN_DESIGN_INTEGER_PROJECTIONS: tuple[tuple[str, tuple[str, ...]], ...] = (
@@ -2153,8 +2056,8 @@ def _protein_design_numeric_error(
     candidate_id: str,
     field: str,
     detail: str,
-) -> FrustraMPNNPersistenceError:
-    return FrustraMPNNPersistenceError(
+) -> CanonicalPublicationError:
+    return CanonicalPublicationError(
         f"canonical protein_design metadata candidate {candidate_id!r} "
         f"field {field!r} {detail}"
     )
@@ -2248,7 +2151,7 @@ def _typed_protein_design_metadata_row(
     try:
         canonical_json_bytes(typed)
     except (TypeError, ValueError) as exc:
-        raise FrustraMPNNPersistenceError(
+        raise CanonicalPublicationError(
             f"canonical protein_design metadata candidate {candidate_id!r} "
             "is not strict JSON serializable"
         ) from exc
@@ -2264,21 +2167,21 @@ def _read_strict_authoritative_csv_rows(
         with csv_path.open("r", encoding="utf-8", newline="") as handle:
             records = list(csv.reader(handle, strict=True))
     except (OSError, UnicodeError, csv.Error) as exc:
-        raise FrustraMPNNPersistenceError(
+        raise CanonicalPublicationError(
             "canonical protein_design metadata is unreadable or malformed"
         ) from exc
     if not records or not records[0]:
-        raise FrustraMPNNPersistenceError(
+        raise CanonicalPublicationError(
             "canonical protein_design metadata has no header"
         )
     header = records[0]
     if any(not field for field in header):
-        raise FrustraMPNNPersistenceError(
+        raise CanonicalPublicationError(
             "canonical protein_design metadata header contains an empty field"
         )
     normalized = [field.strip().casefold() for field in header]
     if len(set(normalized)) != len(normalized):
-        raise FrustraMPNNPersistenceError(
+        raise CanonicalPublicationError(
             "canonical protein_design metadata header contains duplicate or whitespace-colliding fields"
         )
     if any(
@@ -2287,13 +2190,13 @@ def _read_strict_authoritative_csv_rows(
         or _AUTHORITATIVE_CSV_HEADER.fullmatch(field) is None
         for field in header
     ):
-        raise FrustraMPNNPersistenceError(
+        raise CanonicalPublicationError(
             "canonical protein_design metadata header contains invalid, confusable, or noncanonical fields"
         )
     rows: list[dict[str, str]] = []
     for record in records[1:]:
         if len(record) != len(header):
-            raise FrustraMPNNPersistenceError(
+            raise CanonicalPublicationError(
                 "canonical protein_design metadata row does not match its authoritative header"
             )
         rows.append(dict(zip(header, record, strict=True)))
@@ -2308,12 +2211,12 @@ def _prevalidate_protein_design_metadata(
 
     csv_path = output_path / "results" / "all_designs.csv"
     if not csv_path.exists():
-        raise FrustraMPNNPersistenceError(
+        raise CanonicalPublicationError(
             "canonical protein_design all_designs.csv is required"
         )
     fieldnames, raw_rows = _read_strict_authoritative_csv_rows(csv_path)
     if "candidate_id" not in fieldnames:
-        raise FrustraMPNNPersistenceError(
+        raise CanonicalPublicationError(
             "canonical protein_design all_designs.csv header requires candidate_id authority"
         )
     rows: dict[str, dict[str, Any]] = {}
@@ -2321,16 +2224,16 @@ def _prevalidate_protein_design_metadata(
         row: dict[str, Any] = dict(raw_row)
         candidate_id = row["candidate_id"]
         if not candidate_id:
-            raise FrustraMPNNPersistenceError(
+            raise CanonicalPublicationError(
                 "canonical protein_design metadata has a missing candidate_id"
             )
         if candidate_id in rows:
-            raise FrustraMPNNPersistenceError(
+            raise CanonicalPublicationError(
                 f"canonical protein_design metadata candidate {candidate_id!r} "
                 "has a duplicate candidate_id"
             )
         if candidate_id not in candidate_ids:
-            raise FrustraMPNNPersistenceError(
+            raise CanonicalPublicationError(
                 f"canonical protein_design metadata candidate {candidate_id!r} "
                 "is an unmatched candidate_id"
             )
@@ -2339,7 +2242,7 @@ def _prevalidate_protein_design_metadata(
             candidate_id=candidate_id,
         )
     if set(rows) != candidate_ids:
-        raise FrustraMPNNPersistenceError(
+        raise CanonicalPublicationError(
             "canonical protein_design metadata candidate set is incomplete"
         )
     return rows
@@ -2367,9 +2270,6 @@ def _canonical_protein_design_claim(row: Mapping[str, Any]) -> bool:
     return (
         str(row.get("parent_workflow_id") or "").strip() == "protein_design"
         or str(row.get("producer_stage") or "").strip().startswith("protein_design:")
-        or str(row.get("producer_candidate_key") or "").strip().startswith(
-            "frustrampnn/sources/"
-        )
     )
 
 
@@ -2380,23 +2280,23 @@ def _validate_canonical_protein_design_identity(
     for field in _PROTEIN_DESIGN_CANONICAL_IDENTITY_FIELDS:
         value = row.get(field)
         if not isinstance(value, str) or not value.strip():
-            raise FrustraMPNNPersistenceError(
+            raise CanonicalPublicationError(
                 f"canonical protein_design metadata candidate {candidate_id!r} "
                 f"has an incomplete {field} identity field"
             )
     if row["parent_workflow_id"] != "protein_design" or row["parent_job_id"] != parent_job_id:
-        raise FrustraMPNNPersistenceError(
+        raise CanonicalPublicationError(
             f"canonical protein_design metadata candidate {candidate_id!r} "
             "does not belong to the persisted protein_design job"
         )
     if _PROTEIN_DESIGN_METHOD.fullmatch(row["producer_method"]) is None:
-        raise FrustraMPNNPersistenceError(
+        raise CanonicalPublicationError(
             f"canonical protein_design metadata candidate {candidate_id!r} "
             "has an invalid producer_method"
         )
     for field in ("producer_identity_sha256", "producer_artifact_sha256"):
         if _PROTEIN_DESIGN_HASH.fullmatch(row[field]) is None:
-            raise FrustraMPNNPersistenceError(
+            raise CanonicalPublicationError(
                 f"canonical protein_design metadata candidate {candidate_id!r} "
                 f"has an invalid {field}"
             )
@@ -2404,7 +2304,7 @@ def _validate_canonical_protein_design_identity(
             or Path(row["producer_output_key"]).suffix.lower() not in (
                 {".pdb"} if row["source_format"] == "pdb" else {".cif", ".mmcif"}
             )):
-        raise FrustraMPNNPersistenceError(
+        raise CanonicalPublicationError(
             f"canonical protein_design metadata candidate {candidate_id!r} "
             "has an invalid source_format"
         )
@@ -2416,7 +2316,7 @@ def _validate_canonical_protein_design_identity(
             or path.is_absolute()
             or any(part in {"", ".", ".."} for part in path.parts)
         ):
-            raise FrustraMPNNPersistenceError(
+            raise CanonicalPublicationError(
                 f"canonical protein_design metadata candidate {candidate_id!r} "
                 f"has an unsafe {field}"
             )
@@ -2427,7 +2327,7 @@ def _validate_canonical_protein_design_identity(
         producer_candidate_key=row["producer_candidate_key"],
     )
     if candidate_id != expected:
-        raise FrustraMPNNPersistenceError(
+        raise CanonicalPublicationError(
             "canonical protein_design metadata candidate_id is not deterministic"
         )
 
@@ -2452,14 +2352,14 @@ def _prevalidate_published_protein_design_metadata(
     _fieldnames, raw_rows = _read_strict_authoritative_csv_rows(csv_path)
     claims = [_canonical_protein_design_claim(row) for row in raw_rows]
     if not raw_rows or not all(claims):
-        raise FrustraMPNNPersistenceError(
+        raise CanonicalPublicationError(
             "canonical protein_design metadata cannot mix canonical and historical rows"
         )
     candidate_ids = {
         str(row.get("candidate_id") or "").strip() for row in raw_rows
     }
     if "" in candidate_ids or len(candidate_ids) != len(raw_rows):
-        raise FrustraMPNNPersistenceError(
+        raise CanonicalPublicationError(
             "canonical protein_design metadata candidate set is incomplete or duplicated"
         )
     typed_rows = _prevalidate_protein_design_metadata(output_path, candidate_ids)
@@ -2540,7 +2440,7 @@ def _assert_protein_design_metadata_replay(
     if observed != expected or not _strict_canonical_json_equal(
         provenance.get("all_designs_metadata"), row
     ):
-        raise FrustraMPNNPersistenceError(
+        raise CanonicalPublicationError(
             "canonical protein_design metadata replay contradicts persisted Design fields"
         )
 
@@ -2555,326 +2455,12 @@ async def _validate_protein_design_primary_rows(
         Design.job_id == job_id, Design.source_stage.is_(None),
     ))).scalars())
     if {str(row.id) for row in rows} != set(metadata):
-        raise FrustraMPNNPersistenceError("canonical primary Design candidate set conflicts with publication")
+        raise CanonicalPublicationError("canonical primary Design candidate set conflicts with publication")
     for row in rows:
         if row.pdb_path != physical_paths[str(row.id)]:
-            raise FrustraMPNNPersistenceError("canonical primary Design source path conflicts with publication")
+            raise CanonicalPublicationError("canonical primary Design source path conflicts with publication")
         _assert_protein_design_metadata_replay(row, metadata[str(row.id)])
     session.info.setdefault("protein_design_primary_prevalidated", set()).add(job_id)
-
-
-async def _ingest_explicit_frustrampnn_results(
-    current_job: Job | SimpleNamespace | None,
-    output_path: Path,
-    session: AsyncSession,
-    *,
-    commit: bool,
-) -> int | None:
-    """Ingest exact terminal stage products, or return None when none exist."""
-
-    if current_job is None:
-        return None
-
-    provenance = (
-        current_job.provenance if isinstance(current_job.provenance, dict) else {}
-    )
-    terminal_states = provenance.get("stage_terminal_states")
-    frustrampnn_terminal_entries = (
-        [
-            (stage, state)
-            for stage, state in terminal_states.items()
-            if str(stage).strip().lower() in _FRUSTRAMPNN_TERMINAL_STAGES
-        ]
-        if isinstance(terminal_states, dict)
-        else []
-    )
-    not_requested_entries = [
-        (stage, state)
-        for stage, state in frustrampnn_terminal_entries
-        if isinstance(state, dict) and state.get("status") == "not_requested"
-    ]
-    if not_requested_entries:
-        if (
-            len(frustrampnn_terminal_entries) != 1
-            or frustrampnn_terminal_entries[0]
-            != ("frustrampnn", {"status": "not_requested", "outputs": []})
-        ):
-            raise FrustraMPNNPersistenceError(
-                "FrustraMPNN not-requested terminal state must be exact"
-            )
-        frustrampnn_output_entries = (
-            [
-                (stage, outputs)
-                for stage, outputs in current_job.stage_outputs.items()
-                if str(stage).strip().lower() in _FRUSTRAMPNN_TERMINAL_STAGES
-            ]
-            if isinstance(current_job.stage_outputs, dict)
-            else []
-        )
-        if (
-            len(frustrampnn_output_entries) != 1
-            or frustrampnn_output_entries[0] != ("frustrampnn", [])
-        ):
-            raise FrustraMPNNPersistenceError(
-                "FrustraMPNN not-requested persisted stage outputs must be exactly empty"
-            )
-        # This terminal component intentionally has no candidate bundle to ingest.
-        # Continue with ordinary parent-result ingestion rather than returning a
-        # canonical candidate count and bypassing the parent workflow's Designs.
-        return None
-
-    if not isinstance(current_job.stage_outputs, dict):
-        return None
-    explicit: list[str] = []
-    discovered_stage = False
-    for stage, outputs in current_job.stage_outputs.items():
-        if str(stage).strip().lower() not in _FRUSTRAMPNN_TERMINAL_STAGES:
-            continue
-        discovered_stage = True
-        explicit.extend(_explicit_stage_paths(outputs))
-    if not discovered_stage:
-        return None
-
-    paths = [_stage_path(path, output_path) for path in explicit]
-    manifests = [path for path in paths if path.name in _FRUSTRAMPNN_RESULT_MANIFESTS]
-    terminal_paths = [
-        path for path in paths if path.name in _FRUSTRAMPNN_TERMINAL_RESULTS
-    ]
-    if not terminal_paths:
-        raise FrustraMPNNPersistenceError(
-            "FrustraMPNN terminal stage output has no explicit terminal result"
-        )
-    manifest_roots = [os.fspath(path.parent.absolute()) for path in manifests]
-    terminal_roots_list = [
-        os.fspath(path.parent.absolute()) for path in terminal_paths
-    ]
-    if (
-        len(manifest_roots) != len(set(manifest_roots))
-        or len(terminal_roots_list) != len(set(terminal_roots_list))
-    ):
-        raise FrustraMPNNPersistenceError(
-            "FrustraMPNN terminal stage output contains duplicate bundle roots"
-        )
-    if not set(manifest_roots).issubset(set(terminal_roots_list)):
-        raise FrustraMPNNPersistenceError(
-            "FrustraMPNN canonical manifest lacks its terminal envelope root"
-        )
-
-    roots: list[Path] = []
-    seen_roots: set[str] = set()
-    for manifest_path in manifests:
-        root = manifest_path.parent.absolute()
-        root_key = os.fspath(root)
-        if root_key not in seen_roots:
-            roots.append(root)
-            seen_roots.add(root_key)
-    terminal_roots = {os.fspath(path.parent.absolute()) for path in terminal_paths}
-    if any(os.fspath(root) not in terminal_roots for root in roots):
-        raise FrustraMPNNPersistenceError(
-            "FrustraMPNN canonical manifest lacks its explicit terminal envelope output"
-        )
-
-    failed_terminal_roots = set(terminal_roots_list) - set(manifest_roots)
-    failed_terminal_count = 0
-    failed_identities: set[tuple[str, str]] = set()
-    for root_value in sorted(failed_terminal_roots):
-        root = Path(root_value)
-        terminal = _read_explicit_terminal_envelope(root, "workflow_component_result_v3.json")
-        request = canonical_json_loads(
-            read_frustrampnn_regular(root, "workflow_component_request_v3.json")
-        )
-        try:
-            validate_schema("workflow_component_result_v3", terminal)
-            validate_schema("workflow_component_request_v3", request)
-        except Exception as exc:
-            raise FrustraMPNNPersistenceError(
-                "classified FrustraMPNN failure terminal/request contract is invalid"
-            ) from exc
-        if (
-            terminal["status"] != "failed"
-            or terminal["result_manifest"] is not None
-            or terminal["result_payload"] is not None
-            or terminal["parent_job_id"] != str(current_job.id)
-            or request["parent_job_id"] != str(current_job.id)
-            or terminal["request_sha256"] != hashlib.sha256(canonical_json_bytes(request)).hexdigest()
-            or terminal["candidate_id"] != request["candidate_id"]
-            or terminal["invocation_id"] != request["invocation_id"]
-        ):
-            raise FrustraMPNNPersistenceError(
-                "classified FrustraMPNN failure does not bind immutable request authority"
-            )
-        identity = (terminal["invocation_id"], terminal["candidate_id"])
-        if identity in failed_identities:
-            raise FrustraMPNNPersistenceError("classified FrustraMPNN failure identity is duplicated")
-        failed_identities.add(identity)
-        failed_terminal_count += 1
-
-    if failed_terminal_count:
-        raise FrustraMPNNPersistenceError(
-            f"FrustraMPNN terminal stage contains {failed_terminal_count} failed candidate(s)"
-        )
-
-    validated_candidates = []
-    parent_designs: list[tuple[str, str, Path, Any]] = []
-    invocation_roots: dict[str, Path] = {}
-    candidate_roots: dict[str, Path] = {}
-    terminal_paths_by_root = {
-        os.fspath(path.parent.absolute()): path for path in terminal_paths
-    }
-    for root in roots:
-        terminal_path = terminal_paths_by_root[os.fspath(root)]
-        manifest_path = next(path for path in manifests if path.parent.absolute() == root)
-        if _FRUSTRAMPNN_RESULT_PAIRS[manifest_path.name] != terminal_path.name:
-            raise FrustraMPNNPersistenceError(
-                "FrustraMPNN canonical manifest and terminal result generations are mixed"
-            )
-        terminal = _read_explicit_terminal_envelope(root, terminal_path.name)
-        bundle = validate_frustrampnn_result_bundle(
-            root,
-            expected_parent_job_id=str(current_job.id),
-            terminal_envelope=terminal,
-        )
-        invocation_id = bundle.manifest["invocation_id"]
-        prior_root = invocation_roots.get(invocation_id)
-        if prior_root is not None:
-            raise FrustraMPNNPersistenceError(
-                "FrustraMPNN terminal stage output contains duplicate invocation IDs "
-                "across distinct bundle roots"
-            )
-        invocation_roots[invocation_id] = root
-        validated_candidates.append((root, terminal, bundle))
-
-        request = bundle.request
-        if request["parent_workflow_id"] not in {
-            "structure_prediction",
-            "protein_design",
-            "complex_prediction",
-        }:
-            continue
-        source_artifact = request["source_artifact"]
-        candidate_id = str(bundle.manifest["candidate_id"])
-        producer_stage = str(source_artifact.get("producer_stage") or "").strip()
-        producer_candidate_key = str(source_artifact.get("relative_path") or "").strip()
-        if ":" not in producer_stage or not all(
-            part.strip() for part in producer_stage.split(":", 1)
-        ):
-            # Historical bundles retain their explicit source-Design-ID join.
-            # Modern typed candidates additionally bind native producer identity.
-            continue
-        expected_candidate_id = deterministic_candidate_id(
-            parent_job_id=str(current_job.id),
-            parent_workflow_id=request["parent_workflow_id"],
-            producer_stage=producer_stage,
-            producer_candidate_key=producer_candidate_key,
-        )
-        if (
-            candidate_id != expected_candidate_id
-            or source_artifact.get("artifact_id") != candidate_id
-        ):
-            raise FrustraMPNNPersistenceError(
-                "FrustraMPNN parent manifest violates deterministic candidate identity"
-            )
-        prior_candidate_root = candidate_roots.get(candidate_id)
-        if prior_candidate_root is not None:
-            raise FrustraMPNNPersistenceError(
-                "FrustraMPNN terminal stage output contains duplicate candidate IDs"
-            )
-        candidate_roots[candidate_id] = root
-
-        source_path = _stage_path(producer_candidate_key, output_path)
-        try:
-            source_sha256 = hashlib.sha256(read_structure_bytes(source_path)).hexdigest()
-        except (OSError, StructureNormalizationError) as exc:
-            raise FrustraMPNNPersistenceError(
-                "FrustraMPNN parent source structure is missing or unsafe"
-            ) from exc
-        if source_sha256 != source_artifact["sha256"]:
-            raise FrustraMPNNPersistenceError(
-                "FrustraMPNN parent source structure SHA-256 does not match request authority"
-            )
-        parent_designs.append(
-            (candidate_id, producer_candidate_key, source_path, bundle)
-        )
-
-    # Finish the complete physical/identity preflight and all read-only replay
-    # checks before the first ORM write. Protein-design metadata is keyed only by
-    # the canonical candidate identity; basename/path heuristics are forbidden.
-    protein_candidate_ids = {
-        candidate_id
-        for candidate_id, _candidate_key, _source_path, candidate_bundle in parent_designs
-        if candidate_bundle.request["parent_workflow_id"] == "protein_design"
-    }
-    protein_metadata = (
-        _prevalidate_protein_design_metadata(output_path, protein_candidate_ids)
-        if protein_candidate_ids
-        else {}
-    )
-
-    # Primary rows are already flushed by the caller; components only attach
-    # to those native owners and cannot synthesize replacement projections.
-    existing_results: dict[str, FrustraMPNNResult | None] = {}
-    for _root, _terminal, bundle in validated_candidates:
-        invocation_id = bundle.manifest["invocation_id"]
-        existing_results[invocation_id] = await session.get(
-            FrustraMPNNResult, (str(current_job.id), invocation_id)
-        )
-    primary_designs: dict[str, Design] = {}
-    for candidate_id, _candidate_key, _source_path, bundle in parent_designs:
-        source = bundle.request["source_artifact"]
-        design = await _exact_design_link(
-            session,
-            source_artifact_id=source.get("artifact_id"),
-            source_artifact_sha256=source["sha256"],
-            normalized_source_sha256=bundle.request.get("normalized_pdb_sha256", source["sha256"]),
-            parent_job_id=str(current_job.id),
-            parent_workflow_id=bundle.request["parent_workflow_id"],
-            candidate_id=candidate_id,
-            source_artifact=source,
-            producer_provenance=bundle.request.get("producer_provenance"),
-        )
-        if design is None:
-            raise FrustraMPNNPersistenceError("FrustraMPNN candidate lacks its native primary Design")
-        from services.core_protein_scientific_contract import revision_for_job
-        if getattr(current_job, 'model_id', None) == 'boltz2' and revision_for_job(current_job) == 1:
-            from services.boltz_scientific_consumer import verified_boltz_design
-            producer = bundle.request.get('producer_provenance') or {}
-            selected = await verified_boltz_design(design, session)
-            if (any(producer.get(key) != value for key, value in selected['block']['producer'].items())
-                    or producer.get('original_source_sha256') != selected['artifacts']['structure']['sha256']):
-                raise FrustraMPNNPersistenceError('FrustraMPNN native Boltz producer binding differs')
-        primary_designs[candidate_id] = design
-        existing_result = existing_results[bundle.manifest["invocation_id"]]
-        if existing_result is not None and candidate_id in protein_metadata:
-            metadata_row = protein_metadata[candidate_id]
-            if not _strict_canonical_json_equal(existing_result.parent_metadata_json, metadata_row):
-                raise FrustraMPNNPersistenceError(
-                    "canonical protein_design metadata replay conflicts with immutable metadata snapshot"
-                )
-            _assert_protein_design_metadata_replay(design, metadata_row)
-
-    created = 0
-    for candidate_id, row in protein_metadata.items():
-        _enrich_protein_design_from_metadata(primary_designs[candidate_id], row)
-    for root, terminal, bundle in validated_candidates:
-        invocation_id = bundle.manifest["invocation_id"]
-        await ingest_frustrampnn_result_bundle(
-            session,
-            root,
-            parent_job_id=str(current_job.id),
-            terminal_envelope=terminal,
-            commit=False,
-            validated_bundle=bundle,
-            parent_metadata_snapshot=(
-                protein_metadata[str(bundle.manifest["candidate_id"])]
-                if bundle.request["parent_workflow_id"] == "protein_design"
-                else None
-            ),
-        )
-        if existing_results[invocation_id] is None:
-            created += 1
-    if commit:
-        await session.commit()
-    return created
 
 
 def _canonical_protein_design_row_id(
@@ -2883,7 +2469,6 @@ def _canonical_protein_design_row_id(
     """Return a validated workflow-owned Design ID, when the row declares one."""
     if str(row.get("parent_workflow_id") or "").strip() != "protein_design":
         return None
-    from .frustrampnn.identity import deterministic_candidate_id
 
     fields = {
         "candidate_id": str(row.get("candidate_id") or "").strip(),
@@ -2892,11 +2477,11 @@ def _canonical_protein_design_row_id(
         "producer_candidate_key": str(row.get("producer_candidate_key") or "").strip(),
     }
     if any(not value for value in fields.values()):
-        raise FrustraMPNNPersistenceError(
+        raise CanonicalPublicationError(
             "protein_design metadata declares canonical ownership without complete identity fields"
         )
     if fields["parent_job_id"] != parent_job_id:
-        raise FrustraMPNNPersistenceError(
+        raise CanonicalPublicationError(
             "protein_design metadata parent_job_id does not match the persisted job"
         )
     expected = deterministic_candidate_id(
@@ -2906,7 +2491,7 @@ def _canonical_protein_design_row_id(
         producer_candidate_key=fields["producer_candidate_key"],
     )
     if fields["candidate_id"] != expected:
-        raise FrustraMPNNPersistenceError(
+        raise CanonicalPublicationError(
             "protein_design metadata candidate_id is not deterministic"
         )
     return expected
@@ -2920,7 +2505,8 @@ async def _persist_cm_bundle_atomically(
     result_root: Path,
     commit: bool,
 ) -> None:
-    """Keep canonical FrustraMPNN rows and CM records in one transaction."""
+    """Keep canonical CM records in one transaction."""
+    from .conformational_mapping.persistence import ingest_result_bundle as ingest_cm_result_bundle
 
     try:
         await ingest_cm_result_bundle(
@@ -3388,9 +2974,8 @@ async def _publish_primary_results(
     The caller reads the closeout and owns commit, savepoint and rollback.
     """
     model_id = str(job.model_id or "").strip().lower() if job else ""
-    # Native primary owners publish full scientific projections first. Component
-    # results attach to those rows; they must never replace primary ingestion.
-    count = 0 if model_id == "frustrampnn" else await _ingest_job_results(
+    # Native primary owners publish full scientific projections first.
+    count = await _ingest_job_results(
         job_id, output_dir, session, epitope_residues,
     )
     if model_id == "protenix" and job is not None:
@@ -3416,9 +3001,7 @@ async def ingest_job_results(
     """Import native results, or join a caller-owned transaction.
 
     With commit=False the caller owns both commit and rollback, including after
-    partial writes. With commit=True, verified primary publication is durable
-    before an optional FrustraMPNN attachment is attempted; attachment failure
-    still raises and never certifies an invalid component.
+    partial writes.
     """
     session.info.setdefault("protein_design_primary_prevalidated", set()).discard(job_id)
     current_job = None
@@ -3438,26 +3021,6 @@ async def ingest_job_results(
         count = await _publish_primary_results(
             job_id, current_job, output_dir, session, epitope_residues, closeout,
         )
-        output_path = Path(output_dir)
-        output_path = (resolve_runtime_data_path(output_path) if output_path.is_absolute()
-                       else get_data_root() / output_dir)
-        # The primary owner has finished verification and publication. Commit
-        # before the optional component only when it was selected: its native
-        # validation may fail without revoking an already verified generator.
-        optional_outputs = current_job.stage_outputs if current_job is not None else None
-        has_optional_stage = isinstance(optional_outputs, dict) and any(
-            str(stage).strip().lower() in _FRUSTRAMPNN_TERMINAL_STAGES
-            for stage in optional_outputs
-        )
-        if commit and has_optional_stage and model_id != "frustrampnn":
-            await session.commit()
-        # CM owns its exact reference-set join inside its native bundle transaction.
-        if model_id != "conformational_mapping":
-            component_count = await _ingest_explicit_frustrampnn_results(
-                current_job, output_path, session, commit=False,
-            )
-            if model_id == "frustrampnn":
-                count = component_count or 0
         if commit:
             await session.commit()
         else:
@@ -3562,6 +3125,7 @@ async def _ingest_job_results(
     job_result = await session.execute(select(Job).where(Job.id == job_id))
     current_job = job_result.scalar_one_or_none()
     if current_job and str(current_job.model_id or "") == "conformational_mapping":
+        from .conformational_mapping.persistence import ConformationalPersistenceError
         cm_request = (await session.execute(select(ConformationalMappingRequest).where(
             ConformationalMappingRequest.job_id == str(current_job.id),
         ))).scalar_one_or_none()
@@ -3615,20 +3179,12 @@ async def _ingest_job_results(
                 required_index_fields = {
                     "schema_name", "schema_version", "request_id", "source_ensemble_sha256",
                     "records", "analysis", "lineage", "support", "missingness", "resampling",
+                    "structure_maps", "landscapes",
                 }
-                legacy_result_fields = {"structure_maps", "landscapes"}
-                global_result_fields = {"frustrampnn_result_references"}
-                allowed_index_fields = (
-                    required_index_fields | legacy_result_fields | global_result_fields
-                    | {"state_landscape_analyses"}
-                )
-                has_legacy_results = legacy_result_fields.issubset(derived)
-                has_global_results = global_result_fields.issubset(derived)
+                allowed_index_fields = required_index_fields | {"state_landscape_analyses"}
                 if (
                     not required_index_fields.issubset(derived)
                     or set(derived) - allowed_index_fields
-                    or has_legacy_results == has_global_results
-                    or (set(derived) & legacy_result_fields and not has_legacy_results)
                 ):
                     raise ConformationalPersistenceError("canonical derived index fields are incomplete or unknown")
                 if derived["schema_name"] != "cm_derived_index" or derived["schema_version"] != 1:
@@ -3661,160 +3217,8 @@ async def _ingest_job_results(
                     digest = hashlib.sha256(artifact.read_bytes()).hexdigest()
                     if digest != item["sha256"] or artifact.stat().st_size != item["bytes"]:
                         raise ConformationalPersistenceError("canonical derived artifact identity mismatch")
-                if has_global_results:
-                    snapshots_path = result_root / "cm_complex_snapshots_v1.json"
-                    if snapshots_path.is_symlink() or not snapshots_path.is_file():
-                        raise ConformationalPersistenceError(
-                            "canonical CM snapshot authority is absent or unsafe"
-                        )
-                    snapshots = json.loads(snapshots_path.read_text(encoding="utf-8"))
-                    if not isinstance(snapshots, list) or not snapshots:
-                        raise ConformationalPersistenceError(
-                            "canonical CM snapshot authority is malformed"
-                        )
-                    references = derived["frustrampnn_result_references"]
-                    if (
-                        not isinstance(references, dict)
-                        or references.get("schema_name") != "cm_frustrampnn_result_references"
-                        or references.get("schema_version") != 1
-                        or references.get("parent_job_id") != str(current_job.id)
-                        or references.get("parent_workflow_id") != "conformational_mapping"
-                        or references.get("expected_cardinality") != len(ensemble["candidates"])
-                        or not isinstance(references.get("results"), list)
-                        or len(references["results"]) != len(ensemble["candidates"])
-                    ):
-                        raise ConformationalPersistenceError(
-                            "canonical FrustraMPNN result references are incomplete or unbound"
-                        )
-                    global_maps: list[dict[str, Any]] = []
-                    global_landscapes: list[dict[str, Any]] = []
-                    referenced_stage_paths: list[str] = []
-                    for reference in references["results"]:
-                        if not isinstance(reference, dict):
-                            raise ConformationalPersistenceError(
-                                "canonical FrustraMPNN result reference is malformed"
-                            )
-                        relative = Path(str(reference.get("bundle_relative_path") or ""))
-                        relative_text = relative.as_posix()
-                        if (
-                            relative.is_absolute()
-                            or relative_text != str(reference.get("bundle_relative_path") or "")
-                            or any(part in {"", ".", ".."} for part in relative.parts)
-                            or "\\" in str(reference.get("bundle_relative_path") or "")
-                        ):
-                            raise ConformationalPersistenceError(
-                                "canonical FrustraMPNN result reference path is unsafe"
-                            )
-                        unresolved_bundle_root = result_root / relative
-                        current_bundle_path = result_root
-                        try:
-                            for part in relative.parts:
-                                current_bundle_path = current_bundle_path / part
-                                if stat.S_ISLNK(os.lstat(current_bundle_path).st_mode):
-                                    raise ConformationalPersistenceError(
-                                        "canonical FrustraMPNN result bundle path is unsafe: contains a symlink"
-                                    )
-                        except OSError as exc:
-                            raise ConformationalPersistenceError(
-                                "canonical FrustraMPNN result bundle is unavailable"
-                            ) from exc
-                        bundle_root = unresolved_bundle_root.resolve(strict=True)
-                        bundle_root.relative_to(result_root.resolve())
-                        if not bundle_root.is_dir():
-                            raise ConformationalPersistenceError(
-                                "canonical FrustraMPNN result bundle is unsafe"
-                            )
-                        manifest_name = result_manifest_path(bundle_root)
-                        if manifest_name not in {V2_MANIFEST_PATH, V3_MANIFEST_PATH}:
-                            raise ConformationalPersistenceError(
-                                "canonical FrustraMPNN result generation is unsupported"
-                            )
-                        generation = 3 if manifest_name == V3_MANIFEST_PATH else 2
-                        manifest_path = bundle_root / manifest_name
-                        landscape_path = bundle_root / (
-                            f"frustrampnn_landscape_v{generation}.json"
-                        )
-                        structure_map_path = bundle_root / "frustrampnn_structure_map_v1.json"
-                        for artifact_path in (manifest_path, landscape_path, structure_map_path):
-                            if artifact_path.is_symlink() or not artifact_path.is_file():
-                                raise ConformationalPersistenceError(
-                                    "canonical FrustraMPNN result artifact is unsafe"
-                                )
-                        terminal_path = bundle_root / (
-                            f"workflow_component_result_v{generation}.json"
-                        )
-                        if terminal_path.is_symlink() or not terminal_path.is_file():
-                            raise ConformationalPersistenceError(
-                                "canonical FrustraMPNN terminal result is unsafe"
-                            )
-                        if (
-                            hashlib.sha256(manifest_path.read_bytes()).hexdigest()
-                            != reference.get("result_manifest_sha256")
-                            or hashlib.sha256(landscape_path.read_bytes()).hexdigest()
-                            != reference.get("landscape_sha256")
-                            or hashlib.sha256(structure_map_path.read_bytes()).hexdigest()
-                            != reference.get("structure_map_sha256")
-                        ):
-                            raise ConformationalPersistenceError(
-                                "canonical FrustraMPNN result reference hash mismatch"
-                            )
-                        landscape = json.loads(landscape_path.read_text(encoding="utf-8"))
-                        structure_map = json.loads(structure_map_path.read_text(encoding="utf-8"))
-                        candidate_id = str(reference.get("candidate_id") or "")
-                        if (
-                            landscape.get("candidate_id") != candidate_id
-                            or structure_map.get("candidate_id") != candidate_id
-                        ):
-                            raise ConformationalPersistenceError(
-                                "canonical FrustraMPNN result candidate binding mismatch"
-                            )
-                        global_landscapes.append(landscape)
-                        global_maps.append(structure_map)
-                        referenced_stage_paths.extend(
-                            (os.fspath(manifest_path), os.fspath(terminal_path))
-                        )
-                    await _ingest_explicit_frustrampnn_results(
-                        SimpleNamespace(
-                            id=current_job.id,
-                            provenance=current_job.provenance,
-                            stage_outputs={"frustrampnn": referenced_stage_paths},
-                        ),
-                        result_root,
-                        session,
-                        commit=False,
-                    )
-                    referenced_invocation_ids = {
-                        str(reference.get("invocation_id") or "")
-                        for reference in references["results"]
-                    }
-                    if "" in referenced_invocation_ids or len(referenced_invocation_ids) != len(
-                        references["results"]
-                    ):
-                        raise ConformationalPersistenceError(
-                            "canonical FrustraMPNN referenced result identities are incomplete"
-                        )
-                    referenced_count = int(
-                        await session.scalar(
-                            select(func.count())
-                            .select_from(FrustraMPNNResult)
-                            .where(
-                                FrustraMPNNResult.parent_job_id == str(current_job.id),
-                                FrustraMPNNResult.invocation_id.in_(referenced_invocation_ids),
-                            )
-                        )
-                        or 0
-                    )
-                    if referenced_count != len(referenced_invocation_ids):
-                        raise ConformationalPersistenceError(
-                            "canonical FrustraMPNN referenced result persistence is incomplete"
-                        )
-                    bundle["cm_frustrampnn_result_references"] = references
-                    bundle["cm_complex_snapshots"] = snapshots
-                    bundle["frustrampnn_structure_maps"] = global_maps
-                    bundle["frustrampnn_landscapes"] = global_landscapes
-                else:
-                    bundle["cm_structure_maps"] = derived.get("structure_maps", [])
-                    bundle["cm_frustration_landscapes"] = derived.get("landscapes", [])
+                bundle["cm_structure_maps"] = derived.get("structure_maps", [])
+                bundle["cm_frustration_landscapes"] = derived.get("landscapes", [])
                 bundle["cm_analysis_v1"] = derived.get("analysis")
                 bundle["cm_state_landscape_analyses"] = derived.get("state_landscape_analyses")
                 bundle["cm_lineage"] = derived.get("lineage")
@@ -3836,11 +3240,7 @@ async def _ingest_job_results(
                 from starlette.concurrency import run_in_threadpool
                 from .conformational_mapping.analysis import refresh_cm_analysis_on_controller
 
-                landscapes_list = (
-                    bundle.get("frustrampnn_landscapes")
-                    if bundle.get("frustrampnn_landscapes") is not None
-                    else bundle.get("cm_frustration_landscapes")
-                ) or []
+                landscapes_list = bundle.get("cm_frustration_landscapes") or []
                 landscapes_map = {
                     str(item["candidate_id"]): item
                     for item in landscapes_list
@@ -3913,7 +3313,7 @@ async def _ingest_job_results(
                 output_path,
                 parent_job_id=str(current_job.id),
             )
-        except FrustraMPNNPersistenceError:
+        except CanonicalPublicationError:
             await session.rollback()
             raise
         if canonical_preflight is not None:
@@ -4108,7 +3508,7 @@ async def _ingest_job_results(
             
             print(f"[Ingester] Ingested {designs_created} designs for job {job_id}")
             
-        except FrustraMPNNPersistenceError:
+        except CanonicalPublicationError:
             await session.rollback()
             raise
         except Exception as e:
@@ -4435,7 +3835,6 @@ def _verify_maturation_comparison_binding(design: "Design", job: "Job", score_da
     score-supplied path or digest to select the reference or request to verify.
     """
     import hashlib
-    from services.frustrampnn.contracts import canonical_json_loads
 
     if design.job_id != job.id:
         raise ValueError("comparison ingress requires the design's owning Job")
@@ -4643,7 +4042,6 @@ def _persist_ppiflow_rank_evidence(
     """
     import hashlib
     from services.core_protein_scientific_contract import revision_for_job
-    from services.frustrampnn.contracts import canonical_json_loads
     from services.design_metrics import build_ppiflow_rank_envelope
 
     if revision_for_job(job) != 1:
@@ -4815,8 +4213,7 @@ async def ingest_maturation_data(
             import json as json_mod
             score_snapshot = json_path.read_bytes()
             if strict_maturation:
-                from services.frustrampnn.contracts import canonical_json_loads
-                data = canonical_json_loads(score_snapshot)
+                            data = canonical_json_loads(score_snapshot)
             else:
                 data = json_mod.loads(score_snapshot)
         except Exception as e:
@@ -6544,12 +5941,12 @@ def find_pdb_path(
     raw_key = (producer_output_key or "").strip()
     if raw_key:
         if "\\" in raw_key:
-            raise FrustraMPNNPersistenceError(
+            raise CanonicalPublicationError(
                 "protein_design producer output key is unsafe"
             )
         key_path = Path(raw_key)
         if key_path.is_absolute() or any(part in {"", ".", ".."} for part in key_path.parts):
-            raise FrustraMPNNPersistenceError(
+            raise CanonicalPublicationError(
                 "protein_design producer output key is unsafe"
             )
         filename = key_path.name
@@ -6560,7 +5957,7 @@ def find_pdb_path(
         or Path(filename).name != filename
         or Path(filename).suffix.lower() not in ({".pdb", ".cif", ".mmcif"} if raw_key else {".pdb"})
     ):
-        raise FrustraMPNNPersistenceError(
+        raise CanonicalPublicationError(
             "protein_design published structure identity is unsafe"
         )
 
@@ -6575,7 +5972,7 @@ def find_pdb_path(
         try:
             present = candidate.exists() or candidate.is_symlink()
         except OSError as exc:
-            raise FrustraMPNNPersistenceError(
+            raise CanonicalPublicationError(
                 "protein_design published structure is unsafe"
             ) from exc
         if not present:
@@ -6591,18 +5988,18 @@ def find_pdb_path(
                     digest.update(chunk)
             finally:
                 os.close(fd)
-        except (OSError, FrustraMPNNPersistenceError) as exc:
-            raise FrustraMPNNPersistenceError(
+        except (OSError, CanonicalPublicationError) as exc:
+            raise CanonicalPublicationError(
                 "protein_design published structure is an unsafe symlink or non-regular file"
             ) from exc
         matches.append((candidate, digest.hexdigest()))
 
     if not matches:
-        raise FrustraMPNNPersistenceError(
+        raise CanonicalPublicationError(
             f"protein_design published structure is missing: {filename}"
         )
     if len(matches) != 1:
-        raise FrustraMPNNPersistenceError(
+        raise CanonicalPublicationError(
             f"protein_design published structure is ambiguous: {filename}"
         )
 
@@ -6610,11 +6007,11 @@ def find_pdb_path(
     expected_sha256 = (producer_artifact_sha256 or "").strip().lower()
     if expected_sha256:
         if not re.fullmatch(r"[0-9a-f]{64}", expected_sha256):
-            raise FrustraMPNNPersistenceError(
+            raise CanonicalPublicationError(
                 "protein_design producer artifact SHA-256 is invalid"
             )
         if observed_sha256 != expected_sha256:
-            raise FrustraMPNNPersistenceError(
+            raise CanonicalPublicationError(
                 "protein_design published structure SHA-256 contradicts producer identity"
             )
     return os.fspath(selected)
@@ -6715,9 +6112,6 @@ parse_job_params = _parse_job_params
 async def publish_primary_results(*args, **kwargs):
     return await _publish_primary_results(*args, **kwargs)
 
-
-async def ingest_explicit_frustrampnn_results(*args, **kwargs):
-    return await _ingest_explicit_frustrampnn_results(*args, **kwargs)
 apply_ppiflow_filter_fields = _apply_ppiflow_filter_fields
 apply_ppiflow_score_fields = _apply_ppiflow_score_fields
 design_lineage_fields = _design_lineage_fields

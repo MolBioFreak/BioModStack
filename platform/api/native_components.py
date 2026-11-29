@@ -19,10 +19,6 @@ PROCESS_CONTRACTS = {
     'modules/antibody_batch.nf:BatchProtenixValidation': (('Protenix', 'gpu'), ('path pdbs', 'path msa'), ('path "predictions/*.pdb", emit: pdbs', 'path "predictions/*.json", emit: scores', 'path "predictions/*.cif", emit: cifs, optional: true', 'path "predictions/aligned_error/*.json", emit: aligned_error, optional: true', 'path "protenix_batch.log"'), ('scripts/align_protenix.py', 'scripts/extract_target_templates.py', 'scripts/prepare_protenix_exact_templates.py', 'scripts/protenix_constraint_utils.py', 'scripts/prep_protenix_batch.py', 'scripts/prepare_protenix_msa.py', 'scripts/protenix_chemistry.py', 'scripts/run_protenix_inference.py'), ('container { params.protenix_container_path ?: "${params.container_dir}/protenix.sif" }',)),
     'modules/antibody_batch.nf:BatchESMFold2Validation': (('ESMFold2',), ('path pdbs', 'path msa_files'), ('path "predictions/*_esmfold2.pdb", emit: pdbs', 'path "predictions/*_esmfold2.cif", emit: cifs', 'path "predictions/*_esmfold2.metrics.json", emit: metrics', 'path "predictions/esmfold2_validation_summary.json", emit: summary', 'path "esmfold2_batch.log", emit: log', 'path "predictions/*.confidence.npz", optional: true, emit: native_confidence', 'path "raw_predictions/*/effective_settings.json", emit: effective_settings'), ('scripts/run_esmfold2_batch.py', 'scripts/run_esmfold2_inference.py', 'scripts/normalize_esmfold2_validation.py'), ('container "${params.container_dir}/esmfold2.sif"',)),
     'modules/antibody_batch.nf:BatchImmunogenicity': (('Antiberty',), ('path pdbs',), ('path "immunogenicity_scores.csv", emit: scores',), ('scripts/batch_antiberty.py',), ('container "${params.container_dir}/antibody_tools.sif"',)),
-    'modules/antibody_frustrampnn_parent.nf:PrepareAntibodyFrustraMPNNCandidate': (('CPU',), ('tuple val(candidate_meta), path(terminal_structure), val(settings_base64), \\', 'val(settings_sha256), val(settings_value_origin)'), ("tuple path('workflow_component_request_v3.json'), path('canonical_source.pdb'), \\", "path('frustrampnn_structure_map_v1.json'), emit: prepared"), ('scripts/prepare_frustrampnn_candidate.py',), ()),
-    'modules/antibody_frustrampnn_parent.nf:PublishAntibodyFrustraMPNNCandidate': (('CPU',), ('tuple val(result_meta), path(candidate_bundle), path(result_manifest)',), ("tuple val(result_meta), path(result_manifest), path('published_*.json'), emit: published",), ('scripts/publish_frustrampnn_bundle.py',), ()),
-    'modules/antibody_frustrampnn_parent.nf:AggregateAndReportAntibodyFrustraMPNN': (('CPU',), ('path published_markers',), ("path 'antibody_frustrampnn_terminal_manifest.json', emit: terminal_manifest", "path 'frustrampnn_complete.reported', emit: reported"), ('scripts/stage_reporter.py',), ()),
-    'modules/antibody_frustrampnn_parent.nf:ReportAntibodyFrustraMPNNNotRequested': (('CPU',), ('val trigger',), ("tuple val(parent_status), path('antibody_frustrampnn_terminal_manifest.json'), path('frustrampnn_not_requested.reported'), emit: result",), ('scripts/stage_reporter.py',), ()),
     'modules/antibody_output_finalization.nf:FinalizeSequentialValidationOutputs': (('process_low',), ('path artifact_manifest_file',), ('path "validated_designs/*.pdb", emit: pdbs, optional: true', 'path "validated_designs/*.cif", emit: cifs, optional: true', 'path "validated_designs/*.json", emit: scores, optional: true', 'path "validated_designs/*.npz", emit: aligned_error, optional: true', 'path "validated_designs/aligned_error/*.json", emit: aligned_error_json, optional: true', 'path "aggregation_report.json", emit: report'), ('scripts/result_ingester.py', 'scripts/stage_reporter.py', 'scripts/child_job_utils.py'), ()),
     'modules/antibody_output_finalization.nf:FinalizeTerminalAntibodyOutputs': (('process_low',), ('path terminal_pdb_list_file',), ('path "terminal_closeout_report.json", emit: report',), ('scripts/result_ingester.py',), ()),
     'modules/antifold.nf:ANTIFOLD': (('process_gpu',), ('tuple val(meta), path(pdb_imgt)',), ('tuple val(meta), path("*_probs.csv"), emit: probabilities', 'tuple val(meta), path("*_sampled.fasta"), emit: sequences', 'path "antifold.log"'), (), ('container "${params.container_dir}/antibody_tools.sif"',)),
@@ -60,9 +56,6 @@ PROCESS_CONTRACTS = {
     'modules/conformational_mapping_confornets.nf:RunCanonicalConforNets': (('ConforNetsCanonical', 'gpu'), ('path request_json', 'path assets_dir'), ("path 'confornets_results', emit: results_dir", "path 'run_confornets.log', emit: log"), ('scripts/run_confornets_inference.py', 'scripts/prepare_confornets_msa.py'), ()),
     'modules/conformational_mapping_confornets.nf:BindCanonicalConforNetsOutputLedger': (('local_cpu',), ('tuple path(request_json), path(coordinate_plan_json)', 'path native_results'), ("path 'bound_confornets_results', emit: results_dir",), ('scripts/bind_confornets_output_ledger.py',), ()),
     'modules/conformational_mapping_confornets.nf:FinalizeCanonicalConforNets': (('local_cpu',), ('tuple path(request_json), path(coordinate_plan_json), path(snapshot_json)', 'path native_results', 'path ledger_root'), ("path 'canonical_confornets', emit: canonical_dir", "path 'canonical_confornets/cm_native_artifacts_v1.json', emit: native_manifest", "path 'canonical_confornets/cm_ensemble_v1.json', emit: ensemble_manifest"), ('scripts/finalize_confornets_conformational_mapping.py',), ()),
-    'modules/conformational_mapping_frustrampnn.nf:PrepareConformationalMappingFrustraMPNNV2': (('CPU',), ('tuple val(request_id), val(backend_dir), path(request_root), path(canonical_dir)',), ("tuple val(request_id), val(backend_dir), path('frustrampnn_prepared'), \\", "path('cm_frustrampnn_preparation_manifest_v1.json'), emit: prepared"), ('scripts/prepare_conformational_mapping_frustrampnn_v2.py',), ("errorStrategy 'terminate'", 'maxRetries 0')),
-    'modules/conformational_mapping_frustrampnn.nf:CanonicalConformationalAnalysisPlaneV2': (('CPU',), ('tuple val(request_id), val(backend_dir), path(request_root), path(canonical_dir)', 'path(preparation_manifest)', 'path(result_bundles)', 'path(scheduler_terminal_receipt)'), ("tuple val(request_id), path('canonical_result'), emit: canonical",), ('scripts/postprocess_conformational_mapping_frustrampnn_v2.py',), ("errorStrategy 'terminate'", 'maxRetries 0')),
-    'modules/conformational_mapping_frustrampnn.nf:StageConformationalMappingFrustraMPNNResult': (('CPU',), ('tuple val(component_result), path(candidate_bundle), path(result_manifest)',), ('tuple val(component_result), path("${component_result.candidate_id}"), emit: staged',), (), ("errorStrategy 'terminate'", 'maxRetries 0')),
     'modules/conformational_mapping_import.nf:CanonicalConformationalImport': (('local_cpu',), ('tuple val(request_id), path(request_root)',), ("tuple val(request_id), path('canonical_import'), emit: canonical", "path 'canonical_import/cm_native_artifacts_v1.json', emit: native_manifest", "path 'canonical_import/cm_ensemble_v1.json', emit: ensemble_manifest"), ('scripts/finalize_import_conformational_mapping.py',), ()),
     'modules/conformational_mapping_protenix.nf:PrepareProtenixExecution': ((), ('tuple val(request_id), path(request_root)',), ("tuple val(request_id), path('protenix_preflight'), emit: prepared",), ('scripts/prepare_protenix_execution_snapshot.py', 'scripts/prepare_runtime_image_attestation.py', 'scripts/run_protenix_inference.py', 'scripts/lib/portable_inputs.py'), ()),
     'modules/conformational_mapping_protenix.nf:CanonicalProtenixEnsemble': (('Protenix', 'gpu'), ('tuple val(request_id), path(preflight), val(runtime_image), val(preflight_source)',), ("tuple val(request_id), path('canonical_protenix'), emit: canonical", "path 'canonical_protenix/cm_native_artifacts_v1.json', emit: native_manifest", "path 'canonical_protenix/cm_ensemble_v1.json', emit: ensemble_manifest"), ('scripts/attest_protenix_runtime.py', 'scripts/finalize_protenix_conformational_mapping.py', 'scripts/prepare_protenix_conformational_mapping.py', 'scripts/prepare_protenix_msa.py', 'scripts/protenix_chemistry.py', 'scripts/prepare_runtime_image_attestation.py'), ('container { runtime_image }', 'beforeScript {\n        def store = params.runtime_image_store ?: System.getenv(\'BMS_RUNTIME_IMAGE_STORE\') ?: "${params.container_dir}/.image-store"\n        """\n        ${params.api_python} ${params.code_root}/scripts/prepare_runtime_image_attestation.py \\\n          --resolve-reference --store-root "${store}" \\\n          --registry "${preflight_source}/request/cm_runtime_registry_v1.json" \\\n          --reference "${preflight_source}/runtime-image-reference.json" \\\n          --receipt "${preflight_source}/runtime-image-receipt.json" \\\n          --executing-image "${runtime_image}" >/dev/null || exit 1\n\n        """\n    }')),
@@ -75,12 +68,7 @@ PROCESS_CONTRACTS = {
     'modules/fampnn.nf:PrepFAMPNN': (('pyrosetta_tools',), ('tuple path(pdb_files), path(json_files)',), ('path ("fampnn_input/*.pdb"), emit: pdbs', 'path ("fampnn_input/*.fampnn_prep.json"), emit: provenance, optional: true', 'path ("*.csv"), emit: csv'), ('lib/FampnnNativeControls.groovy', 'lib/FampnnAnalysisPolicy.groovy', 'scripts/fampnn_native_runtime.py', 'scripts/fampnn_native_binding.py', 'scripts/prep_fampnn_constraints_generic.py', 'scripts/maturation_native_adapter.py', 'scripts/maturation_correspondence.py', 'scripts/analyse_fampnn.py', 'scripts/analyse_fampnn_seq_probs.py'), ()),
     'modules/fampnn.nf:RunFAMPNN': (('FAMPNN', 'gpu_light'), ('tuple val(batch_id), path(pdbs), path(csv), val(gpu_id)', 'val analysis_chain_id', 'val analysis_contract // Trusted workflow-owned envelope, independent of pSCE.'), ('tuple path("results/*.pdb"), path("results/*.json"), emit: pdbs_jsons', 'path "fampnn_output", emit: raw', 'path ("fampnn_metadata_${batch_id}.jsonl"), topic: metadata_ch_fold_seq', 'path ("fampnn_seq_prob_metrics_${batch_id}.jsonl"), emit: seq_prob_metrics, optional: true', 'path "*.log"'), ('scripts/prep_fampnn_constraints_generic.py', 'scripts/fampnn_native_binding.py', 'scripts/maturation_native_adapter.py', 'scripts/maturation_correspondence.py', 'lib/FampnnNativeControls.groovy', 'lib/FampnnAnalysisPolicy.groovy', 'scripts/fampnn_native_runtime.py', 'scripts/analyse_fampnn.py', 'scripts/analyse_fampnn_seq_probs.py'), ()),
     'modules/fampnn.nf:FilterFAMPNN': (('pyrosetta_tools',), ('tuple path(pdb_files), path(json_files)',), ('path ("filtered_output/*.pdb"), emit: pdbs, optional: true', 'path ("filtered_output/*.json"), emit: jsons, optional: true', 'path ("filter_fampnn_${task.index}.log"), emit: logs'), (), ()),
-    'modules/frustrampnn.nf:CanonicalFrustraMPNNTask': (('frustrampnn_gpu',), ('tuple val(component_request_meta), path(source_structure)',), ("tuple path('candidate_bundle/workflow_component_result_v1.json'), \\", "path('candidate_bundle'), \\", "path('candidate_bundle/frustrampnn_result_manifest_v1.json'), emit: result"), ('scripts/run_frustrampnn_component.py',), ("errorStrategy 'terminate'", 'maxRetries 0')),
     'modules/ligandmpnn_interface_context.nf:RunLigandMPNNInterfaceContext': (('gpu',), ('tuple val(invocation_id), path(request_snapshot), path(source_snapshot)',), ("tuple val(invocation_id), path('context_result'), emit: evidence",), ('scripts/stage_ligandmpnn_interface_context.py', 'scripts/run_ligandmpnn_interface_context.py', 'platform/api/services/ligandmpnn_interface_context.py'), ("errorStrategy 'terminate'", 'maxRetries 0')),
-    'modules/frustrampnn.nf:CanonicalFrustraMPNNV2Task': (('frustrampnn_gpu',), ('tuple path(component_request), path(source_structure), path(structure_map)',), ("tuple path('candidate_bundle/workflow_component_result_v3.json'), \\", "path('candidate_bundle'), \\", "path('candidate_bundle/frustrampnn_result_manifest_v3.json'), emit: result"), ('scripts/run_frustrampnn_component.py',), ("errorStrategy 'terminate'", 'maxRetries 0')),
-    'modules/frustrampnn_parent_fanout.nf:StageFrustraMPNNParentCandidate': (('CPU',), ('tuple val(candidate_meta), path(terminal_structure)',), ("path 'candidate_*', emit: candidate",), ('scripts/stage_frustrampnn_parent_candidate.py',), ("errorStrategy 'terminate'", 'maxRetries 0')),
-    'modules/frustrampnn_parent_fanout.nf:SpawnWaitFrustraMPNNParentChildren': (('CPU',), ('val parent_job_id', 'val parent_workflow_id', 'val settings_json', 'val settings_value_origin', 'path candidate_dirs'), ("path 'frustrampnn_parent_terminal_v1.json', emit: receipt", "path 'frustrampnn_child_bundles', emit: bundles"), ('scripts/run_frustrampnn_parent_fanout.py', 'scripts/stage_frustrampnn_parent_candidate.py'), ("errorStrategy 'terminate'", 'maxRetries 0')),
-    'modules/frustrampnn_parent_fanout.nf:ReportFrustraMPNNParentChildrenComplete': (('CPU',), ('val parent_job_id', 'val parent_workflow_id', 'path terminal_receipt'), ("path 'frustrampnn_children_complete.reported', emit: marker",), ('scripts/stage_reporter.py',), ("errorStrategy 'terminate'", 'maxRetries 0')),
     'modules/merge_uncropped_target.nf:MergeUncroppedTarget': (('pyrosetta_tools',), ('path pdb_files', 'path uncropped_target_pdb'), ('path ("merged_pdbs/*.pdb"), emit: pdbs',), (), ()),
     'modules/ngs/bam_prepare.nf:PrepareBamForAnalysis': (('dorado_cpu',), ("path bam, stageAs: 'source.bam'",), ('tuple path("aligned.bam"), path("aligned.bam.bai"), emit: aligned', 'path "bam_prepare.log", emit: log'), ('modules/ngs/publication.nf', 'scripts/ngs_input_snapshot.sh'), ()),
     'modules/ngs/bam_prepare.nf:ValidateMappedBam': (('dorado_cpu',), ("tuple path(bam, stageAs: 'validated-source.bam'), path(bai, stageAs: 'validated-source.bam.bai')", "path reference, stageAs: 'expected-reference.fasta'"), ('tuple path("aligned.bam"), path("aligned.bam.bai"), emit: aligned', 'path "bam_mapped_check.log", emit: log'), ('modules/ngs/publication.nf', 'scripts/ngs_input_snapshot.sh'), ()),
@@ -137,7 +125,6 @@ PROCESS_CONTRACTS = {
     'workflows/antibody_denovo.nf:ScreenRFantibodyBackbones': (('process_low',), ('path staged_dir', 'val epitope_residues', 'val antibody_chains', 'val target_chain', 'path reference_target_pdb'), ('path "screened_output", emit: dir', 'path "screened_output/*.pdb", emit: pdbs, optional: true', 'path "screened_output/*.trb", emit: trbs, optional: true', 'path "screened_output/*.json", emit: jsons, optional: true', 'path "screened_output/*.csv", emit: csvs, optional: true', 'path "screening_summary.json", emit: summary', 'path "screen_rfantibody_${task.index}.log", emit: log'), ('scripts/screen_rfantibody_backbones.py',), ()),
     'workflows/antibody_denovo.nf:CheckRFantibodyYield': (('process_low',), ('val candidate_count',), ('path "rfantibody_yield_guard.ok", emit: ok',), (), ()),
     'workflows/antibody_denovo.nf:CheckZeroYield': (('process_low',), ('val candidate_count',), ('path "zero_yield_guard.ok", emit: ok',), (), ()),
-    'workflows/antibody_denovo.nf:CheckFrustraYield': (('process_low',), ('val candidate_count',), ('path "frustrampnn_yield_guard.ok", emit: ok',), (), ()),
     'workflows/antibody_denovo.nf:CheckPPIFlowYield': (('process_low',), ('val candidate_count', 'val stage_name'), ('path "ppiflow_yield_guard.ok", emit: ok',), (), ()),
     'workflows/antibody_denovo.nf:SpawnFAMPNNJobs': (('process_low',), ('path pdb_dir', 'val seqs_per_design', 'val pdbs_per_job', 'val parent_job_id', 'val batch_name'), ('path "spawn_fampnn_result.json", emit: result',), ('scripts/spawn_fampnn_children.py',), ()),
     'workflows/antibody_denovo.nf:WaitForChildren': (('process_low',), ('val parent_job_id', 'val stage_name', 'val poll_interval_seconds', 'val batch_name'), ('path "child_outputs.json", emit: child_outputs',), ('scripts/wait_for_children.py',), ()),
@@ -170,11 +157,6 @@ PROCESS_CONTRACTS = {
     'workflows/experimental/molecular_dynamics/orchestrator.nf:MD_COLLECT_ANALYSIS': (('MolecularDynamicsCoordinator',), ('path child_status', 'val aggregate_manifest', 'path spawn_receipt'), ("path 'analysis_collection.done', emit: collection_marker",), ('scripts/bms_md/collect_analysis.py',), ()),
     'workflows/experimental/molecular_dynamics/orchestrator.nf:MD_ASSERT_ANALYSIS_OUTCOME': (('MolecularDynamicsCoordinator',), ('path collection_marker', 'val analysis_manifest'), ("path 'md_analysis_outcome_verified.txt', emit: verified",), (), ()),
     'workflows/experimental/molecular_dynamics/orchestrator.nf:MD_COMPLETION_BARRIER': (('MolecularDynamicsCoordinator',), ('path replica_outcome', 'path analysis_outcome', 'val aggregate_manifest', 'val analysis_manifest'), ("path 'md_completion_barrier.json', emit: completion",), (), ()),
-    'workflows/frustrampnn_analysis.nf:PreparePersistedFrustraMPNNCandidate': (('CPU',), ('tuple val(record_base64), path(request_snapshot), path(source_snapshot), path(structure_map_snapshot)',), ("tuple path('workflow_component_request_v3.json'), path('canonical_source.pdb'), \\", "path('frustrampnn_structure_map_v1.json'), emit: prepared"), ('scripts/prepare_persisted_frustrampnn_candidate.py',), ("errorStrategy 'terminate'", 'maxRetries 0')),
-    'workflows/frustrampnn_analysis.nf:PublishPersistedFrustraMPNNChildBundle': (('CPU',), ('tuple val(result_meta), path(candidate_bundle), path(result_manifest)',), ("path 'published_*.json', emit: marker",), ('scripts/publish_frustrampnn_bundle.py',), ("errorStrategy 'terminate'", 'maxRetries 0')),
-    'workflows/frustrampnn_analysis.nf:RunPersistedFrustraMPNNGroupedBatch': (('frustrampnn_gpu',), ('val batch_manifest_path',), ("path 'grouped_results', emit: results",), ('scripts/run_frustrampnn_grouped_batch.py',), ("errorStrategy 'terminate'", 'maxRetries 0')),
-    'workflows/frustrampnn_analysis.nf:PublishPersistedFrustraMPNNGroupedBundles': (('CPU',), ('path grouped_results',), ("path 'published_*.json', emit: marker",), ('scripts/publish_frustrampnn_grouped_results.py',), ("errorStrategy 'terminate'", 'maxRetries 0')),
-    'workflows/frustrampnn_analysis.nf:ReportPersistedFrustraMPNNComplete': (('CPU',), ('path published_markers',), ("path 'frustrampnn_complete.reported'",), ('scripts/stage_reporter.py', 'scripts/validate_frustrampnn_publication_markers.py'), ("errorStrategy 'terminate'", 'maxRetries 0')),
     'workflows/ngs/ont_pooled_reference_assignment.nf:ONTPooledReferenceAssignment': (('pooled_assignment_cpu',), ('path fastq', 'path snapshot_root', 'val manifest_name'), ('path "assignment_summary.json"', 'path "per_read_assignment.tsv"', 'path "fastq_preflight.json"', 'path "occurrence_map.json"', 'path "combined_intended_reference.fasta"', 'path "combined_intended_reference.fasta.fai"', 'path "pooled_assignment.bam"', 'path "pooled_assignment.bam.bai"', 'path "pooled_reference_assignment.minimap2.log"', 'path "target_*.read_ids.txt"', 'path "target_*.fastq"', 'path "ambiguous.read_ids.txt"', 'path "ambiguous.fastq"', 'path "unclassified.read_ids.txt"', 'path "unclassified.fastq"', 'path "intended_pool.igv_session.json"'), ('modules/ngs/publication.nf',), ()),
     'workflows/ppiflow_generator_design.nf:OpenInteractiveGate': (('process_low',), ('val job_id', 'val stage_name', 'val gate_trigger', 'val candidate_dir', 'val raw_dir', 'val filtered_dir', 'val framework_type', 'val antibody_chains', 'val structure_validator'), ('path "gate_${stage_name}.json", emit: report',), ('scripts/open_stage_gate.py',), ()),
     'workflows/ppiflow_generator_design.nf:CollectPPIFlowGeneratorRaw': (('process_low',), ('path raw_pdbs', 'path score_jsons', 'path anchor_jsons', 'path interface_jsons', 'path rotamer_jsons', 'path enriched_pdbs', 'path ppiflow_positions_files', 'path cdr_positions_files', 'path cdr_positions_by_loop_jsons'), ('path "raw_output/*.pdb", emit: pdbs, optional: true', 'path "raw_output/*.json", emit: jsons, optional: true'), (), ()),
@@ -182,10 +164,6 @@ PROCESS_CONTRACTS = {
     'workflows/protein_design.nf:BindProteinDesignTerminalMetadata': (('pyrosetta_tools',), ('tuple val(candidate_meta), path(terminal_structure)',), ('path "bound_${candidate_meta.candidate_id}.jsonl", topic: metadata_ch_fold_seq', 'path "terminal_${candidate_meta.candidate_id}.json", emit: manifest', 'path "analysis_${candidate_meta.candidate_id}.log", emit: log'), ('scripts/project_protein_design_metadata.py',), ()),
     'workflows/protein_design.nf:ProjectProteinDesignMetadata': (('CPU',), ('path combined_metadata', 'path terminal_manifests'), ("path 'all_designs.csv', emit: csv",), ('scripts/project_protein_design_metadata.py',), ()),
     'workflows/protein_design.nf:StageProteinDesignPublishStructure': (('CPU',), ('tuple val(candidate_meta), path(terminal_structure)',), ('path "candidate_${candidate_meta.candidate_id}.*", emit: structure',), (), ()),
-    'workflows/protein_design.nf:PrepareProteinDesignFrustraMPNNCandidate': ((), ('tuple val(candidate_meta), path(terminal_structure), val(settings_base64), \\', 'val(settings_sha256), val(settings_value_origin)'), ("tuple path('workflow_component_request_v3.json'), path('canonical_source.pdb'), \\", "path('frustrampnn_structure_map_v1.json'), emit: prepared"), ('scripts/prepare_frustrampnn_candidate.py',), ()),
-    'workflows/protein_design.nf:ReportProteinDesignFrustraMPNNNotRequested': (('CPU',), ('val trigger',), ("path 'protein_design_frustrampnn_terminal_manifest.json'", "path 'frustrampnn_not_requested.reported'"), ('scripts/stage_reporter.py',), ()),
-    'workflows/protein_design.nf:PublishProteinDesignFrustraMPNNCandidate': (('CPU',), ('tuple val(result_meta), path(candidate_bundle), path(result_manifest)',), ("path 'published_*.json', emit: marker",), ('scripts/publish_frustrampnn_bundle.py',), ()),
-    'workflows/protein_design.nf:ReportProteinDesignFrustraMPNNComplete': (('CPU',), ('path published_markers',), ("path 'frustrampnn_complete.reported'",), ('scripts/stage_reporter.py',), ()),
     'workflows/region_redesign.nf:PrepareProteinLocalValidatorInput': (('process_low',), ('tuple val(producer_meta), path(source_pdb)',), ("tuple val(producer_meta), path(source_pdb), path('*.validator_contract.json'), path('*.protenix.json'), emit: prepared",), ('scripts/prepare_protein_local_validator_input.py',), ("errorStrategy 'ignore'",)),
     'workflows/region_redesign.nf:FinalizeProteinLocalValidatorSuite': (('process_low',), ('val requested_validators', 'val expected_candidate_count', 'val validator_summaries'), ("path 'validator_suite_receipt.json', emit: receipt",), (), ()),
     'workflows/region_redesign.nf:EnforceProteinLocalValidatorSuite': (('process_low',), ('path suite_receipt',), ("path 'validator_suite_complete', emit: complete",), (), ()),
@@ -319,7 +297,6 @@ def job_gpu_capacity_requirements(model_id, params):
 # compute tasks unless named here; labels alone never grant an exemption.
 NATIVE_COORDINATORS = frozenset({
     'modules/boltzgen.nf:WaitForBoltzGenChildren',
-    'modules/frustrampnn_parent_fanout.nf:SpawnWaitFrustraMPNNParentChildren',
     'modules/frustratometer_parent.nf:SubmitAndWaitFrustratometerChildren',
     'workflows/antibody_denovo.nf:WaitForChildren',
     'workflows/antibody_denovo.nf:WaitForFAMPNNChildren',
@@ -338,7 +315,7 @@ def native_resource_policy(params, label='CPU'):
     compiler adds workstation_ryzen7960x; explicit params override its defaults.
     """
     from component_runtime import canonical_bytes
-    gpu = label in {'gpu', 'gpu_light', 'process_gpu', 'frustrampnn_gpu',
+    gpu = label in {'gpu', 'gpu_light', 'process_gpu',
                     'MolecularDynamicsGromacs'}
     cpu_key, mem_key = ('cpus_per_gpu', 'memory_gpu') if gpu else ('cpus', 'memory_cpu')
     fixed = {
@@ -372,7 +349,7 @@ def native_resource_policy(params, label='CPU'):
         'scratch': {'native_directive': None, 'mode': 'nextflow_work_directory',
                     'capacity_authority': 'platform/api/services/remote_execution/bundle.py',
                     'byte_estimate_binding_required': True},
-        'max_forks': 1 if label in {'frustrampnn_gpu', 'wf_clone'} else
+        'max_forks': 1 if label == 'wf_clone' else
                      4 if label == 'gpu_light' else 25 if label in {'gpu', 'process_gpu'} else None,
         'aggregate_admission_authority': 'platform/api/services/gpu_orchestrator.py',
         'profile_binding_required': True,
@@ -498,7 +475,7 @@ class _NativeAnnotations:
             self.unresolved(name, 'native_output_contract', authority,
                 'Selected native process has no declared output; native completion receipt binding required')
         label = next((x for x in labels if x.startswith('MolecularDynamics')), None) or next(
-            (x for x in labels if x in {'gpu', 'gpu_light', 'process_gpu', 'frustrampnn_gpu',
+            (x for x in labels if x in {'gpu', 'gpu_light', 'process_gpu',
              'local_cpu', 'wf_clone', 'pooled_assignment_cpu'}), 'CPU')
         if native_name == 'RunProtonPottsMPNNDesign':
             from services.protonpottsmpnn_design import execution_device
@@ -547,7 +524,6 @@ class _NativeAnnotations:
             # a dynamic compute template is not their resource declaration.
             waiter = {
                 'boltzgen': ('modules/boltzgen.nf', 'WaitForBoltzGenChildren'),
-                'frustrampnn': ('modules/frustrampnn_parent_fanout.nf', 'SpawnWaitFrustraMPNNParentChildren'),
                 'rfantibody': ('workflows/antibody_denovo.nf', 'WaitForChildren'),
                 'fampnn': ('workflows/antibody_denovo.nf', 'WaitForFAMPNNChildren'),
                 'backbone_refine': ('workflows/antibody_denovo.nf', 'WaitForMaturationChildren'),
@@ -591,27 +567,6 @@ class _NativeAnnotations:
             tuple(role.role_id for role in self.roles if role.component_key in after and role.direction == 'output'),
             (key,), 'planned_from_generated_candidates' if enabled else 'disabled'))
 
-    def frustra(self, after, *, owner=None):
-        deps = (self.asset('image', 'frustrampnn.sif', 'modules/frustrampnn_remote.nf', 'frustrampnn_container_path'),
-                self.asset('support_tool', 'scripts/stage_frustrampnn_parent_candidate.py',
-                           'modules/frustrampnn_remote.nf; scripts/remote_frustrampnn_batch.py'))
-        # The canonical process consumes the native batch manifest; its allowed
-        # expansion binds ordering and joins, not future candidate identities.
-        name = 'RunPersistedFrustraMPNNGroupedBatch'
-        node = self.stage(name, after, extra=deps, expansion={
-            'authority': 'platform/api/component_runtime.py:plan_frustrampnn',
-            'child_model': 'frustrampnn', 'child_mode': 'analyze', 'child_stage': 'frustrampnn',
-            'candidate_identity': 'workflow_component_request_v3.source_artifact; candidate_id',
-            'grouping': 'FrustraMPNNSettings.batching_enabled/structures_per_job; preserve candidate order',
-            'join': 'all required candidate bundles; no optional/degraded completion',
-            'settings': self.p.get('frustrampnn_settings'),
-            'native_owner': owner or self.entrypoint,
-        })
-        self.callback(node, 'modules/frustrampnn_parent_fanout.nf')
-        return (node,)
-
-
-
     def frustratometer(self, after, *, owner=None):
         deps = (self.asset('image', 'pytorch_frustratometer.sif', 'modules/frustratometer.nf', 'pytorch_frustratometer_container_path'),
                 self.asset('support_tool', 'scripts/run_frustratometer_parent_fanout.py', 'modules/frustratometer_parent.nf'))
@@ -633,15 +588,6 @@ def append_native_frustratometer_coordinator(params, entrypoint, components, dyn
         dependencies, roles, services, unresolved)
     return annotations.stage('SubmitAndWaitFrustratometerChildren',
         tuple(row.component_key for row in components), source='modules/frustratometer_parent.nf')
-
-def append_native_frustra_coordinator(params, entrypoint, components, dynamic,
-                                      dependencies, roles, services, unresolved):
-    """Registry-selected prediction/design Frustra fanout uses the native waiter."""
-    annotations = _NativeAnnotations(params, entrypoint, components, dynamic,
-        dependencies, roles, services, unresolved)
-    return annotations.stage('SpawnWaitFrustraMPNNParentChildren',
-        tuple(row.component_key for row in components), source='modules/frustrampnn_parent_fanout.nf')
-
 
 def append_native_workflow_metadata(model_id, mode, params, entrypoint, components,
                                     dynamic, dependencies, roles, services, unresolved):
@@ -749,7 +695,7 @@ def append_native_workflow_metadata(model_id, mode, params, entrypoint, componen
             # Frustra/public admission/result contracts belong to the parent.
             from model_registry import selected_execution_metadata
             nested = selected_execution_metadata(model_id, mode,
-                {**p, 'run_frustrampnn': False, 'run_frustratometer': False}, 'workflows/structure_prediction.nf')
+                {**p, 'run_frustratometer': False}, 'workflows/structure_prediction.nf')
             components.extend(nested.static_components)
             dynamic.extend(nested.dynamic_templates)
             dependencies.update((item.logical_id, item) for item in nested.dependencies)
@@ -951,8 +897,6 @@ def append_native_workflow_metadata(model_id, mode, params, entrypoint, componen
             format='bms.boltz-cp-msa-inputs.v1', identity_authority=service.authority))
         if yes('run_frustratometer'):
             a.frustratometer(after)
-        elif p.get('run_frustrampnn') is not False:
-            a.frustra(after)
         return True
 
     if workflow == 'conformational_mapping':
@@ -980,9 +924,7 @@ def append_native_workflow_metadata(model_id, mode, params, entrypoint, componen
                 after = a.chain(['CanonicalConformationalImport'])
             else:
                 unresolved(workflow, 'dependency_closure', entrypoint, 'Invalid native CM backend')
-        after = a.chain(['PrepareConformationalMappingFrustraMPNNV2'], after)
-        frustra = a.frustra(after, owner='cm_request.targets/ordered_seeds; workflow_component_request_v3')
-        a.stage('CanonicalConformationalAnalysisPlaneV2', (*after, *frustra))
+        a.frustratometer(after, owner='cm_request.targets/ordered_seeds')
         return True
 
     if workflow == 'region_redesign':
@@ -1187,18 +1129,11 @@ def append_native_workflow_metadata(model_id, mode, params, entrypoint, componen
             after = a.chain(['ANTIBERTY_SCORE'], after)
             if p.get('filter_immunogenic') is not False:after = a.chain(['ANTIBERTY_FILTER_STRUCTURES'], after)
         if yes('run_frustratometer'): a.frustratometer(after)
-        elif yes('run_frustrampnn'): a.frustra(after)
         if yes('interactive_gating') or yes('interactive_swa'):
             a.stage('OpenInteractiveGate', after, source=entrypoint, condition='interactiveGateEnabled; native stage predicates')
             a.callback('OpenInteractiveGate', 'scripts/open_stage_gate.py')
         # Reporting/annotation calls in this native workflow are not replaced.
         a.callback(workflow, entrypoint + ':stage_reporter/ANARCII annotation authority')
-        return True
-
-    if workflow == 'frustrampnn_analysis':
-        after = a.chain(['PreparePersistedFrustraMPNNCandidate'])
-        a.frustra(after)
-        a.chain(['PublishPersistedFrustraMPNNGroupedBundles', 'ReportPersistedFrustraMPNNComplete'], ('RunPersistedFrustraMPNNGroupedBatch',))
         return True
 
     if workflow.startswith('ont_') or workflow == 'wf_clone_validation':

@@ -1496,44 +1496,6 @@ async def _create_job(
                 status_code=422,
                 detail=f"PLR input_pdb provisioned file is missing: {input_pdb}",
             )
-    if normalized_model_id == "frustrampnn":
-        from services.frustrampnn.jobs import load_prepared_child, child_receipt
-        try:
-            child = load_prepared_child(job_data)
-            if isinstance(_preallocated_job_id, str) and child.id != _preallocated_job_id:
-                raise ValueError("FrustraMPNN snapshot differs from its reserved Project Job identity")
-            await child_receipt(session, child=child)
-        except (ValueError, OSError) as exc:
-            raise HTTPException(422, str(exc)) from exc
-        existing = await session.get(Job, child.id)
-        if existing is not None:
-            return JobResponse.model_validate(existing)
-        child.params = dict(job_data.params)
-        child.execution_source_revision = inherited_source_revision
-        child.execution_source_tree = inherited_source_tree
-        provenance = dict(child.provenance or {})
-        if _bound_launch_context_id:
-            provenance['launch_context_id'] = _bound_launch_context_id
-        if execution_preview is not None:
-            provenance['execution_plan_approval'] = {
-                'approval_digest': execution_preview['approval_digest'],
-                'plan_sha256': execution_preview['plan']['plan_sha256'],
-                'plan': execution_preview['plan'],
-                'source_identity': execution_preview['plan']['source_identity'],
-                'input_identities': execution_preview['input_identities'],
-                'input_request': {'model_id': job_data.model_id, 'mode': job_data.mode,
-                                  'params': execution_preview['request']['params'],
-                                  'output_dir': child.output_dir},
-                'deferred_preparation': execution_preview['deferred_preparation'],
-                'declared_expansions': execution_preview.get('declared_expansions', []),
-            }
-        child.provenance = provenance
-        session.add(child)
-        await session.flush()
-        if _commit is not False:
-            await session.commit()
-        await session.refresh(child)
-        return JobResponse.model_validate(child)
     if normalized_model_id == "molecular_dynamics" and normalized_mode == "analyze" and _md_analysis_gpu_requested(job_data):
         raise _md_analysis_error(
             "MD_ANALYSIS_GPU_FORBIDDEN",

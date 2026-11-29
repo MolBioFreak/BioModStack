@@ -228,26 +228,6 @@ def _structure_prediction_schemas() -> dict[str, dict[str, Any]]:
         order=90,
     )
     esm.update({
-        "run_frustrampnn": _field(
-            title="Run FrustraMPNN",
-            kind="boolean",
-            description="Project-owned ESMFold2 compatibility keeps analysis disabled at launch.",
-            default=False,
-            const=False,
-            control="read_only",
-            group="Analysis",
-            order=100,
-        ),
-        "frustrampnn_requiredness": _field(
-            title="FrustraMPNN policy",
-            kind="string",
-            description="Requiredness used when a governed child analysis is later attached.",
-            default="required",
-            const="required",
-            control="read_only",
-            group="Analysis",
-            order=110,
-        ),
         "model_variant": _field(
             title="ESMFold2 model variant",
             kind="string",
@@ -272,7 +252,7 @@ def _structure_prediction_schemas() -> dict[str, dict[str, Any]]:
     # Preserve the historical required-field order and defaults byte-for-byte in meaning.
     esm_required = [
         "sequence", "sequence_name", "pred_method", "num_parallel_jobs",
-        "run_frustrampnn", "frustrampnn_requiredness", "model_variant", "local_files_only",
+        "model_variant", "local_files_only",
     ]
 
     boltz, boltz_required = _sequence_fields(method="boltz2", name="Boltz-2")
@@ -389,12 +369,6 @@ def _specialized_schemas() -> dict[str, dict[str, Any]]:
     }
     schemas["protein.simulation.gromacs_md"] = _schema("protein.simulation.gromacs_md", "Governed GROMACS molecular-dynamics settings", md_fields, list(md_fields), authority="dedicated_md_api_feature_gated", source_contracts=["bms.md.job.v2"])
 
-    frustr_fields = {
-        "source_structure_receipt_id": _source_receipt_field(),
-        "requested_settings": _field(title="FrustraMPNN settings", kind="object", description="Canonical typed FrustraMPNN requested-settings contract.", has_default=False, ref="https://biomodstack.org/schemas/frustrampnn/settings_v2.schema.json", control="typed_frustrampnn_settings", group="Analysis", order=20),
-    }
-    schemas["protein.analysis.frustrampnn"] = _schema("protein.analysis.frustrampnn", "Governed FrustraMPNN analysis settings", frustr_fields, list(frustr_fields), authority="scheduler_owned_child_component", source_contracts=["frustrampnn_settings_v2"])
-
     comparison_member = {
         "type": "object",
         "additionalProperties": False,
@@ -417,7 +391,7 @@ def _specialized_schemas() -> dict[str, dict[str, Any]]:
         "sequence_designers": _field(title="Sequence designers", kind="array", description="Closed recipe sequence-design stages.", default=["fampnn", "foundry_ligandmpnn"], items={"enum": ["fampnn", "proteinmpnn", "foundry_ligandmpnn"]}, min_items=1, max_items=3, unique_items=True, control="multi_select", group="Recipe stages", order=50),
         "structure_validators": _field(title="Structure validators", kind="array", description="Accepted Protein structure validators.", default=["boltz2", "esmfold2", "protenix_v2"], items={"enum": ["boltz2", "esmfold2", "protenix_v2"]}, min_items=1, max_items=3, unique_items=True, control="multi_select", group="Recipe stages", order=60),
         "run_gromacs_md": _field(title="Run GROMACS MD", kind="boolean", description="Request a GROMACS molecular-dynamics stage after structure validation.", default=False, control="checkbox", group="Recipe stages", order=70),
-        "run_frustrampnn": _field(title="Run FrustraMPNN", kind="boolean", description="Request FrustraMPNN analysis and mutation guidance.", default=True, control="checkbox", group="Recipe stages", order=80),
+        "run_frustratometer": _field(title="Run PyTorch Frustratometer", kind="boolean", description="Request PyTorch Frustratometer analysis.", default=True, control="checkbox", group="Recipe stages", order=80),
     }
     schemas["protein.recipe.dna_polymerase_engineering"] = _schema("protein.recipe.dna_polymerase_engineering", "DNA Polymerase Engineering recipe", recipe_fields, list(recipe_fields), authority="typed_recipe_without_atomic_orchestration")
 
@@ -425,8 +399,6 @@ def _specialized_schemas() -> dict[str, dict[str, Any]]:
         "protein.variant_exploration": ("Mutation and variant exploration", "No single typed variant exploration compiler and dispatch authority is installed."),
         "protein.design.antibody": ("Antibody design", "The installed antibody workflow remains experimental and is not an accepted Project validator pipeline."),
         "protein.design.nanobody": ("Nanobody design", "The installed nanobody workflow remains experimental and has no accepted Project launch contract."),
-        "protein.analysis.frustrampnn_comparison": ("FrustraMPNN comparison", "Comparison is result-owned and has no independent Project workflow dispatcher."),
-        "protein.analysis.frustrampnn_guidance": ("FrustraMPNN guidance", "Guidance is derived from immutable analysis results and has no independent Project workflow dispatcher."),
     }
     for capability_id, (title, reason) in unavailable.items():
         schemas[capability_id] = _closed_unavailable_schema(capability_id, title, reason)
@@ -520,9 +492,6 @@ _CAPABILITIES = [
     _capability("protein.conformational_mapping.protenix_v2", label="Protenix V2 conformational mapping", family="conformational_mapping", category="ensemble_generation", role="conformational_hypothesis_mapping", allowed_modes=["exploration", "analysis"], plannable=False, exposure_state="accepted", availability_state="operational", availability_reason=None, workflow_family="conformational_mapping", workflow_adapter_id="bms.cm.protenix_v2.adapter.v1", launch_mode="managed_materialization", destination="/api/conformational-mapping/requests", project_setup_destination="/submit?template=conformational_mapping&backend=protenix_v2", project_native_owner_id="conformational_mapping", publication_template_id="conformational_mapping", model_modes=[{"model_id": "conformational_mapping", "mode": "map"}], result_adapter_ids=["bms.cm.protenix_v2.adapter.v1"], result_contracts=["conformational_mapping_protenix_v1", "conformational_mapping_analysis_v1"], viewer_id="conformational_mapping_viewer", accepted_source_roles=["complete_complex_snapshot_receipt"], receipt_contracts=["bms.global.external-entity-receipt.v1"]),
     _capability("protein.conformational_mapping.confornets", label="ConforNets conformational mapping", family="conformational_mapping", category="ensemble_generation", role="conformational_hypothesis_mapping", allowed_modes=["exploration", "analysis"], plannable=False, exposure_state="accepted", availability_state="operational", availability_reason=None, workflow_family="conformational_mapping", workflow_adapter_id="bms.cm.confornets.adapter.v1", launch_mode="managed_materialization", destination="/api/conformational-mapping/requests", project_setup_destination="/submit?template=conformational_mapping&backend=confornets", project_native_owner_id="conformational_mapping", publication_template_id="conformational_mapping", model_modes=[{"model_id": "conformational_mapping", "mode": "map"}], result_adapter_ids=["bms.cm.confornets.adapter.v1"], result_contracts=["conformational_mapping_confornets_v1", "conformational_mapping_analysis_v1"], viewer_id="conformational_mapping_viewer", accepted_source_roles=["protein_sequence_receipt", "confornets_checkpoint_receipt"], receipt_contracts=["bms.global.external-entity-receipt.v1"]),
     _capability("protein.simulation.gromacs_md", label="GROMACS molecular dynamics", family="molecular_dynamics", category="simulation", role="molecular_dynamics", allowed_modes=["simulation"], plannable=False, exposure_state="experimental", availability_state="feature_gated", availability_reason="The dedicated GROMACS route can consume a prepared launch context, but the runtime is default-off and Project Plans do not mount the first-class typed bms.md.job.v2 preparation control; the nested object contract therefore remains closed.", workflow_family="typed_core_job", workflow_adapter_id="bms.core-job.molecular_dynamics.adapter.v1", launch_mode="typed_launcher_handoff", destination="/api/molecular-dynamics/launch", publication_template_id="molecular_dynamics", model_modes=[{"model_id": "molecular_dynamics", "mode": "simulate"}], result_adapter_ids=["bms.md.result-reference.adapter.v1"], result_contracts=["md_run_v1", "md_analysis_v1"], viewer_id=None, accepted_source_roles=["source_structure_receipt"], receipt_contracts=["bms.global.external-entity-receipt.v1"]),
-    _capability("protein.analysis.frustrampnn", label="FrustraMPNN analysis", family="frustrampnn", category="analysis", role="structure_analysis", allowed_modes=["analysis", "exploration", "design", "redesign", "prediction", "validation"], plannable=False, exposure_state="integrated_component", availability_state="operational_as_child", availability_reason="FrustraMPNN is a scheduler-owned child component, not an independent structure generator or generic direct launch.", workflow_family=None, workflow_adapter_id=None, launch_mode="scheduler_owned_child", destination="/api/frustrampnn", model_modes=[{"model_id": "frustrampnn", "mode": "analyze"}], result_adapter_ids=["bms.frustrampnn.result-reference.adapter.v1"], result_contracts=["frustration_analysis_v1"], viewer_id="frustration_landscape", accepted_source_roles=["source_structure_receipt"], receipt_contracts=["bms.global.external-entity-receipt.v1"]),
-    _capability("protein.analysis.frustrampnn_comparison", label="FrustraMPNN comparison", family="frustrampnn", category="comparison", role="frustration_landscape_comparison", allowed_modes=["comparison", "analysis"], plannable=False, exposure_state="result_action", availability_state="operational_from_results", availability_reason="Comparison is created from compatible immutable FrustraMPNN results, not launched as a Project workflow.", workflow_family=None, workflow_adapter_id=None, launch_mode="result_action", destination="/api/frustrampnn/comparisons", model_modes=[], result_adapter_ids=["bms.frustrampnn.comparison-reference.adapter.v1"], result_contracts=["frustrampnn_comparison_v1"], viewer_id="frustration_landscape", accepted_source_roles=["frustrampnn_result_receipt"], receipt_contracts=["bms.global.external-entity-receipt.v1"]),
-    _capability("protein.analysis.frustrampnn_guidance", label="FrustraMPNN guidance", family="frustrampnn", category="guidance", role="mutagenesis_guidance", allowed_modes=["analysis", "exploration", "redesign"], plannable=False, exposure_state="result_action", availability_state="operational_from_results", availability_reason="Guidance is derived from an immutable FrustraMPNN result, not launched as a Project workflow.", workflow_family=None, workflow_adapter_id=None, launch_mode="result_action", destination="/api/frustrampnn/guidance", model_modes=[], result_adapter_ids=["bms.frustrampnn.guidance-reference.adapter.v1"], result_contracts=["frustrampnn_guidance_v1"], viewer_id="residue_mapping", accepted_source_roles=["frustrampnn_result_receipt"], receipt_contracts=["bms.global.external-entity-receipt.v1"]),
     _capability("protein.comparison.compatible_results", label="Compatible Protein result comparison", family="protein_comparison", category="comparison", role="compatible_result_comparison", allowed_modes=["comparison", "analysis"], plannable=False, exposure_state="result_action", availability_state="compatibility_gated", availability_reason="Comparison is available only through result-owned compatibility contracts; no independent workflow is fabricated.", workflow_family=None, workflow_adapter_id=None, launch_mode="result_action", destination=None, model_modes=[], result_adapter_ids=["bms.core.protein-result-reference.adapter.v1"], result_contracts=[], viewer_id=None, accepted_source_roles=["protein_result_receipt"], receipt_contracts=["bms.global.external-entity-receipt.v1"]),
     _capability("protein.recipe.dna_polymerase_engineering", label="DNA Polymerase Engineering", family="protein_recipe", category="typed_recipe", role="dna_polymerase_engineering", allowed_modes=["design", "redesign", "exploration"], plannable=False, exposure_state="catalogued", availability_state="unavailable", availability_reason="The typed recipe is defined, but no atomic Project orchestration authority spans its required stages.", workflow_family=None, workflow_adapter_id=None, launch_mode="unavailable", destination=None, model_modes=[], result_adapter_ids=["bms.core.protein-result-reference.adapter.v1"], result_contracts=[], viewer_id=None, accepted_source_roles=["source_structure_receipt"], receipt_contracts=["bms.global.external-entity-receipt.v1"]),
 ]

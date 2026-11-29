@@ -28,7 +28,6 @@ KNOWN_INTEGRATION_WORKFLOW_IDS = frozenset({
 })
 
 INTEGRATION_STAGE_PARAMETER_ALLOWLIST = {
-    "frustrampnn": frozenset({"run_frustrampnn"}),
     "pytorch_frustratometer": frozenset({"run_frustratometer"}),
 }
 
@@ -121,7 +120,7 @@ class RuntimeDependencyRef(BaseModel):
 # native workflows. These are logical bindings; the existing image/runtime
 # owners bind immutable bytes. A model's composed workflow may select more.
 INDEPENDENT_RUNTIME_MODELS = frozenset({
-    "protenix", "esmfold2", "fampnn", "frustrampnn",
+    "protenix", "esmfold2", "fampnn",
     "boltz2", "proteinmpnn", "protein_modification_experimental",
     "caliby_binder", "caliby_experimental", "ligandmpnn", "bindcraft2", "protonpottsmpnn",
     # Fold-CP uses its own image with the native BoltzCP shared Boltz tree.
@@ -233,7 +232,7 @@ def workflow_pack_weight_groups(workflow_id: str) -> dict[str, tuple[str, ...]]:
     ESMFold fast/full share the managed tree (including its HF assets). Binder
     validation uses Protenix without generic template search; its target-anchored
     mode constructs a task-local CIF, not a bulk mmCIF corpus.
-    FrustraMPNN checkpoints are image-owned and add no shared weight members.
+    PyTorch Frustratometer checkpoints are image-owned and add no shared weight members.
     """
     if workflow_id == 'de_novo_design':
         from scripts.lib.complexa_contract import PROFILES
@@ -309,7 +308,7 @@ def workflow_pack_weight_owners(workflow_id: str) -> dict[str, str]:
 
 # De novo design preparation leaves: (component id, label, prepared by default). The ids select what is sent to a
 # worker; they do not change inference settings. The default is the usual loop (RFD4 generation, the common
-# sequence models, FrustraMPNN, Protenix); the rest are added when a run needs them.
+# sequence models, PyTorch Frustratometer, Protenix); the rest are added when a run needs them.
 DENOVO_PACK_COMPONENTS = (
     ('rfd4_proteina', 'RFD4 (Proteina)', True),
     ('disco', 'DISCO', False),
@@ -320,7 +319,7 @@ DENOVO_PACK_COMPONENTS = (
     ('ligandmpnn', 'LigandMPNN', False),
     ('protonpottsmpnn', 'ProtonPottsMPNN', False),
     ('caliby_experimental', 'Caliby', False),
-    ('frustrampnn', 'FrustraMPNN', True),
+    ('pytorch_frustratometer', 'PyTorch Frustratometer', True),
     ('protenix', 'Protenix v2', True),
     ('boltz2', 'Boltz-2', False),
     ('esmfold2', 'ESMFold2', False),
@@ -347,11 +346,11 @@ def _denovo_component_dependencies(component_id: str) -> tuple[RuntimeDependency
         refs = [image('LaProteina'), *native('RunLaProteina')]
     elif component_id == 'complexa':
         refs = list(model_runtime_dependencies('complexa'))
-    elif component_id in {'proteinmpnn', 'fampnn', 'boltz2', 'esmfold2', 'caliby_experimental'}:
+    elif component_id in {'proteinmpnn', 'fampnn', 'boltz2', 'esmfold2', 'caliby_experimental', 'pytorch_frustratometer'}:
         refs = list(model_runtime_dependencies(component_id))
         if component_id == 'boltz2':
             refs.extend(native('RunBoltz'))
-    elif component_id in {'ligandmpnn', 'protonpottsmpnn', 'frustrampnn'}:
+    elif component_id in {'ligandmpnn', 'protonpottsmpnn'}:
         refs = list(model_runtime_dependencies(component_id, internal=True))
     elif component_id == 'protenix':
         refs = [*model_image_dependencies('protenix'), *native('ProtenixPredict')]
@@ -373,8 +372,8 @@ def workflow_pack_components(workflow_id: str):
         return ()
     registry = get_registry()
     return tuple({'model_id': model_id, 'label': registry.get_internal_model_definition(model_id).name,
-                  'selected_by_default': model_id in {'protenix', 'frustrampnn'}}
-                 for model_id in ('protenix', 'frustrampnn', 'esmfold2', 'boltz2', 'boltz_cp_experimental'))
+                  'selected_by_default': model_id in {'protenix', 'pytorch_frustratometer'}}
+                 for model_id in ('protenix', 'pytorch_frustratometer', 'esmfold2', 'boltz2', 'boltz_cp_experimental'))
 
 
 def workflow_pack_dependencies(workflow_id: str, component_ids=None):
@@ -393,7 +392,7 @@ def workflow_pack_dependencies(workflow_id: str, component_ids=None):
                 refs.extend(native_checkpoint_dependencies('ProtenixFromComplex', {
                     'protenix_anchor_target': True, 'protenix_use_template': False})[0])
             else:
-                refs.extend(model_runtime_dependencies(model_id, internal=model_id == 'frustrampnn'))
+                refs.extend(model_runtime_dependencies(model_id))
         return tuple({(ref.kind, ref.relative_path): ref for ref in refs}.values())
     groups = workflow_pack_weight_groups(workflow_id)  # closed supported identity
     if workflow_id == 'de_novo_design':
@@ -402,8 +401,9 @@ def workflow_pack_dependencies(workflow_id: str, component_ids=None):
         for label in ('RFD4Proteina', 'Complexa', 'MolecularDynamicsPreparation',
                       'MolecularDynamicsGromacs', 'MolecularDynamicsAnalysis'):
             refs.append(RuntimeDependencyRef(kind='image', relative_path=LABEL_ASSETS[label][0]))
-        for model_id in ('ligandmpnn', 'protonpottsmpnn', 'frustrampnn'):
+        for model_id in ('ligandmpnn', 'protonpottsmpnn'):
             refs.extend(model_runtime_dependencies(model_id, internal=True))
+        refs.extend(model_runtime_dependencies('pytorch_frustratometer'))
         refs.append(RuntimeDependencyRef(kind='runtime_data',
             relative_path='md-preparation/env-v1-explicit.txt'))
         refs.extend(RuntimeDependencyRef(kind='weights', relative_path=member)
@@ -423,7 +423,7 @@ def workflow_pack_dependencies(workflow_id: str, component_ids=None):
             'MolecularDynamicsGromacs', 'MolecularDynamicsAnalysis'))
         images.update(ref.relative_path for model_id in ('protenix', 'boltz2', 'esmfold2')
                       for ref in model_image_dependencies(model_id))
-        images.update(ref.relative_path for ref in model_runtime_dependencies('frustrampnn', internal=True)
+        images.update(ref.relative_path for ref in model_runtime_dependencies('pytorch_frustratometer')
                       if ref.kind == 'image')
         refs = [RuntimeDependencyRef(kind='image', relative_path=path) for path in sorted(images)]
         refs.extend(RuntimeDependencyRef(kind='weights', relative_path=member)
@@ -1072,9 +1072,6 @@ class ModelRegistry:
                 # it is not the generic launcher's unmaterialized parameter DTO.
                 model = raw
                 native_required = ('cm_request_path',)
-            elif (model_id, mode_id) == ('frustrampnn', 'analyze'):
-                model = raw
-                native_required = ('frustrampnn_batch_manifest_path', '_frustrampnn_child_v1')
             elif raw is not None:
                 model = raw
         if not model:
@@ -1363,7 +1360,7 @@ def selected_execution_metadata(model_id: str, mode: str, effective_params: Dict
             key = f'{ref.kind}:{ref.relative_path}'
             ids.append(key)
             selector = {'protenix.sif': 'protenix_container_path',
-                        'frustrampnn.sif': 'frustrampnn_container_path',
+                        'pytorch_frustratometer.sif': 'pytorch_frustratometer_container_path',
                         'esmfold2.sif': 'esmf_container_path',
                         'protenix': 'protenix_weights', 'boltz': 'boltz_models'}.get(ref.relative_path)
             dependencies[key] = SelectedDependency(key, ref.kind, ref.relative_path,
@@ -1561,51 +1558,6 @@ def selected_execution_metadata(model_id: str, mode: str, effective_params: Dict
                     'platform/api/services/model_msa_handoff.py; biomodstack_msa_handoff.py',
                     'Native task/chain roster and supplied/cache/search admission must be bound by adapter')
 
-    # Native predicates deliberately differ. Missing structure flag selects
-    # FrustraMPNN; missing complex/design flag does not. Do not alter params or
-    # manufacture missing typed Frustra settings to make the plan appear ready.
-    frustra = (p.get('run_frustrampnn') is not False if workflow == 'structure_prediction' else
-               p.get('run_frustrampnn') is True if workflow in {'complex_prediction', 'protein_design'} else False)
-    if frustra:
-        from native_components import append_native_frustra_coordinator
-        append_native_frustra_coordinator(
-            p, entrypoint, components, dynamic, dependencies, roles, services, unresolved)
-        deps = managed('frustrampnn')
-        upstream = tuple(role.role_id for role in roles if role.direction == 'output'
-                         and role.category in {'canonical_candidates', 'canonical_structures'})
-        dynamic.append(NativeComponent('frustrampnn', entrypoint + ':FrustraMPNN',
-            canonical_bytes({'run_frustrampnn': p.get('run_frustrampnn'),
-                'predicate': '!= false' if workflow == 'structure_prediction' else '== true',
-                'settings': p.get('frustrampnn_settings'), 'cardinality': None}),
-            depends_on=tuple(component.component_key for component in components),
-            dependency_ids=deps + ('support-python', 'bms-source', 'apptainer'), input_role_ids=upstream,
-            output_role_ids=('frustrampnn:analysis',),
-            grouping_authority='platform/api/component_runtime.py:plan_frustrampnn',
-            resources_json=resource_policy('frustrampnn_gpu'),
-            lifecycle_authority='modules/frustrampnn_remote.nf; modules/frustrampnn_parent_fanout.nf',
-            lifecycle_json=canonical_bytes({'error_strategy': 'terminate', 'max_retries': 0,
-                'join_authority': 'platform/api/component_runtime.py:GroupingPlan',
-                'cancellation_authority': 'platform/api/component_runtime.py:ComponentLedger'}),
-            condition='run_frustrampnn != false' if workflow == 'structure_prediction' else 'run_frustrampnn == true',
-            expansion_authority='platform/api/component_runtime.py:plan_frustrampnn',
-            expansion_json=canonical_bytes({'authority': 'scripts/run_frustrampnn_parent_fanout.py',
-                'child_model': 'frustrampnn', 'child_mode': 'analyze', 'child_stage': 'frustrampnn'})))
-        roles.append(NativeArtifactRole('frustrampnn:analysis', 'frustrampnn', 'output',
-            'frustration_analysis', 'platform/api/services/result_contracts.py:frustration_analysis_v1',
-            identity_authority='platform/api/component_runtime.py:GroupingPlan', publication_authority=entrypoint))
-        dependencies['support_tool:scripts/lib/component_adapter.py'] = SelectedDependency(
-            'support_tool:scripts/lib/component_adapter.py', 'support_tool',
-            'scripts/lib/component_adapter.py', 'platform/api/component_runtime.py')
-        frustra_settings = p.get('frustrampnn_settings')
-        if isinstance(frustra_settings, str):
-            try:
-                frustra_settings = json.loads(frustra_settings)
-            except (ValueError, TypeError):
-                frustra_settings = None
-        if not isinstance(frustra_settings, dict):
-            unresolved('frustrampnn', 'effective_settings', entrypoint + ':requireCompleteFrustraMPNNSettings',
-                       'Selected stage requires complete typed native settings; none fabricated')
-
     if p.get('run_frustratometer') is True and workflow in {'structure_prediction', 'complex_prediction', 'protein_design', 'boltz_cp_experimental'}:
         from native_components import append_native_frustratometer_coordinator
         append_native_frustratometer_coordinator(
@@ -1717,18 +1669,11 @@ def selected_execution_metadata(model_id: str, mode: str, effective_params: Dict
     elif result.analysis_contract_id is None:
         unresolved(model_id, 'result_contract', retrieval_authority,
                    'Native result resolver does not establish a contract for selected identity')
-    # Selected Frustra analysis is admitted by its retained model-owned request,
-    # not the generic public launcher. Its compiler verifies that immutable batch.
-    selected_analysis = (reviewed and availability == 'internal'
-        and (model_id, mode, entrypoint) == ('frustrampnn', 'analyze', 'workflows/frustrampnn_analysis.nf')
-        and bool(p.get('_frustrampnn_child_v1')) and bool(p.get('frustrampnn_batch_manifest_path')))
-    if selected_analysis:
-        admission_authority = 'platform/api/services/frustrampnn/jobs.py:load_prepared_child'
-    if availability != 'public' and not selected_analysis:
+    if availability != 'public':
         unresolved(model_id, 'availability', authority, f'Declaration availability is {availability}; not public admission',
             blocks=('preview_acceptance', 'launch') if availability == 'internal' else
                    ('preview_acceptance', 'provision', 'launch'))
-    if model is not None and mode not in {item.id for item in model.modes} and not selected_analysis:
+    if model is not None and mode not in {item.id for item in model.modes}:
         unresolved(f'{model_id}/{mode}', 'mode_descriptor', entrypoint,
                    'Compiler/internal mode is not a declared public mode; native descriptor needs review')
     # Every selected process carries lifecycle and configured resource semantics;

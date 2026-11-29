@@ -21,7 +21,7 @@ _LIFECYCLE = frozenset({
     'pending', 'running', 'starting', 'initializing', 'preparing', 'waiting',
     'awaiting_input', 'submitted', 'waiting for gpu', 'waiting for resources',
     'md completion blocked', 'md result validation failed', 'result ingestion failed',
-    'no candidates', 'frustrampnn result ingestion failed', 'result integrity failed',
+    'no candidates', 'result integrity failed',
     'md analysis failed', 'component failed', 'native validation pending',
 })
 _TERMINAL = frozenset({'completed', 'failed', 'cancelled', 'canceled'})

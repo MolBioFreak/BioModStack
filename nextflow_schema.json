@@ -351,7 +351,7 @@
                 "mpnn_checkpoint_model": {
                     "type": "string",
                     "default": "v_48_020",
-                    "description": "Checkpoint model to use for ProteinMPNN. Indicates noise level used during training for backbone atoms.  Choose from 'v_48_002','v_48_010,'v_48_020','v_48_030'. (default = 'v_48_020', noised with 0.20Å Gaussian noise)",
+                    "description": "Checkpoint model to use for ProteinMPNN. Indicates noise level used during training for backbone atoms.  Choose from 'v_48_002','v_48_010,'v_48_020','v_48_030'. (default = 'v_48_020', noised with 0.20\u00c5 Gaussian noise)",
                     "enum": [
                         "v_48_002",
                         "v_48_010",
@@ -386,7 +386,7 @@
                 "mpnn_relax_convergence_rmsd": {
                     "type": "number",
                     "default": 0.2,
-                    "description": "Design is considered converged if the C-alpha RMSD (Å) between cycles is <= this threshold.",
+                    "description": "Design is considered converged if the C-alpha RMSD (\u00c5) between cycles is <= this threshold.",
                     "hidden": true
                 },
                 "mpnn_relax_convergence_score": {
@@ -542,22 +542,22 @@
                 },
                 "rfd_min_ss": {
                     "type": "integer",
-                    "description": "Minimum number of secondary structure elements (α-helices + β-strands). e.g. 4",
+                    "description": "Minimum number of secondary structure elements (\u03b1-helices + \u03b2-strands). e.g. 4",
                     "hidden": true
                 },
                 "rfd_max_ss": {
                     "type": "integer",
-                    "description": "Maximum number of secondary structure elements (α-helices + β-strands). e.g. 8",
+                    "description": "Maximum number of secondary structure elements (\u03b1-helices + \u03b2-strands). e.g. 8",
                     "hidden": true
                 },
                 "rfd_min_rog": {
                     "type": "number",
-                    "description": "Minimum radius of gyration (Å). e.g. 10",
+                    "description": "Minimum radius of gyration (\u00c5). e.g. 10",
                     "hidden": true
                 },
                 "rfd_max_rog": {
                     "type": "number",
-                    "description": "Maximum radius of gyration (Å). e.g. 20",
+                    "description": "Maximum radius of gyration (\u00c5). e.g. 20",
                     "hidden": true
                 },
                 "mpnn_max_score": {
@@ -716,7 +716,13 @@
                 "protenix_msa_backend": {
                     "type": "string",
                     "default": "auto",
-                    "enum": ["auto", "local", "colabfold_api", "neurosnap_api", "neurosnap"],
+                    "enum": [
+                        "auto",
+                        "local",
+                        "colabfold_api",
+                        "neurosnap_api",
+                        "neurosnap"
+                    ],
                     "description": "MSA backend Protenix uses when it consumes an MSA.",
                     "hidden": true
                 },
@@ -732,49 +738,153 @@
             "title": "BindCraft2 Native Campaign Handoff",
             "type": "object",
             "properties": {
-                "bc2_compilation": {"type": "string", "description": "Job-owned pinned native compilation receipt", "hidden": true},
-                "bc2_campaign_dir": {"type": "string", "description": "Job-owned campaign directory", "hidden": true},
-                "bc2_gpu_ids": {"type": "string", "description": "Scheduler-assigned devices", "hidden": true}
+                "bc2_compilation": {
+                    "type": "string",
+                    "description": "Job-owned pinned native compilation receipt",
+                    "hidden": true
+                },
+                "bc2_campaign_dir": {
+                    "type": "string",
+                    "description": "Job-owned campaign directory",
+                    "hidden": true
+                },
+                "bc2_gpu_ids": {
+                    "type": "string",
+                    "description": "Scheduler-assigned devices",
+                    "hidden": true
+                }
             }
         },
         "ligandmpnn_interface_context_parameters": {
             "title": "Selected LigandMPNN Interface Context Inputs",
             "type": "object",
             "properties": {
-                "interface_context_manifest": {"type": "string", "description": "Selected, materialized invocation manifest", "hidden": true}
+                "interface_context_manifest": {
+                    "type": "string",
+                    "description": "Selected, materialized invocation manifest",
+                    "hidden": true
+                }
             }
         },
         "blind_pose_parameters": {
             "title": "Selected Blind Pose Inputs",
             "type": "object",
             "properties": {
-                "blind_pose_selection_manifest": {"type": "string"},
-                "blind_pose_candidate_pdbs": {"type": "string"},
-                "esmfold2_validation_variant": {"type": "string"},
-                "esmfold2_validation_num_loops": {"type": "integer"},
-                "esmfold2_validation_num_sampling_steps": {"type": "integer"},
-                "esmfold2_validation_num_diffusion_samples": {"type": "integer"}
+                "blind_pose_selection_manifest": {
+                    "type": "string"
+                },
+                "blind_pose_candidate_pdbs": {
+                    "type": "string"
+                },
+                "esmfold2_validation_variant": {
+                    "type": "string"
+                },
+                "esmfold2_validation_num_loops": {
+                    "type": "integer"
+                },
+                "esmfold2_validation_num_sampling_steps": {
+                    "type": "integer"
+                },
+                "esmfold2_validation_num_diffusion_samples": {
+                    "type": "integer"
+                }
             }
         },
         "binder_generation_parameters": {
             "title": "Model-owned Initial Binder Generation",
             "type": "object",
             "properties": {
-                "ppiflow_generation_request": {"type": "string", "format": "directory-path", "hidden": true, "description": "Owned PPIFlow request directory; preserves the model-native settings and source snapshots."},
-                "caliby_request_dir": {"type": "string", "format": "directory-path", "hidden": true, "description": "Owned Caliby request directory with typed settings and retained structure snapshots."},
-                "protonpottsmpnn_design_request": {"type": "string", "format": "file-path", "hidden": true, "description": "Owned ProtonPottsMPNN native request."},
-                "protonpottsmpnn_design_input": {"type": "string", "format": "file-path", "hidden": true, "description": "Owned ProtonPottsMPNN source snapshot."},
-                "protonpottsmpnn_device": {"type": "string", "hidden": true, "description": "System-owned native device: local CPU or allocated remote CUDA."},
-                "protonpottsmpnn_container_path": {"type": "string", "format": "file-path", "hidden": true, "description": "Selected immutable ProtonPottsMPNN image, transported with the workflow."},
-                "ligandmpnn_design_request": {"type": "string", "format": "file-path", "hidden": true, "description": "Owned ordinary LigandMPNN native request document."},
-                "ligandmpnn_design_input": {"type": "string", "format": "file-path", "hidden": true, "description": "Owned LigandMPNN input complex snapshot."},
-                "boltzgen_generation_mode": {"type": "string", "enum": ["protein_binder", "peptide_binder", "nanobody_binder"]},
-                "boltzgen_target_chains": {"type": ["string", "null"]},
-                "boltzgen_target_binding_positions": {"type": ["string", "null"]},
-                "boltzgen_binder_sequence": {"type": ["string", "null"]},
-                "boltzgen_scaffold_path": {"type": ["string", "null"]},
-                "boltzgen_scaffold_chain": {"type": ["string", "null"]},
-                "boltzgen_scaffold_design_ranges": {"type": ["string", "null"]}
+                "ppiflow_generation_request": {
+                    "type": "string",
+                    "format": "directory-path",
+                    "hidden": true,
+                    "description": "Owned PPIFlow request directory; preserves the model-native settings and source snapshots."
+                },
+                "caliby_request_dir": {
+                    "type": "string",
+                    "format": "directory-path",
+                    "hidden": true,
+                    "description": "Owned Caliby request directory with typed settings and retained structure snapshots."
+                },
+                "protonpottsmpnn_design_request": {
+                    "type": "string",
+                    "format": "file-path",
+                    "hidden": true,
+                    "description": "Owned ProtonPottsMPNN native request."
+                },
+                "protonpottsmpnn_design_input": {
+                    "type": "string",
+                    "format": "file-path",
+                    "hidden": true,
+                    "description": "Owned ProtonPottsMPNN source snapshot."
+                },
+                "protonpottsmpnn_device": {
+                    "type": "string",
+                    "hidden": true,
+                    "description": "System-owned native device: local CPU or allocated remote CUDA."
+                },
+                "protonpottsmpnn_container_path": {
+                    "type": "string",
+                    "format": "file-path",
+                    "hidden": true,
+                    "description": "Selected immutable ProtonPottsMPNN image, transported with the workflow."
+                },
+                "ligandmpnn_design_request": {
+                    "type": "string",
+                    "format": "file-path",
+                    "hidden": true,
+                    "description": "Owned ordinary LigandMPNN native request document."
+                },
+                "ligandmpnn_design_input": {
+                    "type": "string",
+                    "format": "file-path",
+                    "hidden": true,
+                    "description": "Owned LigandMPNN input complex snapshot."
+                },
+                "boltzgen_generation_mode": {
+                    "type": "string",
+                    "enum": [
+                        "protein_binder",
+                        "peptide_binder",
+                        "nanobody_binder"
+                    ]
+                },
+                "boltzgen_target_chains": {
+                    "type": [
+                        "string",
+                        "null"
+                    ]
+                },
+                "boltzgen_target_binding_positions": {
+                    "type": [
+                        "string",
+                        "null"
+                    ]
+                },
+                "boltzgen_binder_sequence": {
+                    "type": [
+                        "string",
+                        "null"
+                    ]
+                },
+                "boltzgen_scaffold_path": {
+                    "type": [
+                        "string",
+                        "null"
+                    ]
+                },
+                "boltzgen_scaffold_chain": {
+                    "type": [
+                        "string",
+                        "null"
+                    ]
+                },
+                "boltzgen_scaffold_design_ranges": {
+                    "type": [
+                        "string",
+                        "null"
+                    ]
+                }
             }
         },
         "scheduler_assignment_parameters": {
@@ -782,14 +892,7 @@
             "type": "object",
             "description": "Physical device identities the external scheduler assigns and the pipeline reads at config time. These are system-owned values, never operator scientific settings.",
             "default": "",
-            "properties": {
-                "frustrampnn_physical_gpu_id": {
-                    "type": "string",
-                    "default": null,
-                    "description": "Scheduler-assigned physical GPU id for CanonicalFrustraMPNN. Required when the frustrampnn GPU lane is active.",
-                    "hidden": true
-                }
-            }
+            "properties": {}
         }
     },
     "allOf": [

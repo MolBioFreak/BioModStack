@@ -92,7 +92,6 @@ REQUIRED_WEIGHTS = [
 # Optional weight directories (warn but don't fail)
 OPTIONAL_WEIGHTS = [
     "ppiflow",
-    "frustrampnn",
 ]
 
 # Optional container images to verify in container_dir (warn-only)
@@ -100,7 +99,7 @@ OPTIONAL_CONTAINERS = [
     "boltz2.sif",
     "boltzgen.sif",
     "antibody_tools.sif",
-    "frustrampnn.sif",
+    "pytorch_frustratometer.sif",
 ]
 
 

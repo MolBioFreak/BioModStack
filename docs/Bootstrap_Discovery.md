@@ -8,7 +8,7 @@ The existing human/agent entrypoint now supports a bounded pre-service slice:
 
 ```bash
 ./start_ui.sh discover --json
-./start_ui.sh plan --runtime container --model frustrampnn --json
+./start_ui.sh plan --runtime container --model pytorch_frustratometer --json
 # Same interface without the shell wrapper:
 python3 -B scripts/manage_desktop_services.py plan --model protenix --json
 # Options before the action are supported by the Python CLI:
@@ -92,7 +92,7 @@ acceptance/acquisition, staging/expansion peak disk sizes, transactional configu
 qualification/registration, installation readiness verification, and durable
 resume are still missing from this entrypoint. Consequently required disk bytes
 and sufficiency are null, not zero or true; discovery always remains blocked.
-Existing FrustraMPNN/Protenix/MD scientific validators and launch admission remain
+Existing PyTorch Frustratometer/Protenix/MD scientific validators and launch admission remain
 unchanged and authoritative. No arbitrary observed bytes may be registered.
 Tailnet is not requested or inspected here; optional ingress configuration belongs
 to a later reviewed slice. No services are restarted and no jobs are changed.
