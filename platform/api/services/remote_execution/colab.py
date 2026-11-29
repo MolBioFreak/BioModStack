@@ -1,6 +1,7 @@
 """Google Colab remote runtime client and controller-private proxy token store."""
 from __future__ import annotations
 
+import asyncio
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 import fcntl
@@ -30,6 +31,8 @@ COLAB_CLIENT_AGENT = "colab-cli"
 MAX_RESPONSE_BYTES = 2 * 1024 * 1024
 MAX_OAUTH_RESPONSE_BYTES = 256 * 1024
 DEFAULT_TOKEN_TTL_SECONDS = 3600
+_ASSIGN_RETRIES = 3
+_ASSIGN_RETRY_BACKOFF_SECONDS = 5.0
 
 COLAB_GPU_VRAM_MB: dict[str, int] = {
     "T4": 15360,
@@ -816,18 +819,36 @@ async def create_runtime(
             xsrf_token = preflight.get("token") or preflight.get("xsrfToken")
             if not isinstance(xsrf_token, str) or not xsrf_token.strip():
                 raise ColabInventoryError("Colab assign preflight did not return an XSRF token")
-            try:
-                post_status, post_body = await _bounded_request(
-                    client,
-                    "POST",
-                    f"{domain}/tun/m/assign",
-                    headers=_colab_headers(access_token, xsrf_token=xsrf_token),
-                    params=params,
-                    timeout=90.0,
-                )
-            except ColabInventoryError as exc:
-                if not isinstance(exc.__cause__, (httpx.TimeoutException, TimeoutError)):
-                    raise
+            assigned = None
+            last_error: ColabInventoryError | None = None
+            for attempt in range(_ASSIGN_RETRIES + 1):
+                try:
+                    post_status, post_body = await _bounded_request(
+                        client,
+                        "POST",
+                        f"{domain}/tun/m/assign",
+                        headers=_colab_headers(access_token, xsrf_token=xsrf_token),
+                        params=params,
+                        timeout=90.0,
+                    )
+                except ColabInventoryError as exc:
+                    if not isinstance(exc.__cause__, (httpx.TimeoutException, TimeoutError)):
+                        raise
+                    last_error = exc
+                else:
+                    if post_status == 200:
+                        assigned = _parse_colab_json(post_body)
+                        break
+                    if post_status == 412:
+                        raise ColabInventoryError(
+                            "Colab refused runtime allocation: too many active assignments (HTTP 412)"
+                        )
+                    if post_status not in (502, 503, 504):
+                        raise ColabInventoryError(f"Colab runtime creation failed with HTTP {post_status}")
+                    last_error = ColabInventoryError(f"Colab runtime creation failed with HTTP {post_status}")
+
+                if attempt < _ASSIGN_RETRIES and _ASSIGN_RETRY_BACKOFF_SECONDS > 0:
+                    await asyncio.sleep(_ASSIGN_RETRY_BACKOFF_SECONDS * (2**attempt))
                 rec_status, rec_body = await _bounded_request(
                     client,
                     "GET",
@@ -836,16 +857,20 @@ async def create_runtime(
                     params=params,
                     timeout=30.0,
                 )
-                if rec_status != 200:
-                    raise
-                reconciled = _parse_colab_json(rec_body)
-                if not (isinstance(reconciled, dict) and reconciled.get("endpoint")):
-                    raise
-                assigned = reconciled
-            else:
-                if post_status != 200:
-                    raise ColabInventoryError(f"Colab runtime creation failed with HTTP {post_status}")
-                assigned = _parse_colab_json(post_body)
+                if rec_status == 200:
+                    reconciled = _parse_colab_json(rec_body)
+                    if isinstance(reconciled, dict) and reconciled.get("endpoint") and (
+                        reconciled.get("runtimeProxyInfo") or reconciled.get("runtime_proxy_info")
+                    ):
+                        assigned = reconciled
+                        break
+                    if isinstance(reconciled, dict):
+                        next_token = reconciled.get("token") or reconciled.get("xsrfToken")
+                        if isinstance(next_token, str) and next_token.strip():
+                            xsrf_token = next_token
+                if attempt >= _ASSIGN_RETRIES:
+                    assert last_error is not None
+                    raise last_error
             if not isinstance(assigned, dict):
                 raise ColabInventoryError("Colab runtime creation response was malformed")
 

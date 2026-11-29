@@ -1581,3 +1581,86 @@ async def test_ssh_semaphore_isolates_colab_endpoints():
     c2 = RemoteConnection(target_id="colab:ep-b", host="shared.colab.dev", port=443, username="root", remote_root="/opt/biomodstack", provider="colab", colab_endpoint="ep-b")
     assert _ssh_semaphore(c1) is not _ssh_semaphore(c2)
     assert _ssh_semaphore(c1) is _ssh_semaphore(c1)
+
+
+@pytest.mark.asyncio
+async def test_colab_create_runtime_reconciles_and_retries_503_and_rejects_412(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _write_adc(tmp_path, monkeypatch)
+    monkeypatch.setattr(colab_module, "_ASSIGN_RETRY_BACKOFF_SECONDS", 0.0)
+    prefix = ")]}'\n"
+
+    # Case 1: POST returns 503, GET reconcile discovers already-assigned runtime (no second POST)
+    calls: list[tuple[str, str]] = []
+    def handler_reconcile(request: httpx.Request) -> httpx.Response:
+        if str(request.url) == colab_module.OAUTH2_TOKEN_URL:
+            return httpx.Response(200, json={"access_token": "tok", "expires_in": 3600})
+        if request.url.path == "/tun/m/assign":
+            calls.append((request.method, request.headers.get("X-Goog-Colab-Token", "")))
+            if request.method == "GET" and len(calls) == 1:
+                return httpx.Response(200, text=prefix + json.dumps({"token": "xsrf-1"}))
+            if request.method == "POST":
+                return httpx.Response(503, text="Service Unavailable")
+            return httpx.Response(200, text=prefix + json.dumps({
+                "endpoint": "m-s-reconciled",
+                "accelerator": "T4",
+                "runtimeProxyInfo": {"url": "https://rec.colab.dev", "token": "ptok", "tokenExpiresInSeconds": 3600},
+            }))
+        raise AssertionError(f"unexpected {request.url}")
+
+    monkeypatch.setattr(
+        colab_module, "_build_http_client",
+        lambda: httpx.AsyncClient(transport=httpx.MockTransport(handler_reconcile), follow_redirects=False),
+    )
+    rec = await colab_module.create_runtime(gpu="T4", high_mem=True)
+    assert rec.provider_instance_id == "m-s-reconciled"
+    assert calls == [("GET", ""), ("POST", "xsrf-1"), ("GET", "")]
+
+    # Case 2: POST returns 503, GET returns fresh xsrf-b, second POST succeeds
+    calls2: list[tuple[str, str]] = []
+    def handler_retry(request: httpx.Request) -> httpx.Response:
+        if str(request.url) == colab_module.OAUTH2_TOKEN_URL:
+            return httpx.Response(200, json={"access_token": "tok", "expires_in": 3600})
+        if request.url.path == "/tun/m/assign":
+            calls2.append((request.method, request.headers.get("X-Goog-Colab-Token", "")))
+            if request.method == "GET" and len(calls2) == 1:
+                return httpx.Response(200, text=prefix + json.dumps({"token": "xsrf-a"}))
+            if request.method == "POST" and len(calls2) == 2:
+                return httpx.Response(503, text="Service Unavailable")
+            if request.method == "GET" and len(calls2) == 3:
+                return httpx.Response(200, text=prefix + json.dumps({"token": "xsrf-b"}))
+            return httpx.Response(200, text=prefix + json.dumps({
+                "endpoint": "m-s-retried",
+                "accelerator": "T4",
+                "runtimeProxyInfo": {"url": "https://ret.colab.dev", "token": "ptok2", "tokenExpiresInSeconds": 3600},
+            }))
+        raise AssertionError(f"unexpected {request.url}")
+
+    monkeypatch.setattr(
+        colab_module, "_build_http_client",
+        lambda: httpx.AsyncClient(transport=httpx.MockTransport(handler_retry), follow_redirects=False),
+    )
+    ret = await colab_module.create_runtime(gpu="T4", high_mem=True)
+    assert ret.provider_instance_id == "m-s-retried"
+    assert calls2 == [("GET", ""), ("POST", "xsrf-a"), ("GET", ""), ("POST", "xsrf-b")]
+
+    # Case 3: POST returns 412 -> immediate error without retry
+    calls3: list[str] = []
+    def handler_412(request: httpx.Request) -> httpx.Response:
+        if str(request.url) == colab_module.OAUTH2_TOKEN_URL:
+            return httpx.Response(200, json={"access_token": "tok", "expires_in": 3600})
+        if request.url.path == "/tun/m/assign":
+            calls3.append(request.method)
+            if request.method == "GET":
+                return httpx.Response(200, text=prefix + json.dumps({"token": "xsrf-412"}))
+            return httpx.Response(412, text="Precondition Failed")
+        raise AssertionError(f"unexpected {request.url}")
+
+    monkeypatch.setattr(
+        colab_module, "_build_http_client",
+        lambda: httpx.AsyncClient(transport=httpx.MockTransport(handler_412), follow_redirects=False),
+    )
+    with pytest.raises(colab_module.ColabInventoryError, match="too many active assignments"):
+        await colab_module.create_runtime(gpu="T4", high_mem=False)
+    assert calls3 == ["GET", "POST"]
