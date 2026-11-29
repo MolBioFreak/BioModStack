@@ -400,41 +400,6 @@ export interface ProjectResearchRecord {
     created_at: string;
 }
 
-export interface FrustraMpnnExperimentScopeItem {
-    result_receipt_id: string;
-    parent_job_id: string | null;
-    invocation_id: string | null;
-    candidate_id: string;
-    operator_label: string;
-    source_identity: {
-        design_id: string | null;
-        artifact_id: string;
-        artifact_sha256: string;
-        candidate_id: string;
-    };
-    state: 'completed' | 'failed' | 'missing' | 'skipped';
-    diagnostic: string | null;
-    statistics_analysis: {
-        state: 'not_started' | 'queued' | 'running' | 'completed' | 'failed';
-        diagnostic: string | null;
-    };
-    manifest_sha256: string | null;
-    content_digest: string;
-    reopen_uri: string | null;
-}
-
-export interface FrustraMpnnExperimentScope {
-    schema: 'bms.project-frustrampnn-result-scope.v1';
-    project_id: string;
-    global_experiment_id: string;
-    domain_experiment_id: string;
-    global_experiment_revision_id: string;
-    domain_revision_id: string;
-    items: FrustraMpnnExperimentScopeItem[];
-    count: number;
-    bounded: true;
-}
-
 export interface ProteinProjectSetupCapability {
     capability_id: string;
     label: string;
@@ -672,31 +637,6 @@ export async function getGlobalExperiment(projectId: string, experimentId: strin
 
 export async function getDomainExperiment(projectId: string, experimentId: string, domainId: string, signal?: AbortSignal): Promise<HierarchyMutationResult> {
     return (await api.get<HierarchyMutationResult>(`/api/projects/${segment(projectId)}/experiments/${segment(experimentId)}/domains/${segment(domainId)}`, { signal })).data;
-}
-
-export async function fetchDomainFrustraMpnnResults(
-    projectId: string,
-    experimentId: string,
-    domainId: string,
-    globalExperimentRevisionId: string,
-    domainRevisionId: string,
-    signal?: AbortSignal,
-): Promise<FrustraMpnnExperimentScope> {
-    const data = (await api.get<FrustraMpnnExperimentScope>(
-        `/api/projects/${segment(projectId)}/experiments/${segment(experimentId)}/domains/${segment(domainId)}/frustrampnn-results`,
-        { params: { global_experiment_revision_id: globalExperimentRevisionId, domain_revision_id: domainRevisionId }, signal },
-    )).data;
-    if (
-        data.schema !== 'bms.project-frustrampnn-result-scope.v1'
-        || data.project_id !== projectId
-        || data.global_experiment_id !== experimentId
-        || data.domain_experiment_id !== domainId
-        || data.global_experiment_revision_id !== globalExperimentRevisionId
-        || data.domain_revision_id !== domainRevisionId
-    ) {
-        throw new Error('FrustraMPNN experiment scope does not match the requested Project hierarchy.');
-    }
-    return data;
 }
 
 export async function listDomainAdapters(signal?: AbortSignal): Promise<DomainAdapterRegistry> {

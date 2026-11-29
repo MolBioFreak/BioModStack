@@ -2275,7 +2275,7 @@ function ResultsViewerContent() {
         if (newId) {
             const params = new URLSearchParams(location.search);
             if (newId !== selectedJobId) {
-                ['design_id', 'artifact_id', 'target_state', 'native_candidate', 'native_scope', 'native_page', 'result_model', 'frustratometer_candidate', 'candidate_id', 'invocation_id', 'frustrampnn_scope'].forEach(key => params.delete(key));
+                ['design_id', 'artifact_id', 'target_state', 'native_candidate', 'native_scope', 'native_page', 'result_model', 'frustratometer_candidate', 'candidate_id', 'invocation_id'].forEach(key => params.delete(key));
             }
             const query = params.toString();
             const selected = jobs.find(job => job.id === newId);
@@ -7770,7 +7770,7 @@ function ResultsViewerContent() {
                                                                     {antibodyTopFrustrationResidues.length > 0 ? antibodyTopFrustrationResidues.map((row: UntypedApiValue) => (
                                                                         <div key={`${row.chain}:${row.pos}`} className="flex items-center justify-between rounded-lg bg-slate-900/50 px-3 py-2">
                                                                             <span className="font-mono text-slate-300">{row.chain}{row.pos}</span>
-                                                                            <span className={`${row.frust <= -1 ? 'text-amber-300' : row.frust >= 0.58 ? 'text-red-300' : 'text-slate-400'}`}>{row.frust.toFixed(2)} {row.frustClass}</span>
+                                                                            <span className={`${row.frust <= -1 ? 'text-amber-300' : row.frust > 0.55 ? 'text-red-300' : 'text-slate-400'}`}>{row.frust.toFixed(2)} {row.frustClass}</span>
                                                                         </div>
                                                                     )) : (
                                                                         <div className="rounded-lg bg-slate-900/50 px-3 py-3 text-slate-500">No frustration annotation on this design.</div>

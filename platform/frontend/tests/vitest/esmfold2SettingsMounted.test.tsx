@@ -32,7 +32,7 @@ const fixture = {
     esmf_use_msa: true, msa_provider: 'neurosnap_api', msa_neurosnap_coverage_percent: 45.5,
     msa_neurosnap_identity_percent: 65.5, msa_neurosnap_max_sequences: 321,
     msa_neurosnap_force_uppercase: false, msa_neurosnap_pad_sequences: false,
-    run_frustrampnn: true,
+    run_frustratometer: true,
     complex_components: [
         { id: 'A', type: 'protein', sequence: 'MQIFVKTLTGKTITLEVEPSDTI' },
         { id: 'B', type: 'dna', sequence: 'GATATGTAGCTGCT' },
@@ -81,7 +81,7 @@ it('populated actual launcher preserves native settings and molecules in draft/t
     const saved = templates.at(-1).currentParams;
     expect(saved).toEqual(drafts.at(-1).editor_state);
     const expected = { model_variant: 'full', quality_preset: 'custom', num_loops: 3, num_sampling_steps: 200, num_diffusion_samples: 1,
-        esmf_use_msa: true, msa_provider: 'neurosnap_api', msa_neurosnap_coverage_percent: 55.5, seed: 0, run_frustrampnn: true };
+        esmf_use_msa: true, msa_provider: 'neurosnap_api', msa_neurosnap_coverage_percent: 55.5, seed: 0, run_frustratometer: true };
     expect(saved).toMatchObject(expected); expect(saved).not.toHaveProperty('use_msa');
     expect(saved.complex_components).toHaveLength(5);
     expect(saved.complex_components.filter((v: any) => v.ccd === 'MN')).toHaveLength(2);
@@ -123,7 +123,7 @@ it('Fast plus MSA stays visibly selected but blocks preview/submit until Full is
     expect(wire.preview.params).toMatchObject({ model_variant: 'full', esmf_use_msa: true });
 });
 it('old omitted settings keep admitted no-MSA 3/50/1 and disabled MSA retains provider choices through clone', async () => {
-    await mount({ pred_method: 'esmfold2', sequence: 'MQLK', model_variant: 'full', run_frustrampnn: false });
+    await mount({ pred_method: 'esmfold2', sequence: 'MQLK', model_variant: 'full', run_frustratometer: false });
     expect(drafts.at(-1).editor_state).toMatchObject({ esmf_use_msa: false, num_loops: 3, num_sampling_steps: 50, num_diffusion_samples: 1 });
     expect(renderer.root.findAllByType('button').some(n => text(n).includes('MSA Quality Options'))).toBe(false);
 });

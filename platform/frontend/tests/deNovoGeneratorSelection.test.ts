@@ -34,7 +34,7 @@ test('explicit false overrides legacy true and saved standalone stage requests r
         initial_orchestration_validation: true,
         run_structure_validation: false,
         initial_orchestration_qc: false,
-        run_frustrampnn: true,
+        run_frustratometer: true,
         initial_orchestration_ppiflow: true,
     }), { sequence_design: false, ppiflow: true, validation: true, qc: false });
     assert.deepEqual(hydrateInitialStageSelection({}), {

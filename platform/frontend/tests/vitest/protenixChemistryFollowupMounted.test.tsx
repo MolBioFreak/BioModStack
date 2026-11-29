@@ -25,7 +25,7 @@ const oldAdapter = api.defaults.adapter;
 const peptide: ProtenixComponent = { id: 'P', type: 'peptide', sequence: 'YAQGTFTSDYSILLDKKAQAAFIEYLLEGG', count: 2, copy_ids: ['P1', 'P2'],
     modifications: [{ ptmPosition: 2, ptmType: 'CCD_AIB' }, { ptmPosition: 13, ptmType: 'CCD_2ML' }, { ptmPosition: 20, ptmType: 'CCD_AIB' }],
     pairedMsa: '', unpairedMsa: '>query\nYAQGTFTSDYSILLDKKAQAAFIEYLLEGG', pairedMsaPath: 'inputs/paired.a3m', unpairedMsaPath: 'inputs/unpaired.a3m', msa: { precomputed_msa_dir: 'inputs/msa' }, templatesPath: 'inputs/hits.hhr' };
-const fixture = { pred_method: 'protenix', sequence: peptide.sequence, primary_chain_id: 'P', protenix_use_msa: false, run_frustrampnn: false,
+const fixture = { pred_method: 'protenix', sequence: peptide.sequence, primary_chain_id: 'P', protenix_use_msa: false, run_frustratometer: false,
     complex_components: [
         { id: 'L', type: 'ligand', ligand_file: 'inputs/ligand.sdf', count: 15, copy_ids: Array.from({ length: 15 }, (_, i) => `L${i + 1}`) },
         peptide,
@@ -59,7 +59,7 @@ it('captures an illustrative retatrutide-backbone native request without nonexis
     const sequence = 'YAQGTFTSDYSILLDKKAQAAFIEYLLEGG PSSGAPPPS'.replace(/ /g, '');
     const component = { id: 'P', type: 'peptide', sequence, count: 1, copy_ids: ['P'],
         modifications: [{ ptmPosition: 2, ptmType: 'CCD_AIB' }, { ptmPosition: 13, ptmType: 'CCD_2ML' }, { ptmPosition: 20, ptmType: 'CCD_AIB' }], pairedMsa: '', unpairedMsa: '' };
-    await mount({ pred_method: 'protenix', sequence, primary_chain_id: 'P', protenix_use_msa: false, protenix_use_template: false, run_frustrampnn: false, complex_components: [component], covalent_bonds: [] });
+    await mount({ pred_method: 'protenix', sequence, primary_chain_id: 'P', protenix_use_msa: false, protenix_use_template: false, run_frustratometer: false, complex_components: [component], covalent_bonds: [] });
     await click('Launch Prediction'); expect(posts).toHaveLength(1);
     expect(posts[0].params.complex_components[0]).toMatchObject(component);
     if (process.env.BMS_FRONTEND_EVIDENCE) { mkdirSync(process.env.BMS_FRONTEND_EVIDENCE, { recursive: true }); writeFileSync(`${process.env.BMS_FRONTEND_EVIDENCE}/illustrative-retatrutide-backbone-request.json`, JSON.stringify(posts[0], null, 2)); }

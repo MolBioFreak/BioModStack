@@ -226,16 +226,20 @@ describe('frustratometerViewerModel', () => {
 });
 
 describe('frustratometer launch params and workflow surfaces', () => {
-    it('merges launch params and strips legacy frustrampnn keys', () => {
+    it('merges launch params and replaces prior frustratometer settings cleanly', () => {
         const merged = mergeFrustratometerLaunchParams(
-            { run_frustrampnn: true, frustrampnn_settings: { foo: 1 }, model_id: 'boltz2' },
+            { frustratometer_settings: { modes: ['smooth'] }, model_id: 'boltz2' },
             true,
             { modes: ['singleresidue', 'mutational'] },
         );
         expect(merged.run_frustratometer).toBe(true);
         expect(merged.frustratometer_settings?.modes).toEqual(['singleresidue', 'mutational']);
-        expect('run_frustrampnn' in merged).toBe(false);
-        expect('frustrampnn_settings' in merged).toBe(false);
+        expect(merged.model_id).toBe('boltz2');
+        const disabled = mergeFrustratometerLaunchParams(
+            { frustratometer_settings: { modes: ['smooth'] }, model_id: 'boltz2' },
+            false,
+        );
+        expect(disabled).toEqual({ model_id: 'boltz2', run_frustratometer: false });
 
         expect(buildFrustratometerLaunchParams(false)).toEqual({ run_frustratometer: false });
         expect(resolveFrustratometerWorkflowId('boltz2', 'predict')).toBe('structure_prediction');

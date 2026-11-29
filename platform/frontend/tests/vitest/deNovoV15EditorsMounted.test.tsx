@@ -151,7 +151,7 @@ afterEach(() => { api.defaults.adapter = originalAdapter; vi.restoreAllMocks(); 
 it('prediction selects exact author/model sequence, clears and reselects ancestry, and reopens edited saved metadata without pose conditioning', async () => {
     const posts = await selectedTransport(); const changed = vi.fn(); const save = vi.fn();
     const prepared = await prepareDeNovoContinuation(source, 'prediction');
-    await mount(<StructurePredictionTemplate onBack={vi.fn()} initialValues={{ ...prepared, boltz_use_msa: false, run_frustrampnn: false }} onDraftChange={changed} onOpenTemplateManager={save} />);
+    await mount(<StructurePredictionTemplate onBack={vi.fn()} initialValues={{ ...prepared, boltz_use_msa: false, run_frustratometer: false }} onDraftChange={changed} onOpenTemplateManager={save} />);
     expect(posts.filter(p => p.url === '/api/jobs')).toEqual([]);
     const chooser = () => field('Selected candidate protein chain');
     expect(chooser().textContent).not.toContain('DNA');

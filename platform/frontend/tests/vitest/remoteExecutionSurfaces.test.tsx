@@ -19,6 +19,7 @@ import {
     type StructureSourceSelection,
 } from '../../src/lib/api';
 import { CANONICAL_CM_ANALYSIS_POLICY, submitCmRequest, type CmSubmitRequest } from '../../src/components/conformationalMapping/conformationalMappingApi';
+import { DEFAULT_FRUSTRATOMETER_SETTINGS } from '../../src/lib/frustratometerApi';
 import { setDraftExecutionPolicy } from '../../src/lib/executionPolicy';
 
 const response = (data: unknown) => ({ data, status: 200, statusText: 'OK', headers: {}, config: {} });
@@ -599,20 +600,15 @@ describe('remote execution operator surfaces', () => {
         window.sessionStorage.setItem(EXECUTION_TARGET_STORAGE_KEY, 'vast:123');
         setDraftExecutionPolicy({ remote_result_policy: policy === 'manual' ? 'automatic' : 'manual' });
         const post = vi.spyOn(api, 'post').mockResolvedValue(response({}));
-        const cm: CmSubmitRequest = {
+        const cm = {
             name: 'CM placement', notes: 'Transport fixture', idempotency_key: 'cm-placement-fixture',
             backend: 'protenix_v2_ensemble', ordered_seeds: [23, 7], samples_per_seed: 2,
             registered_sequence_id: 'sequence-fixture',
             feature_policy: { mode: 'features_disabled_control_v1', protein_msa_enabled: false, templates_enabled: false, rna_msa_enabled: false },
             runtime_policy: { use_default_params: false, n_cycle: 4, n_step: 100 },
             analysis_policy: CANONICAL_CM_ANALYSIS_POLICY,
-            frustrampnn_settings: {
-                schema_name: 'frustrampnn_settings', schema_version: 2, batching_enabled: false, structures_per_job: 1,
-                protein_selection: { mode: 'all_protein_entities', entities: [], regions: [], residues: [] },
-                source_structure: { selected_model_number: 1, preferred_altloc: 'A' },
-                classification_policy: { mode: 'canonical', high_max: -1, minimal_min: 0.78 },
-            },
-        };
+            frustratometer_settings: DEFAULT_FRUSTRATOMETER_SETTINGS,
+        } as unknown as CmSubmitRequest;
         const ngs = { name: 'NGS placement', params: { fastq_path: 'fixture.fastq', min_read_quality: 12 }, pinned_gpu: null };
         for (const target of [undefined, null, 'vast:saved-worker']) {
             const placement: ExecutionPlacement = { execution_policy: { remote_result_policy: policy }, ...(target === undefined ? {} : { execution_target_id: target }) };

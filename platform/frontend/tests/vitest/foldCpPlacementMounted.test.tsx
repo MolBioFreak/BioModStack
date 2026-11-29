@@ -43,7 +43,7 @@ const nativeDefinition = { id: 'boltz_cp_experimental', name: 'Fold-CP', categor
         { name: 'seed', type: 'integer', default: 0, ui_group: 'General' },
         { name: 'write_full_pae', type: 'boolean', default: false, ui_group: 'General' }] };
 const fixture = { pred_method: 'fold_cp', sequence: 'MKTIIALSYIFCLVFADYKDDDDA', bcp_size_cp: 4,
-    boltz_num_samples: 1, boltz_use_msa: false, run_frustrampnn: false };
+    boltz_num_samples: 1, boltz_use_msa: false, run_frustratometer: false };
 async function mount(initialValues: any = fixture, target: string | null = null, parentRoute?: string) {
     posts = []; reads = []; cacheReads = []; drafts = []; templates = [];
     window.history.replaceState({}, '', '/submit');

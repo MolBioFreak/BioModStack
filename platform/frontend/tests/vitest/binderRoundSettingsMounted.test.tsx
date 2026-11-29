@@ -204,7 +204,7 @@ it.each(['ppiflow', 'boltzgen'])('complete %s JobSubmission clone submits the ro
 });
 
 it('historical refinement keeps its selected designer and does not acquire a round envelope', async () => {
-    await mount(<AntibodyDenovoTemplate onBack={() => {}} initialDraft={{ seq_designer: 'proteinmpnn', run_structure_validation: false, run_frustrampnn: false, framework_type: 'nanobody' }} />, { pathname: '/submit', state: { refinementMode: true, sourceJobId: 'source-fixture', selectedDesignIds: ['design-fixture'] } });
+    await mount(<AntibodyDenovoTemplate onBack={() => {}} initialDraft={{ seq_designer: 'proteinmpnn', run_structure_validation: false, run_frustratometer: false, framework_type: 'nanobody' }} />, { pathname: '/submit', state: { refinementMode: true, sourceJobId: 'source-fixture', selectedDesignIds: ['design-fixture'] } });
     expect(document.querySelector('[aria-label="Initial candidate round"]')).toBeNull();
     await click('Launch Antibody Refinement (1 outputs)');
     expect(submitted).toHaveLength(1);

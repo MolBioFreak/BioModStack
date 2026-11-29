@@ -20,22 +20,20 @@ import {
     resolveStructureLaunchConfig,
     resolveStructurePredictorSelection,
     resolveStructureSubmitTarget,
-    buildStructureFrustraMpnnSubmitParams,
+    buildStructureFrustratometerSubmitParams,
     resolveTargetPreviewSource,
 } from '../src/components/structurePredictionUiState.js';
-import { CANONICAL_FRUSTRAMPNN_SETTINGS } from '../src/components/frustrampnn/frustraMpnnSettingsState.js';
+import { DEFAULT_FRUSTRATOMETER_SETTINGS } from '../src/lib/frustratometerApi.js';
 
-test('structure workflow cards request canonical FrustraMPNN by default and preserve an explicit operator opt-out', () => {
+test('structure workflow cards request canonical PyTorch Frustratometer by default and preserve an explicit operator opt-out', () => {
     const enabled = {
-        run_frustrampnn: true,
-        frustrampnn_requiredness: 'required',
-        frustrampnn_settings: CANONICAL_FRUSTRAMPNN_SETTINGS,
+        run_frustratometer: true,
+        frustratometer_settings: DEFAULT_FRUSTRATOMETER_SETTINGS,
     };
-    assert.deepEqual(buildStructureFrustraMpnnSubmitParams(undefined, CANONICAL_FRUSTRAMPNN_SETTINGS), enabled);
-    assert.deepEqual(buildStructureFrustraMpnnSubmitParams(true, CANONICAL_FRUSTRAMPNN_SETTINGS), enabled);
-    assert.deepEqual(buildStructureFrustraMpnnSubmitParams(false, CANONICAL_FRUSTRAMPNN_SETTINGS), {
-        run_frustrampnn: false,
-        frustrampnn_requiredness: 'required',
+    assert.deepEqual(buildStructureFrustratometerSubmitParams(undefined, DEFAULT_FRUSTRATOMETER_SETTINGS), enabled);
+    assert.deepEqual(buildStructureFrustratometerSubmitParams(true, DEFAULT_FRUSTRATOMETER_SETTINGS), enabled);
+    assert.deepEqual(buildStructureFrustratometerSubmitParams(false, DEFAULT_FRUSTRATOMETER_SETTINGS), {
+        run_frustratometer: false,
     });
 });
 

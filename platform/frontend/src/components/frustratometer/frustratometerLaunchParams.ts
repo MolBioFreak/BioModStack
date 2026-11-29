@@ -36,7 +36,6 @@ export function resolveFrustratometerWorkflowId(
     const mode = (modeId ?? '').trim().toLowerCase();
     if (!m || m === 'pytorch_frustratometer') return null;
     if (m === 'structure_prediction') return mode === 'complex' ? 'complex_prediction' : 'structure_prediction';
-    if (m === 'boltz_cp_experimental') return 'boltz_cp_experimental';
     if (m === 'antibody_denovo' || m === 'template_antibody_denovo') return 'antibody_denovo';
     if (m === 'mutagenesis') return 'mutagenesis';
     if (m === 'conformational_mapping') return 'conformational_mapping';

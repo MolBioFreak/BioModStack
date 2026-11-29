@@ -61,7 +61,7 @@ describe('authoritative stage presentation', () => {
     it('shows an explicitly unrequested or skipped optional stage without changing job outcome', async () => {
         const retained = job({ model_id: 'protenix', status: 'completed', execution_stages: [
             { id: 'protenix', label: 'Protenix', state: 'completed', source: 'recorded' },
-            { id: 'frustrampnn', label: 'Frustration mapping', state: 'not_requested', source: 'recorded' },
+            { id: 'pytorch_frustratometer', label: 'Frustration mapping', state: 'not_requested', source: 'recorded' },
             { id: 'optional', label: 'Optional analysis', state: 'skipped', source: 'recorded' },
         ] });
         const before = JSON.stringify(retained);

@@ -3,13 +3,13 @@ import { readFileSync } from 'node:fs';
 import { createRoot } from 'react-dom/client';
 import { afterEach, describe, expect, it } from 'vitest';
 
-import { FrustraMpnnSettingsPanel } from '../../src/components/frustrampnn/FrustraMpnnSettingsPanel';
+import { FrustratometerSettingsPanel } from '../../src/components/frustratometer/FrustratometerSettingsPanel';
 import { buildAntibodyContinuationParamOverrides } from '../../src/components/antibodyContinuationParams';
 import {
-    CANONICAL_FRUSTRAMPNN_SETTINGS,
-    hydrateFrustraMpnnSettings,
-    type FrustraMpnnRequestedSettings,
-} from '../../src/components/frustrampnn/frustraMpnnSettingsState';
+    DEFAULT_FRUSTRATOMETER_SETTINGS,
+    hydrateFrustratometerSettings,
+    type FrustratometerSettings,
+} from '../../src/lib/frustratometerApi';
 
 const source = () => readFileSync('src/components/ResultsViewer.tsx', 'utf8');
 
@@ -29,18 +29,18 @@ function ContinuationHarness({
     onSubmit: (payload: Record<string, unknown>) => void;
 }) {
     const [enabled, setEnabled] = useState(true);
-    const [settings, setSettings] = useState<FrustraMpnnRequestedSettings>(() => hydrateFrustraMpnnSettings(persisted));
+    const [settings, setSettings] = useState<FrustratometerSettings>(() => hydrateFrustratometerSettings(persisted));
     return <div>
         <label>
             <input
-                data-continuation-frustrampnn-enabled
+                data-continuation-frustratometer-enabled
                 type="checkbox"
                 checked={enabled}
                 onChange={(event) => setEnabled(event.currentTarget.checked)}
             />
-            FrustraMPNN
+            PyTorch Frustratometer
         </label>
-        {enabled ? <FrustraMpnnSettingsPanel value={settings} onChange={setSettings} /> : null}
+        {enabled ? <FrustratometerSettingsPanel value={settings} onChange={setSettings} /> : null}
         <button
             type="button"
             onClick={() => onSubmit(buildAntibodyContinuationParamOverrides({}, enabled, settings))}
@@ -54,69 +54,59 @@ afterEach(() => {
     document.body.replaceChildren();
 });
 
-describe('ResultsViewer antibody continuation FrustraMPNN contract', () => {
+describe('ResultsViewer antibody continuation PyTorch Frustratometer contract', () => {
     it('composes the authoritative settings panel and canonical launch serialization', () => {
         const resultsViewer = source();
-        expect(resultsViewer).toContain("from './frustrampnn/FrustraMpnnSettingsPanel.js'");
-        expect(resultsViewer).toContain('hydrateFrustraMpnnSettings');
+        expect(resultsViewer).toContain("import('./frustratometer/FrustratometerSettingsPanel')");
+        expect(resultsViewer).toContain('hydrateFrustratometerSettings');
         expect(resultsViewer).toContain('buildAntibodyContinuationParamOverrides');
-        expect(resultsViewer).toContain('settingsControl={frustrampnnSettingsControl}');
-        expect(resultsViewer).toMatch(/frustrampnn_settings:\s*frustrampnnSettings/);
+        expect(resultsViewer).toContain('settingsControl={frustratometerSettingsControl}');
+        expect(resultsViewer).toMatch(/frustratometerSettings[ ]*:/);
     });
 
-    it('round-trips v2 batching controls into the complete continuation payload', async () => {
+    it('round-trips Frustratometer controls into the complete continuation payload', async () => {
         const submissions: Record<string, unknown>[] = [];
         const persisted = {
-            ...CANONICAL_FRUSTRAMPNN_SETTINGS,
-            batching_enabled: true,
-            structures_per_job: 17,
+            ...DEFAULT_FRUSTRATOMETER_SETTINGS,
+            modes: ['singleresidue', 'mutational'],
+            min_seq_sep: 4,
         };
         const { container, root } = await mount(<ContinuationHarness persisted={persisted} onSubmit={(payload) => submissions.push(payload)} />);
 
-        const enabled = container.querySelector<HTMLInputElement>('[data-continuation-frustrampnn-enabled]');
-        const batching = container.querySelector<HTMLInputElement>('[data-frustrampnn-batching-enabled]');
-        const count = container.querySelector<HTMLInputElement>('[data-frustrampnn-structures-number]');
+        const enabled = container.querySelector<HTMLInputElement>('[data-continuation-frustratometer-enabled]');
+        const srScan = container.querySelector<HTMLInputElement>('input[aria-label="Single-residue 20-AA mutation scan"]');
+        const minSep = container.querySelector<HTMLInputElement>('input[aria-label="Minimum sequence separation"]');
         expect(enabled?.checked).toBe(true);
-        expect(batching?.checked).toBe(true);
-        expect(count?.value).toBe('17');
+        expect(srScan?.checked).toBe(true);
+        expect(minSep?.value).toBe('4');
 
         await act(async () => {
-            Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set?.call(count, '23');
-            count!.dispatchEvent(new Event('input', { bubbles: true }));
+            Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set?.call(minSep, '6');
+            minSep!.dispatchEvent(new Event('input', { bubbles: true }));
         });
         await act(async () => Array.from(container.querySelectorAll('button')).find((button) => button.textContent === 'Continue')!.click());
 
         expect(submissions).toHaveLength(1);
         expect(submissions[0]).toMatchObject({
-            run_frustrampnn: true,
-            frustrampnn_requiredness: 'required',
-            frustrampnn_settings: {
-                schema_name: 'frustrampnn_settings',
-                schema_version: 2,
-                batching_enabled: true,
-                structures_per_job: 23,
+            run_frustratometer: true,
+            frustratometer_settings: {
+                modes: ['singleresidue', 'mutational'],
+                min_seq_sep: 6,
+                singleresidue_scan: true,
             },
         });
         await act(async () => root.unmount());
     });
 
-    it('hydrates legacy v1 settings to disabled batching and preserves disabled submission behavior', async () => {
-        const legacy = {
-            schema_name: 'frustrampnn_settings',
-            schema_version: 1,
-            protein_selection: CANONICAL_FRUSTRAMPNN_SETTINGS.protein_selection,
-            source_structure: CANONICAL_FRUSTRAMPNN_SETTINGS.source_structure,
-            classification_policy: CANONICAL_FRUSTRAMPNN_SETTINGS.classification_policy,
-        };
+    it('hydrates partial settings to canonical defaults and preserves disabled submission behavior', async () => {
         const submissions: Record<string, unknown>[] = [];
-        const { container, root } = await mount(<ContinuationHarness persisted={legacy} onSubmit={(payload) => submissions.push(payload)} />);
+        const { container, root } = await mount(<ContinuationHarness persisted={{ modes: ['singleresidue'] }} onSubmit={(payload) => submissions.push(payload)} />);
 
-        expect(container.querySelector<HTMLInputElement>('[data-frustrampnn-batching-enabled]')?.checked).toBe(false);
-        expect(container.querySelector<HTMLInputElement>('[data-frustrampnn-structures-number]')?.value).toBe('1');
-        await act(async () => container.querySelector<HTMLInputElement>('[data-continuation-frustrampnn-enabled]')!.click());
-        expect(container.querySelector('[data-frustrampnn-settings-panel]')).toBeNull();
+        expect(container.querySelector<HTMLInputElement>('input[aria-label="Minimum sequence separation"]')?.value).toBe('3');
+        await act(async () => container.querySelector<HTMLInputElement>('[data-continuation-frustratometer-enabled]')!.click());
+        expect(container.querySelector('[data-frustratometer-settings-panel]')).toBeNull();
         await act(async () => Array.from(container.querySelectorAll('button')).find((button) => button.textContent === 'Continue')!.click());
-        expect(submissions).toEqual([{ run_frustrampnn: false }]);
+        expect(submissions).toEqual([{ run_frustratometer: false }]);
         await act(async () => root.unmount());
     });
 });

@@ -25,7 +25,7 @@ const oldAdapter = api.defaults.adapter;
 const peptide: ProtenixComponent = { id: 'P', type: 'peptide', sequence: 'YAQGTFTSDYSILLDKKAQAAFIEYLLEGG', count: 2, copy_ids: ['P1', 'P2'],
     modifications: [{ ptmPosition: 2, ptmType: 'CCD_AIB' }, { ptmPosition: 13, ptmType: 'CCD_2ML' }, { ptmPosition: 20, ptmType: 'CCD_AIB' }],
     pairedMsa: '', unpairedMsa: '>query\nYAQGTFTSDYSILLDKKAQAAFIEYLLEGG', pairedMsaPath: 'inputs/paired.a3m', unpairedMsaPath: 'inputs/unpaired.a3m', msa: { precomputed_msa_dir: 'inputs/msa' }, templatesPath: 'inputs/hits.hhr' };
-const fixture = { pred_method: 'protenix', sequence: peptide.sequence, primary_chain_id: 'P', protenix_use_msa: false, run_frustrampnn: false,
+const fixture = { pred_method: 'protenix', sequence: peptide.sequence, primary_chain_id: 'P', protenix_use_msa: false, run_frustratometer: false,
     complex_components: [
         { id: 'L', type: 'ligand', ligand_file: 'inputs/ligand.sdf', count: 15, copy_ids: Array.from({ length: 15 }, (_, i) => `L${i + 1}`) },
         peptide,
@@ -63,7 +63,7 @@ afterEach(async () => {
 
 
 it.each([{ ccd: [] }, { ccd: ['ATP'] }, { ccd: ['NAG', 'MAN', 'NAG'] }])('retains CCD list $ccd across Protenix inspection, unrelated edits and serialized reopen', async ({ ccd }) => {
-    await mount({ pred_method: 'esmfold2', esmf_use_msa: false, run_frustrampnn: false,
+    await mount({ pred_method: 'esmfold2', esmf_use_msa: false, run_frustratometer: false,
         complex_components: [{ id: 'A', type: 'protein', sequence: 'ACDE' }, { id: 'L', type: 'ligand', ccd }] });
     await switchPredictor('protenix');
     const retained = renderer.root.findByProps({ 'aria-label': 'Entity 2 retained CCD list' });
@@ -80,7 +80,7 @@ it.each([{ ccd: [] }, { ccd: ['ATP'] }, { ccd: ['NAG', 'MAN', 'NAG'] }])('retain
 });
 
 it('only an explicit Protenix CCD edit replaces a retained list with its exact scalar dialect', async () => {
-    await mount({ pred_method: 'protenix', protenix_use_msa: false, run_frustrampnn: false,
+    await mount({ pred_method: 'protenix', protenix_use_msa: false, run_frustratometer: false,
         complex_components: [{ id: 'A', type: 'protein', sequence: 'ACDE' }, { id: 'L', type: 'ligand', ccd: ['NAG', 'MAN'] }, { id: 'I', type: 'ion', ccd: 'ZN' }] });
     expect(renderer.root.findByProps({ 'aria-label': 'Entity 3 ccd' }).props.value).toBe('ZN');
     await change('Entity 2 ccd', 'CCD_NAG_MAN');
@@ -102,7 +102,7 @@ it('ESMFold2 exact zero-based chemistry, inline MSA and chain conditioning survi
     ];
     const bonds = [{ chain_id1: 'A2', res_idx1: 0, atom_idx1: 0, chain_id2: 'L', res_idx2: 0, atom_idx2: 3 }];
     const distograms = [{ chain_id: 'A2', distogram: [[0, 4], [4, 0]] }];
-    await mount({ pred_method: 'esmfold2', complex_components: components, esmf_use_msa: false, run_frustrampnn: false,
+    await mount({ pred_method: 'esmfold2', complex_components: components, esmf_use_msa: false, run_frustratometer: false,
         esmf_covalent_bonds: bonds, esmf_distogram_conditioning: distograms });
     await change('ESMFold2 entity 1 modification 1 position', '1');
     await change('ESMFold2 bond 1 atom_idx2', '0');
@@ -121,7 +121,7 @@ it('ESMFold2 exact zero-based chemistry, inline MSA and chain conditioning survi
     await switchPredictor('boltz-2'); expect(preview().complex_components[0].modifications).toEqual([{ position: 1, ccd: 'SEP' }]);
 });
 it('ESMFold2 native ordered ID lists retain copy identity and explicit null MSA through cold reopen', async () => {
-    await mount({ pred_method: 'esmfold2', complex_components: [{ id: ['Z2', 'Z1'], type: 'protein', sequence: 'ACDE', msa: null, modifications: [{ position: 0, ccd: 'MSE' }] }, { id: ['L2', 'L1'], type: 'ligand', ccd: ['ATP'] }], esmf_use_msa: false, run_frustrampnn: false });
+    await mount({ pred_method: 'esmfold2', complex_components: [{ id: ['Z2', 'Z1'], type: 'protein', sequence: 'ACDE', msa: null, modifications: [{ position: 0, ccd: 'MSE' }] }, { id: ['L2', 'L1'], type: 'ligand', ccd: ['ATP'] }], esmf_use_msa: false, run_frustratometer: false });
     expect(preview().complex_components[0]).toMatchObject({ id: 'Z2', copy_ids: ['Z2', 'Z1'], msa: null });
     expect(preview().complex_components[1]).toMatchObject({ id: 'L2', copy_ids: ['L2', 'L1'], ccd: ['ATP'] });
     await change('ESMFold2 entity 1 copy IDs', 'Z1,Z2');
@@ -132,7 +132,7 @@ it('ESMFold2 native ordered ID lists retain copy identity and explicit null MSA 
 it.each(['components', 'sequences'])('ESMFold2 native %s document clone retains ordered ID lists and task-level conditioning', async key => {
     const bond = { chain_id1: 'B', res_idx1: 0, atom_idx1: 0, chain_id2: 'L', res_idx2: 0, atom_idx2: 1 };
     const distogram = { chain_id: 'B', distogram: [[0]] };
-    await mount({ pred_method: 'esmfold2', esmf_use_msa: false, run_frustrampnn: false, complex_components: {
+    await mount({ pred_method: 'esmfold2', esmf_use_msa: false, run_frustratometer: false, complex_components: {
         [key]: [{ id: ['B', 'A'], type: 'protein', sequence: 'ACDE', msa: null, modifications: [{ position: 0, ccd: 'MSE' }] }, { id: 'L', type: 'ligand', ccd: ['ATP'] }],
         covalent_bonds: [bond], distogram_conditioning: [distogram],
     } });
@@ -144,7 +144,7 @@ it.each(['components', 'sequences'])('ESMFold2 native %s document clone retains 
 });
 
 it('fresh ESMFold2 controls submit explicit null and empty inline MSA without borrowing Boltz numeric positions', async () => {
-    await mount({ pred_method: 'boltz', complex_components: [{ id: 'A', type: 'protein', sequence: 'ACDE', modifications: [{ position: 1, ccd: 'SEP' }], msa: 'empty' }], boltz_use_msa: false, esmf_use_msa: false, run_frustrampnn: false });
+    await mount({ pred_method: 'boltz', complex_components: [{ id: 'A', type: 'protein', sequence: 'ACDE', modifications: [{ position: 1, ccd: 'SEP' }], msa: 'empty' }], boltz_use_msa: false, esmf_use_msa: false, run_frustratometer: false });
     await switchPredictor('esmfold'); expect(preview().complex_components[0]).not.toHaveProperty('modifications');
     await click('Add ESMFold2 modification to A'); await change('ESMFold2 entity 1 modification 1 CCD', 'MSE');
     await change('ESMFold2 entity 1 MSA mode', 'none');
@@ -153,7 +153,7 @@ it('fresh ESMFold2 controls submit explicit null and empty inline MSA without bo
     await click('Launch Prediction'); expect(posts[0].params.complex_components[0].msa).toEqual({ sequences: [] });
 });
 it('ESMFold2 sequence edits clear derived alignments but retain exact positional intent across saved reopen', async () => {
-    await mount({ pred_method: 'esmfold2', complex_components: [{ id: 'A', type: 'protein', sequence: 'ACDE', modifications: [{ position: 0, ccd: 'MSE' }], msa: { sequences: ['ACDE'] }, msa_path: 'inputs/old.a3m' }], esmf_use_msa: false, run_frustrampnn: false });
+    await mount({ pred_method: 'esmfold2', complex_components: [{ id: 'A', type: 'protein', sequence: 'ACDE', modifications: [{ position: 0, ccd: 'MSE' }], msa: { sequences: ['ACDE'] }, msa_path: 'inputs/old.a3m' }], esmf_use_msa: false, run_frustratometer: false });
     await act(async () => renderer.root.findAllByType('textarea').find(n => n.props.value === 'ACDE')!.props.onChange({ target: { value: 'ACDF' } }));
     const saved = await save(); await close(); await mount(saved);
     expect(preview().complex_components[0]).not.toHaveProperty('msa');
@@ -165,7 +165,7 @@ it('ESMFold2 sequence edits clear derived alignments but retain exact positional
 it('Boltz native dialect controls preserve copy order, chemistry, constraints, affinity and seed zero across switch/save/clone', async () => {
     const constraints = [{ bond: { atom1: ['P2', 2, 'CA'], atom2: ['L', 1, 'C1'] } }, { contact: { token1: ['P1', 3], token2: ['L', 'C2'], max_distance: 6, force: false } }, { pocket: { binder: 'L', contacts: [['P1', 4]], max_distance: 8 } }];
     const components = [{ id: 'P', type: 'protein', sequence: 'ACDE', count: 2, copy_ids: ['P1', 'P2'], cyclic: true, modifications: [{ position: 2, ccd: 'CSO' }], msa: 'empty' }, { id: 'L', type: 'ligand', ccd: ['ATP'], name: 'ligand' }];
-    await mount({ pred_method: 'boltz', boltz_use_msa: false, protenix_use_msa: false, run_frustrampnn: false, complex_components: components, constraints, properties: [{ affinity: { binder: 'L' } }] });
+    await mount({ pred_method: 'boltz', boltz_use_msa: false, protenix_use_msa: false, run_frustratometer: false, complex_components: components, constraints, properties: [{ affinity: { binder: 'L' } }] });
     await change('Boltz seed', '0'); await change('Boltz entity 1 copy IDs', 'P2,P1'); await change('Boltz entity 1 name', 'display rename');
     await change('Boltz entity 1 modification 1 CCD', 'SEP');
     await switchPredictor('protenix'); const saved = await save(); await close(); await mount(saved); await switchPredictor('boltz-2');
@@ -232,7 +232,7 @@ it('ensemble and ESMFold2 batch keep native settings through saved inactive sele
     await click('Launch Prediction'); expect(posts).toHaveLength(1);
     expect(posts[0].params.covalent_bonds).toEqual(fixture.covalent_bonds);
     await close();
-    await mount({ pred_method: 'esmfold2', sequence: 'ACDE', primary_chain_id: 'B', complex_components: [{ id: 'A', type: 'protein', sequence: 'GGGG' }, { id: 'B', type: 'protein', sequence: 'ACDE' }], esmf_use_msa: false, seed: 0, num_loops: 7, num_sampling_steps: 125, num_diffusion_samples: 3, model_variant: 'full', run_frustrampnn: false, sequence_batch_component_id: 'B', sequence_batch_input: '>variant1\nAAAA\n>variant2\nCCCC' });
+    await mount({ pred_method: 'esmfold2', sequence: 'ACDE', primary_chain_id: 'B', complex_components: [{ id: 'A', type: 'protein', sequence: 'GGGG' }, { id: 'B', type: 'protein', sequence: 'ACDE' }], esmf_use_msa: false, seed: 0, num_loops: 7, num_sampling_steps: 125, num_diffusion_samples: 3, model_variant: 'full', run_frustratometer: false, sequence_batch_component_id: 'B', sequence_batch_input: '>variant1\nAAAA\n>variant2\nCCCC' });
     await switchPredictor('boltz-2'); const saved = await save(); await close(); await mount(saved); await switchPredictor('esmfold');
     await click('Launch Prediction'); expect(posts).toHaveLength(1);
     expect(posts[0].params).toMatchObject({ seed: 0, num_loops: 7, num_sampling_steps: 125, num_diffusion_samples: 3, sequence_batch_component_id: 'B', sequence_batch_entries: [{ name: 'variant1', sequence: 'AAAA' }, { name: 'variant2', sequence: 'CCCC' }] });
@@ -242,7 +242,7 @@ it('retains Boltz native modification, cyclic, MSA and CCD-list dialects without
     const components = [{ id: 'A', type: 'protein', name: 'native Boltz', sequence: 'ACG', count: 2,
         copy_ids: ['A1', 'A2'], modifications: [{ position: 2, ccd: 'CSO' }], cyclic: true, msa: 'empty' },
         { id: 'L', type: 'ligand', ccd: ['ATP'], name: 'native CCD list' }];
-    await mount({ pred_method: 'boltz', sequence: 'ACG', primary_chain_id: 'A', boltz_use_msa: false, complex_components: components, run_frustrampnn: false });
+    await mount({ pred_method: 'boltz', sequence: 'ACG', primary_chain_id: 'A', boltz_use_msa: false, complex_components: components, run_frustratometer: false });
     const saved = await save();
     expect(saved.complex_components).toEqual(components);
     await close(); await mount(saved); await click('Launch Prediction');
@@ -254,7 +254,7 @@ it('Boltz native controls retain independent task chemistry and zero seed throug
         { contact: { token1: ['A', 1], token2: ['B', 1], max_distance: 8, force: false } },
         { pocket: { binder: 'L', contacts: [['A', 2]], max_distance: 6, force: true } }];
     const properties = [{ affinity: { binder: 'L' } }];
-    await mount({ pred_method: 'boltz', sequence: 'ACG', primary_chain_id: 'A', boltz_use_msa: false, protenix_use_msa: false, run_frustrampnn: false,
+    await mount({ pred_method: 'boltz', sequence: 'ACG', primary_chain_id: 'A', boltz_use_msa: false, protenix_use_msa: false, run_frustratometer: false,
         complex_components: [{ id: 'A', type: 'protein', name: 'native', sequence: 'ACG', modifications: [{ position: 2, ccd: 'CSO' }] }, { id: 'B', type: 'protein', sequence: 'ACG' }, { id: 'L', type: 'ligand', ccd: 'ATP' }], constraints, properties });
     await change('Boltz seed', '0'); await change('Boltz entity 1 name', 'renamed');
     await change('Boltz entity 1 count', '17'); await change('Boltz entity 1 modification 1 position', '3');
