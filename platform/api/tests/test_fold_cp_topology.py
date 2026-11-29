@@ -25,7 +25,7 @@ ROOT = Path(__file__).resolve().parents[3]
 
 def params(size=3, topology='1d'):
     return dict(sequence='ACDEFGHIK', size_cp=size, cp_topology=topology,
-                pinned_gpus=list(range(size)), use_msa=False, boltz_use_msa=False, run_frustrampnn=False)
+                pinned_gpus=list(range(size)), use_msa=False, boltz_use_msa=False, run_frustratometer=False)
 
 
 @pytest.mark.parametrize('size', [3, 8])
@@ -241,7 +241,7 @@ def test_real_nextflow_module_emits_native_cli(tmp_path, size, topology, count, 
                             '-w', str(tmp_path / 'work'), '--out_dir', str(tmp_path / 'out'),
                             '--bcp_repo_path', str(native), '--bcp_input_path', str(input_yaml), '--code_root', str(ROOT),
                             *topology_args, '--bcp_size_cp', str(size),
-                            '--run_frustrampnn', 'false',
+                            '--run_frustratometer', 'false',
                             '--bcp_gpu_ids', ','.join(map(str, range(count)))], cwd=tmp_path, env=env,
                             text=True, capture_output=True, timeout=120)
     if error is None:

@@ -97,7 +97,7 @@ def offline_bundle(tmp_path, monkeypatch):
                           provenance={'remote_execution_assignment': {'lease_id': 'fixture-lease', 'gpu_indices': [0]}},
                           assigned_gpu=0,
                           # This transport fixture selects MSA, not optional Frustra science.
-                          params=dict(run_frustrampnn=False, sequence=SEQUENCE, sequence_name='fixture', pred_method='protenix',
+                          params=dict(run_frustratometer=False, sequence=SEQUENCE, sequence_name='fixture', pred_method='protenix',
                               protenix_msa_backend='colabfold_api', protenix_use_msa=True,
                               msa_cache_dir=str(cache), protenix_seeds='42,71', protenix_n_sample=3))
     target = SimpleNamespace(id='target', remote_root=str(tmp_path/'remote'))

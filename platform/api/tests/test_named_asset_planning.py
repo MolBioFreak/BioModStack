@@ -144,7 +144,7 @@ def test_published_legacy_image_binding_preserves_path_authority(publication, mo
         with transaction(store):
             commit_release(store, 'production', {'BMS_RUNTIME_IMAGE_BOLTZ2_SIF':
                 dict(path=str(source), sha256=digest)})
-    params = dict(sequence='AAAA', boltz_use_msa=False, run_frustrampnn=False)
+    params = dict(sequence='AAAA', boltz_use_msa=False, run_frustratometer=False)
     plan = build_selected_execution_plan(model_id='boltz2', mode='predict',
         entrypoint='structure_prediction.nf', requested=canonical_bytes(params),
         effective=canonical_bytes(params), native_parameters=params,

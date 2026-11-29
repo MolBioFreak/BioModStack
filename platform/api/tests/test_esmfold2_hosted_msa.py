@@ -40,7 +40,7 @@ def provider(monkeypatch, tmp_path):
 def request_params():
     return dict(esmf_use_msa=True, msa_provider='neurosnap_api', model_variant='full',
                 quality_preset='custom', num_loops=3, num_sampling_steps=200,
-                num_diffusion_samples=1, run_frustrampnn=False,
+                num_diffusion_samples=1, run_frustratometer=False,
                 complex_components=[{'type': 'protein', 'id': 'A', 'sequence': 'ACDE'},
                     {'type': 'dna', 'id': 'B', 'sequence': 'GATATGTAGCTGCT'},
                     {'type': 'ligand', 'id': 'C', 'ccd': ['MN']},
@@ -185,7 +185,7 @@ def test_actual_typed_normalization_omitted_values_and_presets(monkeypatch, tmp_
     native_bin.write_text('#!/bin/sh\nexit 99\n')
     native_bin.chmod(0o755)
     monkeypatch.setenv('BMS_NEXTFLOW_BIN', str(native_bin))
-    original = dict(sequence='ACDE', model_variant='full', run_frustrampnn=False)
+    original = dict(sequence='ACDE', model_variant='full', run_frustratometer=False)
     typed = normalize_job_request(JobCreate(name='old-ui', model_id='esmfold2', mode='predict', params=original))
     assert all(k not in typed.params for k in ['num_loops', 'num_sampling_steps', 'num_diffusion_samples', 'quality_preset'])
     params = {**typed.params, 'core_protein_scientific_contract': 1}

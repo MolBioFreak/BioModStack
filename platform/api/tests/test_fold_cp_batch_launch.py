@@ -23,7 +23,7 @@ async def test_named_fold_cp_batch(tmp_path, monkeypatch):
         complex_components=[dict(type='protein', id='A', sequence='GGGG', msa_path=str(supplied)),
                             dict(type='protein', id='B', sequence='MMMM')],
         boltz_use_msa=True, msa_provider='neurosnap_api', bcp_size_cp=2, bcp_cp_topology='1d',
-        pinned_gpus=[0,1,2,3], bcp_gpu_ids='0,1,2,3', boltz_num_samples=3, run_frustrampnn=False)
+        pinned_gpus=[0,1,2,3], bcp_gpu_ids='0,1,2,3', boltz_num_samples=3, run_frustratometer=False)
     out = tmp_path / 'out'
     inv = compile_nextflow_invocation('boltz_cp_experimental', 'design', params, str(out))
     inv.materialize_inputs(out)
@@ -77,7 +77,7 @@ def test_unaligned_fold_cp_inputs(tmp_path, batch):
     inputs = dict(sequence_batch_entries=rows) if batch else dict(sequence='ACDE')
     out = tmp_path / 'out'
     inv = compile_nextflow_invocation('boltz_cp_experimental', 'design',
-        dict(**inputs, boltz_use_msa=False, pinned_gpus=[0], run_frustrampnn=False), str(out))
+        dict(**inputs, boltz_use_msa=False, pinned_gpus=[0], run_frustratometer=False), str(out))
     inv.materialize_inputs(out)
     run_fixture(tmp_path, inv.native_parameters)
     published = out / 'cif_files/predictions'

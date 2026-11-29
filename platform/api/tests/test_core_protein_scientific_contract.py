@@ -36,7 +36,7 @@ def test_supported_callers_receive_current_revision_by_default():
     assert CALLER in c.SUPPORTED_CALLERS
     for caller in c.SUPPORTED_CALLERS:
         assert c.admission_revision(*caller) == c.REVISION
-    for caller in [("rf3", "predict"), ("nanopore", "basecall"), ("frustrampnn", "analyze"),
+    for caller in [("rf3", "predict"), ("nanopore", "basecall"), ("pytorch_frustratometer", "analyze"),
                    ("unknown", "predict")]:
         assert c.admission_revision(*caller) is None
 

@@ -97,20 +97,20 @@ def test_review_is_not_failure_and_explicit_terminal_states_are_retained():
 @pytest.mark.parametrize('terminal', ['not_requested', 'skipped'])
 def test_recorded_optional_skip_is_not_unknown_or_execution_failure(terminal):
     job = fixture_job('protenix', 'predict')
-    job.update(completed_stages=['protenix'], provenance=plan('protenix', 'frustrampnn'))
+    job.update(completed_stages=['protenix'], provenance=plan('protenix', 'pytorch_frustratometer'))
     job['provenance']['stage_terminal_states'] = {
-        'frustrampnn': {'status': terminal, 'output_files': []},
+        'pytorch_frustratometer': {'status': terminal, 'output_files': []},
         'unresolved': {'status': 'future_status'},
     }
     before = deepcopy(job)
     actual = {row['id']: row for row in project_execution_stages(job)}
-    assert actual['frustrampnn']['state'] == terminal
-    assert actual['frustrampnn']['source'] == 'recorded'
+    assert actual['pytorch_frustratometer']['state'] == terminal
+    assert actual['pytorch_frustratometer']['source'] == 'recorded'
     assert actual['protenix']['state'] == 'completed'
     assert actual['unresolved']['state'] == 'unknown'
     assert job == before
     response = JobResponse(id='skip', name='skip', **job).model_dump()
-    assert next(row for row in response['execution_stages'] if row['id'] == 'frustrampnn')['state'] == terminal
+    assert next(row for row in response['execution_stages'] if row['id'] == 'pytorch_frustratometer')['state'] == terminal
     assert response['status'] == 'completed'
 
 
@@ -202,7 +202,7 @@ async def test_http_summary_full_detail_stages_agree_without_n_plus_one(tmp_path
                      provenance={'remote_execution_assignment': {'resources': {
                          'components': [{'component_key': 'RunPPIFlowGeneration'}]}},
                          'stage_terminal_states': {'separate_failure': {'status': 'failed'},
-                                                   'frustrampnn': {'status': 'not_requested'}}})
+                                                   'pytorch_frustratometer': {'status': 'not_requested'}}})
         session.add(remote)
         expected[remote.id] = project_execution_stages(remote)
         for status in ('running', 'awaiting_input', 'failed', 'cancelled'):

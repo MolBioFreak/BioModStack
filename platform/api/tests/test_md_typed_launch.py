@@ -541,8 +541,6 @@ def test_launch_recompiles_digest_and_calls_one_canonical_job_wrapper(
             launch_context_id=None,
             launch_context_binding=None,
             return_uri=None,
-            frustrampnn_result_count=0,
-            frustrampnn_reopen_destination=None,
             conformational_mapping_request_id=None,
         )
 

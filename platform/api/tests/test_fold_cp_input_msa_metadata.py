@@ -22,7 +22,7 @@ def compiled(tmp_path, frustra=False, provider='neurosnap_api', preview=False, u
         boltz_sampling_steps=200, boltz_recycling_steps=3, boltz_num_samples=1,
         msa_neurosnap_coverage_percent=35, msa_neurosnap_identity_percent=50,
         msa_neurosnap_max_sequences=1000000, msa_neurosnap_pad_sequences=False,
-        msa_neurosnap_force_uppercase=False, run_frustrampnn=frustra)
+        msa_neurosnap_force_uppercase=False, run_frustratometer=frustra)
     if preview:
         params.pop('gpu_id')
     inv = compile_nextflow_invocation('boltz_cp_experimental', 'design', params, str(tmp_path / 'out'),

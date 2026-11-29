@@ -147,33 +147,6 @@ async def test_initial_generation_explicit_document_selection(stores, model, mod
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("model", ["ppiflow", "boltzgen"])
-@pytest.mark.parametrize("zero", [False, True])
-async def test_native_publication_survives_existing_optional_failure(stores, monkeypatch, model, zero):
-    from services import result_ingester
-    root, _, core = stores
-    output = root / "results/generation"
-    native_output(output, model, "protein_binder", zero)
-    read = pp.read_published_generation_results if model == "ppiflow" else bg.read_published_generation_results
-
-    async def broken_attachment(*args, **kwargs):
-        raise RuntimeError("fixture optional attachment failure")
-
-    monkeypatch.setattr(result_ingester, "_ingest_explicit_frustrampnn_results", broken_attachment)
-    async with core() as db:
-        job = running_job(output, model, "protein_binder")
-        job.stage_outputs = {"frustrampnn": ["fixture-invalid-manifest"]}
-        db.add(job)
-        await db.commit()
-        result = await finalize_successful_job(job, str(output), db)
-        assert not result.completed
-        assert job.provenance["result_integrity"]["primary_validated"] is True
-        assert job.provenance["result_integrity"]["failed_stage"] == "frustrampnn"
-        await read(job, db)
-        assert "fixture optional attachment failure" in job.error_message
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("model", ["ppiflow", "boltzgen"])
 async def test_child_designs_do_not_change_native_generation_publication_count(stores, model):
     root, _, core = stores
     output = root / "results/generation"

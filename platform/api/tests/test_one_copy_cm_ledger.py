@@ -145,7 +145,7 @@ workflow {{
 
 
 def test_retained_result_link_keeps_parent_lifetime_and_mode(tmp_path, monkeypatch):
-    post = load_script('postprocess_conformational_mapping_frustrampnn_v2', monkeypatch)
+    post = load_script('postprocess_conformational_mapping_frustratometer', monkeypatch)
     source = tmp_path/'source'; source.write_bytes(b'immutable published fixture'); source.chmod(0o444)
     before = source.stat()
     child = tmp_path/'child'

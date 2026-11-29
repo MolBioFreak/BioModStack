@@ -63,17 +63,16 @@ async def test_native_ingestion_to_selected_job(selected, stage, name, placement
     path, _ = await resolve_native_source(session, owner.id, alt['structures'][0]['artifact_id'])
     assert path.read_text() == PDB.replace('ALA', 'GLY')
     if placement == 'local':
-        from services.frustrampnn.jobs import ENVELOPE_KEY
         frustra = await client.post('/api/binder-continuation/selected', json={
             'source_job_id': source.id, 'design_ids': ['d1'],
-            'native_sources': [row['native_source']], 'operation': 'frustrampnn'})
+            'native_sources': [row['native_source']], 'operation': 'pytorch_frustratometer'})
         assert frustra.status_code == 201, frustra.text
         children = frustra.json()['launched_jobs']
         assert len(children) == 2
         native_child = await session.get(Job, children[1]['id'])
-        selection = native_child.params[ENVELOPE_KEY]['selection'][0]
-        assert selection['design_id'] is None
-        assert selection['producer_coordinates']['selected_document']['artifact_id'] == row['artifact_id']
+        assert native_child.model_id == 'pytorch_frustratometer'
+        assert native_child.params.get('source_design_id') is None
+        assert native_child.params['source_metadata']['selected_document']['artifact_id'] == row['artifact_id']
         single = await client.post('/api/binder-continuation/selected', json={
             'source_job_id': source.id, 'native_sources': [alt['structures'][0]['native_source']],
             'operation': 'proteinmpnn', 'params': {'mpnn_relax_max_cycles': 0}})

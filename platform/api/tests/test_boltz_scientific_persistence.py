@@ -10,7 +10,7 @@ from database import Design
 from services.result_ingester import ingest_job_results
 from test_core_protein_candidates import setup, job as base_job
 from services.boltz_launch_authority import build_authority, sequence_metadata, digest
-from services.frustrampnn.contracts import canonical_json_bytes
+from services.canonical_json import canonical_json_bytes
 
 
 def job(tmp_path, marked=True):
@@ -350,8 +350,7 @@ async def test_commit_false_leaves_publication_to_caller(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_frustra_cannot_bypass_native_publication(tmp_path, monkeypatch):
-    from services import result_ingester
+async def test_missing_launch_authority_fails_native_publication(tmp_path):
     factory, engine = await setup(tmp_path)
     try:
         async with factory() as session:
@@ -359,9 +358,6 @@ async def test_frustra_cannot_bypass_native_publication(tmp_path, monkeypatch):
             current.model_id = 'boltz2'
             session.add(current)
             await session.commit()
-            async def specialized(*args, **kwargs):
-                return 17
-            monkeypatch.setattr(result_ingester, '_ingest_explicit_frustrampnn_results', specialized)
             with pytest.raises(RuntimeError, match='launch authority'):
                 await ingest_job_results('job', str(tmp_path), session)
     finally:
@@ -441,16 +437,19 @@ async def test_publication_owner_rolls_back_after_native_rows_flushed(tmp_path, 
     factory, engine = await setup(tmp_path)
     reached = []
 
-    async def fail_component(current, output, session, **kwargs):
+    real_publish = result_ingester._publish_primary_results
+
+    async def fail_after_publish(job_id, current, output, session, *args, **kwargs):
+        await real_publish(job_id, current, output, session, *args, **kwargs)
         # The real native writer has deleted stage rows, inserted both candidates,
-        # and flushed its publication receipt before this later component fails.
+        # and flushed its publication receipt before a later failure occurs.
         rows = list((await session.execute(select(Design))).scalars())
         assert len(rows) == 2 and all(row.source_stage is None for row in rows)
         assert 'core_protein_candidate_publication' in current.provenance
         reached.append(True)
         raise RuntimeError('injected component failure after native flush')
 
-    monkeypatch.setattr(result_ingester, '_ingest_explicit_frustrampnn_results', fail_component)
+    monkeypatch.setattr(result_ingester, '_publish_primary_results', fail_after_publish)
     try:
         async with factory() as session:
             current = job(tmp_path)

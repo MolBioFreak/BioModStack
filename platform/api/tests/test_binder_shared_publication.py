@@ -7,14 +7,10 @@ import pytest_asyncio
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
-from database import Base, Design, Job, FrustraMPNNResult, ExecutionTarget
+from database import Base, Design, Job, ExecutionTarget
 from services import result_ingester as ingester
 from services import stage_review
 from services.result_state_integrity import finalize_successful_job
-from test_frustrampnn_result_ingestion import (
-    _parent_bundle, _seed_parent_job, _publish_primary_pdb,
-    _bind_primary_csv_to_bundles, MANIFEST_PATH,
-)
 
 
 PDB = 'ATOM      1  CA  ALA A   1       0.000   0.000   0.000  1.00 90.00           C\nEND\n'
@@ -190,20 +186,14 @@ async def test_raw_same_basename_documents_survive_publication_replay(tmp_path, 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('manual', [False, True])
 @pytest.mark.parametrize('preexisting', [False, True])
-async def test_actual_finalizer_optional_failure_retry_and_component_ingestion(tmp_path, store, manual, preexisting):
+async def test_actual_finalizer_primary_publication_manual_return_and_replay(tmp_path, store, manual, preexisting):
     root = tmp_path / 'publication'
-    bundle = root / 'frustrampnn' / 'results' / 'candidate'
-    candidate_id, invocation_id, _ = _parent_bundle(
-        bundle, job_root=root, job_id='publication', parent_workflow_id='protein_design',
-        producer_stage='protein_design:af2_terminal',
-        producer_candidate_key='results/best_designs/canonical.pdb')
-    _publish_primary_pdb(root, 'canonical')
-    csv_path = root / 'results' / 'all_designs.csv'
-    csv_path.write_text(f'candidate_id,description,pr_plddt\n{candidate_id},candidate,87\n')
-    _bind_primary_csv_to_bundles(csv_path, [bundle])
-    await _seed_parent_job(store, job_id='publication', job_root=root, manifests=[bundle / MANIFEST_PATH])
+    (root / 'results' / 'best_designs').mkdir(parents=True)
+    (root / 'results' / 'best_designs' / 'canonical.pdb').write_text(PDB)
+    (root / 'results' / 'all_designs.csv').write_text('description,pr_plddt\ncanonical,87\n')
     async with store() as session:
-        owner = await session.get(Job, 'publication')
+        owner = job('publication', output_dir=str(root))
+        session.add(owner)
         if manual:
             session.add(ExecutionTarget(id='target', name='target', provider='vast',
                                         provider_instance_id='fixture', leased_job_id='other-job'))
@@ -212,40 +202,27 @@ async def test_actual_finalizer_optional_failure_retry_and_component_ingestion(t
             owner.remote_attempt_id = 'attempt'
             owner.nextflow_run_id = 'remote:attempt'
             owner.provenance = {'remote_result_generation': {'retained': 'generation'}}
+        await session.commit()
         if preexisting:
             await ingester._ingest_job_results(owner.id, str(root), session)
-        owner.stage_outputs = {'frustrampnn': [str(root / 'missing-manifest.json')]}
-        await session.commit()
+            await session.commit()
         first = await finalize_successful_job(owner, str(root), session)
-        assert not first.completed, owner.error_message
-        assert first.integrity_state == 'ingestion_failed'
+        assert first.completed, owner.error_message
     async with store() as session:
+        rows = (await session.scalars(select(Design))).all()
+        assert len(rows) == 1
+        candidate_id = rows[0].id
         owner = await session.get(Job, 'publication')
-        assert owner.provenance['result_integrity']['primary_validated'] is True
-        assert [row.id for row in (await session.scalars(select(Design))).all()] == [candidate_id]
-        assert not (await session.scalars(select(FrustraMPNNResult))).all()
         if manual:
-            assert owner.remote_state == 'returned_ingestion_failed'
+            assert owner.remote_state == 'ingested'
             assert owner.provenance['remote_result_generation'] == {'retained': 'generation'}
             assert (await session.get(ExecutionTarget, 'target')).leased_job_id == 'other-job'
             owner.remote_state = 'returning'
         owner.status = owner.queue_status = 'running'
-        owner.stage_outputs = {'frustrampnn': [str(bundle / MANIFEST_PATH),
-                                                 str(bundle / 'workflow_component_result_v1.json')]}
         await session.commit()
-        retry = await finalize_successful_job(owner, str(root), session)
-        assert retry.completed, owner.error_message
+        replay = await finalize_successful_job(owner, str(root), session)
+        assert replay.completed, owner.error_message
     async with store() as session:
-        assert [row.id for row in (await session.scalars(select(Design))).all()] == [candidate_id]
-        result = await session.get(FrustraMPNNResult, ('publication', invocation_id))
-        assert result is not None and result.design_id == candidate_id
         owner = await session.get(Job, 'publication')
         assert owner.provenance['result_integrity']['idempotent_prior_results'] is True
-        owner.status = owner.queue_status = 'running'
-        if manual:
-            owner.remote_state = 'returning'
-        await session.commit()
-        assert (await finalize_successful_job(owner, str(root), session)).completed
-    async with store() as session:
-        assert len((await session.scalars(select(FrustraMPNNResult))).all()) == 1
         assert [row.id for row in (await session.scalars(select(Design))).all()] == [candidate_id]

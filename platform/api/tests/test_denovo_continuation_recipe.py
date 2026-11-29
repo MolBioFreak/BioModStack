@@ -127,8 +127,8 @@ def test_replay_actual_mounted_native_request(tmp_path, monkeypatch):
     monkeypatch.setattr(nextflow, 'resolve_nextflow_executable', lambda: 'nextflow')
     monkeypatch.setattr('services.gpu_config.read_scheduler_config', lambda: {})
     for batch in (False, True):
-        from services.job_requests import _normalize_frustrampnn_settings
-        params = _normalize_frustrampnn_settings(request.model_id, request.mode, request.params)
+        from services.job_requests import _normalize_frustratometer_settings
+        params = _normalize_frustratometer_settings(request.model_id, request.mode, request.params)
         # Compiler-only scheduler placement fixture; no GPU query or execution.
         params['gpu_id'] = 0
         if batch:

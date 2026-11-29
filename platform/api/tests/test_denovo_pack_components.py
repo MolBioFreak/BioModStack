@@ -27,7 +27,7 @@ def test_components_are_published_with_the_usual_loop_selected_by_default():
     ids = [item['model_id'] for item in components]
     assert len(ids) == len(set(ids))
     assert {item['model_id'] for item in components if item['selected_by_default']} == {
-        'rfd4_proteina', 'proteinmpnn', 'fampnn', 'frustrampnn', 'protenix'}
+        'rfd4_proteina', 'proteinmpnn', 'fampnn', 'pytorch_frustratometer', 'protenix'}
     assert all(item['label'] for item in components)
 
 
@@ -54,7 +54,7 @@ def test_default_selection_leaves_out_the_heavy_models_it_does_not_need():
     for omitted in ('laproteina.sif', 'complexa.sif', 'disco.sif', 'esmfold2.sif', 'boltz2.sif', 'foundry.sif',
                     'laproteina', 'esmfold2', 'boltz'):
         assert omitted not in chosen
-    assert {'protenix.sif', 'frustrampnn.sif', 'fampnn.sif', 'proteinmpnn.sif', 'rfd4_proteina.sif'} <= chosen
+    assert {'protenix.sif', 'pytorch_frustratometer.sif', 'fampnn.sif', 'proteinmpnn.sif', 'rfd4_proteina.sif'} <= chosen
 
 
 def test_shared_dependencies_are_counted_once():

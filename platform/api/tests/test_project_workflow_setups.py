@@ -305,7 +305,6 @@ def test_unavailable_capabilities_remain_catalogued_but_hidden_from_project_pick
         "protein.sequence_design.fampnn",
         "protein.sequence_design.proteinmpnn",
         "protein.simulation.gromacs_md",
-        "protein.analysis.frustrampnn",
     }
     assert hidden_ids.isdisjoint(ready_ids)
     complete_by_id = {item["capability_id"]: item for item in complete["capabilities"]}

@@ -7,8 +7,8 @@ from pathlib import Path
 
 import pytest
 
-from services.frustrampnn.contracts import canonical_json_bytes
-from services.frustrampnn.settings import default_settings
+from services.canonical_json import canonical_json_bytes
+from services.frustratometer.settings import default_settings
 
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -52,6 +52,8 @@ def _run_nextflow(*args: str, env_overrides: dict[str, str] | None = None) -> su
     })
     if env_overrides:
         env.update(env_overrides)
+    if "NXF_HOME" not in env:
+        env["NXF_HOME"] = env.get("NEXTFLOW_HOME") or str(Path(os.environ.get("HOME", str(Path.home()))) / ".nextflow")
     resolved_args = [
         str((REPO_ROOT / arg).resolve())
         if arg.endswith(".nf") and (REPO_ROOT / arg).is_file()
@@ -173,13 +175,7 @@ def test_esmfold2_structure_prediction_preview_uses_parent_workflow(tmp_path: Pa
         nextflow_home.mkdir()
         work_dir.mkdir()
         out_dir.mkdir()
-        settings_json = canonical_json_bytes(
-            default_settings().model_dump(
-                mode="json",
-                exclude_none=False,
-                exclude={"settings_value_origin"},
-            )
-        ).decode("utf-8")
+        settings_json = canonical_json_bytes(default_settings()).decode("utf-8")
 
         result = _run_nextflow(
             "run",
@@ -196,14 +192,10 @@ def test_esmfold2_structure_prediction_preview_uses_parent_workflow(tmp_path: Pa
             "esmfold2_parent_preview",
             "--pred_method",
             "esmfold2",
-            "--run_frustrampnn",
+            "--run_frustratometer",
             "true",
-            "--frustrampnn_settings",
+            "--frustratometer_settings",
             settings_json,
-            "--frustrampnn_settings_value_origin",
-            "bms_default",
-            "--frustrampnn_physical_gpu_id",
-            "3",
             "--job_id",
             "esmfold2-parent-preview",
             "--code_root",
