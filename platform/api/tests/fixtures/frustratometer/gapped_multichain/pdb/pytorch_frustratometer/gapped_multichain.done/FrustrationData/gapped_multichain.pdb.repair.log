@@ -1,0 +1,6 @@
+# PDB repair log for /tmp/bms-frustra-z_ataws6/input/gapped_multichain.pdb
+BACKBONE_RECONSTRUCTED: chain_index=0 residue_index=20 (auth 21) missing=C method=auto
+EXCLUDED_PARTIAL_BB: chain_index=0 residue_index=20 (auth 21) (C missing in original PDB; C zeroed, residue excluded)
+CB_PLACED: chain_index=0 residue_index=10 (auth 10)
+CB_PLACED: chain_index=1 residue_index=7 (auth 107)
+CB_PLACED: chain_index=1 residue_index=13 (auth 113)

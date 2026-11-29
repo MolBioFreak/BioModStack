@@ -1,0 +1,143 @@
+{
+  "artifacts": [
+    "gapped_multichain.done/FrustrationData/gapped_multichain.pdb",
+    "gapped_multichain.done/FrustrationData/gapped_multichain.pdb.repair.log",
+    "gapped_multichain.done/FrustrationData/gapped_multichain.pdb.repair_map.tsv",
+    "gapped_multichain.done/FrustrationData/gapped_multichain.pdb_mutational",
+    "gapped_multichain.done/FrustrationData/gapped_multichain.pdb_mutational_5adens",
+    "gapped_multichain.done/FrustrationData/gapped_multichain.pdb_singleresidue",
+    "gapped_multichain.done/FrustrationData/gapped_multichain.pdb_singleresidue_mutations"
+  ],
+  "contract": "bms.pytorch_frustratometer.result.v1",
+  "done_dir": "gapped_multichain.done",
+  "frustration_data_dir": "gapped_multichain.done/FrustrationData",
+  "image_digest": "c282d7d5d12147ee195585719cd761ff836b80beb344e3451a295939db692218",
+  "model_id": "pytorch_frustratometer",
+  "package_version": "0.1.0",
+  "passes": [
+    {
+      "argv": [
+        "/opt/venv/bin/pytorch_frustratometer",
+        "run",
+        "-s",
+        "/tmp/bms-frustra-z_ataws6/input/gapped_multichain.pdb",
+        "-o",
+        "/tmp/bms-frustra-z_ataws6/pass_1",
+        "-m",
+        "singleresidue",
+        "--force",
+        "--min-seq-sep",
+        "3",
+        "--cutoff",
+        "9.5",
+        "--electrostatics",
+        "4.15",
+        "--decoy-distribution",
+        "sequence",
+        "--accelerator",
+        "gpu",
+        "--devices",
+        "1",
+        "--num-workers",
+        "0",
+        "--chain",
+        "A,B",
+        "--DMFS"
+      ],
+      "dmfs": true,
+      "duration_seconds": 5.05,
+      "modes": [
+        "singleresidue"
+      ],
+      "no_pdb_write": false,
+      "pass_index": 1
+    },
+    {
+      "argv": [
+        "/opt/venv/bin/pytorch_frustratometer",
+        "run",
+        "-s",
+        "/tmp/bms-frustra-z_ataws6/input/gapped_multichain.pdb",
+        "-o",
+        "/tmp/bms-frustra-z_ataws6/pass_2",
+        "-m",
+        "mutational",
+        "--force",
+        "--min-seq-sep",
+        "3",
+        "--cutoff",
+        "9.5",
+        "--electrostatics",
+        "4.15",
+        "--decoy-distribution",
+        "sequence",
+        "--accelerator",
+        "gpu",
+        "--devices",
+        "1",
+        "--num-workers",
+        "0",
+        "--chain",
+        "A,B",
+        "--no-pdb-write"
+      ],
+      "dmfs": false,
+      "duration_seconds": 3.017,
+      "modes": [
+        "mutational"
+      ],
+      "no_pdb_write": true,
+      "pass_index": 2
+    }
+  ],
+  "request": {
+    "contract": "bms.pytorch_frustratometer.request.v1",
+    "settings": {
+      "chains": [
+        "A",
+        "B"
+      ],
+      "cutoff": 9.5,
+      "decoy_distribution": "sequence",
+      "decoys": 100000,
+      "electrostatics": 4.15,
+      "min_seq_sep": 3,
+      "modes": [
+        "singleresidue",
+        "mutational"
+      ],
+      "mutational_contact_scan": false,
+      "singleresidue_scan": true
+    },
+    "source": {
+      "filename": "gapped_multichain.pdb",
+      "sha256": "fcdf819d14e9c6ba886676d923606837700a272134fc60c6fc0e90b75d5c1fb7"
+    }
+  },
+  "settings": {
+    "chains": [
+      "A",
+      "B"
+    ],
+    "cutoff": 9.5,
+    "decoy_distribution": "sequence",
+    "decoys": 100000,
+    "electrostatics": 4.15,
+    "min_seq_sep": 3,
+    "modes": [
+      "singleresidue",
+      "mutational"
+    ],
+    "mutational_contact_scan": false,
+    "singleresidue_scan": true
+  },
+  "source": {
+    "filename": "gapped_multichain.pdb",
+    "requested_path": null,
+    "sha256": "fcdf819d14e9c6ba886676d923606837700a272134fc60c6fc0e90b75d5c1fb7",
+    "staged_filename": "gapped_multichain.pdb",
+    "stem": "gapped_multichain",
+    "suffix": ".pdb"
+  },
+  "source_residue_map": null
+}

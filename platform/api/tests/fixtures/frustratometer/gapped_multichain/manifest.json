@@ -1,0 +1,621 @@
+{
+  "schema_version": 1,
+  "derived_from": "platform/api/tests/fixtures/frustratometer/real_1ubq/pdb/1UBQ.done/FrustrationData/1UBQ.pdb",
+  "gpu": "NVIDIA GeForce RTX 5060 Ti",
+  "sif_sha256": "c282d7d5d12147ee195585719cd761ff836b80beb344e3451a295939db692218",
+  "selected_chains": [
+    "A",
+    "B"
+  ],
+  "excluded_input_chains": [
+    "C"
+  ],
+  "insertion_code_residue": {
+    "auth_chain": "A",
+    "auth_seq": 10,
+    "ins_code": "A",
+    "label": "A:10A",
+    "aa": "K"
+  },
+  "missing_residue_gap": {
+    "auth_chain": "A",
+    "after_auth_seq": 14,
+    "before_auth_seq": 17,
+    "omitted_1ubq_residues": [
+      16,
+      17
+    ]
+  },
+  "partial_backbone_excluded": {
+    "auth_chain": "A",
+    "auth_seq": 21,
+    "missing_atom": "C",
+    "aa": "T"
+  },
+  "runs": {
+    "pdb": {
+      "input_sha256": "fcdf819d14e9c6ba886676d923606837700a272134fc60c6fc0e90b75d5c1fb7",
+      "wall_seconds": 8.299,
+      "package_version": "0.1.0",
+      "image_digest": "c282d7d5d12147ee195585719cd761ff836b80beb344e3451a295939db692218",
+      "passes": [
+        {
+          "pass_index": 1,
+          "modes": [
+            "singleresidue"
+          ],
+          "dmfs": true,
+          "no_pdb_write": false,
+          "duration_seconds": 5.05
+        },
+        {
+          "pass_index": 2,
+          "modes": [
+            "mutational"
+          ],
+          "dmfs": false,
+          "no_pdb_write": true,
+          "duration_seconds": 3.017
+        }
+      ]
+    },
+    "cif": {
+      "input_sha256": "d5c17d123ff0d8ca3c144e0e0107e67d34b44863d0e2aa112a418361dc0c595b",
+      "wall_seconds": 9.674,
+      "package_version": "0.1.0",
+      "image_digest": "c282d7d5d12147ee195585719cd761ff836b80beb344e3451a295939db692218",
+      "passes": [
+        {
+          "pass_index": 1,
+          "modes": [
+            "singleresidue"
+          ],
+          "dmfs": true,
+          "no_pdb_write": false,
+          "duration_seconds": 5.084
+        },
+        {
+          "pass_index": 2,
+          "modes": [
+            "mutational"
+          ],
+          "dmfs": false,
+          "no_pdb_write": true,
+          "duration_seconds": 3.191
+        }
+      ]
+    }
+  },
+  "expected_selected_residues": [
+    {
+      "auth_chain": "A",
+      "label_chain": "X",
+      "auth_seq": 1,
+      "ins_code": "",
+      "label_seq": 1,
+      "aa": "M",
+      "res_name": "MET",
+      "status": "original"
+    },
+    {
+      "auth_chain": "A",
+      "label_chain": "X",
+      "auth_seq": 2,
+      "ins_code": "",
+      "label_seq": 2,
+      "aa": "Q",
+      "res_name": "GLN",
+      "status": "original"
+    },
+    {
+      "auth_chain": "A",
+      "label_chain": "X",
+      "auth_seq": 3,
+      "ins_code": "",
+      "label_seq": 3,
+      "aa": "I",
+      "res_name": "ILE",
+      "status": "original"
+    },
+    {
+      "auth_chain": "A",
+      "label_chain": "X",
+      "auth_seq": 4,
+      "ins_code": "",
+      "label_seq": 4,
+      "aa": "F",
+      "res_name": "PHE",
+      "status": "original"
+    },
+    {
+      "auth_chain": "A",
+      "label_chain": "X",
+      "auth_seq": 5,
+      "ins_code": "",
+      "label_seq": 5,
+      "aa": "V",
+      "res_name": "VAL",
+      "status": "original"
+    },
+    {
+      "auth_chain": "A",
+      "label_chain": "X",
+      "auth_seq": 6,
+      "ins_code": "",
+      "label_seq": 6,
+      "aa": "K",
+      "res_name": "LYS",
+      "status": "original"
+    },
+    {
+      "auth_chain": "A",
+      "label_chain": "X",
+      "auth_seq": 7,
+      "ins_code": "",
+      "label_seq": 7,
+      "aa": "T",
+      "res_name": "THR",
+      "status": "original"
+    },
+    {
+      "auth_chain": "A",
+      "label_chain": "X",
+      "auth_seq": 8,
+      "ins_code": "",
+      "label_seq": 8,
+      "aa": "L",
+      "res_name": "LEU",
+      "status": "original"
+    },
+    {
+      "auth_chain": "A",
+      "label_chain": "X",
+      "auth_seq": 9,
+      "ins_code": "",
+      "label_seq": 9,
+      "aa": "T",
+      "res_name": "THR",
+      "status": "original"
+    },
+    {
+      "auth_chain": "A",
+      "label_chain": "X",
+      "auth_seq": 10,
+      "ins_code": "",
+      "label_seq": 10,
+      "aa": "G",
+      "res_name": "GLY",
+      "status": "original"
+    },
+    {
+      "auth_chain": "A",
+      "label_chain": "X",
+      "auth_seq": 10,
+      "ins_code": "A",
+      "label_seq": 11,
+      "aa": "K",
+      "res_name": "LYS",
+      "status": "original"
+    },
+    {
+      "auth_chain": "A",
+      "label_chain": "X",
+      "auth_seq": 11,
+      "ins_code": "",
+      "label_seq": 12,
+      "aa": "T",
+      "res_name": "THR",
+      "status": "original"
+    },
+    {
+      "auth_chain": "A",
+      "label_chain": "X",
+      "auth_seq": 12,
+      "ins_code": "",
+      "label_seq": 13,
+      "aa": "I",
+      "res_name": "ILE",
+      "status": "original"
+    },
+    {
+      "auth_chain": "A",
+      "label_chain": "X",
+      "auth_seq": 13,
+      "ins_code": "",
+      "label_seq": 14,
+      "aa": "T",
+      "res_name": "THR",
+      "status": "original"
+    },
+    {
+      "auth_chain": "A",
+      "label_chain": "X",
+      "auth_seq": 14,
+      "ins_code": "",
+      "label_seq": 15,
+      "aa": "L",
+      "res_name": "LEU",
+      "status": "original"
+    },
+    {
+      "auth_chain": "A",
+      "label_chain": "X",
+      "auth_seq": 17,
+      "ins_code": "",
+      "label_seq": 18,
+      "aa": "E",
+      "res_name": "GLU",
+      "status": "original"
+    },
+    {
+      "auth_chain": "A",
+      "label_chain": "X",
+      "auth_seq": 18,
+      "ins_code": "",
+      "label_seq": 19,
+      "aa": "P",
+      "res_name": "PRO",
+      "status": "original"
+    },
+    {
+      "auth_chain": "A",
+      "label_chain": "X",
+      "auth_seq": 19,
+      "ins_code": "",
+      "label_seq": 20,
+      "aa": "S",
+      "res_name": "SER",
+      "status": "original"
+    },
+    {
+      "auth_chain": "A",
+      "label_chain": "X",
+      "auth_seq": 20,
+      "ins_code": "",
+      "label_seq": 21,
+      "aa": "D",
+      "res_name": "ASP",
+      "status": "original"
+    },
+    {
+      "auth_chain": "A",
+      "label_chain": "X",
+      "auth_seq": 21,
+      "ins_code": "",
+      "label_seq": 22,
+      "aa": "T",
+      "res_name": "THR",
+      "status": "excluded"
+    },
+    {
+      "auth_chain": "A",
+      "label_chain": "X",
+      "auth_seq": 22,
+      "ins_code": "",
+      "label_seq": 23,
+      "aa": "I",
+      "res_name": "ILE",
+      "status": "original"
+    },
+    {
+      "auth_chain": "A",
+      "label_chain": "X",
+      "auth_seq": 23,
+      "ins_code": "",
+      "label_seq": 24,
+      "aa": "E",
+      "res_name": "GLU",
+      "status": "original"
+    },
+    {
+      "auth_chain": "A",
+      "label_chain": "X",
+      "auth_seq": 24,
+      "ins_code": "",
+      "label_seq": 25,
+      "aa": "N",
+      "res_name": "ASN",
+      "status": "original"
+    },
+    {
+      "auth_chain": "A",
+      "label_chain": "X",
+      "auth_seq": 25,
+      "ins_code": "",
+      "label_seq": 26,
+      "aa": "V",
+      "res_name": "VAL",
+      "status": "original"
+    },
+    {
+      "auth_chain": "A",
+      "label_chain": "X",
+      "auth_seq": 26,
+      "ins_code": "",
+      "label_seq": 27,
+      "aa": "K",
+      "res_name": "LYS",
+      "status": "original"
+    },
+    {
+      "auth_chain": "A",
+      "label_chain": "X",
+      "auth_seq": 27,
+      "ins_code": "",
+      "label_seq": 28,
+      "aa": "A",
+      "res_name": "ALA",
+      "status": "original"
+    },
+    {
+      "auth_chain": "A",
+      "label_chain": "X",
+      "auth_seq": 28,
+      "ins_code": "",
+      "label_seq": 29,
+      "aa": "K",
+      "res_name": "LYS",
+      "status": "original"
+    },
+    {
+      "auth_chain": "A",
+      "label_chain": "X",
+      "auth_seq": 29,
+      "ins_code": "",
+      "label_seq": 30,
+      "aa": "I",
+      "res_name": "ILE",
+      "status": "original"
+    },
+    {
+      "auth_chain": "B",
+      "label_chain": "Y",
+      "auth_seq": 101,
+      "ins_code": "",
+      "label_seq": 1,
+      "aa": "Q",
+      "res_name": "GLN",
+      "status": "original"
+    },
+    {
+      "auth_chain": "B",
+      "label_chain": "Y",
+      "auth_seq": 102,
+      "ins_code": "",
+      "label_seq": 2,
+      "aa": "R",
+      "res_name": "ARG",
+      "status": "original"
+    },
+    {
+      "auth_chain": "B",
+      "label_chain": "Y",
+      "auth_seq": 103,
+      "ins_code": "",
+      "label_seq": 3,
+      "aa": "L",
+      "res_name": "LEU",
+      "status": "original"
+    },
+    {
+      "auth_chain": "B",
+      "label_chain": "Y",
+      "auth_seq": 104,
+      "ins_code": "",
+      "label_seq": 4,
+      "aa": "I",
+      "res_name": "ILE",
+      "status": "original"
+    },
+    {
+      "auth_chain": "B",
+      "label_chain": "Y",
+      "auth_seq": 105,
+      "ins_code": "",
+      "label_seq": 5,
+      "aa": "F",
+      "res_name": "PHE",
+      "status": "original"
+    },
+    {
+      "auth_chain": "B",
+      "label_chain": "Y",
+      "auth_seq": 106,
+      "ins_code": "",
+      "label_seq": 6,
+      "aa": "A",
+      "res_name": "ALA",
+      "status": "original"
+    },
+    {
+      "auth_chain": "B",
+      "label_chain": "Y",
+      "auth_seq": 107,
+      "ins_code": "",
+      "label_seq": 7,
+      "aa": "G",
+      "res_name": "GLY",
+      "status": "original"
+    },
+    {
+      "auth_chain": "B",
+      "label_chain": "Y",
+      "auth_seq": 108,
+      "ins_code": "",
+      "label_seq": 8,
+      "aa": "K",
+      "res_name": "LYS",
+      "status": "original"
+    },
+    {
+      "auth_chain": "B",
+      "label_chain": "Y",
+      "auth_seq": 109,
+      "ins_code": "",
+      "label_seq": 9,
+      "aa": "Q",
+      "res_name": "GLN",
+      "status": "original"
+    },
+    {
+      "auth_chain": "B",
+      "label_chain": "Y",
+      "auth_seq": 110,
+      "ins_code": "",
+      "label_seq": 10,
+      "aa": "L",
+      "res_name": "LEU",
+      "status": "original"
+    },
+    {
+      "auth_chain": "B",
+      "label_chain": "Y",
+      "auth_seq": 111,
+      "ins_code": "",
+      "label_seq": 11,
+      "aa": "E",
+      "res_name": "GLU",
+      "status": "original"
+    },
+    {
+      "auth_chain": "B",
+      "label_chain": "Y",
+      "auth_seq": 112,
+      "ins_code": "",
+      "label_seq": 12,
+      "aa": "D",
+      "res_name": "ASP",
+      "status": "original"
+    },
+    {
+      "auth_chain": "B",
+      "label_chain": "Y",
+      "auth_seq": 113,
+      "ins_code": "",
+      "label_seq": 13,
+      "aa": "G",
+      "res_name": "GLY",
+      "status": "original"
+    },
+    {
+      "auth_chain": "B",
+      "label_chain": "Y",
+      "auth_seq": 114,
+      "ins_code": "",
+      "label_seq": 14,
+      "aa": "R",
+      "res_name": "ARG",
+      "status": "original"
+    },
+    {
+      "auth_chain": "B",
+      "label_chain": "Y",
+      "auth_seq": 115,
+      "ins_code": "",
+      "label_seq": 15,
+      "aa": "T",
+      "res_name": "THR",
+      "status": "original"
+    },
+    {
+      "auth_chain": "B",
+      "label_chain": "Y",
+      "auth_seq": 116,
+      "ins_code": "",
+      "label_seq": 16,
+      "aa": "L",
+      "res_name": "LEU",
+      "status": "original"
+    },
+    {
+      "auth_chain": "B",
+      "label_chain": "Y",
+      "auth_seq": 117,
+      "ins_code": "",
+      "label_seq": 17,
+      "aa": "S",
+      "res_name": "SER",
+      "status": "original"
+    },
+    {
+      "auth_chain": "B",
+      "label_chain": "Y",
+      "auth_seq": 118,
+      "ins_code": "",
+      "label_seq": 18,
+      "aa": "D",
+      "res_name": "ASP",
+      "status": "original"
+    },
+    {
+      "auth_chain": "B",
+      "label_chain": "Y",
+      "auth_seq": 119,
+      "ins_code": "",
+      "label_seq": 19,
+      "aa": "Y",
+      "res_name": "TYR",
+      "status": "original"
+    },
+    {
+      "auth_chain": "B",
+      "label_chain": "Y",
+      "auth_seq": 120,
+      "ins_code": "",
+      "label_seq": 20,
+      "aa": "N",
+      "res_name": "ASN",
+      "status": "original"
+    },
+    {
+      "auth_chain": "B",
+      "label_chain": "Y",
+      "auth_seq": 121,
+      "ins_code": "",
+      "label_seq": 21,
+      "aa": "I",
+      "res_name": "ILE",
+      "status": "original"
+    },
+    {
+      "auth_chain": "B",
+      "label_chain": "Y",
+      "auth_seq": 122,
+      "ins_code": "",
+      "label_seq": 22,
+      "aa": "Q",
+      "res_name": "GLN",
+      "status": "original"
+    },
+    {
+      "auth_chain": "B",
+      "label_chain": "Y",
+      "auth_seq": 123,
+      "ins_code": "",
+      "label_seq": 23,
+      "aa": "K",
+      "res_name": "LYS",
+      "status": "original"
+    },
+    {
+      "auth_chain": "B",
+      "label_chain": "Y",
+      "auth_seq": 124,
+      "ins_code": "",
+      "label_seq": 24,
+      "aa": "E",
+      "res_name": "GLU",
+      "status": "original"
+    },
+    {
+      "auth_chain": "B",
+      "label_chain": "Y",
+      "auth_seq": 125,
+      "ins_code": "",
+      "label_seq": 25,
+      "aa": "S",
+      "res_name": "SER",
+      "status": "original"
+    }
+  ]
+}
