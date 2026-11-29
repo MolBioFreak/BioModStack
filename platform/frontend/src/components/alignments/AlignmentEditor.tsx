@@ -1,8 +1,10 @@
-import { useEffect, useRef, useState } from 'react';
+import { useContext, useEffect, useRef, useState } from 'react';
+import { QueryClientContext } from '@tanstack/react-query';
 import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import { fastaRoster, type Molecule } from '../../lib/fastaRoster';
 export { fastaRoster } from '../../lib/fastaRoster';
 import { api, submitJob } from '../../lib/api';
+import { ExecutionTargetPicker } from '../ExecutionTargetPicker';
 import { getLaunchContext } from '../../lib/projectManager';
 import { errorText } from './alignmentText';
 import type { JsonObject } from '../../lib/projectManager';
@@ -87,9 +89,11 @@ function requestIdentityWarning(rows: DatasetRow[]) {
     });
 }
 export default function AlignmentEditor({ model, initialMolecule, onModelChange }: { model: string; initialMolecule?: Molecule; onModelChange?: (model: string, molecule: Molecule) => void }) {
+    const hasQueryClient = Boolean(useContext(QueryClientContext));
     const setup = useProjectWorkflowSetup();
     const navigate = useNavigate();
     const [searchParams, setSearchParams] = useSearchParams();
+    const [executionTargetId, setExecutionTargetId] = useState<string | null>(null);
     const urlContext = searchParams.get('launch_context_id');
     const urlJob = searchParams.get('alignment_job_id');
     const [molecule,setMolecule] = useState<Molecule>(initialMolecule ?? (model === 'family_msa_nucleic' ? 'dna' : 'protein'));
@@ -224,7 +228,11 @@ export default function AlignmentEditor({ model, initialMolecule, onModelChange 
                     const context = await getLaunchContext(contextId);
                     const scheduler = context.pinned_scheduler;
                     if (!scheduler) throw new Error('The Project workflow did not return a pinned scheduler.');
-                    const response = await submitJob({...scheduler, launch_context_id:contextId}, {launchContext:true});
+                    const response = await submitJob({
+                        ...scheduler,
+                        launch_context_id: contextId,
+                        ...(executionTargetId ? { execution_target_id: executionTargetId } : {}),
+                    }, { launchContext: true });
                     const id = response.data?.id;
                     if (typeof id !== 'string') throw new Error('Job API returned no Job ID');
                     remember(contextId, id);
@@ -232,7 +240,11 @@ export default function AlignmentEditor({ model, initialMolecule, onModelChange 
                 }
             }
             else if (action === 'launch') {
-                const response = await submitJob({...request(), ...(urlContext ? {launch_context_id:urlContext} : {})}); const id = response.data?.id;
+                const response = await submitJob({
+                    ...request(),
+                    ...(urlContext ? { launch_context_id: urlContext } : {}),
+                    ...(executionTargetId ? { execution_target_id: executionTargetId } : {}),
+                }); const id = response.data?.id;
                 if (typeof id !== 'string') throw new Error('Job API returned no Job ID');
                 if (urlContext) { remember(urlContext, id); await bind(urlContext, id); }
                 else setJob(id);
@@ -281,6 +293,7 @@ export default function AlignmentEditor({ model, initialMolecule, onModelChange 
             <p>Plasmids are circular, so make sure they all start at the same position and point the same way before aligning, or matching regions will appear split.</p>
             <button type="button" className={inputClass} onClick={() => { setDrafts(previous => ({...previous, mafft: structuredClone(defaults.mafft)})); setPlasmidPresetOn(false); }}>Use plain MAFFT defaults instead</button>
         </div>}
+        {hasQueryClient && <ExecutionTargetPicker value={executionTargetId} onChange={setExecutionTargetId} disabled={busy || (setup.active && !setup.setup)} />}
         <fieldset disabled={busy || (setup.active && !setup.setup)}>
             <legend>Input</legend>
             <div className="alignment-settings-grid">

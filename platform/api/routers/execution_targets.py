@@ -7,6 +7,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, Query
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from database import get_session
+from routers.system import _require_local_admin
 from services.remote_execution.contracts import (
     ColabAccountUsage,
     ColabCreateRuntimeRequest,
@@ -39,7 +40,12 @@ from services.remote_execution.managed_inventory import (
     read_inventory_summary, read_inventory_artifacts,
 )
 
-router = APIRouter()
+router = APIRouter(dependencies=[Depends(_require_local_admin)])
+
+
+def _target_http_status(exc: ExecutionTargetError) -> int:
+    msg = str(exc).lower()
+    return 404 if ("not found" in msg or "does not exist" in msg) else 409
 
 
 @router.get('/providers/huggingface', response_model=HFAssetLinkStatus)
@@ -81,7 +87,7 @@ async def runtime_inventory_artifacts(execution_target_id: str,
     try:
         return await read_inventory_artifacts(session, execution_target_id, observation_id, release_sha256, offset, limit)
     except ExecutionTargetError as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
+        raise HTTPException(status_code=_target_http_status(exc), detail=str(exc)) from exc
 
 
 @router.post('/{execution_target_id}/runtime-inventory/refresh', response_model=ManagedInventory | ManagedInventorySummary | None)
@@ -193,18 +199,19 @@ async def dismiss_execution_target(execution_target_id: str, session: AsyncSessi
     try:
         return await dismiss_target(session, execution_target_id)
     except ExecutionTargetError as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
+        raise HTTPException(status_code=_target_http_status(exc), detail=str(exc)) from exc
 
 
 @router.post("/{execution_target_id}/deactivate", response_model=ExecutionTargetResponse)
 async def deactivate_execution_target(
     execution_target_id: str,
+    force: bool = Query(default=False),
     session: AsyncSession = Depends(get_session),
 ):
     try:
-        return await deactivate_target(session, execution_target_id)
+        return await deactivate_target(session, execution_target_id, force=force)
     except ExecutionTargetError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
+        raise HTTPException(status_code=_target_http_status(exc), detail=str(exc)) from exc
 
 
 @router.patch("/{execution_target_id}/partition", response_model=ExecutionTargetResponse)

@@ -600,6 +600,8 @@ def discover_native_input_references(model_id, mode, params, generated_inputs, *
             # provenance, not another native document/path discovery surface.
             visit(params['complexa_request_dir'], None, ('complexa_request_dir',), 'native-snapshot')
         keys.add('complexa_request_dir')
+    if model_id in {'family_msa_protein', 'family_msa_nucleic'} and params.get('family_msa_request_dir'):
+        visit(params['family_msa_request_dir'], None, ('family_msa_request_dir',), 'native-snapshot')
     if model_id == 'bindcraft2':
         keys.add('bc2_compilation')
     if model_id == 'ppiflow' and mode in {'protein_binder', 'antibody_binder', 'nanobody_binder'}:

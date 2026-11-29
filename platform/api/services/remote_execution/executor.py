@@ -3571,15 +3571,28 @@ async def _finalize_pulled_results(session, job, status, manifest, incoming):
         job.provenance = provenance
         from services.remote_stage_receipts import apply_remote_stage_receipts
 
-        # Native MD/NGS completion owns lifecycle; other consumers use the
+        # Native MD/NGS/Family-MSA completion owns lifecycle; other consumers use the
         # same authenticated stage-format adapter as local execution.
-        if job.model_id not in {"molecular_dynamics", "nanopore"}:
+        if job.model_id not in {"molecular_dynamics", "nanopore", "family_msa_protein", "family_msa_nucleic"}:
             await apply_remote_stage_receipts(
                 session=session, job=job, attempt_id=expected_attempt_id,
                 output_root=local_output, manifest=native_manifest,
             )
         await session.flush()
-        if job.model_id == "nanopore" and ngs_completion_path not in {"shared_native_import", "pooled_review"}:
+        if job.model_id in {"family_msa_protein", "family_msa_nucleic"}:
+            from services.family_msa.remote import ingest_remote_family_msa_results
+
+            ingestion = await ingest_remote_family_msa_results(session, job, local_output)
+            if ingestion.get("returncode"):
+                job.status = JobStatus.FAILED.value
+                job.queue_status = "failed"
+                job.error_message = str(ingestion.get("error") or "Family alignment engine failed")[:1500]
+            else:
+                job.status = JobStatus.COMPLETED.value
+                job.queue_status = "completed"
+                job.error_message = None
+            job.completed_at = job.completed_at or datetime.utcnow()
+        elif job.model_id == "nanopore" and ngs_completion_path not in {"shared_native_import", "pooled_review"}:
             job.completed_at = job.completed_at or datetime.utcnow()
         elif job.awaiting_input:
             job.status = JobStatus.AWAITING_INPUT.value
@@ -3624,7 +3637,8 @@ async def _finalize_pulled_results(session, job, status, manifest, incoming):
             from services.result_state_integrity import finalize_component_projection
             await finalize_component_projection(job, session)
         job.remote_state = "awaiting_input" if job.awaiting_input else "ingested"
-        job.error_message = None
+        if job.status != JobStatus.FAILED.value:
+            job.error_message = None
     else:
         job.status = JobStatus.FAILED.value
         job.queue_status = "failed"

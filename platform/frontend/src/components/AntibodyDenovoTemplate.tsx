@@ -253,7 +253,7 @@ export const AntibodyDenovoTemplate: React.FC<AntibodyDenovoTemplateProps> = ({ 
     useEffect(() => { setRetainedDraft(initialValues ?? {}); }, [initialValues]);
     const location = useLocation();
     const navigate = useNavigate();
-    const { gpuOptions } = useLiveGpuCatalog();
+    const { gpuOptions } = useLiveGpuCatalog({ followExecutionTarget: true });
     const refinementQueryEnabled = useMemo(
         () => new URLSearchParams(location.search).get('refinement') === '1',
         [location.search]

@@ -511,7 +511,7 @@ async def pull_remote_job_diagnostics(
     except RemoteExecutionError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     await session.refresh(job)
-    return JobResponse.model_validate(job)
+    return await read_job(session, job_id) or JobResponse.model_validate(job)
 
 
 @router.post("/{job_id}/remote-results/pull", response_model=JobResponse, status_code=202)
@@ -530,7 +530,7 @@ async def pull_remote_job_results(
     except RemoteExecutionError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     await session.refresh(job)
-    return JobResponse.model_validate(job)
+    return await read_job(session, job_id) or JobResponse.model_validate(job)
 
 
 @router.get("/{job_id}", response_model=JobResponse | BinderNavigationJob)

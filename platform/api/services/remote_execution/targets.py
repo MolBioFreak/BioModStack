@@ -1740,6 +1740,8 @@ async def dismiss_target(session: AsyncSession, execution_target_id: str) -> Exe
     )).execution_options(synchronize_session=False))
     if changed.rowcount != 1:
         await session.rollback()
+        if await session.get(ExecutionTarget, execution_target_id) is None:
+            raise ExecutionTargetError("Execution target does not exist")
         raise ExecutionTargetError("Only a worker confirmed absent from current provider inventory can be removed; discover again")
     await session.commit()
     return _target_response(await get_target(session, execution_target_id))

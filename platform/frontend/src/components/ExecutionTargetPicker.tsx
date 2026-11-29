@@ -197,9 +197,13 @@ export function ExecutionTargetPicker({ value, onChange, disabled = false, compa
 
             {selectedTargetId && (() => {
                 const selected = readyTargets.find((target) => target.id === selectedTargetId);
-                return selected ? (
-                    <p className="mt-3 text-xs text-[var(--text-secondary)]">{String(selected.capabilities.gpu_count ?? '?')} × {String(selected.capabilities.gpu_name ?? 'GPU')}</p>
-                ) : (
+                if (selected) {
+                    return <p className="mt-3 text-xs text-[var(--text-secondary)]">{String(selected.capabilities.gpu_count ?? '?')} × {String(selected.capabilities.gpu_name ?? 'GPU')}</p>;
+                }
+                if (targetsQuery.isLoading) {
+                    return <p role="status" className="mt-3 text-xs text-[var(--text-secondary)]">Checking execution target {selectedTargetId}…</p>;
+                }
+                return (
                     <p role="alert" className="mt-3 text-xs text-[var(--text-error)]">Selected worker {selectedTargetId} is unavailable. Choose Local or a ready worker, or wait for inventory recovery.</p>
                 );
             })()}

@@ -28,7 +28,8 @@ modes:
     params: [ppiflow_seed_complex_path, ppiflow_seed_input_dir]
   - id: antibody_denovo_pipeline
     name: Full Pipeline
-    description: Run the complete de novo antibody design pipeline
+    description: Historical de novo antibody pipeline retained for compatibility reads; use BoltzGen or seeded PPIFlow modes for new launches
+    compatibility_only: true
     params: []
   - id: antibody_refinement_pipeline
     name: Refinement Pipeline

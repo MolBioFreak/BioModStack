@@ -791,7 +791,7 @@ export type RemoteGpuTelemetryResponse = RemoteGpuTelemetry;
 export const EXECUTION_TARGET_STORAGE_KEY = 'bms.jobLauncher.executionTargetId';
 
 const selectedExecutionTargetForSubmission = (): string | null => (
-    typeof window !== 'undefined' && window.location.pathname === '/submit'
+    typeof window !== 'undefined' && /(?:^|\/)submit\/?$/.test(window.location.pathname)
         ? window.sessionStorage.getItem(EXECUTION_TARGET_STORAGE_KEY)
         : null
 );
@@ -971,9 +971,11 @@ export const activateExecutionTarget = (
 export const dismissExecutionTarget = (executionTargetId: string) =>
     api.post<ExecutionTarget>(`/api/execution-targets/${encodeURIComponent(executionTargetId)}/dismiss`);
 
-export const deactivateExecutionTarget = (executionTargetId: string) =>
+export const deactivateExecutionTarget = (executionTargetId: string, options?: { force?: boolean }) =>
     api.post<ExecutionTarget>(
         `/api/execution-targets/${encodeURIComponent(executionTargetId)}/deactivate`,
+        undefined,
+        options?.force ? { params: { force: true } } : undefined,
     );
 
 export const fetchActiveRemoteGpuTelemetry = (since?: string, executionTargetId?: string) =>

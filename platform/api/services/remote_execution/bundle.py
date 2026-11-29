@@ -217,6 +217,9 @@ def resolve_job_result_contract(job: Any) -> dict[str, Any]:
     )
     if isinstance(persisted_contract, dict) and persisted_contract:
         return dict(persisted_contract)
+    if job.model_id in {'family_msa_protein', 'family_msa_nucleic'}:
+        from services.family_msa.remote import family_msa_result_contract
+        return family_msa_result_contract(job.model_id)
     if job.model_id == 'nanopore':
         from services.ont_ngs_completion import ont_native_result_contract
         params = job.params if isinstance(job.params, dict) else json.loads(job.params or '{}')
