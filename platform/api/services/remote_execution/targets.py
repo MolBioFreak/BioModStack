@@ -1267,6 +1267,8 @@ def telemetry_eligible(target):
 
 async def fail_setup(session, identifier, started_at, message: str, *, revoke_attachment=False) -> None:
     """End only this setup attempt; retain inventory-owned state and errors."""
+    if not session.is_active:
+        await session.rollback()
     probing = ExecutionTarget.state == "probing"
     now = datetime.utcnow()
     started_match = (
@@ -1646,6 +1648,11 @@ async def finish_activation(session: AsyncSession, identifier: str) -> Execution
         await fail_setup(session, identifier, started_at, message,
             revoke_attachment=isinstance(exc, RemoteConnectionError)
                 or "SSH host key changed" in str(exc))
+        if provider_name == "colab":
+            try:
+                await provider.on_target_deactivated(target)
+            except Exception:
+                pass
         raise ExecutionTargetError(message) from exc
 
 
