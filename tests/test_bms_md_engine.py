@@ -187,3 +187,46 @@ def test_spawn_replicas_does_not_hardcode_pinned_gpu_zero(tmp_path: Path, monkey
     assert len(captured) == 2
     assert len(registered) == 1
     assert all("pinned_gpu" not in p for p in captured)
+
+
+def test_md_run_v1_schema_accepts_cuda_allocation_and_energy_parity() -> None:
+    import jsonschema
+
+    schema_path = Path(__file__).resolve().parent.parent / "schemas" / "md_run_v1.schema.json"
+    schema = json.loads(schema_path.read_text(encoding="utf-8"))
+    manifest = {
+        "schema": "bms.md.run.v1",
+        "job_schema": "bms.md.job.v3",
+        "status": "completed",
+        "created_at": "2026-11-29T04:00:00+00:00",
+        "job_id": "smoke-b",
+        "replica_index": 0,
+        "cuda_allocation": {
+            "schema": "bms.md.cuda-allocation.v1",
+            "platform": "CUDA",
+            "container_device_index": "0",
+            "scheduler_device_id": "0",
+        },
+        "energy_parity": {
+            "status": "passed",
+            "coordinates": "system.g96",
+            "deltas_kj_mol": {"angle": 0.0015, "cmap": 0.0005, "dihedral": 0.0018},
+        },
+        "engine": {
+            "name": "gromacs",
+            "version": "2026.2",
+            "platform": "CUDA",
+            "cuda_enabled": True,
+            "binary": "gmx",
+            "runtime": {
+                "image_name": "gromacs-md-2026.2.sif",
+                "sif_sha256": "a" * 64,
+            },
+        },
+        "config": _minimal_v3(),
+        "stages": {"production": {"status": "completed"}},
+        "artifacts": {
+            "trajectory": {"path": "production/production.xtc", "bytes": 128, "sha256": "b" * 64},
+        },
+    }
+    jsonschema.Draft202012Validator(schema).validate(manifest)

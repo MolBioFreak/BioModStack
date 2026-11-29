@@ -210,7 +210,7 @@ def prepare_specialized_analyzers(
 
     metals = _selection(
         universe,
-        "resname MG MG2+ MN MN2+ ZN ZN2+ FE FE2+ FE3+ CO NI CU CA CA2+ or name MG MN ZN FE CO NI CU CA",
+        "(not protein and not nucleic) and (resname MG MG2+ MN MN2+ ZN ZN2+ FE FE2+ FE3+ CO NI CU CA CA2+ or name MG MN ZN FE CO NI CU CA)",
     )
     coordinating = _selection(universe, "(protein or nucleic) and (name O* or name N* or name S*)")
     if metals.n_atoms and coordinating.n_atoms:

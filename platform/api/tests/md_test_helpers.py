@@ -30,7 +30,7 @@ from scripts.lib.component_adapter import runtime_from_environment
 CATALOG_DIR = API_ROOT / "config" / "md_chemistry_profiles"
 ONE_AKI_FIXTURE = API_ROOT / "assets" / "md" / "admitted_structures" / "1AKI.pdb"
 ONE_AKI_SHA256 = "c75d7a689617248cdd92dc6633531d2506fb9bef1e6e21e26c8f579ae6955abb"
-GROMACS_SIF_SHA256 = "f997f2f11c695d417a0ee3256c65be01bdc58c371e89a3d2539a22e6c27fec95"
+GROMACS_SIF_SHA256 = "fd04d0a1de4c403ea174cb71015e7aa874b69b72632aab4dd9c129ef0d420b42"
 PREP_SIF_SHA256 = "5c0fdfcbb324a6df2f2c091d47f93606d2390075f12c902842fc73c16747bde1"
 PROFILE_SHA256 = "a" * 64
 CATALOG_DIGEST = "b" * 64

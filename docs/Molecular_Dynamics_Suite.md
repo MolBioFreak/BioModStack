@@ -82,6 +82,6 @@ The launcher follows a source-first boundary:
 
 ## Runtime builds
 
-- **GROMACS 2026.2:** `containers/gromacs-md/gromacs-md-2026.2.def` → `$BMS_CONTAINER_DIR/gromacs-md-2026.2.sif` (`451.4 MB`, SHA-256 `f997f2f11c695d417a0ee3256c65be01bdc58c371e89a3d2539a22e6c27fec95`, recipe `tools/recipes/gromacs-md.json`).
+- **GROMACS 2026.2:** `containers/gromacs-md/gromacs-md-2026.2.def` → `$BMS_CONTAINER_DIR/gromacs-md-2026.2.sif` (`334 MiB`, SHA-256 `fd04d0a1de4c403ea174cb71015e7aa874b69b72632aab4dd9c129ef0d420b42`, CUDA `sm_75;80;86;89;90;100;120`, recipe `tools/recipes/gromacs-md.json`).
 - **AmberTools 26.0 + ParmEd 4.3.1 prep:** `containers/md-preparation/Apptainer.def` + `containers/md-preparation/env-v2-explicit.txt` → `$BMS_CONTAINER_DIR/md-preparation-v2.sif` (`731.8 MB`, SHA-256 `5c0fdfcbb324a6df2f2c091d47f93606d2390075f12c902842fc73c16747bde1`, recipe `tools/recipes/md-preparation.json`).
 - **MDAnalysis CPU runtime:** `$BMS_CONTAINER_DIR/md-analysis-1.0.0.sif` (recipe `tools/recipes/md-analysis.json`).

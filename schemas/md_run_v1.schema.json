@@ -18,6 +18,8 @@
     "orchestration_seed": {"type": "integer"},
     "final_stage": {"type": "string"},
     "native_endpoints": {"type": "object"},
+    "cuda_allocation": {"type": "object"},
+    "energy_parity": {"type": "object"},
     "publication_errors": {"type": "object", "additionalProperties": {"type": "string"}},
     "engine": {
       "type": "object",

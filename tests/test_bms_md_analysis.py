@@ -14,7 +14,10 @@ def test_solvent_ions_and_virtual_sites_excluded_from_ligand_detection() -> None
     excl = analyzers._COMMON_SOLVENT_AND_ION_EXCLUSION
     for token in ("OPC", "TIP4P", "Na+", "Cl-", "NA", "CL", "EP*", "MW", "LP*"):
         assert token in excl, f"missing solvent/ion/EP exclusion token {token!r}"
-    assert "drt4_observables_v1" not in Path(analyzers.__file__).read_text()
+    src = Path(analyzers.__file__).read_text()
+    assert "drt4_observables_v1" not in src
+    # Protein C-alpha (name CA) must never be matched as calcium metal
+    assert "(not protein and not nucleic) and (resname MG" in src
 
 
 def test_protein_chains_fallback_uses_segments_and_chainids() -> None:

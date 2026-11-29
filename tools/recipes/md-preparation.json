@@ -14,7 +14,7 @@
     {
       "filename": "md-preparation-v2.sif",
       "def": "containers/md-preparation/Apptainer.def",
-      "approx_size_gb": 2,
+      "approx_size_gb": 0.8,
       "build_dir": "containers/md-preparation",
       "sources": [
         "mambaorg/micromamba@sha256:e3797091302382ea841498bc93a7b0a50f7c1448333d5e946d2d1608d0c5f43d"

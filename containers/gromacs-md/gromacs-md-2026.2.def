@@ -1,17 +1,90 @@
 Bootstrap: docker
-From: nvcr.io/nvidia/gromacs@sha256:0e52e3ae971453898956379952b9ea606f5400cbdb4d439773ecbae4d8f5ad59
+From: nvidia/cuda@sha256:520292dbb4f755fd360766059e62956e9379485d9e073bbd2f6e3c20c270ed66
+Stage: builder
+
+%post
+    set -eu
+    export DEBIAN_FRONTEND=noninteractive
+    apt-get update
+    apt-get install -y --no-install-recommends \
+        build-essential \
+        cmake \
+        ninja-build \
+        curl \
+        ca-certificates \
+        pkg-config \
+        libfftw3-dev \
+        libhwloc-dev
+    rm -rf /var/lib/apt/lists/*
+
+    mkdir -p /opt/gmx-src
+    cd /opt/gmx-src
+    curl -fsSL "https://ftp.gromacs.org/gromacs/gromacs-2026.2.tar.gz" -o gromacs-2026.2.tar.gz
+    echo "d27e4455e8246177952366798631a0dad9f2e1f567400a6cb854a168dcc050dd  gromacs-2026.2.tar.gz" | sha256sum -c -
+    tar -xzf gromacs-2026.2.tar.gz
+    mkdir -p /opt/gmx-src/gromacs-2026.2/build
+    cd /opt/gmx-src/gromacs-2026.2/build
+
+    cmake .. -G Ninja \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_INSTALL_PREFIX=/usr/local/gromacs \
+        -DGMX_GPU=CUDA \
+        -DCUDAToolkit_ROOT=/usr/local/cuda \
+        -DCMAKE_CUDA_ARCHITECTURES="75;80;86;89;90;100;120" \
+        -DGMX_SIMD=AVX2_256 \
+        -DGMX_FFT_LIBRARY=fftw3 \
+        -DGMX_MPI=OFF \
+        -DGMX_THREAD_MPI=ON \
+        -DGMX_OPENMP=ON \
+        -DGMX_DOUBLE=OFF \
+        -DGMX_USE_COLVARS=internal \
+        -DGMX_HWLOC=ON \
+        -DGMX_INSTALL_LEGACY_API=OFF \
+        -DREGRESSIONTEST_DOWNLOAD=OFF \
+        -DBUILD_TESTING=OFF
+
+    ninja -j"$(nproc)"
+    ninja install
+    rm -rf /opt/gmx-src
+
+Bootstrap: docker
+From: nvidia/cuda@sha256:133c78a0575303be34164d0b90137a042172bdf60696af01a3c424ab402d86e2
+Stage: final
+
+%files from builder
+    /usr/local/gromacs /usr/local/gromacs
 
 %labels
     org.opencontainers.image.title "BioModStack GROMACS MD runtime"
     org.opencontainers.image.version "2026.2"
-    org.opencontainers.image.base.name "nvcr.io/nvidia/gromacs@sha256:0e52e3ae971453898956379952b9ea606f5400cbdb4d439773ecbae4d8f5ad59"
+    org.opencontainers.image.base.name "nvidia/cuda@sha256:133c78a0575303be34164d0b90137a042172bdf60696af01a3c424ab402d86e2"
+    org.biomodstack.gromacs.source.sha256 "d27e4455e8246177952366798631a0dad9f2e1f567400a6cb854a168dcc050dd"
     org.biomodstack.gromacs.variant "avx2_256"
+    org.biomodstack.gromacs.cuda_architectures "75;80;86;89;90;100;120"
+
+%post
+    set -eu
+    export DEBIAN_FRONTEND=noninteractive
+    apt-get update
+    apt-get install -y --no-install-recommends \
+        python3 \
+        python3-requests \
+        libcufft-12-8 \
+        libgomp1 \
+        libfftw3-single3 \
+        libhwloc15 \
+        ca-certificates
+    rm -rf /var/lib/apt/lists/*
+    ldconfig
 
 %environment
-    export PATH="/usr/local/gromacs/avx2_256/bin:${PATH}"
+    export PATH="/usr/local/gromacs/bin:${PATH}"
+    export LD_LIBRARY_PATH="/usr/local/gromacs/lib:/usr/local/cuda/lib64:${LD_LIBRARY_PATH:-}"
 
 %test
     command -v gmx
     command -v python3
+    python3 --version
     gmx mdrun -version
-    test -d /usr/local/gromacs/avx2_256/share/gromacs/top/amber19sb.ff
+    test -d /usr/local/gromacs/share/gromacs/top/amber19sb.ff
+    test -f /usr/local/gromacs/share/gromacs/top/tip4p.gro
