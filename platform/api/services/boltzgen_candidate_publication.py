@@ -210,6 +210,7 @@ async def ingest(job, output, session, *, commit=True):
     revalidate_prepared_publication(root, receipt)
     # Entire set has been checked. Only now may review cleanup and writes occur.
     await session.execute(delete(Design).where(Design.job_id == job.id, Design.source_stage.is_not(None)))
+    added = []
     for candidate, item in prepared.items():
         payload = item['payload']
         design_id = str(uuid.uuid4())
@@ -221,8 +222,13 @@ async def ingest(job, output, session, *, commit=True):
                                 'core_protein_candidate_artifacts': item['artifacts']})
         await externalize_design_fields(session, design)
         session.add(design)
+        added.append(design)
     job.provenance = {**(job.provenance or {}), 'core_protein_candidate_publication': receipt}
     await session.flush()
+    # externalize_design_fields leaves a pointer to the stored file on the in-memory row. Reload each row so the
+    # checks below read the same resolved values a fresh read would, whether or not the row is still in memory.
+    for design in added:
+        await session.refresh(design)
     if job.model_id == 'boltzgen':
         await _generation_publication(job, output, session, publish=True, _prepared=(root, prepared, receipt, observations))
     if commit:
