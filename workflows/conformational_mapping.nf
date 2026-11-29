@@ -5,8 +5,8 @@ nextflow.enable.dsl = 2
 include { CONFORMATIONAL_MAPPING_CONFORNETS } from '../modules/conformational_mapping_confornets.nf'
 include { CONFORMATIONAL_MAPPING_PROTENIX } from '../modules/conformational_mapping_protenix.nf'
 include { CONFORMATIONAL_MAPPING_IMPORT } from '../modules/conformational_mapping_import.nf'
-include { PrepareConformationalMappingFrustraMPNNV2; CanonicalConformationalAnalysisPlaneV2 } from '../modules/conformational_mapping_frustrampnn.nf'
-include { SchedulerFrustraMPNNParentFanout } from '../modules/frustrampnn_parent_fanout.nf'
+include { PrepareConformationalMappingFrustratometer; CanonicalConformationalAnalysisPlane } from '../modules/conformational_mapping_frustratometer.nf'
+include { FrustratometerParentFanout } from '../modules/frustratometer_parent.nf'
 
 params.cm_request_path = null
 
@@ -15,18 +15,18 @@ workflow {
         error '--cm_request_path is required'
     }
     if (!params.job_id) {
-        error '--job_id is required for canonical FrustraMPNN parent binding'
+        error '--job_id is required for canonical PyTorch Frustratometer parent binding'
     }
     def requestPath = file(params.cm_request_path, checkIfExists: true)
     def request = new groovy.json.JsonSlurper().parse(requestPath)
     if (request.schema_name != 'cm_request' || request.schema_version != 1) {
         error 'Expected cm_request schema version 1'
     }
-    if (request.frustrampnn_requiredness != 'required') {
-        error 'Conformational Mapping requires canonical FrustraMPNN for every candidate'
+    if (request.frustratometer_requiredness != 'required') {
+        error 'Conformational Mapping requires canonical PyTorch Frustratometer for every candidate'
     }
-    if (!(request.frustrampnn_settings instanceof Map)) {
-        error 'cm_request requires canonical frustrampnn_settings'
+    if (!(request.frustratometer_settings instanceof Map)) {
+        error 'cm_request requires canonical frustratometer_settings'
     }
     if (!(request.targets instanceof List) || request.targets.isEmpty()) {
         error 'cm_request targets must be nonempty'
@@ -75,51 +75,54 @@ workflow {
         error "Unknown conformational-mapping backend: ${request.backend}"
     }
 
-    PrepareConformationalMappingFrustraMPNNV2(canonicalInputs)
+    PrepareConformationalMappingFrustratometer(canonicalInputs)
 
-    schedulerCandidates = PrepareConformationalMappingFrustraMPNNV2.out.prepared.flatMap {
+    fanoutCandidates = PrepareConformationalMappingFrustratometer.out.prepared.flatMap {
         request_id, backend_dir, prepared_dir, preparation_manifest ->
         def preparation = new groovy.json.JsonSlurper().parse(preparation_manifest)
         if (preparation.requiredness != 'required') {
-            error 'CM FrustraMPNN preparation must be required'
+            error 'CM PyTorch Frustratometer preparation must be required'
         }
         if (preparation.expected_cardinality != preparation.candidates.size()) {
-            error 'CM FrustraMPNN preparation cardinality is incomplete'
+            error 'CM PyTorch Frustratometer preparation cardinality is incomplete'
         }
         preparation.candidates.collect { candidate ->
-            def candidateDir = prepared_dir.resolve(candidate.candidate_id.toString())
-            def componentRequest = new groovy.json.JsonSlurper().parse(
-                candidateDir.resolve('workflow_component_request_v3.json')
-            )
             tuple([
-                candidate_id: componentRequest.candidate_id,
+                candidate_id: candidate.candidate_id.toString(),
                 parent_job_id: params.job_id.toString(),
                 parent_workflow_id: 'conformational_mapping',
-                producer_stage: componentRequest.source_artifact.producer_stage,
-                producer_candidate_key: "conformational_mapping/${componentRequest.candidate_id}.pdb",
+                target_id: candidate.target_id.toString(),
                 requiredness: 'required',
-            ], candidateDir.resolve('canonical_source.pdb'))
+            ], prepared_dir.resolve(candidate.pdb_relative_path.toString()))
         }
     }
-    def schedulerSettings = new LinkedHashMap(request.frustrampnn_settings as Map)
-    def schedulerSettingsOrigin = schedulerSettings.remove('settings_value_origin').toString()
-    SchedulerFrustraMPNNParentFanout(
-        schedulerCandidates,
+    def frustraSettings = new LinkedHashMap(request.frustratometer_settings as Map)
+    frustraSettings.singleresidue_scan = true
+    def rawModes = frustraSettings.modes instanceof List ? new ArrayList(frustraSettings.modes as List) : ['singleresidue', 'mutational']
+    if (!rawModes.contains('singleresidue')) {
+        rawModes.add(0, 'singleresidue')
+    }
+    frustraSettings.modes = rawModes
+    def settingsBase64 = groovy.json.JsonOutput.toJson(frustraSettings).getBytes('UTF-8').encodeBase64().toString()
+
+    FrustratometerParentFanout(
+        fanoutCandidates,
         Channel.value(params.job_id.toString()),
         Channel.value('conformational_mapping'),
-        Channel.value(groovy.json.JsonOutput.toJson(schedulerSettings)),
-        Channel.value(schedulerSettingsOrigin),
+        Channel.value(settingsBase64),
     )
 
-    preparationManifest = PrepareConformationalMappingFrustraMPNNV2.out.prepared.map {
+    preparedDir = PrepareConformationalMappingFrustratometer.out.prepared.map {
+        request_id, backend_dir, prepared_dir, preparation_manifest -> prepared_dir
+    }
+    preparationManifest = PrepareConformationalMappingFrustratometer.out.prepared.map {
         request_id, backend_dir, prepared_dir, preparation_manifest -> preparation_manifest
     }
-    requiredResultBundles = SchedulerFrustraMPNNParentFanout.out.result_bundles.collect()
 
-    CanonicalConformationalAnalysisPlaneV2(
+    CanonicalConformationalAnalysisPlane(
         canonicalInputs,
+        preparedDir,
         preparationManifest,
-        requiredResultBundles,
-        SchedulerFrustraMPNNParentFanout.out.receipt,
+        FrustratometerParentFanout.out.receipt,
     )
 }

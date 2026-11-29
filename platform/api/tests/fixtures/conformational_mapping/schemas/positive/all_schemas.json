@@ -4,13 +4,28 @@
     "schema_version": 1,
     "request_id": "f8d10c9a-d6eb-4af8-88f1-b390c01b711b",
     "backend": "protenix_v2_ensemble",
-    "targets": [{"target_id": "target-a", "target_order": 0}],
-    "ordered_seeds": [101, 202, 303, 404, 505],
+    "targets": [
+      {
+        "target_id": "target-a",
+        "target_order": 0
+      }
+    ],
+    "ordered_seeds": [
+      101,
+      202,
+      303,
+      404,
+      505
+    ],
     "samples_per_seed": 5,
-    "feature_policy": {"mode": "regenerate_mutated_protein_v1"},
-    "runtime_policy": {"use_default_params": true},
+    "feature_policy": {
+      "mode": "regenerate_mutated_protein_v1"
+    },
+    "runtime_policy": {
+      "use_default_params": true
+    },
     "analysis_policy": {
-      "sign_zero_epsilon": 0.000001,
+      "sign_zero_epsilon": 1e-06,
       "clash_detector_id": "bms_clash",
       "clash_detector_version": "1",
       "outer_support_minimum": 0.8,
@@ -20,8 +35,13 @@
       "rank_stability_minimum": 0.6,
       "minimum_common_ranked_universe_size": 3
     },
-    "source": {"kind": "design", "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
-    "created_by": {"principal_id": "tester"},
+    "source": {
+      "kind": "design",
+      "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    "created_by": {
+      "principal_id": "tester"
+    },
     "request_sha256": "df5dc9c2bbacfcd38e0928cb2f92b532d16569a3977046f078c3e1062faefbce"
   },
   "cm_complex_snapshot_v1": {
@@ -37,7 +57,10 @@
         "entity_type": "protein",
         "source_entity_id": "repeat_prot",
         "count": 2,
-        "ordered_instance_ids": ["repeat_prot_copy1", "repeat_prot_copy2"],
+        "ordered_instance_ids": [
+          "repeat_prot_copy1",
+          "repeat_prot_copy2"
+        ],
         "sequence": "A"
       }
     ],
@@ -70,7 +93,12 @@
         "output_entity_order": 1
       }
     ],
-    "admission": {"token_count": 2, "atom_count": 30, "token_limit": 4096, "conversion_omissions": []},
+    "admission": {
+      "token_count": 2,
+      "atom_count": 30,
+      "token_limit": 4096,
+      "conversion_omissions": []
+    },
     "unsupported_fields": []
   },
   "cm_native_artifacts_v1": {
@@ -87,9 +115,17 @@
         "media_type": "chemical/x-mmcif",
         "semantic_role": "authoritative_cif",
         "candidate_id": "cm_ptx_target-a_f297ff33e05e862170ad",
-        "backend_coordinates": {"backend": "protenix_v2_ensemble", "target_id": "target-a", "ordered_seed": 101, "sample_index": 0},
+        "backend_coordinates": {
+          "backend": "protenix_v2_ensemble",
+          "target_id": "target-a",
+          "ordered_seed": 101,
+          "sample_index": 0
+        },
         "provenance_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
-        "related_paths": ["targets/a/confidence.json", "targets/a/full_data.json"]
+        "related_paths": [
+          "targets/a/confidence.json",
+          "targets/a/full_data.json"
+        ]
       },
       {
         "relative_path": "targets/a/confidence.json",
@@ -98,9 +134,16 @@
         "media_type": "application/json",
         "semantic_role": "confidence_json",
         "candidate_id": "cm_ptx_target-a_f297ff33e05e862170ad",
-        "backend_coordinates": {"backend": "protenix_v2_ensemble", "target_id": "target-a", "ordered_seed": 101, "sample_index": 0},
+        "backend_coordinates": {
+          "backend": "protenix_v2_ensemble",
+          "target_id": "target-a",
+          "ordered_seed": 101,
+          "sample_index": 0
+        },
         "provenance_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
-        "related_paths": ["targets/a/structure.cif"]
+        "related_paths": [
+          "targets/a/structure.cif"
+        ]
       },
       {
         "relative_path": "targets/a/full_data.json",
@@ -109,9 +152,16 @@
         "media_type": "application/json",
         "semantic_role": "full_data_json",
         "candidate_id": "cm_ptx_target-a_f297ff33e05e862170ad",
-        "backend_coordinates": {"backend": "protenix_v2_ensemble", "target_id": "target-a", "ordered_seed": 101, "sample_index": 0},
+        "backend_coordinates": {
+          "backend": "protenix_v2_ensemble",
+          "target_id": "target-a",
+          "ordered_seed": 101,
+          "sample_index": 0
+        },
         "provenance_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
-        "related_paths": ["targets/a/structure.cif"]
+        "related_paths": [
+          "targets/a/structure.cif"
+        ]
       },
       {
         "relative_path": "runtime/input.json",
@@ -271,14 +321,29 @@
     "runtime_attestation_sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
     "feature_policy_sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
     "expected_cardinality": 1,
-    "expected_coordinates": [{"backend": "protenix_v2_ensemble", "target_id": "target-a", "ordered_seed": 101, "sample_index": 0}],
+    "expected_coordinates": [
+      {
+        "backend": "protenix_v2_ensemble",
+        "target_id": "target-a",
+        "ordered_seed": 101,
+        "sample_index": 0
+      }
+    ],
     "candidates": [
       {
         "candidate_id": "cm_ptx_target-a_f297ff33e05e862170ad",
-        "backend_coordinates": {"backend": "protenix_v2_ensemble", "target_id": "target-a", "ordered_seed": 101, "sample_index": 0},
+        "backend_coordinates": {
+          "backend": "protenix_v2_ensemble",
+          "target_id": "target-a",
+          "ordered_seed": 101,
+          "sample_index": 0
+        },
         "authoritative_structure_path": "targets/a/structure.cif",
         "authoritative_structure_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-        "sidecar_paths": ["targets/a/confidence.json", "targets/a/full_data.json"]
+        "sidecar_paths": [
+          "targets/a/confidence.json",
+          "targets/a/full_data.json"
+        ]
       }
     ],
     "native_manifest_path": "cm_native_artifacts_v1.json",
@@ -288,7 +353,10 @@
     "terminal_status": "complete",
     "started_at": "2026-07-18T00:00:00Z",
     "completed_at": "2026-07-18T00:01:00Z",
-    "command": ["protenix", "predict"],
+    "command": [
+      "protenix",
+      "predict"
+    ],
     "resume_key": "0000000000000000000000000000000000000000000000000000000000000000",
     "resumable": false,
     "resume_descriptor": null
@@ -321,7 +389,12 @@
         "pdb_chain_id": "A",
         "pdb_residue_id": 1,
         "pdb_insertion_code": "",
-        "backbone_atoms": {"N": "N", "CA": "CA", "C": "C", "O": "O"},
+        "backbone_atoms": {
+          "N": "N",
+          "CA": "CA",
+          "C": "C",
+          "O": "O"
+        },
         "selected_altloc": "",
         "model_decision": "selected_model_1",
         "status": "mapped",
@@ -341,7 +414,12 @@
         "pdb_chain_id": "B",
         "pdb_residue_id": 1,
         "pdb_insertion_code": "",
-        "backbone_atoms": {"N": "N-B", "CA": "CA-B", "C": "C-B", "O": "O-B"},
+        "backbone_atoms": {
+          "N": "N-B",
+          "CA": "CA-B",
+          "C": "C-B",
+          "O": "O-B"
+        },
         "selected_altloc": "",
         "model_decision": "selected_model_1",
         "status": "mapped",
@@ -355,12 +433,12 @@
     "target_id": "target-a",
     "candidate_id": "cm_ptx_target-a_f297ff33e05e862170ad",
     "raw_csv_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-    "checkpoint_id": "frustrampnn-test",
+    "checkpoint_id": "pytorch_frustratometer:0.1.0",
     "checkpoint_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-    "tool_id": "frustrampnn",
+    "tool_id": "pytorch_frustratometer",
     "tool_sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
     "container_sha256": "c4bd2ad605d49eee37d836f718d3d826d52c8b237a37e6081be2952ac3be72da",
-    "threshold_policy_id": "frustrampnn_class_v1",
+    "threshold_policy_id": "pytorch_frustratometer_singleresidue_v1",
     "threshold_policy_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
     "input_issues": [],
     "residues": [
@@ -372,26 +450,206 @@
         "sequence_index": 1,
         "wt": "A",
         "slots": [
-          {"wt":"A","mutation_aa":"A","score":0.0,"class":"neutral","scoreable":true,"status":"ok","reason":null,"native":true},
-          {"wt":"A","mutation_aa":"C","score":0.0,"class":"neutral","scoreable":true,"status":"ok","reason":null,"native":false},
-          {"wt":"A","mutation_aa":"D","score":0.0,"class":"neutral","scoreable":true,"status":"ok","reason":null,"native":false},
-          {"wt":"A","mutation_aa":"E","score":0.0,"class":"neutral","scoreable":true,"status":"ok","reason":null,"native":false},
-          {"wt":"A","mutation_aa":"F","score":0.0,"class":"neutral","scoreable":true,"status":"ok","reason":null,"native":false},
-          {"wt":"A","mutation_aa":"G","score":0.0,"class":"neutral","scoreable":true,"status":"ok","reason":null,"native":false},
-          {"wt":"A","mutation_aa":"H","score":0.0,"class":"neutral","scoreable":true,"status":"ok","reason":null,"native":false},
-          {"wt":"A","mutation_aa":"I","score":0.0,"class":"neutral","scoreable":true,"status":"ok","reason":null,"native":false},
-          {"wt":"A","mutation_aa":"K","score":0.0,"class":"neutral","scoreable":true,"status":"ok","reason":null,"native":false},
-          {"wt":"A","mutation_aa":"L","score":0.0,"class":"neutral","scoreable":true,"status":"ok","reason":null,"native":false},
-          {"wt":"A","mutation_aa":"M","score":0.0,"class":"neutral","scoreable":true,"status":"ok","reason":null,"native":false},
-          {"wt":"A","mutation_aa":"N","score":0.0,"class":"neutral","scoreable":true,"status":"ok","reason":null,"native":false},
-          {"wt":"A","mutation_aa":"P","score":0.0,"class":"neutral","scoreable":true,"status":"ok","reason":null,"native":false},
-          {"wt":"A","mutation_aa":"Q","score":0.0,"class":"neutral","scoreable":true,"status":"ok","reason":null,"native":false},
-          {"wt":"A","mutation_aa":"R","score":0.0,"class":"neutral","scoreable":true,"status":"ok","reason":null,"native":false},
-          {"wt":"A","mutation_aa":"S","score":0.0,"class":"neutral","scoreable":true,"status":"ok","reason":null,"native":false},
-          {"wt":"A","mutation_aa":"T","score":0.0,"class":"neutral","scoreable":true,"status":"ok","reason":null,"native":false},
-          {"wt":"A","mutation_aa":"V","score":0.0,"class":"neutral","scoreable":true,"status":"ok","reason":null,"native":false},
-          {"wt":"A","mutation_aa":"W","score":0.0,"class":"neutral","scoreable":true,"status":"ok","reason":null,"native":false},
-          {"wt":"A","mutation_aa":"Y","score":0.0,"class":"neutral","scoreable":true,"status":"ok","reason":null,"native":false}
+          {
+            "wt": "A",
+            "mutation_aa": "A",
+            "score": 0.0,
+            "class": "neutral",
+            "scoreable": true,
+            "status": "ok",
+            "reason": null,
+            "native": true
+          },
+          {
+            "wt": "A",
+            "mutation_aa": "C",
+            "score": 0.0,
+            "class": "neutral",
+            "scoreable": true,
+            "status": "ok",
+            "reason": null,
+            "native": false
+          },
+          {
+            "wt": "A",
+            "mutation_aa": "D",
+            "score": 0.0,
+            "class": "neutral",
+            "scoreable": true,
+            "status": "ok",
+            "reason": null,
+            "native": false
+          },
+          {
+            "wt": "A",
+            "mutation_aa": "E",
+            "score": 0.0,
+            "class": "neutral",
+            "scoreable": true,
+            "status": "ok",
+            "reason": null,
+            "native": false
+          },
+          {
+            "wt": "A",
+            "mutation_aa": "F",
+            "score": 0.0,
+            "class": "neutral",
+            "scoreable": true,
+            "status": "ok",
+            "reason": null,
+            "native": false
+          },
+          {
+            "wt": "A",
+            "mutation_aa": "G",
+            "score": 0.0,
+            "class": "neutral",
+            "scoreable": true,
+            "status": "ok",
+            "reason": null,
+            "native": false
+          },
+          {
+            "wt": "A",
+            "mutation_aa": "H",
+            "score": 0.0,
+            "class": "neutral",
+            "scoreable": true,
+            "status": "ok",
+            "reason": null,
+            "native": false
+          },
+          {
+            "wt": "A",
+            "mutation_aa": "I",
+            "score": 0.0,
+            "class": "neutral",
+            "scoreable": true,
+            "status": "ok",
+            "reason": null,
+            "native": false
+          },
+          {
+            "wt": "A",
+            "mutation_aa": "K",
+            "score": 0.0,
+            "class": "neutral",
+            "scoreable": true,
+            "status": "ok",
+            "reason": null,
+            "native": false
+          },
+          {
+            "wt": "A",
+            "mutation_aa": "L",
+            "score": 0.0,
+            "class": "neutral",
+            "scoreable": true,
+            "status": "ok",
+            "reason": null,
+            "native": false
+          },
+          {
+            "wt": "A",
+            "mutation_aa": "M",
+            "score": 0.0,
+            "class": "neutral",
+            "scoreable": true,
+            "status": "ok",
+            "reason": null,
+            "native": false
+          },
+          {
+            "wt": "A",
+            "mutation_aa": "N",
+            "score": 0.0,
+            "class": "neutral",
+            "scoreable": true,
+            "status": "ok",
+            "reason": null,
+            "native": false
+          },
+          {
+            "wt": "A",
+            "mutation_aa": "P",
+            "score": 0.0,
+            "class": "neutral",
+            "scoreable": true,
+            "status": "ok",
+            "reason": null,
+            "native": false
+          },
+          {
+            "wt": "A",
+            "mutation_aa": "Q",
+            "score": 0.0,
+            "class": "neutral",
+            "scoreable": true,
+            "status": "ok",
+            "reason": null,
+            "native": false
+          },
+          {
+            "wt": "A",
+            "mutation_aa": "R",
+            "score": 0.0,
+            "class": "neutral",
+            "scoreable": true,
+            "status": "ok",
+            "reason": null,
+            "native": false
+          },
+          {
+            "wt": "A",
+            "mutation_aa": "S",
+            "score": 0.0,
+            "class": "neutral",
+            "scoreable": true,
+            "status": "ok",
+            "reason": null,
+            "native": false
+          },
+          {
+            "wt": "A",
+            "mutation_aa": "T",
+            "score": 0.0,
+            "class": "neutral",
+            "scoreable": true,
+            "status": "ok",
+            "reason": null,
+            "native": false
+          },
+          {
+            "wt": "A",
+            "mutation_aa": "V",
+            "score": 0.0,
+            "class": "neutral",
+            "scoreable": true,
+            "status": "ok",
+            "reason": null,
+            "native": false
+          },
+          {
+            "wt": "A",
+            "mutation_aa": "W",
+            "score": 0.0,
+            "class": "neutral",
+            "scoreable": true,
+            "status": "ok",
+            "reason": null,
+            "native": false
+          },
+          {
+            "wt": "A",
+            "mutation_aa": "Y",
+            "score": 0.0,
+            "class": "neutral",
+            "scoreable": true,
+            "status": "ok",
+            "reason": null,
+            "native": false
+          }
         ]
       }
     ]
@@ -403,7 +661,10 @@
     "source_ensemble_sha256": "a425274fdc3aedfcb6d696f6f130e8e065d23c3edb975521dfea2789271a0e41",
     "source_landscape_sha256": "0fbf64dc5f859fb18f4227b26a934a7a4143eb0c02ace7b1f251577531c3ad60",
     "formula_version": "cm_analysis_v1",
-    "expected_strata": ["101", "202"],
+    "expected_strata": [
+      "101",
+      "202"
+    ],
     "results": [
       {
         "source_row_key": "cm_row_0899a80107a75d279484d576f39927b7e67e2f9aa8d976de8aa35146c2100bc6",
@@ -426,8 +687,12 @@
         "hotspot_score": 0.5,
         "switch_score": 0.0,
         "failure_reason": null,
-        "components": {"absolute_effect": 0.5},
-        "sort_keys": {"primary": 0.5}
+        "components": {
+          "absolute_effect": 0.5
+        },
+        "sort_keys": {
+          "primary": 0.5
+        }
       }
     ],
     "exclusions": [],
@@ -436,7 +701,6 @@
     "ranking_policy": {},
     "clash_records": []
   },
-
   "cm_mutagenesis_handoff_v1": {
     "schema_name": "cm_mutagenesis_handoff",
     "schema_version": 1,
@@ -454,13 +718,27 @@
     "substitution": "V",
     "mutation_set_id": "e12d03ef86fd285d5a0b09fdb7ea68648edc8ec55782937945b9c4608b762bc4",
     "mutation_set_string": "A1V",
-    "evidence_row_keys": ["cm_row_0899a80107a75d279484d576f39927b7e67e2f9aa8d976de8aa35146c2100bc6"],
-    "support": {"outer": 1.0, "coordinate": 1.0},
+    "evidence_row_keys": [
+      "cm_row_0899a80107a75d279484d576f39927b7e67e2f9aa8d976de8aa35146c2100bc6"
+    ],
+    "support": {
+      "outer": 1.0,
+      "coordinate": 1.0
+    },
     "missingness": [],
-    "ranking_components": {"hotspot_score": 0.5},
+    "ranking_components": {
+      "hotspot_score": 0.5
+    },
     "warnings": [],
-    "feature_policy": {"mode": "regenerate_mutated_protein_v1"},
-    "resampling_settings": {"ordered_seeds": [101, 202]},
+    "feature_policy": {
+      "mode": "regenerate_mutated_protein_v1"
+    },
+    "resampling_settings": {
+      "ordered_seeds": [
+        101,
+        202
+      ]
+    },
     "adapter_version": "1",
     "idempotency_key": "bbfe3cd1e1368233832739716718e7a5625c413341a4731873dee514c8988554"
   },
@@ -471,12 +749,17 @@
     "measurement_method": "fixture",
     "expected_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
     "observed_source": {
-      "path": "protenix.sif", "device": 1, "inode": 2, "bytes": 3,
-      "mtime_ns": 4, "ctime_ns": 5,
+      "path": "protenix.sif",
+      "device": 1,
+      "inode": 2,
+      "bytes": 3,
+      "mtime_ns": 4,
+      "ctime_ns": 5,
       "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
     },
     "verified_snapshot": {
-      "name": "runtime-image.sif", "bytes": 3,
+      "name": "runtime-image.sif",
+      "bytes": 3,
       "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
     }
   },
@@ -488,15 +771,39 @@
       "source_path": "checkpoint/protenix-v2.pt",
       "snapshot_path": "checkpoint/protenix-v2.pt",
       "expected_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-      "observed_source": {"device": 1, "inode": 2, "mode": 292, "size": 6, "mtime_ns": 4, "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "bytes": 6},
-      "verified_snapshot": {"sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "bytes": 6, "mode": 292}
+      "observed_source": {
+        "device": 1,
+        "inode": 2,
+        "mode": 292,
+        "size": 6,
+        "mtime_ns": 4,
+        "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "bytes": 6
+      },
+      "verified_snapshot": {
+        "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "bytes": 6,
+        "mode": 292
+      }
     },
     "wrapper": {
       "source_path": "run_protenix_inference.py",
       "snapshot_path": "bms-wrapper/run_protenix_inference.py",
       "expected_sha256": null,
-      "observed_source": {"device": 1, "inode": 2, "mode": 292, "size": 7, "mtime_ns": 4, "sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc", "bytes": 7},
-      "verified_snapshot": {"sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc", "bytes": 7, "mode": 292}
+      "observed_source": {
+        "device": 1,
+        "inode": 2,
+        "mode": 292,
+        "size": 7,
+        "mtime_ns": 4,
+        "sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        "bytes": 7
+      },
+      "verified_snapshot": {
+        "sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        "bytes": 7,
+        "mode": 292
+      }
     }
   },
   "cm_protenix_runtime_attestation_v1": {
@@ -504,26 +811,166 @@
     "schema_version": 1,
     "status": "observed_and_verified",
     "runtime_image": {
-      "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "bytes": 3, "measurement": "fixture",
-      "host_observed_source": {"path": "protenix.sif", "device": 1, "inode": 2, "bytes": 3, "mtime_ns": 4, "ctime_ns": 5, "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
-      "host_verified_snapshot": {"name": "runtime-image.sif", "bytes": 3, "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
-      "receipt": {"schema_name": "cm_runtime_image_receipt", "schema_version": 1, "status": "verified_immutable_snapshot", "sha256": "9999999999999999999999999999999999999999999999999999999999999999", "bytes": 10}
+      "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "bytes": 3,
+      "measurement": "fixture",
+      "host_observed_source": {
+        "path": "protenix.sif",
+        "device": 1,
+        "inode": 2,
+        "bytes": 3,
+        "mtime_ns": 4,
+        "ctime_ns": 5,
+        "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      },
+      "host_verified_snapshot": {
+        "name": "runtime-image.sif",
+        "bytes": 3,
+        "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      },
+      "receipt": {
+        "schema_name": "cm_runtime_image_receipt",
+        "schema_version": 1,
+        "status": "verified_immutable_snapshot",
+        "sha256": "9999999999999999999999999999999999999999999999999999999999999999",
+        "bytes": 10
+      }
     },
     "execution_snapshot": {
       "receipt": {
-        "schema_name": "cm_protenix_execution_snapshot", "schema_version": 1, "status": "verified_before_execution",
-        "checkpoint": {"source_path": "checkpoint/protenix-v2.pt", "snapshot_path": "checkpoint/protenix-v2.pt", "expected_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "observed_source": {"device": 1, "inode": 2, "mode": 292, "size": 6, "mtime_ns": 4, "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "bytes": 6}, "verified_snapshot": {"sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "bytes": 6, "mode": 292}},
-        "wrapper": {"source_path": "run_protenix_inference.py", "snapshot_path": "bms-wrapper/run_protenix_inference.py", "expected_sha256": null, "observed_source": {"device": 1, "inode": 2, "mode": 292, "size": 7, "mtime_ns": 4, "sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc", "bytes": 7}, "verified_snapshot": {"sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc", "bytes": 7, "mode": 292}}
+        "schema_name": "cm_protenix_execution_snapshot",
+        "schema_version": 1,
+        "status": "verified_before_execution",
+        "checkpoint": {
+          "source_path": "checkpoint/protenix-v2.pt",
+          "snapshot_path": "checkpoint/protenix-v2.pt",
+          "expected_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "observed_source": {
+            "device": 1,
+            "inode": 2,
+            "mode": 292,
+            "size": 6,
+            "mtime_ns": 4,
+            "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "bytes": 6
+          },
+          "verified_snapshot": {
+            "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "bytes": 6,
+            "mode": 292
+          }
+        },
+        "wrapper": {
+          "source_path": "run_protenix_inference.py",
+          "snapshot_path": "bms-wrapper/run_protenix_inference.py",
+          "expected_sha256": null,
+          "observed_source": {
+            "device": 1,
+            "inode": 2,
+            "mode": 292,
+            "size": 7,
+            "mtime_ns": 4,
+            "sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "bytes": 7
+          },
+          "verified_snapshot": {
+            "sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "bytes": 7,
+            "mode": 292
+          }
+        }
       },
-      "sha256": "8888888888888888888888888888888888888888888888888888888888888888", "bytes": 11
+      "sha256": "8888888888888888888888888888888888888888888888888888888888888888",
+      "bytes": 11
     },
-    "checkpoint": {"sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "bytes": 6, "relative_path": "checkpoint/protenix-v2.pt"},
-    "backend_source": {"distribution": "protenix", "distribution_version": "2.0", "commit": "1111111111111111111111111111111111111111", "measurement": "fixture", "manifest_sha256": "be7aacf90297ef5426ff0e370512e3553ea7a64cbb236b6116421b98d6ddf44a", "files": [{"relative_path": "root_0_protenix/__init__.py", "sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd", "bytes": 8}]},
-    "executed_wrapper": {"relative_path": "run_protenix_inference.py", "sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc", "bytes": 7},
-    "backend_version": "2.0", "backend_commit": "1111111111111111111111111111111111111111", "runtime_identity": "fixture", "container_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "checkpoint_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "model_id": "protenix-v2",
-    "started_at": "2026-07-18T00:00:00Z", "completed_at": "2026-07-18T00:01:00Z", "command": ["run_protenix_inference.py"],
+    "checkpoint": {
+      "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "bytes": 6,
+      "relative_path": "checkpoint/protenix-v2.pt"
+    },
+    "backend_source": {
+      "distribution": "protenix",
+      "distribution_version": "2.0",
+      "commit": "1111111111111111111111111111111111111111",
+      "measurement": "fixture",
+      "manifest_sha256": "be7aacf90297ef5426ff0e370512e3553ea7a64cbb236b6116421b98d6ddf44a",
+      "files": [
+        {
+          "relative_path": "root_0_protenix/__init__.py",
+          "sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+          "bytes": 8
+        }
+      ]
+    },
+    "executed_wrapper": {
+      "relative_path": "run_protenix_inference.py",
+      "sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+      "bytes": 7
+    },
+    "backend_version": "2.0",
+    "backend_commit": "1111111111111111111111111111111111111111",
+    "runtime_identity": "fixture",
+    "container_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "checkpoint_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "model_id": "protenix-v2",
+    "started_at": "2026-07-18T00:00:00Z",
+    "completed_at": "2026-07-18T00:01:00Z",
+    "command": [
+      "run_protenix_inference.py"
+    ],
     "global_artifacts": [
-      {"semantic_role": "runtime_input", "relative_path": "runtime/x.json"}, {"semantic_role": "feature_policy", "relative_path": "runtime/x.json"}, {"semantic_role": "log", "relative_path": "runtime/x.json"}, {"semantic_role": "runtime_config", "relative_path": "runtime/x.json"}, {"semantic_role": "composition_audit", "relative_path": "runtime/x.json"}, {"semantic_role": "coordinate_ledger", "relative_path": "runtime/x.json"}, {"semantic_role": "coordinate_context", "relative_path": "runtime/x.json"}, {"semantic_role": "preprocessing_record", "relative_path": "runtime/x.json"}, {"semantic_role": "msa_record", "relative_path": "runtime/x.json"}, {"semantic_role": "template_record", "relative_path": "runtime/x.json"}, {"semantic_role": "runtime_attestation", "relative_path": "runtime/x.json"}, {"semantic_role": "runtime_image_receipt", "relative_path": "runtime/x.json"}, {"semantic_role": "execution_snapshot_receipt", "relative_path": "runtime/x.json"}
+      {
+        "semantic_role": "runtime_input",
+        "relative_path": "runtime/x.json"
+      },
+      {
+        "semantic_role": "feature_policy",
+        "relative_path": "runtime/x.json"
+      },
+      {
+        "semantic_role": "log",
+        "relative_path": "runtime/x.json"
+      },
+      {
+        "semantic_role": "runtime_config",
+        "relative_path": "runtime/x.json"
+      },
+      {
+        "semantic_role": "composition_audit",
+        "relative_path": "runtime/x.json"
+      },
+      {
+        "semantic_role": "coordinate_ledger",
+        "relative_path": "runtime/x.json"
+      },
+      {
+        "semantic_role": "coordinate_context",
+        "relative_path": "runtime/x.json"
+      },
+      {
+        "semantic_role": "preprocessing_record",
+        "relative_path": "runtime/x.json"
+      },
+      {
+        "semantic_role": "msa_record",
+        "relative_path": "runtime/x.json"
+      },
+      {
+        "semantic_role": "template_record",
+        "relative_path": "runtime/x.json"
+      },
+      {
+        "semantic_role": "runtime_attestation",
+        "relative_path": "runtime/x.json"
+      },
+      {
+        "semantic_role": "runtime_image_receipt",
+        "relative_path": "runtime/x.json"
+      },
+      {
+        "semantic_role": "execution_snapshot_receipt",
+        "relative_path": "runtime/x.json"
+      }
     ],
     "attestation_sha256": "d2a415146383aca8c3220ce94383bdc7719aec9e11d7a75cc461b952dbf98431"
   }

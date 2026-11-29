@@ -29,6 +29,28 @@ Object.defineProperty(globalThis, 'sessionStorage', {
         get length() { return memory.size; },
     },
 });
+const localMemory = new Map<string, string>();
+const localStorageStub = {
+    getItem: (key: string) => localMemory.get(key) ?? null,
+    setItem: (key: string, value: string) => { localMemory.set(key, value); },
+    removeItem: (key: string) => { localMemory.delete(key); },
+    clear: () => { localMemory.clear(); },
+    key: (index: number) => [...localMemory.keys()][index] ?? null,
+    get length() { return localMemory.size; },
+};
+if (typeof globalThis.window === 'undefined') {
+    Object.defineProperty(globalThis, 'window', {
+        configurable: true,
+        value: {
+            addEventListener: () => {},
+            removeEventListener: () => {},
+            dispatchEvent: () => true,
+            localStorage: localStorageStub,
+            sessionStorage: globalThis.sessionStorage,
+            location: { search: '', pathname: '/', origin: 'http://localhost' },
+        },
+    });
+}
 
 const source = (id: string, format: string): CmSource => ({
     source_id: id,
@@ -56,10 +78,10 @@ const containsOption = (node: ReactTestInstance, text: string): boolean =>
 const hasText = (root: ReactTestInstance, text: string): boolean =>
     root.findAll((node) => node.props.children === text).length > 0;
 
-const loadFrustrampnnIntegration = async (): Promise<ModelIntegrationConfig> => ({
-    model_id: 'frustrampnn', model_name: 'FrustraMPNN', model_version: 'MegaScale',
-    stage_parameter: 'run_frustrampnn', operator_label: 'Frustration analysis',
-    checkpoint_label: 'MegaScale-trained checkpoint', model_summary: 'Canonical frustration analysis.',
+const loadFrustratometerIntegration = async (): Promise<ModelIntegrationConfig> => ({
+    model_id: 'pytorch_frustratometer', model_name: 'PyTorch Frustratometer', model_version: '0.1.0',
+    stage_parameter: 'run_frustratometer', operator_label: 'Frustration analysis',
+    checkpoint_label: 'AWSEM (pytorch-frustratometer 0.1.0)', model_summary: 'Canonical frustration analysis.',
     semantic_roles: ['analysis_authority'],
     workflows: {
         conformational_mapping: {
@@ -95,7 +117,7 @@ test('rendered external import refresh clears stale IDs, filters formats, become
     };
     const services = {
         listSources: async () => sources,
-        loadFrustrampnnIntegration,
+        loadFrustratometerIntegration,
         submitRequest: async (payload: CmSubmitRequest) => {
             submissions.push(payload);
             return receipt;
@@ -211,7 +233,7 @@ test('rendered pasted sequence canonicalizes bytes, rejects invalid residues, an
     };
     const services = {
         listSources: async () => [...available],
-        loadFrustrampnnIntegration,
+        loadFrustratometerIntegration,
         registerSource: async (kind: string, file: File, metadata: Record<string, unknown>) => {
             registered.push({ kind, bytes: await file.text(), name: file.name, metadata });
             available.splice(0, available.length, returned);
@@ -256,8 +278,9 @@ test('rendered pasted sequence canonicalizes bytes, rejects invalid residues, an
     await act(async () => { registerButton().props.onClick(); });
     assert.equal(registered.length, 0);
     assert.equal(
-        root.findAllByProps({ role: 'alert' })[0].props.children,
-        'Paste one-letter protein residues only (ACDEFGHIKLMNPQRSTVWY); FASTA headers are not part of the registered sequence bytes.',
+        root.findAllByProps({ role: 'alert' }).some((node) =>
+            node.props.children === 'Paste one-letter protein residues only (ACDEFGHIKLMNPQRSTVWY); FASTA headers are not part of the registered sequence bytes.'),
+        true,
     );
 
     await act(async () => { sequenceBox().props.onChange({ target: { value: ' ac d\nE ' } }); });
@@ -292,7 +315,7 @@ test('rendered stale Protenix source handle remains blocked after registry refre
                     initialValues: { backend: 'protenix_v2_ensemble', registered_snapshot_id: 'stale-snapshot' },
                     services: {
                         listSources: async () => [],
-                        loadFrustrampnnIntegration,
+                        loadFrustratometerIntegration,
                         submitRequest: async () => { throw new Error('blocked request must not submit'); },
                     },
                 }),

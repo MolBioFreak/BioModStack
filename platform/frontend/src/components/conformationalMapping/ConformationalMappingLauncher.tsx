@@ -8,7 +8,7 @@ import {
     cmSourceContentUrl,
     CANONICAL_CM_ANALYSIS_POLICY,
     compileCmRuntimePolicy,
-    inspectCmFrustrampnnSource,
+    inspectCmFrustratometerSource,
     listCmSources,
     listCmSourcePage,
     getCmSource,
@@ -34,12 +34,12 @@ import { CM_SCIENTIFIC_LIMIT } from './conformationalMappingSemantics';
 import { completeCurrentLaunchContext } from '../../lib/api';
 import { ModelDocumentationLinks } from '../ModelDocumentationLinks';
 import { useModelIntegrationConfig, type ModelIntegrationLoader } from '../ModelIntegrationControl';
-import { FrustraMpnnSettingsPanel } from '../frustrampnn/FrustraMpnnSettingsPanel';
+import { FrustratometerSettingsPanel } from '../frustratometer/FrustratometerSettingsPanel';
 import {
-    hydrateFrustraMpnnSettings,
-    selectFrustraMpnnProteinSelectionMode,
-    type FrustraMpnnRequestedSettings,
-} from '../frustrampnn/frustraMpnnSettingsState';
+    hydrateFrustratometerSettings,
+    type FrustratometerMode,
+    type FrustratometerSettings,
+} from '../../lib/frustratometerApi';
 import MolstarViewer from '../MolstarViewer';
 import { HostedMsaControls } from '../HostedMsaControls';
 import { hydrateHostedMsaSettings, type HostedMsaSettings } from '../../lib/msaPolicy';
@@ -52,14 +52,14 @@ interface Props {
         listSources?: typeof listCmSources;
         listSourcePage?: typeof listCmSourcePage;
         getSource?: typeof getCmSource;
-        inspectFrustrampnnSource?: typeof inspectCmFrustrampnnSource;
+        inspectFrustratometerSource?: typeof inspectCmFrustratometerSource;
         listReusableRuns?: typeof listCmReusableRuns;
         registerRunArtifact?: typeof registerCmRunArtifact;
         searchRcsb?: typeof searchCmRcsb;
         registerRcsb?: typeof registerCmRcsbSelection;
         registerSource?: typeof registerCmSource;
         submitRequest?: typeof submitCmRequest;
-        loadFrustrampnnIntegration?: ModelIntegrationLoader;
+        loadFrustratometerIntegration?: ModelIntegrationLoader;
     };
 }
 
@@ -111,8 +111,22 @@ interface LauncherState {
     referenceStagedIndex: number;
     referenceSourceContentSha256: string;
     referenceStagedReceiptSha256: string;
-    frustrampnnSettings: FrustraMpnnRequestedSettings;
+    frustratometerSettings: FrustratometerSettings;
 }
+
+const enforceCmFrustratometerSettings = (
+    raw: Partial<FrustratometerSettings> | Record<string, unknown> | null | undefined,
+): FrustratometerSettings => {
+    const hydrated = hydrateFrustratometerSettings(raw);
+    const modes: FrustratometerMode[] = hydrated.modes.includes('singleresidue')
+        ? hydrated.modes
+        : ['singleresidue', ...hydrated.modes];
+    return {
+        ...hydrated,
+        modes,
+        singleresidue_scan: true,
+    };
+};
 
 const DEFAULT_OUTPUT_COUNT = 5;
 
@@ -131,7 +145,7 @@ const DEFAULT_STATE: LauncherState = {
     referenceOrderedSeed: 101, referenceSampleIndex: 0, referenceTask: 'diversity', referenceId: '',
     referenceRunIndex: 0, referenceSavedStep: 0, referenceConfornetIndex: 0, referenceStagedIndex: 0,
     referenceSourceContentSha256: '', referenceStagedReceiptSha256: '',
-    frustrampnnSettings: hydrateFrustraMpnnSettings(undefined),
+    frustratometerSettings: enforceCmFrustratometerSettings(undefined),
 };
 
 const STATE_KEY = 'bms.conformational-mapping.launcher.v1';
@@ -167,7 +181,7 @@ const hydrateState = (values?: Record<string, unknown>): LauncherState => {
     const editableState = Object.fromEntries(
         Object.entries(merged).filter(([key]) => key !== 'analysis'
             && key !== 'analysis_policy'
-            && key !== 'frustrampnnSelectionSourceId'),
+            && key !== 'frustratometerSelectionSourceId'),
     );
     const confornets = asObject(merged.confornets) || {};
     const feature = asObject(merged.feature_policy) || {};
@@ -193,8 +207,8 @@ const hydrateState = (values?: Record<string, unknown>): LauncherState => {
         || (typeof merged.registered_artifact_id === 'string' ? [merged.registered_artifact_id] : undefined)
         || merged.importIds,
     ).slice(0, 1);
-    const frustrampnnSettings = hydrateFrustraMpnnSettings(
-        merged.frustrampnn_settings ?? merged.frustrampnnSettings,
+    const frustratometerSettings = enforceCmFrustratometerSettings(
+        (merged.frustratometer_settings ?? merged.frustratometerSettings) as Partial<FrustratometerSettings> | Record<string, unknown> | undefined,
     );
     return {
         ...DEFAULT_STATE,
@@ -252,7 +266,7 @@ const hydrateState = (values?: Record<string, unknown>): LauncherState => {
         referenceStagedIndex: finite(reference.staged_index ?? merged.referenceStagedIndex, DEFAULT_STATE.referenceStagedIndex),
         referenceSourceContentSha256: String(reference.source_content_sha256 || merged.referenceSourceContentSha256 || ''),
         referenceStagedReceiptSha256: String(reference.staged_receipt_sha256 || merged.referenceStagedReceiptSha256 || ''),
-        frustrampnnSettings,
+        frustratometerSettings,
     };
 };
 
@@ -385,16 +399,16 @@ export function ConformationalMappingLauncher({ onBack, initialValues, onDraftCh
     const navigate = useNavigate();
     const queryClient = useQueryClient();
     const [form, setForm] = useState<LauncherState>(() => hydrateState(initialValues));
-    const [frustrampnnSelectionSourceId, setFrustrampnnSelectionSourceId] = useState('');
-    const frustrampnnIntegrationQuery = useModelIntegrationConfig(
-        'frustrampnn', services?.loadFrustrampnnIntegration,
+    const [frustratometerSelectionSourceId, setFrustratometerSelectionSourceId] = useState('');
+    const frustratometerIntegrationQuery = useModelIntegrationConfig(
+        'pytorch_frustratometer', services?.loadFrustratometerIntegration,
     );
-    const configuredFrustrampnnWorkflow = frustrampnnIntegrationQuery.data?.workflows?.conformational_mapping;
-    const frustrampnnConfigurationReady = Boolean(
-        !frustrampnnIntegrationQuery.isPending
-        && !frustrampnnIntegrationQuery.isFetching
-        && !frustrampnnIntegrationQuery.isError
-        && configuredFrustrampnnWorkflow,
+    const configuredFrustratometerWorkflow = frustratometerIntegrationQuery.data?.workflows?.conformational_mapping;
+    const frustratometerConfigurationReady = Boolean(
+        !frustratometerIntegrationQuery.isPending
+        && !frustratometerIntegrationQuery.isFetching
+        && !frustratometerIntegrationQuery.isError
+        && configuredFrustratometerWorkflow,
     );
     const [idempotencyKey, setIdempotencyKey] = useState(() => crypto.randomUUID());
     const [activeSourceTab, setActiveSourceTab] = useState<SourceTab>('upload');
@@ -500,17 +514,17 @@ export function ConformationalMappingLauncher({ onBack, initialValues, onDraftCh
     const inspectedSource = exactSources.find((source) => source.source_id === inspectedSourceId);
     const selectedSnapshot = exactSources.find((source) =>
         source.source_id === form.snapshotId && source.source_kind === 'complex_snapshot');
-    const frustrampnnRequestedSourceId = form.backend === 'protenix_v2_ensemble'
+    const frustratometerRequestedSourceId = form.backend === 'protenix_v2_ensemble'
         ? form.snapshotId
         : form.backend === 'confornets'
             ? form.sequenceId
             : form.importIds[0] || '';
-    const selectedSource = exactSources.find((source) => source.source_id === frustrampnnRequestedSourceId && (
+    const selectedSource = exactSources.find((source) => source.source_id === frustratometerRequestedSourceId && (
         (form.backend === 'protenix_v2_ensemble' && source.source_kind === 'complex_snapshot')
         || (form.backend === 'confornets' && source.source_kind === 'protein_sequence')
         || (form.backend === 'external_import' && ['structure_upload', 'structure_artifact'].includes(source.source_kind))
     ));
-    const frustrampnnInspectionSourceId = selectedSource
+    const frustratometerInspectionSourceId = selectedSource
         && [
             'complex_snapshot',
             'protein_sequence',
@@ -519,46 +533,47 @@ export function ConformationalMappingLauncher({ onBack, initialValues, onDraftCh
         ].includes(selectedSource.source_kind)
         ? selectedSource.source_id
         : '';
-    const frustrampnnSourceInspection = useQuery({
-        queryKey: ['cm-frustrampnn-source-inspection', frustrampnnInspectionSourceId],
-        queryFn: () => (services?.inspectFrustrampnnSource || inspectCmFrustrampnnSource)(
-            frustrampnnInspectionSourceId,
+    const frustratometerSourceInspection = useQuery({
+        queryKey: ['cm-frustratometer-source-inspection', frustratometerInspectionSourceId],
+        queryFn: () => (services?.inspectFrustratometerSource || inspectCmFrustratometerSource)(
+            frustratometerInspectionSourceId,
         ),
-        enabled: Boolean(frustrampnnInspectionSourceId),
+        enabled: Boolean(frustratometerInspectionSourceId),
         retry: false,
     });
-    const frustrampnnInspectionReady = Boolean(
-        frustrampnnRequestedSourceId
-        && frustrampnnInspectionSourceId === frustrampnnRequestedSourceId
-        && !frustrampnnSourceInspection.isFetching
-        && !frustrampnnSourceInspection.isError
-        && frustrampnnSourceInspection.data,
+    const frustratometerInspectionReady = Boolean(
+        frustratometerRequestedSourceId
+        && frustratometerInspectionSourceId === frustratometerRequestedSourceId
+        && !frustratometerSourceInspection.isFetching
+        && !frustratometerSourceInspection.isError
+        && frustratometerSourceInspection.data,
     );
-    const previousFrustrampnnSourceId = useRef(frustrampnnRequestedSourceId);
+    const previousFrustratometerSourceId = useRef(frustratometerRequestedSourceId);
     useEffect(() => {
-        if (previousFrustrampnnSourceId.current === frustrampnnRequestedSourceId) return;
-        previousFrustrampnnSourceId.current = frustrampnnRequestedSourceId;
-        setFrustrampnnSelectionSourceId('');
+        if (previousFrustratometerSourceId.current === frustratometerRequestedSourceId) return;
+        previousFrustratometerSourceId.current = frustratometerRequestedSourceId;
+        setFrustratometerSelectionSourceId('');
         setForm((current) => {
-            if (current.frustrampnnSettings.protein_selection.mode === 'all_protein_entities') return current;
+            if (!current.frustratometerSettings.chains || current.frustratometerSettings.chains.length === 0) return current;
             return {
                 ...current,
-                frustrampnnSettings: selectFrustraMpnnProteinSelectionMode(
-                    current.frustrampnnSettings,
-                    'all_protein_entities',
-                ),
+                frustratometerSettings: enforceCmFrustratometerSettings({
+                    ...current.frustratometerSettings,
+                    chains: null,
+                }),
             };
         });
-    }, [frustrampnnRequestedSourceId]);
-    const updateFrustrampnnSettings = (settings: FrustraMpnnRequestedSettings) => {
-        const proteinSelectionChanged = JSON.stringify(settings.protein_selection)
-            !== JSON.stringify(form.frustrampnnSettings.protein_selection);
-        setForm((current) => ({ ...current, frustrampnnSettings: settings }));
-        setFrustrampnnSelectionSourceId((current) => {
-            if (settings.protein_selection.mode === 'all_protein_entities') return '';
-            if (current && current === frustrampnnRequestedSourceId) return current;
-            return frustrampnnInspectionReady && proteinSelectionChanged
-                ? frustrampnnRequestedSourceId
+    }, [frustratometerRequestedSourceId]);
+    const updateFrustratometerSettings = (settings: FrustratometerSettings) => {
+        const enforced = enforceCmFrustratometerSettings(settings);
+        const chainsChanged = JSON.stringify(enforced.chains)
+            !== JSON.stringify(form.frustratometerSettings.chains);
+        setForm((current) => ({ ...current, frustratometerSettings: enforced }));
+        setFrustratometerSelectionSourceId((current) => {
+            if (!enforced.chains || enforced.chains.length === 0) return '';
+            if (current && current === frustratometerRequestedSourceId) return current;
+            return frustratometerInspectionReady && chainsChanged
+                ? frustratometerRequestedSourceId
                 : '';
         });
     };
@@ -586,6 +601,16 @@ export function ConformationalMappingLauncher({ onBack, initialValues, onDraftCh
         }
         return identityStringArray(selectedInputIdentity?.chains);
     }, [form.backend, selectedInputIdentity?.chains, selectedSource?.submission_policy?.chain_id]);
+    const inspectedChains = useMemo(() => {
+        const data = frustratometerInspectionReady ? frustratometerSourceInspection.data : null;
+        if (!data) return availableChainIds;
+        const fromInspection = Array.from(new Set(
+            data.protein_entities
+                .map((entity) => entity.auth_asym_id || entity.label_asym_id || entity.pdb_chain_id || entity.entity_instance_id)
+                .filter((value): value is string => Boolean(value && value.trim())),
+        ));
+        return fromInspection.length > 0 ? fromInspection : availableChainIds;
+    }, [availableChainIds, frustratometerInspectionReady, frustratometerSourceInspection.data]);
 
     const compatibleSources = useMemo(() => sourceRegistry.filter((source) => {
         if (form.backend === 'protenix_v2_ensemble') return source.source_kind === 'complex_snapshot';
@@ -641,16 +666,16 @@ export function ConformationalMappingLauncher({ onBack, initialValues, onDraftCh
 
     const validationErrors = useMemo(() => {
         const errors: string[] = [];
-        if (!frustrampnnConfigurationReady) {
-            errors.push('FrustraMPNN integration configuration is unavailable. Launch is blocked.');
+        if (!frustratometerConfigurationReady) {
+            errors.push('PyTorch Frustratometer integration configuration is unavailable. Launch is blocked.');
         }
-        if (form.frustrampnnSettings.protein_selection.mode !== 'all_protein_entities') {
-            if (!frustrampnnRequestedSourceId
-                || frustrampnnSelectionSourceId !== frustrampnnRequestedSourceId) {
-                errors.push('Source-specific FrustraMPNN selection is not bound to the selected source.');
+        if (form.frustratometerSettings.chains && form.frustratometerSettings.chains.length > 0) {
+            if (!frustratometerRequestedSourceId
+                || frustratometerSelectionSourceId !== frustratometerRequestedSourceId) {
+                errors.push('Source-specific PyTorch Frustratometer chain selection is not bound to the selected source.');
             }
-            if (!frustrampnnInspectionReady) {
-                errors.push('Source-specific FrustraMPNN selection requires a current exact source inspection.');
+            if (!frustratometerInspectionReady) {
+                errors.push('Source-specific PyTorch Frustratometer chain selection requires a current exact source inspection.');
             }
         }
         if (!form.name.trim()) errors.push('Request name is required.');
@@ -729,8 +754,8 @@ export function ConformationalMappingLauncher({ onBack, initialValues, onDraftCh
         }
         if (expectedCount < 1) errors.push('The current controls produce no candidate coordinates.');
         return errors;
-    }, [candidatePoolCount, expectedCount, form, frustrampnnConfigurationReady, frustrampnnInspectionReady,
-        frustrampnnRequestedSourceId, frustrampnnSelectionSourceId, referenceSources.length, seedValues, selectedCheckpoint, selectedConfig,
+    }, [candidatePoolCount, expectedCount, form, frustratometerConfigurationReady, frustratometerInspectionReady,
+        frustratometerRequestedSourceId, frustratometerSelectionSourceId, referenceSources.length, seedValues, selectedCheckpoint, selectedConfig,
         selectedSnapshot, selectedSource?.submission_policy, selectedTransfer, stepValues, structureSources]);
 
     const register = useMutation({
@@ -849,7 +874,7 @@ export function ConformationalMappingLauncher({ onBack, initialValues, onDraftCh
             // Analysis policy is server-owned. Keep the typed field for the backend
             // contract, but never accept it from editable/session/clone state.
             analysis_policy: CANONICAL_CM_ANALYSIS_POLICY,
-            frustrampnn_settings: form.frustrampnnSettings,
+            frustratometer_settings: enforceCmFrustratometerSettings(form.frustratometerSettings),
         };
         if (form.backend === 'protenix_v2_ensemble') {
             payload.registered_snapshot_id = form.snapshotId;
@@ -962,10 +987,10 @@ export function ConformationalMappingLauncher({ onBack, initialValues, onDraftCh
         })()
         : 'Resolve blocking issues to compile the normalized request.';
     const expectedOutputsSummary = effectivePayload?.backend === 'confornets'
-        ? `Native structures · saved-step artifacts · residue maps${effectivePayload.confornets?.compute_confidence ? ' · confidence' : ''}${effectivePayload.confornets?.compute_evaluation ? ' · evaluation' : ''} · FrustraMPNN landscapes · support and ranking receipts`
+        ? `Native structures · saved-step artifacts · residue maps${effectivePayload.confornets?.compute_confidence ? ' · confidence' : ''}${effectivePayload.confornets?.compute_evaluation ? ' · evaluation' : ''} · PyTorch Frustratometer landscapes · support and ranking receipts`
         : effectivePayload?.backend === 'external_import'
-            ? 'Normalized structure snapshot · residue map · FrustraMPNN landscape · support and ranking receipts'
-            : 'Native structures · residue maps · state-conditioned FrustraMPNN landscapes · support and ranking receipts';
+            ? 'Normalized structure snapshot · residue map · PyTorch Frustratometer landscape · support and ranking receipts'
+            : 'Native structures · residue maps · state-conditioned PyTorch Frustratometer landscapes · support and ranking receipts';
 
     const submit = useMutation({
         mutationFn: async () => (services?.submitRequest || submitCmRequest)(buildPayload()),
@@ -1103,11 +1128,11 @@ export function ConformationalMappingLauncher({ onBack, initialValues, onDraftCh
                     {[
                         ['1', 'Complete-complex Protenix v2 ensembles'],
                         ['2', 'Residue mapping'],
-                        ['3', 'FrustraMPNN landscapes'],
+                        ['3', 'PyTorch Frustratometer landscapes'],
                         ['4', 'Support + ranking'],
                     ].map(([number, title]) => <div key={number} className="rounded-xl border border-slate-800 bg-slate-950/40 px-3 py-2 text-xs"><span className="mr-2 text-orange-300">{number}</span>{title}</div>)}
                 </div>
-                <ModelDocumentationLinks topics={['protenix', 'confornets', 'fampnn']} summary="Primary Protenix v2 ensemble generation, canonical ConforNets, and FrustraMPNN analysis references." compact className="mt-4" />
+                <ModelDocumentationLinks topics={['protenix', 'confornets', 'pytorch_frustratometer']} summary="Primary Protenix v2 ensemble generation, canonical ConforNets, and PyTorch Frustratometer analysis references." compact className="mt-4" />
             </header>
 
             <div className="grid items-start gap-5 xl:grid-cols-2" data-cm-launcher-columns>
@@ -1200,30 +1225,30 @@ export function ConformationalMappingLauncher({ onBack, initialValues, onDraftCh
                             {comparisonControls}
                         </div>}
                         {form.backend === 'external_import' && <div className="mt-4 rounded-xl border border-sky-500/20 bg-sky-500/5 p-3 text-sm text-sky-100"><strong>External import accepts registered mmCIF handles only.</strong><p className="mt-1 text-xs leading-5 text-slate-400">Snapshot and residue identity are derived server-side from immutable staged bytes. Ambiguous structures fail closed.</p></div>}
-                        <div className="mt-4 rounded-xl border border-cyan-500/20 bg-cyan-500/5 p-3" data-model-integration="frustrampnn">
-                            {frustrampnnConfigurationReady ? (
+                        <div className="mt-4 rounded-xl border border-cyan-500/20 bg-cyan-500/5 p-3" data-model-integration="pytorch_frustratometer">
+                            {frustratometerConfigurationReady ? (
                                 <>
-                                    <FrustraMpnnSettingsPanel
-                                        value={form.frustrampnnSettings}
-                                        onChange={updateFrustrampnnSettings}
-                                        inspection={frustrampnnInspectionReady ? frustrampnnSourceInspection.data : undefined}
-                                        sourceStructurePolicy="derived"
-                                        allowIndividualResidues={false}
+                                    <FrustratometerSettingsPanel
+                                        value={form.frustratometerSettings}
+                                        onChange={updateFrustratometerSettings}
+                                        availableChains={inspectedChains}
+                                        lockSingleresidueScan
+                                        title="PyTorch Frustratometer settings"
                                     />
-                                    {frustrampnnSourceInspection.isFetching && (
+                                    {frustratometerSourceInspection.isFetching && (
                                         <p className="mt-2 text-xs text-cyan-100" role="status">Resolving exact source sequence identities…</p>
                                     )}
-                                    {frustrampnnSourceInspection.isError && (
+                                    {frustratometerSourceInspection.isError && (
                                         <div role="alert" className="mt-2 rounded-lg border border-red-500/30 bg-red-500/10 p-3 text-xs text-red-200">
-                                            {cmApiError(frustrampnnSourceInspection.error, 'FrustraMPNN source inspection failed.')}
+                                            {cmApiError(frustratometerSourceInspection.error, 'PyTorch Frustratometer source inspection failed.')}
                                         </div>
                                     )}
-                                    {!frustrampnnInspectionSourceId && (
-                                        <p className="mt-2 text-xs text-slate-400">Region controls require one registered protein source. All-residue analysis remains available for this input.</p>
+                                    {!frustratometerInspectionSourceId && (
+                                        <p className="mt-2 text-xs text-slate-400">Chain controls require one registered protein source. All-chain single-residue analysis remains available for this input.</p>
                                     )}
                                 </>
                             ) : (
-                                <div role="alert" className="rounded-lg border border-red-500/30 bg-red-500/10 p-3 text-xs text-red-200">FrustraMPNN integration configuration is loading or unavailable. Launch remains blocked.</div>
+                                <div role="alert" className="rounded-lg border border-red-500/30 bg-red-500/10 p-3 text-xs text-red-200">PyTorch Frustratometer integration configuration is loading or unavailable. Launch remains blocked.</div>
                             )}
                         </div>
                         {form.backend !== 'external_import' && <details className="mt-4 rounded-xl border border-slate-800 p-3">

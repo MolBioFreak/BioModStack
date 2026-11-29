@@ -34,7 +34,7 @@ async function mount(initialValues: Record<string, unknown> = {}) {
             listSources: async () => [{ source_id: 'snapshot', source_kind: 'complex_snapshot', format: 'json', sha256: 'a'.repeat(64), bytes: 10,
                 metadata: { target_ids: ['target-a'] }, authority_receipt: { schema_name: 'cm_source_authority_receipt', schema_version: 1,
                     source_id: 'snapshot', source_kind: 'complex_snapshot', content_sha256: 'a'.repeat(64), authority_kind: 'complex_snapshot_normalization', receipt_sha256: 'b'.repeat(64), payload: { target_ids: ['target-a'] } } }],
-            loadFrustrampnnIntegration: () => config,
+            loadFrustratometerIntegration: () => config,
         } as never} />
     </QueryClientProvider></MemoryRouter>); });
     await flush();

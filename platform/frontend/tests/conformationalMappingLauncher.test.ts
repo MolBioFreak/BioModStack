@@ -25,13 +25,13 @@ test('workflow display names the Protenix-first pipeline and downstream analysis
     for (const token of [
         'Complete-complex Protenix v2 ensembles',
         'Residue mapping',
-        'FrustraMPNN landscapes',
+        'PyTorch Frustratometer landscapes',
         'Support + ranking',
     ]) {
         assert.ok(`${launcher}\n${submission}\n${template}`.includes(token), `missing workflow display token: ${token}`);
     }
     assert.match(launcher, /ModelDocumentationLinks/);
-    assert.match(launcher, /topics=\{\['protenix', 'confornets', 'fampnn'\]\}/);
+    assert.match(launcher, /topics=\{\['protenix', 'confornets', 'pytorch_frustratometer'\]\}/);
 });
 
 test('launcher exposes lifecycle, failure, resource, and storage semantics', () => {
@@ -78,7 +78,7 @@ test('downloads use content-addressed CM request-scoped API identities', () => {
     assert.doesNotMatch(viewer, /artifactJobId=/);
 });
 
-test('launcher exposes state-conditioned FrustraMPNN comparison as an explicit typed payload option', () => {
+test('launcher exposes state-conditioned PyTorch Frustratometer comparison as an explicit typed payload option', () => {
     const launcher = source('conformationalMapping/ConformationalMappingLauncher.tsx');
     const api = source('conformationalMapping/conformationalMappingApi.ts');
     assert.match(launcher, /State-landscape comparison/);
@@ -86,16 +86,16 @@ test('launcher exposes state-conditioned FrustraMPNN comparison as an explicit t
     assert.match(api, /state_landscape_comparison\?:/);
 });
 
-test('launcher uses the shared global FrustraMPNN settings plane and fails closed on configuration', () => {
+test('launcher uses the shared global PyTorch Frustratometer settings plane and fails closed on configuration', () => {
     const launcher = source('conformationalMapping/ConformationalMappingLauncher.tsx');
     const api = source('conformationalMapping/conformationalMappingApi.ts');
-    assert.match(launcher, /FrustraMpnnSettingsPanel/);
+    assert.match(launcher, /FrustratometerSettingsPanel/);
     assert.match(launcher, /useModelIntegrationConfig\(/);
     assert.match(launcher, /workflows\?\.conformational_mapping/);
-    assert.match(launcher, /frustrampnnConfigurationReady/);
-    assert.match(launcher, /frustrampnn_settings: form\.frustrampnnSettings/);
-    assert.match(launcher, /hydrateFrustraMpnnSettings/);
-    assert.match(api, /frustrampnn_settings: FrustraMpnnRequestedSettings/);
+    assert.match(launcher, /frustratometerConfigurationReady/);
+    assert.match(launcher, /frustratometer_settings: enforceCmFrustratometerSettings/);
+    assert.match(launcher, /hydrateFrustratometerSettings/);
+    assert.match(api, /frustratometer_settings: FrustratometerSettings/);
 });
 
 test('launcher can register a pasted canonical protein sequence into the existing immutable source registry', () => {

@@ -1,38 +1,36 @@
 #!/usr/bin/env python3
-"""Normalize, score, and index one canonical conformational ensemble."""
+"""Normalize, score via PyTorch Frustratometer, and index one canonical conformational ensemble."""
 
 from __future__ import annotations
 
-from dataclasses import replace
 import argparse
 import hashlib
 import json
 import os
 import shutil
-
+import subprocess
 import sys
 from pathlib import Path
+from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "platform" / "api"))
 
 from services.conformational_mapping.analysis import analyze_landscapes  # noqa: E402
 from services.conformational_mapping.clash import build_clash_rows  # noqa: E402
 from services.conformational_mapping.contracts import canonical_json_bytes, canonical_sha256  # noqa: E402
-from services.conformational_mapping.frustrampnn_adapter import (  # noqa: E402
+from services.conformational_mapping import frustratometer_adapter as _frustratometer_runtime  # noqa: E402
+from services.conformational_mapping.frustratometer_adapter import (  # noqa: E402
     bind_cm_candidate_snapshot_bytes,
+    build_cm_landscape_from_frustratometer_output,
+    normalize_cm_frustratometer_settings,
     normalize_cm_structure,
-    project_cm_landscape,
-    project_cm_structure_map,
+    read_structure_bytes_nofollow,
 )
 from services.conformational_mapping.resampling import pair_terminal_manifests  # noqa: E402
 from services.conformational_mapping.state_landscape_analysis import (  # noqa: E402
     derive_state_landscape_analysis_for_request,
 )
-from services.frustrampnn.analysis import (  # noqa: E402
-    finalize_landscape as finalize_neutral_landscape,
-)
-from services.frustrampnn.structure import read_structure_bytes  # noqa: E402
-from services.frustrampnn import runtime as _frustrampnn_runtime  # noqa: E402
+from services.frustratometer.settings import CONTRACT, DIRECTORY  # noqa: E402
 
 
 def _sha256(path: Path) -> str:
@@ -65,110 +63,106 @@ def _candidate_structure_path(root: Path, relative_value: object) -> Path:
 
 
 def _sha256_fd(fd: int) -> str:
-    return _frustrampnn_runtime.sha256_fd(fd)
+    return _frustratometer_runtime.sha256_fd(fd)
 
 
-def _open_verified_container(path: Path, expected_sha256: object) -> tuple[int, str]:
-    return _frustrampnn_runtime.open_verified_container(path, expected_sha256).detach()
+def _open_verified_container(container: Path, expected_sha256: str) -> tuple[int, str]:
+    try:
+        return _frustratometer_runtime.open_verified_container(container, expected_sha256)
+    except _frustratometer_runtime.FrustratometerRuntimeError as exc:
+        raise RuntimeError(str(exc)) from exc
 
 
-def _frustrampnn_command(
-    *, apptainer: str, container: Path, tool: str, normalized: Path,
-    checkpoint: Path, raw: Path, output_root: Path, gpu_id: int,
-) -> _frustrampnn_runtime.FrustraMPNNInvocation:
-    return _frustrampnn_runtime.build_frustrampnn_command(
-        apptainer=apptainer,
-        container=container,
-        tool=tool,
-        normalized=normalized,
-        checkpoint=checkpoint,
-        raw=raw,
-        output_root=output_root,
-        physical_gpu_id=gpu_id,
+def _frustratometer_command(
+    *,
+    apptainer: str,
+    container: Path,
+    runner_script: Path,
+    lib_dir: Path,
+    request_json: Path,
+    normalized: Path,
+    output_root: Path,
+    gpu_id: int,
+) -> list[str]:
+    if isinstance(gpu_id, bool) or not isinstance(gpu_id, int) or gpu_id < 0:
+        raise ValueError("gpu_id must be a non-negative integer")
+    return [
+        apptainer, "exec", "--no-home", "--nv",
+        "--env", "CUDA_DEVICE_ORDER=PCI_BUS_ID",
+        "--env", f"CUDA_VISIBLE_DEVICES={gpu_id}",
+        "--bind", f"{request_json.resolve()}:/bms/input/prepared_request.json:ro",
+        "--bind", f"{normalized.resolve()}:/bms/input/{normalized.name}:ro",
+        "--bind", f"{output_root.resolve()}:/bms/output:rw",
+        "--bind", f"{runner_script.resolve()}:/probe/run_frustratometer.py:ro",
+        "--bind", f"{lib_dir.resolve()}:/probe/lib:ro",
+        str(container),
+        "/opt/venv/bin/python", "/probe/run_frustratometer.py",
+        "--request", "/bms/input/prepared_request.json",
+        "--input", f"/bms/input/{normalized.name}",
+        "--out", "/bms/output",
+        "--accelerator", "gpu",
+        "--devices", "1",
+        "--num-workers", "0",
+    ]
+
+
+def _execute_pinned_command(argv: list[str], container_fd: int) -> None:
+    completed = subprocess.run(
+        argv,
+        pass_fds=(container_fd,),
+        check=False,
+        text=True,
+        capture_output=True,
     )
-
-
-
-def _main(active_pins: list[_frustrampnn_runtime.PinnedContainer]) -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--request", type=Path, required=True)
-    parser.add_argument("--runtime-registry", type=Path, required=True)
-    parser.add_argument("--snapshots", type=Path, required=True)
-    parser.add_argument("--canonical", type=Path, required=True)
-    parser.add_argument("--checkpoint", type=Path, required=True)
-    parser.add_argument("--checkpoint-id", required=True)
-    parser.add_argument("--frustrampnn-container", type=Path, required=True)
-    parser.add_argument("--frustrampnn-bin", default="/opt/venv/bin/frustrampnn")
-    parser.add_argument("--apptainer-bin", default="apptainer")
-    parser.add_argument("--gpu-id", type=int, required=True)
-    parser.add_argument("--out", type=Path, required=True)
-    args = parser.parse_args()
-    if args.gpu_id < 0:
-        parser.error("--gpu-id must be non-negative")
-    configured_container = Path(
-        _frustrampnn_runtime.validate_configured_container_path(
-            args.frustrampnn_container,
+    if completed.returncode != 0:
+        raise RuntimeError(
+            f"PyTorch Frustratometer container execution failed (rc={completed.returncode}): {completed.stderr or completed.stdout}"
         )
-    )
+
+
+def _main(active_pins: list[_frustratometer_runtime.PinnedContainer]) -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--request", type=Path, required=True)
+    parser.add_argument("--snapshots", type=Path, required=True)
+    parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--container", type=Path, required=True)
+    parser.add_argument("--gpu-id", type=int, default=0)
+    parser.add_argument("--apptainer", default=os.environ.get("BMS_CONTAINER_EXECUTABLE", "apptainer"))
+    args = parser.parse_args()
 
     request = json.loads(args.request.read_text(encoding="utf-8"))
-    runtime_registry = json.loads(args.runtime_registry.read_text(encoding="utf-8"))
+    ensemble = json.loads((args.out / "cm_ensemble_v1.json").read_text(encoding="utf-8"))
     snapshots_value = json.loads(args.snapshots.read_text(encoding="utf-8"))
     snapshots = snapshots_value if isinstance(snapshots_value, list) else [snapshots_value]
-    snapshot_by_target = {item["target_id"]: item for item in snapshots}
-    if args.out.exists():
-        raise RuntimeError("analysis-plane output already exists")
-    shutil.copytree(
-        args.canonical, args.out, copy_function=shutil.copy2, symlinks=True,
-    )
-    ensemble = json.loads((args.out / "cm_ensemble_v1.json").read_text(encoding="utf-8"))
+    snapshot_by_target = {str(item["target_id"]): item for item in snapshots}
+    registry = json.loads((args.request.parent / "cm_runtime_registry_v1.json").read_text(encoding="utf-8"))
+    expected_container_sha = str((registry.get("analysis_runtime") or {}).get("container_sha256") or "")
+    pin = _frustratometer_runtime.PinnedContainer(args.container, expected_container_sha)
+    pin.__enter__()
+    active_pins.append(pin)
+
+    effective_settings = normalize_cm_frustratometer_settings(request.get("frustratometer_settings"))
+    repo_scripts = Path(__file__).resolve().parent
+    runner_script = repo_scripts / "run_frustratometer.py"
+    lib_dir = repo_scripts / "lib"
     derived = args.out / "derived"
+    derived.mkdir(exist_ok=True)
+
+    maps: list[dict[str, Any]] = []
+    landscapes: dict[str, dict[str, Any]] = {}
     records: list[dict[str, object]] = []
-    landscapes: dict[str, dict[str, object]] = {}
-    maps: list[dict[str, object]] = []
-    clash_rows: dict[tuple[str, tuple[object, ...], str], dict[str, object]] = {}
-    analysis_runtime = runtime_registry.get("analysis_runtime")
-    if not isinstance(analysis_runtime, dict) or set(analysis_runtime) != {
-        "container_name", "container_sha256",
-    }:
-        raise RuntimeError("registered FrustraMPNN image identity is missing or malformed")
-    if analysis_runtime["container_name"] != configured_container.name:
-        raise RuntimeError("registered FrustraMPNN image name does not match the selected container")
-    container_fd, container_sha256 = _open_verified_container(
-        configured_container, analysis_runtime["container_sha256"]
-    )
-    container_pin = _frustrampnn_runtime.PinnedContainer(
-        container_fd, container_sha256
-    )
-    active_pins.append(container_pin)
-    container = Path(f"/proc/self/fd/{container_fd}")
-    from scripts.lib.container_runtime import container_executable
-    apptainer = container_executable(shutil.which(args.apptainer_bin))
-    if not apptainer:
-        raise RuntimeError("registered scientific container executable is unavailable")
-    assets = _frustrampnn_runtime.verify_container_assets(
-        apptainer, container_pin,
-        identity=replace(
-            _frustrampnn_runtime.FRUSTRAMPNN_RUNTIME_IDENTITY,
-            executable_path=args.frustrampnn_bin,
-            checkpoint_path=str(args.checkpoint),
-        ),
-    )
-    checkpoint_sha256 = assets["checkpoint_sha256"]
-    tool_sha256 = assets["executable_sha256"]
+    clash_rows: dict[tuple[str, str, int, str], bool] = {}
 
     for candidate in ensemble["candidates"]:
-        candidate_id = candidate["candidate_id"]
-        target_id = candidate["backend_coordinates"]["target_id"]
+        candidate_id = str(candidate["candidate_id"])
+        target_id = str(candidate["backend_coordinates"]["target_id"])
         snapshot = snapshot_by_target.get(target_id)
         if snapshot is None:
-            raise RuntimeError(f"candidate target has no authoritative complex snapshot: {target_id}")
-        structure = _candidate_structure_path(
-            args.out, candidate["authoritative_structure_path"],
-        )
+            raise RuntimeError(f"candidate target lacks authoritative complex snapshot: {target_id}")
+        structure = _candidate_structure_path(args.out, candidate["authoritative_structure_path"])
         if structure.suffix.lower() not in {".cif", ".mmcif", ".pdb"}:
             raise RuntimeError("canonical analysis requires an authoritative coordinate structure")
-        source_bytes = read_structure_bytes(structure)
+        source_bytes = read_structure_bytes_nofollow(structure)
         candidate_snapshot = bind_cm_candidate_snapshot_bytes(
             snapshot,
             candidate_id=candidate_id,
@@ -177,69 +171,69 @@ def _main(active_pins: list[_frustrampnn_runtime.PinnedContainer]) -> None:
             source_relative_path=candidate["authoritative_structure_path"],
         )
         candidate_root = derived / candidate_id
+        candidate_root.mkdir(parents=True)
         normalized = candidate_root / "normalized.pdb"
         map_path = candidate_root / "cm_structure_map_v1.json"
-        neutral_map_path = candidate_root / ".frustrampnn_structure_map_v1.json"
-        authority_path = candidate_root / ".frustrampnn_producer_manifest_v1.json"
-        raw = candidate_root / "frustrampnn_raw.csv"
-        runtime_output = candidate_root / ".frustrampnn-runtime-output"
-        raw_runtime = runtime_output / raw.name
-        landscape_path = candidate_root / "cm_frustration_landscape_v1.json"
         snapshot_path = candidate_root / "cm_candidate_complex_snapshot_v1.json"
-        candidate_root.mkdir(parents=True)
+        landscape_path = candidate_root / "cm_frustration_landscape_v1.json"
+        runtime_output = candidate_root / ".frustratometer-runtime-output"
         runtime_output.mkdir()
         snapshot_path.write_bytes(canonical_json_bytes(candidate_snapshot))
-        neutral_map = normalize_cm_structure(
+        structure_map = normalize_cm_structure(
             input_path=structure,
             output_pdb_path=normalized,
-            map_path=neutral_map_path,
-            authority_artifact_path=authority_path,
+            map_path=map_path,
             target_id=target_id,
-            parent_job_id=request["request_id"],
             candidate_id=candidate_id,
             complex_snapshot=candidate_snapshot,
             selected_model=None,
-            altloc_policy="blank_or_explicit:A",
-            source_bytes=source_bytes,
+            selected_altloc="A",
         )
-        structure_map = project_cm_structure_map(neutral_map, candidate_snapshot)
-        map_path.write_bytes(canonical_json_bytes(structure_map) + b"\n")
-        invocation = _frustrampnn_command(
-                apptainer=apptainer, container=container, tool=args.frustrampnn_bin,
-                normalized=normalized, checkpoint=args.checkpoint, raw=raw_runtime,
-                output_root=runtime_output, gpu_id=args.gpu_id,
-            )
-        _frustrampnn_runtime.execute_frustrampnn(
-            invocation,
-            container_pin,
-            check=True,
+        prepared_req_path = candidate_root / ".prepared_frustratometer_request.json"
+        prepared_req = {
+            "contract": CONTRACT,
+            "settings": effective_settings,
+            "source": {
+                "requested_path": str(normalized),
+                "filename": normalized.name,
+                "sha256": structure_map["normalized_pdb_sha256"],
+                "size_bytes": normalized.stat().st_size,
+                "source_kind": "workflow_candidate",
+                "source_job_id": str(request["request_id"]),
+            },
+        }
+        prepared_req_path.write_bytes(canonical_json_bytes(prepared_req))
+        argv = _frustratometer_command(
+            apptainer=args.apptainer,
+            container=pin.fd_path,
+            runner_script=runner_script,
+            lib_dir=lib_dir,
+            request_json=prepared_req_path,
+            normalized=normalized,
+            output_root=runtime_output,
+            gpu_id=args.gpu_id,
         )
-        os.replace(raw_runtime, raw)
-        runtime_output.rmdir()
-        neutral_landscape = finalize_neutral_landscape(
-            raw,
-            neutral_map,
-            expected_normalized_pdb_sha256=neutral_map["normalized_pdb_sha256"],
-            expected_model_ready_sequence_sha256=neutral_map["model_ready_sequence_sha256"],
+        assert pin.fd is not None
+        _execute_pinned_command(argv, pin.fd)
+        native_out = runtime_output / DIRECTORY
+        landscape = build_cm_landscape_from_frustratometer_output(
+            native_out,
+            structure_map,
+            target_id=target_id,
+            candidate_id=candidate_id,
+            settings=effective_settings,
+            image_digest=pin.sha256,
         )
-        landscape = project_cm_landscape(
-            neutral_landscape,
-            checkpoint_id=args.checkpoint_id,
-            checkpoint_sha256=checkpoint_sha256,
-            tool_id="frustrampnn",
-            tool_sha256=tool_sha256,
-            container_sha256=container_sha256,
-        )
-        neutral_map_path.unlink()
-        authority_path.unlink()
         landscape_path.write_bytes(canonical_json_bytes(landscape))
+        prepared_req_path.unlink(missing_ok=True)
+        shutil.rmtree(runtime_output, ignore_errors=True)
+
         candidate_clashes = build_clash_rows(
             normalized, structure_map, candidate_id=candidate_id,
             detector_id=request["analysis_policy"]["clash_detector_id"],
             detector_version=request["analysis_policy"]["clash_detector_version"],
         )
-        overlap = set(clash_rows).intersection(candidate_clashes)
-        if overlap:
+        if set(clash_rows).intersection(candidate_clashes):
             raise RuntimeError("clash detector emitted duplicate canonical identities")
         clash_rows.update(candidate_clashes)
         maps.append(structure_map)
@@ -248,7 +242,6 @@ def _main(active_pins: list[_frustrampnn_runtime.PinnedContainer]) -> None:
             _record(args.out, snapshot_path, "candidate_complex_snapshot", candidate_id),
             _record(args.out, normalized, "normalized_pdb", candidate_id),
             _record(args.out, map_path, "structure_map", candidate_id),
-            _record(args.out, raw, "frustrampnn_raw", candidate_id),
             _record(args.out, landscape_path, "frustration_landscape", candidate_id),
         ])
 
@@ -304,6 +297,7 @@ def _main(active_pins: list[_frustrampnn_runtime.PinnedContainer]) -> None:
         )
         if resampling_manifest["terminal_status"] != "complete":
             raise RuntimeError("matched WT/mutant terminal coordinate set is incomplete")
+
     analysis = analyze_landscapes(
         ensemble, landscapes, policy=request["analysis_policy"], clash_rows=clash_rows,
         comparisons=comparisons,
@@ -311,7 +305,6 @@ def _main(active_pins: list[_frustrampnn_runtime.PinnedContainer]) -> None:
     analysis_path = derived / "cm_analysis_v1.json"
     analysis_path.write_bytes(canonical_json_bytes(analysis))
     records.append(_record(args.out, analysis_path, "analysis", None))
-    state_landscape_analysis: dict[str, object] | None = None
     state_landscape_analysis = derive_state_landscape_analysis_for_request(
         request, ensemble, [landscapes[key] for key in sorted(landscapes)], maps,
     )
@@ -360,7 +353,7 @@ def _main(active_pins: list[_frustrampnn_runtime.PinnedContainer]) -> None:
         resampling_path = derived / "cm_resampling_terminal_manifest_v1.json"
         resampling_path.write_bytes(canonical_json_bytes(resampling_manifest))
         records.append(_record(args.out, resampling_path, "resampling", None))
-    index_without_hash = {
+    index_without_hash: dict[str, Any] = {
         "schema_name": "cm_derived_index", "schema_version": 1,
         "request_id": request["request_id"],
         "source_ensemble_sha256": canonical_sha256(ensemble),
@@ -377,12 +370,12 @@ def _main(active_pins: list[_frustrampnn_runtime.PinnedContainer]) -> None:
         index_without_hash["state_landscape_analyses"] = [state_landscape_analysis]
     index = {**index_without_hash, "index_sha256": canonical_sha256(index_without_hash)}
     (args.out / "cm_derived_index_v1.json").write_bytes(canonical_json_bytes(index))
-    container_pin.close()
-    active_pins.remove(container_pin)
+    pin.close()
+    active_pins.remove(pin)
 
 
 def main() -> None:
-    active_pins: list[_frustrampnn_runtime.PinnedContainer] = []
+    active_pins: list[_frustratometer_runtime.PinnedContainer] = []
     try:
         _main(active_pins)
     finally:

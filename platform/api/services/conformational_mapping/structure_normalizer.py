@@ -496,7 +496,7 @@ def _parse_atom_sites(
         if context is None:
             # Complete-complex mmCIF is allowed. Non-authorized partner proteins,
             # ligands, ions, waters, and nucleic acids are intentionally not
-            # projected into the single-chain FrustraMPNN PDB boundary.
+            # projected into the single-chain PyTorch Frustratometer PDB boundary.
             continue
         source_id = _required(get("id"), "id")
         if source_id in source_ids:

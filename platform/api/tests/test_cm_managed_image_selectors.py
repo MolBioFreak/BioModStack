@@ -37,7 +37,7 @@ def managed(tmp_path, monkeypatch):
     checkpoint = tmp_path / 'weights/protenix/checkpoint/protenix-v2.pt'
     checkpoint.parent.mkdir(parents=True)
     checkpoint.write_bytes(b'checkpoint')
-    monkeypatch.setattr(cm._frustrampnn_runtime, 'cm_analysis_runtime_registry_v1', lambda _: {})
+    monkeypatch.setattr(cm._frustratometer_runtime, 'cm_analysis_runtime_registry_v1', lambda _: {})
     yield root, image, digest
     # Restore permissions only on this test's temporary object directories so
     # pytest can retire its fixtures (never follow deliberately hostile links).

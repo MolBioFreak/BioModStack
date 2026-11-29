@@ -3,11 +3,11 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useLocation, useNavigate } from 'react-router-dom';
 import { mountedApplicationBase } from '../../lib/sourceResultReturn';
 import { fetchJobAnalysis, triggerJobAnalysis } from '../../lib/api';
-import { parseWorkflowResultViewState, updateWorkflowResultViewSearch, type FrustraMpnnResultScope } from '../frustrampnn/workflowResultViewState';
+import { parseWorkflowResultViewState, updateWorkflowResultViewSearch } from '../frustratometer/frustratometerResultSurface';
 
 import { StructureWorkbench } from '../../structureViewer/StructureWorkbench';
 import type { Job } from '../../lib/api';
-import FrustraMpnnWorkbench from '../frustrampnn/FrustraMpnnWorkbench';
+import FrustratometerResultsViewer from '../frustratometer/FrustratometerResultsViewer';
 import type { ResidueRef } from '../../structureViewer/contracts/structureIdentity';
 
 import {
@@ -82,11 +82,11 @@ interface Props {
         retryRequest?: typeof retryCmRequest;
     };
     Workbench?: typeof StructureWorkbench;
-    FrustraWorkbench?: typeof FrustraMpnnWorkbench;
+    FrustraWorkbench?: typeof FrustratometerResultsViewer;
 }
 type DetailTab = StateLandscapeWorkspaceTab;
 type LifecycleTab = 'progress' | 'logs' | 'failures';
-type ModelDataView = 'producer' | 'frustrampnn';
+type ModelDataView = 'producer' | 'pytorch_frustratometer';
 
 const TERMINAL = new Set(['completed', 'failed', 'cancelled']);
 const pct = (value: unknown): string => typeof value === 'number' && Number.isFinite(value) ? `${(value * 100).toFixed(1)}%` : '—';
@@ -101,20 +101,20 @@ const analysisIdentity = (row: CmAnalysisResult): string => {
     return `${String(identity.target_id)} · ${String(identity.auth_asym_id)}:${String(identity.auth_seq_id)}${String(identity.insertion_code || '')} · ${String(identity.validated_wt)}→${String(identity.substitution)}`;
 };
 
-interface LegacyCmFrustraMpnnViewProps {
+interface PersistedCmLandscapeViewProps {
     requestId: string;
     candidateId: string;
     getLandscape: typeof getCmLandscape;
 }
 
-function LegacyCmFrustraMpnnView({
+function PersistedCmLandscapeView({
     requestId,
     candidateId,
     getLandscape,
-}: LegacyCmFrustraMpnnViewProps) {
+}: PersistedCmLandscapeViewProps) {
     const [offset, setOffset] = useState(0);
     const landscape = useQuery({
-        queryKey: ['cm-legacy-frustrampnn-landscape', requestId, candidateId, offset],
+        queryKey: ['cm-persisted-landscape', requestId, candidateId, offset],
         queryFn: () => getLandscape(requestId, candidateId, offset, 1000),
         retry: false,
     });
@@ -155,8 +155,8 @@ function LegacyCmFrustraMpnnView({
         <section className="overflow-hidden rounded-2xl border border-slate-800 bg-slate-900/70">
             <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800 p-4">
                 <div>
-                    <h2 className="font-semibold text-white">Persisted exact-20 FrustraMPNN landscape</h2>
-                    <p className="mt-1 text-xs text-slate-500">Historical read-only compatibility view. Scores, missingness, classification, and provenance come from the bounded canonical CM API.</p>
+                    <h2 className="font-semibold text-white">Persisted exact-20 PyTorch Frustratometer landscape</h2>
+                    <p className="mt-1 text-xs text-slate-500">Bounded canonical read-only view. Scores, missingness, classification, and provenance come from the canonical CM API.</p>
                     <p className="mt-1 font-mono text-[10px] text-slate-600">{candidateId}</p>
                 </div>
                 <div className="flex gap-2">
@@ -178,7 +178,7 @@ export function ConformationalMappingViewer({
     job,
     services,
     Workbench = StructureWorkbench,
-    FrustraWorkbench = FrustraMpnnWorkbench,
+    FrustraWorkbench = FrustratometerResultsViewer,
 }: Props) {
     const navigate = useNavigate();
     const location = useLocation();
@@ -190,26 +190,24 @@ export function ConformationalMappingViewer({
     });
     const params = new URLSearchParams(location.search);
     const selectedCandidateId = params.get('cm_candidate_id') || '';
-    const invocationId = params.get('frustrampnn_invocation_id') || params.get('invocation_id');
+    const frustratometerCandidateId = params.get('frustratometer_candidate') || '';
     const producerModelId = status.data?.backend === 'protenix_v2_ensemble' ? 'protenix_v2' : status.data?.backend === 'external_import' ? 'external_import' : 'confornets';
-    const resultView = parseWorkflowResultViewState(location.search, { availableModelIds: [producerModelId, 'frustrampnn'], primaryModelId: invocationId ? 'frustrampnn' : producerModelId });
-    const modelDataView: ModelDataView = resultView.model === 'frustrampnn' ? 'frustrampnn' : 'producer';
-    const setModelDataView = (model: ModelDataView, scope: FrustraMpnnResultScope = 'this-job') => {
-        const next = new URLSearchParams(updateWorkflowResultViewSearch(location.search, { model: model === 'producer' ? producerModelId : 'frustrampnn', scope }));
-        if (model === 'frustrampnn' && !invocationId && selected) {
+    const resultView = parseWorkflowResultViewState(location.search, { availableModelIds: [producerModelId, 'pytorch_frustratometer'], primaryModelId: frustratometerCandidateId ? 'pytorch_frustratometer' : producerModelId });
+    const modelDataView: ModelDataView = resultView.model === 'pytorch_frustratometer' ? 'pytorch_frustratometer' : 'producer';
+    const setModelDataView = (model: ModelDataView) => {
+        const next = new URLSearchParams(updateWorkflowResultViewSearch(location.search, { model: model === 'producer' ? producerModelId : 'pytorch_frustratometer' }));
+        if (model === 'pytorch_frustratometer' && !frustratometerCandidateId && selected) {
             next.set('cm_candidate_id', selected.candidate_id);
-            next.set('frustrampnn_invocation_id', `frustrampnn:${status.data?.job_id || job?.id || requestId}:${selected.candidate_id}`);
+            next.set('frustratometer_candidate', selected.candidate_id);
         }
-        if (model === 'producer' && invocationCandidate) next.set('cm_candidate_id', invocationCandidate);
+        if (model === 'producer' && frustratometerCandidateId) next.set('cm_candidate_id', frustratometerCandidateId);
         navigate({ pathname: location.pathname, search: `?${next}` });
     };
     const setSelectedCandidateId = (candidateId: string) => {
         const next = new URLSearchParams(location.search);
         next.set('cm_candidate_id', candidateId);
-        next.delete('invocation_id');
-        next.delete('frustrampnn_invocation_id');
+        next.delete('frustratometer_candidate');
         next.set('result_model', producerModelId);
-        next.set('frustrampnn_scope', 'this-job');
         navigate({ pathname: location.pathname, search: `?${next}` });
     };
     const [addToProjectOpen, setAddToProjectOpen] = useState(false);
@@ -333,13 +331,13 @@ export function ConformationalMappingViewer({
             return { data: null, error: value instanceof Error ? value.message : 'Canonical response validation failed.' };
         }
     }, [results.data, requestId]);
-    const hasGlobalFrustraMpnnData = Boolean(
-        parsed.data && parsed.data.value.records.filter((record) => record.type === 'frustrampnn_result_references').length
+    const hasGlobalFrustratometerData = Boolean(
+        parsed.data && parsed.data.value.records.filter((record) => record.type === 'frustratometer_result_references').length
     );
-    const hasLegacyFrustraMpnnData = Boolean(
+    const hasPersistedLandscapeData = Boolean(
         parsed.data && parsed.data.value.records.filter((record) => record.type === 'landscape').length
     );
-    const hasFrustraMpnnData = hasGlobalFrustraMpnnData || hasLegacyFrustraMpnnData;
+    const hasFrustratometerData = hasGlobalFrustratometerData || hasPersistedLandscapeData;
     const producerModelLabel = parsed.data?.ensemble.backend === 'confornets'
         ? 'ConforNets'
         : parsed.data?.ensemble.backend === 'protenix_v2_ensemble'
@@ -415,9 +413,7 @@ export function ConformationalMappingViewer({
         catch (value) { return { data: null, error: value instanceof Error ? value.message : 'State-analysis rows are malformed.' }; }
     }, [selectedPairId, stateAnalysisOffset, stateAnalysisPage.data, stateAnalysisPage.error, stateAnalysisPage.isError, stateAnalysisSummaryParsed.data]);
 
-    const invocationCandidate = invocationId?.startsWith(`frustrampnn:${status.data?.job_id || job?.id || requestId}:`)
-        ? invocationId.slice(`frustrampnn:${status.data?.job_id || job?.id || requestId}:`.length) : null;
-    const exactCandidateId = modelDataView === 'frustrampnn' && invocationCandidate ? invocationCandidate : selectedCandidateId;
+    const exactCandidateId = modelDataView === 'pytorch_frustratometer' && frustratometerCandidateId ? frustratometerCandidateId : selectedCandidateId;
     const selected = exactCandidateId
         ? parsed.data?.candidates.find((candidate) => candidate.candidate_id === exactCandidateId) ?? null
         : parsed.data?.candidates[0] ?? null;
@@ -583,7 +579,7 @@ export function ConformationalMappingViewer({
     const projectAdapterId = status.data?.backend === 'confornets'
         ? 'bms.cm.confornets.adapter.v1'
         : 'bms.cm.protenix_v2.adapter.v1';
-    const frustraMpnnJob: Job = {
+    const frustratometerJob: Job = {
         ...(job ?? {
             id: requestId,
             name: title,
@@ -592,7 +588,7 @@ export function ConformationalMappingViewer({
                 : 'completed',
             model_id: 'conformational_mapping',
             mode: 'analysis',
-            params: { run_frustrampnn: true },
+            params: { run_frustratometer: true },
             created_at: '',
             design_count: 0,
             output_dir: null,
@@ -666,17 +662,14 @@ export function ConformationalMappingViewer({
                 {!statusContractError && <>
                     <nav className="flex flex-wrap gap-2 rounded-2xl border border-slate-800 bg-slate-900/70 p-3" aria-label="Workflow model data views">
                         <button type="button" aria-pressed={modelDataView === 'producer'} onClick={() => setModelDataView('producer')} className={tabClass(modelDataView === 'producer')}>{producerModelLabel} data</button>
-                        {(hasFrustraMpnnData || Boolean(status.data?.job_id || job?.id)) && <button type="button" aria-pressed={modelDataView === 'frustrampnn'} onClick={() => setModelDataView('frustrampnn')} className={tabClass(modelDataView === 'frustrampnn')}>FrustraMPNN data</button>}
+                        {(hasFrustratometerData || Boolean(status.data?.job_id || job?.id)) && <button type="button" aria-pressed={modelDataView === 'pytorch_frustratometer'} onClick={() => setModelDataView('pytorch_frustratometer')} className={tabClass(modelDataView === 'pytorch_frustratometer')}>PyTorch Frustratometer data</button>}
                     </nav>
-                    {modelDataView === 'frustrampnn' && (hasGlobalFrustraMpnnData || !hasLegacyFrustraMpnnData) && Boolean(status.data?.job_id || job?.id) && (
+                    {modelDataView === 'pytorch_frustratometer' && (hasGlobalFrustratometerData || !hasPersistedLandscapeData) && Boolean(status.data?.job_id || job?.id) && (
                         <FrustraWorkbench
-                            job={frustraMpnnJob}
-                            preferredInvocationId={exactCandidateId ? `frustrampnn:${frustraMpnnJob.id}:${exactCandidateId}` : undefined}
+                            job={frustratometerJob}
                             onBack={() => setModelDataView('producer')}
                             backLabel={`${producerModelLabel} data`}
-                            scope={resultView.scope}
-                            onScopeChange={(scope) => setModelDataView('frustrampnn', scope)}
-                            onOpenJob={(jobId) => { const next = new URLSearchParams(location.search); next.delete('cm_candidate_id'); next.delete('frustrampnn_invocation_id'); next.delete('invocation_id'); navigate(`/designs/${jobId}?${next}`); }}
+                            onOpenJob={(jobId) => { const next = new URLSearchParams(location.search); next.delete('cm_candidate_id'); next.delete('frustratometer_candidate'); next.delete('result_model'); const encoded = next.toString(); navigate(`/designs/${jobId}${encoded ? `?${encoded}` : ''}`); }}
                         />
                     )}
                 </>}
@@ -780,8 +773,8 @@ export function ConformationalMappingViewer({
 
                     {detailTab === 'downloads' && <section className="rounded-2xl border border-slate-800 bg-slate-900/70 p-4"><h2 className="font-semibold text-white">Native and canonical content-addressed downloads</h2><p className="mt-1 text-xs text-slate-500">Every link uses the authenticated artifact identity returned by the canonical API. Hash, byte count, role, and candidate binding are shown verbatim.</p><div className="mt-4 grid gap-2 md:grid-cols-2 xl:grid-cols-3">{parsed.data.value.artifacts.map((artifact) => <a key={artifact.artifact_id} href={cmArtifactUrl(requestId, artifact.artifact_id)} className="rounded-lg border border-slate-800 p-3 text-xs hover:border-slate-600 focus:border-orange-400"><div className="truncate font-medium text-slate-200">{artifact.relative_path}</div><div className="mt-1 text-slate-500">{artifact.role} · {artifact.bytes.toLocaleString()} bytes</div><div className="mt-1 truncate font-mono text-[10px] text-slate-600" title={artifact.sha256}>{artifact.sha256}</div><div className="mt-1 truncate font-mono text-[10px] text-slate-600">{artifact.candidate_id || 'request-level'}</div></a>)}</div></section>}
                     </>}
-                    {modelDataView === 'frustrampnn' && !hasGlobalFrustraMpnnData && hasLegacyFrustraMpnnData && selected && (
-                        <LegacyCmFrustraMpnnView
+                    {modelDataView === 'pytorch_frustratometer' && !hasGlobalFrustratometerData && hasPersistedLandscapeData && selected && (
+                        <PersistedCmLandscapeView
                             key={`${requestId}:${selected.candidate_id}`}
                             requestId={requestId}
                             candidateId={selected.candidate_id}

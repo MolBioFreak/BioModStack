@@ -8,17 +8,25 @@ import os
 import re
 import secrets
 import stat
-from typing import Any, Mapping, Sequence
+from typing import Annotated, Any, Literal, Mapping, Sequence
 from sqlalchemy.ext.asyncio import AsyncSession
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, WithJsonSchema, field_validator, model_validator
+from schemas import ExecutionPolicy
 from services.conformational_mapping.request_builder import ConformationalMappingRequestError, validate_request_controls
 from database import ConformationalMappingSource
 from fastapi import HTTPException, Request
 from services.conformational_mapping.import_stager import ImportStagingError, RegisteredArtifact, read_registered_artifact
 from services.conformational_mapping.import_snapshot import MAX_IMPORT_MMCIF_BYTES
-from services.workflow_request_types import NativeWorkflowDependencyRequest, SubmitRequest
+from services.workflow_request_types import NativeWorkflowDependencyRequest
 from pathlib import Path
-from services.conformational_mapping.contracts import canonical_sha256
+from services.conformational_mapping.contracts import FeaturePolicy, canonical_sha256, validate_feature_policy
+from services.conformational_mapping import frustratometer_adapter
+from services.conformational_mapping.frustratometer_adapter import (
+    FrustratometerAdapterError,
+    FrustratometerRuntimeError,
+    default_cm_frustratometer_settings,
+    normalize_cm_frustratometer_settings,
+)
 from dataclasses import dataclass
 from datetime import datetime
 from paths import get_container_dir, get_data_root, get_weights_root
@@ -103,6 +111,48 @@ def _bind_analysis_policy(policy: Mapping[str, Any]) -> dict[str, Any]:
     if supplied != expected:
         raise HTTPException(status_code=422, detail="server-owned analysis policy may not be overridden")
     return canonical
+
+
+class SubmitRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str = Field(min_length=1, max_length=255)
+    execution_target_id: str | None = Field(default=None, min_length=1, max_length=160)
+    execution_policy: ExecutionPolicy = Field(default_factory=ExecutionPolicy)
+    notes: str = Field(default="", max_length=4000)
+    idempotency_key: str | None = Field(default=None, min_length=1, max_length=128)
+    backend: Literal["protenix_v2_ensemble", "confornets", "external_import"]
+    ordered_seeds: list[int] = Field(min_length=1)
+    samples_per_seed: int = Field(ge=1, le=100)
+    feature_policy: Annotated[dict[str, Any], WithJsonSchema(FeaturePolicy.model_json_schema())]
+    runtime_policy: dict[str, Any]
+    analysis_policy: dict[str, Any]
+    registered_snapshot_id: str | None = None
+    registered_artifact_ids: list[str] = Field(default_factory=list, max_length=1)
+    registered_sequence_id: str | None = None
+    registered_reference_ids: list[str] = Field(default_factory=list, max_length=2)
+    registered_checkpoint_id: str | None = None
+    registered_config_id: str | None = None
+    registered_transfer_id: str | None = None
+    confornets: dict[str, Any] | None = None
+    state_landscape_comparison: dict[str, Any] | None = None
+    frustratometer_settings: dict[str, Any] = Field(
+        default_factory=default_cm_frustratometer_settings
+    )
+
+    @field_validator("feature_policy")
+    @classmethod
+    def _feature_policy(cls, value: dict[str, Any]) -> dict[str, Any]:
+        validate_feature_policy(value)
+        return value
+
+    @field_validator("frustratometer_settings", mode="before")
+    @classmethod
+    def _validate_frustratometer_settings(cls, value: Any) -> dict[str, Any]:
+        try:
+            return normalize_cm_frustratometer_settings(value)
+        except FrustratometerAdapterError as exc:
+            raise ValueError(str(exc)) from exc
 
 
 class RcsbSelection(BaseModel):
@@ -611,9 +661,9 @@ async def _normalize_cm_submission(
         "runtime_policy": _bind_runtime_policy(body.backend, body.runtime_policy),
         "analysis_policy": _bind_analysis_policy(body.analysis_policy),
     }
-    if "frustrampnn_settings" in body.model_fields_set:
-        params["frustrampnn_settings"] = body.frustrampnn_settings.model_dump(
-            mode="json", exclude_none=False
+    if "frustratometer_settings" in getattr(body, "model_fields_set", set()):
+        params["frustratometer_settings"] = normalize_cm_frustratometer_settings(
+            body.frustratometer_settings
         )
     if body.state_landscape_comparison is not None:
         params["state_landscape_comparison"] = body.state_landscape_comparison
@@ -834,14 +884,13 @@ def cm_job_admission(backend: str, request_payload: Mapping[str, Any]) -> dict[s
 
 
 def runtime_registry(backend: str) -> dict[str, Any]:
-    from services.frustrampnn import runtime as frustrampnn_runtime
     try:
-        analysis_runtime = frustrampnn_runtime.cm_analysis_runtime_registry_v1(
+        analysis_runtime = frustratometer_adapter.cm_analysis_runtime_registry_v1(
             get_container_dir()
         )
-    except frustrampnn_runtime.RuntimeValidationError as exc:
+    except FrustratometerRuntimeError as exc:
         raise HTTPException(
-            status_code=503, detail="registered FrustraMPNN runtime is unavailable"
+            status_code=503, detail="registered PyTorch Frustratometer runtime is unavailable"
         ) from exc
     if backend == "confornets":
         return {

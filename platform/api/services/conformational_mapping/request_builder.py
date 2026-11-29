@@ -24,12 +24,10 @@ from .state_landscape_analysis import (
     MAX_STATE_LANDSCAPE_COMPARISONS,
     MAX_STATE_LANDSCAPE_RESIDUES_PER_CANDIDATE,
 )
-from services.frustrampnn.settings import (
-    FrustraMPNNRequestedSettings,
-    FrustraMPNNSourceStructureSettings,
-    default_settings as default_frustrampnn_settings,
-    validate_complete_requested_settings,
-    validate_persisted_requested_settings,
+from .frustratometer_adapter import (
+    FrustratometerAdapterError,
+    default_cm_frustratometer_settings,
+    normalize_cm_frustratometer_settings,
 )
 
 
@@ -64,9 +62,9 @@ def canonical_msa_params(request: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def canonical_launch_params(request_path: Path | str) -> dict[str, Any]:
-    """Project the native request with its mandatory analysis selection."""
+    """Project the native request with its mandatory PyTorch Frustratometer selection."""
 
-    return {"cm_request_path": str(request_path), "run_frustrampnn": True}
+    return {"cm_request_path": str(request_path), "run_frustratometer": True}
 
 
 _TOP_LEVEL_FIELDS = frozenset(
@@ -86,7 +84,7 @@ _TOP_LEVEL_FIELDS = frozenset(
         "import_receipt_id",
         "resolved_import_entries",
         "run_record",
-        "frustrampnn_settings",
+        "frustratometer_settings",
     }
 )
 _CONFORNETS_FIELDS = frozenset(
@@ -261,33 +259,15 @@ def _normalize_run_record(value: object) -> dict[str, Any]:
     }
 
 
-def _normalize_frustrampnn_settings(value: object) -> dict[str, Any]:
-    """Validate one complete server-bound canonical settings object."""
+def _normalize_frustratometer_settings(value: object) -> dict[str, Any]:
+    """Validate one canonical CM PyTorch Frustratometer settings object."""
 
     try:
-        persisted = validate_persisted_requested_settings(value)
-        if isinstance(value, FrustraMPNNRequestedSettings):
-            normalized = persisted
-        else:
-            if not isinstance(value, Mapping):  # guarded by the canonical validator
-                raise ValueError("frustrampnn_settings must be an object")
-            editable = dict(value)
-            editable.pop("settings_value_origin", None)
-            complete = validate_complete_requested_settings(editable)
-            normalized = FrustraMPNNRequestedSettings.model_validate(
-                {
-                    **complete.model_dump(mode="json", exclude_none=False),
-                    "settings_value_origin": persisted.settings_value_origin,
-                }
-            )
-    except ValueError as exc:
+        return normalize_cm_frustratometer_settings(value)
+    except (FrustratometerAdapterError, ValueError) as exc:
         raise ConformationalMappingRequestError(
-            f"frustrampnn_settings must be a complete server-bound canonical object: {exc}"
+            f"frustratometer_settings is invalid: {exc}"
         ) from exc
-    normalized = normalized.model_copy(
-        update={"source_structure": FrustraMPNNSourceStructureSettings()}
-    )
-    return normalized.model_dump(mode="json", exclude_none=False)
 
 
 def _validate_staged_record(value: object, *, field: str) -> dict[str, Any]:
@@ -767,16 +747,14 @@ def _validate_request_params(
         "runtime_policy": values["runtime_policy"],
         "analysis_policy": values["analysis_policy"],
     }
-    if "frustrampnn_settings" not in values:
-        frustrampnn_settings = default_frustrampnn_settings().model_dump(
-            mode="json", exclude_none=False
-        )
+    if "frustratometer_settings" not in values:
+        frustratometer_settings = default_cm_frustratometer_settings()
     else:
-        frustrampnn_settings = _normalize_frustrampnn_settings(
-            values["frustrampnn_settings"]
+        frustratometer_settings = _normalize_frustratometer_settings(
+            values["frustratometer_settings"]
         )
-    request_fields["frustrampnn_settings"] = frustrampnn_settings
-    request_fields["frustrampnn_requiredness"] = "required"
+    request_fields["frustratometer_settings"] = frustratometer_settings
+    request_fields["frustratometer_requiredness"] = "required"
     if "run_record" in values:
         request_fields["run_record"] = _normalize_run_record(values["run_record"])
     if "state_landscape_comparison" in values:

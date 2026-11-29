@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Prepare every canonical CM ensemble candidate for global FrustraMPNN v2."""
+"""Prepare every canonical CM ensemble candidate for PyTorch Frustratometer fanout."""
 
 from __future__ import annotations
 
@@ -16,12 +16,10 @@ from typing import Any, Mapping
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "platform" / "api"))
 
-from services.conformational_mapping.contracts import canonical_json_bytes  # noqa: E402
-from services.conformational_mapping.frustrampnn_adapter import (  # noqa: E402
-    prepare_cm_candidate_v2,
-)
-from services.frustrampnn.settings import (  # noqa: E402
-    validate_persisted_requested_settings,
+from services.conformational_mapping.contracts import canonical_json_bytes, canonical_sha256  # noqa: E402
+from services.conformational_mapping.frustratometer_adapter import (  # noqa: E402
+    normalize_cm_frustratometer_settings,
+    prepare_cm_candidate,
 )
 
 
@@ -78,13 +76,13 @@ def prepare_ensemble_candidates(
         raise ValueError("CM canonical ensemble has no candidates")
     if expected_cardinality != len(candidates):
         raise ValueError("CM canonical ensemble candidate cardinality is incomplete")
-    if request.get("frustrampnn_requiredness") != "required":
-        raise ValueError("CM FrustraMPNN v2 candidates must be required")
+    if request.get("frustratometer_requiredness") != "required":
+        raise ValueError("CM PyTorch Frustratometer candidates must be required")
     backend = request.get("backend")
     if ensemble.get("backend") not in {None, backend}:
         raise ValueError("CM ensemble backend does not match parent request")
-    requested_settings = validate_persisted_requested_settings(
-        request.get("frustrampnn_settings")
+    normalized_settings = normalize_cm_frustratometer_settings(
+        request.get("frustratometer_settings")
     )
     candidate_ids: list[str] = []
     for candidate in candidates:
@@ -99,10 +97,10 @@ def prepare_ensemble_candidates(
         candidate_ids.append(candidate_id)
 
     if output_dir.exists() or manifest_path.exists():
-        raise ValueError("CM FrustraMPNN preparation output already exists")
+        raise ValueError("CM PyTorch Frustratometer preparation output already exists")
     output_dir.parent.mkdir(parents=True, exist_ok=True)
     manifest_path.parent.mkdir(parents=True, exist_ok=True)
-    staging = Path(tempfile.mkdtemp(prefix=".cm-frustrampnn-v2.", dir=output_dir.parent))
+    staging = Path(tempfile.mkdtemp(prefix=".cm-frustratometer.", dir=output_dir.parent))
     temporary_manifest = manifest_path.with_name(f".{manifest_path.name}.{os.getpid()}.tmp")
     published = False
     try:
@@ -117,52 +115,39 @@ def prepare_ensemble_candidates(
             source = _safe_candidate_source(
                 canonical_dir, candidate["authoritative_structure_path"]
             )
-            candidate_root = staging / candidate_id
-            candidate_root.mkdir()
-            request_file = candidate_root / "workflow_component_request_v3.json"
-            normalized_file = candidate_root / "canonical_source.pdb"
-            structure_map_file = candidate_root / "frustrampnn_structure_map_v1.json"
-            component_request = prepare_cm_candidate_v2(
-                source=source,
-                output_pdb_path=normalized_file,
-                structure_map_path=structure_map_file,
-                request_path=request_file,
-                authority_artifact_path=candidate_root / ".authority_artifact_v1.json",
+            prepared = prepare_cm_candidate(
+                input_path=source,
+                candidate_dir=staging / candidate_id,
+                target_id=target_id,
                 parent_job_id=parent_job_id,
-                parent_workflow_id="conformational_mapping",
-                candidate=candidate,
+                candidate_id=candidate_id,
                 complex_snapshot=snapshot,
-                requested_settings=requested_settings,
+                frustratometer_settings=normalized_settings,
+                source_relative_path=str(candidate["authoritative_structure_path"]),
             )
             records.append({
                 "candidate_id": candidate_id,
-                "invocation_id": component_request["invocation_id"],
+                "target_id": target_id,
                 "backend_coordinates": dict(coordinates),
-                "source_sha256": component_request["source_artifact"]["sha256"],
-                "cm_complex_snapshot_sha256": component_request[
-                    "identity_authority_artifact"
-                ]["cm_complex_snapshot_sha256"],
-                "requested_settings_sha256": component_request[
-                    "requested_settings_sha256"
-                ],
-                "effective_settings_sha256": component_request[
-                    "effective_settings_sha256"
-                ],
-                "request_sha256": _sha256(request_file),
-                "tuple": [
-                    f"{candidate_id}/workflow_component_request_v3.json",
-                    f"{candidate_id}/canonical_source.pdb",
-                    f"{candidate_id}/frustrampnn_structure_map_v1.json",
-                ],
+                "source_sha256": prepared["source_sha256"],
+                "normalized_pdb_sha256": prepared["normalized_pdb_sha256"],
+                "structure_map_sha256": prepared["structure_map_sha256"],
+                "cm_complex_snapshot_sha256": prepared["cm_complex_snapshot_sha256"],
+                "settings_sha256": prepared["settings_sha256"],
+                "pdb_relative_path": prepared["pdb_relative_path"],
+                "structure_map_relative_path": prepared["structure_map_relative_path"],
+                "snapshot_relative_path": prepared["snapshot_relative_path"],
             })
         manifest = {
-            "schema_name": "cm_frustrampnn_preparation_manifest",
+            "schema_name": "cm_frustratometer_preparation_manifest",
             "schema_version": 1,
             "parent_job_id": parent_job_id,
             "parent_workflow_id": "conformational_mapping",
             "backend": backend,
             "requiredness": "required",
             "expected_cardinality": expected_cardinality,
+            "settings": normalized_settings,
+            "settings_sha256": canonical_sha256(normalized_settings),
             "candidates": records,
         }
         temporary_manifest.write_bytes(canonical_json_bytes(manifest))
@@ -198,7 +183,7 @@ def main(argv: list[str] | None = None) -> int:
             manifest_path=args.manifest,
         )
     except Exception as exc:
-        print(f"cm_frustrampnn_v2_preparation_error:{exc}", file=sys.stderr)
+        print(f"cm_frustratometer_preparation_error:{exc}", file=sys.stderr)
         return 2
     return 0
 

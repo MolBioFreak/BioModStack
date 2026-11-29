@@ -62,9 +62,10 @@ from services.conformational_mapping.import_snapshot import (
     build_import_snapshot_from_mmcif,
     build_staged_import_snapshots,
 )
-from services.conformational_mapping.frustrampnn_adapter import (
-    FrustraMPNNAdapterError,
-    build_cm_frustrampnn_source_inspection,
+from services.conformational_mapping import frustratometer_adapter as _frustratometer_runtime
+from services.conformational_mapping.frustratometer_adapter import (
+    FrustratometerAdapterError,
+    build_cm_frustratometer_source_inspection,
 )
 from services.conformational_mapping.persistence import (
     ConformationalPersistenceError,
@@ -110,9 +111,8 @@ from services.scientific_artifacts import (
 from schemas import ExecutionPolicy
 from services.remote_execution.targets import ExecutionTargetError, submission_target_fields
 from services.job_control import cancel_job_lineage
-from services.frustrampnn import runtime as _frustrampnn_runtime
-# Preserve SubmitRequest imports for existing native callers.
-from services.workflow_request_types import NativeWorkflowDependencyRequest, SubmitRequest
+from services.conformational_mapping.submission import SubmitRequest
+from services.workflow_request_types import NativeWorkflowDependencyRequest
 
 
 router = APIRouter(prefix="/api/conformational-mapping", tags=["conformational-mapping"])
@@ -149,7 +149,7 @@ _CM_RESULT_SUMMARY_FIELDS: dict[str, tuple[str, ...]] = {
 }
 
 
-class CmFrustraMPNNInspectableEntity(BaseModel):
+class CmFrustratometerInspectableEntity(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
 
     entity_instance_id: str = Field(min_length=1)
@@ -159,7 +159,7 @@ class CmFrustraMPNNInspectableEntity(BaseModel):
     pdb_chain_id: str | None
 
 
-class CmFrustraMPNNSequenceSpan(BaseModel):
+class CmFrustratometerSequenceSpan(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
 
     entity_instance_id: str = Field(min_length=1)
@@ -170,13 +170,13 @@ class CmFrustraMPNNSequenceSpan(BaseModel):
     sequence_end: int = Field(ge=1)
 
     @model_validator(mode="after")
-    def _ordered(self) -> "CmFrustraMPNNSequenceSpan":
+    def _ordered(self) -> "CmFrustratometerSequenceSpan":
         if self.sequence_start > self.sequence_end:
             raise ValueError("sequence span start must not exceed end")
         return self
 
 
-class CmFrustraMPNNInspectableResidue(BaseModel):
+class CmFrustratometerInspectableResidue(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
 
     entity_instance_id: str = Field(min_length=1)
@@ -189,16 +189,16 @@ class CmFrustraMPNNInspectableResidue(BaseModel):
     wt: str = Field(pattern=r"^[ACDEFGHIKLMNPQRSTVWY]$")
 
 
-class CmFrustraMPNNSourceInspectionResponse(BaseModel):
+class CmFrustratometerSourceInspectionResponse(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
 
     source_models: list[int]
     selected_source_model: int = Field(ge=1)
     observed_altlocs: list[str]
     selected_altloc: str = Field(pattern=r"^(?:|[A-Za-z0-9])$")
-    protein_entities: list[CmFrustraMPNNInspectableEntity]
-    protein_sequence_spans: list[CmFrustraMPNNSequenceSpan]
-    mapped_residues: list[CmFrustraMPNNInspectableResidue]
+    protein_entities: list[CmFrustratometerInspectableEntity]
+    protein_sequence_spans: list[CmFrustratometerSequenceSpan]
+    mapped_residues: list[CmFrustratometerInspectableResidue]
 
 
 class HandoffRequest(BaseModel):
@@ -1262,10 +1262,10 @@ async def _authorized_state_analysis_summary_record(
 
 
 @router.get(
-    "/sources/{source_id}/frustrampnn-inspection",
-    response_model=CmFrustraMPNNSourceInspectionResponse,
+    "/sources/{source_id}/frustratometer-inspection",
+    response_model=CmFrustratometerSourceInspectionResponse,
 )
-async def source_frustrampnn_inspection(
+async def source_frustratometer_inspection(
     source_id: str,
     request: Request,
     session: AsyncSession = Depends(get_session),
@@ -1295,10 +1295,10 @@ async def source_frustrampnn_inspection(
         if source.source_kind == "protein_sequence":
             sequence = "".join(payload.decode("utf-8").split()).upper()
             if not sequence or any(residue not in "ACDEFGHIKLMNPQRSTVWY" for residue in sequence):
-                raise FrustraMPNNAdapterError("registered protein sequence is invalid")
+                raise FrustratometerAdapterError("registered protein sequence is invalid")
             recorded_sequence = str(source.metadata_json.get("sequence") or "")
             if recorded_sequence != sequence:
-                raise FrustraMPNNAdapterError(
+                raise FrustratometerAdapterError(
                     "registered protein sequence bytes disagree with source metadata"
                 )
             target_id = str(source.metadata_json.get("target_id") or source.source_id)
@@ -1323,8 +1323,8 @@ async def source_frustrampnn_inspection(
             decoded = json.loads(payload.decode("utf-8"))
             snapshots = decoded if isinstance(decoded, list) else [decoded]
             if len(snapshots) != 1 or not isinstance(snapshots[0], Mapping):
-                raise FrustraMPNNAdapterError(
-                    "FrustraMPNN region inspection requires exactly one snapshot target"
+                raise FrustratometerAdapterError(
+                    "PyTorch Frustratometer region inspection requires exactly one snapshot target"
                 )
             snapshot = snapshots[0]
         else:
@@ -1336,15 +1336,15 @@ async def source_frustrampnn_inspection(
                 candidate_id="source-inspection",
                 original_source_path=source.relative_path,
             )
-        inspection = build_cm_frustrampnn_source_inspection(snapshot)
-        return CmFrustraMPNNSourceInspectionResponse.model_validate(
+        inspection = build_cm_frustratometer_source_inspection(snapshot)
+        return CmFrustratometerSourceInspectionResponse.model_validate(
             inspection,
             strict=True,
         ).model_dump(mode="json")
     except (
         UnicodeDecodeError,
         json.JSONDecodeError,
-        FrustraMPNNAdapterError,
+        FrustratometerAdapterError,
         ImportSnapshotError,
     ) as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
@@ -1791,35 +1791,14 @@ async def compute_analysis(
     analysis = resolve_json_value((await _canonical_record(session, request_id, "analysis")).payload_json)
     if _body.recompute and not (analysis.get("pair_ledger") or []):
         from starlette.concurrency import run_in_threadpool
-        from database import FrustraMPNNResult
         from services.conformational_mapping.analysis import refresh_cm_analysis_on_controller
-        from services.conformational_mapping.persistence import supersede_cm_analysis_bundle
-        from services.frustrampnn.derived import load_persisted_landscape
+        from services.conformational_mapping.persistence import (
+            load_cm_landscapes_from_job_artifacts,
+            supersede_cm_analysis_bundle,
+        )
 
         ensemble = resolve_json_value((await _canonical_record(session, request_id, "ensemble", "primary")).payload_json)
-        landscapes_map: dict[str, dict[str, Any]] = {}
-        legacy_rows = list((
-            await session.execute(
-                select(ConformationalMappingRecord).where(
-                    ConformationalMappingRecord.request_id == request_id,
-                    ConformationalMappingRecord.record_type == "landscape",
-                )
-            )
-        ).scalars().all())
-        for lrow in legacy_rows:
-            lval = resolve_json_value(lrow.payload_json)
-            if isinstance(lval, dict) and lval.get("candidate_id"):
-                landscapes_map[str(lval["candidate_id"])] = lval
-        if not landscapes_map and source_record.job_id:
-            f_rows = list((
-                await session.execute(
-                    select(FrustraMPNNResult).where(FrustraMPNNResult.parent_job_id == str(source_record.job_id))
-                )
-            ).scalars().all())
-            for frow in f_rows:
-                lval = await load_persisted_landscape(session, frow)
-                if isinstance(lval, dict) and lval.get("candidate_id"):
-                    landscapes_map[str(lval["candidate_id"])] = lval
+        landscapes_map = await load_cm_landscapes_from_job_artifacts(session, source_record)
         cm_policy = (source_record.request_json or {}).get("analysis_policy") or analysis.get("ranking_policy")
         if landscapes_map and isinstance(cm_policy, dict):
             analysis, support, missingness = await run_in_threadpool(

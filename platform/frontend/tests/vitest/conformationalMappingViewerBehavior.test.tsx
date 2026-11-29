@@ -60,8 +60,8 @@ const results = (
                 ranking_policy: { name: 'test_fixture' },
             },
         }, ...(frustraDataShape === 'global' ? [{
-            type: 'frustrampnn_result_references', key: 'primary', sha256: sha('4'), payload: {
-                schema_name: 'cm_frustrampnn_result_references', schema_version: 1,
+            type: 'frustratometer_result_references', key: 'primary', sha256: sha('4'), payload: {
+                schema_name: 'cm_frustratometer_result_references', schema_version: 1,
             },
         }] : [{
             type: 'landscape', key: 'candidate-1', sha256: sha('4'), payload: {
@@ -103,15 +103,15 @@ const mount = async (
         captured.push({ primary: props.structureUrl, overlays: props.overlayStructures || [] });
         return <div data-workbench="stub" data-primary={props.structureUrl} data-overlays={JSON.stringify(props.overlayStructures || [])} />;
     };
-    const frustraCaptured: Array<{ jobId: string; invocationId?: string }> = [];
+    const frustraCaptured: Array<{ jobId: string }> = [];
     let locationSearch = '';
     let locationPath = '';
     let go: ReturnType<typeof useNavigate>;
     const LocationProbe = () => { const location = useLocation(); locationSearch = location.search; locationPath = location.pathname; go = useNavigate(); return null; };
     const legacyLandscapeRequests: Array<{ candidateId: string; offset: number; limit: number }> = [];
-    const FrustraWorkbench = (props: { job: { id: string }; preferredInvocationId?: string; scope?: string; onScopeChange?: (scope: string) => void; onOpenJob: (id: string) => void }) => {
-        frustraCaptured.push({ jobId: props.job.id, invocationId: props.preferredInvocationId });
-        return <div data-frustra-workbench="stub" data-job-id={props.job.id} data-invocation-id={props.preferredInvocationId} data-scope={props.scope}><button onClick={() => props.onScopeChange?.('whole-experiment')}>Test whole experiment</button><button onClick={() => props.onOpenJob('child-job')}>Test child route</button></div>;
+    const FrustraWorkbench = (props: { job: { id: string }; onBack?: () => void; backLabel?: string; onOpenJob?: (id: string) => void }) => {
+        frustraCaptured.push({ jobId: props.job.id });
+        return <div data-frustra-workbench="stub" data-job-id={props.job.id}><button onClick={() => props.onOpenJob?.('child-job')}>Test child route</button></div>;
     };
     const services = {
         getStatus: async () => ({
@@ -342,13 +342,13 @@ test('mounted viewer manages governed alternative overlays across candidate card
     zero.client.clear();
 });
 
-test('mounted CM result keeps ConforNets and global FrustraMPNN data in sibling model views', async () => {
+test('mounted CM result keeps ConforNets and global PyTorch Frustratometer data in sibling model views', async () => {
     const mounted = await mount(3, 'confornets');
     const candidateThree = mounted.renderer.root.findAllByType('button').find((node) => text(node).includes('Candidate 3'));
     assert.ok(candidateThree);
     await act(async () => candidateThree.props.onClick());
     const confornetsView = mounted.renderer.root.findAllByType('button').find((node) => text(node) === 'ConforNets data');
-    const frustraView = mounted.renderer.root.findAllByType('button').find((node) => text(node) === 'FrustraMPNN data');
+    const frustraView = mounted.renderer.root.findAllByType('button').find((node) => text(node) === 'PyTorch Frustratometer data');
     assert.equal(confornetsView?.props['aria-pressed'], true);
     assert.equal(frustraView?.props['aria-pressed'], false);
     assert.equal(mounted.renderer.root.findAllByProps({ 'data-workbench': 'stub' }).length, 1);
@@ -357,13 +357,10 @@ test('mounted CM result keeps ConforNets and global FrustraMPNN data in sibling 
     await flush();
     const workbench = mounted.renderer.root.findByProps({ 'data-frustra-workbench': 'stub' });
     assert.equal(workbench.props['data-job-id'], 'retry-job');
-    assert.equal(
-        workbench.props['data-invocation-id'],
-        'frustrampnn:retry-job:candidate-3',
-    );
+    assert.equal(new URLSearchParams(mounted.search()).get('frustratometer_candidate'), 'candidate-3');
     assert.equal(mounted.renderer.root.findAllByProps({ 'data-workbench': 'stub' }).length, 0);
     assert.equal(mounted.renderer.root.findAllByType('button').find((node) => text(node) === 'ConforNets data')?.props['aria-pressed'], false);
-    assert.equal(mounted.renderer.root.findAllByType('button').find((node) => text(node) === 'FrustraMPNN data')?.props['aria-pressed'], true);
+    assert.equal(mounted.renderer.root.findAllByType('button').find((node) => text(node) === 'PyTorch Frustratometer data')?.props['aria-pressed'], true);
     await act(async () => mounted.renderer.root.findAllByType('button').find((node) => text(node) === 'ConforNets data')?.props.onClick());
     await flush();
     assert.equal(mounted.renderer.root.findAllByProps({ 'data-workbench': 'stub' }).length, 1);
@@ -372,24 +369,24 @@ test('mounted CM result keeps ConforNets and global FrustraMPNN data in sibling 
     mounted.client.clear();
 });
 
-test('mounted historical CM result keeps a bounded FrustraMPNN model view without global references', async () => {
+test('mounted persisted CM result keeps a bounded PyTorch Frustratometer landscape view without global references', async () => {
     const mounted = await mount(1, 'confornets', 'legacy');
-    const frustraView = mounted.renderer.root.findAllByType('button').find((node) => text(node) === 'FrustraMPNN data');
+    const frustraView = mounted.renderer.root.findAllByType('button').find((node) => text(node) === 'PyTorch Frustratometer data');
     assert.ok(frustraView);
 
     await act(async () => frustraView.props.onClick());
     await flush();
 
-    assert.match(text(mounted.renderer.root), /Persisted exact-20 FrustraMPNN landscape/i);
+    assert.match(text(mounted.renderer.root), /Persisted exact-20 PyTorch Frustratometer landscape/i);
     assert.deepEqual(mounted.legacyLandscapeRequests, [{ candidateId: 'candidate-1', offset: 0, limit: 1000 }]);
     assert.equal(mounted.renderer.root.findAllByProps({ 'data-frustra-workbench': 'stub' }).length, 0);
     await act(async () => mounted.renderer.unmount());
     mounted.client.clear();
 });
 
-test('mounted historical FrustraMPNN view fails closed on mixed-candidate rows', async () => {
+test('mounted persisted PyTorch Frustratometer view fails closed on mixed-candidate rows', async () => {
     const mounted = await mount(1, 'confornets', 'legacy_mixed');
-    const frustraView = mounted.renderer.root.findAllByType('button').find((node) => text(node) === 'FrustraMPNN data');
+    const frustraView = mounted.renderer.root.findAllByType('button').find((node) => text(node) === 'PyTorch Frustratometer data');
     assert.ok(frustraView);
 
     await act(async () => frustraView.props.onClick());
@@ -403,9 +400,9 @@ test('mounted historical FrustraMPNN view fails closed on mixed-candidate rows',
     mounted.client.clear();
 });
 
-test('mounted historical FrustraMPNN view rejects an unexpected page-envelope field', async () => {
+test('mounted persisted PyTorch Frustratometer view rejects an unexpected page-envelope field', async () => {
     const mounted = await mount(1, 'confornets', 'legacy_page_extra');
-    const frustraView = mounted.renderer.root.findAllByType('button').find((node) => text(node) === 'FrustraMPNN data');
+    const frustraView = mounted.renderer.root.findAllByType('button').find((node) => text(node) === 'PyTorch Frustratometer data');
     assert.ok(frustraView);
 
     await act(async () => frustraView.props.onClick());
@@ -419,9 +416,9 @@ test('mounted historical FrustraMPNN view rejects an unexpected page-envelope fi
     mounted.client.clear();
 });
 
-test('mounted historical FrustraMPNN view suppresses retained data after a failed refetch', async () => {
+test('mounted persisted PyTorch Frustratometer view suppresses retained data after a failed refetch', async () => {
     const mounted = await mount(1, 'confornets', 'legacy_refetch_error');
-    const frustraView = mounted.renderer.root.findAllByType('button').find((node) => text(node) === 'FrustraMPNN data');
+    const frustraView = mounted.renderer.root.findAllByType('button').find((node) => text(node) === 'PyTorch Frustratometer data');
     assert.ok(frustraView);
 
     await act(async () => frustraView.props.onClick());
@@ -431,7 +428,7 @@ test('mounted historical FrustraMPNN view suppresses retained data after a faile
 
     await act(async () => {
         await mounted.client.invalidateQueries({
-            queryKey: ['cm-legacy-frustrampnn-landscape', 'request-viewer', 'candidate-1', 0],
+            queryKey: ['cm-persisted-landscape', 'request-viewer', 'candidate-1', 0],
         });
     });
     await flush();
@@ -445,30 +442,29 @@ test('mounted historical FrustraMPNN view suppresses retained data after a faile
 });
 
 
-test('CM exact URL invocation, candidate handoff, experiment scope, history and canonical child context', async () => {
+test('CM exact URL candidate, handoff, history and canonical child context', async () => {
     const context = '&workspace_id=p&global_experiment_id=g&domain_experiment_id=d&global_experiment_revision_id=gr&domain_revision_id=dr';
-    const mounted = await mount(3, 'confornets', 'global', '?frustrampnn_invocation_id=frustrampnn:retry-job:candidate-2' + context);
+    const mounted = await mount(3, 'confornets', 'global', '?frustratometer_candidate=candidate-2' + context);
     const click = async (label: string) => { await act(async () => mounted.renderer.root.findAllByType('button').find(n => text(n) === label)!.props.onClick()); await flush(); };
-    assert.equal(mounted.renderer.root.findByProps({ 'data-frustra-workbench': 'stub' }).props['data-invocation-id'], 'frustrampnn:retry-job:candidate-2');
-    await click('Test whole experiment');
-    assert.match(mounted.search(), /frustrampnn_scope=whole-experiment/);
+    assert.equal(mounted.renderer.root.findByProps({ 'data-frustra-workbench': 'stub' }).props['data-job-id'], 'retry-job');
+    assert.equal(new URLSearchParams(mounted.search()).get('frustratometer_candidate'), 'candidate-2');
     await click('ConforNets data');
     assert.match(mounted.renderer.root.findByProps({ 'data-workbench': 'stub' }).props['data-primary'], /artifact-2$/);
     await act(async () => mounted.renderer.root.findAllByType('button').find(n => text(n).includes('Candidate 3'))!.props.onClick());
-    await click('FrustraMPNN data');
-    assert.equal(new URLSearchParams(mounted.search()).get('frustrampnn_invocation_id'), 'frustrampnn:retry-job:candidate-3');
+    await click('PyTorch Frustratometer data');
+    assert.equal(new URLSearchParams(mounted.search()).get('frustratometer_candidate'), 'candidate-3');
     await act(async () => mounted.go(-1)); await flush();
     assert.equal(new URLSearchParams(mounted.search()).get('cm_candidate_id'), 'candidate-3');
     await act(async () => mounted.go(1)); await flush();
     await click('Test child route');
     assert.equal(mounted.pathname(), '/designs/child-job');
     assert.match(mounted.search(), /global_experiment_revision_id=gr/);
-    assert.equal(new URLSearchParams(mounted.search()).has('frustrampnn_invocation_id'), false);
+    assert.equal(new URLSearchParams(mounted.search()).has('frustratometer_candidate'), false);
     await act(async () => mounted.renderer.unmount()); mounted.client.clear();
 });
 
 test('CM exact native workbench remains addressable when the ancillary shell request fails', async () => {
-    const mounted = await mount(2, 'confornets', 'global', '?result_model=frustrampnn&frustrampnn_invocation_id=frustrampnn:retry-job:candidate-2', true);
+    const mounted = await mount(2, 'confornets', 'global', '?result_model=pytorch_frustratometer&frustratometer_candidate=candidate-2', true);
     assert.equal(mounted.renderer.root.findAllByProps({ 'data-frustra-workbench': 'stub' }).length, 1);
     assert.match(mounted.renderer.root.findAllByProps({ role: 'alert' }).map(text).join(' '), /ancillary artifact unavailable/);
     assert.match(text(mounted.renderer.root), /State-landscape|State landscape|State analysis/i);
