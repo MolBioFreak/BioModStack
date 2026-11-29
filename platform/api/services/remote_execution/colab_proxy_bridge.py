@@ -117,13 +117,27 @@ async def _open_colab_websocket(
     connect_timeout: float = 20.0,
 ) -> AsyncIterator[Any]:
     timeout = aiohttp.ClientTimeout(total=None, sock_connect=connect_timeout)
+    retry_delays = (0.8, 1.5, 2.5, 4.0)
     async with aiohttp.ClientSession(timeout=timeout) as session:
-        async with session.ws_connect(
-            ws_url,
-            headers=headers,
-            heartbeat=30.0,
-        ) as ws:
+        ws = None
+        for attempt in range(len(retry_delays) + 1):
+            try:
+                ws = await session.ws_connect(
+                    ws_url,
+                    headers=headers,
+                    heartbeat=30.0,
+                    max_msg_size=0,
+                )
+                break
+            except aiohttp.WSServerHandshakeError as exc:
+                if exc.status != 429 or attempt >= len(retry_delays):
+                    raise
+                await asyncio.sleep(retry_delays[attempt])
+        assert ws is not None
+        try:
             yield ws
+        finally:
+            await ws.close()
 
 
 async def bridge_streams_to_websocket(
