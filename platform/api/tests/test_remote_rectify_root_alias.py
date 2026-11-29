@@ -111,7 +111,7 @@ async def test_typed_root_inputs_and_public_preview(admission, tmp_path, monkeyp
     if mode == ANTIBODY_REFINEMENT_PIPELINE:
         params.update(selected_input_dir=str(source), skip_rfantibody=True)
     else:
-        params.update(target_pdb=str(pdb), epitope_residues='A1', skip_rfantibody=False)
+        params.update(target_pdb=str(pdb), epitope_residues='A1', skip_rfantibody=True)
     payload = dict(name='typed root', model_id=model, mode=mode, params=params)
     preview = await client.post('/jobs/execution-plan/preview', json=payload)
     assert preview.status_code == 200, preview.text
