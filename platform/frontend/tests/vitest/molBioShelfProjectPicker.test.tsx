@@ -164,7 +164,7 @@ it('loads project sequences from ?project_id= alone and supports Sequences from 
 });
 
 
-it('selects project work from the Molecular Toolset banner and keeps the shelf in sync', async () => {
+it('keeps the sequence editor open when switching Sequences from and opens project work only on explicit opt-in', async () => {
     vi.mocked(getProjectHub).mockImplementation(async id => ({
         project: {id, name: id === 'proj-gg' ? 'Golden Gate' : 'Bionova', experiments: [], linked_local_projects: [], workflow_setups: []},
         capabilities: {has_in_silico:true, has_molbio:true, has_ngs_ont:true},
@@ -174,21 +174,28 @@ it('selects project work from the Molecular Toolset banner and keeps the shelf i
         <ProjectContext presentation="viewer"><MolBioToolkitV2 /></ProjectContext>
     </MemoryRouter></QueryClientProvider>));
     const picker=host.querySelector<HTMLSelectElement>('select[aria-label="Select project"]');
+    const shelf=host.querySelector<HTMLSelectElement>('select[aria-label="Sequences from"]')!;
     expect(picker).not.toBeNull();
     const choose = async (sel:HTMLSelectElement,value:string) => act(async()=>{sel.value=value;sel.dispatchEvent(new Event('change',{bubbles:true}));});
+    await choose(shelf, 'project:proj-gg');
+    await vi.waitFor(()=>expect(host.textContent).toContain('pGoldenGate'));
+    expect(host.querySelector('section[aria-label="Selected project work"]')).toBeNull();
+    expect(picker!.value).toBe('proj-gg');
+    await choose(shelf, 'project:proj-bio');
+    await vi.waitFor(()=>expect(host.textContent).toContain('pBionova'));
+    expect(host.querySelector('section[aria-label="Selected project work"]')).toBeNull();
+    expect(picker!.value).toBe('proj-bio');
+    const showWork=Array.from(host.querySelectorAll('button')).find(b=>b.textContent==='Show project work')!;
+    await act(async()=>showWork.click());
+    await vi.waitFor(()=>expect(host.querySelector('h1')?.textContent).toBe('Bionova'));
     await choose(picker!, 'proj-gg');
     await vi.waitFor(()=>expect(host.querySelector('h1')?.textContent).toBe('Golden Gate'));
-    expect(host.textContent).toContain('Notes and research records');
     await act(async()=>host.querySelector<HTMLButtonElement>('#section-molbio-heading')!.click());
     const operations=Array.from(host.querySelectorAll('button')).find(b=>b.textContent?.includes('Operations'))!;
     await act(async()=>operations.click());
     expect(host.querySelector('a[href*="molbio_operation_id=proj-gg-op"]')).not.toBeNull();
     const editor=Array.from(host.querySelectorAll('button')).find(b=>b.textContent==='Sequence editor')!;
     await act(async()=>editor.click());
-    const shelf=host.querySelector<HTMLSelectElement>('select[aria-label="Sequences from"]')!;
+    expect(host.querySelector('section[aria-label="Selected project work"]')).toBeNull();
     expect(shelf.value).toBe('project:proj-gg');
-    await choose(shelf,'project:proj-bio');
-    await vi.waitFor(()=>expect(host.querySelector('h1')?.textContent).toBe('Bionova'));
-    expect(picker!.value).toBe('proj-bio');
-    expect(host.querySelector('a[href*="molbio_operation_id=proj-gg-op"]')).toBeNull();
 });

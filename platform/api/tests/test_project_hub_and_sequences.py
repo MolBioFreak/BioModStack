@@ -1,5 +1,6 @@
 """Tests for Slice 1 Project Hub, Project Sequences, scope fallback, and echo suppression."""
 from __future__ import annotations
+from sqlalchemy import select
 
 import json
 import uuid
@@ -346,6 +347,53 @@ async def test_project_sequences_zero_one_and_multi_domain_dedup(tmp_path: Path)
             counts = await get_projects_summary_counts(s_exp, s_ngs, s_mol, ["proj-zero", "proj-multi"])
             assert counts["proj-zero"]["molecular_sequences"] == 0
             assert counts["proj-multi"]["molecular_sequences"] == 2
+
+            # 5. Hub detach target_id is sequence_id (matches removeMolecularProjectMember) and real detach preserves canonical sequence
+            async with SCore() as core:
+                full_hub = await get_project_hub_payload(None, s_exp, core, s_ngs, s_mol, project_id="proj-multi", limit=10)
+                assert full_hub is not None
+                hub_seqs = {item["id"]: item for item in full_hub["sections"]["molecular_sequences"]}
+                assert hub_seqs["seq-b"]["detach"]["target_id"] == "seq-b"
+                assert hub_seqs["seq-b"]["detach"]["sequence_id"] == "seq-b"
+                assert hub_seqs["seq-b"]["detach"]["receipt_id"] == "rcpt-b"
+                assert hub_seqs["seq-b"]["detach"]["experiment_id"] == "exp-1"
+                detach_b = hub_seqs["seq-b"]["detach"]
+                # Simulate removeMolecularProjectMember filter against current state revision
+                cur_mems = (await s_ngs.execute(
+                    select(MolBioNGSDomainStateMember, MolBioNGSMemberReceipt)
+                    .join(MolBioNGSMemberReceipt, MolBioNGSMemberReceipt.receipt_id == MolBioNGSDomainStateMember.receipt_id)
+                    .where(MolBioNGSDomainStateMember.state_revision_id == detach_b["expected_state_revision_id"])
+                )).all()
+                remaining = [
+                    (m, r) for (m, r) in cur_mems
+                    if not (r.entity_kind == "molecular_revision" and (json.loads(r.reopen_destination or "{}").get("params") or {}).get("sequence_id") == detach_b["target_id"])
+                ]
+                assert len(remaining) == len(cur_mems) - 1
+                # Save new state revision without seq-b while preserving canonical sequence and prior revision
+                s_ngs.add(MolBioNGSDomainStateRevision(
+                    id="srev-2-detached",
+                    global_domain_experiment_id=detach_b["domain_experiment_id"],
+                    global_domain_experiment_revision_id="gdom-2",
+                    project_id="proj-multi",
+                    global_experiment_id=detach_b["experiment_id"],
+                    revision_number=2,
+                    parent_revision_id=detach_b["expected_state_revision_id"],
+                    schema_name="bms.molbio-ngs.domain-state.v2",
+                    schema_version="2.0",
+                    canonical_payload="{}",
+                    payload_sha256="0" * 64,
+                    membership_graph_sha256="1" * 64,
+                ))
+                for m, _ in remaining:
+                    s_ngs.add(MolBioNGSDomainStateMember(state_revision_id="srev-2-detached", receipt_id=m.receipt_id, role=m.role, ordinal=m.ordinal))
+                st2 = await s_ngs.get(MolBioNGSDomainState, detach_b["domain_experiment_id"])
+                st2.current_state_revision_id = "srev-2-detached"
+                st2.head_generation = 2
+                await s_ngs.commit()
+                after_hub = await get_project_hub_payload(None, s_exp, core, s_ngs, s_mol, project_id="proj-multi", limit=10)
+                assert [item["id"] for item in after_hub["sections"]["molecular_sequences"]] == ["seq-a"]
+                assert (await s_mol.get(NucleotideSequence, "seq-b")) is not None
+                assert (await s_ngs.get(MolBioNGSDomainStateRevision, "srev-2")) is not None
     finally:
         for eng in engines:
             await eng.dispose()

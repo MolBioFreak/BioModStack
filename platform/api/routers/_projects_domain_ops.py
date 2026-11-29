@@ -42,7 +42,6 @@ from experiment_models import (
     ExperimentWorkflowDraft,
     ExperimentWorkflowRun,
 )
-from experiment_operations import register_external_entity_receipt
 from experiment_services import (
     add_audit_event,
     canonical_json,
@@ -59,13 +58,10 @@ from experiment_services import (
     prepare_workflow,
     public_preparation_scheduler,
     public_workflow_payload,
-    resubmit_run_group,
-    retry_failed_run_group,
     save_workflow_draft,
     save_workflow_revision,
     validate_preparation_authority,
     validate_workflow_payload_for_plan,
-    workflow_plan_capability_contract,
 )
 from services.global_experiments.adapters import AdapterError, registry
 from services.global_experiments.launch_contexts import (
@@ -88,7 +84,7 @@ from services.global_experiments.workflow_setups import (
     prepare_workflow_setup_launch,
     save_workflow_setup_draft,
 )
-from services.global_experiments.receipts import attach_verified_entity, reverify_source_receipt
+from services.global_experiments.receipts import attach_verified_entity
 from services.global_experiments.result_surfaces import result_surface_for_receipt
 from services.ngs_molbio_binding import exact_local_launch_authority
 from services.ngs_molbio_capabilities import NgsMolBioCapabilityError, capability_inventory
@@ -152,10 +148,6 @@ class AttachRequest(StrictRequestModel):
     expected_head_generation: int = Field(ge=0)
 
 
-class ReceiptIssueRequest(StrictRequestModel):
-    project_id: str = Field(min_length=1)
-
-
 class LaunchContextBindRequest(StrictRequestModel):
     job_id: str = Field(min_length=1)
 
@@ -171,10 +163,12 @@ class DraftReplaceRequest(StrictRequestModel):
     payload: dict[str, Any]
 
 
+
 class RevisionPublishRequest(StrictRequestModel):
     expected_head_generation: int = Field(ge=0)
     expected_draft_generation: int = Field(ge=0)
     change_summary: str = Field(min_length=1, max_length=1024)
+
 
 
 class PreparationRequest(StrictRequestModel):
@@ -192,36 +186,6 @@ class PreparationLaunch(StrictRequestModel):
 
 class RunGroupLaunchRequest(StrictRequestModel):
     preparation_launches: list[PreparationLaunch] = Field(min_length=1, max_length=128)
-
-
-class RetryReplacement(StrictRequestModel):
-    run_id: str = Field(min_length=1, max_length=128)
-    preparation_id: str = Field(min_length=1, max_length=128)
-    launch_context_id: str | None = Field(default=None, min_length=1, max_length=128)
-
-
-class RunGroupRetryRequest(StrictRequestModel):
-    expected_run_group_generation: int = Field(ge=0)
-    replacements: list[RetryReplacement] = Field(min_length=1, max_length=128)
-
-
-class RunGroupResubmitRequest(StrictRequestModel):
-    expected_run_group_generation: int = Field(ge=0)
-    preparation_launches: list[PreparationLaunch] = Field(min_length=1, max_length=128)
-
-
-class RunCloneRequest(StrictRequestModel):
-    schema_id: Literal["bms.run-clone-request.v1"] = Field(
-        default="bms.run-clone-request.v1",
-        alias="schema",
-    )
-    source_run_id: str = Field(min_length=1, max_length=128)
-    source_attempt_id: str = Field(min_length=1, max_length=128)
-    new_workflow_name: str = Field(min_length=1, max_length=255)
-    change_summary: str = Field(min_length=1, max_length=1024)
-    expected_domain_revision_id: str = Field(min_length=1, max_length=128)
-    expected_run_group_generation: int = Field(ge=0)
-    idempotency_key: str = Field(min_length=16, max_length=128)
 
 
 class RunGroupCancelRequest(StrictRequestModel):
@@ -629,48 +593,6 @@ async def search_adapter_entities(
 
 
 @router.post(
-    "/api/domain-adapters/{adapter_id}/entities/{entity_id}/receipt",
-    status_code=status.HTTP_201_CREATED,
-)
-async def issue_adapter_receipt(
-    adapter_id: str,
-    entity_id: str,
-    payload: ReceiptIssueRequest,
-    request: Request,
-    experiment_session: AsyncSession = Depends(get_experiment_session),
-    core_session: AsyncSession = Depends(get_core_session),
-) -> dict:
-    try:
-        await _require_mutation_owner(request, experiment_session, resource_id=payload.project_id)
-        adapter = _edition_adapter(adapter_id)
-        receipt = await adapter.verify(core_session, entity_id)
-        receipt["verified_at"] = datetime.now(timezone.utc).isoformat()
-        digest = receipt.get("content_digest") or receipt.get("contract_digest")
-        if not isinstance(digest, str):
-            raise AdapterError("source_contract_invalid", "verified source receipt has no digest")
-        row = await register_external_entity_receipt(
-            experiment_session,
-            workspace_id=payload.project_id,
-            store_id=str(receipt["store_id"]),
-            entity_kind=str(receipt["entity_kind"]),
-            entity_id=str(receipt["entity_id"]),
-            generation_or_revision=str(receipt.get("entity_revision_id") or digest),
-            content_digest=digest,
-            availability="available",
-            acknowledgement=receipt,
-            verification_authority=adapter.adapter_id,
-        )
-        await experiment_session.commit()
-        return {"receipt_id": row.id, "receipt": receipt}
-    except AdapterError as exc:
-        await experiment_session.rollback()
-        raise _adapter_error(exc) from exc
-    except ExperimentServiceError as exc:
-        await experiment_session.rollback()
-        raise _service_error(exc) from exc
-
-
-@router.post(
     "/api/projects/{project_id}/experiments/{experiment_id}/domains/{domain_id}/attach",
     status_code=status.HTTP_201_CREATED,
 )
@@ -698,38 +620,6 @@ async def attach_domain_entity(
             role=payload.role,
             note=payload.note,
             expected_head_generation=payload.expected_head_generation,
-        )
-        await experiment_session.commit()
-        return receipt
-    except AdapterError as exc:
-        await experiment_session.rollback()
-        raise _adapter_error(exc) from exc
-    except ExperimentServiceError as exc:
-        await experiment_session.rollback()
-        raise _service_error(exc) from exc
-
-
-@router.post(
-    "/api/projects/{project_id}/experiments/{experiment_id}/domains/{domain_id}/source-receipts/{source_receipt_id}/reverify"
-)
-async def reverify_domain_source_receipt(
-    project_id: str,
-    experiment_id: str,
-    domain_id: str,
-    source_receipt_id: str,
-    request: Request,
-    experiment_session: AsyncSession = Depends(get_experiment_session),
-    core_session: AsyncSession = Depends(get_core_session),
-) -> dict:
-    try:
-        await _require_mutation_owner(request, experiment_session, resource_id=project_id)
-        receipt = await reverify_source_receipt(
-            experiment_session,
-            core_session,
-            project_id=project_id,
-            global_experiment_id=experiment_id,
-            domain_experiment_id=domain_id,
-            source_receipt_id=source_receipt_id,
         )
         await experiment_session.commit()
         return receipt
@@ -1538,51 +1428,6 @@ async def _replay_plan_create_claim(
     return plan, authority, capability_contract
 
 
-def _encode_plan_cursor(*, project_id: str, domain_id: str, limit: int, created_at: str, aggregate_id: str) -> str:
-    body = {
-        "schema": "bms.workflow-plan-cursor.v1",
-        "project_id": project_id,
-        "domain_id": domain_id,
-        "limit": limit,
-        "created_at": created_at,
-        "aggregate_id": aggregate_id,
-    }
-    raw = json.dumps(body, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
-
-
-def _decode_plan_cursor(cursor: str | None, *, project_id: str, domain_id: str, limit: int) -> tuple[str, str] | None:
-    if cursor is None:
-        return None
-    try:
-        padding = "=" * (-len(cursor) % 4)
-        decoded = json.loads(base64.b64decode(cursor + padding, altchars=b"-_", validate=True).decode("utf-8"))
-    except (binascii.Error, ValueError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise ValidationFailure("Workflow Plan cursor is invalid") from exc
-    expected_keys = {"schema", "project_id", "domain_id", "limit", "created_at", "aggregate_id"}
-    if (
-        not isinstance(decoded, dict)
-        or set(decoded) != expected_keys
-        or decoded.get("schema") != "bms.workflow-plan-cursor.v1"
-        or decoded.get("project_id") != project_id
-        or decoded.get("domain_id") != domain_id
-        or decoded.get("limit") != limit
-        or not isinstance(decoded.get("created_at"), str)
-        or not decoded["created_at"]
-        or not isinstance(decoded.get("aggregate_id"), str)
-        or not decoded["aggregate_id"]
-        or _encode_plan_cursor(
-            project_id=project_id,
-            domain_id=domain_id,
-            limit=limit,
-            created_at=decoded["created_at"],
-            aggregate_id=decoded["aggregate_id"],
-        ) != cursor
-    ):
-        raise ValidationFailure("Workflow Plan cursor is invalid or does not match this Project/Domain page")
-    return decoded["created_at"], decoded["aggregate_id"]
-
-
 async def _stored_plan_authority(
     session: AsyncSession,
     head: ExperimentAggregateHead,
@@ -1685,110 +1530,6 @@ async def _run_group_document(session: AsyncSession, group: ExperimentRunGroup) 
     return {"schema": "bms.run-group.v1", "run_group_id": group.resource_id, "request_sha256": group.request_sha256, "state": group.state, "generation": group.generation, "runs": items, "created_at": group.created_at, "updated_at": group.updated_at}
 
 
-@router.get("/api/projects/{project_id}/experiments/{experiment_id}/domains/{domain_id}/capabilities")
-async def list_domain_capabilities(
-    project_id: str,
-    experiment_id: str,
-    domain_id: str,
-    session: AsyncSession = Depends(get_experiment_session),
-) -> dict[str, Any]:
-    try:
-        _project, _experiment, domain = await _domain_hierarchy(session, project_id, experiment_id, domain_id)
-        revision = await session.get(ExperimentRevision, domain.current_revision_id or "")
-        experiment_mode, inventory = _domain_capability_authority(revision)
-        try:
-            revision_payload = json.loads(revision.canonical_payload) if revision is not None else {}
-        except (TypeError, json.JSONDecodeError) as exc:
-            raise ValidationFailure("current Domain revision authority is malformed") from exc
-        domain_kind = revision_payload.get("domain_kind")
-        items = []
-        for capability in inventory["capabilities"]:
-            if not _capability_applies_to_domain(capability, experiment_mode):
-                continue
-            if not _capability_is_allowed_for_domain(capability, experiment_mode):
-                continue
-            capability_contract = workflow_plan_capability_contract(capability["capability_id"])
-            pinned = capability_contract["capability"]
-            contract_json = json.dumps(capability_contract, sort_keys=True, separators=(",", ":"))
-            items.append({
-                "capability_id": pinned["capability_id"],
-                "capability_version": pinned["capability_version"],
-                "label": pinned["label"],
-                "scientific_role": pinned["scientific_role"],
-                "plannable": True,
-                "exposure_state": pinned["exposure_state"],
-                "launch_mode": pinned["launch_mode"],
-                "workflow_family": pinned["workflow_family"],
-                "workflow_adapter_id": pinned["workflow_adapter_id"],
-                "parameter_schema_id": pinned["parameter_schema_id"],
-                "parameter_schema": capability_contract["parameter_schema"],
-                "allowed_model_modes": capability_contract["allowed_model_modes"],
-                "result_contracts": pinned["result_contracts"],
-                "canonical_source_destination": pinned["canonical_source_destination"],
-                "accepted_source_roles": pinned["accepted_source_roles"],
-                "capability_contract": capability_contract,
-                "capability_contract_sha256": hashlib.sha256(contract_json.encode("utf-8")).hexdigest(),
-            })
-        items.sort(key=lambda item: (str(item.get("label") or "").casefold(), str(item.get("capability_id") or "")))
-        return {
-            "schema": (
-                "bms.protein.domain-capability-list.v1"
-                if domain_kind == "protein_in_silico"
-                else "bms.ngs-molbio.domain-capability-list.v1"
-            ),
-            "domain_kind": domain_kind,
-            "domain_id": domain_id,
-            "domain_revision_id": domain.current_revision_id,
-            "experiment_mode": experiment_mode,
-            "inventory_sha256": inventory["content_sha256"],
-            "items": items,
-        }
-    except (NgsMolBioCapabilityError, ProteinProjectCapabilityError) as exc:
-        raise HTTPException(503, detail={"code": "capability_authority_unavailable", "message": str(exc)}) from exc
-    except ExperimentServiceError as exc:
-        raise _service_error(exc) from exc
-
-
-@router.get("/api/projects/{project_id}/experiments/{experiment_id}/domains/{domain_id}/plans")
-async def list_domain_plans(project_id: str, experiment_id: str, domain_id: str, cursor: str | None = Query(default=None, max_length=1024), limit: int = Query(default=50, ge=1, le=100), session: AsyncSession = Depends(get_experiment_session)) -> dict:
-    try:
-        await _domain_hierarchy(session, project_id, experiment_id, domain_id)
-        decoded_cursor = _decode_plan_cursor(cursor, project_id=project_id, domain_id=domain_id, limit=limit)
-        statement = (
-            select(ExperimentAggregateHead)
-            .join(ExperimentWorkflowPlanAuthority, ExperimentWorkflowPlanAuthority.workflow_id == ExperimentAggregateHead.aggregate_id)
-            .where(
-                ExperimentAggregateHead.aggregate_kind == "workflow",
-                ExperimentAggregateHead.workspace_id == project_id,
-                ExperimentAggregateHead.parent_id == domain_id,
-                ExperimentWorkflowPlanAuthority.workspace_id == project_id,
-                ExperimentWorkflowPlanAuthority.domain_experiment_id == domain_id,
-            )
-            .order_by(ExperimentAggregateHead.created_at.desc(), ExperimentAggregateHead.aggregate_id.desc())
-            .limit(limit + 1)
-        )
-        if decoded_cursor is not None:
-            created_at, aggregate_id = decoded_cursor
-            statement = statement.where(or_(
-                ExperimentAggregateHead.created_at < created_at,
-                and_(ExperimentAggregateHead.created_at == created_at, ExperimentAggregateHead.aggregate_id < aggregate_id),
-            ))
-        rows = list((await session.scalars(statement)).all())
-        page = rows[:limit]
-        drafts = {row.workflow_id: row for row in (await session.scalars(select(ExperimentWorkflowDraft).where(ExperimentWorkflowDraft.workflow_id.in_([item.aggregate_id for item in page])))).all()} if page else {}
-        items = []
-        for row in page:
-            authority, capability_contract = await _stored_plan_authority(session, row)
-            items.append(_plan_document(row, drafts.get(row.aggregate_id), authority, capability_contract))
-        next_cursor = None
-        if len(rows) > limit and page:
-            last = page[-1]
-            next_cursor = _encode_plan_cursor(project_id=project_id, domain_id=domain_id, limit=limit, created_at=last.created_at, aggregate_id=last.aggregate_id)
-        return {"schema": "bms.workflow-plan-list.v1", "items": items, "next_cursor": next_cursor}
-    except ExperimentServiceError as exc:
-        raise _service_error(exc) from exc
-
-
 @router.post("/api/projects/{project_id}/experiments/{experiment_id}/domains/{domain_id}/plans", status_code=201)
 async def create_domain_plan(project_id: str, experiment_id: str, domain_id: str, payload: PlanCreateRequest, request: Request, session: AsyncSession = Depends(get_experiment_session), domain_session: AsyncSession = Depends(get_molbio_ngs_session)) -> dict:
     try:
@@ -1871,20 +1612,6 @@ async def create_domain_plan(project_id: str, experiment_id: str, domain_id: str
         raise
 
 
-@router.get("/api/projects/{project_id}/experiments/{experiment_id}/domains/{domain_id}/plans/{plan_id}")
-async def get_domain_plan(project_id: str, experiment_id: str, domain_id: str, plan_id: str, session: AsyncSession = Depends(get_experiment_session)) -> dict:
-    try:
-        await _domain_hierarchy(session, project_id, experiment_id, domain_id)
-        plan = await _plan_head(session, project_id=project_id, domain_id=domain_id, plan_id=plan_id)
-        authority, capability_contract = await _stored_plan_authority(session, plan)
-        draft = await session.scalar(select(ExperimentWorkflowDraft).where(ExperimentWorkflowDraft.workflow_id == plan_id))
-        result = _plan_document(plan, draft, authority, capability_contract)
-        result["draft"] = public_workflow_payload(json.loads(draft.canonical_payload)) if draft else None
-        return result
-    except ExperimentServiceError as exc:
-        raise _service_error(exc) from exc
-
-
 @router.put("/api/projects/{project_id}/experiments/{experiment_id}/domains/{domain_id}/plans/{plan_id}/draft")
 async def replace_domain_plan_draft(project_id: str, experiment_id: str, domain_id: str, plan_id: str, payload: DraftReplaceRequest, request: Request, session: AsyncSession = Depends(get_experiment_session), domain_session: AsyncSession = Depends(get_molbio_ngs_session)) -> dict:
     try:
@@ -1901,6 +1628,7 @@ async def replace_domain_plan_draft(project_id: str, experiment_id: str, domain_
     except ExperimentServiceError as exc:
         await session.rollback()
         raise _service_error(exc) from exc
+
 
 
 @router.post("/api/projects/{project_id}/experiments/{experiment_id}/domains/{domain_id}/plans/{plan_id}/revisions", status_code=201)
@@ -1925,32 +1653,6 @@ async def publish_domain_plan_revision(project_id: str, experiment_id: str, doma
         await session.rollback()
         raise _service_error(exc) from exc
 
-
-@router.get("/api/projects/{project_id}/experiments/{experiment_id}/domains/{domain_id}/plans/{plan_id}/revisions")
-async def list_domain_plan_revisions(project_id: str, experiment_id: str, domain_id: str, plan_id: str, cursor: int | None = Query(default=None, ge=1), limit: int = Query(default=25, ge=1, le=100), session: AsyncSession = Depends(get_experiment_session)) -> dict:
-    try:
-        await _domain_hierarchy(session, project_id, experiment_id, domain_id)
-        await _plan_head(session, project_id=project_id, domain_id=domain_id, plan_id=plan_id)
-        statement = select(ExperimentRevision).where(ExperimentRevision.subject_id == plan_id).order_by(ExperimentRevision.revision_number).limit(limit + 1)
-        if cursor is not None:
-            statement = statement.where(ExperimentRevision.revision_number > cursor)
-        rows = list((await session.scalars(statement)).all())
-        return {"schema": "bms.workflow-plan-revision-list.v1", "items": [_revision_document(row) for row in rows[:limit]], "next_cursor": rows[limit - 1].revision_number if len(rows) > limit else None}
-    except ExperimentServiceError as exc:
-        raise _service_error(exc) from exc
-
-
-@router.get("/api/projects/{project_id}/experiments/{experiment_id}/domains/{domain_id}/plans/{plan_id}/revisions/{revision_id}")
-async def get_domain_plan_revision(project_id: str, experiment_id: str, domain_id: str, plan_id: str, revision_id: str, session: AsyncSession = Depends(get_experiment_session)) -> dict:
-    try:
-        await _domain_hierarchy(session, project_id, experiment_id, domain_id)
-        await _plan_head(session, project_id=project_id, domain_id=domain_id, plan_id=plan_id)
-        revision = await session.get(ExperimentRevision, revision_id)
-        if revision is None or revision.subject_id != plan_id:
-            raise NotFound("Workflow Plan revision not found")
-        return _revision_document(revision)
-    except ExperimentServiceError as exc:
-        raise _service_error(exc) from exc
 
 
 @router.post("/api/projects/{project_id}/experiments/{experiment_id}/domains/{domain_id}/plans/{plan_id}/revisions/{revision_id}/preparations", status_code=201)
@@ -2212,358 +1914,6 @@ async def get_domain_run_group(project_id: str, experiment_id: str, domain_id: s
         raise _service_error(exc) from exc
 
 
-async def _require_run_group_domain(
-    session: AsyncSession,
-    *,
-    project_id: str,
-    domain_id: str,
-    run_group_id: str,
-) -> ExperimentRunGroup:
-    group = await session.get(ExperimentRunGroup, run_group_id)
-    if group is None or group.workspace_id != project_id:
-        raise NotFound("Run group not found")
-    runs = list(
-        (
-            await session.scalars(
-                select(ExperimentWorkflowRun).where(
-                    ExperimentWorkflowRun.run_group_id == run_group_id
-                )
-            )
-        ).all()
-    )
-    if not runs:
-        raise NotFound("Run group not found in Domain")
-    for run in runs:
-        preparation = await session.get(ExperimentWorkflowPreparation, run.preparation_id)
-        revision = await session.get(
-            ExperimentRevision,
-            preparation.workflow_revision_id if preparation else "",
-        )
-        plan = await session.get(
-            ExperimentAggregateHead, revision.subject_id if revision else ""
-        )
-        if (
-            preparation is None
-            or preparation.workspace_id != project_id
-            or revision is None
-            or plan is None
-            or plan.aggregate_kind != "workflow"
-            or plan.workspace_id != project_id
-            or plan.parent_id != domain_id
-        ):
-            raise NotFound("Run group not found in Domain")
-    return group
-
-
-@router.post("/api/projects/{project_id}/experiments/{experiment_id}/domains/{domain_id}/run-groups/{run_group_id}/retry")
-async def retry_domain_run_group(project_id: str, experiment_id: str, domain_id: str, run_group_id: str, payload: RunGroupRetryRequest, request: Request, session: AsyncSession = Depends(get_experiment_session), core_session: AsyncSession = Depends(get_core_session), domain_session: AsyncSession = Depends(get_molbio_ngs_session)) -> dict:
-    actor = ""
-    try:
-        actor = await _require_mutation_owner(request, session, resource_id=project_id)
-        await _domain_hierarchy(session, project_id, experiment_id, domain_id)
-        await _require_run_group_domain(
-            session,
-            project_id=project_id,
-            domain_id=domain_id,
-            run_group_id=run_group_id,
-        )
-        if len({item.run_id for item in payload.replacements}) != len(payload.replacements):
-            raise ValidationFailure("retry replacements must contain unique run IDs")
-        replacement_context_ids = [
-            item.launch_context_id for item in payload.replacements if item.launch_context_id
-        ]
-        if len(replacement_context_ids) != len(set(replacement_context_ids)):
-            raise ValidationFailure("retry replacement launch contexts must be unique")
-        preparation_by_run: dict[str, str] = {}
-        context_by_run: dict[str, str] = {}
-        for item in payload.replacements:
-            preparation_ids, context_by_preparation = await _launch_authority(
-                session,
-                core_session,
-                domain_session,
-                project_id=project_id,
-                global_experiment_id=experiment_id,
-                domain_id=domain_id,
-                launches=[
-                    PreparationLaunch(
-                        preparation_id=item.preparation_id,
-                        launch_context_id=item.launch_context_id,
-                    )
-                ],
-            )
-            preparation_id = preparation_ids[0]
-            preparation_by_run[item.run_id] = preparation_id
-            if preparation_id in context_by_preparation:
-                context_by_run[item.run_id] = context_by_preparation[preparation_id]
-        group = await retry_failed_run_group(session, project_id, run_group_id, idempotency_key=_idempotency_key(request), replacement_preparation_ids=preparation_by_run, replacement_launch_context_ids=context_by_run, expected_generation=payload.expected_run_group_generation, core_session=core_session, source_domain_id=domain_id)
-        await session.commit()
-        return await _run_group_document(session, group)
-    except ExperimentServiceError as exc:
-        await session.rollback()
-        if isinstance(exc, ValidationFailure) and str(exc) == "replacement_preparation_required":
-            raise HTTPException(409, detail={"code": "replacement_preparation_required", "message": str(exc)}) from exc
-        raise _service_error(exc) from exc
-
-
-@router.post("/api/projects/{project_id}/experiments/{experiment_id}/domains/{domain_id}/run-groups/{run_group_id}/resubmit", status_code=201)
-async def resubmit_domain_run_group(project_id: str, experiment_id: str, domain_id: str, run_group_id: str, payload: RunGroupResubmitRequest, request: Request, session: AsyncSession = Depends(get_experiment_session), core_session: AsyncSession = Depends(get_core_session), domain_session: AsyncSession = Depends(get_molbio_ngs_session)) -> dict:
-    actor = ""
-    try:
-        actor = await _require_mutation_owner(request, session, resource_id=project_id)
-        await _domain_hierarchy(session, project_id, experiment_id, domain_id)
-        preparation_ids, contexts = await _launch_authority(
-            session,
-            core_session,
-            domain_session,
-            project_id=project_id,
-            global_experiment_id=experiment_id,
-            domain_id=domain_id,
-            launches=payload.preparation_launches,
-        )
-        group = await resubmit_run_group(session, project_id, run_group_id, idempotency_key=_idempotency_key(request), preparation_ids=preparation_ids, launch_context_ids=contexts, expected_generation=payload.expected_run_group_generation, core_session=core_session, source_domain_id=domain_id)
-        await session.commit()
-        return await _run_group_document(session, group)
-    except ExperimentServiceError as exc:
-        await session.rollback()
-        raise _service_error(exc) from exc
-
-
-@router.post("/api/projects/{project_id}/experiments/{experiment_id}/domains/{domain_id}/run-groups/{run_group_id}/clone", status_code=201)
-async def clone_domain_run_intent(
-    project_id: str,
-    experiment_id: str,
-    domain_id: str,
-    run_group_id: str,
-    payload: RunCloneRequest,
-    request: Request,
-    session: AsyncSession = Depends(get_experiment_session),
-) -> dict[str, Any]:
-    scope = ""
-    key = ""
-    request_sha256 = ""
-    try:
-        actor = await _require_mutation_owner(request, session, resource_id=project_id)
-        if not actor or len(actor) > 255:
-            raise ValidationFailure("run clone actor identity is outside the closed receipt bound")
-        _project, _experiment, domain = await _domain_hierarchy(
-            session, project_id, experiment_id, domain_id
-        )
-        key = payload.idempotency_key
-        normalized_request = {
-            "operation": "run-clone",
-            "project_id": project_id,
-            "global_experiment_id": experiment_id,
-            "domain_experiment_id": domain_id,
-            "source_run_group_id": run_group_id,
-            "created_by": actor,
-            **payload.model_dump(by_alias=True),
-        }
-        request_sha256 = hashlib.sha256(
-            canonical_json(normalized_request).encode("utf-8")
-        ).hexdigest()
-        scope = f"run-clone:{hashlib.sha256(f'{project_id}:{domain_id}:{run_group_id}'.encode()).hexdigest()}"
-        claim = await session.get(ExperimentIdempotencyClaim, (scope, key))
-        if claim is not None:
-            if claim.request_sha256 != request_sha256:
-                raise IdempotencyConflict("run clone idempotency key conflicts with another request")
-            receipt_resource = await session.get(ExperimentResource, claim.result_resource_id)
-            if receipt_resource is None or receipt_resource.kind != "run_clone_receipt":
-                raise ValidationFailure("persisted run clone receipt authority is unavailable")
-            return json.loads(claim.response_json)
-
-        group = await session.get(ExperimentRunGroup, run_group_id)
-        if group is None or group.workspace_id != project_id:
-            raise NotFound("Run group not found")
-        if group.generation != payload.expected_run_group_generation:
-            raise RevisionConflict("Run group generation changed")
-        if domain.current_revision_id != payload.expected_domain_revision_id:
-            raise RevisionConflict("Domain revision changed")
-
-        source_run = await session.get(ExperimentWorkflowRun, payload.source_run_id)
-        source_attempt = await session.get(ExperimentRunAttempt, payload.source_attempt_id)
-        if (
-            source_run is None
-            or source_run.workspace_id != project_id
-            or source_run.run_group_id != run_group_id
-            or source_attempt is None
-            or source_attempt.workspace_id != project_id
-            or source_attempt.workflow_run_id != source_run.resource_id
-        ):
-            raise ValidationFailure("source attempt does not belong to the exact source run and run group")
-        source_preparation = await session.get(
-            ExperimentWorkflowPreparation, source_attempt.preparation_id
-        )
-        source_revision = await session.get(
-            ExperimentRevision,
-            source_preparation.workflow_revision_id if source_preparation else "",
-        )
-        source_plan = await session.get(
-            ExperimentAggregateHead, source_revision.subject_id if source_revision else ""
-        )
-        if (
-            source_preparation is None
-            or source_preparation.workspace_id != project_id
-            or source_revision is None
-            or source_plan is None
-            or source_plan.aggregate_kind != "workflow"
-            or source_plan.workspace_id != project_id
-            or source_plan.parent_id != domain_id
-        ):
-            raise ValidationFailure("source attempt has no exact immutable Plan authority")
-        source_authority, source_contract = await _stored_plan_authority(session, source_plan)
-        source_payload = json.loads(source_revision.canonical_payload)
-        validate_workflow_payload_for_plan(source_payload, source_contract)
-        requested_settings = source_payload.get("parameters")
-        effective_settings = json.loads(source_preparation.scheduler_payload_json).get("params")
-        if not isinstance(requested_settings, dict) or not isinstance(effective_settings, dict):
-            raise ValidationFailure("source preparation lacks complete requested/effective settings")
-        copied_payload_sha256 = hashlib.sha256(
-            source_revision.canonical_payload.encode("utf-8")
-        ).hexdigest()
-        if copied_payload_sha256 != source_revision.payload_sha256:
-            raise ValidationFailure("source Workflow Plan revision payload digest mismatch")
-
-        created_at = datetime.now(timezone.utc).isoformat()
-        new_plan = await create_workflow(
-            session,
-            project_id,
-            payload.new_workflow_name,
-            source_plan.description,
-            experiment_id=domain_id,
-        )
-        session.add(
-            ExperimentWorkflowPlanAuthority(
-                workflow_id=new_plan.aggregate_id,
-                workspace_id=project_id,
-                domain_experiment_id=domain_id,
-                expected_domain_revision_id=payload.expected_domain_revision_id,
-                capability_contract_json=source_authority.capability_contract_json,
-                capability_contract_sha256=source_authority.capability_contract_sha256,
-                created_at=created_at,
-            )
-        )
-        new_draft = await session.scalar(
-            select(ExperimentWorkflowDraft).where(
-                ExperimentWorkflowDraft.workflow_id == new_plan.aggregate_id
-            )
-        )
-        if new_draft is None or new_draft.generation != 0:
-            raise ValidationFailure("fresh cloned Plan draft authority is unavailable")
-        new_draft.base_revision_id = source_revision.resource_id
-        new_draft.canonical_payload = source_revision.canonical_payload
-        new_draft.updated_at = created_at
-
-        lineage_edge = ExperimentLineageEdge(
-            id=new_id("lineage"),
-            workspace_id=project_id,
-            source_resource_id=new_draft.resource_id,
-            target_resource_id=source_revision.resource_id,
-            edge_mode="derived_from",
-            edge_key="cloned-plan-intent",
-            metadata_json=canonical_json(
-                {
-                    "operation": "run-clone",
-                    "source_run_group_id": run_group_id,
-                    "source_run_id": source_run.resource_id,
-                    "source_attempt_id": source_attempt.resource_id,
-                    "change_summary": payload.change_summary,
-                }
-            ),
-            created_at=created_at,
-        )
-        session.add(lineage_edge)
-        receipt_resource_id = new_id("run-clone-receipt")
-        session.add(
-            ExperimentResource(
-                id=receipt_resource_id,
-                kind="run_clone_receipt",
-                workspace_id=project_id,
-                lifecycle_owner_id=new_plan.aggregate_id,
-                created_at=created_at,
-            )
-        )
-        await session.flush()
-        receipt = {
-            "schema": "bms.run-clone-receipt.v1",
-            "clone_receipt_id": receipt_resource_id,
-            "project_id": project_id,
-            "global_experiment_id": experiment_id,
-            "domain_experiment_id": domain_id,
-            "domain_experiment_revision_id": payload.expected_domain_revision_id,
-            "source_run_group_id": run_group_id,
-            "source_run_id": source_run.resource_id,
-            "source_attempt_id": source_attempt.resource_id,
-            "source_preparation_id": source_preparation.resource_id,
-            "source_workflow_plan_id": source_plan.aggregate_id,
-            "source_workflow_revision_id": source_revision.resource_id,
-            "source_capability_contract_sha256": source_authority.capability_contract_sha256,
-            "source_requested_settings_sha256": hashlib.sha256(
-                canonical_json(requested_settings).encode("utf-8")
-            ).hexdigest(),
-            "source_effective_settings_sha256": hashlib.sha256(
-                canonical_json(effective_settings).encode("utf-8")
-            ).hexdigest(),
-            "new_workflow_plan_id": new_plan.aggregate_id,
-            "new_draft_id": new_draft.resource_id,
-            "new_draft_generation": 0,
-            "copied_payload_sha256": copied_payload_sha256,
-            "lineage_edge_id": lineage_edge.id,
-            "lineage_mode": "derived_from",
-            "lineage_source_resource_id": new_draft.resource_id,
-            "lineage_target_resource_id": source_revision.resource_id,
-            "lineage_edge_key": "cloned-plan-intent",
-            "normalized_request_sha256": request_sha256,
-            "created_by": actor,
-            "created_at": created_at,
-        }
-        receipt["receipt_sha256"] = hashlib.sha256(
-            canonical_json(receipt).encode("utf-8")
-        ).hexdigest()
-        session.add(
-            ExperimentIdempotencyClaim(
-                scope=scope,
-                idempotency_key=key,
-                request_sha256=request_sha256,
-                result_resource_id=receipt_resource_id,
-                response_json=canonical_json(receipt),
-                created_at=created_at,
-            )
-        )
-        add_audit_event(
-            session,
-            workspace_id=project_id,
-            resource_id=domain_id,
-            event_type="run_intent_cloned",
-            generation=domain.head_generation,
-            payload={
-                "clone_receipt_id": receipt_resource_id,
-                "source_run_group_id": run_group_id,
-                "source_run_id": source_run.resource_id,
-                "source_attempt_id": source_attempt.resource_id,
-                "new_workflow_plan_id": new_plan.aggregate_id,
-                "new_draft_id": new_draft.resource_id,
-                "lineage_edge_id": lineage_edge.id,
-                "change_summary": payload.change_summary,
-            },
-        )
-        await session.commit()
-        return receipt
-    except ExperimentServiceError as exc:
-        await session.rollback()
-        raise _service_error(exc) from exc
-    except IntegrityError:
-        await session.rollback()
-        if not scope or not key or not request_sha256:
-            raise
-        claim = await session.get(ExperimentIdempotencyClaim, (scope, key))
-        if claim is None or claim.request_sha256 != request_sha256:
-            raise
-        receipt_resource = await session.get(ExperimentResource, claim.result_resource_id)
-        if receipt_resource is None or receipt_resource.kind != "run_clone_receipt":
-            raise ValidationFailure("persisted run clone receipt authority is unavailable")
-        return json.loads(claim.response_json)
-
-
 @router.post("/api/projects/{project_id}/experiments/{experiment_id}/domains/{domain_id}/run-groups/{run_group_id}/cancel")
 async def cancel_domain_run_group(project_id: str, experiment_id: str, domain_id: str, run_group_id: str, payload: RunGroupCancelRequest, request: Request, session: AsyncSession = Depends(get_experiment_session), core_session: AsyncSession = Depends(get_core_session), domain_session: AsyncSession = Depends(get_molbio_ngs_session)) -> dict:
     try:
@@ -2582,24 +1932,6 @@ async def cancel_domain_run_group(project_id: str, experiment_id: str, domain_id
         await session.rollback()
         await core_session.rollback()
         raise _service_error(exc) from exc
-
-
-@router.get("/api/projects/{project_id}/experiments/{experiment_id}/domains/{domain_id}/results/{receipt_id}/surface")
-async def reopen_domain_result(project_id: str, experiment_id: str, domain_id: str, receipt_id: str, session: AsyncSession = Depends(get_experiment_session)) -> dict:
-    try:
-        await _domain_hierarchy(session, project_id, experiment_id, domain_id)
-        surface = await result_surface_for_receipt(session, project_id=project_id, receipt_id=receipt_id)
-        receipt = await session.get(ExperimentResource, receipt_id)
-        if receipt is None:
-            raise NotFound("Result receipt not found")
-        attached = await session.scalar(select(ExperimentLineageEdge).where(ExperimentLineageEdge.source_resource_id == domain_id, ExperimentLineageEdge.target_resource_id == receipt_id))
-        if attached is None:
-            raise NotFound("Result receipt not attached to Domain")
-        return surface
-    except ExperimentServiceError as exc:
-        raise _service_error(exc) from exc
-
-
 
 
 @router.get("/api/projects/{project_id}/receipts/{receipt_id}/surface")

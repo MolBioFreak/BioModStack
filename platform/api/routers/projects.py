@@ -56,7 +56,7 @@ from experiment_services import (
     restore_aggregate,
     save_hierarchy_revision,
 )
-from experiment_operations import ExperimentOperationError, register_external_entity_receipt, workspace_analytics
+from experiment_operations import ExperimentOperationError, register_external_entity_receipt
 from routers._project_auth import (
     _APPLICATION_PROXY_HEADER,
     _authenticated_principal,
@@ -149,17 +149,6 @@ class ProjectPatchRequest(StrictRequestModel):
     external_references: list[ExternalReference] | None = None
     created_by: str | None = None
     change_summary: str | None = None
-
-
-class NgsMolBioProjectLinkRequest(StrictRequestModel):
-    local_project_id: str = Field(min_length=1, max_length=128)
-    experiment_ids: list[str] = Field(min_length=1, max_length=128)
-    result_ids: list[str] = Field(default_factory=list, max_length=256)
-    change_summary: str = Field(
-        default="Linked local NGS/MolBio Project",
-        min_length=1,
-        max_length=1000,
-    )
 
 
 class GlobalExperimentV1CreateRequest(StrictRequestModel):
@@ -355,14 +344,6 @@ class DomainExperimentPatchRequest(StrictRequestModel):
 
 class DomainExperimentUpgradeRequest(DomainExperimentV4CreateRequest):
     expected_head_generation: int = Field(ge=0)
-
-
-class BindingInitializeRequest(StrictRequestModel):
-    expected_domain_revision_id: str = Field(min_length=1, max_length=128)
-
-
-class BindingReverifyRequest(BindingInitializeRequest):
-    expected_binding_revision_id: str = Field(min_length=1, max_length=128)
 
 
 class LifecycleRequest(StrictRequestModel):
@@ -699,50 +680,6 @@ async def _records(
         for item in items:
             item["subject_name"], item["subject_kind"] = subjects.get(item["subject_resource_id"], (item["subject_resource_id"], "record"))
     return {"items": items, "next_cursor": page[-1].resource_id if has_more else None}
-
-
-async def _activity(
-    session: AsyncSession,
-    subject_resource_id: str,
-    cursor: str | None,
-    limit: int,
-) -> dict[str, Any]:
-    filters = [ExperimentAuditEvent.resource_id == subject_resource_id]
-    if cursor is not None:
-        anchor = await session.get(ExperimentAuditEvent, cursor)
-        if anchor is None or anchor.resource_id != subject_resource_id:
-            raise ValidationFailure("activity cursor is invalid for this subject")
-        filters.append(
-            or_(
-                ExperimentAuditEvent.created_at < anchor.created_at,
-                and_(ExperimentAuditEvent.created_at == anchor.created_at, ExperimentAuditEvent.id < anchor.id),
-            )
-        )
-    rows = (
-        await session.execute(
-            select(ExperimentAuditEvent)
-            .where(*filters)
-            .order_by(ExperimentAuditEvent.created_at.desc(), ExperimentAuditEvent.id.desc())
-            .limit(limit + 1)
-        )
-    ).scalars().all()
-    has_more = len(rows) > limit
-    page = rows[:limit]
-    return {
-        "items": [
-            {
-                "id": row.id,
-                "workspace_id": row.workspace_id,
-                "resource_id": row.resource_id,
-                "event_type": row.event_type,
-                "generation": row.generation,
-                "payload": json.loads(row.payload_json),
-                "created_at": row.created_at,
-            }
-            for row in page
-        ],
-        "next_cursor": page[-1].id if has_more else None,
-    }
 
 
 def _revision_json(revision: ExperimentRevision) -> dict[str, Any]:
@@ -1175,202 +1112,6 @@ async def restore_project(
         raise _error(exc) from exc
 
 
-def _project_link_json(edge: ExperimentLineageEdge) -> dict[str, Any]:
-    metadata = json.loads(edge.metadata_json)
-    return {
-        "schema": "bms.ngs-molbio-project-link.v1",
-        "link_id": edge.id,
-        "local_project_id": edge.target_resource_id,
-        "global_project_id": edge.source_resource_id,
-        "experiment_ids": metadata.get("experiment_ids", []),
-        "result_ids": metadata.get("result_ids", []),
-        "change_summary": metadata.get("change_summary", ""),
-        "created_at": edge.created_at,
-    }
-
-
-@_projects_router.get("/{project_id}/ngs-molbio-links")
-async def list_ngs_molbio_project_links(
-    project_id: str,
-    limit: int = Query(default=100, ge=1, le=100),
-    session: AsyncSession = Depends(get_experiment_session),
-) -> dict[str, Any]:
-    project = await _project(session, project_id)
-    project_payload = await _payload(session, project)
-    selector = (
-        ExperimentLineageEdge.target_resource_id == project_id
-        if project_payload.get("project_scope") == "ngs_molbio_local"
-        else ExperimentLineageEdge.source_resource_id == project_id
-    )
-    rows = (
-        await session.execute(
-            select(ExperimentLineageEdge)
-            .where(
-                selector,
-                ExperimentLineageEdge.edge_mode == "references",
-                ExperimentLineageEdge.edge_key.like("ngs-molbio-project-link:%"),
-            )
-            .order_by(ExperimentLineageEdge.created_at.desc(), ExperimentLineageEdge.id.desc())
-            .limit(limit)
-        )
-    ).scalars().all()
-    return {
-        "schema": "bms.ngs-molbio-project-link-list.v1",
-        "items": [_project_link_json(row) for row in rows],
-    }
-
-
-@_projects_router.get("/{project_id}/ngs-molbio-shareable-results")
-async def list_ngs_molbio_shareable_results(
-    project_id: str,
-    session: AsyncSession = Depends(get_experiment_session),
-) -> dict[str, Any]:
-    project = await _project(session, project_id)
-    project_payload = await _payload(session, project)
-    if project_payload.get("project_scope") != "ngs_molbio_local":
-        raise _error(ValidationFailure("Result sharing source must be an NGS/MolBio-local Project"))
-    rows = (
-        await session.execute(
-            select(ExperimentExternalEntityReceipt, ExperimentLineageEdge)
-            .join(
-                ExperimentLineageEdge,
-                ExperimentLineageEdge.target_resource_id == ExperimentExternalEntityReceipt.id,
-            )
-            .where(
-                ExperimentExternalEntityReceipt.workspace_id == project_id,
-                ExperimentLineageEdge.workspace_id == project_id,
-                ExperimentLineageEdge.edge_mode == "produced",
-            )
-            .order_by(
-                ExperimentExternalEntityReceipt.created_at.desc(),
-                ExperimentExternalEntityReceipt.id.desc(),
-            )
-            .limit(256)
-        )
-    ).all()
-    return {
-        "schema": "bms.ngs-molbio-shareable-result-list.v1",
-        "items": [
-            {
-                "result_receipt_id": receipt.id,
-                "experiment_id": edge.source_resource_id,
-                "store_id": receipt.store_id,
-                "entity_kind": receipt.entity_kind,
-                "entity_id": receipt.entity_id,
-                "generation_or_revision": receipt.generation_or_revision,
-                "content_digest": receipt.content_digest,
-                "availability": receipt.availability,
-                "created_at": receipt.created_at,
-            }
-            for receipt, edge in rows
-        ],
-    }
-
-
-@_projects_router.post("/{project_id}/ngs-molbio-links", status_code=status.HTTP_201_CREATED)
-async def create_ngs_molbio_project_link(
-    project_id: str,
-    payload: NgsMolBioProjectLinkRequest,
-    request: Request,
-    session: AsyncSession = Depends(get_experiment_session),
-) -> dict[str, Any]:
-    try:
-        if project_id == payload.local_project_id:
-            raise ValidationFailure("local and global Project identities must differ")
-        await _require_mutation_owner(request, session, resource_id=project_id)
-        await _require_mutation_owner(request, session, resource_id=payload.local_project_id)
-        global_project = await _project(session, project_id)
-        local_project = await _project(session, payload.local_project_id)
-        global_payload = await _payload(session, global_project)
-        local_payload = await _payload(session, local_project)
-        if local_payload.get("project_scope") != "ngs_molbio_local":
-            raise ValidationFailure("linked source must be an NGS/MolBio-local Project")
-        if global_payload.get("project_scope") == "ngs_molbio_local":
-            raise ValidationFailure("linked target must be a broader global Project")
-
-        experiment_ids = list(dict.fromkeys(payload.experiment_ids))
-        if len(experiment_ids) != len(payload.experiment_ids):
-            raise ValidationFailure("experiment_ids must be unique")
-        experiment_heads = (
-            await session.execute(
-                select(ExperimentAggregateHead).where(
-                    ExperimentAggregateHead.aggregate_id.in_(experiment_ids)
-                )
-            )
-        ).scalars().all()
-        if len(experiment_heads) != len(experiment_ids) or any(
-            head.workspace_id != payload.local_project_id
-            or head.aggregate_kind not in {"experiment", "domain_experiment"}
-            for head in experiment_heads
-        ):
-            raise ValidationFailure(
-                "every selected Experiment must be contained by the local NGS/MolBio Project"
-            )
-
-        result_ids = list(dict.fromkeys(payload.result_ids))
-        if len(result_ids) != len(payload.result_ids):
-            raise ValidationFailure("result_ids must be unique")
-        if result_ids:
-            produced_result_ids = set(
-                (
-                    await session.execute(
-                        select(ExperimentExternalEntityReceipt.id)
-                        .join(
-                            ExperimentLineageEdge,
-                            ExperimentLineageEdge.target_resource_id == ExperimentExternalEntityReceipt.id,
-                        )
-                        .where(
-                            ExperimentExternalEntityReceipt.id.in_(result_ids),
-                            ExperimentExternalEntityReceipt.workspace_id == payload.local_project_id,
-                            ExperimentLineageEdge.workspace_id == payload.local_project_id,
-                            ExperimentLineageEdge.edge_mode == "produced",
-                        )
-                    )
-                ).scalars().all()
-            )
-            if produced_result_ids != set(result_ids):
-                raise ValidationFailure(
-                    "every selected Result must be a governed produced native-Result receipt in the local NGS/MolBio Project"
-                )
-
-        link_id = new_id("ngs-molbio-project-link")
-        edge = ExperimentLineageEdge(
-            id=link_id,
-            workspace_id=project_id,
-            source_resource_id=project_id,
-            target_resource_id=payload.local_project_id,
-            edge_mode="references",
-            edge_key=f"ngs-molbio-project-link:{link_id}",
-            metadata_json=canonical_json(
-                {
-                    "schema": "bms.ngs-molbio-project-link.v1",
-                    "experiment_ids": experiment_ids,
-                    "result_ids": result_ids,
-                    "change_summary": payload.change_summary,
-                    "payload_ownership": "native-references-only",
-                }
-            ),
-        )
-        session.add(edge)
-        add_audit_event(
-            session,
-            workspace_id=project_id,
-            resource_id=project_id,
-            event_type="ngs_molbio_local_project_linked",
-            generation=0,
-            payload={
-                "local_project_id": payload.local_project_id,
-                "experiment_ids": experiment_ids,
-                "result_ids": result_ids,
-            },
-        )
-        await session.commit()
-        return _project_link_json(edge)
-    except ExperimentServiceError as exc:
-        await session.rollback()
-        raise _error(exc) from exc
-
-
 @_projects_router.get("/{project_id}/experiments")
 async def list_global_experiments(
     project_id: str,
@@ -1684,89 +1425,6 @@ async def get_ngs_molbio_binding(
         )
     except (ExperimentServiceError, ConnectorConflict, ConnectorUnavailable) as exc:
         raise _error(exc) from exc
-
-
-async def _mutate_ngs_molbio_binding(
-    *,
-    request: Request,
-    session: AsyncSession,
-    domain_session: AsyncSession,
-    project_id: str,
-    experiment_id: str,
-    domain_id: str,
-    expected_domain_revision_id: str,
-    operation: str,
-    expected_binding_revision_id: str | None,
-) -> JSONResponse:
-    await _require_mutation_owner(request, session, resource_id=project_id)
-    idempotency_key = request.headers.get("Idempotency-Key")
-    try:
-        body = await bind_domain_to_hub(
-            session,
-            domain_session,
-            project_id=project_id,
-            global_experiment_id=experiment_id,
-            domain_id=domain_id,
-            expected_domain_revision_id=expected_domain_revision_id,
-            idempotency_key=idempotency_key or "",
-            operation=operation,
-        )
-        await session.commit()
-        return JSONResponse(status_code=200, content=body)
-    except RevisionConflict as exc:
-        await session.rollback()
-        raise HTTPException(status_code=409, detail={"code": "stale_revision", "message": str(exc)}) from exc
-    except IdempotencyConflict as exc:
-        await session.rollback()
-        raise HTTPException(status_code=409, detail={"code": "idempotency_conflict", "message": str(exc)}) from exc
-    except ConnectorConflict as exc:
-        await session.rollback()
-        raise HTTPException(status_code=409, detail={"code": exc.code, "message": str(exc)}) from exc
-    except ConnectorUnavailable as exc:
-        await session.rollback()
-        raise HTTPException(status_code=503, detail={"code": exc.code, "message": str(exc)}) from exc
-    except ValidationFailure as exc:
-        await session.rollback()
-        raise HTTPException(status_code=422, detail={"code": "validation_failed", "message": str(exc)}) from exc
-    except NotFound as exc:
-        await session.rollback()
-        raise HTTPException(status_code=404, detail={"code": "not_found", "message": str(exc)}) from exc
-
-
-@_projects_router.post("/{project_id}/experiments/{experiment_id}/domains/{domain_id}/initialize")
-async def initialize_ngs_molbio_binding(
-    project_id: str,
-    experiment_id: str,
-    domain_id: str,
-    payload: BindingInitializeRequest,
-    request: Request,
-    session: AsyncSession = Depends(get_experiment_session),
-    domain_session: AsyncSession = Depends(get_molbio_ngs_session),
-) -> JSONResponse:
-    return await _mutate_ngs_molbio_binding(
-        request=request, session=session, domain_session=domain_session,
-        project_id=project_id, experiment_id=experiment_id, domain_id=domain_id,
-        expected_domain_revision_id=payload.expected_domain_revision_id,
-        operation="initialize", expected_binding_revision_id=None,
-    )
-
-
-@_projects_router.post("/{project_id}/experiments/{experiment_id}/domains/{domain_id}/binding/reverify")
-async def reverify_ngs_molbio_binding(
-    project_id: str,
-    experiment_id: str,
-    domain_id: str,
-    payload: BindingReverifyRequest,
-    request: Request,
-    session: AsyncSession = Depends(get_experiment_session),
-    domain_session: AsyncSession = Depends(get_molbio_ngs_session),
-) -> JSONResponse:
-    return await _mutate_ngs_molbio_binding(
-        request=request, session=session, domain_session=domain_session,
-        project_id=project_id, experiment_id=experiment_id, domain_id=domain_id,
-        expected_domain_revision_id=payload.expected_domain_revision_id,
-        operation="reverify", expected_binding_revision_id=payload.expected_binding_revision_id,
-    )
 
 
 @_projects_router.post("/{project_id}/experiments/{experiment_id}/domains/{domain_id}/upgrade")
@@ -2179,51 +1837,6 @@ async def append_domain_experiment_record(
         raise _error(exc) from exc
 
 
-@_projects_router.get("/{project_id}/activity")
-async def list_project_activity(
-    project_id: str,
-    cursor: str | None = Query(default=None),
-    limit: int = Query(default=100, ge=1, le=500),
-    session: AsyncSession = Depends(get_experiment_session),
-) -> dict[str, Any]:
-    try:
-        await _project(session, project_id)
-        return await _activity(session, project_id, cursor, limit)
-    except ExperimentServiceError as exc:
-        raise _error(exc) from exc
-
-
-@_projects_router.get("/{project_id}/experiments/{experiment_id}/activity")
-async def list_global_experiment_activity(
-    project_id: str,
-    experiment_id: str,
-    cursor: str | None = Query(default=None),
-    limit: int = Query(default=100, ge=1, le=500),
-    session: AsyncSession = Depends(get_experiment_session),
-) -> dict[str, Any]:
-    try:
-        await _global_experiment(session, project_id, experiment_id)
-        return await _activity(session, experiment_id, cursor, limit)
-    except ExperimentServiceError as exc:
-        raise _error(exc) from exc
-
-
-@_projects_router.get("/{project_id}/experiments/{experiment_id}/domains/{domain_id}/activity")
-async def list_domain_experiment_activity(
-    project_id: str,
-    experiment_id: str,
-    domain_id: str,
-    cursor: str | None = Query(default=None),
-    limit: int = Query(default=100, ge=1, le=500),
-    session: AsyncSession = Depends(get_experiment_session),
-) -> dict[str, Any]:
-    try:
-        await _domain_experiment(session, project_id, experiment_id, domain_id)
-        return await _activity(session, domain_id, cursor, limit)
-    except ExperimentServiceError as exc:
-        raise _error(exc) from exc
-
-
 class StatsHandoffRequest(StrictRequestModel):
     stats_run_id: str = Field(min_length=1, max_length=255)
     toolkit_version: str = Field(min_length=1, max_length=128)
@@ -2232,18 +1845,6 @@ class StatsHandoffRequest(StrictRequestModel):
     result_content_digest: str = Field(min_length=64, max_length=64)
     result_generation_or_revision: str = Field(min_length=1, max_length=255)
     acknowledgement: dict[str, Any] = Field(default_factory=dict)
-
-
-@_projects_router.get("/{project_id}/analytics/summary")
-async def get_project_analytics_summary(
-    project_id: str,
-    limit: int = 100,
-    session: AsyncSession = Depends(get_experiment_session),
-) -> dict[str, Any]:
-    try:
-        return await workspace_analytics(session, project_id, limit=limit)
-    except ExperimentOperationError as exc:
-        raise _error(exc) from exc
 
 
 @_projects_router.post("/{project_id}/analytics/stats-handoffs", status_code=status.HTTP_201_CREATED)

@@ -221,8 +221,11 @@ describe('ProjectManager Hub & Index', () => {
                         updated_at: '2026-11-21T00:00:00Z',
                         open_href: '/designer?project_id=proj-1&molbio_sequence_id=seq-1',
                         detach: {
-                            method: 'remove_molecular_project_member',
+                            method: 'remove_molecular_member',
                             target_id: 'seq-1',
+                            sequence_id: 'seq-1',
+                            receipt_id: 'rcpt-1',
+                            experiment_id: 'exp-1',
                             domain_experiment_id: 'dom-1',
                             expected_state_revision_id: 'srev-1',
                         },

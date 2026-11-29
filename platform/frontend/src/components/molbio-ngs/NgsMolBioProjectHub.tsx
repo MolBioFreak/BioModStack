@@ -35,7 +35,7 @@ export default function NgsMolBioProjectHub({ presentation = 'inline', children 
                 <section aria-label="Molecular project" className="flex shrink-0 flex-wrap items-center gap-3 border-b border-border-primary bg-surface-secondary px-3 py-2 text-sm">
                     <label className="flex min-w-0 items-center gap-2">Project:
                         <select aria-label="Select project" className="max-w-[55vw] rounded border border-border-primary bg-surface px-2 py-1 text-content-primary"
-                            value={projectId} onChange={event => updateQueryParams(designerProjectSelection(event.target.value || null))}>
+                            value={projectId} onChange={event => updateQueryParams(designerProjectSelection(event.target.value || null, false, showingWork))}>
                             <option value="">No Project selected</option>
                             {projectId && !workspaces.some(p => p.id === projectId) && <option value={projectId}>{projectId}</option>}
                             {workspaces.map(p => <option value={p.id} key={p.id}>{p.name}{p.lifecycle_state === 'archived' ? ' (archived)' : ''}</option>)}

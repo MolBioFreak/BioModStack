@@ -174,12 +174,12 @@ export function ProjectHubPage({ projectId }: { projectId: string }) {
             if (!item.detach) throw new Error('Detach is not supported for this record.');
             setDetachError(null);
             setDetachingId(item.id);
-            const experimentId = item.experiment_id ?? hubQuery.data?.project.experiments[0]?.id ?? '';
+            const experimentId = item.detach.experiment_id ?? item.experiment_id ?? hubQuery.data?.project.experiments[0]?.id ?? '';
             await removeMolecularProjectMember(
                 projectId,
                 experimentId,
                 item.detach.domain_experiment_id,
-                item.detach.target_id,
+                item.detach.sequence_id ?? item.detach.target_id,
                 item.detach.expected_state_revision_id,
             );
         },

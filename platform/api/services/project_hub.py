@@ -925,7 +925,8 @@ async def get_project_hub_payload(
                 "open_href": seq["reopen_href"],
                 "detach": {
                     "method": "remove_molecular_member",
-                    "target_id": seq["receipt_id"],
+                    "target_id": seq["id"],
+                    "receipt_id": seq["receipt_id"],
                     "domain_experiment_id": seq["domain_experiment_id"],
                     "expected_state_revision_id": seq["state_revision_id"],
                     "experiment_id": seq.get("experiment_id"),

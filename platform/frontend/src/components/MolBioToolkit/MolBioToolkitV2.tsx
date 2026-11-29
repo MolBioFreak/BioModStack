@@ -1175,7 +1175,7 @@ export function MolBioToolkitV2() {
 
     const handleShelfSourceChange = useCallback((nextValue: string) => {
         const project = nextValue.startsWith('project:') ? nextValue.slice('project:'.length) : null;
-        updateQueryParams(designerProjectSelection(project, nextValue === 'all'));
+        updateQueryParams(designerProjectSelection(project, nextValue === 'all', false));
     }, [updateQueryParams]);
 
     useEffect(() => {

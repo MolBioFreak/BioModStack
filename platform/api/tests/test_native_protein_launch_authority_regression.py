@@ -162,10 +162,12 @@ async def test_native_setup_handoff_launch_and_bound_job(native_http, setup_stor
     assert listed.status_code == 200, listed.text
     assert [row['run_group_id'] for row in listed.json()['items']] == [group['run_group_id']]
     attempt_id = group['runs'][0]['attempts'][0]['attempt_id']
-    for suffix in ['', '/logs', '/validations']:
+    for suffix in ['', '/validations']:
         detail = await client.get(domain_path + '/attempts/' + attempt_id + suffix)
         assert detail.status_code == 200, detail.text
         assert detail.json()['attempt_id'] == attempt_id
+    retired_logs = await client.get(domain_path + '/attempts/' + attempt_id + '/logs')
+    assert retired_logs.status_code == 404, retired_logs.text
     absent = await client.get(domain_path + '/attempts/' + attempt_id + '/validations/absent')
     assert absent.status_code == 404, absent.text
     audit = await client.get(domain_path + '/audit')

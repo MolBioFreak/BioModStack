@@ -11,7 +11,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from experiment_models import ExperimentAuditEvent, ExperimentResource
-from experiment_operations import BackupNotFound, ExportNotFound
+from experiment_operations import ExportNotFound
 from experiment_services import (
     ExperimentServiceError,
     IdempotencyConflict,
@@ -100,7 +100,7 @@ async def _require_mutation_owner(
 
 
 def _error(exc: ExperimentServiceError) -> HTTPException:
-    if isinstance(exc, (NotFound, BackupNotFound, ExportNotFound)):
+    if isinstance(exc, (NotFound, ExportNotFound)):
         return HTTPException(status_code=404, detail=str(exc))
     if isinstance(exc, (RevisionConflict, IdempotencyConflict)):
         return HTTPException(status_code=409, detail=str(exc))
