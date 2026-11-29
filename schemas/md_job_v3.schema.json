@@ -590,9 +590,14 @@
         "pattern": "^[A-Za-z0-9_-]+$"
       },
       "additionalProperties": {
-        "type": [
-          "string",
-          "number"
+        "oneOf": [
+          {
+            "type": "string",
+            "minLength": 1
+          },
+          {
+            "type": "number"
+          }
         ]
       }
     },

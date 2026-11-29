@@ -4,11 +4,9 @@ import argparse
 import json
 from pathlib import Path
 
-from .aggregate import write_aggregate
 from .analysis import write_analysis_report
-from .checkpoint_receipt import write_checkpoint_receipt
 from .contract import normalize_job_config
-from .engine_adapters import run_md_replica
+from .engine import run_md_replica
 from .feature_gate import require_experimental_md_feature
 
 
@@ -42,16 +40,6 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--preparation-bundle", type=Path)
     run.add_argument("--resume-checkpoint", type=Path)
 
-    checkpoint_receipt = subparsers.add_parser(
-        "checkpoint-receipt", help="validate and publish the latest interrupted GROMACS checkpoint"
-    )
-    checkpoint_receipt.add_argument("--config", type=Path, required=True)
-    checkpoint_receipt.add_argument("--output-dir", type=Path, required=True)
-    checkpoint_receipt.add_argument("--gmx-binary", default="gmx")
-
-    aggregate = subparsers.add_parser("aggregate", help="combine completed replica manifests")
-    aggregate.add_argument("--manifests", type=Path, nargs="+", required=True)
-    aggregate.add_argument("--output", type=Path, required=True)
     analyze = subparsers.add_parser("analyze", help="run checksum-bound engine-neutral MD analysis")
     analyze.add_argument("--manifest", type=Path, required=True)
     analyze.add_argument("--output", type=Path, required=True)
@@ -77,7 +65,7 @@ def main() -> None:
         if args.base_dir is not None:
             base_dir = args.base_dir.expanduser().resolve()
             input_config = dict(config.get("input") or {})
-            for field in ("structure", "coordinates", "topology"):
+            for field in ("structure", "coordinates", "topology", "tpr", "checkpoint", "index", "restraint_reference"):
                 value = input_config.get(field)
                 if not value:
                     continue
@@ -94,10 +82,8 @@ def main() -> None:
             if args.gpu_offload is not None:
                 execution["gpu_offload"] = args.gpu_offload
             config["execution"] = execution
-        # Relocate declared input slots through the shared portable owner before
-        # publishing the execution document consumed by chemistry preparation.
-        # Keep the archived request and the existing --base-dir semantics intact.
         from scripts.lib.portable_inputs import bind_native_document
+
         execution_config = bind_native_document(normalize_job_config(config), "md-job")
         normalized = json.dumps(execution_config, indent=2, sort_keys=True) + "\n"
         if args.output:
@@ -115,16 +101,6 @@ def main() -> None:
             resume_checkpoint=args.resume_checkpoint,
         )
         print(manifest)
-        return
-    if args.command == "checkpoint-receipt":
-        print(write_checkpoint_receipt(
-            config_path=args.config,
-            output_dir=args.output_dir,
-            gmx_binary=args.gmx_binary,
-        ))
-        return
-    if args.command == "aggregate":
-        print(write_aggregate(args.manifests, args.output))
         return
     if args.command == "analyze":
         output, success = write_analysis_report(
