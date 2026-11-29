@@ -355,8 +355,7 @@ def _denovo_component_dependencies(component_id: str) -> tuple[RuntimeDependency
         refs = [*model_image_dependencies('protenix'), *native('ProtenixPredict')]
     elif component_id == 'molecular_dynamics':
         refs = [image('MolecularDynamicsPreparation'), image('MolecularDynamicsGromacs'),
-                image('MolecularDynamicsAnalysis'),
-                RuntimeDependencyRef(kind='runtime_data', relative_path='md-preparation/env-v1-explicit.txt')]
+                image('MolecularDynamicsAnalysis')]
     else:
         raise ValueError('Unknown workflow preparation component')
     return tuple(refs)
@@ -402,8 +401,6 @@ def workflow_pack_dependencies(workflow_id: str, component_ids=None):
             refs.append(RuntimeDependencyRef(kind='image', relative_path=LABEL_ASSETS[label][0]))
         for model_id in ('ligandmpnn', 'protonpottsmpnn', 'frustrampnn'):
             refs.extend(model_runtime_dependencies(model_id, internal=True))
-        refs.append(RuntimeDependencyRef(kind='runtime_data',
-            relative_path='md-preparation/env-v1-explicit.txt'))
         refs.extend(RuntimeDependencyRef(kind='weights', relative_path=member)
                     for members in groups.values() for member in members)
         return tuple(dict.fromkeys(refs))
