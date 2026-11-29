@@ -14,6 +14,7 @@ from .contracts import (
 )
 from .transport import (
     RemoteConnection,
+    run_remote,
     capture_target_host_key,
     target_host_key_is_pinned,
 )
@@ -34,6 +35,8 @@ class RemoteProviderAdapter(Protocol):
     async def capture_host_key(self, connection: RemoteConnection) -> tuple[str, str]: ...
 
     async def host_key_is_pinned(self, connection: RemoteConnection) -> bool: ...
+
+    async def prepare_host_runtime(self, connection: RemoteConnection) -> None: ...
 
     async def on_target_deactivated(self, target: object) -> None: ...
 
@@ -59,6 +62,9 @@ class VastProviderAdapter:
     async def host_key_is_pinned(self, connection: RemoteConnection) -> bool:
         return await target_host_key_is_pinned(connection)
 
+    async def prepare_host_runtime(self, connection: RemoteConnection) -> None:
+        return None
+
     async def on_target_deactivated(self, target: object) -> None:
         return None
 
@@ -83,6 +89,16 @@ class ColabProviderAdapter:
 
     async def host_key_is_pinned(self, connection: RemoteConnection) -> bool:
         return await target_host_key_is_pinned(connection)
+
+    async def prepare_host_runtime(self, connection: RemoteConnection) -> None:
+        script = (
+            b"set -eu\n"
+            b"if [ -f /usr/lib64-nvidia/libcuda.so.1 ] && ! ldconfig -p 2>/dev/null | grep -q libcuda[.]so[.]1; then\n"
+            b"  printf /usr/lib64-nvidia\n > /etc/ld.so.conf.d/00-colab-nvidia.conf\n"
+            b"  ldconfig\n"
+            b"fi\n"
+        )
+        await run_remote(connection, ["sh", "-s"], input_bytes=script, timeout=30)
 
     async def on_target_deactivated(self, target: object) -> None:
         endpoint = str(getattr(target, "provider_instance_id", "") or "").strip()

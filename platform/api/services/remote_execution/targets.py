@@ -1569,6 +1569,8 @@ async def finish_activation(session: AsyncSession, identifier: str) -> Execution
             await session.rollback()
             raise ExecutionTargetError(f"{provider_label} inventory or endpoint changed during attachment")
         await session.commit()
+        if hasattr(provider, "prepare_host_runtime"):
+            await checked_io(provider.prepare_host_runtime, connection)
         script = Path(__file__).with_name("bootstrap_worker.sh").read_bytes()
         await checked_io(run_remote, connection, ["bash", "-s", "--", "check", connection.remote_root], input_bytes=script, timeout=60)
         await set_setup(session, target, "installing", "Installing missing worker tools (up to 30 minutes)", expected_started_at=started_at)
