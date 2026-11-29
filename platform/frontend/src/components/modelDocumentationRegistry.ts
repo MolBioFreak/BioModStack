@@ -9,6 +9,9 @@ export const MODEL_DOCUMENTATION_LINKS = {
         { label: 'AlphaFold2 Nature DOI', href: 'https://doi.org/10.1038/s41586-021-03819-2' },
     ],
 
+    bindcraft2: [
+        { label: 'BindCraft2 GitHub', href: 'https://github.com/PacesaLab/BindCraft2' },
+    ],
     boltz2: [
         { label: 'Boltz docs', href: 'https://docs.boltz.bio/' },
         { label: 'Boltz GitHub', href: 'https://github.com/jwohlwend/boltz' },
@@ -24,6 +27,10 @@ export const MODEL_DOCUMENTATION_LINKS = {
     chai1: [
         { label: 'Chai-1 GitHub', href: 'https://github.com/chaidiscovery/chai-lab' },
         { label: 'Chai-1 preprint DOI', href: 'https://doi.org/10.1101/2024.10.10.615955' },
+    ],
+    complexa: [
+        { label: 'Proteina-Complexa GitHub', href: 'https://github.com/NVIDIA-BioNeMo/Proteina-Complexa' },
+        { label: 'Proteina-Complexa arXiv', href: 'https://arxiv.org/abs/2603.27950' },
     ],
     confornets: [
         { label: 'ConforNets GitHub', href: 'https://github.com/aqlaboratory/confornets' },
@@ -68,6 +75,9 @@ export const MODEL_DOCUMENTATION_LINKS = {
         { label: 'Protenix GitHub', href: 'https://github.com/bytedance/Protenix' },
         { label: 'Protenix preprint DOI', href: 'https://doi.org/10.1101/2025.01.08.631967' },
     ],
+    protonpottsmpnn: [
+        { label: 'ProtonPottsMPNN GitHub', href: 'https://github.com/christian-creator/ProtonPottsMPNN' },
+    ],
     rf3: [
         { label: 'RoseTTAFold All-Atom DOI', href: 'https://doi.org/10.1126/science.adl2528' },
         { label: 'RosettaCommons', href: 'https://github.com/RosettaCommons' },
@@ -75,6 +85,11 @@ export const MODEL_DOCUMENTATION_LINKS = {
     rfantibody: [
         { label: 'RFantibody GitHub', href: 'https://github.com/RosettaCommons/RFantibody' },
         { label: 'RFantibody preprint DOI', href: 'https://doi.org/10.1101/2024.03.14.585103' },
+    ],
+    rfd4_proteina: [
+        { label: 'RFD4-Proteina GitHub', href: 'https://github.com/RosettaCommons/RFD4-Proteina' },
+        { label: 'RFD4-Proteina docs', href: 'https://rfd4-proteina.org/latest/' },
+        { label: 'RFD4-Proteina paper', href: 'https://rfd4-proteina.org/assets/paper/RFD4-Proteina.pdf' },
     ],
 } as const;
 

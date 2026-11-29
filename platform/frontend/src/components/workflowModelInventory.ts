@@ -40,7 +40,7 @@ export const WORKFLOW_MODEL_INVENTORY: WorkflowModelInventoryEntry[] = [
     {
         workflowId: 'antibody_denovo',
         label: 'De Novo Binder Design',
-        modelTopics: ['boltzgen', 'ppiflow', 'fampnn', 'caliby', 'proteinmpnn', 'protenix', 'boltz2', 'esmfold2'],
+        modelTopics: ['boltzgen', 'ppiflow', 'bindcraft2', 'fampnn', 'caliby', 'proteinmpnn', 'protonpottsmpnn', 'protenix', 'boltz2', 'esmfold2'],
         sourceFiles: [
             'platform/api/config/models/antibody_denovo.yaml',
             'platform/frontend/src/components/AntibodyDenovoTemplate.tsx',
@@ -54,10 +54,12 @@ export const WORKFLOW_MODEL_INVENTORY: WorkflowModelInventoryEntry[] = [
     {
         workflowId: 'protein_modification_experimental',
         label: 'De Novo Design',
-        modelTopics: ['laproteina', 'disco', 'fampnn', 'proteinmpnn', 'boltz2'],
+        modelTopics: ['rfd4_proteina', 'disco', 'laproteina', 'complexa', 'proteinmpnn', 'fampnn', 'ligandmpnn', 'caliby', 'protonpottsmpnn', 'protenix', 'boltz2', 'esmfold2'],
         sourceFiles: [
             'platform/api/config/models/protein_modification_experimental.yaml',
             'platform/frontend/src/components/ProteinModificationTemplate.tsx',
+            'platform/frontend/src/components/DeNovoNativeGenerationSettings.tsx',
+            'platform/frontend/src/components/ResequencePanel.tsx',
             'workflows/denovo_generation.nf',
             'workflows/region_redesign.nf',
             'nextflow.config',
