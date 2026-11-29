@@ -20,6 +20,7 @@ from services.md.feature_gate import MD_MODEL_ID, molecular_dynamics_feature_ena
 
 KNOWN_INTEGRATION_WORKFLOW_IDS = frozenset({
     "antibody_design",
+    "boltz_cp_experimental",
     "complex_prediction",
     "conformational_mapping",
     "protein_design",
@@ -28,6 +29,7 @@ KNOWN_INTEGRATION_WORKFLOW_IDS = frozenset({
 
 INTEGRATION_STAGE_PARAMETER_ALLOWLIST = {
     "frustrampnn": frozenset({"run_frustrampnn"}),
+    "pytorch_frustratometer": frozenset({"run_frustratometer"}),
 }
 
 
@@ -1604,6 +1606,33 @@ def selected_execution_metadata(model_id: str, mode: str, effective_params: Dict
             unresolved('frustrampnn', 'effective_settings', entrypoint + ':requireCompleteFrustraMPNNSettings',
                        'Selected stage requires complete typed native settings; none fabricated')
 
+    if p.get('run_frustratometer') is True and workflow in {'structure_prediction', 'complex_prediction', 'protein_design', 'boltz_cp_experimental'}:
+        from native_components import append_native_frustratometer_coordinator
+        append_native_frustratometer_coordinator(
+            p, entrypoint, components, dynamic, dependencies, roles, services, unresolved)
+        deps = managed('pytorch_frustratometer')
+        upstream = tuple(role.role_id for role in roles if role.direction == 'output'
+                         and role.category in {'canonical_candidates', 'canonical_structures'})
+        dynamic.append(NativeComponent('pytorch_frustratometer', entrypoint + ':PyTorchFrustratometer',
+            canonical_bytes({'run_frustratometer': True,
+                'settings': p.get('frustratometer_settings'), 'cardinality': None}),
+            depends_on=tuple(component.component_key for component in components),
+            dependency_ids=deps + ('support-python', 'bms-source', 'apptainer'), input_role_ids=upstream,
+            output_role_ids=('pytorch_frustratometer:analysis',),
+            grouping_authority='scripts/run_frustratometer_parent_fanout.py',
+            resources_json=resource_policy('gpu'),
+            lifecycle_authority='modules/frustratometer_parent.nf; modules/frustratometer.nf',
+            lifecycle_json=canonical_bytes({'error_strategy': 'terminate', 'max_retries': 0}),
+            condition='run_frustratometer == true',
+            expansion_authority='scripts/run_frustratometer_parent_fanout.py',
+            expansion_json=canonical_bytes({'authority': 'scripts/run_frustratometer_parent_fanout.py',
+                'child_model': 'pytorch_frustratometer', 'child_mode': 'analyze', 'child_stage': 'pytorch_frustratometer'})))
+        roles.append(NativeArtifactRole('pytorch_frustratometer:analysis', 'pytorch_frustratometer', 'output',
+            'frustration_analysis', 'platform/api/services/frustratometer/jobs.py:result_contract',
+            identity_authority='scripts/run_frustratometer_parent_fanout.py', publication_authority=entrypoint))
+        dependencies['support_tool:scripts/lib/component_adapter.py'] = SelectedDependency(
+            'support_tool:scripts/lib/component_adapter.py', 'support_tool',
+            'scripts/lib/component_adapter.py', 'platform/api/component_runtime.py')
     # Parent identity does not replace the selected native generator's result
     # contract. Resolve through the existing family contract, not RFantibody.
     generator_family = ({'nanobody_binder': 'boltzgen',

@@ -5,131 +5,6 @@ import groovy.json.JsonOutput
 import groovy.json.JsonSlurper
 import java.util.Arrays
 
-params.frustrampnn_settings_value_origin = params.frustrampnn_settings_value_origin ?: null
-
-def FRUSTRAMPNN_SETTINGS_MAX_BYTES = 64 * 1024
-
-def requireExactSettingsObject(value, Set<String> expectedKeys, String location) {
-    if (!(value instanceof Map)) {
-        throw new IllegalArgumentException("${location} must be an object")
-    }
-    def keys = value.keySet().collect { key ->
-        if (!(key instanceof CharSequence)) {
-            throw new IllegalArgumentException("${location} keys must be strings")
-        }
-        key.toString()
-    } as Set
-    if (keys != expectedKeys) {
-        def missing = (expectedKeys - keys).sort()
-        def unknown = (keys - expectedKeys).sort()
-        throw new IllegalArgumentException(
-            "${location} fields are not exact; missing=${missing}, unknown=${unknown}"
-        )
-    }
-}
-
-def requireCompleteFrustraMPNNSettings(value) {
-    requireExactSettingsObject(value, [
-        'schema_name', 'schema_version', 'batching_enabled', 'structures_per_job',
-        'protein_selection',
-        'source_structure', 'classification_policy',
-    ] as Set, 'frustrampnn_settings')
-    if (value.schema_name != 'frustrampnn_settings' || value.schema_version != 2 ||
-        !(value.batching_enabled instanceof Boolean) ||
-        !(value.structures_per_job instanceof Integer) ||
-        value.structures_per_job < 1 || value.structures_per_job > 250) {
-        throw new IllegalArgumentException('frustrampnn_settings v2 batching authority is invalid')
-    }
-    requireExactSettingsObject(value.protein_selection, [
-        'mode', 'entities', 'regions', 'residues',
-    ] as Set, 'frustrampnn_settings.protein_selection')
-    requireExactSettingsObject(value.source_structure, [
-        'selected_model_number', 'preferred_altloc',
-    ] as Set, 'frustrampnn_settings.source_structure')
-    requireExactSettingsObject(value.classification_policy, [
-        'mode', 'high_max', 'minimal_min',
-    ] as Set, 'frustrampnn_settings.classification_policy')
-    if (!(value.protein_selection.entities instanceof Collection) ||
-        !(value.protein_selection.regions instanceof Collection) ||
-        !(value.protein_selection.residues instanceof Collection)) {
-        throw new IllegalArgumentException('frustrampnn_settings protein selectors must be arrays')
-    }
-    value.protein_selection.entities.eachWithIndex { selector, index ->
-        requireExactSettingsObject(selector, [
-            'entity_instance_id', 'source_entity_id', 'label_asym_id', 'auth_asym_id',
-        ] as Set, "frustrampnn_settings.protein_selection.entities[${index}]")
-    }
-    value.protein_selection.regions.eachWithIndex { selector, index ->
-        requireExactSettingsObject(selector, [
-            'entity_instance_id', 'source_entity_id', 'label_asym_id', 'auth_asym_id',
-            'sequence_start', 'sequence_end',
-        ] as Set, "frustrampnn_settings.protein_selection.regions[${index}]")
-    }
-    value.protein_selection.residues.eachWithIndex { selector, index ->
-        requireExactSettingsObject(selector, [
-            'entity_instance_id', 'source_entity_id', 'label_asym_id', 'auth_asym_id',
-            'auth_seq_id', 'insertion_code', 'sequence_index',
-        ] as Set, "frustrampnn_settings.protein_selection.residues[${index}]")
-    }
-    return value
-}
-
-def canonicalJsonValue(value) {
-    if (value instanceof Map) {
-        def ordered = new TreeMap<String, Object>()
-        value.each { key, item ->
-            if (!(key instanceof CharSequence)) {
-                throw new IllegalArgumentException('FrustraMPNN settings keys must be strings')
-            }
-            ordered[key.toString()] = canonicalJsonValue(item)
-        }
-        return ordered
-    }
-    if (value instanceof Collection) return value.collect { item -> canonicalJsonValue(item) }
-    if (value == null || value instanceof CharSequence || value instanceof Boolean) return value
-    if (value instanceof Number) {
-        if ((value instanceof Double || value instanceof Float) &&
-            !Double.isFinite(value.doubleValue())) {
-            throw new IllegalArgumentException('FrustraMPNN settings numbers must be finite')
-        }
-        return value
-    }
-    throw new IllegalArgumentException(
-        "FrustraMPNN settings contain unsupported value type ${value.getClass().getName()}"
-    )
-}
-
-def canonicalJsonBytes(value) {
-    JsonOutput.toJson(canonicalJsonValue(value)).getBytes('UTF-8')
-}
-
-def sha256Hex(byte[] payload) {
-    def digest = java.security.MessageDigest.getInstance('SHA-256')
-    digest.update(payload)
-    digest.digest().encodeHex().toString()
-}
-
-def requestedFrustraMPNNSettingsHashPayload(value, String settingsValueOrigin) {
-    def payload = canonicalJsonValue(value) as Map
-    payload['settings_value_origin'] = settingsValueOrigin
-    def selection = payload['protein_selection']
-    if (selection instanceof Map && selection['regions'] instanceof Collection && selection['regions'].isEmpty()) {
-        def compatibleSelection = new TreeMap<String, Object>()
-        compatibleSelection.putAll(selection)
-        compatibleSelection.remove('regions')
-        payload['protein_selection'] = compatibleSelection
-    }
-    return payload
-}
-
-params.sequence_batch_json_path = params.sequence_batch_json_path ?: null
-params.complex_batch_dir = params.complex_batch_dir ?: null
-params.target_geometry_mode = params.target_geometry_mode ?: null
-params.boltz_target_geometry_mode = params.boltz_target_geometry_mode ?: null
-params.protenix_target_geometry_mode = params.protenix_target_geometry_mode ?: null
-params.target_template_threshold_angstrom = params.target_template_threshold_angstrom ?: 2.0
-params.strict_target_rmsd = params.strict_target_rmsd ?: null
-
 include { sequenceSubmissionMetadata; normalizeProteinDesignSequenceBatchEntries } from '../modules/sequence_submission.nf'
 include { RunRF3 ; FilterRF3 } from '../modules/rf3.nf'
 include { PrepFAMPNN ; FilterFAMPNN ; RunFAMPNN } from '../modules/fampnn.nf'
@@ -146,7 +21,7 @@ include { Compress as CompressBoltz } from '../modules/compress'
 include { MergeUncroppedTarget } from '../modules/merge_uncropped_target.nf'
 include { BoltzFromSequence } from '../modules/structure_prediction.nf'
 include { structure_prediction_wf } from '../modules/structure_prediction.nf'
-include { SchedulerFrustraMPNNParentFanout } from '../modules/frustrampnn_parent_fanout.nf'
+include { FrustratometerParentFanout } from '../modules/frustratometer_parent.nf'
 
 def proteinDesignSha256(rawPath) {
     def digest = java.security.MessageDigest.getInstance('SHA-256')
@@ -160,7 +35,7 @@ def proteinDesignSha256(rawPath) {
 
 def proteinDesignCandidateId(parentJobId, producerStage, producerCandidateKey) {
     def domain = [
-        'bms.frustrampnn.parent-candidate.v1',
+        'bms.frustratometer.parent-candidate.v1',
         parentJobId?.toString()?.trim(),
         'protein_design',
         producerStage?.toString()?.trim(),
@@ -202,7 +77,7 @@ def proteinDesignTerminalCandidate(rawPath, branch, method, producer = [:]) {
     def identityDigest = java.security.MessageDigest.getInstance('SHA-256')
         .digest(identityDomain.getBytes('UTF-8')).encodeHex().toString()
     def sourceFormat = rawPath.getName().toLowerCase().endsWith('.pdb') ? 'pdb' : 'mmcif'
-    def producerKey = "frustrampnn/sources/${method}/${identityDigest}/${artifactDigest}.normalized.pdb"
+    def producerKey = "frustratometer/sources/${method}/${identityDigest}/${artifactDigest}.normalized.pdb"
     def producerStage = "protein_design:${branch}"
     def parentJobId = params.job_id?.toString()
     return tuple([
@@ -311,116 +186,6 @@ process StageProteinDesignPublishStructure {
     cp -- '${terminal_structure}' '${outputName}'
     """
 }
-
-process PrepareProteinDesignFrustraMPNNCandidate {
-    tag "frustrampnn-protein-design:${candidate_meta.producer_branch}:${candidate_meta.producer_identity_sha256}"
-    stageInMode 'copy'
-    publishDir { "${params.out_dir}/${new File(candidate_meta.producer_candidate_key.toString()).parent}" },
-        mode: 'copy', pattern: 'canonical_source.pdb', saveAs: { new File(candidate_meta.producer_candidate_key.toString()).name }
-
-    input:
-    tuple val(candidate_meta), path(terminal_structure), val(settings_base64), \
-        val(settings_sha256), val(settings_value_origin)
-
-    output:
-    tuple path('workflow_component_request_v3.json'), path('canonical_source.pdb'), \
-        path('frustrampnn_structure_map_v1.json'), emit: prepared
-
-    script:
-    def requestMetadata = candidate_meta.subMap([
-        'parent_job_id', 'parent_workflow_id', 'producer_stage', 'producer_candidate_key',
-        'requiredness', 'producer_method', 'producer_sample',
-        'producer_rank', 'producer_output_key', 'producer_identity_sha256',
-        'producer_artifact_sha256', 'source_format', 'candidate_id'
-    ])
-    def metadataBase64 = JsonOutput.toJson(requestMetadata).getBytes('UTF-8').encodeBase64().toString()
-    """
-    set -euo pipefail
-    '${params.api_python}' '${params.code_root}/scripts/prepare_frustrampnn_candidate.py' \
-      --source '${terminal_structure}' --output-pdb canonical_source.pdb \
-      --request workflow_component_request_v3.json --metadata-base64 '${metadataBase64}' \
-      --request-version 3 --structure-map frustrampnn_structure_map_v1.json \
-      --settings-base64 '${settings_base64}' --settings-sha256 '${settings_sha256}' \
-      --settings-value-origin '${settings_value_origin}'
-    """
-}
-
-process ReportProteinDesignFrustraMPNNNotRequested {
-    label 'CPU'
-    publishDir "${params.out_dir}/frustrampnn", mode: 'copy', pattern: 'protein_design_frustrampnn_terminal_manifest.json'
-    input:
-    val trigger
-    output:
-    path 'protein_design_frustrampnn_terminal_manifest.json'
-    path 'frustrampnn_not_requested.reported'
-    script:
-    def payload = JsonOutput.toJson([
-        schema_name: 'protein_design_frustrampnn_terminal_manifest',
-        schema_version: 1,
-        parent_job_id: params.job_id.toString(),
-        parent_workflow_id: 'protein_design',
-        status: 'not_requested',
-        requiredness: 'not_requested',
-        candidate_count: 0,
-        candidates: [],
-        reported_outputs: [],
-    ])
-    """
-    set -euo pipefail
-    printf '%s\n' '${payload}' > protein_design_frustrampnn_terminal_manifest.json
-    '${params.api_python}' '${params.code_root}/scripts/stage_reporter.py' \
-      '${params.job_id}' frustrampnn not_requested
-    : > frustrampnn_not_requested.reported
-    """
-}
-
-process PublishProteinDesignFrustraMPNNCandidate {
-    label 'CPU'
-    stageInMode 'copy'
-    input:
-    tuple val(result_meta), path(candidate_bundle), path(result_manifest)
-    output:
-    path 'published_*.json', emit: marker
-    script:
-    def candidateId = result_meta.candidate_id.toString()
-    """
-    set -euo pipefail
-    '${params.api_python}' '${params.code_root}/scripts/publish_frustrampnn_bundle.py' \
-      --source-bundle '${candidate_bundle}' --allowed-root '${params.out_dir}' \
-      --destination '${params.out_dir}/frustrampnn/results/${candidateId}' \
-      --marker 'published_${candidateId}.json'
-    """
-}
-
-process ReportProteinDesignFrustraMPNNComplete {
-    label 'CPU'
-    input:
-    path published_markers
-    output:
-    path 'frustrampnn_complete.reported'
-    script:
-    """
-    set -euo pipefail
-    mapfile -t outputs < <('${params.api_python}' - <<'PY'
-import json, pathlib
-for marker in sorted(pathlib.Path('.').glob('published_*.json')):
-    payload = json.loads(marker.read_text(encoding='utf-8'))
-    if set(payload) != {'manifest', 'result', 'source'}:
-        raise SystemExit('invalid FrustraMPNN publication marker')
-    print(payload['result']); print(payload['manifest']); print(payload['source'])
-PY
-    )
-    test \"\${#outputs[@]}\" -gt 0
-    '${params.api_python}' '${params.code_root}/scripts/stage_reporter.py' --job-root-relative \
-      '${params.job_id}' frustrampnn complete \"\${outputs[@]}\"
-    : > frustrampnn_complete.reported
-    """
-}
-
-
-
-
-
 
 include { PublishRFFilterStage as PublishProteinDesignRF3Stage } from '../modules/rf_filter_stage'
 
@@ -944,7 +709,7 @@ workflow PROTEIN_DESIGN {
 
     // Bind canonical identity to each candidate's ordinary metadata while the
     // scheduler still owns the typed tuple. This projection is required even
-    // when FrustraMPNN itself is disabled so ordinary Design ingestion keeps
+    // when PyTorch Frustratometer itself is disabled so ordinary Design ingestion keeps
     // the same deterministic identity contract.
     BindProteinDesignTerminalMetadata(terminal_designs)
     StageProteinDesignPublishStructure(terminal_designs)
@@ -1023,52 +788,21 @@ workflow PROTEIN_DESIGN {
     )
     final_structures = final_pdbs
 
-    def frustrampnnRequiredness = params.frustrampnn_requiredness ?: 'required'
-    if (frustrampnnRequiredness != 'required') {
-        error('frustrampnn_requiredness must be required')
-    }
-    if (params.run_frustrampnn == true) {
-        if (!(params.frustrampnn_settings instanceof CharSequence)) {
-            error('Enabled FrustraMPNN requires complete typed --frustrampnn_settings')
-        }
-        if (!(params.frustrampnn_settings_value_origin instanceof CharSequence) ||
-            !(params.frustrampnn_settings_value_origin.toString() in ['bms_default', 'operator_request'])) {
-            error('Enabled FrustraMPNN requires canonical --frustrampnn_settings_value_origin')
-        }
-        def settingsValueOrigin = params.frustrampnn_settings_value_origin.toString()
-        def settingsBytes = params.frustrampnn_settings.toString().getBytes('UTF-8')
-        if (settingsBytes.length > FRUSTRAMPNN_SETTINGS_MAX_BYTES) {
-            error("frustrampnn_settings exceeds ${FRUSTRAMPNN_SETTINGS_MAX_BYTES} byte limit")
-        }
-        def rawSettings
-        try {
-            rawSettings = new JsonSlurper().parseText(params.frustrampnn_settings.toString())
-            requireCompleteFrustraMPNNSettings(rawSettings)
-        } catch (Exception exc) {
-            error("Enabled FrustraMPNN requires complete typed --frustrampnn_settings: ${exc.message}")
-        }
-        def canonicalSettingsBytes = canonicalJsonBytes(rawSettings)
-        if (!Arrays.equals(settingsBytes, canonicalSettingsBytes)) {
-            error('frustrampnn_settings must be exact compact canonical JSON')
-        }
-        def settingsBase64 = settingsBytes.encodeBase64().toString()
-        def settingsSha256 = sha256Hex(canonicalJsonBytes(
-            requestedFrustraMPNNSettingsHashPayload(rawSettings, settingsValueOrigin)
-        ))
-        SchedulerFrustraMPNNParentFanout(
+    if (params.get('run_frustratometer', false) == true) {
+        if (!params.job_id) error('PyTorch Frustratometer parent execution requires --job_id')
+        def settingsText = (params.get('frustratometer_settings', null) ?: '{}').toString()
+        def settingsBase64 = settingsText.getBytes('UTF-8').encodeBase64().toString()
+        FrustratometerParentFanout(
             terminal_designs,
             Channel.value(params.job_id.toString()),
             Channel.value('protein_design'),
-            Channel.value(params.frustrampnn_settings.toString()),
-            Channel.value(settingsValueOrigin),
+            Channel.value(settingsBase64),
         )
-        frustrampnn_results = SchedulerFrustraMPNNParentFanout.out.receipt
+        frustratometer_results = FrustratometerParentFanout.out.receipt
     }
     else {
-        ReportProteinDesignFrustraMPNNNotRequested(Channel.value('not_requested'))
-        frustrampnn_results = Channel.empty()
+        frustratometer_results = Channel.empty()
     }
-
     workflow.onComplete {
         def logFile = file('.nextflow.log')
         def outputDir = file(outputDirectory)
@@ -1080,7 +814,7 @@ workflow PROTEIN_DESIGN {
     emit:
     final_structures
     terminal_designs
-    frustrampnn_results
+    frustratometer_results
 }
 
 def collectInputFiles(params) {

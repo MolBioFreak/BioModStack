@@ -162,19 +162,14 @@ async def resolve_native_sources(session, root, sources):
 
 
 def frustra_native_selections(selections):
-    from services.frustrampnn.jobs import SourceSelection, _format_for_name, _read_owned_structure
+    """Verify selected native structure bytes before PyTorch Frustratometer launch."""
+    from services.frustratometer.jobs import read_owned_structure_bytes
     import hashlib
-    result = []
+    verified = []
     for path, identity in selections:
-        payload = _read_owned_structure(path, label='Selected native structure')
+        payload = read_owned_structure_bytes(path, label="Selected native structure")
         digest = hashlib.sha256(payload).hexdigest()
-        if digest != identity['artifact_sha256']:
-            raise ValueError('Selected native bytes changed')
-        source_format, media_type, _ = _format_for_name(str(path))
-        result.append(SourceSelection(design_id=None, source_job_id=identity['owner_job_id'],
-            source_path=str(path), source_bytes=payload, source_sha256=digest,
-            media_type=media_type, source_format=source_format, producer_stage=identity.get('producer_model_id', 'bindcraft2') + '_native',
-            producer_coordinates={'candidate_id': identity['artifact_id'],
-                                  'selected_document': identity,
-                                  'lineage_root_job_id': identity['lineage_root_job_id']}))
-    return result
+        if digest != identity["artifact_sha256"]:
+            raise ValueError("Selected native bytes changed")
+        verified.append((path, identity))
+    return verified

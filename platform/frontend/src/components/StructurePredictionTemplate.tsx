@@ -32,7 +32,7 @@ import {
     DEFAULT_STRUCTURE_MSA_TARGET_SHARDS,
     buildBoltzCpSubmitParams,
     buildBoltzApiStructureRequest,
-    buildStructureFrustraMpnnSubmitParams,
+    buildStructureFrustratometerSubmitParams,
     buildStructureMsaSubmitParams,
     buildTargetPreviewSelection,
     buildTargetPreviewSelections,
@@ -60,9 +60,8 @@ import { useLiveGpuCatalog } from './useLiveGpuCatalog';
 import { ModelDocumentationLinks, type ModelDocumentationTopic } from './ModelDocumentationLinks';
 import { resolveInitialGpuPinningState } from './gpuToggleState.js';
 import { ModelIntegrationControl, useModelIntegrationConfig } from './ModelIntegrationControl';
-import { FrustraMpnnSettingsPanel } from './frustrampnn/FrustraMpnnSettingsPanel.js';
-import { hydrateFrustraMpnnSettings } from './frustrampnn/frustraMpnnSettingsState.js';
-import { fetchFrustraMpnnIntegration } from '../lib/frustraMpnnApi.js';
+import { FrustratometerSettingsPanel } from './frustratometer/FrustratometerSettingsPanel';
+import { hydrateFrustratometerSettings } from '../lib/frustratometerApi';
 import {
     applyModelIntegrationChoice,
     applyModelIntegrationDefault,
@@ -175,7 +174,7 @@ export function StructurePredictionTemplate({ onBack, initialValues: savedInitia
     const boltzModelQuery = useQuery({ queryKey: ['model', 'boltz2'], queryFn: () => fetchModelById('boltz2') });
     const conditioningMethods: string[] = boltzModelQuery.data?.data?.params?.find(
         (field: { name: string }) => field.name === 'boltz_method')?.enum ?? [];
-    const frustrampnnIntegrationQuery = useModelIntegrationConfig('frustrampnn', fetchFrustraMpnnIntegration);
+    const frustratometerIntegrationQuery = useModelIntegrationConfig('pytorch_frustratometer');
     const normalizeProtenixModel = (_model?: string) => 'protenix-v2';
     const initialPrimaryProteinComponent = resolveInitialPrimaryProteinComponent(initialValues);
     const initialPrimarySequence = initialPrimaryProteinComponent?.sequence || initialValues?.sequence || '';
@@ -206,30 +205,30 @@ export function StructurePredictionTemplate({ onBack, initialValues: savedInitia
     const initialGpuPinningState = resolveInitialGpuPinningState(initialPlacementMatches ? initialValues : undefined);
     const [jobName, setJobName] = useState(initialValues?.name || initialValues?.job_name || 'structure_prediction');
     const isDeNovoContinuation = Boolean(initialValues?._continuation_chains);
-    const initialFrustrampnnSelection = createModelIntegrationSelection(
-        isDeNovoContinuation ? false : initialValues?.run_frustrampnn,
+    const initialFrustratometerSelection = createModelIntegrationSelection(
+        isDeNovoContinuation ? false : initialValues?.run_frustratometer,
         !isDeNovoContinuation,
     );
-    const frustrampnnSelectionRef = useRef(initialFrustrampnnSelection);
-    const [selectedFrustrampnn, setRunFrustrampnn] = useState(initialFrustrampnnSelection.value);
-    const runFrustrampnn = !isDeNovoContinuation && selectedFrustrampnn;
-    const [frustrampnnSettings, setFrustrampnnSettings] = useState(() => (
-        hydrateFrustraMpnnSettings(initialValues?.frustrampnn_settings)
+    const frustratometerSelectionRef = useRef(initialFrustratometerSelection);
+    const [selectedFrustratometer, setRunFrustratometer] = useState(initialFrustratometerSelection.value);
+    const runFrustratometer = !isDeNovoContinuation && selectedFrustratometer;
+    const [frustratometerSettings, setFrustratometerSettings] = useState(() => (
+        hydrateFrustratometerSettings(initialValues?.frustratometer_settings)
     ));
-    const configuredFrustrampnnDefault = frustrampnnIntegrationQuery.data?.workflows?.structure_prediction?.default_enabled;
+    const configuredFrustratometerDefault = frustratometerIntegrationQuery.data?.workflows?.structure_prediction?.default_enabled;
     useEffect(() => {
         if (isDeNovoContinuation) return;
-        const previous = frustrampnnSelectionRef.current;
-        const next = applyModelIntegrationDefault(previous, configuredFrustrampnnDefault);
-        frustrampnnSelectionRef.current = next;
+        const previous = frustratometerSelectionRef.current;
+        const next = applyModelIntegrationDefault(previous, configuredFrustratometerDefault);
+        frustratometerSelectionRef.current = next;
         if (next !== previous) {
-            setRunFrustrampnn(next.value);
+            setRunFrustratometer(next.value);
         }
-    }, [configuredFrustrampnnDefault, isDeNovoContinuation]);
-    const updateRunFrustrampnn = (checked: boolean) => {
-        const next = applyModelIntegrationChoice(frustrampnnSelectionRef.current, checked);
-        frustrampnnSelectionRef.current = next;
-        setRunFrustrampnn(next.value);
+    }, [configuredFrustratometerDefault, isDeNovoContinuation]);
+    const updateRunFrustratometer = (checked: boolean) => {
+        const next = applyModelIntegrationChoice(frustratometerSelectionRef.current, checked);
+        frustratometerSelectionRef.current = next;
+        setRunFrustratometer(next.value);
     };
     const [pinnedGpus, setPinnedGpus] = useState(initialGpuPinningState.pinnedGpus);
     const [lockGpus, setLockGpus] = useState(initialGpuPinningState.lockGpus);
@@ -764,7 +763,7 @@ export function StructurePredictionTemplate({ onBack, initialValues: savedInitia
             pinned_gpus: pinnedGpus,
             lock_gpus: lockGpus && pinnedGpus.length > 0,
             allow_retries: allowRetries,
-            ...buildStructureFrustraMpnnSubmitParams(runFrustrampnn, frustrampnnSettings),
+            ...buildStructureFrustratometerSubmitParams(runFrustratometer, frustratometerSettings),
         };
 
         if (isBoltzCpLaunch) params.structure_launch_variant = 'boltz_cp_experimental';
@@ -887,7 +886,7 @@ export function StructurePredictionTemplate({ onBack, initialValues: savedInitia
         return Object.fromEntries(
             Object.entries(params).filter(([, value]) => value !== undefined)
         );
-    }, [primaryInput, primaryRecord.error, batchError, esmComponents, esmBonds, esmDistograms, sequenceAnnotationOrigins, boltzSeed, boltzConstraints, boltzProperties, protenixUseTemplate, protenixBonds, protenixConstraint, continuationSource, continuationChain, initialValues, executionTargetId, jobName, sequence, sequenceName, resolvedPredictorSelection.canonicalSelection, resolvedPredictorSelection.requestedSelection, resolvedPredictorSelection.valid, launchConfig.showParallelJobs, numParallelJobs, pinnedGpus, lockGpus, allowRetries, runFrustrampnn, frustrampnnSettings, isBoltzCpLaunch, esmfold2Settings, usesEsmFold2, usesBoltz, usesFoldCp, usesProtenix, msaNeeded, targetSource, targetSourcePath, targetSourceChainId, selectedTargetModel, targetSourceSequence, complexMode, batchEntriesPreview, bcpCpTopology, bcpRequestedSizeCp, bcpOutputFormat, bcpWriteFullPae, bcpSeed, boltzCpGpuSettings.gpuIds, boltzCpGpuSettings.sizeCp, boltzUseMsa, boltzRecyclingSteps, boltzSamplingSteps, boltzNumSamples, boltzUsePotentials, boltzMaxParallelSamples, boltzTargetGeometryMode, boltzMethod, protenixModelWeights, protenixSeeds, protenixNSample, protenixNStep, protenixNCycle, protenixUseMsa, protenixTargetGeometryMode, msaProvider, msaBackend, neurosnapMsa, colabfoldMsa, msaPreset, msaTargetShardMode, msaTargetShards, msaTargetShardMinSizeGb, msaTaxonomy, msaEvalue, msaMinSeqId, msaMinCoverage, msaMinDepthWarning, msaMinDepthFail, msaCacheOnly, msaAllowEmptyFallback, msaUseExpand, msaUseEnv, msaNumIterations, colabfoldApiHost, colabfoldApiMinInterval, colabfoldApiPollInterval, buildComplexComponents, sequenceBatchInput, sequenceBatchPrefix, resolvedSequenceBatchComponentId]);
+    }, [primaryInput, primaryRecord.error, batchError, esmComponents, esmBonds, esmDistograms, sequenceAnnotationOrigins, boltzSeed, boltzConstraints, boltzProperties, protenixUseTemplate, protenixBonds, protenixConstraint, continuationSource, continuationChain, initialValues, executionTargetId, jobName, sequence, sequenceName, resolvedPredictorSelection.canonicalSelection, resolvedPredictorSelection.requestedSelection, resolvedPredictorSelection.valid, launchConfig.showParallelJobs, numParallelJobs, pinnedGpus, lockGpus, allowRetries, runFrustratometer, frustratometerSettings, isBoltzCpLaunch, esmfold2Settings, usesEsmFold2, usesBoltz, usesFoldCp, usesProtenix, msaNeeded, targetSource, targetSourcePath, targetSourceChainId, selectedTargetModel, targetSourceSequence, complexMode, batchEntriesPreview, bcpCpTopology, bcpRequestedSizeCp, bcpOutputFormat, bcpWriteFullPae, bcpSeed, boltzCpGpuSettings.gpuIds, boltzCpGpuSettings.sizeCp, boltzUseMsa, boltzRecyclingSteps, boltzSamplingSteps, boltzNumSamples, boltzUsePotentials, boltzMaxParallelSamples, boltzTargetGeometryMode, boltzMethod, protenixModelWeights, protenixSeeds, protenixNSample, protenixNStep, protenixNCycle, protenixUseMsa, protenixTargetGeometryMode, msaProvider, msaBackend, neurosnapMsa, colabfoldMsa, msaPreset, msaTargetShardMode, msaTargetShards, msaTargetShardMinSizeGb, msaTaxonomy, msaEvalue, msaMinSeqId, msaMinCoverage, msaMinDepthWarning, msaMinDepthFail, msaCacheOnly, msaAllowEmptyFallback, msaUseExpand, msaUseEnv, msaNumIterations, colabfoldApiHost, colabfoldApiMinInterval, colabfoldApiPollInterval, buildComplexComponents, sequenceBatchInput, sequenceBatchPrefix, resolvedSequenceBatchComponentId]);
     const targetPreview = targetSource
         ? resolveTargetPreviewSource({
             previewUrl: targetPreviewUrl,
@@ -987,7 +986,7 @@ export function StructurePredictionTemplate({ onBack, initialValues: savedInitia
             sequence_name: sequenceName,
             pred_method: resolvedPredictorSelection.requestedSelection,
             num_parallel_jobs: launchConfig.showParallelJobs && !isBoltzCpLaunch ? numParallelJobs : 1,
-            ...buildStructureFrustraMpnnSubmitParams(runFrustrampnn, frustrampnnSettings),
+            ...buildStructureFrustratometerSubmitParams(runFrustratometer, frustratometerSettings),
         };
 
         if (isBoltzCpLaunch) {
@@ -1509,7 +1508,7 @@ export function StructurePredictionTemplate({ onBack, initialValues: savedInitia
                             <span>Post-Refold Analysis · PyTorch Frustratometer</span>
                             <span className="rounded-full border border-purple-500/40 bg-purple-500/15 px-2 py-0.5 text-[10px] font-semibold text-purple-200">Slot ready</span>
                         </div>
-                        <div className="mt-0.5 text-[11px] text-slate-400">Local energetic frustration &amp; interface stability on refolded complexes (FrustraMPNN skipped; ready for PyTorch Frustratometer swap).</div>
+                        <div className="mt-0.5 text-[11px] text-slate-400">Local energetic frustration &amp; interface stability on refolded complexes (PyTorch Frustratometer skipped; ready for PyTorch Frustratometer swap).</div>
                     </div>
                 </div>
                 <p className="text-xs text-slate-400">These are the published residue sequences. Generated backbones may contain placeholder sequences; prediction does not validate a designed sequence. Edit the sequence below if needed. The generated pose is not used as conditioning.</p>
@@ -2825,16 +2824,16 @@ export function StructurePredictionTemplate({ onBack, initialValues: savedInitia
                     {/* Left side: managed post-prediction analysis and retry policy */}
                     {!isBoltzApi && <div className="flex flex-wrap items-start gap-5">
                         {!continuationChains && <ModelIntegrationControl
-                            modelId="frustrampnn"
+                            modelId="pytorch_frustratometer"
                             workflowId="structure_prediction"
-                            checked={runFrustrampnn}
-                            onChange={updateRunFrustrampnn}
+                            checked={runFrustratometer}
+                            onChange={updateRunFrustratometer}
                             fallbackLabel="Frustration analysis"
-                            integration={frustrampnnIntegrationQuery.data}
+                            integration={frustratometerIntegrationQuery.data}
                             settingsControl={(
-                                <FrustraMpnnSettingsPanel
-                                    value={frustrampnnSettings}
-                                    onChange={setFrustrampnnSettings}
+                                <FrustratometerSettingsPanel
+                                    value={frustratometerSettings}
+                                    onChange={setFrustratometerSettings}
                                 />
                             )}
                         />}

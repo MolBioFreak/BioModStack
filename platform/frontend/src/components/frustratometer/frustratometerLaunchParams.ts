@@ -64,9 +64,6 @@ export function mergeFrustratometerLaunchParams<T extends Record<string, unknown
     settings?: Partial<FrustratometerSettings> | null,
 ): T & { run_frustratometer: boolean; frustratometer_settings?: FrustratometerSettings } {
     const next = { ...base } as Record<string, unknown>;
-    delete next.run_frustrampnn;
-    delete next.frustrampnn_settings;
-    delete next.frustrampnn_requiredness;
     delete next.frustratometer_settings;
     return {
         ...(next as T),

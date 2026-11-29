@@ -106,11 +106,11 @@ async def selected_document(design, session, *, artifact_id=None, target_state=N
 
 async def native_document_snapshot(session, job_id, artifact_id, *, target_state=None):
     from services.binder_native_selection import resolve_native_source
-    from services.frustrampnn.jobs import _read_owned_structure
+    from services.frustratometer.jobs import read_owned_structure_bytes
     path, identity = await resolve_native_source(session, job_id, artifact_id)
     if target_state is not None and identity['target_state'] != target_state:
         raise ValueError('selected_native_target_state_changed')
-    raw = _read_owned_structure(path, label='Selected native comparison structure')
+    raw = read_owned_structure_bytes(path, label='Selected native comparison structure')
     if hashlib.sha256(raw).hexdigest() != identity['artifact_sha256']:
         raise ValueError('changed_native_document')
     return path, identity, raw

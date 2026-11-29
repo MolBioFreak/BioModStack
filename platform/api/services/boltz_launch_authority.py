@@ -6,7 +6,7 @@ from pathlib import Path
 import re
 
 from services.core_protein_scientific_contract import revision_for_job
-from services.frustrampnn.contracts import canonical_json_bytes
+from services.canonical_json import canonical_json_bytes
 
 KEY = 'boltz_launch_authority'
 TRANSPORT = ('boltz_launch_authority_path', 'boltz_launch_authority_sha256')

@@ -7,7 +7,7 @@ from sqlalchemy import select
 from database import Design, Job
 from services.boltz_scientific_persistence import _verified_publication, _revalidate
 from services.core_protein_scientific_contract import revision_for_job
-from services.frustrampnn.contracts import canonical_json_bytes
+from services.canonical_json import canonical_json_bytes
 
 
 # Producer summaries, not a universal ranking or profile-derived means.

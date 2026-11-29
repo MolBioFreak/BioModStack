@@ -1,3 +1,4 @@
+import type { FrustratometerSettings } from './frustratometerApi';
 import type { VariantSequence } from '../utils/mutationUtils';
 
 import type { Esmfold2Settings } from '../components/esmfold2Settings';
@@ -25,7 +26,8 @@ interface MutagenesisCommonSettings {
     num_parallel_jobs: number;
     msa_reference_sequence?: string;
     ligands?: MutagenesisComponent[];
-    run_frustrampnn?: boolean;
+    run_frustratometer?: boolean;
+    frustratometer_settings?: FrustratometerSettings;
 }
 export type MutagenesisPredictorConfig = MutagenesisCommonSettings & (
     | ({ predictor: 'boltz' } & MutagenesisBoltzSettings)
@@ -67,7 +69,8 @@ export function buildMutagenesisWorkflowRequest(jobNamePrefix: string, variants:
         }),
         num_parallel_jobs: predictorConfig.num_parallel_jobs,
         pred_method: predictorConfig.predictor,
-        run_frustrampnn: predictorConfig.run_frustrampnn,
+        ...(predictorConfig.run_frustratometer !== undefined ? { run_frustratometer: predictorConfig.run_frustratometer } : {}),
+        ...(predictorConfig.run_frustratometer && predictorConfig.frustratometer_settings ? { frustratometer_settings: predictorConfig.frustratometer_settings } : {}),
         // Complex components: ligands array now includes DNA/RNA with sequence field
         ...(predictorConfig.ligands?.length ? {
             ligands: predictorConfig.ligands

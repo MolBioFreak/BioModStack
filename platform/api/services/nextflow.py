@@ -23,7 +23,7 @@ from typing import Callable, Deque, Dict, Any, Iterable, Iterator, Optional, Lis
 import logging
 
 from services import ont_submission_trust, stage_reporting
-from services.frustrampnn.contracts import canonical_json_bytes
+from services.canonical_json import canonical_json_bytes
 
 if TYPE_CHECKING:
     from component_runtime import NativeInvocation, NativeInvocationPreview
@@ -1939,7 +1939,7 @@ async def _validate_ont_fastq_qc_terminal_completion(
 async def _persist_boltz_launch_authority(session, job, command, *, compiled_transport=None):
     """Commit trusted inputs before any remote handoff or scientific spawn."""
     from services.boltz_launch_authority import KEY, build_authority, transport, validate_launch_settings, command_params
-    from services.frustrampnn.contracts import canonical_json_bytes
+    from services.canonical_json import canonical_json_bytes
     authority = build_authority(job, command)
     if authority is None:
         return list(command)
@@ -6147,6 +6147,13 @@ def _append_nextflow_cli_parameters(
             elif isinstance(value, dict):
                 if key == 'fampnn_analysis_declaration':
                     bind_fampnn_declaration(cmd, value)
+                elif key == "frustratometer_settings":
+                    try:
+                        serialized = canonical_json_bytes(value).decode("utf-8")
+                    except ValueError as exc:
+                        raise ValueError(f"frustratometer_settings contains invalid canonical JSON: {exc}") from exc
+                    cmd.extend(["--frustratometer_settings", serialized])
+                    native_parameters["frustratometer_settings"] = deepcopy(value)
                 elif key == "frustrampnn_settings":
                     transport_value = dict(value)
                     protein_selection = transport_value.get("protein_selection")
@@ -7066,6 +7073,12 @@ def compile_nextflow_invocation(
         bind_fampnn_declaration=bind_fampnn_declaration,
     )
 
+    if params.get("run_frustratometer") is True:
+        if "pytorch_frustratometer_container_path" not in params:
+            env_sif = os.environ.get("BMS_RUNTIME_IMAGE_PYTORCH_FRUSTRATOMETER_SIF", "").strip()
+            if env_sif:
+                cmd.extend(["--pytorch_frustratometer_container_path", env_sif])
+                native_parameters["pytorch_frustratometer_container_path"] = env_sif
     if params.get("run_frustrampnn") is True and not _preview_only:
         component_gpu = params.get("gpu_id")
         if isinstance(component_gpu, bool) or not str(component_gpu).isdigit():

@@ -76,6 +76,7 @@ TRANSPORT_FIELDS = frozenset({
     'source_pdb_path',
     "source_kind",
     "source_metadata",
+    "frustratometer_settings",
     "frustration_settings",
 })
 _SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
@@ -109,13 +110,15 @@ def normalize_frustratometer_params(mode: str, params: dict[str, Any]) -> dict[s
     if unknown:
         raise ValueError(f"Unknown PyTorch Frustratometer settings: {sorted(unknown)}")
     science_input = {k: v for k, v in raw.items() if k in SCIENCE_FIELDS}
-    if "frustration_settings" in raw and raw["frustration_settings"] is not None:
-        science_input["frustration_settings"] = raw["frustration_settings"]
+    if "frustratometer_settings" in raw and raw["frustratometer_settings"] is not None:
+        science_input["frustratometer_settings"] = raw["frustratometer_settings"]
+    elif "frustration_settings" in raw and raw["frustration_settings"] is not None:
+        science_input["frustratometer_settings"] = raw["frustration_settings"]
     science = normalize_params(science_input)
     transport = {
         k: copy.deepcopy(v)
         for k, v in raw.items()
-        if k in TRANSPORT_FIELDS and k != "frustration_settings"
+        if k in TRANSPORT_FIELDS and k not in {"frustratometer_settings", "frustration_settings"}
     }
     return {**science, **transport}
 
@@ -125,8 +128,10 @@ def science_params(mode: str, params: dict[str, Any]) -> dict[str, Any]:
         raise ValueError("PyTorch Frustratometer supports mode 'analyze'")
     raw = dict(params or {})
     science_input = {k: v for k, v in raw.items() if k in SCIENCE_FIELDS}
-    if "frustration_settings" in raw and raw["frustration_settings"] is not None:
-        science_input["frustration_settings"] = raw["frustration_settings"]
+    if "frustratometer_settings" in raw and raw["frustratometer_settings"] is not None:
+        science_input["frustratometer_settings"] = raw["frustratometer_settings"]
+    elif "frustration_settings" in raw and raw["frustration_settings"] is not None:
+        science_input["frustratometer_settings"] = raw["frustration_settings"]
     return normalize_params(science_input)
 
 
@@ -896,3 +901,181 @@ async def resolve_job_artifact_file(session: AsyncSession, job_id: str, relative
         return job, resolve_native_artifact_path(root, relative_path)
     except FrustratometerReadError as exc:
         raise HTTPException(404, str(exc)) from exc
+
+def read_owned_structure_bytes(path: str | Path, *, label: str = "Structure file") -> bytes:
+    resolved = Path(path).resolve()
+    if resolved.suffix.lower() not in ALLOWED_STRUCTURE_EXTENSIONS:
+        raise ValueError(f"{label} must be .pdb, .cif, .mmcif, or .ent")
+    if resolved.is_symlink() or not resolved.is_file():
+        raise ValueError(f"{label} not found: {resolved}")
+    data = resolved.read_bytes()
+    if not data or len(data) > MAX_UPLOAD_BYTES:
+        raise ValueError(f"{label} size is invalid ({len(data)} bytes)")
+    return data
+
+
+async def submit_selected_binder_frustratometer(
+    session: AsyncSession,
+    experiment_session: AsyncSession | None,
+    background_tasks: BackgroundTasks,
+    *,
+    source_job: Job,
+    root_job: Job,
+    designs: Sequence[Design],
+    candidate_documents: dict[str, Any] | None = None,
+    native_sources: Sequence[tuple[Path, dict[str, Any]]] = (),
+    settings: dict[str, Any] | None = None,
+    execution_target_id: str | None = None,
+    launch_context_id: str | None = None,
+    idempotency_key: str | None = None,
+):
+    """Launch one independent PyTorch Frustratometer Job per selected binder Design or native source."""
+    from services.job_requests import normalize_job_request
+    from services.job_submission import _require_prepared_remote_review, submit_job, submit_selected_child_jobs
+    from services.caliby_native_publication import regular_bytes
+
+    roots = [Path(p).resolve() for p in _default_allowed_roots()]
+    norm_settings = normalize_settings(settings)
+    target_id = str(execution_target_id or "").strip() or None
+    docs_by_id = candidate_documents or {}
+    requests: list[JobCreate] = []
+    ordinal = 0
+
+    for design in designs:
+        doc_path = None
+        doc_entry = docs_by_id.get(str(design.id))
+        if isinstance(doc_entry, tuple) and doc_entry:
+            doc_path = doc_entry[0]
+        elif isinstance(doc_entry, (str, Path)):
+            doc_path = doc_entry
+        raw_path = doc_path or design.pdb_path
+        if not raw_path:
+            raise ValueError(f"Design {design.id} has no structure file")
+        resolved_path = _contained(resolve_runtime_data_path(str(raw_path)), roots)
+        payload = regular_bytes(resolved_path)
+        staged_copy, orig_sha, copied_sha = await asyncio.to_thread(
+            _stage_loop_candidate_copy, str(source_job.id), resolved_path.name, payload,
+        )
+        params: dict[str, Any] = {
+            "target_pdb": str(staged_copy),
+            **norm_settings,
+            "source_kind": "binder_selected",
+            "source_job_id": str(source_job.id),
+            "source_design_id": str(design.id),
+            "source_stage_job_id": str(design.job_id),
+            "selection_source_job_id": str(source_job.id),
+            "selection_source_type": "binder_selected_design",
+            "lineage_root_job_id": str(root_job.id),
+            "iteration_source_root_job_id": str(root_job.id),
+            "iteration_source_job_id": str(source_job.id),
+            "iteration_source_design_ids": [str(design.id)],
+            "source_selection_count": 1,
+            "source_pdb_path": str(resolved_path),
+            "source_metadata": {
+                "design_name": design.name,
+                "candidate_filename": resolved_path.name,
+                "original_source_sha256": orig_sha,
+                "copied_source_sha256": copied_sha,
+                "selection_ordinal": ordinal,
+                "parent_design_id": str(design.id),
+            },
+        }
+        label = design.name or resolved_path.stem
+        req = normalize_job_request(JobCreate(
+            name=f"Frustratometer ({source_job.name}): {label}"[:255],
+            model_id=MODEL_ID,
+            mode=MODE,
+            params=params,
+            execution_target_id=target_id,
+            launch_context_id=launch_context_id,
+        ))
+        if target_id is not None:
+            prepared = get_inputs_dir() / "frustratometer-analysis" / str(uuid.uuid4())
+            req.params.update(await asyncio.to_thread(
+                prepare_for_job, MODE, req.params, prepared,
+                allowed_roots=[*roots, get_inputs_dir().resolve()],
+            ))
+        requests.append(req)
+        ordinal += 1
+
+    for native_path, identity in native_sources:
+        payload = read_owned_structure_bytes(native_path, label="Selected native structure")
+        digest = hashlib.sha256(payload).hexdigest()
+        if identity.get("artifact_sha256") and digest != identity["artifact_sha256"]:
+            raise ValueError("Selected native bytes changed")
+        staged_copy, orig_sha, copied_sha = await asyncio.to_thread(
+            _stage_loop_candidate_copy, str(source_job.id), Path(native_path).name, payload,
+        )
+        artifact_id = str(identity.get("artifact_id") or Path(native_path).stem)
+        params = {
+            "target_pdb": str(staged_copy),
+            **norm_settings,
+            "source_kind": "binder_selected_native",
+            "source_job_id": str(identity.get("owner_job_id") or source_job.id),
+            "selection_source_job_id": str(source_job.id),
+            "selection_source_type": "binder_selected_native",
+            "lineage_root_job_id": str(root_job.id),
+            "iteration_source_root_job_id": str(root_job.id),
+            "iteration_source_job_id": str(source_job.id),
+            "source_selection_count": 1,
+            "source_pdb_path": str(native_path),
+            "source_metadata": {
+                "candidate_id": artifact_id,
+                "selected_document": identity,
+                "candidate_filename": Path(native_path).name,
+                "original_source_sha256": orig_sha,
+                "copied_source_sha256": copied_sha,
+                "selection_ordinal": ordinal,
+            },
+        }
+        req = normalize_job_request(JobCreate(
+            name=f"Frustratometer ({source_job.name}): {artifact_id}"[:255],
+            model_id=MODEL_ID,
+            mode=MODE,
+            params=params,
+            execution_target_id=target_id,
+            launch_context_id=launch_context_id,
+        ))
+        if target_id is not None:
+            prepared = get_inputs_dir() / "frustratometer-analysis" / str(uuid.uuid4())
+            req.params.update(await asyncio.to_thread(
+                prepare_for_job, MODE, req.params, prepared,
+                allowed_roots=[*roots, get_inputs_dir().resolve()],
+            ))
+        requests.append(req)
+        ordinal += 1
+
+    if not requests:
+        raise HTTPException(422, "Select at least one Design or native source")
+
+    response_context = {
+        "source_job_id": str(source_job.id),
+        "root_job_id": str(root_job.id),
+        "operation": MODEL_ID,
+        "selected_design_count": len(designs),
+        "selected_native_count": len(native_sources),
+    }
+    if experiment_session is not None and (target_id is not None or launch_context_id is not None):
+        return await submit_selected_child_jobs(
+            requests,
+            background_tasks,
+            session,
+            experiment_session,
+            destination_launch_context_id=launch_context_id,
+            idempotency_key=idempotency_key or str(uuid.uuid4()),
+            response_context=response_context,
+        )
+    if target_id is not None:
+        if len(requests) == 1:
+            _require_prepared_remote_review(requests[0], response_context)
+        raise HTTPException(
+            409,
+            {
+                "code": "remote_prepared_job_review_required",
+                "job_requests": [item.model_dump(mode="json") for item in requests],
+                "response_context": response_context,
+            },
+        )
+    responses = [await submit_job(item, background_tasks, session, _commit=False) for item in requests]
+    await session.commit()
+    return responses

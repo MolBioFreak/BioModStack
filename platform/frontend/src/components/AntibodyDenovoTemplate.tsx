@@ -63,11 +63,9 @@ import {
     applyModelIntegrationDefault,
     createModelIntegrationSelection,
 } from './modelIntegrationControlState';
-import { FrustraMpnnSettingsPanel } from './frustrampnn/FrustraMpnnSettingsPanel.js';
-import {
-    buildFrustraMpnnLaunchParams,
-    hydrateFrustraMpnnSettings,
-} from './frustrampnn/frustraMpnnSettingsState.js';
+import { FrustratometerSettingsPanel } from './frustratometer/FrustratometerSettingsPanel';
+import { buildFrustratometerLaunchParams } from './frustratometer/frustratometerLaunchParams';
+import { hydrateFrustratometerSettings } from '../lib/frustratometerApi';
 
 export interface AntibodyDenovoTemplateProps {
     onBack: () => void;
@@ -464,24 +462,24 @@ export const AntibodyDenovoTemplate: React.FC<AntibodyDenovoTemplateProps> = ({ 
     try { hydrateFampnnOverrides(fampnnOverrides, false); } catch (error) { fampnnError = String(error); }
     const [fampnnConstraintMode, setFampnnConstraintMode] = useState<'generic' | 'antibody'>('antibody');
     const [useAntiberty, setUseAntiberty] = useState(false);  // Disabled by default, planned for removal
-    const frustrampnnIntegrationQuery = useModelIntegrationConfig('frustrampnn');
-    const initialFrustrampnnSelection = createModelIntegrationSelection(initialValues?.run_frustrampnn, false);
-    const frustrampnnSelectionRef = useRef(initialFrustrampnnSelection);
-    const [runFrustrampnn, setRunFrustrampnn] = useState(initialFrustrampnnSelection.value);
-    const [frustrampnnSettings, setFrustrampnnSettings] = useState(() => (
-        hydrateFrustraMpnnSettings(initialValues?.frustrampnn_settings)
+    const frustratometerIntegrationQuery = useModelIntegrationConfig('pytorch_frustratometer');
+    const initialFrustratometerSelection = createModelIntegrationSelection(initialValues?.run_frustratometer, false);
+    const frustratometerSelectionRef = useRef(initialFrustratometerSelection);
+    const [runFrustratometer, setRunFrustratometer] = useState(initialFrustratometerSelection.value);
+    const [frustratometerSettings, setFrustratometerSettings] = useState(() => (
+        hydrateFrustratometerSettings(initialValues?.frustratometer_settings)
     ));
-    const configuredFrustrampnnDefault = frustrampnnIntegrationQuery.data?.workflows?.antibody_design?.default_enabled;
+    const configuredFrustratometerDefault = frustratometerIntegrationQuery.data?.workflows?.antibody_design?.default_enabled;
     useEffect(() => {
-        const previous = frustrampnnSelectionRef.current;
-        const next = applyModelIntegrationDefault(previous, configuredFrustrampnnDefault);
-        frustrampnnSelectionRef.current = next;
-        if (next !== previous) setRunFrustrampnn(next.value);
-    }, [configuredFrustrampnnDefault]);
-    const updateRunFrustrampnn = (checked: boolean) => {
-        const next = applyModelIntegrationChoice(frustrampnnSelectionRef.current, checked);
-        frustrampnnSelectionRef.current = next;
-        setRunFrustrampnn(next.value);
+        const previous = frustratometerSelectionRef.current;
+        const next = applyModelIntegrationDefault(previous, configuredFrustratometerDefault);
+        frustratometerSelectionRef.current = next;
+        if (next !== previous) setRunFrustratometer(next.value);
+    }, [configuredFrustratometerDefault]);
+    const updateRunFrustratometer = (checked: boolean) => {
+        const next = applyModelIntegrationChoice(frustratometerSelectionRef.current, checked);
+        frustratometerSelectionRef.current = next;
+        setRunFrustratometer(next.value);
     };
     const [runStructureValidation, setRunStructureValidation] = useState(initialValues?.run_structure_validation !== false);
     const [runAnarciiPost, setRunAnarciiPost] = useState(false);
@@ -602,9 +600,9 @@ export const AntibodyDenovoTemplate: React.FC<AntibodyDenovoTemplateProps> = ({ 
     const effectiveUseAntiberty = (!isRefinementMode && (!deNovoStageSelection.qc || deNovoDownstreamLocked))
         ? false
         : useAntiberty;
-    const effectiveRunFrustrampnn = (!isRefinementMode && (!deNovoStageSelection.qc || deNovoDownstreamLocked))
+    const effectiveRunFrustratometer = (!isRefinementMode && (!deNovoStageSelection.qc || deNovoDownstreamLocked))
         ? false
-        : runFrustrampnn;
+        : runFrustratometer;
     const effectiveRunAnarciiPost = (!isRefinementMode && (!deNovoStageSelection.qc || deNovoDownstreamLocked))
         ? false
         : runAnarciiPost;
@@ -1354,7 +1352,7 @@ export const AntibodyDenovoTemplate: React.FC<AntibodyDenovoTemplateProps> = ({ 
         if (preset === 'fampnn_only') {
             setSeqDesigner('fampnn');
             setRunStructureValidation(false);
-            updateRunFrustrampnn(false);
+            updateRunFrustratometer(false);
             setQualitySettings((current) => applyPpiFlowStageMode(current, 'off'));
             setInteractiveWorkflow(true);
             setInteractiveGateStage('post_fampnn');
@@ -1363,7 +1361,7 @@ export const AntibodyDenovoTemplate: React.FC<AntibodyDenovoTemplateProps> = ({ 
         if (preset === 'validation_only') {
             setSeqDesigner('none');
             setRunStructureValidation(true);
-            updateRunFrustrampnn(false);
+            updateRunFrustratometer(false);
             setQualitySettings((current) => applyPpiFlowStageMode(current, 'off'));
             setInteractiveWorkflow(true);
             setInteractiveGateStage('post_structure_validation');
@@ -1372,7 +1370,7 @@ export const AntibodyDenovoTemplate: React.FC<AntibodyDenovoTemplateProps> = ({ 
         if (preset === 'ppiflow_only') {
             setSeqDesigner('none');
             setRunStructureValidation(false);
-            updateRunFrustrampnn(false);
+            updateRunFrustratometer(false);
             setQualitySettings((current) => {
                 const nextStageMode = current.ppiflow_stage_mode !== 'off'
                     ? current.ppiflow_stage_mode
@@ -1402,9 +1400,9 @@ export const AntibodyDenovoTemplate: React.FC<AntibodyDenovoTemplateProps> = ({ 
 
             // Booleans
             if (initialValues.run_immunogenicity_scoring !== undefined) setUseAntiberty(initialValues.run_immunogenicity_scoring);
-            if (typeof initialValues.run_frustrampnn === 'boolean') updateRunFrustrampnn(initialValues.run_frustrampnn);
-            if (initialValues.frustrampnn_settings !== undefined) {
-                setFrustrampnnSettings(hydrateFrustraMpnnSettings(initialValues.frustrampnn_settings));
+            if (typeof initialValues.run_frustratometer === 'boolean') updateRunFrustratometer(initialValues.run_frustratometer);
+            if (initialValues.frustratometer_settings !== undefined) {
+                setFrustratometerSettings(hydrateFrustratometerSettings(initialValues.frustratometer_settings));
             }
             if (initialValues.run_structure_validation !== undefined) setRunStructureValidation(initialValues.run_structure_validation !== false);
             if (initialValues.run_anarcii_post !== undefined) setRunAnarciiPost(initialValues.run_anarcii_post);
@@ -1784,7 +1782,7 @@ export const AntibodyDenovoTemplate: React.FC<AntibodyDenovoTemplateProps> = ({ 
             if (runPpiFlowMaturation) pipelineSteps.push('ppiflow_maturation');
             if (effectiveUseAntiberty) pipelineSteps.push('antiberty');
             if (effectiveRunStructureValidation) pipelineSteps.push(structureValidator);
-            if (effectiveRunFrustrampnn) pipelineSteps.push('frustrampnn');
+            if (effectiveRunFrustratometer) pipelineSteps.push('pytorch_frustratometer');
 
             // Step 3: Submit job with uploaded file path
             const selectedLoops = Array.from(selectedCDRLoops).sort();
@@ -1855,7 +1853,7 @@ export const AntibodyDenovoTemplate: React.FC<AntibodyDenovoTemplateProps> = ({ 
                     run_immunogenicity_scoring: effectiveUseAntiberty,
                     run_structure_validation: effectiveRunStructureValidation,
                     structure_validator: structureValidator,
-                    ...buildFrustraMpnnLaunchParams(effectiveRunFrustrampnn, frustrampnnSettings),
+                    ...buildFrustratometerLaunchParams(effectiveRunFrustratometer, frustratometerSettings),
                     run_anarcii_post: effectiveRunAnarciiPost,
                     anarcii_include_children: anarciiIncludeChildren,
                     interactive_swa: interactiveWorkflow,
@@ -2081,7 +2079,7 @@ export const AntibodyDenovoTemplate: React.FC<AntibodyDenovoTemplateProps> = ({ 
             throw new Error('Please choose FAMPNN weights or provide a checkpoint path before submitting.');
         }
 
-        if (isRefinementMode && !useManualMutagenesis && !runSequenceDesign && !anyPpiFlowStageEnabled && !effectiveRunStructureValidation && !effectiveRunFrustrampnn) {
+        if (isRefinementMode && !useManualMutagenesis && !runSequenceDesign && !anyPpiFlowStageEnabled && !effectiveRunStructureValidation && !effectiveRunFrustratometer) {
             throw new Error('Enable at least one refinement stage before launching.');
         }
 
@@ -2402,7 +2400,7 @@ export const AntibodyDenovoTemplate: React.FC<AntibodyDenovoTemplateProps> = ({ 
                     ppiflow_objective_threshold: qualitySettings.ppiflow_objective_threshold,
                     run_post_validation_maturation: false,
                     run_post_boltz_maturation: false,
-                    ...buildFrustraMpnnLaunchParams(runFrustrampnn, frustrampnnSettings),
+                    ...buildFrustratometerLaunchParams(runFrustratometer, frustratometerSettings),
                     run_anarcii_post: runAnarciiPost,
                     anarcii_include_children: anarciiIncludeChildren,
                     interactive_swa: interactiveWorkflow,
@@ -2571,7 +2569,7 @@ export const AntibodyDenovoTemplate: React.FC<AntibodyDenovoTemplateProps> = ({ 
                 <div className="mt-3 grid gap-3 md:grid-cols-4">
                     {([
                         ['ppiflow', 'PPIFlow', 'Backbone refine or maturation'],
-                        ['qc', 'Analysis', 'FrustraMPNN / antibody annotation'],
+                        ['qc', 'Analysis', 'PyTorch Frustratometer / antibody annotation'],
                     ] as Array<[DeNovoOrchestrationStage, string, string]>).map(([stageKey, label, detail]) => {
                         // Saved selections remain visible and removable; this standalone route
                         // refuses to launch with them rather than silently dropping them.
@@ -2611,10 +2609,10 @@ export const AntibodyDenovoTemplate: React.FC<AntibodyDenovoTemplateProps> = ({ 
         </div>
     ) : null;
 
-    const frustrampnnSettingsControl = (
-        <FrustraMpnnSettingsPanel
-            value={frustrampnnSettings}
-            onChange={setFrustrampnnSettings}
+    const frustratometerSettingsControl = (
+        <FrustratometerSettingsPanel
+            value={frustratometerSettings}
+            onChange={setFrustratometerSettings}
         />
     );
 
@@ -2709,7 +2707,7 @@ export const AntibodyDenovoTemplate: React.FC<AntibodyDenovoTemplateProps> = ({ 
         { missing: false, label: 'Supply existing RFantibody input structures', section: 'expert' },
         { missing: false, label: 'Supply collected sequence-design structures', section: 'expert' },
         { missing: !isRefinementMode && deNovoGenerator === 'ppiflow' && !hasPpiFlowSeedLaunchInput, label: 'Choose a PPIFlow seed', section: 'sources' },
-        { missing: isRefinementMode && !useManualMutagenesis && effectiveSeqDesigner === 'none' && !anyPpiFlowStageEnabled && !effectiveRunStructureValidation && !effectiveRunFrustrampnn, label: 'Enable a refinement operation', section: 'operations' },
+        { missing: isRefinementMode && !useManualMutagenesis && effectiveSeqDesigner === 'none' && !anyPpiFlowStageEnabled && !effectiveRunStructureValidation && !effectiveRunFrustratometer, label: 'Enable a refinement operation', section: 'operations' },
     ];
     const submitControls = <>
             {launchReasons.some(reason => reason.missing) && <ul aria-label="Missing launch requirements" className="mt-4 text-sm text-[var(--text-secondary)]">
@@ -2739,7 +2737,7 @@ export const AntibodyDenovoTemplate: React.FC<AntibodyDenovoTemplateProps> = ({ 
                         (false) ||
                         (false) ||
                         (!isRefinementMode && deNovoGenerator === 'ppiflow' && !hasPpiFlowSeedLaunchInput) ||
-                        (isRefinementMode && !useManualMutagenesis && effectiveSeqDesigner === 'none' && !anyPpiFlowStageEnabled && !effectiveRunStructureValidation && !effectiveRunFrustrampnn)
+                        (isRefinementMode && !useManualMutagenesis && effectiveSeqDesigner === 'none' && !anyPpiFlowStageEnabled && !effectiveRunStructureValidation && !effectiveRunFrustratometer)
                     }
                     className="px-6 py-3 bg-emerald-600 hover:bg-emerald-500 disabled:bg-slate-700 disabled:text-slate-500 text-white font-medium rounded-lg transition-colors flex items-center gap-2"
                 >
@@ -2831,10 +2829,10 @@ export const AntibodyDenovoTemplate: React.FC<AntibodyDenovoTemplateProps> = ({ 
                         if (p.seq_designer === 'caliby' && p.caliby_num_seqs_per_pdb !== undefined) { setSeqsPerDesign(p.caliby_num_seqs_per_pdb); loaded.push('caliby_num_seqs_per_pdb'); }
                         else if (p.seqs_per_design !== undefined) { setSeqsPerDesign(p.seqs_per_design); loaded.push('seqs_per_design'); } else { skipped.push('seqs_per_design'); }
                         if (typeof p.run_immunogenicity_scoring === 'boolean') { setUseAntiberty(p.run_immunogenicity_scoring); loaded.push('run_immunogenicity_scoring'); }
-                        if (typeof p.run_frustrampnn === 'boolean') { updateRunFrustrampnn(p.run_frustrampnn); loaded.push('run_frustrampnn'); }
-                        if (p.frustrampnn_settings !== undefined) {
-                            setFrustrampnnSettings(hydrateFrustraMpnnSettings(p.frustrampnn_settings));
-                            loaded.push('frustrampnn_settings');
+                        if (typeof p.run_frustratometer === 'boolean') { updateRunFrustratometer(p.run_frustratometer); loaded.push('run_frustratometer'); }
+                        if (p.frustratometer_settings !== undefined) {
+                            setFrustratometerSettings(hydrateFrustratometerSettings(p.frustratometer_settings));
+                            loaded.push('frustratometer_settings');
                         }
                         if (typeof p.run_structure_validation === 'boolean') { setRunStructureValidation(p.run_structure_validation); loaded.push('run_structure_validation'); }
                         if (typeof p.run_anarcii_post === 'boolean') { setRunAnarciiPost(p.run_anarcii_post); loaded.push('run_anarcii_post'); }
@@ -3325,7 +3323,7 @@ export const AntibodyDenovoTemplate: React.FC<AntibodyDenovoTemplateProps> = ({ 
                             Interactive review enabled
                         </span>
                     )}
-                    {effectiveRunFrustrampnn && (
+                    {effectiveRunFrustratometer && (
                         <span className="rounded-full border px-2.5 py-1" style={themedTagStyle('var(--error)')}>
                             Frustration analysis
                         </span>
@@ -3340,7 +3338,7 @@ export const AntibodyDenovoTemplate: React.FC<AntibodyDenovoTemplateProps> = ({ 
                             AntiBERTy scoring
                         </span>
                     )}
-                    {!effectiveRunFrustrampnn && !effectiveUseAntiberty && (
+                    {!effectiveRunFrustratometer && !effectiveUseAntiberty && (
                         <span className="rounded-full border border-slate-700 bg-slate-800/60 px-2.5 py-1 text-slate-400">
                             No optional QC stages enabled
                         </span>
@@ -3494,17 +3492,17 @@ export const AntibodyDenovoTemplate: React.FC<AntibodyDenovoTemplateProps> = ({ 
 
                         <div className="rounded-lg border border-slate-700 bg-slate-900/70 px-3 py-2 text-xs text-slate-300">
                             <ModelIntegrationControl
-                                modelId="frustrampnn"
+                                modelId="pytorch_frustratometer"
                                 workflowId="antibody_design"
-                                checked={runFrustrampnn}
+                                checked={runFrustratometer}
                                 onChange={(checked) => {
                                     setRefinementPreset('custom');
                                     setUseManualMutagenesis(false);
-                                    updateRunFrustrampnn(checked);
+                                    updateRunFrustratometer(checked);
                                 }}
                                 fallbackLabel="Frustration analysis"
-                                integration={frustrampnnIntegrationQuery.data}
-                                settingsControl={frustrampnnSettingsControl}
+                                integration={frustratometerIntegrationQuery.data}
+                                settingsControl={frustratometerSettingsControl}
                             />
                         </div>
                     </div>
@@ -5622,13 +5620,13 @@ export const AntibodyDenovoTemplate: React.FC<AntibodyDenovoTemplateProps> = ({ 
                     {!isRefinementMode && showQcPanels && (
                     <div className="bg-slate-900/30 border border-slate-700/50 rounded-lg p-4">
                         <ModelIntegrationControl
-                            modelId="frustrampnn"
+                            modelId="pytorch_frustratometer"
                             workflowId="antibody_design"
-                            checked={runFrustrampnn}
-                            onChange={updateRunFrustrampnn}
+                            checked={runFrustratometer}
+                            onChange={updateRunFrustratometer}
                             fallbackLabel="Frustration analysis"
-                            integration={frustrampnnIntegrationQuery.data}
-                            settingsControl={frustrampnnSettingsControl}
+                            integration={frustratometerIntegrationQuery.data}
+                            settingsControl={frustratometerSettingsControl}
                         />
                     </div>
                     )}

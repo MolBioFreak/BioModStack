@@ -42,3 +42,48 @@ engine_references:
     name: PyTorch Frustratometer
     description: GPU-accelerated AWSEM frustration calculation in PyTorch.
     github: https://github.com/ParraLab-ESBG/pytorch-frustratometer
+
+integration:
+  stage_parameter: run_frustratometer
+  operator_label: Frustration analysis
+  checkpoint_label: AWSEM (pytorch-frustratometer 0.1.0)
+  model_summary: >
+    GPU-accelerated AWSEM energetic frustration analysis across single-residue,
+    mutational, configurational, and smooth modes with optional deep mutational
+    frustration scanning (DMFS).
+  semantic_roles:
+    - structure_interpretation
+    - mutagenesis_guidance
+    - analysis_authority
+    - experimental_decision_support
+  workflows:
+    structure_prediction:
+      default_enabled: true
+      enabled_summary: >
+        Analyze each predicted structure with PyTorch Frustratometer to compute
+        native AWSEM frustration indices and optional 20-AA single-residue or
+        20x20 mutational contact scans.
+    complex_prediction:
+      default_enabled: true
+      enabled_summary: >
+        Map energetic frustration across the predicted complex to support
+        interface and mutation analysis.
+    protein_design:
+      default_enabled: true
+      enabled_summary: >
+        Score designed structures for residue- and contact-level energetic
+        frustration.
+    antibody_design:
+      default_enabled: true
+      enabled_summary: >
+        Map energetic frustration across designed antibody structures to guide
+        focused maturation and mutation planning.
+    boltz_cp_experimental:
+      default_enabled: false
+      enabled_summary: >
+        Optionally score Boltz-CP structures with PyTorch Frustratometer.
+    conformational_mapping:
+      default_enabled: true
+      enabled_summary: >
+        Compare single-residue frustration landscapes across mapped
+        conformational states.

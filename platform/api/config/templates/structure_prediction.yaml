@@ -7,14 +7,14 @@ icon: bolt
 color: "#F59E0B"
 description: >
   Predict protein and complex structures with local, remote, and OEM
-  context-parallel predictors, followed by optional FrustraMPNN mapping.
+  context-parallel predictors, followed by optional PyTorch Frustratometer analysis.
 
 stages:
   - name: Structure Prediction
     tool: Boltz-2 / NVIDIA Fold-CP / Boltz API / Protenix V2 / ESMFold2
     description: Run the selected predictor through the shared Structure launch surface.
   - name: Frustration Mapping
-    tool: FrustraMPNN
+    tool: PyTorch Frustratometer
     description: Analyze the resulting structure when requested.
 
 preset_params:
@@ -51,30 +51,19 @@ user_params:
     default: predicted
     description: Name for output structure files
 
-  - name: run_frustrampnn
-    label: Run FrustraMPNN Analysis
+  - name: run_frustratometer
+    label: Run Frustration Analysis
     type: boolean
     default: true
-    description: Run FrustraMPNN analysis after structure prediction.
+    description: Run PyTorch Frustratometer energetic frustration analysis after structure prediction.
 
-  - name: frustrampnn_requiredness
-    label: FrustraMPNN Requiredness
-    type: enum
-    enum: [required]
-    default: required
-    description: FrustraMPNN is fail-closed when enabled and must remain required.
-    condition:
-      param: run_frustrampnn
-      values: [true]
-
-  - name: frustrampnn_settings
-    label: FrustraMPNN Settings
+  - name: frustratometer_settings
+    label: Frustration Settings
     type: object
-    ui_control: frustrampnn_settings
-    default_source: frustrampnn.canonical_defaults
-    description: Complete nested FrustraMPNNRequestedSettings contract, schema version 1.
+    ui_control: frustratometer_settings
+    description: PyTorch Frustratometer settings (modes, DMFS scans, sequence separation, electrostatics, cutoff, decoys, chains).
     condition:
-      param: run_frustrampnn
+      param: run_frustratometer
       values: [true]
     
   # === Boltz-2 Parameters ===

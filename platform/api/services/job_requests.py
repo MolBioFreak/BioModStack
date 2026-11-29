@@ -30,6 +30,10 @@ from services.frustrampnn.settings import (
     default_settings as default_frustrampnn_settings,
     validate_complete_requested_settings,
 )
+from services.frustratometer.settings import (
+    default_settings as default_frustratometer_settings,
+    normalize_settings as normalize_frustratometer_settings,
+)
 from model_registry import get_registry
 from services.ligandmpnn_design import MODES as LIGANDMPNN_DESIGN_MODES
 
@@ -571,6 +575,38 @@ def _normalize_frustrampnn_settings(
     )
     return normalized
 
+
+def _normalize_frustratometer_settings(
+    model_id: str,
+    mode: str,
+    params: Optional[Dict[str, Any]],
+) -> Dict[str, Any]:
+    """Normalize optional parent-workflow PyTorch Frustratometer parameters."""
+    normalized = {} if params is None else dict(params)
+    if "run_frustratometer" not in normalized and "frustratometer_settings" not in normalized:
+        return normalized
+    enabled = normalized.get("run_frustratometer", False)
+    if type(enabled) is not bool:
+        raise HTTPException(status_code=422, detail="run_frustratometer must be a boolean")
+    normalized["run_frustratometer"] = enabled
+    raw_settings = normalized.get("frustratometer_settings")
+    if enabled:
+        try:
+            validated = (
+                default_frustratometer_settings()
+                if raw_settings is None
+                else normalize_frustratometer_settings(raw_settings)
+            )
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(status_code=422, detail=f"Invalid frustratometer_settings: {exc}") from exc
+        normalized["frustratometer_settings"] = validated
+    elif raw_settings is not None:
+        try:
+            validated = normalize_frustratometer_settings(raw_settings)
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(status_code=422, detail=f"Invalid frustratometer_settings: {exc}") from exc
+        normalized["frustratometer_settings"] = validated
+    return normalized
 
 def _normalize_boltz_cp_params_for_validation(
     model_id: str,
@@ -1244,6 +1280,11 @@ def normalize_job_request(job_data: JobCreate, *, registry=None, md_input_resolv
             job_data.params,
         )
         job_data.params = _normalize_frustrampnn_settings(
+            job_data.model_id,
+            job_data.mode,
+            job_data.params,
+        )
+        job_data.params = _normalize_frustratometer_settings(
             job_data.model_id,
             job_data.mode,
             job_data.params,

@@ -279,7 +279,7 @@ def _snapshot_selection(source: Job, root: Job, designs: list[Design], *,
         key = identity['artifact_id']
         destination = directory / f'native_{key}.pdb'
         native_path = directory / f'native_{key}{path.suffix}' if path.suffix.lower() not in {'.pdb', '.ent'} else destination
-        from services.frustrampnn.jobs import _read_owned_structure
+        from services.frustratometer.jobs import read_owned_structure_bytes as _read_owned_structure
         native_path.write_bytes(_read_owned_structure(path, label='Selected native structure'))
         if hashlib.sha256(native_path.read_bytes()).hexdigest() != identity['artifact_sha256']:
             shutil.rmtree(directory)
@@ -466,7 +466,7 @@ ANTIBODY_ITERATION_ACTION_LABELS = {
     "ppiflow_backbone_refine": "PPIFlow backbone refinement",
     "ppiflow_maturation": "PPIFlow maturation",
     "fampnn_redesign": "FAMPNN redesign",
-    "frustrampnn": "Frustration analysis",
+    "pytorch_frustratometer": "Frustration analysis",
     "ui_refinement": "refinement launch",
 }
 
@@ -544,8 +544,8 @@ def _derive_iteration_stage_metadata(action: str, params: Dict[str, Any]) -> tup
         return "caliby", "redesign"
     if action_normalized in {"validate_boltz2", "validate_protenix"}:
         return "validation", action_normalized.replace("validate_", "")
-    if action_normalized == "frustrampnn":
-        return "frustrampnn", "screening"
+    if action_normalized == "pytorch_frustratometer":
+        return "pytorch_frustratometer", "screening"
     if action_normalized == "ui_refinement":
         gate_stage = _normalize_stage_family(params.get("interactive_gate_stage"))
         return "refinement", gate_stage or "interactive"
@@ -1585,7 +1585,7 @@ def _build_antibody_iteration_job(
                 "run_post_validation_maturation": False,
                 "run_post_boltz_maturation": False,
                 "run_maturation": False,
-                "run_frustrampnn": False,
+                "run_frustratometer": False,
                 "run_immunogenicity_scoring": False,
                 "interactive_swa": True,
                 "interactive_gating": True,
@@ -1606,7 +1606,7 @@ def _build_antibody_iteration_job(
                 "run_post_validation_maturation": False,
                 "run_post_boltz_maturation": False,
                 "run_maturation": False,
-                "run_frustrampnn": False,
+                "run_frustratometer": False,
                 "run_immunogenicity_scoring": False,
                 "interactive_swa": True,
                 "interactive_gating": True,
@@ -1628,7 +1628,7 @@ def _build_antibody_iteration_job(
                 "run_post_validation_maturation": False,
                 "run_post_boltz_maturation": False,
                 "run_maturation": False,
-                "run_frustrampnn": False,
+                "run_frustratometer": False,
                 "run_immunogenicity_scoring": False,
                 "interactive_swa": False,
                 "interactive_gating": False,
@@ -1657,7 +1657,7 @@ def _build_antibody_iteration_job(
                 "run_post_validation_maturation": False,
                 "run_post_boltz_maturation": False,
                 "run_maturation": True,
-                "run_frustrampnn": False,
+                "run_frustratometer": False,
                 "run_immunogenicity_scoring": False,
                 "interactive_swa": False,
                 "interactive_gating": False,
@@ -1684,15 +1684,15 @@ def _build_antibody_iteration_job(
                 "run_post_validation_maturation": False,
                 "run_post_boltz_maturation": False,
                 "run_maturation": False,
-                "run_frustrampnn": False,
+                "run_frustratometer": False,
                 "run_immunogenicity_scoring": False,
                 "interactive_swa": True,
                 "interactive_gating": True,
                 "interactive_gate_stage": "post_fampnn",
             },
         },
-        "frustrampnn": {
-            "suffix": "frustrampnn",
+        "pytorch_frustratometer": {
+            "suffix": "frustratometer",
             "params": {
                 "skip_rfantibody": True,
                 "fampnn_collected_pdbs": str(selection_dir),
@@ -1704,7 +1704,7 @@ def _build_antibody_iteration_job(
                 "run_post_validation_maturation": False,
                 "run_post_boltz_maturation": False,
                 "run_maturation": False,
-                "run_frustrampnn": True,
+                "run_frustratometer": True,
                 "run_immunogenicity_scoring": False,
                 "interactive_swa": False,
                 "interactive_gating": False,
@@ -1721,7 +1721,7 @@ def _build_antibody_iteration_job(
             status_code=422,
             detail=(
                 f"Unsupported antibody iteration action '{action}'. "
-                "Allowed: validate_boltz2, validate_protenix, ppiflow_backbone_refine, ppiflow_maturation, fampnn_redesign, frustrampnn, cdr_indel_round, mutation_seeded_refinement, ui_refinement."
+                "Allowed: validate_boltz2, validate_protenix, ppiflow_backbone_refine, ppiflow_maturation, fampnn_redesign, pytorch_frustratometer, cdr_indel_round, mutation_seeded_refinement, ui_refinement."
             ),
         )
 
@@ -1900,10 +1900,6 @@ def _mutagenesis_variant_job_params(params: Dict[str, Any], variant: Dict[str, A
         'locked_positions_spec': variant.get('locked_positions_spec'),
     }
 
-    # BATCH-STAGE-GATE: Remove per-variant FrustraMPNN
-    # FrustraMPNN runs as a post-batch phase after ALL variants complete
-    # This prevents GPU contention and enables single-model-load optimization
-    job_params.pop('run_frustrampnn', None)
 
     variant_complex_components = variant.get('complex_components')
     # Construct complex_components for BoltzFromComplex if any non-protein components present

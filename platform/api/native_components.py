@@ -46,6 +46,11 @@ PROCESS_CONTRACTS = {
     'modules/caliby.nf:RunCalibyBinder': (('Caliby', 'gpu'), ('tuple path(pdb_files), path(source_identity)',), ('path("results/*.pdb"), emit: pdbs', 'path("results/generator_*.json"), emit: jsons', 'path("results/native_outputs/**/*"), emit: native_outputs, optional: true', 'path("caliby_metadata.jsonl"), emit: metadata', 'path("caliby_constraints.csv"), emit: constraints', 'path("caliby_selection.json"), emit: selection, optional: true', 'path("caliby_binder.log"), emit: log', 'path("results/native_outputs/*"), emit: native_structures, optional: true'), ('scripts/prep_caliby_binder_constraints.py', 'scripts/run_caliby_sequence_design.py'), ()),
     'modules/protonpottsmpnn.nf:RunProtonPottsMPNNDesign': (('cpu',), ("path request, stageAs: 'prepared_request.json'", "path source, stageAs: 'source/*'"), ("path 'protonpottsmpnn_design', emit: native_outputs",), ('scripts/run_protonpottsmpnn_design.py', 'scripts/lib/protonpottsmpnn_contract.py'), ()),
     'modules/frustratometer.nf:RunPyTorchFrustratometer': (('gpu',), ("path request, stageAs: 'prepared_request.json'", "path source, stageAs: 'source/*'"), ("path 'pytorch_frustratometer', emit: native_outputs",), ('scripts/run_frustratometer.py', 'scripts/lib/frustratometer_contract.py'), ("errorStrategy 'terminate'", 'maxRetries 0')),
+    'modules/frustratometer.nf:RunPyTorchFrustratometerCandidate': (('gpu',), ("tuple val(candidate_meta), path(request, stageAs: 'prepared_request.json'), path(source, stageAs: 'source/*')",), ("tuple val(candidate_meta), path('pytorch_frustratometer'), path('candidate_receipt.json'), emit: candidate_outputs",), ('scripts/run_frustratometer.py', 'scripts/lib/frustratometer_contract.py', 'scripts/run_frustratometer_parent_fanout.py'), ("errorStrategy 'terminate'", 'maxRetries 0')),
+    'modules/frustratometer_parent.nf:StageFrustratometerParentCandidate': (('CPU',), ('tuple val(candidate_meta), path(structure_file)',), ("path 'candidate_*', emit: candidate_dir",), (), ("errorStrategy 'terminate'", 'maxRetries 0')),
+    'modules/frustratometer_parent.nf:SubmitAndWaitFrustratometerChildren': (('CPU',), ('path candidate_dirs', 'val parent_job_id', 'val parent_workflow_id', 'val settings_base64'), ("path 'frustratometer_parent_receipt.json', emit: receipt",), ('scripts/run_frustratometer_parent_fanout.py', 'scripts/child_job_utils.py', 'scripts/lib/frustratometer_contract.py'), ("errorStrategy 'terminate'", 'maxRetries 0')),
+    'modules/frustratometer_parent.nf:PrepareRemoteFrustratometerCandidate': (('CPU',), ('tuple val(candidate_meta), path(structure_file)', 'val settings_base64'), ("tuple val(candidate_meta), path('prepared_request.json'), path(structure_file), emit: prepared",), ('scripts/run_frustratometer_parent_fanout.py', 'scripts/lib/frustratometer_contract.py'), ("errorStrategy 'terminate'", 'maxRetries 0')),
+    'modules/frustratometer_parent.nf:FinalizeRemoteFrustratometerParent': (('CPU',), ("path candidate_receipts, stageAs: 'receipt_??_*.json'", 'val parent_job_id', 'val parent_workflow_id', 'val settings_base64'), ("path 'frustratometer_parent_receipt.json', emit: receipt",), ('scripts/run_frustratometer_parent_fanout.py', 'scripts/lib/frustratometer_contract.py'), ("errorStrategy 'terminate'", 'maxRetries 0')),
     'modules/ligandmpnn_design.nf:RunLigandMPNNDesign': (('gpu',), ("path request, stageAs: 'prepared_request.json'", "path source, stageAs: 'source/*'"), ("path 'ligandmpnn_design', emit: native_outputs",), ('scripts/run_ligandmpnn_design.py',), ()),
     'modules/caliby_native.nf:RunCalibyNative': (('Caliby', 'gpu'), ('path request_dir',), ("path 'caliby_native', emit: native_results",), ('scripts/run_caliby_experimental.py',), ()),
     'modules/caliby.nf:FilterCaliby': (('Caliby',), ('tuple path(pdb_files), path(json_files)',), ('path("filtered_output/*.pdb"), emit: pdbs, optional: true', 'path("filtered_output/generator_*.json"), emit: jsons, optional: true', 'path("filter_caliby_${task.index}.log"), emit: logs'), ('scripts/filter_caliby.py',), ()),
@@ -315,6 +320,7 @@ def job_gpu_capacity_requirements(model_id, params):
 NATIVE_COORDINATORS = frozenset({
     'modules/boltzgen.nf:WaitForBoltzGenChildren',
     'modules/frustrampnn_parent_fanout.nf:SpawnWaitFrustraMPNNParentChildren',
+    'modules/frustratometer_parent.nf:SubmitAndWaitFrustratometerChildren',
     'workflows/antibody_denovo.nf:WaitForChildren',
     'workflows/antibody_denovo.nf:WaitForFAMPNNChildren',
     'workflows/antibody_denovo.nf:WaitForMaturationChildren',
@@ -606,6 +612,28 @@ class _NativeAnnotations:
 
 
 
+    def frustratometer(self, after, *, owner=None):
+        deps = (self.asset('image', 'pytorch_frustratometer.sif', 'modules/frustratometer.nf', 'pytorch_frustratometer_container_path'),
+                self.asset('support_tool', 'scripts/run_frustratometer_parent_fanout.py', 'modules/frustratometer_parent.nf'))
+        node = self.stage('SubmitAndWaitFrustratometerChildren', after, source='modules/frustratometer_parent.nf', extra=deps, expansion={
+            'authority': 'scripts/run_frustratometer_parent_fanout.py',
+            'child_model': 'pytorch_frustratometer', 'child_mode': 'analyze', 'child_stage': 'pytorch_frustratometer',
+            'candidate_identity': 'frustratometer_parent_receipt.json; candidate_id',
+            'settings': self.p.get('frustratometer_settings'),
+            'native_owner': owner or self.entrypoint,
+        })
+        self.callback(node, 'modules/frustratometer_parent.nf')
+        return (node,)
+
+
+def append_native_frustratometer_coordinator(params, entrypoint, components, dynamic,
+                                             dependencies, roles, services, unresolved):
+    """Registry-selected prediction/design PyTorch Frustratometer fanout."""
+    annotations = _NativeAnnotations(params, entrypoint, components, dynamic,
+        dependencies, roles, services, unresolved)
+    return annotations.stage('SubmitAndWaitFrustratometerChildren',
+        tuple(row.component_key for row in components), source='modules/frustratometer_parent.nf')
+
 def append_native_frustra_coordinator(params, entrypoint, components, dynamic,
                                       dependencies, roles, services, unresolved):
     """Registry-selected prediction/design Frustra fanout uses the native waiter."""
@@ -721,7 +749,7 @@ def append_native_workflow_metadata(model_id, mode, params, entrypoint, componen
             # Frustra/public admission/result contracts belong to the parent.
             from model_registry import selected_execution_metadata
             nested = selected_execution_metadata(model_id, mode,
-                {**p, 'run_frustrampnn': False}, 'workflows/structure_prediction.nf')
+                {**p, 'run_frustrampnn': False, 'run_frustratometer': False}, 'workflows/structure_prediction.nf')
             components.extend(nested.static_components)
             dynamic.extend(nested.dynamic_templates)
             dependencies.update((item.logical_id, item) for item in nested.dependencies)
@@ -921,7 +949,9 @@ def append_native_workflow_metadata(model_id, mode, params, entrypoint, componen
             'RunBoltzCPExperimental', 'input', 'native_chain_alignments', service.authority,
             requiredness='required' if service.state != 'disabled' else 'optional',
             format='bms.boltz-cp-msa-inputs.v1', identity_authority=service.authority))
-        if p.get('run_frustrampnn') is not False:
+        if yes('run_frustratometer'):
+            a.frustratometer(after)
+        elif p.get('run_frustrampnn') is not False:
             a.frustra(after)
         return True
 
@@ -1156,7 +1186,8 @@ def append_native_workflow_metadata(model_id, mode, params, entrypoint, componen
         if p.get('run_immunogenicity_scoring') is not False:
             after = a.chain(['ANTIBERTY_SCORE'], after)
             if p.get('filter_immunogenic') is not False:after = a.chain(['ANTIBERTY_FILTER_STRUCTURES'], after)
-        if yes('run_frustrampnn'):a.frustra(after)
+        if yes('run_frustratometer'): a.frustratometer(after)
+        elif yes('run_frustrampnn'): a.frustra(after)
         if yes('interactive_gating') or yes('interactive_swa'):
             a.stage('OpenInteractiveGate', after, source=entrypoint, condition='interactiveGateEnabled; native stage predicates')
             a.callback('OpenInteractiveGate', 'scripts/open_stage_gate.py')

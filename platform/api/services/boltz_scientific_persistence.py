@@ -14,7 +14,7 @@ from services.core_protein_result_contract import (
     CandidateIntegrityError, validate_candidate_accounting, validate_persisted_publication,
 )
 from services.core_protein_scientific_contract import validate_metric
-from services.frustrampnn.contracts import canonical_json_bytes
+from services.canonical_json import canonical_json_bytes
 
 
 def _snapshot(root, key):

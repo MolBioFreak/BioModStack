@@ -338,11 +338,13 @@ def normalize_params(params: dict[str, Any]) -> dict[str, Any]:
     target_pdb = data.pop('target_pdb', None)
     if not isinstance(target_pdb, str) or not target_pdb.strip():
         raise ValueError('target_pdb is required')
-    # Allow nested frustration_settings convenience dict if flat fields absent
-    nested = data.pop('frustration_settings', None)
+    # Allow nested frustratometer_settings convenience dict if flat fields absent
+    nested = data.pop('frustratometer_settings', None)
+    if nested is None and 'frustration_settings' in data:
+        nested = data.pop('frustration_settings', None)
     if nested is not None:
         if not isinstance(nested, dict):
-            raise ValueError('frustration_settings must be an object')
+            raise ValueError('frustratometer_settings must be an object')
         merged = {**nested, **data}
     else:
         merged = data

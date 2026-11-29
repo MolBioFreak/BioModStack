@@ -1,6 +1,6 @@
 import { isAxiosError } from 'axios';
 import { api, submitJob, type Job } from './api';
-import type { FrustraMpnnRequestedSettings } from '../components/frustrampnn/frustraMpnnSettingsState';
+import type { FrustratometerSettings } from './frustratometerApi';
 import type { CandidateDocuments } from './binderDiagnosticSelection';
 
 import type { NativeGenerationDocument } from './nativeBinderResults';
@@ -27,14 +27,14 @@ export function writeBinderNativeSources(jobId: string, sources: NativeCandidate
     try { localStorage.setItem(`bms:selected-designs:${jobId}:native`, JSON.stringify(sources)); } catch { /* storage unavailable */ }
 }
 
-export type BinderOperation = 'refine' | 'caliby' | 'frustrampnn' | 'fampnn' | 'proteinmpnn' | 'protonpottsmpnn' | 'predict_boltz2' | 'predict_protenix' | 'predict_esmfold2';
+export type BinderOperation = 'refine' | 'caliby' | 'pytorch_frustratometer' | 'fampnn' | 'proteinmpnn' | 'protonpottsmpnn' | 'predict_boltz2' | 'predict_protenix' | 'predict_esmfold2';
 export interface BinderSelectedRequest {
     source_job_id: string;
     design_ids: string[];
     native_sources?: Array<Pick<NativeCandidateSource, 'job_id' | 'artifact_id'>>;
     operation: BinderOperation;
     params?: Record<string, unknown>;
-    frustrampnn_settings?: FrustraMpnnRequestedSettings;
+    frustratometer_settings?: FrustratometerSettings;
     execution_target_id?: string | null;
     candidate_documents?: CandidateDocuments;
     launch_context_id?: string | null;

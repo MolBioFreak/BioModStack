@@ -1,8 +1,6 @@
 import { hydrateColabfoldMsaSettings, type ColabfoldMsaSettings, resolveMsaSearchBackend, hydrateNeurosnapMsaSettings, type NeurosnapMsaSettings, type SavedMsaProvider } from '../lib/msaPolicy';
-import {
-    buildFrustraMpnnLaunchParams,
-    type FrustraMpnnRequestedSettings,
-} from './frustrampnn/frustraMpnnSettingsState.js';
+import { buildFrustratometerLaunchParams } from './frustratometer/frustratometerLaunchParams';
+import type { FrustratometerSettings } from '../lib/frustratometerApi';
 
 export type StructurePredictionMode = 'predict' | 'complex';
 export type StructurePredictorFamily = 'boltz' | 'fold_cp' | 'protenix' | 'esmfold2';
@@ -347,24 +345,23 @@ export const buildBoltzCpSubmitParams = ({
     return params;
 };
 
-export type StructureFrustraMpnnSubmitParams =
+export type StructureFrustratometerSubmitParams =
     | {
-        run_frustrampnn: true;
-        frustrampnn_requiredness: 'required';
-        frustrampnn_settings: FrustraMpnnRequestedSettings;
+        run_frustratometer: true;
+        frustratometer_settings: FrustratometerSettings;
     }
     | {
-        run_frustrampnn: false;
-        frustrampnn_requiredness: 'required';
+        run_frustratometer: false;
     };
 
-export const buildStructureFrustraMpnnSubmitParams = (
+export const buildStructureFrustratometerSubmitParams = (
     enabled: boolean | undefined,
-    settings: FrustraMpnnRequestedSettings,
-): StructureFrustraMpnnSubmitParams => ({
-    ...buildFrustraMpnnLaunchParams(enabled !== false, settings),
-    frustrampnn_requiredness: 'required',
-});
+    settings: FrustratometerSettings,
+): StructureFrustratometerSubmitParams => (
+    enabled !== false
+        ? { run_frustratometer: true, frustratometer_settings: buildFrustratometerLaunchParams(true, settings).frustratometer_settings! }
+        : { run_frustratometer: false }
+);
 
 export const buildStructureMsaSubmitParams = ({
     provider,

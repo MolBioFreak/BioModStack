@@ -921,7 +921,7 @@ def _build_manual_mutagenesis_iteration_job(
         "iteration_source_design_ids": [design.id for design in designs],
         "iteration_action": "manual_mutagenesis_round",
         "manual_mutagenesis_config": config.model_dump(),
-        "run_frustrampnn": False,
+        "run_frustratometer": False,
     }
 
     if predictor == "protenix":
@@ -1213,7 +1213,7 @@ def _build_cdr_indel_iteration_job(
         "iteration_source_design_ids": [design.id for design in designs],
         "iteration_action": iteration_action,
         "cdr_indel_config": config.model_dump(),
-        "run_frustrampnn": False,
+        "run_frustratometer": False,
     }
     if seed_refinement_trigger:
         launch_params["mutation_seed_refinement_trigger"] = seed_refinement_trigger

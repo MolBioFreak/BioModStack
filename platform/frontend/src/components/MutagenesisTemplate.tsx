@@ -5,6 +5,9 @@ import { hydrateHostedMsaSettings } from '../lib/msaPolicy';
 import { FileBrowser } from './FileBrowser';
 import type { MutagenesisPredictorConfig, MutagenesisEsmSettings, MutagenesisBoltzSettings, MutagenesisVariant, MutagenesisComponent } from '../lib/mutagenesisWorkflowRequest';
 import { ExecutionTargetPicker } from './ExecutionTargetPicker';
+import { ModelIntegrationControl, useModelIntegrationConfig } from './ModelIntegrationControl';
+import { FrustratometerSettingsPanel } from './frustratometer/FrustratometerSettingsPanel';
+import { hydrateFrustratometerSettings } from '../lib/frustratometerApi';
 import { useState, useMemo, useEffect, useCallback, useRef } from 'react';
 import { SequenceManagerModal } from './SequenceManagerModal';
 import { parseRegions, generateLibrary, normalizeAminoAcids, formatMutationLabel } from '../utils/mutationUtils';
@@ -33,6 +36,9 @@ export function MutagenesisTemplate({ onBack, onSubmit, initialValues, onDraftCh
     const [jobNamePrefix, setJobNamePrefix] = useState<string>(initialValues?.name ?? 'mutagenesis_lib');
     const [baseSequence, setBaseSequence] = useState<string>(initialValues?.msa_reference_sequence ?? initialValues?.sequence ?? '');
     const [mode, setMode] = useState<'library' | 'manual'>('library');
+    const frustratometerIntegrationQuery = useModelIntegrationConfig('pytorch_frustratometer');
+    const [runFrustratometer, setRunFrustratometer] = useState<boolean>(Boolean(initialValues?.run_frustratometer));
+    const [frustratometerSettings, setFrustratometerSettings] = useState(() => hydrateFrustratometerSettings(initialValues?.frustratometer_settings));
 
     // Library Generator State
     const [regionInput, setRegionInput] = useState('');
@@ -313,7 +319,8 @@ export function MutagenesisTemplate({ onBack, onSubmit, initialValues, onDraftCh
             ...(predictor === 'boltz' ? { predictor: 'boltz' as const, ...predictorParams }
                 : { predictor: 'esmfold2' as const, esmfold2: esmSettings, msa: esmMsa, variant_msa_paths: variantMsaPaths }),
             num_parallel_jobs: predictorParams.num_parallel_jobs,
-            run_frustrampnn: initialValues?.run_frustrampnn,
+            run_frustratometer: runFrustratometer,
+            ...(runFrustratometer ? { frustratometer_settings: frustratometerSettings } : {}),
             // Reference sequence for logging (mutants regenerate MSAs)
             msa_reference_sequence: baseSequence,
 
@@ -1013,6 +1020,17 @@ export function MutagenesisTemplate({ onBack, onSubmit, initialValues, onDraftCh
                 {/* 6. Ligands & Cofactors (Complex Mode) */}
                 <LigandSelector ligands={ligands} setLigands={setLigands} showCustomSmiles={true} />
 
+                <div className="rounded-xl border border-slate-700/80 bg-slate-900/70 p-4">
+                    <ModelIntegrationControl
+                        modelId="pytorch_frustratometer"
+                        workflowId="structure_prediction"
+                        checked={runFrustratometer}
+                        onChange={setRunFrustratometer}
+                        fallbackLabel="Frustration analysis"
+                        integration={frustratometerIntegrationQuery.data}
+                        settingsControl={<FrustratometerSettingsPanel value={frustratometerSettings} onChange={setFrustratometerSettings} />}
+                    />
+                </div>
                 {/* Submit Panel */}
                 <div className="sticky bottom-3 z-20 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-700/80 bg-slate-900/95 px-4 py-3 shadow-xl backdrop-blur">
                     <span className="text-xs text-slate-400">{generatedVariants.length} variant{generatedVariants.length === 1 ? '' : 's'} queued · {predictor === 'boltz' ? 'Boltz-2' : 'ESMFold2'}</span>

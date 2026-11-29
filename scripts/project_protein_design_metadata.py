@@ -13,7 +13,7 @@ from typing import Any, Iterable
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "platform" / "api"))
 
-from services.frustrampnn.identity import deterministic_candidate_id  # noqa: E402
+from services.canonical_json import deterministic_candidate_id  # noqa: E402
 
 
 _SCHEMA_NAME = "protein_design_terminal_candidate"

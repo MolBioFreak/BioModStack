@@ -23,14 +23,14 @@ import { InvocationNativeSettings } from './InvocationNativeSettings';
 import { SequenceDesignerSettings } from './SequenceDesignerSettings';
 const ProtonPottsSettings = lazy(() => import('./ProtonPottsSettings').then(module => ({ default: module.ProtonPottsSettings })));
 import { ExecutionTargetPicker } from './ExecutionTargetPicker';
-import { FrustraMpnnSettingsPanel } from './frustrampnn/FrustraMpnnSettingsPanel';
-import { hydrateFrustraMpnnSettings } from './frustrampnn/frustraMpnnSettingsState';
+import { FrustratometerSettingsPanel } from './frustratometer/FrustratometerSettingsPanel';
+import { hydrateFrustratometerSettings } from '../lib/frustratometerApi';
 
 const models = { refine: 'binder_refinement', caliby: 'caliby_binder', fampnn: 'fampnn', proteinmpnn: 'proteinmpnn', protonpottsmpnn: 'protonpottsmpnn', predict_boltz2: 'boltz2', predict_protenix: 'protenix', predict_esmfold2: 'esmfold2' } as const;
 const modes = { refine: 'refine', caliby: 'design', fampnn: 'binder_design', proteinmpnn: 'design', protonpottsmpnn: 'redesign', predict_boltz2: 'complex', predict_protenix: 'complex', predict_esmfold2: 'predict' } as const;
 const roleFields = new Set(['binder_chains', 'design_chain', 'target_chains', 'target_chain']);
 const systemInputs = new Set(['pdb_paths', 'source_identity_json', 'selected_input_dir', 'selected_input_manifest', 'input_pdb', 'sequence', 'sequence_name']);
-const modelFields = (model: UntypedApiValue, operation: Exclude<BinderOperation, 'frustrampnn'>, mode?: string) => {
+const modelFields = (model: UntypedApiValue, operation: Exclude<BinderOperation, 'pytorch_frustratometer'>, mode?: string) => {
     if (mode !== undefined) return invocationSettingsFields({ ...model, params: model?.params ?? [] }, mode)
         .filter((p: UntypedApiValue) => !p.hidden && !systemInputs.has(p.name));
     const legacy = model?.modes?.find((item: UntypedApiValue) => item.id === modes[operation]);
@@ -54,7 +54,7 @@ export interface BinderSelectedControlsProps {
     onClearSelection?: () => void;
 }
 
-/** Reuse global model parameter metadata and native FrustraMPNN settings. */
+/** Reuse global model parameter metadata and native PyTorch Frustratometer settings. */
 export function BinderOperationEditor({ sourceJobId, selectedDesignIds, selectedNativeSources = [], onOpenJob, candidateDocuments, launchContextId, inspectDesignId, editor }: BinderSelectedControlsProps) {
     const editorRef = useRef(editor);
     editorRef.current = editor;
@@ -109,7 +109,7 @@ export function BinderOperationEditor({ sourceJobId, selectedDesignIds, selected
     const touchedRoles = useRef<Record<string, Set<string>>>({ [operation]: new Set(Object.keys(editor?.params ?? {})) });
     const [model, setModel] = useState<UntypedApiValue | null>(null);
     const [settings, setSettings] = useState<Record<string, Record<string, UntypedApiValue>>>({});
-    const [frustra, setFrustra] = useState(() => hydrateFrustraMpnnSettings(undefined));
+    const [frustra, setFrustra] = useState(() => hydrateFrustratometerSettings(undefined));
     const [inspectionSource, setInspectionSource] = useState<File | null>(null);
     const [inspectionError, setInspectionError] = useState<string | null>(null);
     const nativeSourceKey = (source: NativeCandidateSource) => JSON.stringify([source.job_id, source.artifact_id]);
@@ -121,7 +121,7 @@ export function BinderOperationEditor({ sourceJobId, selectedDesignIds, selected
     useEffect(() => {
         const controller = new AbortController();
         setInspectionSource(null); setInspectionDocument(null); setInspectionModel(null); setCdrChain(''); setInspectionResidues(new Set()); setInspectionError(null);
-        if ((!inspectId && operation !== 'frustrampnn') || !firstSelectedId) return;
+        if ((!inspectId && operation !== 'pytorch_frustratometer') || !firstSelectedId) return;
         void (async () => {
             const data = inspectedNative ? null : (await fetchDesignById(firstSelectedId)).data;
             const explicit = inspectedDocument && (inspectedDocument.artifact_id !== undefined || inspectedDocument.target_state !== undefined);
@@ -154,7 +154,7 @@ export function BinderOperationEditor({ sourceJobId, selectedDesignIds, selected
         let current = true;
         setModel(null);
         setError(null);
-        if (operation === 'frustrampnn') return;
+        if (operation === 'pytorch_frustratometer') return;
         fetchModelById(models[operation]).then(({ data }) => {
             if (!current) return;
             setModel(data);
@@ -181,7 +181,7 @@ export function BinderOperationEditor({ sourceJobId, selectedDesignIds, selected
         }),
         ...selectedNativeSources.map(source => source.document as DeclaredDocumentRoles | undefined),
     ];
-    const declaredRoleKey = JSON.stringify(operation === 'frustrampnn' ? {} : declaredBinderRoleDefaults(roleDocuments, modelFields(model, operation, editor?.mode)));
+    const declaredRoleKey = JSON.stringify(operation === 'pytorch_frustratometer' ? {} : declaredBinderRoleDefaults(roleDocuments, modelFields(model, operation, editor?.mode)));
     useEffect(() => {
         const declared = JSON.parse(declaredRoleKey) as Record<string, string | string[]>;
         const current = editorRef.current?.params ?? settings[operation] ?? {};
@@ -198,7 +198,7 @@ export function BinderOperationEditor({ sourceJobId, selectedDesignIds, selected
         try { const { data } = await fetchFiles(path); setFileFolder(path); setFileEntries(data.entries); }
         catch (reason) { setError(String(reason)); }
     };
-    const fields = operation === 'frustrampnn' ? [] : modelFields(model, operation, editor?.mode).filter((field: UntypedApiValue) => (editor || nativeParameterDisplay(field, params).applicable) && (!editor || !(roundParameterIsBound(field.name) || field.name === 'target_pdb') || ['binder_chains', 'target_chains', 'design_chain', 'target_chain'].includes(field.name)));
+    const fields = operation === 'pytorch_frustratometer' ? [] : modelFields(model, operation, editor?.mode).filter((field: UntypedApiValue) => (editor || nativeParameterDisplay(field, params).applicable) && (!editor || !(roundParameterIsBound(field.name) || field.name === 'target_pdb') || ['binder_chains', 'target_chains', 'design_chain', 'target_chain'].includes(field.name)));
     const inspectedModel = inspectionDocument?.models.find(model => model.number === inspectionModel) ?? (inspectionDocument?.models.length === 1 ? inspectionDocument.models[0] : undefined);
     const run = async () => {
         setBusy(true); setError(null); setChildren([]);
@@ -208,7 +208,7 @@ export function BinderOperationEditor({ sourceJobId, selectedDesignIds, selected
                 candidate_documents: Object.fromEntries(selectedDesignIds.filter(id => documentSelections[id]).map(id => [id, documentSelections[id]])),
                 ...(launchContextId ? { launch_context_id: launchContextId } : {}),
                 execution_target_id: target,
-                ...(operation === 'frustrampnn' ? { frustrampnn_settings: frustra }
+                ...(operation === 'pytorch_frustratometer' ? { frustratometer_settings: frustra }
                     : { params: { ...params } }),
             });
             setChildren(result.launched_jobs);
@@ -253,7 +253,7 @@ export function BinderOperationEditor({ sourceJobId, selectedDesignIds, selected
             }}>Use inspected author residues as {field.label || field.name.replaceAll('_', ' ')}</button>)}
             <p>Native masks remain explicit settings. No CDR, interface or chain-role inference is performed.</p>
         </section>}
-        {inspectionError && operation !== 'frustrampnn' && <p>Source inspection unavailable: {inspectionError}</p>}
+        {inspectionError && operation !== 'pytorch_frustratometer' && <p>Source inspection unavailable: {inspectionError}</p>}
         </div>
         <div hidden={section !== 'operations'}><label>Operation <select aria-label="Binder continuation operation" value={operation} onChange={e => setOperation(e.target.value as BinderOperation)}>
             <option value="refine">Independent repack, anchors and native antibody/nanobody flow</option>
@@ -263,10 +263,10 @@ export function BinderOperationEditor({ sourceJobId, selectedDesignIds, selected
             <option value="caliby">Caliby</option>
             <option value="predict_boltz2">Boltz-2 protein complex prediction</option>
             <option value="predict_protenix">Protenix protein complex prediction</option>
-            <option value="frustrampnn">FrustraMPNN landscape</option>
+            <option value="pytorch_frustratometer">PyTorch Frustratometer</option>
         </select></label><p>Choose one model-owned action. Repack, anchors, flow and redesign switches remain independently editable in Settings.</p></div>
-        <div hidden={section !== 'settings'}>{editor && operation.startsWith('predict_') && <p>Blind prediction retains native bond chemistry and supported affinity requests. Templates, Protenix pose constraints, Boltz pocket/contact restraints and ESMFold2 distogram conditioning are excluded by the existing source-binding receiver; historical drafts are retained, not applied to the child.</p>}{operation === 'frustrampnn' ? <>
-            <FrustraMpnnSettingsPanel value={frustra} onChange={setFrustra}
+        <div hidden={section !== 'settings'}>{editor && operation.startsWith('predict_') && <p>Blind prediction retains native bond chemistry and supported affinity requests. Templates, Protenix pose constraints, Boltz pocket/contact restraints and ESMFold2 distogram conditioning are excluded by the existing source-binding receiver; historical drafts are retained, not applied to the child.</p>}{operation === 'pytorch_frustratometer' ? <>
+            <FrustratometerSettingsPanel value={frustra} onChange={setFrustra}
                 governedSource={inspectionSource ? { kind: 'upload', file: inspectionSource } : null} />
             {inspectionError && <p role="status">Source inspection unavailable: {inspectionError}. The model owner resolves the selected inputs at submission.</p>}
         </> : operation === 'protonpottsmpnn' ? <Suspense fallback={<p>Loading native redesign settings…</p>}><ProtonPottsSettings selected parameters={fields.filter((p: UntypedApiValue) => p.name !== 'target_pdb')} values={params} onChange={updateParam}
@@ -304,9 +304,9 @@ export function BinderOperationEditor({ sourceJobId, selectedDesignIds, selected
         </div>
         <div hidden={section !== 'review'}><h4>Review selected request</h4>
             <p>Source Job {sourceJobId}; {selectedCount} exact selected candidates. Operation: {operation}.</p>
-            <BindCraft2SettingsReadback value={{ design_ids: selectedDesignIds, native_sources: selectedNativeSources.map(({ job_id, artifact_id }) => ({ job_id, artifact_id })), candidate_documents: Object.fromEntries(selectedDesignIds.filter(id => documentSelections[id]).map(id => [id, documentSelections[id]])), execution_target_id: target, ...(operation === 'frustrampnn' ? { frustrampnn_settings: frustra } : { params }) }} />
+            <BindCraft2SettingsReadback value={{ design_ids: selectedDesignIds, native_sources: selectedNativeSources.map(({ job_id, artifact_id }) => ({ job_id, artifact_id })), candidate_documents: Object.fromEntries(selectedDesignIds.filter(id => documentSelections[id]).map(id => [id, documentSelections[id]])), execution_target_id: target, ...(operation === 'pytorch_frustratometer' ? { frustratometer_settings: frustra } : { params }) }} />
         </div>
-        {!editor && <button type="button" disabled={busy || !selectedCount || (operation !== 'frustrampnn' && !model)} onClick={() => void run()}>Run selected operation</button>}
+        {!editor && <button type="button" disabled={busy || !selectedCount || (operation !== 'pytorch_frustratometer' && !model)} onClick={() => void run()}>Run selected operation</button>}
         {busy && <p role="status">Submitting selected operation…</p>}
         {error && <p role="alert">{error}</p>}
         {children.map((child, index) => <p role="status" key={child.id}>{childQueries[index]?.data?.status ?? 'Queued'} {child.name} ({child.id}). <button type="button" onClick={() => onOpenJob(child.id)}>Open child Job</button></p>)}
