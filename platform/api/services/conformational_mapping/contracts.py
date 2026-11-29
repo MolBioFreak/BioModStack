@@ -19,7 +19,16 @@ from typing import Annotated, Any, Literal, Mapping, Sequence
 from jsonschema import Draft202012Validator, FormatChecker
 from referencing import Registry, Resource
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError, WithJsonSchema, computed_field, model_validator
-from services.frustrampnn.analysis import score_class as canonical_frustrampnn_score_class
+from services.frustratometer.settings import classify_frustration_index as _classify_frustration_index
+
+
+def _cm_singleresidue_class(score: float) -> str:
+    state = _classify_frustration_index('singleresidue', score)
+    if state == 'highly':
+        return 'high'
+    if state == 'minimally':
+        return 'minimally_frustrated'
+    return 'neutral'
 
 
 AA_ORDER = "ACDEFGHIKLMNPQRSTVWY"
@@ -1271,10 +1280,7 @@ def validate_landscape_slots(wt: str, slots: Sequence[Mapping[str, Any]]) -> Non
         if status == "ok":
             if isinstance(score, bool) or not isinstance(score, (int, float)) or not math.isfinite(float(score)):
                 raise ContractValidationError("ok landscape slot requires a finite score")
-            canonical_class = canonical_frustrampnn_score_class(float(score))
-            expected_class = (
-                "minimally_frustrated" if canonical_class == "minimal" else canonical_class
-            )
+            expected_class = _cm_singleresidue_class(float(score))
             if slot.get("class") != expected_class:
                 raise ContractValidationError("landscape class disagrees with threshold policy")
             if slot.get("scoreable") is not True or slot.get("reason") is not None:
@@ -1542,15 +1548,15 @@ def _validate_phase0_vector_material(vector: Mapping[str, Any], case: Mapping[st
         elif setting in {"protein_msa", "templates", "rna_msa"} and case["value"] not in {"enabled", "disabled"}:
             raise ContractValidationError("feature default is malformed")
         return
-    if family == "frustrampnn":
+    if family == "frustratometer":
         case_key = case["case_key"]
-        if case_key == "P0-FRUSTRAMPNN-001":
+        if case_key == "P0-FRUSTRATOMETER-001":
             if not case["checkpoint_id"] or case["runtime_status"] != "unmeasured":
                 raise ContractValidationError("checkpoint provenance contract is malformed")
-        elif case_key == "P0-FRUSTRAMPNN-002":
+        elif case_key == "P0-FRUSTRATOMETER-002":
             if case["selected_chain"] in case["excluded_chains"]:
                 raise ContractValidationError("selected-chain semantics are contradictory")
-        elif case_key == "P0-FRUSTRAMPNN-003":
+        elif case_key == "P0-FRUSTRATOMETER-003":
             slots = []
             wt = case["residue"]["wt"]
             for slot in case["residue"]["slots"]:
@@ -1559,11 +1565,7 @@ def _validate_phase0_vector_material(vector: Mapping[str, Any], case: Mapping[st
                     **slot,
                     "wt": wt,
                     "native": slot["mutation_aa"] == wt,
-                    "class": (
-                        "minimally_frustrated"
-                        if canonical_frustrampnn_score_class(float(score)) == "minimal"
-                        else canonical_frustrampnn_score_class(float(score))
-                    ),
+                    "class": _cm_singleresidue_class(float(score)),
                     "scoreable": True,
                     "reason": None,
                 })
@@ -1574,8 +1576,8 @@ def _validate_phase0_vector_material(vector: Mapping[str, Any], case: Mapping[st
                 if row["mutation_aa"] not in AA_ORDER or (
                     score is not None and (not isinstance(score, (int, float)) or not math.isfinite(score))
                 ):
-                    raise ContractValidationError("malformed/nonfinite FrustraMPNN row")
-            raise ContractValidationError("negative FrustraMPNN vector did not contain malformed data")
+                    raise ContractValidationError("malformed/nonfinite PyTorch Frustratometer row")
+            raise ContractValidationError("negative PyTorch Frustratometer vector did not contain malformed data")
         return
     if family == "normalize":
         features = case["features"]

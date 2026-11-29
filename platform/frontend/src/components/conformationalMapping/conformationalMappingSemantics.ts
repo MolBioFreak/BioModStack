@@ -478,7 +478,7 @@ const legacyCmProvenanceIdentity = (value: unknown): string => {
 };
 
 const legacyCmScoreClass = (score: number): 'high' | 'neutral' | 'minimally_frustrated' =>
-    score <= -1.0 ? 'high' : score >= 0.58 ? 'minimally_frustrated' : 'neutral';
+    score <= -1.0 ? 'high' : score > 0.55 ? 'minimally_frustrated' : 'neutral';
 
 const validateLegacyCmLandscapeSlot = (
     slot: CmLegacyLandscapeRow,
@@ -577,4 +577,4 @@ export const formatCoordinate = (coordinate: Record<string, unknown>): string =>
     Object.entries(coordinate).map(([key, value]) => `${key.replaceAll('_', ' ')}: ${value == null ? 'none' : String(value)}`).join(' · ');
 
 export const CM_SCIENTIFIC_LIMIT =
-    'Independent structural hypotheses with empirical backend confidence and post-hoc FrustraMPNN backbone-context analysis; no physical-state, energetic, or functional-effect interpretation is provided.';
+    'Independent structural hypotheses with empirical backend confidence and post-hoc PyTorch Frustratometer single-residue analysis; no physical-state, energetic, or functional-effect interpretation is provided.';

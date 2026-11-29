@@ -270,7 +270,7 @@ def freeze_identity(repo: Path, cache: dict[Path, str]) -> dict[str, Any]:
     files = [
         ("protenix_image", container_dir() / "protenix.sif"),
         ("confornets_image", container_dir() / "confornets-canonical-4c2d104b3d5c7474c5a5799ca7ac0a24ac9c74267693e234b47aae20638e200a.sif"),
-        ("frustrampnn_image", container_dir() / "frustrampnn.sif"),
+        ("frustratometer_image", container_dir() / "pytorch_frustratometer.sif"),
         ("protenix_v2_checkpoint", weights_root() / "protenix/checkpoint/protenix-v2.pt"),
         ("confornets_openfold3_checkpoint", weights_root() / "openfold3/of3-p2-155k.pt"),
         ("confornets_toy_state", build_root() / "confornets/confornets_sandbox/opt/confornets/repo/toy_assets/toy_benchmark/confornet/TM_0287v2_6QV1_B.pt"),
@@ -290,19 +290,19 @@ def freeze_identity(repo: Path, cache: dict[Path, str]) -> dict[str, Any]:
         "scripts/probes/conformational_mapping/verify_protenix_layout_report.py",
         "modules/protenix.nf",
         "modules/confornets.nf",
-        "modules/frustrampnn.nf",
+        "modules/frustratometer.nf",
         "nextflow.config",
     ):
         path = repo / rel
         scripts[rel] = identity_file(rel, path, cache)
     embedded = run_readonly([
         "apptainer", "exec", str(files[2][1]),
-        "sha256sum", "/opt/frustrampnn_weights/megascale.ckpt",
+        "sha256sum", "/opt/venv/bin/pytorch_frustratometer",
     ])
     match = re.search(r"(?m)^([0-9a-f]{64})\s+", embedded["output_utf8"])
-    frustrampnn_checkpoint = {
-        "label": "frustrampnn_megascale_checkpoint",
-        "path": "container:/opt/frustrampnn_weights/megascale.ckpt",
+    frustratometer_runtime = {
+        "label": "pytorch_frustratometer_package",
+        "path": "container:/opt/venv/bin/pytorch_frustratometer",
         "available": embedded["exit_code"] == 0 and match is not None,
         "sha256": match.group(1) if match else None,
         "authentication_command": embedded["command"],
@@ -312,7 +312,7 @@ def freeze_identity(repo: Path, cache: dict[Path, str]) -> dict[str, Any]:
     return {
         "repository": {"head": head, "head_command_exit_code": head_result["exit_code"]},
         "runtime_files": runtime_files,
-        "frustrampnn_checkpoint": frustrampnn_checkpoint,
+        "frustratometer_runtime": frustratometer_runtime,
         "source_files": scripts,
         "hash_semantics": "sha256 of live bytes, computed once per unique resolved regular file",
     }
@@ -595,17 +595,17 @@ def classify_confornets(vector_id: str, obs: Path, identity: dict[str, Any], rep
     return status("blocked", "blocked", "STOP", f"fresh {task} evidence failed checks: {', '.join(failed)}", refs + artifact_refs)
 
 
-def classify_frustrampnn(vector_id: str, obs: Path, identity: dict[str, Any]) -> dict[str, Any]:
-    if vector_id == "P0-FRUSTRAMPNN-001":
-        checkpoint = identity["frustrampnn_checkpoint"]
+def classify_frustratometer(vector_id: str, obs: Path, identity: dict[str, Any]) -> dict[str, Any]:
+    if vector_id == "P0-FRUSTRATOMETER-001":
+        checkpoint = identity["frustratometer_runtime"]
         if checkpoint.get("available") and SHA256_RE.fullmatch(str(checkpoint.get("sha256"))):
             return status("passed", "fresh authenticated", "PASS", "embedded megascale checkpoint is present and live SHA-256 authenticated")
-        return status("blocked", "blocked", "STOP", "FrustraMPNN checkpoint identity is unavailable")
-    if vector_id == "P0-FRUSTRAMPNN-003":
+        return status("blocked", "blocked", "STOP", "PyTorch Frustratometer checkpoint identity is unavailable")
+    if vector_id == "P0-FRUSTRATOMETER-003":
         hit = first_file(obs, (
-            "frustrampnn_score_shape.json",
-            "runtime_inventory/frustrampnn_score_shape.json",
-            "runtime_inventory/frustrampnn_historical_csv_validation.json",
+            "frustratometer_score_shape.json",
+            "runtime_inventory/frustratometer_score_shape.json",
+            "runtime_inventory/frustratometer_historical_validation.json",
         ))
         if hit:
             _, path = hit
@@ -634,7 +634,7 @@ def classify_frustrampnn(vector_id: str, obs: Path, identity: dict[str, Any]) ->
                     refs.append(source)
                 return status("passed", evidence_tier, "PASS", "CSV authenticates exact ordered 20 finite amino-acid score slots per residue and its source hash", refs)
         return status("unmeasured", "contract-only", "STOP", "no authenticated 20-slot score-shape observation exists")
-    if vector_id == "P0-FRUSTRAMPNN-002":
+    if vector_id == "P0-FRUSTRATOMETER-002":
         return status("unmeasured", "source-only", "STOP", "selected-chain/remapping semantics were not measured")
     return status("unmeasured", "source-only", "STOP", "malformed/non-finite row rejection was not measured")
 
@@ -818,7 +818,7 @@ def classify_baseline(obs: Path, repo: Path) -> dict[str, Any]:
 def classify(vector: dict[str, Any], obs: Path, identity: dict[str, Any], repo: Path) -> dict[str, Any]:
     vector_id = vector["id"]
     family = vector["family"]
-    if family in {"complex-positive", "complex-negative", "confornets-negative", "defaults", "frustrampnn"}:
+    if family in {"complex-positive", "complex-negative", "confornets-negative", "defaults", "frustratometer"}:
         return classify_contract_report(vector_id, obs, repo, identity)
 
     if family in {"complex-positive", "complex-negative"}:
@@ -833,8 +833,8 @@ def classify(vector: dict[str, Any], obs: Path, identity: dict[str, Any], repo: 
         return status("unmeasured", "source-only", "STOP", "negative admission/rejection behavior is source-described but not measured")
     if family == "defaults":
         return status("unmeasured", "source-only", "STOP", "no authenticated effective runtime configuration proves this default")
-    if family == "frustrampnn":
-        return classify_frustrampnn(vector_id, obs, identity)
+    if family == "frustratometer":
+        return classify_frustratometer(vector_id, obs, identity)
     if family == "normalize":
         return classify_normalize(obs, identity)
     if family == "usalign":

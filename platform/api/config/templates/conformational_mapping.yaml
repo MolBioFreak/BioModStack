@@ -6,7 +6,7 @@ experimental: false
 description: >
   Generate complete-complex Protenix v2 ensembles across explicit target, seed and
   sample coordinates; alternatively run canonical single-chain ConforNets or secure
-  registered imports; then map residues, compute FrustraMPNN landscapes, and rank
+  registered imports; then map residues, compute PyTorch Frustratometer landscapes, and rank
   hypotheses by support, clash and stability evidence.
 goal: Generate or import independent structural hypotheses, preserve their exact coordinates, and compare mapped energetic landscapes without treating hypotheses as physical populations.
 status: Dedicated typed launcher; the generic jobs endpoint remains intentionally disabled.
@@ -14,7 +14,7 @@ stages:
   - {name: Generate, tool: Protenix v2, description: Produce complete-complex ensembles over every authenticated target × ordered seed × sample coordinate.}
   - {name: Alternatives, tool: ConforNets / secure import, description: Run canonical single-chain ConforNets tasks or admit immutable registered structure hypotheses.}
   - {name: Normalize, tool: Residue mapping, description: Normalize chain and residue identities while preserving native artifacts and exact backend coordinates.}
-  - {name: Analyze, tool: FrustraMPNN landscapes, description: Retain mapped exact-20 energetic landscapes for every admitted hypothesis.}
+  - {name: Analyze, tool: PyTorch Frustratometer landscapes, description: Retain mapped exact-20 energetic landscapes for every admitted hypothesis.}
   - {name: Compare, tool: Support + ranking, description: Compute clash, sign-support, hierarchical ranking and rank-stability evidence.}
 preset_params:
   template_model_id: conformational_mapping

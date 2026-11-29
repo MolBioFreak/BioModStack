@@ -133,6 +133,12 @@ test('canonical landscape display requires exact 20 API slots', () => {
         provenance,
     }));
     assert.equal(groupLegacyExact20Landscape(rows, 'candidate-a').length, 1);
+    const boundaryNeutral = rows.map((row, idx) => idx === 0 ? { ...row, score: 0.55, class: 'neutral' as const } : row);
+    assert.equal(groupLegacyExact20Landscape(boundaryNeutral, 'candidate-a').length, 1);
+    const boundaryMinimal = rows.map((row, idx) => idx === 0 ? { ...row, score: 0.56, class: 'minimally_frustrated' as const } : row);
+    assert.equal(groupLegacyExact20Landscape(boundaryMinimal, 'candidate-a').length, 1);
+    const badBoundary = rows.map((row, idx) => idx === 0 ? { ...row, score: 0.56, class: 'neutral' as const } : row);
+    assert.throws(() => groupLegacyExact20Landscape(badBoundary, 'candidate-a'), /landscape slot/i);
     assert.throws(() => groupLegacyExact20Landscape(rows.slice(1), 'candidate-a'), /exact-20/);
     for (const [field, value] of [
         ['candidate_id', 'candidate-b'],

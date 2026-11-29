@@ -29,8 +29,8 @@ const mount = async (services: Record<string, unknown>, initialValues: Record<st
     let renderer: ReactTestRenderer;
     await act(async () => { renderer = create(<MemoryRouter><QueryClientProvider client={client}>
         <ConformationalMappingLauncher initialValues={initialValues} onDraftChange={(draft) => drafts.push(draft)} services={{
-            loadFrustrampnnIntegration: async () => ({ workflows: { conformational_mapping: { default_enabled: true, enabled_summary: 'Required' } } }),
-            inspectFrustrampnnSource: async () => { throw new Error('Fixture inspection intentionally unavailable'); },
+            loadFrustratometerIntegration: async () => ({ workflows: { conformational_mapping: { default_enabled: true, enabled_summary: 'Required' } } }),
+            inspectFrustratometerSource: async () => { throw new Error('Fixture inspection intentionally unavailable'); },
             ...services,
         } as never} />
     </QueryClientProvider></MemoryRouter>); });

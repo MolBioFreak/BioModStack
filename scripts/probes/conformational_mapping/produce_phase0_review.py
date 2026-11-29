@@ -67,7 +67,7 @@ def main() -> int:
     version_match = re.search(r"Version\s+([0-9]+)", usalign_help)
     frustra_rows = list(
         __import__("csv").DictReader(
-            (obs / "runtime_inventory/frustrampnn_fresh/frustration.csv").open(encoding="utf-8")
+            (obs / "runtime_inventory/frustratometer_fresh/frustration.csv").open(encoding="utf-8")
         )
     )
     ledgers = {}
@@ -102,8 +102,8 @@ def main() -> int:
             "protenix_v2_checkpoint": identity["runtime_files"]["protenix_v2_checkpoint"],
             "confornets_image": identity["runtime_files"]["confornets_image"],
             "confornets_openfold3_checkpoint": identity["runtime_files"]["confornets_openfold3_checkpoint"],
-            "frustrampnn_image": identity["runtime_files"]["frustrampnn_image"],
-            "frustrampnn_checkpoint": identity["frustrampnn_checkpoint"],
+            "frustratometer_image": identity["runtime_files"]["frustratometer_image"],
+            "frustratometer_runtime": identity["frustratometer_runtime"],
             "usalign": identity["runtime_files"]["usalign_candidate"],
         },
         "runtime_rows": [
@@ -117,7 +117,7 @@ def main() -> int:
              "observed_cardinality": len(ledgers["mse"]), "coordinate_ledger_sha256": sha(obs / "runtime_inventory/confornets_fixed/mse/coordinate_ledger.jsonl")},
             {"lane": "ConforNets transfer", "result": "STOP", "expected_cardinality": 4,
              "observed_cardinality": len(ledgers["transfer"]), "coordinate_ledger_sha256": sha(obs / "runtime_inventory/confornets_fixed/transfer/coordinate_ledger.jsonl")},
-            {"lane": "FrustraMPNN", "result": "PASS", "rows": len(frustra_rows),
+            {"lane": "PyTorch Frustratometer", "result": "PASS", "rows": len(frustra_rows),
              "positions": len({row["position"] for row in frustra_rows}), "chains": sorted({row["chain"] for row in frustra_rows})},
             {"lane": "normalization", "result": load(obs / "runtime_inventory/normalization_fixed/report.json")["result"], "atom_count": 8},
             {"lane": "USalign", "result": usalign["result"].upper(), "version": version_match.group(1) if version_match else None,

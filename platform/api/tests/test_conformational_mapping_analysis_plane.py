@@ -1,393 +1,237 @@
 from __future__ import annotations
 
-import importlib.util
 import hashlib
+import importlib.util
 import json
 import os
+import shutil
 import sys
 from pathlib import Path
 
 import pytest
 
 from services.conformational_mapping.contracts import canonical_sha256
-from services.frustrampnn.runtime import (
-    FRUSTRAMPNN_RUNTIME_IDENTITY,
-    RuntimeValidationError,
-)
+from services.conformational_mapping.frustratometer_adapter import default_cm_frustratometer_settings
+from services.frustratometer.settings import DIRECTORY
 
 
-API_ROOT = Path(__file__).resolve().parents[1]
-REPO_ROOT = API_ROOT.parent.parent
+REPO_ROOT = Path(__file__).resolve().parents[3]
+FRUSTRA_FIXTURE_PDB = Path(__file__).parent / "fixtures" / "frustratometer" / "real_1ubq" / "pdb"
+CM_REAL_1UBQ_CIF = Path(__file__).parent / "fixtures" / "conformational_mapping" / "real_1ubq" / "1UBQ.protein-only-authoritative.cif"
 
 
 def _load_analysis_plane():
-    path = REPO_ROOT / "scripts" / "run_conformational_mapping_analysis_plane.py"
+    path = REPO_ROOT / "scripts/run_conformational_mapping_analysis_plane.py"
     spec = importlib.util.spec_from_file_location("cm_analysis_plane_under_test", path)
-    assert spec is not None and spec.loader is not None
+    assert spec and spec.loader
     module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
     spec.loader.exec_module(module)
     return module
 
 
-def _allow_test_container(module, container: Path, monkeypatch) -> None:
-    expected = container.absolute()
-
-    def validate(path: Path | str) -> str:
-        assert Path(path).absolute() == expected
-        return str(expected)
-
-    monkeypatch.setattr(
-        module._frustrampnn_runtime,
-        "validate_configured_container_path",
-        validate,
-    )
+def test_production_cm_runner_uses_frustratometer_adapter_and_zero_legacy_imports() -> None:
+    source = (REPO_ROOT / "scripts/run_conformational_mapping_analysis_plane.py").read_text(encoding="utf-8")
+    assert "services.conformational_mapping.frustratometer_adapter" in source
+    assert "build_cm_landscape_from_frustratometer_output" in source
+    assert ("frustra" + "mpnn") not in source.lower()
 
 
-def test_production_cm_runner_uses_neutral_frustrampnn_adapter_and_analysis_core() -> None:
-    source = (
-        REPO_ROOT / "scripts" / "run_conformational_mapping_analysis_plane.py"
-    ).read_text(encoding="utf-8")
-
-    assert "services.conformational_mapping.frustrampnn_adapter import" in source
-    assert "normalize_cm_structure" in source
-    assert "services.frustrampnn.analysis import" in source
-    assert "finalize_landscape as finalize_neutral_landscape" in source
-    assert "services.conformational_mapping.frustration import finalize_landscape" not in source
-    assert "normalize_conformational_mapping_structure" not in source
-    assert "bind_candidate_complex_snapshot" not in source
-    assert source.count("source_bytes = read_structure_bytes(structure)") == 1
-    assert "source_bytes=source_bytes" in source
-
-
-def test_candidate_structure_path_preserves_symlink_for_no_follow_adapter(
-    tmp_path: Path,
-) -> None:
+def test_candidate_structure_path_preserves_symlink_for_no_follow_adapter(tmp_path: Path) -> None:
     module = _load_analysis_plane()
-    root = tmp_path / "bundle"
-    real = tmp_path / "real"
-    root.mkdir(); real.mkdir()
-    (real / "candidate.pdb").write_text("END\n", encoding="ascii")
-    (root / "linked").symlink_to(real, target_is_directory=True)
-
-    candidate = module._candidate_structure_path(root, "linked/candidate.pdb")
-    assert candidate == root / "linked" / "candidate.pdb"
-    assert candidate.resolve() == real / "candidate.pdb"
-    with pytest.raises(RuntimeError, match="relative|unsafe"):
-        module._candidate_structure_path(root, "../escape.pdb")
-
-
-def test_cm_main_rejects_unregistered_host_container_before_open_or_probe(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    module = _load_analysis_plane()
-    registered = tmp_path / "registered" / "frustrampnn.sif"
-    alternate = tmp_path / "alternate" / "frustrampnn.sif"
-    registered.parent.mkdir(); alternate.parent.mkdir()
-    registered.write_bytes(b"byte-identical-qualified-image")
-    alternate.write_bytes(registered.read_bytes())
-    identity = FRUSTRAMPNN_RUNTIME_IDENTITY
-
-    def validate_host_path(path: Path | str) -> str:
-        if Path(path).absolute() != registered.absolute():
-            raise RuntimeValidationError(
-                "configured FrustraMPNN container path does not match the central runtime registry"
-            )
-        return str(registered.absolute())
-
-    monkeypatch.setattr(
-        module._frustrampnn_runtime,
-        "validate_configured_container_path",
-        validate_host_path,
-    )
-
-    canonical = tmp_path / "canonical"; canonical.mkdir()
-    (canonical / "cm_ensemble_v1.json").write_text(
-        json.dumps({"candidates": []}), encoding="utf-8",
-    )
-    request = tmp_path / "request.json"; request.write_text("{}", encoding="utf-8")
-    snapshots = tmp_path / "snapshots.json"; snapshots.write_text("[]", encoding="utf-8")
-    registry = tmp_path / "registry.json"
-    registry.write_text(json.dumps({"analysis_runtime": {
-        "container_name": registered.name,
-        "container_sha256": identity.sif_sha256,
-    }}), encoding="utf-8")
-    opened: list[Path] = []
-
-    def forbidden_open(path: Path, _digest: object):
-        opened.append(path)
-        raise AssertionError("unregistered host image was opened")
-
-    monkeypatch.setattr(module, "_open_verified_container", forbidden_open)
-    monkeypatch.setattr(sys, "argv", [
-        "run_conformational_mapping_analysis_plane.py",
-        "--request", str(request), "--runtime-registry", str(registry),
-        "--snapshots", str(snapshots), "--canonical", str(canonical),
-        "--checkpoint", identity.checkpoint_path,
-        "--checkpoint-id", identity.checkpoint_id,
-        "--frustrampnn-container", str(alternate), "--gpu-id", "0",
-        "--out", str(tmp_path / "output"),
-    ])
-
-    with pytest.raises(RuntimeValidationError, match="central runtime registry"):
-        module.main()
-    assert opened == []
+    target = tmp_path / "real.pdb"
+    target.write_text("ATOM\n", encoding="utf-8")
+    linked = tmp_path / "link.pdb"
+    linked.symlink_to(target)
+    resolved = module._candidate_structure_path(tmp_path, "link.pdb")
+    assert resolved == linked
+    assert resolved.is_symlink()
+    with pytest.raises(RuntimeError, match="unsafe|relative"):
+        module._candidate_structure_path(tmp_path, "../escape.pdb")
 
 
 def test_cm_command_accepts_descriptor_backed_execution_path(tmp_path: Path) -> None:
     module = _load_analysis_plane()
-    normalized = tmp_path / "normalized.pdb"
-    normalized.write_bytes(_candidate_pdb())
-    output_root = tmp_path / "output"
-    output_root.mkdir()
-    invocation = module._frustrampnn_command(
+    req = tmp_path / "req.json"
+    req.write_text("{}", encoding="utf-8")
+    norm = tmp_path / "normalized.pdb"
+    norm.write_text("ATOM\n", encoding="utf-8")
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    runner = REPO_ROOT / "scripts/run_frustratometer.py"
+    lib_dir = REPO_ROOT / "scripts/lib"
+    argv = module._frustratometer_command(
         apptainer="apptainer",
         container=Path("/proc/self/fd/17"),
-        tool="/opt/venv/bin/frustrampnn",
-        normalized=normalized,
-        checkpoint=Path("/opt/frustrampnn_weights/megascale.ckpt"),
-        raw=output_root / "raw.csv",
-        output_root=output_root,
-        gpu_id=0,
+        runner_script=runner,
+        lib_dir=lib_dir,
+        request_json=req,
+        normalized=norm,
+        output_root=out_dir,
+        gpu_id=2,
     )
-    assert "/proc/self/fd/17" in invocation.argv
-    assert invocation.physical_gpu_id == 0
-    assert invocation.task_visible_gpu_id == 0
+    assert "/proc/self/fd/17" in argv
+    assert argv[argv.index("CUDA_VISIBLE_DEVICES=2") - 1] == "--env"
+    assert f"{norm.resolve()}:/bms/input/normalized.pdb:ro" in argv
+    assert f"{out_dir.resolve()}:/bms/output:rw" in argv
 
 
-def _candidate_pdb() -> bytes:
-    lines = []
-    for serial, (atom, element) in enumerate(
-        (("N", "N"), ("CA", "C"), ("C", "C"), ("O", "O")), 1,
-    ):
-        atom_field = f" {atom:<3}"
-        lines.append(
-            f"ATOM  {serial:5d} {atom_field} GLY X  10    "
-            f"{serial:8.3f}{serial + 1:8.3f}{serial + 2:8.3f}"
-            f"{1.0:6.2f}{20.0:6.2f}          {element:>2}  \n"
-        )
-    return "".join(lines).encode("ascii") + b"END\n"
+def _write_1ubq_run_inputs(tmp_path: Path, *, symlink_candidate: bool = False):
+    from services.conformational_mapping.import_snapshot import build_import_snapshot_from_mmcif
 
-
-def _candidate_snapshot(source_sha256: str) -> dict:
-    snapshot = {
-        "schema_name": "cm_complex_snapshot", "schema_version": 1,
-        "target_id": "target", "target_order": 0,
-        "original_source_path": "inputs/source.pdb",
-        "original_source_sha256": source_sha256,
-        "normalized_source_sha256": "0" * 64,
-        "entities": [{
-            "entity_type": "protein", "source_entity_id": "protein", "count": 1,
-            "ordered_instance_ids": ["protein-1"], "sequence": "G",
-        }],
-        "bonds": [],
-        "instance_mappings": [{
-            "source_entity_id": "protein", "source_instance_id": "protein-1",
-            "runtime_target_id": "target", "runtime_entity_id": "runtime-protein",
-            "runtime_instance_id": "runtime-protein-1", "runtime_order": 0,
-            "candidate_id": "candidate", "output_entity_id": "protein",
-            "output_label_asym_id": "X", "output_auth_asym_id": "X",
-            "output_entity_order": 0,
-        }],
-        "admission": {"token_count": 1, "atom_count": 4, "token_limit": 100,
-                      "conversion_omissions": []},
-        "unsupported_fields": [],
-    }
-    snapshot["normalized_source_sha256"] = canonical_sha256({
-        key: value for key, value in snapshot.items() if key != "normalized_source_sha256"
-    })
-    return snapshot
-
-
-@pytest.mark.parametrize("symlink_case", ["source_root", "ancestor"])
-def test_production_cm_runner_preserves_input_symlinks_until_no_follow_rejection(
-    symlink_case: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    module = _load_analysis_plane()
-    payload = _candidate_pdb()
-    canonical = tmp_path / "canonical"; canonical.mkdir()
-    outside = tmp_path / "outside"; outside.mkdir()
-    external = outside / "candidate.pdb"; external.write_bytes(payload)
-    if symlink_case == "source_root":
-        (canonical / "candidate.pdb").symlink_to(external)
-        relative = "candidate.pdb"
+    req_dir = tmp_path / "request"
+    req_dir.mkdir()
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    cif_bytes = CM_REAL_1UBQ_CIF.read_bytes()
+    real_cif = out_dir / "real_1ubq.cif"
+    real_cif.write_bytes(cif_bytes)
+    if symlink_candidate:
+        cand_rel = "linked_1ubq.cif"
+        (out_dir / cand_rel).symlink_to(real_cif)
     else:
-        (canonical / "linked").symlink_to(outside, target_is_directory=True)
-        relative = "linked/candidate.pdb"
-    (canonical / "cm_ensemble_v1.json").write_text(json.dumps({
-        "candidates": [{
-            "candidate_id": "candidate",
-            "authoritative_structure_path": relative,
-            "backend_coordinates": {"target_id": "target"},
-        }],
-    }), encoding="utf-8")
-    request = tmp_path / "request.json"
-    request.write_text(json.dumps({
-        "request_id": "request", "request_sha256": "a" * 64,
-        "backend": "external_import", "analysis_policy": {},
-    }), encoding="utf-8")
-    snapshots = tmp_path / "snapshots.json"
-    snapshots.write_text(json.dumps([
-        _candidate_snapshot(hashlib.sha256(payload).hexdigest())
-    ]), encoding="utf-8")
-    container = tmp_path / "frustrampnn.sif"; container.write_bytes(b"container")
-    _allow_test_container(module, container, monkeypatch)
-    registry = tmp_path / "registry.json"
-    registry.write_text(json.dumps({"analysis_runtime": {
-        "container_name": container.name, "container_sha256": "a" * 64,
-    }}), encoding="utf-8")
-    monkeypatch.setattr(module, "_open_verified_container", lambda *_args: (
-        os.open(container, os.O_RDONLY), "a" * 64,
-    ))
-    monkeypatch.setattr(module.shutil, "which", lambda _name: "/usr/bin/apptainer")
-    monkeypatch.setattr(module._frustrampnn_runtime, "_container_sha256_many",
-        lambda _apptainer, _container, paths, **_kwargs: {
-            paths[0]: FRUSTRAMPNN_RUNTIME_IDENTITY.executable_sha256,
-            paths[1]: FRUSTRAMPNN_RUNTIME_IDENTITY.checkpoint_sha256,
-        })
-    inference_calls: list[object] = []
-
-    def inference_must_not_run(*args, **kwargs):
-        inference_calls.append((args, kwargs))
-        raise AssertionError("model inference reached after symlink dereference")
-
-    monkeypatch.setattr(
-        module._frustrampnn_runtime,
-        "execute_frustrampnn",
-        inference_must_not_run,
+        cand_rel = "real_1ubq.cif"
+    cid = "cm_imp_1ubq_000000_deadbeef"
+    snapshot = build_import_snapshot_from_mmcif(
+        cif_bytes,
+        target_id="1ubq-target",
+        candidate_id=cid,
+        original_source_path=cand_rel,
     )
-    output = tmp_path / "output"
+    snapshots_path = req_dir / "cm_complex_snapshots_v1.json"
+    snapshots_path.write_text(json.dumps([snapshot]), encoding="utf-8")
+    container = tmp_path / "pytorch_frustratometer.sif"
+    container.write_bytes(b"qualified-frustratometer-image")
+    container_sha = hashlib.sha256(container.read_bytes()).hexdigest()
+    (req_dir / "cm_runtime_registry_v1.json").write_text(
+        json.dumps({"analysis_runtime": {"container_name": "pytorch_frustratometer.sif", "container_sha256": container_sha}}),
+        encoding="utf-8",
+    )
+    request_doc = {
+        "schema_name": "cm_request",
+        "schema_version": 1,
+        "request_id": "req-plane-1",
+        "request_sha256": "a" * 64,
+        "backend": "external_import",
+        "targets": [{"target_id": "1ubq-target", "target_order": 0}],
+        "ordered_seeds": [0],
+        "samples_per_seed": 1,
+        "feature_policy": {"mode": "features_disabled_control_v1"},
+        "runtime_policy": {"use_default_params": True},
+        "analysis_policy": {
+            "sign_zero_epsilon": 1e-6,
+            "clash_detector_id": "bms_clash",
+            "clash_detector_version": "1",
+            "outer_support_minimum": 0.8,
+            "inner_support_minimum": 0.6,
+            "sign_consistency_minimum": 0.8,
+            "clash_free_minimum": 0.9,
+            "rank_stability_minimum": 0.6,
+            "minimum_common_ranked_universe_size": 3,
+        },
+        "frustratometer_settings": default_cm_frustratometer_settings(),
+        "frustratometer_requiredness": "required",
+    }
+    req_path = req_dir / "cm_request_v1.json"
+    req_path.write_text(json.dumps(request_doc), encoding="utf-8")
+    coord = {
+        "backend": "external_import", "target_id": "1ubq-target", "staged_index": 0,
+        "source_content_sha256": hashlib.sha256(cif_bytes).hexdigest(),
+        "staged_receipt_sha256": "f" * 64,
+    }
+    ensemble = {
+        "schema_name": "cm_ensemble",
+        "schema_version": 1,
+        "request_id": "req-plane-1",
+        "request_sha256": "a" * 64,
+        "backend": "external_import",
+        "terminal_status": "complete",
+        "expected_cardinality": 1,
+        "expected_coordinates": [coord],
+        "native_manifest_path": "cm_native_artifacts_v1.json",
+        "native_manifest_sha256": "b" * 64,
+        "resumable": False,
+        "resume_key": "0" * 64,
+        "candidates": [{
+            "candidate_id": cid,
+            "backend_coordinates": coord,
+            "authoritative_structure_path": cand_rel,
+            "authoritative_structure_sha256": hashlib.sha256(cif_bytes).hexdigest(),
+            "sidecar_paths": [],
+        }],
+    }
+    (out_dir / "cm_ensemble_v1.json").write_text(json.dumps(ensemble), encoding="utf-8")
+    return req_path, snapshots_path, out_dir, container
+
+
+def test_production_cm_runner_rejects_input_symlinks_no_follow(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    module = _load_analysis_plane()
+    req_path, snapshots_path, out_dir, container = _write_1ubq_run_inputs(tmp_path, symlink_candidate=True)
     monkeypatch.setattr(sys, "argv", [
         "run_conformational_mapping_analysis_plane.py",
-        "--request", str(request), "--runtime-registry", str(registry),
-        "--snapshots", str(snapshots), "--canonical", str(canonical),
-        "--checkpoint", FRUSTRAMPNN_RUNTIME_IDENTITY.checkpoint_path,
-        "--checkpoint-id", FRUSTRAMPNN_RUNTIME_IDENTITY.checkpoint_id,
-        "--frustrampnn-container", str(container), "--gpu-id", "0", "--out", str(output),
+        "--request", str(req_path),
+        "--snapshots", str(snapshots_path),
+        "--out", str(out_dir),
+        "--container", str(container),
+        "--gpu-id", "0",
     ])
-    with pytest.raises(Exception, match="symlink|no-follow|without following"):
+    with pytest.raises(Exception, match="symlink|without following"):
         module.main()
-    assert inference_calls == []
-    copied = output / relative
-    assert copied.is_symlink() or copied.parent.is_symlink()
 
 
 def test_cm_analysis_plane_omits_state_artifact_index_member_without_comparison_authority(
-    tmp_path: Path,
-    monkeypatch,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     module = _load_analysis_plane()
-    canonical = tmp_path / "canonical"
-    canonical.mkdir()
-    (canonical / "derived").mkdir()
-    (canonical / "cm_ensemble_v1.json").write_text(json.dumps({"candidates": []}))
-    request = tmp_path / "cm_request_v1.json"
-    request.write_text(json.dumps({
-        "request_id": "request-no-authority", "request_sha256": "a" * 64,
-        "backend": "protenix_v2_ensemble",
-        "analysis_policy": {"clash_detector_id": "test", "clash_detector_version": "1"},
-    }))
-    snapshots = tmp_path / "snapshots.json"
-    snapshots.write_text("[]")
-    container = tmp_path / "frustrampnn.sif"
-    container.write_bytes(b"container")
-    _allow_test_container(module, container, monkeypatch)
-    runtime_registry = tmp_path / "runtime-registry.json"
-    runtime_registry.write_text(json.dumps({
-        "analysis_runtime": {
-            "container_name": container.name,
-            "container_sha256": "a" * 64,
-        }
-    }))
-    tool = tmp_path / "apptainer"
-    tool.write_bytes(b"tool")
-    monkeypatch.setattr(module.shutil, "which", lambda _name: str(tool))
-    monkeypatch.setattr(
-        module,
-        "_open_verified_container",
-        lambda *_args: (os.open(container, os.O_RDONLY), "a" * 64),
-    )
-    monkeypatch.setattr(
-        module._frustrampnn_runtime,
-        "_container_sha256_many",
-        lambda _apptainer, _container, paths, **_kwargs: {
-            paths[0]: FRUSTRAMPNN_RUNTIME_IDENTITY.executable_sha256,
-            paths[1]: FRUSTRAMPNN_RUNTIME_IDENTITY.checkpoint_sha256,
-        },
-    )
-    monkeypatch.setattr(
-        module,
-        "analyze_landscapes",
-        lambda *_args, **_kwargs: {
-            "analysis_id": "analysis", "support_records": [], "pair_ledger": [],
-            "ranking_policy": {}, "clash_records": [], "exclusions": [], "results": [],
-        },
-    )
-    monkeypatch.setattr(module, "derive_state_landscape_analysis_for_request", lambda *_args: None)
-    output = tmp_path / "output"
-    monkeypatch.setattr(
-        sys,
-        "argv",
-        [
-            "run_conformational_mapping_analysis_plane.py",
-            "--request", str(request), "--runtime-registry", str(runtime_registry),
-            "--snapshots", str(snapshots), "--canonical", str(canonical),
-            "--checkpoint", FRUSTRAMPNN_RUNTIME_IDENTITY.checkpoint_path,
-            "--checkpoint-id", "test",
-            "--frustrampnn-container", str(container), "--gpu-id", "0", "--out", str(output),
-        ],
-    )
+    req_path, snapshots_path, out_dir, container = _write_1ubq_run_inputs(tmp_path)
 
-    module.main()
+    def fake_exec(argv: list[str], _fd: int) -> None:
+        bind_out = next(item for item in argv if item.endswith(":/bms/output:rw"))
+        host_out = Path(bind_out.split(":/bms/output:rw")[0])
+        shutil.copytree(FRUSTRA_FIXTURE_PDB, host_out / DIRECTORY)
 
-    index = json.loads((output / "cm_derived_index_v1.json").read_text())
-    assert "state_landscape_analyses" not in index
-
-
-def test_cm_analysis_plane_closes_pinned_container_when_asset_verification_fails(
-    tmp_path: Path, monkeypatch,
-) -> None:
-    module = _load_analysis_plane()
-    canonical = tmp_path / "canonical"; canonical.mkdir()
-    (canonical / "cm_ensemble_v1.json").write_text('{"candidates":[]}', encoding="utf-8")
-    request = tmp_path / "request.json"
-    request.write_text('{"request_id":"r","request_sha256":"' + "a" * 64 + '","backend":"external_import","analysis_policy":{}}', encoding="utf-8")
-    snapshots = tmp_path / "snapshots.json"; snapshots.write_text("[]", encoding="utf-8")
-    container = tmp_path / "frustrampnn.sif"; container.write_bytes(b"container")
-    _allow_test_container(module, container, monkeypatch)
-    registry = tmp_path / "registry.json"
-    registry.write_text(json.dumps({"analysis_runtime": {
-        "container_name": container.name, "container_sha256": "a" * 64,
-    }}), encoding="utf-8")
-    descriptor = os.open(container, os.O_RDONLY)
-    closed: list[int] = []
-
-    class SpyPin:
-        def __init__(self, fd: int, sha256: str):
-            self.fd = fd; self.sha256 = sha256
-            self.closed = False
-            self.proc_path = Path(f"/proc/self/fd/{fd}")
-        def close(self) -> None:
-            closed.append(self.fd)
-            os.close(self.fd)
-
-    monkeypatch.setattr(module, "_open_verified_container", lambda *_args: (descriptor, "a" * 64))
-    monkeypatch.setattr(module._frustrampnn_runtime, "PinnedContainer", SpyPin)
-    monkeypatch.setattr(module.shutil, "which", lambda _name: "/usr/bin/apptainer")
-    monkeypatch.setattr(module._frustrampnn_runtime, "_container_sha256_many",
-        lambda _apptainer, _container, paths, **_kwargs: {
-            paths[0]: FRUSTRAMPNN_RUNTIME_IDENTITY.executable_sha256,
-            paths[1]: "0" * 64,
-        })
+    monkeypatch.setattr(module, "_execute_pinned_command", fake_exec)
     monkeypatch.setattr(sys, "argv", [
         "run_conformational_mapping_analysis_plane.py",
-        "--request", str(request), "--runtime-registry", str(registry),
-        "--snapshots", str(snapshots), "--canonical", str(canonical),
-        "--checkpoint", FRUSTRAMPNN_RUNTIME_IDENTITY.checkpoint_path,
-        "--checkpoint-id", "megascale.ckpt", "--frustrampnn-container", str(container),
-        "--gpu-id", "0", "--out", str(tmp_path / "out"),
+        "--request", str(req_path),
+        "--snapshots", str(snapshots_path),
+        "--out", str(out_dir),
+        "--container", str(container),
+        "--gpu-id", "0",
     ])
-    with pytest.raises(RuntimeError, match="checkpoint SHA-256"):
+    module.main()
+    index = json.loads((out_dir / "cm_derived_index_v1.json").read_text(encoding="utf-8"))
+    assert "state_landscape_analyses" not in index
+    assert len(index["landscapes"]) == 1
+    assert index["landscapes"][0]["tool_id"] == "pytorch_frustratometer"
+    assert index["landscapes"][0]["threshold_policy_id"] == "pytorch_frustratometer_singleresidue_v1"
+    unsigned = {k: v for k, v in index.items() if k != "index_sha256"}
+    assert index["index_sha256"] == canonical_sha256(unsigned)
+
+
+def test_cm_analysis_plane_closes_pinned_container_when_execution_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    module = _load_analysis_plane()
+    req_path, snapshots_path, out_dir, container = _write_1ubq_run_inputs(tmp_path)
+    closed = False
+
+    class SpyPin(module._frustratometer_runtime.PinnedContainer):
+        def close(self) -> None:
+            nonlocal closed
+            closed = True
+            super().close()
+
+    monkeypatch.setattr(module._frustratometer_runtime, "PinnedContainer", SpyPin)
+    monkeypatch.setattr(module, "_execute_pinned_command", lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("boom")))
+    monkeypatch.setattr(sys, "argv", [
+        "run_conformational_mapping_analysis_plane.py",
+        "--request", str(req_path),
+        "--snapshots", str(snapshots_path),
+        "--out", str(out_dir),
+        "--container", str(container),
+        "--gpu-id", "0",
+    ])
+    with pytest.raises(RuntimeError, match="boom"):
         module.main()
-    assert closed == [descriptor]
-    with pytest.raises(OSError):
-        os.fstat(descriptor)
+    assert closed is True

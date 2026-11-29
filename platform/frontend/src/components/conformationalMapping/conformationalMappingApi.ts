@@ -2,9 +2,47 @@ import axios from 'axios';
 import type { HostedMsaSettings } from '../../lib/msaPolicy';
 
 import { api, prepareExecutionPlacement, type ExecutionPlacement, type JobLogs } from '../../lib/api';
-import { parseFrustraMpnnSourceInspection } from '../../lib/frustraMpnnApi';
-import type { FrustraMpnnRequestedSettings } from '../frustrampnn/frustraMpnnSettingsState';
-import type { FrustraMpnnSourceInspection } from '../frustrampnn/frustraMpnnSettingsState';
+import type { FrustratometerSettings } from '../../lib/frustratometerApi';
+
+export interface CmFrustratometerInspectableEntity {
+    entity_instance_id: string;
+    source_entity_id: string | null;
+    label_asym_id: string | null;
+    auth_asym_id: string | null;
+    pdb_chain_id: string | null;
+}
+
+export interface CmFrustratometerSequenceSpan {
+    entity_instance_id: string;
+    source_entity_id: string | null;
+    label_asym_id: string | null;
+    auth_asym_id: string | null;
+    sequence_start: number;
+    sequence_end: number;
+}
+
+export interface CmFrustratometerInspectableResidue {
+    entity_instance_id: string;
+    source_entity_id: string | null;
+    label_asym_id: string | null;
+    auth_asym_id: string | null;
+    label_seq_id: number | null;
+    auth_seq_id: number;
+    insertion_code: string;
+    sequence_index: number;
+    residue_name: string;
+    wt: string;
+}
+
+export interface CmFrustratometerSourceInspection {
+    source_models: number[];
+    selected_source_model: number;
+    observed_altlocs: string[];
+    selected_altloc: string;
+    protein_entities: CmFrustratometerInspectableEntity[];
+    protein_sequence_spans: CmFrustratometerSequenceSpan[];
+    mapped_residues: CmFrustratometerInspectableResidue[];
+}
 
 export type CmBackend = 'protenix_v2_ensemble' | 'confornets' | 'external_import';
 export type CmSourceKind =
@@ -116,7 +154,7 @@ export interface CmSubmitRequest extends ExecutionPlacement {
     feature_policy: CmFeaturePolicy;
     runtime_policy: CmRuntimePolicy;
     analysis_policy: CmAnalysisPolicy;
-    frustrampnn_settings: FrustraMpnnRequestedSettings;
+    frustratometer_settings: FrustratometerSettings;
     state_landscape_comparison?: CmStateLandscapeComparison;
     registered_snapshot_id?: string;
     /** Bounded wire collection containing exactly one completed-run or uploaded mmCIF source. */
@@ -545,11 +583,130 @@ export const listCmSourcePage = async (query: CmSourcePageQuery): Promise<CmSour
 export const getCmSource = async (sourceId: string): Promise<CmSource> =>
     (await api.get<CmSource>(`/api/conformational-mapping/sources/${encodeURIComponent(sourceId)}`)).data;
 
-export const inspectCmFrustrampnnSource = async (
+const cmInspectionRecord = (value: unknown, label: string): Record<string, unknown> => {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) {
+        throw new Error(`${label} must be an object`);
+    }
+    return value as Record<string, unknown>;
+};
+
+const cmInspectionInteger = (value: unknown, label: string, min?: number): number => {
+    if (typeof value !== 'number' || !Number.isInteger(value) || (min !== undefined && value < min)) {
+        throw new Error(`${label} must be a valid integer`);
+    }
+    return value;
+};
+
+const cmInspectionNullableString = (value: unknown, label: string): string | null => {
+    if (value === null) return null;
+    if (typeof value !== 'string') throw new Error(`${label} must be a string or null`);
+    return value;
+};
+
+const cmInspectionAltloc = (value: unknown, label: string): string => {
+    if (typeof value !== 'string' || !/^(?:|[A-Za-z0-9])$/.test(value)) {
+        throw new Error(`${label} must be an empty string or single altloc identifier`);
+    }
+    return value;
+};
+
+export const parseCmFrustratometerSourceInspection = (value: unknown): CmFrustratometerSourceInspection => {
+    const payload = cmInspectionRecord(value, 'PyTorch Frustratometer source inspection');
+    const sourceModels = Array.isArray(payload.source_models)
+        ? payload.source_models.map((item, index) => cmInspectionInteger(item, `source_models[${index}]`, 1))
+        : (() => { throw new Error('source_models must be an array'); })();
+    if (sourceModels.length === 0 || new Set(sourceModels).size !== sourceModels.length) {
+        throw new Error('source_models must contain unique available model numbers');
+    }
+    const selectedSourceModel = cmInspectionInteger(payload.selected_source_model, 'selected_source_model', 1);
+    if (!sourceModels.includes(selectedSourceModel)) {
+        throw new Error('selected_source_model must be one of source_models');
+    }
+    if (!Array.isArray(payload.observed_altlocs)) throw new Error('observed_altlocs must be an array');
+    const observedAltlocs = payload.observed_altlocs.map((item, index) => cmInspectionAltloc(item, `observed_altlocs[${index}]`));
+    if (new Set(observedAltlocs).size !== observedAltlocs.length) {
+        throw new Error('observed_altlocs must contain unique choices');
+    }
+    const selectedAltloc = cmInspectionAltloc(payload.selected_altloc, 'selected_altloc');
+    if (!observedAltlocs.includes(selectedAltloc)) {
+        throw new Error('selected_altloc must be one of observed_altlocs');
+    }
+    if (!Array.isArray(payload.protein_entities) || !Array.isArray(payload.mapped_residues)) {
+        throw new Error('source inspection selectors must be arrays');
+    }
+    const hasSequenceSpans = Object.prototype.hasOwnProperty.call(payload, 'protein_sequence_spans');
+    if (hasSequenceSpans && !Array.isArray(payload.protein_sequence_spans)) {
+        throw new Error('protein_sequence_spans must be an array');
+    }
+    const proteinEntities = payload.protein_entities.map((item, index): CmFrustratometerInspectableEntity => {
+        const rec = cmInspectionRecord(item, `protein_entities[${index}]`);
+        if (typeof rec.entity_instance_id !== 'string' || !rec.entity_instance_id) {
+            throw new Error(`protein_entities[${index}].entity_instance_id must be a non-empty string`);
+        }
+        return {
+            entity_instance_id: rec.entity_instance_id,
+            source_entity_id: cmInspectionNullableString(rec.source_entity_id, `protein_entities[${index}].source_entity_id`),
+            label_asym_id: cmInspectionNullableString(rec.label_asym_id, `protein_entities[${index}].label_asym_id`),
+            auth_asym_id: cmInspectionNullableString(rec.auth_asym_id, `protein_entities[${index}].auth_asym_id`),
+            pdb_chain_id: cmInspectionNullableString(rec.pdb_chain_id, `protein_entities[${index}].pdb_chain_id`),
+        };
+    });
+    const proteinSequenceSpans = hasSequenceSpans
+        ? (payload.protein_sequence_spans as unknown[]).map((item, index): CmFrustratometerSequenceSpan => {
+            const rec = cmInspectionRecord(item, `protein_sequence_spans[${index}]`);
+            if (typeof rec.entity_instance_id !== 'string' || !rec.entity_instance_id) {
+                throw new Error(`protein_sequence_spans[${index}].entity_instance_id must be a non-empty string`);
+            }
+            return {
+                entity_instance_id: rec.entity_instance_id,
+                source_entity_id: cmInspectionNullableString(rec.source_entity_id, `protein_sequence_spans[${index}].source_entity_id`),
+                label_asym_id: cmInspectionNullableString(rec.label_asym_id, `protein_sequence_spans[${index}].label_asym_id`),
+                auth_asym_id: cmInspectionNullableString(rec.auth_asym_id, `protein_sequence_spans[${index}].auth_asym_id`),
+                sequence_start: cmInspectionInteger(rec.sequence_start, `protein_sequence_spans[${index}].sequence_start`, 1),
+                sequence_end: cmInspectionInteger(rec.sequence_end, `protein_sequence_spans[${index}].sequence_end`, 1),
+            };
+        })
+        : [];
+    const mappedResidues = payload.mapped_residues.map((item, index): CmFrustratometerInspectableResidue => {
+        const rec = cmInspectionRecord(item, `mapped_residues[${index}]`);
+        if (typeof rec.entity_instance_id !== 'string' || !rec.entity_instance_id
+            || typeof rec.insertion_code !== 'string'
+            || typeof rec.residue_name !== 'string'
+            || typeof rec.wt !== 'string') {
+            throw new Error(`mapped_residues[${index}] fields are invalid`);
+        }
+        const labelSeqId = rec.label_seq_id === null
+            ? null
+            : cmInspectionInteger(rec.label_seq_id, `mapped_residues[${index}].label_seq_id`, 1);
+        return {
+            entity_instance_id: rec.entity_instance_id,
+            source_entity_id: cmInspectionNullableString(rec.source_entity_id, `mapped_residues[${index}].source_entity_id`),
+            label_asym_id: cmInspectionNullableString(rec.label_asym_id, `mapped_residues[${index}].label_asym_id`),
+            auth_asym_id: cmInspectionNullableString(rec.auth_asym_id, `mapped_residues[${index}].auth_asym_id`),
+            label_seq_id: labelSeqId,
+            auth_seq_id: cmInspectionInteger(rec.auth_seq_id, `mapped_residues[${index}].auth_seq_id`),
+            insertion_code: rec.insertion_code,
+            sequence_index: cmInspectionInteger(rec.sequence_index, `mapped_residues[${index}].sequence_index`, 1),
+            residue_name: rec.residue_name,
+            wt: rec.wt,
+        };
+    });
+    return {
+        source_models: sourceModels,
+        selected_source_model: selectedSourceModel,
+        observed_altlocs: observedAltlocs,
+        selected_altloc: selectedAltloc,
+        protein_entities: proteinEntities,
+        protein_sequence_spans: proteinSequenceSpans,
+        mapped_residues: mappedResidues,
+    };
+};
+
+export const inspectCmFrustratometerSource = async (
     sourceId: string,
-): Promise<FrustraMpnnSourceInspection> => parseFrustraMpnnSourceInspection(
+): Promise<CmFrustratometerSourceInspection> => parseCmFrustratometerSourceInspection(
     (await api.get<unknown>(
-        `/api/conformational-mapping/sources/${encodeURIComponent(sourceId)}/frustrampnn-inspection`,
+        `/api/conformational-mapping/sources/${encodeURIComponent(sourceId)}/frustratometer-inspection`,
     )).data,
 );
 

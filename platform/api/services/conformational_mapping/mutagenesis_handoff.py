@@ -157,7 +157,7 @@ def prepare_handoff(
             "sort_keys": result.get("sort_keys", {}),
         },
         "warnings": [
-            "FrustraMPNN score differences are empirical model outputs, not thermodynamic free energies or functional-effect claims."
+            "PyTorch Frustratometer score differences are empirical model outputs, not thermodynamic free energies or functional-effect claims."
         ],
         "feature_policy": normalized_feature_policy,
         "resampling_settings": normalized_resampling_settings,

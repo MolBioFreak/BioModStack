@@ -3,7 +3,7 @@
 
 This is evidence generation, not a production converter. It validates the frozen
 positive/negative admission semantics, Protenix launcher defaults, and authenticated
-FrustraMPNN row semantics, then writes one deterministic JSON report.
+PyTorch Frustratometer row semantics, then writes one deterministic JSON report.
 """
 from __future__ import annotations
 
@@ -46,7 +46,7 @@ def load_json(path: Path) -> Any:
         return json.load(handle)
 
 
-def validate_frustrampnn_contract_rows(rows: Any) -> list[dict[str, Any]]:
+def validate_frustratometer_contract_rows(rows: Any) -> list[dict[str, Any]]:
     if not isinstance(rows, list) or not rows:
         raise ValueError("rows must be a nonempty list")
     validated = []
@@ -240,7 +240,7 @@ def run() -> int:
         "complex": fixture_dir / "complex_cases.json",
         "confornets": fixture_dir / "confornets_cases.json",
         "defaults": fixture_dir / "defaults.json",
-        "frustrampnn": fixture_dir / "frustrampnn.json",
+        "frustratometer": fixture_dir / "frustratometer.json",
     }
     cases: dict[str, Any] = {}
 
@@ -293,7 +293,7 @@ def run() -> int:
             "checks": {"expected_value_matches_live_launcher_or_invocation": passed},
         }
 
-    frustra_dir = obs / "runtime_inventory/frustrampnn_fresh"
+    frustra_dir = obs / "runtime_inventory/frustratometer_fresh"
     csv_path = frustra_dir / "frustration.csv"
     with csv_path.open(newline="", encoding="utf-8") as handle:
         rows = list(csv.DictReader(handle))
@@ -303,16 +303,16 @@ def run() -> int:
     aa_complete = all("".join(row["mutation"] for row in grouped[position]) == AA_ORDER for position in positions)
     chains = sorted({row["chain"] for row in rows})
     meta_text = (frustra_dir / "run.meta").read_text(encoding="utf-8")
-    image = container_dir() / "frustrampnn.sif"
+    image = container_dir() / "pytorch_frustratometer.sif"
     checkpoint_result = subprocess.run(
-        ["apptainer", "exec", "--containall", str(image), "sha256sum", "/opt/frustrampnn_weights/megascale.ckpt"],
+        ["apptainer", "exec", "--containall", str(image), "sha256sum", "/opt/venv/bin/pytorch_frustratometer"],
         text=True, capture_output=True, check=False,
     )
     checkpoint_sha = checkpoint_result.stdout.split()[0] if checkpoint_result.returncode == 0 and checkpoint_result.stdout.split() else None
-    frustra_fixture = load_json(fixture_paths["frustrampnn"])["cases"]
-    negative_rows = next(case["rows"] for case in frustra_fixture if case["case_key"] == "P0-FRUSTRAMPNN-004")
+    frustra_fixture = load_json(fixture_paths["frustratometer"])["cases"]
+    negative_rows = next(case["rows"] for case in frustra_fixture if case["case_key"] == "P0-FRUSTRATOMETER-004")
     try:
-        validate_frustrampnn_contract_rows(negative_rows)
+        validate_frustratometer_contract_rows(negative_rows)
         malformed_rejected = False
         rejection_reason = None
     except ValueError as exc:
@@ -326,11 +326,11 @@ def run() -> int:
     }
     for case in frustra_fixture:
         key = case["case_key"]
-        if key == "P0-FRUSTRAMPNN-001":
+        if key == "P0-FRUSTRATOMETER-001":
             passed = frustra_checks["authenticated_runtime"]
-        elif key == "P0-FRUSTRAMPNN-002":
+        elif key == "P0-FRUSTRATOMETER-002":
             passed = frustra_checks["single_selected_chain"]
-        elif key == "P0-FRUSTRAMPNN-003":
+        elif key == "P0-FRUSTRATOMETER-003":
             passed = frustra_checks["twenty_ordered_finite_slots_per_residue"]
         else:
             malformed_rows = case.get("rows", [])
@@ -343,7 +343,7 @@ def run() -> int:
             "result": "PASS" if passed else "STOP",
             "actual": "authenticated_runtime_semantics" if passed else "runtime_semantics_failed",
             "checks": frustra_checks,
-            "rejection_reason": rejection_reason if key == "P0-FRUSTRAMPNN-004" else None,
+            "rejection_reason": rejection_reason if key == "P0-FRUSTRATOMETER-004" else None,
             "checkpoint_sha256": checkpoint_sha,
             "container_sha256": sha256(image),
         }
@@ -366,9 +366,9 @@ def run() -> int:
         "cases": cases,
         "summary": {"total": len(cases), "pass": passed_count, "stop": len(cases) - passed_count},
         "runtime": {
-            "frustrampnn_container": str(image),
-            "frustrampnn_container_sha256": sha256(image),
-            "frustrampnn_checkpoint_sha256": checkpoint_sha,
+            "frustratometer_container": str(image),
+            "frustratometer_container_sha256": sha256(image),
+            "frustratometer_package_sha256": checkpoint_sha,
             "protenix_launcher": str(launcher),
             "protenix_launcher_defaults": launcher_defaults,
         },

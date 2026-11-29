@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://biomodstack.org/schemas/conformational_mapping/cm_state_landscape_analysis_v1.schema.json",
-  "title": "BioModStack state-conditioned FrustraMPNN landscape analysis v1",
+  "title": "BioModStack state-conditioned PyTorch Frustratometer landscape analysis v1",
   "type": "object",
   "additionalProperties": false,
   "required": ["schema_name", "schema_version", "analysis_id", "source_ensemble_sha256", "source_landscape_sha256", "source_structure_map_sha256", "comparison_mode", "comparison_target_id", "comparison_scope", "reference_backend_coordinates", "reference_candidate_id", "resolved_pairs", "comparison_sha256", "formula_version", "formula_sha256", "policy_sha256", "rows", "support_ledger", "exclusion_ledger"],

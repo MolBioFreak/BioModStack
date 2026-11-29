@@ -318,7 +318,7 @@ async def _materialize_preallocated_cm_job(
         "runtime_policy": runtime_policy,
         "analysis_policy": analysis_policy,
     }
-    for field in ("frustrampnn_settings", "state_landscape_comparison"):
+    for field in ("frustratometer_settings", "state_landscape_comparison"):
         if field in submission:
             request_params[field] = copy.deepcopy(submission[field])
     analysis_targets: list[dict[str, Any]]
