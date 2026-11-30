@@ -1,5 +1,4 @@
 export const DEDICATED_LAUNCHER_TEMPLATE_IDS = [
-    'mutagenesis',
     'antibody_denovo',
     'structure_prediction',
     'protein_modification_experimental',

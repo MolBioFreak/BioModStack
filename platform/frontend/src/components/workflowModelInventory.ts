@@ -14,23 +14,13 @@ export interface UniqueWorkflowModelEntry {
 
 export const WORKFLOW_MODEL_INVENTORY: WorkflowModelInventoryEntry[] = [
     {
-        workflowId: 'mutagenesis',
-        label: 'Mutagenesis Library',
-        modelTopics: ['boltz2', 'esmfold2'],
-        sourceFiles: [
-            'platform/frontend/src/components/JobSubmission.tsx',
-            'platform/frontend/src/components/MutagenesisTemplate.tsx',
-            'main.nf',
-            'nextflow.config',
-        ],
-    },
-    {
         workflowId: 'structure_prediction',
         label: 'Structure Prediction',
         modelTopics: ['boltz2', 'fold_cp', 'protenix', 'esmfold2', 'pytorch_frustratometer'],
         sourceFiles: [
             'platform/api/config/templates/structure_prediction.yaml',
             'platform/api/config/models/boltz_cp_experimental.yaml',
+            'platform/frontend/src/components/JobSubmission.tsx',
             'platform/frontend/src/components/StructurePredictionTemplate.tsx',
             'workflows/boltz_cp_experimental.nf',
             'main.nf',
@@ -111,7 +101,7 @@ export const UNIQUE_WORKFLOW_MODEL_TOPICS = Array.from(
 
 export const getWorkflowModelTopics = (workflowId: string | null | undefined): ModelDocumentationTopic[] => {
     if (!workflowId) return [];
-    const canonicalWorkflowId = workflowId === 'esmfold2'
+    const canonicalWorkflowId = workflowId === 'esmfold2' || workflowId === 'mutagenesis'
         ? 'structure_prediction'
         : workflowId === 'protein_cad_experimental'
             ? 'protein_modification_experimental'

@@ -29,8 +29,6 @@ import { api, EXECUTION_TARGET_STORAGE_KEY, completeCurrentLaunchContext, fetchM
 import { getLaunchContext, type JsonObject } from '../lib/projectManager';
 import { SequenceManagerModal } from './SequenceManagerModal';
 import { TemplateManagerModal } from './TemplateManagerModal';
-import { buildMutagenesisWorkflowRequest } from '../lib/mutagenesisWorkflowRequest';
-const MutagenesisTemplate = lazy(() => import('./MutagenesisTemplate').then(m => ({ default: m.MutagenesisTemplate })));
 const AntibodyDenovoTemplate = lazy(() => import('./AntibodyDenovoTemplate').then(m => ({ default: m.AntibodyDenovoTemplate })));
 
 const StructurePredictionTemplate = lazy(() => import('./StructurePredictionTemplate').then(m => ({ default: m.StructurePredictionTemplate })));
@@ -143,8 +141,6 @@ const getCompactTemplateDescription = (template: UntypedApiValue): string => {
             return 'Complete-complex Protenix v2 ensembles, canonical ConforNets/import alternatives, residue mapping, PyTorch Frustratometer landscapes, and support-ranked comparison.';
         case 'esmfold2':
             return 'ESMFold2 engine inside Structure Prediction.';
-        case 'mutagenesis':
-            return 'Build variant libraries and predict structures.';
         default:
             return template.short_description || template.summary || template.description || '';
     }
@@ -221,16 +217,18 @@ export function JobSubmission() {
 
     // Read template from URL, allows page refresh and bookmarking
     const urlTemplate = searchParams.get('template');
-    const routeTemplateId = bc2DirectEntry ? 'antibody_denovo' : isDeNovoModel(urlTemplate) || isDeNovoModel(searchParams.get('model'))
+    const legacyMutagenesisRoute = urlTemplate === 'mutagenesis';
+    const normalizedUrlTemplate = legacyMutagenesisRoute ? 'structure_prediction' : urlTemplate;
+    const routeTemplateId = bc2DirectEntry ? 'antibody_denovo' : isDeNovoModel(normalizedUrlTemplate) || isDeNovoModel(searchParams.get('model'))
         ? DE_NOVO_TEMPLATE
-        : urlTemplate;
+        : normalizedUrlTemplate;
     const [selectedTemplateId, setSelectedTemplateIdInternal] = useState<string | null>(routeTemplateId);
     const [engineChooserOpen, setEngineChooserOpen] = useState(false);
 
     const pendingTemplateRoute = useRef<string | null | undefined>(undefined);
     // Wrapper to sync state with URL
     const setSelectedTemplateId = useCallback((id: string | null) => {
-        const canonicalId = id;
+        const canonicalId = id === 'mutagenesis' ? 'structure_prediction' : id;
         pendingTemplateRoute.current = canonicalId;
         setSelectedTemplateIdInternal(canonicalId);
         setEngineChooserOpen(false);
@@ -545,17 +543,25 @@ export function JobSubmission() {
             setClonedValues({ ...data.params, name: data.name, ...(data.mode !== undefined ? { mode: data.mode } : {}) });
         }
         else if ((data.params?.mutagenesis_variants || data.params?.mutation_variant)
-            && ['boltz2', 'esmfold2'].includes(data.model_id)) {
+            && ['boltz2', 'esmfold2', 'protenix', 'boltz_cp_experimental'].includes(data.model_id)) {
             setWizardMode('templates');
-            setSelectedTemplateId('mutagenesis');
+            setSelectedTemplateId('structure_prediction');
             // Expanded child Jobs retain only their own sequence and components, not the library.
             const variants = data.params.mutation_variant && data.params.sequence
                 ? [{ ...data.params.mutation_variant, name: data.params.sequence_name || data.params.mutation_variant.name,
                     sequence: data.params.sequence, mutations: [], complex_components: data.params.complex_components }]
                 : data.params.mutagenesis_variants;
+            const predMethod = data.model_id === 'esmfold2'
+                ? 'esmfold2'
+                : data.model_id === 'protenix'
+                    ? 'protenix'
+                    : data.model_id === 'boltz_cp_experimental'
+                        ? 'fold_cp'
+                        : 'boltz';
             setClonedValues({ ...data.params, name: data.name, model_id: data.model_id,
-                pred_method: data.model_id === 'esmfold2' ? 'esmfold2' : 'boltz',
-                mutagenesis_variants: variants });
+                pred_method: predMethod,
+                mutagenesis_variants: variants,
+                open_mutagenesis_panel: true });
             setDedicatedTemplateVersion(version => version + 1);
         }
         // 3. Fold-CP reopens as a predictor inside Structure Prediction.
@@ -734,7 +740,6 @@ export function JobSubmission() {
             'protein_modification_experimental',
             'conformational_mapping',
             'molecular_dynamics',
-            'mutagenesis',
         ];
         const combined = [...visibleApiTemplates.filter((t: UntypedApiValue) => !t.experimental), ...launcherWorkflowTemplates];
         return combined.sort((left: UntypedApiValue, right: UntypedApiValue) => {
@@ -1882,32 +1887,7 @@ export function JobSubmission() {
                     {/* Templates Mode */}
                     {(wizardMode === 'templates' || wizardMode === 'experimental') && (
                         <div className="space-y-4">
-                            {selectedTemplateId === 'mutagenesis' ? (
-                                <MutagenesisTemplate
-                                    key={`mutagenesis:${dedicatedTemplateVersion}`}
-                                    initialValues={clonedValues}
-                                    onDraftChange={draft => { if (projectSetup.active) setProjectDraftValues(draft); }}
-                                    onOpenTemplateManager={openTemplateManager}
-                                    onBack={handleDedicatedTemplateBack}
-                                    onSubmit={async (jobNamePrefix, variants, predictorConfig) => {
-                                        // MUTAGENESIS BATCH: Single API call with all variants
-                                        // Each variant regenerates its own MSA (no shared reference MSA)
-
-                                        console.log('[MUTAGENESIS BATCH] Submitting', variants.length, 'variants as single batch');
-                                        if (predictorConfig.msa_reference_sequence) {
-                                            console.log('[MUTAGENESIS BATCH] Ignoring reference MSA (mutants regenerate MSAs)');
-                                        }
-
-
-                                        try {
-                                            await submitMutation.mutateAsync(buildMutagenesisWorkflowRequest(jobNamePrefix, variants, predictorConfig));
-                                            queryClient.invalidateQueries({ queryKey: ['jobs'] });
-                                        } catch (error) {
-                                            console.error("[MUTAGENESIS BATCH] Submission failed", error);
-                                        }
-                                    }}
-                                />
-                            ) : selectedTemplateId === 'antibody_denovo' && clonedValues?.model_id === 'bindcraft2' && clonedValues.mode && clonedValues.mode !== 'campaign' ? (
+                            {selectedTemplateId === 'antibody_denovo' && clonedValues?.model_id === 'bindcraft2' && clonedValues.mode && clonedValues.mode !== 'campaign' ? (
                                 <BindCraft2LifecycleDraft key={`bc2-action:${dedicatedTemplateVersion}:${clonedValues.mode}`}
                                     initialValues={clonedValues} onBack={handleDedicatedTemplateBack}
                                     onDraftChange={draft => { binderDraftRef.current = draft; if (projectSetup.active) setProjectDraftValues(draft); }}
@@ -1989,7 +1969,7 @@ export function JobSubmission() {
                                         navigate(`/submit?${back}`);
                                     } : handleDedicatedTemplateBack}
                                     onOpenTemplateManager={openTemplateManager}
-                                    initialValues={durableMdDetour.data ? { ...durableMdDetour.data.composition, md_exact_sequence: durableMdDetour.data.composition.sequence } : clonedValues}
+                                    initialValues={durableMdDetour.data ? { ...durableMdDetour.data.composition, md_exact_sequence: durableMdDetour.data.composition.sequence } : (clonedValues ?? (legacyMutagenesisRoute ? { open_mutagenesis_panel: true } : undefined))}
                                     onDraftChange={projectSetup.active ? setProjectDraftValues : undefined}
                                     sourceSequenceId={durableMdDetour.data ? null : mdHandoff.route?.sourceSequenceId ?? null}
                                     mdDraftId={mdHandoff.route?.draftId ?? null}
@@ -2405,17 +2385,6 @@ export function JobSubmission() {
                 )}
             </main>
             </div>
-
-            {/* Loading Overlay for Batch Submission */}
-            {submitMutation.isPending && selectedTemplateId === 'mutagenesis' && (
-                <div className="fixed inset-0 bg-black/80 backdrop-blur-sm z-[100] flex items-center justify-center">
-                    <div className="bg-slate-900 border border-slate-700 p-8 rounded-2xl shadow-2xl flex flex-col items-center">
-                        <div className="w-16 h-16 border-4 border-accent/30 border-t-accent rounded-full animate-spin mb-4" />
-                        <h3 className="text-xl font-bold text-white mb-2">Submitting Batch Jobs...</h3>
-                        <p className="text-slate-400">Please wait while we launch your variant library.</p>
-                    </div>
-                </div>
-            )}
 
             {/* File Browser Modal */}
             {showFileBrowser && (
