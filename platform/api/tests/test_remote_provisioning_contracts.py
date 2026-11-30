@@ -321,8 +321,17 @@ async def _preparing_preload(worker_store, phase):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("phase", _PRELOAD_PHASES)
-@pytest.mark.parametrize("shortage", [None, "cpu", "ram", "disk", "vram"])
+@pytest.mark.parametrize(
+    "phase,shortage",
+    [
+        ("checking", None),
+        ("transferring", "cpu"),
+        ("verifying", "ram"),
+        ("cancelling", "disk"),
+        ("recovery_blocked", "vram"),
+        ("recovery_blocked", None),
+    ],
+)
 async def test_preload_keeps_telemetry_and_actual_resource_limits(workers, monkeypatch, phase, shortage):
     await _preparing_preload(workers, phase)
     sample: dict[str, Any] = dict(

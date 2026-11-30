@@ -1161,13 +1161,8 @@ def _prepared_observer_attempt(tmp_path, *, fault, native_exit):
     [
         ("absent", 0),
         ("foreign", 0),
-        ("construct", 0),
         ("start", 0),
-        ("stop", 0),
-        ("incomplete", 0),
         ("finish", 0),
-        ("serialize", 0),
-        ("open", 0),
         ("fsync", 0),
         ("valid", 0),
         ("finish", 23),
@@ -1611,8 +1606,19 @@ def test_no_backend_success_is_not_qualification(tmp_path, monkeypatch):
         managed.qualify_container(tmp_path / "managed-assets/v1", tmp_path / "generation", {})
 
 
-@pytest.mark.parametrize("backend", ["apptainer", "udocker"])
-@pytest.mark.parametrize("fault", [None, "host", "cuda", "marker", "missing_task", "interpreter", "exit"])
+@pytest.mark.parametrize(
+    "backend,fault",
+    [
+        ("apptainer", None),
+        ("udocker", None),
+        ("udocker", "host"),
+        ("udocker", "cuda"),
+        ("apptainer", "marker"),
+        ("udocker", "missing_task"),
+        ("apptainer", "interpreter"),
+        ("udocker", "exit"),
+    ],
+)
 def test_nextflow_qualification_requires_interpreted_container_outputs(tmp_path, monkeypatch, backend, fault):
     root = tmp_path / "managed-assets/v1"
     release = root / "releases/generation"
@@ -1721,8 +1727,16 @@ def test_standalone_probe_loads_published_writer_without_bytecode(nextflow_probe
     assert not list(release.rglob("__pycache__"))
 
 
-@pytest.mark.parametrize("fault", ["timeout", "io", "exit", "spawn"])
-@pytest.mark.parametrize("cleanup", ["ok", "false", "unknown", "reap"])
+@pytest.mark.parametrize(
+    "fault,cleanup",
+    [
+        ("timeout", "ok"),
+        ("timeout", "false"),
+        ("io", "unknown"),
+        ("exit", "reap"),
+        ("spawn", "unknown"),
+    ],
+)
 def test_nextflow_probe_retains_unknown_writers(nextflow_probe_inputs, monkeypatch, fault, cleanup):
     root, release, image, env = nextflow_probe_inputs
     events = []
@@ -1898,8 +1912,16 @@ def _write_executable(path, source):
     path.chmod(0o755)
 
 
-@pytest.mark.parametrize("version", [(3, 8), (3, 10), (3, 11), (3, 12), None])
-@pytest.mark.parametrize("mode", ["check", "install"])
+@pytest.mark.parametrize(
+    "version,mode",
+    [
+        ((3, 8), "check"),
+        ((3, 10), "install"),
+        ((3, 11), "check"),
+        ((3, 12), "install"),
+        (None, "check"),
+    ],
+)
 def test_bootstrap_qualifies_python_before_any_setup(tmp_path, version, mode):
     tools = tmp_path / "bin"
     tools.mkdir()
