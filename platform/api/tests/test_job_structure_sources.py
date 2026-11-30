@@ -502,3 +502,88 @@ async def test_structure_sources_index_lineage_dedupe_download_and_readonly(
     assert write_statements == []
 
     await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_structure_sources_batch_resolver_symlinks_traversal_and_o1_roots(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Batch resolver rejects symlink escapes/traversal, evaluates allowed roots O(1), and offloads I/O."""
+    from services import job_structure_sources as jss
+
+    results_dir = tmp_path / "bms_results"
+    results_dir.mkdir(parents=True)
+    outside_dir = tmp_path / "outside"
+    outside_dir.mkdir(parents=True)
+    monkeypatch.setattr(paths, "get_results_dir", lambda: results_dir)
+
+    job_dir = results_dir / "job_batch"
+    job_dir.mkdir()
+    outside_pdb = outside_dir / "secret.pdb"
+    outside_pdb.write_text("HEADER SECRET\nEND\n", encoding="utf-8")
+    inside_cif = job_dir / "real_0.cif"
+    inside_cif.write_text("data_real\n#\n", encoding="utf-8")
+    valid_link = job_dir / "valid_link.cif"
+    valid_link.symlink_to(inside_cif)
+    escape_link = job_dir / "escape_link.pdb"
+    escape_link.symlink_to(outside_pdb)
+    non_struct = job_dir / "notes.txt"
+    non_struct.write_text("plain", encoding="utf-8")
+    bad_ext_link = job_dir / "masquerade.pdb"
+    bad_ext_link.symlink_to(non_struct)
+
+    extra_files = []
+    for idx in range(1, 25):
+        fp = job_dir / f"pose_{idx}.cif"
+        fp.write_text("data_pose\n#\n", encoding="utf-8")
+        extra_files.append(fp)
+
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'batch.db'}")
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    session_factory = sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+    t0 = datetime(2026, 11, 2, 12, 0, 0)
+
+    async with session_factory() as session:
+        session.add(Job(
+            id="job-batch-1",
+            name="Batch Perf Job",
+            status="completed",
+            model_id="boltz2",
+            mode="complex",
+            params={},
+            created_at=t0,
+        ))
+        session.add(Design(id="d-0", job_id="job-batch-1", name="real_0", pdb_path=str(inside_cif), created_at=t0))
+        session.add(Design(id="d-link-ok", job_id="job-batch-1", name="valid_link", pdb_path=str(valid_link), created_at=t0))
+        session.add(Design(id="d-link-esc", job_id="job-batch-1", name="escape", pdb_path=str(escape_link), created_at=t0))
+        session.add(Design(id="d-link-txt", job_id="job-batch-1", name="masquerade", pdb_path=str(bad_ext_link), created_at=t0))
+        session.add(Design(id="d-trav", job_id="job-batch-1", name="traversal", pdb_path="bms_results/../outside/secret.pdb", created_at=t0))
+        for idx, fp in enumerate(extra_files, start=1):
+            session.add(Design(id=f"d-extra-{idx}", job_id="job-batch-1", name=f"pose_{idx}", pdb_path=str(fp), created_at=t0))
+        await session.commit()
+
+    real_get_allowed_roots = paths.get_allowed_roots
+    root_calls = 0
+    def counted_get_allowed_roots():
+        nonlocal root_calls
+        root_calls += 1
+        return real_get_allowed_roots()
+    monkeypatch.setattr(paths, "get_allowed_roots", counted_get_allowed_roots)
+
+    async with session_factory() as session:
+        index_res = await jss.list_structure_source_jobs(session, limit=20, offset=0)
+        assert root_calls == 1
+        assert index_res["total"] == 1
+        assert index_res["jobs"][0]["structure_count"] == 25
+        assert index_res["jobs"][0]["formats"] == ["mmcif"]
+
+        detail_res = await jss.list_job_structure_sources(session, "job-batch-1", limit=50, offset=0)
+        assert root_calls == 2
+        assert detail_res["total"] == 25
+        names = {item["name"] for item in detail_res["items"]}
+        assert "escape" not in names
+        assert "masquerade" not in names
+        assert "traversal" not in names
+
+    await engine.dispose()
