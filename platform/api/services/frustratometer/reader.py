@@ -5,10 +5,12 @@ repair.log, and run_receipt.json directly from disk without any SQLite cache.
 """
 from __future__ import annotations
 
+from array import array
 import hashlib
 import json
 import math
 import re
+import sys
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -22,6 +24,9 @@ from services.frustratometer.settings import (
 
 _SD_EPSILON = 1e-8
 _AA_ORDER = tuple("ACDEFGHIKLMNPQRSTVWY")
+_AA_SET = frozenset(_AA_ORDER)
+_SUMMARY_MODE_KEYS = ("singleresidue", "mutational", "configurational", "smooth")
+MAX_TOOLKIT_SUMMARY_COLUMNS = 4900
 _DIRECT_WELLTYPES = frozenset({"short", "long"})
 
 
@@ -674,39 +679,229 @@ def _summarize_counts(rows: Iterable[dict[str, Any]]) -> tuple[dict[str, Any], l
     }, scores)
 
 
-def extract_mode_scores(root: Path) -> tuple[dict[str, list[float]], str]:
+def _extract_singleresidue_mutation_columns(
+    layout: dict[str, Any],
+    repair_by_key: dict[str, Any],
+) -> tuple[bool, dict[str, list[float]], dict[str, list[float]], int]:
+    path = _file_path(layout, "_singleresidue_mutations")
+    if path is None:
+        return False, {}, {}, 0
+    lines = path.read_text(encoding="utf-8").splitlines()
+    if not lines:
+        return True, {}, {}, 0
+    header = lines[0].split()
+    col = {name: i for i, name in enumerate(header)}
+    i_res = col.get("Res", 0)
+    i_chain = col.get("ChainRes", 1)
+    i_aa_nat = col.get("AA_native", 2)
+    i_aa_mut = col.get("AA_mutant", 3)
+    i_frst = col.get("FrstIndex", 6)
+    aa_buckets: dict[str, list[float]] = {aa: [] for aa in _AA_ORDER}
+    res_alt_buckets: dict[tuple[str, int], list[float]] = {}
+    observed_residues: set[tuple[str, int]] = set()
+    for line in lines[1:]:
+        parts = line.split()
+        if len(parts) < 7:
+            continue
+        r_num, r_ins = _parse_res_token(parts[i_res])
+        ch = parts[i_chain]
+        if r_num is None:
+            continue
+        ident = _resolve_residue_identity(ch, r_num, repair_by_key, ins_code=r_ins)
+        if not ident["is_observed"]:
+            continue
+        frst_index = _safe_float(parts[i_frst])
+        if frst_index is None:
+            continue
+        aa_native = parts[i_aa_nat].strip().upper()
+        aa_mutant = parts[i_aa_mut].strip().upper()
+        res_tuple = (str(ident["chain"]), int(ident["res_idx"]))
+        observed_residues.add(res_tuple)
+        if aa_mutant in _AA_SET:
+            aa_buckets[aa_mutant].append(frst_index)
+        if aa_mutant != aa_native:
+            res_alt_buckets.setdefault(res_tuple, []).append(frst_index)
+    if not observed_residues:
+        return True, {}, {}, 0
+    aa_cols = {f"aa:{aa}": aa_buckets[aa] for aa in _AA_ORDER}
+    res_alt_cols = {
+        f"res_alt:{ch}:{idx}": vals
+        for (ch, idx), vals in sorted(res_alt_buckets.items())
+        if vals
+    }
+    return True, aa_cols, res_alt_cols, len(observed_residues)
+
+
+def _hash_summary_columns(cols: dict[str, list[float]]) -> str:
+    hasher = hashlib.sha256()
+    for key in sorted(cols):
+        vals = [0.0 if v == 0.0 else float(v) for v in cols[key]]
+        hasher.update(key.encode("utf-8"))
+        hasher.update(bytes([0]))
+        hasher.update(len(vals).to_bytes(8, "little"))
+        arr = array("d", vals)
+        if sys.byteorder != "little":
+            arr.byteswap()
+        hasher.update(arr.tobytes())
+    return hasher.hexdigest()
+
+
+def extract_summary_columns(root: Path) -> tuple[dict[str, list[float]], str, dict[str, Any]]:
     layout = _resolve_layout(root)
     rm, _ = _load_repair_map(layout)
     cols: dict[str, list[float]] = {}
     sr = _parse_singleresidue(layout, rm)
     if sr:
         v = [float(r["frst_index"]) for r in sr if r.get("frst_index") is not None and math.isfinite(float(r["frst_index"]))]
-        if v: cols["singleresidue"] = v
+        if v:
+            cols["singleresidue"] = v
     for m in ("mutational", "configurational", "smooth"):
         cr = _parse_contacts(layout, m, rm)
         if cr:
             v = [float(r["frst_index"]) for r in cr if r.get("frst_index") is not None and math.isfinite(float(r["frst_index"]))]
-            if v: cols[m] = v
+            if v:
+                cols[m] = v
+    mode_keys = sorted(cols.keys())
+    mode_count = len(mode_keys)
+    has_mut_scan, aa_cols, res_alt_cols, observed_residue_count = _extract_singleresidue_mutation_columns(layout, rm)
+    res_alt_truncated = False
+    if has_mut_scan and observed_residue_count > 0:
+        cols.update(aa_cols)
+        if mode_count + len(_AA_ORDER) + observed_residue_count <= MAX_TOOLKIT_SUMMARY_COLUMNS:
+            cols.update(res_alt_cols)
+        else:
+            res_alt_truncated = True
     rec = layout["receipt"] or {}
     arts = list_native_artifacts(root)
-    sp = {"prefix": layout["prefix"], "receipt_artifacts": rec.get("artifacts"), "artifacts": [{"relative_path": i["relative_path"], "size_bytes": i["size_bytes"]} for i in arts]}
-    return cols, hashlib.sha256(json.dumps(sp, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    sp = {
+        "prefix": layout["prefix"],
+        "receipt_artifacts": rec.get("artifacts"),
+        "artifacts": [{"relative_path": i["relative_path"], "size_bytes": i["size_bytes"]} for i in arts],
+        "column_keys": sorted(cols.keys()),
+        "column_digest": _hash_summary_columns(cols),
+        "per_residue_alternatives_truncated": res_alt_truncated,
+    }
+    sig = hashlib.sha256(json.dumps(sp, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    meta = {
+        "modes": mode_keys,
+        "has_singleresidue_mutations": has_mut_scan,
+        "observed_residue_count": observed_residue_count,
+        "per_residue_alternatives_truncated": res_alt_truncated,
+    }
+    return cols, sig, meta
 
-def apply_toolkit_summary_outputs(summary, raw_outputs, *, stats_status, stats_run=None, stats_unavailable_reason=None, stale=False, analysis_run_id=None, histogram_bins=20, shared_bins=False):
-    bins = max(2, min(200, int(histogram_bins))); shared = bool(shared_bins)
+
+def extract_mode_scores(root: Path) -> tuple[dict[str, list[float]], str]:
+    cols, sig, _meta = extract_summary_columns(root)
+    return cols, sig
+
+
+def _safe_toolkit_count(val: Any) -> int:
+    if val is None or isinstance(val, bool) or not isinstance(val, (int, float)):
+        return 0
+    fval = float(val)
+    return int(fval) if math.isfinite(fval) and fval >= 0 else 0
+
+
+def _project_toolkit_histogram(raw: Any) -> dict[str, Any] | None:
+    if not isinstance(raw, dict):
+        return None
+    re_raw = raw.get("edges") if raw.get("edges") is not None else raw.get("bin_edges")
+    edges = [float(x) for x in (re_raw or [])]
+    counts = [int(x) for x in (raw.get("counts") or [])]
+    return {"edges": edges, "bin_edges": edges, "counts": counts}
+
+
+def _project_toolkit_stat_block(col: dict[str, Any], *, include_histogram: bool) -> dict[str, Any]:
+    block: dict[str, Any] = {
+        "count": _safe_toolkit_count(col.get("count")),
+        "mean": _round_opt(col.get("mean")),
+        "median": _round_opt(col.get("median")),
+        "std": _round_opt(col.get("std")),
+        "min": _round_opt(col.get("min")),
+        "max": _round_opt(col.get("max")),
+        "q1": _round_opt(col.get("q1")),
+        "q3": _round_opt(col.get("q3")),
+        "iqr": _round_opt(col.get("iqr")),
+    }
+    if include_histogram:
+        block["histogram"] = _project_toolkit_histogram(col.get("histogram"))
+    return block
+
+
+def apply_toolkit_summary_outputs(
+    summary,
+    raw_outputs,
+    *,
+    stats_status,
+    stats_run=None,
+    stats_unavailable_reason=None,
+    stale=False,
+    analysis_run_id=None,
+    histogram_bins=20,
+    shared_bins=False,
+    per_residue_alternatives_truncated: bool | None = None,
+):
+    bins = max(2, min(200, int(histogram_bins)))
+    shared = bool(shared_bins)
     ms = summary.get("mode_summaries") or {}
     oc = raw_outputs.get("columns") if isinstance(raw_outputs, dict) else None
     if isinstance(oc, dict):
         for m, col in oc.items():
-            if m not in ms or not isinstance(col, dict): continue
+            if m not in ms or not isinstance(col, dict):
+                continue
             t = ms[m]
-            for k in ("mean", "median", "std", "min", "max", "q1", "q3", "iqr"): t[f"{k}_frst_index"] = _round_opt(col.get(k))
-            h = col.get("histogram")
-            if isinstance(h, dict):
-                re_raw = h.get("edges") if h.get("edges") is not None else h.get("bin_edges")
-                edges = [float(x) for x in (re_raw or [])]; counts = [int(x) for x in (h.get("counts") or [])]
-                t["histogram"] = {"edges": edges, "bin_edges": edges, "counts": counts}
-    summary.update({"stats_status": stats_status, "stats_unavailable_reason": stats_unavailable_reason, "stats_run": stats_run, "stale": bool(stale), "analysis_run_id": analysis_run_id, "histogram_bins": bins, "shared_bins": shared})
+            for k in ("mean", "median", "std", "min", "max", "q1", "q3", "iqr"):
+                t[f"{k}_frst_index"] = _round_opt(col.get(k))
+            hist = _project_toolkit_histogram(col.get("histogram"))
+            if hist is not None:
+                t["histogram"] = hist
+
+    has_mut_scan = bool((summary.get("available_scans") or {}).get("singleresidue_mutations"))
+    mutation_scan_statistics: dict[str, Any] | None = None
+    if has_mut_scan and isinstance(oc, dict):
+        per_amino_acid: dict[str, dict[str, Any]] = {}
+        for aa in _AA_ORDER:
+            col = oc.get(f"aa:{aa}")
+            if isinstance(col, dict):
+                per_amino_acid[aa] = _project_toolkit_stat_block(col, include_histogram=True)
+        per_residue_alternatives: dict[str, dict[str, Any]] = {}
+        for key, col in oc.items():
+            if not isinstance(key, str) or not key.startswith("res_alt:") or not isinstance(col, dict):
+                continue
+            res_key = key[len("res_alt:"):]
+            if res_key:
+                per_residue_alternatives[res_key] = _project_toolkit_stat_block(col, include_histogram=False)
+        if per_amino_acid or per_residue_alternatives:
+            if per_residue_alternatives_truncated is not None:
+                truncated = bool(per_residue_alternatives_truncated)
+            elif per_residue_alternatives:
+                truncated = False
+            else:
+                mode_count = max(
+                    sum(1 for m in _SUMMARY_MODE_KEYS if m in ms and int((ms[m] or {}).get("scored") or 0) > 0),
+                    sum(1 for m in _SUMMARY_MODE_KEYS if m in oc),
+                )
+                sr_scored = int((ms.get("singleresidue") or {}).get("scored") or 0)
+                aa_max_count = max((int(v.get("count") or 0) for v in per_amino_acid.values()), default=0)
+                observed_count = max(sr_scored, aa_max_count)
+                truncated = (mode_count + len(_AA_ORDER) + observed_count) > MAX_TOOLKIT_SUMMARY_COLUMNS
+            mutation_scan_statistics = {
+                "per_amino_acid": per_amino_acid,
+                "per_residue_alternatives": per_residue_alternatives,
+                "per_residue_alternatives_truncated": truncated,
+            }
+
+    summary.update({
+        "stats_status": stats_status,
+        "stats_unavailable_reason": stats_unavailable_reason,
+        "stats_run": stats_run,
+        "stale": bool(stale),
+        "analysis_run_id": analysis_run_id,
+        "histogram_bins": bins,
+        "shared_bins": shared,
+        "mutation_scan_statistics": mutation_scan_statistics,
+    })
     return summary
 
 def list_native_artifacts(root: Path) -> list[dict[str, Any]]:
@@ -798,7 +993,7 @@ def read_summary(root: Path, *, hotspot_limit: int = 20) -> dict[str, Any]:
     }
 
     receipt = layout['receipt'] or {}
-    has_any = any(bool(v) for v in mode_scores.values())
+    has_any = any(bool(v) for v in mode_scores.values()) or bool(available_scans["singleresidue_mutations"])
     return {
         "contract": RESULT_CONTRACT,
         "stats_status": "not_computed" if has_any else "ready",
@@ -808,6 +1003,7 @@ def read_summary(root: Path, *, hotspot_limit: int = 20) -> dict[str, Any]:
         "analysis_run_id": None,
         "histogram_bins": 20,
         "shared_bins": False,
+        "mutation_scan_statistics": None,
         "model_id": MODEL_ID,
         "prefix": layout["prefix"],
         "settings": receipt.get("settings"),

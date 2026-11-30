@@ -854,3 +854,553 @@ async def test_analyze_loop_candidates_design_binding_heavy_atoms_pre_ingestion_
             assert len(re_exc.value.detail['job_requests']) == 2
     finally:
         await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_summary_mutation_scan_statistics_sentinel_wiring_and_version(tmp_path, monkeypatch):
+    from database import AnalysisRun
+    import routers.frustratometer as frustra_router
+    from services import analysis_registry, analysis_runs, analysis_subprocess, stats_toolkit_client
+
+    assert (
+        analysis_registry.ANALYSIS_DEFINITIONS[analysis_registry.FRUSTRATOMETER_SUMMARY_ANALYSIS].version
+        == "2026-11-30-v2"
+    )
+
+    data_root = tmp_path / "data"
+    results_dir = data_root / "results"
+    results_dir.mkdir(parents=True)
+    monkeypatch.setenv("BMS_DATA", str(data_root))
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'stats_mut.db'}")
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    sf = async_sessionmaker(engine, expire_on_commit=False)
+
+    jid = str(uuid.uuid4())
+    jout = results_dir / jid
+    jout.mkdir(parents=True)
+    pub_dir = _stage_fixture_publication(jout, "pdb")
+
+    # Verify extract_mode_scores includes modes + 20 canonical aa:* + 76 res_alt:* and deterministic signature
+    cols, sig1 = frustra_reader.extract_mode_scores(jout)
+    cols_again, sig2 = frustra_reader.extract_mode_scores(jout)
+    assert sig1 == sig2
+    assert set(cols) >= {"singleresidue", "mutational", "configurational", "smooth"}
+    for aa in "ACDEFGHIKLMNPQRSTVWY":
+        assert f"aa:{aa}" in cols
+        assert len(cols[f"aa:{aa}"]) == 76
+    res_alt_keys = [k for k in cols if k.startswith("res_alt:")]
+    assert len(res_alt_keys) == 76
+    assert all(len(cols[k]) == 19 for k in res_alt_keys)
+    # Residue A:1 has native AA M: WT M->M must be in aa:M but excluded from res_alt:A:1
+    mut_rows_a1 = frustra_reader.read_singleresidue_mutations(pub_dir, chain="A", res_idx=1)["mutations"]
+    wt_row = next(r for r in mut_rows_a1 if r["aa_mutant"] == r["aa_native"])
+    assert wt_row["aa_native"] == "M"
+    assert wt_row["frst_index"] in cols["aa:M"]
+    assert wt_row["frst_index"] not in cols["res_alt:A:1"]
+
+    # Mutating _singleresidue_mutations must change the deterministic cache signature
+    mut_copy_dir = tmp_path / "mut_sig_check"
+    shutil.copytree(pub_dir, mut_copy_dir)
+    _, sig_copy_before = frustra_reader.extract_mode_scores(mut_copy_dir)
+    mut_file = mut_copy_dir / "1UBQ.done" / "FrustrationData" / "1UBQ.pdb_singleresidue_mutations"
+    mlines = mut_file.read_text(encoding="utf-8").splitlines()
+    parts = mlines[1].split()
+    parts[6] = "1.234567"
+    mlines[1] = " ".join(parts)
+    mut_file.write_text("\n".join(mlines) + "\n", encoding="utf-8")
+    _, sig_copy_after = frustra_reader.extract_mode_scores(mut_copy_dir)
+    assert sig_copy_before != sig_copy_after
+
+    # Without _singleresidue_mutations, only mode columns are extracted and mutation_scan_statistics stays None
+    no_mut_dir = tmp_path / "no_mut_scan"
+    shutil.copytree(pub_dir, no_mut_dir)
+    (no_mut_dir / "1UBQ.done" / "FrustrationData" / "1UBQ.pdb_singleresidue_mutations").unlink()
+    cols_no_mut, _ = frustra_reader.extract_mode_scores(no_mut_dir)
+    assert not any(k.startswith(("aa:", "res_alt:")) for k in cols_no_mut)
+    sum_no_mut = frustra_reader.read_summary(no_mut_dir)
+    assert sum_no_mut["available_scans"]["singleresidue_mutations"] is False
+    assert sum_no_mut["mutation_scan_statistics"] is None
+    frustra_reader.apply_toolkit_summary_outputs(
+        sum_no_mut,
+        {"columns": {"aa:A": {"count": 5, "median": 9.9}}},
+        stats_status="ready",
+    )
+    assert sum_no_mut["mutation_scan_statistics"] is None
+
+    # Sentinel values deliberately impossible to match local 1UBQ data
+    rt_calls: list[dict] = []
+    stored_columns: dict[str, dict] = {
+        "singleresidue": {
+            "count": 76, "mean": 0.123456, "median": 0.424242, "std": 0.345678,
+            "min": -2.5, "max": 2.5, "q1": -0.5, "q3": 0.8, "iqr": 1.3,
+            "histogram": {"edges": [-2.5, 0.0, 2.5], "counts": [30, 46]},
+        },
+        "aa:A": {
+            "count": 76, "mean": 9.10101, "median": 9.20202, "std": 0.30303,
+            "min": 8.0, "max": 10.5, "q1": 8.5, "q3": 9.75, "iqr": 1.25,
+            "histogram": {"edges": [-4.0, 0.0, 4.0], "counts": [12, 64]},
+        },
+        "aa:Y": {
+            "count": 76, "mean": -8.111111, "median": -8.222222, "std": 0.444444,
+            "min": -9.5, "max": -7.0, "q1": -8.9, "q3": -7.7, "iqr": 1.2,
+            "histogram": None,
+        },
+        "res_alt:A:1": {
+            "count": 19, "mean": -6.123456, "median": -6.654321, "std": 0.789012,
+            "min": -7.5, "max": -5.0, "q1": -7.1, "q3": -6.0, "iqr": 1.1,
+            "histogram": {"edges": [-7.5, -5.0], "counts": [19]},
+        },
+    }
+    stored = {"run-mut-sentinel-1": {"columns": stored_columns}}
+
+    class FakeClient:
+        def resolve_workspace_id(self):
+            return "ws-mut"
+
+        def run_tool(self, workspace_id, tool_name, inputs, *, idempotency_key=None):
+            rt_calls.append({"ws": workspace_id, "tool": tool_name, "inputs": inputs, "idem": idempotency_key})
+            return ({"run_id": "run-mut-sentinel-1", "workspace_id": workspace_id, "tool_name": tool_name}, stored["run-mut-sentinel-1"])
+
+        def read_run_outputs(self, rid):
+            return stored[rid]
+
+    monkeypatch.setattr(stats_toolkit_client, "get_stats_toolkit_client", lambda: FakeClient())
+    monkeypatch.setattr(analysis_subprocess, "async_session", sf)
+    monkeypatch.setattr(analysis_subprocess, "resolve_allowed_path", lambda p: Path(p))
+    monkeypatch.setattr(
+        analysis_runs,
+        "build_artifact_manifest_for_run",
+        lambda run: {
+            "root": str(tmp_path / "acache" / str(run.id)),
+            "summary_json": str(tmp_path / "acache" / str(run.id) / "summary.json"),
+            "result_json": str(tmp_path / "acache" / str(run.id) / "result.json"),
+        },
+    )
+
+    try:
+        async with sf() as s:
+            s.add(Job(id=jid, name="1UBQ-mut", model_id=MODEL_ID, mode="analyze", params={}, status="completed", output_dir=str(jout)))
+            await s.commit()
+
+            s0 = await frustra_router.get_job_summary(jid, session=s)
+            assert s0["stats_status"] == "not_computed"
+            assert s0["mutation_scan_statistics"] is None
+            assert len(rt_calls) == 0
+
+            qr = await frustra_router.recompute_job_summary(
+                jid, frustra_router.SummaryRecomputeRequest(histogram_bins=12, shared_bins=False), session=s
+            )
+            rid = qr["run_id"]
+            sq = await frustra_router.get_job_summary(jid, session=s)
+            assert sq["stats_status"] == "queued"
+            assert sq["mutation_scan_statistics"] is None
+
+        async with sf() as s2:
+            erc = await analysis_subprocess.execute_analysis_run_in_session(s2, rid)
+        assert erc == 0 and len(rt_calls) == 1
+        sent_cols = rt_calls[0]["inputs"]["columns"]
+        assert rt_calls[0]["tool"] == "descriptive.summary"
+        assert len(sent_cols) == 4 + 20 + 76
+        assert "aa:A" in sent_cols and "aa:Y" in sent_cols and "res_alt:A:1" in sent_cols
+
+        async with sf() as s:
+            ar = await s.get(AnalysisRun, rid)
+            assert ar is not None
+            ar_summary = ar.summary_json["summary"]
+            assert ar_summary["modes"] == ["configurational", "mutational", "singleresidue", "smooth"]
+            assert ar_summary["column_count"] == 100
+            assert ar_summary["mutation_aa_column_count"] == 20
+            assert ar_summary["mutation_res_alt_column_count"] == 76
+            assert ar_summary["per_residue_alternatives_truncated"] is False
+
+            sr = await frustra_router.get_job_summary(jid, session=s)
+            assert sr["stats_status"] == "ready"
+            assert sr["mode_summaries"]["singleresidue"]["median_frst_index"] == 0.424242
+            mss = sr["mutation_scan_statistics"]
+            assert mss is not None
+            assert mss["per_residue_alternatives_truncated"] is False
+            assert mss["per_amino_acid"]["A"] == {
+                "count": 76, "mean": 9.10101, "median": 9.20202, "std": 0.30303,
+                "min": 8.0, "max": 10.5, "q1": 8.5, "q3": 9.75, "iqr": 1.25,
+                "histogram": {"edges": [-4.0, 0.0, 4.0], "bin_edges": [-4.0, 0.0, 4.0], "counts": [12, 64]},
+            }
+            assert mss["per_amino_acid"]["Y"] == {
+                "count": 76, "mean": -8.111111, "median": -8.222222, "std": 0.444444,
+                "min": -9.5, "max": -7.0, "q1": -8.9, "q3": -7.7, "iqr": 1.2,
+                "histogram": None,
+            }
+            assert mss["per_residue_alternatives"]["A:1"] == {
+                "count": 19, "mean": -6.123456, "median": -6.654321, "std": 0.789012,
+                "min": -7.5, "max": -5.0, "q1": -7.1, "q3": -6.0, "iqr": 1.1,
+            }
+            assert "histogram" not in mss["per_residue_alternatives"]["A:1"]
+
+            class DownClient:
+                def read_run_outputs(self, _r):
+                    raise stats_toolkit_client.StatsToolkitUnavailableError("offline")
+
+            monkeypatch.setattr(stats_toolkit_client, "get_stats_toolkit_client", lambda: DownClient())
+            sd = await frustra_router.get_job_summary(jid, histogram_bins=12, shared_bins=False, session=s)
+            assert sd["stats_status"] == "unavailable"
+            assert sd["mutation_scan_statistics"] is None
+    finally:
+        await engine.dispose()
+
+
+def test_mutation_scan_extraction_excludes_unobserved_nonfinite_and_preserves_insertion_codes(tmp_path):
+    gapped_src = Path(__file__).resolve().parent / "fixtures" / "frustratometer" / "gapped_multichain" / "pdb" / DIRECTORY
+    pub = tmp_path / DIRECTORY
+    shutil.copytree(gapped_src, pub)
+    fd = pub / "gapped_multichain.done" / "FrustrationData"
+    rm_path = fd / "gapped_multichain.pdb.repair_map.tsv"
+    mut_path = fd / "gapped_multichain.pdb_singleresidue_mutations"
+
+    # Add a gap_inserted (unobserved) residue and inject a NaN entry on an observed residue
+    rm_lines = rm_path.read_text(encoding="utf-8").splitlines()
+    rm_lines.append("999\t\tA\t999\t999\t\tgap_inserted")
+    rm_path.write_text("\n".join(rm_lines) + "\n", encoding="utf-8")
+
+    mut_lines = mut_path.read_text(encoding="utf-8").splitlines()
+    # Corrupt first observed row (Res 1, A, M -> A) to NaN
+    p1 = mut_lines[1].split()
+    assert p1[0] == "1" and p1[1] == "A" and p1[2] == "M" and p1[3] == "A"
+    p1[6] = "nan"
+    mut_lines[1] = " ".join(p1)
+    # Append 20 rows for the unobserved gap_inserted residue 999
+    for aa in "ACDEFGHIKLMNPQRSTVWY":
+        mut_lines.append(f"999 A G {aa} -1.0 -1.0 0.5")
+    mut_path.write_text("\n".join(mut_lines) + "\n", encoding="utf-8")
+
+    cols, _sig, meta = frustra_reader.extract_summary_columns(pub)
+    assert meta["observed_residue_count"] == 52
+    assert "res_alt:A:999" not in cols
+    assert len(cols["aa:A"]) == 51  # 52 observed minus 1 NaN
+    assert len(cols["aa:C"]) == 52
+    assert len(cols["res_alt:A:1"]) == 18  # 19 non-native minus 1 NaN
+    # Insertion code residues 10 (res_idx=10) and 10A (res_idx=11) stay distinct
+    assert "res_alt:A:10" in cols and len(cols["res_alt:A:10"]) == 19
+    assert "res_alt:A:11" in cols and len(cols["res_alt:A:11"]) == 19
+
+
+@pytest.mark.asyncio
+async def test_mutation_scan_4900_column_truncation_bound(tmp_path, monkeypatch):
+    from database import AnalysisRun
+    import routers.frustratometer as frustra_router
+    from services import analysis_runs, analysis_subprocess, stats_toolkit_client
+
+    def _write_synthetic_pub(root_dir: Path, n_residues: int) -> Path:
+        pkg = root_dir / DIRECTORY
+        fd = pkg / "big.done" / "FrustrationData"
+        fd.mkdir(parents=True)
+        (fd / "big.pdb").write_text("ATOM      1  CA  ALA A   1       0.000   0.000   0.000  1.00 10.00           C\nEND\n", encoding="utf-8")
+        rm_rows = ["new_idx\torig_idx\tchain\tres_idx\tauth_seq\tins_code\tstatus"]
+        sr_rows = ["Res ChainRes DensityRes AA NativeEnergy DecoyEnergy SDEnergy FrstIndex"]
+        mut_rows = ["Res ChainRes AA_native AA_mutant NativeEnergy MutantEnergy FrstIndex"]
+        for idx in range(1, n_residues + 1):
+            rm_rows.append(f"{idx - 1}\t{idx - 1}\tA\t{idx}\t{idx}\t\toriginal")
+            sr_rows.append(f"{idx} A 5.0 A -1.0 -0.5 0.5 0.25")
+            # Include WT (A->A) and one non-native alternative (A->C) per residue to keep fixture fast
+            mut_rows.append(f"{idx} A A A -1.0 -1.0 0.25")
+            mut_rows.append(f"{idx} A A C -1.0 -1.2 0.75")
+        (fd / "big.pdb.repair_map.tsv").write_text("\n".join(rm_rows) + "\n", encoding="utf-8")
+        (fd / "big.pdb_singleresidue").write_text("\n".join(sr_rows) + "\n", encoding="utf-8")
+        (fd / "big.pdb_singleresidue_mutations").write_text("\n".join(mut_rows) + "\n", encoding="utf-8")
+        (pkg / "run_receipt.json").write_text(
+            json.dumps({
+                "contract": RESULT_CONTRACT,
+                "model_id": MODEL_ID,
+                "done_dir": "big.done",
+                "frustration_data_dir": "big.done/FrustrationData",
+                "settings": normalize_settings({"modes": ["singleresidue"], "singleresidue_scan": True}),
+                "artifacts": ["big.done/FrustrationData/big.pdb"],
+            }),
+            encoding="utf-8",
+        )
+        return pkg
+
+    # Exact cap: 1 mode + 20 aa:* + 4879 observed residues == 4900 -> res_alt:* INCLUDED
+    at_cap_root = tmp_path / "at_cap"
+    _write_synthetic_pub(at_cap_root, 4879)
+    cols_at, _sig_at, meta_at = frustra_reader.extract_summary_columns(at_cap_root)
+    assert meta_at["per_residue_alternatives_truncated"] is False
+    assert meta_at["observed_residue_count"] == 4879
+    assert len(cols_at) == 4900
+    assert sum(1 for k in cols_at if k.startswith("aa:")) == 20
+    assert sum(1 for k in cols_at if k.startswith("res_alt:")) == 4879
+
+    # One over cap: 1 mode + 20 aa:* + 4880 observed residues == 4901 > 4900 -> res_alt:* OMITTED
+    data_root = tmp_path / "data"
+    results_dir = data_root / "results"
+    results_dir.mkdir(parents=True)
+    monkeypatch.setenv("BMS_DATA", str(data_root))
+    jid = str(uuid.uuid4())
+    jout = results_dir / jid
+    _write_synthetic_pub(jout, 4880)
+
+    cols_over, _sig_over, meta_over = frustra_reader.extract_summary_columns(jout)
+    assert meta_over["per_residue_alternatives_truncated"] is True
+    assert meta_over["observed_residue_count"] == 4880
+    assert len(cols_over) == 21
+    assert not any(k.startswith("res_alt:") for k in cols_over)
+
+    # Direct apply_toolkit_summary_outputs inference without explicit kwarg also detects truncation
+    direct_summary = frustra_reader.read_summary(jout)
+    sentinel_raw = {
+        "columns": {
+            "singleresidue": {"count": 4880, "mean": 1.1, "median": 1.2, "std": 0.3, "min": 0.0, "max": 2.0, "q1": 0.8, "q3": 1.6, "iqr": 0.8},
+            "aa:A": {"count": 4880, "mean": 5.1, "median": 5.555555, "std": 0.4, "min": 4.0, "max": 6.0, "q1": 4.8, "q3": 5.8, "iqr": 1.0, "histogram": None},
+        }
+    }
+    frustra_reader.apply_toolkit_summary_outputs(direct_summary, sentinel_raw, stats_status="ready")
+    assert direct_summary["mutation_scan_statistics"]["per_residue_alternatives"] == {}
+    assert direct_summary["mutation_scan_statistics"]["per_residue_alternatives_truncated"] is True
+    assert direct_summary["mutation_scan_statistics"]["per_amino_acid"]["A"]["median"] == 5.555555
+
+    # Full router + analysis_subprocess path
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'trunc.db'}")
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    sf = async_sessionmaker(engine, expire_on_commit=False)
+    rt_calls: list[dict] = []
+
+    class FakeClient:
+        def resolve_workspace_id(self):
+            return "ws-trunc"
+
+        def run_tool(self, workspace_id, tool_name, inputs, *, idempotency_key=None):
+            rt_calls.append({"tool": tool_name, "inputs": inputs})
+            return ({"run_id": "run-trunc-1", "workspace_id": workspace_id, "tool_name": tool_name}, sentinel_raw)
+
+        def read_run_outputs(self, _rid):
+            return sentinel_raw
+
+    monkeypatch.setattr(stats_toolkit_client, "get_stats_toolkit_client", lambda: FakeClient())
+    monkeypatch.setattr(analysis_subprocess, "async_session", sf)
+    monkeypatch.setattr(analysis_subprocess, "resolve_allowed_path", lambda p: Path(p))
+    monkeypatch.setattr(
+        analysis_runs,
+        "build_artifact_manifest_for_run",
+        lambda run: {
+            "root": str(tmp_path / "acache" / str(run.id)),
+            "summary_json": str(tmp_path / "acache" / str(run.id) / "summary.json"),
+            "result_json": str(tmp_path / "acache" / str(run.id) / "result.json"),
+        },
+    )
+    try:
+        async with sf() as s:
+            s.add(Job(id=jid, name="Big-4880", model_id=MODEL_ID, mode="analyze", params={}, status="completed", output_dir=str(jout)))
+            await s.commit()
+            qr = await frustra_router.recompute_job_summary(
+                jid, frustra_router.SummaryRecomputeRequest(histogram_bins=10, shared_bins=False), session=s
+            )
+            rid = qr["run_id"]
+        async with sf() as s2:
+            assert await analysis_subprocess.execute_analysis_run_in_session(s2, rid) == 0
+        assert len(rt_calls) == 1
+        assert len(rt_calls[0]["inputs"]["columns"]) == 21
+        assert not any(k.startswith("res_alt:") for k in rt_calls[0]["inputs"]["columns"])
+        async with sf() as s:
+            ar = await s.get(AnalysisRun, rid)
+            assert ar is not None and ar.summary_json["summary"]["per_residue_alternatives_truncated"] is True
+            ready = await frustra_router.get_job_summary(jid, session=s)
+            mss = ready["mutation_scan_statistics"]
+            assert mss is not None
+            assert mss["per_residue_alternatives"] == {}
+            assert mss["per_residue_alternatives_truncated"] is True
+            assert mss["per_amino_acid"]["A"]["median"] == 5.555555
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_parent_candidate_reanalyze_via_query_body_and_path_alias(tmp_path, monkeypatch):
+    from httpx import ASGITransport, AsyncClient
+    from experiment_database import get_experiment_session
+    import services.job_submission as job_sub
+
+    data_root = tmp_path / "data"
+    inputs_dir = data_root / "inputs"
+    results_dir = data_root / "results"
+    for d in (inputs_dir, results_dir):
+        d.mkdir(parents=True)
+    monkeypatch.setenv("BMS_DATA", str(data_root))
+    monkeypatch.setattr(frustra_jobs, "get_inputs_dir", lambda: inputs_dir)
+    monkeypatch.setattr(frustra_jobs, "_default_allowed_roots", lambda: (data_root, inputs_dir, results_dir))
+
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'cand_reanalyze.db'}")
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    sf = async_sessionmaker(engine, expire_on_commit=False)
+
+    parent_id, child_id = str(uuid.uuid4()), str(uuid.uuid4())
+    parent_root = results_dir / parent_id
+    parent_root.mkdir(parents=True)
+    child_root = results_dir / child_id
+    child_pub = _stage_fixture_publication(child_root, "pdb")
+
+    comp_root = parent_root / "components" / "component-comp1"
+    comp_pub = _stage_fixture_publication(comp_root, "pdb")
+
+    remote_rel = "frustratometer_candidates/cand_remote/" + DIRECTORY
+    remote_pub = _stage_fixture_publication((parent_root / remote_rel).parent, "cif")
+
+    receipt = {
+        "schema_name": "bms_frustratometer_parent_receipt",
+        "model_id": MODEL_ID,
+        "parent_job_id": parent_id,
+        "candidates": [
+            {
+                "candidate_id": "cand_local",
+                "status": "completed",
+                "source_filename": "local.pdb",
+                "execution_mode": "local",
+                "child_job_id": child_id,
+            },
+            {
+                "candidate_id": "cand_comp",
+                "status": "completed",
+                "source_filename": "comp.pdb",
+                "execution_mode": "local",
+                "child_job_id": "component:comp1",
+            },
+            {
+                "candidate_id": "cand_remote",
+                "status": "completed",
+                "source_filename": "remote.cif",
+                "execution_mode": "remote",
+                "relative_output_dir": remote_rel,
+            },
+        ],
+    }
+    (parent_root / "frustratometer_parent_receipt.json").write_text(json.dumps(receipt), encoding="utf-8")
+
+    captured: list[JobCreate] = []
+
+    async def fake_submit_job(jc, bg, sess, **kwargs):
+        captured.append(jc)
+        return Job(
+            id=str(uuid.uuid4()),
+            name=jc.name,
+            model_id=jc.model_id,
+            mode=jc.mode,
+            params=jc.params,
+            status="queued",
+            execution_target_id=jc.execution_target_id,
+        )
+
+    monkeypatch.setattr(job_sub, "submit_job", fake_submit_job)
+
+    app = FastAPI()
+    app.include_router(frustratometer_router.router)
+
+    async def _dep_session():
+        async with sf() as s:
+            yield s
+
+    app.dependency_overrides[get_session] = _dep_session
+    app.dependency_overrides[get_experiment_session] = lambda: None
+
+    try:
+        async with sf() as s:
+            s.add(Job(
+                id=parent_id,
+                name="Parent Boltz2",
+                model_id="boltz2",
+                mode="predict",
+                params={},
+                status="completed",
+                output_dir=str(parent_root),
+            ))
+            await s.flush()
+            s.add(Job(
+                id=child_id,
+                name="Local Frustra Child",
+                model_id=MODEL_ID,
+                mode="analyze",
+                params={},
+                status="completed",
+                parent_job_id=parent_id,
+                output_dir=str(child_root),
+            ))
+            await s.commit()
+
+        base = f"/api/frustratometer/jobs/{parent_id}"
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as c:
+            # 1. Query param on local child candidate
+            r1 = await c.post(
+                f"{base}/reanalyze",
+                params={"candidate_id": "cand_local"},
+                json={"settings": {"modes": ["singleresidue", "configurational"], "cutoff": 10.5}, "job_name": "Query Reanalysis"},
+            )
+            assert r1.status_code == 200, r1.text
+            assert len(captured) == 1
+            jc1 = captured[-1]
+            assert jc1.model_id == MODEL_ID and jc1.mode == "analyze"
+            assert jc1.name == "Query Reanalysis"
+            assert Path(jc1.params["target_pdb"]).resolve() == (child_pub / "1UBQ.done" / "FrustrationData" / "1UBQ.pdb").resolve()
+            assert jc1.params["source_kind"] == "reanalysis"
+            assert jc1.params["parent_frustratometer_job_id"] == child_id
+            assert jc1.params["source_metadata"]["reanalysis_of_job_id"] == parent_id
+            assert jc1.params["source_metadata"]["reanalysis_of_candidate_id"] == "cand_local"
+            assert jc1.params["source_metadata"]["reanalysis_of_child_job_id"] == child_id
+            assert jc1.params["modes"] == ["singleresidue", "configurational"]
+            assert jc1.params["cutoff"] == 10.5
+
+            # 2. Path alias /candidates/{candidate_id}/reanalyze on local component candidate
+            r2 = await c.post(
+                f"{base}/candidates/cand_comp/reanalyze",
+                json={"settings": {"modes": ["mutational", "configurational"], "decoys": 5000}},
+            )
+            assert r2.status_code == 200, r2.text
+            assert len(captured) == 2
+            jc2 = captured[-1]
+            assert jc2.model_id == MODEL_ID and jc2.mode == "analyze"
+            assert Path(jc2.params["target_pdb"]).resolve() == (comp_pub / "1UBQ.done" / "FrustrationData" / "1UBQ.pdb").resolve()
+            assert jc2.params["source_kind"] == "reanalysis"
+            assert jc2.params["source_job_id"] == parent_id
+            assert jc2.params["source_metadata"]["reanalysis_of_job_id"] == parent_id
+            assert jc2.params["source_metadata"]["reanalysis_of_candidate_id"] == "cand_comp"
+            assert jc2.params["modes"] == ["mutational", "configurational"]
+            assert jc2.params["singleresidue_scan"] is False
+            assert jc2.params["decoys"] == 5000
+
+            # 3. Body candidate_id on remote candidate publication (mmCIF)
+            r3 = await c.post(
+                f"{base}/reanalyze",
+                json={"candidate_id": "cand_remote", "job_name": "Remote Cand Reanalysis"},
+            )
+            assert r3.status_code == 200, r3.text
+            assert len(captured) == 3
+            jc3 = captured[-1]
+            assert jc3.name == "Remote Cand Reanalysis"
+            assert Path(jc3.params["target_pdb"]).resolve() == (remote_pub / "1UBQ.done" / "FrustrationData" / "1UBQ.cif").resolve()
+            assert jc3.params["source_metadata"]["reanalysis_of_candidate_id"] == "cand_remote"
+
+            # 4. Path alias with matching body candidate_id succeeds; conflicting candidate_id returns 422
+            r4 = await c.post(
+                f"{base}/candidates/cand_remote/reanalyze",
+                json={"candidate_id": "cand_remote"},
+            )
+            assert r4.status_code == 200, r4.text
+            assert len(captured) == 4
+
+            r_conflict = await c.post(
+                f"{base}/candidates/cand_remote/reanalyze",
+                json={"candidate_id": "cand_comp"},
+            )
+            assert r_conflict.status_code == 422
+
+            r_conflict_q = await c.post(
+                f"{base}/reanalyze",
+                params={"candidate_id": "cand_local"},
+                json={"candidate_id": "cand_remote"},
+            )
+            assert r_conflict_q.status_code == 422
+
+            # 5. Missing candidate_id on non-frustratometer parent job or unknown candidate -> 404
+            assert (await c.post(f"{base}/reanalyze", json={})).status_code == 404
+            assert (await c.post(f"{base}/candidates/missing_cand/reanalyze", json={})).status_code == 404
+            assert (await c.post(f"{base}/reanalyze", params={"candidate_id": "missing_cand"}, json={})).status_code == 404
+    finally:
+        await engine.dispose()

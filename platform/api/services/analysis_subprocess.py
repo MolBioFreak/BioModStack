@@ -1153,18 +1153,19 @@ async def _compute_selection_batch_summary(
 
 async def _compute_job_frustratometer_summary(session, job, params, *, bms_run_id):
     from services.frustratometer.jobs import load_frustratometer_job_output_root
-    from services.frustratometer.reader import extract_mode_scores
+    from services.frustratometer.reader import extract_summary_columns
     from services.stats_toolkit_client import get_stats_toolkit_client
     cid = str((params or {}).get("candidate_id") or "").strip()
     bins = max(2, min(200, int((params or {}).get("histogram_bins") or 20)))
     shared = bool((params or {}).get("shared_bins", False))
     _j, root = await load_frustratometer_job_output_root(session, str(job.id), cid or None)
-    cols, _sig = await asyncio.to_thread(extract_mode_scores, root)
+    cols, _sig, meta = await asyncio.to_thread(extract_summary_columns, root)
     if not cols:
-        return None, {"job_id": str(job.id), "candidate_id": cid, "mode_count": 0, "modes": [], "histogram_bins": bins, "shared_bins": shared, "stats_backend": "stats_toolkit", "empty": True}, None, None
+        return None, {"job_id": str(job.id), "candidate_id": cid, "mode_count": 0, "modes": [], "column_count": 0, "mutation_aa_column_count": 0, "mutation_res_alt_column_count": 0, "per_residue_alternatives_truncated": False, "histogram_bins": bins, "shared_bins": shared, "stats_backend": "stats_toolkit", "empty": True}, None, None
     cl = get_stats_toolkit_client(); ws = cl.resolve_workspace_id()
     sr, _o = cl.run_tool(ws, "descriptive.summary", {"columns": cols, "histogram_bins": bins, "shared_bins": shared}, idempotency_key=f"bms-analysis-{bms_run_id}")
-    return None, {"job_id": str(job.id), "candidate_id": cid, "mode_count": len(cols), "modes": sorted(cols.keys()), "histogram_bins": bins, "shared_bins": shared, "stats_backend": "stats_toolkit", "stats_tool_id": "descriptive.summary"}, None, sr
+    mode_keys = list(meta.get("modes") or [])
+    return None, {"job_id": str(job.id), "candidate_id": cid, "mode_count": len(mode_keys), "modes": mode_keys, "column_count": len(cols), "mutation_aa_column_count": sum(1 for k in cols if k.startswith("aa:")), "mutation_res_alt_column_count": sum(1 for k in cols if k.startswith("res_alt:")), "per_residue_alternatives_truncated": bool(meta.get("per_residue_alternatives_truncated", False)), "histogram_bins": bins, "shared_bins": shared, "stats_backend": "stats_toolkit", "stats_tool_id": "descriptive.summary"}, None, sr
 
 async def _mark_failed(
     run_id: str,

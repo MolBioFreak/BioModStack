@@ -550,25 +550,132 @@ async def submit_uploaded_analysis(
     )
 
 
+def _extract_receipt_settings(output_root: Path) -> dict[str, Any]:
+    pkg_dir = output_root / DIRECTORY if (output_root / DIRECTORY).is_dir() else output_root
+    receipt_path = pkg_dir / "run_receipt.json"
+    if not receipt_path.is_file() or receipt_path.is_symlink():
+        return {}
+    try:
+        receipt_doc = json.loads(receipt_path.read_bytes())
+        if isinstance(receipt_doc, dict) and isinstance(receipt_doc.get("settings"), dict):
+            return normalize_settings(receipt_doc["settings"])
+    except (OSError, ValueError, TypeError):
+        return {}
+    return {}
+
+
+def _extract_job_frustratometer_settings(job: Job) -> dict[str, Any]:
+    raw_params = dict(job.params or {})
+    try:
+        if raw_params.get("target_pdb"):
+            sci = science_params(MODE, raw_params)
+            return {k: v for k, v in sci.items() if k != "target_pdb"}
+        nested = raw_params.get("frustratometer_settings")
+        if nested is None:
+            nested = raw_params.get("frustration_settings")
+        flat = {k: v for k, v in raw_params.items() if k in SCIENCE_FIELDS and k != "target_pdb"}
+        merged = {**(nested if isinstance(nested, dict) else {}), **flat}
+        return normalize_settings(merged) if merged else {}
+    except ValueError:
+        return {}
+
+
+def _merge_reanalyze_settings(base: dict[str, Any], override: dict[str, Any] | None) -> dict[str, Any]:
+    merged = dict(base)
+    if not override:
+        return merged
+    merged.update(override)
+    if "modes" in override:
+        raw_modes = override["modes"]
+        if isinstance(raw_modes, str):
+            mode_set = {m.strip().lower() for m in raw_modes.split(",") if m.strip()}
+        elif isinstance(raw_modes, (list, tuple)):
+            mode_set = {str(m).strip().lower() for m in raw_modes if isinstance(m, str)}
+        else:
+            mode_set = set()
+        if "singleresidue_scan" not in override and "singleresidue" not in mode_set:
+            merged["singleresidue_scan"] = False
+        if "mutational_contact_scan" not in override and "mutational" not in mode_set:
+            merged["mutational_contact_scan"] = False
+    return merged
+
+
 async def reanalyze_job(
     session: AsyncSession,
     background_tasks: BackgroundTasks,
     *,
     parent_job_id: str,
+    candidate_id: str | None = None,
     settings: dict[str, Any] | None = None,
     job_name: str | None = None,
     execution_target_id: str | None = None,
     launch_context_id: str | None = None,
     experiment_session: AsyncSession | None = None,
 ):
+    cleaned_cid = str(candidate_id).strip() if candidate_id is not None else None
+    if cleaned_cid == "":
+        cleaned_cid = None
+
+    if cleaned_cid is not None:
+        parent_job = await session.get(Job, parent_job_id)
+        resolved_job, output_root = await load_frustratometer_job_output_root(session, parent_job_id, cleaned_cid)
+        try:
+            source = resolve_structure_path(output_root)
+        except FrustratometerReadError as exc:
+            raise HTTPException(404, str(exc)) from exc
+        merged_settings = _extract_receipt_settings(output_root)
+        if not merged_settings and resolved_job.model_id == MODEL_ID:
+            merged_settings = _extract_job_frustratometer_settings(resolved_job)
+        merged_settings = _merge_reanalyze_settings(merged_settings, settings)
+        base_name = (parent_job.name if parent_job is not None else resolved_job.name) or str(parent_job_id)
+        source_meta: dict[str, Any] = {
+            "reanalysis_of_job_id": str(parent_job_id),
+            "reanalysis_of_candidate_id": cleaned_cid,
+        }
+        parent_frustra_id: str | None = None
+        source_job_id: str | None = str(parent_job_id)
+        source_design_id: str | None = None
+        if resolved_job.model_id == MODEL_ID:
+            parent_frustra_id = str(resolved_job.id)
+            if str(resolved_job.id) != str(parent_job_id):
+                source_meta["reanalysis_of_child_job_id"] = str(resolved_job.id)
+            resolved_params = resolved_job.params or {}
+            if resolved_params.get("source_job_id"):
+                source_job_id = str(resolved_params["source_job_id"])
+            if resolved_params.get("source_design_id"):
+                source_design_id = str(resolved_params["source_design_id"])
+        return await submit_standalone_analysis(
+            session,
+            background_tasks,
+            target_pdb=str(source),
+            settings=merged_settings,
+            job_name=job_name or f"{base_name} ({cleaned_cid} reanalysis)",
+            execution_target_id=execution_target_id,
+            launch_context_id=launch_context_id,
+            source_kind="reanalysis",
+            parent_frustratometer_job_id=parent_frustra_id,
+            source_job_id=source_job_id,
+            source_design_id=source_design_id,
+            source_metadata=source_meta,
+            experiment_session=experiment_session,
+        )
+
     parent = await session.get(Job, parent_job_id)
     if parent is None or parent.model_id != MODEL_ID:
         raise HTTPException(404, "Parent PyTorch Frustratometer job not found")
-    source = prepared_source_path(parent)
-    parent_science = science_params(MODE, parent.params or {})
-    merged_settings = {k: v for k, v in parent_science.items() if k != "target_pdb"}
-    if settings:
-        merged_settings.update(settings)
+    fallback_root: Path | None = None
+    try:
+        source = prepared_source_path(parent)
+    except ValueError:
+        _j, fallback_root = await load_frustratometer_job_output_root(session, parent_job_id, None)
+        try:
+            source = resolve_structure_path(fallback_root)
+        except FrustratometerReadError as exc:
+            raise HTTPException(404, str(exc)) from exc
+    merged_settings = _extract_job_frustratometer_settings(parent)
+    if not merged_settings and fallback_root is not None:
+        merged_settings = _extract_receipt_settings(fallback_root)
+    merged_settings = _merge_reanalyze_settings(merged_settings, settings)
     return await submit_standalone_analysis(
         session,
         background_tasks,

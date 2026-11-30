@@ -71,6 +71,7 @@ class ReanalyzeRequest(BaseModel):
     job_name: Optional[str] = None
     execution_target_id: Optional[str] = None
     launch_context_id: Optional[str] = None
+    candidate_id: Optional[str] = None
 
 
 class CandidateHandoffRequest(BaseModel):
@@ -228,24 +229,55 @@ async def submit_owned_job_endpoint(
 @router.post('/jobs/{job_id}/reanalyze')
 async def reanalyze_job_endpoint(
     job_id: str,
-    payload: ReanalyzeRequest,
     background_tasks: BackgroundTasks,
+    payload: Optional[ReanalyzeRequest] = None,
+    candidate_id: Optional[str] = Query(default=None),
     session: AsyncSession = Depends(get_session),
     experiment_session: AsyncSession = Depends(get_experiment_session),
 ):
+    from fastapi.params import Param
+    req = payload or ReanalyzeRequest()
+    q_cid = None if isinstance(candidate_id, Param) or candidate_id is None else str(candidate_id).strip() or None
+    b_cid = None if req.candidate_id is None else str(req.candidate_id).strip() or None
+    if q_cid and b_cid and q_cid != b_cid:
+        raise HTTPException(422, "Conflicting candidate_id in request path/query and body")
+    resolved_cid = q_cid or b_cid
     try:
         return await reanalyze_job(
             session,
             background_tasks,
             parent_job_id=job_id,
-            settings=payload.settings,
-            job_name=payload.job_name,
-            execution_target_id=payload.execution_target_id,
-            launch_context_id=payload.launch_context_id,
+            candidate_id=resolved_cid,
+            settings=req.settings,
+            job_name=req.job_name,
+            execution_target_id=req.execution_target_id,
+            launch_context_id=req.launch_context_id,
             experiment_session=experiment_session,
         )
     except (OSError, ValueError) as exc:
         raise HTTPException(422, str(exc)) from exc
+
+
+@router.post('/jobs/{job_id}/candidates/{candidate_id}/reanalyze')
+async def reanalyze_candidate_endpoint(
+    job_id: str,
+    candidate_id: str,
+    background_tasks: BackgroundTasks,
+    payload: Optional[ReanalyzeRequest] = None,
+    session: AsyncSession = Depends(get_session),
+    experiment_session: AsyncSession = Depends(get_experiment_session),
+):
+    cleaned_cid = str(candidate_id or "").strip()
+    if not cleaned_cid:
+        raise HTTPException(404, "Completed candidate not found")
+    return await reanalyze_job_endpoint(
+        job_id=job_id,
+        background_tasks=background_tasks,
+        payload=payload,
+        candidate_id=cleaned_cid,
+        session=session,
+        experiment_session=experiment_session,
+    )
 
 
 @router.post('/candidates/handoff')
@@ -402,7 +434,13 @@ async def get_job_summary(
             if sr and sr.get("run_id"):
                 try:
                     ro = await asyncio.to_thread(get_stats_toolkit_client().read_run_outputs, str(sr["run_id"]))
-                    apply_toolkit_summary_outputs(summary, ro if isinstance(ro, dict) else None, stats_status="ready", stats_run=sr, stale=is_stale, analysis_run_id=str(run.id), histogram_bins=eb, shared_bins=es)
+                    run_summary_meta = (run.summary_json or {}).get("summary") if isinstance(run.summary_json, dict) else None
+                    res_alt_truncated = (
+                        run_summary_meta.get("per_residue_alternatives_truncated")
+                        if isinstance(run_summary_meta, dict) and isinstance(run_summary_meta.get("per_residue_alternatives_truncated"), bool)
+                        else None
+                    )
+                    apply_toolkit_summary_outputs(summary, ro if isinstance(ro, dict) else None, stats_status="ready", stats_run=sr, stale=is_stale, analysis_run_id=str(run.id), histogram_bins=eb, shared_bins=es, per_residue_alternatives_truncated=res_alt_truncated)
                 except (StatsToolkitUnavailableError, StatsToolkitError):
                     apply_toolkit_summary_outputs(summary, None, stats_status="unavailable", stats_unavailable_reason=STATS_TOOLKIT_UNAVAILABLE_REASON, stats_run=sr, stale=is_stale, analysis_run_id=str(run.id), histogram_bins=eb, shared_bins=es)
             else:

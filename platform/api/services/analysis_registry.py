@@ -780,7 +780,7 @@ ANALYSIS_DEFINITIONS: Dict[str, AnalysisDefinition] = {
         toolkit_backed=True,
     ),
     FRUSTRATOMETER_SUMMARY_ANALYSIS: AnalysisDefinition(
-        analysis_type=FRUSTRATOMETER_SUMMARY_ANALYSIS, subject_kind="job", version="2026-11-28-v1", resource_class="cpu_light",
+        analysis_type=FRUSTRATOMETER_SUMMARY_ANALYSIS, subject_kind="job", version="2026-11-30-v2", resource_class="cpu_light",
         normalize_params=lambda raw: normalize_frustratometer_summary_params(raw),
         build_input_signature=lambda job, params, session: build_frustratometer_summary_job_signature(job, params, session),
         toolkit_backed=True,
