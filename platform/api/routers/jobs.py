@@ -879,9 +879,13 @@ def _build_manual_mutagenesis_iteration_job(
     variants = _generate_manual_mutagenesis_variants(source_job, designs, config)
 
     base_params = _prune_iteration_params(source_job.params if isinstance(source_job.params, dict) else {})
-    requested_msa_provider = str(config.msa_provider or "local").strip().lower()
-    if requested_msa_provider not in {"local", "colabfold_api"}:
-        raise HTTPException(status_code=422, detail="msa_provider must be 'local' or 'colabfold_api'.")
+    raw_msa_provider = str(config.msa_provider).strip().lower() if config.msa_provider is not None else ""
+    requested_msa_provider = raw_msa_provider or "colabfold_api"
+    if requested_msa_provider not in {"auto", "colabfold_api", "neurosnap_api"}:
+        raise HTTPException(
+            status_code=422,
+            detail="msa_provider must be 'auto', 'colabfold_api', or 'neurosnap_api'; local MSA search is disabled.",
+        )
 
     from services.msa_policy import resolve_search_backend
     try:
@@ -2011,6 +2015,66 @@ async def continue_protein_local_review(
             name_suffix=request.name_suffix or "_continued",
         ),
         session=session,
+    )
+
+
+@router.get("/structure-sources")
+async def list_structure_source_jobs_endpoint(
+    model_id: Optional[str] = None,
+    search: Optional[str] = None,
+    limit: int = Query(20, ge=1, le=200),
+    offset: int = Query(0, ge=0),
+    session: AsyncSession = Depends(get_session),
+):
+    """Read-only index of structure-bearing jobs across Design, JobArtifact, and CM artifacts."""
+    from services.job_structure_sources import list_structure_source_jobs
+
+    return await list_structure_source_jobs(
+        session,
+        model_id=model_id,
+        search=search,
+        limit=limit,
+        offset=offset,
+    )
+
+
+@router.get("/{job_id}/structure-sources")
+async def list_job_structure_sources_endpoint(
+    job_id: str,
+    limit: int = Query(50, ge=1, le=500),
+    offset: int = Query(0, ge=0),
+    sort_by: Optional[str] = None,
+    sort_desc: bool = True,
+    session: AsyncSession = Depends(get_session),
+):
+    """Read-only list of deduplicated structure sources for a job and its descendant lineage."""
+    from services.job_structure_sources import list_job_structure_sources
+
+    return await list_job_structure_sources(
+        session,
+        job_id,
+        limit=limit,
+        offset=offset,
+        sort_by=sort_by,
+        sort_desc=sort_desc,
+    )
+
+
+@router.get("/{job_id}/structure-sources/file")
+async def get_job_structure_source_file_endpoint(
+    job_id: str,
+    source_kind: str = Query(...),
+    source_id: str = Query(...),
+    session: AsyncSession = Depends(get_session),
+):
+    """Read-only download of a verified job structure source file."""
+    from services.job_structure_sources import serve_job_structure_source_file
+
+    return await serve_job_structure_source_file(
+        session,
+        job_id,
+        source_kind=source_kind,
+        source_id=source_id,
     )
 
 

@@ -44,6 +44,7 @@ modes:
       - boltz_max_parallel_samples
       - boltz_sampling_steps
       - boltz_seed
+      - boltz_use_potentials
       - boltz_use_msa
       - boltz_method
       - num_parallel_jobs
