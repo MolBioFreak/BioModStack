@@ -3,7 +3,7 @@ import { RepairWorkspaceContext, RepairWorkspaceClassSelection } from './repairW
 import { transferMode, switchTransferMode, transferFootprint, holderTransferFootprint } from '../lib/repairWorkspaceTransfer';
 import type { MethodCatalog, MethodValue } from '../lib/bioxpMethods';
 import type { BioXpOperatorJsonSchema as Schema } from '../lib/bioxpClient';
-import { HOLDER_TARGET_OPTIONS, deckResources, deckStations, type BioXpDeckSelection } from '../lib/bioxpWorkflowDeck';
+import { HOLDER_TARGET_OPTIONS, microSlot, deckResources, deckStations, type BioXpDeckSelection } from '../lib/bioxpWorkflowDeck';
 import { BioXpSchemaVariantContext } from './BioXpSchemaInput';
 import { MethodFields, object } from './BioXpMethodFields';
 import './BioXpMethodPipettingEditor.css';
@@ -79,6 +79,8 @@ export function BioXpMethodPipettingEditor({ node, onChange, catalog, selection,
     const deckPlan = object(workspace.method.deck_plan);
     const materials = (Array.isArray(deckPlan.materials) ? deckPlan.materials as MethodValue[] : []).map(object);
     const assignments = (Array.isArray(deckPlan.assignments) ? deckPlan.assignments as MethodValue[] : []).map(object);
+    const explicitChannel = endpoints.some(side => microSlot(object(inputs[side]).target));
+    const boundChannels = inputs.channels !== undefined && !Array.isArray(inputs.channels);
     const planLabware = (Array.isArray(deckPlan.labware) ? deckPlan.labware as MethodValue[] : []).map(object);
     const volumeEditable = inputs.volume_ul === undefined || typeof inputs.volume_ul === 'string' || typeof inputs.volume_ul === 'number';
     const classResolved = transferMode(node) === 'class';
@@ -104,9 +106,11 @@ export function BioXpMethodPipettingEditor({ node, onChange, catalog, selection,
             const profile = (Array.isArray(workspace.dependencies.labware_profiles) ? workspace.dependencies.labware_profiles as MethodValue[] : []).map(object).find(p => labware.length === 1 && p.id === labware[0].profile_id);
             const holder = HOLDER_TARGET_OPTIONS.find(o => o.target === current.target);
             const footprints = wells.map(well => holder ? holderTransferFootprint(holder.target, channels) : transferFootprint(well, channels, profile?.native_addressing ?? stripAddressing(current.station)));
+            const opposite = microSlot(object(inputs[endpoints[1 - index]]).target);
             const chooseHolder = (target: string) => {
                 const { target: _target, holder_row: _row, material_id: _material, labware_id: _labware, ...rest } = current;
-                patch({ [side]: target ? { ...rest, station: 'LOC_TROUGH', location_id: 16, target, wells: wells.length ? wells : ['A1'] } : rest });
+                const explicit = microSlot(target);
+                patch({ ...(explicit ? { channels: [explicit.channel] } : {}), [side]: target ? { ...rest, station: 'LOC_TROUGH', location_id: 16, target, wells: wells.length ? wells : ['A1'] } : rest });
             };
             const columns = resource ? Math.max(...resource.points.map(p => p.column)) + 1 : 0;
             const byMaterial = Object.hasOwn(current, 'material_id');
@@ -119,8 +123,11 @@ export function BioXpMethodPipettingEditor({ node, onChange, catalog, selection,
                 {byMaterial && <div className="bioxp-endpoint-material"><label>{title} material<select aria-label={`${title} material`} value={String(current.material_id ?? '')} onChange={e => patch({ [side]: { ...current, material_id: e.target.value } })}><option value="">Choose material…</option>{!!current.material_id && !material && <option value={String(current.material_id)}>Saved: {String(current.material_id)}</option>}{materials.map(m => <option key={String(m.id)} value={String(m.id)}>{String(m.name || m.id)}</option>)}</select></label>
                     {materialLabware.length > 1 && <label>{title} labware<select aria-label={`${title} material labware`} value={String(current.labware_id ?? '')} onChange={e => { const next = { ...current }; if (e.target.value) next.labware_id = e.target.value; else delete next.labware_id; patch({ [side]: next }); }}><option value="">Choose which labware…</option>{materialLabware.map(id => <option key={id} value={id}>{String(planLabware.find(l => l.id === id)?.name || id)}</option>)}</select></label>}
                     <small>{materials.length ? 'Wells come from the starting deck when the method is compiled.' : 'Add samples or reagents to the starting deck first.'}</small></div>}
-                {!byMaterial && <label>{title} holder position<select aria-label={`${title} holder position`} value={typeof current.target === 'string' ? current.target : ''} onChange={e => chooseHolder(e.target.value)}><option value="">Ordinary station / well addressing</option>{typeof current.target === 'string' && !holder && <option value={current.target}>Saved: {current.target}</option>}{HOLDER_TARGET_OPTIONS.map(o => <option key={o.target} value={o.target}>{o.label}</option>)}</select></label>}
-                {holder && <p>{holder.target.includes('_MICRO_') ? 'One row alignment: P1–P4 address tubes 1–4. Select the pipette channel(s) below; no separate tube XY is needed.' : 'Named PCR alignment; pipette channels follow every second well from this head position.'} Holder transfers use the saved row Z, including liquid detection. References retain the ordered transfer-pair count.</p>}
+                {!byMaterial && <label>{title} holder position<select aria-label={`${title} holder position`} value={typeof current.target === 'string' ? current.target : ''} onChange={e => chooseHolder(e.target.value)}><option value="">Ordinary station / well addressing</option>{typeof current.target === 'string' && !holder && <option value={current.target}>Saved: {current.target}</option>}{HOLDER_TARGET_OPTIONS.map(o => {
+                    const slot = microSlot(o.target);
+                    return <option key={o.target} value={o.target} disabled={!!slot && (boundChannels || !!opposite && slot.channel !== opposite.channel)}>{o.label}</option>;
+                })}</select></label>}
+                {holder && <p>{microSlot(holder.target) ? 'This alignment places the named pipette over the selected tube slot and fixes the transfer channel.' : holder.target.includes('_MICRO_') ? 'One row alignment: P1–P4 address tubes 1–4. Select the pipette channel(s) below; no separate tube XY is needed.' : 'Named PCR alignment; pipette channels follow every second well from this head position.'} Holder transfers use the saved row Z, including liquid detection. References retain the ordered transfer-pair count.</p>}
                 {byMaterial || holder ? null : resource ? <div className="bioxp-transfer-plate" role="group" aria-label={`${title} wells`} style={{ gridTemplateColumns: `1.2em repeat(${columns}, minmax(0, 1.4rem))` }}>
                     <span />{Array.from({ length: columns }, (_, i) => <small key={i}>{i + 1}</small>)}
                     {Array.from({ length: 8 }, (_, row) => <div className="bioxp-transfer-row" key={row}><small>{String.fromCharCode(65 + row)}</small>{resource.points.filter(p => p.row === row).map(p => <button key={p.well} type="button" aria-label={`${title} well ${p.well}`} aria-pressed={selection.station === resource.id && selection.wells.includes(p.well)} data-authored={wells.includes(p.well)} data-footprint={footprints.flatMap(rows => rows ?? []).some(row => row.well === p.well)} title={`${p.well} · ${footprints.flatMap((rows, pair) => (rows ?? []).filter(row => row.well === p.well).map(row => `pair ${pair + 1} P${row.channel + 1}`)).join(', ')}${wells.includes(p.well) ? ` · reference ${wells.indexOf(p.well) + 1}` : ''}`} onClick={() => onSelect({ station: resource.id, wells: selection.station !== resource.id ? [p.well] : selection.wells.includes(p.well) ? selection.wells.filter(w => w !== p.well) : [...selection.wells, p.well] })}><span>{wells.includes(p.well) ? wells.indexOf(p.well) + 1 : ''}</span></button>)}</div>)}
@@ -169,7 +176,7 @@ export function BioXpMethodPipettingEditor({ node, onChange, catalog, selection,
         </div>
         </div>
         <div role="tabpanel" aria-label="Channels" className="bioxp-transfer-tab is-channels" hidden={tab !== 'channels'}>
-        <fieldset className="bioxp-transfer-channels"><legend>Plunger channels</legend>{[0, 1, 2, 3].map(channel => <label key={channel}><input type="checkbox" aria-label={`Transfer pipette ${channel + 1}`} checked={channels.includes(channel)} disabled={inputs.channels !== undefined && !Array.isArray(inputs.channels)} onChange={e => patch({ channels: e.target.checked ? [...channels, channel] : channels.filter(c => c !== channel) })} />Pipette {channel + 1}</label>)}<small>Shared head positioning · native TipLocation alignment. Saved channels: {display(inputs.channels)}</small></fieldset>
+        <fieldset className="bioxp-transfer-channels"><legend>Plunger channels</legend>{[0, 1, 2, 3].map(channel => <label key={channel}><input type="checkbox" aria-label={`Transfer pipette ${channel + 1}`} checked={channels.includes(channel)} disabled={explicitChannel || boundChannels} onChange={e => patch({ channels: e.target.checked ? [...channels, channel] : channels.filter(c => c !== channel) })} />Pipette {channel + 1}</label>)}<small>Shared head positioning · native TipLocation alignment. Saved channels: {display(inputs.channels)}</small></fieldset>
         <details className="bioxp-transfer-order"><summary>Reference order</summary>{endpoints.map(side => <div key={side}><h4>{side === 'source' ? 'Source' : 'Destination'}</h4><ol>{references(side).map((well, index, wells) => <li key={index}>{display(well)}<button type="button" aria-label={`Move ${side} reference ${index + 1} earlier`} disabled={index === 0} onClick={() => { const next = [...wells]; [next[index - 1], next[index]] = [next[index], next[index - 1]]; editEndpoint(side, { wells: next }); }}>↑</button><button type="button" aria-label={`Move ${side} reference ${index + 1} later`} disabled={index === wells.length - 1} onClick={() => { const next = [...wells]; [next[index + 1], next[index]] = [next[index], next[index + 1]]; editEndpoint(side, { wells: next }); }}>↓</button></li>)}</ol></div>)}</details>
         </div>
         <div role="tabpanel" aria-label="More" className="bioxp-transfer-tab is-more" hidden={tab !== 'more'}>

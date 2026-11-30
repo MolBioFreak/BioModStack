@@ -15,7 +15,7 @@ import re
 from typing import Annotated, Any, Literal
 
 from jsonschema import Draft202012Validator
-from bioxp_holder_endpoints import HOLDER_TARGETS, holder_row
+from bioxp_holder_endpoints import HOLDER_TARGETS, holder_row, validate_holder_channels
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, field_serializer, field_validator, model_serializer, model_validator
 
 
@@ -400,6 +400,8 @@ def expand_transfer(intent: dict) -> list[tuple[dict, int, str, str]]:
     t = WorkflowTransferIntent.model_validate(intent)
     if not t.source.wells or len(t.source.wells) != len(t.destination.wells):
         raise ValueError("Transfer requires nonempty equal-length ordered source/destination reference-well pairs; no broadcasting")
+    for endpoint in (t.source, t.destination):
+        validate_holder_channels(endpoint.target, t.channels)
     expanded = []
     for pair, (source, destination) in enumerate(zip(t.source.wells, t.destination.wells)):
         for endpoint, well, side, operation in ((t.source, source, "source", "aspirate"), (t.destination, destination, "destination", "dispense")):

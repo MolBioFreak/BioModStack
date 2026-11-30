@@ -56,6 +56,8 @@ export function holderMarkers(targets: HolderTarget[]): HolderMarker[] {
     return targets.flatMap((target): HolderMarker[] => {
         const xy = target.xy, row = target.holder_row;
         if (!xy || !Number.isFinite(xy.x) || !Number.isFinite(xy.y) || typeof row !== 'string') return [];
+        // Slot/gun options are head alignments, not additional physical rows.
+        if (microSlot(target.target)) return [];
         const micro = row.startsWith('micro_');
         // A PCR row anchor is its well 1: listed in the dropdown, drawn once as well 1.
         if (!micro && target.well_number == null) return [];
@@ -74,4 +76,12 @@ export const HOLDER_TARGET_OPTIONS: { target: string; label: string }[] = ['MICR
     (kind === 'MICRO' ? [0] : [0, 1, 2, 3, 4, 5, 6, 7, 8]).map(well => ({
         target: `LOC_TROUGH_${kind}_ROW_${row}${well ? `_WELL_${well}` : ''}`,
         label: `${kind === 'MICRO' ? 'Micro (4x)' : 'PCR (8x)'} row ${row}${well ? ` · well ${well}` : kind === 'PCR' ? ' · anchor (well 1)' : ''}`,
-    }))));
+    })))).concat([1, 2].flatMap(row => [1, 2, 3, 4].flatMap(slot => [1, 2, 3, 4].map(gun => ({
+        target: `LOC_TROUGH_MICRO_ROW_${row}_SLOT_${slot}_P${gun}`,
+        label: `Micro row ${row} · tube slot ${slot} · pipette P${gun}`,
+    })))));
+
+export function microSlot(target: unknown) {
+    const m = typeof target === 'string' && /^(LOC_TROUGH_MICRO_ROW_[12])_SLOT_([1-4])_P([1-4])$/.exec(target);
+    return m ? { row: m[1], slot: Number(m[2]), channel: Number(m[3]) - 1 } : null;
+}

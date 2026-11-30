@@ -619,7 +619,7 @@ def positioned_transfer_recipes(inputs, detected_wells=None):
     (holder, target, channel) identities already searched across this method.
     """
     from bioxp_workflow_authoring import native_intent, TransferEndpoint
-    from bioxp_holder_endpoints import holder_row
+    from bioxp_holder_endpoints import holder_row, validate_holder_channels
     allowed = {'source', 'destination', 'channels', 'volume_ul', 'aspirate_speed', 'recipe',
                'source_position_flag', 'destination_position_flag',
                'source_lift_height_steps', 'destination_lift_height_steps', 'liquid_detection',
@@ -629,6 +629,8 @@ def positioned_transfer_recipes(inputs, detected_wells=None):
     source, destination = inputs['source'], inputs['destination']
     for endpoint in (source, destination):
         TransferEndpoint.model_validate(endpoint)
+        validate_holder_channels(endpoint.get('target'), inputs['channels'])
+        validate_holder_channels(endpoint.get('target'), inputs['recipe'].get('channels'))
     names = {'source_position_flag': 'source move height', 'destination_position_flag': 'destination move height',
              'source_lift_height_steps': 'source lift height', 'destination_lift_height_steps': 'destination lift height'}
     missing = [label for key, label in names.items() if key not in inputs]

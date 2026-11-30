@@ -193,3 +193,20 @@ it('maps a strip source with the OEM strip rule (every second well) when no plat
     expect(source).not.toContain('Mapping unavailable');
     expect(host.querySelector('[aria-label="Destination per-channel footprints"]')?.textContent).toContain('Mapping unavailable');
 });
+
+
+it('selects slot and gun independently on both sides without emitting coordinates', async () => {
+    await direct({ source: { station: 'LOC_RC', location_id: 3, wells: ['A7'] }, destination: { station: 'LOC_OC', location_id: 1, wells: ['A7'] }, channels: [2] });
+    const select = (side: string) => host.querySelector<HTMLSelectElement>(`[aria-label="${side} holder position"]`)!;
+    const slots = Array.from(select('Source').options).filter(o => o.value.includes('_SLOT_'));
+    expect(slots).toHaveLength(32);
+    expect(slots.every(o => !o.disabled)).toBe(true);
+    await input('Source holder position', 'LOC_TROUGH_MICRO_ROW_1_SLOT_4_P1');
+    expect((current.inputs as MethodValue).channels).toEqual([0]);
+    expect(host.querySelector('[aria-label="Source per-channel footprints"]')?.textContent).toContain('P1 tube 4');
+    expect(select('Source').selectedOptions[0].textContent).toContain('row 1 · tube slot 4 · pipette P1');
+    expect(select('Destination').querySelector<HTMLOptionElement>('[value="LOC_TROUGH_MICRO_ROW_2_SLOT_1_P2"]')?.disabled).toBe(true);
+    await input('Destination holder position', 'LOC_TROUGH_MICRO_ROW_2_SLOT_1_P1');
+    expect((current.inputs as MethodValue).destination).toEqual({ station: 'LOC_TROUGH', location_id: 16, target: 'LOC_TROUGH_MICRO_ROW_2_SLOT_1_P1', wells: ['A7'] });
+    expect(host.querySelector<HTMLInputElement>('[aria-label="Transfer pipette 2"]')?.disabled).toBe(true);
+});

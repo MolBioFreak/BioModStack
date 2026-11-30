@@ -37,6 +37,8 @@ def request(inputs, action='transfer'):
 def test_all_exact_targets_manual_compile_and_catalog(target, side):
     intent = manual()
     intent[side] = endpoint(target)
+    if '_SLOT_' in target:
+        intent['channels'] = [int(target[-1]) - 1]
     schema = next(a['inputs'] for a in method_catalog()['actions'] if a['action'] == 'transfer')
     Draft202012Validator(schema).validate({k: v for k, v in intent.items() if k != 'operation'})
     result = compile_method(request({k: v for k, v in intent.items() if k != 'operation'}))
@@ -46,7 +48,7 @@ def test_all_exact_targets_manual_compile_and_catalog(target, side):
     assert emitted[offset]['params'] == {'operation': 'move_sequence', 'targets': [{'target': target, 'camera_offset': False}]}
     assert emitted[offset + 1]['params']['holder_row'] == holder_row(target)
     assert emitted[offset + 3]['params']['holder_row'] == holder_row(target)
-    assert emitted[offset + 2]['params']['channels'] == [2]
+    assert emitted[offset + 2]['params']['channels'] == intent['channels']
 
 
 @pytest.mark.parametrize('invalid', [
@@ -153,12 +155,14 @@ def test_material_lowering_keeps_holder_target_and_accounting():
 
 
 @pytest.mark.asyncio
-async def test_route_save_reopen_and_real_compile_holder(store, monkeypatch):
+@pytest.mark.parametrize('target', [HOLDER_TARGETS[0], 'LOC_TROUGH_MICRO_ROW_1_SLOT_4_P3'])
+async def test_route_save_reopen_and_real_compile_holder(store, monkeypatch, target):
     from routers.bioxp import methods
     monkeypatch.setattr(methods, 'compile_method', compile_method)
     client = store[0]
     i = manual()
     i.pop('operation')
+    i['source'] = endpoint(target)
     raw = request(i)['method']
     raw['steps'][0]['inputs']['source']['wells'] = ['A1']
     response = await client.post('/api/bioxp/methods/library', json={'method': raw})
@@ -170,7 +174,7 @@ async def test_route_save_reopen_and_real_compile_holder(store, monkeypatch):
     assert reopened.json()['method'] == raw
     result = await client.post('/api/bioxp/methods/compile', json={'method': reopened.json()['method']})
     assert result.status_code == 200, result.text
-    assert actions(result.json())[0]['params']['targets'][0]['target'] == HOLDER_TARGETS[0]
+    assert actions(result.json())[0]['params']['targets'][0]['target'] == target
 
 
 @pytest.mark.parametrize('excess', [False, True])
@@ -251,3 +255,56 @@ def test_mixed_legacy_and_holder_endpoints(side, class_recipe):
         index = 0 if legacy == 'source' else 4
         assert aa[index]['params'] == {'operation': 'move', 'location_id': 3, 'well': 'B2', 'position_flag': 1}
         assert 'holder_row' not in aa[index + 1]['params']
+
+
+@pytest.mark.parametrize('source_holder', [True, False])
+def test_explicit_holder_recipe_with_sample_a7(source_holder):
+    f, i = class_transfer()
+    sample = {'station': 'LOC_RC', 'location_id': 3, 'wells': ['A7']}
+    target = 'LOC_TROUGH_MICRO_ROW_1_SLOT_4_P1' if source_holder else 'LOC_TROUGH_MICRO_ROW_2_SLOT_1_P1'
+    i.update(source=endpoint(target) if source_holder else sample,
+             destination=sample if source_holder else endpoint(target), channels=[0], liquid_detection={})
+    r = actions(compile_method(f))[0]['params']['recipe']
+    assert r['channels'] == [0]
+    src = r['before_leading_air'][0]['positioning']
+    dst = r['before_dispense'][0]['positioning']
+    assert (src if source_holder else dst) == {'operation': 'move', 'target': target, 'camera_offset': False}
+    other = dst if source_holder else src
+    assert other['well'] == 'A7' and other['location_id'] == 3
+    if source_holder:
+        assert r['liquid_detection']['holder_row'] == r['after_liquid'][-1]['positioning']['holder_row'] == 'micro_row_1'
+    else:
+        assert r['before_dispense'][1]['positioning']['holder_row'] == 'micro_row_2'
+        assert 'holder_row' not in r['liquid_detection']
+
+
+@pytest.mark.parametrize('manual_mode', [False, True])
+def test_explicit_endpoints_reject_contradictory_guns(manual_mode):
+    if manual_mode:
+        i = manual()
+        i.pop('operation')
+        f = request(i)
+        i = f['method']['steps'][0]['inputs']
+    else:
+        f, i = class_transfer()
+    i.update(source=endpoint('LOC_TROUGH_MICRO_ROW_1_SLOT_4_P1'),
+             destination=endpoint('LOC_TROUGH_MICRO_ROW_2_SLOT_1_P2'), channels=[0])
+    result = compile_method(f)
+    assert result['document'] is None
+    assert any('requires only pipette P2' in issue['message'] for issue in result['issues'])
+
+
+@pytest.mark.parametrize('row', (1, 2))
+@pytest.mark.parametrize('slot', range(1, 5))
+@pytest.mark.parametrize('gun', range(1, 5))
+def test_recipe_supports_every_slot_gun_on_both_sides(row, slot, gun):
+    f, i = class_transfer()
+    source = f'LOC_TROUGH_MICRO_ROW_{row}_SLOT_{slot}_P{gun}'
+    destination = f'LOC_TROUGH_MICRO_ROW_{3-row}_SLOT_{5-slot}_P{gun}'
+    i.update(source=endpoint(source), destination=endpoint(destination), channels=[gun - 1], liquid_detection={})
+    r = actions(compile_method(f))[0]['params']['recipe']
+    assert r['before_leading_air'][0]['positioning'] == {'operation': 'move', 'target': source, 'camera_offset': False}
+    assert r['liquid_detection']['holder_row'] == f'micro_row_{row}'
+    assert r['before_dispense'][0]['positioning'] == {'operation': 'move', 'target': destination, 'camera_offset': False}
+    assert r['before_dispense'][1]['positioning']['holder_row'] == f'micro_row_{3-row}'
+    assert r['channels'] == [gun - 1]

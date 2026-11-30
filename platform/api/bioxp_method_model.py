@@ -218,7 +218,7 @@ def method_catalog():
     for entry in actions:
         if entry['action'] == 'move':
             entry['inputs']['properties']['target'] = {'enum': HOLDER_TARGETS, 'title': 'Bulk reagent holder position',
-                'description': 'XY-only named holder row/well, moved at travel height. Replaces location_id, well and position_flag.'}
+                'description': 'Named holder row, PCR well or micro tube slot aligned to a pipette, moved at travel height. Replaces location_id, well and position_flag.'}
             entry['inputs']['anyOf'] = [{'required': list(entry['inputs'].get('required', []))}, {'required': ['target']}]
             entry['inputs']['required'] = []
             entry['inputs']['properties']['movement'] = {'enum': ['full', 'fast'], 'title': 'Movement',

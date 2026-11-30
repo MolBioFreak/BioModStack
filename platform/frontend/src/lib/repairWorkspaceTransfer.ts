@@ -1,3 +1,4 @@
+import { microSlot } from './bioxpWorkflowDeck';
 import type { MethodValue } from './bioxpMethods';
 const object = (v: unknown): MethodValue => v !== null && typeof v === 'object' && !Array.isArray(v) ? v as MethodValue : {};
 const keys = { manual: ['aspirate_speed', 'dispense_speed'], class: ['liquid', 'recipe', 'liquid_detection'] };
@@ -34,6 +35,9 @@ export function transferFootprint(reference: unknown, channels: unknown[], geome
 
 /** Display-only configured holder addressing; pump selection never repositions the shared head. */
 export function holderTransferFootprint(target: string, selected: unknown[]) {
+    const explicit = microSlot(target);
+    if (explicit) return selected.length === 1 && selected[0] === explicit.channel
+        ? [{ channel: explicit.channel, well: `tube ${explicit.slot}` }] : null;
     const match = /^LOC_TROUGH_(MICRO|PCR)_ROW_([12])(?:_WELL_([1-8]))?$/.exec(target);
     if (!match) return null;
     const first = Number(match[3] || 1), micro = match[1] === 'MICRO';
