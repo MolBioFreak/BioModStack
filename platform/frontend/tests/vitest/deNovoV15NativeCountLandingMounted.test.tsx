@@ -38,3 +38,14 @@ it('does not claim zero designs for a registered native generation, and keeps co
     expect(text).toContain('proteinmpnn • 0 designs');
     expect(text).not.toContain('rfd4_proteina • 0 designs');
 });
+
+it('renders native results instead of 0 designs for standalone pytorch_frustratometer jobs', async () => {
+    await mount([
+        job({ id: 'pf-1', name: 'Standalone Frustratometer', model_id: 'pytorch_frustratometer', mode: 'analyze', design_count: 0 }),
+        job({ id: 'pf-2', name: 'Ordinary Empty', model_id: 'proteinmpnn', mode: 'design', design_count: 0 }),
+    ]);
+    const text = container.textContent ?? '';
+    expect(text).toContain('pytorch_frustratometer • native results');
+    expect(text).not.toContain('pytorch_frustratometer • 0 designs');
+    expect(text).toContain('proteinmpnn • 0 designs');
+});

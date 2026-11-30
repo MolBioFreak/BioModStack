@@ -96,6 +96,7 @@ const mount = async (
     search = '',
     unavailable: boolean | 'contradictory-candidate' = false,
     mutateResults?: (value: CmResults) => void,
+    statusJobId: string | null = 'retry-job',
 ) => {
     const client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: Infinity } } });
     const captured: Array<{ primary: string; overlays: Array<{ id: string; structureUrl: string }> }> = [];
@@ -115,7 +116,7 @@ const mount = async (
     };
     const services = {
         getStatus: async () => ({
-            request_id: 'request-viewer', backend, status: 'completed', job_id: 'retry-job', job_status: 'completed',
+            request_id: 'request-viewer', backend, status: 'completed', job_id: statusJobId ?? '', job_status: 'completed',
             result_contract_id: backend === 'confornets' ? 'conformational_mapping_confornets_v1' : 'conformational_mapping_protenix_v1', retry_eligible: false,
             progress: { phase: 'completed', completed_coordinates: candidateCount, expected_coordinates: candidateCount },
             failure_receipt: null,
@@ -369,8 +370,47 @@ test('mounted CM result keeps ConforNets and global PyTorch Frustratometer data 
     mounted.client.clear();
 });
 
-test('mounted persisted CM result keeps a bounded PyTorch Frustratometer landscape view without global references', async () => {
-    const mounted = await mount(1, 'confornets', 'legacy');
+test('mounted CM result with persisted landscape records and no frustratometer_result_references mounts FrustraWorkbench when job_id exists', async () => {
+    const mounted = await mount(3, 'confornets', 'legacy');
+    const candidateTwo = mounted.renderer.root.findAllByType('button').find((node) => text(node).includes('Candidate 2'));
+    assert.ok(candidateTwo);
+    await act(async () => candidateTwo.props.onClick());
+    const frustraView = mounted.renderer.root.findAllByType('button').find((node) => text(node) === 'PyTorch Frustratometer data');
+    assert.ok(frustraView);
+
+    await act(async () => frustraView.props.onClick());
+    await flush();
+
+    const workbench = mounted.renderer.root.findByProps({ 'data-frustra-workbench': 'stub' });
+    assert.equal(workbench.props['data-job-id'], 'retry-job');
+    assert.equal(new URLSearchParams(mounted.search()).get('frustratometer_candidate'), 'candidate-2');
+    assert.equal(new URLSearchParams(mounted.search()).get('cm_candidate_id'), 'candidate-2');
+    assert.equal(mounted.renderer.root.findAllByProps({ 'data-workbench': 'stub' }).length, 0);
+    assert.equal(mounted.legacyLandscapeRequests.length, 0);
+    assert.doesNotMatch(text(mounted.renderer.root), /Persisted exact-20 PyTorch Frustratometer landscape/i);
+
+    await act(async () => mounted.renderer.root.findAllByType('button').find((node) => text(node) === 'ConforNets data')?.props.onClick());
+    await flush();
+    assert.equal(mounted.renderer.root.findAllByProps({ 'data-frustra-workbench': 'stub' }).length, 0);
+    assert.equal(new URLSearchParams(mounted.search()).get('cm_candidate_id'), 'candidate-2');
+    assert.equal(new URLSearchParams(mounted.search()).has('frustratometer_candidate'), false);
+    assert.match(mounted.renderer.root.findByProps({ 'data-workbench': 'stub' }).props['data-primary'], /artifact-2$/);
+
+    const candidateThree = mounted.renderer.root.findAllByType('button').find((node) => text(node).includes('Candidate 3'));
+    assert.ok(candidateThree);
+    await act(async () => candidateThree.props.onClick());
+    await act(async () => mounted.renderer.root.findAllByType('button').find((node) => text(node) === 'PyTorch Frustratometer data')?.props.onClick());
+    await flush();
+    assert.equal(new URLSearchParams(mounted.search()).get('frustratometer_candidate'), 'candidate-3');
+    assert.equal(new URLSearchParams(mounted.search()).get('cm_candidate_id'), 'candidate-3');
+    assert.equal(mounted.renderer.root.findAllByProps({ 'data-frustra-workbench': 'stub' }).length, 1);
+
+    await act(async () => mounted.renderer.unmount());
+    mounted.client.clear();
+});
+
+test('mounted persisted CM result without a job_id keeps a bounded PyTorch Frustratometer landscape view without global references', async () => {
+    const mounted = await mount(1, 'confornets', 'legacy', '', false, undefined, null);
     const frustraView = mounted.renderer.root.findAllByType('button').find((node) => text(node) === 'PyTorch Frustratometer data');
     assert.ok(frustraView);
 
@@ -385,7 +425,7 @@ test('mounted persisted CM result keeps a bounded PyTorch Frustratometer landsca
 });
 
 test('mounted persisted PyTorch Frustratometer view fails closed on mixed-candidate rows', async () => {
-    const mounted = await mount(1, 'confornets', 'legacy_mixed');
+    const mounted = await mount(1, 'confornets', 'legacy_mixed', '', false, undefined, null);
     const frustraView = mounted.renderer.root.findAllByType('button').find((node) => text(node) === 'PyTorch Frustratometer data');
     assert.ok(frustraView);
 
@@ -401,7 +441,7 @@ test('mounted persisted PyTorch Frustratometer view fails closed on mixed-candid
 });
 
 test('mounted persisted PyTorch Frustratometer view rejects an unexpected page-envelope field', async () => {
-    const mounted = await mount(1, 'confornets', 'legacy_page_extra');
+    const mounted = await mount(1, 'confornets', 'legacy_page_extra', '', false, undefined, null);
     const frustraView = mounted.renderer.root.findAllByType('button').find((node) => text(node) === 'PyTorch Frustratometer data');
     assert.ok(frustraView);
 
@@ -417,7 +457,7 @@ test('mounted persisted PyTorch Frustratometer view rejects an unexpected page-e
 });
 
 test('mounted persisted PyTorch Frustratometer view suppresses retained data after a failed refetch', async () => {
-    const mounted = await mount(1, 'confornets', 'legacy_refetch_error');
+    const mounted = await mount(1, 'confornets', 'legacy_refetch_error', '', false, undefined, null);
     const frustraView = mounted.renderer.root.findAllByType('button').find((node) => text(node) === 'PyTorch Frustratometer data');
     assert.ok(frustraView);
 

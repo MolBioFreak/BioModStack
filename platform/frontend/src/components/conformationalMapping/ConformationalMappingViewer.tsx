@@ -197,11 +197,19 @@ export function ConformationalMappingViewer({
     const modelDataView: ModelDataView = resultView.model === 'pytorch_frustratometer' ? 'pytorch_frustratometer' : 'producer';
     const setModelDataView = (model: ModelDataView) => {
         const next = new URLSearchParams(updateWorkflowResultViewSearch(location.search, { model: model === 'producer' ? producerModelId : 'pytorch_frustratometer' }));
-        if (model === 'pytorch_frustratometer' && !frustratometerCandidateId && selected) {
-            next.set('cm_candidate_id', selected.candidate_id);
-            next.set('frustratometer_candidate', selected.candidate_id);
+        if (model === 'pytorch_frustratometer') {
+            const candidateId = selected?.candidate_id || (!parsed.data ? selectedCandidateId : '');
+            if (candidateId) {
+                next.set('cm_candidate_id', candidateId);
+                next.set('frustratometer_candidate', candidateId);
+            }
         }
-        if (model === 'producer' && frustratometerCandidateId) next.set('cm_candidate_id', frustratometerCandidateId);
+        if (model === 'producer') {
+            if (modelDataView === 'pytorch_frustratometer' && frustratometerCandidateId) {
+                next.set('cm_candidate_id', frustratometerCandidateId);
+            }
+            next.delete('frustratometer_candidate');
+        }
         navigate({ pathname: location.pathname, search: `?${next}` });
     };
     const setSelectedCandidateId = (candidateId: string) => {
@@ -295,6 +303,7 @@ export function ConformationalMappingViewer({
         enabled: status.data?.status === 'completed' && APPROVED_CM_CONTRACTS.has(status.data.result_contract_id), retry: false,
     });
     const cmJobId = status.data?.job_id || job?.id || '';
+    const hasFrustratometerJob = Boolean(cmJobId);
     const recomputeCmStats = useMutation({
         mutationFn: () => recomputeCmAnalysis(requestId),
         onSuccess: () => { void queryClient.invalidateQueries({ queryKey: ['cm-results', requestId] }); },
@@ -663,9 +672,9 @@ export function ConformationalMappingViewer({
                 {!statusContractError && <>
                     <nav className="flex flex-wrap gap-2 rounded-2xl border border-slate-800 bg-slate-900/70 p-3" aria-label="Workflow model data views">
                         <button type="button" aria-pressed={modelDataView === 'producer'} onClick={() => setModelDataView('producer')} className={tabClass(modelDataView === 'producer')}>{producerModelLabel} data</button>
-                        {(hasFrustratometerData || Boolean(status.data?.job_id || job?.id)) && <button type="button" aria-pressed={modelDataView === 'pytorch_frustratometer'} onClick={() => setModelDataView('pytorch_frustratometer')} className={tabClass(modelDataView === 'pytorch_frustratometer')}>PyTorch Frustratometer data</button>}
+                        {(hasFrustratometerData || hasFrustratometerJob) && <button type="button" aria-pressed={modelDataView === 'pytorch_frustratometer'} onClick={() => setModelDataView('pytorch_frustratometer')} className={tabClass(modelDataView === 'pytorch_frustratometer')}>PyTorch Frustratometer data</button>}
                     </nav>
-                    {modelDataView === 'pytorch_frustratometer' && (hasGlobalFrustratometerData || !hasPersistedLandscapeData) && Boolean(status.data?.job_id || job?.id) && (
+                    {modelDataView === 'pytorch_frustratometer' && hasFrustratometerJob && (
                         <FrustraWorkbench
                             job={frustratometerJob}
                             onBack={() => setModelDataView('producer')}
@@ -780,7 +789,7 @@ export function ConformationalMappingViewer({
 
                     {detailTab === 'downloads' && <section className="rounded-2xl border border-slate-800 bg-slate-900/70 p-4"><h2 className="font-semibold text-white">Native and canonical content-addressed downloads</h2><p className="mt-1 text-xs text-slate-500">Every link uses the authenticated artifact identity returned by the canonical API. Hash, byte count, role, and candidate binding are shown verbatim.</p><div className="mt-4 grid gap-2 md:grid-cols-2 xl:grid-cols-3">{parsed.data.value.artifacts.map((artifact) => <a key={artifact.artifact_id} href={cmArtifactUrl(requestId, artifact.artifact_id)} className="rounded-lg border border-slate-800 p-3 text-xs hover:border-slate-600 focus:border-orange-400"><div className="truncate font-medium text-slate-200">{artifact.relative_path}</div><div className="mt-1 text-slate-500">{artifact.role} · {artifact.bytes.toLocaleString()} bytes</div><div className="mt-1 truncate font-mono text-[10px] text-slate-600" title={artifact.sha256}>{artifact.sha256}</div><div className="mt-1 truncate font-mono text-[10px] text-slate-600">{artifact.candidate_id || 'request-level'}</div></a>)}</div></section>}
                     </>}
-                    {modelDataView === 'pytorch_frustratometer' && !hasGlobalFrustratometerData && hasPersistedLandscapeData && selected && (
+                    {modelDataView === 'pytorch_frustratometer' && !hasFrustratometerJob && !hasGlobalFrustratometerData && hasPersistedLandscapeData && selected && (
                         <PersistedCmLandscapeView
                             key={`${requestId}:${selected.candidate_id}`}
                             requestId={requestId}

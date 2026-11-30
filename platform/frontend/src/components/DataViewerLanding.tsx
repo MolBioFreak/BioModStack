@@ -431,8 +431,9 @@ function formatRelativeTime(timestamp: string): string {
 
 function formatJobSubtitle(job: Job): string {
     const source = job.selection_dataset_name || job.stage_mode || job.model_id || job.mode;
-    // A registered native generation publishes records, not Design rows.
-    const count = !job.design_count && isNativeBinderGeneration(job) ? 'native results' : `${job.design_count.toLocaleString()} designs`;
+    // Registered native generations and standalone PyTorch Frustratometer jobs publish native results, not Design rows.
+    const isNativeResultJob = isNativeBinderGeneration(job) || job.model_id === 'pytorch_frustratometer';
+    const count = !job.design_count && isNativeResultJob ? 'native results' : `${job.design_count.toLocaleString()} designs`;
     return `${source} • ${count} • ${formatRelativeTime(job.created_at)}`;
 }
 
