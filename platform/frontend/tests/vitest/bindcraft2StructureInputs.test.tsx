@@ -63,6 +63,7 @@ beforeEach(() => {
         return { data: { path, filename: file.name, size: file.size } } as any;
     });
     get = vi.spyOn(api, 'get').mockImplementation(async url => {
+        if (url === '/api/jobs/structure-sources') return { data: { jobs: [], total: 0, limit: 20, offset: 0, models: [] } } as any;
         if (url === '/api/jobs') return { data: { jobs: [], total: 0 } } as any;
         if (String(url).includes('/presets')) return { data: [] } as any;
         if (url === '/api/files') return { data: { entries: [] } } as any;
@@ -252,10 +253,10 @@ describe('mounted shared acquisition owner', () => {
     });
     it('selects only the explicit producer document URL and retains native state metadata', async () => {
         const document = { artifact_id: 'artifact-native', target_state: 'state-B', logical_path: 'native/not-a-join.cif', download_url: '/exact-owned-native', sha256: 'byte-identity', format: 'cif', primary: false };
-        get.mockImplementation(async (url: string) => ({ data: url === '/api/jobs' ? { jobs: [{ id: 'parent-job', name: 'Fixture run', model_name: 'fixture', status: 'completed', design_count: 1, created_at: '2026-01-01' }], total: 1 } : url === '/api/designs' ? { designs: [{ id: 'design-fixture', job_id: 'child-owner', name: 'Fixture design' }], total: 1 } : url === '/api/blind-pose/child-owner/selection-context' ? { candidate_documents: { 'design-fixture': [document, { artifact_id: 'unlinked', target_state: 'no-url', logical_path: 'native/missing.cif' }] } } : [] }) as any);
+        get.mockImplementation(async (url: string) => ({ data: url === '/api/jobs/structure-sources' ? { jobs: [{ id: 'child-owner', name: 'Fixture run', model_id: 'fixture', mode: 'predict', status: 'completed', created_at: '2026-01-01', structure_count: 1, formats: ['mmcif'] }], total: 1, limit: 20, offset: 0, models: [{ model_id: 'fixture', count: 1 }] } : url === '/api/jobs/child-owner/structure-sources' ? { job_id: 'child-owner', job_name: 'Fixture run', model_id: 'fixture', items: [{ source_kind: 'design', source_id: 'design-fixture', design_id: 'design-fixture', name: 'Fixture design', filename: 'fixture.cif', format: 'mmcif', media_type: 'chemical/x-mmcif', download_url: '/api/jobs/child-owner/structure-sources/file?source_kind=design&source_id=design-fixture' }], total: 1, limit: 50, offset: 0 } : url === '/api/blind-pose/child-owner/selection-context' ? { candidate_documents: { 'design-fixture': [document, { artifact_id: 'unlinked', target_state: 'no-url', logical_path: 'native/missing.cif' }] } } : [] }) as any);
         const selected = await mountSelector();
         await settle(() => host.textContent!.includes('Fixture run'));
-        await click([...host.querySelectorAll('h4')].find(node => node.textContent === 'Fixture run')!);
+        await click([...host.querySelectorAll('button')].find(node => node.textContent?.includes('Fixture run'))!);
         await settle(() => host.textContent!.includes('Fixture design'));
         await click(button('Documents / states for Fixture design'));
         await settle(() => host.textContent!.includes('not-a-join.cif'));
@@ -283,7 +284,7 @@ describe('mounted shared acquisition owner', () => {
 describe('BC2 source / residue authority', () => {
     it('reads canonical paths rather than a conflicting preview URL, without rewriting identifiers', async () => {
         expect(await readBC2Source({ path: 'inputs/target.pdb', url: '/wrong-preview', name: 'saved' })).toBe(pdb);
-        expect(fetcher).toHaveBeenCalledWith(sourceDownloadUrl('inputs/target.pdb'), { signal: undefined });
+        expect(fetcher).toHaveBeenCalledWith(sourceDownloadUrl('inputs/target.pdb'), { signal: expect.any(AbortSignal) });
         expect(post).not.toHaveBeenCalled();
     });
     it('materializes URL-only selections once through the real upload helper and previews the uploaded bytes', async () => {
@@ -442,21 +443,22 @@ describe('mounted BC2 visual preparation workspace', () => {
     });
     it('fetches an RCSB selection through the real catalog and honors its canonical path', async () => {
         const original = fetcher.getMockImplementation()! as (url: string) => Promise<any>;
-        fetcher.mockImplementation(async (url: string) => url === '/api/rcsb/TEST' ? response(JSON.stringify({ pdb_id: 'TEST', path: 'inputs/target.pdb', url: '/deliberately-different-preview' })) : original(url));
+        fetcher.mockImplementation(async (url: string) => url === '/api/rcsb/TEST?format=cif' ? response(JSON.stringify({ pdb_id: 'TEST', path: 'inputs/target.pdb', url: '/deliberately-different-preview' })) : original(url));
         await mount({ targets: [{ name: 'rcsb', target_path: '' }] });
         await click(button('Choose source')); await click(button('Runs / presets / RCSB')); await click(button('RCSB'));
         const input = host.querySelector('input[placeholder="e.g., 4HHB"]') || host.querySelector('input[maxlength="4"]');
         expect(input).not.toBeNull();
         await act(async () => { Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, 'TEST'); input!.dispatchEvent(new Event('input', { bubbles: true })); });
         await click(button('Fetch')); await settle(() => (request.targets as any[])[0].target_path === 'inputs/target.pdb');
-        expect(fetcher.mock.calls.map(call => call[0])).toContain('/api/rcsb/TEST');
+        expect(fetcher.mock.calls.map(call => call[0])).toContain('/api/rcsb/TEST?format=cif');
         expect(fetcher.mock.calls.map(call => call[0])).not.toContain('/deliberately-different-preview');
         expect(post).not.toHaveBeenCalled();
     });
-    it('selects a prior-run design through real JobBrowser and materializes exactly its downloaded bytes', async () => {
-        get.mockImplementation(async (url: string) => ({ data: url === '/api/jobs' ? { jobs: [{ id: 'job-fixture', name: 'Fixture run', model_name: 'fixture', status: 'completed', design_count: 1, created_at: '2026-01-01' }], total: 1 } : url === '/api/designs' ? { designs: [{ id: 'design-fixture', name: 'Fixture design', metrics: {} }], total: 1 } : [] }) as any);
+    it('selects a prior-run design through real structure sources and materializes exactly its downloaded bytes', async () => {
+        const downloadUrl = '/api/jobs/job-fixture/structure-sources/file?source_kind=design&source_id=design-fixture';
+        get.mockImplementation(async (url: string) => ({ data: url === '/api/jobs/structure-sources' ? { jobs: [{ id: 'job-fixture', name: 'Fixture run', model_id: 'fixture', mode: 'predict', status: 'completed', created_at: '2026-01-01', structure_count: 1, formats: ['pdb'] }], total: 1, limit: 20, offset: 0, models: [{ model_id: 'fixture', count: 1 }] } : url === '/api/jobs/job-fixture/structure-sources' ? { job_id: 'job-fixture', job_name: 'Fixture run', model_id: 'fixture', items: [{ source_kind: 'design', source_id: 'design-fixture', design_id: 'design-fixture', name: 'Fixture design', filename: 'fixture.pdb', format: 'pdb', media_type: 'chemical/x-pdb', download_url: downloadUrl }], total: 1, limit: 50, offset: 0 } : [] }) as any);
         const original = fetcher.getMockImplementation()! as (url: string) => Promise<any>;
-        fetcher.mockImplementation(async (url: string) => url === '/api/designs/design-fixture/pdb' ? response(pdb) : original(url));
+        fetcher.mockImplementation(async (url: string) => url === downloadUrl ? response(pdb) : original(url));
         post.mockImplementation(async (url, data) => {
             expect(url).toBe('/api/files/materialize-structure');
             expect(data).toMatchObject({ design_id: 'design-fixture', output_format: 'native' });
@@ -466,8 +468,8 @@ describe('mounted BC2 visual preparation workspace', () => {
         await mount({ targets: [{ name: 'run', target_path: '' }] });
         await click(button('Choose source')); await click(button('Runs / presets / RCSB'));
         await settle(() => host.textContent!.includes('Fixture run'));
-        const title = [...host.querySelectorAll('h4')].find(node => node.textContent?.trim() === 'Fixture run')!;
-        await click(title); await settle(() => host.textContent!.includes('Fixture design'));
+        const runButton = [...host.querySelectorAll('button')].find(node => node.textContent?.includes('Fixture run'))!;
+        await click(runButton); await settle(() => host.textContent!.includes('Fixture design'));
         await click([...host.querySelectorAll('button')].find(node => node.textContent?.includes('Fixture design'))!);
         await settle(() => (request.targets as any[])[0].target_path === 'inputs/exact-run.pdb');
         expect(uploaded).toHaveLength(0);

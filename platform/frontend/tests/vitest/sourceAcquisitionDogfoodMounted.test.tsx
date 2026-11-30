@@ -44,8 +44,8 @@ beforeEach(() => {
     });
     post = vi.spyOn(api, 'post').mockRejectedValue(new Error('Unexpected POST'));
     fetchMock = vi.fn(async (url: string) => {
-        if (url === '/api/rcsb/1LYZ') return acquired();
-        if (url === '/api/rcsb/1UBQ') return acquired('1UBQ', 'rcsb/1ubq.pdb');
+        if (url === '/api/rcsb/1LYZ?format=cif') return acquired();
+        if (url === '/api/rcsb/1UBQ?format=cif') return acquired('1UBQ', 'rcsb/1ubq.pdb');
         if (url.startsWith('/api/files/download/')) return { ok: true, text: async () => pdb };
         throw new Error(`Unexpected fetch ${url}`);
     });
@@ -56,7 +56,7 @@ afterEach(async () => { await act(async () => root.unmount()); client.clear(); h
 it('acquires an uncached RCSB preset before emitting the returned owned path and preserves its preset identity', async () => {
     const pending = deferred<any>(); fetchMock.mockReturnValueOnce(pending.promise);
     await mount(); await click('Hen Lysozyme (1lyz)');
-    expect(selected).toBeNull(); expect(selections).toEqual([]); expect(fetchMock).toHaveBeenCalledWith('/api/rcsb/1LYZ');
+    expect(selected).toBeNull(); expect(selections).toEqual([]); expect(fetchMock).toHaveBeenCalledWith('/api/rcsb/1LYZ?format=cif');
     await act(async () => pending.resolve(acquired())); await settle(() => !!selected);
     expect(selected).toEqual({ type: 'preset', name: 'Hen Lysozyme (1lyz)', pdbId: '1LYZ', path: 'rcsb/owned-lysozyme.pdb', url: '/api/files/download/rcsb%2Fowned-lysozyme.pdb' });
     expect(host.textContent).toContain('Preset: Hen Lysozyme (1lyz)');
@@ -65,13 +65,13 @@ it('acquires an uncached RCSB preset before emitting the returned owned path and
 it('keeps cache-hit RCSB presets on the cache authority and local presets on their original path', async () => {
     await mount(); await click('Ubiquitin'); await settle(() => selected?.path === 'rcsb/1ubq.pdb');
     expect(selected?.type).toBe('preset'); expect(selected?.name).toBe('Ubiquitin');
-    expect(fetchMock).toHaveBeenCalledWith('/api/rcsb/1UBQ');
+    expect(fetchMock).toHaveBeenCalledWith('/api/rcsb/1UBQ?format=cif');
     fetchMock.mockClear(); await click('Local structure');
     expect(selected).toEqual({ type: 'preset', name: 'Local structure', path: 'inputs/local.pdb', url: '/api/files/pdb/inputs/local.pdb' });
     expect(fetchMock).not.toHaveBeenCalled();
 });
 it('runs acquired CIF through the actual checked PDB preparation for PDB-only consumers', async () => {
-    fetchMock.mockImplementation(async (url: string) => url === '/api/rcsb/1LYZ' ? acquired('1LYZ', 'rcsb/owned.cif') : { ok: true, text: async () => url.includes('owned.cif') ? cif : pdb });
+    fetchMock.mockImplementation(async (url: string) => url === '/api/rcsb/1LYZ?format=pdb' ? acquired('1LYZ', 'rcsb/owned.cif') : { ok: true, text: async () => url.includes('owned.cif') ? cif : pdb });
     post.mockResolvedValue({ data: { path: 'inputs/checked.pdb', format: 'pdb', native_path: 'rcsb/owned.cif', sha256: 'fixture' } });
     await mount('pdb'); await click('Hen Lysozyme (1lyz)'); await settle(() => selected?.path === 'inputs/checked.pdb');
     expect(post).toHaveBeenCalledWith('/api/files/materialize-structure', expect.objectContaining({ path: 'rcsb/owned.cif', output_format: 'pdb' }));

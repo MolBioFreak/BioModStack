@@ -1366,6 +1366,76 @@ export interface ProjectStructureEntry extends ProjectStructureQuery {
 export const fetchProjectStructureSources = async (query: ProjectStructureQuery = {}) =>
     (await api.get<{ items: ProjectStructureEntry[]; total: number; offset: number; limit: number }>('/api/files/structure-sources', { params: query })).data;
 
+export interface JobStructureSourceJob {
+    id: string;
+    name: string;
+    model_id: string;
+    mode: string;
+    status: string;
+    created_at: string;
+    completed_at?: string | null;
+    structure_count: number;
+    formats: Array<'mmcif' | 'pdb'>;
+}
+
+export interface JobStructureSourcesResponse {
+    jobs: JobStructureSourceJob[];
+    total: number;
+    limit: number;
+    offset: number;
+    models: Array<{ model_id: string; count: number }>;
+}
+
+export interface JobStructureSourceItem {
+    source_kind: 'design' | 'job_artifact' | 'cm_artifact';
+    source_id: string;
+    name: string;
+    filename: string;
+    format: 'mmcif' | 'pdb';
+    media_type: 'chemical/x-mmcif' | 'chemical/x-pdb';
+    download_url: string;
+    size_bytes?: number | null;
+    sha256?: string | null;
+    role?: string | null;
+    design_id?: string | null;
+    artifact_id?: string | null;
+    plddt?: number | null;
+    iptm?: number | null;
+    ptm?: number | null;
+    pae?: number | null;
+    conf_score?: number | null;
+    created_at?: string | null;
+}
+
+export interface JobStructureSourceItemsResponse {
+    job_id: string;
+    job_name: string;
+    model_id: string;
+    items: JobStructureSourceItem[];
+    total: number;
+    limit: number;
+    offset: number;
+}
+
+export const fetchJobStructureSources = async (params?: {
+    model_id?: string;
+    search?: string;
+    limit?: number;
+    offset?: number;
+}): Promise<JobStructureSourcesResponse> =>
+    (await api.get<JobStructureSourcesResponse>('/api/jobs/structure-sources', { params })).data;
+
+export const fetchJobStructureSourceItems = async (
+    jobId: string,
+    params?: {
+        limit?: number;
+        offset?: number;
+        sort_by?: string;
+        sort_desc?: boolean;
+    },
+): Promise<JobStructureSourceItemsResponse> =>
+    (await api.get<JobStructureSourceItemsResponse>(`/api/jobs/${encodeURIComponent(jobId)}/structure-sources`, { params })).data;
+
 /** Materialize a selected structure through the existing upload authority. */
 export const materializeStructureTarget = async (
     target: { path?: string; file?: File; url?: string; name: string },
@@ -4818,6 +4888,8 @@ export interface CachedRcsbEntry {
     pdb_id: string;
     path: string;
     url: string;
+    format?: 'mmcif' | 'pdb';
+    filename?: string;
     size_bytes: number;
     cached_at: string;
     last_used_at?: string | null;

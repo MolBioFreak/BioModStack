@@ -95,55 +95,39 @@ export function StructureReorchestratePanel({
                     </label>
                 </div>
 
-                <div className="mt-4 grid gap-4 md:grid-cols-[minmax(0,1fr)_14rem]">
-                    <div>
-                        <p className="text-sm font-medium text-slate-200">MSA source</p>
-                        <div className="mt-2 inline-flex rounded-lg border border-slate-600 bg-slate-900/80 p-1">
-                            <button
-                                type="button"
-                                onClick={() => update({ msaProvider: 'local' })}
-                                aria-disabled={true}
-                                className={`rounded-md px-3 py-2 text-sm transition-colors ${
-                                    settings.msaProvider === 'local'
-                                        ? 'bg-emerald-500/20 text-emerald-200'
-                                        : 'text-slate-300 hover:text-slate-100'
-                                }`}
-                                disabled
-                            >
-                                Local search disabled
-                            </button>
-                            <button
-                                type="button"
-                                onClick={() => update({ msaProvider: 'colabfold_api' })}
-                                className={`rounded-md px-3 py-2 text-sm transition-colors ${
-                                    settings.msaProvider === 'colabfold_api'
-                                        ? 'bg-cyan-500/20 text-cyan-200'
-                                        : 'text-slate-300 hover:text-slate-100'
-                                }`}
-                                disabled={disabled}
-                            >
-                                ColabFold API
-                            </button>
-                            <button type="button" disabled={disabled} aria-pressed={settings.msaProvider === 'neurosnap_api'} onClick={() => update({ msaProvider: 'neurosnap_api' })}>Neurosnap API</button>
-                        </div>
-                        <p className="mt-2 text-xs text-slate-500">
-                            Choose ColabFold or Neurosnap before re-launching. Local search is disabled. Sequences leave BMS; Neurosnap may consume credits.
-                        </p>
-                    </div>
-
-                    <label className="text-sm text-slate-300">
-                        MSA preset
-                        <select
-                            value={settings.msaPreset}
-                            onChange={(event) => update({ msaPreset: event.target.value as StructureReorchestrateSettings['msaPreset'] })}
-                            className="mt-1 w-full rounded border border-slate-600 bg-slate-900 px-3 py-2 text-slate-100"
+                <div className="mt-4">
+                    <p className="text-sm font-medium text-slate-200">MSA source</p>
+                    <div className="mt-2 inline-flex rounded-lg border border-slate-600 bg-slate-900/80 p-1">
+                        <button
+                            type="button"
+                            onClick={() => update({ msaProvider: 'colabfold_api' })}
+                            aria-pressed={settings.msaProvider === 'colabfold_api' || settings.msaProvider === 'auto'}
+                            className={`rounded-md px-3 py-2 text-sm transition-colors ${
+                                settings.msaProvider === 'colabfold_api' || settings.msaProvider === 'auto'
+                                    ? 'bg-cyan-500/20 text-cyan-200'
+                                    : 'text-slate-300 hover:text-slate-100'
+                            }`}
                             disabled={disabled}
                         >
-                            <option value="fast">Fast</option>
-                            <option value="balanced">Balanced</option>
-                            <option value="maximum">Maximum</option>
-                        </select>
-                    </label>
+                            ColabFold API
+                        </button>
+                        <button
+                            type="button"
+                            onClick={() => update({ msaProvider: 'neurosnap_api' })}
+                            aria-pressed={settings.msaProvider === 'neurosnap_api'}
+                            className={`rounded-md px-3 py-2 text-sm transition-colors ${
+                                settings.msaProvider === 'neurosnap_api'
+                                    ? 'bg-cyan-500/20 text-cyan-200'
+                                    : 'text-slate-300 hover:text-slate-100'
+                            }`}
+                            disabled={disabled}
+                        >
+                            Neurosnap API
+                        </button>
+                    </div>
+                    <p className="mt-2 text-xs text-slate-400">
+                        Choose ColabFold API or Neurosnap API before re-launching. Sequences leave BMS; Neurosnap may consume credits.
+                    </p>
                 </div>
 
                 <MsaProviderReadiness provider={settings.msaProvider} />
