@@ -31,6 +31,39 @@ params.num_parallel_jobs = 1
 params.run_frustratometer = false
 params.frustratometer_settings = null
 
+def canonicalJsonValue(value) {
+    if (value instanceof Map) {
+        def ordered = new TreeMap<String, Object>()
+        value.each { key, item ->
+            if (!(key instanceof CharSequence)) {
+                throw new IllegalArgumentException('Canonical JSON keys must be strings')
+            }
+            ordered[key.toString()] = canonicalJsonValue(item)
+        }
+        return ordered
+    }
+    if (value instanceof Collection) {
+        return value.collect { item -> canonicalJsonValue(item) }
+    }
+    if (value == null || value instanceof CharSequence || value instanceof Boolean) {
+        return value
+    }
+    if (value instanceof Number) {
+        if ((value instanceof Double || value instanceof Float) &&
+            !Double.isFinite(value.doubleValue())) {
+            throw new IllegalArgumentException('Canonical JSON numbers must be finite')
+        }
+        return value
+    }
+    throw new IllegalArgumentException(
+        "Canonical JSON contains unsupported value type ${value.getClass().getName()}"
+    )
+}
+
+def canonicalJsonBytes(value) {
+    JsonOutput.toJson(canonicalJsonValue(value)).getBytes('UTF-8')
+}
+
 def sha256Hex(byte[] payload) {
     return java.security.MessageDigest.getInstance('SHA-256').digest(payload).encodeHex().toString()
 }
