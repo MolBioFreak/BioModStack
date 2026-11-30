@@ -141,3 +141,198 @@ async def test_launch_complex_file_snapshot_rejects_same_attempt_mutation(tmp_pa
             assert current.provenance[KEY] == before
     finally:
         await engine.dispose()
+
+
+def test_request_digest_strips_only_runtime_bookkeeping_keys():
+    from services.boltz_launch_authority import RUNTIME_BOOKKEEPING_KEYS, request_digest
+    from services.execution_ownership import attach_scheduler_gpu_assignment
+
+    assert RUNTIME_BOOKKEEPING_KEYS == frozenset({
+        'execution_attempts',
+        'cancellation_receipt',
+        '_global_resource_admission',
+        '_global_dispatch_authority',
+        'resource_usage_receipts',
+    })
+    base = attach_scheduler_gpu_assignment({
+        'sequence': 'AAA:AA:A',
+        'sequence_name': 'sample',
+        'boltz_use_msa': False,
+        'boltz_sampling_steps': 200,
+    }, 0)
+    with_bookkeeping = dict(
+        base,
+        execution_attempts=[{'lane': 'development', 'state': 'started', 'attempt': 1}],
+        cancellation_receipt={'state': 'none'},
+        _global_resource_admission={'canonical_job_id': 'job', 'gpu_index': 0},
+        _global_dispatch_authority={'canonical_job_id': 'job', 'gpu_index': 0},
+        resource_usage_receipts=[{'job_id': 'job', 'dispatch': {'gpu_index': 0}}],
+    )
+    assert request_digest(with_bookkeeping) == request_digest(base)
+    assert request_digest(dict(base, boltz_sampling_steps=201)) != request_digest(base)
+    assert request_digest(dict(base, gpu_id=1)) != request_digest(base)
+    other_gpu = attach_scheduler_gpu_assignment({
+        'sequence': 'AAA:AA:A',
+        'sequence_name': 'sample',
+        'boltz_use_msa': False,
+        'boltz_sampling_steps': 200,
+    }, 1)
+    assert request_digest(other_gpu) != request_digest(base)
+
+
+@pytest.mark.asyncio
+async def test_transient_handoff_bookkeeping_preserves_authority_and_rejects_science_mutation(tmp_path):
+    from services.boltz_launch_authority import request_digest
+    from services.execution_ownership import attach_scheduler_gpu_assignment
+
+    factory, engine = await setup(tmp_path)
+    try:
+        async with factory() as session:
+            current = job(tmp_path)
+            current.model_id, current.mode = 'boltz2', 'predict'
+            current.params = attach_scheduler_gpu_assignment({
+                'sequence': 'AAA:AA:A',
+                'sequence_name': 'sample',
+                'boltz_use_msa': False,
+                'boltz_sampling_steps': 200,
+            }, 0)
+            session.add(current)
+            await session.commit()
+            command = nextflow.build_nextflow_command(
+                current.model_id, current.mode, current.params, str(tmp_path), job_id=current.id,
+            )
+            transport = await nextflow._persist_boltz_launch_authority(session, current, command)
+            sealed = copy.deepcopy(current.provenance[KEY])
+            assert sealed['request_sha256'] == request_digest(current.params)
+
+            current.params = dict(
+                current.params,
+                execution_attempts=[
+                    {'lane': 'development', 'generation': 1, 'attempt': 1, 'state': 'started'},
+                ],
+                resource_usage_receipts=[
+                    {'job_id': current.id, 'dispatch': {'gpu_index': 0, 'gpu_uuid': 'GPU-test'}},
+                ],
+                _global_resource_admission={'canonical_job_id': current.id, 'gpu_index': 0},
+                _global_dispatch_authority={'canonical_job_id': current.id, 'gpu_index': 0},
+                cancellation_receipt={'state': 'none'},
+            )
+            assert await nextflow._persist_boltz_launch_authority(session, current, command) == transport
+            assert current.provenance[KEY] == sealed
+            assert request_digest(current.params) == sealed['request_sha256']
+
+            current.params = dict(current.params, boltz_sampling_steps=201)
+            mutated = nextflow.build_nextflow_command(
+                current.model_id, current.mode, current.params, str(tmp_path), job_id=current.id,
+            )
+            with pytest.raises(ValueError, match='Boltz same-attempt input authority changed'):
+                await nextflow._persist_boltz_launch_authority(session, current, mutated)
+            assert current.provenance[KEY] == sealed
+    finally:
+        await engine.dispose()
+
+
+def _local_publication_job(tmp_path, *, user_gpu=None):
+    from services.execution_ownership import attach_scheduler_gpu_assignment
+    from test_boltz_scientific_persistence import job as pub_job, publication
+
+    publication(tmp_path, sequence=True)
+    path = tmp_path / 'fixture_launch.json'
+    params = json.loads(path.read_text())
+    params['boltz_sampling_steps'] = 200
+    if user_gpu is not None:
+        params['gpu_id'] = user_gpu
+    path.write_text(json.dumps(attach_scheduler_gpu_assignment(params, 0)))
+    current = pub_job(tmp_path)
+    current.execution_target_id = None
+    current.remote_attempt_id = None
+    current.assigned_gpu = 0
+    return current
+
+
+def test_verified_publication_allows_transient_bookkeeping_and_rejects_science_mutation(tmp_path):
+    from services.boltz_launch_authority import request_digest
+    from services.boltz_scientific_persistence import _verified_publication
+
+    current = _local_publication_job(tmp_path)
+    sealed = copy.deepcopy(current.provenance[KEY])
+    before, receipt = _verified_publication(current, tmp_path)
+    current.params = dict(
+        current.params,
+        execution_attempts=[{'lane': 'development', 'attempt': 1, 'state': 'completed'}],
+        resource_usage_receipts=[{'job_id': current.id, 'dispatch': {'gpu_index': 0}}],
+        _global_resource_admission={'canonical_job_id': current.id, 'gpu_index': 0},
+        _global_dispatch_authority={'canonical_job_id': current.id, 'gpu_index': 0},
+        cancellation_receipt={'state': 'none'},
+    )
+    assert request_digest(current.params) == sealed['request_sha256']
+    after, returned = _verified_publication(current, tmp_path)
+    assert after == before and returned == receipt
+    assert current.provenance[KEY] == sealed
+
+    current.params = dict(current.params, boltz_sampling_steps=201)
+    with pytest.raises(ValueError, match='Boltz launch authority job/input binding changed'):
+        _verified_publication(current, tmp_path)
+
+
+@pytest.mark.parametrize('user_gpu', [None, 3])
+def test_local_completed_job_after_gpu_release_passes_verified_publication(tmp_path, user_gpu):
+    from services.boltz_scientific_persistence import _verified_publication
+    from services.execution_ownership import release_scheduler_gpu_assignment
+
+    current = _local_publication_job(tmp_path, user_gpu=user_gpu)
+    sealed = copy.deepcopy(current.provenance[KEY])
+    before, receipt = _verified_publication(current, tmp_path)
+    current.status = 'completed'
+    current.queue_status = 'completed'
+    current.params = dict(
+        release_scheduler_gpu_assignment(current.params),
+        execution_attempts=[{'lane': 'development', 'attempt': 1, 'state': 'completed'}],
+    )
+    released = copy.deepcopy(current.params)
+    after, returned = _verified_publication(current, tmp_path)
+    assert after == before and returned == receipt
+    assert current.params == released
+    assert current.provenance[KEY] == sealed
+
+    # When local terminal cleanup also clears assigned_gpu, retained local completion state still verifies.
+    current.assigned_gpu = None
+    with pytest.raises(ValueError, match='Boltz launch authority job/input binding changed'):
+        _verified_publication(current, tmp_path)
+    current.params = dict(
+        released,
+        resource_usage_receipts=[{'job_id': current.id, 'dispatch': {'gpu_index': 0}}],
+    )
+    after_receipt, returned_receipt = _verified_publication(current, tmp_path)
+    assert after_receipt == before and returned_receipt == receipt
+
+
+@pytest.mark.parametrize('damage', [
+    'science', 'input', 'user_gpu', 'wrong_assigned_gpu',
+    'bool_assigned_gpu', 'negative_assigned_gpu', 'foreign_receipt_job_id',
+])
+def test_local_completed_released_job_rejects_tampering(tmp_path, damage):
+    from services.boltz_scientific_persistence import _verified_publication
+    from services.execution_ownership import release_scheduler_gpu_assignment
+
+    current = _local_publication_job(tmp_path)
+    current.status = 'completed'
+    current.queue_status = 'completed'
+    current.params = release_scheduler_gpu_assignment(current.params)
+    if damage == 'science':
+        current.params['boltz_sampling_steps'] = 201
+    elif damage == 'input':
+        current.params['sequence_input'] = 'CCC'
+    elif damage == 'user_gpu':
+        current.params['gpu_id'] = 0
+    elif damage == 'wrong_assigned_gpu':
+        current.assigned_gpu = 1
+    elif damage == 'bool_assigned_gpu':
+        current.assigned_gpu = True
+    elif damage == 'negative_assigned_gpu':
+        current.assigned_gpu = -1
+    elif damage == 'foreign_receipt_job_id':
+        current.assigned_gpu = None
+        current.params['resource_usage_receipts'] = [{'job_id': 'other', 'dispatch': {'gpu_index': 0}}]
+    with pytest.raises(ValueError, match='Boltz launch authority job/input binding changed'):
+        _verified_publication(current, tmp_path)

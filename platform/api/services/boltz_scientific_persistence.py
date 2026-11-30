@@ -47,32 +47,70 @@ def _json(content):
     return json.loads(content, object_pairs_hook=_reject_duplicate_keys, parse_constant=_reject_json_constant)
 
 
+def _local_retained_gpu_index(job, params):
+    """Return the retained local scheduler GPU index if still bound to this Job."""
+    assigned = getattr(job, 'assigned_gpu', None)
+    if assigned is not None:
+        return assigned if type(assigned) is int and assigned >= 0 else None
+    job_id = str(getattr(job, 'id', ''))
+    receipts = params.get('resource_usage_receipts')
+    if isinstance(receipts, list):
+        for entry in reversed(receipts):
+            if not isinstance(entry, dict) or entry.get('job_id') != job_id:
+                continue
+            dispatch = entry.get('dispatch')
+            if isinstance(dispatch, dict):
+                gpu = dispatch.get('gpu_index')
+                if type(gpu) is int and gpu >= 0:
+                    return gpu
+    for key in ('_global_dispatch_authority', '_global_resource_admission'):
+        record = params.get(key)
+        if isinstance(record, dict) and record.get('canonical_job_id') == job_id:
+            gpu = record.get('gpu_index')
+            if type(gpu) is int and gpu >= 0:
+                return gpu
+    pinned = getattr(job, 'pinned_gpu', None)
+    if type(pinned) is int and pinned >= 0:
+        return pinned
+    return None
+
+
 def _request_matches_launch(job, expected):
-    from services.boltz_launch_authority import digest
+    from services.boltz_launch_authority import request_digest
     from services.execution_ownership import (
         SCHEDULER_GPU_ASSIGNMENT_PARAM, attach_scheduler_gpu_assignment,
     )
 
     params = job.params or {}
-    if digest(canonical_json_bytes(params)) == expected:
+    if request_digest(params) == expected:
         return True
-    # Remote terminal observation releases the scheduler's temporary GPU
-    # assignment before collection. Reconstruct only that exact owner transform,
-    # using the retained assignment, and still compare the entire sealed request.
-    # Never rewrite authority, drop scientific fields, or restore Job.params.
+    if SCHEDULER_GPU_ASSIGNMENT_PARAM in params:
+        return False
+    # Terminal cleanup releases the scheduler's temporary GPU assignment before
+    # remote collection or local post-completion readback. Reconstruct only that
+    # exact owner transform from retained assignment state, and still compare
+    # the entire sealed request. Never rewrite authority, drop scientific fields,
+    # or restore Job.params.
     provenance = job.provenance or {}
     assignment = provenance.get('remote_execution_assignment') or {}
     receipt = provenance.get('remote_execution_receipt') or {}
     target = getattr(job, 'execution_target_id', None)
     attempt = getattr(job, 'remote_attempt_id', None)
+    if not target and not attempt:
+        if assignment or receipt:
+            return False
+        local_gpu = _local_retained_gpu_index(job, params)
+        if local_gpu is None:
+            return False
+        return request_digest(attach_scheduler_gpu_assignment(params, local_gpu)) == expected
     gpu = assignment.get('gpu_index')
-    if (SCHEDULER_GPU_ASSIGNMENT_PARAM in params or not target or not attempt
+    if (not target or not attempt
         or assignment.get('execution_target_id') != target
         or receipt.get('execution_target_id') != target
         or receipt.get('attempt_id') != attempt
         or type(gpu) is not int or gpu < 0):
         return False
-    return digest(canonical_json_bytes(attach_scheduler_gpu_assignment(params, gpu))) == expected
+    return request_digest(attach_scheduler_gpu_assignment(params, gpu)) == expected
 
 
 def _verified_publication(job, root, *, document=None):

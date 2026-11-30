@@ -1,5 +1,6 @@
 """Private launch-owned Boltz input roster. No workflow/output can mint authority."""
 import base64
+from collections.abc import Mapping
 import hashlib
 import json
 from pathlib import Path
@@ -12,10 +13,24 @@ KEY = 'boltz_launch_authority'
 TRANSPORT = ('boltz_launch_authority_path', 'boltz_launch_authority_sha256')
 TRANSPORT_FILENAME = '.boltz-launch-authority.json'
 MAX_BYTES = 2 * 1024 * 1024
+RUNTIME_BOOKKEEPING_KEYS = frozenset({
+    'execution_attempts',
+    'cancellation_receipt',
+    '_global_resource_admission',
+    '_global_dispatch_authority',
+    'resource_usage_receipts',
+})
 
 
 def digest(data):
     return hashlib.sha256(data).hexdigest()
+
+
+def request_digest(params):
+    source = params or {}
+    if isinstance(source, Mapping):
+        source = {k: v for k, v in source.items() if k not in RUNTIME_BOOKKEEPING_KEYS}
+    return digest(canonical_json_bytes(source))
 
 
 def sequence_metadata(sequence, name):
@@ -144,7 +159,7 @@ def build_authority(job, command):
         raise ValueError('unsafe Boltz task namespace')
     authority = dict(schema_name='boltz_launch_authority', schema_version=1, job_id=str(job.id),
         model_id=job.model_id, mode=job.mode,
-        attempt=attempt, result_root=root, request_sha256=digest(canonical_json_bytes(job.params or {})),
+        attempt=attempt, result_root=root, request_sha256=request_digest(job.params),
         tasks=sorted(tasks, key=lambda task: task['namespace']), input_files=files)
     if len(canonical_json_bytes(authority)) > MAX_BYTES:
         raise ValueError('Boltz launch authority exceeds byte bound')
