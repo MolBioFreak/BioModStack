@@ -44,21 +44,21 @@ describe('workflow-only capability boundaries', () => {
         assert.equal(jobSubmission.includes("pred_method: 'esmfold2'"), true);
     });
 
-    it('exposes ESMFold2 through structure prediction and mutagenesis selectors', () => {
+    it('exposes ESMFold2 through structure prediction with folded-in mutagenesis and retired standalone MutagenesisTemplate', () => {
         const structureState = src('components/structurePredictionUiState.ts');
         const structureTemplate = src('components/StructurePredictionTemplate.tsx');
-        const mutagenesisTemplate = src('components/MutagenesisTemplate.tsx');
         const jobSubmission = src('components/JobSubmission.tsx');
 
+        assert.equal(fs.existsSync(path.join(frontendRoot, 'src/components/MutagenesisTemplate.tsx')), false);
+        assert.equal(fs.existsSync(path.join(frontendRoot, 'src/lib/mutagenesisWorkflowRequest.ts')), false);
         assert.equal(structureState.includes("export type StructurePredictorFamily = 'boltz' | 'fold_cp' | 'protenix' | 'esmfold2'"), true);
         assert.equal(structureState.includes("export type LegacyStructurePredictorFamily = 'rf3'"), true);
         assert.equal(structureState.includes("StructureLaunchVariant = 'default' | 'boltz_cp_experimental' | 'esmfold2'"), false);
         assert.equal(structureTemplate.includes("predictorFamilies.includes('esmfold2')"), true);
-        assert.equal(mutagenesisTemplate.includes("setPredictor('boltz')"), true);
-        assert.equal(mutagenesisTemplate.includes("setPredictor('esmfold2')"), true);
-        assert.equal(mutagenesisTemplate.includes("setPredictor('rf3')"), false);
-        assert.equal(mutagenesisTemplate.includes("setPredictor('both')"), false);
-        assert.equal(jobSubmission.includes('buildMutagenesisWorkflowRequest(jobNamePrefix, variants, predictorConfig)'), true);
+        assert.equal(structureTemplate.includes('StructureMutagenesisPanel'), true);
+        assert.equal(jobSubmission.includes('MutagenesisTemplate'), false);
+        assert.equal(jobSubmission.includes('buildMutagenesisWorkflowRequest'), false);
+        assert.equal(jobSubmission.includes('open_mutagenesis_panel: true'), true);
     });
 
     it('keeps ESMFold2 documented on structure prediction without a standalone card', () => {

@@ -1596,7 +1596,7 @@ export function JobSubmission() {
     ) : null;
 
     // Dedicated templates that handle their own header/navigation
-    const dedicatedTemplates = ['mutagenesis', 'antibody_denovo', 'structure_prediction', 'protein_modification_experimental', 'molecular_dynamics', 'conformational_mapping'];
+    const dedicatedTemplates = ['antibody_denovo', 'structure_prediction', 'protein_modification_experimental', 'molecular_dynamics', 'conformational_mapping'];
     const showMainHeader = !isNativeBinderGeneration && (!selectedTemplateId || !dedicatedTemplates.includes(selectedTemplateId));
     const hasPendingCloneOrRoute = Boolean(
         routeTemplateId
@@ -1766,7 +1766,7 @@ export function JobSubmission() {
                     catch (error) { setProjectActionError(error instanceof Error ? error.message : String(error)); }
                     finally { setProjectActionBusy(false); }
                 }}>Start run</button>}{projectActionError && <p role="alert">{projectActionError}</p>}<ProjectTechnicalDetails setup={projectSetup.setup}/></section></>}
-            {!isChooserLanding && !isNativeBinderGeneration && !(isTemplateMode && ['structure_prediction', 'mutagenesis', 'antibody_denovo', 'protein_modification_experimental', 'molecular_dynamics', 'conformational_mapping'].includes(selectedTemplateId ?? '')) && <ExecutionTargetPicker workflowRequest={workflowRequest} />}
+            {!isChooserLanding && !isNativeBinderGeneration && !(isTemplateMode && ['structure_prediction', 'antibody_denovo', 'protein_modification_experimental', 'molecular_dynamics', 'conformational_mapping'].includes(selectedTemplateId ?? '')) && <ExecutionTargetPicker workflowRequest={workflowRequest} />}
             {!isChooserLanding && !isNativeBinderGeneration && selectedTemplateId !== DE_NOVO_TEMPLATE && selectedTemplateId !== 'antibody_denovo' && <ExecutionPolicyControl initialPolicy={initialReturnPolicy} />}
             {launchContextId && (
                 <aside className="mb-4 rounded-lg border border-blue-500/40 bg-blue-950/40 px-4 py-3 text-sm text-blue-100" aria-label="Project launch destination">

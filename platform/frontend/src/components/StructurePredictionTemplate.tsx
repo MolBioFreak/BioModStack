@@ -22,40 +22,38 @@ import { LigandSelector, type LigandEntry } from './LigandSelector';
 import { componentIdFromIndex } from './ligandSelectorData';
 import { TargetAntigenSelector, type SelectedTarget } from './TargetAntigenSelector';
 import MolstarViewer from './MolstarViewer';
+import EpitopeMolstarViewer from './EpitopeMolstarViewer';
+import { StructureResidueStrip } from './StructureResidueStrip';
+import { StructureMutagenesisPanel } from './StructureMutagenesisPanel';
+import { normalizeMsaHubProviders } from './msaHubTypes';
+import type { ResidueRef } from '../structureViewer/contracts/structureIdentity.js';
+import type { VariantSequence } from '../utils/mutationUtils';
 import {
     BOLTZ_MAX_PARALLEL_SAMPLES_HELP_TEXT,
     BOLTZ_NUM_SAMPLES_HELP_TEXT,
     BOLTZ_QUALITY_PRESETS,
     DEFAULT_STRUCTURE_MSA_PROVIDER,
-    DEFAULT_STRUCTURE_MSA_TARGET_SHARD_MIN_SIZE_GB,
-    DEFAULT_STRUCTURE_MSA_TARGET_SHARD_MODE,
-    DEFAULT_STRUCTURE_MSA_TARGET_SHARDS,
     buildBoltzCpSubmitParams,
     buildBoltzApiStructureRequest,
     buildStructureFrustratometerSubmitParams,
     buildStructureMsaSubmitParams,
-    buildTargetPreviewSelection,
     buildTargetPreviewSelections,
     deriveBoltzCpGpuLaunchSettings,
     getBoltzQualityPresetValues,
     getBoltzQualitySliderState,
     getPredictorFamiliesForSelection,
     getStructurePredictorOptions,
-    normalizeMsaTargetShardMinSizeGb,
-    normalizeMsaTargetShardMode,
-    normalizeMsaTargetShards,
     resolveBoltzSamplingStepsFromSlider,
     resolveStructureLaunchConfig,
     resolveStructurePredictorSelection,
     resolveStructureSubmitTarget,
     resolveTargetPreviewSource,
     type StructurePredictionMode,
-    type StructureMsaTargetShardMode,
     type StructurePredictorSelection,
 } from './structurePredictionUiState.js';
 import { FoldCpTopologyControl } from './FoldCpTopologyControl';
 import { BoltzApiNativeSettingsPanel } from './BoltzApiNativeSettings';
-import { parsePDBFile, getModelByNumber, type Chain, type ParsedPDB } from '../utils/pdbUtils';
+import { parseStructureContent, parseStructureFile, detectStructureFormat, findResidueByAuthorNumber, findResidueBySeqIndex, getModelByNumber, type Chain, type ParsedPDB, type Residue, type StructureFormat } from '../utils/pdbUtils';
 import { useLiveGpuCatalog } from './useLiveGpuCatalog';
 import { ModelDocumentationLinks, type ModelDocumentationTopic } from './ModelDocumentationLinks';
 import { resolveInitialGpuPinningState } from './gpuToggleState.js';
@@ -150,22 +148,36 @@ export const hydrateMdPredictionComposition = (saved?: Record<string, UntypedApi
     return hydrated;
 };
 
-const MIN_BOLTZ_NO_MSA_RECYCLING_STEPS = 3;
-const MIN_BOLTZ_NO_MSA_SAMPLING_STEPS = 50;
-
-const clampBoltzRecyclingSteps = (value: unknown, useMsa: boolean): number => {
+const clampRecyclingSteps = (value: unknown, maxSteps: number): number => {
     const parsed = Number.parseInt(String(value), 10);
-    const min = useMsa ? 1 : MIN_BOLTZ_NO_MSA_RECYCLING_STEPS;
-    if (!Number.isFinite(parsed)) return MIN_BOLTZ_NO_MSA_RECYCLING_STEPS;
-    return Math.max(min, Math.min(10, parsed));
+    if (!Number.isFinite(parsed)) return 3;
+    return Math.max(1, Math.min(maxSteps, parsed));
 };
 
-const clampBoltzSamplingSteps = (value: unknown, useMsa: boolean): number => {
+const clampSamplingSteps = (value: unknown, maxSteps: number): number => {
     const parsed = Number.parseInt(String(value), 10);
-    const min = useMsa ? 10 : MIN_BOLTZ_NO_MSA_SAMPLING_STEPS;
-    if (!Number.isFinite(parsed)) return MIN_BOLTZ_NO_MSA_SAMPLING_STEPS;
-    return Math.max(min, Math.min(1000, parsed));
+    if (!Number.isFinite(parsed)) return 200;
+    return Math.max(1, Math.min(maxSteps, parsed));
 };
+
+const parseContentDispositionFilename = (header: string | null): string | null => {
+    if (!header) return null;
+    const utf8Match = /filename[*]=UTF-8''([^;\r\n]+)/i.exec(header);
+    if (utf8Match?.[1]) {
+        try { return decodeURIComponent(utf8Match[1].trim()); } catch { return utf8Match[1].trim(); }
+    }
+    const quotedMatch = /filename="([^"]+)"/i.exec(header);
+    if (quotedMatch?.[1]) return quotedMatch[1].trim();
+    const plainMatch = /filename=([^;\r\n]+)/i.exec(header);
+    return plainMatch?.[1]?.trim() || null;
+};
+
+const variantsToFastaText = (variants: Array<{ name: string; sequence: string }>): string => (
+    variants
+        .filter((v) => v && typeof v.sequence === 'string' && v.sequence.trim())
+        .map((v, idx) => `>${(v.name || `variant_${idx + 1}`).trim()}\n${v.sequence.trim()}`)
+        .join('\n')
+);
 
 export function StructurePredictionTemplate({ onBack, initialValues: savedInitialValues, onDraftChange, onOpenTemplateManager, sourceSequenceId = null, mdDraftId = null, returnTemplate = null }: StructurePredictionTemplateProps) {
     const initialValues = useMemo(() => hydrateMdPredictionComposition(savedInitialValues), [savedInitialValues]);
@@ -177,7 +189,18 @@ export function StructurePredictionTemplate({ onBack, initialValues: savedInitia
     const frustratometerIntegrationQuery = useModelIntegrationConfig('pytorch_frustratometer');
     const normalizeProtenixModel = (_model?: string) => 'protenix-v2';
     const initialPrimaryProteinComponent = resolveInitialPrimaryProteinComponent(initialValues);
-    const initialPrimarySequence = initialPrimaryProteinComponent?.sequence || initialValues?.sequence || '';
+    const initialMutagenesisVariants = useMemo<VariantSequence[]>(() => {
+        const raw = initialValues?.mutagenesis_variants;
+        if (!Array.isArray(raw)) return [];
+        return raw
+            .filter((item: UntypedApiValue) => item && typeof item.sequence === 'string' && item.sequence.trim())
+            .map((item: UntypedApiValue, idx: number) => ({
+                name: String(item.name || `variant_${idx + 1}`),
+                sequence: String(item.sequence).trim(),
+                mutations: Array.isArray(item.mutations) ? item.mutations : [],
+            }));
+    }, [initialValues?.mutagenesis_variants]);
+    const initialPrimarySequence = initialPrimaryProteinComponent?.sequence || initialValues?.sequence || initialValues?.msa_reference_sequence || initialMutagenesisVariants[0]?.sequence || '';
     const initialPrimaryName = initialPrimaryProteinComponent?.name || initialValues?.sequence_name || 'predicted';
     const initialPrimaryChain = String(
         initialPrimaryProteinComponent?.id
@@ -293,6 +316,12 @@ export function StructurePredictionTemplate({ onBack, initialValues: savedInitia
     );
 
     const [targetStructure, setTargetStructure] = useState<ParsedPDB | null>(null);
+    const [targetDetectedFormat, setTargetDetectedFormat] = useState<StructureFormat | null>(null);
+    const [targetContentType, setTargetContentType] = useState<string | null>(null);
+    const [selectedSeqPositions, setSelectedSeqPositions] = useState<Set<number>>(new Set());
+    const [focusedResidue, setFocusedResidue] = useState<{ seqIndex: number; aa: string; residue?: Residue } | null>(null);
+    const [importError, setImportError] = useState<string | null>(null);
+    const [geometryResetNotice, setGeometryResetNotice] = useState<string | null>(null);
     const [selectedTargetModel, setSelectedTargetModel] = useState<number | null>(() => {
         const raw = initialValues?.fixed_target_model_number ?? initialValues?.target_model_number;
         const parsed = Number(raw);
@@ -326,7 +355,7 @@ export function StructurePredictionTemplate({ onBack, initialValues: savedInitia
     const [protenixNSample, setProtenixNSample] = useState(initialValues?.protenix_n_sample ?? 5);
     const [protenixNStep, setProtenixNStep] = useState(initialValues?.protenix_n_step ?? 200);
     const [protenixNCycle, setProtenixNCycle] = useState(initialValues?.protenix_n_cycle ?? 10);
-    const [protenixUseTemplate, setProtenixUseTemplate] = useState<boolean | undefined>(initialValues?.protenix_use_template);
+    const savedProtenixUseTemplate: boolean | undefined = initialValues?.protenix_use_template;
     const [protenixUseMsa, setProtenixUseMsa] = useState(initialValues?.protenix_use_msa ?? true);
     const [protenixTargetGeometryMode, setProtenixTargetGeometryMode] = useState<'flexible' | 'conditioned' | 'frozen'>(
         initialValues?.protenix_target_geometry_mode || (initialValues?.protenix_anchor_target ? 'conditioned' : 'flexible')
@@ -352,41 +381,21 @@ export function StructurePredictionTemplate({ onBack, initialValues: savedInitia
     // Error handling
     const [allowRetries, setAllowRetries] = useState(initialValues?.allow_retries ?? false);
 
-    // MSA Quality Options (advanced)
+    // MSA Quality Options (hosted providers)
     const [showMsaOptions, setShowMsaOptions] = useState(false);
-    const [msaPreset, setMsaPreset] = useState<'maximum' | 'balanced' | 'fast'>(initialValues?.msa_preset || 'fast');
-    const [msaTaxonomy, setMsaTaxonomy] = useState<string>(initialValues?.msa_taxon_list || '');
-    // Empty means "use preset default" from run_local_msa.py
-    const [msaEvalue, setMsaEvalue] = useState<string>(initialValues?.msa_evalue?.toString() || '');
-    const [msaMinSeqId, setMsaMinSeqId] = useState<string>(initialValues?.msa_min_seq_id?.toString() || '');
-    const [msaMinCoverage, setMsaMinCoverage] = useState<string>(initialValues?.msa_min_coverage?.toString() || '');
-    const [msaMinDepthWarning, setMsaMinDepthWarning] = useState(initialValues?.msa_min_depth_warning ?? 100);
-    const [msaMinDepthFail, setMsaMinDepthFail] = useState(initialValues?.msa_min_depth_fail ?? 0);  // 0 = no fail, just warn
+    const [msaPreset] = useState<'maximum' | 'balanced' | 'fast'>(initialValues?.msa_preset || 'fast');
     const [msaForceRefresh, setMsaForceRefresh] = useState(false);  // Purge cache for this sequence
     const [msaCacheOnly, setMsaCacheOnly] = useState(initialValues?.msa_cache_only ?? false);  // Skip generation, require cache hit
     const [msaAllowEmptyFallback, setMsaAllowEmptyFallback] = useState(initialValues?.msa_allow_empty_fallback ?? false);
     const [msaCacheResult, setMsaCacheResult] = useState<{
         key: string; state: string; error: string | null;
     } | null>(null);
-    // NEW: Expansion, EnvDB, and Iterations controls
-    const [msaUseExpand, setMsaUseExpand] = useState<boolean | undefined>(initialValues?.msa_use_expand);
-    const [msaUseEnv, setMsaUseEnv] = useState<boolean | undefined>(initialValues?.msa_use_env);
-    const [msaNumIterations, setMsaNumIterations] = useState<number | undefined>(initialValues?.msa_num_iterations);
     const [msaProvider, setMsaProvider] = useState<SavedMsaProvider>(
         hydrateMsaProvider(initialValues?.msa_provider ?? (['none', 'esm'].includes(initialValues?.protenix_msa_backend) ? undefined : initialValues?.protenix_msa_backend) ?? DEFAULT_STRUCTURE_MSA_PROVIDER)
     );
     const [msaBackend, setMsaBackend] = useState<string>(initialValues?.protenix_msa_backend ?? msaProvider);
     const [colabfoldMsa, setColabfoldMsa] = useState(() => hydrateColabfoldMsaSettings(initialValues ?? {}));
     const [neurosnapMsa, setNeurosnapMsa] = useState(() => hydrateNeurosnapMsaSettings(initialValues ?? {}));
-    const [msaTargetShardMode, setMsaTargetShardMode] = useState<StructureMsaTargetShardMode>(
-        normalizeMsaTargetShardMode(initialValues?.msa_target_shard_mode ?? DEFAULT_STRUCTURE_MSA_TARGET_SHARD_MODE)
-    );
-    const [msaTargetShards, setMsaTargetShards] = useState<number>(
-        normalizeMsaTargetShards(initialValues?.msa_target_shards ?? DEFAULT_STRUCTURE_MSA_TARGET_SHARDS)
-    );
-    const [msaTargetShardMinSizeGb, setMsaTargetShardMinSizeGb] = useState<number>(
-        normalizeMsaTargetShardMinSizeGb(initialValues?.msa_target_shard_min_size_gb ?? DEFAULT_STRUCTURE_MSA_TARGET_SHARD_MIN_SIZE_GB)
-    );
     const [colabfoldApiHost, setColabfoldApiHost] = useState<string>(
         initialValues?.colabfold_api_host || 'https://api.colabfold.com'
     );
@@ -396,6 +405,13 @@ export function StructurePredictionTemplate({ onBack, initialValues: savedInitia
     const [colabfoldApiPollInterval, setColabfoldApiPollInterval] = useState<number>(
         initialValues?.colabfold_api_poll_interval ?? 6
     );
+    const msaHubProvidersQuery = useQuery({
+        queryKey: ['msa-hub-providers'],
+        queryFn: ({ signal }) => api.get<unknown>('/api/msa/providers', { signal }).then(({ data }) => normalizeMsaHubProviders(data)),
+        enabled: showMsaOptions && (msaProvider === 'colabfold_api' || msaProvider === 'auto'),
+        retry: false,
+    });
+    const colabfoldEndpointConfigurable = msaHubProvidersQuery.data?.find((item) => item.id === 'colabfold_api')?.endpoint_configurable === true;
 
     const protenixSelected = getPredictorFamiliesForSelection('complex', predictor).includes('protenix');
     const initialEsmChemistry = !initialValues?.esmfold2_component_settings && getPredictorFamiliesForSelection('complex', initialValues?.pred_method ?? predictor).includes('esmfold2');
@@ -447,11 +463,15 @@ export function StructurePredictionTemplate({ onBack, initialValues: savedInitia
     const [sequenceAnnotationOrigins, setSequenceAnnotationOrigins] = useState<Record<string, string>>(() => Object.fromEntries(
         [primaryChemistry, ...nativeLigands].filter(c => c.sequence).map(c => [protenixEntityKey(c), initialValues?.sequence_annotation_origins?.[c.id] ?? c.sequence!])));
     const [endpointRoster, setEndpointRoster] = useState<string[]>(originalComponentIds.current);
-    const [sequenceBatchInput, setSequenceBatchInput] = useState(initialValues?.sequence_batch_input || '');
+    const [sequenceBatchInput, setSequenceBatchInput] = useState(() => (
+        initialValues?.sequence_batch_input || (initialMutagenesisVariants.length > 0 ? variantsToFastaText(initialMutagenesisVariants) : '')
+    ));
     const [sequenceBatchPrefix, setSequenceBatchPrefix] = useState(
         initialValues?.sequence_batch_prefix || initialValues?.sequence_name || initialValues?.name || 'variant'
     );
     const [sequenceBatchComponentId, setSequenceBatchComponentId] = useState(initialValues?.sequence_batch_component_id || '');
+    const [modalDetectedFormat, setModalDetectedFormat] = useState<StructureFormat | null>(null);
+    const [modalContentType, setModalContentType] = useState<string | null>(null);
 
     const [showInputModal, setShowInputModal] = useState(false);
     const [inputModalTab, setInputModalTab] = useState<'library' | 'pdb'>('library');
@@ -517,14 +537,6 @@ export function StructurePredictionTemplate({ onBack, initialValues: savedInitia
         },
     });
 
-    const applyMsaPreset = (preset: 'maximum' | 'balanced' | 'fast') => {
-        setMsaPreset(preset);
-        // Preset selection should clear advanced overrides so behavior matches the preset label.
-        setMsaUseExpand(undefined);
-        setMsaUseEnv(undefined);
-        setMsaNumIterations(undefined);
-    };
-
     const fixedTargetAvailable = !!targetSourceChainId && !!targetSource;
 
     const replacePreviewBlobUrl = (
@@ -561,55 +573,61 @@ export function StructurePredictionTemplate({ onBack, initialValues: savedInitia
         clearModalPreview();
         setModalTargetSource(null);
         setModalParsedStructure(null);
+        setModalDetectedFormat(null);
+        setModalContentType(null);
         setModalSelectedModel(1);
         setParsedChains([]);
         setSelectedChainIndices(new Set());
+        setImportError(null);
     };
 
     const sanitizeSequenceInput = (value: string) => value.toUpperCase().replace(/[^A-Z]/g, '');
 
-    const canonicalTargetSourceName = (target: SelectedTarget | null) => {
-        const raw = (target?.name?.trim() || 'target').replace(/[^A-Za-z0-9._-]+/g, '_');
-        return raw.toLowerCase().endsWith('.pdb') || raw.toLowerCase().endsWith('.cif') || raw.toLowerCase().endsWith('.mmcif')
-            ? raw
-            : `${raw}.pdb`;
-    };
-
-    const nextAvailableComponentId = (usedIds: Set<string>) => {
-        let index = 0;
-        let candidate = componentIdFromIndex(index);
-        while (usedIds.has(candidate)) {
-            index += 1;
-            candidate = componentIdFromIndex(index);
-        }
-        return candidate;
+    const canonicalTargetSourceName = (target: SelectedTarget | null, contentType?: string | null, preferredFilename?: string | null, contentHint?: string) => {
+        const candidateName = (preferredFilename || target?.document?.logical_path?.split('/').pop() || target?.name || 'target').trim();
+        const raw = (candidateName || 'target').replace(/[^A-Za-z0-9._-]+/g, '_');
+        const lower = raw.toLowerCase();
+        if (lower.endsWith('.pdb') || lower.endsWith('.cif') || lower.endsWith('.mmcif')) return raw;
+        const docFormat = String(target?.document?.format || '').toLowerCase();
+        const mime = String(contentType || '').toLowerCase();
+        const urlHint = String(target?.url || target?.path || '').toLowerCase();
+        const isCif =
+            docFormat === 'cif' || docFormat === 'mmcif'
+            || mime.includes('mmcif') || mime.includes('cif')
+            || urlHint.includes('format=cif') || urlHint.endsWith('.cif') || urlHint.endsWith('.mmcif')
+            || (contentHint ? detectStructureFormat(contentHint, raw) === 'cif' : false);
+        return isCif ? `${raw}.cif` : `${raw}.pdb`;
     };
 
     const { entries: batchEntriesPreview, error: batchError } = useMemo(() => predictionSequences(sequenceBatchInput, 'batch', sequenceBatchPrefix), [sequenceBatchInput, sequenceBatchPrefix]);
     const hasBatchEntries = batchEntriesPreview.length > 0;
-    const hasProteinBinderComponents = ligands.some((ligand) => ligand.type === 'protein' || ligand.type === 'peptide');
-    const autoBatchBinderMode = hasBatchEntries && fixedTargetAvailable && !hasProteinBinderComponents;
-    const complexMode = ligands.length > 0 || autoBatchBinderMode || protenixSelected || getPredictorFamiliesForSelection('complex', predictor).includes('esmfold2') || Boolean(initialPrimaryProteinComponent);
-    const implicitBatchBinderId = (() => {
-        const usedIds = new Set<string>();
-        const primaryId = (primaryChainId || 'A').trim() || 'A';
-        usedIds.add(primaryId);
-        ligands.forEach((ligand) => {
-            const ligandId = (ligand.id || '').trim();
-            if (ligandId) {
-                usedIds.add(ligandId);
-            }
-        });
-        return nextAvailableComponentId(usedIds);
-    })();
+    const hasSingleChainChemistry = Boolean(
+        (primaryChemistry.count && primaryChemistry.count > 1)
+        || primaryChemistry.copy_ids?.length
+        || primaryChemistry.modifications?.length
+        || (primaryChemistry as ProtenixComponent & { cyclic?: boolean }).cyclic
+        || boltzConstraints?.length
+        || boltzProperties?.length
+        || primaryChemistry.msa !== undefined
+        || primaryChemistry.pairedMsa !== undefined
+        || primaryChemistry.unpairedMsa !== undefined
+        || primaryChemistry.pairedMsaPath
+        || primaryChemistry.unpairedMsaPath
+        || primaryChemistry.templatesPath
+        || protenixBonds?.length
+        || protenixConstraint
+        || esmBonds?.length
+        || esmDistograms?.length
+        || Object.values(esmComponents).some((v) => v && (v.modifications?.length || v.msa !== undefined || v.msa_path))
+    );
+    const complexMode = ligands.length > 0 || Boolean(initialPrimaryProteinComponent) || hasSingleChainChemistry;
 
-    const buildComplexComponents = useCallback((batchEntries: Array<{ name: string; sequence: string }> = [], editorIdentity = false) => {
+    const buildComplexComponents = useCallback((_batchEntries: Array<{ name: string; sequence: string }> = [], editorIdentity = false) => {
         const primary = updateProtenixComponent(primaryChemistry, { id: primaryChainId, sequence: sequence.trim(), name: sequenceName });
         const additional: ProtenixComponent[] = [...ligands];
-        if (autoBatchBinderMode) additional.push({ id: implicitBatchBinderId, type: 'protein', sequence: batchEntries[0]?.sequence || 'G', name: `${sequenceBatchPrefix || 'batch'}_binder_panel` });
         return { components: orderedProtenixComponents(originalComponentIds.current, primary, additional).map(component => editorIdentity ? component : transportProtenixComponent(component)), resolvedPrimaryId: primary.id,
             binderIds: additional.filter(isProteinComponent).map(component => component.id) };
-    }, [protenixSelected, primaryChemistry, autoBatchBinderMode, implicitBatchBinderId, initialValues, ligands, primaryChainId, sequence, sequenceBatchPrefix, sequenceName]);
+    }, [protenixSelected, primaryChemistry, initialValues, ligands, primaryChainId, sequence, sequenceName]);
 
     const proteinBatchTargets = [
         { id: primaryChainId || 'A', name: `${sequenceName || 'Primary'} (${primaryChainId || 'A'})`, role: 'Primary' },
@@ -620,16 +638,9 @@ export function StructurePredictionTemplate({ onBack, initialValues: savedInitia
                 name: `${ligand.name || ligand.id} (${ligand.id})`,
                 role: 'Additional',
             })),
-        ...(autoBatchBinderMode ? [{
-            id: implicitBatchBinderId,
-            name: `Batch Binder (${implicitBatchBinderId})`,
-            role: 'Batch',
-        }] : []),
     ];
     const resolvedSequenceBatchComponentId =
         sequenceBatchComponentId ||
-        proteinBatchTargets.find((entry) => entry.role === 'Batch')?.id ||
-        proteinBatchTargets.find((entry) => entry.role === 'Additional')?.id ||
         proteinBatchTargets[0]?.id ||
         '';
     const replacementError = hasBatchEntries && complexMode && proteinBatchTargets.filter(target => target.id === resolvedSequenceBatchComponentId).length !== 1
@@ -809,7 +820,7 @@ export function StructurePredictionTemplate({ onBack, initialValues: savedInitia
             params.protenix_n_step = protenixNStep;
             params.protenix_n_cycle = protenixNCycle;
             params.protenix_use_msa = protenixUseMsa;
-            params.protenix_use_template = protenixUseTemplate;
+            if (savedProtenixUseTemplate !== undefined) params.protenix_use_template = savedProtenixUseTemplate;
             params.protenix_msa_backend = msaBackend;
             params.protenix_target_geometry_mode = protenixTargetGeometryMode;
         }
@@ -817,36 +828,22 @@ export function StructurePredictionTemplate({ onBack, initialValues: savedInitia
         { // Retain inactive settings in editor persistence; submission remains model-specific.
             // Preserve historical local draft intent; submission rejects it below.
             if (msaProvider === 'local') {
-                Object.assign(params, { msa_provider: msaProvider, msa_preset: msaPreset,
-                    msa_target_shard_mode: msaTargetShardMode, msa_target_shards: msaTargetShards,
-                    msa_target_shard_min_size_gb: msaTargetShardMinSizeGb });
+                Object.assign(params, { msa_provider: msaProvider, msa_preset: msaPreset });
             } else {
-            Object.assign(params, buildStructureMsaSubmitParams({
-                provider: msaProvider,
-                neurosnap: neurosnapMsa,
-                colabfold: colabfoldMsa,
-                preset: msaPreset,
-                targetShardMode: msaTargetShardMode,
-                targetShards: msaTargetShards,
-                targetShardMinSizeGb: msaTargetShardMinSizeGb,
-            }));
+                Object.assign(params, buildStructureMsaSubmitParams({
+                    provider: msaProvider,
+                    neurosnap: neurosnapMsa,
+                    colabfold: colabfoldMsa,
+                    preset: msaPreset,
+                }));
             }
-            if (msaTaxonomy) params.msa_taxon_list = msaTaxonomy;
-            if (msaEvalue) params.msa_evalue = parseFloat(msaEvalue);
-            if (msaMinSeqId) params.msa_min_seq_id = parseFloat(msaMinSeqId);
-            if (msaMinCoverage) params.msa_min_coverage = parseFloat(msaMinCoverage);
-            params.msa_min_depth_warning = msaMinDepthWarning;
-            params.msa_min_depth_fail = msaMinDepthFail;
             if (msaCacheOnly) params.msa_cache_only = true;
             if (msaAllowEmptyFallback) params.msa_allow_empty_fallback = true;
-            if (msaProvider === 'colabfold_api') {
+            if ((msaProvider === 'colabfold_api' || msaProvider === 'auto') && (colabfoldEndpointConfigurable || initialValues?.colabfold_api_host !== undefined)) {
                 params.colabfold_api_host = colabfoldApiHost.trim() || 'https://api.colabfold.com';
                 params.colabfold_api_min_interval = Math.max(0, Number(colabfoldApiMinInterval) || 0);
                 params.colabfold_api_poll_interval = Math.max(1, Number(colabfoldApiPollInterval) || 6);
             }
-            if (msaUseExpand !== undefined) params.msa_use_expand = msaUseExpand;
-            if (msaUseEnv !== undefined) params.msa_use_env = msaUseEnv;
-            if (msaNumIterations !== undefined) params.msa_num_iterations = msaNumIterations;
         }
 
         if (targetSource) {
@@ -857,6 +854,7 @@ export function StructurePredictionTemplate({ onBack, initialValues: savedInitia
                 designId: targetSource.designId,
                 pdbId: targetSource.pdbId,
                 name: targetSource.name,
+                document: targetSource.document,
             };
         }
         if (targetSourcePath) params.fixed_target_source_path = targetSourcePath;
@@ -886,21 +884,111 @@ export function StructurePredictionTemplate({ onBack, initialValues: savedInitia
         return Object.fromEntries(
             Object.entries(params).filter(([, value]) => value !== undefined)
         );
-    }, [primaryInput, primaryRecord.error, batchError, esmComponents, esmBonds, esmDistograms, sequenceAnnotationOrigins, boltzSeed, boltzConstraints, boltzProperties, protenixUseTemplate, protenixBonds, protenixConstraint, continuationSource, continuationChain, initialValues, executionTargetId, jobName, sequence, sequenceName, resolvedPredictorSelection.canonicalSelection, resolvedPredictorSelection.requestedSelection, resolvedPredictorSelection.valid, launchConfig.showParallelJobs, numParallelJobs, pinnedGpus, lockGpus, allowRetries, runFrustratometer, frustratometerSettings, isBoltzCpLaunch, esmfold2Settings, usesEsmFold2, usesBoltz, usesFoldCp, usesProtenix, msaNeeded, targetSource, targetSourcePath, targetSourceChainId, selectedTargetModel, targetSourceSequence, complexMode, batchEntriesPreview, bcpCpTopology, bcpRequestedSizeCp, bcpOutputFormat, bcpWriteFullPae, bcpSeed, boltzCpGpuSettings.gpuIds, boltzCpGpuSettings.sizeCp, boltzUseMsa, boltzRecyclingSteps, boltzSamplingSteps, boltzNumSamples, boltzUsePotentials, boltzMaxParallelSamples, boltzTargetGeometryMode, boltzMethod, protenixModelWeights, protenixSeeds, protenixNSample, protenixNStep, protenixNCycle, protenixUseMsa, protenixTargetGeometryMode, msaProvider, msaBackend, neurosnapMsa, colabfoldMsa, msaPreset, msaTargetShardMode, msaTargetShards, msaTargetShardMinSizeGb, msaTaxonomy, msaEvalue, msaMinSeqId, msaMinCoverage, msaMinDepthWarning, msaMinDepthFail, msaCacheOnly, msaAllowEmptyFallback, msaUseExpand, msaUseEnv, msaNumIterations, colabfoldApiHost, colabfoldApiMinInterval, colabfoldApiPollInterval, buildComplexComponents, sequenceBatchInput, sequenceBatchPrefix, resolvedSequenceBatchComponentId]);
+    }, [primaryInput, primaryRecord.error, batchError, esmComponents, esmBonds, esmDistograms, sequenceAnnotationOrigins, boltzSeed, boltzConstraints, boltzProperties, savedProtenixUseTemplate, protenixBonds, protenixConstraint, continuationSource, continuationChain, initialValues, executionTargetId, jobName, sequence, sequenceName, resolvedPredictorSelection.canonicalSelection, resolvedPredictorSelection.requestedSelection, resolvedPredictorSelection.valid, launchConfig.showParallelJobs, numParallelJobs, pinnedGpus, lockGpus, allowRetries, runFrustratometer, frustratometerSettings, isBoltzCpLaunch, esmfold2Settings, usesEsmFold2, usesBoltz, usesFoldCp, usesProtenix, msaNeeded, targetSource, targetSourcePath, targetSourceChainId, selectedTargetModel, targetSourceSequence, complexMode, batchEntriesPreview, bcpCpTopology, bcpRequestedSizeCp, bcpOutputFormat, bcpWriteFullPae, bcpSeed, boltzCpGpuSettings.gpuIds, boltzCpGpuSettings.sizeCp, boltzUseMsa, boltzRecyclingSteps, boltzSamplingSteps, boltzNumSamples, boltzUsePotentials, boltzMaxParallelSamples, boltzTargetGeometryMode, boltzMethod, protenixModelWeights, protenixSeeds, protenixNSample, protenixNStep, protenixNCycle, protenixUseMsa, protenixTargetGeometryMode, msaProvider, msaBackend, neurosnapMsa, colabfoldMsa, msaPreset, msaCacheOnly, msaAllowEmptyFallback, colabfoldEndpointConfigurable, colabfoldApiHost, colabfoldApiMinInterval, colabfoldApiPollInterval, buildComplexComponents, sequenceBatchInput, sequenceBatchPrefix, resolvedSequenceBatchComponentId]);
     const targetPreview = targetSource
         ? resolveTargetPreviewSource({
             previewUrl: targetPreviewUrl,
             stagedPath: targetSourcePath,
             targetSource,
+            detectedFormat: targetDetectedFormat,
+            contentType: targetContentType,
         })
         : { structureUrl: null, format: 'pdb' as const };
-    const targetPreviewSelections = buildTargetPreviewSelection(targetSourceChainId || primaryChainId);
+    const activeTargetModel = targetStructure ? getModelByNumber(targetStructure, selectedTargetModel) : null;
+    const activeTargetChain = useMemo<Chain | null>(() => {
+        const chains = activeTargetModel?.chains ?? targetStructure?.chains ?? [];
+        if (chains.length === 0) return null;
+        const wantedId = (targetSourceChainId || primaryChainId || '').trim();
+        const byId = wantedId ? chains.find((c) => c.id === wantedId) : undefined;
+        const normalizedSeq = sanitizeSequenceInput(sequence);
+        if (byId && (!normalizedSeq || byId.sequence === normalizedSeq)) return byId;
+        const bySeq = normalizedSeq ? chains.find((c) => c.sequence === normalizedSeq) : undefined;
+        return bySeq ?? byId ?? chains[0] ?? null;
+    }, [activeTargetModel, targetStructure, targetSourceChainId, primaryChainId, sequence]);
+    const activeBatchTargetChainId = resolvedSequenceBatchComponentId || primaryChainId || 'A';
+    const activeBatchTargetSequence = useMemo(() => {
+        if (!complexMode || activeBatchTargetChainId === (primaryChainId || 'A')) return sequence;
+        const partner = ligands.find((l) => l.id === activeBatchTargetChainId);
+        return partner?.sequence || sequence;
+    }, [complexMode, activeBatchTargetChainId, primaryChainId, ligands, sequence]);
+    const activeBatchTargetChain = useMemo<Chain | null>(() => {
+        if (!activeTargetChain) return null;
+        if (activeBatchTargetChainId === activeTargetChain.id && activeTargetChain.sequence === sanitizeSequenceInput(activeBatchTargetSequence)) {
+            return activeTargetChain;
+        }
+        const chains = activeTargetModel?.chains ?? targetStructure?.chains ?? [];
+        const match = chains.find((c) => c.id === activeBatchTargetChainId && c.sequence === sanitizeSequenceInput(activeBatchTargetSequence));
+        return match ?? null;
+    }, [activeTargetChain, activeBatchTargetChainId, activeBatchTargetSequence, activeTargetModel, targetStructure]);
+    const selectedResidueRefs = useMemo<ResidueRef[]>(() => {
+        if (!activeTargetChain || selectedSeqPositions.size === 0) return [];
+        const refs: ResidueRef[] = [];
+        for (const seqIndex of Array.from(selectedSeqPositions).sort((a, b) => a - b)) {
+            const residue = findResidueBySeqIndex(activeTargetChain, seqIndex);
+            if (!residue) continue;
+            refs.push({
+                documentId: 'primary',
+                authAsymId: residue.authAsymId || residue.chainId,
+                authSeqId: residue.resNum,
+                insertionCode: residue.iCode,
+                labelAsymId: residue.labelAsymId,
+                labelSeqId: residue.labelSeqId,
+            });
+        }
+        return refs;
+    }, [activeTargetChain, selectedSeqPositions]);
+    const handle3DResidueClick = useCallback((ref: ResidueRef) => {
+        if (!activeTargetChain) return;
+        const clickedChain = ref.authAsymId ?? ref.labelAsymId;
+        if (clickedChain && clickedChain !== activeTargetChain.id && clickedChain !== activeTargetChain.residues[0]?.labelAsymId) {
+            return;
+        }
+        const byAuth = ref.authSeqId !== undefined
+            ? findResidueByAuthorNumber(activeTargetChain, ref.authSeqId, ref.insertionCode)
+            : undefined;
+        const byLabel = !byAuth && ref.labelSeqId !== undefined
+            ? activeTargetChain.residues.find((r) => r.labelSeqId === ref.labelSeqId)
+            : undefined;
+        const matched = byAuth ?? byLabel;
+        const seqIndex = matched?.seqIndex;
+        if (!matched || !seqIndex) return;
+        setSelectedSeqPositions((prev) => {
+            const next = new Set(prev);
+            if (next.has(seqIndex)) next.delete(seqIndex);
+            else next.add(seqIndex);
+            return next;
+        });
+        setFocusedResidue({ seqIndex, aa: matched.aa, residue: matched });
+    }, [activeTargetChain]);
+    const handleApplyVariantsToBatch = useCallback((variants: VariantSequence[], mode: 'replace' | 'append') => {
+        const fasta = variantsToFastaText(variants);
+        if (!fasta) return;
+        setSequenceBatchInput((prev: string) => {
+            if (mode === 'replace' || !prev.trim()) return fasta;
+            return `${prev.trimEnd()}\n${fasta}`;
+        });
+    }, []);
+    const handlePrimarySequenceEdit = useCallback((nextRaw: string, nextSequence: string) => {
+        setSequence(nextRaw);
+        if (targetSource && targetSourceSequence) {
+            const changed = sanitizeSequenceInput(nextSequence) !== sanitizeSequenceInput(targetSourceSequence);
+            if (changed && (boltzTargetGeometryMode !== 'flexible' || protenixTargetGeometryMode !== 'flexible')) {
+                setBoltzTargetGeometryMode('flexible');
+                setProtenixTargetGeometryMode('flexible');
+                setGeometryResetNotice('Target geometry mode was reset to Flexible because the primary sequence changed from the imported structure chain.');
+            } else if (!changed) {
+                setGeometryResetNotice(null);
+            }
+        }
+    }, [targetSource, targetSourceSequence, boltzTargetGeometryMode, protenixTargetGeometryMode]);
     const activeModalModel = modalParsedStructure ? getModelByNumber(modalParsedStructure, modalSelectedModel) : null;
     const modalPreview = modalTargetSource
         ? resolveTargetPreviewSource({
             previewUrl: modalPreviewUrl,
             stagedPath: modalTargetSource.path || null,
             targetSource: modalTargetSource,
+            detectedFormat: modalDetectedFormat,
+            contentType: modalContentType,
         })
         : { structureUrl: null, format: 'pdb' as const };
     const modalPreviewSelections = buildTargetPreviewSelections(
@@ -941,8 +1029,12 @@ export function StructurePredictionTemplate({ onBack, initialValues: savedInitia
             if (!response.ok) {
                 throw new Error(`Failed to fetch target structure (${response.status})`);
             }
+            const contentType = response.headers?.get?.('content-type') || '';
+            const headerName = parseContentDispositionFilename(response.headers?.get?.('content-disposition') || null);
             const blob = await response.blob();
-            sourceFile = new File([blob], canonicalTargetSourceName(targetSource), { type: blob.type || 'chemical/x-pdb' });
+            const resolvedName = canonicalTargetSourceName(targetSource, contentType || blob.type, headerName);
+            const isCifFile = resolvedName.toLowerCase().endsWith('.cif') || resolvedName.toLowerCase().endsWith('.mmcif');
+            sourceFile = new File([blob], resolvedName, { type: contentType || blob.type || (isCifFile ? 'chemical/x-mmcif' : 'chemical/x-pdb') });
         }
 
         if (!sourceFile) {
@@ -1032,7 +1124,7 @@ export function StructurePredictionTemplate({ onBack, initialValues: savedInitia
         }
 
         if (usesBoltz || usesFoldCp) {
-            params.boltz_seed = boltzSeed === '' ? undefined : Number(boltzSeed);
+            if (!isBoltzCpLaunch) params.boltz_seed = boltzSeed === '' ? undefined : Number(boltzSeed);
             params.constraints = boltzConstraints;
             params.properties = boltzProperties;
             params.templates = initialValues?.templates;
@@ -1047,7 +1139,7 @@ export function StructurePredictionTemplate({ onBack, initialValues: savedInitia
             params.protenix_n_step = protenixNStep;
             params.protenix_n_cycle = protenixNCycle;
             params.protenix_use_msa = protenixUseMsa;
-            params.protenix_use_template = protenixUseTemplate;
+            if (savedProtenixUseTemplate !== undefined) params.protenix_use_template = savedProtenixUseTemplate;
             params.protenix_msa_backend = msaBackend;
             params.protenix_target_geometry_mode = protenixTargetGeometryMode;
         }
@@ -1055,41 +1147,26 @@ export function StructurePredictionTemplate({ onBack, initialValues: savedInitia
         if (msaNeeded && msaProvider === 'local') {
             throw new Error(MSA_POLICY.local_disabled);
         }
-        if (msaNeeded && msaProvider === 'colabfold_api' && numParallelJobs > 1) {
+        if (msaNeeded && (msaProvider === 'colabfold_api' || msaProvider === 'auto') && numParallelJobs > 1) {
             throw new Error('ColabFold API MSA provider currently supports only single-job submissions (num_parallel_jobs=1).');
         }
 
-
-
-        // MSA Quality parameters (when MSA is enabled for unknown predictor)
+        // MSA Quality parameters (hosted providers)
         if (msaNeeded) {
             Object.assign(params, buildStructureMsaSubmitParams({
                 provider: msaProvider,
                 neurosnap: neurosnapMsa,
                 colabfold: colabfoldMsa,
                 preset: msaPreset,
-                targetShardMode: msaTargetShardMode,
-                targetShards: msaTargetShards,
-                targetShardMinSizeGb: msaTargetShardMinSizeGb,
             }));
-            if (msaTaxonomy) params.msa_taxon_list = msaTaxonomy;
-            if (msaEvalue) params.msa_evalue = parseFloat(msaEvalue);
-            if (msaMinSeqId) params.msa_min_seq_id = parseFloat(msaMinSeqId);
-            if (msaMinCoverage) params.msa_min_coverage = parseFloat(msaMinCoverage);
-            params.msa_min_depth_warning = msaMinDepthWarning;
-            params.msa_min_depth_fail = msaMinDepthFail;
             if (msaForceRefresh && !msaCacheOnly) params.msa_force_refresh = true;
             if (msaCacheOnly) params.msa_cache_only = true;
             if (msaAllowEmptyFallback) params.msa_allow_empty_fallback = true;
-            if (msaProvider === 'colabfold_api') {
+            if ((msaProvider === 'colabfold_api' || msaProvider === 'auto') && (colabfoldEndpointConfigurable || initialValues?.colabfold_api_host !== undefined)) {
                 params.colabfold_api_host = colabfoldApiHost.trim() || 'https://api.colabfold.com';
                 params.colabfold_api_min_interval = Math.max(0, Number(colabfoldApiMinInterval) || 0);
                 params.colabfold_api_poll_interval = Math.max(1, Number(colabfoldApiPollInterval) || 6);
             }
-            // NEW: Expansion, EnvDB, and Iterations overrides
-            if (msaUseExpand !== undefined) params.msa_use_expand = msaUseExpand;
-            if (msaUseEnv !== undefined) params.msa_use_env = msaUseEnv;
-            if (msaNumIterations !== undefined) params.msa_num_iterations = msaNumIterations;
         }
 
         if (usesEsmFold2) {
@@ -1221,18 +1298,18 @@ export function StructurePredictionTemplate({ onBack, initialValues: savedInitia
             submission = buildSubmission(null, false, true);
             if (submission.targetConditioningRequested && complexMode) {
                 const source = await resolveTargetStructurePath();
-                if (!source) { alert('Failed to stage the fixed target structure for anchored prediction.'); return; }
+                if (!source) { setLaunchError('Failed to stage the fixed target structure for anchored prediction.'); return; }
                 submission = buildSubmission(source, true, true);
             }
         } catch (error: UntypedApiValue) {
-            alert(error?.message || 'Failed to stage the fixed target structure.');
+            setLaunchError(error?.message || 'Failed to stage the fixed target structure.');
             return;
         }
         const batchEntries = batchEntriesPreview;
         const { remoteComponents, remotePrimaryChainId } = submission;
         if (isBoltzApi) {
             if (batchEntries.length > 0) {
-                alert('Boltz API submission currently queues one remote prediction per launch. Remove the sequence batch first.');
+                setLaunchError('Boltz API submission currently queues one remote prediction per launch. Remove the sequence batch first.');
                 return;
             }
             const request = buildBoltzApiStructureRequest({
@@ -1260,7 +1337,7 @@ export function StructurePredictionTemplate({ onBack, initialValues: savedInitia
                 return;
             }
             if (!boltzApiEstimateApproved) {
-                alert('Review and approve the current Boltz API cost estimate before queueing the remote job.');
+                setLaunchError('Review and approve the current Boltz API cost estimate before queueing the remote job.');
                 return;
             }
             boltzApiSubmitMutation.mutate({
@@ -1281,22 +1358,33 @@ export function StructurePredictionTemplate({ onBack, initialValues: savedInitia
 
     const handlePdbSelect = async (target: SelectedTarget | null) => {
         if (!target) return;
+        setImportError(null);
 
         try {
-            let file: File;
+            let parsed: ParsedPDB & { format: StructureFormat };
             let nextModalPreviewUrl: string | null = null;
+            let resolvedContentType: string | null = null;
             if (target.type === 'upload' && target.file) {
-                file = target.file;
+                const file = target.file;
+                resolvedContentType = file.type || null;
                 nextModalPreviewUrl = URL.createObjectURL(file);
+                parsed = await parseStructureFile(file);
             } else if (target.url) {
                 const response = await fetch(target.url);
-                const blob = await response.blob();
-                file = new File([blob], canonicalTargetSourceName(target), { type: blob.type || 'chemical/x-pdb' });
+                if (!response.ok) {
+                    throw new Error(`Failed to fetch structure (${response.status})`);
+                }
+                const contentType = response.headers?.get?.('content-type') || '';
+                const headerName = parseContentDispositionFilename(response.headers?.get?.('content-disposition') || null);
+                const rawText = await response.text();
+                const snippet = rawText.slice(0, 4096);
+                const resolvedName = canonicalTargetSourceName(target, contentType, headerName, snippet);
+                const isCif = resolvedName.toLowerCase().endsWith('.cif') || resolvedName.toLowerCase().endsWith('.mmcif');
+                resolvedContentType = contentType || (isCif ? 'chemical/x-mmcif' : 'chemical/x-pdb');
+                parsed = parseStructureContent(rawText, resolvedName || resolvedContentType || undefined);
             } else {
                 return;
             }
-
-            const parsed = await parsePDBFile(file);
             const defaultModelNumber = parsed.models[0]?.modelNumber ?? 1;
             if (nextModalPreviewUrl) {
                 replacePreviewBlobUrl(modalPreviewBlobRef, setModalPreviewUrl, nextModalPreviewUrl);
@@ -1307,8 +1395,11 @@ export function StructurePredictionTemplate({ onBack, initialValues: savedInitia
             setContinuationChain('');
             setModalTargetSource(target);
             setModalParsedStructure(parsed);
+            setModalDetectedFormat(parsed.format);
+            setModalContentType(resolvedContentType);
             setModalSelectedModel(defaultModelNumber);
-            setSequenceName(target.name.replace(/\.pdb$/i, ''));
+            const cleanName = target.name.replace(/[.](?:pdb|cif|mmcif)$/i, '');
+            setSequenceName(cleanName);
 
             if (parsed.chains.length === 1) {
                 const onlyChain = parsed.chains[0];
@@ -1322,6 +1413,8 @@ export function StructurePredictionTemplate({ onBack, initialValues: savedInitia
                 } else {
                     setTargetSource(target);
                     setTargetSourcePath(target.path || null);
+                    setTargetDetectedFormat(parsed.format);
+                    setTargetContentType(resolvedContentType);
                     adoptModalPreviewForTarget();
                     setSequence(onlyChain.sequence);
                     setPrimaryChainId(onlyChain.id || 'A');
@@ -1329,18 +1422,21 @@ export function StructurePredictionTemplate({ onBack, initialValues: savedInitia
                     setTargetSourceSequence(onlyChain.sequence);
                     setTargetStructure(parsed);
                     setSelectedTargetModel(defaultModelNumber);
+                    setSelectedSeqPositions(new Set());
+                    setFocusedResidue(null);
+                    setGeometryResetNotice(null);
                 }
                 setShowInputModal(false);
                 closePdbModalState();
             } else if (parsed.chains.length > 1) {
-                setSequenceName(target.name.replace('.pdb', ''));
+                setSequenceName(cleanName);
                 setSelectedChainIndices(new Set());
             } else {
-                alert('No protein chains found in PDB');
+                setImportError('No protein chains found in structure file.');
             }
         } catch (err) {
-            console.error('Failed to parse PDB:', err);
-            alert('Failed to parse PDB file');
+            console.error('Failed to parse structure:', err);
+            setImportError(err instanceof Error ? err.message : 'Failed to parse structure file.');
         }
     };
 
@@ -1378,7 +1474,12 @@ export function StructurePredictionTemplate({ onBack, initialValues: savedInitia
         setTargetSourceChainId(primary.id || 'A');
         setTargetSourceSequence(primary.sequence);
         setTargetStructure(modalParsedStructure);
+        setTargetDetectedFormat(modalDetectedFormat ?? modalParsedStructure?.format ?? null);
+        setTargetContentType(modalContentType);
         setSelectedTargetModel(modalSelectedModel);
+        setSelectedSeqPositions(new Set());
+        setFocusedResidue(null);
+        setGeometryResetNotice(null);
 
         // Others are ligands/complex components
         const others = selectedChains.slice(1);
@@ -1567,8 +1668,8 @@ export function StructurePredictionTemplate({ onBack, initialValues: savedInitia
             <div className="space-y-6">
 
                 {/* Job Name & GPU Pinning */}
-                <div className="flex gap-6">
-                    <div className="flex-1">
+                <div className="flex flex-wrap gap-6">
+                    <div className="flex-1 min-w-[220px]">
                         <label className="block text-sm font-medium text-slate-400 mb-2">Job Name</label>
                         <input
                             type="text"
@@ -1583,7 +1684,7 @@ export function StructurePredictionTemplate({ onBack, initialValues: savedInitia
                         <label className="block text-sm font-medium text-slate-400 mb-2">
                             GPU Pinning {pinnedGpus.length > 0 && <span className="text-blue-400">({pinnedGpus.length} selected)</span>}
                         </label>
-                        <div className="flex gap-2">
+                        <div className="flex flex-wrap gap-2">
                             <button
                                 onClick={clearGpuPinning}
                                 className={`px-3 py-2 rounded-lg font-medium text-sm transition-all ${pinnedGpus.length === 0
@@ -1632,7 +1733,7 @@ export function StructurePredictionTemplate({ onBack, initialValues: savedInitia
                 <div>
                     <label className="block text-sm font-medium text-slate-400 mb-3">Structure Predictor</label>
                     {launchConfig.allowPredictorSelection ? (
-                        <div className={`grid grid-cols-2 ${predictionMode === 'complex' ? 'sm:grid-cols-4' : 'sm:grid-cols-5'} gap-3`}>
+                        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
                             {predictorOptions.map((pred) => {
                                 const isSelected = selectedPredictorId === pred.id || predictor === pred.id;
                                 const selectedClass = pred.color === 'blue'
@@ -1730,18 +1831,28 @@ export function StructurePredictionTemplate({ onBack, initialValues: savedInitia
                         onChange={(e) => {
                             const raw = e.target.value;
                             const record = predictionSequences(raw, 'primary').entries[0];
-                            setSequence(record?.sequence ?? raw);
+                            const nextSeq = record?.sequence ?? raw;
+                            handlePrimarySequenceEdit(nextSeq, nextSeq);
                             if (record?.name) setSequenceName(record.name);
                         }}
                         placeholder="Enter amino acid sequence (A-Z)..."
                         rows={5}
                         className="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2.5 text-white text-sm font-mono resize-y focus:ring-2 focus:ring-blue-500 outline-none"
                     />
-                    {sequenceError && <p role="alert">{sequenceError}</p>}
+                    {sequenceError && (
+                        <p role="alert" className="mt-2 rounded-lg border border-red-500/40 bg-red-950/40 px-3 py-2 text-xs text-red-200">
+                            {sequenceError}
+                        </p>
+                    )}
+                    {geometryResetNotice && (
+                        <p role="status" className="mt-2 rounded-lg border border-amber-500/40 bg-amber-950/40 px-3 py-2 text-xs text-amber-200">
+                            {geometryResetNotice}
+                        </p>
+                    )}
                     {primaryInput && (
                         <div className="mt-2 flex justify-between items-center text-xs text-slate-500">
                             <span>{sequence.length} aa</span>
-                            <button onClick={() => setSequence('')} className="text-red-400 hover:text-red-300">Clear</button>
+                            <button type="button" onClick={() => handlePrimarySequenceEdit('', '')} className="text-red-400 hover:text-red-300">Clear</button>
                         </div>
                     )}
                 </div>
@@ -1777,12 +1888,24 @@ export function StructurePredictionTemplate({ onBack, initialValues: savedInitia
                     )}
                 </div>
 
-                {launchConfig.showSequenceBatch && !isBoltzApi && !isBoltzCpLaunch && (
+                {launchConfig.showSequenceBatch && !isBoltzApi && (
+                    <>
+                    <StructureMutagenesisPanel
+                        baseSequence={activeBatchTargetSequence}
+                        chainId={activeBatchTargetChainId}
+                        activeChain={activeBatchTargetChain}
+                        selectedPositions={selectedSeqPositions}
+                        onSelectedPositionsChange={setSelectedSeqPositions}
+                        focusedResidue={focusedResidue}
+                        onApplyVariantsToBatch={handleApplyVariantsToBatch}
+                        initialVariants={initialMutagenesisVariants}
+                        defaultOpen={Boolean(initialValues?.open_mutagenesis_panel || initialMutagenesisVariants.length > 0)}
+                    />
                     <div className="border border-slate-700/50 rounded-lg p-4 space-y-4">
                         <div>
                             <h3 className="text-sm font-semibold text-slate-200">Sequence Matrix Batch</h3>
                             <p className="text-xs text-slate-500">
-                                Paste FASTA or one sequence per line; target imports become shared binder screens.
+                                Paste FASTA or one sequence per line to vary the selected protein chain across deterministic batch jobs.
                             </p>
                         </div>
                         <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
@@ -1829,12 +1952,11 @@ export function StructurePredictionTemplate({ onBack, initialValues: savedInitia
                         />
                         {batchEntriesPreview.length > 0 && (
                             <div className="text-xs text-slate-400 bg-slate-900/50 border border-slate-800 rounded-lg px-3 py-2">
-                                {autoBatchBinderMode
-                                    ? `Shared target: ${batchEntriesPreview.length} candidates vs chain ${targetSourceChainId || primaryChainId}.`
-                                    : 'Batch mode will use deterministic per-sequence names and ignore the single-sequence parallel fanout.'}
+                                Batch mode varies chain {activeBatchTargetChainId} with deterministic per-sequence names and ignores the single-sequence parallel fanout.
                             </div>
                         )}
                     </div>
+                    </>
                 )}
 
                 {targetSource && (
@@ -1843,7 +1965,7 @@ export function StructurePredictionTemplate({ onBack, initialValues: savedInitia
                             <div>
                                 <h3 className="text-sm font-semibold text-slate-200">Target Geometry Source</h3>
                                 <p className="text-xs text-slate-500">
-                                    Imported target is staged for conditioned/frozen complex prediction; keep the primary chain sequence unchanged.
+                                    Imported structure supplies sequence, interactive 2D/3D residue picking, and optional conditioned/frozen target geometry in complex mode.
                                 </p>
                             </div>
                             <button
@@ -1855,6 +1977,11 @@ export function StructurePredictionTemplate({ onBack, initialValues: savedInitia
                                     setTargetSourceChainId(null);
                                     setTargetSourceSequence('');
                                     setTargetStructure(null);
+                                    setTargetDetectedFormat(null);
+                                    setTargetContentType(null);
+                                    setSelectedSeqPositions(new Set());
+                                    setFocusedResidue(null);
+                                    setGeometryResetNotice(null);
                                     setPrimaryChainId('A');
                                     setBoltzTargetGeometryMode('flexible');
                                     setProtenixTargetGeometryMode('flexible');
@@ -1900,22 +2027,31 @@ export function StructurePredictionTemplate({ onBack, initialValues: savedInitia
                         {targetPreview.structureUrl && (
                             <div className="rounded-xl border border-slate-700/60 bg-slate-950/50 overflow-hidden">
                                 <div className="flex items-center justify-between px-3 py-2 border-b border-slate-800 text-xs text-slate-400">
-                                    <span>Source mini-viewer</span>
+                                    <span>Interactive 3D structure viewer</span>
                                     <span>{targetPreview.format.toUpperCase()}</span>
                                 </div>
-                                <MolstarViewer
+                                <EpitopeMolstarViewer
                                     structureUrl={targetPreview.structureUrl}
                                     format={targetPreview.format}
-                                    height={240}
-                                    hideControls={true}
-                                    alphafoldView={false}
-                                    selections={targetPreviewSelections}
-                                    label={targetSourceChainId || primaryChainId || undefined}
+                                    height={300}
+                                    sourceLabel={targetSource.name}
+                                    selectedResidueRefs={selectedResidueRefs}
+                                    onResidueRefClick={handle3DResidueClick}
                                 />
                                 <div className="px-3 py-2 text-xs text-slate-500 border-t border-slate-800">
-                                    Imported primary chain {targetSourceChainId || primaryChainId || 'A'} is highlighted in blue.
+                                    Click residues in 3D or on the 2D sequence strip below to select mutagenesis targets on chain {targetSourceChainId || primaryChainId || 'A'}.
                                 </div>
                             </div>
+                        )}
+                        {(activeTargetChain || sequence) && (
+                            <StructureResidueStrip
+                                chain={activeTargetChain}
+                                sequence={sequence}
+                                chainId={targetSourceChainId || primaryChainId || 'A'}
+                                selectedPositions={selectedSeqPositions}
+                                onSelectionChange={setSelectedSeqPositions}
+                                onResidueFocus={setFocusedResidue}
+                            />
                         )}
 
                         {complexMode ? (
@@ -2084,10 +2220,11 @@ export function StructurePredictionTemplate({ onBack, initialValues: savedInitia
                                 <label className="text-xs text-slate-400 block mb-1">Recycling Steps</label>
                                 <input
                                     type="number"
+                                    aria-label="Recycling Steps"
                                     value={boltzRecyclingSteps}
-                                    onChange={(e) => setBoltzRecyclingSteps(clampBoltzRecyclingSteps(e.target.value, boltzUseMsa))}
-                                    min={boltzUseMsa ? 1 : MIN_BOLTZ_NO_MSA_RECYCLING_STEPS}
-                                    max={10}
+                                    onChange={(e) => setBoltzRecyclingSteps(clampRecyclingSteps(e.target.value, isBoltzCpLaunch ? 16 : 10))}
+                                    min={1}
+                                    max={isBoltzCpLaunch ? 16 : 10}
                                     className="w-full bg-slate-900 border border-slate-700 rounded px-2 py-1.5 text-white text-sm"
                                 />
                             </div>
@@ -2101,12 +2238,11 @@ export function StructurePredictionTemplate({ onBack, initialValues: savedInitia
                                         {boltzQualityState.label} · {boltzSamplingSteps} sampling steps
                                     </div>
                                     <p className="text-xs text-slate-400 mt-1">
-                                        200-step High is the default top preset. Older 1000-step runs remain editable as custom legacy settings.
+                                        200-step High is the default top preset. Explicit step counts remain directly editable below.
                                     </p>
                                 </div>
                                 <div className="text-right text-xs text-slate-400">
-                                    <div>{boltzUseMsa ? 'MSA-enabled' : 'No-MSA clamp active'}</div>
-                                    {!boltzUseMsa && <div>Minimum 50 steps enforced</div>}
+                                    <div>{boltzUseMsa ? 'MSA-enabled' : 'Sequence-only (No MSA)'}</div>
                                 </div>
                             </div>
 
@@ -2117,7 +2253,7 @@ export function StructurePredictionTemplate({ onBack, initialValues: savedInitia
                                         <button
                                             key={preset.id}
                                             type="button"
-                                            onClick={() => setBoltzSamplingSteps(clampBoltzSamplingSteps(preset.samplingSteps, boltzUseMsa))}
+                                            onClick={() => setBoltzSamplingSteps(clampSamplingSteps(preset.samplingSteps, isBoltzCpLaunch ? 500 : 1000))}
                                             className={`rounded-lg border px-3 py-2 text-left transition-colors ${isActive
                                                 ? 'border-blue-400 bg-blue-500/15 text-blue-100'
                                                 : 'border-slate-700 bg-slate-900/70 text-slate-300 hover:border-slate-500'
@@ -2136,12 +2272,12 @@ export function StructurePredictionTemplate({ onBack, initialValues: savedInitia
                                     min={0}
                                     max={boltzQualityState.sliderMax}
                                     value={boltzQualityState.sliderValue}
-                                    onChange={(e) => setBoltzSamplingSteps(clampBoltzSamplingSteps(
+                                    onChange={(e) => setBoltzSamplingSteps(clampSamplingSteps(
                                         resolveBoltzSamplingStepsFromSlider({
                                             currentSamplingSteps: boltzSamplingSteps,
                                             sliderValue: Number(e.target.value),
                                         }),
-                                        boltzUseMsa,
+                                        isBoltzCpLaunch ? 500 : 1000,
                                     ))}
                                     className="w-full accent-blue-500"
                                 />
@@ -2153,19 +2289,20 @@ export function StructurePredictionTemplate({ onBack, initialValues: savedInitia
                                 </div>
                             </div>
 
-                            {boltzQualityState.presetId === 'custom' && (
-                                <div className="max-w-xs">
-                                    <label className="text-xs text-slate-400 block mb-1">Legacy custom sampling steps</label>
-                                    <input
-                                        type="number"
-                                        value={boltzSamplingSteps}
-                                        onChange={(e) => setBoltzSamplingSteps(clampBoltzSamplingSteps(e.target.value, boltzUseMsa))}
-                                        min={boltzUseMsa ? 10 : MIN_BOLTZ_NO_MSA_SAMPLING_STEPS}
-                                        max={1000}
-                                        className="w-full bg-slate-900 border border-slate-700 rounded px-2 py-1.5 text-white text-sm"
-                                    />
-                                </div>
-                            )}
+                            <div className="max-w-xs">
+                                <label className="text-xs text-slate-400 block mb-1">
+                                    {boltzQualityState.presetId === 'custom' ? 'Custom sampling steps' : 'Sampling Steps'}
+                                </label>
+                                <input
+                                    type="number"
+                                    aria-label="Sampling Steps"
+                                    value={boltzSamplingSteps}
+                                    onChange={(e) => setBoltzSamplingSteps(clampSamplingSteps(e.target.value, isBoltzCpLaunch ? 500 : 1000))}
+                                    min={1}
+                                    max={isBoltzCpLaunch ? 500 : 1000}
+                                    className="w-full bg-slate-900 border border-slate-700 rounded px-2 py-1.5 text-white text-sm"
+                                />
+                            </div>
                         </div>
 
                         {isBoltzCpLaunch && (
@@ -2252,13 +2389,6 @@ export function StructurePredictionTemplate({ onBack, initialValues: savedInitia
                             )}
                         </div>
 
-                        {!boltzUseMsa && (
-                            <p className="text-xs text-amber-300/90 mt-3">
-                                {isBoltzCpLaunch
-                                    ? 'No-MSA Fold-CP runs use the displayed OEM sampling and recycling settings.'
-                                    : 'No-MSA Boltz-2 runs are held to at least 50 sampling steps and 3 recycling steps to avoid malformed geometry.'}
-                            </p>
-                        )}
 
                         {!isBoltzCpLaunch && (
                             <div>
@@ -2309,7 +2439,6 @@ export function StructurePredictionTemplate({ onBack, initialValues: savedInitia
                 {showProtenixParams && (
                     <div className="border border-slate-700/50 rounded-lg p-4 space-y-4">
                         <h3 className="text-sm font-semibold text-violet-400">Protenix Settings</h3>
-                        <label><input aria-label="Use native Protenix templates" type="checkbox" checked={protenixUseTemplate ?? false} onChange={e => setProtenixUseTemplate(e.target.checked)} />Use native template hit files (independent of target geometry)</label>
 
                         <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
                             <div className="col-span-2">
@@ -2427,7 +2556,7 @@ export function StructurePredictionTemplate({ onBack, initialValues: savedInitia
                                             onChange={(e) => { setMsaProvider(e.target.value as SavedMsaProvider); setMsaBackend(e.target.value); }}
                                             className="w-full bg-[var(--bg-primary)] border border-[var(--border-primary)] rounded px-2 py-1.5 text-[var(--text-primary)] text-sm"
                                         >
-                                            <option value="local" disabled>Local search disabled — re-preview with API</option>
+                                            {msaProvider === 'local' && <option value="local" disabled>Local search disabled — re-preview with API</option>}
                                             <option value="auto">Auto → ColabFold API</option>
                                             <option value="neurosnap_api">Neurosnap API — external keyed service</option>
                                             <option value="colabfold_api">
@@ -2441,9 +2570,9 @@ export function StructurePredictionTemplate({ onBack, initialValues: savedInitia
                                 </div>
 
                                 <MsaProviderReadiness provider={msaProvider} />
-                                {(msaProvider === 'colabfold_api' || msaProvider === 'auto') && <ColabfoldMsaControls value={colabfoldMsa} onChange={value => { setColabfoldMsa(value); if (msaUseEnv !== undefined) setMsaUseEnv(value.colabfold_use_env); }} />}
+                                {(msaProvider === 'colabfold_api' || msaProvider === 'auto') && <ColabfoldMsaControls value={colabfoldMsa} onChange={setColabfoldMsa} />}
                                 {msaProvider === 'neurosnap_api' && <NeurosnapMsaControls value={neurosnapMsa} onChange={setNeurosnapMsa} />}
-                                {msaProvider === 'colabfold_api' && (
+                                {(msaProvider === 'colabfold_api' || msaProvider === 'auto') && colabfoldEndpointConfigurable && (
                                     <div className="grid grid-cols-1 md:grid-cols-3 gap-3 p-3 rounded-lg border border-cyan-500/30 bg-cyan-500/5">
                                         <div>
                                             <label className="text-xs text-[var(--text-secondary)] block mb-1">ColabFold API Host</label>
@@ -2482,228 +2611,6 @@ export function StructurePredictionTemplate({ onBack, initialValues: savedInitia
                                     </div>
                                 )}
 
-                                {false && (
-                                    <div className="grid grid-cols-1 md:grid-cols-3 gap-3 p-3 rounded-lg border border-emerald-500/30 bg-emerald-500/5">
-                                        <div>
-                                            <label className="text-xs text-[var(--text-secondary)] block mb-1">EnvDB Target Sharding</label>
-                                            <select
-                                                value={msaTargetShardMode}
-                                                onChange={(e) => setMsaTargetShardMode(normalizeMsaTargetShardMode(e.target.value))}
-                                                className="w-full bg-[var(--bg-primary)] border border-[var(--border-primary)] rounded px-2 py-1.5 text-[var(--text-primary)] text-sm"
-                                            >
-                                                <option value="auto">Auto for balanced/maximum</option>
-                                                <option value="required">Required (fail if unavailable)</option>
-                                                <option value="off">Off / unsharded fallback</option>
-                                            </select>
-                                        </div>
-                                        <div>
-                                            <label className="text-xs text-[var(--text-secondary)] block mb-1">Target Shards</label>
-                                            <input
-                                                type="number"
-                                                min={1}
-                                                step={1}
-                                                value={msaTargetShards}
-                                                onChange={(e) => setMsaTargetShards(normalizeMsaTargetShards(e.target.value))}
-                                                className="w-full bg-[var(--bg-primary)] border border-[var(--border-primary)] rounded px-2 py-1.5 text-[var(--text-primary)] text-sm"
-                                            />
-                                        </div>
-                                        <div>
-                                            <label className="text-xs text-[var(--text-secondary)] block mb-1">Min DB Size (GB)</label>
-                                            <input
-                                                type="number"
-                                                min={0}
-                                                step={0.1}
-                                                value={msaTargetShardMinSizeGb}
-                                                onChange={(e) => setMsaTargetShardMinSizeGb(normalizeMsaTargetShardMinSizeGb(e.target.value))}
-                                                className="w-full bg-[var(--bg-primary)] border border-[var(--border-primary)] rounded px-2 py-1.5 text-[var(--text-primary)] text-sm"
-                                            />
-                                        </div>
-                                        <p className="md:col-span-3 text-xs text-emerald-200">
-                                            Shards EnvDB for balanced/maximum runs. Fast screens quickly; Off is rollback/debug.
-                                        </p>
-                                    </div>
-                                )}
-
-                                <fieldset disabled={msaProvider !== 'local'}>
-                                <legend>Legacy local-search controls (not API settings; saved values retained for inspection)</legend>
-                                {/* MSA Quality Preset - Primary Setting */}
-                                <div>
-                                    <label className="text-sm font-medium text-[var(--text-primary)] block mb-2">MSA Quality Preset</label>
-                                    <div className="grid grid-cols-3 gap-2">
-                                        <button
-                                            type="button"
-                                            onClick={() => applyMsaPreset('maximum')}
-                                            className={`p-3 rounded-lg border text-left transition-colors ${msaPreset === 'maximum'
-                                                ? 'border-[var(--accent-primary)] bg-[var(--accent-primary)]/10'
-                                                : 'border-[var(--border-primary)] hover:border-[var(--border-secondary)]'
-                                                }`}
-                                        >
-                                            <div className="text-sm font-medium text-[var(--text-primary)]">Maximum</div>
-                                            <div className="text-xs text-[var(--text-muted)] mt-1">Full ColabFold workflow with environmental DB. Best quality. ~15-30s</div>
-                                        </button>
-                                        <button
-                                            type="button"
-                                            onClick={() => applyMsaPreset('balanced')}
-                                            className={`p-3 rounded-lg border text-left transition-colors ${msaPreset === 'balanced'
-                                                ? 'border-[var(--accent-primary)] bg-[var(--accent-primary)]/10'
-                                                : 'border-[var(--border-primary)] hover:border-[var(--border-secondary)]'
-                                                }`}
-                                        >
-                                            <div className="text-sm font-medium text-[var(--text-primary)]">Balanced</div>
-                                            <div className="text-xs text-[var(--text-muted)] mt-1">Environmental search, no expansion. Good quality. ~8-15s</div>
-                                        </button>
-                                        <button
-                                            type="button"
-                                            onClick={() => applyMsaPreset('fast')}
-                                            className={`p-3 rounded-lg border text-left transition-colors ${msaPreset === 'fast'
-                                                ? 'border-[var(--accent-primary)] bg-[var(--accent-primary)]/10'
-                                                : 'border-[var(--border-primary)] hover:border-[var(--border-secondary)]'
-                                                }`}
-                                        >
-                                            <div className="text-sm font-medium text-[var(--text-primary)]">Fast</div>
-                                            <div className="text-xs text-[var(--text-muted)] mt-1">UniRef30 only. Quick screening. ~3-5s</div>
-                                        </button>
-                                    </div>
-                                </div>
-
-                                {/* NEW: Expansion, EnvDB, and Iterations Controls */}
-                                <div className="grid grid-cols-3 gap-4 pt-2 border-t border-[var(--border-primary)]">
-                                    <label className="flex items-center gap-2 p-2 rounded-lg bg-[var(--bg-tertiary)] cursor-pointer hover:bg-[var(--bg-primary)] transition-colors">
-                                        <input
-                                            type="checkbox"
-                                            checked={msaUseExpand ?? msaPreset === 'maximum'}
-                                            onChange={(e) => setMsaUseExpand(e.target.checked)}
-                                            className="w-4 h-4 rounded bg-[var(--bg-primary)] border-[var(--border-primary)]"
-                                        />
-                                        <div>
-                                            <span className="text-sm text-[var(--text-primary)] font-medium">Expansion</span>
-                                            <p className="text-xs text-[var(--text-muted)]">Deeper homolog coverage</p>
-                                        </div>
-                                    </label>
-                                    <label className="flex items-center gap-2 p-2 rounded-lg bg-[var(--bg-tertiary)] cursor-pointer hover:bg-[var(--bg-primary)] transition-colors">
-                                        <input
-                                            type="checkbox"
-                                            checked={msaUseEnv ?? msaPreset !== 'fast'}
-                                            onChange={(e) => setMsaUseEnv(e.target.checked)}
-                                            className="w-4 h-4 rounded bg-[var(--bg-primary)] border-[var(--border-primary)]"
-                                        />
-                                        <div>
-                                            <span className="text-sm text-[var(--text-primary)] font-medium">EnvDB</span>
-                                            <p className="text-xs text-[var(--text-muted)]">Environmental sequences</p>
-                                        </div>
-                                    </label>
-                                    <div className="flex items-center gap-2 p-2 rounded-lg bg-[var(--bg-tertiary)]">
-                                        <div>
-                                            <span className="text-sm text-[var(--text-primary)] font-medium">Iterations</span>
-                                            <p className="text-xs text-[var(--text-muted)]">Search passes</p>
-                                        </div>
-                                        <input
-                                            type="number"
-                                            min={1}
-                                            max={5}
-                                            value={msaNumIterations ?? (msaPreset === 'maximum' ? 3 : msaPreset === 'balanced' ? 2 : 1)}
-                                            onChange={(e) => setMsaNumIterations(parseInt(e.target.value) || undefined)}
-                                            className="w-14 bg-[var(--bg-primary)] border border-[var(--border-primary)] rounded px-2 py-1 text-[var(--text-primary)] text-sm"
-                                        />
-                                    </div>
-                                </div>
-
-                                <p className="text-xs text-[var(--text-muted)]">
-                                    Advanced options below can override preset defaults.
-                                    Use taxonomy filtering to restrict to relevant organisms.
-                                </p>
-                                <div className="grid grid-cols-2 md:grid-cols-3 gap-4">
-                                    {/* Taxonomy Filter */}
-                                    <div>
-                                        <label className="text-xs text-[var(--text-secondary)] block mb-1">Taxonomy Filter</label>
-                                        <select
-                                            value={msaTaxonomy}
-                                            onChange={(e) => setMsaTaxonomy(e.target.value)}
-                                            className="w-full bg-[var(--bg-primary)] border border-[var(--border-primary)] rounded px-2 py-1.5 text-[var(--text-primary)] text-sm"
-                                        >
-                                            <option value="">All organisms</option>
-                                            <option value="2">Bacteria only</option>
-                                            <option value="2157">Archaea only</option>
-                                            <option value="2759">Eukaryota only</option>
-                                            <option value="10239">Viruses only</option>
-                                            <option value="2,2157">Prokaryotes (Bacteria + Archaea)</option>
-                                        </select>
-                                    </div>
-                                    {/* E-value */}
-                                    <div>
-                                        <label className="text-xs text-[var(--text-secondary)] block mb-1">E-value Threshold</label>
-                                        <select
-                                            value={msaEvalue}
-                                            onChange={(e) => setMsaEvalue(e.target.value)}
-                                            className="w-full bg-[var(--bg-primary)] border border-[var(--border-primary)] rounded px-2 py-1.5 text-[var(--text-primary)] text-sm"
-                                        >
-                                            <option value="">Preset default</option>
-                                            <option value="1">1 (Very relaxed)</option>
-                                            <option value="0.1">0.1</option>
-                                            <option value="0.01">0.01</option>
-                                            <option value="0.001">0.001</option>
-                                            <option value="0.0001">0.0001 (Strict)</option>
-                                            <option value="0.00001">0.00001 (Very strict)</option>
-                                        </select>
-                                    </div>
-                                    {/* Min Seq Identity */}
-                                    <div>
-                                        <label className="text-xs text-[var(--text-secondary)] block mb-1">Min Sequence ID</label>
-                                        <select
-                                            value={msaMinSeqId}
-                                            onChange={(e) => setMsaMinSeqId(e.target.value)}
-                                            className="w-full bg-[var(--bg-primary)] border border-[var(--border-primary)] rounded px-2 py-1.5 text-[var(--text-primary)] text-sm"
-                                        >
-                                            <option value="">No minimum</option>
-                                            <option value="0.1">10%</option>
-                                            <option value="0.2">20%</option>
-                                            <option value="0.3">30%</option>
-                                            <option value="0.4">40%</option>
-                                            <option value="0.5">50%</option>
-                                        </select>
-                                    </div>
-                                    {/* Min Coverage */}
-                                    <div>
-                                        <label className="text-xs text-[var(--text-secondary)] block mb-1">Min Coverage</label>
-                                        <select
-                                            value={msaMinCoverage}
-                                            onChange={(e) => setMsaMinCoverage(e.target.value)}
-                                            className="w-full bg-[var(--bg-primary)] border border-[var(--border-primary)] rounded px-2 py-1.5 text-[var(--text-primary)] text-sm"
-                                        >
-                                            <option value="">No minimum</option>
-                                            <option value="0.3">30%</option>
-                                            <option value="0.5">50%</option>
-                                            <option value="0.7">70%</option>
-                                            <option value="0.8">80%</option>
-                                            <option value="0.9">90%</option>
-                                        </select>
-                                    </div>
-                                    {/* Depth Warning */}
-                                    <div>
-                                        <label className="text-xs text-[var(--text-secondary)] block mb-1">Depth Warning</label>
-                                        <input
-                                            type="number"
-                                            value={msaMinDepthWarning}
-                                            onChange={(e) => setMsaMinDepthWarning(Math.max(0, parseInt(e.target.value) || 100))}
-                                            min={0}
-                                            className="w-full bg-[var(--bg-primary)] border border-[var(--border-primary)] rounded px-2 py-1.5 text-[var(--text-primary)] text-sm"
-                                            title="Warn if MSA has fewer sequences"
-                                        />
-                                    </div>
-                                    {/* Depth Fail */}
-                                    <div>
-                                        <label className="text-xs text-[var(--text-secondary)] block mb-1">Depth Fail</label>
-                                        <input
-                                            type="number"
-                                            value={msaMinDepthFail}
-                                            onChange={(e) => setMsaMinDepthFail(Math.max(0, parseInt(e.target.value) || 10))}
-                                            min={0}
-                                            className="w-full bg-[var(--bg-primary)] border border-[var(--border-primary)] rounded px-2 py-1.5 text-[var(--text-primary)] text-sm"
-                                            title="Fail job if MSA has fewer sequences (0 = no fail)"
-                                        />
-                                    </div>
-                                </div>
-                                </fieldset>
                                 <div className="p-3 rounded-lg border border-[var(--border-primary)] bg-[var(--bg-tertiary)]">
                                     {msaCacheLoading ? (
                                         <p className="text-xs text-[var(--text-muted)]">Checking native provider cache...</p>
@@ -2767,23 +2674,24 @@ export function StructurePredictionTemplate({ onBack, initialValues: savedInitia
                                         <p className="text-xs text-amber-200">If chain MSA generation fails, continue with `msa: empty` instead of failing complex prep</p>
                                     </div>
                                 </label>
-                                <div className="text-xs text-[var(--text-muted)] bg-[var(--bg-tertiary)] p-2 rounded">
-                                    <strong>Tip:</strong> For prokaryotic proteins (e.g., RepA), set Taxonomy Filter to "Bacteria only" or "Prokaryotes".
-                                    For eukaryotic proteins, use "Eukaryota only".
-                                </div>
                             </div>
                         )}
                     </div>
                 )}
 
                 {/* Complex Components (Ligands, DNA, RNA) */}
-                {chemistryErrors.map(error => <p role="alert" key={error}>{error}</p>)}
+                {chemistryErrors.map(error => (
+                    <p role="alert" key={error} className="rounded-lg border border-red-500/40 bg-red-950/40 px-3 py-2 text-xs text-red-200">
+                        {error}
+                    </p>
+                ))}
                 {(usesBoltz || usesFoldCp) && !isBoltzApi && <BoltzChemistryControls
                     components={chemistryComponents}
                     onComponentChange={changeChemistryComponent}
                     constraints={boltzConstraints} onConstraintsChange={setBoltzConstraints}
                     properties={boltzProperties} onPropertiesChange={setBoltzProperties}
                     seed={boltzSeed} onSeedChange={setBoltzSeed}
+                    hideSeed={isBoltzCpLaunch}
                 />}
                 {usesEsmFold2 && <Esmfold2ChemistryControls components={chemistryComponents} settings={esmComponents}
                     onComponentChange={(key, patch) => {
@@ -2798,9 +2706,9 @@ export function StructurePredictionTemplate({ onBack, initialValues: savedInitia
                     bonds={protenixBonds} onBondsChange={setProtenixBonds}
                     constraint={protenixConstraint} onConstraintChange={setProtenixConstraint}
                 />}
-                {chemistryComponents.some(c => sequenceAnnotationOrigins[protenixEntityKey(c)] !== undefined && sequenceAnnotationOrigins[protenixEntityKey(c)] !== c.sequence) && <div role="status">
+                {chemistryComponents.some(c => sequenceAnnotationOrigins[protenixEntityKey(c)] !== undefined && sequenceAnnotationOrigins[protenixEntityKey(c)] !== c.sequence) && <div role="status" className="rounded-lg border border-amber-500/40 bg-amber-950/40 p-3 text-xs text-amber-200 space-y-2">
                     <p>Sequence changed: previous alignments and template paths were cleared. Retained modifications and bond/contact/pocket residue positions are not remapped; review their positional intent in the model-native controls. Submission behavior is unchanged.</p>
-                    <button type="button" onClick={() => setSequenceAnnotationOrigins(Object.fromEntries(chemistryComponents.filter(c => c.sequence).map(c => [protenixEntityKey(c), c.sequence!])))}>Keep reviewed positions on this sequence</button>
+                    <button type="button" className="rounded border border-amber-400/50 bg-amber-500/15 px-2.5 py-1 text-xs font-medium text-amber-100 hover:bg-amber-500/25" onClick={() => setSequenceAnnotationOrigins(Object.fromEntries(chemistryComponents.filter(c => c.sequence).map(c => [protenixEntityKey(c), c.sequence!])))}>Keep reviewed positions on this sequence</button>
                 </div>}
                 <LigandSelector
                     countedCopies={true}
@@ -2890,10 +2798,11 @@ export function StructurePredictionTemplate({ onBack, initialValues: savedInitia
                                     : 'border-transparent text-slate-400 hover:text-slate-200 hover:bg-slate-800/50'
                                     }`}
                             >
-                                Import from PDB
+                                Import from PDB / mmCIF
                             </button>
                             <button
-                                onClick={() => setShowInputModal(false)}
+                                type="button"
+                                onClick={() => { setImportError(null); setShowInputModal(false); }}
                                 className="px-5 text-slate-400 hover:text-white hover:bg-slate-800/50 rounded-tr-xl transition-colors"
                             >
                                 ✕
@@ -2925,20 +2834,31 @@ export function StructurePredictionTemplate({ onBack, initialValues: savedInitia
                                                 setTargetSourceChainId(null);
                                                 setTargetSourceSequence('');
                                                 setTargetStructure(null);
+                                                setTargetDetectedFormat(null);
+                                                setTargetContentType(null);
+                                                setSelectedSeqPositions(new Set());
+                                                setFocusedResidue(null);
+                                                setGeometryResetNotice(null);
                                                 setBoltzTargetGeometryMode('flexible');
                                                 setProtenixTargetGeometryMode('flexible');
                                             }
+                                            setImportError(null);
                                             setShowInputModal(false);
                                         }}
                                         initialSequence={sequenceToSave?.sequence}
                                         initialName={sequenceToSave?.name}
-                                        onClose={() => setShowInputModal(false)}
+                                        onClose={() => { setImportError(null); setShowInputModal(false); }}
                                     />
                                 </div>
                             )}
 
                             {inputModalTab === 'pdb' && (
                                 <div className="absolute inset-0 p-5 overflow-auto">
+                                    {importError && (
+                                        <p role="alert" className="mb-3 rounded-lg border border-red-500/40 bg-red-950/40 px-3 py-2 text-xs text-red-200">
+                                            {importError}
+                                        </p>
+                                    )}
                                     {parsedChains.length > 0 ? (
                                         <div className="space-y-4">
                                             <div className="flex items-center justify-between">

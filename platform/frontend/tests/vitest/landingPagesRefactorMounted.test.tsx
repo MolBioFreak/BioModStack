@@ -181,7 +181,7 @@ describe('JobSubmission landing refactor', () => {
         });
 
         await vi.waitFor(() => {
-            expect([...container.querySelectorAll('h3')].map(el => el.textContent?.trim())).toHaveLength(6);
+            expect([...container.querySelectorAll('h3')].map(el => el.textContent?.trim())).toHaveLength(5);
         });
 
         expect(container.querySelector('[aria-label="Execution defaults"]')).not.toBeNull();
@@ -196,8 +196,8 @@ describe('JobSubmission landing refactor', () => {
             'De Novo Design',
             'Conformational Mapping',
             'Molecular Dynamics',
-            'Mutagenesis Library',
         ]);
+        expect(cardTitles).not.toContain('Mutagenesis Library');
         expect(container.textContent).toContain('MD');
         expect(container.textContent).not.toContain('BNS keeps jobs');
 

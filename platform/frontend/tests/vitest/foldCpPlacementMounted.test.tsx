@@ -175,7 +175,9 @@ it('refuses local MSA only when Fold-CP actually needs an MSA', async () => {
     await mount({ ...fixture, bcp_size_cp: 1, msa_provider: 'local', boltz_use_msa: true });
     await click('Launch Prediction');
     expect(posts).toHaveLength(0);
-    expect(window.alert).toHaveBeenCalledWith(expect.stringMatching(/local.*disabled|disabled.*local/i));
+    expect(window.alert).not.toHaveBeenCalled();
+    const alerts = renderer.root.findAllByProps({ role: 'alert' }).map(node => text(node));
+    expect(alerts.some(msg => /local.*disabled|disabled.*local/i.test(msg))).toBe(true);
 });
 
 it('requires cache hits for every protein chain, not only the primary sequence', async () => {
@@ -192,7 +194,9 @@ it('requires cache hits for every protein chain, not only the primary sequence',
     expect(text(renderer.root)).toContain('Cache: miss');
     await click('Launch Prediction');
     expect(posts).toHaveLength(0);
-    expect(window.alert).toHaveBeenCalledWith(expect.stringContaining('verified native request cache replay'));
+    expect(window.alert).not.toHaveBeenCalled();
+    const alerts = renderer.root.findAllByProps({ role: 'alert' }).map(node => text(node));
+    expect(alerts.some(msg => msg.includes('verified native request cache replay'))).toBe(true);
 });
 
 it('allows cache-only after all protein chains have verified hits', async () => {

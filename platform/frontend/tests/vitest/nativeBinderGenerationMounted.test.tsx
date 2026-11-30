@@ -29,7 +29,6 @@ vi.mock('../../src/components/ModelIntegrationControl', () => ({ ModelIntegratio
 vi.mock('../../src/components/ExecutionTargetPicker', () => ({ ExecutionTargetPicker: () => null }));
 vi.mock('../../src/components/TemplateManagerModal', () => ({ TemplateManagerModal: (props: any) => { mocks.template = props; return null; } }));
 vi.mock('../../src/components/SequenceManagerModal', () => ({ SequenceManagerModal: () => null }));
-vi.mock('../../src/components/MutagenesisTemplate', () => ({ MutagenesisTemplate: () => null }));
 vi.mock('../../src/components/AntibodyDenovoTemplate', () => ({ AntibodyDenovoTemplate: () => <output data-legacy>Legacy authoring</output> }));
 vi.mock('../../src/components/ProteinModificationTemplate', () => ({ ProteinModificationTemplate: () => null }));
 vi.mock('../../src/components/conformationalMapping/ConformationalMappingLauncher', () => ({ ConformationalMappingLauncher: () => null }));

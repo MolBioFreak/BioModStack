@@ -138,9 +138,9 @@ it('switching from another predictor restores full saved native state and indepe
     await click('Save Template'); const saved = JSON.parse(JSON.stringify(templates.at(-1).currentParams));
     expect(saved.protenix_use_template).toBe(true);
     await close(); await mount(saved);
-    await act(async () => renderer.root.findByProps({ 'aria-label': 'Use native Protenix templates' }).props.onChange({ target: { checked: false } }));
-    expect(preview().protenix_use_template).toBe(false);
+    expect(renderer.root.findAllByProps({ 'aria-label': 'Use native Protenix templates' })).toHaveLength(0);
+    expect(preview().protenix_use_template).toBe(true);
     expect(preview().complex_components[1].templatesPath).toBe(peptide.templatesPath);
-    await click('Launch Prediction'); expect(posts[0].params.protenix_use_template).toBe(false);
+    await click('Launch Prediction'); expect(posts[0].params.protenix_use_template).toBe(true);
     expect(posts[0].params.complex_components[1].templatesPath).toBe(peptide.templatesPath);
 });

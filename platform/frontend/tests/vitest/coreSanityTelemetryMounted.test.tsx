@@ -7,7 +7,6 @@ import { api, EXECUTION_TARGET_STORAGE_KEY } from '../../src/lib/api';
 import { DashboardTelemetry } from '../../src/components/dashboard/DashboardTelemetry';
 import { InfraLiveTelemetry } from '../../src/components/InfraLiveTelemetry';
 import { StructurePredictionTemplate } from '../../src/components/StructurePredictionTemplate';
-import { MutagenesisTemplate } from '../../src/components/MutagenesisTemplate';
 import { ExecutionTargetPicker } from '../../src/components/ExecutionTargetPicker';
 import { useSystemStatus } from '../../src/lib/useSystemStatus';
 import { useLiveGpuCatalog } from '../../src/components/useLiveGpuCatalog';
@@ -186,26 +185,27 @@ it('provider-only prediction does not stop another mounted native status consume
     expect(count('/api/gpu/status')).toBe(3);
 });
 
-it('Mutagenesis edits update the real picker request without remounting or losing selected placement', async () => {
+it('Folded-in structure mutagenesis edits update the real picker request without remounting or losing selected placement', async () => {
     sessionStorage.setItem(EXECUTION_TARGET_STORAGE_KEY, worker.id);
-    await render(<MutagenesisTemplate onBack={() => {}} onSubmit={() => {}} />);
+    await render(<StructurePredictionTemplate onBack={() => {}} initialValues={{ open_mutagenesis_panel: true, run_frustratometer: false }} />);
     const picker = root!.root.findByType(ExecutionTargetPicker);
     const textarea = root!.root.findAllByType('textarea')[0];
     await act(async () => textarea.props.onChange({ target: { value: 'ACDEFGHIK' } })); await tick();
-    const region = root!.root.findAllByType('input').find(n => n.props.placeholder === 'e.g., 10-20, 45-50')!;
-    await act(async () => region.props.onChange({ target: { value: '1-9' } })); await tick();
-    const generate = root!.root.findAllByType('button').find(n => text(n).includes('Generate Preview'))!;
-    expect(generate).toBeTruthy();
-    await act(async () => generate.props.onClick()); await tick();
     const firstRequest = root!.root.findByType(ExecutionTargetPicker).props.workflowRequest;
     expect(firstRequest).toBeTruthy();
     expect(mounts.provision).toHaveBeenCalledTimes(1);
-    const number = root!.root.findAllByType('input').find(n => n.props.type === 'number' && n.props.value === 20)!;
-    await act(async () => number.props.onChange({ target: { value: '3' } })); await tick();
-    expect(root!.root.findByType(ExecutionTargetPicker) === picker).toBe(true);
-    expect(root!.root.findByType(ExecutionTargetPicker).props.workflowRequest).toBeNull();
+    const alaTab = root!.root.findAllByType('button').find(n => text(n).trim() === 'Alanine Scan')!;
+    await act(async () => alaTab.props.onClick()); await tick();
+    const region = root!.root.findByProps({ 'aria-label': 'Alanine scan regions' });
+    await act(async () => region.props.onChange({ target: { value: '2-4' } })); await tick();
+    const generate = root!.root.findAllByType('button').find(n => text(n).includes('Generate Alanine Scan'))!;
     await act(async () => generate.props.onClick()); await tick();
-    expect(root!.root.findByType(ExecutionTargetPicker).props.workflowRequest).not.toEqual(firstRequest);
+    const replaceBatch = root!.root.findAllByType('button').find(n => text(n).includes('Replace Sequence Batch'))!;
+    await act(async () => replaceBatch.props.onClick()); await tick();
+    expect(root!.root.findByType(ExecutionTargetPicker) === picker).toBe(true);
+    const nextRequest = root!.root.findByType(ExecutionTargetPicker).props.workflowRequest;
+    expect(nextRequest).not.toEqual(firstRequest);
+    expect(nextRequest.params.sequence_batch_entries).toHaveLength(3);
     expect(root!.root.findAllByType('button').find(n => text(n).trim() === 'Vast · Worker one')!.props['aria-pressed']).toBe(true);
     expect(sessionStorage.getItem(EXECUTION_TARGET_STORAGE_KEY)).toBe(worker.id);
     expect(count('/api/execution-targets')).toBe(1);

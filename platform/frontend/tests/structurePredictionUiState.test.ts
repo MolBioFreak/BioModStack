@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import test from 'node:test';
 
 import {
@@ -313,16 +313,18 @@ test('structure MSA submit params leave ColabFold API provider free of local tar
     );
 });
 
-test('structure prediction template wires adaptive target sharding through state, template save, submit, and UI surfaces', () => {
+test('structure prediction template removes dead local-MSA fieldset, EnvDB sharding, native Protenix template checkbox, and alert() calls', () => {
     const source = readFileSync('src/components/StructurePredictionTemplate.tsx', 'utf8');
 
-    assert.match(source, /const \[msaTargetShardMode, setMsaTargetShardMode\]/);
-    assert.match(source, /const \[msaTargetShards, setMsaTargetShards\]/);
-    assert.match(source, /const \[msaTargetShardMinSizeGb, setMsaTargetShardMinSizeGb\]/);
     assert.equal((source.match(/buildStructureMsaSubmitParams\(/g) || []).length, 2);
-    assert.match(source, /EnvDB Target Sharding/);
-    assert.match(source, /Auto for balanced\/maximum/);
-    assert.match(source, /Off \/ unsharded fallback/);
+    assert.match(source, /colabfoldEndpointConfigurable/);
+    assert.doesNotMatch(source, /msaTargetShardMode/);
+    assert.doesNotMatch(source, /EnvDB Target Sharding/);
+    assert.doesNotMatch(source, /Legacy local-search controls/);
+    assert.doesNotMatch(source, /Use native Protenix templates/);
+    assert.doesNotMatch(source, /autoBatchBinderMode/);
+    assert.doesNotMatch(source, /MIN_BOLTZ_NO_MSA/);
+    assert.doesNotMatch(source, /[^a-zA-Z0-9_]alert\(/);
 });
 
 test('boltz quality slider treats 200-step runs as the max preset and preserves legacy 1000-step runs as custom', () => {
@@ -473,9 +475,7 @@ test('structure prediction launcher wires the corrected boltz sampling copy', ()
 
 test('boltz potentials UI copy avoids blanket more-accurate wording on active launcher surfaces', () => {
     const structureSource = readFileSync('src/components/StructurePredictionTemplate.tsx', 'utf8');
-    const mutagenesisSource = readFileSync('src/components/MutagenesisTemplate.tsx', 'utf8');
+    assert.equal(existsSync('src/components/MutagenesisTemplate.tsx'), false);
     assert.match(structureSource, /physics\/FK steering potentials/);
-    assert.match(mutagenesisSource, /physics\/FK steering potentials/);
     assert.doesNotMatch(structureSource, /More accurate but slower/);
-    assert.doesNotMatch(mutagenesisSource, /More accurate but slower/);
 });
