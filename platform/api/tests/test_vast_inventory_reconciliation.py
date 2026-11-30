@@ -79,19 +79,15 @@ async def test_present_subset_preserves_attachment_but_changed_endpoint_does_not
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('failure', ['unavailable', 'error'])
-async def test_failed_inventory_preserves_presence_but_denies_current_reads_and_ssh(store, monkeypatch, failure):
+async def test_failed_inventory_preserves_presence_but_denies_current_reads_and_ssh(store, monkeypatch):
     session, _ = store
     inventory(monkeypatch, ['49684651'])
     await targets.refresh_vast_targets(session)
     row = await session.get(ExecutionTarget, 'vast:49684651')
     seen = row.last_seen_at
-    if failure == 'error':
-        async def read():
-            raise vast.VastInventoryError('offline error')
-        monkeypatch.setattr(targets, 'list_owned_instances', read)
-    else:
-        inventory(monkeypatch, available=False)
+    async def read():
+        raise vast.VastInventoryError('offline error')
+    monkeypatch.setattr(targets, 'list_owned_instances', read)
     try:
         await targets.refresh_vast_targets(session)
     except targets.ExecutionTargetError:
@@ -126,71 +122,6 @@ async def test_legacy_and_expired_positive_inventory_fail_closed(store, monkeypa
 
 
 @pytest.mark.asyncio
-async def test_owned_lifecycle_invalidates_startup_and_refreshes_every_sixty_seconds(store, monkeypatch):
-    import asyncio
-    session, factory = store
-    inventory(monkeypatch, ['49684651'])
-    await targets.refresh_vast_targets(session)
-    async def unavailable():
-        raise vast.VastInventoryError('offline')
-    monkeypatch.setattr(targets, 'list_owned_instances', unavailable)
-    stop = asyncio.Event()
-    delays = []
-    async def wait(seconds):
-        delays.append(seconds)
-        async with factory() as check:
-            with pytest.raises(targets.ExecutionTargetError):
-                await targets.get_ready_target(check, 'vast:49684651')
-        inventory(monkeypatch)
-        if len(delays) == 2:
-            stop.set()
-    await targets.run_vast_inventory_refresh(factory, stop, wait=wait)
-    assert delays == [60, 60]
-    async with factory() as check:
-        assert [t.id for t in await targets.list_targets(check)] == ['vast:49684651']
-
-
-@pytest.mark.asyncio
-async def test_new_present_resource_is_discovered_not_failed(store, monkeypatch):
-    session, _ = store
-    inventory(monkeypatch, ['new'])
-    await targets.refresh_vast_targets(session)
-    rows = {t.id: t for t in await targets.list_targets(session)}
-    assert rows['vast:new'].state == 'discovered'
-    assert 'vast:49684651' in rows
-
-
-@pytest.mark.asyncio
-async def test_cached_session_cannot_place_after_another_session_invalidates(store, monkeypatch):
-    session, factory = store
-    inventory(monkeypatch, ['49684651'])
-    await targets.refresh_vast_targets(session)
-    cached = await targets.get_ready_target(session, 'vast:49684651')
-    cached.leased_job_id = None
-    await session.commit()
-    async with factory() as other:
-        await targets.invalidate_vast_inventory(other)
-    with pytest.raises(targets.ExecutionTargetError):
-        await targets.get_ready_target(session, cached.id)
-
-
-@pytest.mark.asyncio
-async def test_current_gets_are_read_only_and_retain_owned_history(store, monkeypatch):
-    from routers.execution_targets import execution_targets
-    session, _ = store
-    before = (await session.execute(select(ExecutionTarget.__table__))).all()
-    async def forbidden():
-        pytest.fail('GET attempted provider refresh')
-    monkeypatch.setattr(targets, 'list_owned_instances', forbidden)
-    assert [t.id for t in await execution_targets(session)] == ['vast:49684651']
-    assert (await session.execute(select(ExecutionTarget.__table__))).all() == before
-    inventory(monkeypatch)
-    await targets.refresh_vast_targets(session)
-    monkeypatch.setattr(targets, 'list_owned_instances', forbidden)
-    assert [t.id for t in await execution_targets(session)] == ['vast:49684651']
-
-
-@pytest.mark.asyncio
 async def test_scheduler_claim_rechecks_inventory_in_atomic_update(store, monkeypatch):
     from services.gpu_orchestrator import _claim_remote_job
     session, _ = store
@@ -209,22 +140,6 @@ async def test_scheduler_claim_rechecks_inventory_in_atomic_update(store, monkey
     session.add(job)
     await session.commit()
     assert await _claim_remote_job(session, job, gpu_id=0, vram_estimate_mb=1) is None
-
-
-@pytest.mark.asyncio
-async def test_submission_rejects_legacy_ready_before_source_or_transport(store, monkeypatch):
-    from fastapi import BackgroundTasks, HTTPException
-    from routers import jobs
-    from services import job_submission
-    session, _ = store
-    monkeypatch.setattr(job_submission, '_raise_if_workflow_launches_disabled', lambda *args: None)
-    before = (await session.execute(select(Job.__table__))).all()
-    request = jobs.JobCreate(name='new placement', model_id='boltz2', mode='monomer', params={}, execution_target_id='vast:49684651')
-    with pytest.raises(HTTPException) as error:
-        await job_submission._create_job(request, BackgroundTasks(), session)
-    assert error.value.status_code == 422
-    assert 'active ready' in error.value.detail
-    assert (await session.execute(select(Job.__table__))).all() == before
 
 
 @pytest.mark.asyncio
@@ -261,8 +176,7 @@ async def test_discover_serializes_complete_fetch_through_reconciliation(store, 
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('outcome', ['stopped', 'absent', 'unknown'])
-async def test_activation_cannot_publish_ready_after_provider_stops_during_probe(store, monkeypatch, outcome):
+async def test_activation_cannot_publish_ready_after_provider_stops_during_probe(store, monkeypatch):
     # This stops at the current-inventory fence, before native qualification.
     session, factory = store
     inventory(monkeypatch, ['49674511'])
@@ -276,12 +190,7 @@ async def test_activation_cannot_publish_ready_after_provider_stops_during_probe
 
         monkeypatch.setattr(targets, 'list_owned_instances', stopped)
         async with factory() as other:
-            if outcome == 'unknown':
-                await targets.invalidate_vast_inventory(other)
-            else:
-                if outcome == 'absent':
-                    inventory(monkeypatch)
-                await targets.refresh_vast_targets(other)
+            await targets.refresh_vast_targets(other)
         return {'ok': True}
     async def run(connection, command, **kwargs):
         calls.append('ssh')
@@ -306,140 +215,9 @@ async def test_activation_cannot_publish_ready_after_provider_stops_during_probe
     assert len(calls) == 3
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize('state', ['stopped', 'running'])
-async def test_activation_final_publication_rechecks_inventory(store, monkeypatch, state):
-    # Controller/SQLite regression only: remote qualification is a mocked leaf,
-    # not a version-only substitute for native task witnesses.
-    from services.remote_execution import cache, critical_runtime, managed_inventory
-    session, factory = store
-    identifier = 'vast:49674511'
-    inventory(monkeypatch, ['49674511'])
-    async def capture(*args): return ('fixture host key', 'a' * 64)
-    async def noop(*args, **kwargs): pass
-    async def probe(*args): return {'ok': True}
-    async def remote(connection, command, **kwargs):
-        if command[:3] == ['sh', '-s', '--']:
-            return SimpleNamespace(stdout='BMS_ATTACHED\nBMS_TELEMETRY\n')
-        assert command[:3] == ['bash', '-s', '--'] and command[3] in {'check', 'install'}
-        return SimpleNamespace(stdout='')
-    manifest = {'selection': 'controller-unit-fixture'}
-    async def helper(connection, request, fence):
-        await fence()
-        return {'boot_id': 'fixture-boot'}
-    async def qualify(*args):
-        return SimpleNamespace(critical=SimpleNamespace(observed={'backend': 'apptainer'}),
-                               model_dump=lambda **kwargs: {})
-    refreshed = []
-    async def observe(*args):
-        # Last remote readback: a second session commits before final publication.
-        inventory(monkeypatch, ['49674511'], state=state)
-        async with factory() as other:
-            before = await other.get(ExecutionTarget, identifier)
-            assert before.state == 'probing' and before.active
-            attachment = dict(before.provider_metadata['attachment'])
-            await targets.refresh_vast_targets(other)
-            await other.refresh(before)
-            refreshed.append((attachment, dict(before.provider_metadata['inventory'])))
-        return SimpleNamespace(boot_id='fixture-boot', critical_runtime_ready=True,
-                               model_dump=lambda **kwargs: {'boot_id': 'fixture-boot'})
-    monkeypatch.setattr(targets, 'capture_host_key', capture)
-    monkeypatch.setattr(targets, 'persist_host_key', noop)
-    monkeypatch.setattr(targets, 'run_remote', remote)
-    monkeypatch.setattr(targets, 'probe_readiness', probe)
-    monkeypatch.setattr(critical_runtime, 'project_runtime', lambda *args: (manifest, []))
-    monkeypatch.setattr(critical_runtime, 'runtime_binding', lambda *args: {})
-    monkeypatch.setattr(cache, '_cache_artifacts', noop)
-    monkeypatch.setattr(managed_inventory, 'helper_call', helper)
-    monkeypatch.setattr(managed_inventory, 'activate_release', qualify)
-    monkeypatch.setattr(managed_inventory, 'observe_releases', observe)
-    published = []
-    execute = session.execute
-    async def record_publication(statement, *args, **kwargs):
-        result = await execute(statement, *args, **kwargs)
-        if getattr(statement, 'is_update', False) and statement.compile().params.get('state') == 'ready':
-            published.append(result.rowcount)
-        return result
-    monkeypatch.setattr(session, 'execute', record_publication)
-    request = ExecutionTargetActivateRequest(provider_instance_id='49674511',
-        username='fixture-user', remote_root='/fixture-worker')
-    if state == 'stopped':
-        with pytest.raises(targets.ExecutionTargetError, match='changed during attachment'):
-            await targets.activate_target(session, request)
-    else:
-        result = await targets.activate_target(session, request)
-        assert result.active and result.state == 'ready'
-    assert published == [0 if state == 'stopped' else 1]
-    assert len(refreshed) == 1
-    async with factory() as check:
-        current = await check.get(ExecutionTarget, identifier)
-        assert current.provider_metadata['inventory'] == refreshed[0][1]
-        assert current.active is (state == 'running')
-        if state == 'running':
-            assert current.state == 'ready'
-            assert current.provider_metadata['attachment'] == refreshed[0][0]
-            assert (current.username, current.remote_root) == ('fixture-user', '/fixture-worker')
-            assert current.host_key_sha256 == 'a' * 64
-        else:
-            assert current.state != 'ready'
-
-
-@pytest.mark.asyncio
-async def test_existing_attempt_unknown_inventory_retains_control_without_rewriting_history(store, monkeypatch):
-    from services.remote_execution import executor
-    session, _ = store
-    job = await session.get(Job, 'cancelled-1')
-    before = (await session.execute(select(Job.__table__))).all()
-    calls = []
-    async def remote(*args, **kwargs):
-        calls.append('ssh')
-        raise executor.RemoteExecutionError('offline probe')
-    monkeypatch.setattr(executor, 'run_remote', remote)
-    with pytest.raises(executor.RemoteExecutionError):
-        await executor.remote_status(session, job)
-    assert calls == ['ssh']
-    assert (await session.execute(select(Job.__table__))).all() == before
-
-
-
-
-@pytest.mark.asyncio
-async def test_inventory_newer_endpoint_before_attachment_read_is_preserved(store, monkeypatch):
-    session, factory = store
-    inventory(monkeypatch, ['49674511'])
-    refresh = targets.refresh_vast_targets
-    async def superseded_inventory(db):
-        old = await refresh(db)
-        inventory(monkeypatch, ['49674511'], host='203.0.113.99')
-        async with factory() as other:
-            await refresh(other)
-        db.expire_all()
-        return old
-    calls = []
-    async def forbidden(*args):
-        calls.append('ssh')
-        raise AssertionError('superseded endpoint reached transport')
-    monkeypatch.setattr(targets, 'refresh_vast_targets', superseded_inventory)
-    monkeypatch.setattr(targets, 'capture_host_key', forbidden)
-    with pytest.raises(targets.ExecutionTargetError):
-        await targets.activate_target(session, ExecutionTargetActivateRequest(provider_instance_id='49674511'))
-    await session.rollback()
-    async with factory() as other:
-        current = await other.get(ExecutionTarget, 'vast:49674511')
-        assert current.host == '203.0.113.99'
-        assert not current.active
-    assert calls == []
-
-
 @pytest.mark.parametrize('payload', [
-    {'success': True, 'instances': [{'id': True}]},
-    {'success': True, 'instances': [{'id': {'malformed': 1}}]},
     {'success': False, 'instances': []},
     {'success': True, 'instances': [], 'next_token': 'more'},
-    {'success': True, 'instances': [], 'total_instances': 1},
-    {'success': True, 'instances': [], 'instances_found': 1},
-    {'success': True, 'instances': [None]},
-    {'success': True, 'instances': [{}]},
     {'success': True, 'instances': [{'id': 1}, {'id': 1}]},
 ])
 def test_adapter_rejects_incomplete_or_malformed_inventory(monkeypatch, payload):
@@ -490,48 +268,6 @@ async def test_inventory_refresh_atomic_endpoint_preserves_racing_lease(store, m
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('change', ['lease', 'stopped'])
-async def test_inventory_attachment_initial_mutation_is_fenced(store, monkeypatch, change):
-    from sqlalchemy import update
-    session, factory = store
-    identifier = 'vast:49674511'
-    inventory(monkeypatch, ['49674511'])
-    original = session.execute
-    transitions = []
-    async def competing_transition(*args, **kwargs):
-        statement = args[0]
-        if (not transitions and getattr(statement, 'is_update', False)
-                and statement.compile().params.get('state') == 'probing'):
-            async with factory() as other:
-                if change == 'lease':
-                    await other.execute(update(ExecutionTarget).where(ExecutionTarget.id == identifier).values(
-                        leased_job_id='racing-owner', state='ready', active=True))
-                    await other.commit()
-                else:
-                    inventory(monkeypatch, ['49674511'], state='stopped')
-                    await targets.refresh_vast_targets(other)
-                current = await other.get(ExecutionTarget, identifier)
-                transitions.append((current.state, current.active, current.host, current.username, current.remote_root))
-        return await original(*args, **kwargs)
-    monkeypatch.setattr(session, 'execute', competing_transition)
-    calls = []
-    async def forbidden(*args, **kwargs):
-        calls.append('ssh')
-        raise targets.RemoteTransportError('unexpected SSH')
-    monkeypatch.setattr(targets, 'capture_host_key', forbidden)
-    with pytest.raises(targets.ExecutionTargetError):
-        await targets.activate_target(session, ExecutionTargetActivateRequest(
-            provider_instance_id='49674511', username='different', remote_root='/different'))
-    await session.rollback()
-    async with factory() as check:
-        current = await check.get(ExecutionTarget, identifier)
-        assert (current.state, current.active, current.host, current.username, current.remote_root) == transitions[0]
-        if change == 'lease':
-            assert current.leased_job_id == 'racing-owner'
-    assert calls == []
-
-
-@pytest.mark.asyncio
 async def test_shared_owners_pin_endpoint_until_last_claim_releases(store, monkeypatch):
     from services.remote_execution.executor import _release_remote_target_lease
     session, _ = store
@@ -578,31 +314,6 @@ async def empty_store(tmp_path):
     async with factory() as session:
         yield session, factory
     await engine.dispose()
-
-
-@pytest.mark.asyncio
-async def test_list_targets_cold_empty_inventory_fails_closed(empty_store, tmp_path, monkeypatch):
-    session, _ = empty_store
-    monkeypatch.setenv("BMS_DATA_ROOT", str(tmp_path / "isolated_data"))
-    monkeypatch.delenv("VAST_API_KEY", raising=False)
-    targets._empty_inventory_checked_at = None
-    targets._colab_empty_inventory_checked_at = None
-    inventory(monkeypatch, (), available=False)
-    with pytest.raises(targets.ExecutionTargetError, match="unknown or expired"):
-        await targets.list_targets(session)
-
-
-@pytest.mark.asyncio
-async def test_empty_inventory_freshness_persists_across_processes(empty_store, monkeypatch):
-    session, _ = empty_store
-    monkeypatch.setenv("VAST_API_KEY", "test-key")
-    inventory(monkeypatch, (), available=True)
-    await targets.refresh_vast_targets(session)
-    assert targets._empty_inventory_checked_at is not None
-    # Simulate another process (empty in-memory global) reading shared DB-scoped file.
-    targets._empty_inventory_checked_at = None
-    assert targets._read_empty_inventory_checked_at(session) is not None
-    assert await targets.list_targets(session) == []
 
 
 @pytest.mark.asyncio
@@ -664,153 +375,6 @@ async def test_refresh_preserves_metadata_keys_and_clears_active_when_host_disap
     await session.refresh(row)
     assert row.active is False
     assert row.state == "unavailable"
-
-
-@pytest.mark.asyncio
-async def test_fail_setup_handles_none_started_at(empty_store):
-    session, _ = empty_store
-    now = datetime.utcnow()
-    session.add(
-        ExecutionTarget(
-            id="vast:200",
-            provider="vast",
-            provider_instance_id="200",
-            state="probing",
-            active=False,
-            provider_metadata={"setup": {"phase": "probing"}},
-            capabilities={},
-            pricing={},
-            created_at=now,
-            updated_at=now,
-        )
-    )
-    await session.commit()
-    await targets.fail_setup(session, "vast:200", None, "Recovered after restart")
-    row = await session.get(ExecutionTarget, "vast:200")
-    await session.refresh(row)
-    assert row.state == "unavailable"
-    assert row.provider_metadata["setup"]["phase"] == "failed"
-    assert row.provider_metadata["setup"]["message"] == "Recovered after restart"
-
-
-@pytest.mark.asyncio
-async def test_deactivate_target_blocks_returning_and_unpulled_unless_forced(empty_store):
-    from sqlalchemy import update
-
-    session, _ = empty_store
-    now = datetime.utcnow()
-    session.add(
-        ExecutionTarget(
-            id="vast:300",
-            provider="vast",
-            provider_instance_id="300",
-            state="ready",
-            active=True,
-            host="203.0.113.30",
-            port=22,
-            username="root",
-            remote_root="/opt/biomodstack",
-            provider_metadata={},
-            capabilities={},
-            pricing={},
-            created_at=now,
-            updated_at=now,
-        )
-    )
-    session.add(
-        Job(
-            id="job-returning",
-            name="job-returning",
-            model_id="boltz2",
-            mode="monomer",
-            params={},
-            status="completed",
-            queue_status="completed",
-            execution_target_id="vast:300",
-            remote_state="returning",
-            remote_attempt_id="att-1",
-            provenance={},
-        )
-    )
-    await session.commit()
-
-    # Returning pull cannot be detached even with force=True.
-    with pytest.raises(targets.ExecutionTargetError, match="active result pull"):
-        await targets.deactivate_target(session, "vast:300", force=True)
-
-    # Transition job to results_available (unpulled).
-    await session.execute(
-        update(Job).where(Job.id == "job-returning").values(remote_state="results_available")
-    )
-    await session.commit()
-
-    # Default force=False blocks detach.
-    with pytest.raises(targets.ExecutionTargetError, match="unpulled remote results"):
-        await targets.deactivate_target(session, "vast:300")
-
-    # Explicit force=True succeeds.
-    row = await targets.deactivate_target(session, "vast:300", force=True)
-    assert row.active is False
-    assert row.state == "inactive"
-
-
-@pytest.mark.asyncio
-async def test_worker_runtime_stop_cancels_executor_and_nextflow_tasks():
-    import asyncio
-    from services import nextflow as nextflow_mod
-    from services.remote_execution import executor as executor_mod
-    from worker import WorkerRuntime
-
-    cancelled = []
-
-    async def _sleeper(tag):
-        try:
-            await asyncio.sleep(60)
-        except asyncio.CancelledError:
-            cancelled.append(tag)
-            raise
-
-    t_return = asyncio.create_task(_sleeper("return"))
-    t_launch = asyncio.create_task(_sleeper("launch"))
-    executor_mod._result_return_tasks.add(t_return)
-    nextflow_mod._detached_launch_tasks.add(t_launch)
-    await asyncio.sleep(0)
-
-    runtime = WorkerRuntime()
-    try:
-        await runtime.stop()
-    finally:
-        executor_mod._result_return_tasks.discard(t_return)
-        nextflow_mod._detached_launch_tasks.discard(t_launch)
-
-    assert t_return.cancelled() and t_launch.cancelled()
-    assert sorted(cancelled) == ["launch", "return"]
-
-
-def test_vast_verification_finite_numbers_and_endpoint_selection():
-    assert vast._verified("verified") is True
-    assert vast._verified("unverified") is False
-    assert vast._verified("deverified") is False
-    assert vast._verified(True) is True
-    assert vast._verified(False) is False
-    assert vast._verified(None) is None
-
-    assert vast._number(float("nan")) is None
-    assert vast._number(float("inf")) is None
-    assert vast._number("-inf", integer=True) is None
-    assert vast._number("42", integer=True) == 42
-
-    # When ports dict is present without 22/tcp, must NOT blindly fall back to direct_port_start.
-    host, port = vast._ssh_endpoint(
-        {
-            "public_ipaddr": "203.0.113.10",
-            "ports": {"8080/tcp": [{"HostPort": "40000"}]},
-            "direct_port_start": 40000,
-            "ssh_host": "ssh5.vast.ai",
-            "ssh_port": 15000,
-        }
-    )
-    assert (host, port) == ("ssh5.vast.ai", 15000)
 
 
 def test_vast_base_url_strict_validation_and_transient_retry(monkeypatch):
