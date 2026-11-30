@@ -27,8 +27,8 @@ export const DEFAULT_MAP_SETTINGS: MapSettings = {
 
 export const MAP_SETTING_LIMITS = {
     mapScale: { min: 0.5, max: 1.5, step: 0.05 },
-    featureThickness: { min: 2, max: 10, step: 1 },
-    featureSpacing: { min: 0, max: 6, step: 1 },
+    featureThickness: { min: 2, max: 18, step: 1 },
+    featureSpacing: { min: 0, max: 10, step: 1 },
     linearZoom: { min: 20, max: 100, step: 2 },
 } as const;
 

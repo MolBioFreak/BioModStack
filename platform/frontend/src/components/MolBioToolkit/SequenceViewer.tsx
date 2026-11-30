@@ -1082,7 +1082,7 @@ export function SequenceViewer({
             }
         };
         function observe() {
-            observer?.observe(viewer!, { subtree: true, childList: true, attributes: true, attributeFilter: ['d', 'transform'] });
+            observer?.observe(viewer!, { subtree: true, childList: true, attributes: true, attributeFilter: ['d', 'transform', 'startOffset'] });
         }
         function schedule() {
             if (!frame) frame = window.requestAnimationFrame(apply);
