@@ -695,3 +695,91 @@ def test_cm_finalize_modules_prefer_managed_api_python():
     conf = (root / 'modules' / 'conformational_mapping_confornets.nf').read_text(encoding='utf-8')
     assert 'python3 ${params.code_root}/scripts/finalize_confornets_conformational_mapping.py' not in conf
     assert "params.get('api_python', null)" in conf
+
+
+def test_cm_parent_component_launch_context_compiles_frustratometer_child(tmp_path: Path, monkeypatch):
+    env = _setup_isolated_env(tmp_path, monkeypatch, set_sif_env=False)
+    artifact_root = env['results'] / 'cm-parent-fanout'
+    artifact_root.mkdir(parents=True)
+    cm_request = {
+        'schema_name': 'cm_request',
+        'schema_version': 1,
+        'request_id': 'req-cm-frustra',
+        'backend': 'external_import',
+        'ordered_seeds': [0],
+        'targets': [{'target_id': 't1', 'name': 'T1', 'sequence': 'MQIFVKTLTG'}],
+        'feature_policy': {'msa_mode': 'none'},
+    }
+    cm_req_path = artifact_root / 'cm_request_v1.json'
+    cm_req_path.write_text(json.dumps(cm_request), encoding='utf-8')
+    parent_params = {
+        'cm_request_path': str(cm_req_path),
+        'gpu_id': 0,
+        'run_frustratometer': True,
+    }
+    parent_inv = nextflow.compile_nextflow_invocation(
+        'conformational_mapping',
+        'map',
+        dict(parent_params),
+        str(artifact_root),
+        job_id='cm-parent-1',
+        source_identity=SourceIdentity('a' * 40, 'b' * 40),
+    )
+    assert 'anarcii_execution_mode' not in parent_inv.native_parameters
+    assert parent_inv.execution_plan is not None
+    assert parent_inv.execution_plan.complete, parent_inv.execution_plan.blockers
+    resources = selected_plan_target_resources(
+        SimpleNamespace(id='local'), parent_inv.execution_plan, gpu_ids=[0], scratch_bytes=0
+    )
+    resources.update(gpu_id=0, admission_required=False)
+    parent_job = SimpleNamespace(
+        id='cm-parent-1',
+        root_job_id=None,
+        model_id='conformational_mapping',
+        mode='map',
+        params=dict(parent_params),
+        provenance={},
+        status='running',
+        assigned_gpu=0,
+        execution_target_id=None,
+        child_output_dir=None,
+    )
+    context = nextflow.component_launch_context(
+        parent_inv,
+        parent_job,
+        command=parent_inv.command,
+        context_path=artifact_root / 'context.json',
+        artifact_root=artifact_root,
+        working_directory=artifact_root,
+        attempt_id='cm-frustra-attempt',
+        target_id='local',
+        lease_id='cm-frustra-lease',
+        resources=resources,
+    )
+    assert context['native_runtime'] == {'anarcii_execution_mode': 'cpu', 'anarcii_gpu_id': None}
+    src_pdb = artifact_root / 'canonical_source.pdb'
+    shutil.copy2(GAPPED_MULTICHAIN_DIR / 'source_structures' / 'gapped_multichain.pdb', src_pdb)
+    child_req = ComponentRequest.capture(
+        parent_job_id='cm-parent-1',
+        stage='pytorch_frustratometer',
+        child_key='cm_imp_t1_000000',
+        payload={
+            'name': 'PyTorch Frustratometer (cm_imp_t1_000000)',
+            'model_id': MODEL_ID,
+            'mode': 'analyze',
+            'parent_job_id': 'cm-parent-1',
+            'child_stage': 'pytorch_frustratometer',
+            'params': {
+                'target_pdb': str(src_pdb),
+                'source_kind': 'workflow_candidate',
+                'source_job_id': 'cm-parent-1',
+                'modes': ['singleresidue', 'mutational'],
+                'singleresidue_scan': True,
+                'mutational_contact_scan': False,
+            },
+        },
+    )
+    child_inv = nextflow.compile_component_nextflow_invocation(child_req, context)
+    assert child_inv.entrypoint == 'workflows/frustratometer_analysis.nf'
+    assert child_inv.execution_plan is not None
+    assert child_inv.execution_plan.complete, child_inv.execution_plan.blockers

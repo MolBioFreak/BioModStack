@@ -2228,7 +2228,7 @@ def component_launch_context(invocation, job, *, command, context_path, artifact
     """Bind the ordinary native invocation to the shared attempt owner."""
     from schemas import ExecutionPolicy
     plan = invocation.execution_plan
-    return {
+    context = {
         'ledger_path': str(Path(context_path).with_suffix('.sqlite')),
         'artifact_root': str(artifact_root), 'attempt_id': str(attempt_id),
         'root_job_id': str(getattr(job, 'root_job_id', None) or job.id),
@@ -2248,6 +2248,19 @@ def component_launch_context(invocation, job, *, command, context_path, artifact
                    'output_dir': str(artifact_root),
                    'child_output_dir': str(getattr(job, 'child_output_dir', None) or '')},
     }
+    if 'anarcii_execution_mode' not in invocation.native_parameters:
+        effective = json.loads(invocation.effective_json) if invocation.effective_json else {}
+        assigned = resources.get('gpu_id')
+        permitted = resources.get('gpu_ids') or ([] if assigned is None else [assigned])
+        anarcii_mode = effective.get('anarcii_execution_mode')
+        anarcii_gpu = effective.get('anarcii_gpu_id') if anarcii_mode == 'gpu' else None
+        if anarcii_mode not in {'cpu', 'gpu'} or (anarcii_mode == 'gpu' and anarcii_gpu not in permitted):
+            anarcii_mode, anarcii_gpu = 'cpu', None
+        context['native_runtime'] = {
+            'anarcii_execution_mode': anarcii_mode,
+            'anarcii_gpu_id': anarcii_gpu,
+        }
+    return context
 
 
 def needs_component_runtime(invocation):
