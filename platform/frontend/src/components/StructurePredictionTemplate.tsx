@@ -2728,10 +2728,9 @@ export function StructurePredictionTemplate({ onBack, initialValues: savedInitia
                         {launchError}
                     </p>
                 )}
-                <div className={`sticky bottom-3 z-20 flex flex-wrap ${isBoltzApi ? 'justify-end' : 'justify-between'} items-center gap-4 rounded-xl border border-slate-700/80 bg-slate-900/95 px-4 py-3 shadow-xl backdrop-blur`}>
-                    {/* Left side: managed post-prediction analysis and retry policy */}
-                    {!isBoltzApi && <div className="flex flex-wrap items-start gap-5">
-                        {!continuationChains && <ModelIntegrationControl
+                {!isBoltzApi && !continuationChains && (
+                    <div className="rounded-xl border border-slate-700/60 bg-slate-900/50 p-4">
+                        <ModelIntegrationControl
                             modelId="pytorch_frustratometer"
                             workflowId="structure_prediction"
                             checked={runFrustratometer}
@@ -2744,7 +2743,12 @@ export function StructurePredictionTemplate({ onBack, initialValues: savedInitia
                                     onChange={setFrustratometerSettings}
                                 />
                             )}
-                        />}
+                        />
+                    </div>
+                )}
+                <div className={`sticky bottom-3 z-20 flex flex-wrap ${isBoltzApi ? 'justify-end' : 'justify-between'} items-center gap-4 rounded-xl border border-slate-700/80 bg-slate-900/95 px-4 py-3 shadow-xl backdrop-blur`}>
+                    {/* Left side: retry policy */}
+                    {!isBoltzApi && <div className="flex flex-wrap items-center gap-5">
                         <label className="flex items-center gap-2 cursor-pointer text-slate-400 hover:text-slate-300">
                             <input
                                 type="checkbox"
