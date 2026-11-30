@@ -93,9 +93,16 @@ class ColabProviderAdapter:
     async def prepare_host_runtime(self, connection: RemoteConnection, *, runner=None) -> None:
         script = (
             b"set -eu\n"
-            b"if [ -f /usr/lib64-nvidia/libcuda.so.1 ] && ! ldconfig -p 2>/dev/null | grep -q libcuda[.]so[.]1; then\n"
-            b"  printf '/usr/lib64-nvidia\\n' > /etc/ld.so.conf.d/00-colab-nvidia.conf\n"
-            b"  ldconfig\n"
+            b"if [ -f /usr/lib64-nvidia/libcuda.so.1 ] && ! ldconfig -p 2>/dev/null | grep -q 'libcuda\\.so\\.1 (libc6,x86-64)'; then\n"
+            b"  if [ \"$(id -u)\" -eq 0 ]; then\n"
+            b"    printf '/usr/lib64-nvidia\\n' > /etc/ld.so.conf.d/00-colab-nvidia.conf\n"
+            b"    ldconfig\n"
+            b"  elif command -v sudo >/dev/null 2>&1; then\n"
+            b"    printf '/usr/lib64-nvidia\\n' | sudo -n tee /etc/ld.so.conf.d/00-colab-nvidia.conf >/dev/null\n"
+            b"    sudo -n ldconfig\n"
+            b"  else\n"
+            b"    exit 1\n"
+            b"  fi\n"
             b"fi\n"
         )
         exec_fn = runner if runner is not None else run_remote

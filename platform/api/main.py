@@ -175,6 +175,8 @@ async def lifespan(app: FastAPI):
     # Cleanup API-owned controllers on shutdown.
     await app.state.preload_controller.close()
     await app.state.attachment_controller.close()
+    from services.remote_execution.colab_proxy_bridge import colab_control_master
+    await colab_control_master.close_all()
     if bioxp_runtime is not None:
         await bioxp_runtime.close()
         logger.info("[SHUTDOWN] BioXP control plane closed")

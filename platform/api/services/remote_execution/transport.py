@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+from contextlib import asynccontextmanager
 import fcntl
 import hashlib
 import json
@@ -13,6 +14,7 @@ import signal
 import tempfile
 import sys
 import time
+import uuid
 import weakref
 
 from .result_generation import durable_json, transfer_marker, transfer_handoff, launch_generation
@@ -20,7 +22,7 @@ from .transfer_supervisor import SCHEMA, process_identity
 from dataclasses import dataclass
 from copy import deepcopy
 from pathlib import Path, PurePosixPath
-from typing import Sequence
+from typing import AsyncIterator, Sequence
 
 from paths import get_data_root
 from tools.bms_artifact_cache import REQUEST_CODES as CACHE_REQUEST_CODES
@@ -246,6 +248,10 @@ def _ssh_semaphore(connection: RemoteConnection) -> asyncio.Semaphore | None:
     return sem
 
 
+def _escape_ssh_option(value: str) -> str:
+    return str(value).replace("%", "%%")
+
+
 def _rsync_host(host: str) -> str:
     if ":" in host and not (host.startswith("[") and host.endswith("]")):
         return f"[{host}]"
@@ -275,7 +281,7 @@ def _ssh_base(connection: RemoteConnection) -> list[str]:
         "-o",
         "StrictHostKeyChecking=yes",
         "-o",
-        f"UserKnownHostsFile={known_hosts_path()}",
+        f"UserKnownHostsFile={_escape_ssh_option(str(known_hosts_path()))}",
         f"{connection.username}@{connection.host}",
     ]
 
@@ -289,6 +295,50 @@ def _require_colab_endpoint(connection: object) -> str:
     if not endpoint or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", endpoint):
         raise RemoteTransportError("Colab execution target has no valid endpoint")
     return endpoint
+
+
+@asynccontextmanager
+async def _connection_channel_slot(connection: RemoteConnection) -> AsyncIterator[Path | None]:
+    """Gate all SSH/rsync channels per target (cross-process flock pool for Colab, semaphore for Vast)."""
+    if _is_colab_connection(connection):
+        from .colab_proxy_bridge import acquire_colab_channel_slot
+
+        endpoint = _require_colab_endpoint(connection)
+        async with acquire_colab_channel_slot(endpoint) as slot_path:
+            yield slot_path
+        return
+    sem = _ssh_semaphore(connection)
+    if sem is not None:
+        async with sem:
+            yield None
+        return
+    yield None
+
+
+async def _colab_master_died_before_connect(
+    connection: RemoteConnection,
+    *,
+    stderr: str = "",
+) -> bool:
+    if not _is_colab_connection(connection):
+        return False
+    lowered = stderr.lower()
+    if any(
+        marker in lowered
+        for marker in (
+            "control socket connect",
+            "mux_client_request_session",
+            "connection closed by unknown",
+            "could not resolve hostname colab-runtime",
+        )
+    ):
+        return True
+    from .colab_proxy_bridge import colab_control_master
+
+    try:
+        return not await colab_control_master.is_connection_master_alive(connection)
+    except Exception:
+        return True
 
 
 async def _ssh_base_for_connection(connection: RemoteConnection) -> list[str]:
@@ -307,11 +357,12 @@ async def _ssh_base_for_connection(connection: RemoteConnection) -> list[str]:
         "-o", "PreferredAuthentications=publickey",
         "-o", "GlobalKnownHostsFile=/dev/null",
         "-o", "ControlMaster=no",
-        "-o", f"ControlPath={control_socket}",
+        "-o", f"ControlPath={_escape_ssh_option(str(control_socket))}",
+        "-o", "ProxyCommand=false",
         "-o", "BatchMode=yes",
-        "-o", "ConnectTimeout=15",
+        "-o", "ConnectTimeout=30",
         "-o", "StrictHostKeyChecking=yes",
-        "-o", f"UserKnownHostsFile={known_hosts_path()}",
+        "-o", f"UserKnownHostsFile={_escape_ssh_option(str(known_hosts_path()))}",
         "-o", f"HostKeyAlias=colab.{endpoint}",
         f"{username}@colab-runtime",
     ]
@@ -564,6 +615,32 @@ async def target_host_key_is_pinned(connection: RemoteConnection) -> bool:
     return await host_key_is_pinned(connection.host, connection.port)
 
 
+def _atomic_write_private_text(path: Path, content: str) -> None:
+    """Atomically write 0600 text file via unique temp file, fsync, and os.replace."""
+    data = content.encode("utf-8")
+    tmp_path = path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
+    fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        view = memoryview(data)
+        written = 0
+        while written < len(view):
+            written += os.write(fd, view[written:])
+        os.fsync(fd)
+        os.close(fd)
+        fd = -1
+        os.replace(tmp_path, path)
+        os.chmod(path, 0o600)
+    except BaseException:
+        if fd >= 0:
+            os.close(fd)
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
 async def persist_host_key(line: str, fingerprint: str) -> None:
     path = known_hosts_path()
     lock_path = path.with_name(path.name + ".lock")
@@ -571,8 +648,10 @@ async def persist_host_key(line: str, fingerprint: str) -> None:
     def _update() -> None:
         lock_fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
         try:
+            os.fchmod(lock_fd, 0o600)
             fcntl.flock(lock_fd, fcntl.LOCK_EX)
-            existing = path.read_text(encoding="utf-8").splitlines()
+            existing_text = path.read_text(encoding="utf-8") if path.exists() else ""
+            existing = existing_text.splitlines()
             host_token = line.split()[0]
             matching = []
             for value in existing:
@@ -590,11 +669,11 @@ async def persist_host_key(line: str, fingerprint: str) -> None:
                 if existing_fingerprints != {fingerprint}:
                     raise RemoteTransportError("Remote SSH host key changed")
                 return
-            with path.open("a", encoding="utf-8") as handle:
-                handle.write(line.rstrip() + "\n")
-                handle.flush()
-                os.fsync(handle.fileno())
-            os.chmod(path, 0o600)
+            prefix = existing_text
+            if prefix and not prefix.endswith("\n"):
+                prefix += "\n"
+            new_content = prefix + line.rstrip() + "\n"
+            _atomic_write_private_text(path, new_content)
         finally:
             try:
                 fcntl.flock(lock_fd, fcntl.LOCK_UN)
@@ -613,8 +692,9 @@ async def prune_host_key(host: str, port: int) -> bool:
     def _prune() -> bool:
         lock_fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
         try:
+            os.fchmod(lock_fd, 0o600)
             fcntl.flock(lock_fd, fcntl.LOCK_EX)
-            lines = path.read_text(encoding="utf-8").splitlines()
+            lines = path.read_text(encoding="utf-8").splitlines() if path.exists() else []
             kept = []
             removed = False
             for line in lines:
@@ -625,10 +705,8 @@ async def prune_host_key(host: str, port: int) -> bool:
                 kept.append(line)
             if not removed:
                 return False
-            tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
-            tmp.write_text(("\n".join(kept) + "\n") if kept else "", encoding="utf-8")
-            os.chmod(tmp, 0o600)
-            os.replace(tmp, path)
+            new_content = ("\n".join(kept) + "\n") if kept else ""
+            _atomic_write_private_text(path, new_content)
             return True
         finally:
             try:
@@ -637,6 +715,14 @@ async def prune_host_key(host: str, port: int) -> bool:
                 os.close(lock_fd)
 
     return await asyncio.to_thread(_prune)
+
+
+async def prune_colab_host_key(endpoint: str) -> bool:
+    """Remove pinned known_hosts entries for a Colab runtime endpoint."""
+    clean_endpoint = str(endpoint or "").strip()
+    if not clean_endpoint or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", clean_endpoint):
+        raise RemoteTransportError("Colab execution target has no valid endpoint")
+    return await prune_host_key(f"colab.{clean_endpoint}", 22)
 
 
 # Only fixed messages from our checked-in bootstrap script, never remote logs.
@@ -678,8 +764,16 @@ async def quiesce_provision(connection: RemoteConnection, operation_id: str) -> 
     """
     try:
         argv = _provision_argv(connection, operation_id, "quiesce")
-        ssh_base = await _ssh_base_for_connection(connection)
-        result = await _run([*ssh_base, shlex.join(argv)], timeout=60)
+        remote_cmd = shlex.join(argv)
+        async with _connection_channel_slot(connection):
+            ssh_base = await _ssh_base_for_connection(connection)
+            result = await _run([*ssh_base, remote_cmd], timeout=60)
+            if (
+                result.returncode == 255
+                and await _colab_master_died_before_connect(connection, stderr=result.stderr)
+            ):
+                ssh_base = await _ssh_base_for_connection(connection)
+                result = await _run([*ssh_base, remote_cmd], timeout=60)
         value = json.loads(result.stdout)
         return (result.returncode == 0 and isinstance(value, dict)
                 and value.get("schema") == "bms.provision-transport.v1"
@@ -708,23 +802,27 @@ async def run_remote(
         # explicitly opting into phased deadlines change their timeout contract.
         remote_command = "printf 'BMS_COMMAND_READY\\n'; exec " + remote_command
         options['establishment_timeout'] = establishment_timeout
-    ssh_base = await _ssh_base_for_connection(connection)
-    sem = _ssh_semaphore(connection)
-    if sem is not None:
-        async with sem:
-            result = await _run(
-                [*ssh_base, remote_command],
-                input_bytes=input_bytes,
-                timeout=timeout,
-                **options,
-            )
-    else:
-        result = await _run(
-            [*ssh_base, remote_command],
-            input_bytes=input_bytes,
-            timeout=timeout,
-            **options,
-        )
+    async with _connection_channel_slot(connection):
+        for attempt in range(2):
+            ssh_base = await _ssh_base_for_connection(connection)
+            try:
+                result = await _run(
+                    [*ssh_base, remote_command],
+                    input_bytes=input_bytes,
+                    timeout=timeout,
+                    **options,
+                )
+            except RemoteConnectionError:
+                if attempt == 0 and await _colab_master_died_before_connect(connection):
+                    continue
+                raise
+            if (
+                result.returncode == 255
+                and attempt == 0
+                and await _colab_master_died_before_connect(connection, stderr=result.stderr)
+            ):
+                continue
+            break
     if result.returncode == 255:
         raise RemoteConnectionError("Remote SSH connection or authentication failed")
     if result.returncode != 0:
@@ -747,11 +845,6 @@ async def rsync_to_remote(
     ownership_directory: Path | None = None,
 ) -> None:
     source = source.resolve()
-    ssh_base = await _ssh_base_for_connection(connection)
-    ssh_command = " ".join(
-        shlex.quote(value)
-        for value in ssh_base[:-1]
-    )
     rsync_options = [
         "rsync",
         "--archive",
@@ -763,16 +856,30 @@ async def rsync_to_remote(
     if connection.provision_operation_id is not None:
         receiver = _provision_argv(connection, connection.provision_operation_id, "run", ["rsync"])
         rsync_options.append("--rsync-path=" + shlex.join(receiver))
-    remote_spec = (
-        f'{ssh_base[-1]}:{destination}'
-        if _is_colab_connection(connection)
-        else f'{connection.username}@{_rsync_host(connection.host)}:{destination}'
-    )
-    argv = [*rsync_options, '--rsh', ssh_command,
-            str(source) + ('/' if source.is_dir() else ''),
-            remote_spec]
-    result = (await _run_owned(argv, ownership_directory, timeout=timeout)
-              if ownership_directory is not None else await _run(argv, timeout=timeout))
+    src_arg = str(source) + ("/" if source.is_dir() else "")
+    max_attempts = 2 if (_is_colab_connection(connection) and ownership_directory is None) else 1
+    async with _connection_channel_slot(connection):
+        for attempt in range(max_attempts):
+            ssh_base = await _ssh_base_for_connection(connection)
+            ssh_command = " ".join(shlex.quote(value) for value in ssh_base[:-1])
+            remote_spec = (
+                f"{ssh_base[-1]}:{destination}"
+                if _is_colab_connection(connection)
+                else f"{connection.username}@{_rsync_host(connection.host)}:{destination}"
+            )
+            argv = [*rsync_options, "--rsh", ssh_command, src_arg, remote_spec]
+            result = (
+                await _run_owned(argv, ownership_directory, timeout=timeout)
+                if ownership_directory is not None
+                else await _run(argv, timeout=timeout)
+            )
+            if (
+                result.returncode in (12, 255)
+                and attempt + 1 < max_attempts
+                and await _colab_master_died_before_connect(connection, stderr=result.stderr)
+            ):
+                continue
+            break
     if result.returncode != 0:
         raise RemoteTransportError((result.stderr.strip() or "rsync upload failed")[-500:])
 
@@ -785,26 +892,37 @@ async def rsync_from_remote(
     timeout: float = 3600,
 ) -> None:
     destination.mkdir(parents=True, exist_ok=True)
-    ssh_base = await _ssh_base_for_connection(connection)
-    ssh_command = " ".join(shlex.quote(value) for value in ssh_base[:-1])
-    remote_source = (
-        f"{ssh_base[-1]}:{source.rstrip('/')}/"
-        if _is_colab_connection(connection)
-        else f"{connection.username}@{_rsync_host(connection.host)}:{source.rstrip('/')}/"
-    )
-    result = await _run(
-        [
-            "rsync",
-            "--archive",
-            "--partial",
-            "--protect-args",
-            "--rsh",
-            ssh_command,
-            remote_source,
-            str(destination.resolve()) + "/",
-        ],
-        timeout=timeout,
-    )
+    dest_arg = str(destination.resolve()) + "/"
+    max_attempts = 2 if _is_colab_connection(connection) else 1
+    async with _connection_channel_slot(connection):
+        for attempt in range(max_attempts):
+            ssh_base = await _ssh_base_for_connection(connection)
+            ssh_command = " ".join(shlex.quote(value) for value in ssh_base[:-1])
+            remote_source = (
+                f"{ssh_base[-1]}:{source.rstrip('/')}/"
+                if _is_colab_connection(connection)
+                else f"{connection.username}@{_rsync_host(connection.host)}:{source.rstrip('/')}/"
+            )
+            result = await _run(
+                [
+                    "rsync",
+                    "--archive",
+                    "--partial",
+                    "--protect-args",
+                    "--rsh",
+                    ssh_command,
+                    remote_source,
+                    dest_arg,
+                ],
+                timeout=timeout,
+            )
+            if (
+                result.returncode in (12, 255)
+                and attempt + 1 < max_attempts
+                and await _colab_master_died_before_connect(connection, stderr=result.stderr)
+            ):
+                continue
+            break
     if result.returncode != 0:
         raise RemoteTransportError((result.stderr.strip() or "rsync download failed")[-500:])
 
@@ -819,13 +937,7 @@ async def rsync_selected_from_remote(
     timeout: float = 3600,
 ) -> None:
     destination.mkdir(parents=True, exist_ok=True)
-    ssh_base = await _ssh_base_for_connection(connection)
-    ssh_command = " ".join(shlex.quote(value) for value in ssh_base[:-1])
-    remote_source = (
-        f"{ssh_base[-1]}:{source.rstrip('/')}/"
-        if _is_colab_connection(connection)
-        else f"{connection.username}@{_rsync_host(connection.host)}:{source.rstrip('/')}/"
-    )
+    dest_arg = str(destination.resolve()) + "/"
     list_path: Path | None = None
     result: CommandResult | None = None
     try:
@@ -835,26 +947,45 @@ async def rsync_selected_from_remote(
                 handle.write(relative_path.encode("utf-8") + b"\0")
         # The result collector has already fenced this generation. Other
         # selected-download users retain their existing transport contract.
+        owned_transfer = launch_generation(destination) is not None or transfer_marker(destination).exists()
+        max_attempts = 2 if (_is_colab_connection(connection) and not owned_transfer) else 1
+
         async def run_selected(argv):
-            if launch_generation(destination) is not None or transfer_marker(destination).exists():
+            if owned_transfer:
                 return await _run_owned(argv, destination, timeout=timeout)
             return await _run(argv, timeout=timeout)
 
-        result = await run_selected(
-            [
-                "rsync",
-                "--archive",
-                "--partial",
-                "--protect-args",
-                "--from0",
-                f"--files-from={list_path}",
-                f"--max-size={int(max_file_bytes)}",
-                "--rsh",
-                ssh_command,
-                remote_source,
-                str(destination.resolve()) + "/",
-            ],
-        )
+        async with _connection_channel_slot(connection):
+            for attempt in range(max_attempts):
+                ssh_base = await _ssh_base_for_connection(connection)
+                ssh_command = " ".join(shlex.quote(value) for value in ssh_base[:-1])
+                remote_source = (
+                    f"{ssh_base[-1]}:{source.rstrip('/')}/"
+                    if _is_colab_connection(connection)
+                    else f"{connection.username}@{_rsync_host(connection.host)}:{source.rstrip('/')}/"
+                )
+                result = await run_selected(
+                    [
+                        "rsync",
+                        "--archive",
+                        "--partial",
+                        "--protect-args",
+                        "--from0",
+                        f"--files-from={list_path}",
+                        f"--max-size={int(max_file_bytes)}",
+                        "--rsh",
+                        ssh_command,
+                        remote_source,
+                        dest_arg,
+                    ],
+                )
+                if (
+                    result.returncode in (12, 255)
+                    and attempt + 1 < max_attempts
+                    and await _colab_master_died_before_connect(connection, stderr=result.stderr)
+                ):
+                    continue
+                break
     finally:
         if list_path is not None:
             list_path.unlink(missing_ok=True)
