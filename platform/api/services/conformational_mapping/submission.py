@@ -846,7 +846,7 @@ async def normalize_cm_provision_request(
 
 
 CM_VRAM_ESTIMATE_MB = {
-    "external_import": 12_000,
+    "external_import": 2_048,
     "confornets": 16_000,
     "protenix_v2_ensemble": 24_000,
 }

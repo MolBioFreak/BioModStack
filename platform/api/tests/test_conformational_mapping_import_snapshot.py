@@ -565,7 +565,7 @@ async def test_local_application_upload_and_submit_materializes_snapshot_and_job
         assert await session.scalar(select(func.count()).select_from(Job)) == 1
         job = await session.get(Job, receipt["job_id"])
         assert job is not None
-        assert job.vram_estimate_mb == 12_000
+        assert job.vram_estimate_mb == 2_048
         assert job.sequence_length == 2
         assert await session.scalar(select(func.count()).select_from(ConformationalMappingRequest)) == 1
         persisted_request = await session.scalar(select(ConformationalMappingRequest))

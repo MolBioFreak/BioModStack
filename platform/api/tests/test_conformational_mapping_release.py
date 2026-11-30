@@ -122,7 +122,7 @@ def test_cm_scheduler_admission_and_nonzero_gpu_reach_contained_frustratometer(
     admission = _cm_job_admission(
         "external_import", {"targets": [{"target_id": "imported"}]}
     )
-    assert admission == {"vram_estimate_mb": 12_000, "sequence_length": 300}
+    assert admission == {"vram_estimate_mb": 2_048, "sequence_length": 300}
 
     launch = canonical_launch_params(tmp_path / "cm_request_v1.json")
     assert launch == {
