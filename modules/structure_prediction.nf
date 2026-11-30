@@ -713,11 +713,13 @@ process BoltzFromSequenceTask {
     set -o pipefail  # Propagate exit codes through pipes
     
     # Setup temp directories for containerized execution
-    mkdir -p tmp yamls predictions msa
-    export NUMBA_CACHE_DIR=tmp
-    export XDG_CONFIG_HOME=tmp
-    export TRITON_CACHE_DIR=tmp
-    export HOME=tmp
+    mkdir -p tmp/cache tmp/config tmp/triton tmp/cueq_triton tmp/numba yamls predictions msa
+    export NUMBA_CACHE_DIR="\$PWD/tmp/numba"
+    export XDG_CONFIG_HOME="\$PWD/tmp/config"
+    export XDG_CACHE_HOME="\$PWD/tmp/cache"
+    export TRITON_CACHE_DIR="\$PWD/tmp/triton"
+    export CUEQ_TRITON_CACHE_DIR="\$PWD/tmp/cueq_triton"
+    export HOME="\$PWD/tmp"
     
     # Write sequence to FASTA for MSA generation
     echo ">${sequence_name}" > msa/${sequence_name}.fasta
@@ -943,11 +945,13 @@ process BoltzFromSequenceWithMSATask {
     set -o pipefail  # Propagate exit codes through pipes
     
     # Setup temp directories for containerized execution
-    mkdir -p tmp yamls predictions msa
-    export NUMBA_CACHE_DIR=tmp
-    export XDG_CONFIG_HOME=tmp
-    export TRITON_CACHE_DIR=tmp
-    export HOME=tmp
+    mkdir -p tmp/cache tmp/config tmp/triton tmp/cueq_triton tmp/numba yamls predictions msa
+    export NUMBA_CACHE_DIR="\$PWD/tmp/numba"
+    export XDG_CONFIG_HOME="\$PWD/tmp/config"
+    export XDG_CACHE_HOME="\$PWD/tmp/cache"
+    export TRITON_CACHE_DIR="\$PWD/tmp/triton"
+    export CUEQ_TRITON_CACHE_DIR="\$PWD/tmp/cueq_triton"
+    export HOME="\$PWD/tmp"
     
     # CRITICAL: Copy MSA file to local directory to resolve symlinks
     # Inside containers, symlinks pointing to host paths don't work
@@ -1635,11 +1639,13 @@ process BoltzFromComplex {
     printf '%s' '${boltzTaskBindingBase64(complex_name, "BoltzFromComplex")}' | base64 --decode > boltz_task_binding.json
     set -o pipefail
 
-    mkdir -p tmp yamls predictions msa
-    export NUMBA_CACHE_DIR=tmp
-    export XDG_CONFIG_HOME=tmp
-    export TRITON_CACHE_DIR=tmp
-    export HOME=tmp
+    mkdir -p tmp/cache tmp/config tmp/triton tmp/cueq_triton tmp/numba yamls predictions msa
+    export NUMBA_CACHE_DIR="\$PWD/tmp/numba"
+    export XDG_CONFIG_HOME="\$PWD/tmp/config"
+    export XDG_CACHE_HOME="\$PWD/tmp/cache"
+    export TRITON_CACHE_DIR="\$PWD/tmp/triton"
+    export CUEQ_TRITON_CACHE_DIR="\$PWD/tmp/cueq_triton"
+    export HOME="\$PWD/tmp"
 
     cp -L "${complex_yaml}" "yamls/${complex_name}.yaml"
     if [ -d "${msa_dir}" ]; then

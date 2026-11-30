@@ -1,0 +1,57 @@
+from __future__ import annotations
+
+import importlib.util
+import os
+from pathlib import Path
+import sys
+import types
+
+REPO_ROOT = Path(__file__).resolve().parents[3]
+
+
+def _load_wrapper_module(monkeypatch):
+    scripts_dir = str(REPO_ROOT / 'scripts')
+    if scripts_dir not in sys.path:
+        monkeypatch.syspath_prepend(scripts_dir)
+    fake_lib = types.ModuleType('lib')
+    fake_bf = types.ModuleType('lib.boltz_fidelity')
+    called = []
+    fake_bf.install_native_chemistry_fix = lambda: called.append(True)
+    fake_lib.boltz_fidelity = fake_bf
+    monkeypatch.setitem(sys.modules, 'lib', fake_lib)
+    monkeypatch.setitem(sys.modules, 'lib.boltz_fidelity', fake_bf)
+    spec = importlib.util.spec_from_file_location(
+        'bms_run_boltz_wrapper_test',
+        REPO_ROOT / 'scripts' / 'run_boltz_wrapper.py',
+    )
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    assert called == [True]
+    return mod
+
+
+def test_ensure_writable_cache_env_overrides_unset_relative_and_unwritable(tmp_path, monkeypatch):
+    work = tmp_path / 'task_work'
+    work.mkdir()
+    monkeypatch.chdir(work)
+    unwritable_home = tmp_path / 'unwritable_home_file'
+    unwritable_home.write_text('not-a-dir', encoding='utf-8')
+    writable_triton = tmp_path / 'explicit_triton'
+    writable_triton.mkdir()
+
+    monkeypatch.setenv('HOME', str(unwritable_home))
+    monkeypatch.delenv('XDG_CACHE_HOME', raising=False)
+    monkeypatch.delenv('CUEQ_TRITON_CACHE_DIR', raising=False)
+    monkeypatch.setenv('XDG_CONFIG_HOME', 'tmp')
+    monkeypatch.setenv('NUMBA_CACHE_DIR', 'tmp')
+    monkeypatch.setenv('TRITON_CACHE_DIR', str(writable_triton))
+
+    mod = _load_wrapper_module(monkeypatch)
+    for key in ('HOME', 'XDG_CACHE_HOME', 'XDG_CONFIG_HOME', 'CUEQ_TRITON_CACHE_DIR', 'NUMBA_CACHE_DIR'):
+        val = Path(os.environ[key])
+        assert val.is_absolute()
+        assert val.is_dir()
+        assert val.is_relative_to(work / 'tmp')
+    assert os.environ['TRITON_CACHE_DIR'] == str(writable_triton)
+    assert callable(mod._ensure_writable_cache_env)

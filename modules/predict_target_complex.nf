@@ -60,11 +60,13 @@ process PredictTargetComplex {
     cat complex.yaml | tee -a predict_complex.log
     
     # Set up tmp directories
-    mkdir -p tmp
-    export NUMBA_CACHE_DIR=tmp
-    export XDG_CONFIG_HOME=tmp
-    export TRITON_CACHE_DIR=tmp
-    export HOME=tmp
+    mkdir -p tmp/cache tmp/config tmp/triton tmp/cueq_triton tmp/numba
+    export NUMBA_CACHE_DIR="\$PWD/tmp/numba"
+    export XDG_CONFIG_HOME="\$PWD/tmp/config"
+    export XDG_CACHE_HOME="\$PWD/tmp/cache"
+    export TRITON_CACHE_DIR="\$PWD/tmp/triton"
+    export CUEQ_TRITON_CACHE_DIR="\$PWD/tmp/cueq_triton"
+    export HOME="\$PWD/tmp"
     
     # Run Boltz-2 prediction
     python3 ${params.code_root}/scripts/run_boltz_wrapper.py predict \\
