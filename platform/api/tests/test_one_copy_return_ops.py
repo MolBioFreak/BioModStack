@@ -11,7 +11,7 @@ import pytest
 from database import Job
 from services.remote_execution import executor as ex, result_generation as gen
 from services.remote_execution.contracts import RemoteResultManifest
-from test_remote_lifecycle_gaps import store
+from _remote_fixtures import store
 from test_remote_manual_result_pull import success
 
 

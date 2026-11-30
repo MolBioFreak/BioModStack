@@ -10,7 +10,7 @@ from fastapi import BackgroundTasks
 from database import ExecutionTarget, Job
 from services import job_control
 from services.remote_execution import executor as ex, result_generation as gen
-from test_remote_lifecycle_gaps import receipt, store
+from _remote_fixtures import receipt, store
 from test_remote_manual_result_pull import ready
 
 

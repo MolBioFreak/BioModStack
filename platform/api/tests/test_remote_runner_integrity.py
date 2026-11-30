@@ -11,7 +11,7 @@ from database import ExecutionTarget, Job
 from services.remote_execution import targets, executor as ex
 from services.remote_execution.contracts import ExecutionTargetActivateRequest
 from test_vast_inventory_reconciliation import store as attachment_store, inventory
-from test_remote_lifecycle_gaps import store, preparing, lifecycle_invocation
+from _remote_fixtures import store, preparing, lifecycle_invocation
 from test_managed_runtime_safety import critical_package
 
 
@@ -162,7 +162,7 @@ async def test_launch_mismatch_invalidates_only_observed_ready_generation(store,
             j.nextflow_run_id, j.remote_attempt_id, j.remote_state = 'remote:attempt', 'attempt', 'staging'
         await s.commit()
     if resume:
-        from test_remote_lifecycle_gaps import receipt
+        from _remote_fixtures import receipt
         async def status(*_): return receipt('prepared')
         monkeypatch.setattr(ex, 'remote_status', status)
     calls = []

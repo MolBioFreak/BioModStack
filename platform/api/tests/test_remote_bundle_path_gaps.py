@@ -318,7 +318,7 @@ def test_real_bundle_nested_md_v1_native_copy_and_identity(roots, tmp_path, monk
         entrypoint='main.nf', generated_inputs=(generated,)),
         source_identity=SourceIdentity('a'*40, 'b'*40))
     from test_remote_cache_integration import cache_only_plan_fixture
-    from test_remote_bundle_runtime_gaps import bundle_assignment_fixture
+    from _remote_fixtures import bundle_assignment_fixture
     invocation = cache_only_plan_fixture(invocation)
     invocation.materialize_inputs(output)
     monkeypatch.setattr(bundle, 'get_code_root', lambda: roots['repo'])

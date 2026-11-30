@@ -10,7 +10,7 @@ from fastapi import BackgroundTasks
 from database import Job, ExecutionTarget
 from services.remote_execution import executor as ex
 from services.remote_execution.contracts import RemoteAttemptStatus, RemoteResultManifest, RemoteFileRecord
-from test_remote_lifecycle_gaps import store, preparing, lifecycle_invocation
+from _remote_fixtures import store, preparing, lifecycle_invocation
 
 
 async def terminal(store, tmp_path):

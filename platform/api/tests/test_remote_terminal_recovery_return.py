@@ -13,9 +13,9 @@ from fastapi import BackgroundTasks
 from database import Job, ExecutionTarget
 from services.remote_execution import executor as ex
 from tools import bms_remote_worker as worker
-from test_remote_lifecycle_gaps import store
-from test_remote_rectify_return import mounted
-from test_remote_terminal_recovery import attempt
+from _remote_fixtures import store
+from _remote_fixtures import mounted
+from _remote_fixtures import attempt
 
 
 @pytest.mark.asyncio

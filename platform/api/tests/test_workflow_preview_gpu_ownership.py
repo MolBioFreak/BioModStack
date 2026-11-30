@@ -9,7 +9,7 @@ from component_runtime import NativeInvocation, NativeInvocationPreview, SourceI
 from schemas import JobCreate
 from services import nextflow
 from tests.test_remote_rectify_admission import admission
-from tests.test_remote_lifecycle_gaps import store as lifecycle_store, preparing
+from tests._remote_fixtures import store as lifecycle_store, preparing
 
 
 @pytest.fixture(autouse=True)

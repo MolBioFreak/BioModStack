@@ -13,8 +13,8 @@ from scripts.lib import portable_inputs as portable
 from tools import bms_artifact_cache as worker
 from test_one_copy_remote_runtime_core import pinned
 from test_denovo_remote_retained import _input_inventory, _place_and_hide, protenix_package
-from test_remote_lifecycle_gaps import store
-from test_remote_bundle_runtime_gaps import package
+from _remote_fixtures import store
+from _remote_fixtures import package
 
 
 def test_real_bundle_binds_source_membership_version(protenix_package):

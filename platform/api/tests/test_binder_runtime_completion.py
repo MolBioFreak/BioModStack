@@ -11,7 +11,7 @@ import pytest
 
 from services.remote_execution import executor as ex, result_generation as gen
 from services.remote_execution.contracts import RemoteResultManifest
-from test_remote_result_generation import job_at, package
+from _remote_fixtures import job_at, result_package as package
 from test_remote_manual_result_pull import success
 
 

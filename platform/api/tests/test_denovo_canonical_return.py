@@ -19,7 +19,7 @@ from services.result_ingester import ingest_job_results
 from services.rfd4_proteina_results import read_published_generation_page, read_publication_record
 from services.global_experiments.adapters import NativeBinderJobResultAdapter
 from tools import bms_remote_worker as worker
-from test_remote_lifecycle_gaps import store
+from _remote_fixtures import store
 from md_test_helpers import ensemble
 
 

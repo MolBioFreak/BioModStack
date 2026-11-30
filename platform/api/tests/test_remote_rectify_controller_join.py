@@ -10,9 +10,9 @@ import pytest
 
 from database import ExecutionTarget, Job
 from services.remote_execution import executor as ex, transport
-from test_remote_lifecycle_gaps import store
+from _remote_fixtures import store
 from test_remote_manual_result_pull import success
-from test_remote_rectify_return import mounted
+from _remote_fixtures import mounted
 
 
 @pytest.mark.asyncio

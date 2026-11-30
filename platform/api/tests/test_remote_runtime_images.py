@@ -14,7 +14,7 @@ from services.remote_execution import bundle, cache
 from component_runtime import NativeInvocation, SourceIdentity, canonical_bytes
 from dataclasses import replace
 from tools import bms_artifact_cache as tool, bms_remote_worker as worker
-from test_remote_bundle_runtime_gaps import package
+from _remote_fixtures import package
 from test_remote_cache_integration import local_transport
 
 
@@ -703,7 +703,7 @@ async def test_dorado_typed_selector_passes_actual_strict_sif_gate(package, loca
     command, native = bundle.compile_remote_dependencies('protenix', 'predict', command,
                                                         native_invocation=job.native_invocation)
     from component_runtime import SelectedDependency
-    from test_remote_bundle_runtime_gaps import bundle_metadata_fixture
+    from _remote_fixtures import bundle_metadata_fixture
     cpu_metadata = bundle_metadata_fixture()
     fixture_metadata = replace(cpu_metadata, dependencies=cpu_metadata.dependencies + (
         SelectedDependency('fixture:dorado', 'image', 'dorado.sif',

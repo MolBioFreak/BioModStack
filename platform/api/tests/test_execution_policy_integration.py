@@ -11,9 +11,9 @@ from services import job_submission
 from services.remote_execution import executor as ex
 from services.gpu_orchestrator import GPUOrchestrator
 from test_core_protein_scientific_admission import admission, request
-from test_remote_lifecycle_gaps import store
+from _remote_fixtures import store
 from test_remote_manual_result_pull import ready
-from test_remote_return_policy_recovery import policy
+from _remote_fixtures import policy
 from test_remote_diagnostics_backend import terminal
 
 @pytest.mark.parametrize("bad", ["auto", True, None, 1, {}, "AUTOMATIC"])

@@ -11,7 +11,7 @@ from model_registry import (get_registry, native_checkpoint_dependencies,
 from services.remote_execution import cache, managed_inventory
 from services.remote_execution.contracts import (WorkflowPackSelection, WorkflowPackRequest,
                                                 ProvisionSelection, WorkflowRuntimeSelection)
-from test_remote_independent_provisioning import assets
+from _remote_fixtures import independent_assets as assets
 from test_remote_preloading import store
 
 

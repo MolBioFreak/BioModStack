@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import pytest
 from database import Job, ExecutionTarget
 from services.remote_execution import executor as ex
-from test_remote_lifecycle_gaps import store, preparing, receipt, lifecycle_invocation
+from _remote_fixtures import store, preparing, receipt, lifecycle_invocation
 
 
 @pytest.mark.asyncio

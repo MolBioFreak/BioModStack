@@ -8,7 +8,7 @@ import pytest
 import model_registry
 from services.remote_execution import cache
 from services.remote_execution.contracts import WorkflowPackSelection
-from test_remote_independent_provisioning import assets
+from _remote_fixtures import independent_assets as assets
 from test_remote_preloading import store
 
 

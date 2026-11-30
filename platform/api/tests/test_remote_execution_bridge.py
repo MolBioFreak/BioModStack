@@ -502,7 +502,7 @@ def test_bundle_preserves_committed_source_and_relocates_managed_paths(
     ), source_identity=SourceIdentity(revision, tree))
     from component_runtime import SelectedExecutionPlan
     # Transport-only projection retains the real CPU descriptor closure.
-    from test_remote_bundle_runtime_gaps import bundle_metadata_fixture
+    from _remote_fixtures import bundle_metadata_fixture
     metadata = bundle_metadata_fixture()
     assert invocation.source_identity is not None and invocation.entrypoint is not None
     invocation = replace(invocation, execution_plan=SelectedExecutionPlan(

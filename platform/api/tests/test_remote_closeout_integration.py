@@ -10,9 +10,9 @@ import pytest
 from database import Job
 from services.remote_execution import executor as ex, result_generation as gen
 from services.remote_execution.contracts import RemoteAttemptStatus, RemoteResultManifest
-from test_remote_lifecycle_gaps import store
+from _remote_fixtures import store
 from test_remote_manual_result_pull import success
-from test_remote_result_generation import package
+from _remote_fixtures import result_package as package
 
 
 @pytest.mark.parametrize('generation', [0, 2])
@@ -97,7 +97,7 @@ def test_artifact_paths_do_not_inherit_native_directory_root_exception(tmp_path,
 
 @pytest.mark.parametrize('generation', [0, 2])
 def test_native_result_directory_selects_root_or_contained_generation(tmp_path, generation):
-    from test_remote_result_generation import job_at
+    from _remote_fixtures import job_at
     job = job_at(tmp_path)
     job.provenance = {'remote_execution_receipt': {'remote_attempt_dir': '/fixture/attempt'}}
     manifest, incoming, status = package(job)
@@ -123,7 +123,7 @@ def test_native_result_directory_selects_root_or_contained_generation(tmp_path, 
 
 @pytest.mark.parametrize('remote_output', [None, '/fixture/attempt/results_other', '/fixture/attempt/results/../escape'])
 def test_native_result_directory_cannot_escape_or_guess_continuation_root(tmp_path, remote_output):
-    from test_remote_result_generation import job_at
+    from _remote_fixtures import job_at
     job = job_at(tmp_path)
     job.provenance = {'remote_execution_receipt': {'remote_attempt_dir': '/fixture/attempt'}}
     manifest, incoming, status = package(job)

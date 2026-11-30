@@ -10,7 +10,7 @@ from types import SimpleNamespace
 import pytest
 
 from services.nextflow import needs_component_runtime
-from test_denovo_remote_dependencies import plan  # noqa: F401  (also provides the assets fixture)
+from _remote_fixtures import denovo_plan as plan  # noqa: F401  (also provides the assets fixture)
 
 
 def _gate(selected):

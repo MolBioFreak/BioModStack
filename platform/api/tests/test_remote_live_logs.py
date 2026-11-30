@@ -13,8 +13,8 @@ from services.remote_execution import executor as ex
 from services.remote_execution.contracts import RemoteAttemptStatus
 from services.remote_execution.transport import CommandResult, RemoteTransportError
 from tools import bms_remote_log_reader as reader
-from test_remote_lifecycle_gaps import store
-from test_remote_rectify_return import mounted
+from _remote_fixtures import store
+from _remote_fixtures import mounted
 
 
 @pytest_asyncio.fixture

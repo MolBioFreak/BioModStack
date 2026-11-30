@@ -1,4 +1,4 @@
-from test_remote_lifecycle_gaps import store
+from _remote_fixtures import store
 from database import Job, ExecutionTarget
 from services.remote_execution import executor as ex
 from services import result_ingester, analysis_autorun
@@ -11,7 +11,7 @@ from services import result_state_integrity as integrity
 @pytest.mark.parametrize('successor_lease', [False, True])
 @pytest.mark.parametrize('return_policy', ['manual', 'automatic'])
 async def test_real_completion_schedules_viewer_analysis(store, monkeypatch, tmp_path, successor_lease, return_policy):
-    from test_remote_result_generation import package
+    from _remote_fixtures import result_package as package
     async with store() as s:
         job = await s.get(Job, 'job')
         job.model_id = 'custom_file_workflow'

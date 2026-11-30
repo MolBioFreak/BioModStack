@@ -11,7 +11,7 @@ import pytest
 
 from services.remote_execution import bundle, cache
 from tools import bms_artifact_cache as artifact_cache, bms_remote_worker as worker
-from test_remote_bundle_runtime_gaps import package
+from _remote_fixtures import package
 from test_remote_cache_integration import local_transport
 
 

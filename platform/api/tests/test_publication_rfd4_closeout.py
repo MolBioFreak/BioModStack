@@ -17,7 +17,7 @@ from httpx import ASGITransport, AsyncClient
 from sqlalchemy import select
 
 from database import Job, Design, get_session
-from test_remote_lifecycle_gaps import store  # noqa: F401
+from _remote_fixtures import store  # noqa: F401
 
 ROOT = Path(__file__).resolve().parents[3]
 

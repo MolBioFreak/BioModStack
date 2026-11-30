@@ -21,7 +21,7 @@ from services.remote_execution import executor as ex, result_generation as gen, 
 from services.remote_execution.contracts import RemoteResultManifest, RemoteAttemptStatus
 from services.remote_stage_receipts import write_remote_stage_receipt, validate_remote_stage_receipts
 from tools.bms_remote_worker import build_result_manifest, atomic_json, envelope_path
-from test_remote_lifecycle_gaps import store
+from _remote_fixtures import store
 from test_ont_ngs_capability_lifecycle import _write_terminal_product_tree
 
 

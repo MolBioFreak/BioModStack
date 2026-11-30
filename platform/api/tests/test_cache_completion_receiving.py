@@ -14,7 +14,7 @@ from types import SimpleNamespace
 import pytest
 from component_runtime import SourceIdentity
 from services.remote_execution import bundle, cache
-from test_remote_bundle_runtime_gaps import package
+from _remote_fixtures import package
 from test_remote_cache_integration import local_transport
 from test_remote_preloading import saved_invocation
 REAL_RUN = subprocess.run

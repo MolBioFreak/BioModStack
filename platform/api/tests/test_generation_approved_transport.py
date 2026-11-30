@@ -23,8 +23,8 @@ from schemas import JobCreate
 from services.nextflow import compile_job_nextflow_invocation
 from services.remote_execution import bundle
 from test_boltzgen_generation_launch import admission, target  # noqa: F401
-from test_remote_bundle_runtime_gaps import bundle_assignment_fixture
-from test_remote_support_packaging import receipt_payload
+from _remote_fixtures import bundle_assignment_fixture
+from _remote_fixtures import receipt_payload
 
 
 @pytest.mark.asyncio

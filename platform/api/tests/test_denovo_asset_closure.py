@@ -12,7 +12,7 @@ from services import nextflow
 from services.remote_execution import bundle, cache, preloading
 from services.remote_execution.bundle import resolve_job_result_contract as native_result_contract
 from test_denovo_native_core import rfd4
-from test_remote_bundle_runtime_gaps import package
+from _remote_fixtures import package
 
 
 def test_pack_runtime_data_uses_data_root_not_weights(tmp_path, monkeypatch):

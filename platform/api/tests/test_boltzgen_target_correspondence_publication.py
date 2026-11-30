@@ -114,7 +114,7 @@ async def test_compiled_wrapper_dependencies_survive_remote_source_archive(tmp_p
     from schemas import JobCreate
     from services.nextflow import compile_nextflow_invocation
     from services.remote_execution import bundle
-    from test_antibody_remote_closeout import CASES
+    from _remote_fixtures import ANTIBODY_CASES as CASES
     import subprocess
     root = SCRIPTS.parent
     if parent == 'native':

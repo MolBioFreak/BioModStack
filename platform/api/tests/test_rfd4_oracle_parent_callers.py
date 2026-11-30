@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 from test_rfd4_oracle_closure import params, assets_on_disk, service
-from test_remote_bundle_runtime_gaps import package, compile_native
+from _remote_fixtures import package, compile_native
 
 
 @pytest.mark.asyncio

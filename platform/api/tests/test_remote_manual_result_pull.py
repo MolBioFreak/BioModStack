@@ -7,7 +7,7 @@ from fastapi import BackgroundTasks, HTTPException
 from database import Job, ExecutionTarget
 from services.remote_execution import executor as ex
 from services.remote_execution.contracts import RemoteAttemptStatus
-from test_remote_lifecycle_gaps import store
+from _remote_fixtures import store
 
 
 async def ready(store):

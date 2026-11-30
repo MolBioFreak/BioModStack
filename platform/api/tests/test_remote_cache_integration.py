@@ -21,7 +21,7 @@ from dataclasses import replace
 def cache_only_plan_fixture(invocation):
     """Source/support-only CPU projection for transport tests, not science."""
     from component_runtime import SelectedExecutionPlan, canonical_bytes
-    from test_remote_bundle_runtime_gaps import bundle_metadata_fixture
+    from _remote_fixtures import bundle_metadata_fixture
     metadata = bundle_metadata_fixture()
     plan = SelectedExecutionPlan(invocation.source_identity, Path(invocation.entrypoint).stem,
         invocation.model_id, invocation.mode, invocation.entrypoint, invocation.requested_json,
@@ -51,7 +51,7 @@ def test_transport_projection_does_not_bypass_missing_authority(missing):
             list(invocation.command), native_invocation=invocation)
 
 
-from test_remote_bundle_runtime_gaps import package
+from _remote_fixtures import package
 from services.remote_execution.bundle import CacheTransferArtifact, TransferPlan, cache_transfer_artifacts, uncached_runtime_transfers
 
 

@@ -12,7 +12,7 @@ import pytest
 from services.remote_execution import bundle, hf_assets
 from scripts.lib import portable_inputs as portable
 from scripts.lib import runtime_image_views as views
-from test_remote_bundle_runtime_gaps import package
+from _remote_fixtures import package
 
 
 @pytest.fixture

@@ -13,7 +13,7 @@ from database import Job, ExecutionTarget, get_session
 from routers.execution_targets import router
 from services.remote_execution import cache, preloading
 from services.remote_execution.contracts import WorkflowPackSelection
-from test_remote_independent_provisioning import assets
+from _remote_fixtures import independent_assets as assets
 from test_remote_preloading import store, settle
 from test_remote_cache_integration import local_transport
 

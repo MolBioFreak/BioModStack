@@ -7,7 +7,7 @@ import json
 
 import pytest
 
-from test_denovo_remote_dependencies import plan  # noqa: F401  (also provides the assets fixture)
+from _remote_fixtures import denovo_plan as plan  # noqa: F401  (also provides the assets fixture)
 
 
 def _declared(selected):

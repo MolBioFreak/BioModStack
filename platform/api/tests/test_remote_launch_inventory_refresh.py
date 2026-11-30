@@ -17,7 +17,7 @@ from services.remote_execution import executor as ex, targets, telemetry
 from services.remote_execution.contracts import (
     DiscoveredExecutionTarget, ExecutionTargetInventoryResponse, RemoteAttemptStatus,
 )
-from test_remote_lifecycle_gaps import lifecycle_invocation
+from _remote_fixtures import lifecycle_invocation
 
 
 @pytest.mark.asyncio

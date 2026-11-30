@@ -7,7 +7,7 @@ import pytest
 
 from tools import bms_remote_log_reader as reader
 from test_remote_live_logs import active, store
-from test_remote_rectify_return import mounted
+from _remote_fixtures import mounted
 
 
 def native_files(attempt, status):

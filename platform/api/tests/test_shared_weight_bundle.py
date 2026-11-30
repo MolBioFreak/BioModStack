@@ -1,6 +1,6 @@
 """Shared weight relocation through the real native command/bundle producer."""
 from services.remote_execution.bundle import prepare_remote_bundle
-from test_remote_bundle_runtime_gaps import package, compile_native
+from _remote_fixtures import package, compile_native
 
 
 def test_selected_custom_weight_root_is_relocated_not_copied_as_input(package):

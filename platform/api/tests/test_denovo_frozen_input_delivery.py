@@ -12,7 +12,7 @@ from scripts.lib import portable_inputs as portable
 from test_binder_source_materialization import cif
 from test_project_generation_bound_jobs import isolated_core
 from test_denovo_remote_retained import _input_inventory, _place_and_hide
-from test_denovo_remote_inputs import roots, compile_cad, place
+from _remote_fixtures import cad_roots as roots, compile_cad, place_cad as place
 from test_remote_cache_integration import local_transport
 
 

@@ -6,7 +6,7 @@ from sqlalchemy import select
 
 from database import Design, Job
 from services.result_state_integrity import finalize_successful_job
-from test_remote_lifecycle_gaps import store  # noqa: F401  (fixture)
+from _remote_fixtures import store  # noqa: F401  (fixture)
 
 PDB = "ATOM      1  CA  GLY A   1       0.000   0.000   0.000  1.00 10.00           C\nEND\n"
 

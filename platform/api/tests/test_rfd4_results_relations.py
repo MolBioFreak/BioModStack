@@ -10,7 +10,7 @@ from pathlib import Path
 from types import SimpleNamespace
 import pytest
 from database import Job
-from test_remote_lifecycle_gaps import store
+from _remote_fixtures import store
 from scripts.bms_rfd4.publication import NativeObserver, publish
 from services.rfd4_proteina_results import publish_native_generation, read_published_generation_page
 

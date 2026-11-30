@@ -8,7 +8,7 @@ from model_registry import (model_runtime_dependencies, native_checkpoint_depend
                             workflow_pack_dependencies, workflow_pack_weight_groups)
 from services.remote_execution import cache
 from services.remote_execution.contracts import WorkflowPackSelection
-from test_remote_independent_provisioning import assets
+from _remote_fixtures import independent_assets as assets
 from test_remote_preloading import store, settle
 from test_remote_cache_integration import local_transport
 

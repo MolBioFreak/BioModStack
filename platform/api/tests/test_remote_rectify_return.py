@@ -18,7 +18,7 @@ from database import Job, get_session
 from routers import jobs
 from services.remote_execution import executor as ex, result_generation as gen, transport
 from services.remote_execution.contracts import RemoteResultManifest
-from test_remote_lifecycle_gaps import store
+from _remote_fixtures import store
 from test_remote_manual_result_pull import ready, success
 from test_remote_transport_recovery import WRITER, wait_for, record
 
@@ -307,7 +307,7 @@ async def test_recovery_actuator_with_existing_controller_guard_is_idempotent(st
 
 
 def test_cross_process_control_long_path_and_foreign_destination(tmp_path, monkeypatch):
-    from test_remote_result_generation import job_at
+    from _remote_fixtures import job_at
     monkeypatch.setattr(ex, 'get_data_root', lambda: tmp_path)
     job = job_at(tmp_path / ('long' * 45))
     job.provenance = {'remote_execution_receipt': {'result_manifest_sha256': 'a' * 64}}

@@ -11,7 +11,7 @@ import pytest
 
 from database import Job
 from services.remote_execution import executor as ex
-from test_remote_lifecycle_gaps import store  # noqa: F401  (fixture)
+from _remote_fixtures import store  # noqa: F401  (fixture)
 
 
 @pytest.mark.asyncio

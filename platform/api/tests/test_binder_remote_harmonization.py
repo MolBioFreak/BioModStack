@@ -13,7 +13,7 @@ from component_runtime import NativeInvocation, SourceIdentity
 from services.remote_execution import bundle, cache, executor
 from scripts.lib.portable_inputs import discover_native_input_references
 from test_remote_bundle_path_gaps import roots
-from test_remote_bundle_runtime_gaps import package
+from _remote_fixtures import package
 from test_remote_cache_integration import cache_only_plan_fixture
 from tools import bms_remote_worker as worker
 
