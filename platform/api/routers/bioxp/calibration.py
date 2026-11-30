@@ -172,6 +172,37 @@ async def confirm_tip_removal(
         raise _translate_robot_error(exc) from exc
 
 
+class PipetteReinitializeRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    expected_connection_generation: Annotated[int, Field(strict=True, ge=0)]
+
+
+@router.post("/pipette/reinitialize")
+async def reinitialize_pipettes(
+    request: PipetteReinitializeRequest,
+    http_request: Request,
+    idempotency_key: str | None = Header(
+        default=None,
+        alias="Idempotency-Key",
+        pattern=r"^[A-Za-z0-9][A-Za-z0-9._:/-]{7,199}$",
+    ),
+    runtime: BioXpRuntime = Depends(get_bioxp_runtime),
+):
+    """Reinitialize all Cavro ADP pipette channels (WR + status check). No gantry motion."""
+    if len(http_request.headers.getlist("idempotency-key")) > 1:
+        raise HTTPException(status_code=422, detail="Duplicate Idempotency-Key headers are not allowed")
+    resolved_key = idempotency_key or f"pipette-reinitialize:{uuid4().hex}"
+    try:
+        return await runtime.connection.request_active(
+            "pipette_reinitialize",
+            expected_generation=request.expected_connection_generation,
+            require_fresh=False,
+            json_data={"idempotency_key": resolved_key},
+        )
+    except (ConnectionStateError, RobotResponseError, RobotTransportError) as exc:
+        raise _translate_robot_error(exc) from exc
+
+
 @router.put("/tip-offsets")
 async def save_tip_offset(request: TipOffsetRequest, runtime: BioXpRuntime = Depends(get_bioxp_runtime)):
     """Record-only: the robot stores the confirmed value; nothing moves."""

@@ -32,7 +32,7 @@ vi.mock('../../src/lib/bioxpClient', async (importOriginal) => ({
     ...(await importOriginal<typeof import('../../src/lib/bioxpClient')>()),
     bioXpErrorText: (e: unknown) => (e instanceof Error ? e.message : String(e)),
 }));
-import { confirmBioXpTipRemoval } from '../../src/lib/bioxpClient';
+import { confirmBioXpTipRemoval, reinitializeBioXpPipettes } from '../../src/lib/bioxpClient';
 import { BioXpUnknownTipGuard, loadedTipChannels, unknownTipsLoaded } from '../../src/components/BioXpUnknownTipGuard';
 
 const pipettes = (tip_type: number, loaded: boolean | number[]) => ({
@@ -148,5 +148,10 @@ describe('unknown tip guard', () => {
     it('confirmBioXpTipRemoval falls back to [0, 1, 2, 3] when no valid channels are supplied', async () => {
         await confirmBioXpTipRemoval({ expected_connection_generation: 9, channels: [] });
         expect(posts.at(-1)).toEqual(['/api/bioxp/confirm-tip-removal', { expected_connection_generation: 9, channels: [0, 1, 2, 3] }]);
+    });
+    it('reinitializeBioXpPipettes posts expected_connection_generation to /api/bioxp/pipette/reinitialize', async () => {
+        const result = await reinitializeBioXpPipettes({ expected_connection_generation: 12 });
+        expect(result).toEqual({ ok: true });
+        expect(posts.at(-1)).toEqual(['/api/bioxp/pipette/reinitialize', { expected_connection_generation: 12 }]);
     });
 });

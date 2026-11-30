@@ -11,10 +11,14 @@ EXPRESSION_OPS = ('literal', 'param', 'arg', 'loop_index', 'loop_item', 'add', '
 def liquid_detection_schema():
     mm = lambda title: {'type': ['number', 'string'], 'title': title, 'minimum': 0, 'maximum': 20}
     return {'type': 'object', 'additionalProperties': False, 'title': 'Liquid detection',
-        'description': ('Find each channel\'s liquid surface before aspirating. Defaults: first draw from each source well, '
-                        'by level, 1 mm below the surface, stop 1 mm above calibrated low. A listed well with no liquid pauses the run.'),
+        'description': ('Find each channel\'s liquid surface before aspirating. When this object is present '
+                        '(including `{}`), defaults apply: first draw from each source well, pressure sensing (pLLD), '
+                        'by level, 1 mm below the surface, stop 1 mm above calibrated low, and missing liquid pauses the run. '
+                        'When omitted entirely (legacy saved transfers), liquid detection is off and calibrated lowering is used; '
+                        'pass `{}` to enable default pLLD.'),
         'properties': {
-            'when': {'enum': ['first_draw', 'every_draw', 'off'], 'default': 'first_draw'},
+            'when': {'enum': ['first_draw', 'every_draw', 'off'], 'default': 'first_draw',
+                     'description': 'Applies when liquid_detection is present (including `{}`); omitting liquid_detection disables LLD for legacy transfers.'},
             'mode': {'enum': ['by_level', 'together', 'one_at_a_time', 'on_contact'], 'default': 'by_level'},
             'on_contact_delay_ms': {'type': 'integer', 'minimum': 0, 'maximum': 5000, 'default': 0},
             'mismatch_response': {'enum': ['pause', 'proceed', 'fail'], 'default': 'pause'},
@@ -25,7 +29,7 @@ def liquid_detection_schema():
             'floor_clearance_mm': mm('Stop above calibrated low (mm)'), 'level_tolerance_mm': mm('Same level within (mm)'),
             'search_speed_native': {'type': 'integer', 'minimum': 1, 'default': 300},
             'start_mode': {'enum': [0, 1], 'default': 0},
-            'sensing': {'enum': ['hybrid', 'pressure', 'capacitive'], 'default': 'hybrid'}}}
+            'sensing': {'enum': ['pressure', 'capacitive', 'hybrid'], 'default': 'pressure'}}}
 
 
 def workflow_pressure_streaming(method):

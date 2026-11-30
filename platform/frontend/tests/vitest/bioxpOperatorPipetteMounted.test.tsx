@@ -6,6 +6,9 @@ const state = vi.hoisted(() => ({
     data: undefined as any, submission: undefined as any,
     planCalls: [] as Array<Record<string, unknown>>,
     readbackCalls: [] as Array<Record<string, unknown>>,
+    reinitCalls: [] as Array<Record<string, unknown>>,
+    reinitResult: { ok: true, outcome: 'reinitialized' } as any,
+    reinitError: null as unknown,
 }));
 
 vi.mock('../../src/components/BioXpUnknownTipGuard', () => ({ BioXpUnknownTipGuard: () => null }));
@@ -41,6 +44,11 @@ vi.mock('../../src/lib/bioxpClient', () => ({
         isPending: false,
         mutate: (payload: Record<string, unknown>) => state.readbackCalls.push(payload),
     }),
+    reinitializeBioXpPipettes: async (payload: Record<string, unknown>) => {
+        state.reinitCalls.push(payload);
+        if (state.reinitError) throw state.reinitError;
+        return state.reinitResult;
+    },
     bioXpErrorText: (error: unknown) => String(error),
 }));
 
@@ -73,6 +81,9 @@ beforeEach(() => {
     state.data = undefined; state.submission = undefined;
     state.planCalls = [];
     state.readbackCalls = [];
+    state.reinitCalls = [];
+    state.reinitResult = { ok: true, outcome: 'reinitialized' };
+    state.reinitError = null;
     container = document.createElement('div');
     document.body.appendChild(container);
     root = createRoot(container);
@@ -146,5 +157,32 @@ describe('mounted BioXP pipette status and tools', () => {
         expect(invokeCalls).toEqual([{ actionId: 'oem.z.lift_pipette', inputs: { location_id: 'LOC_TC' } }]);
         expect(container.textContent).toContain('Planner dependencies: gantry:unbound');
         expect(state.planCalls).toEqual([]);
+    });
+    it('shows prominent Pipettes not initialized warning and Reinitialize Pipettes button when any channel is uninitialized', async () => {
+        const ready = { channels: [channel(0), channel(1), channel(2), channel(3)] } as never;
+        await act(async () => root.render(<BioXpPipetteControlPanel generation={77} connected pipettes={ready} />));
+        expect(container.querySelector('[data-pipette-uninitialized-warning]')).toBeNull();
+
+        const uninit = { channels: [
+            channel(0, { software_initialized: false }),
+            channel(1, { software_initialized: true }),
+            channel(2, { software_initialized: false }),
+            channel(3, { software_initialized: true }),
+        ] } as never;
+        await act(async () => root.render(<BioXpPipetteControlPanel generation={77} connected pipettes={uninit} />));
+        const banner = container.querySelector('[data-pipette-uninitialized-warning]')!;
+        expect(banner).not.toBeNull();
+        expect(banner.textContent).toContain('Pipettes not initialized');
+        expect(banner.textContent).toContain('P1, P3');
+        const button = banner.querySelector<HTMLButtonElement>('button')!;
+        expect(button.textContent).toBe('Reinitialize Pipettes');
+        await act(async () => button.click());
+        expect(state.reinitCalls).toEqual([{ expected_connection_generation: 77 }]);
+        expect(container.querySelector('[role="status"]')?.textContent).toContain('Pipettes reinitialized');
+
+        // Surfaces failure when ok !== true.
+        state.reinitResult = { ok: false, outcome: 'reinitialize_status_not_all_0' };
+        await act(async () => button.click());
+        expect(container.textContent).toContain('Reinitialize failed: reinitialize_status_not_all_0');
     });
 });

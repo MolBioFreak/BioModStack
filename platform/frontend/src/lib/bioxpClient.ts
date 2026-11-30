@@ -3116,3 +3116,25 @@ export async function confirmBioXpTipRemoval(
         channels: uniqueChannels.length > 0 ? uniqueChannels : [0, 1, 2, 3],
     })).data;
 }
+
+export interface BioXpPipetteReinitializeRequest {
+    expected_connection_generation: number;
+}
+
+export interface BioXpPipetteReinitializeResult {
+    ok?: boolean;
+    outcome?: string;
+    process_status_codes?: number[];
+    channels?: unknown[];
+    error?: unknown;
+    detail?: unknown;
+    [key: string]: unknown;
+}
+
+export async function reinitializeBioXpPipettes(
+    request: BioXpPipetteReinitializeRequest,
+): Promise<BioXpPipetteReinitializeResult> {
+    return (await api.post<BioXpPipetteReinitializeResult>('/api/bioxp/pipette/reinitialize', {
+        expected_connection_generation: request.expected_connection_generation,
+    })).data;
+}

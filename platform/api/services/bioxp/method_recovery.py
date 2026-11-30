@@ -125,6 +125,13 @@ def preview_recovery(job, snapshot, data):
         raise ValueError("Selected action is not a supported pipetting scope")
     state = job.execution.runtime_state
     workflow = state.workflow
+    if job.command is not None and not job.command.terminal and workflow and workflow.phase == "reconciling":
+        reason = getattr(workflow, "held_reason", None)
+        suffix = f" ({reason})" if isinstance(reason, str) and reason.strip() else ""
+        raise ValueError(
+            f"Run is currently reconciling{suffix}; wait for reconciliation to settle "
+            "and refresh the run before previewing or submitting a recovery decision"
+        )
     if (job.command is None or job.command.terminal or not workflow or workflow.phase != "waiting"
             or workflow.gate_id != data.gate_id or workflow.gate not in ("ordinary_pause", "error_hold")):
         raise ValueError("Selected hold is not current")

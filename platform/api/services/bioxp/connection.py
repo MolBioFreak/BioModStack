@@ -141,6 +141,7 @@ class BioXpConnectionService:
         self._v2_query_locks: dict[str, asyncio.Lock] = {}
         self._v2_query_revision = 0
         self._v2_query_cache: dict[str, tuple[int, float, dict[str, Any]]] = {}
+        self._last_v2_pipettes: tuple[int, float, list[int]] | None = None
         self._terminal_observations: dict[tuple[int, str], None] = {}
         self._interrupt_lock = asyncio.Lock()
         self._client: RobotClientProtocol | None = None
@@ -648,6 +649,19 @@ class BioXpConnectionService:
                                     del self._terminal_observations[next(iter(self._terminal_observations))]
                                 self._invalidate_v2_query_cache()
                         if (
+                            route_name in {"operator_control_catalog_v2", "operator_dashboard_v2"}
+                            and revision == self._v2_query_revision
+                            and expected_generation == self._generation
+                            and client is self._client
+                        ):
+                            uninit = _uninitialized_pipette_channels(payload)
+                            if uninit is not None:
+                                self._last_v2_pipettes = (
+                                    expected_generation,
+                                    asyncio.get_running_loop().time(),
+                                    uninit,
+                                )
+                        if (
                             cacheable
                             and revision == self._v2_query_revision
                             and expected_generation == self._generation
@@ -813,12 +827,42 @@ class BioXpConnectionService:
             self._invalidate_v2_query_cache()
             await self._release_lease(lease)
 
+    async def check_pipettes_initialized(self, *, expected_generation: int) -> list[int] | None:
+        """Return uninitialized pipette channel IDs if observed, or None if unavailable.
+
+        Uses a fresh (<= 5 s) v2 dashboard/catalog observation when present; otherwise
+        performs a passive read of ``operator_dashboard_v2`` for the expected generation.
+        """
+        now = asyncio.get_running_loop().time()
+        if self._last_v2_pipettes is not None:
+            cached_gen, cached_at, cached_uninit = self._last_v2_pipettes
+            if cached_gen == expected_generation and now - cached_at <= 5.0:
+                return list(cached_uninit)
+        for key in ("operator_dashboard_v2", "operator_control_catalog_v2"):
+            cached = self._v2_query_cache.get(key)
+            if cached is not None:
+                cached_gen, cached_at, cached_payload = cached
+                if cached_gen == expected_generation and now - cached_at <= 5.0:
+                    uninit = _uninitialized_pipette_channels(cached_payload)
+                    if uninit is not None:
+                        return uninit
+        try:
+            payload = await self.request_active_v2_query(
+                "operator_dashboard_v2",
+                expected_generation=expected_generation,
+                params={"schema_version": "bioxp.operator_dashboard.v2"},
+            )
+        except Exception:
+            return None
+        return _uninitialized_pipette_channels(payload)
+
     def _invalidate_v2_query_cache(self) -> None:
         # Invalidate at mutation entry and remote exit (including late failures),
         # so reads spanning either boundary cannot publish stale observations.
         self._v2_query_revision += 1
         self._v2_query_cache.clear()
         self._v2_query_locks.clear()
+        self._last_v2_pipettes = None
 
     def _acquire_lease_locked(self, expected_generation: int, *, require_fresh: bool) -> _GenerationLease:
         if self._client is None or self._active_target is None:
@@ -1104,6 +1148,37 @@ class BioXpConnectionService:
 
     def load_profile(self) -> BioXpProfile | None:
         return self.profile_store.load()
+
+def _uninitialized_pipette_channels(payload: Any) -> list[int] | None:
+    """Extract channel IDs with software_initialized == False from v1/v2 dashboard payloads."""
+    if not isinstance(payload, Mapping):
+        return None
+    pipettes = payload.get("pipettes")
+    if not isinstance(pipettes, Mapping):
+        telemetry = payload.get("telemetry")
+        if isinstance(telemetry, Mapping):
+            pipettes = telemetry.get("pipettes")
+    if not isinstance(pipettes, Mapping):
+        dashboard = payload.get("dashboard")
+        if isinstance(dashboard, Mapping):
+            pipettes = dashboard.get("pipettes")
+            if not isinstance(pipettes, Mapping):
+                telemetry = dashboard.get("telemetry")
+                if isinstance(telemetry, Mapping):
+                    pipettes = telemetry.get("pipettes")
+    if not isinstance(pipettes, Mapping):
+        return None
+    channels = pipettes.get("channels")
+    if not isinstance(channels, list):
+        return None
+    return sorted({
+        int(ch["channel"])
+        for ch in channels
+        if isinstance(ch, Mapping)
+        and type(ch.get("channel")) is int
+        and ch.get("software_initialized") is False
+    })
+
 
 def _find_maintenance_state(payload: Mapping[str, Any]) -> tuple[bool, dict[str, Any] | None]:
     """Find the first maintenance_state in bounded robot response envelopes."""

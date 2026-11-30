@@ -225,6 +225,29 @@ async def _create(collection, data, session):
     return await exact_revision(session, template, 1)
 
 
+_PIPETTING_REQUIRING_INIT_KINDS = frozenset({
+    "pipette_aspirate",
+    "pipette_dispense",
+    "pipette_mix",
+    "pipette_manual_physical",
+})
+
+
+def _document_requires_initialized_pipettes(document: dict[str, Any]) -> bool:
+    """Return True when the compiled document contains pipetting/tip-pickup actions.
+
+    Tip ejection (tip_eject) and pure gantry/thermal/review steps are deliberately
+    excluded so mounted tips can still be ejected before reinitializing pumps.
+    """
+    for stage in document.get("stages", []):
+        if not isinstance(stage, dict):
+            continue
+        for action in stage.get("actions", []):
+            if isinstance(action, dict) and action.get("kind") in _PIPETTING_REQUIRING_INIT_KINDS:
+                return True
+    return False
+
+
 async def _submit(method, data, response, runtime, *, saved=None, based_on=None):
     # Freeze before any network await. Compiler failures never emit a prefix.
     request = deepcopy({"method": method, "bindings": data.bindings, "dependencies": data.dependencies})
@@ -243,6 +266,27 @@ async def _submit(method, data, response, runtime, *, saved=None, based_on=None)
         snapshot["based_on"] = deepcopy(based_on)
     document = deepcopy(compiled["document"])
     document.setdefault("metadata", {})["bms_method_run"] = snapshot
+    if _document_requires_initialized_pipettes(document):
+        checker = getattr(getattr(runtime, "connection", None), "check_pipettes_initialized", None)
+        if callable(checker):
+            uninitialized = await checker(expected_generation=data.expected_generation)
+            if uninitialized:
+                channels_label = ", ".join(f"P{ch + 1}" for ch in uninitialized)
+                raise HTTPException(409, {
+                    "code": "pipettes_not_initialized",
+                    "category": "precondition",
+                    "path": "/runs",
+                    "message": (
+                        f"Pipettes are not software-initialized ({channels_label}). "
+                        "Reinitialize pipettes via POST /api/bioxp/pipette/reinitialize "
+                        "before running a pipetting method."
+                    ),
+                    "uninitialized_channels": uninitialized,
+                    "remediation": "POST /api/bioxp/pipette/reinitialize",
+                    "delivery": "not_submitted",
+                    "dispatch_state": "not_dispatched",
+                    "method_snapshot": snapshot,
+                })
     submission = ProtocolSubmission(
         expected_connection_generation=data.expected_generation, source_type="native",
         document=document, dry_run=False, idempotency_key=data.idempotency_key,

@@ -175,3 +175,15 @@ it('Generic object union preserves shared/unknown fields and restores branch val
     let current: unknown; function Union() { const [v, set] = useState({ shared: '003.7500', a: null, future: false }); current = v; return <BioXpSchemaInput label="Union" rawDraft schema={{ oneOf: [{ type: 'object', properties: { shared: { type: 'string' }, a: {} } }, { type: 'object', properties: { shared: { type: 'string' }, b: {} } }] }} value={v} onChange={x => set(x as any)} fallback={() => null} />; }
     await render(<Union />); await change('Union variant', '1'); expect(current).toEqual({ shared: '003.7500', future: false }); await change('Union variant', '0'); expect(current).toEqual({ shared: '003.7500', future: false, a: null });
 });
+it('switchTransferMode injects default liquid_detection on first manual-to-class switch and preserves custom liquid_detection', () => {
+    const firstClass = switchTransferMode(manual, 'class');
+    expect((firstClass.inputs as MethodValue).liquid_detection).toEqual({});
+    const backManual = switchTransferMode(firstClass, 'manual');
+    expect(backManual.inputs).toEqual(manual.inputs);
+    const reClass = switchTransferMode(backManual, 'class');
+    expect((reClass.inputs as MethodValue).liquid_detection).toEqual({});
+    const customClass = { ...firstClass, inputs: { ...(firstClass.inputs as MethodValue), liquid_detection: { when: 'every_draw', sensing: 'pressure' } } };
+    const stashed = switchTransferMode(customClass, 'manual');
+    expect(stashed.inputs).not.toHaveProperty('liquid_detection');
+    expect((switchTransferMode(stashed, 'class').inputs as MethodValue).liquid_detection).toEqual({ when: 'every_draw', sensing: 'pressure' });
+});

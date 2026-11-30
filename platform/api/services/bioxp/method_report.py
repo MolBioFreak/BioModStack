@@ -11,7 +11,9 @@ def _outcome(evidence, assessment, *, completed=False, stage=None):
     # A returned explicit failure takes precedence over a stale cursor.
     if any(result.get("ok") is False or result.get("status") == "failed" for result in assessment):
         status = "failed"
-    elif any(result.get("uncertain") is True or result.get("status") == "ambiguous" for result in assessment):
+    elif any(result.get("status") == "ambiguous" for result in assessment):
+        status = "ambiguous"
+    elif any(result.get("uncertain") is True for result in assessment):
         status = "unknown"
     elif any(result.get("pending") is True or result.get("status") == "running" for result in assessment):
         status = "running"
@@ -20,7 +22,7 @@ def _outcome(evidence, assessment, *, completed=False, stage=None):
     elif completed:
         status = "completed"
     elif stage is not None:
-        status = {"paused": "paused", "running": "running", "failed": "failed"}.get(stage.status, "unknown")
+        status = {"paused": "paused", "running": "running", "failed": "failed", "ambiguous": "ambiguous"}.get(stage.status, "unknown")
     return status
 
 
@@ -84,6 +86,8 @@ def occurrence_outcomes(snapshot, state):
             status = next(iter(statuses))
         elif "failed" in statuses:
             status = "failed"
+        elif "ambiguous" in statuses:
+            status = "ambiguous"
         elif "paused" in statuses:
             status = "paused"
         elif "running" in statuses:

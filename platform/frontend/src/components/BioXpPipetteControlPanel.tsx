@@ -1,9 +1,11 @@
-import { useState } from 'react';
+import { useContext, useEffect, useRef, useState } from 'react';
+import { QueryClientContext } from '@tanstack/react-query';
 import { PipetteValue } from './BioXpPipetteResults';
 import { BioXpUnknownTipGuard } from './BioXpUnknownTipGuard';
 
 import {
     bioXpErrorText,
+    reinitializeBioXpPipettes,
     type BioXpOperatorActionSpec,
     type BioXpOperatorDashboard,
     type BioXpPipetteApplicationOperation,
@@ -79,11 +81,48 @@ export const tipTypeLabel = (value: number | null | undefined) => typeof value =
 
 /** Compact status: one row per channel, one read button, debug fields in a single fold. */
 export function BioXpPipetteControlPanel({ generation = 0, connected = true, pipettes, freshness }: Props) {
+    const queryClient = useContext(QueryClientContext);
     const readback = useReadBioXpPipetteReadback(generation, connected);
     const [includeData, setIncludeData] = useState(false);
+    const [reinitPending, setReinitPending] = useState(false);
+    const [reinitMessage, setReinitMessage] = useState<string | null>(null);
+    const [reinitError, setReinitError] = useState<string | null>(null);
+    const generationRef = useRef(generation);
+    generationRef.current = generation;
+    useEffect(() => {
+        setReinitMessage(null);
+        setReinitError(null);
+    }, [generation]);
     const returned = !readback.detached && !readback.identityConflict ? readback.data : undefined;
     const age = typeof freshness?.age_s === 'number' ? `${freshness.age_s} s ago` : 'not read since connect';
     const transactionOutcome = typeof pipettes?.last_group_transaction?.outcome === 'string' ? pipettes.last_group_transaction.outcome : null;
+    const uninitializedChannels = (pipettes?.channels ?? [])
+        .filter((channel) => channel.software_initialized === false)
+        .map((channel) => `P${channel.channel + 1}`);
+    const handleReinitialize = async () => {
+        if (!connected || reinitPending) return;
+        const submittedGeneration = generation;
+        setReinitPending(true);
+        setReinitMessage(null);
+        setReinitError(null);
+        try {
+            const result = await reinitializeBioXpPipettes({
+                expected_connection_generation: submittedGeneration,
+            });
+            if (generationRef.current !== submittedGeneration) return;
+            if (result?.ok !== true) {
+                setReinitError(bioXpErrorText(result?.error ?? result?.detail ?? result?.outcome ?? 'Pipette reinitialization did not report ok.'));
+                return;
+            }
+            setReinitMessage('Pipettes reinitialized.');
+            void queryClient?.invalidateQueries({ queryKey: ['bioxp'] });
+        } catch (cause) {
+            if (generationRef.current !== submittedGeneration) return;
+            setReinitError(bioXpErrorText(cause));
+        } finally {
+            setReinitPending(false);
+        }
+    };
     return (
         <section aria-label="Pipette status" className="mt-4 rounded border border-slate-700 bg-slate-950/40 p-3 text-sm" data-pipette-application-panel>
             <div className="flex flex-wrap items-center justify-between gap-3">
@@ -99,6 +138,27 @@ export function BioXpPipetteControlPanel({ generation = 0, connected = true, pip
                 </div>
             </div>
             <BioXpUnknownTipGuard generation={generation} connected={connected} pipettes={pipettes} />
+            {uninitializedChannels.length > 0 && (
+                <div
+                    role="alert"
+                    data-pipette-uninitialized-warning
+                    className="mt-2 flex flex-wrap items-center justify-between gap-3 rounded border border-amber-500 bg-amber-950/50 px-3 py-2 text-xs text-amber-100"
+                >
+                    <span>
+                        <strong>Pipettes not initialized</strong> ({uninitializedChannels.join(', ')}) — Reinitialize Pipettes before running a pipetting method.
+                    </span>
+                    <button
+                        type="button"
+                        disabled={!connected || reinitPending}
+                        onClick={() => void handleReinitialize()}
+                        className="rounded bg-amber-600 px-3 py-1 font-medium text-white hover:bg-amber-500 disabled:opacity-50"
+                    >
+                        {reinitPending ? 'Reinitializing…' : 'Reinitialize Pipettes'}
+                    </button>
+                </div>
+            )}
+            {reinitMessage && <p role="status" className="mt-2 text-xs text-emerald-300">{reinitMessage}</p>}
+            {reinitError && <p role="alert" className="mt-2 text-xs text-red-300">Reinitialize failed: {reinitError}</p>}
             <table aria-label="Pipette channels" className="mt-2 w-full text-left text-xs [&_td]:px-2 [&_td]:py-1 [&_th]:px-2 [&_th]:py-1">
                 <thead className="text-slate-400"><tr><th>Channel</th><th>Software</th><th>Tip (record)</th><th>Tip (hardware)</th><th>Pressure (raw)</th><th>Liquid µL</th></tr></thead>
                 <tbody>{([0, 1, 2, 3] as const).map((channelId) => <ChannelRow key={channelId} channelId={channelId}

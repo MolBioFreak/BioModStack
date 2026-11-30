@@ -176,5 +176,8 @@ def native_action(operation, inputs):
                     raise ValueError('Complete multi aliquot list required; no single dispense segments')
                 if multi['reaspiration'] is not None and multi['dispense_to_reaspiration_delay_ms'] is None:
                     raise ValueError('Reaspiration requires explicit delay')
+            else:
+                from bioxp_method_planning import validate_single_recipe_volume_conservation
+                validate_single_recipe_volume_conservation(value)
         return 'pipette_manual_physical', {'operation': 'cavro_application' if field == 'application' else 'cavro_liquid_recipe', field: value}
     return None
