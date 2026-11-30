@@ -266,3 +266,151 @@ async def test_http_summary_full_detail_stages_agree_without_n_plus_one(tmp_path
         stored = await session.get(Job, 'remote')
         assert stored.completed_stages == [] and stored.current_stage == 'Complete'
     await engine.dispose()
+
+
+@pytest.mark.parametrize('state_input,status', [
+    ({'stage_terminal_states': {'frustrampnn': {'status': 'not_requested', 'outputs': []}}}, 'completed'),
+    ({'stage_terminal_states': {'frustrampnn': {'status': 'skipped', 'outputs': []}}}, 'completed'),
+    ({'stage_terminal_states': {'frustrampnn': {'status': 'legacy_unmapped'}}}, 'completed'),
+])
+def test_retired_unexecuted_frustrampnn_terminal_receipts_are_suppressed(state_input, status):
+    # Pre-cutover job with sibling planned stages drops retired unexecuted frustrampnn.
+    job = fixture_job('protenix', 'predict')
+    job.update(status=status, provenance={**plan('PrepProtenixComplex', 'ProtenixFromComplex'), **state_input})
+    assert [row['id'] for row in project_execution_stages(job)] == ['PrepProtenixComplex', 'ProtenixFromComplex']
+
+    # Pre-cutover job whose only stage evidence was retired unexecuted frustrampnn
+    # falls back cleanly to the job's own model identity.
+    bare = fixture_job('protenix', 'predict')
+    bare.update(status=status, provenance=deepcopy(state_input))
+    assert project_execution_stages(bare) == [
+        {'id': 'protenix', 'label': 'protenix', 'state': 'unknown', 'source': 'model'}]
+
+
+@pytest.mark.parametrize('status', ['queued', 'running', 'completed', 'failed', 'cancelled'])
+def test_retired_unexecuted_frustrampnn_plan_components_are_suppressed(status):
+    job = fixture_job('protenix', 'predict')
+    job.update(
+        status=status,
+        provenance=plan('ProtenixPredict', 'SpawnWaitFrustraMPNNParentChildren',
+                        'RunPersistedFrustraMPNNGroupedBatch', 'frustrampnn'),
+    )
+    assert [row['id'] for row in project_execution_stages(job)] == ['ProtenixPredict']
+
+
+def test_genuine_historical_frustrampnn_receipts_and_active_frustratometer_are_preserved():
+    # Completed historical frustrampnn receipt stays visible while unexecuted plan wrapper drops.
+    completed_job = fixture_job('protenix', 'predict')
+    completed_job.update(
+        status='completed', completed_stages=['frustrampnn'],
+        provenance={
+            **plan('ProtenixPredict', 'SpawnWaitFrustraMPNNParentChildren'),
+            'stage_terminal_states': {'frustrampnn': {'status': 'complete', 'outputs': ['a.json']}},
+        },
+    )
+    assert project_execution_stages(completed_job) == [
+        {'id': 'ProtenixPredict', 'label': 'ProtenixPredict', 'state': 'unknown', 'source': 'plan'},
+        {'id': 'frustrampnn', 'label': 'frustrampnn', 'state': 'completed', 'source': 'recorded'},
+    ]
+
+    # Failed and cancelled historical frustrampnn receipts stay visible.
+    failed_terminal = fixture_job('boltz2', 'predict')
+    failed_terminal.update(
+        status='failed',
+        provenance={'stage_terminal_states': {'frustrampnn': {'status': 'failed'}}},
+    )
+    assert project_execution_stages(failed_terminal) == [
+        {'id': 'frustrampnn', 'label': 'frustrampnn', 'state': 'failed', 'source': 'recorded'}]
+
+    failed_current = fixture_job('protenix', 'predict')
+    failed_current.update(status='failed', current_stage='frustrampnn')
+    assert project_execution_stages(failed_current) == [
+        {'id': 'frustrampnn', 'label': 'frustrampnn', 'state': 'failed', 'source': 'recorded'}]
+
+    cancelled_terminal = fixture_job('protenix', 'predict')
+    cancelled_terminal.update(
+        status='cancelled',
+        provenance={'stage_terminal_states': {'frustrampnn': {'status': 'cancelled'}}},
+    )
+    assert project_execution_stages(cancelled_terminal) == [
+        {'id': 'frustrampnn', 'label': 'frustrampnn', 'state': 'cancelled', 'source': 'recorded'}]
+
+    # Standalone historical model_id='frustrampnn' with no recorded execution retains model fallback.
+    standalone = fixture_job('frustrampnn', 'analyze')
+    standalone.update(status='completed', provenance={})
+    assert project_execution_stages(standalone) == [
+        {'id': 'frustrampnn', 'label': 'frustrampnn', 'state': 'unknown', 'source': 'model'}]
+
+    # Replacement pytorch_frustratometer not_requested/skipped stages remain visible.
+    active = fixture_job('protenix', 'predict')
+    active.update(
+        status='completed', completed_stages=['protenix'],
+        provenance={'stage_terminal_states': {
+            'pytorch_frustratometer': {'status': 'not_requested'},
+            'frustrampnn': {'status': 'not_requested'},
+        }},
+    )
+    assert project_execution_stages(active) == [
+        {'id': 'protenix', 'label': 'protenix', 'state': 'completed', 'source': 'recorded'},
+        {'id': 'pytorch_frustratometer', 'label': 'pytorch_frustratometer', 'state': 'not_requested', 'source': 'recorded'},
+    ]
+
+
+@pytest.mark.asyncio
+async def test_http_precutover_frustrampnn_badges_suppressed_across_list_detail_and_stages(tmp_path):
+    db_path = tmp_path / 'legacy_frustrampnn.db'
+    engine = create_async_engine(f'sqlite+aiosqlite:///{db_path}')
+    Session = async_sessionmaker(engine, expire_on_commit=False)
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    async with Session() as session:
+        session.add_all([
+            Job(id='precutover-bare', name='precutover bare', model_id='protenix', mode='predict',
+                status='completed', params={}, current_stage='Complete', completed_stages=[],
+                provenance={'stage_terminal_states': {'frustrampnn': {'status': 'not_requested', 'outputs': []}}}),
+            Job(id='precutover-planned', name='precutover planned', model_id='protenix', mode='predict',
+                status='completed', params={}, current_stage='Complete', completed_stages=[],
+                provenance={**plan('PrepProtenixComplex', 'ProtenixFromComplex'),
+                            'stage_terminal_states': {'frustrampnn': {'status': 'not_requested', 'outputs': []}}}),
+            Job(id='historical-completed', name='historical completed', model_id='boltz2', mode='predict',
+                status='completed', params={}, current_stage='Complete', completed_stages=['frustrampnn'],
+                provenance={'stage_terminal_states': {'frustrampnn': {'status': 'complete', 'outputs': ['r.json']}}}),
+            Job(id='postcutover-optout', name='postcutover optout', model_id='protenix', mode='predict',
+                status='completed', params={}, current_stage='Complete', completed_stages=['protenix'],
+                provenance={'stage_terminal_states': {'pytorch_frustratometer': {'status': 'not_requested'}}}),
+        ])
+        await session.commit()
+
+    async def get_session():
+        async with Session() as session:
+            yield session
+
+    app = FastAPI()
+    app.include_router(jobs.router, prefix='/api/jobs')
+    app.dependency_overrides[jobs.get_session] = get_session
+
+    expected = {
+        'precutover-bare': [{'id': 'protenix', 'label': 'protenix', 'state': 'unknown', 'source': 'model'}],
+        'precutover-planned': [
+            {'id': 'PrepProtenixComplex', 'label': 'PrepProtenixComplex', 'state': 'unknown', 'source': 'plan'},
+            {'id': 'ProtenixFromComplex', 'label': 'ProtenixFromComplex', 'state': 'unknown', 'source': 'plan'},
+        ],
+        'historical-completed': [{'id': 'frustrampnn', 'label': 'frustrampnn', 'state': 'completed', 'source': 'recorded'}],
+        'postcutover-optout': [
+            {'id': 'protenix', 'label': 'protenix', 'state': 'completed', 'source': 'recorded'},
+            {'id': 'pytorch_frustratometer', 'label': 'pytorch_frustratometer', 'state': 'not_requested', 'source': 'recorded'},
+        ],
+    }
+
+    with TestClient(app) as client:
+        for url in ('/api/jobs?summary=true&limit=20', '/api/jobs?limit=20'):
+            resp = client.get(url)
+            assert resp.status_code == 200, resp.text
+            rows = {row['id']: row['execution_stages'] for row in resp.json()['jobs']}
+            assert rows == expected
+        for jid, exp_stages in expected.items():
+            detail = client.get(f'/api/jobs/{jid}')
+            stages = client.get(f'/api/jobs/{jid}/stages')
+            assert detail.status_code == stages.status_code == 200
+            assert detail.json()['execution_stages'] == stages.json()['execution_stages'] == exp_stages
+    await engine.dispose()

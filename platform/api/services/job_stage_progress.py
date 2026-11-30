@@ -25,6 +25,9 @@ _LIFECYCLE = frozenset({
     'md analysis failed', 'component failed', 'native validation pending',
 })
 _TERMINAL = frozenset({'completed', 'failed', 'cancelled', 'canceled'})
+# Retired pre-cutover FrustraMPNN stages that never executed must not surface stale badges.
+_RETIRED_STAGE_TOKENS = ('frustrampnn',)
+_RETIRED_UNEXECUTED_STATES = frozenset({'not_requested', 'skipped', 'planned', 'unknown'})
 
 
 def _mapping(value):
@@ -106,7 +109,14 @@ def project_execution_stages(job) -> list[ExecutionStage]:
             # Review is not failure, including a review after producing outputs.
             stages[wait_stage]['state'] = 'awaiting_input'
 
-    if not stages:
+    visible = [
+        stage for stage in stages.values()
+        if not (
+            any(token in stage['id'].casefold() for token in _RETIRED_STAGE_TOKENS)
+            and stage['state'] in _RETIRED_UNEXECUTED_STATES
+        )
+    ]
+    if not visible:
         model_id = str(_get(job, 'model_id') or 'unknown')
         return [{'id': model_id, 'label': model_id, 'state': 'unknown', 'source': 'model'}]
-    return list(stages.values())
+    return visible
