@@ -1,6 +1,6 @@
 import React, { act } from 'react';
 import { createRoot } from 'react-dom/client';
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { focusManager, QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import { describe, expect, it, vi } from 'vitest';
 import AlignmentPage from '../../src/components/alignments/AlignmentPage';
@@ -29,6 +29,8 @@ describe('alignment route receiver', () => {
         } finally { await act(async () => root.unmount()); client.clear(); get.mockRestore(); }
     });
     it('polls a running Job through publication and opens its document', async () => {
+        vi.useFakeTimers();
+        focusManager.setFocused(true);
         let published = false;
         const get = vi.spyOn(api, 'get').mockImplementation(async url => {
             const path = String(url);
@@ -38,16 +40,23 @@ describe('alignment route receiver', () => {
             return {data: {artifacts: [{id: 'a', role: 'alignment'}]}};
         });
         const div = document.createElement('div'); const root = createRoot(div); const client = new QueryClient();
-        await act(async () => { root.render(<QueryClientProvider client={client}><MemoryRouter initialEntries={['/alignments/jobs/live']}><Routes><Route path="/alignments/jobs/:jobId" element={<AlignmentPage/>}/></Routes></MemoryRouter></QueryClientProvider>); await new Promise(r => setTimeout(r, 50)); });
-        await act(async () => { await new Promise(r => setTimeout(r, 50)); });
-        expect(div.textContent).toContain('manifest pending');
-        published = true;
-        await act(async () => { await new Promise(r => setTimeout(r, 6200)); });
-        await act(async () => { await new Promise(r => setTimeout(r, 100)); });
-        expect(div.querySelector('h2[title="a"]')).not.toBeNull();
-        expect(div.textContent).not.toContain('manifest pending');
-        await act(async () => root.unmount()); client.clear(); get.mockRestore();
-    }, 10000);
+        try {
+            await act(async () => { root.render(<QueryClientProvider client={client}><MemoryRouter initialEntries={['/alignments/jobs/live']}><Routes><Route path="/alignments/jobs/:jobId" element={<AlignmentPage/>}/></Routes></MemoryRouter></QueryClientProvider>); await vi.advanceTimersByTimeAsync(50); });
+            await act(async () => { await vi.advanceTimersByTimeAsync(50); });
+            expect(div.textContent).toContain('manifest pending');
+            published = true;
+            await act(async () => { await vi.advanceTimersByTimeAsync(6200); });
+            await act(async () => { await vi.advanceTimersByTimeAsync(100); });
+            expect(div.querySelector('h2[title="a"]')).not.toBeNull();
+            expect(div.textContent).not.toContain('manifest pending');
+        } finally {
+            await act(async () => root.unmount());
+            client.clear();
+            get.mockRestore();
+            focusManager.setFocused(undefined);
+            vi.useRealTimers();
+        }
+    });
     it('cancels the old Job request on identity switch and permits retry after terminal failure', async () => {
         let oldSignal: AbortSignal | undefined; let available = false;
         const get = vi.spyOn(api, 'get').mockImplementation(async (url, config) => {
