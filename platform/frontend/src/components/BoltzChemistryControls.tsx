@@ -39,7 +39,7 @@ export function BoltzChemistryControls({ components, onComponentChange, constrai
         {value.length === 3 && <input aria-label={`${label} atom`} className={`${inputClass} w-20`} value={value[2]} onChange={e => update([value[0], value[1], e.target.value])} />}
     </span>;
     return <details className={detailsClass}><summary className={summaryClass}>Boltz native chemistry and constraints</summary>
-        <p className={hintClass}>Boltz uses chain/copy IDs and position/CCD modifications. Other model annotations are retained without conversion. Residue positions are 1-based; review endpoints after sequence or copy-ID edits.</p>
+        <p className={hintClass}>1-based residue positions and chain/copy IDs; other model annotations are retained.</p>
         {!hideSeed && <label className={`${labelClass} max-w-xs`}>Boltz random seed (optional)<input aria-label="Boltz seed" type="number" className={inputClass} value={seed} onChange={e => onSeedChange(e.target.value)} /></label>}
         {(components as Component[]).map((c, i) => <fieldset key={protenixEntityKey(c as ProtenixComponent)} className={fieldsetClass}><legend className={legendClass}>Boltz entity {i + 1}: {c.name || c.id}</legend>
             <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3 items-end">

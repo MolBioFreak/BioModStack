@@ -1882,7 +1882,7 @@ export function StructurePredictionTemplate({ onBack, initialValues: savedInitia
                                 className={`w-full border border-slate-700 rounded-lg px-3 py-2 text-white text-sm ${hasBatchEntries ? 'bg-slate-800/70 cursor-not-allowed text-slate-500' : 'bg-slate-900'}`}
                             />
                             {hasBatchEntries && (
-                                <p className="mt-1 text-xs text-slate-500">Batch launches derive one runtime per pasted sequence and ignore this single-sequence fanout.</p>
+                                <p className="mt-1 text-xs text-slate-500">Ignored while sequence batch entries are present.</p>
                             )}
                         </div>
                     )}
@@ -1905,7 +1905,7 @@ export function StructurePredictionTemplate({ onBack, initialValues: savedInitia
                         <div>
                             <h3 className="text-sm font-semibold text-slate-200">Sequence Matrix Batch</h3>
                             <p className="text-xs text-slate-500">
-                                Paste FASTA or one sequence per line to vary the selected protein chain across deterministic batch jobs.
+                                FASTA or one sequence per line; launches one job per entry.
                             </p>
                         </div>
                         <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
@@ -1952,7 +1952,7 @@ export function StructurePredictionTemplate({ onBack, initialValues: savedInitia
                         />
                         {batchEntriesPreview.length > 0 && (
                             <div className="text-xs text-slate-400 bg-slate-900/50 border border-slate-800 rounded-lg px-3 py-2">
-                                Batch mode varies chain {activeBatchTargetChainId} with deterministic per-sequence names and ignores the single-sequence parallel fanout.
+                                Batch varies chain {activeBatchTargetChainId}; single-sequence fanout ignored.
                             </div>
                         )}
                     </div>
@@ -1965,7 +1965,7 @@ export function StructurePredictionTemplate({ onBack, initialValues: savedInitia
                             <div>
                                 <h3 className="text-sm font-semibold text-slate-200">Target Geometry Source</h3>
                                 <p className="text-xs text-slate-500">
-                                    Imported structure supplies sequence, interactive 2D/3D residue picking, and optional conditioned/frozen target geometry in complex mode.
+                                    Supplies sequence, 2D/3D residue picking, and optional complex target geometry.
                                 </p>
                             </div>
                             <button
@@ -2039,7 +2039,7 @@ export function StructurePredictionTemplate({ onBack, initialValues: savedInitia
                                     onResidueRefClick={handle3DResidueClick}
                                 />
                                 <div className="px-3 py-2 text-xs text-slate-500 border-t border-slate-800">
-                                    Click residues in 3D or on the 2D sequence strip below to select mutagenesis targets on chain {targetSourceChainId || primaryChainId || 'A'}.
+                                    Click 3D or 2D residues to select positions on chain {targetSourceChainId || primaryChainId || 'A'}.
                                 </div>
                             </div>
                         )}
@@ -2068,7 +2068,7 @@ export function StructurePredictionTemplate({ onBack, initialValues: savedInitia
                                             <option value="conditioned">Conditioned</option>
                                             <option value="frozen">Hard Frozen</option>
                                         </select>
-                                        <p className="mt-2 text-xs text-blue-100/70">Conditioned applies model-native target steering. Hard Frozen also restores exact target coordinates after prediction.</p>
+                                        <p className="mt-2 text-xs text-blue-100/70">Conditioned steers target; Hard Frozen restores exact coordinates.</p>
                                     </div>
                                 )}
                                 {usesProtenix && (
@@ -2083,13 +2083,13 @@ export function StructurePredictionTemplate({ onBack, initialValues: savedInitia
                                             <option value="conditioned">Conditioned</option>
                                             <option value="frozen">Hard Frozen</option>
                                         </select>
-                                        <p className="mt-2 text-xs text-violet-100/70">Conditioned applies template guidance. Hard Frozen also restores exact target coordinates after prediction.</p>
+                                        <p className="mt-2 text-xs text-violet-100/70">Conditioned guides target; Hard Frozen restores exact coordinates.</p>
                                     </div>
                                 )}
                             </div>
                         ) : (
                             <p className="text-xs text-amber-200">
-                                Import a shared target source or add an additional component to enable target conditioning.
+                                Add a complex component or shared target to enable conditioning.
                             </p>
                         )}
                     </div>
@@ -2102,7 +2102,7 @@ export function StructurePredictionTemplate({ onBack, initialValues: savedInitia
                             <div>
                                 <h3 className="text-sm font-semibold text-blue-300">Boltz API submission</h3>
                                 <p className="mt-1 text-xs text-slate-400">
-                                    Estimate the provider charge, approve it, then queue a remote Boltz-2.1 structure prediction. Completion is downloaded and ingested automatically.
+                                    Estimate and approve provider charge to queue a remote Boltz-2.1 run.
                                 </p>
                             </div>
                             <span className={`rounded-full border px-2.5 py-1 text-[11px] font-medium ${boltzApiStatus?.available
@@ -2178,7 +2178,7 @@ export function StructurePredictionTemplate({ onBack, initialValues: savedInitia
                         </div>
                         <ModelDocumentationLinks
                             topics={structureDocumentationTopics}
-                            summary={isBoltzCpLaunch ? 'NVIDIA Fold-CP runs the selected structure input with OEM DTensor context parallelism.' : 'Method background is linked out; this panel only exposes runtime knobs.'}
+                            summary={isBoltzCpLaunch ? 'OEM DTensor context-parallel Boltz (2D / 1D).' : 'Runtime knobs below; model docs linked above.'}
                             compact
                         />
 
@@ -2238,7 +2238,7 @@ export function StructurePredictionTemplate({ onBack, initialValues: savedInitia
                                         {boltzQualityState.label} · {boltzSamplingSteps} sampling steps
                                     </div>
                                     <p className="text-xs text-slate-400 mt-1">
-                                        200-step High is the default top preset. Explicit step counts remain directly editable below.
+                                        Default: 200-step High; custom step counts editable below.
                                     </p>
                                 </div>
                                 <div className="text-right text-xs text-slate-400">
@@ -2370,7 +2370,7 @@ export function StructurePredictionTemplate({ onBack, initialValues: savedInitia
                                     title={BOLTZ_NUM_SAMPLES_HELP_TEXT}
                                     className="w-full bg-slate-900 border border-slate-700 rounded px-2 py-1.5 text-white text-sm"
                                 />
-                                <p className="mt-1 text-[11px] leading-snug text-slate-500">{BOLTZ_NUM_SAMPLES_HELP_TEXT}</p>
+                                <p className="mt-1 text-[11px] leading-snug text-slate-500">Ranked candidates to generate (model_0 is top).</p>
                             </div>
                             {!isBoltzCpLaunch && (
                                 <div>
@@ -2384,7 +2384,7 @@ export function StructurePredictionTemplate({ onBack, initialValues: savedInitia
                                         title={BOLTZ_MAX_PARALLEL_SAMPLES_HELP_TEXT}
                                         className="w-full bg-slate-900 border border-slate-700 rounded px-2 py-1.5 text-white text-sm"
                                     />
-                                    <p className="mt-1 text-[11px] leading-snug text-slate-500">{BOLTZ_MAX_PARALLEL_SAMPLES_HELP_TEXT}</p>
+                                    <p className="mt-1 text-[11px] leading-snug text-slate-500">Max parallel diffusion chunks per pass (lower cuts VRAM).</p>
                                 </div>
                             )}
                         </div>
@@ -2417,19 +2417,15 @@ export function StructurePredictionTemplate({ onBack, initialValues: savedInitia
                                 Worker-local model files
                             </span>
                         </div>
-                        <p className="text-xs text-slate-400">
-                            Uses cached model files on the selected execution worker, not workstation-only execution.
-                            Choose Local or a ready remote worker in Execution Target above; the same model settings apply.
-                        </p>
                         <ModelDocumentationLinks
                             topics={structureDocumentationTopics}
-                            summary="Docs linked; structure inputs stay in this launcher."
+                            summary="Uses cached weights on the selected worker."
                             compact
                         />
                         <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                             <div className="md:col-span-2"><Esmfold2SettingsControls value={esmfold2Settings} onChange={setEsmfold2Settings} /></div>
                             <div className="rounded-lg border border-slate-700/60 bg-slate-900/40 px-3 py-2 text-xs text-slate-400">
-                                PDB import supplies sequence; DNA/RNA/ligands use Complex Components below. PDB coordinates are not structural templates.
+                                PDB import supplies sequence only; PDB coordinates are not structural templates.
                             </div>
                         </div>
                     </div>
@@ -2564,8 +2560,8 @@ export function StructurePredictionTemplate({ onBack, initialValues: savedInitia
                                             </option>
                                         </select>
                                     </div>
-                                    <div className="md:col-span-2 text-xs text-[var(--text-muted)] flex items-end">
-                                        {MSA_POLICY.local_disabled} {MSA_POLICY.disclosure}
+                                    <div className="md:col-span-2 text-xs text-[var(--text-muted)] flex items-end" title={MSA_POLICY.disclosure}>
+                                        {msaProvider === 'local' ? MSA_POLICY.local_disabled : 'External API search; sequences leave BMS.'}
                                     </div>
                                 </div>
 
@@ -2606,7 +2602,7 @@ export function StructurePredictionTemplate({ onBack, initialValues: savedInitia
                                             />
                                         </div>
                                         <p className="md:col-span-3 text-xs text-cyan-200/80">
-                                            Remote provider is scoped to single structure-prediction jobs in this release.
+                                            Applies to single structure-prediction runs.
                                         </p>
                                     </div>
                                 )}
@@ -2638,7 +2634,7 @@ export function StructurePredictionTemplate({ onBack, initialValues: savedInitia
                                     />
                                     <div>
                                         <span className="text-emerald-300 font-medium">Use Existing Cache Only</span>
-                                        <p className="text-xs text-emerald-200">Skip MSA generation. Job fails if cache is missing.</p>
+                                        <p className="text-xs text-emerald-200">Require cached MSA (fails on cache miss).</p>
                                     </div>
                                 </label>
                                 {/* Force Refresh Toggle */}
@@ -2657,7 +2653,7 @@ export function StructurePredictionTemplate({ onBack, initialValues: savedInitia
                                     />
                                     <div>
                                         <span className="text-[var(--error)] font-medium">Regenerate MSA (Purge Cache)</span>
-                                        <p className="text-xs text-[var(--error)]/70">Force fresh MSA search, ignoring cached results for this sequence</p>
+                                        <p className="text-xs text-[var(--error)]/70">Ignore cache and run a fresh MSA search.</p>
                                     </div>
                                 </label>
                                 <label className="flex items-center gap-3 p-3 bg-amber-500/10 border border-amber-500/30 rounded-lg cursor-pointer hover:bg-amber-500/20 transition-colors">
@@ -2671,7 +2667,7 @@ export function StructurePredictionTemplate({ onBack, initialValues: savedInitia
                                     />
                                     <div>
                                         <span className="text-amber-300 font-medium">Allow Empty MSA Fallback</span>
-                                        <p className="text-xs text-amber-200">If chain MSA generation fails, continue with `msa: empty` instead of failing complex prep</p>
+                                        <p className="text-xs text-amber-200">Continue with empty MSA if chain search fails.</p>
                                     </div>
                                 </label>
                             </div>

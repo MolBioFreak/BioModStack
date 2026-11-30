@@ -4,10 +4,8 @@ icon: route
 color: "#F97316"
 experimental: false
 description: >
-  Generate complete-complex Protenix v2 ensembles across explicit target, seed and
-  sample coordinates; alternatively run canonical single-chain ConforNets or secure
-  registered imports; then map residues, compute PyTorch Frustratometer landscapes, and rank
-  hypotheses by support, clash and stability evidence.
+  Complete-complex Protenix v2 ensembles, ConforNets/imports, and
+  Frustratometer landscapes.
 goal: Generate or import independent structural hypotheses, preserve their exact coordinates, and compare mapped energetic landscapes without treating hypotheses as physical populations.
 status: Dedicated typed launcher; the generic jobs endpoint remains intentionally disabled.
 stages:

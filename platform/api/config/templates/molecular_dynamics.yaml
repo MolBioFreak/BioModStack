@@ -6,11 +6,8 @@ icon: activity
 color: "#22C55E"
 experimental: false
 description: >
-  Run reproducible CUDA-accelerated biomolecular molecular dynamics on GROMACS
-  2026.2 with canonical bms.md.job.v3 contracts, native AMBER19SB + OPC protein
-  preparation, AmberTools 26.0 + ParmEd 4.3.1 protein-DNA preparation with
-  single-point CMAP energy parity checks, and MDAnalysis + Stats Toolkit
-  trajectory diagnostics.
+  CUDA molecular dynamics with GROMACS, AmberTools prep, and trajectory
+  analysis.
 goal: >
   Validate a canonical bms.md.job.v3 specification, prepare deterministic
   topology and coordinate bundles, execute independent restart-safe replicas,

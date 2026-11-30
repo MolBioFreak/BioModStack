@@ -134,15 +134,28 @@ const getCompactTemplateDescription = (template: UntypedApiValue): string => {
 
         case 'protein_modification_experimental':
         case 'protein_local_redesign':
-            return 'Generate new proteins or remodel selected regions of an existing structure.';
+            return 'Generate new proteins or remodel regions of an existing structure.';
         case 'boltz_cp_experimental':
             return 'NVIDIA Fold-CP predictor inside Structure Prediction.';
         case 'conformational_mapping':
-            return 'Complete-complex Protenix v2 ensembles, canonical ConforNets/import alternatives, residue mapping, PyTorch Frustratometer landscapes, and support-ranked comparison.';
+            return 'Protenix v2 ensembles, ConforNets/imports, and Frustratometer landscapes.';
+        case 'molecular_dynamics':
+            return 'CUDA molecular dynamics with GROMACS, AmberTools prep, and trajectory analysis.';
         case 'esmfold2':
             return 'ESMFold2 engine inside Structure Prediction.';
         default:
             return template.short_description || template.summary || template.description || '';
+    }
+};
+
+const getCompactStageTools = (template: UntypedApiValue): string[] => {
+    switch (template.id) {
+        case 'molecular_dynamics':
+            return ['GROMACS', 'AmberTools', 'MDAnalysis'];
+        case 'conformational_mapping':
+            return ['Protenix v2', 'ConforNets / Import', 'Frustratometer'];
+        default:
+            return (template.stages ?? []).map((stage: UntypedApiValue) => String(stage?.tool ?? '')).filter(Boolean);
     }
 };
 
@@ -1249,15 +1262,15 @@ export function JobSubmission() {
                 </p>
                 <div className="mt-auto flex flex-col gap-2.5 border-t border-[var(--border-primary)]/60 pt-2.5">
                     <div className="flex flex-wrap items-center gap-1 text-[11px]">
-                        {template.stages.map((stage: UntypedApiValue, idx: number) => (
+                        {getCompactStageTools(template).map((tool: string, idx: number, list: string[]) => (
                             <div key={idx} className="flex items-center gap-1">
                                 <span
                                     className="rounded border px-1.5 py-0.5 font-semibold leading-tight"
                                     style={{ backgroundColor: `${accentColor}1a`, color: accentColor, borderColor: `${accentColor}33` }}
                                 >
-                                    {stage.tool}
+                                    {tool}
                                 </span>
-                                {idx < template.stages.length - 1 && (
+                                {idx < list.length - 1 && (
                                     <span className="text-[var(--text-muted)]">→</span>
                                 )}
                             </div>
@@ -2043,7 +2056,7 @@ export function JobSubmission() {
                                                     Workflows ({workflowTemplateCards.length})
                                                 </span>
                                                 <span className="text-xs text-[var(--text-muted)]">
-                                                    Click a workflow to open its native configuration form
+                                                    Select a workflow
                                                 </span>
                                             </div>
                                             <div data-bms-workflow-cards-grid="true" className="grid grid-cols-1 gap-3.5 md:grid-cols-2 xl:grid-cols-3">
@@ -2052,7 +2065,7 @@ export function JobSubmission() {
                                                 )}
                                             </div>
                                             <div className="mt-3 rounded-lg border border-[var(--border-primary)]/80 bg-[var(--bg-primary)]/50 px-3 py-2 text-[11.5px] leading-relaxed text-[var(--text-muted)]">
-                                                <strong className="text-[var(--text-secondary)]">(i) Remote transfer policy:</strong> Browser default is <strong className="text-[var(--text-secondary)]">{browserDefaultPolicy}</strong>. Saved per job; failed transfers require explicit retry and failure diagnostics are always manual. Clones and retries preserve the saved job policy without altering scientific settings.
+                                                Remote transfer default: <strong className="text-[var(--text-secondary)]">{browserDefaultPolicy}</strong> (saved per job; clones preserve policy).
                                             </div>
                                         </div>
                                         {!projectSetup.active && (

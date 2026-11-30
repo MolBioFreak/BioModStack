@@ -253,8 +253,10 @@ test('dedicated model launchers expose compact documentation linkouts instead of
   requireSnippet(structureSource, 'topics={structureDocumentationTopics}');
   requireSnippet(structureSource, 'NVIDIA Fold-CP Settings');
   requireSnippet(structureSource, 'OEM context parallelism');
-  requireSnippet(structureSource, 'NVIDIA Fold-CP runs the selected structure input with OEM DTensor context parallelism.');
-  requireSnippet(structureSource, 'Method background is linked out; this panel only exposes runtime knobs.');
+  requireSnippet(structureSource, 'OEM DTensor context-parallel Boltz (2D / 1D).');
+  requireSnippet(structureSource, 'Runtime knobs below; model docs linked above.');
+  rejectSnippet(structureSource, 'NVIDIA Fold-CP runs the selected structure input with OEM DTensor context parallelism.');
+  rejectSnippet(structureSource, 'Method background is linked out; this panel only exposes runtime knobs.');
   rejectSnippet(structureSource, 'Single-fold Boltz launcher with Fold-CP runtime controls below.');
   rejectSnippet(structureSource, 'Logical topology and DTensor details are linked out; launch controls stay action-first here.');
   rejectSnippet(structureSource, 'This workflow stays on single-fold Boltz mode and reuses the standard structure input flow.');

@@ -70,9 +70,9 @@ test('structure-prediction batch/target copy stays short and operator-focused', 
     const source = readSource('src', 'components', 'StructurePredictionTemplate.tsx');
 
     for (const snippet of [
-        'Paste FASTA or one sequence per line to vary the selected protein chain across deterministic batch jobs.',
-        'Batch mode varies chain {activeBatchTargetChainId} with deterministic per-sequence names and ignores the single-sequence parallel fanout.',
-        'Imported structure supplies sequence, interactive 2D/3D residue picking, and optional conditioned/frozen target geometry in complex mode.',
+        'FASTA or one sequence per line; launches one job per entry.',
+        'Batch varies chain {activeBatchTargetChainId}; single-sequence fanout ignored.',
+        'Supplies sequence, 2D/3D residue picking, and optional complex target geometry.',
         'physics/FK steering potentials; use batching for high sample counts.',
         'Target conditioning needs a shared target or complex component.',
     ]) {
@@ -88,6 +88,9 @@ test('structure-prediction batch/target copy stays short and operator-focused', 
         'Keeps the total MSA CPU budget fixed while splitting EnvDB target search for high-quality balanced/maximum runs.',
         'target imports become shared binder screens.',
         'Shards EnvDB for balanced/maximum runs.',
+        'Paste FASTA or one sequence per line to vary the selected protein chain across deterministic batch jobs.',
+        'Batch mode varies chain {activeBatchTargetChainId} with deterministic per-sequence names and ignores the single-sequence parallel fanout.',
+        'Imported structure supplies sequence, interactive 2D/3D residue picking, and optional conditioned/frozen target geometry in complex mode.',
     ]) {
         rejectSnippet(source, stale);
     }

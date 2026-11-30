@@ -28,7 +28,7 @@ export function ProtenixChemistryControls({ components, onComponentChange, bonds
     return <section aria-label="Protenix chemistry" className="space-y-4 border-t border-slate-700 pt-4">
         <h3>Protenix molecular chemistry</h3>
         {schema && <p className="text-xs text-slate-400">Native contract: {schema.schema_name} v{schema.schema_version}</p>}
-        <p className="text-xs text-slate-400">Positions and entity/copy numbers are 1-based. Entity order below is the native bond order. BMS labels are independent of native copy IDs. CCD substitutions require CCD_ identifiers. Sequence edits clear alignments, not chemistry; review positions after changing a sequence.</p>
+        <p className="text-xs text-slate-400">1-based positions and entity order; CCD substitutions use CCD_ IDs.</p>
         {components.map((component, entity) => {
             const change = (patch: Partial<ProtenixComponent>) => onComponentChange(protenixEntityKey(component), patch);
             const nucleic = component.type === 'dna' || component.type === 'rna';
@@ -41,7 +41,7 @@ export function ProtenixChemistryControls({ components, onComponentChange, bonds
                     <Field label={`Entity ${entity + 1} copy IDs (comma separated)`} value={component.copy_ids?.join(',')} onChange={value => change({ copy_ids: String(value).split(',').map(id => id.trim()) })} />
                     <button type="button" onClick={() => change({ copy_ids: undefined })}>Omit entity {entity + 1} copy IDs</button>
                 </div>
-                <p className="text-xs">Count is an integer; explicit native copy IDs must contain one unique ID per copy. Omitted count uses the native default.</p>
+                <p className="text-xs">One unique copy ID per copy; leave count blank for default.</p>
                 {polymer && <div>
                     <Field label={`Entity ${entity + 1} sequence`} value={component.sequence} multiline onChange={value => change({ sequence: String(value ?? '') })} />
                     {(component.modifications ?? []).map((modification, index) => {
@@ -62,7 +62,7 @@ export function ProtenixChemistryControls({ components, onComponentChange, bonds
                     {(component.type === 'protein' || component.type === 'peptide' || component.type === 'rna') && <>
                         {(component.type === 'rna' ? ['unpairedMsa', 'unpairedMsaPath'] as const : ['pairedMsa', 'unpairedMsa', 'pairedMsaPath', 'unpairedMsaPath', 'templatesPath'] as const).map(key => <div key={key}><Field label={`Entity ${entity + 1} ${key}`} value={component[key]} multiline={key === 'pairedMsa' || key === 'unpairedMsa'} onChange={value => change({ [key]: value })} /><button type="button" onClick={() => change({ [key]: undefined })}>Omit {key}</button></div>)}
                         {component.type !== 'rna' && <><Field label={`Entity ${entity + 1} legacy MSA directory`} value={component.msa?.precomputed_msa_dir} onChange={value => change({ msa: { ...component.msa, precomputed_msa_dir: String(value) } })} /><button type="button" onClick={() => change({ msa: undefined })}>Omit legacy MSA directory</button></>}
-                        <p className="text-xs">templatesPath is a managed HHR/A3M template-hit file, not a coordinate directory. Empty inline MSA is explicit; Omit restores absence.</p>
+                        <p className="text-xs">templatesPath takes a managed HHR/A3M file; empty inline MSA is explicit.</p>
                     </>}
                     {(component.type === 'ligand' || component.type === 'ion') && <>
                         {(component.type === 'ion' ? ['ccd', 'ion', 'element'] as const : ['ccd', 'smiles', 'ligand_file'] as const).map(key => {

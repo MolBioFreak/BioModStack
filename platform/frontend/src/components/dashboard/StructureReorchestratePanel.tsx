@@ -126,7 +126,7 @@ export function StructureReorchestratePanel({
                         </button>
                     </div>
                     <p className="mt-2 text-xs text-slate-400">
-                        Choose ColabFold API or Neurosnap API before re-launching. Sequences leave BMS; Neurosnap may consume credits.
+                        External MSA API (sequences leave BMS; Neurosnap uses credits).
                     </p>
                 </div>
 
@@ -150,7 +150,7 @@ export function StructureReorchestratePanel({
                     <div className="flex items-center justify-between gap-3">
                         <div>
                             <h3 className="text-base font-semibold text-slate-100">Boltz-2 settings</h3>
-                            <p className="mt-1 text-sm text-slate-400">Tune the Boltz runtime that will be reused on retry.</p>
+                            <p className="mt-1 text-sm text-slate-400">Boltz runtime settings for retry.</p>
                         </div>
                         <label className="inline-flex items-center gap-2 text-sm text-slate-300">
                             <input
@@ -217,7 +217,7 @@ export function StructureReorchestratePanel({
                     <div>
                         <h3 className="text-base font-semibold text-orange-100">Fold-CP settings</h3>
                         <p className="mt-1 text-sm text-orange-100/70">
-                            Reuse the same CP runtime controls from the structure launcher when re-orchestrating this experimental job.
+                            Context-parallel runtime settings (2D / 1D).
                         </p>
                     </div>
 
@@ -334,7 +334,7 @@ export function StructureReorchestratePanel({
                 <div className={sectionClass}>
                     <div>
                         <h3 className="text-base font-semibold text-slate-100">Protenix settings</h3>
-                        <p className="mt-1 text-sm text-slate-400">Update the same Protenix runtime controls before launching the retry.</p>
+                        <p className="mt-1 text-sm text-slate-400">Protenix runtime settings for retry.</p>
                     </div>
                     <div className="mt-4 grid gap-4 md:grid-cols-2 xl:grid-cols-3">
                         <label className="text-sm text-slate-300 xl:col-span-2">

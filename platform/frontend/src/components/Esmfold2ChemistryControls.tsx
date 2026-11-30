@@ -74,7 +74,7 @@ export function Esmfold2ChemistryControls({ components, settings, onChange, onCo
     distograms?: Esmfold2Distogram[]; onDistogramsChange: (value: Esmfold2Distogram[]) => void;
 }) {
     return <details className={detailsClass}><summary className={summaryClass}>ESMFold2 native chemistry and conditioning</summary>
-        <p className={hintClass}>ESMFold2 modification positions, residue indices and per-residue atom indices are zero-based. These drafts are independent of Boltz and Protenix; no positional conversion is performed. Native component types are protein, dna, rna and ligand. Pocket and template-file conditioning are not ESMFold2 inputs.</p>
+        <p className={hintClass}>0-based positions and atom indices (independent of Boltz/Protenix; protein, DNA, RNA, ligand).</p>
         {components.map((component, i) => {
             const key = protenixEntityKey(component);
             const value = projectEsmfold2Component(component, settings[key]);

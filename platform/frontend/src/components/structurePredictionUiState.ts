@@ -397,7 +397,7 @@ export const BOLTZ_QUALITY_PRESETS = [
 
 const PREDICT_MODE_OPTIONS: StructurePredictorOption[] = [
     { id: 'boltz', name: 'Boltz-2', desc: 'Fast, SOTA accuracy', color: 'blue' },
-    { id: 'fold_cp', name: 'NVIDIA Fold-CP', desc: 'OEM context-parallel Boltz', color: 'amber' },
+    { id: 'fold_cp', name: 'NVIDIA Fold-CP', desc: 'Multi-GPU Boltz (2D / 1D)', color: 'amber' },
     { id: 'boltz_api', name: 'Boltz API', desc: 'Remote Boltz-2.1 queue', color: 'blue' },
     { id: 'protenix', name: 'Protenix', desc: 'AF3-level, multi-modal', color: 'violet' },
     { id: 'esmfold2', name: 'ESMFold2', desc: 'Fast local all-atom folding', color: 'blue' },
@@ -405,12 +405,12 @@ const PREDICT_MODE_OPTIONS: StructurePredictorOption[] = [
 ];
 
 const COMPLEX_MODE_OPTIONS: StructurePredictorOption[] = [
-    { id: 'boltz', name: 'Boltz-2', desc: 'Complex prediction with target conditioning', color: 'blue' },
-    { id: 'fold_cp', name: 'NVIDIA Fold-CP', desc: 'OEM context-parallel complex prediction', color: 'amber' },
-    { id: 'boltz_api', name: 'Boltz API', desc: 'Remote Boltz-2.1 complex prediction', color: 'blue' },
-    { id: 'protenix', name: 'Protenix', desc: 'AF3-level multi-modal complex prediction', color: 'violet' },
-    { id: 'esmfold2', name: 'ESMFold2', desc: 'All-atom co-folding with optional MSA', color: 'blue' },
-    { id: 'boltz_protenix', name: 'Boltz + Protenix', desc: 'Truthful complex ensemble', color: 'amber' },
+    { id: 'boltz', name: 'Boltz-2', desc: 'Complexes with target conditioning', color: 'blue' },
+    { id: 'fold_cp', name: 'NVIDIA Fold-CP', desc: 'Multi-GPU complex (2D / 1D)', color: 'amber' },
+    { id: 'boltz_api', name: 'Boltz API', desc: 'Remote Boltz-2.1 queue', color: 'blue' },
+    { id: 'protenix', name: 'Protenix', desc: 'AF3-level multi-modal complex', color: 'violet' },
+    { id: 'esmfold2', name: 'ESMFold2', desc: 'All-atom co-folding, optional MSA', color: 'blue' },
+    { id: 'boltz_protenix', name: 'Boltz + Protenix', desc: 'Run Boltz-2 and Protenix together', color: 'amber' },
 ];
 
 export const isLegacyStructurePredictorSelection = (

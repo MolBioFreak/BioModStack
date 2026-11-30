@@ -1,5 +1,5 @@
-export const foldCpTopologyMeaning = '2D (default) uses a square context-parallel mesh. 1D uses a single context-parallel axis and permits non-square CP sizes. CP size must divide the selected GPU count (1–16).';
-export const foldCpConfidenceCaveat = 'Upstream cautions that 1D confidence values can diverge at CP > 1. Execution and outputs remain available; interpret confidence with care.';
+export const foldCpTopologyMeaning = '2D uses a square mesh; 1D supports non-square GPU counts (1–16) dividing selected GPUs.';
+export const foldCpConfidenceCaveat = '1D confidence values can diverge at CP > 1; interpret with care.';
 
 export function FoldCpTopologyControl({ value, onChange, disabled = false }: {
     value?: '2d' | '1d'; onChange: (value: '2d' | '1d') => void; disabled?: boolean;
