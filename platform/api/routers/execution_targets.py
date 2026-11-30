@@ -1,6 +1,7 @@
 """Operator API for attaching an already-running execution target."""
 from __future__ import annotations
 
+import re
 from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Query
@@ -12,6 +13,7 @@ from services.remote_execution.contracts import (
     ColabAccountUsage,
     ColabCreateRuntimeRequest,
     ColabStopRuntimeRequest,
+    ColabStopRuntimeResponse,
     ExecutionTargetActivateRequest,
     PreloadRequest, ProvisionRequest, ProvisionSelection, ProvisionPreview, ObservedArtifactInventory,
     WorkflowProvisionSelection, WorkflowProvisionRequest, WorkflowPackSelection, WorkflowPackRequest, WorkflowPackCatalogEntry,
@@ -46,6 +48,16 @@ router = APIRouter(dependencies=[Depends(_require_local_admin)])
 def _target_http_status(exc: ExecutionTargetError) -> int:
     msg = str(exc).lower()
     return 404 if ("not found" in msg or "does not exist" in msg) else 409
+
+
+def _colab_error_http_status(exc: ExecutionTargetError) -> int:
+    detail = str(exc).lower()
+    if (
+        any(token in detail for token in ("not configured", "request failed", "timed out", "timeout"))
+        or re.search(r"\bhttp 5\d\d\b", detail) is not None
+    ):
+        return 503
+    return 409
 
 
 @router.get('/providers/huggingface', response_model=HFAssetLinkStatus)
@@ -160,23 +172,29 @@ async def create_colab_execution_runtime(
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except ExecutionTargetError as exc:
-        detail = str(exc)
-        status_code = 503 if ("not configured" in detail.lower() or "request failed" in detail.lower()) else 409
-        raise HTTPException(status_code=status_code, detail=detail) from exc
+        raise HTTPException(status_code=_colab_error_http_status(exc), detail=str(exc)) from exc
 
 
-@router.post("/providers/colab/runtimes/{endpoint}/stop")
+@router.post(
+    "/providers/colab/runtimes/{endpoint}/stop",
+    response_model=ColabStopRuntimeResponse,
+)
 async def stop_colab_execution_runtime(
     endpoint: str,
     request: ColabStopRuntimeRequest,
     session: AsyncSession = Depends(get_session),
 ):
     try:
-        return await stop_colab_runtime(session, endpoint, request)
+        return await stop_colab_runtime(
+            session,
+            endpoint,
+            confirm=request.confirm,
+            force=request.force,
+        )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except ExecutionTargetError as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
+        raise HTTPException(status_code=_colab_error_http_status(exc), detail=str(exc)) from exc
 
 
 @router.post("/activate", response_model=ExecutionTargetResponse, status_code=202)
@@ -222,8 +240,18 @@ async def patch_execution_target_partition(
 ):
     try:
         return await update_target_partition(session, execution_target_id, request)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     except ExecutionTargetError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
+        detail = str(exc)
+        lowered = detail.lower()
+        if "not found" in lowered or "does not exist" in lowered:
+            status_code = 404
+        elif "reserved_vram_mb" in lowered or "max_vram_mb" in lowered:
+            status_code = 422
+        else:
+            status_code = 409
+        raise HTTPException(status_code=status_code, detail=detail) from exc
 
 
 @router.post("/{execution_target_id}/preload", response_model=ExecutionTargetResponse, status_code=202)

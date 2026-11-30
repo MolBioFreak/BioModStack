@@ -91,12 +91,20 @@ class TargetSnapshot:
     host_key_sha256: str
     capabilities: dict = field(default_factory=dict)
     managed_inventory: object | None = None
+    provider: str = "vast"
+    provider_instance_id: str | None = None
 
     @classmethod
     def capture(cls, target):
         from .managed_inventory import project_inventory
-        return cls(target.id, *endpoint(target), deepcopy(target.capabilities or {}),
-                   deepcopy(project_inventory(target)))
+        return cls(
+            target.id,
+            *endpoint(target),
+            deepcopy(target.capabilities or {}),
+            deepcopy(project_inventory(target)),
+            provider=str(getattr(target, "provider", "") or "vast"),
+            provider_instance_id=getattr(target, "provider_instance_id", None),
+        )
 
 
 def admission_clause(target):
@@ -450,11 +458,21 @@ class PreloadController:
                     if admitted_plan is None:
                         target = TargetSnapshot.capture(await get_target(session, target_id))
                     else:
-                        binding = await session.scalar(select(func.json_extract(
-                            ExecutionTarget.capabilities, '$.critical_runtime_binding'
-                        )).where(ExecutionTarget.id == target_id))
-                        target = TargetSnapshot(target_id, *expected_endpoint,
-                            capabilities={'critical_runtime_binding': json.loads(binding or '{}')})
+                        row = (await session.execute(select(
+                            ExecutionTarget.provider,
+                            ExecutionTarget.provider_instance_id,
+                            func.json_extract(ExecutionTarget.capabilities, '$.critical_runtime_binding'),
+                        ).where(ExecutionTarget.id == target_id))).one_or_none()
+                        provider_name = str(row[0] or "vast") if row else connection.provider
+                        instance_id = row[1] if row else connection.colab_endpoint
+                        binding = row[2] if row else None
+                        target = TargetSnapshot(
+                            target_id,
+                            *expected_endpoint,
+                            capabilities={'critical_runtime_binding': json.loads(binding or '{}')},
+                            provider=provider_name,
+                            provider_instance_id=instance_id,
+                        )
                 if admitted_plan is None:
                     preview, entries = await self._preview(progress.selection, target, compiled_plan=compiled_plan)
                     digest = preview.preview_sha256

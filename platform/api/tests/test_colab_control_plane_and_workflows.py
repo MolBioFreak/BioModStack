@@ -912,6 +912,15 @@ async def test_worker_runtime_colab_inventory_refresh_task_lifecycle(db_store, t
             colab_loop_cancelled.set()
             raise
 
+    invalidated_colab = []
+    closed_all_masters = []
+
+    async def _track_invalidate_colab(_session):
+        invalidated_colab.append(True)
+
+    async def _track_close_all():
+        closed_all_masters.append(True)
+
     monkeypatch.setattr(bms_worker, '_worker_lock_path', lambda: tmp_path / '.worker.lock')
     monkeypatch.setattr(bms_worker.catalog_authority, 'require', lambda: None)
     monkeypatch.setattr(bms_worker, 'init_db', lambda: asyncio.sleep(0))
@@ -920,27 +929,29 @@ async def test_worker_runtime_colab_inventory_refresh_task_lifecycle(db_store, t
     monkeypatch.setattr(bms_worker, 'install_feature_enabled', lambda _k: False)
     monkeypatch.setattr(bms_worker, 'workflow_launches_allowed', lambda: False)
     monkeypatch.setattr(bms_worker, 'invalidate_vast_inventory', lambda _s: asyncio.sleep(0))
+    monkeypatch.setattr(bms_worker, 'invalidate_colab_inventory', _track_invalidate_colab)
     monkeypatch.setattr(bms_worker, 'run_vast_inventory_refresh', _slow_poll)
     monkeypatch.setattr(bms_worker, 'run_colab_inventory_refresh', _tracked_colab_poll)
     monkeypatch.setattr(bms_worker.remote_telemetry, 'run', _slow_poll)
     monkeypatch.setattr(bms_worker.colab_client, 'is_configured', lambda: configured)
+    monkeypatch.setattr(bms_worker.colab_control_master, 'close_all', _track_close_all)
     monkeypatch.setattr(bms_worker, 'ExternalImportWorker', lambda *a, **k: _DummyWorker('ext'))
     monkeypatch.setattr(bms_worker, 'AnalysisWorker', lambda *a, **k: _DummyWorker('analysis'))
 
     rt = bms_worker.WorkerRuntime(acquire_lock=True)
     await rt.start()
     try:
-        if configured:
-            assert rt._colab_inventory_task is not None
-            assert rt._colab_inventory_task.get_name() == 'colab-inventory-refresh'
-            await asyncio.wait_for(colab_loop_started.wait(), timeout=2.0)
-        else:
-            assert rt._colab_inventory_task is None
+        # Colab refresh loop now starts unconditionally so newly added credentials
+        # are picked up without restarting the worker.
+        assert rt._colab_inventory_task is not None
+        assert rt._colab_inventory_task.get_name() == 'colab-inventory-refresh'
+        await asyncio.wait_for(colab_loop_started.wait(), timeout=2.0)
+        assert bool(invalidated_colab) is configured
     finally:
         await asyncio.wait_for(rt.stop(), timeout=2.0)
     assert rt._colab_inventory_task is None
-    if configured:
-        assert colab_loop_cancelled.is_set()
+    assert colab_loop_cancelled.is_set()
+    assert closed_all_masters == [True]
 
 
 # ---------------------------------------------------------------------------
@@ -1193,6 +1204,7 @@ async def test_run_colab_inventory_refresh_loop_invalidates_and_refreshes(db_sto
             instances=[_discovered_colab(endpoint, accelerator='H100', machine_shape='hm', host=f'8080-{endpoint}.prod.colab.dev', port=443)],
         )
 
+    monkeypatch.setattr(colab, 'is_configured', lambda: True)
     monkeypatch.setattr(colab, 'list_owned_instances', fake_list)
     stop = asyncio.Event()
     delays: list[int] = []

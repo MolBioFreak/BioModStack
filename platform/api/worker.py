@@ -38,7 +38,9 @@ from services.gpu_orchestrator import GPUOrchestrator
 from services.gpu_stats import get_gpu_stats
 from services.md.reconcile import MdReconcilerWorker
 from services.remote_execution import colab as colab_client
+from services.remote_execution.colab_proxy_bridge import colab_control_master
 from services.remote_execution.targets import (
+    invalidate_colab_inventory,
     invalidate_vast_inventory,
     run_colab_inventory_refresh,
     run_vast_inventory_refresh,
@@ -213,23 +215,23 @@ class WorkerRuntime:
             else:
                 _boltz_api_job_worker = None
 
-            # Loop group 2: Vast inventory refresh and remote telemetry sampling.
+            # Loop group 2: Vast & Colab inventory refresh and remote telemetry sampling.
             async with async_session() as inventory_session:
                 await invalidate_vast_inventory(inventory_session)
+                if colab_client.is_configured():
+                    await invalidate_colab_inventory(inventory_session)
             self._vast_inventory_stop = asyncio.Event()
             self._vast_inventory_task = asyncio.create_task(
                 run_vast_inventory_refresh(async_session, self._vast_inventory_stop),
                 name="vast-inventory-refresh",
             )
-            if colab_client.is_configured():
-                self._colab_inventory_stop = asyncio.Event()
-                self._colab_inventory_task = asyncio.create_task(
-                    run_colab_inventory_refresh(async_session, self._colab_inventory_stop),
-                    name="colab-inventory-refresh",
-                )
-            else:
-                self._colab_inventory_stop = None
-                self._colab_inventory_task = None
+            # Always start Colab refresh loop so credentials added after worker
+            # startup are picked up automatically on the next 60s tick.
+            self._colab_inventory_stop = asyncio.Event()
+            self._colab_inventory_task = asyncio.create_task(
+                run_colab_inventory_refresh(async_session, self._colab_inventory_stop),
+                name="colab-inventory-refresh",
+            )
             self._remote_telemetry_stop = asyncio.Event()
             self._remote_telemetry_task = asyncio.create_task(
                 remote_telemetry.run(async_session, self._remote_telemetry_stop),
@@ -354,6 +356,10 @@ class WorkerRuntime:
                     await asyncio.gather(*background_tasks, return_exceptions=True)
             except Exception:
                 logger.warning("[WORKER] Failed draining background remote tasks on shutdown", exc_info=True)
+            try:
+                await colab_control_master.close_all()
+            except Exception:
+                logger.warning("[WORKER] Failed closing Colab SSH ControlMasters on shutdown", exc_info=True)
             if _md_reconciler is not None:
                 await _md_reconciler.stop()
                 _md_reconciler = None

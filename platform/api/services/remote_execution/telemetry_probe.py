@@ -55,7 +55,7 @@ def gpu_processes(root):
         if not owners:
             return []
         proc = subprocess.run(['nvidia-smi', '--query-compute-apps=gpu_uuid,pid,used_gpu_memory',
-            '--format=csv,noheader,nounits'], capture_output=True, text=True, timeout=3, check=True)
+            '--format=csv,noheader,nounits'], capture_output=True, text=True, timeout=6, check=True)
         rows, seen = [], set()
         for line in proc.stdout.splitlines():
             cells = [cell.strip() for cell in line.split(',')]
@@ -92,7 +92,7 @@ def snapshot(root):
     query = 'index,uuid,name,memory.total,memory.used,utilization.gpu,temperature.gpu,power.draw,power.limit'
     try:
         proc = subprocess.run(['nvidia-smi', '--query-gpu=' + query, '--format=csv,noheader,nounits'],
-                              capture_output=True, text=True, timeout=3, check=True)
+                              capture_output=True, text=True, timeout=6, check=True)
         for line in proc.stdout.splitlines()[:64]:
             cells = [s.strip() for s in line.split(',')]
             if len(cells) == 9 and cells[0].isdigit():
@@ -134,11 +134,11 @@ def snapshot(root):
     used = number(read(cg / 'memory.current')) if v2 else None
     ram_scope = 'cgroup' if v2 and used is not None else 'host'
     if v2 and used is not None:
-        # Subtract reclaimable file page cache (inactive_file) so staging SIFs/weights
-        # does not trigger false cgroup RAM exhaustion.
+        # Subtract reclaimable file page cache (active_file + inactive_file) so staging
+        # or verifying SIFs/weights does not trigger false cgroup RAM exhaustion.
         mem_stat_raw = read(cg / 'memory.stat') or ''
         mem_stat = {parts[0]: number(parts[1]) for line in mem_stat_raw.splitlines() if len(parts := line.split()) == 2}
-        reclaimable = mem_stat.get('inactive_file') or 0.0
+        reclaimable = (mem_stat.get('active_file') or 0.0) + (mem_stat.get('inactive_file') or 0.0)
         used = max(0.0, used - reclaimable)
     elif not v2:
         cg1_mem = cg / 'memory'

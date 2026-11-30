@@ -63,7 +63,7 @@ class RemoteTelemetry:
         self.epoch = uuid.uuid4().hex
         self.sequence = 0
         self._persist = persist
-        self._snapshot_cache: tuple[str, int, int, dict] | None = None
+        self._snapshot_cache: tuple[str, int, int, int, dict] | None = None
 
     @staticmethod
     def _snapshot_path() -> Path:
@@ -123,9 +123,9 @@ class RemoteTelemetry:
         try:
             path = self._snapshot_path()
             stat_result = path.stat()
-            cache_sig = (str(path), stat_result.st_mtime_ns, stat_result.st_size)
-            if self._snapshot_cache is not None and self._snapshot_cache[:3] == cache_sig:
-                payload = self._snapshot_cache[3]
+            cache_sig = (str(path), stat_result.st_ino, stat_result.st_mtime_ns, stat_result.st_size)
+            if self._snapshot_cache is not None and self._snapshot_cache[:4] == cache_sig:
+                payload = self._snapshot_cache[4]
             else:
                 payload = json.loads(path.read_text(encoding="utf-8"))
                 self._snapshot_cache = (*cache_sig, payload)
@@ -271,12 +271,26 @@ class RemoteTelemetry:
                         targets = [target for target in targets if telemetry_eligible(target)]
                         # Detached scalar snapshots; no full ORM JSON load or DB lock during SSH.
                     wanted = {identity(target) for target in targets}
+                    wanted_ids = {str(target.id) for target in targets}
                     for key in list(self.entries):
                         if key not in wanted:
                             entry = self.entries.pop(key)
                             if entry.get('task'):
                                 entry['task'].cancel()
                                 await asyncio.gather(entry['task'], return_exceptions=True)
+                            target_id_str = str(key[0])
+                            if target_id_str.startswith('colab:') and target_id_str not in wanted_ids:
+                                endpoint = target_id_str.removeprefix('colab:')
+                                if endpoint:
+                                    try:
+                                        from .colab_proxy_bridge import colab_control_master
+                                        await colab_control_master.close_master(endpoint)
+                                    except Exception:
+                                        logging.getLogger(__name__).warning(
+                                            'Failed closing Colab ControlMaster for inactive target %s',
+                                            target_id_str,
+                                            exc_info=True,
+                                        )
                     for target in targets:
                         key = identity(target)
                         entry = self.entries.setdefault(key, {'history': deque(maxlen=361), 'failures': 0, 'due': 0, 'epoch': uuid.uuid4().hex})

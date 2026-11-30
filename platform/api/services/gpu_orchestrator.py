@@ -1781,6 +1781,7 @@ async def _reserve_remote_capacity(
         shortfall: Dict[int, int] = {}
         counts: Dict[int, int] = {}
         bms_observed: Dict[int, int] = {}
+        unattributed_floor: Dict[int, int] = {}
         for owner in claims:
             assignment = (owner.provenance or {}).get("remote_execution_assignment") or {}
             indices = assignment.get("gpu_indices")
@@ -1818,6 +1819,8 @@ async def _reserve_remote_capacity(
                 else:
                     reserve = max(_reservation_shortfall_mb(owner, live, gpu_floor_mb=gpu_floor_mb), max(0, floor - (live or 0)))
                 shortfall[index] = shortfall.get(index, 0) + reserve
+                if live is None and getattr(owner, "queue_status", None) != "preparing":
+                    unattributed_floor[index] = unattributed_floor.get(index, 0) + reserve
 
         requirements = job_gpu_capacity_requirements(job.model_id, _normalize_job_params(job.params))
         info = JobInfo(id=str(job.id), name=job.name or str(job.id),
@@ -1852,12 +1855,22 @@ async def _reserve_remote_capacity(
 
         states: List[GPUState] = []
         eligible_states: List[GPUState] = []
+        use_unattributed_floor = (
+            reserved_vram_mb > 0
+            or max_vram_mb is not None
+            or str(getattr(target, "provider", "") or "").strip().lower() == "colab"
+        )
         for row in rows:
             idx = row["index"]
             raw_total_mb = int(row.get("memory_total_mb") or 0)
             observed_used_mb = int(row.get("memory_used_mb") or 0)
             bms_obs = bms_observed.get(idx, 0)
-            non_bms_obs = max(0, observed_used_mb - bms_obs)
+            estimated_bms_used = (
+                bms_obs + unattributed_floor.get(idx, 0)
+                if use_unattributed_floor
+                else bms_obs
+            )
+            non_bms_obs = max(0, observed_used_mb - estimated_bms_used)
             effective_non_bms = max(non_bms_obs, reserved_vram_mb)
             effective_used_mb = bms_obs + effective_non_bms + shortfall.get(idx, 0)
             bms_projected_mb = bms_obs + shortfall.get(idx, 0)
@@ -1877,7 +1890,21 @@ async def _reserve_remote_capacity(
                 if info.model_type == "nanopore"
                 else (info.scheduler_reservation_mb if info.scheduler_reservation_mb is not None else info.vram_estimate_mb)
             )
-            if effective_used_mb + incoming_req > raw_total_mb:
+            if info.model_type == "nanopore":
+                safety_margin = _gpu_safety_margin_mb(idx, config)
+                base_req = (
+                    info.scheduler_reservation_mb
+                    if info.scheduler_reservation_mb is not None
+                    else info.vram_estimate_mb
+                )
+                physical_floor_req = max(incoming_req, base_req)
+                if effective_used_mb + physical_floor_req + safety_margin > raw_total_mb:
+                    continue
+                if non_bms_obs > 0 and max_vram_mb is not None:
+                    gpu_fill = _gpu_target_fill(idx, config)
+                    if effective_used_mb + physical_floor_req + safety_margin > int(raw_total_mb * gpu_fill):
+                        continue
+            elif effective_used_mb + incoming_req > raw_total_mb:
                 continue
             if max_vram_mb is not None and bms_projected_mb + incoming_req > max_vram_mb:
                 continue
@@ -3236,6 +3263,8 @@ class GPUOrchestrator:
                         job.model_id, job.sequence_length or 300, params)
                     job.vram_estimate_mb = md_root_vram_estimate(params, estimate,
                         selected_plan=approval.get('plan'))
+            if session.new or session.dirty or session.deleted:
+                await session.commit()
 
             # Remote Jobs retain the canonical queue and launch authority, but
             # consume only the GPU namespace of their persisted execution target.
@@ -3254,6 +3283,7 @@ class GPUOrchestrator:
                     except Exception as exc:
                         job.remote_state = "waiting_target"
                         job.error_message = str(exc)[:1500]
+                        await session.commit()
                         continue
                     from native_components import job_gpu_capacity_requirements
                     try:
@@ -3261,6 +3291,7 @@ class GPUOrchestrator:
                     except (ValueError, OSError) as exc:
                         job.remote_state = "waiting_remote_capacity"
                         job.error_message = f"Native GPU requirements unavailable: {exc}"[:1500]
+                        await session.commit()
                         continue
                     minimum_gpu_memory_mb = capacity_requirements["minimum_gpu_memory_mb"]
                     vram = (max(job.vram_estimate_mb, capacity_requirements.get("gpu_memory_mb", 0))
@@ -3293,11 +3324,13 @@ class GPUOrchestrator:
                         except ValueError as exc:
                             job.remote_state = "waiting_remote_gpu"
                             job.error_message = str(exc)
+                            await session.commit()
                             continue
                     remote_gpu = requested_remote_gpus[0] if requested_remote_gpus else None
                     if any(gpu_id < 0 or gpu_id >= gpu_count for gpu_id in requested_remote_gpus):
                         job.remote_state = "waiting_remote_gpu"
                         job.error_message = "Pinned remote GPU is outside the active target inventory"
+                        await session.commit()
                         continue
                     admission_snapshot: Dict[str, Any] = {}
                     if gpu_consuming:
@@ -3310,12 +3343,17 @@ class GPUOrchestrator:
                             job.error_message = str(
                                 telemetry.get("error") or "Remote GPU telemetry is unavailable"
                             )[:1500]
+                            await session.commit()
                             continue
                         admission_snapshot = {"telemetry": telemetry}
                     admission_snapshot["target_identity"] = {
                         key: getattr(target, key)
                         for key in ("host", "port", "username", "remote_root", "host_key_sha256")
                     }
+                    # Ensure session is clean before _claim_remote_job so
+                    # _begin_immediate_if_sqlite always acquires BEGIN IMMEDIATE.
+                    if session.new or session.dirty or session.deleted:
+                        await session.commit()
                     claimed_params = await _claim_remote_job(
                         session,
                         job,
@@ -3339,25 +3377,49 @@ class GPUOrchestrator:
                             ).values(remote_state="waiting_remote_capacity",
                                 error_message="Waiting for available target placement and VRAM capacity"
                             ).execution_options(synchronize_session=False))
+                            await session.commit()
                             await session.refresh(job)
                         continue
                     remote_gpu = job.assigned_gpu
                     await session.commit()
-                    remote_launch = self.launch_nextflow_job(
-                        job_id=job.id,
-                        model_id=job.model_id,
-                        mode=job.mode,
-                        params=claimed_params,
-                        output_dir=job.child_output_dir or job.output_dir,
-                    )
-                    if not isinstance(remote_launch, asyncio.Task):
-                        await remote_launch
-                    logger.info(
-                        "[LAUNCH REMOTE] %s on %s GPU %s",
-                        job.name,
-                        job.execution_target_id,
-                        remote_gpu,
-                    )
+                    try:
+                        remote_launch = self.launch_nextflow_job(
+                            job_id=job.id,
+                            model_id=job.model_id,
+                            mode=job.mode,
+                            params=claimed_params,
+                            output_dir=job.child_output_dir or job.output_dir,
+                        )
+                        if not isinstance(remote_launch, asyncio.Task):
+                            await remote_launch
+                        logger.info(
+                            "[LAUNCH REMOTE] %s on %s GPU %s",
+                            job.name,
+                            job.execution_target_id,
+                            remote_gpu,
+                        )
+                    except Exception as exc:
+                        logger.error(
+                            "[LAUNCH REMOTE FAILED] %s on %s GPU %s: %s",
+                            job.name,
+                            job.execution_target_id,
+                            remote_gpu,
+                            exc,
+                            exc_info=True,
+                        )
+                        try:
+                            from services.remote_execution.executor import fail_remote_prestart
+                            await fail_remote_prestart(
+                                session,
+                                job,
+                                f"Remote launch handoff failed: {exc}",
+                            )
+                        except Exception:
+                            logger.warning(
+                                "[LAUNCH REMOTE FAILED] Could not publish prestart failure for %s",
+                                job.id,
+                                exc_info=True,
+                            )
                 await session.commit()
                 remote_ids = {job.id for job in remote_jobs}
                 pending_jobs = [job for job in pending_jobs if job.id not in remote_ids]

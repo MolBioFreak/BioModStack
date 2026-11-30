@@ -873,7 +873,7 @@ def test_telemetry_probe_cgroup_v2_subtracts_inactive_file(tmp_path, monkeypatch
     )
     assert snap["ram"]["scope"] == "cgroup"
     assert snap["ram"]["limit_bytes"] == 13631488000
-    assert snap["ram"]["used_bytes"] == 3000000000
+    assert snap["ram"]["used_bytes"] == 1500000000
 
 
 def test_telemetry_probe_cgroup_v2_clamps_to_zero_when_inactive_exceeds_used(tmp_path, monkeypatch):

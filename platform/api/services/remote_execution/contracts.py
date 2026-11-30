@@ -428,6 +428,13 @@ class ColabCreateRuntimeRequest(StrictModel):
 
 class ColabStopRuntimeRequest(StrictModel):
     confirm: bool = False
+    force: bool = False
+
+
+class ColabStopRuntimeResponse(StrictModel):
+    stopped: bool
+    endpoint: str
+    target_id: str
 
 
 class TargetPartitionPolicy(StrictModel):
@@ -437,8 +444,11 @@ class TargetPartitionPolicy(StrictModel):
     target_vram_fill: float | None = Field(default=None, ge=0.05, le=0.99)
 
 
-class TargetPartitionPatchRequest(TargetPartitionPolicy):
-    pass
+class TargetPartitionPatchRequest(StrictModel):
+    max_vram_mb: int | None = Field(default=None, ge=512)
+    reserved_vram_mb: int | None = Field(default=None, ge=0)
+    max_concurrent_jobs: int | None = Field(default=None, ge=1, le=64)
+    target_vram_fill: float | None = Field(default=None, ge=0.05, le=0.99)
 
 
 class RemoteFileRecord(StrictModel):
