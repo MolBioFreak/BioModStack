@@ -649,3 +649,331 @@ def test_ont_runner_preserves_recorded_runtime_only_for_cached_resume(
     assert calls[0]['params']['dorado_runtime_sif'] == expected
     # Runtime launch binding does not silently rewrite the persisted request.
     assert job.params.get('dorado_runtime_sif') == recorded
+
+
+def test_runner_completion_durably_queues_standalone_frustratometer_summary(
+    monkeypatch: pytest.MonkeyPatch,
+    transient_identity,
+    tmp_path: Path,
+) -> None:
+    from sqlalchemy import select
+    from database import AnalysisRun
+    from runtime_policy import DEPLOYMENT_ADMISSION_LOCK_ENV
+    from services import analysis_autorun, analysis_runs
+    from services.analysis_registry import FRUSTRATOMETER_SUMMARY_ANALYSIS
+    from test_frustratometer_backend import _stage_fixture_publication
+
+    data_root = tmp_path / 'data'
+    results_dir = data_root / 'results'
+    jout = results_dir / 'job-1'
+    jout.mkdir(parents=True)
+    _stage_fixture_publication(jout, 'pdb')
+    monkeypatch.setenv('BMS_DATA', str(data_root))
+    monkeypatch.setenv(DEPLOYMENT_ADMISSION_LOCK_ENV, str(tmp_path / 'admission.lock'))
+    monkeypatch.setattr(analysis_autorun, '_RECENT_AUTORUN_REQUESTS', {})
+    monkeypatch.setattr('paths.get_analysis_cache_dir', lambda: tmp_path / 'acache')
+    monkeypatch.setattr(analysis_runs, 'get_analysis_cache_dir', lambda: tmp_path / 'acache')
+
+    engine = create_async_engine(f'sqlite+aiosqlite:///{tmp_path / "frustra-standalone.db"}')
+    factory = sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+
+    async def seed() -> None:
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+        template = _job(model_id='pytorch_frustratometer', job_id='job-1')
+        async with factory() as session:
+            session.add(
+                Job(
+                    id='job-1',
+                    name='1UBQ-frustra',
+                    model_id='pytorch_frustratometer',
+                    mode='analyze',
+                    params=template.params,
+                    output_dir=str(jout),
+                    status='running',
+                    queue_status='running',
+                    started_at=datetime.utcnow(),
+                    nextflow_run_id=template.nextflow_run_id,
+                )
+            )
+            await session.commit()
+
+    asyncio.run(seed())
+    monkeypatch.setattr(database, 'async_session', factory)
+    monkeypatch.setattr(
+        runner,
+        'show_unit_properties',
+        lambda *_args: ownership.UnitProperties(
+            'active', 'running', '', '42', '0', 'success',
+            ownership.workflow_slice_for_lane('development'), 'invocation-1',
+        ),
+    )
+
+    async def fake_launch(**kwargs):
+        async with factory() as session:
+            row = await session.get(Job, kwargs['job_id'])
+            assert row is not None
+            row.status = 'completed'
+            row.queue_status = 'completed'
+            await session.commit()
+        # Simulate nextflow.py's fire-and-forget schedule call alongside runner await.
+        analysis_autorun.schedule_viewer_minimum_analyses_for_job(kwargs['job_id'])
+
+    monkeypatch.setattr(nextflow, 'launch_nextflow_job', fake_launch)
+    try:
+        assert asyncio.run(runner.run_workflow_job('job-1', 'development')) == 0
+
+        async def verify() -> None:
+            async with factory() as session:
+                rows = list(
+                    (await session.execute(
+                        select(AnalysisRun).where(
+                            AnalysisRun.subject_kind == 'job',
+                            AnalysisRun.subject_id == 'job-1',
+                            AnalysisRun.analysis_type == FRUSTRATOMETER_SUMMARY_ANALYSIS,
+                        )
+                    )).scalars().all()
+                )
+                assert len(rows) == 1
+                assert rows[0].status == 'queued'
+                assert rows[0].requested_by == 'system:auto'
+                assert (rows[0].params_json or {}).get('candidate_id') == ''
+
+            # Re-running autorun must reuse the committed row without duplicates.
+            await analysis_autorun.ensure_viewer_minimum_analyses_for_job('job-1')
+            async with factory() as session:
+                rows = list(
+                    (await session.execute(
+                        select(AnalysisRun).where(
+                            AnalysisRun.subject_kind == 'job',
+                            AnalysisRun.subject_id == 'job-1',
+                            AnalysisRun.analysis_type == FRUSTRATOMETER_SUMMARY_ANALYSIS,
+                        )
+                    )).scalars().all()
+                )
+                assert len(rows) == 1
+
+        asyncio.run(verify())
+    finally:
+        asyncio.run(engine.dispose())
+
+
+@pytest.mark.parametrize('final_status', ['completed', 'awaiting_input'])
+def test_runner_completion_durably_queues_parent_frustratometer_candidates(
+    monkeypatch: pytest.MonkeyPatch,
+    transient_identity,
+    tmp_path: Path,
+    final_status: str,
+) -> None:
+    import json
+    from sqlalchemy import select
+    from database import AnalysisRun
+    from services import analysis_autorun, analysis_runs
+    from services.analysis_registry import FRUSTRATOMETER_SUMMARY_ANALYSIS
+    from test_frustratometer_backend import _stage_fixture_publication
+
+    data_root = tmp_path / 'data'
+    results_dir = data_root / 'results'
+    parent_out = results_dir / 'job-1'
+    child_out = results_dir / 'child-frustra'
+    comp_dir = parent_out / 'components' / 'component-frustra_a'
+    parent_out.mkdir(parents=True)
+    child_out.mkdir(parents=True)
+    comp_dir.mkdir(parents=True)
+    _stage_fixture_publication(comp_dir, 'pdb')
+    _stage_fixture_publication(child_out, 'pdb')
+    (parent_out / 'frustratometer_parent_receipt.json').write_text(
+        json.dumps({
+            'schema_name': 'bms_frustratometer_parent_receipt',
+            'model_id': 'pytorch_frustratometer',
+            'parent_job_id': 'job-1',
+            'candidates': [
+                {
+                    'candidate_id': 'cand_comp',
+                    'status': 'completed',
+                    'execution_mode': 'local',
+                    'child_job_id': 'component:frustra_a',
+                    'source_filename': 'cand_comp.pdb',
+                },
+                {
+                    'candidate_id': 'cand_child',
+                    'status': 'completed',
+                    'execution_mode': 'local',
+                    'child_job_id': 'child-frustra',
+                    'source_filename': 'cand_child.pdb',
+                },
+                {
+                    'candidate_id': 'cand_failed',
+                    'status': 'failed',
+                    'execution_mode': 'local',
+                    'child_job_id': 'component:frustra_fail',
+                    'source_filename': 'cand_failed.pdb',
+                },
+            ],
+        }),
+        encoding='utf-8',
+    )
+    monkeypatch.setenv('BMS_DATA', str(data_root))
+    monkeypatch.setattr('paths.get_analysis_cache_dir', lambda: tmp_path / 'acache')
+    monkeypatch.setattr(analysis_runs, 'get_analysis_cache_dir', lambda: tmp_path / 'acache')
+
+    engine = create_async_engine(f'sqlite+aiosqlite:///{tmp_path / "frustra-parent.db"}')
+    factory = sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+
+    async def seed() -> None:
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+        template = _job(model_id='boltzgen', job_id='job-1')
+        async with factory() as session:
+            session.add_all([
+                Job(
+                    id='job-1',
+                    name='parent-workflow',
+                    model_id='boltzgen',
+                    mode='denovo',
+                    params=template.params,
+                    output_dir=str(parent_out),
+                    status='running',
+                    queue_status='running',
+                    started_at=datetime.utcnow(),
+                    nextflow_run_id=template.nextflow_run_id,
+                ),
+                Job(
+                    id='child-frustra',
+                    parent_job_id='job-1',
+                    name='child-frustra',
+                    model_id='pytorch_frustratometer',
+                    mode='analyze',
+                    params={},
+                    output_dir=str(child_out),
+                    status='completed',
+                    queue_status='completed',
+                ),
+            ])
+            await session.commit()
+
+    asyncio.run(seed())
+    monkeypatch.setattr(database, 'async_session', factory)
+    monkeypatch.setattr(
+        runner,
+        'show_unit_properties',
+        lambda *_args: ownership.UnitProperties(
+            'active', 'running', '', '42', '0', 'success',
+            ownership.workflow_slice_for_lane('development'), 'invocation-1',
+        ),
+    )
+
+    async def fake_launch(**kwargs):
+        async with factory() as session:
+            row = await session.get(Job, kwargs['job_id'])
+            assert row is not None
+            row.status = final_status
+            row.queue_status = 'completed'
+            row.awaiting_input = final_status == 'awaiting_input'
+            await session.commit()
+
+    monkeypatch.setattr(nextflow, 'launch_nextflow_job', fake_launch)
+    try:
+        assert asyncio.run(runner.run_workflow_job('job-1', 'development')) == 0
+
+        async def verify() -> None:
+            async with factory() as session:
+                rows = list(
+                    (await session.execute(
+                        select(AnalysisRun).where(
+                            AnalysisRun.subject_kind == 'job',
+                            AnalysisRun.analysis_type == FRUSTRATOMETER_SUMMARY_ANALYSIS,
+                        )
+                    )).scalars().all()
+                )
+                queued_keys = sorted(
+                    (row.subject_id, (row.params_json or {}).get('candidate_id', ''))
+                    for row in rows
+                )
+                assert queued_keys == [('child-frustra', ''), ('job-1', 'cand_comp')]
+                assert all(row.status == 'queued' and row.requested_by == 'system:auto' for row in rows)
+
+            # Re-running autorun must not create duplicate rows.
+            await analysis_autorun.ensure_viewer_minimum_analyses_for_job('job-1')
+            async with factory() as session:
+                rows = list(
+                    (await session.execute(
+                        select(AnalysisRun).where(
+                            AnalysisRun.subject_kind == 'job',
+                            AnalysisRun.analysis_type == FRUSTRATOMETER_SUMMARY_ANALYSIS,
+                        )
+                    )).scalars().all()
+                )
+                assert len(rows) == 2
+
+        asyncio.run(verify())
+    finally:
+        asyncio.run(engine.dispose())
+
+
+def test_runner_isolates_viewer_minimum_autorun_failure(
+    monkeypatch: pytest.MonkeyPatch,
+    transient_identity,
+) -> None:
+    from services import analysis_autorun
+
+    job = _job()
+    monkeypatch.setattr(database, 'async_session', lambda: _Session(job))
+    monkeypatch.setattr(
+        runner,
+        'show_unit_properties',
+        lambda *_args: ownership.UnitProperties(
+            'active', 'running', '', '42', '0', 'success',
+            ownership.workflow_slice_for_lane('development'), 'invocation-1',
+        ),
+    )
+    calls = []
+
+    async def fake_launch(**kwargs):
+        job.status = 'completed'
+        job.queue_status = 'completed'
+
+    async def broken_autorun(job_id: str):
+        calls.append(job_id)
+        raise RuntimeError('simulated autorun error')
+
+    monkeypatch.setattr(nextflow, 'launch_nextflow_job', fake_launch)
+    monkeypatch.setattr(analysis_autorun, 'ensure_viewer_minimum_analyses_for_job', broken_autorun)
+
+    assert asyncio.run(runner.run_workflow_job('job-1', 'development')) == 0
+    assert calls == ['job-1']
+    assert ownership.latest_execution_attempt(job.params)['state'] == 'completed'
+
+
+def test_runner_skips_viewer_minimum_autorun_on_failed_job(
+    monkeypatch: pytest.MonkeyPatch,
+    transient_identity,
+) -> None:
+    from services import analysis_autorun
+
+    job = _job()
+    monkeypatch.setattr(database, 'async_session', lambda: _Session(job))
+    monkeypatch.setattr(
+        runner,
+        'show_unit_properties',
+        lambda *_args: ownership.UnitProperties(
+            'active', 'running', '', '42', '0', 'success',
+            ownership.workflow_slice_for_lane('development'), 'invocation-1',
+        ),
+    )
+    calls = []
+
+    async def fake_launch(**kwargs):
+        job.status = 'failed'
+        job.queue_status = 'failed'
+        job.error_message = 'workflow failed'
+
+    async def record_autorun(job_id: str):
+        calls.append(job_id)
+        return {'designs': 0, 'queued': 0, 'reused': 0, 'skipped': 0}
+
+    monkeypatch.setattr(nextflow, 'launch_nextflow_job', fake_launch)
+    monkeypatch.setattr(analysis_autorun, 'ensure_viewer_minimum_analyses_for_job', record_autorun)
+
+    assert asyncio.run(runner.run_workflow_job('job-1', 'development')) == 1
+    assert calls == []

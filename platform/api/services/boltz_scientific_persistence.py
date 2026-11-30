@@ -49,6 +49,13 @@ def _json(content):
 
 def _local_retained_gpu_index(job, params):
     """Return the retained local scheduler GPU index if still bound to this Job."""
+    from services.execution_ownership import (
+        EXECUTION_ATTEMPTS_PARAM,
+        EXECUTION_ATTEMPT_SCHEMA,
+        VALID_LANES,
+        deterministic_unit_name,
+    )
+
     assigned = getattr(job, 'assigned_gpu', None)
     if assigned is not None:
         return assigned if type(assigned) is int and assigned >= 0 else None
@@ -69,6 +76,30 @@ def _local_retained_gpu_index(job, params):
             gpu = record.get('gpu_index')
             if type(gpu) is int and gpu >= 0:
                 return gpu
+    attempts = params.get(EXECUTION_ATTEMPTS_PARAM)
+    if isinstance(attempts, list) and attempts:
+        latest = attempts[-1]
+        if isinstance(latest, dict) and 'assigned_gpu' in latest and latest['assigned_gpu'] is not None:
+            gpu = latest['assigned_gpu']
+            lane = latest.get('lane')
+            attempt = latest.get('attempt')
+            unit = latest.get('unit')
+            invocation_id = latest.get('invocation_id')
+            run_id = getattr(job, 'nextflow_run_id', None)
+            if (
+                type(gpu) is int and gpu >= 0
+                and latest.get('schema') == EXECUTION_ATTEMPT_SCHEMA
+                and latest.get('state') in {'started', 'completed'}
+                and lane in VALID_LANES
+                and type(attempt) is int and attempt >= 1
+                and bool(job_id.strip())
+                and isinstance(unit, str)
+                and unit == deterministic_unit_name(lane, job_id, attempt)
+                and isinstance(invocation_id, str) and bool(invocation_id.strip())
+                and isinstance(run_id, str) and run_id == unit
+            ):
+                return gpu
+            return None
     pinned = getattr(job, 'pinned_gpu', None)
     if type(pinned) is int and pinned >= 0:
         return pinned

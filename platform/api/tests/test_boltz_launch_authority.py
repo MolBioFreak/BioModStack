@@ -336,3 +336,229 @@ def test_local_completed_released_job_rejects_tampering(tmp_path, damage):
         current.params['resource_usage_receipts'] = [{'job_id': 'other', 'dispatch': {'gpu_index': 0}}]
     with pytest.raises(ValueError, match='Boltz launch authority job/input binding changed'):
         _verified_publication(current, tmp_path)
+
+
+async def _complete_local_boltz_via_runner(
+    tmp_path,
+    monkeypatch,
+    *,
+    user_gpu=None,
+    initial_state='planned',
+    release_in_nextflow=True,
+):
+    import database
+    import workflow_job_runner as runner
+    from services import execution_ownership as ownership
+    from services.boltz_scientific_persistence import _verified_publication
+    from services.result_ingester import ingest_job_results
+
+    current = _local_publication_job(tmp_path, user_gpu=user_gpu)
+    sealed = copy.deepcopy(current.provenance[KEY])
+    before, receipt = _verified_publication(current, tmp_path)
+    unit = ownership.deterministic_unit_name('development', current.id, 1)
+    attempt_receipt = ownership.planned_execution_attempt(
+        lane='development',
+        job_id=current.id,
+        generation=1,
+        attempt=1,
+        unit=unit,
+        owner_nonce='nonce-boltz',
+        request_fingerprint_value='fp-boltz',
+    )
+    if initial_state == 'started':
+        attempt_receipt.update({
+            'state': 'started',
+            'invocation_id': 'inv-boltz',
+            'started_at': ownership.utc_timestamp(),
+        })
+    current.params = ownership.append_execution_attempt(current.params, attempt_receipt)
+    current.nextflow_run_id = unit
+    current.status = 'running'
+    current.queue_status = 'running'
+    current.pinned_gpu = None
+
+    factory, engine = await setup(tmp_path)
+    async with factory() as session:
+        session.add(current)
+        await session.commit()
+
+    monkeypatch.setenv('BMS_WORKFLOW_ADAPTER_LANE', 'development')
+    monkeypatch.setenv('BMS_STATE_DIR', str(tmp_path / 'state'))
+    monkeypatch.setenv('BMS_DB_PATH', str(tmp_path / 'test.db'))
+    monkeypatch.setenv('BMS_WORK', str(tmp_path / 'work'))
+    monkeypatch.setenv('BMS_RESULTS_DIR', str(tmp_path))
+    monkeypatch.setenv('BMS_TRANSIENT_WORKFLOW_UNIT', '1')
+    monkeypatch.setenv('BMS_TRANSIENT_WORKFLOW_UNIT_NAME', unit)
+    monkeypatch.setenv('BMS_TRANSIENT_WORKFLOW_OWNER_NONCE', 'nonce-boltz')
+    monkeypatch.setenv('INVOCATION_ID', 'inv-boltz')
+    monkeypatch.setattr(database, 'async_session', factory)
+    monkeypatch.setattr('paths.get_analysis_cache_dir', lambda: tmp_path / 'analysis_cache')
+    monkeypatch.setattr('services.analysis_runs.get_analysis_cache_dir', lambda: tmp_path / 'analysis_cache')
+    monkeypatch.setattr(
+        runner,
+        'show_unit_properties',
+        lambda *_args: ownership.UnitProperties(
+            'active', 'running', '', '42', '0', 'success',
+            ownership.workflow_slice_for_lane('development'), 'inv-boltz',
+        ),
+    )
+
+    async def fake_launch(**kwargs):
+        async with factory() as session:
+            row = await session.get(Job, kwargs['job_id'])
+            assert row is not None
+            assert await ingest_job_results(row.id, kwargs['output_dir'], session) == 1
+            row.status = 'completed'
+            row.queue_status = 'completed'
+            if release_in_nextflow:
+                row.params = ownership.release_scheduler_gpu_assignment(row.params)
+                row.assigned_gpu = None
+            await session.commit()
+
+    monkeypatch.setattr(nextflow, 'launch_nextflow_job', fake_launch)
+    rc = await runner.run_workflow_job(current.id, 'development')
+    assert rc == 0
+    return factory, engine, sealed, before, receipt, unit
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('user_gpu', [None, 3])
+@pytest.mark.parametrize('initial_state,release_in_nextflow', [
+    ('planned', True),
+    ('started', True),
+    ('started', False),
+])
+async def test_local_boltz_completion_via_runner_allows_structure_readback_without_409(
+    tmp_path, monkeypatch, user_gpu, initial_state, release_in_nextflow,
+):
+    from fastapi import FastAPI
+    from httpx import ASGITransport, AsyncClient
+    from sqlalchemy import select
+    from database import Design, get_session
+    from routers.designs import get_pae_data, router as designs_router
+    from services import execution_ownership as ownership
+    from services.boltz_scientific_persistence import _verified_publication
+
+    factory, engine, sealed, before, receipt, unit = await _complete_local_boltz_via_runner(
+        tmp_path,
+        monkeypatch,
+        user_gpu=user_gpu,
+        initial_state=initial_state,
+        release_in_nextflow=release_in_nextflow,
+    )
+    try:
+        async with factory() as session:
+            reloaded = await session.get(Job, 'job')
+            design = (await session.execute(select(Design).where(Design.job_id == 'job'))).scalar_one()
+            assert reloaded is not None
+            assert reloaded.status == 'completed'
+            assert reloaded.assigned_gpu is None
+            assert reloaded.pinned_gpu is None
+            assert ownership.SCHEDULER_GPU_ASSIGNMENT_PARAM not in reloaded.params
+            assert reloaded.params.get('gpu_id') == user_gpu
+            assert 'resource_usage_receipts' not in reloaded.params
+            assert '_global_dispatch_authority' not in reloaded.params
+            latest = ownership.latest_execution_attempt(reloaded.params)
+            assert latest is not None
+            assert latest['state'] == 'completed'
+            assert latest['unit'] == unit
+            assert latest['assigned_gpu'] == 0
+            assert reloaded.provenance[KEY] == sealed
+
+            after, returned = _verified_publication(reloaded, tmp_path)
+            assert after == before and returned == receipt
+
+            app = FastAPI()
+            app.include_router(designs_router, prefix='/designs')
+
+            async def _dep():
+                yield session
+
+            app.dependency_overrides[get_session] = _dep
+            async with AsyncClient(transport=ASGITransport(app=app), base_url='http://test') as client:
+                resp = await client.get(f'/designs/{design.id}/pdb')
+                assert resp.status_code == 200, resp.text
+                assert resp.content == before[design.name]['snapshots']['structure']
+
+            pae = await get_pae_data(design.id, 200, session)
+            assert pae.status == 'ok'
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('damage', [
+    'science', 'input', 'user_gpu', 'wrong_attempt_gpu', 'bool_attempt_gpu',
+    'negative_attempt_gpu', 'foreign_attempt_unit', 'mismatched_run_id',
+    'planned_attempt_state', 'failed_attempt_state', 'missing_invocation_id',
+    'wrong_attempt_schema', 'stale_prior_attempt_only',
+])
+async def test_local_completed_runner_attempt_gpu_rejects_tampering(tmp_path, monkeypatch, damage):
+    from fastapi import FastAPI
+    from httpx import ASGITransport, AsyncClient
+    from sqlalchemy import select
+    from database import Design, get_session
+    from routers.designs import router as designs_router
+    from services import execution_ownership as ownership
+    from services.boltz_scientific_persistence import _verified_publication
+
+    factory, engine, _sealed, _before, _receipt, unit = await _complete_local_boltz_via_runner(
+        tmp_path, monkeypatch,
+    )
+    try:
+        async with factory() as session:
+            reloaded = await session.get(Job, 'job')
+            design = (await session.execute(select(Design).where(Design.job_id == 'job'))).scalar_one()
+            params = copy.deepcopy(reloaded.params)
+            latest = params[ownership.EXECUTION_ATTEMPTS_PARAM][-1]
+            if damage == 'science':
+                params['boltz_sampling_steps'] = 201
+            elif damage == 'input':
+                params['sequence_input'] = 'CCC'
+            elif damage == 'user_gpu':
+                params['gpu_id'] = 0
+            elif damage == 'wrong_attempt_gpu':
+                latest['assigned_gpu'] = 1
+            elif damage == 'bool_attempt_gpu':
+                latest['assigned_gpu'] = True
+            elif damage == 'negative_attempt_gpu':
+                latest['assigned_gpu'] = -1
+            elif damage == 'foreign_attempt_unit':
+                foreign = ownership.deterministic_unit_name('development', 'other-job', 1)
+                latest['unit'] = foreign
+                reloaded.nextflow_run_id = foreign
+            elif damage == 'mismatched_run_id':
+                reloaded.nextflow_run_id = ownership.deterministic_unit_name('development', 'job', 2)
+            elif damage == 'planned_attempt_state':
+                latest['state'] = 'planned'
+            elif damage == 'failed_attempt_state':
+                latest['state'] = 'failed'
+            elif damage == 'missing_invocation_id':
+                latest['invocation_id'] = ''
+            elif damage == 'wrong_attempt_schema':
+                latest['schema'] = 'bms.workflow-execution-attempt.v0'
+            elif damage == 'stale_prior_attempt_only':
+                second = dict(latest, attempt=2, generation=2,
+                              unit=ownership.deterministic_unit_name('development', 'job', 2))
+                second.pop('assigned_gpu', None)
+                params[ownership.EXECUTION_ATTEMPTS_PARAM].append(second)
+                reloaded.nextflow_run_id = second['unit']
+            reloaded.params = params
+            await session.commit()
+
+            with pytest.raises(ValueError, match='Boltz launch authority job/input binding changed'):
+                _verified_publication(reloaded, tmp_path)
+
+            app = FastAPI()
+            app.include_router(designs_router, prefix='/designs')
+
+            async def _dep():
+                yield session
+
+            app.dependency_overrides[get_session] = _dep
+            async with AsyncClient(transport=ASGITransport(app=app), base_url='http://test') as client:
+                resp = await client.get(f'/designs/{design.id}/pdb')
+                assert resp.status_code == 409
+                assert resp.json()['detail'] == 'invalid_scientific_structure_binding'
+    finally:
+        await engine.dispose()

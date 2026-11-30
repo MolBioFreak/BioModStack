@@ -1,13 +1,16 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import asynccontextmanager
 import logging
 import os
 import time
 from typing import Iterable, Sequence
+import weakref
 
 from sqlalchemy import select
 
+import database
 from database import AnalysisRun, Design, Job, async_session
 from services.analysis_registry import (
     ANTIBODY_ANNOTATION_PACK_ANALYSIS,
@@ -37,6 +40,37 @@ _AUTORUN_DEBOUNCE_SECONDS = 45.0
 # designs and analysis runs. Completion and ingest callers do not consult this.
 _SETTLED_ROUND_PREDICTIONS: dict[str, float] = {}
 _SETTLED_RECOVERY_SECONDS = 600.0
+_INITIAL_ASYNC_SESSION = async_session
+_JOB_AUTORUN_LOCKS: weakref.WeakKeyDictionary[
+    asyncio.AbstractEventLoop, dict[str, tuple[asyncio.Lock, int]]
+] = weakref.WeakKeyDictionary()
+
+
+def _session_factory():
+    if async_session is not _INITIAL_ASYNC_SESSION:
+        return async_session
+    return database.async_session
+
+
+@asynccontextmanager
+async def _job_autorun_lock(job_id: str):
+    loop = asyncio.get_running_loop()
+    locks = _JOB_AUTORUN_LOCKS.setdefault(loop, {})
+    lock, waiters = locks.get(job_id, (None, 0))
+    if lock is None:
+        lock = asyncio.Lock()
+    locks[job_id] = (lock, waiters + 1)
+    try:
+        async with lock:
+            yield
+    finally:
+        current = locks.get(job_id)
+        if current is not None:
+            cur_lock, cur_waiters = current
+            if cur_waiters <= 1:
+                locks.pop(job_id, None)
+            else:
+                locks[job_id] = (cur_lock, cur_waiters - 1)
 
 
 def recently_settled(job_id: str | None) -> bool:
@@ -153,7 +187,15 @@ async def _ensure_job_stats_analyses(session, job: Job) -> dict[str, int]:
     return {"queued": queued, "reused": reused, "skipped": skipped}
 
 async def ensure_viewer_minimum_analyses_for_job(job_id: str) -> dict[str, int]:
-    async with async_session() as session:
+    normalized_job_id = str(job_id or "").strip()
+    if not normalized_job_id:
+        return {"designs": 0, "queued": 0, "reused": 0, "skipped": 0}
+    async with _job_autorun_lock(normalized_job_id):
+        return await _ensure_viewer_minimum_analyses_for_job_unlocked(normalized_job_id)
+
+
+async def _ensure_viewer_minimum_analyses_for_job_unlocked(job_id: str) -> dict[str, int]:
+    async with _session_factory()() as session:
         result = await session.execute(select(Job).where(Job.id == str(job_id)))
         job = result.scalar_one_or_none()
         if job is None or not _terminal_or_review_ready(job):
