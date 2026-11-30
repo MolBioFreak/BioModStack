@@ -78,3 +78,28 @@ def test_named_selector_projection_is_shared_and_does_not_invent_dynamic_values(
     }
     assert not named_profile_overrides(config, ('fixture',), 'UnselectedLeaf')
     assert not named_profile_overrides(config, ('fixture',), 'DynamicLeaf')
+
+
+def test_dynamic_profile_cpus_defer_until_workstation_profile_merges():
+    # Profiles declared before workstation_ryzen7960x must evaluate params.cpus
+    # and params.cpus_per_gpu lazily; eager reads freeze top-level 24/8 defaults
+    # and break executor.cpus=4 remote local monitors.
+    root = get_code_root()
+    config = (root / 'nextflow.config').read_text()
+    assert 'cpus = { (params.cpus ?: 4) as int }' in config
+    assert 'cpus = { (params.cpus_per_gpu ?: 4) as int }' in config
+    for model_id, mode, entrypoint, profile in (
+        ('protonpottsmpnn', 'redesign', 'workflows/protonpottsmpnn_design.nf', 'protonpottsmpnn_design'),
+        ('pytorch_frustratometer', 'analyze', 'workflows/frustratometer_analysis.nf', 'frustratometer_analysis'),
+    ):
+        plan = build_selected_execution_plan(
+            model_id=model_id, mode=mode, entrypoint=entrypoint,
+            requested={}, effective={}, native_parameters={},
+            source_identity=SourceIdentity.from_checkout(root),
+            profiles=(profile, 'workstation_ryzen7960x'),
+        )
+        target = selected_plan_target_resources(SimpleNamespace(id='fixture'), plan, gpu_ids=[0], scratch_bytes=0)
+        assert target['required']['cpus'] == 4
+        from scripts.lib.component_adapter import native_resource_config
+        rendered = native_resource_config(plan.to_dict(), target, '/fixture/compute.lock', root)
+        assert 'executor.cpus = 4' in rendered
