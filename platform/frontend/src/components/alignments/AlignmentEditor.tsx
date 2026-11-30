@@ -231,7 +231,7 @@ export default function AlignmentEditor({ model, initialMolecule, onModelChange 
                     const response = await submitJob({
                         ...scheduler,
                         launch_context_id: contextId,
-                        ...(executionTargetId ? { execution_target_id: executionTargetId } : {}),
+                        ...(hasQueryClient || executionTargetId != null ? { execution_target_id: executionTargetId } : {}),
                     }, { launchContext: true });
                     const id = response.data?.id;
                     if (typeof id !== 'string') throw new Error('Job API returned no Job ID');
@@ -243,7 +243,7 @@ export default function AlignmentEditor({ model, initialMolecule, onModelChange 
                 const response = await submitJob({
                     ...request(),
                     ...(urlContext ? { launch_context_id: urlContext } : {}),
-                    ...(executionTargetId ? { execution_target_id: executionTargetId } : {}),
+                    execution_target_id: executionTargetId,
                 }); const id = response.data?.id;
                 if (typeof id !== 'string') throw new Error('Job API returned no Job ID');
                 if (urlContext) { remember(urlContext, id); await bind(urlContext, id); }

@@ -245,6 +245,9 @@ export default defineConfig(({ mode }) => ({
       '/api': {
         target: devApiTarget,
         changeOrigin: true,
+        // Keep the local dev proxy alive across slow Colab runtime assigns and setup operations.
+        timeout: 600_000,
+        proxyTimeout: 600_000,
         ...(devApiProxySecret ? { headers: { 'X-BMS-CM-Proxy-Secret': devApiProxySecret } } : {}),
       }
     }

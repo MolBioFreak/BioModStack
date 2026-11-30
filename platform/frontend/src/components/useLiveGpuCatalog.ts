@@ -7,8 +7,8 @@ import { buildGpuCatalog, listGpuCatalogEntries } from './gpuCatalog';
 import { mergeRemoteTelemetry } from './remoteTelemetryHistory';
 
 const GPU_CATALOG_MAX_AGE_MS = 15_000;
-// Match the target telemetry owner's FRESH_SECONDS, not local query freshness.
-const REMOTE_GPU_CATALOG_MAX_AGE_MS = 20_000;
+// Allow headroom for Colab proxy WebSocket telemetry probes without transient staleness.
+const REMOTE_GPU_CATALOG_MAX_AGE_MS = 30_000;
 
 interface UseLiveGpuCatalogOptions {
     enabled?: boolean;

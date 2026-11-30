@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent } from 'react';
+import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { useMutation, useQuery, useQueryClient, type UseQueryResult } from '@tanstack/react-query';
 import {
     activateExecutionTarget,
@@ -23,10 +23,34 @@ type ExecutionTargetsQuery = Pick<
 >;
 
 const COLAB_GPU_OPTIONS: ReadonlyArray<ColabCreateRuntimeRequest['gpu']> = ['T4', 'L4', 'G4', 'A100', 'H100'];
+const ACTIVE_PRELOAD_PHASES = new Set(['checking', 'transferring', 'verifying', 'cancelling', 'recovery_blocked']);
 
 function colabOperationErrorMessage(error: unknown): string {
     const detail = (error as { response?: { data?: { detail?: unknown } } } | null)?.response?.data?.detail;
     if (typeof detail === 'string' && detail.trim()) return detail;
+    if (Array.isArray(detail)) {
+        const parts = detail
+            .map((item) => {
+                if (typeof item === 'string') return item.trim();
+                if (!item || typeof item !== 'object') return '';
+                const rec = item as { loc?: unknown; msg?: unknown; message?: unknown };
+                const msg = typeof rec.msg === 'string'
+                    ? rec.msg.trim()
+                    : typeof rec.message === 'string'
+                        ? rec.message.trim()
+                        : '';
+                if (!msg) return '';
+                const locParts = Array.isArray(rec.loc)
+                    ? rec.loc
+                        .filter((seg): seg is string | number => typeof seg === 'string' || typeof seg === 'number')
+                        .filter((seg, idx) => !(idx === 0 && (seg === 'body' || seg === 'query' || seg === 'path')))
+                        .map(String)
+                    : [];
+                return locParts.length > 0 ? `${locParts.join('.')}: ${msg}` : msg;
+            })
+            .filter(Boolean);
+        if (parts.length > 0) return parts.join('; ');
+    }
     return error instanceof Error && error.message ? error.message : 'Unknown error';
 }
 
@@ -76,17 +100,54 @@ function formatPartitionSummary(policy: TargetPartitionPolicy): string | null {
 
 function PartitionEditor({ target }: { target: ExecutionTarget }) {
     const queryClient = useQueryClient();
-    const initial = readPartitionPolicy(target);
-    const [maxVramInput, setMaxVramInput] = useState(initial.max_vram_mb != null ? String(initial.max_vram_mb) : '');
-    const [reservedVramInput, setReservedVramInput] = useState(String(initial.reserved_vram_mb ?? 0));
-    const [maxJobsInput, setMaxJobsInput] = useState(initial.max_concurrent_jobs != null ? String(initial.max_concurrent_jobs) : '');
-    const [targetFillInput, setTargetFillInput] = useState(initial.target_vram_fill != null ? String(initial.target_vram_fill) : '');
+    const serverPolicy = readPartitionPolicy(target);
+    const serverMaxVram = serverPolicy.max_vram_mb != null ? String(serverPolicy.max_vram_mb) : '';
+    const serverReservedVram = String(serverPolicy.reserved_vram_mb ?? 0);
+    const serverMaxJobs = serverPolicy.max_concurrent_jobs != null ? String(serverPolicy.max_concurrent_jobs) : '';
+    const serverTargetFill = serverPolicy.target_vram_fill != null ? String(serverPolicy.target_vram_fill) : '';
+
+    const [maxVramInput, setMaxVramInput] = useState(serverMaxVram);
+    const [reservedVramInput, setReservedVramInput] = useState(serverReservedVram);
+    const [maxJobsInput, setMaxJobsInput] = useState(serverMaxJobs);
+    const [targetFillInput, setTargetFillInput] = useState(serverTargetFill);
+    const [isDirty, setIsDirty] = useState(false);
     const [validationError, setValidationError] = useState<string | null>(null);
+    const editVersionRef = useRef(0);
+
+    useEffect(() => {
+        if (isDirty) return;
+        setMaxVramInput(serverMaxVram);
+        setReservedVramInput(serverReservedVram);
+        setMaxJobsInput(serverMaxJobs);
+        setTargetFillInput(serverTargetFill);
+    }, [isDirty, serverMaxVram, serverReservedVram, serverMaxJobs, serverTargetFill]);
 
     const saveMutation = useMutation({
-        mutationFn: (policy: TargetPartitionPolicy) => updateExecutionTargetPartition(target.id, policy),
-        onSuccess: () => queryClient.invalidateQueries({ queryKey: ['execution-targets'] }),
+        mutationFn: ({ policy }: { policy: TargetPartitionPolicy; version: number }) =>
+            updateExecutionTargetPartition(target.id, policy),
+        onSuccess: async (_response, variables) => {
+            await queryClient.invalidateQueries({ queryKey: ['execution-targets'] });
+            if (editVersionRef.current === variables.version) {
+                setIsDirty(false);
+            }
+        },
     });
+
+    const markDirty = () => {
+        editVersionRef.current += 1;
+        setIsDirty(true);
+        setValidationError(null);
+        if (saveMutation.isSuccess || saveMutation.isError) {
+            saveMutation.reset();
+        }
+    };
+
+    const failValidation = (message: string) => {
+        if (saveMutation.isSuccess || saveMutation.isError) {
+            saveMutation.reset();
+        }
+        setValidationError(message);
+    };
 
     const handleSubmit = (event: FormEvent) => {
         event.preventDefault();
@@ -97,7 +158,7 @@ function PartitionEditor({ target }: { target: ExecutionTarget }) {
             if (!trimmed) return { ok: true, value: null };
             const parsed = Number(trimmed);
             if (!Number.isInteger(parsed) || parsed < min || (max != null && parsed > max)) {
-                setValidationError(`${label} must be an integer${max != null ? ` between ${min} and ${max}` : ` >= ${min}`}.`);
+                failValidation(`${label} must be an integer${max != null ? ` between ${min} and ${max}` : ` >= ${min}`}.`);
                 return { ok: false };
             }
             return { ok: true, value: parsed };
@@ -109,7 +170,12 @@ function PartitionEditor({ target }: { target: ExecutionTarget }) {
         const reservedTrimmed = reservedVramInput.trim();
         const reservedVram = reservedTrimmed === '' ? 0 : Number(reservedTrimmed);
         if (!Number.isInteger(reservedVram) || reservedVram < 0) {
-            setValidationError('Reserved VRAM (MB) must be an integer >= 0.');
+            failValidation('Reserved VRAM (MB) must be an integer >= 0.');
+            return;
+        }
+
+        if (maxVram.value != null && reservedVram >= maxVram.value) {
+            failValidation('Reserved VRAM (MB) must be less than Max VRAM (MB).');
             return;
         }
 
@@ -121,22 +187,26 @@ function PartitionEditor({ target }: { target: ExecutionTarget }) {
         if (fillTrimmed !== '') {
             const parsedFill = Number(fillTrimmed);
             if (!Number.isFinite(parsedFill) || parsedFill < 0.05 || parsedFill > 0.99) {
-                setValidationError('Target VRAM fill must be between 0.05 and 0.99.');
+                failValidation('Target VRAM fill must be between 0.05 and 0.99.');
                 return;
             }
             targetFill = parsedFill;
         }
 
         saveMutation.mutate({
-            max_vram_mb: maxVram.value,
-            reserved_vram_mb: reservedVram,
-            max_concurrent_jobs: maxJobs.value,
-            target_vram_fill: targetFill,
+            policy: {
+                max_vram_mb: maxVram.value,
+                reserved_vram_mb: reservedVram,
+                max_concurrent_jobs: maxJobs.value,
+                target_vram_fill: targetFill,
+            },
+            version: editVersionRef.current,
         });
     };
 
     return (
         <form
+            noValidate
             onSubmit={handleSubmit}
             aria-label={`GPU partition policy for ${target.name ?? target.provider_instance_id}`}
             className="mt-2 space-y-2 border-t border-[var(--border-primary)] pt-2 text-xs"
@@ -147,9 +217,12 @@ function PartitionEditor({ target }: { target: ExecutionTarget }) {
                     <input
                         type="number"
                         min={512}
-                        step={256}
+                        step={1}
                         value={maxVramInput}
-                        onChange={(event) => setMaxVramInput(event.target.value)}
+                        onChange={(event) => {
+                            markDirty();
+                            setMaxVramInput(event.target.value);
+                        }}
                         placeholder="Unbounded"
                         aria-label="Max VRAM (MB)"
                         className="rounded-lg border border-[var(--border-primary)] bg-[var(--bg-primary)] px-2 py-1 text-xs text-[var(--text-primary)]"
@@ -160,9 +233,12 @@ function PartitionEditor({ target }: { target: ExecutionTarget }) {
                     <input
                         type="number"
                         min={0}
-                        step={256}
+                        step={1}
                         value={reservedVramInput}
-                        onChange={(event) => setReservedVramInput(event.target.value)}
+                        onChange={(event) => {
+                            markDirty();
+                            setReservedVramInput(event.target.value);
+                        }}
                         aria-label="Reserved VRAM (MB)"
                         className="rounded-lg border border-[var(--border-primary)] bg-[var(--bg-primary)] px-2 py-1 text-xs text-[var(--text-primary)]"
                     />
@@ -175,7 +251,10 @@ function PartitionEditor({ target }: { target: ExecutionTarget }) {
                         max={64}
                         step={1}
                         value={maxJobsInput}
-                        onChange={(event) => setMaxJobsInput(event.target.value)}
+                        onChange={(event) => {
+                            markDirty();
+                            setMaxJobsInput(event.target.value);
+                        }}
                         placeholder="Unbounded"
                         aria-label="Max concurrent jobs"
                         className="rounded-lg border border-[var(--border-primary)] bg-[var(--bg-primary)] px-2 py-1 text-xs text-[var(--text-primary)]"
@@ -187,9 +266,12 @@ function PartitionEditor({ target }: { target: ExecutionTarget }) {
                         type="number"
                         min={0.05}
                         max={0.99}
-                        step={0.05}
+                        step="any"
                         value={targetFillInput}
-                        onChange={(event) => setTargetFillInput(event.target.value)}
+                        onChange={(event) => {
+                            markDirty();
+                            setTargetFillInput(event.target.value);
+                        }}
                         placeholder="Default"
                         aria-label="Target VRAM fill"
                         className="rounded-lg border border-[var(--border-primary)] bg-[var(--bg-primary)] px-2 py-1 text-xs text-[var(--text-primary)]"
@@ -228,14 +310,18 @@ export function ColabWorkerFleet({
     const queryClient = useQueryClient();
     const [showStartForm, setShowStartForm] = useState(false);
     const [forceDetachTargetId, setForceDetachTargetId] = useState<string | null>(null);
+    const [forceStopEndpoint, setForceStopEndpoint] = useState<string | null>(null);
     const [selectedGpu, setSelectedGpu] = useState<ColabCreateRuntimeRequest['gpu']>('T4');
     const [highMem, setHighMem] = useState(false);
     const [runtimeName, setRuntimeName] = useState('');
     const [confirmStartOpen, setConfirmStartOpen] = useState(false);
     const [confirmStopEndpoint, setConfirmStopEndpoint] = useState<string | null>(null);
     const [openPartitionTargetId, setOpenPartitionTargetId] = useState<string | null>(null);
+    const submittingAttachRef = useRef<Set<string>>(new Set());
+    const [submittingAttachIds, setSubmittingAttachIds] = useState<ReadonlySet<string>>(() => new Set());
 
-    const effectiveHighMem = selectedGpu === 'L4' ? false : highMem;
+    const isHighMemIncluded = selectedGpu === 'L4';
+    const effectiveHighMem = isHighMemIncluded ? true : highMem;
     const trimmedName = runtimeName.trim();
 
     const usageQuery = useQuery({
@@ -248,6 +334,9 @@ export function ColabWorkerFleet({
 
     const colabDiscoverMutation = useMutation({
         mutationFn: refreshColabExecutionTargets,
+        onMutate: () => {
+            resetActionFeedback('discover');
+        },
         onSuccess: () => Promise.all([
             queryClient.invalidateQueries({ queryKey: ['execution-targets'] }),
             queryClient.invalidateQueries({ queryKey: ['colab-usage'] }),
@@ -256,15 +345,18 @@ export function ColabWorkerFleet({
 
     const startColabMutation = useMutation({
         mutationFn: (request: ColabCreateRuntimeRequest) => createColabRuntime(request),
+        onMutate: () => {
+            resetActionFeedback('start');
+        },
         onSuccess: () => {
             setConfirmStartOpen(false);
             setShowStartForm(false);
             setRuntimeName('');
-            return Promise.all([
-                queryClient.invalidateQueries({ queryKey: ['execution-targets'] }),
-                queryClient.invalidateQueries({ queryKey: ['colab-usage'] }),
-            ]);
         },
+        onSettled: () => Promise.all([
+            queryClient.invalidateQueries({ queryKey: ['execution-targets'] }),
+            queryClient.invalidateQueries({ queryKey: ['colab-usage'] }),
+        ]),
     });
 
     const attachColabMutation = useMutation({
@@ -272,13 +364,28 @@ export function ColabWorkerFleet({
             const target = executionTargetsQuery.data?.data.find(
                 (item) => item.provider === 'colab' && item.provider_instance_id === providerInstanceId,
             );
+            const preserveEndpoint = Boolean(
+                target && (target.active || target.state !== 'discovered') && target.remote_root,
+            );
             return activateExecutionTarget(
                 providerInstanceId,
-                target?.active ? { username: target.username ?? undefined, remote_root: target.remote_root } : undefined,
+                preserveEndpoint && target
+                    ? { username: target.username ?? undefined, remote_root: target.remote_root }
+                    : undefined,
                 'colab',
             );
         },
-        onSettled: () => queryClient.invalidateQueries({ queryKey: ['execution-targets'] }),
+        onMutate: () => {
+            resetActionFeedback('attach');
+        },
+        onSettled: async (_data, _error, providerInstanceId) => {
+            try {
+                await queryClient.invalidateQueries({ queryKey: ['execution-targets'] });
+            } finally {
+                submittingAttachRef.current.delete(providerInstanceId);
+                setSubmittingAttachIds(new Set(submittingAttachRef.current));
+            }
+        },
     });
 
     useEffect(() => {
@@ -307,6 +414,10 @@ export function ColabWorkerFleet({
     const detachColabMutation = useMutation({
         mutationFn: ({ targetId, force = false }: { targetId: string; force?: boolean }) =>
             deactivateExecutionTarget(targetId, force ? { force: true } : undefined),
+        onMutate: ({ force }) => {
+            resetActionFeedback('detach');
+            if (!force) setForceDetachTargetId(null);
+        },
         onSuccess: (response) => {
             setForceDetachTargetId(null);
             clearSelectedTargetStorage(response.data.id);
@@ -322,21 +433,64 @@ export function ColabWorkerFleet({
 
     const dismissColabMutation = useMutation({
         mutationFn: dismissExecutionTarget,
+        onMutate: () => {
+            resetActionFeedback('dismiss');
+        },
         onSuccess: () => queryClient.invalidateQueries({ queryKey: ['execution-targets'] }),
     });
 
     const stopColabMutation = useMutation({
-        mutationFn: ({ endpoint }: { endpoint: string; targetId: string }) =>
-            stopColabRuntime(endpoint, { confirm: true }),
+        mutationFn: ({ endpoint, force = false }: { endpoint: string; targetId: string; force?: boolean }) =>
+            stopColabRuntime(endpoint, force ? { confirm: true, force: true } : { confirm: true }),
+        onMutate: ({ force }) => {
+            resetActionFeedback('stop');
+            if (!force) setForceStopEndpoint(null);
+        },
         onSuccess: (response, variables) => {
             clearSelectedTargetStorage(response.data.target_id ?? variables.targetId);
             setConfirmStopEndpoint(null);
+            setForceStopEndpoint(null);
             return Promise.all([
                 queryClient.invalidateQueries({ queryKey: ['execution-targets'] }),
                 queryClient.invalidateQueries({ queryKey: ['colab-usage'] }),
             ]);
         },
+        onError: (error, variables) => {
+            const status = (error as { response?: { status?: number } } | null)?.response?.status;
+            const message = colabOperationErrorMessage(error);
+            if (
+                !variables.force
+                && (status == null || status === 409)
+                && /unpulled remote results|unpulled|force=true/i.test(message)
+            ) {
+                setForceStopEndpoint(variables.endpoint);
+            }
+        },
     });
+
+    const resetActionFeedback = (
+        active: 'discover' | 'start' | 'attach' | 'detach' | 'dismiss' | 'stop',
+    ) => {
+        if (active !== 'discover') colabDiscoverMutation.reset();
+        if (active !== 'start') startColabMutation.reset();
+        if (active !== 'attach') attachColabMutation.reset();
+        if (active !== 'detach') {
+            detachColabMutation.reset();
+            setForceDetachTargetId(null);
+        }
+        if (active !== 'dismiss') dismissColabMutation.reset();
+        if (active !== 'stop') {
+            stopColabMutation.reset();
+            setForceStopEndpoint(null);
+        }
+    };
+
+    const startAttach = (providerInstanceId: string) => {
+        if (submittingAttachRef.current.has(providerInstanceId)) return;
+        submittingAttachRef.current.add(providerInstanceId);
+        setSubmittingAttachIds(new Set(submittingAttachRef.current));
+        attachColabMutation.mutate(providerInstanceId);
+    };
 
     const colabTargets = executionTargetsQuery.isError
         ? []
@@ -381,13 +535,14 @@ export function ColabWorkerFleet({
                     <button
                         type="button"
                         aria-expanded={showStartForm}
+                        disabled={startColabMutation.isPending}
                         onClick={() => {
                             setShowStartForm((open) => {
                                 if (open) setConfirmStartOpen(false);
                                 return !open;
                             });
                         }}
-                        className="rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-2.5 py-1 text-[11px] font-medium text-emerald-200 transition-colors hover:bg-emerald-500/20"
+                        className="rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-2.5 py-1 text-[11px] font-medium text-emerald-200 transition-colors hover:bg-emerald-500/20 disabled:opacity-50"
                     >
                         Start Colab GPU
                     </button>
@@ -405,13 +560,13 @@ export function ColabWorkerFleet({
                             <select
                                 aria-label="Colab GPU"
                                 value={selectedGpu}
+                                disabled={startColabMutation.isPending}
                                 onChange={(event) => {
                                     const nextGpu = event.target.value as ColabCreateRuntimeRequest['gpu'];
                                     setSelectedGpu(nextGpu);
-                                    if (nextGpu === 'L4') setHighMem(false);
                                     setConfirmStartOpen(false);
                                 }}
-                                className="rounded-lg border border-[var(--border-primary)] bg-[var(--bg-primary)] px-2 py-1 text-xs text-[var(--text-primary)]"
+                                className="rounded-lg border border-[var(--border-primary)] bg-[var(--bg-primary)] px-2 py-1 text-xs text-[var(--text-primary)] disabled:opacity-50"
                             >
                                 {COLAB_GPU_OPTIONS.map((gpu) => (
                                     <option key={gpu} value={gpu}>{gpu}</option>
@@ -423,15 +578,15 @@ export function ColabWorkerFleet({
                                 type="checkbox"
                                 aria-label="High-RAM"
                                 checked={effectiveHighMem}
-                                disabled={selectedGpu === 'L4'}
+                                disabled={isHighMemIncluded || startColabMutation.isPending}
                                 onChange={(event) => {
                                     setHighMem(event.target.checked);
                                     setConfirmStartOpen(false);
                                 }}
                             />
                             <span>High-RAM</span>
-                            {selectedGpu === 'L4' && (
-                                <span className="text-[var(--text-muted)]">(not available on L4)</span>
+                            {isHighMemIncluded && (
+                                <span className="text-[var(--text-muted)]">(included on L4)</span>
                             )}
                         </label>
                         <label className="flex min-w-[10rem] flex-1 flex-col gap-1 text-[var(--text-secondary)]">
@@ -441,12 +596,13 @@ export function ColabWorkerFleet({
                                 aria-label="Colab runtime name"
                                 value={runtimeName}
                                 maxLength={255}
+                                disabled={startColabMutation.isPending}
                                 placeholder="Optional name"
                                 onChange={(event) => {
                                     setRuntimeName(event.target.value);
                                     setConfirmStartOpen(false);
                                 }}
-                                className="rounded-lg border border-[var(--border-primary)] bg-[var(--bg-primary)] px-2 py-1 text-xs text-[var(--text-primary)]"
+                                className="rounded-lg border border-[var(--border-primary)] bg-[var(--bg-primary)] px-2 py-1 text-xs text-[var(--text-primary)] disabled:opacity-50"
                             />
                         </label>
                         {!confirmStartOpen && (
@@ -539,14 +695,18 @@ export function ColabWorkerFleet({
                 <div className="grid gap-2 lg:grid-cols-2" aria-label="Colab workers">
                     {colabTargets.map((target) => {
                         const isReady = target.active && target.state === 'ready';
+                        const isSubmittingAttach = submittingAttachIds.has(target.provider_instance_id);
                         const isAttaching = target.state === 'probing'
+                            || isSubmittingAttach
                             || (attachColabMutation.isPending && attachColabMutation.variables === target.provider_instance_id);
+                        const hasActivePreload = Boolean(target.preload?.recovery_required)
+                            || ACTIVE_PRELOAD_PHASES.has(target.preload?.phase ?? '');
                         const stateLabel = isReady
                             ? 'Ready'
-                            : target.active
-                                ? 'Attached — runtime not ready'
-                                : isAttaching
-                                    ? 'Checking readiness'
+                            : isAttaching
+                                ? 'Checking readiness'
+                                : target.active
+                                    ? 'Attached — runtime not ready'
                                     : target.state === 'unavailable'
                                         ? 'Unavailable'
                                         : target.state === 'inactive'
@@ -567,8 +727,10 @@ export function ColabWorkerFleet({
                         const partitionSummary = formatPartitionSummary(partitionPolicy);
                         const isPartitionOpen = openPartitionTargetId === target.id;
                         const isConfirmingStop = confirmStopEndpoint === target.provider_instance_id;
+                        const canForceStop = forceStopEndpoint === target.provider_instance_id;
                         const isStoppingThis = stopColabMutation.isPending
                             && stopColabMutation.variables?.endpoint === target.provider_instance_id;
+                        const stopBlocked = isStoppingThis || isAttaching || hasActivePreload;
 
                         return (
                             <div
@@ -579,7 +741,7 @@ export function ColabWorkerFleet({
                                     <div className="min-w-0 flex-1 [overflow-wrap:anywhere] text-sm text-[var(--text-secondary)]">
                                         <div className="flex flex-wrap items-center gap-2">
                                             <span
-                                                className={`h-2 w-2 shrink-0 rounded-full ${isReady ? 'bg-emerald-400' : target.active ? 'bg-amber-400' : 'bg-slate-500'}`}
+                                                className={`h-2 w-2 shrink-0 rounded-full ${isReady ? 'bg-emerald-400' : isAttaching ? 'bg-sky-400 animate-pulse' : target.active ? 'bg-amber-400' : 'bg-slate-500'}`}
                                                 aria-hidden="true"
                                             />
                                             <span className="font-semibold text-[var(--text-primary)]">
@@ -666,8 +828,8 @@ export function ColabWorkerFleet({
                                         {!isReady && !target.can_remove_from_list && (
                                             <button
                                                 type="button"
-                                                onClick={() => attachColabMutation.mutate(target.provider_instance_id)}
-                                                disabled={!canAttach || attachColabMutation.isPending}
+                                                onClick={() => startAttach(target.provider_instance_id)}
+                                                disabled={!canAttach || isSubmittingAttach}
                                                 className="shrink-0 whitespace-nowrap rounded-xl border border-emerald-500/40 bg-emerald-500/10 px-3 py-2 text-xs font-semibold text-emerald-200 disabled:opacity-40"
                                             >
                                                 {isAttaching ? 'Attaching…' : target.active ? 'Retry setup' : 'Attach worker'}
@@ -684,8 +846,16 @@ export function ColabWorkerFleet({
                                         {!target.can_remove_from_list && (
                                             <button
                                                 type="button"
-                                                onClick={() => setConfirmStopEndpoint(target.provider_instance_id)}
-                                                disabled={isStoppingThis}
+                                                onClick={() => {
+                                                    setConfirmStopEndpoint(target.provider_instance_id);
+                                                    setForceStopEndpoint(null);
+                                                }}
+                                                disabled={stopBlocked}
+                                                title={isAttaching
+                                                    ? 'Cannot stop while worker is attaching'
+                                                    : hasActivePreload
+                                                        ? 'Cannot stop while runtime preload is active'
+                                                        : undefined}
                                                 className="shrink-0 whitespace-nowrap rounded-xl border border-red-500/40 bg-red-500/10 px-3 py-2 text-xs font-semibold text-red-200 disabled:opacity-50"
                                             >
                                                 Stop
@@ -701,25 +871,44 @@ export function ColabWorkerFleet({
                                         className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-red-500/30 bg-red-500/10 p-2.5 text-xs text-red-100"
                                     >
                                         <span>
-                                            Stop Colab runtime {target.name ?? target.provider_instance_id}? This terminates the runtime.
-                                            {activeJobs > 0 ? ` (${activeJobs} active job${activeJobs === 1 ? '' : 's'} claimed)` : ''}
+                                            {canForceStop
+                                                ? `Force stop Colab runtime ${target.name ?? target.provider_instance_id}? Unpulled remote results on this worker will be permanently lost.`
+                                                : `Stop Colab runtime ${target.name ?? target.provider_instance_id}? This terminates the runtime.${activeJobs > 0 ? ` (${activeJobs} active job${activeJobs === 1 ? '' : 's'} claimed)` : ''}`}
                                         </span>
                                         <div className="flex items-center gap-2">
+                                            {canForceStop ? (
+                                                <button
+                                                    type="button"
+                                                    disabled={stopBlocked}
+                                                    onClick={() => stopColabMutation.mutate({
+                                                        endpoint: target.provider_instance_id,
+                                                        targetId: target.id,
+                                                        force: true,
+                                                    })}
+                                                    className="rounded-lg border border-red-500/60 bg-red-500/25 px-2.5 py-1 text-xs font-semibold text-red-100 disabled:opacity-50"
+                                                >
+                                                    {isStoppingThis ? 'Stopping…' : 'Force stop'}
+                                                </button>
+                                            ) : (
+                                                <button
+                                                    type="button"
+                                                    disabled={stopBlocked}
+                                                    onClick={() => stopColabMutation.mutate({
+                                                        endpoint: target.provider_instance_id,
+                                                        targetId: target.id,
+                                                    })}
+                                                    className="rounded-lg border border-red-500/50 bg-red-500/20 px-2.5 py-1 text-xs font-semibold text-red-100 disabled:opacity-50"
+                                                >
+                                                    {isStoppingThis ? 'Stopping…' : 'Confirm stop'}
+                                                </button>
+                                            )}
                                             <button
                                                 type="button"
                                                 disabled={isStoppingThis}
-                                                onClick={() => stopColabMutation.mutate({
-                                                    endpoint: target.provider_instance_id,
-                                                    targetId: target.id,
-                                                })}
-                                                className="rounded-lg border border-red-500/50 bg-red-500/20 px-2.5 py-1 text-xs font-semibold text-red-100 disabled:opacity-50"
-                                            >
-                                                {isStoppingThis ? 'Stopping…' : 'Confirm stop'}
-                                            </button>
-                                            <button
-                                                type="button"
-                                                disabled={isStoppingThis}
-                                                onClick={() => setConfirmStopEndpoint(null)}
+                                                onClick={() => {
+                                                    setConfirmStopEndpoint(null);
+                                                    setForceStopEndpoint(null);
+                                                }}
                                                 className="rounded-lg border border-[var(--border-primary)] bg-[var(--bg-primary)] px-2.5 py-1 text-xs text-[var(--text-secondary)]"
                                             >
                                                 Cancel
@@ -730,7 +919,7 @@ export function ColabWorkerFleet({
 
                                 {isPartitionOpen && (
                                     <PartitionEditor
-                                        key={`${target.id}:${JSON.stringify(partitionPolicy)}`}
+                                        key={target.id}
                                         target={target}
                                     />
                                 )}

@@ -246,7 +246,7 @@ describe('ColabWorkerFleet', () => {
         }
     });
 
-    it('gates Start Colab GPU behind explicit confirmation, enforces L4 high_mem disable, and sends confirm: true', async () => {
+    it('gates Start Colab GPU behind explicit confirmation, marks L4 high_mem included, and sends confirm: true', async () => {
         const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
         const createPosts: unknown[] = [];
         const adapter: AxiosAdapter = async (config) => {
@@ -278,27 +278,26 @@ describe('ColabWorkerFleet', () => {
             const highMemCheckbox = container.querySelector<HTMLInputElement>('input[aria-label="High-RAM"]')!;
             const nameInput = container.querySelector<HTMLInputElement>('input[aria-label="Colab runtime name"]')!;
             expect([...gpuSelect.options].map((o) => o.value)).toEqual(['T4', 'L4', 'G4', 'A100', 'H100']);
-
-            await act(async () => {
-                highMemCheckbox.click();
-            });
-            expect(highMemCheckbox.checked).toBe(true);
+            expect(highMemCheckbox.checked).toBe(false);
 
             await act(async () => {
                 setSelectValue(gpuSelect, 'L4');
             });
             expect(highMemCheckbox.disabled).toBe(true);
-            expect(highMemCheckbox.checked).toBe(false);
-            expect(container.textContent).toContain('not available on L4');
+            expect(highMemCheckbox.checked).toBe(true);
+            expect(container.textContent).toContain('included on L4');
+            expect(container.textContent).not.toContain('not available on L4');
 
             await act(async () => {
                 setSelectValue(gpuSelect, 'A100');
             });
             expect(highMemCheckbox.disabled).toBe(false);
+            expect(highMemCheckbox.checked).toBe(false);
             await act(async () => {
                 highMemCheckbox.click();
                 setInputValue(nameInput, 'Binder A100');
             });
+            expect(highMemCheckbox.checked).toBe(true);
 
             const reviewBtn = [...container.querySelectorAll('button')].find((b) => b.textContent?.trim() === 'Start runtime');
             await act(async () => {
@@ -445,6 +444,251 @@ describe('ColabWorkerFleet', () => {
             client.clear();
         }
     });
+
+    it('accepts realistic partition values (0.99, 16000, 24000), rejects reserved >= max, and keeps Partition saved after refetch', async () => {
+        const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+        let currentTarget = colabTarget();
+        const patchCalls: unknown[] = [];
+        const adapter: AxiosAdapter = async (config) => {
+            if (config.method === 'get' && config.url === '/api/execution-targets/providers/colab/usage') {
+                return makeResponse(sampleUsage, config);
+            }
+            if (config.method === 'get' && config.url === '/api/execution-targets') {
+                return makeResponse([currentTarget], config);
+            }
+            if (config.method === 'patch' && config.url === '/api/execution-targets/colab%3Am-s-abc123/partition') {
+                const body = JSON.parse(String(config.data));
+                patchCalls.push(body);
+                currentTarget = colabTarget({
+                    capabilities: {
+                        ...currentTarget.capabilities,
+                        scheduling: { partition: body },
+                    },
+                });
+                return makeResponse(currentTarget, config);
+            }
+            throw new Error(`Unexpected request: ${config.method} ${config.url}`);
+        };
+        api.defaults.adapter = adapter;
+
+        const container = document.createElement('div');
+        document.body.appendChild(container);
+        const root = createRoot(container);
+        try {
+            await renderAndFlush(root, <QueryClientProvider client={client}><ColabFleetHarness /></QueryClientProvider>);
+            const partitionBtn = [...container.querySelectorAll('button')].find((b) => b.textContent?.trim() === 'GPU Partition')!;
+            await act(async () => { partitionBtn.click(); });
+
+            const form = container.querySelector<HTMLFormElement>('form[aria-label^="GPU partition policy"]')!;
+            expect(form.noValidate).toBe(true);
+
+            const maxVram = container.querySelector<HTMLInputElement>('input[aria-label="Max VRAM (MB)"]')!;
+            const reservedVram = container.querySelector<HTMLInputElement>('input[aria-label="Reserved VRAM (MB)"]')!;
+            const targetFill = container.querySelector<HTMLInputElement>('input[aria-label="Target VRAM fill"]')!;
+            const saveBtn = [...container.querySelectorAll('button')].find((b) => b.textContent?.trim() === 'Save partition')!;
+
+            await act(async () => {
+                setInputValue(maxVram, '16000');
+                setInputValue(reservedVram, '16000');
+            });
+            await act(async () => {
+                saveBtn.click();
+                await flush(20);
+            });
+            expect(patchCalls).toEqual([]);
+            expect(container.querySelector('[role="alert"]')?.textContent).toContain('Reserved VRAM (MB) must be less than Max VRAM (MB)');
+
+            await act(async () => {
+                setInputValue(maxVram, '24000');
+                setInputValue(reservedVram, '2000');
+                setInputValue(targetFill, '0.99');
+            });
+            await act(async () => {
+                saveBtn.click();
+                await flush(50);
+            });
+            expect(patchCalls).toEqual([{
+                max_vram_mb: 24000,
+                reserved_vram_mb: 2000,
+                max_concurrent_jobs: 1,
+                target_vram_fill: 0.99,
+            }]);
+            expect(container.textContent).toContain('Partition saved');
+            expect(container.textContent).toContain('max 24000 MB');
+            expect(container.textContent).toContain('fill 99%');
+        } finally {
+            await act(async () => root.unmount());
+            client.clear();
+        }
+    });
+
+    it('locks Start Colab GPU inputs while pending and refreshes targets + usage on error', async () => {
+        const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+        let targetFetches = 0;
+        let usageFetches = 0;
+        let rejectCreate!: (err: unknown) => void;
+        const adapter: AxiosAdapter = async (config) => {
+            if (config.method === 'get' && config.url === '/api/execution-targets/providers/colab/usage') {
+                usageFetches += 1;
+                return makeResponse(sampleUsage, config);
+            }
+            if (config.method === 'get' && config.url === '/api/execution-targets') {
+                targetFetches += 1;
+                return makeResponse([], config);
+            }
+            if (config.method === 'post' && config.url === '/api/execution-targets/providers/colab/runtimes') {
+                return await new Promise((_resolve, reject) => { rejectCreate = reject; });
+            }
+            throw new Error(`Unexpected request: ${config.method} ${config.url}`);
+        };
+        api.defaults.adapter = adapter;
+
+        const container = document.createElement('div');
+        document.body.appendChild(container);
+        const root = createRoot(container);
+        try {
+            await renderAndFlush(root, <QueryClientProvider client={client}><ColabFleetHarness /></QueryClientProvider>);
+            const initialTargets = targetFetches;
+            const initialUsage = usageFetches;
+
+            const toggleBtn = [...container.querySelectorAll('button')].find((b) => b.textContent?.trim() === 'Start Colab GPU')!;
+            await act(async () => { toggleBtn.click(); });
+            const reviewBtn = [...container.querySelectorAll('button')].find((b) => b.textContent?.trim() === 'Start runtime')!;
+            await act(async () => { reviewBtn.click(); });
+            const confirmBtn = [...container.querySelectorAll('button')].find((b) => b.textContent?.trim() === 'Confirm start')!;
+            await act(async () => { confirmBtn.click(); await flush(10); });
+
+            expect(toggleBtn.disabled).toBe(true);
+            expect(container.querySelector<HTMLSelectElement>('select[aria-label="Colab GPU"]')!.disabled).toBe(true);
+            expect(container.querySelector<HTMLInputElement>('input[aria-label="High-RAM"]')!.disabled).toBe(true);
+            expect(container.querySelector<HTMLInputElement>('input[aria-label="Colab runtime name"]')!.disabled).toBe(true);
+
+            await act(async () => {
+                rejectCreate(Object.assign(new Error('Request failed with status code 412'), {
+                    response: { status: 412, data: { detail: 'Colab assign timed out after allocation' } },
+                }));
+                await flush(50);
+            });
+            expect(targetFetches).toBeGreaterThan(initialTargets);
+            expect(usageFetches).toBeGreaterThan(initialUsage);
+            expect(container.querySelector('[role="alert"]')?.textContent).toContain('Colab assign timed out after allocation');
+        } finally {
+            await act(async () => root.unmount());
+            client.clear();
+        }
+    });
+
+    it('supports 1-click Force stop and Force detach on 409 unpulled results, dispatches target change, and formats 422 errors without masking', async () => {
+        const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+        let targets: ExecutionTarget[] = [colabTarget()];
+        const stopBodies: unknown[] = [];
+        const detachUrls: string[] = [];
+        let targetChangeEvents = 0;
+        const onTargetChange = () => { targetChangeEvents += 1; };
+        window.addEventListener('bms:execution-target-change', onTargetChange);
+
+        const adapter: AxiosAdapter = async (config) => {
+            if (config.method === 'get' && config.url === '/api/execution-targets/providers/colab/usage') {
+                return makeResponse(sampleUsage, config);
+            }
+            if (config.method === 'get' && config.url === '/api/execution-targets') {
+                return makeResponse(targets, config);
+            }
+            if (config.method === 'post' && config.url === '/api/execution-targets/providers/colab/runtimes') {
+                throw Object.assign(new Error('Request failed with status code 422'), {
+                    response: {
+                        status: 422,
+                        data: { detail: [{ loc: ['body', 'gpu'], msg: 'Input should be valid GPU' }] },
+                    },
+                });
+            }
+            if (config.method === 'post' && config.url === '/api/execution-targets/colab%3Am-s-abc123/deactivate') {
+                const force = Boolean(config.params?.force);
+                detachUrls.push(force ? 'force' : 'normal');
+                if (!force) {
+                    throw Object.assign(new Error('Request failed with status code 409'), {
+                        response: { status: 409, data: { detail: 'Worker has unpulled remote results; retry with force=true' } },
+                    });
+                }
+                return makeResponse(colabTarget({ active: false, state: 'inactive' }), config);
+            }
+            if (config.method === 'post' && config.url === '/api/execution-targets/providers/colab/runtimes/m-s-abc123/stop') {
+                const body = JSON.parse(String(config.data));
+                stopBodies.push(body);
+                if (!body.force) {
+                    throw Object.assign(new Error('Request failed with status code 409'), {
+                        response: { status: 409, data: { detail: 'Cannot stop runtime with unpulled remote results' } },
+                    });
+                }
+                targets = [];
+                return makeResponse({ stopped: true, endpoint: 'm-s-abc123', target_id: 'colab:m-s-abc123' }, config);
+            }
+            throw new Error(`Unexpected request: ${config.method} ${config.url}`);
+        };
+        api.defaults.adapter = adapter;
+
+        const container = document.createElement('div');
+        document.body.appendChild(container);
+        const root = createRoot(container);
+        try {
+            await renderAndFlush(root, <QueryClientProvider client={client}><ColabFleetHarness /></QueryClientProvider>);
+
+            // Trigger a 422 Start failure first to confirm formatting and that it does NOT mask later errors.
+            await act(async () => {
+                [...container.querySelectorAll('button')].find((b) => b.textContent?.trim() === 'Start Colab GPU')!.click();
+            });
+            await act(async () => {
+                [...container.querySelectorAll('button')].find((b) => b.textContent?.trim() === 'Start runtime')!.click();
+            });
+            await act(async () => {
+                [...container.querySelectorAll('button')].find((b) => b.textContent?.trim() === 'Confirm start')!.click();
+                await flush(40);
+            });
+            expect(container.querySelector('[role="alert"]')?.textContent).toContain('gpu: Input should be valid GPU');
+
+            // Detach 409 must replace the earlier Start failure (not be masked by it) and reveal Force detach.
+            window.sessionStorage.setItem(EXECUTION_TARGET_STORAGE_KEY, 'colab:m-s-abc123');
+            await act(async () => {
+                [...container.querySelectorAll('button')].find((b) => b.textContent?.trim() === 'Detach')!.click();
+                await flush(40);
+            });
+            expect(container.querySelector('[role="alert"]')?.textContent).toContain('Detach failed: Worker has unpulled remote results');
+            const forceDetachBtn = [...container.querySelectorAll('button')].find((b) => b.textContent?.trim() === 'Force detach')!;
+            expect(forceDetachBtn).toBeTruthy();
+            await act(async () => {
+                forceDetachBtn.click();
+                await flush(40);
+            });
+            expect(detachUrls).toEqual(['normal', 'force']);
+            expect(window.sessionStorage.getItem(EXECUTION_TARGET_STORAGE_KEY)).toBeNull();
+            expect(targetChangeEvents).toBe(1);
+
+            // Stop 409 mentioning unpulled remote results must offer 1-click Force stop.
+            window.sessionStorage.setItem(EXECUTION_TARGET_STORAGE_KEY, 'colab:m-s-abc123');
+            await act(async () => {
+                [...container.querySelectorAll('button')].find((b) => b.textContent?.trim() === 'Stop')!.click();
+            });
+            await act(async () => {
+                [...container.querySelectorAll('button')].find((b) => b.textContent?.trim() === 'Confirm stop')!.click();
+                await flush(40);
+            });
+            expect(container.querySelector('[role="alert"]')?.textContent).toContain('Stop Colab runtime failed: Cannot stop runtime with unpulled remote results');
+            const forceStopBtn = [...container.querySelectorAll('button')].find((b) => b.textContent?.trim() === 'Force stop')!;
+            expect(forceStopBtn).toBeTruthy();
+            await act(async () => {
+                forceStopBtn.click();
+                await flush(40);
+            });
+            expect(stopBodies).toEqual([{ confirm: true }, { confirm: true, force: true }]);
+            expect(window.sessionStorage.getItem(EXECUTION_TARGET_STORAGE_KEY)).toBeNull();
+            expect(targetChangeEvents).toBe(2);
+            expect(container.textContent).toContain('Colab runtime stopped: m-s-abc123');
+        } finally {
+            window.removeEventListener('bms:execution-target-change', onTargetChange);
+            await act(async () => root.unmount());
+            client.clear();
+        }
+    });
 });
 
 describe('Provider-aware labels across remote surfaces', () => {
@@ -524,6 +768,8 @@ describe('Provider-aware labels across remote surfaces', () => {
                 await flush();
             });
             expect(container.textContent).toContain('Colab instance m-s-abc123');
+            expect(container.textContent).toContain('Billed in Colab CCU');
+            expect(container.textContent).not.toContain('Rate unavailable');
             expect(container.textContent).not.toContain('Vast instance');
 
             await act(async () => {

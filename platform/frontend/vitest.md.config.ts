@@ -175,6 +175,7 @@ export default defineConfig({
             './tests/vitest/laProteinaMotifInputMounted.test.tsx',
             './tests/vitest/remoteExecutionSurfaces.test.tsx',
             './src/components/__tests__/ColabWorkerFleet.test.tsx',
+            './tests/vitest/colabBridgeUiHardening.test.tsx',
             './tests/vitest/remoteDiagnosticsMounted.test.tsx',
             './tests/vitest/structureReorchestrateRemoteMounted.test.tsx',
             './tests/vitest/remoteTelemetryHistory.test.tsx',

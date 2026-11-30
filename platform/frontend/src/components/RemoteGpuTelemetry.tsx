@@ -86,6 +86,7 @@ export function RemoteGpuTelemetry({ dashboardSize = 'standard', executionTarget
             </div>
         );
     }
+    const targetProvider = inferExecutionTargetProvider(telemetry.target, telemetry.provider);
     const hourly = asNumber(telemetry.target.pricing.hourly_rate);
     const startedAt = typeof telemetry.target.pricing.provider_started_at === 'string'
         ? Date.parse(telemetry.target.pricing.provider_started_at)
@@ -130,14 +131,18 @@ export function RemoteGpuTelemetry({ dashboardSize = 'standard', executionTarget
             {!telemetry.available && <div role="alert" className="text-sm text-amber-200">Remote telemetry unavailable. {telemetry.error}</div>}
             <div className="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1 rounded-2xl border border-[var(--border-primary)] bg-[var(--surface-card,var(--bg-secondary))] px-4 py-2 text-xs text-[var(--text-secondary)]">
                 <div>
-                    <span className="text-sm font-semibold text-[var(--text-primary)]">{formatProviderLabel(inferExecutionTargetProvider(telemetry.target, telemetry.provider))} instance {telemetry.target.provider_instance_id}</span>
+                    <span className="text-sm font-semibold text-[var(--text-primary)]">{formatProviderLabel(targetProvider)} instance {telemetry.target.provider_instance_id}</span>
                     <span className="ml-2" title={`Read-only. The worker reports every ${remoteCadenceSeconds(telemetry.sample_interval_seconds)} seconds and keeps one hour of history.`}>
                         {telemetry.observed_at ? `updated ${new Date(telemetry.observed_at).toLocaleTimeString([], { hour12: false })}` : 'waiting for first sample'}
                         {collecting ? ` · ${formatDuration(now - firstSample!)} of history` : ''}
                     </span>
                 </div>
                 <div className="tabular-nums" title={estimatedCost != null ? `Estimated session cost $${estimatedCost.toFixed(2)}` : undefined}>
-                    {hourly == null ? 'Rate unavailable' : `$${hourly.toFixed(3)}/hr`}
+                    {hourly != null
+                        ? `$${hourly.toFixed(3)}/hr`
+                        : targetProvider === 'colab'
+                            ? 'Billed in Colab CCU'
+                            : 'Rate unavailable'}
                     {uptimeMs != null && ` · up ${formatDuration(uptimeMs)}`}
                 </div>
             </div>

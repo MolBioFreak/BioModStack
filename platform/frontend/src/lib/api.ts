@@ -678,6 +678,7 @@ export interface ColabCreateRuntimeRequest {
 
 export interface ColabStopRuntimeRequest {
     confirm: boolean;
+    force?: boolean;
 }
 
 export interface ColabStopRuntimeResponse {
