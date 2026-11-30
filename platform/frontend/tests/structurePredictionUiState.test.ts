@@ -58,37 +58,60 @@ type PredictorOption = {
     disabledReason?: string;
 };
 
-test('predict mode exposes only active Structure predictors', () => {
+test('predict mode exposes all 6 active Structure predictors including Boltz + Protenix', () => {
     const options = getStructurePredictorOptions('predict');
 
-    assert.deepEqual(options.map((option: PredictorOption) => option.id), ['boltz', 'fold_cp', 'boltz_api', 'protenix', 'esmfold2']);
+    assert.deepEqual(options.map((option: PredictorOption) => option.id), ['boltz', 'fold_cp', 'boltz_api', 'protenix', 'esmfold2', 'boltz_protenix']);
     assert.equal(options.every((option: PredictorOption) => option.disabled !== true), true);
+    assert.deepEqual(resolveStructurePredictorSelection('predict', 'boltz_protenix'), {
+        requestedSelection: 'boltz_protenix',
+        canonicalSelection: 'boltz_protenix',
+        families: ['boltz', 'protenix'],
+        valid: true,
+    });
+    assert.deepEqual(getPredictorFamiliesForSelection('predict', 'boltz_protenix'), ['boltz', 'protenix']);
 });
 
-test('complex mode exposes truthful active predictor choices', () => {
+test('complex mode exposes truthful active predictor choices without misleading Protenix template copy', () => {
     const options = getStructurePredictorOptions('complex');
 
     assert.deepEqual(options.map((option: PredictorOption) => option.id), ['boltz', 'fold_cp', 'boltz_api', 'protenix', 'esmfold2', 'boltz_protenix']);
+    const protenixOption = options.find((option) => option.id === 'protenix');
+    assert.ok(protenixOption);
+    assert.doesNotMatch(protenixOption.desc, /Template-guided complex prediction/i);
 });
 
-test('legacy RF3 ensemble aliases remain historical and cannot become fresh submissions', () => {
-    const resolvedFromAll = resolveStructurePredictorSelection('complex', 'all');
-    const resolvedFromBoth = resolveStructurePredictorSelection('complex', 'both');
+test('legacy ensemble aliases replay cleanly in complex mode and stay rejected in predict mode', () => {
+    const resolvedComplexAll = resolveStructurePredictorSelection('complex', 'all');
+    const resolvedComplexBoth = resolveStructurePredictorSelection('complex', 'both');
 
-    assert.equal(resolvedFromAll.valid, false);
-    assert.deepEqual(resolvedFromAll.families, []);
-    assert.match(resolvedFromAll.error || '', /historical result review only/i);
-    assert.equal(resolvedFromBoth.valid, false);
-    assert.deepEqual(resolvedFromBoth.families, []);
+    assert.equal(resolvedComplexAll.valid, true);
+    assert.equal(resolvedComplexAll.requestedSelection, 'all');
+    assert.equal(resolvedComplexAll.canonicalSelection, 'boltz_protenix');
+    assert.deepEqual(resolvedComplexAll.families, ['boltz', 'protenix']);
+
+    assert.equal(resolvedComplexBoth.valid, true);
+    assert.equal(resolvedComplexBoth.requestedSelection, 'both');
+    assert.equal(resolvedComplexBoth.canonicalSelection, 'boltz_protenix');
+    assert.deepEqual(resolvedComplexBoth.families, ['boltz', 'protenix']);
+
+    const resolvedPredictAll = resolveStructurePredictorSelection('predict', 'all');
+    const resolvedPredictBoth = resolveStructurePredictorSelection('predict', 'both');
+    assert.equal(resolvedPredictAll.valid, false);
+    assert.deepEqual(resolvedPredictAll.families, []);
+    assert.match(resolvedPredictAll.error || '', /no established non-complex replay interpretation/i);
+    assert.equal(resolvedPredictBoth.valid, false);
+    assert.deepEqual(resolvedPredictBoth.families, []);
     assert.deepEqual(getPredictorFamiliesForSelection('complex', 'boltz_protenix'), ['boltz', 'protenix']);
 });
 
-test('RF3-only selections remain historical and cannot become fresh submissions', () => {
-    const resolved = resolveStructurePredictorSelection('complex', 'rf3');
-
-    assert.equal(resolved.valid, false);
-    assert.deepEqual(resolved.families, []);
-    assert.match(resolved.error || '', /historical result review only/i);
+test('RF3-only selections remain rejected in both predict and complex modes', () => {
+    for (const mode of ['predict', 'complex'] as const) {
+        const resolved = resolveStructurePredictorSelection(mode, 'rf3');
+        assert.equal(resolved.valid, false);
+        assert.deepEqual(resolved.families, []);
+        assert.match(resolved.error || '', /RF3 is not accepted by the standalone or complex sequence-prediction API/i);
+    }
 });
 
 test('legacy boltz cp jobs reopen as an editable Fold-CP predictor inside Structure Prediction', () => {
@@ -102,7 +125,7 @@ test('legacy boltz cp jobs reopen as an editable Fold-CP predictor inside Struct
     assert.equal(config.submitMode, 'design');
     assert.equal(config.allowPredictorSelection, true);
     assert.equal(config.showParallelJobs, false);
-    assert.equal(config.showSequenceBatch, false);
+    assert.equal(config.showSequenceBatch, true);
     assert.equal(config.showMsaControls, true);
     assert.equal(config.forcedPredictor, 'fold_cp');
 });
@@ -193,8 +216,7 @@ test('esmfold2 controls are driven by the parent structure predictor selection',
     const source = readFileSync('src/components/StructurePredictionTemplate.tsx', 'utf8');
 
     assert.match(source, /usesEsmFold2 = predictorFamilies\.includes\('esmfold2'\)/);
-    assert.match(source, /params\.model_variant = esmfold2Variant/);
-    assert.match(source, /params\.local_files_only = true/);
+    assert.match(source, /buildEsmfold2Params\(esmfold2Settings\)/);
     assert.doesNotMatch(source, /isEsmFold2Launch/);
     assert.doesNotMatch(source, /structure_launch_variant = launchConfig\.variant/);
     assert.match(source, /PDB coordinates are not structural templates/);
@@ -333,6 +355,12 @@ test('target preview helpers prefer local blob previews, infer mmcif correctly, 
     assert.equal(inferTargetStructureFormat('example_target.cif'), 'cif');
     assert.equal(inferTargetStructureFormat('example_target.mmcif'), 'cif');
     assert.equal(inferTargetStructureFormat('example_target.pdb'), 'pdb');
+    assert.equal(inferTargetStructureFormat('/api/rcsb/1ABC/file?format=cif'), 'cif');
+    assert.equal(inferTargetStructureFormat('/api/rcsb/1ABC/file?format=mmcif'), 'cif');
+    assert.equal(inferTargetStructureFormat('/api/rcsb/1ABC/file?format=pdb'), 'pdb');
+    assert.equal(inferTargetStructureFormat('chemical/x-mmcif; charset=utf-8'), 'cif');
+    assert.equal(inferTargetStructureFormat('chemical/x-pdb'), 'pdb');
+    assert.equal(inferTargetStructureFormat('mmcif'), 'cif');
 
     assert.deepEqual(
         resolveTargetPreviewSource({
@@ -344,6 +372,59 @@ test('target preview helpers prefer local blob previews, infer mmcif correctly, 
             structureUrl: 'blob:target-preview',
             format: 'cif',
         },
+    );
+
+    assert.deepEqual(
+        resolveTargetPreviewSource({
+            previewUrl: 'blob:target-preview',
+            detectedFormat: 'cif',
+            stagedPath: '/inputs/renamed.pdb',
+            targetSource: { name: '1ABC.pdb', url: '/api/rcsb/1ABC/file?format=pdb' },
+        }),
+        { structureUrl: 'blob:target-preview', format: 'cif' },
+    );
+
+    assert.deepEqual(
+        resolveTargetPreviewSource({
+            targetSource: {
+                name: 'prior_design_0',
+                url: '/api/jobs/42/structure-sources/file?source_kind=design&source_id=7',
+                document: { format: 'mmcif', logical_path: 'designs/model_0.cif' },
+            },
+        }),
+        {
+            structureUrl: '/api/jobs/42/structure-sources/file?source_kind=design&source_id=7',
+            format: 'cif',
+        },
+    );
+
+    assert.deepEqual(
+        resolveTargetPreviewSource({
+            previewUrl: 'blob:ext-free',
+            contentType: 'chemical/x-mmcif',
+            targetSource: { name: '8XYZ' },
+        }),
+        { structureUrl: 'blob:ext-free', format: 'cif' },
+    );
+
+    assert.deepEqual(
+        resolveTargetPreviewSource({
+            targetSource: {
+                name: '8XYZ',
+                document: { logical_path: 'outputs/rank_0.mmcif', download_url: '/api/jobs/9/structure-sources/file?source_kind=job_artifact&source_id=3' },
+            },
+        }),
+        {
+            structureUrl: '/api/jobs/9/structure-sources/file?source_kind=job_artifact&source_id=3',
+            format: 'cif',
+        },
+    );
+
+    assert.deepEqual(
+        resolveTargetPreviewSource({
+            targetSource: { name: '8XYZ', url: '/api/rcsb/8XYZ/file?format=cif' },
+        }),
+        { structureUrl: '/api/rcsb/8XYZ/file?format=cif', format: 'cif' },
     );
 
     assert.deepEqual(buildTargetPreviewSelection('B'), [

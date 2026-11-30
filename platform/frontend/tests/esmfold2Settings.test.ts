@@ -25,7 +25,7 @@ test('presets match compiler and canonical controls override saved aliases/prese
 });
 test('Fast MSA conditioning is rejected without changing saved intent', () => {
     const settings = hydrateEsmfold2Settings({ esmf_use_msa: true, model_variant: 'fast' });
-    assert.match(esmfold2SettingsError(settings)!, /Choose Full/);
+    assert.match(esmfold2SettingsError(settings)!, /Hosted MSA requires Full/);
     assert.equal(settings.use_msa, true); assert.equal(settings.model_variant, 'fast');
     assert.equal(esmfold2SettingsError({ ...settings, model_variant: 'full' }), null);
 });
