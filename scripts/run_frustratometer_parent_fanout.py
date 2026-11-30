@@ -228,7 +228,6 @@ def _run_local(args: argparse.Namespace) -> int:
             'params': child_params,
             'parent_job_id': parent_job_id,
             'child_stage': CHILD_STAGE,
-            'stage_family': CHILD_STAGE,
         }
         child_job_id = _submit_local_child(
             payload,

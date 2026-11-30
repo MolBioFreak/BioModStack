@@ -4695,6 +4695,66 @@ def component_checkpoint_parent_snapshot(invocation, context):
                 params=params, output_dir=invocation.native_parameters['out_dir'], provenance=provenance)
 
 
+def _materialize_component_frustratometer_inputs(
+    mode: str,
+    params: Dict[str, Any],
+    prep_dir: Path,
+    *,
+    allowed_roots: tuple[Path, ...],
+) -> dict[str, str]:
+    import hashlib
+    from scripts.lib.portable_inputs import _contained
+    from services.frustratometer.jobs import (
+        ALLOWED_STRUCTURE_EXTENSIONS,
+        INPUT_FIELD,
+        REQUEST_FIELD,
+        _SAFE_NAME_RE,
+        prepare_for_job,
+        science_params,
+    )
+    from services.ligandmpnn_interface_publication import regular_bytes
+
+    if prep_dir.is_symlink() or prep_dir.parent.is_symlink():
+        raise ValueError('PyTorch Frustratometer prepared directory must not be a symlink')
+    prep_params = params
+    req_file = prep_dir / 'request.json'
+    if (
+        not params.get(REQUEST_FIELD)
+        and not params.get(INPUT_FIELD)
+        and prep_dir.is_dir()
+        and not req_file.is_symlink()
+        and req_file.is_file()
+    ):
+        roots = [Path(root).resolve() for root in allowed_roots]
+        science = science_params(mode, params)
+        source = _contained(Path(science['target_pdb']), roots)
+        source_sha = hashlib.sha256(regular_bytes(source)).hexdigest()
+        ext = source.suffix.lower()
+        if ext not in ALLOWED_STRUCTURE_EXTENSIONS:
+            raise ValueError('PyTorch Frustratometer requires a PDB or mmCIF structure')
+        stem = _SAFE_NAME_RE.sub('_', source.stem).strip('._') or 'source'
+        owned = prep_dir / f'{stem}{ext}'
+        if owned.is_symlink() or not owned.is_file():
+            raise ValueError('Existing PyTorch Frustratometer prepared source is missing or unsafe')
+        prep_resolved = prep_dir.resolve()
+        if owned.resolve().parent != prep_resolved or req_file.resolve().parent != prep_resolved:
+            raise ValueError('Existing PyTorch Frustratometer prepared inputs escape component directory')
+        if hashlib.sha256(regular_bytes(owned)).hexdigest() != source_sha:
+            raise ValueError('PyTorch Frustratometer source bytes changed since preparation')
+        prep_params = {
+            **params,
+            REQUEST_FIELD: str(req_file.resolve()),
+            INPUT_FIELD: str(owned.resolve()),
+        }
+    return prepare_for_job(
+        mode,
+        prep_params,
+        prep_dir,
+        allowed_roots=allowed_roots,
+        retain_prepared=True,
+    )
+
+
 def compile_component_nextflow_invocation(request, context: dict):
     """Admit a native child of the selected plan through the ordinary compiler.
 
@@ -4793,6 +4853,16 @@ def compile_component_nextflow_invocation(request, context: dict):
         continuation = context.get('md_resume', {}).get(request.component_id)
         if continuation:
             params.update({key: value for key, value in continuation.items() if key.startswith('md_resume_')})
+
+    if (model_id, mode) == ('pytorch_frustratometer', 'analyze'):
+        from paths import get_inputs_dir, get_results_dir
+        prep_dir = output_dir / 'inputs' / 'frustratometer-analysis'
+        params.update(_materialize_component_frustratometer_inputs(
+            mode,
+            params,
+            prep_dir,
+            allowed_roots=(get_data_root(), get_inputs_dir(), get_results_dir(), artifact_root),
+        ))
 
     resources = context['resources']
     # MD analysis is natively CPU-only even when its root reserves a GPU.
@@ -5192,8 +5262,16 @@ def _compile_native_model_overrides(
         source_path = params.get(INPUT_FIELD)
         if request_path:
             from paths import get_inputs_dir, get_results_dir
-            read_prepared_request(mode, params,
-                allowed_roots=(get_data_root(), get_inputs_dir(), get_results_dir()))
+            read_prepared_request(
+                mode,
+                params,
+                allowed_roots=(
+                    get_data_root(),
+                    get_inputs_dir(),
+                    get_results_dir(),
+                    Path(output_dir).resolve(),
+                ),
+            )
             native_parameters.update({REQUEST_FIELD: str(request_path), INPUT_FIELD: str(source_path)})
         elif _preview_only:
             request_path = Path(output_dir) / '.frustratometer-request.json'

@@ -80,6 +80,7 @@ TRANSPORT_FIELDS = frozenset({
     "frustration_settings",
 })
 _SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
+_COMPONENT_CHILD_ID_RE = re.compile(r"^component:[A-Za-z0-9_-]+(?::[A-Za-z0-9_-]+)*$")
 
 
 def _sanitize_filename(filename: str) -> str:
@@ -398,12 +399,30 @@ def inspect_structure_bytes(payload: bytes, filename: str) -> dict[str, Any]:
     }
 
 
+def _resolve_owned_structure_path(path_str: str) -> Path:
+    raw_text = str(path_str or "").strip()
+    if not raw_text or "\x00" in raw_text:
+        raise ValueError("Structure path is required")
+    raw = Path(raw_text).expanduser()
+    if raw.is_absolute():
+        return resolve_runtime_data_path(raw)
+    if ".." in raw.parts:
+        raise ValueError(f"Relative structure path must not traverse parents: {path_str}")
+    data_candidate = get_data_root() / raw
+    if data_candidate.exists() or data_candidate.is_symlink():
+        return data_candidate
+    allowed_map = get_allowed_roots()
+    if raw.parts and raw.parts[0] in allowed_map:
+        return allowed_map[raw.parts[0]] / Path(*raw.parts[1:])
+    return data_candidate
+
+
 def inspect_owned_structure(path_str: str) -> dict[str, Any]:
     from scripts.lib.portable_inputs import _contained
     from services.ligandmpnn_interface_publication import regular_bytes
 
     roots = [Path(p).resolve() for p in _default_allowed_roots()]
-    resolved = _contained(resolve_runtime_data_path(path_str), roots)
+    resolved = _contained(_resolve_owned_structure_path(path_str), roots)
     payload = regular_bytes(resolved)
     info = inspect_structure_bytes(payload, resolved.name)
     info["path"] = str(resolved)
@@ -882,9 +901,40 @@ async def load_frustratometer_job_output_root(session: AsyncSession, job_id: str
     if row.get("execution_mode") == "local":
         child_id = row.get("child_job_id")
         child = await session.get(Job, child_id) if isinstance(child_id, str) else None
-        if child is None or child.parent_job_id != job.id or child.model_id != MODEL_ID:
-            raise HTTPException(404, "Candidate child Job not found")
-        return child, _published_root(child)
+        if child is not None:
+            if child.parent_job_id != job.id or child.model_id != MODEL_ID:
+                raise HTTPException(404, "Candidate child Job not found")
+            return child, _published_root(child)
+        if isinstance(child_id, str) and child_id.startswith("component:"):
+            if (
+                "/" in child_id
+                or "\\" in child_id
+                or ".." in child_id
+                or not _COMPONENT_CHILD_ID_RE.fullmatch(child_id)
+            ):
+                raise HTTPException(404, "Candidate child Job not found")
+            component_token = child_id.replace(":", "-")
+            if Path(component_token).name != component_token or component_token in ("", ".", ".."):
+                raise HTTPException(404, "Candidate child Job not found")
+            components_root = root / "components"
+            component_root = components_root / component_token
+            directory = component_root / DIRECTORY
+            resolved_components = root.resolve() / "components"
+            expected = resolved_components / component_token / DIRECTORY
+            receipt_path = directory / "run_receipt.json"
+            if (
+                components_root.is_symlink()
+                or component_root.is_symlink()
+                or directory.is_symlink()
+                or not directory.is_dir()
+                or directory.resolve() != expected
+                or not directory.resolve().is_relative_to(resolved_components)
+                or receipt_path.is_symlink()
+                or not receipt_path.is_file()
+            ):
+                raise HTTPException(404, "Candidate child Job not found")
+            return job, directory
+        raise HTTPException(404, "Candidate child Job not found")
     if (row.get("execution_mode") != "remote" or Path(candidate_id).name != candidate_id
             or candidate_id in ("", ".", "..")):
         raise HTTPException(404, "Candidate publication not found")

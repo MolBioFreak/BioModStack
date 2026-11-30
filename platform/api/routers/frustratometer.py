@@ -209,11 +209,11 @@ async def submit_owned_job_endpoint(
     experiment_session: AsyncSession = Depends(get_experiment_session),
 ):
     try:
-        inspect_owned_structure(payload.target_pdb)
+        info = inspect_owned_structure(payload.target_pdb)
         return await submit_standalone_analysis(
             session,
             background_tasks,
-            target_pdb=payload.target_pdb,
+            target_pdb=info['path'],
             settings=payload.settings,
             job_name=payload.job_name,
             execution_target_id=payload.execution_target_id,
