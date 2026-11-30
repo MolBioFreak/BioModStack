@@ -1,4 +1,4 @@
-import Plot from 'react-plotly.js';
+import { InspectablePlot } from '../InspectablePlot';
 import { Fragment, useEffect, useRef, useState } from 'react';
 import { fetchOntFastqQcResult, type OntResultCollection } from '../../lib/ontFastqQcResult';
 
@@ -97,7 +97,8 @@ function LinearReadEnds({ check }: { check: OntFastqQcCheck }) {
                 ))}
             </div>
             {bins.length > 0 && (
-                <Plot
+                <InspectablePlot
+                    figureLabel="Read ends on a linear construct"
                     data={[{ type: 'bar', name: 'Read ends', x: bins.map((bin) => bin.start_bp + width / 2), y: bins.map((bin) => bin.read_starts + bin.read_ends), width, marker: { color: '#55a7ff' } }]}
                     layout={{
                         xaxis: { title: { text: 'Position on construct (bp)' } }, yaxis: { title: { text: 'Read ends' } },
@@ -510,7 +511,8 @@ export function OntFastqQcResultPanel({
                     <h4 className="text-sm font-semibold text-[var(--text-primary)]">Read-length distribution</h4>
                     <p className="mt-1 text-xs text-[var(--text-secondary)]">Purpose: Show read-length shape against the {referenceLength.toLocaleString()} bp reference. Server-derived fixed_width_v1 bins preserve all producer per-read counts without browser rebinning.</p>
                     <p className="mt-1 text-[11px] text-[var(--warning)]">Reference marker: {referenceLength.toLocaleString()} bp. Historical producer expected plasmid size: {display(metric(result, 'expected_plasmid_size'), ' bp')}; historical copy-number and multimer metrics do not control this decision.</p>
-                    <Plot
+                    <InspectablePlot
+                        figureLabel="Read-length distribution"
                         data={[{
                             type: 'bar',
                             x: histogramX,
@@ -561,7 +563,8 @@ export function OntFastqQcResultPanel({
                     <p className="mt-1 text-[11px] text-[var(--warning)]">
                         Envelope minimum: {result.coverage.minimum_depth.toLocaleString()} at position {result.coverage.minimum_depth_position_1based.toLocaleString()} ({result.coverage.depth_unit}). Decision support minimum: {typeof decisionMinimumDepth === 'number' ? decisionMinimumDepth.toLocaleString() : '—'} (alignment observations; separate per-base-support basis).
                     </p>
-                    <Plot
+                    <InspectablePlot
+                        figureLabel="Coverage across the construct"
                         data={[{
                             type: 'scatter',
                             mode: 'lines',

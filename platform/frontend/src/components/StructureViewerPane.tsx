@@ -2,7 +2,7 @@ import { resolveApiResourceUrl } from '../runtime/tailnetEnvironment';
 import { useState, useCallback, useEffect, useMemo, useRef, type MouseEvent as ReactMouseEvent } from 'react';
 import './StructurePredictionResults.css';
 import { useQuery } from '@tanstack/react-query';
-import Plot from 'react-plotly.js';
+import { InspectablePlot } from './InspectablePlot';
 import type { Data, Layout } from 'plotly.js';
 import { StructureWorkbench } from '../structureViewer/StructureWorkbench';
 import { nativePlddtLayers, plddtBandColor } from '../structureViewer/metrics/nativeConfidenceLayer';
@@ -2662,7 +2662,8 @@ export default function StructureViewerPane({
                                     </button>
                                 ))}
                             </div>
-                            <Plot
+                            <InspectablePlot
+                                figureLabel={`FA-MPNN PSCE ${selectedDesign.name}`}
                                 data={fampnnPscePlot.data}
                                 layout={fampnnPscePlot.layout}
                                 config={{

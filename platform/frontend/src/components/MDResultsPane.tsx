@@ -3,7 +3,7 @@ import { resolveApiResourceUrl } from '../runtime/tailnetEnvironment';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useNavigate } from 'react-router-dom';
-import Plot from 'react-plotly.js';
+import { InspectablePlot } from './InspectablePlot';
 import type { Data, Layout, PlotMouseEvent } from 'plotly.js';
 
 import {
@@ -517,7 +517,7 @@ export default function MDResultsPane({ jobId, returnTo }: { jobId: string; retu
                     <div className="mb-3 flex items-center justify-between"><h2 className="font-semibold text-white">{structuralLabel} RMSD</h2><span className="text-xs text-slate-400">Server-produced bounded points</span></div>
                     {!analysisData ? <div className="py-20 text-center text-amber-300">{analysis.isError ? 'Analysis unavailable: report validation or read failed. Independent dynamics remain available.' : 'Loading analysis…'}</div> : analysisData.status === 'absent' ? <div className="py-20 text-center text-slate-400">Analysis has not been produced for this dynamics run.</div>
                         : traces.length === 0 ? <div className="py-20 text-center text-amber-300">No structural RMSD samples published. See analysis states and reasons above.</div>
-                            : <Plot data={traces} layout={{ ...layout, yaxis: { title: { text: `${structuralLabel} RMSD (Å)` }, gridcolor: '#334155' } }} config={{ responsive: true, displaylogo: false }} useResizeHandler className="w-full"
+                            : <InspectablePlot figureLabel={`${structuralLabel} RMSD`} data={traces} layout={{ ...layout, yaxis: { title: { text: `${structuralLabel} RMSD (Å)` }, gridcolor: '#334155' } }} config={{ responsive: true, displaylogo: false }} useResizeHandler className="w-full"
                                 onClick={handleTraceClick} />}
                     {selectedPoint && <div className="mt-2 rounded-lg border border-cyan-500/20 bg-cyan-500/5 px-3 py-2 text-xs text-cyan-100">Replica {selectedPoint.replica} · source frame {selectedPoint.source_frame} · {selectedPoint.time_ps.toFixed(2)} ps · {selectedPoint.rmsd_angstrom.toFixed(3)} Å</div>}
                     <div className="mt-3 flex flex-wrap gap-2">{analysisData?.replica_states.map((state) => <span key={state.replica} className="rounded border border-slate-700 px-2 py-1 text-xs text-slate-300">Replica {state.replica}: {state.status}</span>)}</div>
@@ -581,11 +581,11 @@ export default function MDResultsPane({ jobId, returnTo }: { jobId: string; retu
             <div className="grid gap-4 xl:grid-cols-2">
                 <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-4">
                     <h2 className="mb-3 font-semibold text-white">Radius of gyration</h2>
-                    {rgTraces.length ? <Plot data={rgTraces} layout={{ ...layout, yaxis: { title: { text: `${structuralLabel} Rg (Å)` }, gridcolor: '#334155' } }} config={{ responsive: true, displaylogo: false }} useResizeHandler className="w-full" onClick={handleTraceClick} /> : <div className="py-16 text-center text-slate-400">No completed radius-of-gyration series.</div>}
+                    {rgTraces.length ? <InspectablePlot figureLabel="Radius of gyration" data={rgTraces} layout={{ ...layout, yaxis: { title: { text: `${structuralLabel} Rg (Å)` }, gridcolor: '#334155' } }} config={{ responsive: true, displaylogo: false }} useResizeHandler className="w-full" onClick={handleTraceClick} /> : <div className="py-16 text-center text-slate-400">No completed radius-of-gyration series.</div>}
                 </div>
                 <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-4">
                     <h2 className="mb-3 font-semibold text-white">Residue {structuralLabel.toLowerCase()} RMSF</h2>
-                    {rmsfTraces.length ? <Plot data={rmsfTraces} layout={{ ...layout, xaxis: { title: { text: 'Residue' }, gridcolor: '#334155' }, yaxis: { title: { text: `${structuralLabel} RMSF (Å)` }, gridcolor: '#334155' } }} config={{ responsive: true, displaylogo: false }} useResizeHandler className="w-full" /> : <div className="py-16 text-center text-slate-400">No completed residue RMSF table.</div>}
+                    {rmsfTraces.length ? <InspectablePlot figureLabel={`Residue ${structuralLabel.toLowerCase()} RMSF`} data={rmsfTraces} layout={{ ...layout, xaxis: { title: { text: 'Residue' }, gridcolor: '#334155' }, yaxis: { title: { text: `${structuralLabel} RMSF (Å)` }, gridcolor: '#334155' } }} config={{ responsive: true, displaylogo: false }} useResizeHandler className="w-full" /> : <div className="py-16 text-center text-slate-400">No completed residue RMSF table.</div>}
                 </div>
             </div>
             {analysisData?.convergence_diagnostics && (
@@ -714,7 +714,7 @@ export default function MDResultsPane({ jobId, returnTo }: { jobId: string; retu
             <div className="grid gap-4 xl:grid-cols-2">
                 <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-4">
                     <h2 className="mb-3 font-semibold text-white">{hasWindows ? 'Window / replicate comparison' : 'Replica comparison'}</h2>{hasWindows && <p className="text-xs text-slate-400">Execution lanes retain window and replicate identity; biased windows are not independent replica estimates.</p>}
-                    {reports.some((report) => report.status === 'completed') ? <Plot data={replicaTrace} layout={{ ...layout, xaxis: { title: { text: 'Replica' }, gridcolor: '#334155' }, yaxis: { title: { text: `Final ${structuralLabel.toLowerCase()} RMSD (Å)` }, gridcolor: '#334155' } }} config={{ responsive: true, displaylogo: false }} useResizeHandler className="w-full" /> : <div className="py-16 text-center text-slate-400">No completed replica analysis is available.</div>}
+                    {reports.some((report) => report.status === 'completed') ? <InspectablePlot figureLabel={hasWindows ? 'Window / replicate comparison' : 'Replica comparison'} data={replicaTrace} layout={{ ...layout, xaxis: { title: { text: 'Replica' }, gridcolor: '#334155' }, yaxis: { title: { text: `Final ${structuralLabel.toLowerCase()} RMSD (Å)` }, gridcolor: '#334155' } }} config={{ responsive: true, displaylogo: false }} useResizeHandler className="w-full" /> : <div className="py-16 text-center text-slate-400">No completed replica analysis is available.</div>}
                 </div>
                 <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-4">
                     <h2 className="mb-3 font-semibold text-white">Replica QC provenance</h2>

@@ -1,4 +1,4 @@
-import Plot from 'react-plotly.js';
+import { InspectablePlot } from '../InspectablePlot';
 import { useQuery } from '@tanstack/react-query';
 import { api } from '../../lib/api';
 import { withAlignmentAccessRecovery } from '../../lib/ngsAlignmentSession';
@@ -145,7 +145,8 @@ export function PlasmidSummaryPanel({ jobId, onOpenIgv, onOpenSignal }: PlasmidS
                 <div className="rounded border border-[var(--border-primary)] p-2 xl:col-span-2">
                     <h5 className="text-xs font-semibold text-[var(--text-primary)]">Coverage across the {summary.coordinates === 'consensus' ? 'consensus' : 'expected sequence'}</h5>
                     <p className="text-[11px] text-[var(--text-secondary)]">Depth {n(coverage.minimum_depth)} to {n(coverage.maximum_depth)}. Each point is the lowest depth in its window, so a narrow dip stays visible.</p>
-                    <Plot
+                    <InspectablePlot
+                        figureLabel="Coverage across construct"
                         data={[{ type: 'scatter', mode: 'lines', fill: 'tozeroy', x: coverage.points.map(point => point.position_1based), y: coverage.points.map(point => point.minimum_depth), line: { color: '#55a7ff' } }]}
                         layout={{ title: { text: 'Coverage' }, height: 260, margin: { l: 60, r: 10, t: 30, b: 40 }, xaxis: { title: { text: 'Position (bp)' } }, yaxis: { title: { text: 'Depth' }, rangemode: 'tozero' } }}
                         config={{ displayModeBar: false, responsive: true }} style={{ width: '100%' }} useResizeHandler
@@ -156,7 +157,8 @@ export function PlasmidSummaryPanel({ jobId, onOpenIgv, onOpenSignal }: PlasmidS
                 <div className="rounded border border-[var(--border-primary)] p-2 xl:col-span-2">
                     <h5 className="text-xs font-semibold text-[var(--text-primary)]">Read-length distribution</h5>
                     <p className="text-[11px] text-[var(--text-secondary)]">Reads per {summary.read_length_histogram.bin_width_bp} bp. Longest read {n(summary.reads.longest_read_bp, ' bp')}.</p>
-                    <Plot
+                    <InspectablePlot
+                        figureLabel="Read-length distribution"
                         data={[{ type: 'bar', x: bins.map(bin => (bin.start_bp + bin.end_bp_exclusive) / 2), y: bins.map(bin => bin.read_count), marker: { color: '#55a7ff' } }]}
                         layout={{ title: { text: 'Read count by read length' }, height: 260, margin: { l: 60, r: 10, t: 30, b: 40 }, xaxis: { title: { text: 'Read length (bp)' } }, yaxis: { title: { text: 'Reads' } } }}
                         config={{ displayModeBar: false, responsive: true }} style={{ width: '100%' }} useResizeHandler

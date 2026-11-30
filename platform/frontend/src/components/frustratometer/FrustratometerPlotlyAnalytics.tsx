@@ -1,5 +1,5 @@
 import { memo, useMemo, useState } from 'react';
-import Plot from 'react-plotly.js';
+import { InspectablePlot } from '../InspectablePlot';
 import type { Data, Layout, PlotMouseEvent } from 'plotly.js';
 import {
     formatThresholdNote,
@@ -223,7 +223,8 @@ function FrustratometerPlotlyAnalytics({
 
             {model.residueLabels.length > 0 && (
                 <div className="rounded-xl border border-slate-800 bg-slate-900/60 p-3">
-                    <Plot
+                    <InspectablePlot
+                        figureLabel="Single-residue frustration profile"
                         data={profileData}
                         layout={profileLayout}
                         config={PLOT_CONFIG}
@@ -256,7 +257,8 @@ function FrustratometerPlotlyAnalytics({
                             ))}
                         </div>
                     )}
-                    <Plot
+                    <InspectablePlot
+                        figureLabel={`5A ${model.densityMode} frustration density`}
                         data={densityData}
                         layout={densityLayout}
                         config={PLOT_CONFIG}
@@ -268,7 +270,8 @@ function FrustratometerPlotlyAnalytics({
 
             {(model.singleresidueSummary || model.contactModes.length > 0) && (
                 <div className="rounded-xl border border-slate-800 bg-slate-900/60 p-3">
-                    <Plot
+                    <InspectablePlot
+                        figureLabel="Frustration mode distribution"
                         data={modesData}
                         layout={modesLayout}
                         config={PLOT_CONFIG}

@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react';
-import Plot from 'react-plotly.js';
+import { InspectablePlot } from '../InspectablePlot';
 import { useQuery } from '@tanstack/react-query';
 import { api } from '../../lib/api';
 import { themeFont } from '../../lib/themeFont';
@@ -99,7 +99,8 @@ export function OntReadSquigglePanel({ jobId, requestedReadId }: { jobId: string
             {squiggle.isLoading && <p className="mt-2 text-sm text-[var(--text-secondary)]">Reading signal…</p>}
             {figure && (
                 <>
-                    <Plot
+                    <InspectablePlot
+                        figureLabel="ONT signal squiggle"
                         data={[{ type: 'scattergl', mode: 'lines', x: figure.x, y: figure.data.signal_pa, line: { color: '#93c5fd', width: 1 }, hoverinfo: 'y', name: 'pA' }]}
                         layout={{
                             height: 320, margin: { l: 56, r: 16, t: 34, b: 40 }, showlegend: false,

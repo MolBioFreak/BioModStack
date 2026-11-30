@@ -3,7 +3,7 @@
  */
 
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import Plot from 'react-plotly.js';
+import { InspectablePlot } from '../InspectablePlot';
 import { useThemeColors } from '../useThemeColors';
 import type { Data, Layout, PlotSelectionEvent, Shape } from 'plotly.js';
 import type { SelectionInfo } from './SequenceViewer';
@@ -516,7 +516,8 @@ export function GCContentTrack({
                     <span>{metric.shortLabel} window range <strong className="text-[var(--text-primary)]">{formatRange(metric, summary.minimum, summary.maximum)}</strong></span>
                 </div>
                 <div className="px-2 py-1">
-                    <Plot
+                    <InspectablePlot
+                        figureLabel={`${metric.label} track`}
                         data={traces}
                         layout={layout}
                         config={{

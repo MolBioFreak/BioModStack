@@ -272,7 +272,11 @@ describe('MD results, convergence diagnostics, and Mol* in-place frame scrubbing
         await vi.waitFor(() => {
             const range = container.querySelector('input[type="range"]') as HTMLInputElement | null;
             expect(range).toBeTruthy();
-            expect(container.querySelectorAll('button').length).toBeLessThan(25);
+            const nonFigureToolButtons = Array.from(container.querySelectorAll('button')).filter(
+                (btn) => !btn.closest('[data-plotly-figure-tools="true"]'),
+            );
+            expect(nonFigureToolButtons.length).toBeLessThan(25);
+            expect(container.querySelectorAll('button').length).toBeLessThan(50);
         });
     });
 

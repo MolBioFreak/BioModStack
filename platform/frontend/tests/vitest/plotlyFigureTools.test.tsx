@@ -1,5 +1,7 @@
 // @vitest-environment jsdom
-import React, { act } from 'react';
+import { readdirSync, readFileSync } from 'node:fs';
+import { relative, resolve, sep } from 'node:path';
+import React, { act, Suspense } from 'react';
 import { createRoot } from 'react-dom/client';
 import type { Data, Layout } from 'plotly.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -12,6 +14,10 @@ import {
     sanitizeFigureFilename,
 } from '../../src/lib/plotlyFigureTools';
 import { CohortPlot } from '../../src/components/CohortAnalytics';
+import { ConfidenceProfile } from '../../src/components/ConfidenceProfile';
+import { EmbeddedNativePae } from '../../src/components/EmbeddedNativePae';
+import { InspectablePlot } from '../../src/components/InspectablePlot';
+import { InspectablePlotlyFrame } from '../../src/components/PlotlyFigureTools';
 import { PlotlyLab } from '../../src/components/PlotlyLab';
 import Plot from 'react-plotly.js';
 
@@ -32,9 +38,9 @@ vi.mock('plotly.js-dist-min', () => ({
     downloadImage: downloadImageMock,
 }));
 
+Object.defineProperty(globalThis, 'IS_REACT_ACT_ENVIRONMENT', { configurable: true, value: true });
 Object.assign(globalThis, {
     React,
-    IS_REACT_ACT_ENVIRONMENT: true,
     ResizeObserver: class {
         observe() {}
         unobserve() {}
@@ -593,5 +599,226 @@ describe('CohortPlot and PlotlyLab figure tools UI', () => {
         expect(getItemSpy).not.toHaveBeenCalled();
         expect(setItemSpy).not.toHaveBeenCalled();
         expect(removeItemSpy).not.toHaveBeenCalled();
+    });
+});
+
+describe('InspectablePlot and InspectablePlotlyFrame wrappers', () => {
+    let host: HTMLDivElement;
+    let root: ReturnType<typeof createRoot>;
+    let createdBlobs: Map<string, Blob>;
+    let clickedDownloads: Array<{ href: string; download: string }>;
+    let origCreateObjectURL: typeof URL.createObjectURL | undefined;
+    let origRevokeObjectURL: typeof URL.revokeObjectURL | undefined;
+    let clickSpy: ReturnType<typeof vi.spyOn>;
+
+    beforeEach(() => {
+        renderedPlots.length = 0;
+        downloadImageMock.mockClear();
+        createdBlobs = new Map();
+        clickedDownloads = [];
+        origCreateObjectURL = URL.createObjectURL;
+        origRevokeObjectURL = URL.revokeObjectURL;
+        let blobSeq = 0;
+        URL.createObjectURL = vi.fn((blob: Blob | MediaSource) => {
+            const url = `blob:bms-wrap-test-${++blobSeq}`;
+            if (blob instanceof Blob) createdBlobs.set(url, blob);
+            return url;
+        });
+        URL.revokeObjectURL = vi.fn();
+        clickSpy = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(function (this: HTMLAnchorElement) {
+            clickedDownloads.push({ href: this.href, download: this.download });
+        });
+        host = document.createElement("div");
+        document.body.appendChild(host);
+        root = createRoot(host);
+    });
+
+    afterEach(async () => {
+        await act(async () => root.unmount());
+        host.remove();
+        clickSpy.mockRestore();
+        if (origCreateObjectURL) URL.createObjectURL = origCreateObjectURL;
+        if (origRevokeObjectURL) URL.revokeObjectURL = origRevokeObjectURL;
+        vi.restoreAllMocks();
+    });
+
+    async function mount(node: React.ReactElement) {
+        await act(async () => root.render(node));
+    }
+
+    it("wraps standalone plots with customize, SVG/PNG/JSON export, custom font preservation, log baseline, and event forwarding", async () => {
+        const onClick = vi.fn();
+        await mount(
+            <InspectablePlot
+                figureLabel="Read-length distribution"
+                plotWrapperClassName="custom-plot-shell"
+                data={[{ type: "bar", x: [10, 100, 1000], y: [2, 20, 200], marker: { color: "#55a7ff" } }]}
+                layout={{ font: { color: "#b8c4d8", size: 11 }, xaxis: { type: "log", title: { text: "Length" } }, yaxis: { title: { text: "Reads" } } }}
+                onClick={onClick}
+            />,
+        );
+
+        expect(host.querySelector('[data-plotly-figure-tools="true"]')).toBeTruthy();
+        expect(host.querySelector(".custom-plot-shell")).toBeTruthy();
+        expect(host.querySelector('[data-figure-modified="true"]')).toBeNull();
+        expect((renderedPlots.at(-1)!.layout.font as any).size).toBe(11);
+        expect(renderedPlots.at(-1)!.onClick).toBe(onClick);
+
+        await act(async () => findButton(host, "Customize").click());
+        await act(async () => {
+            setInputValue(findByAriaLabel<HTMLInputElement>(host, "Figure title", "input")!, "ONT Read Lengths");
+            setInputValue(findByAriaLabel<HTMLInputElement>(host, "Font size", "input")!, "16");
+            setSelectValue(findByAriaLabel<HTMLSelectElement>(host, "Figure palette", "select")!, "okabe-ito");
+            setSelectValue(findByAriaLabel<HTMLSelectElement>(host, "Y-axis scale", "select")!, "log");
+        });
+
+        expect(host.querySelector('[data-figure-modified="true"]')).toBeTruthy();
+        const edited = renderedPlots.at(-1)!;
+        expect((edited.layout.title as any).text).toBe("ONT Read Lengths");
+        expect((edited.layout.font as any).size).toBe(16);
+        expect((edited.layout.yaxis as any).type).toBe("log");
+        expect((edited.data[0] as any).marker.color).toBe(FIGURE_PALETTES["okabe-ito"].colors[0]);
+
+        await act(async () => findButton(host, "SVG").click());
+        expect(downloadImageMock).toHaveBeenCalledWith(expect.any(HTMLElement), expect.objectContaining({ format: "svg", filename: "ont-read-lengths" }));
+
+        await act(async () => findButton(host, "JSON").click());
+        expect(clickedDownloads).toHaveLength(1);
+        const exported = JSON.parse(await readBlobText(createdBlobs.get(clickedDownloads[0].href)!));
+        expect(exported.layout.title.text).toBe("ONT Read Lengths");
+        expect(exported.layout.yaxis.type).toBe("log");
+
+        await act(async () => findButton(host, "Reset").click());
+        expect(host.querySelector('[data-figure-modified="true"]')).toBeNull();
+        expect((renderedPlots.at(-1)!.layout.font as any).size).toBe(11);
+        expect((renderedPlots.at(-1)!.layout.xaxis as any).type).toBe("log");
+        expect((renderedPlots.at(-1)!.layout.yaxis as any).type).toBeUndefined();
+    });
+
+    it("delegates to PlotlyLab without rendering a duplicate toolbar", async () => {
+        const axes = { x: "len", y: "score", z: "rog", color: "", onX: vi.fn(), onY: vi.fn(), onZ: vi.fn(), onColor: vi.fn() };
+        await mount(
+            <PlotlyLab
+                keys={["len", "score", "rog"]}
+                getMetricLabel={(k) => k}
+                palette="Viridis"
+                onPalette={vi.fn()}
+                reverse={false}
+                onReverse={vi.fn()}
+                axes2d={axes}
+                axes3d={axes}
+                plot2d={<InspectablePlot figureLabel="Inner 2D" data={[{ type: "scatter", x: [1, 2], y: [3, 4] }]} layout={{}} />}
+                plot3d={<InspectablePlot figureLabel="Inner 3D" data={[{ type: "scatter3d", x: [1, 2], y: [3, 4], z: [5, 6] }]} layout={{ scene: {} }} />}
+            />,
+        );
+
+        expect(host.querySelectorAll('[data-plotly-figure-tools="true"]')).toHaveLength(1);
+        await act(async () => findButton(host, "Customize").click());
+        await act(async () => {
+            setInputValue(findByAriaLabel<HTMLInputElement>(host, "Figure title", "input")!, "Shared Lab Title");
+        });
+        expect((renderedPlots.at(-1)!.layout.title as any).text).toBe("Shared Lab Title");
+        await act(async () => findButton(host, "JSON").click());
+        expect(clickedDownloads).toHaveLength(1);
+        const exported = JSON.parse(await readBlobText(createdBlobs.get(clickedDownloads[0].href)!));
+        expect(exported.layout.title.text).toBe("Shared Lab Title");
+    });
+
+    it("hides scale selectors for pie charts and works with lazy Suspense children in InspectablePlotlyFrame", async () => {
+        await mount(
+            <InspectablePlotlyFrame
+                figureLabel="Secondary structure"
+                data={[{ type: "pie", labels: ["Helix", "Sheet"], values: [60, 40] }]}
+                layout={{}}
+            >
+                {(applied) => (
+                    <Suspense fallback={<p>Loading</p>}>
+                        <Plot data={applied.data} layout={applied.layout} />
+                    </Suspense>
+                )}
+            </InspectablePlotlyFrame>,
+        );
+        await act(async () => findButton(host, "Customize").click());
+        expect(findByAriaLabel<HTMLSelectElement>(host, "X-axis scale", "select")).toBeNull();
+        expect(findByAriaLabel<HTMLSelectElement>(host, "Y-axis scale", "select")).toBeNull();
+        await act(async () => {
+            setSelectValue(findByAriaLabel<HTMLSelectElement>(host, "Figure palette", "select")!, "viridis");
+        });
+        expect((renderedPlots.at(-1)!.data[0] as any).marker.colors.slice(0, 2)).toEqual(
+            FIGURE_PALETTES["viridis"].colors.slice(0, 2),
+        );
+    });
+
+    it("mounts Figure Inspector on real wrapped ConfidenceProfile and EmbeddedNativePae components", async () => {
+        await mount(
+            <ConfidenceProfile
+                chainMetrics={{
+                    A: { chain_id: "A", residue_numbers: [1, 2, 3], plddt: [85, 92, 78], mean_plddt: 85 } as any,
+                }}
+            />,
+        );
+        expect(host.querySelector('[data-plotly-figure-tools="true"]')).toBeTruthy();
+        await act(async () => findButton(host, "Customize").click());
+        await act(async () => {
+            setInputValue(findByAriaLabel<HTMLInputElement>(host, "Figure title", "input")!, "Confidence Fig 1");
+        });
+        expect((renderedPlots.at(-1)!.layout.title as any).text).toBe("Confidence Fig 1");
+
+        renderedPlots.length = 0;
+        await mount(
+            <EmbeddedNativePae
+                pae={{
+                    status: "ok",
+                    axisKind: "model_token",
+                    document: { candidateId: "cand-1" } as any,
+                    rowTokens: [{ index: 0 }, { index: 1 }] as any,
+                    columnTokens: [{ index: 0 }, { index: 1 }] as any,
+                    matrix: [[0.5, 4.2], [4.2, 0.8]],
+                } as any}
+            />,
+        );
+        await act(async () => {});
+        expect(host.querySelector('[data-plotly-figure-tools="true"]')).toBeTruthy();
+        expect((renderedPlots.at(-1)!.layout.font as any).size).toBe(11);
+        await act(async () => findButton(host, "Customize").click());
+        expect(findByAriaLabel<HTMLSelectElement>(host, "X-axis scale", "select")).toBeNull();
+        await act(async () => {
+            setSelectValue(findByAriaLabel<HTMLSelectElement>(host, "Figure palette", "select")!, "cividis");
+        });
+        expect((renderedPlots.at(-1)!.data[0] as any).colorscale).toEqual(
+            getFigurePaletteColorscale("cividis", false),
+        );
+    });
+
+    it("leaves no unwrapped raw <Plot> components in src/components outside approved Figure Inspector owners", () => {
+        const componentsDir = resolve(process.cwd(), "src/components");
+        const approvedRawPlotFiles = new Set([
+            "InspectablePlot.tsx",
+            "CohortAnalytics.tsx",
+            "DesignComparePane.tsx",
+            "EmbeddedNativePae.tsx",
+            "AnalyticsDashboard.tsx",
+        ]);
+        const walk = (dir: string): string[] =>
+            readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
+                const full = resolve(dir, entry.name);
+                return entry.isDirectory() ? walk(full) : /\.tsx?$/.test(entry.name) ? [full] : [];
+            });
+        const violations: string[] = [];
+        for (const file of walk(componentsDir)) {
+            const rel = relative(componentsDir, file).split(sep).join('/');
+            const lines = readFileSync(file, 'utf8').split('\n');
+            lines.forEach((line, idx) => {
+                if (!/<Plot(?:\s|$)/.test(line)) return;
+                if (!approvedRawPlotFiles.has(rel)) {
+                    violations.push(`${rel}:${idx + 1}`);
+                    return;
+                }
+                if (rel === "AnalyticsDashboard.tsx" && !/plot(?:2d|3d)=\{<Plot\s/.test(line)) {
+                    violations.push(`${rel}:${idx + 1}`);
+                }
+            });
+        }
+        expect(violations).toEqual([]);
     });
 });

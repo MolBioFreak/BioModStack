@@ -10,6 +10,7 @@ import { parseScientificPoint } from '../lib/scientificAnalytics';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import Plot from 'react-plotly.js';
+import { InspectablePlot } from './InspectablePlot';
 import type { Annotations, Data, Layout, Shape } from 'plotly.js';
 
 import {
@@ -264,7 +265,7 @@ function PlotCard({
 }) {
     const cardRef = useRef<HTMLDivElement | null>(null);
     const [isFullscreen, setIsFullscreen] = useState(false);
-    const fullscreenPlotClass = 'h-[calc(100vh-156px)] min-h-[520px] flex-1 [&_.js-plotly-plot]:!h-full [&_.js-plotly-plot]:!w-full [&_.plotly]:!h-full [&_.plotly]:!w-full [&_.plot-container]:!h-full [&_.plot-container]:!w-full [&_.svg-container]:!h-full [&_.svg-container]:!w-full [&_.main-svg]:!h-full [&_.gl-container]:!h-full';
+    const fullscreenPlotClass = 'h-[calc(100vh-156px)] min-h-[520px] flex flex-1 flex-col [&>[data-inspectable-plotly-frame=true]]:flex [&>[data-inspectable-plotly-frame=true]]:min-h-0 [&>[data-inspectable-plotly-frame=true]]:flex-1 [&>[data-inspectable-plotly-frame=true]]:flex-col [&_.js-plotly-plot]:!min-h-0 [&_.js-plotly-plot]:!flex-1 [&_.js-plotly-plot]:!h-full [&_.js-plotly-plot]:!w-full [&_.plotly]:!h-full [&_.plotly]:!w-full [&_.plot-container]:!h-full [&_.plot-container]:!w-full [&_.svg-container]:!h-full [&_.svg-container]:!w-full [&_.main-svg]:!h-full [&_.gl-container]:!h-full';
 
     const toggleFullscreen = useCallback(() => {
         if (!cardRef.current) return;
@@ -1690,7 +1691,9 @@ function LegacyAnalyticsDashboard({ designs, jobName, jobId, preferredAnalysisLe
                             ]));
 
                             return (
-                                <Plot
+                                <InspectablePlot
+                                    figureLabel="Predicted Aligned Error"
+                                    hideScales
                                     data={[{
                                         type: 'heatmap',
                                         z: paeMatrix.pae_matrix,
@@ -1815,7 +1818,8 @@ function LegacyAnalyticsDashboard({ designs, jobName, jobId, preferredAnalysisLe
                         description="Top-level validation landscape, colored by interface confidence."
                         hasData={buildScatter('plddt_overall', 'pae_overall', firstAvailableKey('iptm', 'protein_iptm')).length > 0}
                     >
-                        <Plot
+                        <InspectablePlot
+                            figureLabel="pLDDT vs PAE"
                             data={buildScatter('plddt_overall', 'pae_overall', firstAvailableKey('iptm', 'protein_iptm'))}
                             layout={make2DLayout('plddt_overall', 'pae_overall')}
                             config={DEFAULT_PLOT_CONFIG}
@@ -1830,7 +1834,8 @@ function LegacyAnalyticsDashboard({ designs, jobName, jobId, preferredAnalysisLe
                         emptyMessage="No paired RMSD/interface-agreement metrics yet."
                     >
                         {validatorRmsdKey && validatorAgreementKey ? (
-                            <Plot
+                            <InspectablePlot
+                                figureLabel="Validator RMSD vs Interface Agreement"
                                 data={buildScatter(validatorRmsdKey, validatorAgreementKey, 'plddt_overall')}
                                 layout={make2DLayout(validatorRmsdKey, validatorAgreementKey)}
                                 config={DEFAULT_PLOT_CONFIG}
@@ -1844,7 +1849,8 @@ function LegacyAnalyticsDashboard({ designs, jobName, jobId, preferredAnalysisLe
                         description="High-level quality distribution for the active validator outputs."
                         hasData={buildHistogram(firstAvailableKey('conf_score', 'iptm', 'protein_iptm') || 'conf_score').length > 0}
                     >
-                        <Plot
+                        <InspectablePlot
+                            figureLabel="Confidence Distribution"
                             data={buildHistogram(firstAvailableKey('conf_score', 'iptm', 'protein_iptm') || 'conf_score')}
                             layout={{
                                 ...make2DLayout(firstAvailableKey('conf_score', 'iptm', 'protein_iptm') || 'conf_score', 'count', {
@@ -1868,7 +1874,8 @@ function LegacyAnalyticsDashboard({ designs, jobName, jobId, preferredAnalysisLe
                             hasData={!!validationCorrelation}
                         >
                             {validationCorrelation ? (
-                                <Plot
+                                <InspectablePlot
+                                    figureLabel="Validation Correlation Matrix"
                                     data={[{
                                         type: 'heatmap',
                                         z: validationCorrelation.matrix,
@@ -1912,7 +1919,8 @@ function LegacyAnalyticsDashboard({ designs, jobName, jobId, preferredAnalysisLe
                         description="Front-end generator triage for BoltzGen cohorts before refinement or validator passes."
                         hasData={buildScatter('conf_score', 'affinity_score', 'binder_probability').length > 0}
                     >
-                        <Plot
+                        <InspectablePlot
+                            figureLabel="Confidence vs Affinity"
                             data={buildScatter('conf_score', 'affinity_score', 'binder_probability')}
                             layout={make2DLayout('conf_score', 'affinity_score')}
                             config={DEFAULT_PLOT_CONFIG}
@@ -1925,7 +1933,8 @@ function LegacyAnalyticsDashboard({ designs, jobName, jobId, preferredAnalysisLe
                         description="Batch-level spread of BoltzGen confidence across the generated nanobody set."
                         hasData={buildHistogram(firstAvailableKey('conf_score', 'plddt_overall') || 'conf_score').length > 0}
                     >
-                        <Plot
+                        <InspectablePlot
+                            figureLabel="Confidence Distribution"
                             data={buildHistogram(firstAvailableKey('conf_score', 'plddt_overall') || 'conf_score')}
                             layout={make2DLayout(firstAvailableKey('conf_score', 'plddt_overall') || 'conf_score', 'count', {
                                 yaxis: {
@@ -1945,7 +1954,8 @@ function LegacyAnalyticsDashboard({ designs, jobName, jobId, preferredAnalysisLe
                         description="Checks whether the requested nanobody length envelope is staying inside the productive confidence band."
                         hasData={buildScatter('binder_length', firstAvailableKey('conf_score', 'plddt_overall') || 'plddt_overall', 'affinity_score').length > 0}
                     >
-                        <Plot
+                        <InspectablePlot
+                            figureLabel="Binder Size vs Confidence"
                             data={buildScatter('binder_length', firstAvailableKey('conf_score', 'plddt_overall') || 'plddt_overall', 'affinity_score')}
                             layout={make2DLayout('binder_length', firstAvailableKey('conf_score', 'plddt_overall') || 'plddt_overall')}
                             config={DEFAULT_PLOT_CONFIG}
@@ -1970,7 +1980,8 @@ function LegacyAnalyticsDashboard({ designs, jobName, jobId, preferredAnalysisLe
                             description="The coarse RFantibody screen lives here: more contacts and shorter distance move designs in the right direction."
                             hasData={buildScatter('epitope_contact_count', firstAvailableKey('epitope_min_atom_distance', 'epitope_min_distance') || 'epitope_min_distance', 'target_contact_count').length > 0}
                         >
-                            <Plot
+                            <InspectablePlot
+                                figureLabel="Epitope Contacts vs Distance"
                                 data={buildScatter('epitope_contact_count', firstAvailableKey('epitope_min_atom_distance', 'epitope_min_distance') || 'epitope_min_distance', 'target_contact_count')}
                                 layout={make2DLayout('epitope_contact_count', firstAvailableKey('epitope_min_atom_distance', 'epitope_min_distance') || 'epitope_min_distance')}
                                 config={DEFAULT_PLOT_CONFIG}
@@ -1983,7 +1994,8 @@ function LegacyAnalyticsDashboard({ designs, jobName, jobId, preferredAnalysisLe
                             description="Uses whole-target contact count on X, selected-epitope minimum distance on Y, and epitope contact count as the color channel."
                             hasData={buildScatter('target_contact_count', 'epitope_min_distance', 'epitope_contact_count').length > 0}
                         >
-                            <Plot
+                            <InspectablePlot
+                                figureLabel="Any-Target Contacts vs Epitope Distance"
                                 data={buildScatter('target_contact_count', 'epitope_min_distance', 'epitope_contact_count')}
                                 layout={make2DLayout('target_contact_count', 'epitope_min_distance')}
                                 config={DEFAULT_PLOT_CONFIG}
@@ -1997,7 +2009,8 @@ function LegacyAnalyticsDashboard({ designs, jobName, jobId, preferredAnalysisLe
                             hasData={buildCategoryScatter('backbone_id', 'epitope_min_distance', 'epitope_contact_count', (value) => `ID ${Math.round(value)}`).length > 0}
                             emptyMessage="No backbone-grouped epitope distance/contact metrics are available for these designs."
                         >
-                            <Plot
+                            <InspectablePlot
+                                figureLabel="ID Families by Epitope Distance"
                                 data={buildCategoryScatter('backbone_id', 'epitope_min_distance', 'epitope_contact_count', (value) => `ID ${Math.round(value)}`)}
                                 layout={{
                                     ...make2DLayout('backbone_id', 'epitope_min_distance', {
@@ -2034,14 +2047,16 @@ function LegacyAnalyticsDashboard({ designs, jobName, jobId, preferredAnalysisLe
                                 : 'No hotspot coverage and hotspot-distance metrics were found for these RFantibody backbones.'}
                         >
                             {rfaOrientationX && rfaOrientationY ? (
-                                <Plot
+                                <InspectablePlot
+                                    figureLabel={rfaOrientationX && rfaOrientationY ? 'Orientation Envelope' : 'Hotspot Coverage vs Distance'}
                                     data={buildScatter(rfaOrientationX, rfaOrientationY, 'epitope_contact_count')}
                                     layout={make2DLayout(rfaOrientationX, rfaOrientationY)}
                                     config={DEFAULT_PLOT_CONFIG}
                                     style={{ width: '100%', height: '300px' }}
                                 />
                             ) : rfaHotspotDistanceKey ? (
-                                <Plot
+                                <InspectablePlot
+                                    figureLabel={rfaOrientationX && rfaOrientationY ? 'Orientation Envelope' : 'Hotspot Coverage vs Distance'}
                                     data={buildScatter('rfa_hotspot_covered_count', rfaHotspotDistanceKey, 'target_contact_count')}
                                     layout={make2DLayout('rfa_hotspot_covered_count', rfaHotspotDistanceKey)}
                                     config={DEFAULT_PLOT_CONFIG}
@@ -2067,7 +2082,8 @@ function LegacyAnalyticsDashboard({ designs, jobName, jobId, preferredAnalysisLe
                             description="Lower PSCE should sit closer to the structural sweet spot before validation."
                             hasData={buildHistogram('fampnn_psce').length > 0}
                         >
-                            <Plot
+                            <InspectablePlot
+                                figureLabel="PSCE Distribution"
                                 data={buildHistogram('fampnn_psce')}
                                 layout={make2DLayout('fampnn_psce', 'count', {
                                     yaxis: {
@@ -2086,7 +2102,8 @@ function LegacyAnalyticsDashboard({ designs, jobName, jobId, preferredAnalysisLe
                             description="Relates the FAMPNN sequence score to the confidence signal coming out of the validation loop."
                             hasData={buildScatter('fampnn_psce', firstAvailableKey('conf_score', 'plddt_overall') || 'plddt_overall', firstAvailableKey('iptm', 'protein_iptm')).length > 0}
                         >
-                            <Plot
+                            <InspectablePlot
+                                figureLabel="PSCE vs Validator Confidence"
                                 data={buildScatter('fampnn_psce', firstAvailableKey('conf_score', 'plddt_overall') || 'plddt_overall', firstAvailableKey('iptm', 'protein_iptm'))}
                                 layout={make2DLayout('fampnn_psce', firstAvailableKey('conf_score', 'plddt_overall') || 'plddt_overall')}
                                 config={DEFAULT_PLOT_CONFIG}
@@ -2101,7 +2118,8 @@ function LegacyAnalyticsDashboard({ designs, jobName, jobId, preferredAnalysisLe
                             emptyMessage="Only the aggregate PSCE is currently persisted for these designs."
                         >
                             {fampnnSecondaryKey ? (
-                                <Plot
+                                <InspectablePlot
+                                    figureLabel="PSCE vs Secondary Sequence Signal"
                                     data={buildScatter('fampnn_psce', fampnnSecondaryKey, 'plddt_overall')}
                                     layout={make2DLayout('fampnn_psce', fampnnSecondaryKey)}
                                     config={DEFAULT_PLOT_CONFIG}
@@ -2127,7 +2145,8 @@ function LegacyAnalyticsDashboard({ designs, jobName, jobId, preferredAnalysisLe
                             description="The same engagement geometry used in RF review, now plotted on the refined outputs."
                             hasData={buildScatter('epitope_contact_count', firstAvailableKey('epitope_min_atom_distance', 'epitope_min_distance') || 'epitope_min_distance', 'target_contact_count').length > 0}
                         >
-                            <Plot
+                            <InspectablePlot
+                                figureLabel="Refined Epitope Contacts vs Distance"
                                 data={buildScatter('epitope_contact_count', firstAvailableKey('epitope_min_atom_distance', 'epitope_min_distance') || 'epitope_min_distance', 'target_contact_count')}
                                 layout={make2DLayout('epitope_contact_count', firstAvailableKey('epitope_min_atom_distance', 'epitope_min_distance') || 'epitope_min_distance')}
                                 config={DEFAULT_PLOT_CONFIG}
@@ -2140,7 +2159,8 @@ function LegacyAnalyticsDashboard({ designs, jobName, jobId, preferredAnalysisLe
                             description="Shows whether refined engagement geometry agrees with the selected-region interface score shift."
                             hasData={buildScatter('target_contact_count', 'maturation_selected_delta_interface', 'epitope_min_distance').length > 0}
                         >
-                            <Plot
+                            <InspectablePlot
+                                figureLabel="Any-Target Contacts vs Selected ΔIface"
                                 data={buildScatter('target_contact_count', 'maturation_selected_delta_interface', 'epitope_min_distance')}
                                 layout={make2DLayout('target_contact_count', 'maturation_selected_delta_interface')}
                                 config={DEFAULT_PLOT_CONFIG}
@@ -2153,7 +2173,8 @@ function LegacyAnalyticsDashboard({ designs, jobName, jobId, preferredAnalysisLe
                             description="Shows whether local interface improvement is coming with local backbone movement."
                             hasData={buildScatter('maturation_selected_delta_interface', 'maturation_selected_rmsd', 'maturation_selected_interface_score').length > 0}
                         >
-                            <Plot
+                            <InspectablePlot
+                                figureLabel="Selected ΔIface vs Selected RMSD"
                                 data={buildScatter('maturation_selected_delta_interface', 'maturation_selected_rmsd', 'maturation_selected_interface_score')}
                                 layout={make2DLayout('maturation_selected_delta_interface', 'maturation_selected_rmsd')}
                                 config={DEFAULT_PLOT_CONFIG}
@@ -2166,7 +2187,8 @@ function LegacyAnalyticsDashboard({ designs, jobName, jobId, preferredAnalysisLe
                             description="Direct pre/post compare for the residues PPIFlow was actually allowed to iterate."
                             hasData={buildScatter('ppiflow_selected_interface_score_original', 'ppiflow_selected_interface_score_matured', 'maturation_selected_rmsd').length > 0}
                         >
-                            <Plot
+                            <InspectablePlot
+                                figureLabel="Source vs Refined Selected Interface Score"
                                 data={buildScatter('ppiflow_selected_interface_score_original', 'ppiflow_selected_interface_score_matured', 'maturation_selected_rmsd')}
                                 layout={make2DLayout('ppiflow_selected_interface_score_original', 'ppiflow_selected_interface_score_matured')}
                                 config={DEFAULT_PLOT_CONFIG}
@@ -2179,7 +2201,8 @@ function LegacyAnalyticsDashboard({ designs, jobName, jobId, preferredAnalysisLe
                             description="Checks whether the refined backbone expands or contracts the interface footprint."
                             hasData={buildScatter('ppiflow_interface_residue_count_original', 'ppiflow_interface_residue_count_matured', 'ppiflow_sequence_identity').length > 0}
                         >
-                            <Plot
+                            <InspectablePlot
+                                figureLabel="Source vs Refined Interface Residues"
                                 data={buildScatter('ppiflow_interface_residue_count_original', 'ppiflow_interface_residue_count_matured', 'ppiflow_sequence_identity')}
                                 layout={make2DLayout('ppiflow_interface_residue_count_original', 'ppiflow_interface_residue_count_matured')}
                                 config={DEFAULT_PLOT_CONFIG}
@@ -2193,7 +2216,8 @@ function LegacyAnalyticsDashboard({ designs, jobName, jobId, preferredAnalysisLe
                             hasData={buildPpiflowScopeBoxPlot('maturation_selected_delta_interface').length > 0}
                             emptyMessage="Loop scope labels are not persisted for these designs yet."
                         >
-                            <Plot
+                            <InspectablePlot
+                                figureLabel="Selected ΔIface by Modified Loop Scope"
                                 data={buildPpiflowScopeBoxPlot('maturation_selected_delta_interface')}
                                 layout={make2DLayout('ppiflow_scope', 'maturation_selected_delta_interface', {
                                     xaxis: {
@@ -2212,7 +2236,8 @@ function LegacyAnalyticsDashboard({ designs, jobName, jobId, preferredAnalysisLe
                             description="Helps determine whether retained local-refinement quality depends on sample order or if the sampler is well mixed."
                             hasData={buildScatter('ppiflow_sample_index', 'maturation_selected_delta_interface', 'maturation_selected_rmsd').length > 0}
                         >
-                            <Plot
+                            <InspectablePlot
+                                figureLabel="Sample Index vs Selected ΔIface"
                                 data={buildScatter('ppiflow_sample_index', 'maturation_selected_delta_interface', 'maturation_selected_rmsd')}
                                 layout={make2DLayout('ppiflow_sample_index', 'maturation_selected_delta_interface')}
                                 config={DEFAULT_PLOT_CONFIG}
@@ -2237,7 +2262,8 @@ function LegacyAnalyticsDashboard({ designs, jobName, jobId, preferredAnalysisLe
                             description="Distribution of highly frustrated residues across the selected set."
                             hasData={buildHistogram('frustration_pct_high').length > 0}
                         >
-                            <Plot
+                            <InspectablePlot
+                                figureLabel="High Frustration Percent"
                                 data={buildHistogram('frustration_pct_high')}
                                 layout={make2DLayout('frustration_pct_high', 'count', {
                                     yaxis: {
@@ -2256,7 +2282,8 @@ function LegacyAnalyticsDashboard({ designs, jobName, jobId, preferredAnalysisLe
                             description="Checks whether local energetic frustration is showing up in the validator confidence envelope."
                             hasData={buildScatter('frustration_pct_high', 'plddt_overall', firstAvailableKey('iptm', 'protein_iptm')).length > 0}
                         >
-                            <Plot
+                            <InspectablePlot
+                                figureLabel="High Frustration vs Confidence"
                                 data={buildScatter('frustration_pct_high', 'plddt_overall', firstAvailableKey('iptm', 'protein_iptm'))}
                                 layout={make2DLayout('frustration_pct_high', 'plddt_overall')}
                                 config={DEFAULT_PLOT_CONFIG}
@@ -2269,7 +2296,8 @@ function LegacyAnalyticsDashboard({ designs, jobName, jobId, preferredAnalysisLe
                             description="Separates designs with diffuse frustration from those retaining a healthier low-frustration footprint."
                             hasData={buildScatter('frustration_high_count', 'frustration_min_count', 'frustration_pct_high').length > 0}
                         >
-                            <Plot
+                            <InspectablePlot
+                                figureLabel="High vs Minimal Frustration"
                                 data={buildScatter('frustration_high_count', 'frustration_min_count', 'frustration_pct_high')}
                                 layout={make2DLayout('frustration_high_count', 'frustration_min_count')}
                                 config={DEFAULT_PLOT_CONFIG}
@@ -2296,7 +2324,8 @@ function LegacyAnalyticsDashboard({ designs, jobName, jobId, preferredAnalysisLe
                             emptyMessage="No paired disorder and interface metrics were found for these validator outputs."
                         >
                             {protenixDisorderKey ? (
-                                <Plot
+                                <InspectablePlot
+                                    figureLabel="Disorder vs Interface Quality"
                                     data={buildScatter(protenixDisorderKey, firstAvailableKey('protein_iptm', 'iptm', 'complex_iplddt') || 'iptm', protenixRecycleKey)}
                                     layout={make2DLayout(protenixDisorderKey, firstAvailableKey('protein_iptm', 'iptm', 'complex_iplddt') || 'iptm')}
                                     config={DEFAULT_PLOT_CONFIG}
@@ -2310,7 +2339,8 @@ function LegacyAnalyticsDashboard({ designs, jobName, jobId, preferredAnalysisLe
                             description="Plots the validator's interface confidence against its predicted distance-error signal."
                             hasData={buildScatter('complex_iplddt', 'complex_ipde', firstAvailableKey('protein_iptm', 'iptm')).length > 0}
                         >
-                            <Plot
+                            <InspectablePlot
+                                figureLabel="Interface pLDDT vs Interface PDE"
                                 data={buildScatter('complex_iplddt', 'complex_ipde', firstAvailableKey('protein_iptm', 'iptm'))}
                                 layout={make2DLayout('complex_iplddt', 'complex_ipde')}
                                 config={DEFAULT_PLOT_CONFIG}
@@ -2325,7 +2355,8 @@ function LegacyAnalyticsDashboard({ designs, jobName, jobId, preferredAnalysisLe
                             emptyMessage="Recycle counts were not persisted for these Protenix outputs."
                         >
                             {protenixRecycleKey ? (
-                                <Plot
+                                <InspectablePlot
+                                    figureLabel="Recycle Count Distribution"
                                     data={buildHistogram(protenixRecycleKey)}
                                     layout={make2DLayout(protenixRecycleKey, 'count', {
                                         yaxis: {
@@ -2360,7 +2391,8 @@ function LegacyAnalyticsDashboard({ designs, jobName, jobId, preferredAnalysisLe
                         emptyMessage="Not enough overlapping CDR and geometry metrics are available yet."
                     >
                         {crossFamilyCorrelation ? (
-                            <Plot
+                            <InspectablePlot
+                                figureLabel="CDR + Geometry Correlation Matrix"
                                 data={[{
                                     type: 'heatmap',
                                     z: crossFamilyCorrelation.matrix,

@@ -2,7 +2,7 @@ import { resolveApiResourceUrl } from '../runtime/tailnetEnvironment';
 import { useState, type ReactNode } from 'react';
 import { predictionDisplayLabel } from '../lib/designFriendlyLabel';
 import { useQuery } from '@tanstack/react-query';
-import Plot from 'react-plotly.js';
+import { InspectablePlot } from './InspectablePlot';
 import type { Data } from 'plotly.js';
 import { useThemeColors } from './useThemeColors';
 import './StructurePredictionResults.css';
@@ -36,7 +36,11 @@ function PaePlot({ matrix, rowLabels, columnLabels, rowTicks = rowLabels, column
     onInspect?: (row: number, column: number) => void; compact?: boolean;
 }) {
     const colors = useThemeColors();
-    return <div className="prediction-pae-plot"><Plot
+    return <InspectablePlot
+        figureLabel="Predicted aligned error"
+        hideScales
+        wrapperClassName="w-full max-w-[400px] mx-auto"
+        plotWrapperClassName="prediction-pae-plot"
         data={[{ type: 'heatmap', z: matrix, x: columnLabels.map((_, i) => i), y: rowLabels.map((_, i) => i),
             customdata: rowLabels.map(row => columnLabels.map(column => `Row ${row}<br>Column ${column}`)),
             zmin: 0, zmax: 30, zsmooth: false, colorscale: 'YlGnBu',
@@ -55,8 +59,7 @@ function PaePlot({ matrix, rowLabels, columnLabels, rowTicks = rowLabels, column
             if (typeof point?.x === 'number' && typeof point.y === 'number') onInspect?.(Math.round(point.y), Math.round(point.x));
         }}
         config={{ responsive: true, displayModeBar: 'hover', displaylogo: false, toImageButtonOptions: { format: 'svg', filename: 'predicted-aligned-error' } }}
-        useResizeHandler style={{ width: '100%', height: '100%' }} />
-    </div>;
+        useResizeHandler style={{ width: '100%', height: '100%' }} />;
 }
 const missingPae = (reason: string) => reason === 'full_pae_not_requested' || reason === 'pae_not_requested' ? 'Full PAE was not requested for this prediction.' : reason;
 const protein = new Set(['ALA','ARG','ASN','ASP','CYS','GLN','GLU','GLY','HIS','ILE','LEU','LYS','MET','PHE','PRO','SER','THR','TRP','TYR','VAL']);

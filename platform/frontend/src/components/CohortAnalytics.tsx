@@ -103,16 +103,15 @@ export function CohortPlot({ label, data, layout, onClick, onSelected, height = 
     const host = useRef<HTMLDivElement>(null);
     const [width, setWidth] = useState<number>();
     const labContext = usePlotlyLabFigureContext();
-    const initialScaleBaseline = useMemo<Partial<FigureInspectorState>>(
-        () => ({
-            xScale: layout.xaxis?.type === 'log' ? 'log' : 'linear',
-            yScale: layout.yaxis?.type === 'log' ? 'log' : 'linear',
-        }),
+    const baselineFigureState = useMemo<FigureInspectorState>(
+        () =>
+            createDefaultFigureInspectorState({
+                xScale: layout.xaxis?.type === 'log' ? 'log' : 'linear',
+                yScale: layout.yaxis?.type === 'log' ? 'log' : 'linear',
+            }),
         [layout.xaxis?.type, layout.yaxis?.type],
     );
-    const [localFigureState, setLocalFigureState] = useState<FigureInspectorState>(
-        () => createDefaultFigureInspectorState(initialScaleBaseline),
-    );
+    const [localFigureState, setLocalFigureState] = useState<FigureInspectorState>(() => baselineFigureState);
     const isManagedByLab = Boolean(labContext) && !disableFigureTools;
     const activeFigureState = isManagedByLab && labContext ? labContext.state : localFigureState;
     const applied = useMemo(
@@ -150,8 +149,9 @@ export function CohortPlot({ label, data, layout, onClick, onSelected, height = 
             <PlotlyFigureTools
                 figureLabel={label}
                 state={localFigureState}
+                baseline={baselineFigureState}
                 onChange={setLocalFigureState}
-                onReset={() => setLocalFigureState(createDefaultFigureInspectorState(initialScaleBaseline))}
+                onReset={() => setLocalFigureState(baselineFigureState)}
                 plotContainerRef={host}
                 exportData={applied.data}
                 exportLayout={effectiveLayout}

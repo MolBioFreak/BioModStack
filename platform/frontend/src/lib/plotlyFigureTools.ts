@@ -578,7 +578,7 @@ export function applyFigureInspectorToPlot(
     const existingFont = asRecord(rawLayout.font);
     nextLayout.font = {
         ...existingFont,
-        size: fontSize,
+        ...(fontSizeModified || existingFont.size === undefined ? { size: fontSize } : {}),
     };
 
     const cleanTitle = state.title.trim();

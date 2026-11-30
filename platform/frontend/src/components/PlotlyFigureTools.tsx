@@ -1,6 +1,9 @@
-import { createContext, useContext, useId, useState, type RefObject } from 'react';
+import { createContext, useContext, useEffect, useId, useMemo, useRef, useState, type CSSProperties, type ReactNode, type RefObject } from 'react';
 import type { Data, Layout } from 'plotly.js';
 import {
+    applyFigureInspectorToPlot,
+    createDefaultFigureInspectorState,
+    DEFAULT_FIGURE_INSPECTOR_STATE,
     exportDpiToNumber,
     FIGURE_EXPORT_DPI_OPTIONS,
     FIGURE_PALETTE_OPTIONS,
@@ -35,6 +38,7 @@ export function usePlotlyLabFigureContext(): PlotlyLabFigureContextValue | null 
 export interface PlotlyFigureToolsProps {
     figureLabel: string;
     state: FigureInspectorState;
+    baseline?: FigureInspectorState;
     onChange: (next: FigureInspectorState) => void;
     onReset: () => void;
     plotContainerRef: RefObject<HTMLElement | null>;
@@ -111,6 +115,7 @@ function downloadJsonBlob(filenameStem: string, payload: ExportFigurePayload): v
 export function PlotlyFigureTools({
     figureLabel,
     state,
+    baseline = DEFAULT_FIGURE_INSPECTOR_STATE,
     onChange,
     onReset,
     plotContainerRef,
@@ -127,7 +132,7 @@ export function PlotlyFigureTools({
     const [exportStatus, setExportStatus] = useState<string | null>(null);
     const drawerId = useId();
 
-    const modified = isFigureInspectorModified(state);
+    const modified = isFigureInspectorModified(state, baseline);
     const dpiNumber = exportDpiToNumber(state.exportDpi);
     const activePalette = state.palette !== 'default' ? FIGURE_PALETTES[state.palette] : null;
     const filenameStem = sanitizeFigureFilename(state.title.trim() || figureLabel);
@@ -418,6 +423,105 @@ export function PlotlyFigureTools({
                     </div>
                 </div>
             )}
+        </div>
+    );
+}
+
+export interface InspectablePlotlyFrameProps {
+    figureLabel: string;
+    data: Data[];
+    layout?: Partial<Layout>;
+    disableFigureTools?: boolean;
+    hidePalette?: boolean;
+    hideScales?: boolean;
+    className?: string;
+    style?: CSSProperties;
+    role?: string;
+    ariaLabel?: string;
+    children: (applied: {
+        data: Data[];
+        layout: Partial<Layout>;
+        warnings: string[];
+    }) => ReactNode;
+}
+
+const EMPTY_LAYOUT: Partial<Layout> = {};
+
+/** Wraps any Plotly renderer (eager or lazy) with ephemeral Figure Inspector controls and SVG/PNG/JSON export. */
+export function InspectablePlotlyFrame({
+    figureLabel,
+    data,
+    layout,
+    disableFigureTools = false,
+    hidePalette = false,
+    hideScales,
+    className = "",
+    style,
+    role,
+    ariaLabel,
+    children,
+}: InspectablePlotlyFrameProps) {
+    const host = useRef<HTMLDivElement>(null);
+    const labContext = usePlotlyLabFigureContext();
+    const baseLayout = layout ?? EMPTY_LAYOUT;
+    const baselineState = useMemo<FigureInspectorState>(
+        () =>
+            createDefaultFigureInspectorState({
+                xScale: baseLayout.xaxis?.type === "log" ? "log" : "linear",
+                yScale: baseLayout.yaxis?.type === "log" ? "log" : "linear",
+            }),
+        [baseLayout.xaxis?.type, baseLayout.yaxis?.type],
+    );
+    const [localFigureState, setLocalFigureState] = useState<FigureInspectorState>(() => baselineState);
+    const isManagedByLab = Boolean(labContext) && !disableFigureTools;
+    const activeFigureState = isManagedByLab && labContext ? labContext.state : localFigureState;
+    const applied = useMemo(
+        () =>
+            disableFigureTools
+                ? { data, layout: baseLayout, warnings: [] as string[] }
+                : applyFigureInspectorToPlot(data, baseLayout, activeFigureState),
+        [disableFigureTools, data, baseLayout, activeFigureState],
+    );
+    const effectiveHideScales = useMemo(
+        () => hideScales ?? (data.length > 0 && data.every((trace) => trace.type === "pie")),
+        [hideScales, data],
+    );
+
+    useEffect(() => {
+        if (!isManagedByLab || !labContext) return;
+        labContext.registerExportFigure({ data: applied.data, layout: applied.layout });
+        labContext.reportWarnings(applied.warnings);
+        return () => {
+            labContext.registerExportFigure(null);
+            labContext.reportWarnings([]);
+        };
+    }, [isManagedByLab, labContext, applied.data, applied.layout, applied.warnings]);
+
+    return (
+        <div
+            ref={host}
+            role={role}
+            aria-label={ariaLabel}
+            data-inspectable-plotly-frame="true"
+            className={`min-w-0 ${className}`.trim()}
+            style={style}
+        >
+            {!disableFigureTools && !isManagedByLab && (
+                <PlotlyFigureTools
+                    figureLabel={figureLabel}
+                    state={localFigureState}
+                    baseline={baselineState}
+                    onChange={setLocalFigureState}
+                    onReset={() => setLocalFigureState(baselineState)}
+                    plotContainerRef={host}
+                    exportData={applied.data}
+                    exportLayout={applied.layout}
+                    warnings={applied.warnings}
+                    hidePalette={hidePalette}
+                    hideScales={effectiveHideScales}
+                />
+            )}
+            {children(applied)}
         </div>
     );
 }

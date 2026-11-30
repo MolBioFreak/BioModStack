@@ -1,4 +1,4 @@
-import Plot from 'react-plotly.js';
+import { InspectablePlot } from './InspectablePlot';
 import type { Data, Layout } from 'plotly.js';
 import type { MDAnalysisReplicaReport, MDAnalysisReportSet } from '../lib/api';
 
@@ -11,7 +11,7 @@ export type NativeReport = MDAnalysisReplicaReport;
 export type NativeAnalysis = MDAnalysisReportSet;
 const chartLayout: Partial<Layout> = { height: 320, autosize: true, margin: { l: 65, r: 20, t: 20, b: 65 }, paper_bgcolor: '#0f172a', plot_bgcolor: '#0f172a', font: { color: '#cbd5e1' } };
 function Chart({ title, x, y, data }: { title: string; x: string; y: string; data: Data[] }) {
-    return <div className="min-w-0"><h3 className="font-medium text-slate-100">{title}</h3>{data.some(trace => 'x' in trace && Array.isArray(trace.x) && trace.x.length) ? <Plot data={data} layout={{ ...chartLayout, xaxis: { title: { text: x } }, yaxis: { title: { text: y } } }} config={{ responsive: true, displaylogo: false }} useResizeHandler className="w-full" /> : <p>No samples published.</p>}</div>;
+    return <div className="min-w-0"><h3 className="font-medium text-slate-100">{title}</h3>{data.some(trace => 'x' in trace && Array.isArray(trace.x) && trace.x.length) ? <InspectablePlot figureLabel={title} data={data} layout={{ ...chartLayout, xaxis: { title: { text: x } }, yaxis: { title: { text: y } } }} config={{ responsive: true, displaylogo: false }} useResizeHandler className="w-full" /> : <p>No samples published.</p>}</div>;
 }
 export default function MDNativeAnalysis({ analysis }: { analysis?: NativeAnalysis }) {
     if (!analysis) return null;

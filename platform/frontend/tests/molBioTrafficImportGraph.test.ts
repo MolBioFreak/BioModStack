@@ -22,7 +22,13 @@ test('optional toolkit chart and both parser actions are dynamic edges, not stat
     assert(!toolkit.eager.includes('@teselagen/bio-parsers')); assert.equal(toolkit.lazy.filter(p => p === '@teselagen/bio-parsers').length, 2);
     assert(!exports.eager.includes('@teselagen/bio-parsers')); assert(exports.lazy.includes('@teselagen/bio-parsers'));
     assert(toolkit.eager.includes('./SequenceViewer'), 'keep main scientific viewer');
-    assert(imports('src/components/MolBioToolkit/GCContentTrack.tsx').eager.includes('react-plotly.js'), 'chart capability still exists in the deferred module');
+    const gcImports = imports('src/components/MolBioToolkit/GCContentTrack.tsx').eager;
+    assert(
+        gcImports.includes('react-plotly.js') ||
+            (gcImports.includes('../InspectablePlot') &&
+                imports('src/components/InspectablePlot.tsx').eager.includes('react-plotly.js')),
+        'chart capability still exists in the deferred module',
+    );
 });
 test('cold index has no external Google font requirement and keeps its system fallback', () => {
     assert(!/fonts\.(?:googleapis|gstatic)\.com/.test(readFileSync(resolve(root, 'index.html'), 'utf8')));

@@ -1,6 +1,6 @@
 // Shared owner extracted from AnalyticsDashboard's working pLDDT chart.
 import { useEffect, useMemo, useRef, useState } from 'react';
-import Plot from 'react-plotly.js';
+import { InspectablePlot } from './InspectablePlot';
 import type { Data, Layout, Legend } from 'plotly.js';
 import type { AtomRef } from '../structureViewer/contracts/structureIdentity';
 import type { ChainMetric } from '../lib/api';
@@ -156,7 +156,8 @@ export function ConfidenceProfile({ chainMetrics, onInspect, height = 270 }: Con
     };
 
     return <div ref={container} style={{ width: '100%', minWidth: 0 }}>
-        <Plot
+        <InspectablePlot
+            figureLabel="Per-residue pLDDT profile"
             data={profile.data}
             layout={layout}
             onClick={event => {

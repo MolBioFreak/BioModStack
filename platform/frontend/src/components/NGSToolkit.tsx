@@ -5,7 +5,7 @@ import { themeFont } from '../lib/themeFont';
 import { useLocation, useNavigate } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import type { QueryClient } from '@tanstack/react-query';
-import Plot from 'react-plotly.js';
+import { InspectablePlot } from './InspectablePlot';
 import type { Data, Layout, PlotMouseEvent } from 'plotly.js';
 import type { IGV as IgvLibrary } from 'igv';
 import { api, createOntSignalViewerSession, DEFAULT_ONT_SIGNAL_RENDER_PARAMS, fetchFullJob, fetchJobLogs, fetchJobStages, fetchJobs, fetchOntRawSignalCapabilities, fetchOntSignalViewerSession, fetchPooledAssignmentManifest, type Job, type JobLogs, type OntSignalViewerAlignmentColorBy, type OntSignalViewerAlignmentDisplayMode, type OntSignalViewerAlignmentGroupBy, type OntSignalViewerSession } from '../lib/api';
@@ -5120,7 +5120,8 @@ export function NGSToolkit() {
                                                         {multimerHistogramPlotData.length > 0 ? (
                                                             <div className="bg-[var(--bg-secondary)] border border-[var(--border-primary)] rounded p-3">
                                                                 <div className="text-xs text-[var(--text-secondary)] mb-2">Read length distribution</div>
-                                                                <Plot
+                                                                <InspectablePlot
+                                                                    figureLabel="Read length distribution"
                                                                     data={multimerHistogramPlotData}
                                                                     layout={multimerHistogramLayout}
                                                                     config={multimerPlotConfig}
@@ -5297,7 +5298,8 @@ export function NGSToolkit() {
                                                 <div className="grid grid-cols-1 xl:grid-cols-[minmax(0,1.6fr)_minmax(0,1fr)] gap-3">
                                                     <div className="bg-[var(--bg-tertiary)] border border-[var(--border-primary)] rounded p-3">
                                                         <div className="text-xs text-[var(--text-secondary)] mb-2">Dam/Dcm motif methylation</div>
-                                                        <Plot
+                                                        <InspectablePlot
+                                                            figureLabel="Dam/Dcm motif methylation"
                                                             data={methylationPlotData}
                                                             layout={methylationPlotLayout}
                                                             config={methylationPlotConfig}
