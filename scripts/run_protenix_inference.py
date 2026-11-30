@@ -10,6 +10,7 @@ import fcntl
 import hashlib
 import json
 import os
+import subprocess
 from pathlib import Path
 from typing import Any
 
@@ -169,6 +170,68 @@ def _install_native_bondless_input_support() -> None:
 
     SampleDictToFeatures._bms_bondless_original = original
     SampleDictToFeatures.build_full_atom_array = build
+
+
+def _detect_visible_gpu_compute_capability() -> tuple[int, int] | None:
+    # Query visible GPU compute capability via nvidia-smi without importing torch.
+    target_gpu: str | None = None
+    if 'CUDA_VISIBLE_DEVICES' in os.environ:
+        raw_visible = os.environ['CUDA_VISIBLE_DEVICES'].strip()
+        tokens = [tok.strip() for tok in raw_visible.split(',') if tok.strip()]
+        if not tokens or tokens[0] == '-1' or tokens[0].lower() == 'nodevfiles':
+            return None
+        target_gpu = tokens[0]
+    try:
+        proc = subprocess.run(
+            ['nvidia-smi', '--query-gpu=index,uuid,compute_cap', '--format=csv,noheader'],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+    except Exception:
+        return None
+    if proc.returncode != 0:
+        return None
+    rows: list[tuple[str, str, tuple[int, int]]] = []
+    for line in proc.stdout.splitlines():
+        parts = [part.strip() for part in line.split(',')]
+        if len(parts) < 3:
+            continue
+        cap_parts = parts[2].split('.')
+        if len(cap_parts) != 2:
+            continue
+        try:
+            cap = (int(cap_parts[0]), int(cap_parts[1]))
+        except ValueError:
+            continue
+        rows.append((parts[0], parts[1], cap))
+    if not rows:
+        return None
+    if target_gpu is None:
+        return rows[0][2]
+    for idx, gpu_uuid, cap in rows:
+        if target_gpu == idx or target_gpu == gpu_uuid or (
+            len(target_gpu) >= 8 and gpu_uuid.startswith(target_gpu)
+        ):
+            return cap
+    return None
+
+
+def _configure_layernorm_for_gpu() -> None:
+    # Select PyTorch LayerNorm on CUDA sm_120+ GPUs before importing Protenix.
+    if os.environ.get('LAYERNORM_TYPE', '').strip():
+        return
+    cap = _detect_visible_gpu_compute_capability()
+    if cap is None:
+        return
+    major, minor = cap
+    if major >= 12:
+        os.environ['LAYERNORM_TYPE'] = 'torch'
+        print(
+            f'[PROTENIX] Detected CUDA sm_{major}{minor}; setting LAYERNORM_TYPE=torch '
+            '(fast_layer_norm_cuda_v2 lacks sm_120+ cubins)'
+        )
 
 
 def _apply_default_params(args: argparse.Namespace) -> None:
@@ -395,6 +458,7 @@ def main() -> None:
     args = parser.parse_args()
 
     _apply_default_params(args)
+    _configure_layernorm_for_gpu()
 
     if args.allow_exact_duplicate_template_pdb_ids:
         _install_exact_template_duplicate_allowlist(
