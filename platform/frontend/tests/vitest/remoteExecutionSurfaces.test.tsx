@@ -757,4 +757,90 @@ describe('remote execution operator surfaces', () => {
         await act(async () => root.unmount());
         client.clear();
     });
+
+    it('edits and saves GPU partition policy on multi-GPU Vast worker cards', async () => {
+        vi.useFakeTimers();
+        const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+        let vastMulti = {
+            ...readyTarget,
+            name: 'Vast 4x4090',
+            capabilities: { gpu_count: 4, gpu_name: 'RTX 4090' } as Record<string, unknown>,
+        };
+        const absentVast = {
+            ...persistedDiscoveredTarget,
+            state: 'inactive' as const,
+            can_remove_from_list: true,
+            name: 'Absent Vast',
+        };
+        const patches: Array<{ url: string; body: unknown }> = [];
+        api.defaults.adapter = async (config) => {
+            if (config.url === '/api/execution-targets') {
+                return response([vastMulti, absentVast]);
+            }
+            if (config.method === 'patch' && config.url === '/api/execution-targets/vast%3A123/partition') {
+                const body = JSON.parse(String(config.data ?? '{}'));
+                patches.push({ url: config.url, body });
+                vastMulti = {
+                    ...vastMulti,
+                    capabilities: {
+                        ...vastMulti.capabilities,
+                        scheduling: { partition: body },
+                    },
+                };
+                return response(vastMulti);
+            }
+            throw new Error('offline test dependency');
+        };
+        const container = document.createElement('div');
+        document.body.appendChild(container);
+        const root = createRoot(container);
+        const flush = async () => { await act(async () => { await vi.advanceTimersByTimeAsync(30); }); };
+        const setInputValue = (label: string, value: string) => {
+            const input = container.querySelector<HTMLInputElement>(`input[aria-label="${label}"]`);
+            expect(input).not.toBeNull();
+            const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+            setter?.call(input, value);
+            input!.dispatchEvent(new Event('input', { bubbles: true }));
+        };
+        try {
+            await act(async () => {
+                root.render(
+                    <QueryClientProvider client={client}>
+                        <InfraLiveTelemetry variant="dashboard" />
+                    </QueryClientProvider>,
+                );
+            });
+            await flush();
+            const partitionButtons = [...container.querySelectorAll('button')].filter((b) => b.textContent === 'GPU Partition');
+            expect(partitionButtons).toHaveLength(1);
+            await act(async () => { partitionButtons[0].click(); });
+            await flush();
+            expect(container.textContent).toContain('VRAM limits apply per GPU; max concurrent jobs applies across all 4 GPUs.');
+            await act(async () => {
+                setInputValue('Max VRAM (MB)', '20000');
+                setInputValue('Reserved VRAM (MB)', '2048');
+                setInputValue('Max concurrent jobs', '2');
+                setInputValue('Target VRAM fill', '0.85');
+            });
+            const saveButton = [...container.querySelectorAll('button')].find((b) => b.textContent === 'Save partition');
+            expect(saveButton).toBeDefined();
+            await act(async () => { saveButton!.click(); });
+            await flush();
+            expect(patches).toEqual([{
+                url: '/api/execution-targets/vast%3A123/partition',
+                body: {
+                    max_vram_mb: 20000,
+                    reserved_vram_mb: 2048,
+                    max_concurrent_jobs: 2,
+                    target_vram_fill: 0.85,
+                },
+            }]);
+            expect(container.textContent).toContain('Partition saved');
+            expect(container.textContent).toContain('Partition: max 20000 MB · reserve 2048 MB · max 2 jobs · fill 85%');
+        } finally {
+            await act(async () => root.unmount());
+            client.clear();
+            vi.useRealTimers();
+        }
+    });
 });

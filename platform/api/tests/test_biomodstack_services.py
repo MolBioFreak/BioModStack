@@ -978,6 +978,21 @@ def test_render_dev_units_load_shared_project_proxy_identity(tmp_path: Path, mon
     assert expected not in units[services.DEVELOPMENT_WORKFLOW_ADAPTER_SERVICE]
 
 
+def test_render_dev_units_load_optional_controller_hf_and_vast_env(tmp_path: Path, monkeypatch) -> None:
+    config_dir = tmp_path / "config"
+    monkeypatch.setattr(services, "runtime_profile_config_dir", lambda: config_dir)
+
+    units = services.render_user_units(tmp_path / "repo", runtime_mode="dev")
+    expected_hf = f"EnvironmentFile=-{config_dir / 'hf-assets.env'}"
+    expected_vast = f"EnvironmentFile=-{config_dir / 'vast-ai.env'}"
+
+    for expected in (expected_hf, expected_vast):
+        assert expected in units[services.API_SERVICE]
+        assert expected in units[services.WORKER_SERVICE]
+        assert expected not in units[services.DEVELOPMENT_WORKFLOW_ADAPTER_SERVICE]
+        assert expected not in units[services.FRONTEND_SERVICE]
+
+
 def test_install_dev_units_creates_and_preserves_project_proxy_identity(tmp_path: Path, monkeypatch) -> None:
     config_dir = tmp_path / "config"
     systemd_dir = tmp_path / "systemd"

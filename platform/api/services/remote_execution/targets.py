@@ -863,6 +863,62 @@ async def refresh_vast_targets(session: AsyncSession) -> ExecutionTargetInventor
         return await _refresh_vast_targets(session)
 
 
+def _collect_vast_host_port_candidates(
+    host: Any,
+    port: Any,
+    attachment_host: Any = None,
+    attachment_port: Any = None,
+) -> set[tuple[str, int]]:
+    candidates: set[tuple[str, int]] = set()
+    for raw_host, raw_port in ((host, port), (attachment_host, attachment_port)):
+        clean_host = str(raw_host or "").strip()
+        if not clean_host or isinstance(raw_port, bool):
+            continue
+        try:
+            clean_port = int(raw_port)
+        except (TypeError, ValueError):
+            continue
+        if 1 <= clean_port <= 65535:
+            candidates.add((clean_host, clean_port))
+    return candidates
+
+
+async def _prune_unowned_vast_host_keys(
+    session: AsyncSession,
+    candidates: set[tuple[str, int]],
+    *,
+    exclude_target_id: str | None = None,
+) -> None:
+    """Prune Vast SSH host keys once no active or pinned-present Vast target owns the endpoint."""
+    if not candidates:
+        return
+    stmt = select(
+        ExecutionTarget.id,
+        ExecutionTarget.host,
+        ExecutionTarget.port,
+        ExecutionTarget.active,
+        ExecutionTarget.host_key_sha256,
+        func.json_extract(ExecutionTarget.provider_metadata, "$.attachment.host"),
+        func.json_extract(ExecutionTarget.provider_metadata, "$.attachment.port"),
+        func.json_extract(ExecutionTarget.provider_metadata, "$.inventory.present"),
+    ).where(ExecutionTarget.provider == "vast")
+    if exclude_target_id is not None:
+        stmt = stmt.where(ExecutionTarget.id != exclude_target_id)
+    owned_endpoints: set[tuple[str, int]] = set()
+    for row in (await session.execute(stmt)).all():
+        _, row_host, row_port, row_active, row_key, att_host, att_port, inv_present = row
+        is_present = inv_present in (True, 1, "true")
+        if row_active or (is_present and row_key is not None):
+            owned_endpoints.update(_collect_vast_host_port_candidates(row_host, row_port, att_host, att_port))
+    for host, port in sorted(candidates - owned_endpoints):
+        try:
+            await prune_host_key(host, port)
+        except Exception:
+            logging.getLogger(__name__).warning(
+                "Failed pruning Vast SSH host key for %s:%s", host, port, exc_info=True
+            )
+
+
 async def _refresh_vast_targets(session: AsyncSession) -> ExecutionTargetInventoryResponse:
     try:
         inventory = await list_owned_instances()
@@ -875,9 +931,26 @@ async def _refresh_vast_targets(session: AsyncSession) -> ExecutionTargetInvento
     now = datetime.utcnow()
     present_ids = {target_id("vast", instance.provider_instance_id) for instance in inventory.instances}
     absent = {"status": "complete", "present": False, "running": False, "checked_at": now.isoformat()}
-    for identifier in (await session.scalars(select(ExecutionTarget.id).where(ExecutionTarget.provider == "vast"))).all():
+    absent_prune_candidates: set[tuple[str, int]] = set()
+    all_absent_endpoints: set[tuple[str, int]] = set()
+    existing_vast_rows = (await session.execute(
+        select(
+            ExecutionTarget.id,
+            ExecutionTarget.host,
+            ExecutionTarget.port,
+            ExecutionTarget.host_key_sha256,
+            func.json_extract(ExecutionTarget.provider_metadata, "$.attachment.host"),
+            func.json_extract(ExecutionTarget.provider_metadata, "$.attachment.port"),
+            func.json_extract(ExecutionTarget.provider_metadata, "$.inventory.present"),
+        ).where(ExecutionTarget.provider == "vast")
+    )).all()
+    for identifier, row_host, row_port, row_key, att_host, att_port, prev_present in existing_vast_rows:
         if identifier in present_ids:
             continue
+        endpoints = _collect_vast_host_port_candidates(row_host, row_port, att_host, att_port)
+        all_absent_endpoints.update(endpoints)
+        if row_key is not None and prev_present not in (False, 0, "false"):
+            absent_prune_candidates.update(endpoints)
         # Same values as before, written without loading the row's historical evidence.
         await session.execute(update(ExecutionTarget).where(ExecutionTarget.id == identifier).values(
             provider_metadata=func.json_set(ExecutionTarget.provider_metadata, "$.inventory", func.json(json.dumps(absent))),
@@ -893,8 +966,12 @@ async def _refresh_vast_targets(session: AsyncSession) -> ExecutionTargetInvento
                 ExecutionTarget.host,
                 ExecutionTarget.port,
                 ExecutionTarget.active,
+                ExecutionTarget.host_key_sha256,
             ).where(ExecutionTarget.id == identifier)
         )).one_or_none()
+        if existing_row is None or existing_row.host_key_sha256 is None:
+            new_endpoints = _collect_vast_host_port_candidates(instance.host, instance.port)
+            absent_prune_candidates.update(new_endpoints & all_absent_endpoints)
         inventory_payload = {
             "status": "complete",
             "present": True,
@@ -979,6 +1056,7 @@ async def _refresh_vast_targets(session: AsyncSession) -> ExecutionTargetInvento
             .execution_options(synchronize_session=False)
         )
         await session.commit()
+    await _prune_unowned_vast_host_keys(session, absent_prune_candidates)
     return inventory
 
 
@@ -2074,7 +2152,14 @@ async def dismiss_target(session: AsyncSession, execution_target_id: str) -> Exe
             raise ExecutionTargetError("Execution target does not exist")
         raise ExecutionTargetError("Only a worker confirmed absent from current provider inventory can be removed; discover again")
     await session.commit()
-    return _target_response(await get_target(session, execution_target_id))
+    target = await get_target(session, execution_target_id)
+    if str(getattr(target, "provider", "") or "").strip().lower() == "vast":
+        attachment = (target.provider_metadata or {}).get("attachment")
+        att_host = attachment.get("host") if isinstance(attachment, dict) else None
+        att_port = attachment.get("port") if isinstance(attachment, dict) else None
+        candidates = _collect_vast_host_port_candidates(target.host, target.port, att_host, att_port)
+        await _prune_unowned_vast_host_keys(session, candidates, exclude_target_id=execution_target_id)
+    return _target_response(target)
 
 
 async def deactivate_target(

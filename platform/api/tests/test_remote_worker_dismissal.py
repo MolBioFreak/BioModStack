@@ -79,3 +79,58 @@ async def test_active_worker_cannot_be_dismissed(store):
     async with store() as session:
         with pytest.raises(targets.ExecutionTargetError):
             await targets.dismiss_target(session, 'vast:1')
+
+
+@pytest.mark.asyncio
+async def test_vast_host_key_pruned_on_dismiss_and_absence_but_kept_when_shared(store, tmp_path, monkeypatch):
+    from database import ExecutionTarget
+    from services.remote_execution import contracts, vast
+
+    known_hosts = tmp_path / 'remote_known_hosts'
+    monkeypatch.setenv('BMS_REMOTE_KNOWN_HOSTS', str(known_hosts))
+    stale_line = '[203.0.113.10]:22001 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIStaleKeyForVastOne'
+    other_line = '[203.0.113.20]:22002 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOtherLiveVastKeyTwo'
+    known_hosts.write_text(f'{stale_line}\n{other_line}\n', encoding='utf-8')
+
+    # 1. Dismissing an absent Vast target prunes its unowned host key but keeps unrelated keys.
+    await absent(store)
+    async with store() as session:
+        row = await targets.get_target(session, 'vast:1')
+        row.host, row.port = '203.0.113.10', 22001
+        await session.commit()
+    async with store() as session:
+        await targets.dismiss_target(session, 'vast:1')
+    remaining = known_hosts.read_text(encoding='utf-8').splitlines()
+    assert stale_line not in remaining
+    assert other_line in remaining
+
+    # 2. If another active/pinned Vast target owns the same host:port, dismissal must NOT prune it.
+    known_hosts.write_text(f'{stale_line}\n{other_line}\n', encoding='utf-8')
+    async with store() as session:
+        row = await targets.get_target(session, 'vast:1')
+        row.provider_metadata = {k: v for k, v in (row.provider_metadata or {}).items() if k != 'dismissed_from_list'}
+        session.add(ExecutionTarget(
+            id='vast:2', provider='vast', provider_instance_id='2',
+            active=True, state='ready', host='203.0.113.10', port=22001, username='root',
+            host_key_sha256='d' * 64,
+            provider_metadata={'inventory': {'status': 'complete', 'present': True, 'running': True,
+                'checked_at': datetime.utcnow().isoformat()}},
+        ))
+        await session.commit()
+    async with store() as session:
+        await targets.dismiss_target(session, 'vast:1')
+    assert stale_line in known_hosts.read_text(encoding='utf-8').splitlines()
+
+    # 3. Complete Vast inventory refresh automatically prunes a pinned host key once the VM disappears.
+    recycled = vast._normalize({'id': '3', 'actual_status': 'running', 'ssh_host': '203.0.113.10', 'ssh_port': 22001})
+    async def fake_inventory():
+        return contracts.ExecutionTargetInventoryResponse(
+            provider='vast', available=True, credential_configured=True,
+            message='fixture', instances=[recycled],
+        )
+    monkeypatch.setattr(targets, 'list_owned_instances', fake_inventory)
+    async with store() as session:
+        await targets.refresh_vast_targets(session)
+    after_refresh = known_hosts.read_text(encoding='utf-8').splitlines()
+    assert stale_line not in after_refresh
+    assert other_line in after_refresh
