@@ -321,7 +321,7 @@ async def test_pooled_real_return_fresh_review_and_explicit_release(domain, tmp_
     import sys
     from database import Design, NgsPooledAssignmentRelease
     from services.remote_execution import executor as ex, transport
-    from tests.test_ngs_native_remote_return import stage, seal, bind_contract, transfer
+    from tests.test_remote_ont_return import stage, seal, bind_contract, transfer
     from tests.test_ont_pooled_reference_assignment import _write_assignment_summary
     ctx = domain
     submitted = await ctx.client.post("/api/ont/ngs/pooled-reference-assignment/submit", json=pooled_request(ctx))

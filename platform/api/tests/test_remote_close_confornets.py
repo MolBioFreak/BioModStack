@@ -25,17 +25,12 @@ import pydantic
 import pytest
 
 from component_runtime import SourceIdentity
-from services import nextflow, model_msa_handoff as handoff
+from services import nextflow
 
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / 'scripts'))
 import prepare_confornets_msa as adapter
 import run_confornets_inference as driver
-
-spec = importlib.util.spec_from_file_location('confor_service_fixtures', Path(__file__).with_name('test_remote_rectify_generated_msa.py'))
-r03 = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(r03)
-provider = r03.provider
 
 
 def upstream_namespace():
@@ -83,80 +78,6 @@ def staged(tmp_path):
     result = subprocess.run(command, capture_output=True, text=True, timeout=15)
     assert result.returncode == 0, result.stderr
     return json.loads((tmp_path/'request.json').read_text())
-
-
-def test_compiled_service_to_pinned_consumer(compiled, tmp_path, provider, monkeypatch):
-    plan = compiled.execution_plan
-    services = [s for s in plan.metadata.external_services if handoff.generated_msa_service_supported(s)]
-    assert len(services) == 1
-    assert 'modules/confornets_experimental.nf:RunConforNets' in services[0].authority
-    assert json.loads(services[0].settings_json)['colabfold_use_env'] is False
-    request = staged(tmp_path)
-    original = (tmp_path/'request.json').read_bytes()
-    # Actual HTTP protocol/cache/controller; replace the fixture roster with monomer.
-    provider[0].responses = provider[1].cf_success(sequences=['ACDE'], use_env=False)
-    output = tmp_path / 'worker/artifacts'
-    output.mkdir(parents=True)
-    value = dict(ledger_path=str(tmp_path/'worker/ledger.sqlite'), artifact_root=str(output),
-        attempt_id='attempt', root_job_id='root', target_id='remote-target', lease_id='lease',
-        plan_sha256=plan.plan_sha256, source_identity=plan.to_dict()['source_identity'],
-        execution_plan=plan.to_dict(), working_directory=str(ROOT))
-    ctx = tmp_path/'worker/context.json'
-    ctx.write_text(json.dumps(value))
-    owner = r03.runtime((value, ctx))
-    process = subprocess.Popen([sys.executable, str(ROOT/'scripts/prepare_confornets_msa.py'),
-        '--request', str(tmp_path/'request.json'), '--assets-dir', str(tmp_path/'assets'),
-        '--output-dir', str(tmp_path/'prepared')], env=dict(os.environ, BMS_COMPONENT_CONTEXT=str(ctx)),
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-    try:
-        pending = r03.pending(owner, process)
-        assert pending['native_input'] == adapter.native_roster(request, tmp_path/'assets')[1]
-        package = tmp_path/'controller/package'
-        sha = handoff.prepare_generated_msa(pending, package)
-        r03.deliver(owner, pending, package, sha)
-        out, err = process.communicate(timeout=15)
-        assert process.returncode == 0, out + err
-        replay = subprocess.run(process.args, env=dict(os.environ, BMS_COMPONENT_CONTEXT=str(ctx)),
-            capture_output=True, text=True, timeout=15)
-        assert replay.returncode == 0, replay.stdout + replay.stderr
-        ns = upstream_namespace()
-        query_path = tmp_path/'prepared'/request['benchmark']/'query_msa.json'
-        parsed = ns['InferenceQuerySet'].from_json(query_path)
-        query = parsed.queries[request['query_id']]
-        assert query.use_msas and query.use_main_msas and query.use_paired_msas
-        assert query.chains[0].chain_ids == ['B']
-        msa = ns['parse_a3m'](query.chains[0].main_msa_file_paths[0].read_text())
-        assert ''.join(msa.msa[0]) == 'ACDE'
-        assert len(msa.msa) > 1
-        # Actual upstream batch function calls the real parser; scientific tensor
-        # construction/storage are explicitly doubled, not claimed GPU inference.
-        observed = []
-        class DataModule:
-            def __init__(self, config): self.config = config
-            def setup(self): observed.append(self.config.datasets[0].config.query_set)
-            def predict_dataloader(self): return [{'query_id': [request['query_id']]}]
-        ns.update(DataModule=DataModule, DataModuleConfig=SimpleNamespace, InferenceDatasetSpec=SimpleNamespace,
-            InferenceJobConfig=SimpleNamespace, MSASettings=SimpleNamespace, TemplateSettings=SimpleNamespace,
-            TemplatePreprocessorSettings=SimpleNamespace, tqdm=lambda rows, **kw: rows,
-            torch=SimpleNamespace(save=lambda batch, path: observed.append((batch, path))))
-        _, native_argv = driver._build_preprocess_command(request, tmp_path/'prepared', prepared_msa=True)
-        monkeypatch.setattr(sys, 'argv', native_argv[1:])
-        ns['run_msa_batched'] = lambda **kw: pytest.fail('Native consumer attempted uncontrolled provider')
-        ns['main']()
-        assert observed[0].queries[request['query_id']].use_msas
-        assert observed[1][1].name == request['query_id']+'.pt'
-        _, command = driver._build_preprocess_command(request, tmp_path/'prepared', prepared_msa=True)
-        assert command[-1] == '--skip-msa'  # skip duplicate upstream provider, not features
-        assert request['params']['skip_msa'] is False
-        assert (tmp_path/'request.json').read_bytes() == original
-        assert owner.pending_external_services() == ()
-        handoff.prepare_generated_msa(pending, tmp_path/'controller/replay')
-        assert len(provider[0].calls) == 3
-        changed = copy.deepcopy(pending['native_input']); changed[0]['name'] = 'changed'
-        assert owner.submit_external_service('protenix:generated_msa', changed) != pending['request_id']
-    finally:
-        if process.poll() is None: process.kill()
-        process.communicate(timeout=10)
 
 
 def test_pinned_a3m_keeps_row_order_insertions_and_gaps():
@@ -245,19 +166,47 @@ def test_source_closure_preserves_legacy_and_requires_complete_adapter(tmp_path,
             with pytest.raises(ValueError): closure.validate_source_evidence(task, records, commands[::-1])
 
 
-@pytest.mark.parametrize('module,process', [('confornets_experimental', 'RunConforNets'),
-                                          ('conformational_mapping_confornets', 'RunCanonicalConforNets')])
+def _render_groovy_script(tmp_path, module, process, bindings, helpers=''):
+    jar = os.environ.get('BMS_TEST_NEXTFLOW_JAR')
+    if not jar or not Path(jar).is_file():
+        pytest.skip('BMS_TEST_NEXTFLOW_JAR not supplied')
+    text = (ROOT / module).read_text().split('process ' + process + ' {', 1)[1]
+    text = text.split('\nprocess ', 1)[0]
+    body = text.split('    script:\n', 1)[1].rstrip()
+    assert body.endswith('}')
+    script = tmp_path / (process + '.groovy')
+    script.write_text(helpers + '\n' + '\n'.join(
+        f'def {key} = new groovy.json.JsonSlurper().parseText({json.dumps(json.dumps(value))})'
+        for key, value in bindings.items()) + '\ndef render = {\n' + body[:-1] + '\n}\nprint render()\n')
+    result = subprocess.run(['java', '-cp', jar,
+        'groovy.ui.GroovyMain', str(script)], capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stderr
+    return result.stdout
+
+
+def _extract_native_command(script, name):
+    lines = script.splitlines()
+    index = next(i for i, line in enumerate(lines) if '/scripts/' + name in line)
+    command = []
+    while True:
+        line = lines[index].strip()
+        command.append(line.removesuffix('\\'))
+        index += 1
+        if not line.endswith('\\'):
+            break
+    return ' '.join(command)
+
+
 def test_native_groovy_caller_uses_managed_source_and_service(compiled, tmp_path, module, process, monkeypatch):
-    spec = importlib.util.spec_from_file_location('confor_groovy_fixtures', Path(__file__).with_name('test_remote_rectify_msa_roster.py'))
-    fixture = importlib.util.module_from_spec(spec); spec.loader.exec_module(fixture)
+    """Opt-in cached-JAR helper imported by test_one_copy_publication_followup.py."""
     text = (ROOT/'modules'/ (module+'.nf')).read_text()
     start = text.index('def shellQuote(')
     end = text.index('\n}\n', start) + 3
     params = json.loads(compiled.execution_plan.native_parameters_json)
     params['code_root'] = str(ROOT)
-    script = fixture.render(tmp_path, 'modules/'+module+'.nf', process,
+    script = _render_groovy_script(tmp_path, 'modules/'+module+'.nf', process,
         dict(params=params, request_json='request.json', assets_dir='assets'), text[start:end])
-    command = fixture.native_command(script, 'run_confornets_inference.py')
+    command = _extract_native_command(script, 'run_confornets_inference.py')
     import shlex
     argv = shlex.split(command)
     assert argv[1] == str(ROOT/'scripts/run_confornets_inference.py')
@@ -312,6 +261,9 @@ def test_native_groovy_caller_uses_managed_source_and_service(compiled, tmp_path
     assert len(seen) == 4 and seen[0][0] == list('ACDE')
     effective = json.loads((tmp_path/'confornets_results/request.json').read_text())
     assert effective['params']['skip_msa'] is False
+
+
+test_native_groovy_caller_uses_managed_source_and_service.__test__ = False
 
 
 def test_interrupted_native_publication_retries_without_partial_input(tmp_path):

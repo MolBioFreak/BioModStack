@@ -205,7 +205,7 @@ def test_pack_and_downstream_layout_use_declared_owner(tmp_path, monkeypatch, se
     import model_registry
     import paths
     from services.remote_execution import cache
-    from test_one_copy_remote_runtime_core import pinned
+    from test_remote_one_copy_runtime import pinned
     layout, native, obj = pinned(tmp_path, monkeypatch)
     weights = layout.parents[2]
     (weights / 'tiny').symlink_to(layout)

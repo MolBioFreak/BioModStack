@@ -79,6 +79,7 @@ def prepare_job(job, tmp_path, monkeypatch, workflow='ont_basecall_dna', mode='b
     results = tmp_path / 'results'
     results.mkdir(exist_ok=True)
     monkeypatch.setenv('BMS_RESULTS_DIR', str(results))
+    monkeypatch.setattr(ex, 'RESULT_DISK_RESERVE_BYTES', 0)
     job.model_id, job.mode = 'nanopore', mode
     job.params = {'ont_workflow_id': workflow, 'ont_input_mode': input_mode}
     job.output_dir = str(results / 'job')
