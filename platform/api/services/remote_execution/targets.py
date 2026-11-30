@@ -1897,6 +1897,9 @@ async def finish_activation(session: AsyncSession, identifier: str) -> Execution
                 async with session_lock:
                     await check_current()
                     await set_setup(session, target, "transferring", event['message'], expected_started_at=started_at)
+            # Re-verify current inventory/lease fence immediately after readiness
+            # probe before staging local critical runtime artifacts.
+            await fence()
             try:
                 _support_parent = critical_runtime.selected_support_root().parent
                 _staging_parent = _support_parent if os.access(_support_parent, os.W_OK | os.X_OK) else None

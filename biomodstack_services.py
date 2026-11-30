@@ -346,6 +346,14 @@ def development_proxy_identity_env_path() -> Path:
     return runtime_profile_config_dir() / DEV_PROXY_IDENTITY_ENV_NAME
 
 
+def controller_hf_assets_env_path() -> Path:
+    """Controller-only optional HF bulk asset delivery env file.
+
+    Never attach this file to workflow adapter or worker-runner units.
+    """
+    return runtime_profile_config_dir() / "hf-assets.env"
+
+
 def ensure_development_proxy_identity() -> Path:
     path = development_proxy_identity_env_path()
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -1585,6 +1593,7 @@ def render_user_units(project_root: Path | None = None, runtime_mode: str | None
         "\n", "\n        "
     )
     proxy_identity_env = development_proxy_identity_env_path()
+    hf_assets_env = controller_hf_assets_env_path()
     from biomodstack_frontend_prerequisites import location as frontend_prerequisite_location
     frontend_root_directive = "Environment=" + systemd_value(
         f"BMS_FRONTEND_ROOT={frontend_prerequisite_location(root)}"
@@ -1731,6 +1740,7 @@ def render_user_units(project_root: Path | None = None, runtime_mode: str | None
         [Service]
         Type=simple
         EnvironmentFile={systemd_value(proxy_identity_env)}
+        EnvironmentFile=-{systemd_value(hf_assets_env)}
         Environment={systemd_value(f"BMS_HOME={root}")}
         Environment={systemd_value(f"BMS_RUNTIME_MODE={DEV_RUNTIME_MODE}")}
         Environment={systemd_value(f"BMS_WORKFLOW_ADAPTER_LANE={DEVELOPMENT_LANE}")}
@@ -1803,6 +1813,7 @@ def render_user_units(project_root: Path | None = None, runtime_mode: str | None
 
         [Service]
         Type=simple
+        EnvironmentFile=-{systemd_value(hf_assets_env)}
         Environment={systemd_value(f"BMS_HOME={root}")}
         Environment={systemd_value(f"BMS_RUNTIME_MODE={DEV_RUNTIME_MODE}")}
         Environment={systemd_value(f"BMS_WORKFLOW_ADAPTER_LANE={DEVELOPMENT_LANE}")}

@@ -119,6 +119,10 @@ async def test_family_msa_remote_compile_execute_and_ingest_end_to_end(tmp_path,
     monkeypatch.setattr(paths, "get_results_dir", lambda: tmp_path)
     monkeypatch.setattr(paths, "get_data_root", lambda: tmp_path)
     monkeypatch.setattr(job_result_roots, "get_results_dir", lambda: tmp_path)
+    launcher = tmp_path / "nextflow"
+    launcher.write_text('#!/bin/sh\nexit 125\n', encoding="utf-8")
+    launcher.chmod(0o755)
+    monkeypatch.setenv("BMS_NEXTFLOW_BIN", str(launcher))
 
     payload = {
         "roster": {

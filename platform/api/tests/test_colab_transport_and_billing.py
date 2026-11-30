@@ -566,7 +566,7 @@ async def test_colab_list_owned_instances_tpu_filtering_external_fallback_and_06
     assert set(by_id) == {"m-s-t4", "m-s-l4", "m-s-g4", "m-s-a100", "m-s-h100", "m-s-ext-browser"}
     assert by_id["m-s-t4"].gpu_vram_mb == 15360 and by_id["m-s-t4"].machine_shape == "standard"
     assert by_id["m-s-l4"].gpu_vram_mb == 23034 and by_id["m-s-l4"].port == 8443 and by_id["m-s-l4"].machine_shape == "hm"
-    assert by_id["m-s-g4"].gpu_vram_mb == 24576
+    assert by_id["m-s-g4"].gpu_vram_mb == 98304
     assert by_id["m-s-a100"].gpu_vram_mb == 40960
     assert by_id["m-s-h100"].gpu_vram_mb == 81920
     assert by_id["m-s-ext-browser"].host == "ext-browser.prod.colab.googleusercontent.com"
@@ -1880,3 +1880,22 @@ async def test_transport_provider_registry_and_attempt_connection_dispatch(
     assert attempt_dir == "/opt/biomodstack/attempts/att-123"
     assert conn_att.provider == "colab" and conn_att.colab_endpoint == "m-s-rt1"
     assert conn_att.runtime_binding == {"paths": {"runner": "/opt/r", "python": "/opt/p"}}
+
+
+def test_colab_g4_blackwell_tier_specs_and_missing_nextflow_classification(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from services.remote_execution import bundle, critical_runtime
+
+    assert colab_module.COLAB_GPU_VRAM_MB["G4"] == 98304
+    g4_target = SimpleNamespace(
+        provider="colab",
+        capabilities={"accelerator": "G4", "machine_shape": "hm"},
+        provider_metadata={"colab": {"accelerator": "G4", "machine_shape": "hm"}},
+    )
+    monkeypatch.setattr("services.remote_execution.telemetry.remote_telemetry.read", lambda *_a, **_kw: None)
+    assert bundle._target_resource_ceiling(g4_target) == (48, 160 * (1024 ** 3))
+
+    monkeypatch.setenv("BMS_NEXTFLOW_BIN", str(tmp_path / "missing-nextflow"))
+    with pytest.raises(critical_runtime.CriticalRuntimeBlocked, match="not an executable file"):
+        critical_runtime.project_runtime("/opt/biomodstack", tmp_path / "staging")

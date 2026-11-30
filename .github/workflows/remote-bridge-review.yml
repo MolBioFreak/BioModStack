@@ -109,6 +109,13 @@ jobs:
           npm install --prefix "$RUNNER_TEMP/frontend-tools" --no-audit --no-fund --ignore-scripts pnpm@10.11.0
           echo "$RUNNER_TEMP/frontend-tools/node_modules/.bin" >> "$GITHUB_PATH"
           "$RUNNER_TEMP/frontend-tools/node_modules/.bin/pnpm" --filter 'frontend...' install --frozen-lockfile --ignore-scripts --ignore-pnpmfile
+      - name: Build alignment viewer workspace bundles
+        working-directory: platform/frontend
+        run: |
+          set -euo pipefail
+          pnpm --filter @bms/jbrowse-viewer build
+          pnpm --filter @bms/av2-viewer build
+          pnpm --filter @bms/biojs-viewer build
       - name: Typecheck complete app source
         working-directory: platform/frontend
         run: pnpm exec tsc -p tsconfig.app.json --noEmit

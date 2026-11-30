@@ -111,7 +111,10 @@ def project_runtime(remote_root, staging_root):
     version = resolve_nextflow_version()
     if not re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+', version):
         raise CriticalRuntimeBlocked('Pinned Nextflow version is invalid')
-    launcher = Path(resolve_nextflow_executable()).resolve(strict=True)
+    try:
+        launcher = Path(resolve_nextflow_executable()).resolve(strict=True)
+    except (RuntimeError, OSError) as exc:
+        raise CriticalRuntimeBlocked(str(exc) or 'Pinned Nextflow launcher is unavailable') from exc
     jar_name = f'nextflow/home/framework/{version}/nextflow-{version}-one.jar'
     nxf_home = Path(os.environ.get('NXF_HOME') or Path.home() / '.nextflow').expanduser()
     jar = nxf_home / 'framework' / version / f'nextflow-{version}-one.jar'

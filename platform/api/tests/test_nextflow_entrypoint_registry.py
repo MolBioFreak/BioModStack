@@ -28,6 +28,15 @@ def _flag_value(cmd: list[str], flag: str) -> str:
     return cmd[cmd.index(flag) + 1]
 
 
+@pytest.fixture(autouse=True)
+def _stub_nextflow_bin(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep command-compilation tests independent of host Nextflow installation."""
+    launcher = tmp_path / "nextflow"
+    launcher.write_text('#!/bin/sh\nexit 125\n', encoding="utf-8")
+    launcher.chmod(0o755)
+    monkeypatch.setenv("BMS_NEXTFLOW_BIN", str(launcher))
+
+
 def test_all_registered_entrypoints_exist_on_disk() -> None:
     assert LEGACY_MAIN_ENTRYPOINT == "main.nf"
     assert DEFAULT_WORKFLOW_ENTRYPOINT == "workflows/protein_design.nf"

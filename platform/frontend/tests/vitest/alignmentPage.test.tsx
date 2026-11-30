@@ -111,7 +111,9 @@ describe('alignment route receiver', () => {
         const get = vi.spyOn(api, 'get').mockImplementation(async (url) => ({data: String(url).includes('/documents/') ? {result_id:'a', rows:[{row_id:'r', label:'one', aligned:'AC'}]} : {artifacts:[{id:'a', role:'alignment'}]}}));
         const div = document.createElement('div'); const root = createRoot(div); const client = new QueryClient();
         await act(async () => { root.render(<QueryClientProvider client={client}><MemoryRouter initialEntries={['/alignments?project_id=p&receipt_id=r']}><Routes><Route path="/alignments" element={<AlignmentPage/>}/></Routes></MemoryRouter></QueryClientProvider>); });
-        await act(async () => { await new Promise(r => setTimeout(r, 20)); });
+        for (let i = 0; i < 20 && !div.querySelector('iframe[title="JBrowseMSA"]'); i++) {
+            await act(async () => { await new Promise(r => setTimeout(r, 25)); });
+        }
         expect(div.querySelector('h2[title="a"]')).not.toBeNull();
         expect(div.textContent).toContain('Project: p');
         expect(div.textContent).not.toContain('No project selected');

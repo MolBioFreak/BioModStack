@@ -46,7 +46,7 @@ _RECONCILE_RETRY_BACKOFF_SECONDS = 0.5
 COLAB_GPU_VRAM_MB: dict[str, int] = {
     "T4": 15360,
     "L4": 23034,
-    "G4": 24576,
+    "G4": 98304,
     "A100": 40960,
     "H100": 81920,
 }

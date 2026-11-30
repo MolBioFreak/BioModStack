@@ -188,7 +188,9 @@ def test_source_archive_reuse_private_trees_and_rebuild_corruption(tmp_path, mon
     first.joinpath("workflow.nf").write_text("changed")
     assert not second.joinpath("workflow.nf").exists()
     cached = data / "remote-execution/source-archives" / (revision + ".tar.gz")
+    cached.chmod(0o600)
     cached.write_bytes(b"corrupt")
+    cached.chmod(0o444)
     third = tmp_path / "attempt3"
     with pytest.raises(bundle.RemoteBundleError, match="Cached source archive changed"):
         bundle._staged_source_archive(repo, data, revision, third)
