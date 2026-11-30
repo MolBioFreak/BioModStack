@@ -725,7 +725,24 @@ def container_environment(worker_root, release, backend):
 
 
 PROBE_OCI = 'docker://python@sha256:97983fa8cc88343512862c62307159a82261c3528dc025f79e5a3f7af43e50b4'
-CUDA_PROBE = "import ctypes; c=ctypes.CDLL('libcuda.so.1'); assert c.cuInit(0)==0; n=ctypes.c_int(); assert c.cuDeviceGetCount(ctypes.byref(n))==0 and n.value>0; print('BMS_CUDA_OK')"
+CUDA_MIN_DRIVER_VERSION = 13000
+CUDA_PROBE = (
+    "import ctypes; c=ctypes.CDLL('libcuda.so.1'); assert c.cuInit(0)==0; "
+    "n=ctypes.c_int(); assert c.cuDeviceGetCount(ctypes.byref(n))==0 and n.value>0; "
+    "v=ctypes.c_int(); rc=c.cuDriverGetVersion(ctypes.byref(v)); "
+    "print(f'BMS_CUDA_DRIVER_VERSION={v.value}' if rc==0 and v.value>0 else 'BMS_CUDA_DRIVER_VERSION=0'); "
+    "print('BMS_CUDA_OK')"
+)
+
+
+def _parse_cuda_driver_version(stdout: str) -> int | None:
+    for line in str(stdout or '').splitlines():
+        if line.startswith('BMS_CUDA_DRIVER_VERSION='):
+            raw = line.partition('=')[2].strip()
+            if raw.isdigit():
+                value = int(raw)
+                return value if value > 0 else None
+    return None
 
 
 def canonical_probe_image(root, release):
@@ -812,7 +829,21 @@ def qualify_container(root, release, env):
             nextflow = qualify_nextflow(root, release, image, selected_env)
             if canonical_probe_image(root, release) != image:
                 raise ValueError('critical_probe_identity_mismatch')
-            return dict(backend=backend, cuda='BMS_CUDA_OK', probe_image=str(image), nextflow=nextflow)
+            qualification = dict(backend=backend, cuda='BMS_CUDA_OK', probe_image=str(image), nextflow=nextflow)
+            driver_ver = _parse_cuda_driver_version(result.stdout)
+            if driver_ver is not None:
+                major, minor = driver_ver // 1000, (driver_ver % 1000) // 10
+                formatted = f'{major}.{minor}'
+                qualification['driver_version'] = formatted
+                qualification['cuda_driver_version'] = str(driver_ver)
+                if driver_ver < CUDA_MIN_DRIVER_VERSION:
+                    warning = (
+                        f'Host CUDA driver reports CUDA {formatted} ({driver_ver}) < 13.0 ({CUDA_MIN_DRIVER_VERSION}); '
+                        'CUDA 13.x container images may require a newer host driver'
+                    )
+                    qualification['cuda_driver_warning'] = warning
+                    print('BMS_CUDA_DRIVER_WARNING: ' + warning, file=sys.stderr)
+            return qualification
     raise ValueError('CUDA container verification failed')
 
 

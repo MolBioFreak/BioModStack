@@ -530,6 +530,27 @@ class LocalExternalServiceResponder:
             shutil.rmtree(staging, ignore_errors=True)
 
 
+def _is_source_checkout(directory: Path) -> bool:
+    return directory == _ROOT or (directory / ".git").exists()
+
+
+def _resolve_root_log_path(context: Mapping[str, Any], runtime: ComponentRuntime, work: Path) -> Path:
+    """Keep component-root.log out of local source checkouts while preserving remote attempt paths."""
+    explicit = context.get("root_log_path")
+    if isinstance(explicit, str) and explicit.strip():
+        candidate = Path(explicit)
+        if candidate.is_absolute():
+            return candidate
+    if runtime.target_id == "local" or _is_source_checkout(work):
+        parent_output = (context.get("parent") or {}).get("output_dir")
+        if isinstance(parent_output, str) and parent_output.strip():
+            candidate = Path(parent_output).resolve()
+            if candidate == runtime.artifact_root or candidate.is_relative_to(runtime.artifact_root):
+                return candidate / "component-root.log"
+        return runtime.artifact_root / "component-root.log"
+    return work / "component-root.log"
+
+
 def run_component_workflow(context_path: Path) -> int:
     """Pump native root and serialized children on the same selected worker.
 
@@ -587,7 +608,10 @@ def run_component_workflow(context_path: Path) -> int:
         return 75 if previous["state"] == "paused" else 1
 
     output_root = Path(context.get("child_output_root", runtime.artifact_root / "components")).resolve()
-    child_work_root = Path(context.get("child_work_root", work / "components")).resolve()
+    default_child_work = (state_path.parent / "components"
+                          if runtime.target_id == "local" or _is_source_checkout(work)
+                          else work / "components")
+    child_work_root = Path(context.get("child_work_root", default_child_work)).resolve()
     if not output_root.is_relative_to(runtime.artifact_root):
         raise ValueError("child output root must remain in attempt artifacts")
     output_root.mkdir(parents=True, exist_ok=True)
@@ -626,6 +650,7 @@ def run_component_workflow(context_path: Path) -> int:
         binds = ','.join(f'{path}:{path}' for path in directories)
         for key in ('APPTAINER_BINDPATH', 'SINGULARITY_BINDPATH'):
             environment[key] = ','.join(value for value in (environment.get(key), binds) if value)
+        log_path.parent.mkdir(parents=True, exist_ok=True)
         with log_path.open("ab") as log:
             try:
                 process = subprocess.Popen(list(argv), cwd=cwd, env=environment,
@@ -647,7 +672,8 @@ def run_component_workflow(context_path: Path) -> int:
 
     try:
         publish("starting", quiescent=False, owned_writers=[])
-        root = start_native(resource_bound_command(command, None, context, state_path.parent), work, work / "component-root.log")
+        root_log_path = _resolve_root_log_path(context, runtime, work)
+        root = start_native(resource_bound_command(command, None, context, state_path.parent), work, root_log_path)
         publish("running", quiescent=False, owned_writers=[dict(_process_identity(root.pid), boot_id=boot)])
         while True:
             if stopping:

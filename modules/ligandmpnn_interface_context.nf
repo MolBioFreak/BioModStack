@@ -16,14 +16,15 @@ process RunLigandMPNNInterfaceContext {
     tuple val(invocation_id), path('context_result'), emit: evidence
 
     script:
-    def image = "${params.container_dir}/foundry.sif"
+    def image = System.getenv('BMS_SELECTED_IMAGE_FOUNDRY_SIF') ?: "${params.container_dir}/foundry.sif"
+    def launcher = System.getenv('BMS_CONTAINER_EXECUTABLE') ?: System.getenv('BMS_APPTAINER_BIN') ?: 'apptainer'
     def stageScript = "${params.code_root}/scripts/stage_ligandmpnn_interface_context.py"
     def nativeScript = "${params.code_root}/scripts/run_ligandmpnn_interface_context.py"
     def apiRoot = "${params.code_root}/platform/api"
     """
     set -euo pipefail
     python3 '${stageScript}' '${request_snapshot}' '${source_snapshot}' effective_request.json
-    apptainer exec --nv --no-home --env CUDA_VISIBLE_DEVICES=${params.gpu_id} \\
+    '${launcher}' exec --nv --no-home --env CUDA_VISIBLE_DEVICES=${params.gpu_id} \\
       --bind "\$PWD:\$PWD" \\
       --bind '${nativeScript}:/probe/ligandmpnn_context.py' \\
       '${image}' python /probe/ligandmpnn_context.py \\

@@ -1622,6 +1622,223 @@ def _private_weight_copy_upper_bound(metadata, weight_entries):
     return max(peaks, default=0)
 
 
+_GIB = 1024 ** 3
+_MIB = 1024 ** 2
+_COLAB_TIER_CEILINGS: dict[tuple[str, str], tuple[int, int]] = {
+    ("T4", "standard"): (2, 10 * _GIB),
+    ("T4", "hm"): (8, 44 * _GIB),
+    ("L4", "hm"): (12, 46 * _GIB),
+    ("L4", "standard"): (12, 46 * _GIB),
+    ("G4", "hm"): (12, 46 * _GIB),
+    ("G4", "standard"): (12, 46 * _GIB),
+    ("A100", "hm"): (12, 74 * _GIB),
+    ("A100", "standard"): (12, 74 * _GIB),
+    ("H100", "hm"): (26, 150 * _GIB),
+    ("H100", "standard"): (26, 150 * _GIB),
+}
+
+
+def _positive_number(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    val = float(value)
+    return val if 0 < val < float("inf") else None
+
+
+def _safe_ram_budget(available_bytes: int) -> int:
+    if available_bytes >= 3 * _GIB:
+        return max(_GIB, ((available_bytes - _GIB) // _GIB) * _GIB)
+    if available_bytes >= _GIB:
+        return min(available_bytes, max(_GIB, (available_bytes // (256 * _MIB)) * (256 * _MIB)))
+    return max(0, int(available_bytes))
+
+
+def _target_resource_ceiling(target: Any) -> tuple[int | None, int | None]:
+    """Observe remote CPU/RAM ceiling from fresh cached telemetry or target capabilities."""
+    obs_cpus: int | None = None
+    obs_mem: int | None = None
+    try:
+        from .telemetry import remote_telemetry
+        sample = remote_telemetry.read(target, include_history=False)
+    except Exception:
+        sample = None
+    if isinstance(sample, dict) and sample.get("available"):
+        cores = _positive_number((sample.get("cpu") or {}).get("allocated_cores"))
+        if cores is not None:
+            obs_cpus = max(1, int(cores))
+        ram = sample.get("ram") or {}
+        limit = _positive_number(ram.get("limit_bytes"))
+        used = ram.get("used_bytes")
+        used_val = float(used) if not isinstance(used, bool) and isinstance(used, (int, float)) and used >= 0 else None
+        if limit is not None:
+            if used_val is not None:
+                avail = max(0, int(limit - used_val))
+            else:
+                avail = max(0, int(limit * 0.85))
+            if avail > 0:
+                obs_mem = _safe_ram_budget(avail)
+        if obs_cpus is not None or obs_mem is not None:
+            return obs_cpus, obs_mem
+
+    caps = getattr(target, "capabilities", None)
+    caps = caps if isinstance(caps, dict) else {}
+    readiness = caps.get("readiness") if isinstance(caps.get("readiness"), dict) else {}
+    for source in (readiness, caps):
+        if obs_cpus is None:
+            for key in ("allocated_cores", "cpu_count", "cpus", "vcpus"):
+                cores = _positive_number(source.get(key))
+                if cores is not None:
+                    obs_cpus = max(1, int(cores))
+                    break
+        if obs_mem is None:
+            for key in ("ram_available_bytes", "memory_available_bytes"):
+                avail = _positive_number(source.get(key))
+                if avail is not None:
+                    obs_mem = _safe_ram_budget(int(avail))
+                    break
+        if obs_mem is None:
+            for key, unit in (
+                ("ram_limit_bytes", 1),
+                ("ram_bytes", 1),
+                ("memory_total_bytes", 1),
+                ("memory_bytes", 1),
+                ("ram_mb", _MIB),
+                ("memory_mb", _MIB),
+                ("ram_gb", _GIB),
+                ("memory_gb", _GIB),
+            ):
+                total = _positive_number(source.get(key))
+                if total is not None:
+                    obs_mem = _safe_ram_budget(int(total * unit * 0.85))
+                    break
+
+    if (obs_cpus is None or obs_mem is None) and str(getattr(target, "provider", "") or "").strip().lower() == "colab":
+        meta = getattr(target, "provider_metadata", None)
+        colab_meta = meta.get("colab") if isinstance(meta, dict) and isinstance(meta.get("colab"), dict) else {}
+        accel = str(caps.get("accelerator") or colab_meta.get("accelerator") or "").strip().upper()
+        shape = str(caps.get("machine_shape") or colab_meta.get("machine_shape") or "standard").strip().lower() or "standard"
+        tier = _COLAB_TIER_CEILINGS.get((accel, shape)) or _COLAB_TIER_CEILINGS.get((accel, "standard"))
+        if tier is not None:
+            if obs_cpus is None:
+                obs_cpus = tier[0]
+            if obs_mem is None:
+                obs_mem = tier[1]
+    return obs_cpus, obs_mem
+
+
+def _format_nextflow_memory(memory_bytes: int) -> str:
+    if memory_bytes >= _GIB and memory_bytes % _GIB == 0:
+        return f"{memory_bytes // _GIB}GB"
+    if memory_bytes >= _MIB:
+        return f"{max(1, memory_bytes // _MIB)}MB"
+    return f"{max(1, memory_bytes)}B"
+
+
+def _set_nextflow_cli_flag(command: list[str], flag: str, value: str) -> list[str]:
+    offset = 0
+    if "--" in command and any("bms_artifact_cache.py" in str(arg) for arg in command[:command.index("--")]):
+        offset = command.index("--") + 1
+    prefix = list(command[:offset])
+    nf = list(command[offset:])
+    for index, token in enumerate(nf[:-1]):
+        if token == flag:
+            nf[index + 1] = value
+            return prefix + nf
+    nf.extend([flag, value])
+    return prefix + nf
+
+
+def _adapt_remote_target_resources(
+    target: Any,
+    resources: dict[str, Any],
+    plan_dict: dict[str, Any],
+    translated_command: list[str],
+    *,
+    is_nextflow_command: bool,
+    original_command: list[str],
+) -> tuple[dict[str, Any], dict[str, Any], list[str]]:
+    """Adapt Nextflow CPU/RAM requests and executor caps to the remote target tier."""
+    target_cpus, target_mem_bytes = _target_resource_ceiling(target)
+    if target_cpus is None and target_mem_bytes is None:
+        return resources, plan_dict, translated_command
+
+    import copy
+
+    resources = copy.deepcopy(resources)
+    plan_dict = copy.deepcopy(plan_dict)
+    is_colab = str(getattr(target, "provider", "") or "").strip().lower() == "colab"
+    caps = getattr(target, "capabilities", None)
+    raw_gpu_count = caps.get("gpu_count") if isinstance(caps, dict) else None
+    gpu_count = int(raw_gpu_count) if isinstance(raw_gpu_count, int) and not isinstance(raw_gpu_count, bool) and raw_gpu_count > 0 else 1
+
+    changed = False
+    if target_cpus is not None:
+        req_cpus = resources["required"]["cpus"]
+        compute_cpus = resources["compute"]["cpus"]
+        overlap_cpus = resources["coordinator_overlap"]["cpus"]
+        if req_cpus > target_cpus:
+            overlap = min(overlap_cpus, max(0, target_cpus - 1))
+            compute = max(1, target_cpus - overlap)
+            resources["coordinator_overlap"]["cpus"] = overlap
+            resources["compute"]["cpus"] = compute
+            resources["required"]["cpus"] = compute + overlap
+            changed = True
+        elif is_colab and not any(flag in original_command for flag in ("--cpus", "--cpus_per_gpu")):
+            per_gpu = max(1, target_cpus // max(1, gpu_count))
+            desired_compute = max(compute_cpus, min(per_gpu, max(1, target_cpus - overlap_cpus)))
+            if desired_compute != compute_cpus:
+                resources["compute"]["cpus"] = desired_compute
+                resources["required"]["cpus"] = desired_compute + overlap_cpus
+                changed = True
+
+    if target_mem_bytes is not None and target_mem_bytes > 0:
+        req_mem = resources["required"]["memory_bytes"]
+        compute_mem = resources["compute"]["memory_bytes"]
+        overlap_mem = resources["coordinator_overlap"]["memory_bytes"]
+        if req_mem > target_mem_bytes:
+            overlap = min(overlap_mem, target_mem_bytes // 4) if overlap_mem > 0 else 0
+            compute = max(1, target_mem_bytes - overlap)
+            resources["coordinator_overlap"]["memory_bytes"] = overlap
+            resources["compute"]["memory_bytes"] = compute
+            resources["required"]["memory_bytes"] = compute + overlap
+            changed = True
+        elif is_colab and not any(flag in original_command for flag in ("--memory_gpu", "--memory_cpu")):
+            desired_compute = max(compute_mem, min(32 * _GIB, max(1, target_mem_bytes - overlap_mem)))
+            if desired_compute != compute_mem:
+                resources["compute"]["memory_bytes"] = desired_compute
+                resources["required"]["memory_bytes"] = desired_compute + overlap_mem
+                changed = True
+
+    compute_cpus = resources["compute"]["cpus"]
+    compute_mem = resources["compute"]["memory_bytes"]
+    for component in plan_dict.get("metadata", {}).get("static_components", ()):
+        res = component.get("resources_json")
+        if isinstance(res, dict):
+            cpu_info = res.get("cpus")
+            if isinstance(cpu_info, dict) and isinstance(cpu_info.get("value"), int) and cpu_info["value"] > compute_cpus:
+                cpu_info["value"] = compute_cpus
+
+    should_emit_cli = is_nextflow_command and (
+        changed
+        or is_colab
+        or (target_cpus is not None and target_cpus < 8)
+        or (target_mem_bytes is not None and target_mem_bytes < 16 * _GIB)
+    )
+    if should_emit_cli:
+        mem_gpu_str = _format_nextflow_memory(compute_mem)
+        mem_cpu_bytes = min(compute_mem, 24 * _GIB if is_colab and compute_mem > 12 * _GIB else compute_mem)
+        mem_cpu_str = _format_nextflow_memory(mem_cpu_bytes)
+        for flag, value in (
+            ("--cpus", str(compute_cpus)),
+            ("--cpus_per_gpu", str(compute_cpus)),
+            ("--memory_cpu", mem_cpu_str),
+            ("--memory_gpu", mem_gpu_str),
+        ):
+            translated_command = _set_nextflow_cli_flag(translated_command, flag, value)
+
+    return resources, plan_dict, translated_command
+
+
 def prepare_remote_bundle(
     *,
     job: Any,
@@ -2048,6 +2265,11 @@ def prepare_remote_bundle(
         # Cached source/runtime/images are installation capacity, not new
         # per-job scratch. Their lifecycle/provisioning owner handles misses.
         scratch_bytes=sum(row.size_bytes for row in input_records if row.link_target is None))
+    plan_dict = native_invocation.execution_plan.to_dict()
+    resources, plan_dict, translated_command = _adapt_remote_target_resources(
+        target, resources, plan_dict, translated_command,
+        is_nextflow_command=is_nextflow_command, original_command=command,
+    )
     # Diagnostic upper bound, not a new capacity/admission gate: FICLONE support
     # is known only at task allocation. The task launcher reports actual copy
     # bytes separately. Persistent CAS accounting intentionally excludes these.
@@ -2066,7 +2288,7 @@ def prepare_remote_bundle(
     resource_file = staging_root / 'component-resources.config'
     resource_destination = f'{remote_attempt}/bundle/inputs/{resource_file.name}'
     resource_lock = f'{remote_attempt}/compute.lock'
-    resource_file.write_text(native_resource_config(native_invocation.execution_plan.to_dict(),
+    resource_file.write_text(native_resource_config(plan_dict,
         resources, resource_lock, repo_root, container_runtime={
             'backend': (binding or {}).get('environment', {}).get('BMS_CONTAINER_BACKEND', 'apptainer'),
             'executable': (binding or {}).get('environment', {}).get('BMS_CONTAINER_EXECUTABLE', 'apptainer')}))
@@ -2077,6 +2299,7 @@ def prepare_remote_bundle(
             translated_command = [*translated_command, '-c', resource_destination]
     effective_environment = {
         "BMS_TARGET_RESOURCES": json.dumps(resources, sort_keys=True),
+        "BMS_REMOTE_ROOT": remote_root,
         "BMS_HOME": remote_source,
         "BMS_DATA": f"{remote_attempt}/data",
         "BMS_WEIGHTS": shared_weights if weight_entries else f"{remote_runtime}/weights",

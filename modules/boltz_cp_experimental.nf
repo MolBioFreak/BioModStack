@@ -52,7 +52,8 @@ process RunBoltzCPExperimental {
     def msaPreset = (params.msa_preset ?: 'fast').toString()
     def msaLocalDb = (params.msa_local_db ?: '').toString()
     def msaCacheDir = (params.msa_cache_dir ?: '').toString()
-    def msaThreads = params.msa_threads ?: 32
+    def taskCpus = Math.max(1, (task.cpus ?: 32) as int)
+    def msaThreads = Math.min((params.msa_threads ?: 32) as int, taskCpus)
     def msaUseGpu = !(params.msa_use_gpu?.toString()?.toLowerCase() in ['false', '0', 'no', 'off'])
     def colabfoldApiHost = (params.colabfold_api_host ?: 'https://api.colabfold.com').toString()
     def colabfoldApiMinInterval = params.colabfold_api_min_interval ?: 6

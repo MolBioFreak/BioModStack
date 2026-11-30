@@ -705,7 +705,8 @@ process BoltzFromSequenceTask {
     def producerMetadataBase64 = JsonOutput.toJson(producer_meta).bytes.encodeBase64().toString()
     def msaDbPath = params.msa_local_db
     def msaCacheDir = params.msa_cache_dir
-    def msaThreads = params.msa_threads ?: 48
+    def msaThreads = Math.min((params.msa_threads ?: 48) as int, Math.max(1, (task.cpus ?: 48) as int))
+    def splitMemoryLimit = "${Math.max(4, Math.min(32, (task.memory?.toGiga() ?: 32) as int))}G"
     def useMsa = params.boltz_use_msa == null || params.boltz_use_msa.toString() == 'true'
     def msaForceRefresh = params.msa_force_refresh ? "true" : "false"
     """
@@ -739,7 +740,7 @@ process BoltzFromSequenceTask {
         # Search against UniRef30 (split memory to avoid OOM with parallel jobs)
         mkdir -p msa/tmp
         \${MMSEQS} search msa/query_db \${UNIREF_DB} msa/result_db msa/tmp \\
-            --threads ${msaThreads} -s 8.0 --max-seqs 10000 -e 0.001 --split-memory-limit 32G
+            --threads ${msaThreads} -s 8.0 --max-seqs 10000 -e 0.001 --split-memory-limit ${splitMemoryLimit}
         
         # Convert to A3M format (use mode 2 = aligned FASTA)
         \${MMSEQS} result2msa msa/query_db \${UNIREF_DB} msa/result_db msa/${sequence_name}.a3m

@@ -28,8 +28,9 @@ packages=()
 for pair in 'rsync:rsync' 'tar:tar' 'sha256sum:coreutils' 'curl:curl' 'unsquashfs:squashfs-tools'; do
     command -v "${pair%%:*}" >/dev/null || packages+=("${pair#*:}")
 done
-if ! java -version 2>&1 | grep -Eq 'version "(17|18|19|2[0-9])(\.|")'; then
-    command -v java >/dev/null && java -version >/dev/null 2>&1 && fail 'Existing Java is unsupported; Java 17-25 required'
+need_java17=0
+if ! java -version 2>&1 | grep -Eq 'version "(17|18|19|2[0-5])(\.|")'; then
+    need_java17=1
     packages+=(openjdk-17-jre-headless)
 fi
 need_apptainer=0
@@ -41,7 +42,10 @@ if [ "${#packages[@]}" -gt 0 ] || [ "$need_apptainer" = 1 ]; then
     require_priv
     command -v apt-get >/dev/null || fail 'apt-get is required'
 fi
-[ "${1:-}" != check ] || exit 0
+if [ "${1:-}" = check ]; then
+    [ "$need_java17" = 0 ] || printf 'missing:java\n'
+    exit 0
+fi
 case "${2:-}" in /*) ;; *) fail 'Explicit absolute worker root is required';; esac
 # Only create the explicitly requested worker root; never take over an existing tree.
 if [ -n "${2:-}" ]; then
@@ -61,6 +65,19 @@ if [ "${#packages[@]}" -gt 0 ] || [ "$need_apptainer" = 1 ]; then
         "${priv[@]}" env DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=120 install -y --no-install-recommends "${packages[@]}" || fail 'Package installation failed; check apt repository access and retry'
     fi
 fi
+if [ "$need_java17" = 1 ] && ! java -version 2>&1 | grep -Eq 'version "(17|18|19|2[0-5])(\.|")'; then
+    for jhome in "${BMS_JAVA17_HOME:-}" /usr/lib/jvm/java-17-openjdk-amd64 /usr/lib/jvm/java-17-openjdk; do
+        if [ -n "$jhome" ] && [ -x "$jhome/bin/java" ]; then
+            export JAVA_HOME="$jhome"
+            export PATH="$jhome/bin:$PATH"
+            hash -r 2>/dev/null || true
+            if command -v update-alternatives >/dev/null 2>&1; then
+                "${priv[@]}" update-alternatives --set java "$jhome/bin/java" >/dev/null 2>&1 || true
+            fi
+            break
+        fi
+    done
+fi
 if [ "$need_apptainer" = 1 ]; then
     temp=$(mktemp -d)
     trap 'rm -rf "$temp"' EXIT
@@ -70,7 +87,7 @@ if [ "$need_apptainer" = 1 ]; then
     printf '%s  %s\n' ad1dc126e45edaacb4ac08fc7bb09d6d1cdc7f163710edf2b0309af8123258f3 "$temp/apptainer.deb" | sha256sum -c - || fail 'Apptainer checksum mismatch'
     "${priv[@]}" env DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=120 install -y --no-install-recommends "$temp/apptainer.deb" || fail 'Apptainer package installation failed'
 fi
-java -version >/dev/null 2>&1 || fail 'Java installation failed'
+java -version 2>&1 | grep -Eq 'version "(17|18|19|2[0-5])(\.|")' || fail 'Java installation failed'
 apptainer --version >/dev/null || fail 'Apptainer installation failed'
 # Only the managed actor requests the fallback toolset after real Apptainer
 # execution fails. Normal bootstrap leaves working Apptainer workers alone.

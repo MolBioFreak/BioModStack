@@ -43,7 +43,7 @@ process RunPyTorchFrustratometerCandidate {
 
     script:
     def image = System.getenv('BMS_SELECTED_IMAGE_PYTORCH_FRUSTRATOMETER_SIF') ?: params.pytorch_frustratometer_container_path ?: System.getenv('BMS_RUNTIME_IMAGE_PYTORCH_FRUSTRATOMETER_SIF') ?: "${params.container_dir}/pytorch_frustratometer.sif"
-    def launcher = System.getenv('BMS_APPTAINER_BIN') ?: 'apptainer'
+    def launcher = System.getenv('BMS_CONTAINER_EXECUTABLE') ?: System.getenv('BMS_APPTAINER_BIN') ?: 'apptainer'
     def runner = "${params.code_root}/scripts/run_frustratometer.py"
     def library = "${params.code_root}/scripts/lib"
     def gpuId = params.gpu_id != null ? params.gpu_id.toString() : '0'

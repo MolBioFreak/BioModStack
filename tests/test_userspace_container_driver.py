@@ -30,10 +30,22 @@ def test_execution_flags_preserve_scientific_arguments(tmp_path):
     assert value.cwd == '/bms/input'
 
 
-@pytest.mark.parametrize('option', ['--containall', '--pid', '--net', '--network', '--writable', '--no-mount', '--oci', '--userns', '--disable-cache', '--fake'])
+@pytest.mark.parametrize('option', ['--pid', '--net', '--network', '--writable', '--no-mount', '--oci', '--userns', '--disable-cache', '--fake'])
 def test_removed_or_unknown_contracts_are_not_silently_ignored(option):
     with pytest.raises(ValueError, match='unsupported userspace'):
         driver.parse_exec([option, '/image.sif', 'true'])
+
+
+def test_containall_maps_to_contain_cleanenv_and_no_home():
+    parsed = driver.parse_exec(['--containall', '--bind', '/host/dir:/guest:ro', '/image.sif', 'true'])
+    assert parsed.contain is True
+    assert parsed.cleanenv is True
+    assert parsed.no_home is True
+    assert parsed.binds == [('/host/dir', '/guest', 'ro')]
+    contain_only = driver.parse_exec(['--contain', '/image.sif', 'true'])
+    assert contain_only.contain is True
+    assert contain_only.cleanenv is False
+    assert contain_only.no_home is False
 
 
 @pytest.mark.parametrize('binding', ['/host:relative:ro', '/host:/data:bad', '/host:/../data:rw', ':/data'])
@@ -177,3 +189,153 @@ def test_input_snapshot_no_per_file_ancestor_reopening(tmp_path, monkeypatch):
     assert len(driver.snapshot(tmp_path)) == 32
     # Two ancestry checks plus the actual directories, not per-file traversal.
     assert len(calls) <= 2 * len(tmp_path.parts) + 2
+
+
+def test_remapped_ro_sif_bind_exposes_real_bytes_and_sha256_at_guest_target(tmp_path, monkeypatch):
+    import hashlib
+    store = tmp_path / 'store'
+    payload = b'REAL-CANONICAL-DORADO-SIF-PAYLOAD-' * 64
+    digest = hashlib.sha256(payload).hexdigest()
+    obj_dir = store / 'objects' / 'sha256' / digest
+    obj_dir.mkdir(parents=True)
+    sif = obj_dir / 'runtime.sif'
+    sif.write_bytes(payload)
+    sif.chmod(0o400)
+    obj_dir.chmod(0o500)
+    monkeypatch.setenv('BMS_RUNTIME_IMAGE_STORE', str(store))
+
+    alias_dir = tmp_path / 'containers'
+    alias_dir.mkdir()
+    dorado_alias = alias_dir / 'dorado.sif'
+    dorado_alias.symlink_to(sif)
+
+    inputs = tmp_path / 'inputs'
+    inputs.mkdir()
+    direct_images = []
+    try:
+        volumes, guarded = driver.project_bindings(
+            [
+                (str(dorado_alias), '/runtime/dorado.sif', 'ro'),
+                (str(sif), '/opt/bms-md-engine-runtime.sif', 'ro'),
+            ],
+            inputs,
+            direct_images,
+        )
+        direct_set = set(direct_images)
+        effective = [pair for pair in volumes if pair not in direct_set] + direct_images
+        mapped = {guest: Path(host) for host, guest in effective}
+
+        assert mapped['/runtime/dorado.sif'] == sif
+        assert mapped['/opt/bms-md-engine-runtime.sif'] == sif
+        assert mapped[str(sif)] == sif
+        assert mapped['/runtime/dorado.sif'].read_bytes() == payload
+        assert hashlib.sha256(mapped['/runtime/dorado.sif'].read_bytes()).hexdigest() == digest
+        # No 0-byte stub may be bound to either remapped guest target.
+        for host, guest in effective:
+            if guest in {'/runtime/dorado.sif', '/opt/bms-md-engine-runtime.sif'}:
+                assert Path(host).stat().st_size == len(payload)
+                assert hashlib.sha256(Path(host).read_bytes()).hexdigest() == digest
+        # Postcheck snapshots must remain valid when the SIF is read-only.
+        for source, before, projected, original_view in guarded:
+            assert driver.snapshot(source) == before
+            if original_view is not None:
+                assert driver.snapshot(projected) == original_view
+    finally:
+        obj_dir.chmod(0o755)
+        sif.chmod(0o644)
+
+
+def test_managed_wf_clone_img_accepted_cached_by_sha256_and_guards_untrusted(tmp_path, monkeypatch):
+    import hashlib
+    store = tmp_path / 'worker/cache/runtime-images'
+    store.mkdir(parents=True)
+    workspace = tmp_path / 'worker/container-workspaces'
+    remote_root = tmp_path / 'worker'
+    img_dir = remote_root / 'attempts/attempt-1/materialized/runtime/containers/ngs/wf-clone-validation/images'
+    img_dir.mkdir(parents=True)
+    img_bytes = b'WF-CLONE-IMG-FIXTURE-CONTENT'
+    digest = hashlib.sha256(img_bytes).hexdigest()
+    img = img_dir / 'medaka-2.2.2.img'
+    img.write_bytes(img_bytes)
+    img.chmod(0o444)
+
+    monkeypatch.setenv('BMS_RUNTIME_IMAGE_STORE', str(store))
+    monkeypatch.setenv('BMS_CONTAINER_WORK_ROOT', str(workspace))
+    monkeypatch.setenv('BMS_REMOTE_ROOT', str(remote_root))
+    monkeypatch.delenv('BMS_MANAGED_RUNTIME_ROOT', raising=False)
+    monkeypatch.delenv('BMS_CONTAINER_DIR', raising=False)
+
+    # 1. Valid read-only managed .img inside BMS_REMOTE_ROOT is accepted and keyed by SHA-256.
+    resolved_path, observed_digest = driver.canonical_image(str(img), store)
+    assert resolved_path == img
+    assert observed_digest == digest
+
+    # 2. Writable .img must be rejected.
+    img.chmod(0o644)
+    with pytest.raises(ValueError, match='read-only'):
+        driver.canonical_image(str(img), store)
+    img.chmod(0o444)
+
+    # 3. Symlink .img (leaf or ancestor) must be rejected.
+    symlink_leaf = img_dir / 'linked.img'
+    symlink_leaf.symlink_to(img)
+    with pytest.raises(ValueError, match='symlink'):
+        driver.canonical_image(str(symlink_leaf), store)
+    symlink_leaf.unlink()
+
+    outside_dir = tmp_path / 'outside'
+    outside_dir.mkdir()
+    outside_img = outside_dir / 'untrusted.img'
+    outside_img.write_bytes(img_bytes)
+    outside_img.chmod(0o444)
+    with pytest.raises(ValueError, match='canonical published SIF'):
+        driver.canonical_image(str(outside_img), store)
+
+    # 4. .img inside remote_root but NOT under containers/ngs/wf-clone-validation/.../images/ must be rejected.
+    sneaky = remote_root / 'attempts/attempt-1/work/sneaky.img'
+    sneaky.parent.mkdir(parents=True)
+    sneaky.write_bytes(img_bytes)
+    sneaky.chmod(0o444)
+    with pytest.raises(ValueError, match='canonical published SIF'):
+        driver.canonical_image(str(sneaky), store)
+
+    # 5. End-to-end execute() extracts once into <store>/managed-img-views/.rootfs-<sha256> and reuses cache.
+    extractions = []
+    def fake_extract(image_fd, destination):
+        extractions.append(os.fstat(image_fd).st_ino)
+        (destination / 'bin').mkdir(parents=True)
+        (destination / 'etc').mkdir(parents=True)
+        (destination / 'bin/bash').write_bytes(b'#!/bin/sh\n')
+        (destination / 'bin/bash').chmod(0o755)
+        (destination / 'etc/passwd').write_text('root:x:0:0:root:/root:/bin/bash\n')
+        (destination / 'etc/group').write_text('root:x:0:\n')
+
+    launcher = tmp_path / 'udocker'
+    launcher.write_text('#!/bin/sh\nexit 0\n')
+    launcher.chmod(0o755)
+    monkeypatch.setenv('BMS_UDOCKER', str(launcher))
+    monkeypatch.delenv('BMS_SHARED_WEIGHTS_ROOT', raising=False)
+    monkeypatch.setattr(driver, 'extract_sif', fake_extract)
+    monkeypatch.setattr(driver, 'host_system_bindings', lambda _: [])
+    monkeypatch.chdir(tmp_path)
+
+    launched_commands = []
+    def fake_run_owned(command, environment, pass_fds, identity):
+        launched_commands.append(command)
+        return 0
+    monkeypatch.setattr(driver, 'run_owned', fake_run_owned)
+
+    invocation = driver.Invocation(str(img), ['medaka', '--version'])
+    assert driver.execute(invocation, {}) == 0
+    assert len(extractions) == 1
+    assert (store / 'managed-img-views' / ('.rootfs-' + digest) / 'rootfs/bin/bash').is_file()
+
+    # Second attempt staging the same bytes at a new path must hit the SHA-256 rootfs cache without re-extracting.
+    img2_dir = remote_root / 'attempts/attempt-2/materialized/runtime/containers/ngs/wf-clone-validation/images'
+    img2_dir.mkdir(parents=True)
+    img2 = img2_dir / 'medaka-2.2.2.img'
+    img2.write_bytes(img_bytes)
+    img2.chmod(0o444)
+    assert driver.execute(driver.Invocation(str(img2), ['medaka', '--version']), {}) == 0
+    assert len(extractions) == 1
+    assert len(launched_commands) == 2

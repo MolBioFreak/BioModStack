@@ -90,7 +90,8 @@ def _runtime():
     if not configured:
         raise GeometryUnavailable('opt-in AmberTools wrapper bundle is not configured')
     root = Path(configured).resolve()
-    image = get_container_path('md-preparation-v1.sif').resolve()
+    selected_image = os.environ.get('BMS_SELECTED_IMAGE_MD_PREPARATION_V1_SIF', '').strip()
+    image = Path(selected_image).resolve() if selected_image else get_container_path('md-preparation-v1.sif').resolve()
     try:
         receipt_bytes = (root/'receipt.json').read_bytes()
         receipt = json.loads(receipt_bytes)
@@ -98,8 +99,11 @@ def _runtime():
             raise GeometryUnavailable('wrapper build does not match qualified native identities')
         if file_hash(image) != IMAGE_SHA or file_hash(root/'amber-fd-helix') != receipt['wrapper_sha256']:
             raise GeometryUnavailable('selected optional adapter bytes differ from their build receipt')
-        command = [container_executable('apptainer'),'exec','--cleanenv','--containall',
-                   '--bind',f'{root}:/bms-geometry:ro',str(image),'/bms-geometry/amber-fd-helix']
+        launcher = container_executable('apptainer')
+        if not launcher:
+            raise GeometryUnavailable('container runtime executable is unavailable')
+        command = [launcher, 'exec', '--cleanenv', '--containall',
+                   '--bind', f'{root}:/bms-geometry:ro', str(image), '/bms-geometry/amber-fd-helix']
     except (OSError,ValueError,KeyError) as exc:
         raise GeometryUnavailable('optional native geometry bundle/image is unavailable or invalid') from exc
     return command, receipt, sha(receipt_bytes)

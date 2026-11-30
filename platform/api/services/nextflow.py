@@ -2459,6 +2459,7 @@ def _component_launch_command(invocation, job, command, environment, *, attempt,
         working_directory=PROJECT_ROOT, attempt_id=local_attempt_id, target_id='local',
         lease_id=receipt.get('lease_token') or f'local:{job.id}',
         resources=resources)
+    context['root_log_path'] = str(Path(output_dir) / 'component-root.log')
     context_path.write_text(json.dumps(context, sort_keys=True))
     environment['BMS_COMPONENT_CONTEXT'] = str(context_path)
     environment['APPTAINERENV_BMS_COMPONENT_CONTEXT'] = str(context_path)
