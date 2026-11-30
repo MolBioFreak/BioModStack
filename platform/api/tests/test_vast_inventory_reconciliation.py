@@ -566,3 +566,307 @@ async def test_shared_owners_pin_endpoint_until_last_claim_releases(store, monke
     await session.commit()
     await targets.refresh_vast_targets(session)
     assert (await targets.get_target(session, target.id)).host == '203.0.113.99'
+
+
+@pytest_asyncio.fixture
+async def empty_store(tmp_path):
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path}/empty_inventory.db")
+    async with engine.begin() as conn:
+        await conn.run_sync(lambda c: ExecutionTarget.__table__.create(c))
+        await conn.run_sync(lambda c: Job.__table__.create(c))
+    factory = async_sessionmaker(engine, expire_on_commit=False)
+    async with factory() as session:
+        yield session, factory
+    await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_list_targets_cold_empty_inventory_fails_closed(empty_store, tmp_path, monkeypatch):
+    session, _ = empty_store
+    monkeypatch.setenv("BMS_DATA_ROOT", str(tmp_path / "isolated_data"))
+    monkeypatch.delenv("VAST_API_KEY", raising=False)
+    targets._empty_inventory_checked_at = None
+    targets._colab_empty_inventory_checked_at = None
+    inventory(monkeypatch, (), available=False)
+    with pytest.raises(targets.ExecutionTargetError, match="unknown or expired"):
+        await targets.list_targets(session)
+
+
+@pytest.mark.asyncio
+async def test_empty_inventory_freshness_persists_across_processes(empty_store, monkeypatch):
+    session, _ = empty_store
+    monkeypatch.setenv("VAST_API_KEY", "test-key")
+    inventory(monkeypatch, (), available=True)
+    await targets.refresh_vast_targets(session)
+    assert targets._empty_inventory_checked_at is not None
+    # Simulate another process (empty in-memory global) reading shared DB-scoped file.
+    targets._empty_inventory_checked_at = None
+    assert targets._read_empty_inventory_checked_at(session) is not None
+    assert await targets.list_targets(session) == []
+
+
+@pytest.mark.asyncio
+async def test_refresh_preserves_metadata_keys_and_clears_active_when_host_disappears(empty_store, monkeypatch):
+    session, _ = empty_store
+    now = datetime.utcnow()
+    session.add(
+        ExecutionTarget(
+            id="vast:100",
+            provider="vast",
+            provider_instance_id="100",
+            state="ready",
+            active=True,
+            host="203.0.113.10",
+            port=22,
+            username="root",
+            remote_root="/opt/biomodstack",
+            provider_metadata={
+                "setup": {"phase": "ready", "started_at": "2026-11-28T00:00:00"},
+                "attachment": {"telemetry": True},
+                "preload": {"status": "idle"},
+                "partition": {"reserved_vram_mb": 2048},
+                "dismissed_from_list": True,
+            },
+            capabilities={"readiness": {"ok": True}, "custom_cap": 1},
+            pricing={},
+            created_at=now,
+            updated_at=now,
+        )
+    )
+    await session.commit()
+
+    inventory(monkeypatch, ["100"], host="203.0.113.10", state="running")
+    await targets.refresh_vast_targets(session)
+
+    row = await session.get(ExecutionTarget, "vast:100")
+    await session.refresh(row)
+    assert row.active is True
+    assert row.provider_metadata["setup"]["phase"] == "ready"
+    assert row.provider_metadata["attachment"]["telemetry"] is True
+    assert row.provider_metadata["preload"]["status"] == "idle"
+    assert row.provider_metadata["partition"]["reserved_vram_mb"] == 2048
+    assert "dismissed_from_list" not in row.provider_metadata
+    assert row.capabilities["readiness"]["ok"] is True
+    assert row.capabilities["custom_cap"] == 1
+
+    # Host disappears from Vast payload while instance is still listed.
+    inst_no_host = vast._normalize({"id": 100, "actual_status": "running"})
+    async def _list_no_host():
+        return ExecutionTargetInventoryResponse(
+            provider="vast",
+            available=True,
+            credential_configured=True,
+            message="fixture",
+            instances=[inst_no_host],
+        )
+    monkeypatch.setattr(targets, "list_owned_instances", _list_no_host)
+    await targets.refresh_vast_targets(session)
+    await session.refresh(row)
+    assert row.active is False
+    assert row.state == "unavailable"
+
+
+@pytest.mark.asyncio
+async def test_fail_setup_handles_none_started_at(empty_store):
+    session, _ = empty_store
+    now = datetime.utcnow()
+    session.add(
+        ExecutionTarget(
+            id="vast:200",
+            provider="vast",
+            provider_instance_id="200",
+            state="probing",
+            active=False,
+            provider_metadata={"setup": {"phase": "probing"}},
+            capabilities={},
+            pricing={},
+            created_at=now,
+            updated_at=now,
+        )
+    )
+    await session.commit()
+    await targets.fail_setup(session, "vast:200", None, "Recovered after restart")
+    row = await session.get(ExecutionTarget, "vast:200")
+    await session.refresh(row)
+    assert row.state == "unavailable"
+    assert row.provider_metadata["setup"]["phase"] == "failed"
+    assert row.provider_metadata["setup"]["message"] == "Recovered after restart"
+
+
+@pytest.mark.asyncio
+async def test_deactivate_target_blocks_returning_and_unpulled_unless_forced(empty_store):
+    from sqlalchemy import update
+
+    session, _ = empty_store
+    now = datetime.utcnow()
+    session.add(
+        ExecutionTarget(
+            id="vast:300",
+            provider="vast",
+            provider_instance_id="300",
+            state="ready",
+            active=True,
+            host="203.0.113.30",
+            port=22,
+            username="root",
+            remote_root="/opt/biomodstack",
+            provider_metadata={},
+            capabilities={},
+            pricing={},
+            created_at=now,
+            updated_at=now,
+        )
+    )
+    session.add(
+        Job(
+            id="job-returning",
+            name="job-returning",
+            model_id="boltz2",
+            mode="monomer",
+            params={},
+            status="completed",
+            queue_status="completed",
+            execution_target_id="vast:300",
+            remote_state="returning",
+            remote_attempt_id="att-1",
+            provenance={},
+        )
+    )
+    await session.commit()
+
+    # Returning pull cannot be detached even with force=True.
+    with pytest.raises(targets.ExecutionTargetError, match="active result pull"):
+        await targets.deactivate_target(session, "vast:300", force=True)
+
+    # Transition job to results_available (unpulled).
+    await session.execute(
+        update(Job).where(Job.id == "job-returning").values(remote_state="results_available")
+    )
+    await session.commit()
+
+    # Default force=False blocks detach.
+    with pytest.raises(targets.ExecutionTargetError, match="unpulled remote results"):
+        await targets.deactivate_target(session, "vast:300")
+
+    # Explicit force=True succeeds.
+    row = await targets.deactivate_target(session, "vast:300", force=True)
+    assert row.active is False
+    assert row.state == "inactive"
+
+
+@pytest.mark.asyncio
+async def test_worker_runtime_stop_cancels_executor_and_nextflow_tasks():
+    import asyncio
+    from services import nextflow as nextflow_mod
+    from services.remote_execution import executor as executor_mod
+    from worker import WorkerRuntime
+
+    cancelled = []
+
+    async def _sleeper(tag):
+        try:
+            await asyncio.sleep(60)
+        except asyncio.CancelledError:
+            cancelled.append(tag)
+            raise
+
+    t_return = asyncio.create_task(_sleeper("return"))
+    t_launch = asyncio.create_task(_sleeper("launch"))
+    executor_mod._result_return_tasks.add(t_return)
+    nextflow_mod._detached_launch_tasks.add(t_launch)
+    await asyncio.sleep(0)
+
+    runtime = WorkerRuntime()
+    try:
+        await runtime.stop()
+    finally:
+        executor_mod._result_return_tasks.discard(t_return)
+        nextflow_mod._detached_launch_tasks.discard(t_launch)
+
+    assert t_return.cancelled() and t_launch.cancelled()
+    assert sorted(cancelled) == ["launch", "return"]
+
+
+def test_vast_verification_finite_numbers_and_endpoint_selection():
+    assert vast._verified("verified") is True
+    assert vast._verified("unverified") is False
+    assert vast._verified("deverified") is False
+    assert vast._verified(True) is True
+    assert vast._verified(False) is False
+    assert vast._verified(None) is None
+
+    assert vast._number(float("nan")) is None
+    assert vast._number(float("inf")) is None
+    assert vast._number("-inf", integer=True) is None
+    assert vast._number("42", integer=True) == 42
+
+    # When ports dict is present without 22/tcp, must NOT blindly fall back to direct_port_start.
+    host, port = vast._ssh_endpoint(
+        {
+            "public_ipaddr": "203.0.113.10",
+            "ports": {"8080/tcp": [{"HostPort": "40000"}]},
+            "direct_port_start": 40000,
+            "ssh_host": "ssh5.vast.ai",
+            "ssh_port": 15000,
+        }
+    )
+    assert (host, port) == ("ssh5.vast.ai", 15000)
+
+
+def test_vast_base_url_strict_validation_and_transient_retry(monkeypatch):
+    import io
+    import urllib.error
+    import urllib.request
+
+    monkeypatch.setenv("VAST_API_KEY", "test-secret")
+    for bad_url in (
+        "https://console.vast.ai:8443/api/v1",
+        "https://user:pass@console.vast.ai/api/v1",
+        "https://console.vast.ai/api/v1?extra=1",
+        "https://console.vast.ai/api/v1#frag",
+    ):
+        monkeypatch.setenv("BMS_VAST_API_BASE_URL", bad_url)
+        with pytest.raises(vast.VastInventoryError, match="approved HTTPS origin"):
+            vast._fetch_owned_instances()
+
+    monkeypatch.setenv("BMS_VAST_API_BASE_URL", vast.DEFAULT_API_BASE)
+    monkeypatch.setattr(vast.time, "sleep", lambda _s: None)
+
+    calls = {"count": 0}
+
+    class _FakeResp:
+        headers = SimpleNamespace(get_content_type=lambda: "application/json")
+
+        def read(self, _n=-1):
+            return json.dumps({"success": True, "instances": []}).encode("utf-8")
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    class _RetryOpener:
+        def open(self, _req, timeout=15):
+            calls["count"] += 1
+            if calls["count"] == 1:
+                raise urllib.error.HTTPError("https://console.vast.ai", 503, "Service Unavailable", {}, io.BytesIO())
+            return _FakeResp()
+
+    monkeypatch.setattr(urllib.request, "build_opener", lambda *args: _RetryOpener())
+    res = vast._fetch_owned_instances()
+    assert res.available is True
+    assert calls["count"] == 2
+
+    # 401 must NOT retry.
+    calls["count"] = 0
+
+    class _AuthFailOpener:
+        def open(self, _req, timeout=15):
+            calls["count"] += 1
+            raise urllib.error.HTTPError("https://console.vast.ai", 401, "Unauthorized", {}, io.BytesIO())
+
+    monkeypatch.setattr(urllib.request, "build_opener", lambda *args: _AuthFailOpener())
+    with pytest.raises(vast.VastInventoryError):
+        vast._fetch_owned_instances()
+    assert calls["count"] == 1

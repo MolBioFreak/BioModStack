@@ -1,4 +1,4 @@
-"""Regression tests for Step 5: execution-target auth/status, model catalog 2d, and Family MSA remote execution 2e."""
+"""Family MSA remote E2E, ASGI local-admin auth enforcement, and model catalog exposure tests."""
 from __future__ import annotations
 
 import json
@@ -7,10 +7,10 @@ import stat
 import subprocess
 import sys
 from pathlib import Path
-from types import SimpleNamespace
 
+from fastapi import FastAPI
+from httpx import ASGITransport, AsyncClient
 import pytest
-from fastapi import HTTPException
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 API_ROOT = Path(__file__).resolve().parents[1]
@@ -19,89 +19,81 @@ if str(API_ROOT) not in sys.path:
     sys.path.insert(0, str(API_ROOT))
 
 
-def test_execution_targets_router_enforces_local_admin_gate():
-    from routers.execution_targets import router
-    from routers.system import _require_local_admin
-
-    assert any(getattr(dep, "dependency", None) is _require_local_admin for dep in router.dependencies)
-    local_req = SimpleNamespace(client=SimpleNamespace(host="127.0.0.1"))
-    _require_local_admin(local_req)
-    remote_req = SimpleNamespace(client=SimpleNamespace(host="203.0.113.99"))
-    with pytest.raises(HTTPException) as exc:
-        _require_local_admin(remote_req)
-    assert exc.value.status_code == 403
-
-
 @pytest.mark.asyncio
-async def test_deactivate_and_dismiss_return_404_or_409_and_force_query(tmp_path):
-    from database import Base, ExecutionTarget, Job
-    from routers.execution_targets import deactivate_execution_target, dismiss_execution_target
+async def test_execution_targets_router_enforces_local_admin_gate_over_asgi(tmp_path):
+    """Real ASGI HTTP test: remote client receives 403, loopback client passes auth gate."""
+    from database import Base, ExecutionTarget, Job, get_session
+    from routers.execution_targets import router
 
     engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'api.db'}")
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
     session_factory = async_sessionmaker(engine, expire_on_commit=False)
 
-    async with session_factory() as session:
-        with pytest.raises(HTTPException) as missing_deact:
-            await deactivate_execution_target("vast:missing", force=False, session=session)
-        assert missing_deact.value.status_code == 404
+    app = FastAPI()
+    app.include_router(router, prefix="/api/execution-targets")
 
-        with pytest.raises(HTTPException) as missing_dismiss:
-            await dismiss_execution_target("vast:missing", session=session)
-        assert missing_dismiss.value.status_code == 404
+    async def _sessions():
+        async with session_factory() as session:
+            yield session
 
-        target = ExecutionTarget(
-            id="vast:2c-router",
-            provider="vast",
-            provider_instance_id="2c-router",
-            name="Router 2c",
-            state="ready",
-            active=True,
-            host="203.0.113.12",
-            port=22,
-            username="root",
-            remote_root="/opt/bms",
-            capabilities={},
-            pricing={},
-        )
-        job = Job(
-            id="job-unpulled-router",
-            name="Unpulled",
-            model_id="boltz2",
-            mode="predict",
-            status="awaiting_input",
-            queue_status="completed",
-            execution_target_id="vast:2c-router",
-            remote_state="results_available",
-            awaiting_input=True,
-            awaiting_stage="remote_results",
-            params={},
-        )
-        session.add_all([target, job])
-        await session.commit()
+    app.dependency_overrides[get_session] = _sessions
 
-        with pytest.raises(HTTPException) as blocked:
-            await deactivate_execution_target("vast:2c-router", force=False, session=session)
-        assert blocked.value.status_code == 409
-        assert "unpulled" in blocked.value.detail.lower()
+    try:
+        # Non-loopback client MUST be rejected with 403 before reaching any handler.
+        async with AsyncClient(
+            transport=ASGITransport(app=app, client=("203.0.113.99", 54321)),
+            base_url="http://test",
+        ) as remote_client:
+            denied_catalog = await remote_client.get("/api/execution-targets/provision/catalog")
+            assert denied_catalog.status_code == 403
+            denied_deact = await remote_client.post("/api/execution-targets/vast:missing/deactivate")
+            assert denied_deact.status_code == 403
 
-        forced = await deactivate_execution_target("vast:2c-router", force=True, session=session)
-        assert forced.active is False
-        assert forced.state == "inactive"
+        # Loopback client passes local-admin gate (200 on catalog; 404/409/200 on deactivate/dismiss).
+        async with AsyncClient(
+            transport=ASGITransport(app=app, client=("127.0.0.1", 54321)),
+            base_url="http://test",
+        ) as local_client:
+            ok_catalog = await local_client.get("/api/execution-targets/provision/catalog")
+            assert ok_catalog.status_code == 200
+            assert (await local_client.post("/api/execution-targets/vast:missing/deactivate")).status_code == 404
+            assert (await local_client.post("/api/execution-targets/vast:missing/dismiss")).status_code == 404
 
-    await engine.dispose()
+            async with session_factory() as session:
+                session.add_all([
+                    ExecutionTarget(
+                        id="vast:2c-router", provider="vast", provider_instance_id="2c-router",
+                        name="Router 2c", state="ready", active=True, host="203.0.113.12",
+                        port=22, username="root", remote_root="/opt/bms", capabilities={}, pricing={},
+                    ),
+                    Job(
+                        id="job-unpulled-router", name="Unpulled", model_id="boltz2", mode="predict",
+                        status="awaiting_input", queue_status="completed", execution_target_id="vast:2c-router",
+                        remote_state="results_available", awaiting_input=True, awaiting_stage="remote_results", params={},
+                    ),
+                ])
+                await session.commit()
+
+            blocked = await local_client.post("/api/execution-targets/vast:2c-router/deactivate")
+            assert blocked.status_code == 409
+            assert "unpulled" in blocked.json()["detail"].lower()
+
+            forced = await local_client.post("/api/execution-targets/vast:2c-router/deactivate?force=true")
+            assert forced.status_code == 200
+            assert forced.json()["active"] is False and forced.json()["state"] == "inactive"
+    finally:
+        await engine.dispose()
 
 
-def test_2d_rf3_internal_only_and_antibody_pipeline_compatibility_only():
+def test_rf3_internal_only_and_antibody_pipeline_compatibility_only():
     from model_registry import get_registry
 
     registry = get_registry()
     assert registry.get_model("rf3") is None
     assert "rf3" not in {model.id for model in registry.list_models(enabled_only=False)}
     rf3_internal = registry.get_internal_model_definition("rf3")
-    assert rf3_internal is not None
-    assert rf3_internal.public_launch is False
+    assert rf3_internal is not None and rf3_internal.public_launch is False
 
     antibody = registry.get_model("antibody_denovo")
     assert antibody is not None
@@ -113,12 +105,12 @@ def test_2d_rf3_internal_only_and_antibody_pipeline_compatibility_only():
 
 
 @pytest.mark.asyncio
-async def test_2e_family_msa_remote_compile_execute_and_ingest_end_to_end(tmp_path, monkeypatch):
+async def test_family_msa_remote_compile_execute_and_ingest_end_to_end(tmp_path, monkeypatch):
     import paths
-    from services import job_result_roots
     from component_runtime import SourceIdentity
     from database import Base, Job
     from model_registry import selected_execution_metadata
+    from services import job_result_roots
     from services.family_msa.project_adapters import FamilyMsaResultAdapter
     from services.family_msa.remote import family_msa_result_contract, ingest_remote_family_msa_results
     from services.nextflow import compile_nextflow_invocation
@@ -143,13 +135,8 @@ async def test_2e_family_msa_remote_compile_execute_and_ingest_end_to_end(tmp_pa
 
     source_identity = SourceIdentity(revision="a" * 40, tree="b" * 40)
     preview = compile_nextflow_invocation(
-        "family_msa_protein",
-        "family_msa",
-        payload,
-        str(output_dir),
-        job_id="job-family-remote",
-        source_identity=source_identity,
-        _preview_only=True,
+        "family_msa_protein", "family_msa", payload, str(output_dir),
+        job_id="job-family-remote", source_identity=source_identity, _preview_only=True,
     )
     assert preview.entrypoint == "workflows/family_msa.nf"
     assert not (output_dir / ".family_msa_request").exists()
@@ -159,23 +146,18 @@ async def test_2e_family_msa_remote_compile_execute_and_ingest_end_to_end(tmp_pa
     assert any(dep.relative_path == "msa_engines.sif" for dep in meta.dependencies)
 
     invocation = compile_nextflow_invocation(
-        "family_msa_protein",
-        "family_msa",
-        payload,
-        str(output_dir),
-        job_id="job-family-remote",
-        source_identity=source_identity,
+        "family_msa_protein", "family_msa", payload, str(output_dir),
+        job_id="job-family-remote", source_identity=source_identity,
     )
     invocation.materialize_inputs(output_dir)
     request_dir = output_dir / ".family_msa_request"
-    assert (request_dir / "input.fasta").is_file()
-    assert (request_dir / "plan.json").is_file()
+    assert (request_dir / "input.fasta").is_file() and (request_dir / "plan.json").is_file()
     assert "--family_msa_request_dir" in invocation.command
 
     fake_bin = tmp_path / "fake-bin"
     fake_bin.mkdir()
     fake_mafft = fake_bin / "mafft"
-    fake_mafft.write_text("#!/bin/sh\ncat \"$#\" >/dev/null 2>&1 || true\nexec cat \"$(eval echo \\$$#)\"\n", encoding="utf-8")
+    fake_mafft.write_text('#!/bin/sh\ncat "$#" >/dev/null 2>&1 || true\nexec cat "$(eval echo \\$$#)"\n', encoding="utf-8")
     fake_mafft.chmod(fake_mafft.stat().st_mode | stat.S_IXUSR)
 
     remote_out = output_dir / "family_msa"
@@ -184,15 +166,10 @@ async def test_2e_family_msa_remote_compile_execute_and_ingest_end_to_end(tmp_pa
         [
             sys.executable,
             str(REPO_ROOT / "scripts/run_family_msa_remote.py"),
-            "--request-dir",
-            str(request_dir),
-            "--output-dir",
-            str(remote_out),
+            "--request-dir", str(request_dir),
+            "--output-dir", str(remote_out),
         ],
-        env=env,
-        capture_output=True,
-        text=True,
-        check=False,
+        env=env, capture_output=True, text=True, check=False,
     )
     assert proc.returncode == 0, proc.stderr
     assert (remote_out / "alignment.fasta").is_file()
@@ -205,17 +182,10 @@ async def test_2e_family_msa_remote_compile_execute_and_ingest_end_to_end(tmp_pa
 
     async with session_factory() as session:
         job = Job(
-            id="job-family-remote",
-            name="Remote Family MSA",
-            model_id="family_msa_protein",
-            mode="family_msa",
-            status="running",
-            queue_status="running",
-            execution_target_id="vast:msa-1",
-            remote_attempt_id="attempt-msa-1",
-            nextflow_run_id="remote:attempt-msa-1",
-            output_dir=str(output_dir),
-            params={**payload, "_family_msa_requested": payload},
+            id="job-family-remote", name="Remote Family MSA", model_id="family_msa_protein", mode="family_msa",
+            status="running", queue_status="running", execution_target_id="vast:msa-1",
+            remote_attempt_id="attempt-msa-1", nextflow_run_id="remote:attempt-msa-1",
+            output_dir=str(output_dir), params={**payload, "_family_msa_requested": payload},
         )
         assert resolve_job_result_contract(job) == family_msa_result_contract("family_msa_protein")
         session.add(job)
@@ -223,8 +193,7 @@ async def test_2e_family_msa_remote_compile_execute_and_ingest_end_to_end(tmp_pa
 
         ingestion = await ingest_remote_family_msa_results(session, job, output_dir)
         assert ingestion["returncode"] == 0
-        job.status = "completed"
-        job.queue_status = "completed"
+        job.status = job.queue_status = "completed"
         await session.commit()
 
         adapter = FamilyMsaResultAdapter("family_msa_protein", "protein_in_silico")

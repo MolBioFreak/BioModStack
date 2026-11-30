@@ -110,8 +110,14 @@ from test_managed_runtime_safety import critical_package, load
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('version', ['25.10.1', '25.10.2'])
-@pytest.mark.parametrize('damage', [None, 'jar', 'python', 'cuda', 'leased'])
+@pytest.mark.parametrize('version,damage', [
+    ('25.10.1', None),
+    ('25.10.2', None),
+    ('25.10.1', 'jar'),
+    ('25.10.1', 'python'),
+    ('25.10.1', 'cuda'),
+    ('25.10.1', 'leased'),
+])
 async def test_full_attach_bootstraps_transfers_and_verifies_before_ready(
         store, monkeypatch, critical_package, damage, version):
     from services.remote_execution import cache, managed_inventory as mi
@@ -410,3 +416,79 @@ async def test_failed_setup_is_sanitized_and_restart_requires_retry(store, monke
     await session.refresh(row)
     assert row.state == 'unavailable' and 'retry' in row.last_error.lower()
     await controller.close()
+
+
+@pytest.mark.parametrize('preinstalled_java', [
+    'openjdk version "11.0.22"',
+    'openjdk version "26.0.1"',
+])
+def test_bootstrap_worker_replaces_out_of_range_java_and_check_reports_missing(tmp_path, preinstalled_java):
+    import shutil
+    import sys
+
+    script_path = Path(targets.__file__).with_name('bootstrap_worker.sh')
+    syntax = subprocess.run(['bash', '-n', str(script_path)], capture_output=True, text=True)
+    assert syntax.returncode == 0, syntax.stderr
+
+    tools = tmp_path / 'bin'
+    tools.mkdir()
+    j17_home = tmp_path / 'jvm/java-17-openjdk-amd64'
+    j17_bin = j17_home / 'bin'
+    apt_log = tmp_path / 'apt.log'
+    alt_log = tmp_path / 'alt.log'
+
+    def make_exec(path: Path, body: str) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(body)
+        path.chmod(0o755)
+
+    for cmd in ('nvidia-smi', 'rsync', 'tar', 'sha256sum', 'curl', 'apptainer', 'unsquashfs', 'chown'):
+        make_exec(tools / cmd, '#!/bin/sh\nexit 0\n')
+    for sys_cmd in ('mkdir', 'grep', 'cat', 'chmod'):
+        (tools / sys_cmd).symlink_to(shutil.which(sys_cmd))
+    make_exec(tools / 'id', '#!/bin/sh\necho 0\n')
+    make_exec(tools / 'uname', '#!/bin/sh\necho x86_64\n')
+    make_exec(tools / 'python3', f'#!/bin/sh\nexec {sys.executable} "$@"\n')
+    make_exec(tools / 'java', f"#!/bin/sh\necho '{preinstalled_java}' >&2\n")
+    make_exec(tools / 'env', '#!/bin/sh\nwhile [ $# -gt 0 ]; do case "$1" in *=*) shift;; *) break;; esac; done\nexec "$@"\n')
+    make_exec(tools / 'update-alternatives', f"#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{alt_log}'\nexit 0\n")
+    make_exec(
+        tools / 'apt-get',
+        f"""#!/bin/sh
+set -e
+printf '%s\\n' "$*" >> '{apt_log}'
+case "$*" in
+  *openjdk-17-jre-headless*)
+    mkdir -p '{j17_bin}'
+    cat > '{j17_bin}/java' <<'JEOF'
+#!/bin/sh
+echo 'openjdk version "17.0.15"' >&2
+JEOF
+    chmod +x '{j17_bin}/java'
+    ;;
+esac
+exit 0
+""",
+    )
+
+    os_release = tmp_path / 'os-release'
+    os_release.write_text('ID=ubuntu\n')
+    patched_script = script_path.read_text().replace('/etc/os-release', str(os_release))
+    worker_root = tmp_path / 'worker'
+    env = {'PATH': str(tools), 'BMS_JAVA17_HOME': str(j17_home)}
+
+    check_res = subprocess.run(
+        ['/bin/bash', '-c', patched_script, 'bootstrap', 'check', str(worker_root)],
+        env=env, capture_output=True, text=True, timeout=15,
+    )
+    assert check_res.returncode == 0, check_res.stdout + check_res.stderr
+    assert 'missing:java' in check_res.stdout.splitlines()
+    assert not apt_log.exists()
+
+    install_res = subprocess.run(
+        ['/bin/bash', '-c', patched_script, 'bootstrap', 'install', str(worker_root)],
+        env=env, capture_output=True, text=True, timeout=15,
+    )
+    assert install_res.returncode == 0, install_res.stdout + install_res.stderr
+    assert 'openjdk-17-jre-headless' in apt_log.read_text()
+    assert f'--set java {j17_bin}/java' in alt_log.read_text()

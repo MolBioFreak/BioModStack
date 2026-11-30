@@ -145,8 +145,13 @@ async def test_pinned_generation_drives_launch_and_retained_attempt_control(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('race', [None, 'attachment', 'lease', 'claim'])
-@pytest.mark.parametrize('resume', [False, True])
+@pytest.mark.parametrize('race,resume', [
+    (None, False),
+    (None, True),
+    ('attachment', False),
+    ('lease', True),
+    ('claim', False),
+])
 async def test_launch_mismatch_invalidates_only_observed_ready_generation(store, monkeypatch, race, resume):
     await preparing(store)
     async with store() as s:

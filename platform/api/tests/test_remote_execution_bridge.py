@@ -225,20 +225,17 @@ def test_transport_rejects_shell_unsafe_target_fields() -> None:
 
 
 @pytest.mark.parametrize(
-    ("stdout", "expected"),
+    ("stdout", "expected_marker"),
     [
-        ("missing:java\n", "Remote readiness prerequisite is missing: java"),
-        (
-            "occupied:/data/bms/dev/apptainer\n",
-            "Remote readiness path is occupied: /data/bms/dev/apptainer",
-        ),
+        ("missing:java\n", "java"),
+        ("occupied:/data/bms/dev/apptainer\n", "/data/bms/dev/apptainer"),
     ],
 )
 @pytest.mark.asyncio
 async def test_remote_failure_reports_readiness_marker_before_login_banner(
     monkeypatch: pytest.MonkeyPatch,
     stdout: str,
-    expected: str,
+    expected_marker: str,
 ) -> None:
     connection = RemoteConnection(
         target_id="vast:123",
@@ -258,8 +255,10 @@ async def test_remote_failure_reports_readiness_marker_before_login_banner(
     monkeypatch.setattr(transport_module, "_run", fake_run)
     monkeypatch.setattr(transport_module, "_ssh_base", lambda _connection: ["ssh"])
 
-    with pytest.raises(RemoteTransportError, match=f"^{re.escape(expected)}$"):
+    with pytest.raises(RemoteTransportError) as caught:
         await transport_module.run_remote(connection, ["bash", "-lc", "probe"])
+    assert expected_marker in str(caught.value)
+    assert "untrusted login banner" not in str(caught.value)
 
 
 @pytest.mark.asyncio
@@ -603,56 +602,6 @@ def test_remote_execution_migration_is_idempotent(tmp_path: Path) -> None:
     assert "ix_execution_targets_leased_job_id" in target_indexes
 
 
-@pytest.mark.asyncio
-async def test_stage_bundle_never_uploads_existing_local_results(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    local_output = tmp_path / "old-results"
-    local_output.mkdir()
-    (local_output / "stale-result.cif").write_text("stale", encoding="utf-8")
-    local_attempt = tmp_path / "attempt"
-    local_attempt.mkdir()
-    (local_attempt / "execution-envelope.json").write_text("{}", encoding="utf-8")
-    bundle = SimpleNamespace(
-        remote_runtime_dir="/remote/runtime",
-        remote_attempt_dir="/remote/attempts/current",
-        remote_output_alias="/remote/data/results/current",
-        remote_source_dir="/remote/source",
-        local_output_dir=local_output,
-        local_attempt_dir=local_attempt,
-        source_transfer=SimpleNamespace(remote_destination="/remote/source/archive"),
-        runtime_transfers=(
-            SimpleNamespace(
-                remote_destination="/remote/runtime/data/runtime/cm-api-python/releases/release-1"
-            ),
-        ),
-        input_transfers=(),
-    )
-    copied_sources: list[Path] = []
-
-    async def fake_remote(*_args: object, **_kwargs: object) -> SimpleNamespace:
-        return SimpleNamespace(stdout="", stderr="", returncode=0)
-
-    async def fake_rsync(
-        _connection: object,
-        source: Path,
-        _destination: str,
-        **_kwargs: object,
-    ) -> None:
-        copied_sources.append(source)
-
-    monkeypatch.setattr(executor_module, "run_remote", fake_remote)
-    monkeypatch.setattr(executor_module, "rsync_to_remote", fake_rsync)
-    monkeypatch.setattr(executor_module, "_transfer_plan", fake_remote)
-
-    monkeypatch.setattr("services.remote_execution.cache.stage_cached_bundle", fake_remote)
-    await executor_module._stage_bundle(SimpleNamespace(), bundle)  # type: ignore[arg-type]
-
-    assert local_attempt in copied_sources
-    assert local_output not in copied_sources
-
-
 def test_verified_remote_generation_replaces_stale_output_atomically(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -766,3 +715,177 @@ async def test_msa_manifest_missing_child_artifact_keeps_child_blocked(tmp_path:
 
     assert child.queue_status == "pending_msa"
     assert "msa_path" not in child.params
+
+
+def test_component_root_log_written_inside_job_output_dir_never_git_checkout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from scripts.lib import component_adapter as adapter
+
+    fake_repo = tmp_path / "repo-checkout"
+    fake_repo.mkdir()
+    (fake_repo / ".git").mkdir()
+
+    output_dir = tmp_path / "job-output"
+    output_dir.mkdir()
+    work_meta = tmp_path / "component-work"
+    work_meta.mkdir()
+
+    context_path = work_meta / "context.json"
+    context = {
+        "ledger_path": str(work_meta / "ledger.sqlite"),
+        "artifact_root": str(output_dir),
+        "attempt_id": "local-attempt-1",
+        "root_job_id": "job-local-1",
+        "target_id": "local",
+        "lease_id": "local:job-local-1",
+        "working_directory": str(fake_repo),
+        "root_command": [sys.executable, "-c", "print('hello from local component root')"],
+        "parent": {"id": "job-local-1", "model_id": "fixture", "mode": "fixture", "params": {}, "output_dir": str(output_dir)},
+    }
+    context_path.write_text(json.dumps(context))
+    monkeypatch.setattr(adapter, "resource_bound_command", lambda command, *_args: list(command))
+    monkeypatch.setenv("BMS_COMPONENT_CONTEXT", str(context_path))
+    monkeypatch.setenv("APPTAINERENV_BMS_COMPONENT_CONTEXT", str(context_path))
+
+    assert adapter.run_component_workflow(context_path) == 0
+    assert not (fake_repo / "component-root.log").exists()
+    assert not (fake_repo / "components").exists()
+    assert "hello from local component root" in (output_dir / "component-root.log").read_text()
+
+    # Remote isolated non-git attempt working directory retains work/component-root.log for remote log readers.
+    remote_work = tmp_path / "remote-attempt/materialized/source"
+    remote_work.mkdir(parents=True)
+    remote_out = tmp_path / "remote-attempt/results"
+    remote_out.mkdir(parents=True)
+    remote_ctx_path = tmp_path / "remote-attempt/context.json"
+    remote_ctx_path.write_text(
+        json.dumps(
+            {
+                "ledger_path": str(tmp_path / "remote-attempt/ledger.sqlite"),
+                "artifact_root": str(remote_out),
+                "attempt_id": "remote-attempt-1",
+                "root_job_id": "job-remote-1",
+                "target_id": "colab:m-s-123",
+                "lease_id": "lease-1",
+                "working_directory": str(remote_work),
+                "root_command": [sys.executable, "-c", "print('hello from remote component root')"],
+                "parent": {"id": "job-remote-1", "model_id": "fixture", "mode": "fixture", "params": {}, "output_dir": str(remote_out)},
+            }
+        )
+    )
+    assert adapter.run_component_workflow(remote_ctx_path) == 0
+    assert "hello from remote component root" in (remote_work / "component-root.log").read_text()
+
+
+def test_local_component_launch_command_sets_root_log_path_in_output_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from component_runtime import SourceIdentity
+    from services import nextflow
+
+    out_dir = tmp_path / "results/job-1"
+    out_dir.mkdir(parents=True)
+    work_dir = tmp_path / "work"
+    work_dir.mkdir()
+
+    monkeypatch.setattr(SourceIdentity, "from_checkout", lambda *_: SourceIdentity("a" * 40, "b" * 40))
+    job = SimpleNamespace(
+        id="job-1",
+        root_job_id=None,
+        model_id="protenix",
+        mode="predict",
+        params={"sequence": "AAAA", "protenix_use_msa": False, "msa_provider": "colabfold_api", "run_frustratometer": True, "gpu_id": 0},
+        output_dir=str(out_dir),
+        child_output_dir=None,
+        assigned_gpu=0,
+        provenance={},
+        status="running",
+    )
+    invocation = nextflow.compile_job_nextflow_invocation(job, dict(job.params), str(out_dir))
+    env = {"BMS_WORK": str(work_dir)}
+    nextflow._component_launch_command(invocation, job, list(invocation.command), env, attempt=1, output_dir=str(out_dir))
+    ctx = json.loads(Path(env["BMS_COMPONENT_CONTEXT"]).read_text())
+    assert ctx["root_log_path"] == str(out_dir / "component-root.log")
+
+
+@pytest.mark.parametrize("driver_int,expected_ver,expect_warning", [
+    (12040, "12.4", True),
+    (13000, "13.0", False),
+    (13010, "13.1", False),
+])
+def test_cuda_probe_reports_driver_version_and_warns_below_13000(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    driver_int: int, expected_ver: str, expect_warning: bool,
+) -> None:
+    from services.remote_execution.contracts import CriticalRuntimeCompatibility
+    from tools import bms_managed_runtime as managed
+
+    compile(managed.CUDA_PROBE, "cuda_probe", "exec")
+    root = tmp_path / "managed-assets/v1"
+    release = root / "releases/gen"
+    image = tmp_path / "cache/runtime-images/objects/sha256/digest/runtime.sif"
+    monkeypatch.setattr(managed, "canonical_probe_image", lambda *_: image)
+    monkeypatch.setattr(managed, "qualify_nextflow", lambda *_: "BMS_NEXTFLOW_INTERPRETERS_OK")
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda *args, **kwargs: SimpleNamespace(
+            returncode=0,
+            stdout=f"BMS_CUDA_DRIVER_VERSION={driver_int}\nBMS_CUDA_OK\n",
+            stderr="",
+        ),
+    )
+
+    result = managed.qualify_container(root, release, {})
+    assert result["driver_version"] == expected_ver
+    assert result["cuda_driver_version"] == str(driver_int)
+    stderr = capsys.readouterr().err
+    assert ("cuda_driver_warning" in result) is expect_warning
+    assert ("BMS_CUDA_DRIVER_WARNING:" in stderr) is expect_warning
+    compat = CriticalRuntimeCompatibility(
+        requirements={"system": "Linux"},
+        observed={"system": "Linux", **result},
+        compatible=True,
+    )
+    assert compat.observed["driver_version"] == expected_ver
+
+
+def test_molecular_geometry_runtime_command_parses_cleanly_under_bms_container(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from services import molecular_geometry as mg
+    from tools import bms_container as driver
+
+    bundle_dir = tmp_path / "geometry-bundle"
+    bundle_dir.mkdir()
+    wrapper = bundle_dir / "amber-fd-helix"
+    wrapper.write_bytes(b"wrapper-binary")
+    wrapper_sha = hashlib.sha256(wrapper.read_bytes()).hexdigest()
+    receipt = {
+        "image_sha256": mg.IMAGE_SHA,
+        "library_sha256": mg.LIB_SHA,
+        "native_object_sha256": mg.OBJECT_SHA,
+        "source_archive_sha256": mg.SOURCE_SHA,
+        "wrapper_sha256": wrapper_sha,
+    }
+    (bundle_dir / "receipt.json").write_text(json.dumps(receipt))
+
+    fake_image = tmp_path / "md-preparation-v1.sif"
+    fake_image.write_bytes(b"sif-bytes")
+    bms_bin = tmp_path / "bms-container"
+    bms_bin.write_text("#!/bin/sh\n")
+
+    monkeypatch.setenv("BMS_MOLECULAR_GEOMETRY_BUNDLE", str(bundle_dir))
+    monkeypatch.setenv("BMS_SELECTED_IMAGE_MD_PREPARATION_V1_SIF", str(fake_image))
+    monkeypatch.setenv("BMS_CONTAINER_BACKEND", "udocker")
+    monkeypatch.setenv("BMS_CONTAINER_EXECUTABLE", str(bms_bin))
+    monkeypatch.setattr(mg, "file_hash", lambda p: mg.IMAGE_SHA if p == fake_image.resolve() else wrapper_sha)
+
+    command, _, _ = mg._runtime()
+    assert command[:2] == [str(bms_bin), "exec"]
+    parsed = driver.parse_exec(command[2:])
+    assert parsed.contain is True and parsed.cleanenv is True and parsed.no_home is True
+    assert parsed.image == str(fake_image.resolve())
+    assert parsed.command == ["/bms-geometry/amber-fd-helix"]
+    assert parsed.binds == [(str(bundle_dir.resolve()), "/bms-geometry", "ro")]

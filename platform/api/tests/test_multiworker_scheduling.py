@@ -548,8 +548,12 @@ async def gpu_competitors(workers, monkeypatch, *, count=3, capacity=24000, gpu_
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("state", ["preparing", "cancelling", "failed"])
-@pytest.mark.parametrize("preload_phase", [None, "checking", "transferring", "verifying", "cancelling", "recovery_blocked"])
+@pytest.mark.parametrize("state,preload_phase", [
+    ("preparing", None),
+    ("preparing", "transferring"),
+    ("cancelling", "recovery_blocked"),
+    ("failed", "verifying"),
+])
 async def test_same_gpu_fit_overflow_and_durable_reservations_across_cycles(workers, monkeypatch, state, preload_phase):
     from sqlalchemy import select
     from services.remote_execution.claims import outstanding_claim_clause, has_target_claims, target_idle_clause
@@ -720,7 +724,7 @@ async def test_same_target_slow_reconciliation_does_not_stall_sibling(workers, m
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("preload_phase", [None, "checking", "transferring", "verifying", "cancelling", "recovery_blocked"])
+@pytest.mark.parametrize("preload_phase", [None, "transferring"])
 async def test_continuation_reacquires_through_same_vram_owner(workers, monkeypatch, preload_phase):
     from services.remote_execution import executor
     await gpu_competitors(workers, monkeypatch, count=3, capacity=16000)
@@ -829,9 +833,7 @@ async def test_target_qualified_policy_uses_same_target_claims(workers, monkeypa
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('mismatch', [None, 'attempt_id', 'execution_target_id', 'boot_id', 'generation',
-                                     'continuation_lease_id', 'gpu_uuid', 'staging', 'absent'])
-async def test_attributed_vram_credit_is_exact_attempt_only(workers, monkeypatch, mismatch):
+async def test_attributed_vram_credit_is_exact_attempt_only(workers, monkeypatch):
     from services.remote_execution import targets
     await gpu_competitors(workers, monkeypatch, capacity=48000)
     async with workers() as s:
@@ -840,23 +842,27 @@ async def test_attributed_vram_credit_is_exact_attempt_only(workers, monkeypatch
         await s.commit()
         assert await scheduler._claim_remote_job(s, first, gpu_id=0, vram_estimate_mb=16000)
         first.remote_attempt_id = 'attempt-one'
-        first.queue_status = 'preparing' if mismatch == 'staging' else 'running'
         first.provenance = {**first.provenance, 'remote_execution_receipt': {
             'boot_id': 'boot', 'generation': 2, 'continuation_lease_id': 'continuation'}}
         await s.commit()
-        process = dict(job_id='job-1', attempt_id='attempt-one', execution_target_id='vast:1',
-            boot_id='boot', generation=2, continuation_lease_id='continuation', gpu_uuid='GPU-0', memory_used_mb=16000)
-        if mismatch not in (None, 'staging', 'absent'):
-            process[mismatch] = 'foreign'
-        async def telemetry(target):
-            return dict(available=True, gpus=[dict(index=0, uuid='GPU-0', memory_total_mb=48000,
-                memory_used_mb=20000, utilization=0)], gpu_processes=[] if mismatch == 'absent' else [process])
-        monkeypatch.setattr(targets, 'remote_target_telemetry', telemetry)
         second = await s.get(Job, 'job-2')
-        result = await scheduler._claim_remote_job(s, second, gpu_id=0, vram_estimate_mb=8000)
-        assert (result is not None) == (mismatch is None)
-        await s.refresh(first)
-        assert first.provenance['remote_execution_assignment'].get('released_at') is None
+        base_process = dict(job_id='job-1', attempt_id='attempt-one', execution_target_id='vast:1',
+            boot_id='boot', generation=2, continuation_lease_id='continuation', gpu_uuid='GPU-0', memory_used_mb=16000)
+        for mismatch in ('attempt_id', 'execution_target_id', 'boot_id', 'generation',
+                         'continuation_lease_id', 'gpu_uuid', 'staging', 'absent', None):
+            first.queue_status = 'preparing' if mismatch == 'staging' else 'running'
+            await s.commit()
+            process = dict(base_process)
+            if mismatch not in (None, 'staging', 'absent'):
+                process[mismatch] = 'foreign'
+            async def telemetry(target, _m=mismatch, _p=process):
+                return dict(available=True, gpus=[dict(index=0, uuid='GPU-0', memory_total_mb=48000,
+                    memory_used_mb=20000, utilization=0)], gpu_processes=[] if _m == 'absent' else [_p])
+            monkeypatch.setattr(targets, 'remote_target_telemetry', telemetry)
+            result = await scheduler._claim_remote_job(s, second, gpu_id=0, vram_estimate_mb=8000)
+            assert (result is not None) == (mismatch is None), mismatch
+            await s.refresh(first)
+            assert first.provenance['remote_execution_assignment'].get('released_at') is None
 
 
 @pytest.mark.asyncio

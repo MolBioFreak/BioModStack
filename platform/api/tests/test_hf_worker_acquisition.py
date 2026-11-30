@@ -108,34 +108,35 @@ def test_source_interface_and_safe_expiry():
     assert "private" not in repr(error.value)
 
 
-@pytest.mark.parametrize("mutation", [
-    lambda s: {**s, "url": s["url"].replace("https:", "http:")},
-    lambda s: {**s, "url": s["url"].replace(hf.APPROVED_HOST, "evil.example")},
-    lambda s: {**s, "url": s["url"].replace(hf.APPROVED_HOST, "127.0.0.1")},
-    lambda s: {**s, "url": s["url"].replace(hf.APPROVED_HOST, "x." + hf.APPROVED_HOST)},
-    lambda s: {**s, "url": s["url"].replace(hf.APPROVED_HOST, hf.APPROVED_HOST + ":444")},
-    lambda s: {**s, "url": s["url"].replace("https://", "https://user:secret@")},
-    lambda s: {**s, "url": s["url"] + "#secret"},
-    lambda s: {**s, "url": s["url"] + "#"},
-    lambda s: {**s, "url": "\n" + s["url"]},
-    lambda s: {**s, "url": s["url"] + "%0a"},
-    lambda s: {**s, "url": s["url"] + "&Signature=second"},
-    lambda s: {**s, "url": s["url"] + "&%50olicy=second"},
-    lambda s: {**s, "url": s["url"] + "&Expires=1"},
-    lambda s: {**s, "url": s["url"] + "&Key-Pair-Id=second"},
-    lambda s: {**s, "url": s["url"].replace("Signature=private-signature", "Signature=")},
-    lambda s: {**s, "url": s["url"].replace("Policy=", "other=")},
-    lambda s: {**s, "expires_at": s["expires_at"] + 1},
-    lambda s: {**s, "expires_at": True},
-    lambda s: {**s, "headers": {"Authorization": "secret"}},
-    lambda s: source(lifetime=hf.MAX_SOURCE_LIFETIME + 60),
-    lambda s: None,
-])
-def test_invalid_capabilities(mutation):
-    with pytest.raises(hf.TransferError) as error:
-        hf.validate_source(mutation(source()))
-    assert "private" not in repr(error.value)
-    assert "https" not in str(error.value)
+def test_invalid_capabilities():
+    mutations = [
+        lambda s: {**s, "url": s["url"].replace("https:", "http:")},
+        lambda s: {**s, "url": s["url"].replace(hf.APPROVED_HOST, "evil.example")},
+        lambda s: {**s, "url": s["url"].replace(hf.APPROVED_HOST, "127.0.0.1")},
+        lambda s: {**s, "url": s["url"].replace(hf.APPROVED_HOST, "x." + hf.APPROVED_HOST)},
+        lambda s: {**s, "url": s["url"].replace(hf.APPROVED_HOST, hf.APPROVED_HOST + ":444")},
+        lambda s: {**s, "url": s["url"].replace("https://", "https://user:secret@")},
+        lambda s: {**s, "url": s["url"] + "#secret"},
+        lambda s: {**s, "url": s["url"] + "#"},
+        lambda s: {**s, "url": "\n" + s["url"]},
+        lambda s: {**s, "url": s["url"] + "%0a"},
+        lambda s: {**s, "url": s["url"] + "&Signature=second"},
+        lambda s: {**s, "url": s["url"] + "&%50olicy=second"},
+        lambda s: {**s, "url": s["url"] + "&Expires=1"},
+        lambda s: {**s, "url": s["url"] + "&Key-Pair-Id=second"},
+        lambda s: {**s, "url": s["url"].replace("Signature=private-signature", "Signature=")},
+        lambda s: {**s, "url": s["url"].replace("Policy=", "other=")},
+        lambda s: {**s, "expires_at": s["expires_at"] + 1},
+        lambda s: {**s, "expires_at": True},
+        lambda s: {**s, "headers": {"Authorization": "secret"}},
+        lambda s: source(lifetime=hf.MAX_SOURCE_LIFETIME + 60),
+        lambda s: None,
+    ]
+    for mutation in mutations:
+        with pytest.raises(hf.TransferError) as error:
+            hf.validate_source(mutation(source()))
+        assert "private" not in repr(error.value)
+        assert "https" not in str(error.value)
 
 
 def test_eight_ranges_and_separate_publication(incoming, monkeypatch):
@@ -225,16 +226,56 @@ def test_rolling_window_starts_ninth_before_eighth_finishes(incoming, monkeypatc
     assert cache.probe(item)["state"] == "missing"
 
 
-@pytest.mark.parametrize("status", [200, 301, 302, 307, 308, 401, 403, 404, 500])
-def test_http_errors_never_publish(incoming, monkeypatch, status):
-    cache, operation, batch, path = incoming
+def test_http_errors_never_publish(incoming, monkeypatch):
+    cache, operation, batch, _path = incoming
     item = identity(b"abc")
-    boundary = HTTPDouble(monkeypatch, b"abc", status=status)
-    with pytest.raises(hf.TransferError):
-        cache.acquire_hf(item, operation, batch, source())
-    assert len(boundary.calls) == 1  # no follow, fallback or automatic retry
-    assert cache.probe(item)["state"] == "missing"
-    assert (Path(cache.root) / "hf-partials" / item["sha256"]).stat().st_size == 0
+    for status in (200, 301, 302, 307, 308, 401, 403, 404, 500):
+        boundary = HTTPDouble(monkeypatch, b"abc", status=status)
+        with pytest.raises(hf.TransferError):
+            cache.acquire_hf(item, operation, batch, source())
+        assert len(boundary.calls) == 1  # no follow, fallback or automatic retry
+        assert cache.probe(item)["state"] == "missing"
+        assert (Path(cache.root) / "hf-partials" / item["sha256"]).stat().st_size == 0
+
+
+def test_hf_transfer_near_expiry_403_triggers_source_expired(monkeypatch):
+    from types import SimpleNamespace
+
+    now = time.time()
+
+    class _FakeResp:
+        def __init__(self, status):
+            self.status = status
+
+        def getheaders(self):
+            return []
+
+        def close(self):
+            pass
+
+    class _FakeConn:
+        def __init__(self, status):
+            self._status = status
+            self.sock = SimpleNamespace(shutdown=lambda *a: None, settimeout=lambda *a: None)
+
+        def connect(self):
+            pass
+
+        def request(self, *args, **kwargs):
+            pass
+
+        def getresponse(self):
+            return _FakeResp(self._status)
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(hf.http.client, "HTTPSConnection", lambda *a, **kw: _FakeConn(403))
+    url = "https://us.aws.cdn.hf.co/buckets/a/b?Expires=9999999999"
+    with pytest.raises(hf.SourceExpired):
+        hf._fetch_range(url, int(now + 60), 0, 10, 11, time.monotonic() + 30)
+    with pytest.raises(hf.TransferError, match="hf_authorization_failed"):
+        hf._fetch_range(url, int(now + 3600), 0, 10, 11, time.monotonic() + 30)
 
 
 @pytest.mark.parametrize("mutate", [

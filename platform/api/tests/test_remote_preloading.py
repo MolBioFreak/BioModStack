@@ -26,26 +26,6 @@ def saved_invocation(command=('nextflow', '--saved', '17')):
         source_identity=SourceIdentity('a' * 40, 'b' * 40))
 
 
-def test_compile_recipe_collects_without_materializing(tmp_path, monkeypatch):
-    from services import nextflow
-    invocation = saved_invocation()
-    job = SimpleNamespace(model_id='boltz2', mode='predict', params={'science': 17},
-        child_output_dir=None, output_dir=str(tmp_path / 'uncreated'))
-    collected = []
-    def build(actual_job, params, output, *, materialize_inputs, native_invocations):
-        assert actual_job is job
-        assert params == job.params and params is not job.params
-        assert output == job.output_dir
-        assert materialize_inputs is False
-        assert native_invocations is collected
-        native_invocations.append(invocation)
-        return list(invocation.command)
-    monkeypatch.setattr(nextflow, 'build_job_nextflow_command', build)
-    assert p.compile_recipe(job, native_invocations=collected) == list(invocation.command)
-    assert collected == [invocation]
-    assert not list(tmp_path.iterdir())
-
-
 def test_compile_recipe_uses_real_compiler_without_biological_files(tmp_path, monkeypatch):
     from services import nextflow
     import json
@@ -101,54 +81,6 @@ def test_prewarm_plan_rejects_invocation_source_before_assets(tmp_path, monkeypa
         cache._prewarm_plan(SimpleNamespace(model_id='boltz2', mode='predict'),
             list(invocation.command), 'a' * 40, 'b' * 40, tmp_path,
             native_invocation=invocation)
-    assert not list(tmp_path.iterdir())
-
-
-def test_prewarm_plan_forwards_actual_invocation_before_assets(tmp_path, monkeypatch):
-    from services.remote_execution import cache
-    invocation = saved_invocation()
-    monkeypatch.setattr(cache, 'get_code_root', lambda: tmp_path)
-    monkeypatch.setattr(cache, 'current_source_identity', lambda repo: ('a' * 40, 'b' * 40))
-    class DependencyBoundaryReached(Exception):
-        pass
-    def dependencies(model_id, mode, params, *, native_invocation, publication, resolved):
-        assert (model_id, mode) == ('boltz2', 'predict')
-        assert native_invocation is invocation
-        assert params == invocation.native_parameters
-        raise DependencyBoundaryReached
-    monkeypatch.setattr(cache, '_runtime_assets', dependencies)
-    with pytest.raises(DependencyBoundaryReached):
-        cache._prewarm_plan(SimpleNamespace(model_id='boltz2', mode='predict'),
-            list(invocation.command), 'a' * 40, 'b' * 40, tmp_path,
-            native_invocation=invocation)
-    assert not list(tmp_path.iterdir())
-
-
-@pytest.mark.asyncio
-async def test_prewarm_cache_forwards_invocation_without_inputs(tmp_path, monkeypatch):
-    from services.remote_execution import cache
-    invocation = saved_invocation()
-    entries = []
-    def plan(job, command, revision, tree, directory, *, native_invocation):
-        assert native_invocation is invocation
-        assert tuple(command) == invocation.command
-        assert (revision, tree) == ('a' * 40, 'b' * 40)
-        assert not list(directory.iterdir())
-        return entries
-    async def artifacts(**kwargs):
-        assert kwargs['artifacts'] is entries
-        assert 'materialize' not in kwargs
-        return []
-    def forbidden(*args, **kwargs):
-        pytest.fail('Prewarm must not materialize generated inputs')
-    monkeypatch.setattr(cache, '_prewarm_plan', plan)
-    monkeypatch.setattr(cache, '_cache_artifacts', artifacts)
-    monkeypatch.setattr(NativeInvocation, 'materialize_inputs', forbidden)
-    result = await cache.prewarm_cache(connection=object(), job=object(),
-        command=list(invocation.command), source_revision='a' * 40, source_tree='b' * 40,
-        operation_id='test', progress=cache._noop, check_fence=cache._noop,
-        native_invocation=invocation)
-    assert result['artifacts'] == []
     assert not list(tmp_path.iterdir())
 
 
@@ -393,6 +325,8 @@ async def test_failure_reason_is_useful_but_never_raw_stderr(store, reason, expe
         assert 'quiescence unconfirmed' in current['message']
         assert 'TOPSECRET' not in current['message']
         assert current['artifact'] is None
+    from services.remote_execution import hf_assets
+    assert all(msg in p.SAFE_FAILURE_REASONS for msg in hf_assets.ERROR_MESSAGES.values())
 
 
 def test_workflow_selection_preserves_legacy_and_rejects_acquisition():

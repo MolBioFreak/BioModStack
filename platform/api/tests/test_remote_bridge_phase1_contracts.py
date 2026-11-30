@@ -177,17 +177,3 @@ async def test_async_runtime_joined_thread_waits_for_worker_on_cancellation():
     with pytest.raises(asyncio.CancelledError):
         await task
     assert finished.is_set()
-
-
-def test_executor_facade_reexports_all_submodules():
-    from services.remote_execution import (
-        _executor_continuations,
-        _executor_diagnostics,
-        _executor_results,
-        executor,
-    )
-
-    assert executor.pause_md_production is _executor_continuations.pause_md_production
-    assert executor.collect_remote_results is _executor_results.collect_remote_results
-    assert executor._finalize_pulled_results is _executor_results._finalize_pulled_results
-    assert executor.request_remote_diagnostic_pull is _executor_diagnostics.request_remote_diagnostic_pull

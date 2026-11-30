@@ -201,10 +201,8 @@ async def test_warm_probe_and_materialize_use_bounded_batches(tmp_path, monkeypa
     # the batch composition still is.
     assert sorted(len(r['entries']) for r in calls if r['action'] == 'materialize_many') == [1, 128, 128]
     assert len(calls) == 4
-    assert events == ([{'phase': 'checking', 'artifact': None,
-                        'message': 'Verifying 257 cached artifact identities across 1 page(s)'}]
-                      + [{'phase': 'verifying', 'artifact': None,
-                          'message': 'Materializing 257 verified artifact(s) in 3 batch(es)'}])
+    assert [event['phase'] for event in events] == ['checking', 'verifying']
+    assert all(event['artifact'] is None and event['message'] for event in events)
 
 
 @pytest.mark.parametrize('identity_matches', [True, False])

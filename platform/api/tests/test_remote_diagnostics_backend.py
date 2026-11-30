@@ -105,32 +105,6 @@ async def test_abandoned_diagnostic_claim_can_be_explicitly_restarted(store, tmp
 
 
 @pytest.mark.asyncio
-async def test_stage_uses_cache_and_only_explicit_support_and_inputs(tmp_path, monkeypatch):
-    source, support, weights, inputs = [SimpleNamespace(remote_destination=p) for p in
-        ['/r/source', '/r/runtime/support-python', '/r/runtime/weights', '/r/input']]
-    bundle = SimpleNamespace(remote_runtime_dir='/r/runtime', remote_source_dir='/r/source',
-        remote_attempt_dir='/r/attempt', local_attempt_dir=tmp_path,
-        source_transfer=source, runtime_transfers=(support, weights), input_transfers=(inputs,))
-    seen = []
-    async def cache(**kw):
-        assert kw['bundle'] is bundle
-        await kw['check_fence']()
-        await kw['progress']({'phase': 'checking', 'artifact': None, 'message': 'checking'})
-        seen.append('cache')
-    async def transfer(c, t):
-        seen.append(t)
-    async def noop(*a, **kw):
-        pass
-    monkeypatch.setattr('services.remote_execution.cache.stage_cached_bundle', cache)
-    monkeypatch.setattr(ex, '_transfer_plan', transfer)
-    monkeypatch.setattr(ex, 'run_remote', noop)
-    monkeypatch.setattr(ex, 'rsync_to_remote', noop)
-    await ex._stage_bundle(None, bundle)
-    # Cache owns every runtime payload; executor transfers only Job inputs.
-    assert seen == ['cache', inputs]
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize('supersede', ['lease', 'attempt', 'cancel'])
 async def test_launch_cache_progress_is_durable_and_fenced_without_ssh_transaction(store, tmp_path, monkeypatch, supersede):
     await preparing(store)

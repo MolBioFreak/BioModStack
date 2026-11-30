@@ -274,3 +274,64 @@ def test_layout_reference_damage_is_refused_by_name(tmp_path, damage, code):
         module.weight_layout_reference(reference)
     assert error.value.code == code
     assert error.value.code in module.REQUEST_CODES
+
+
+def test_bms_artifact_cache_compressed_weight_archive_remove_incoming_and_corrupt_source_recovery(tmp_path):
+    import io
+    import tarfile
+
+    root = tmp_path / "cache"
+    store = module.Cache(root)
+
+    # 1. Compressed weight archive whose uncompressed content > compressed archive size.
+    member_bytes = b"A" * 65536
+    member_sha = hashlib.sha256(member_bytes).hexdigest()
+    tar_buf = io.BytesIO()
+    with tarfile.open(fileobj=tar_buf, mode="w:gz") as tf:
+        info = tarfile.TarInfo("weights/demo.bin")
+        info.size = len(member_bytes)
+        tf.addfile(info, io.BytesIO(member_bytes))
+    archive_bytes = tar_buf.getvalue()
+    assert len(archive_bytes) < len(member_bytes)
+    archive_item = {"sha256": hashlib.sha256(archive_bytes).hexdigest(), "size_bytes": len(archive_bytes)}
+    expected = {member_sha: {"sha256": member_sha, "size_bytes": len(member_bytes)}}
+    matched, unmatched = store._unpack_members(io.BytesIO(archive_bytes), expected, archive_item)
+    assert matched == {member_sha}
+    assert unmatched == 0
+
+    # 2. remove_incoming cleans interrupted rsync temp files and removes empty op parent.
+    op_id = "22222222-2222-2222-2222-222222222222"
+    batch_id = "a" * 32
+    batch_dir = Path(str(store.incoming_batch(op_id, batch_id, create=True)))
+    (batch_dir / f".{'a' * 64}.Ab12Cd").write_bytes(b"partial")
+    assert store.remove_incoming(op_id, batch_id) == {"state": "ready"}
+    assert not batch_dir.exists()
+    assert not batch_dir.parent.exists()
+
+    # 3. extract_source recovers cleanly when cached marker JSON is corrupt.
+    src_buf = io.BytesIO()
+    file_bytes = b"hello source\n"
+    with tarfile.open(fileobj=src_buf, mode="w:gz") as tf:
+        d = tarfile.TarInfo("subdir")
+        d.type = tarfile.DIRTYPE
+        tf.addfile(d)
+        f = tarfile.TarInfo("subdir/main.py")
+        f.size = len(file_bytes)
+        f.mode = 0o644
+        tf.addfile(f, io.BytesIO(file_bytes))
+    src_archive = src_buf.getvalue()
+    src_item = {"sha256": hashlib.sha256(src_archive).hexdigest(), "size_bytes": len(src_archive)}
+    src_batch = Path(str(store.incoming_batch(op_id, "b" * 32, create=True)))
+    incoming_src = src_batch / src_item["sha256"]
+    incoming_src.write_bytes(src_archive)
+    store.ingest(src_item, incoming_src)
+
+    marker = root / "archives" / f"source-{src_item['sha256']}.json"
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    marker.write_text("{corrupt truncated json", encoding="utf-8")
+
+    dest = tmp_path / "extracted"
+    dest.mkdir()
+    res = store.extract_source(src_item, str(dest))
+    assert res["state"] == "ready"
+    assert (dest / "subdir" / "main.py").read_bytes() == file_bytes

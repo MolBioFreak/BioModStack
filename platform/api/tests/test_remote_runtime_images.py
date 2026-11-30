@@ -762,3 +762,84 @@ async def test_dorado_typed_selector_passes_actual_strict_sif_gate(package, loca
         native.build_preflight(runtime_sif=alias, **kwargs)
 
 
+def test_proot_remapped_ro_sif_guest_sees_exact_canonical_sha256(tmp_path, monkeypatch):
+    from contextlib import contextmanager
+    import subprocess
+    import sys
+    from tools import bms_container as driver
+
+    repo = Path(__file__).resolve().parents[3]
+    store = tmp_path / 'store'
+    payload = b'DORADO-MD-CANONICAL-SIF-BYTES' * 128
+    digest = hashlib.sha256(payload).hexdigest()
+    obj_dir = store / 'objects' / 'sha256' / digest
+    obj_dir.mkdir(parents=True)
+    sif = obj_dir / 'runtime.sif'
+    sif.write_bytes(payload)
+    sif.chmod(0o400)
+    obj_dir.chmod(0o500)
+
+    rootfs = tmp_path / 'private/rootfs'
+    rootfs.mkdir(parents=True)
+    launcher = tmp_path / 'udocker'
+    launcher.write_text('#!/bin/sh\nexit 0\n')
+    launcher.chmod(0o755)
+
+    monkeypatch.setenv('BMS_RUNTIME_IMAGE_STORE', str(store))
+    monkeypatch.setenv('BMS_CONTAINER_WORK_ROOT', str(tmp_path / 'work'))
+    monkeypatch.setenv('BMS_UDOCKER', str(launcher))
+    monkeypatch.delenv('BMS_SHARED_WEIGHTS_ROOT', raising=False)
+    monkeypatch.chdir(tmp_path)
+
+    @contextmanager
+    def fake_view(*args, shared_files=None):
+        yield {'rootfs': rootfs, 'image_fd': 0}
+
+    monkeypatch.setattr(driver.views, 'private_image_view', fake_view)
+    monkeypatch.setattr(driver, 'host_system_bindings', lambda _: [])
+    captured_commands: list[list[str]] = []
+    monkeypatch.setattr(driver, 'run_owned', lambda cmd, *_: (captured_commands.append(list(cmd)), 0)[1])
+
+    try:
+        invocation = driver.Invocation(
+            str(sif),
+            ['sha256sum', '/runtime/dorado.sif', '/opt/bms-md-engine-runtime.sif'],
+            binds=[
+                (str(sif), '/runtime/dorado.sif', 'ro'),
+                (str(sif), '/opt/bms-md-engine-runtime.sif', 'ro'),
+            ],
+        )
+        assert driver.execute(invocation, {}) == 0
+        volumes = [
+            token.removeprefix('--volume=')
+            for token in captured_commands[0]
+            if token.startswith('--volume=')
+        ]
+        proot = repo / 'containers/transport/proot/proot-x86_64-4_8_0'
+        proot_cmd = [str(proot), '-0', '-r', '/']
+        for entry in volumes:
+            host, guest = entry.rsplit(':', 1)
+            if guest in ('/runtime/dorado.sif', '/opt/bms-md-engine-runtime.sif', str(sif)):
+                proot_cmd.extend(['-b', f'{host}:{guest}'])
+        script = (
+            'import hashlib, pathlib\n'
+            "for p in ('/runtime/dorado.sif', '/opt/bms-md-engine-runtime.sif'):\n"
+            '    data = pathlib.Path(p).read_bytes()\n'
+            '    print(p, len(data), hashlib.sha256(data).hexdigest())\n'
+        )
+        proot_res = subprocess.run(
+            [*proot_cmd, sys.executable, '-B', '-c', script],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        assert proot_res.returncode == 0, proot_res.stderr
+        assert proot_res.stdout.strip().splitlines() == [
+            f'/runtime/dorado.sif {len(payload)} {digest}',
+            f'/opt/bms-md-engine-runtime.sif {len(payload)} {digest}',
+        ]
+    finally:
+        obj_dir.chmod(0o755)
+        sif.chmod(0o644)
+
+

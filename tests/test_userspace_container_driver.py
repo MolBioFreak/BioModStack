@@ -339,3 +339,151 @@ def test_managed_wf_clone_img_accepted_cached_by_sha256_and_guards_untrusted(tmp
     assert driver.execute(driver.Invocation(str(img2), ['medaka', '--version']), {}) == 0
     assert len(extractions) == 1
     assert len(launched_commands) == 2
+
+
+def test_execute_remapped_ro_sif_binds_real_file_not_zero_byte_stub(tmp_path, monkeypatch):
+    from contextlib import contextmanager
+    import hashlib
+
+    store = tmp_path / 'store'
+    payload = b'DORADO-MD-CANONICAL-SIF-BYTES' * 128
+    digest = hashlib.sha256(payload).hexdigest()
+    obj_dir = store / 'objects' / 'sha256' / digest
+    obj_dir.mkdir(parents=True)
+    sif = obj_dir / 'runtime.sif'
+    sif.write_bytes(payload)
+    sif.chmod(0o400)
+    obj_dir.chmod(0o500)
+
+    rootfs = tmp_path / 'private/rootfs'
+    rootfs.mkdir(parents=True)
+    launcher = tmp_path / 'udocker'
+    launcher.write_text('#!/bin/sh\nexit 0\n')
+    launcher.chmod(0o755)
+
+    monkeypatch.setenv('BMS_RUNTIME_IMAGE_STORE', str(store))
+    monkeypatch.setenv('BMS_CONTAINER_WORK_ROOT', str(tmp_path / 'work'))
+    monkeypatch.setenv('BMS_UDOCKER', str(launcher))
+    monkeypatch.delenv('BMS_SHARED_WEIGHTS_ROOT', raising=False)
+    monkeypatch.chdir(tmp_path)
+
+    @contextmanager
+    def fake_view(*args, shared_files=None):
+        yield {'rootfs': rootfs, 'image_fd': 0}
+
+    monkeypatch.setattr(driver.views, 'private_image_view', fake_view)
+    monkeypatch.setattr(driver, 'host_system_bindings', lambda _: [])
+
+    captured_commands = []
+    monkeypatch.setattr(driver, 'run_owned', lambda cmd, *_: (captured_commands.append(list(cmd)), 0)[1])
+
+    try:
+        invocation = driver.Invocation(
+            str(sif),
+            ['sha256sum', '/runtime/dorado.sif', '/opt/bms-md-engine-runtime.sif'],
+            binds=[
+                (str(sif), '/runtime/dorado.sif', 'ro'),
+                (str(sif), '/opt/bms-md-engine-runtime.sif', 'ro'),
+            ],
+        )
+        assert driver.execute(invocation, {}) == 0
+        assert len(captured_commands) == 1
+        volumes = [
+            token.removeprefix('--volume=')
+            for token in captured_commands[0]
+            if token.startswith('--volume=')
+        ]
+        by_guest = {entry.rsplit(':', 1)[1]: entry.rsplit(':', 1)[0] for entry in volumes}
+        assert by_guest['/runtime/dorado.sif'] == str(sif)
+        assert by_guest['/opt/bms-md-engine-runtime.sif'] == str(sif)
+        assert Path(by_guest['/runtime/dorado.sif']).stat().st_size == len(payload)
+        assert hashlib.sha256(Path(by_guest['/runtime/dorado.sif']).read_bytes()).hexdigest() == digest
+        for entry in volumes:
+            host, guest = entry.rsplit(':', 1)
+            if guest in ('/runtime/dorado.sif', '/opt/bms-md-engine-runtime.sif'):
+                assert host == str(sif)
+    finally:
+        obj_dir.chmod(0o755)
+        sif.chmod(0o644)
+
+
+def test_managed_img_accepted_under_bms_container_dir_and_managed_runtime_root(tmp_path, monkeypatch):
+    import hashlib
+
+    store = tmp_path / 'store'
+    store.mkdir()
+    img_bytes = b'WF-CLONE-VALIDATION-IMG-BYTES'
+    digest = hashlib.sha256(img_bytes).hexdigest()
+
+    container_dir = tmp_path / 'containers'
+    img_a = container_dir / 'ngs/wf-clone-validation/v1.8.4-bms.3/images/plannotate.img'
+    img_a.parent.mkdir(parents=True)
+    img_a.write_bytes(img_bytes)
+    img_a.chmod(0o444)
+
+    monkeypatch.delenv('BMS_REMOTE_ROOT', raising=False)
+    monkeypatch.delenv('BMS_MANAGED_RUNTIME_ROOT', raising=False)
+    monkeypatch.setenv('BMS_CONTAINER_DIR', str(container_dir))
+    assert driver.canonical_image(str(img_a), store) == (img_a, digest)
+
+    managed_root = tmp_path / 'managed-runtime'
+    img_b = managed_root / 'containers/ngs/wf-clone-validation/images/wf-common.img'
+    img_b.parent.mkdir(parents=True)
+    img_b.write_bytes(img_bytes)
+    img_b.chmod(0o444)
+
+    monkeypatch.delenv('BMS_CONTAINER_DIR', raising=False)
+    monkeypatch.setenv('BMS_MANAGED_RUNTIME_ROOT', str(managed_root))
+    assert driver.canonical_image(str(img_b), store) == (img_b, digest)
+
+    real_dir = tmp_path / 'real-images'
+    real_dir.mkdir()
+    real_img = real_dir / 'evil.img'
+    real_img.write_bytes(img_bytes)
+    real_img.chmod(0o444)
+    linked_root = tmp_path / 'managed-symlink'
+    linked_parent = linked_root / 'containers/ngs/wf-clone-validation'
+    linked_parent.mkdir(parents=True)
+    (linked_parent / 'images').symlink_to(real_dir)
+    monkeypatch.setenv('BMS_MANAGED_RUNTIME_ROOT', str(linked_root))
+    with pytest.raises(ValueError, match='symlink'):
+        driver.canonical_image(str(linked_parent / 'images/evil.img'), store)
+
+
+def test_containall_execute_skips_host_cwd_automount_and_uses_root_workdir(tmp_path, monkeypatch):
+    from contextlib import contextmanager
+
+    rootfs = tmp_path / 'private/rootfs'
+    rootfs.mkdir(parents=True)
+    launcher = tmp_path / 'udocker'
+    launcher.write_text('#!/bin/sh\nexit 0\n')
+    launcher.chmod(0o755)
+    bind_dir = tmp_path / 'bundle'
+    bind_dir.mkdir()
+    (bind_dir / 'tool').write_text('ok')
+
+    host_cwd = tmp_path / 'host-cwd'
+    host_cwd.mkdir()
+    monkeypatch.chdir(host_cwd)
+    monkeypatch.setenv('BMS_RUNTIME_IMAGE_STORE', str(tmp_path / 'store'))
+    monkeypatch.setenv('BMS_CONTAINER_WORK_ROOT', str(tmp_path / 'work'))
+    monkeypatch.setenv('BMS_UDOCKER', str(launcher))
+    monkeypatch.delenv('BMS_SHARED_WEIGHTS_ROOT', raising=False)
+    monkeypatch.setattr(driver, 'canonical_image', lambda *_: (tmp_path / 'image', 'a' * 64))
+
+    @contextmanager
+    def fake_view(*args, shared_files=None):
+        yield {'rootfs': rootfs, 'image_fd': 0}
+
+    monkeypatch.setattr(driver.views, 'private_image_view', fake_view)
+    monkeypatch.setattr(driver, 'host_system_bindings', lambda _: [])
+
+    commands = []
+    monkeypatch.setattr(driver, 'run_owned', lambda cmd, *_: (commands.append(list(cmd)), 0)[1])
+
+    inv = driver.parse_exec(['--cleanenv', '--containall', '--bind', f'{bind_dir}:/bms-geometry:ro', '/img.sif', '/bms-geometry/tool'])
+    assert driver.execute(inv, {}) == 0
+    cmd = commands[0]
+    assert '--workdir=/' in cmd
+    assert '--hostenv' not in cmd
+    assert not any(tok.endswith(':' + str(host_cwd)) for tok in cmd if tok.startswith('--volume='))

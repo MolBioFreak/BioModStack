@@ -296,3 +296,72 @@ async def test_production_provision_manifest_is_published_by_reference(tmp_path,
     release = json.loads(result.stdout)['releases'][0]
     assert release['release_sha256'] == reference['sha256']
     assert len(release['artifacts']) == len(manifest['artifacts'])
+
+
+@pytest.mark.asyncio
+async def test_cache_artifacts_waits_and_reprobes_on_hf_acquisition_busy(tmp_path, monkeypatch):
+    from services.remote_execution import hf_assets, transport
+
+    payload = b"x" * (8 * 1024 * 1024 + 16)
+    src = tmp_path / "model.sif"
+    src.write_bytes(payload)
+    digest = hashlib.sha256(payload).hexdigest()
+    artifact = CacheTransferArtifact(src, "containers/model.sif", digest, len(payload), 0o444, "image")
+
+    monkeypatch.setenv("BMS_HF_BUSY_WAIT_SECONDS", "5")
+    monkeypatch.setattr(hf_assets, "configuration", lambda: SimpleNamespace(bucket="org/b"))
+
+    async def _prepare_sources(entries, *, check_fence):
+        return {(True, digest): {"url": "https://us.aws.cdn.hf.co/obj?Expires=9999999999", "expires_at": 9999999999}}
+
+    monkeypatch.setattr(hf_assets, "prepare_sources", _prepare_sources)
+
+    probe_calls = {"count": 0}
+    acquire_calls = {"count": 0}
+    removed = []
+
+    async def _fake_run_remote(_conn, argv, *, input_bytes=None, **kwargs):
+        req = json.loads(input_bytes.decode("utf-8"))
+        action = req["action"]
+        if action == "probe":
+            probe_calls["count"] += 1
+            # First probe: missing; second probe after busy wait: peer finished and published cache_hit.
+            state = "missing" if probe_calls["count"] == 1 else "cache_hit"
+            return transport.CommandResult(
+                0,
+                json.dumps({"artifacts": [{"state": state, "sha256": digest, "kind": "runtime_image"}]}),
+                "",
+            )
+        if action == "prepare_incoming":
+            return transport.CommandResult(0, json.dumps({"source": "/worker/incoming/op/batch"}), "")
+        if action == "acquire_hf":
+            acquire_calls["count"] += 1
+            raise transport.RemoteHelperError("hf_acquisition_busy")
+        if action == "remove_incoming":
+            removed.append(req["batch_id"])
+            return transport.CommandResult(0, json.dumps({"state": "ready"}), "")
+        if action == "materialize_many":
+            return transport.CommandResult(0, json.dumps({"artifacts": []}), "")
+        raise AssertionError(f"Unexpected action: {action}")
+
+    monkeypatch.setattr(cache, "run_remote", _fake_run_remote)
+
+    async def _sleep(_delay):
+        return None
+
+    monkeypatch.setattr(cache.asyncio, "sleep", _sleep)
+
+    conn = transport.RemoteConnection("vast:1", "203.0.113.1", 22, "root", "/worker")
+    receipts = await cache._cache_artifacts(
+        connection=conn,
+        artifacts=[artifact],
+        operation_id="11111111-1111-1111-1111-111111111111",
+        progress=cache._noop,
+        check_fence=cache._noop,
+        helper="/worker/runner/cache.py",
+    )
+    assert acquire_calls["count"] == 1
+    assert probe_calls["count"] == 2
+    assert len(removed) == 1
+    assert len(receipts) == 1
+    assert receipts[0]["sha256"] == digest
