@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, useMemo, useState } from 'react';
+import { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import type { Job } from '../../lib/api';
@@ -35,6 +35,7 @@ import {
 import FrustratometerContactTable from './FrustratometerContactTable';
 import FrustratometerCandidateHandoffPanel from './FrustratometerCandidateHandoffPanel';
 import {
+    FRUSTRATOMETER_HEX,
     FRUSTRATOMETER_METRIC_ID,
     buildContactDistanceMeasurement,
     buildContactEndpointSelections,
@@ -77,6 +78,11 @@ function PublicationViewer({
 }: FrustratometerResultsViewerProps & { candidateId?: string }) {
     const address = candidateId ? { jobId: job.id, candidateId } : job.id;
     const [activeTab, setActiveTab] = useState<'residues' | 'contacts' | 'charts'>('residues');
+    const tabsSectionRef = useRef<HTMLDivElement>(null);
+    const handleOpenCharts = () => {
+        setActiveTab('charts');
+        tabsSectionRef.current?.scrollIntoView?.({ behavior: 'smooth', block: 'start' });
+    };
     const [chainFilter, setChainFilter] = useState('');
     const [stateFilter, setStateFilter] = useState('');
     const [includeRebuilt, setIncludeRebuilt] = useState(true);
@@ -161,7 +167,7 @@ function PublicationViewer({
     });
 
     const reanalyzeMutation = useMutation({
-        mutationFn: () => reanalyzeFrustratometerJob(job.id, {
+        mutationFn: () => reanalyzeFrustratometerJob(address, {
             settings: reanalyzeSettings,
             job_name: reanalyzeName.trim() || null,
             execution_target_id: reanalyzeTarget,
@@ -315,6 +321,14 @@ function PublicationViewer({
                     </p>
                 </div>
                 <div className="flex flex-wrap items-center gap-2 text-xs">
+                    <button
+                        type="button"
+                        data-frustratometer-open-charts="true"
+                        onClick={handleOpenCharts}
+                        className="rounded-lg border border-cyan-500/50 bg-cyan-500/15 px-3 py-1.5 font-semibold text-cyan-100 hover:bg-cyan-500/25"
+                    >
+                        Open charts
+                    </button>
                     {srSummary && (
                         <div className="flex items-center gap-3 rounded-lg border border-slate-800 bg-slate-950/60 px-3 py-1.5 font-mono">
                             <span className="text-rose-300">H: {srSummary.highly_count}</span>
@@ -338,9 +352,52 @@ function PublicationViewer({
             <section className="grid grid-cols-1 gap-4 lg:grid-cols-12" aria-label="3D frustration structure workbench">
                 <div className="lg:col-span-8 overflow-hidden rounded-xl border border-slate-800 bg-slate-900/60">
                     <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 px-3 py-2 text-xs">
-                        <div>
-                            <span className="font-semibold text-slate-100">3D Frustration Map</span>
-                            <span className="ml-2 text-slate-400">{formatThresholdNote('singleresidue')}</span>
+                        <div className="space-y-1">
+                            <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                                <span className="font-semibold text-slate-100">3D Frustration Map</span>
+                                <span className="rounded border border-slate-700 bg-slate-950/70 px-1.5 py-0.5 text-[11px] text-slate-200">
+                                    Single-residue frustration index
+                                </span>
+                                <span className="text-slate-400">{formatThresholdNote('singleresidue')}</span>
+                            </div>
+                            <div
+                                className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-slate-300"
+                                data-frustratometer-3d-legend="true"
+                                aria-label="3D frustration color legend"
+                            >
+                                <span className="inline-flex items-center gap-1.5">
+                                    <span
+                                        className="inline-block h-2.5 w-2.5 rounded-sm"
+                                        style={{ backgroundColor: FRUSTRATOMETER_HEX.highly }}
+                                        aria-hidden="true"
+                                    />
+                                    Highly frustrated (&lt;= -1.0)
+                                </span>
+                                <span className="inline-flex items-center gap-1.5">
+                                    <span
+                                        className="inline-block h-2.5 w-2.5 rounded-sm"
+                                        style={{ backgroundColor: FRUSTRATOMETER_HEX.neutral }}
+                                        aria-hidden="true"
+                                    />
+                                    Neutral (-1.0 to 0.55)
+                                </span>
+                                <span className="inline-flex items-center gap-1.5">
+                                    <span
+                                        className="inline-block h-2.5 w-2.5 rounded-sm"
+                                        style={{ backgroundColor: FRUSTRATOMETER_HEX.minimally }}
+                                        aria-hidden="true"
+                                    />
+                                    Minimally frustrated (&gt; 0.55)
+                                </span>
+                                <span className="inline-flex items-center gap-1.5">
+                                    <span
+                                        className="inline-block h-2.5 w-2.5 rounded-sm"
+                                        style={{ backgroundColor: FRUSTRATOMETER_HEX.unavailable }}
+                                        aria-hidden="true"
+                                    />
+                                    Unavailable / rebuilt
+                                </span>
+                            </div>
                         </div>
                         {selectedContact && (
                             <div className="flex items-center gap-1.5">
@@ -421,7 +478,7 @@ function PublicationViewer({
                                 </div>
                                 <dl className="grid grid-cols-2 gap-2 rounded-lg border border-slate-800 bg-slate-950/60 p-2.5">
                                     <div>
-                                        <dt className="text-[11px] text-slate-400">Calculated frustration index</dt>
+                                        <dt className="text-[11px] text-slate-400">Contact frustration index</dt>
                                         <dd className="font-mono text-sm font-semibold text-white">
                                             {selectedContact.frst_index != null ? selectedContact.frst_index.toFixed(3) : 'Unavailable'}
                                         </dd>
@@ -468,7 +525,7 @@ function PublicationViewer({
                                 )}
                                 <dl className="grid grid-cols-2 gap-2 rounded-lg border border-slate-800 bg-slate-950/60 p-2.5">
                                     <div>
-                                        <dt className="text-[11px] text-slate-400">Calculated frustration index</dt>
+                                        <dt className="text-[11px] text-slate-400">Single-residue frustration index</dt>
                                         <dd className="font-mono text-sm font-semibold text-white">
                                             {selectedResidue.frst_index != null ? selectedResidue.frst_index.toFixed(3) : 'Unavailable'}
                                         </dd>
@@ -520,7 +577,7 @@ function PublicationViewer({
                                             Selected substitution: {selectedSubstitution.aa_native}→{selectedSubstitution.aa_mutant}
                                         </div>
                                         <div className="mt-1 font-mono text-slate-200">
-                                            Calculated frustration index: {selectedSubstitution.frst_index != null ? selectedSubstitution.frst_index.toFixed(3) : 'Unavailable'} ({formatFrustrationStateLabel(selectedSubstitution.frst_state)})
+                                            Single-residue frustration index: {selectedSubstitution.frst_index != null ? selectedSubstitution.frst_index.toFixed(3) : 'Unavailable'} ({formatFrustrationStateLabel(selectedSubstitution.frst_state)})
                                         </div>
                                         <div className="font-mono text-[11px] text-slate-400">
                                             Native energy: {selectedSubstitution.native_energy != null ? selectedSubstitution.native_energy.toFixed(3) : '—'} · Mutant energy: {selectedSubstitution.mutant_energy != null ? selectedSubstitution.mutant_energy.toFixed(3) : '—'}
@@ -536,7 +593,16 @@ function PublicationViewer({
                     {/* Mode summary cards (Stats Toolkit descriptive.summary) */}
                     <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-3 space-y-2">
                         <div className="flex flex-wrap items-center justify-between gap-2">
-                            <h3 className="text-xs font-semibold uppercase tracking-wide text-slate-400">Mode summaries</h3>
+                            <div className="flex items-center gap-2">
+                                <h3 className="text-xs font-semibold uppercase tracking-wide text-slate-400">Mode summaries</h3>
+                                <button
+                                    type="button"
+                                    onClick={handleOpenCharts}
+                                    className="rounded border border-cyan-500/40 bg-cyan-500/10 px-2 py-0.5 text-[11px] font-medium text-cyan-200 hover:bg-cyan-500/20"
+                                >
+                                    View charts
+                                </button>
+                            </div>
                             <StatsPanelControls
                                 kind="summary"
                                 statsRunId={summary.stats_run?.run_id}
@@ -576,7 +642,7 @@ function PublicationViewer({
             </section>
 
             {/* Navigation tabs for detailed exploration */}
-            <div className="flex flex-wrap items-center gap-2 border-b border-slate-800 pb-2" role="tablist">
+            <div ref={tabsSectionRef} className="flex flex-wrap items-center gap-2 border-b border-slate-800 pb-2" role="tablist">
                 <button
                     type="button"
                     role="tab"
@@ -680,7 +746,7 @@ function PublicationViewer({
                                     <tr className="border-b border-slate-800 text-[11px] text-slate-400">
                                         <th className="px-2 py-1.5">Residue</th>
                                         <th className="px-2 py-1.5">AA</th>
-                                        <th className="px-2 py-1.5 text-right">Calculated frustration index</th>
+                                        <th className="px-2 py-1.5 text-right">Single-residue frustration index</th>
                                         <th className="px-2 py-1.5">Class</th>
                                         <th className="px-2 py-1.5 text-right">Native energy</th>
                                         <th className="px-2 py-1.5 text-right">Decoy energy</th>
@@ -793,11 +859,18 @@ function PublicationViewer({
                     <FrustratometerPlotlyAnalytics
                         summary={summary}
                         residues={filteredResidues}
+                        mutations={mutationsQuery.data?.mutations}
+                        isLoadingMutations={mutationsQuery.isLoading}
                         selectedResidueKey={effectiveResidueKey}
                         isRecomputingSummary={recomputeSummaryMutation.isPending || summary.stats_status === 'queued' || summary.stats_status === 'running'}
                         onRecomputeSummary={(opts) => recomputeSummaryMutation.mutate(opts)}
                         onSelectResidue={(rKey) => {
                             setSelectedResidueKey(rKey);
+                            setSelectedContact(null);
+                        }}
+                        onSelectMutation={(rKey, aa) => {
+                            setSelectedResidueKey(rKey);
+                            setSelectedMutantAa(aa);
                             setSelectedContact(null);
                         }}
                     />
@@ -825,7 +898,7 @@ function PublicationViewer({
                     </div>
                 </details>
 
-                {!candidateId && <details open={reanalyzeOpen} onToggle={(e) => setReanalyzeOpen(e.currentTarget.open)} className="rounded-xl border border-slate-800 bg-slate-900/60 p-3 text-xs">
+                <details open={reanalyzeOpen} onToggle={(e) => setReanalyzeOpen(e.currentTarget.open)} className="rounded-xl border border-slate-800 bg-slate-900/60 p-3 text-xs">
                     <summary className="cursor-pointer font-semibold text-slate-200">
                         Reanalyze this structure with updated settings
                     </summary>
@@ -836,7 +909,7 @@ function PublicationViewer({
                                 type="text"
                                 value={reanalyzeName}
                                 onChange={(e) => setReanalyzeName(e.target.value)}
-                                placeholder={`${job.name} (reanalysis)`}
+                                placeholder={candidateId ? `${summary.job_name || candidateId} (reanalysis)` : `${job.name} (reanalysis)`}
                                 className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs text-slate-100"
                             />
                         </label>
@@ -877,7 +950,7 @@ function PublicationViewer({
                             )}
                         </div>
                     </div>
-                </details>}
+                </details>
 
                 {!candidateId && <details className="rounded-xl border border-slate-800 bg-slate-900/60 p-3 text-xs">
                     <summary className="cursor-pointer font-semibold text-slate-200">

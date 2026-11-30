@@ -289,6 +289,8 @@ export interface FrustratometerSingleResidueMutationRow extends FrustratometerRe
     frst_state: FrustratometerState;
 }
 
+export type FrustratometerMutationRow = FrustratometerSingleResidueMutationRow;
+
 export interface FrustratometerContactRow {
     mode: FrustratometerContactMode;
     res1: number;
@@ -329,8 +331,31 @@ export interface FrustratometerContactMutationCell {
 }
 
 export interface FrustratometerHistogram {
-    bin_edges: number[];
+    edges?: number[];
+    bin_edges?: number[];
     counts: number[];
+}
+
+export interface FrustratometerDistributionStats {
+    count: number;
+    mean: number | null;
+    median: number | null;
+    std: number | null;
+    min: number | null;
+    max: number | null;
+    q1: number | null;
+    q3: number | null;
+    iqr: number | null;
+}
+
+export interface FrustratometerAminoAcidStats extends FrustratometerDistributionStats {
+    histogram?: FrustratometerHistogram | null;
+}
+
+export interface FrustratometerMutationScanStatistics {
+    per_amino_acid: Record<string, FrustratometerAminoAcidStats>;
+    per_residue_alternatives: Record<string, FrustratometerDistributionStats>;
+    per_residue_alternatives_truncated: boolean;
 }
 
 export interface FrustratometerStatsRun {
@@ -417,6 +442,7 @@ export interface FrustratometerSummary {
     };
     chains: string[];
     mode_summaries: Partial<Record<FrustratometerMode, FrustratometerModeSummary>>;
+    mutation_scan_statistics?: FrustratometerMutationScanStatistics | null;
     hotspots: FrustratometerResidueRow[];
     repair: FrustratometerRepairSummary;
     artifacts: FrustratometerNativeArtifact[];
@@ -587,18 +613,20 @@ export async function submitFrustratometerOwned(
 }
 
 export async function reanalyzeFrustratometerJob(
-    jobId: string,
+    address: FrustratometerResultAddress,
     options: FrustratometerSubmitOptions = {},
 ): Promise<Job> {
     const target = options.execution_target_id === undefined
         ? selectedFrustratometerExecutionTarget()
         : options.execution_target_id;
+    const candidateId = typeof address === 'string' ? undefined : address.candidateId;
     const { data } = await submitPreparedJobAction(() =>
-        api.post<Job & { launched_job?: Job }>(`/api/frustratometer/jobs/${encodeURIComponent(jobId)}/reanalyze`, {
+        api.post<Job & { launched_job?: Job }>(resultUrl(address, 'reanalyze'), {
             settings: options.settings ?? DEFAULT_FRUSTRATOMETER_SETTINGS,
             job_name: options.job_name || null,
             execution_target_id: target || null,
             launch_context_id: options.launch_context_id ?? activeLaunchContextId(),
+            ...(candidateId ? { candidate_id: candidateId } : {}),
         }),
     );
     return data.launched_job ?? data;
