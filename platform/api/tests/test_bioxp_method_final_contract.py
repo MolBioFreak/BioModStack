@@ -10,7 +10,7 @@ from bioxp_method_model import method_catalog
 
 
 def test_committed_native_pin_and_registration():
-    assert EXPORT['source_commit'] == 'e426f45218c37520dfae00fb2a51c80cd4ec9ac7'
+    assert EXPORT['source_commit'] == '10cfa4bc2d8c0684c1ce13407429af51e818ad18'
     assert not any('classifier' in k for k in EXPORT['capabilities'])
     for name, schema in EXPORT['method_contract']['action_params'].items():
         assert all(CONTRACTS[name][key] == value for key, value in schema.items())
