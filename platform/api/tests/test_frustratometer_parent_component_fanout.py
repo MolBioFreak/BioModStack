@@ -613,3 +613,85 @@ async def test_inspect_owned_structure_resolves_relative_bms_results_and_rejects
     assert resp.status_code == 200, resp.text
     assert len(captured) == 1
     assert captured[0].params['target_pdb'] == str(owned_rel_pdb.resolve())
+
+
+def test_pytorch_frustratometer_child_fits_parent_resource_subdivision(tmp_path):
+    from types import SimpleNamespace
+    from services.nextflow import compile_nextflow_invocation
+    from services.remote_execution.targets import selected_plan_target_resources
+
+    cif = tmp_path / 'candidate.cif'
+    cif.write_text('data_x' + chr(10) + '#' + chr(10), encoding='utf-8')
+    foldcp_yaml = tmp_path / 'foldcp.yaml'
+    foldcp_yaml.write_text('version: 1' + chr(10) + 'sequences: []' + chr(10), encoding='utf-8')
+
+    child_inv = compile_nextflow_invocation(
+        model_id='pytorch_frustratometer',
+        mode='analyze',
+        params={
+            'source_kind': 'workflow_candidate',
+            'target_pdb': str(cif),
+            'modes': ['singleresidue'],
+        },
+        output_dir=str(tmp_path / 'child_out'),
+        job_id='child-frustra',
+        _preview_only=True,
+    )
+    child_res = selected_plan_target_resources(
+        SimpleNamespace(id='local'), child_inv.execution_plan, gpu_ids=[0], scratch_bytes=0
+    )
+
+    parents = [
+        ('boltz_cp_experimental', 'design', {
+            'input_format': 'config_files',
+            'input_path': str(foldcp_yaml),
+            'size_cp': 1,
+            'cp_topology': '1d',
+            'boltz_use_msa': False,
+            'run_frustratometer': True,
+        }),
+        ('boltz2', 'predict', {
+            'sequence': 'MQIFVKTLTGKTITLEVEPSDTIEN',
+            'boltz_use_msa': False,
+            'run_frustratometer': True,
+        }),
+        ('protenix', 'predict', {
+            'sequence': 'MQIFVKTLTGKTITLEVEPSDTIEN',
+            'protenix_use_msa': False,
+            'protenix_use_template': False,
+            'run_frustratometer': True,
+        }),
+    ]
+    for mid, mode, params in parents:
+        parent_inv = compile_nextflow_invocation(
+            model_id=mid, mode=mode, params=params,
+            output_dir=str(tmp_path / ('parent_' + mid)),
+            job_id='parent-' + mid,
+            _preview_only=True,
+        )
+        parent_res = selected_plan_target_resources(
+            SimpleNamespace(id='local'), parent_inv.execution_plan, gpu_ids=[0], scratch_bytes=0
+        )
+        for key in ('cpus', 'memory_bytes'):
+            assert child_res['required'][key] <= parent_res['required'][key], (mid, key)
+            for budget in ('compute', 'coordinator_overlap'):
+                assert child_res[budget][key] <= parent_res[budget][key], (mid, budget, key)
+
+
+def test_structure_prediction_workflow_defines_canonical_json_bytes():
+    from pathlib import Path
+    wf = (Path(__file__).resolve().parents[3] / 'workflows' / 'structure_prediction.nf').read_text(encoding='utf-8')
+    assert 'def canonicalJsonValue(value)' in wf
+    assert 'def canonicalJsonBytes(value)' in wf
+    assert wf.index('def canonicalJsonBytes(value)') < wf.index('def producerIdentitySha256(producerMeta)')
+
+
+def test_cm_finalize_modules_prefer_managed_api_python():
+    from pathlib import Path
+    root = Path(__file__).resolve().parents[3]
+    imp = (root / 'modules' / 'conformational_mapping_import.nf').read_text(encoding='utf-8')
+    assert 'python3 ${params.code_root}/scripts/finalize_import_conformational_mapping.py' not in imp
+    assert "params.get('api_python', null)" in imp
+    conf = (root / 'modules' / 'conformational_mapping_confornets.nf').read_text(encoding='utf-8')
+    assert 'python3 ${params.code_root}/scripts/finalize_confornets_conformational_mapping.py' not in conf
+    assert "params.get('api_python', null)" in conf

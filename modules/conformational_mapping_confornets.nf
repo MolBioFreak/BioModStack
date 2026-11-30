@@ -99,11 +99,12 @@ process FinalizeCanonicalConforNets {
     def coordinatePlanPath = shellQuote(coordinate_plan_json.toString())
     def snapshotPath = shellQuote(snapshot_json.toString())
     def nativePath = shellQuote(native_results.toString())
+    def apiPython = shellQuote((params.get('api_python', null) ?: 'python3').toString())
     """
     set -euo pipefail
     test -f ${coordinatePlanPath}
     test -f ${snapshotPath}
-    python3 ${params.code_root}/scripts/finalize_confornets_conformational_mapping.py \
+    ${apiPython} ${shellQuote(params.code_root.toString() + '/scripts/finalize_confornets_conformational_mapping.py')} \
         --request ${requestPath} \
         --native-root ${nativePath} \
         --ledger-root ${shellQuote(ledger_root.toString())} \
