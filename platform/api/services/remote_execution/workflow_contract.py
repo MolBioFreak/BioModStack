@@ -424,7 +424,7 @@ class FamilyMsaWorkflowAdapter(WorkflowLifecycleAdapter):
         expected_run_id: str,
         expected_attempt_id: str,
     ) -> Literal["continue_standard", "delegate_generic"]:
-        from database import JobStatus
+        from schemas import JobStatus
         from services.family_msa.remote import ingest_remote_family_msa_results
 
         ingestion = await ingest_remote_family_msa_results(session, job, local_output)

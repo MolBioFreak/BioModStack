@@ -6128,9 +6128,14 @@ def compile_nextflow_invocation(
     from copy import deepcopy
     if type(_preview_only) is not bool or (_preview_only and execution_context is not None):
         raise ValueError('native preview cannot carry an execution reservation')
-    if _preview_only and any(params.get(key) not in (None, [], ())
-            for key in ('gpu_id', 'gpu_ids')):
-        raise ValueError('native preview cannot carry physical GPU bindings')
+    if _preview_only:
+        if params.get('gpu_id') not in (None, [], ()):
+            raise ValueError('native preview cannot carry physical GPU bindings')
+        raw_gpu_ids = params.get('gpu_ids')
+        if raw_gpu_ids not in (None, [], ()) and not (
+            model_id == 'boltz_cp_experimental' and isinstance(raw_gpu_ids, str)
+        ):
+            raise ValueError('native preview cannot carry physical GPU bindings')
     requested_snapshot = deepcopy(params if requested_params is None else requested_params)
     params = deepcopy(params)
     if (model_id, mode) == ('template_structure_prediction', 'structure_prediction'):

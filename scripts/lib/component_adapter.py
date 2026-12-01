@@ -154,6 +154,34 @@ def wf_clone_container_config(lock_path: str | Path, assembly_tool: str = "flye"
     return '\n'.join([*lines, '}', ''])
 
 
+def _parse_memory_bytes(raw: Any) -> int | None:
+    import re
+    from decimal import Decimal
+    match = re.fullmatch(r'([0-9]+(?:\.[0-9]+)?)\s*(B|KB|MB|GB|TB)', str(raw).strip(), re.IGNORECASE)
+    if match is None:
+        return None
+    gib = 1024 ** 3
+    scale = {'B': 1, 'KB': 1024, 'MB': 1024 ** 2, 'GB': gib, 'TB': gib * 1024}[match[2].upper()]
+    size = Decimal(match[1]) * scale
+    if size <= 0 or size != int(size):
+        return None
+    return int(size)
+
+
+def _admitted_budget_ceiling(resources: Mapping[str, Any], budget: str) -> Mapping[str, Any]:
+    """Return the pre-adaptation root ceiling when clamped to a smaller remote VM."""
+    adapted = resources.get('target_adapted')
+    if isinstance(adapted, Mapping):
+        unclamped = adapted.get(f'unclamped_{budget}')
+        if (isinstance(unclamped, Mapping)
+                and all(type(unclamped.get(k)) is int and unclamped[k] >= 0 for k in ('cpus', 'memory_bytes'))):
+            return {
+                'cpus': max(int(resources[budget]['cpus']), unclamped['cpus']),
+                'memory_bytes': max(int(resources[budget]['memory_bytes']), unclamped['memory_bytes']),
+            }
+    return resources[budget]
+
+
 def native_resource_config(plan: dict, resources: dict, lock_path: str, source_root: Path,
                            container_runtime: Mapping[str, str] | None = None,
                            bind_paths: Sequence[str | Path] = ()) -> str:
@@ -169,6 +197,21 @@ def native_resource_config(plan: dict, resources: dict, lock_path: str, source_r
         raise ValueError('explicit admitted CPU/RAM budget required')
     if not Path(lock_path).is_absolute():
         raise ValueError('shared compute lock must be absolute')
+    compute_budget = resources.get('compute') or {}
+    compute_cpus = (compute_budget['cpus']
+                    if type(compute_budget.get('cpus')) is int and compute_budget['cpus'] > 0
+                    else required['cpus'])
+    compute_mem = (compute_budget['memory_bytes']
+                   if type(compute_budget.get('memory_bytes')) is int and compute_budget['memory_bytes'] > 0
+                   else required['memory_bytes'])
+    overlap_budget = resources.get('coordinator_overlap') or {}
+    overlap_cpus = (overlap_budget['cpus']
+                    if type(overlap_budget.get('cpus')) is int and overlap_budget['cpus'] > 0
+                    else required['cpus'])
+    overlap_mem = (overlap_budget['memory_bytes']
+                   if type(overlap_budget.get('memory_bytes')) is int and overlap_budget['memory_bytes'] > 0
+                   else required['memory_bytes'])
+    target_adapted = isinstance(resources.get('target_adapted'), Mapping)
     def groovy(value):
         return "'" + value.replace('\\', '\\\\').replace("'", "\\'").replace('\n', '\\n') + "'"
     # The descriptor stays open in .command.run and its descendants until exit;
@@ -197,7 +240,16 @@ def native_resource_config(plan: dict, resources: dict, lock_path: str, source_r
             if (component['authority'] not in NATIVE_COORDINATORS or policy.get('gpu')
                     or policy.get('max_forks') != 1):
                 raise ValueError('compute slot exemption requires a bounded native waiter')
-            lines += [f'  withName: {groovy(name)} {{', '    maxForks = 1', '  }']
+            coord_lines = [f'  withName: {groovy(name)} {{', '    maxForks = 1']
+            if target_adapted:
+                coord_cpu = (policy.get('cpus') or {}).get('value')
+                if type(coord_cpu) is int and coord_cpu > overlap_cpus:
+                    coord_lines.append(f'    cpus = {overlap_cpus}')
+                coord_mem = _parse_memory_bytes((policy.get('memory') or {}).get('value', ''))
+                if coord_mem is not None and coord_mem > overlap_mem:
+                    coord_lines.append(f'    memory = {groovy(str(overlap_mem) + " B")}')
+            coord_lines.append('  }')
+            lines += coord_lines
             continue
         directives = PROCESS_CONTRACTS[component['authority']][-1]
         setup = [directive[len('beforeScript '):] for directive in directives
@@ -220,9 +272,15 @@ def native_resource_config(plan: dict, resources: dict, lock_path: str, source_r
         placement = ("printf '%s\\n' " + shlex.quote(json.dumps(selection)) + " > .bms-task-weights\n"
                      if 'dependencies' in plan['metadata'] else '')
         cpu = component['resources_json'].get('cpus', {})
+        mem_val = _parse_memory_bytes((component['resources_json'].get('memory') or {}).get('value', ''))
         lines += [f'  withName: {groovy(name)} {{']
         if name == 'MD_GROMACS_REPLICA' and cpu.get('parameter') == 'md_config.execution.ntmpi * md_config.execution.ntomp':
-            lines += [f'    cpus = {int(cpu["value"])}']
+            replica_cpus = min(int(cpu["value"]), compute_cpus) if target_adapted else int(cpu["value"])
+            lines += [f'    cpus = {replica_cpus}']
+        elif target_adapted and type(cpu.get('value')) is int and cpu['value'] > compute_cpus:
+            lines += [f'    cpus = {compute_cpus}']
+        if target_adapted and mem_val is not None and mem_val > compute_mem:
+            lines += [f'    memory = {groovy(str(compute_mem) + " B")}']
         lines += ['    beforeScript = {',
                   f'      def nativeSetup = {expression}',
                   f'      return {groovy(acquire + placement)} + (nativeSetup instanceof Closure ? nativeSetup.call() : nativeSetup)',
@@ -258,11 +316,14 @@ def resource_bound_command(command, invocation, context, run_dir) -> list[str]:
         from services.remote_execution.targets import selected_plan_target_resources
         child = selected_plan_target_resources(SimpleNamespace(id=context['target_id']),
             invocation.execution_plan, gpu_ids=resources['gpu_ids'], scratch_bytes=0)
-        if any(child['required'][key] > resources['required'][key] for key in ('cpus', 'memory_bytes')):
+        required_ceiling = _admitted_budget_ceiling(resources, 'required')
+        if any(child['required'][key] > required_ceiling[key] for key in ('cpus', 'memory_bytes')):
             raise ValueError('compiled child exceeds the shared root resource reservation')
         for budget in ('compute', 'coordinator_overlap'):
-            if budget not in resources or any(child[budget][key] > resources[budget][key]
-                    for key in ('cpus', 'memory_bytes')):
+            if budget not in resources:
+                raise ValueError('compiled child exceeds the admitted compute/coordinator subdivision')
+            budget_ceiling = _admitted_budget_ceiling(resources, budget)
+            if any(child[budget][key] > budget_ceiling[key] for key in ('cpus', 'memory_bytes')):
                 raise ValueError('compiled child exceeds the admitted compute/coordinator subdivision')
     plan = invocation.execution_plan.to_dict() if invocation is not None else context['execution_plan']
     config = Path(run_dir) / 'component-resources.config'
@@ -363,8 +424,10 @@ def retry_component_workflow(context_path: Path, *, component_id: str,
     selected = selected_plan_target_resources(SimpleNamespace(id=runtime.target_id),
         invocation.execution_plan, gpu_ids=renewed_resources['gpu_ids'], scratch_bytes=0)
     for budget in ('required', 'compute', 'coordinator_overlap'):
-        if budget not in renewed_resources or any(selected[budget][key] > renewed_resources[budget][key]
-                for key in ('cpus', 'memory_bytes')):
+        if budget not in renewed_resources:
+            raise ValueError('retry compilation exceeds the renewed admitted resource subdivision')
+        budget_ceiling = _admitted_budget_ceiling(renewed_resources, budget)
+        if any(selected[budget][key] > budget_ceiling[key] for key in ('cpus', 'memory_bytes')):
             raise ValueError('retry compilation exceeds the renewed admitted resource subdivision')
     if selected['minimum_gpu_memory_mb'] > renewed_resources.get('minimum_gpu_memory_mb', 0):
         raise ValueError('retry compilation exceeds the admitted physical GPU floor')
@@ -445,7 +508,8 @@ def resume_md_workflow(context_path: Path, *, operation_id: str, pause_operation
     selected = selected_plan_target_resources(SimpleNamespace(id=runtime.target_id),
         invocation.execution_plan, gpu_ids=resources['gpu_ids'], scratch_bytes=0)
     for budget in ('required', 'compute', 'coordinator_overlap'):
-        if any(selected[budget][key] > resources[budget][key] for key in ('cpus', 'memory_bytes')):
+        budget_ceiling = _admitted_budget_ceiling(resources, budget)
+        if any(selected[budget][key] > budget_ceiling[key] for key in ('cpus', 'memory_bytes')):
             raise ValueError('MD continuation exceeds renewed root resources')
     if native_invocations is not None:
         native_invocations.append(invocation)

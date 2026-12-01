@@ -49,6 +49,10 @@ def test_canonical_root_preview_and_bundle(placement, monkeypatch, backend):
         controls['feature_policy'].update(rna_msa_enabled=False, msa_settings=dict(msa_provider='colabfold_api', colabfold_use_env=False))
     materialized = materialize_trusted_internal_request(controls, output_dir=roots['results']/'canonical', request_id='9d0a1104-01bf-4a12-8e2e-5d9a2baec3cb', principal_id='offline-operator')
     (materialized.request_path.parent / "cm_runtime_registry_v1.json").write_text(json.dumps({"schema_name":"cm_runtime_registry", "schema_version":1}))
+    if backend == 'protenix_v2_ensemble':
+        from pathlib import Path
+        fixture = json.loads((Path(__file__).parent / 'fixtures/conformational_mapping/schemas/positive/all_schemas.json').read_text())
+        (materialized.request_path.parent / "cm_complex_snapshots_v1.json").write_text(json.dumps([fixture['cm_complex_snapshot_v1']]))
     before = materialized.request_path.read_bytes()
     job.params = dict(materialized.launch_params, gpu_id=0, run_frustratometer=True)
     invocation = compile_installed(placement, 'conformational_mapping', 'map')
@@ -75,6 +79,9 @@ def test_canonical_root_preview_and_bundle(placement, monkeypatch, backend):
     result = pack(placement, invocation)
     assert result.envelope is not None
     assert materialized.request_path.read_bytes() == before
+    if backend == 'protenix_v2_ensemble':
+        assert any(row.relative_path.endswith('/cm_complex_snapshots_v1.json') for row in result.envelope.files)
+        assert any(transfer.source.name == 'cm_complex_snapshots_v1.json' for transfer in result.input_transfers)
 
 
 @pytest.mark.asyncio
@@ -151,6 +158,9 @@ async def test_actual_cm_operator_route_stored_job_bundle(placement, monkeypatch
         result = pack((roots,job,target),invocation)
         assert result.envelope is not None
         assert all(p.read_bytes()==raw for p,raw in documents.items())
+        if backend == 'protenix_v2_ensemble':
+            assert any(row.relative_path.endswith('/cm_complex_snapshots_v1.json') for row in result.envelope.files)
+            assert any(transfer.source.name == 'cm_complex_snapshots_v1.json' for transfer in result.input_transfers)
         if backend == 'confornets':
             checkpoint.write_bytes(b'changed selected runtime source')
             with pytest.raises(ValueError, match='CM selected checkpoint digest/identity mismatch'):

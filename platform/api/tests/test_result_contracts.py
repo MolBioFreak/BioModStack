@@ -132,3 +132,53 @@ def test_result_contract_registry_resolves_family_msa_protein_and_nucleic() -> N
 
     # Mode alone without model identity must still fail closed.
     assert resolve_result_contract(stage_mode="family_msa").analysis_contract_id is None
+
+
+def test_result_contract_registry_and_preview_admit_caliby_binder_and_binder_refinement(
+    tmp_path, monkeypatch,
+) -> None:
+    import paths
+    from schemas import JobCreate
+    from services import job_requests
+
+    assert resolve_result_contract(model_type="caliby_binder", stage_mode="design").analysis_contract_id == "sequence_design_v1"
+    assert resolve_result_contract(model_type="binder_refinement", stage_mode="refine").analysis_contract_id == "binder_refinement_v1"
+    assert resolve_result_contract(stage_mode="refine").analysis_contract_id is None
+
+    monkeypatch.setattr(paths, "get_results_dir", lambda: tmp_path)
+    monkeypatch.setattr(paths, "get_data_root", lambda: tmp_path)
+    monkeypatch.setattr(paths, "get_inputs_dir", lambda: tmp_path)
+    launcher = tmp_path / "nextflow"
+    launcher.write_text("#!/bin/sh\nexit 125\n", encoding="utf-8")
+    launcher.chmod(0o755)
+    monkeypatch.setenv("BMS_NEXTFLOW_BIN", str(launcher))
+
+    pdb = tmp_path / "selected.pdb"
+    pdb.write_text("ATOM      1  N   ALA A   1       1.000   2.000   3.000  1.00 90.00           N\nEND\n", encoding="utf-8")
+
+    caliby_preview = job_requests._execution_plan_preview(
+        JobCreate(
+            name="Caliby Binder Preview",
+            model_id="caliby_binder",
+            mode="design",
+            params={"pdb_paths": str(pdb), "binder_chains": "A", "target_chains": "B"},
+        )
+    )
+    assert caliby_preview["admissible"] is True, caliby_preview["blockers"]
+    assert caliby_preview["blockers"] == []
+
+    refinement_preview = job_requests._execution_plan_preview(
+        JobCreate(
+            name="Binder Refinement Preview",
+            model_id="binder_refinement",
+            mode="refine",
+            params={
+                "pdb_paths": str(pdb),
+                "binder_chains": "A",
+                "target_chains": "B",
+                "maturation_repack_enabled": True,
+            },
+        )
+    )
+    assert refinement_preview["admissible"] is True, refinement_preview["blockers"]
+    assert refinement_preview["blockers"] == []

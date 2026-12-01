@@ -508,6 +508,9 @@ def discover_native_input_references(model_id, mode, params, generated_inputs, *
         if fmt == "cm-request":
             visit(path.parent / "cm_runtime_registry_v1.json", path, ("runtime_registry",), "runtime-config", (*lineage, logical_id))
             visit(path.parent / "cm_coordinate_plan_v1.json", path, ("coordinate_plan",), "coordinate-plan", (*lineage, logical_id))
+            snapshots_path = path.parent / "cm_complex_snapshots_v1.json"
+            if document.get("backend") == "protenix_v2_ensemble" or snapshots_path.is_file():
+                visit(snapshots_path, path, ("complex_snapshots",), "complex-snapshots", (*lineage, logical_id))
     keys = {"complex_json_path", "sequence_batch_json_path", "msa_path", "bcp_input_path", "input_path", "cm_request_path", "cm_coordinate_plan_path", "md_job_config", "laproteina_motif_pdb", "disco_input_json_path", "disco_ligand_sdf", "protein_cad_request", "boltz_launch_authority_path", "boltz_prepared_msa_dir"}
     # The CAD compiler consumes the public names and emits pcad_* slots.
     # Discover the same immutable documents after compilation so nested FILE_

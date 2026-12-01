@@ -517,6 +517,20 @@ def _source_snapshot(source: Path, excluded=()):
     return snap
 
 
+def _describe_snapshot_diff(before, after, *, limit=8):
+    added = sorted(set(after) - set(before))
+    removed = sorted(set(before) - set(after))
+    modified = sorted(key for key in (set(before) & set(after)) if before[key] != after[key])
+    parts = []
+    for label, items in (('added', added), ('removed', removed), ('modified', modified)):
+        if items:
+            sample = ', '.join(items[:limit])
+            if len(items) > limit:
+                sample += f' (+{len(items) - limit} more)'
+            parts.append(f'{label}=[{sample}]')
+    return ', '.join(parts) if parts else 'unknown'
+
+
 def _weight_acquisition_object(path):
     # Pinned weight acquisitions share the filename runtime.sif, not the image
     # store or its execution/attestation contract. Declared weight roots only.
@@ -655,8 +669,10 @@ def project_bindings(requested, inputs, direct_images, *, shared=None, writable_
         root_direct_images[source] = [Path(orig) for orig, _ in root_direct]
         for orig, host_guest in root_direct:
             _record_direct(orig, host_guest)
-        if _source_snapshot(source, excluded) != before:
-            raise ValueError('declared input changed during projection')
+        after_projection = _source_snapshot(source, excluded)
+        if after_projection != before:
+            diff = _describe_snapshot_diff(before, after_projection)
+            raise ValueError(f'declared input changed during projection (source={source}, {diff})')
         strict = any(mode == 'ro' and source == path for path, _, mode in requested)
         # The strict view snapshot is taken below, after the object mirrors hardlink into the view.
         guarded.append((source, before, view, snapshot(view, excluded) if strict else None))
@@ -942,8 +958,17 @@ def execute(invocation, identity):
         writable -= {Path(s).resolve(strict=True) for s, _, mode in invocation.binds if mode == "ro"}
         for source, before, projected, original_view in guarded:
             excluded = _excluded_for_source(source, writable)
-            if _source_snapshot(source, excluded) != before or (original_view is not None and snapshot(projected, excluded) != original_view):
-                raise ValueError('declared scientific input changed during execution')
+            after_source = _source_snapshot(source, excluded)
+            if after_source != before:
+                diff = _describe_snapshot_diff(before, after_source)
+                raise ValueError(f'declared scientific input changed during execution (source={source}, {diff})')
+            if original_view is not None:
+                after_view = snapshot(projected, excluded)
+                if after_view != original_view:
+                    diff = _describe_snapshot_diff(original_view, after_view)
+                    raise ValueError(
+                        f'declared scientific input changed during execution (projected={projected} from {source}, {diff})'
+                    )
         return result
 
 

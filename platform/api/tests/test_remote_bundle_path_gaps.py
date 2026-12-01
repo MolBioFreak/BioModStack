@@ -629,3 +629,34 @@ def test_md_remote_config_binds_portable_inputs_and_selected_images():
         block = config_text[start:next_label if next_label != -1 else len(config_text)]
         assert "BMS_PORTABLE_INPUT_BINDINGS" in block, f"{label} must bind BMS_PORTABLE_INPUT_BINDINGS"
 
+
+def test_portable_input_bindings_bound_ro_across_boltz_and_cad_labels():
+    repo_root = Path(__file__).resolve().parents[3]
+    config_text = (repo_root / 'nextflow.config').read_text(encoding='utf-8')
+    for label in (
+        'withLabel: Boltz ',
+        'withLabel: BoltzCP ',
+        'withLabel: LaProteina ',
+        'withLabel: DISCO ',
+    ):
+        start = config_text.rindex(label)
+        next_label = config_text.find('withLabel:', start + len(label))
+        block = config_text[start:next_label if next_label != -1 else len(config_text)]
+        assert "BMS_PORTABLE_INPUT_BINDINGS" in block, f"{label.strip()} must bind BMS_PORTABLE_INPUT_BINDINGS"
+        assert ":ro" in block, f"{label.strip()} must bind BMS_PORTABLE_INPUT_BINDINGS read-only"
+
+
+def test_laproteina_evaluation_uses_evaluator_proteinmpnn_weights_path():
+    repo_root = Path(__file__).resolve().parents[3]
+    module_text = (repo_root / 'modules/laproteina_evaluation.nf').read_text(encoding='utf-8')
+    assert 'laproteina-evaluators/ProteinMPNN/vanilla_model_weights' in module_text
+    assert 'laproteina/ProteinMPNN/vanilla_model_weights' not in module_text
+
+
+def test_caliby_native_uses_short_tmpdir_for_af_unix_sockets():
+    repo_root = Path(__file__).resolve().parents[3]
+    module_text = (repo_root / 'modules/caliby_native.nf').read_text(encoding='utf-8')
+    assert 'mktemp -d /tmp/bms-caliby.XXXXXX' in module_text
+    assert 'export TMPDIR=' in module_text
+    assert "trap 'rm -rf" in module_text
+

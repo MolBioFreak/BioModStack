@@ -50,6 +50,8 @@ async def test_all_rsync_consumers_share_managed_ssh(connection, tmp_path, monke
     assert len(calls) == 3
     for argv in calls:
         assert shlex.split(argv[argv.index('--rsh') + 1]) == t._ssh_base(connection)[:-1]
+        archive_idx = argv.index('--archive')
+        assert argv[archive_idx + 1:archive_idx + 3] == ['--no-owner', '--no-group']
 
 
 @pytest.mark.asyncio

@@ -121,7 +121,7 @@ params:
   - name: gpu_ids
     type: string
     description: Comma-separated host GPU IDs to expose to the CP run
-    required: true
+    required: false
     default: "0,1,2,3"
 
   - name: size_cp

@@ -254,3 +254,46 @@ def test_family_msa_execution_plan_preview_admits_protein_and_nucleic(
     expected = family_msa_result_contract(model_id)
     assert plan_contract == expected
     assert resolve_job_result_contract(SimpleNamespace(model_id=model_id, mode="family_msa", provenance={})) == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("returncode,expected_status,expected_error", [
+    (0, "completed", None),
+    (1, "failed", "mafft exited with status 1"),
+])
+async def test_family_msa_workflow_adapter_finalize_pulled_results_imports_job_status_cleanly(
+    tmp_path, monkeypatch, returncode, expected_status, expected_error,
+):
+    from types import SimpleNamespace
+    from services.family_msa import remote as family_msa_remote
+    from services.remote_execution.workflow_contract import FamilyMsaWorkflowAdapter
+
+    async def fake_ingest(session, job, local_output):
+        return {"returncode": returncode, "error": expected_error}
+
+    monkeypatch.setattr(family_msa_remote, "ingest_remote_family_msa_results", fake_ingest)
+    job = SimpleNamespace(
+        id="job-family-finalize",
+        model_id="family_msa_protein",
+        mode="family_msa",
+        status="running",
+        queue_status="running",
+        error_message="stale",
+        completed_at=None,
+    )
+    adapter = FamilyMsaWorkflowAdapter()
+    action = await adapter.finalize_pulled_results(
+        None,
+        job,
+        local_output=tmp_path,
+        status=None,
+        manifest=None,
+        validation_context={},
+        expected_run_id="run-1",
+        expected_attempt_id="attempt-1",
+    )
+    assert action == "continue_standard"
+    assert job.status == expected_status
+    assert job.queue_status == expected_status
+    assert job.error_message == expected_error
+    assert job.completed_at is not None

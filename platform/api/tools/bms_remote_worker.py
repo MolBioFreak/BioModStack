@@ -1480,6 +1480,7 @@ def main() -> int:
 
 
 if __name__ == "__main__":
+    sys.dont_write_bytecode = True
     try:
         raise SystemExit(main())
     except Exception as exc:

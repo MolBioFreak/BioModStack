@@ -417,3 +417,74 @@ def test_build_nextflow_command_stages_boltz_cp_yaml_from_complex_components(tmp
     assert "--bcp_gpu_ids 0,1,2,3" in joined
     assert "--bcp_size_cp 4" in joined
     assert "--complex_json_path" not in joined
+
+
+def test_boltz_cp_experimental_execution_plan_preview_admits_standard_params(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    import pytest
+    from fastapi import HTTPException
+    import paths
+    from schemas import JobCreate
+
+    monkeypatch.setattr(paths, "get_results_dir", lambda: tmp_path)
+    monkeypatch.setattr(paths, "get_data_root", lambda: tmp_path)
+    monkeypatch.setattr(paths, "get_inputs_dir", lambda: tmp_path)
+    launcher = tmp_path / "nextflow"
+    launcher.write_text("#!/bin/sh\nexit 125\n", encoding="utf-8")
+    launcher.chmod(0o755)
+    monkeypatch.setenv("BMS_NEXTFLOW_BIN", str(launcher))
+
+    input_yaml = tmp_path / "input.yaml"
+    input_yaml.write_text(
+        "version: 1\nsequences:\n  - protein:\n      id: [A]\n      sequence: MKTIIALSYIFCLVFADYKDDDDA\n      msa: empty\n",
+        encoding="utf-8",
+    )
+
+    for extra in (
+        {"input_path": str(input_yaml), "size_cp": 1, "gpu_ids": "0"},
+        {"input_path": str(input_yaml), "size_cp": 4, "gpu_ids": "0,1,2,3"},
+        {"input_path": str(input_yaml), "size_cp": 1},
+        {"sequence": "MKTIIALSYIFCLVFADYKDDDDA", "size_cp": 1, "boltz_use_msa": False},
+    ):
+        preview = job_requests._execution_plan_preview(
+            JobCreate(
+                name="Fold-CP preview",
+                model_id="boltz_cp_experimental",
+                mode="design",
+                params=extra,
+            )
+        )
+        assert preview["admissible"] is True, (extra, preview["blockers"])
+        assert preview["blockers"] == []
+
+    # Physical scheduler GPU bindings remain rejected during preview.
+    with pytest.raises(ValueError, match="native preview cannot carry physical GPU bindings"):
+        job_requests._execution_plan_preview(
+            JobCreate(
+                name="Fold-CP physical gpu_id",
+                model_id="boltz_cp_experimental",
+                mode="design",
+                params={"input_path": str(input_yaml), "size_cp": 1, "gpu_id": 0},
+            )
+        )
+    with pytest.raises(ValueError, match="native preview cannot carry physical GPU bindings"):
+        job_requests._execution_plan_preview(
+            JobCreate(
+                name="Fold-CP list gpu_ids",
+                model_id="boltz_cp_experimental",
+                mode="design",
+                params={"input_path": str(input_yaml), "size_cp": 1, "gpu_ids": [0]},
+            )
+        )
+    # Multi-GPU size_cp still requires a matching explicit GPU selection.
+    with pytest.raises(HTTPException) as exc_info:
+        job_requests._execution_plan_preview(
+            JobCreate(
+                name="Fold-CP mismatched size_cp",
+                model_id="boltz_cp_experimental",
+                mode="design",
+                params={"input_path": str(input_yaml), "size_cp": 4},
+            )
+        )
+    assert exc_info.value.status_code == 422

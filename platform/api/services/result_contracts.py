@@ -118,8 +118,8 @@ _RESULT_CONTRACT_DEFINITIONS: List[ResultContractDefinition] = [
     ),
     ResultContractDefinition(
         contract_id="sequence_design_v1",
-        model_ids=["fampnn", "proteinmpnn", "antifold", "caliby"],
-        stage_families=["fampnn", "proteinmpnn", "antifold", "caliby"],
+        model_ids=["fampnn", "proteinmpnn", "antifold", "caliby", "caliby_binder"],
+        stage_families=["fampnn", "proteinmpnn", "antifold", "caliby", "caliby_binder"],
         artifact_classes=["sequence_designed_complex"],
         result_sets=["sequence_designs"],
         supported_analyzers=[*_STRUCTURE_ANALYZERS, "fampnn_psce_profile"],
@@ -127,6 +127,21 @@ _RESULT_CONTRACT_DEFINITIONS: List[ResultContractDefinition] = [
         required_fields=["artifact_class", "result_set"],
         required_artifacts=["structure"],
         notes="Sequence design outputs; individual models opt in by family/model id.",
+    ),
+    ResultContractDefinition(
+        contract_id="binder_refinement_v1",
+        model_ids=["binder_refinement"],
+        stage_families=["binder_refinement"],
+        stage_modes=[],
+        artifact_classes=[],
+        result_sets=[],
+        supported_analyzers=list(_STRUCTURE_ANALYZERS),
+        viewer_capabilities=["result_filter", "structure_viewer", "sequence_design_metrics"],
+        required_fields=["artifact_class"],
+        required_artifacts=["structure"],
+        notes="Selected binder refinement outputs (repack, anchor selection, partial flow, "
+              "optional FA-MPNN redesign) published under collected/binder_refinement/; "
+              "not independent structure validation.",
     ),
     ResultContractDefinition(
         contract_id="frustration_analysis_v1",

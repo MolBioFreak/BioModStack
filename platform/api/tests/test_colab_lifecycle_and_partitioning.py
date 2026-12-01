@@ -1442,6 +1442,145 @@ def test_selected_plan_target_resources_coordinator_cap_and_colab_tier_adaptatio
         assert c_hi[c_hi.index("--cpus_per_gpu") + 1] == str(expected_cpus) and c_hi[c_hi.index("--memory_gpu") + 1] == "32GB"
 
 
+def test_md_child_launch_respects_target_adapted_root_and_rejects_oversized_child(tmp_path, monkeypatch):
+    from scripts.lib import component_adapter
+
+    gib = 1024**3
+    replica_policy = {
+        "cpus": {"value": 2, "parameter": "md_config.execution.ntmpi * md_config.execution.ntomp"},
+        "memory": {"value": "16 GB"},
+        "gpu": {"count": 1, "minimum_gpu_memory_mb": 4096},
+        "execution_role": "compute",
+    }
+    coord_policy = {
+        "cpus": {"value": 1},
+        "memory": {"value": "2 GB"},
+        "gpu": None,
+        "execution_role": "coordinator",
+        "max_forks": 1,
+    }
+    root_components = (
+        SimpleNamespace(
+            component_key="MD_WAIT_FOR_REPLICAS",
+            authority="workflows/experimental/molecular_dynamics/orchestrator.nf:MD_WAIT_FOR_REPLICAS",
+            expansion_authority=None,
+            resources_json=json.dumps(coord_policy),
+        ),
+        SimpleNamespace(
+            component_key="MD_GROMACS_REPLICA",
+            authority="modules/experimental/molecular_dynamics/gromacs_replica.nf:MD_GROMACS_REPLICA",
+            expansion_authority=None,
+            resources_json=json.dumps(replica_policy),
+        ),
+    )
+    t4_std = SimpleNamespace(
+        id="colab:t4-std-md", provider="colab", remote_root="/opt/bms",
+        capabilities={"accelerator": "T4", "machine_shape": "standard", "gpu_count": 1},
+    )
+    monkeypatch.setattr(
+        telemetry_mod.remote_telemetry,
+        "read",
+        lambda t, include_history=False: (
+            {"available": True, "cpu": {"allocated_cores": 2}, "ram": {"limit_bytes": int(12.7 * gib), "used_bytes": 2 * gib}}
+            if t is t4_std
+            else {"available": False}
+        ),
+    )
+    root_resources = targets.selected_plan_target_resources(
+        t4_std,
+        SimpleNamespace(metadata=SimpleNamespace(static_components=root_components, dynamic_templates=())),
+        gpu_ids=[0],
+        scratch_bytes=0,
+    )
+    assert root_resources["required"]["cpus"] == 3
+    assert root_resources["required"]["memory_bytes"] == 18 * gib
+
+    root_plan_dict = {
+        "metadata": {
+            "static_components": [
+                {
+                    "component_key": "MD_GROMACS_REPLICA",
+                    "authority": "modules/experimental/molecular_dynamics/gromacs_replica.nf:MD_GROMACS_REPLICA",
+                    "selection_json": {"native_process": "MD_GROMACS_REPLICA"},
+                    "resources_json": replica_policy,
+                }
+            ]
+        }
+    }
+    adapted_resources, _, _ = bundle._adapt_remote_target_resources(
+        t4_std,
+        root_resources,
+        root_plan_dict,
+        ["/opt/bms/nextflow", "run", "/opt/bms/orchestrator.nf"],
+        is_nextflow_command=True,
+        original_command=["/opt/bms/nextflow", "run", "/opt/bms/orchestrator.nf"],
+    )
+    assert adapted_resources["required"]["cpus"] == 2
+    assert adapted_resources["required"]["memory_bytes"] == 9 * gib
+    assert adapted_resources["compute"] == {"cpus": 1, "memory_bytes": 7 * gib}
+    assert adapted_resources["target_adapted"]["unclamped_required"] == {"cpus": 3, "memory_bytes": 18 * gib}
+    assert adapted_resources["target_adapted"]["unclamped_compute"] == {"cpus": 2, "memory_bytes": 16 * gib}
+
+    def _child_invocation(child_policy: dict) -> SimpleNamespace:
+        comp = SimpleNamespace(
+            component_key="MD_GROMACS_REPLICA",
+            authority="modules/experimental/molecular_dynamics/gromacs_replica.nf:MD_GROMACS_REPLICA",
+            expansion_authority=None,
+            resources_json=json.dumps(child_policy),
+        )
+        plan_dict = {
+            "metadata": {
+                "static_components": [
+                    {
+                        "component_key": "MD_GROMACS_REPLICA",
+                        "authority": comp.authority,
+                        "selection_json": {"native_process": "MD_GROMACS_REPLICA"},
+                        "resources_json": child_policy,
+                    }
+                ]
+            }
+        }
+        return SimpleNamespace(
+            execution_plan=SimpleNamespace(
+                metadata=SimpleNamespace(static_components=(comp,), dynamic_templates=()),
+                to_dict=lambda: plan_dict,
+            )
+        )
+
+    run_dir = tmp_path / "child-run"
+    run_dir.mkdir()
+    context = {
+        "target_id": t4_std.id,
+        "resources": adapted_resources,
+        "resource_lock_path": str(tmp_path / "compute.lock"),
+        "working_directory": str(tmp_path / "source"),
+        "artifact_root": str(tmp_path / "results"),
+        "ledger_path": str(tmp_path / "ledger" / "ledger.db"),
+    }
+    placed = component_adapter.resource_bound_command(
+        ["nextflow", "run", "workflows/experimental/molecular_dynamics/replica.nf"],
+        _child_invocation(replica_policy),
+        context,
+        run_dir,
+    )
+    cfg = (run_dir / "component-resources.config").read_text(encoding="utf-8")
+    assert placed[-2:] == ["-c", str(run_dir / "component-resources.config")]
+    assert "executor.cpus = 2" in cfg
+    assert f"executor.memory = '{9 * gib} B'" in cfg
+    assert "    cpus = 1" in cfg
+    assert f"    memory = '{7 * gib} B'" in cfg
+
+    # A child that genuinely exceeds the unclamped root reservation must still be rejected.
+    oversized_policy = {**replica_policy, "memory": {"value": "32 GB"}}
+    with pytest.raises(ValueError, match="compiled child exceeds the shared root resource reservation"):
+        component_adapter.resource_bound_command(
+            ["nextflow", "run", "workflows/experimental/molecular_dynamics/replica.nf"],
+            _child_invocation(oversized_policy),
+            context,
+            run_dir,
+        )
+
+
 @pytest.mark.asyncio
 async def test_telemetry_snapshot_inode_cache_pruning_and_cgroup_v2_probe(db_factory, tmp_path, monkeypatch):
     import paths as paths_mod

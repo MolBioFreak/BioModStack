@@ -1766,12 +1766,16 @@ def _adapt_remote_target_resources(
 
     resources = copy.deepcopy(resources)
     plan_dict = copy.deepcopy(plan_dict)
+    original_required = copy.deepcopy(resources["required"])
+    original_compute = copy.deepcopy(resources["compute"])
+    original_overlap = copy.deepcopy(resources["coordinator_overlap"])
     is_colab = str(getattr(target, "provider", "") or "").strip().lower() == "colab"
     caps = getattr(target, "capabilities", None)
     raw_gpu_count = caps.get("gpu_count") if isinstance(caps, dict) else None
     gpu_count = int(raw_gpu_count) if isinstance(raw_gpu_count, int) and not isinstance(raw_gpu_count, bool) and raw_gpu_count > 0 else 1
 
     changed = False
+    clamped = False
     if target_cpus is not None:
         req_cpus = resources["required"]["cpus"]
         compute_cpus = resources["compute"]["cpus"]
@@ -1783,6 +1787,7 @@ def _adapt_remote_target_resources(
             resources["compute"]["cpus"] = compute
             resources["required"]["cpus"] = compute + overlap
             changed = True
+            clamped = True
         elif is_colab and not any(flag in original_command for flag in ("--cpus", "--cpus_per_gpu")):
             per_gpu = max(1, target_cpus // max(1, gpu_count))
             desired_compute = max(compute_cpus, min(per_gpu, max(1, target_cpus - overlap_cpus)))
@@ -1802,12 +1807,31 @@ def _adapt_remote_target_resources(
             resources["compute"]["memory_bytes"] = compute
             resources["required"]["memory_bytes"] = compute + overlap
             changed = True
+            clamped = True
         elif is_colab and not any(flag in original_command for flag in ("--memory_gpu", "--memory_cpu")):
             desired_compute = max(compute_mem, min(32 * _GIB, max(1, target_mem_bytes - overlap_mem)))
             if desired_compute != compute_mem:
                 resources["compute"]["memory_bytes"] = desired_compute
                 resources["required"]["memory_bytes"] = desired_compute + overlap_mem
                 changed = True
+
+    if clamped:
+        resources["target_adapted"] = {
+            "cpus": target_cpus,
+            "memory_bytes": target_mem_bytes,
+            "unclamped_required": {
+                "cpus": original_required["cpus"],
+                "memory_bytes": original_required["memory_bytes"],
+            },
+            "unclamped_compute": {
+                "cpus": original_compute["cpus"],
+                "memory_bytes": original_compute["memory_bytes"],
+            },
+            "unclamped_coordinator_overlap": {
+                "cpus": original_overlap["cpus"],
+                "memory_bytes": original_overlap["memory_bytes"],
+            },
+        }
 
     compute_cpus = resources["compute"]["cpus"]
     compute_mem = resources["compute"]["memory_bytes"]

@@ -223,5 +223,11 @@ def test_readonly_bms_home_tolerates_nextflow_runtime_logs_but_guards_source(tmp
         assert driver.execute(invocation, {}) == 0
         assert seen_projected['root'] is not None
     else:
-        with pytest.raises(ValueError, match='declared scientific input changed during execution'):
+        with pytest.raises(ValueError, match='declared scientific input changed during execution') as exc_info:
             driver.execute(invocation, {})
+        message = str(exc_info.value)
+        assert 'scripts/run_bindcraft2.py' in message
+        if scenario == 'real_source_mutation':
+            assert f'source={code_root}' in message
+        else:
+            assert 'projected=' in message

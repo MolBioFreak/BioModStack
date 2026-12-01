@@ -305,3 +305,69 @@ async def test_logs_route_handles_launch_failed_without_attempt_or_receipt(store
     assert data['nextflow_log'] is None
     assert data['remote_read_error'] == 'Retained terminal control authority is unavailable'
     assert data['parsed_error'] == 'canonical conformational-mapping launch parameters fail closed: test'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('fallback_member', [
+    'component-root.log',
+    '_remote/component-root.log',
+    '_remote/nextflow-internal.log',
+])
+async def test_returned_component_logs_fallback_when_nextflow_log_empty(
+    store, tmp_path, monkeypatch, fallback_member,
+):
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    archive_root = tmp_path / 'archive'
+    (archive_root / '_remote').mkdir(parents=True)
+    (archive_root / '_remote' / 'nextflow.log').write_text('', encoding='utf-8')
+    (archive_root / '_remote' / 'supervisor.log').write_text('', encoding='utf-8')
+    target_file = archive_root / fallback_member
+    target_file.parent.mkdir(parents=True, exist_ok=True)
+    trace = (
+        'ERROR ~ Error executing process > \'PrepareProtenixExecution\'\n'
+        'Caused by:\n'
+        '  Process `PrepareProtenixExecution` terminated with an error exit status (1)\n'
+    )
+    target_file.write_text(trace, encoding='utf-8')
+
+    artifacts = [
+        SimpleNamespace(relative_path='_remote/nextflow.log'),
+        SimpleNamespace(relative_path='_remote/supervisor.log'),
+        SimpleNamespace(relative_path=fallback_member),
+    ]
+    manifest = SimpleNamespace(artifacts=artifacts)
+    status = SimpleNamespace(
+        exit_code=1,
+        attempt_id='attempt-fallback',
+        generation=1,
+        result_manifest_sha256='a' * 64,
+    )
+
+    monkeypatch.setattr(
+        ex,
+        'retained_result_view',
+        lambda job, diagnostics=False: (archive_root, Path('.'), manifest, status),
+    )
+    monkeypatch.setattr(
+        ex,
+        'retained_result_file',
+        lambda root, _manifest, member: root / member,
+    )
+
+    async with store() as s:
+        job = await s.get(Job, 'job')
+        job.status = 'failed'
+        job.queue_status = 'failed'
+        job.remote_state = 'failed'
+        job.error_message = None
+        await s.commit()
+
+    async with mounted(store) as client:
+        response = await client.get('/api/jobs/job/logs')
+    assert response.status_code == 200, response.text
+    data = response.json()
+    assert data['nextflow_log_source'] == 'remote_diagnostics'
+    assert 'PrepareProtenixExecution' in (data['nextflow_log'] or '')
+    assert data['parsed_error'] and 'PrepareProtenixExecution' in data['parsed_error']

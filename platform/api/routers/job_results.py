@@ -999,11 +999,40 @@ async def get_job_logs(
                     'result_manifest_sha256': status.result_manifest_sha256,
                     'kind': 'diagnostics' if diagnostics else 'current',
                 }
-                for field, name in [('nextflow_log', 'nextflow.log'), ('command_log', 'supervisor.log')]:
-                    member = (relative / '_remote' / name).as_posix()
-                    if any(a.relative_path == member for a in manifest.artifacts):
+                artifact_paths = {a.relative_path for a in manifest.artifacts}
+
+                async def _read_first_nonempty_log(candidates: list[str]) -> tuple[str | None, str | None]:
+                    fallback: tuple[str | None, str | None] = (None, None)
+                    for member in candidates:
+                        if member not in artifact_paths:
+                            continue
                         path = await asyncio.to_thread(retained_result_file, root, manifest, member)
-                        logs_data[field] = await asyncio.to_thread(_bounded_remote_log, path)
+                        content = await asyncio.to_thread(_bounded_remote_log, path)
+                        if fallback[1] is None and content is not None:
+                            fallback = (content, member)
+                        if content and content.strip():
+                            return content, member
+                    return fallback
+
+                nextflow_candidates = [
+                    (relative / '_remote' / 'nextflow.log').as_posix(),
+                    (relative / 'component-root.log').as_posix(),
+                    (relative / '_remote' / 'component-root.log').as_posix(),
+                    (relative / '_remote' / 'nextflow-internal.log').as_posix(),
+                ]
+                nextflow_content, nextflow_member = await _read_first_nonempty_log(nextflow_candidates)
+                if nextflow_content is not None:
+                    logs_data['nextflow_log'] = nextflow_content
+
+                command_candidates = [(relative / '_remote' / 'supervisor.log').as_posix()]
+                if nextflow_member == (relative / '_remote' / 'nextflow.log').as_posix():
+                    command_candidates.extend([
+                        (relative / 'component-root.log').as_posix(),
+                        (relative / '_remote' / 'component-root.log').as_posix(),
+                    ])
+                command_content, _ = await _read_first_nonempty_log(command_candidates)
+                if command_content is not None:
+                    logs_data['command_log'] = command_content
                 logs_data['nextflow_log_source'] = 'remote_diagnostics' if diagnostics else 'remote_returned'
         except (RemoteExecutionError, RemoteTransportError, OSError, ValueError, KeyError) as exc:
             logs_data['remote_read_error'] = str(exc)[:1000]

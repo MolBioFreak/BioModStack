@@ -848,6 +848,8 @@ async def rsync_to_remote(
     rsync_options = [
         "rsync",
         "--archive",
+        "--no-owner",
+        "--no-group",
         "--partial",
         "--protect-args",
     ]
@@ -907,6 +909,8 @@ async def rsync_from_remote(
                 [
                     "rsync",
                     "--archive",
+                    "--no-owner",
+                    "--no-group",
                     "--partial",
                     "--protect-args",
                     "--rsh",
@@ -968,6 +972,8 @@ async def rsync_selected_from_remote(
                     [
                         "rsync",
                         "--archive",
+                        "--no-owner",
+                        "--no-group",
                         "--partial",
                         "--protect-args",
                         "--from0",
