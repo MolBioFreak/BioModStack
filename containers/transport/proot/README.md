@@ -1,5 +1,20 @@
 # PRoot canonical-image reads and lazy private rootfs
 
+## Read-only access, openat2, execve, and pre-launch path lookups (bms4)
+
+`override_permissions()` previously checked only `open`, `openat`, and `stat*`
+for read-only permission narrowing. When a container ran bash file-permission
+tests (`[[ -r ]]`, `[[ -x ]]`), Python script execution/access checks
+(`access`, `faccessat`, `faccessat2`), `openat2(..., O_RDONLY)`, `execve`,
+`chdir`, `readlink*`, `getxattr*`, or PRoot's pre-launch CLI path resolution
+(`tracee->pid == getpid()`), `fake_id0` fell into the default `O_RDWR` path
+and temporarily added `S_IWUSR` (`0444 -> 0644 -> 0444`), changing `st_ctime_ns`
+on immutable `:ro` projected scripts and tripping `bms-container`'s exit-125
+unchanged-input guard. Narrow those read-only lookup syscalls (and pre-launch
+resolution) to `O_RDONLY` while preserving fake-root mutation emulation for
+`O_WRONLY`/`O_RDWR`/`O_TRUNC`/`O_CREAT` and inaccessible `0000` reads. The
+versioned `bms4` installation leaves `bms3` consumers untouched.
+
 ## Symlinked checkpoint reads (bms3)
 
 A regular file reached while resolving a symlink can be marked non-final by
@@ -128,7 +143,7 @@ The critical-runtime producer bundles this artifact as
 `lib/proot-x86_64-4_8_0`, alongside the changed bootstrap and container launcher.
 Its normal managed installation invokes bootstrap's udocker mode, which verifies
 upstream archives and the bundled engine and publishes a **new** tool directory:
-`<worker-root>/tools/udocker-1.3.17-bms3`. Existing tool directories are not edited.
+`<worker-root>/tools/udocker-1.3.17-bms4`. Existing tool directories are not edited.
 `bms_managed_runtime.container_environment` selects that directory.
 
 A controller-only update is insufficient. Deployment must include these source

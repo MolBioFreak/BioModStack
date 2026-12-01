@@ -47,8 +47,41 @@ def _absolute(path: Path) -> Path:
     return Path(os.path.abspath(path))
 
 
+_OVERLAYFS_DEV_CACHE: dict[int, bool] = {}
+
+
+def _is_overlayfs_dev(dev: int) -> bool:
+    cached = _OVERLAYFS_DEV_CACHE.get(dev)
+    if cached is not None:
+        return cached
+    is_overlay = False
+    target = f"{os.major(dev)}:{os.minor(dev)}"
+    try:
+        with open("/proc/self/mountinfo", "r", encoding="utf-8") as handle:
+            for line in handle:
+                parts = line.split(" - ", 1)
+                if len(parts) != 2:
+                    continue
+                left = parts[0].split()
+                right = parts[1].split()
+                if len(left) >= 3 and right and left[2] == target and right[0] == "overlay":
+                    is_overlay = True
+                    break
+    except OSError:
+        pass
+    _OVERLAYFS_DEV_CACHE[dev] = is_overlay
+    return is_overlay
+
+
 def _identity(info: os.stat_result) -> tuple:
-    return (info.st_dev, info.st_ino, info.st_mode, info.st_nlink,
+    # On Linux non-samefs overlayfs without xino, ovl_getattr() exposes
+    # non-persistent get_next_ino() directory st_ino values that change when
+    # the kernel evicts directory inodes from VFS cache under memory pressure,
+    # whereas regular upper files retain persistent inodes. Keep all persistent
+    # directory metadata (dev, mode, nlink, size, mtime_ns, ctime_ns) strictly
+    # pinned while normalizing only ephemeral overlayfs directory st_ino.
+    ino = None if (stat.S_ISDIR(info.st_mode) and _is_overlayfs_dev(info.st_dev)) else info.st_ino
+    return (info.st_dev, ino, info.st_mode, info.st_nlink,
             info.st_size, info.st_mtime_ns, info.st_ctime_ns)
 
 

@@ -969,6 +969,109 @@ describe('Provider-aware remote surfaces', () => {
         }
     });
 
+    it('renders telemetry analytics for all active remote workers in Combined and Remote tabs and allows narrowing to one worker', async () => {
+        const client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } });
+        const workerA = colabTarget({ id: 'colab:vm-a', provider_instance_id: 'vm-a', name: 'Colab Worker A' });
+        const workerB = colabTarget({ id: 'colab:vm-b', provider_instance_id: 'vm-b', name: 'Colab Worker B' });
+        const workerC = colabTarget({ id: 'colab:vm-c', provider_instance_id: 'vm-c', name: 'Colab Worker C' });
+        const targetsById = new Map([workerA, workerB, workerC].map((t) => [t.id, t]));
+        const systemPayload = {
+            gpus: [],
+            gpu_error: null,
+            cpu: { name: 'CPU', cores_physical: 4, cores_logical: 8, utilization: 0, per_core_utilization: [], frequency_current_mhz: 2000, frequency_max_mhz: 3000, temperature: null, power_watts: null },
+            ram: { total_gb: 32, used_gb: 8, available_gb: 24, utilization: 25, swap_total_gb: 0, swap_used_gb: 0, swap_percent: 0 },
+            timestamp: '2026-11-29T00:00:00Z',
+            cpu_history: [],
+            ram_history: [],
+        };
+        client.setQueryData(['execution-targets'], { data: [workerA, workerB, workerC] });
+        client.setQueryData(['colab-usage'], { data: sampleUsage });
+        client.setQueryData(['system'], { data: systemPayload });
+        const requestedTargets: string[] = [];
+        api.defaults.adapter = async (config) => {
+            if (config.url === '/api/gpu/status') {
+                return makeResponse(systemPayload, config);
+            }
+            if (config.url === '/api/telemetry/chart-history') {
+                return makeResponse({ generated_at_ms: Date.now(), next_cursor_ms: null, points: [] }, config);
+            }
+            if (config.url === '/api/execution-targets/active/telemetry') {
+                const targetId = String((config.params as Record<string, unknown> | undefined)?.execution_target_id ?? '');
+                requestedTargets.push(targetId);
+                const target = targetsById.get(targetId) ?? workerA;
+                return makeResponse({
+                    available: true,
+                    provider: 'colab',
+                    target,
+                    gpus: [],
+                    cpu: null,
+                    ram: null,
+                    disks: [],
+                    sample_interval_seconds: 10,
+                    cursor: 1,
+                    history: [],
+                }, config);
+            }
+            return makeResponse({}, config);
+        };
+
+        const container = document.createElement('div');
+        document.body.appendChild(container);
+        const root = createRoot(container);
+        try {
+            await act(async () => {
+                root.render(
+                    <MemoryRouter>
+                        <QueryClientProvider client={client}>
+                            <DashboardTelemetry />
+                        </QueryClientProvider>
+                    </MemoryRouter>,
+                );
+                await flush();
+            });
+            const select = container.querySelector<HTMLSelectElement>('select[aria-label="Telemetry worker"]');
+            expect(select).not.toBeNull();
+            expect(select!.value).toBe('__all__');
+            expect([...select!.options].map((opt) => opt.textContent?.trim())).toContain('All active workers (3)');
+            const tabs = [...container.querySelectorAll<HTMLButtonElement>('[role="tab"]')];
+            const remoteTab = tabs.find((b) => (b.textContent ?? '').includes('Colab (3 workers)'));
+            const combinedTab = tabs.find((b) => (b.textContent ?? '').trim() === 'Combined');
+            expect(remoteTab).toBeDefined();
+            expect(combinedTab).toBeDefined();
+
+            await act(async () => {
+                combinedTab!.click();
+                await flush();
+            });
+            const combinedSections = [...container.querySelectorAll<HTMLElement>('[data-bms-telemetry-worker]')];
+            expect(combinedSections.map((el) => el.getAttribute('data-bms-telemetry-worker'))).toEqual([
+                'colab:vm-a', 'colab:vm-b', 'colab:vm-c',
+            ]);
+            expect(container.querySelectorAll('[data-bms-remote-telemetry="true"]').length).toBe(3);
+            expect(new Set(requestedTargets)).toEqual(new Set(['colab:vm-a', 'colab:vm-b', 'colab:vm-c']));
+
+            await act(async () => {
+                remoteTab!.click();
+                await flush();
+            });
+            expect(container.querySelector('[data-bms-telemetry-remote-fleet="true"]')).not.toBeNull();
+            expect(container.querySelectorAll('[data-bms-remote-telemetry="true"]').length).toBe(3);
+
+            await act(async () => {
+                const valueSetter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value')!.set!;
+                valueSetter.call(select!, 'colab:vm-b');
+                select!.dispatchEvent(new Event('change', { bubbles: true }));
+                await flush();
+            });
+            expect(container.querySelectorAll('[data-bms-remote-telemetry="true"]').length).toBe(1);
+            const narrowedTabs = [...container.querySelectorAll<HTMLButtonElement>('[role="tab"]')].map((b) => b.textContent?.trim() ?? '');
+            expect(narrowedTabs.some((label) => label.includes('Colab Worker B'))).toBe(true);
+        } finally {
+            await act(async () => root.unmount());
+            client.clear();
+        }
+    });
+
     it('assertLocalOnlySubmission rejects active Colab placement and permits Local', () => {
         window.history.replaceState({}, '', '/submit');
         expect(() => assertLocalOnlySubmission('Boltz API')).not.toThrow();

@@ -91,9 +91,12 @@ def test_cuda_contract_modes_and_device_isolation() -> None:
 
 def test_engine_helpers_water_posres_and_replica_seed() -> None:
     assert engine._solvent_coordinates_for("opc") == "tip4p.gro"
+    assert engine._solvent_coordinates_for("opc", "spc216.gro") == "tip4p.gro"
     assert engine._solvent_coordinates_for("tip4pew") == "tip4p.gro"
     assert engine._solvent_coordinates_for("tip3p") == "spc216.gro"
+    assert engine._solvent_coordinates_for("tip3p", "tip4p.gro") == "spc216.gro"
     assert engine._solvent_coordinates_for("opc", "custom.gro") == "custom.gro"
+    assert engine._solvent_coordinates_for("tip3p", "custom.gro") == "custom.gro"
 
     assert engine._mdp_has_posres({"define": "-DPOSRES"}) is True
     assert engine._mdp_has_posres({"define": "-DPOSRES_BB -DFLEXIBLE"}) is True

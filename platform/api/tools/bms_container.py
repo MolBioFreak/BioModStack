@@ -248,7 +248,7 @@ def _derive_managed_img(store, digest, image_fd, image, image_parent, before, so
     with _directory(cache_root, create=True) as parent:
         _recover_managed_img_stages(cache_root, digest)
         path = cache_root / ('.rootfs-' + digest)
-        if path.name in os.listdir(parent):
+        if path.name in views._listdir(parent):
             return path, views.verify_derivation(path, source_identity, verification=verification, full=False)[1]
         name = '.derive-' + digest + '-' + uuid.uuid4().hex
         os.mkdir(name, 0o700, dir_fd=parent)
@@ -278,7 +278,7 @@ def _derive_managed_img(store, digest, image_fd, image, image_parent, before, so
             if views.snapshot_tree(stage / 'rootfs') != tree:
                 raise ValueError('derived rootfs integrity changed before publication')
             views._check_directory(cache_root, parent)
-            if path.name in os.listdir(parent):
+            if path.name in views._listdir(parent):
                 raise ValueError('derivation appeared during publication')
             os.rename(name, path.name, src_dir_fd=parent, dst_dir_fd=parent)
             os.fsync(parent)
@@ -292,7 +292,7 @@ def _derive_managed_img(store, digest, image_fd, image, image_parent, before, so
             if views.snapshot_tree(path / 'rootfs') != tree:
                 raise ValueError('derived rootfs integrity changed during publication')
         finally:
-            if name in os.listdir(parent):
+            if name in views._listdir(parent):
                 views._remove(parent, name)
         if verification is not None:
             verification.update(stage_verification)
@@ -528,6 +528,9 @@ def _describe_snapshot_diff(before, after, *, limit=8):
             if len(items) > limit:
                 sample += f' (+{len(items) - limit} more)'
             parts.append(f'{label}=[{sample}]')
+    if modified:
+        first = modified[0]
+        parts.append(f'first_diff({first}): {before[first]!r} -> {after[first]!r}')
     return ', '.join(parts) if parts else 'unknown'
 
 

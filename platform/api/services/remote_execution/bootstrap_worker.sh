@@ -97,14 +97,14 @@ apptainer --version >/dev/null || fail 'Apptainer installation failed'
 python3 - "$2" "$(dirname "$0")/proot-x86_64-4_8_0" <<'PY_INSTALL'
 import hashlib, json, os, pathlib, shutil, tarfile, tempfile, urllib.request, zipfile
 root = pathlib.Path(__import__('sys').argv[1])
-final = root / 'tools/udocker-1.3.17-bms3'
+final = root / 'tools/udocker-1.3.17-bms4'
 final.parent.mkdir(parents=True, exist_ok=True)
 if final.parent.is_symlink():
     raise ValueError('udocker tool root must not be a symlink')
 # Derived from both checksum-pinned upstream archives, bundled PRoot and launcher.
 # This independently authenticates the receipt; a locally rewritten receipt
 # must never be able to bless altered installed files.
-INSTALLED_MANIFEST_SHA256 = 'ace679f37035a12ce7d8da7f1db5f73a97c0cfa138c373b02620ca4c7867a28a'
+INSTALLED_MANIFEST_SHA256 = 'd617ccdd08d0f918dc01f11cc030e2d45897c62c4b32111ebc8317a6cb3b1f45'
 
 def installed_file(name, *, retain=False):
     import stat
@@ -194,7 +194,7 @@ if not installed():
         # Only the modern-kernel engine changes; udocker and the legacy engine
         # remain byte-pinned upstream. Recipe/source: containers/transport/proot.
         patched = pathlib.Path(__import__('sys').argv[2]).read_bytes()
-        if hashlib.sha256(patched).hexdigest() != '55047d1f180eb3a93483ea3d68da6b2f87eeba0fd68ca50642e9697fa3bf3ec3':
+        if hashlib.sha256(patched).hexdigest() != '16332a6fd9dc887069c1f66fd6a36785b538a54335168a4baeacb72cd1d7b294':
             raise ValueError('bundled PRoot checksum mismatch')
         (stage / 'engines/bin/proot-x86_64-4_8_0').write_bytes(patched)
         launcher = stage / 'bin/udocker'

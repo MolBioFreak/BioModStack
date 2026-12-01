@@ -6413,6 +6413,9 @@ def compile_nextflow_invocation(
         **{('ppiflow', generation_mode): 'workstation_ryzen7960x'
            for generation_mode in ('protein_binder', 'antibody_binder', 'nanobody_binder')},
         ('ligandmpnn', 'interface_context'): 'ligandmpnn_interface_context',
+        **{('ligandmpnn', native_mode): 'protein_sequence_design'
+           for native_mode in LIGANDMPNN_DESIGN_MODES},
+        ('laproteina', 'evaluate'): 'workstation_ryzen7960x',
         ('esmfold2', 'blind_pose'): 'esmfold2',
         ('esmfold2', 'predict'): 'esmfold2',
         ('esmfold2', 'complex'): 'esmfold2',
@@ -6424,6 +6427,7 @@ def compile_nextflow_invocation(
         ('nanopore', 'construct_screening'): 'ont_construct_screening',
         ('nanopore', 'methylation_analysis'): 'ont_methylation_analysis',
         ('nanopore', 'fastq_qc'): 'ont_fastq_qc',
+        ('nanopore', 'pooled_reference_assignment'): 'ont_pooled_reference_assignment',
         ('nanopore', 'wf_clone_validation'): 'wf_clone_validation',
         ('nanopore', 'clone_validation'): 'wf_clone_validation',
         # Protenix structure prediction

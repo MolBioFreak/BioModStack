@@ -82,3 +82,62 @@ def test_reader_accepts_zero_yield_and_rejects_escape(tmp_path):
     manifest.write_text(json.dumps(doc))
     with pytest.raises(ValueError, match='escapes'):
         read_design_result(tmp_path)
+
+
+@pytest.mark.parametrize('mode', sorted(MODES))
+def test_ligandmpnn_design_modes_compile_to_protein_sequence_design_profile(tmp_path, monkeypatch, mode):
+    import hashlib
+    import paths
+    import services.nextflow as nextflow_svc
+    monkeypatch.setattr(paths, 'get_inputs_dir', lambda: tmp_path)
+    monkeypatch.setattr(nextflow_svc, 'resolve_nextflow_executable', lambda: 'nextflow')
+    pdb = tmp_path / 'target.pdb'
+    pdb.write_text('ATOM      1  CA  ALA A   1       0.000   0.000   0.000  1.00 20.00           C\nEND\n')
+    out_dir = tmp_path / 'out'
+    out_dir.mkdir()
+    req_doc = prepare_design_request(mode, {'target_pdb': str(pdb)})
+    req_doc['source'] = {'requested_path': str(pdb), 'sha256': hashlib.sha256(pdb.read_bytes()).hexdigest()}
+    req_path = tmp_path / f'{mode}.request.json'
+    req_path.write_text(json.dumps(req_doc, sort_keys=True))
+    cmd = nextflow_svc.build_nextflow_command(
+        model_id='ligandmpnn',
+        mode=mode,
+        params={
+            'target_pdb': str(pdb),
+            'ligandmpnn_design_request': str(req_path),
+            'ligandmpnn_design_input': str(pdb),
+        },
+        output_dir=str(out_dir),
+    )
+    assert '-profile' in cmd
+    profiles = cmd[cmd.index('-profile') + 1].split(',')
+    assert 'protein_sequence_design' in profiles, f'{mode} resolved to unexpected profiles {profiles!r}'
+    assert mode not in profiles
+
+
+def test_laproteina_evaluate_compiles_to_defined_nextflow_profile(tmp_path, monkeypatch):
+    import services.nextflow as nextflow_svc
+    monkeypatch.setattr(nextflow_svc, 'resolve_nextflow_executable', lambda: 'nextflow')
+    closure = tmp_path / 'closure'
+    closure.mkdir()
+    (closure / 'request.json').write_text('{}')
+    out_dir = tmp_path / 'out'
+    out_dir.mkdir()
+    cmd = nextflow_svc.build_nextflow_command(
+        model_id='laproteina',
+        mode='evaluate',
+        params={
+            'laproteina_evaluation_request': {
+                'samples_slot': 'samples',
+                'config_slot': 'config',
+                'job_id': 1,
+                'ncpus': 2,
+            },
+            'laproteina_evaluation_input_closure': str(closure),
+        },
+        output_dir=str(out_dir),
+    )
+    assert '-profile' in cmd
+    profiles = cmd[cmd.index('-profile') + 1].split(',')
+    assert 'workstation_ryzen7960x' in profiles, f'laproteina/evaluate resolved to unexpected profiles {profiles!r}'
+    assert 'evaluate' not in profiles

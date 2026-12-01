@@ -352,7 +352,7 @@ describe('DashboardTelemetry worker and scope isolation', () => {
         };
 
         await act(async () => { await settle(); });
-        expect(view.container.querySelector<HTMLSelectElement>('[aria-label="Telemetry worker"]')!.value).toBe('vast:1');
+        expect(view.container.querySelector<HTMLSelectElement>('[aria-label="Telemetry worker"]')!.value).toBe('__all__');
         expect(reads).toEqual([]);
 
         await selectWorker('vast:1');

@@ -1007,7 +1007,7 @@ async def probe_readiness(connection: RemoteConnection) -> dict[str, object]:
         f"mkdir -p {shlex.quote(root)}/{{revisions,runtimes,attempts,incoming,cache}}; "
         f"test -w {shlex.quote(root)}; "
         "for c in python3 bash rsync tar sha256sum java unsquashfs nvidia-smi; do command -v \"$c\" >/dev/null || { echo \"missing:$c\"; exit 20; }; done; "
-        f"command -v apptainer >/dev/null || command -v udocker >/dev/null || test -x {shlex.quote(root)}/tools/udocker-1.3.17-bms3/bin/udocker || {{ echo \"missing:apptainer\"; exit 20; }}; "
+        f"command -v apptainer >/dev/null || command -v udocker >/dev/null || test -x {shlex.quote(root)}/tools/udocker-1.3.17-bms4/bin/udocker || {{ echo \"missing:apptainer\"; exit 20; }}; "
         "python3 -c 'import json,platform,shutil,subprocess,sys; "
         "g=subprocess.run([\"nvidia-smi\",\"--query-gpu=index,uuid,name,memory.total\",\"--format=csv,noheader,nounits\"],capture_output=True,text=True,check=True); "
         f"print(json.dumps({{\"architecture\":platform.machine(),\"free_bytes\":shutil.disk_usage(sys.argv[1]).free,\"gpus\":[x.strip() for x in g.stdout.splitlines() if x.strip()]}}))' {shlex.quote(root)}"

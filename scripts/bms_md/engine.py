@@ -117,7 +117,11 @@ def _solvent_coordinates_for(water_model: str, explicit: str | None = None) -> s
         if explicit and explicit != "spc216.gro":
             return explicit
         return "tip4p.gro"
-    return explicit or "spc216.gro"
+    # 3-point water models MUST NOT inherit the 4-site default template (tip4p.gro), which adds an extra virtual site
+    # per SOL residue and fails gmx grompp with a coordinate/topology atom-count mismatch.
+    if explicit and explicit != "tip4p.gro":
+        return explicit
+    return "spc216.gro"
 
 
 def read_xtc_frame_map(trajectory: Path, replica: int) -> dict[str, Any]:
@@ -362,13 +366,19 @@ class GromacsEngine:
         copied_structure = system_dir / f"input{structure.suffix.lower() or '.pdb'}"
         shutil.copy2(structure, copied_structure)
 
+        resolved_preparation = config.get("chemistry", {}).get("resolved_preparation", {})
+        explicit_preparation = config.get("preparation") or {}
         preparation = {
             **_DEFAULT_CONFIG["preparation"],
-            **config.get("chemistry", {}).get("resolved_preparation", {}),
-            **(config.get("preparation") or {}),
+            **resolved_preparation,
+            **explicit_preparation,
         }
         water_model = str(preparation["water_model"])
-        solvent_coords = _solvent_coordinates_for(water_model, preparation.get("solvent_coordinates"))
+        explicit_solvent = (
+            explicit_preparation.get("solvent_coordinates")
+            or resolved_preparation.get("solvent_coordinates")
+        )
+        solvent_coords = _solvent_coordinates_for(water_model, explicit_solvent)
         processed = system_dir / "processed.gro"
         boxed = system_dir / "boxed.gro"
         solvated = system_dir / "solvated.gro"

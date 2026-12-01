@@ -27,7 +27,49 @@ def identity(path):
 
 
 def test_shipped_proot_pin():
-    assert hashlib.sha256(PROOT.read_bytes()).hexdigest() == '55047d1f180eb3a93483ea3d68da6b2f87eeba0fd68ca50642e9697fa3bf3ec3'
+    assert hashlib.sha256(PROOT.read_bytes()).hexdigest() == '16332a6fd9dc887069c1f66fd6a36785b538a54335168a4baeacb72cd1d7b294'
+
+
+def test_readonly_access_openat2_exec_and_python_script_preserve_identity(tmp_path):
+    script = tmp_path / 'report.py'
+    script.write_text('#!/usr/bin/env python3\nprint("ok")\n')
+    script.chmod(0o555)
+    readonly_file = tmp_path / 'readonly.py'
+    readonly_file.write_text('print("ok")\n')
+    readonly_file.chmod(0o444)
+    ro_dir = tmp_path / 'rodir'
+    ro_dir.mkdir()
+    ro_dir.chmod(0o555)
+    before = identity(script), identity(readonly_file), identity(ro_dir)
+    try:
+        run_guest(
+            '''import ctypes, os, struct, subprocess, sys
+libc = ctypes.CDLL(None, use_errno=True)
+script, ro_file, ro_dir = sys.argv[1], sys.argv[2], sys.argv[3]
+for mode in (os.F_OK, os.R_OK, os.X_OK, os.W_OK):
+    os.access(ro_file, mode)
+assert libc.syscall(21, ro_file.encode(), os.R_OK) == 0
+assert libc.syscall(269, -100, ro_file.encode(), os.R_OK) == 0
+assert libc.syscall(439, -100, ro_file.encode(), os.R_OK, 0) == 0
+how = struct.pack('<QQQ', os.O_RDONLY, 0, 0)
+fd = libc.syscall(437, -100, ro_file.encode(), how, len(how))
+assert fd >= 0, ctypes.get_errno()
+os.close(fd)
+os.chdir(ro_dir)
+subprocess.run(['/bin/bash', '-c', f'[[ -r "{ro_file}" ]]'], check=True)
+subprocess.run([sys.executable, '-B', ro_file], check=True)
+subprocess.run([script], check=True)
+''',
+            script,
+            readonly_file,
+            ro_dir,
+        )
+        # Also test direct PRoot launch of an immutable 0555 script (pre-launch CLI resolution).
+        direct = subprocess.run([str(PROOT), '-0', '-r', '/', str(script)], text=True, capture_output=True, timeout=30)
+        assert direct.returncode == 0, direct.stdout + direct.stderr
+        assert before == (identity(script), identity(readonly_file), identity(ro_dir))
+    finally:
+        ro_dir.chmod(0o700)
 
 
 @pytest.mark.parametrize('call', ['open', 'openat'])
