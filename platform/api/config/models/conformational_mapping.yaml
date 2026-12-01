@@ -3,9 +3,9 @@ name: Conformational Mapping
 version: "1.0.0"
 category: structure_prediction
 description: >
-  Authenticated conformational mapping for complete-complex Protenix ensembles,
-  canonical-only instrumented ConforNets hypotheses, and immutable registered
-  structure imports. Submission uses the dedicated typed API.
+  Authenticated conformational mapping for complete-complex Protenix and BioEmu2
+  ensembles, canonical-only instrumented ConforNets hypotheses, and immutable
+  registered structure imports. Submission uses the dedicated typed API.
 container: conformational_mapping.sif
 workflow: conformational_mapping
 experimental: false
@@ -29,6 +29,7 @@ modes:
       - runtime_policy
       - analysis_policy
       - confornets
+      - bioemu2
       - registered_snapshot_id
       - registered_artifact_ids
       - registered_sequence_id
@@ -38,7 +39,7 @@ modes:
       - registered_transfer_id
 
 params:
-  - {name: backend, type: string, description: Explicit canonical backend; no automatic substitution., required: true, enum: [protenix_v2_ensemble, confornets, external_import]}
+  - {name: backend, type: string, description: Explicit canonical backend; no automatic substitution., required: true, enum: [protenix_v2_ensemble, bioemu2_ensemble, confornets, external_import]}
   - {name: targets, type: object, description: Ordered cm_request_v1 target identities., required: true, hidden: true}
   - {name: ordered_seeds, type: object, description: Ordered unique signed 32-bit seed authority., required: true, hidden: true}
   - {name: generated_json_ordered_seeds, type: object, description: Internal generated-request seed echo used only for conflict validation., hidden: true}
@@ -48,6 +49,7 @@ params:
   - {name: runtime_policy, type: object, description: Mutually exclusive default or explicit runtime policy., required: true, hidden: true}
   - {name: analysis_policy, type: object, description: Versioned support and ranking policy., required: true, hidden: true}
   - {name: confornets, type: object, description: Strict single-chain ConforNets coordinate-plan controls., hidden: true}
+  - {name: bioemu2, type: object, description: BioEmu2 all-atom ensemble sampling, steering, contact, and physicality controls., hidden: true}
   - {name: registered_snapshot_id, type: string, description: Principal-owned complete-complex snapshot registry ID.}
   - {name: registered_artifact_ids, type: object, description: Exactly one principal-owned import structure registry ID for external import.}
   - {name: registered_sequence_id, type: string, description: Principal-owned ConforNets protein-sequence registry ID.}

@@ -4191,7 +4191,7 @@ def _native_plan_metadata_settings(model_id, params):
     if not isinstance(document, dict):
         raise ValueError('Selected native configuration must be an object')
     settings[key] = document
-    if key == 'cm_request' and document.get('backend') == 'protenix_v2_ensemble':
+    if key == 'cm_request' and document.get('backend') in {'protenix_v2_ensemble', 'bioemu2_ensemble'}:
         registry_path = path.parent / 'cm_runtime_registry_v1.json'
         if registry_path.is_file():
             from scripts.lib.portable_inputs import _contained
@@ -5103,6 +5103,7 @@ def _compile_conformational_mapping_invocation(
     unknown = sorted(set(params) - {
         "cm_request_path", "gpu_id", "resume_work_dir", "run_frustratometer",
         "pytorch_frustratometer_container_path",
+        "bioemu2_container_path", "bioemu2_weights",
         *msa_params,
     })
     if unknown:
@@ -5193,6 +5194,22 @@ def _compile_conformational_mapping_invocation(
         if weights.is_dir():
             native_parameters['protenix_weights'] = str(weights.resolve(strict=True))
             command.extend(['--protenix_weights', native_parameters['protenix_weights']])
+    if cm_request.get('backend') == 'bioemu2_ensemble':
+        bioemu2_sif = str(
+            params.get('bioemu2_container_path')
+            or os.environ.get('BMS_BIOEMU2_CONTAINER_PATH', '')
+        ).strip()
+        if bioemu2_sif:
+            native_parameters['bioemu2_container_path'] = bioemu2_sif
+            command.extend(['--bioemu2_container_path', bioemu2_sif])
+        bioemu2_weights_raw = str(
+            params.get('bioemu2_weights')
+            or os.environ.get('BMS_BIOEMU2_WEIGHTS', '')
+        ).strip()
+        weights = Path(bioemu2_weights_raw) if bioemu2_weights_raw else (get_weights_root() / 'bioemu2')
+        if weights.is_dir():
+            native_parameters['bioemu2_weights'] = str(weights.resolve(strict=True))
+            command.extend(['--bioemu2_weights', native_parameters['bioemu2_weights']])
     envelope = cm_portable_bindings(params)
     if envelope is not None:
         binding_path = Path(output_dir) / '.cm-portable-input-bindings.json'
