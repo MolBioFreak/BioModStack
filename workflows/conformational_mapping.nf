@@ -4,6 +4,7 @@ nextflow.enable.dsl = 2
 
 include { CONFORMATIONAL_MAPPING_CONFORNETS } from '../modules/conformational_mapping_confornets.nf'
 include { CONFORMATIONAL_MAPPING_PROTENIX } from '../modules/conformational_mapping_protenix.nf'
+include { CONFORMATIONAL_MAPPING_BIOEMU2 } from '../modules/conformational_mapping_bioemu2.nf'
 include { CONFORMATIONAL_MAPPING_IMPORT } from '../modules/conformational_mapping_import.nf'
 include { PrepareConformationalMappingFrustratometer; CanonicalConformationalAnalysisPlane; FinalizeConformationalMappingEnsembleOnly } from '../modules/conformational_mapping_frustratometer.nf'
 include { FrustratometerParentFanout } from '../modules/frustratometer_parent.nf'
@@ -64,6 +65,13 @@ workflow {
         canonicalInputs = CONFORMATIONAL_MAPPING_PROTENIX.out.canonical.map {
             request_id, canonical_dir ->
             tuple(request_id, 'canonical_protenix', requestRootPath, canonical_dir)
+        }
+    }
+    else if (request.backend == 'bioemu2_ensemble') {
+        CONFORMATIONAL_MAPPING_BIOEMU2(requestTuples)
+        canonicalInputs = CONFORMATIONAL_MAPPING_BIOEMU2.out.canonical.map {
+            request_id, canonical_dir ->
+            tuple(request_id, 'canonical_bioemu2', requestRootPath, canonical_dir)
         }
     }
     else if (request.backend == 'confornets') {
