@@ -266,32 +266,75 @@ def _build_bioemu2_result_tree(
     snapshot = _make_complex_snapshot(target_id=request_doc['targets'][0]['target_id'], candidate_ids=cids)
     snapshot_sha = canonical_sha256(snapshot)
 
+    exec_snapshot_doc = {
+        'schema_name': 'cm_bioemu2_execution_snapshot',
+        'schema_version': 1,
+        'status': 'verified_before_execution',
+        'model_id': BIOEMU2_MODEL_ID,
+        'checkpoint': {
+            'source_path': 'bioemu2-preview/checkpoint.ckpt',
+            'snapshot_path': 'bioemu2-preview/checkpoint.ckpt',
+            'expected_sha256': '3' * 64,
+            'observed_source': {'device': 1, 'inode': 1001, 'mode': 0o444, 'size': 2047661181, 'mtime_ns': 1, 'sha256': '3' * 64, 'bytes': 2047661181},
+            'verified_snapshot': {'sha256': '3' * 64, 'bytes': 2047661181, 'mode': 0o444, 'logical_reference_only': True},
+        },
+        'config': {
+            'source_path': 'bioemu2-preview/config.yaml',
+            'snapshot_path': 'bioemu2-preview/config.yaml',
+            'expected_sha256': '6' * 64,
+            'observed_source': {'device': 1, 'inode': 1002, 'mode': 0o444, 'size': 1672, 'mtime_ns': 1, 'sha256': '6' * 64, 'bytes': 1672},
+            'verified_snapshot': {'sha256': '6' * 64, 'bytes': 1672, 'mode': 0o444, 'logical_reference_only': True},
+        },
+        'wrapper': {
+            'source_path': 'scripts/run_bioemu2_conformational_mapping.py',
+            'snapshot_path': 'bms-wrapper/run_bioemu2_conformational_mapping.py',
+            'expected_sha256': '7' * 64,
+            'observed_source': {'device': 1, 'inode': 1003, 'mode': 0o644, 'size': 1234, 'mtime_ns': 1, 'sha256': '7' * 64, 'bytes': 1234},
+            'verified_snapshot': {'sha256': '7' * 64, 'bytes': 1234, 'mode': 0o644, 'logical_reference_only': False},
+        },
+    }
+    snap_rel = 'native/cm_bioemu2_execution_snapshot_v1.json'
+    snap_bytes = canonical_json_bytes(exec_snapshot_doc)
+    (result_root / snap_rel).write_bytes(snap_bytes)
+    snap_file_sha = hashlib.sha256(snap_bytes).hexdigest()
+
     attestation_doc = {
         'schema_name': 'cm_bioemu2_runtime_attestation',
         'schema_version': 1,
         'status': 'observed_and_verified',
+        'runtime_image': {'sha256': '4' * 64, 'bytes': 1024, 'measurement': 'fixture'},
+        'execution_snapshot': {'receipt': exec_snapshot_doc, 'sha256': snap_file_sha, 'bytes': len(snap_bytes)},
+        'checkpoint': {'sha256': '3' * 64, 'bytes': 2047661181, 'relative_path': 'bioemu2-preview/checkpoint.ckpt', 'logical_reference_only': True},
+        'config': {'sha256': '6' * 64, 'bytes': 1672, 'relative_path': 'bioemu2-preview/config.yaml', 'logical_reference_only': True},
+        'backend_source': {
+            'distribution': 'bioemu2',
+            'distribution_version': '0.1.0rc0',
+            'commit': BIOEMU2_UPSTREAM_COMMIT,
+            'upstream_repo': 'https://github.com/microsoft/bioemu2',
+            'upstream_tag': BIOEMU2_UPSTREAM_TAG,
+            'hf_repo': 'microsoft/bioemu2',
+            'hf_revision': 'dd4b0c1b69984b68edcb6200a544213be4d75242',
+            'measurement': 'fixture',
+        },
+        'executed_wrapper': {'relative_path': 'bms-wrapper/run_bioemu2_conformational_mapping.py', 'sha256': '7' * 64, 'bytes': 1234},
         'backend_version': BIOEMU2_UPSTREAM_TAG,
         'backend_commit': BIOEMU2_UPSTREAM_COMMIT,
-        'model_id': BIOEMU2_MODEL_ID,
+        'runtime_identity': 'bioemu2-fixture',
         'container_digest': 'sha256:' + '4' * 64,
         'checkpoint_sha256': '3' * 64,
+        'config_sha256': '6' * 64,
+        'model_id': BIOEMU2_MODEL_ID,
+        'offline_enforcement': {'hf_hub_offline': True, 'transformers_offline': True, 'network_guard_active': True, 'blocked_network_attempts': []},
+        'started_at': '2026-12-01T00:00:00Z',
+        'completed_at': '2026-12-01T00:01:00Z',
+        'command': ['python3', 'run_bioemu2_conformational_mapping.py'],
+        'global_artifacts': [{'semantic_role': 'runtime_attestation', 'relative_path': 'native/cm_bioemu2_runtime_attestation_v1.json'}],
         'attestation_sha256': '5' * 64,
     }
     att_rel = 'native/cm_bioemu2_runtime_attestation_v1.json'
     att_bytes = canonical_json_bytes(attestation_doc)
     (result_root / att_rel).write_bytes(att_bytes)
     att_sha = hashlib.sha256(att_bytes).hexdigest()
-
-    exec_snapshot_doc = {
-        'schema_name': 'cm_bioemu2_execution_snapshot',
-        'schema_version': 1,
-        'status': 'verified_before_execution',
-        'checkpoint': {'sha256': '3' * 64, 'relative_path': 'bioemu2-preview/checkpoint.ckpt'},
-    }
-    snap_rel = 'native/cm_bioemu2_execution_snapshot_v1.json'
-    snap_bytes = canonical_json_bytes(exec_snapshot_doc)
-    (result_root / snap_rel).write_bytes(snap_bytes)
-    snap_file_sha = hashlib.sha256(snap_bytes).hexdigest()
 
     native_files: list[dict[str, Any]] = [
         {
