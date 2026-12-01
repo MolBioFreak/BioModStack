@@ -9,12 +9,13 @@ def structurepredictionPublishMode(workDir, outputDir) {
 }
 
 // Modules for predicting 3D protein structure directly from amino acid sequence
-// Supported predictors: Boltz-2, Protenix, ESMFold2
+// Supported predictors: Boltz-2, Protenix, OpenDDE v2, ESMFold2
 
 import groovy.json.JsonOutput
 import groovy.json.JsonSlurper
 
 include { ProtenixPredict ; ProtenixFromComplex ; PrepProtenixComplex } from './protenix.nf'
+include { OpenDDEPredict ; OpenDDEFromComplex ; PrepOpenDDEComplex } from './opendde.nf'
 include { ESMFold2Predict } from './esmfold2.nf'
 include { ESMFold2MSAPredict; esmfold2ContractInputs; esmfold2ComponentDocument } from './esmfold2.nf'
 
@@ -30,11 +31,12 @@ def resolveBooleanParam(value, defaultValue) {
 
 // The task-produced manifest owns native keys; paths only prove exact membership.
 // Keep this on the existing canonical channel, before any staging/flattening.
-def protenixManifestProducerOutputs(outputs, sequenceInput) {
+def protenixManifestProducerOutputs(outputs, sequenceInput, expectedMethod = 'protenix') {
+    def producerLabel = expectedMethod == 'protenix' ? 'Protenix' : expectedMethod
     return outputs.flatMap { rawOutput ->
         def values = rawOutput instanceof Collection ? rawOutput as List : [rawOutput]
         if (values.size() != 3) {
-            throw new IllegalArgumentException('Protenix producer requires task-coupled manifest identity')
+            throw new IllegalArgumentException(producerLabel + ' producer requires task-coupled manifest identity')
         }
         def authority = values[0]
         def metadataFields = [
@@ -71,7 +73,7 @@ def protenixManifestProducerOutputs(outputs, sequenceInput) {
             def key = record instanceof Map ? record.producer_output_key : null
             if (!(key instanceof String) || !key || key.startsWith('/') || key.contains('\\') ||
                 key.split('/', -1).any { it in ['', '.', '..'] } || byKey.containsKey(key) ||
-                record.producer_method != 'protenix' ||
+                record.producer_method != expectedMethod ||
                 !(record.producer_artifact_sha256 instanceof String) ||
                 !(record.producer_artifact_sha256 ==~ /[0-9a-f]{64}/)) {
                 throw new IllegalArgumentException('Protenix producer manifest contains invalid or duplicate identity')
@@ -118,8 +120,8 @@ def protenixManifestProducerOutputs(outputs, sequenceInput) {
 }
 
 def canonicalProducerOutputs(outputs, producerMethod) {
-    if (producerMethod == 'protenix') {
-        return protenixManifestProducerOutputs(outputs, true)
+    if (producerMethod in ['protenix', 'opendde']) {
+        return protenixManifestProducerOutputs(outputs, true, producerMethod)
     }
     def outputRoots = [
         esmfold2: '/esmfold2_results/',
@@ -523,8 +525,8 @@ def sequenceCanonicalProducerOutputs(outputs, producerMethod) {
 }
 
 def complexCanonicalProducerOutputs(outputs, producerMethod = 'boltz') {
-    if (producerMethod == 'protenix') {
-        return protenixManifestProducerOutputs(outputs, false)
+    if (producerMethod in ['protenix', 'opendde']) {
+        return protenixManifestProducerOutputs(outputs, false, producerMethod)
     }
     outputs.flatMap { producerSample, producerManifest, produced ->
         def manifest = new groovy.json.JsonSlurper().parse(producerManifest)
@@ -1814,6 +1816,20 @@ workflow structure_prediction_wf {
             canonical_structures = canonical_structures.mix(protenix_canonical_outputs)
         }
 
+        if (pred_method == 'opendde') {
+            // OpenDDE v2 consumes controller-prepared Neurosnap/ColabFold MSAs
+            OpenDDEPredict(typed_inputs.map { meta, seq, name ->
+                    tuple(meta, seq, name, params.opendde_prepared_msa_dir ? file(params.opendde_prepared_msa_dir, checkIfExists: true) : [])
+                })
+            opendde_canonical_outputs = canonicalProducerOutputs(
+                OpenDDEPredict.out.typed_cifs, 'opendde'
+            )
+            structures = structures.mix(
+                opendde_canonical_outputs.map { producer_meta, predicted -> predicted }
+            )
+            canonical_structures = canonical_structures.mix(opendde_canonical_outputs)
+        }
+
         if (pred_method == 'esmfold2') {
             def esmfold2_outputs
             if (params.containsKey('core_protein_scientific_contract') || params.sequence_batch_json_path) {
@@ -1862,7 +1878,7 @@ workflow complex_prediction_wf {
 
     main:
     def pred_method = params.pred_method ?: 'boltz'
-    boltz_inputs = pred_method != 'protenix' ? checkedBoltzInputs(input_ch, 'BoltzFromComplex') : input_ch
+    boltz_inputs = !(pred_method in ['protenix', 'opendde']) ? checkedBoltzInputs(input_ch, 'BoltzFromComplex') : input_ch
 
     structures = channel.empty()
     canonical_candidates = channel.empty()
@@ -1875,6 +1891,17 @@ workflow complex_prediction_wf {
         ProtenixFromComplex(PrepProtenixComplex.out.protenix_json)
         canonical_candidates = complexCanonicalProducerOutputs(
             ProtenixFromComplex.out.canonical_structures, 'protenix'
+        )
+        structures = canonical_candidates.map { producer_meta, predicted -> predicted }
+    }
+    else if (pred_method == 'opendde') {
+        // Convert BMS JSON -> OpenDDE v2 JSON, then predict.
+        PrepOpenDDEComplex(input_ch.map { name, complexJson, msaFile ->
+            tuple(name, complexJson, msaFile, params.opendde_prepared_msa_dir ? file(params.opendde_prepared_msa_dir, checkIfExists: true) : [])
+        })
+        OpenDDEFromComplex(PrepOpenDDEComplex.out.opendde_json)
+        canonical_candidates = complexCanonicalProducerOutputs(
+            OpenDDEFromComplex.out.canonical_structures, 'opendde'
         )
         structures = canonical_candidates.map { producer_meta, predicted -> predicted }
     }

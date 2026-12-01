@@ -966,6 +966,77 @@ def _input_assets(
         path = Path(reference["source_path"])
         digest = hashlib.sha256(str(path).encode("utf-8")).hexdigest()[:16]
         selected.setdefault(path, f"{digest}/{path.name}")
+    if native_invocation.model_id == 'opendde':
+        from scripts.lib.portable_inputs import _contained, native_reference_fields
+        prepared_msa = params.get('opendde_prepared_msa_dir')
+        if prepared_msa:
+            prepared_dir = Path(str(prepared_msa)).expanduser()
+            if (not prepared_dir.is_absolute()
+                    or any(part.is_symlink() for part in (prepared_dir, *prepared_dir.parents))):
+                raise RemoteBundleError('Prepared OpenDDE MSA directory must be an absolute symlink-free path')
+            resolved_msa = prepared_dir.resolve()
+            if not resolved_msa.is_dir() or not any(_under(resolved_msa, root) for root in input_roots):
+                raise RemoteBundleError('Prepared OpenDDE MSA directory is unavailable or outside managed inputs')
+            manifest_file = resolved_msa / 'msa-inputs.json'
+            if manifest_file.is_symlink() or not manifest_file.is_file():
+                raise RemoteBundleError('Prepared OpenDDE MSA directory lacks a regular msa-inputs.json')
+            expected_sha = params.get('opendde_prepared_msa_sha256')
+            if expected_sha and _sha256_file(manifest_file) != str(expected_sha):
+                raise RemoteBundleError('Prepared OpenDDE MSA manifest digest mismatch')
+            msa_digest = hashlib.sha256(str(resolved_msa).encode('utf-8')).hexdigest()[:16]
+            selected.setdefault(resolved_msa, f'{msa_digest}/{resolved_msa.name}')
+        for file_key in ('opendde_distance_constraint_file', 'opendde_tfg_constraint_file', 'opendde_complex_components_file'):
+            raw_file = params.get(file_key)
+            if not raw_file:
+                continue
+            target_path = _contained(raw_file, input_roots)
+            if not target_path.is_file():
+                raise RemoteBundleError(f'Declared OpenDDE input is not a regular file: {file_key}')
+            f_digest = hashlib.sha256(str(target_path).encode('utf-8')).hexdigest()[:16]
+            selected.setdefault(target_path, f'{f_digest}/{target_path.name}')
+        # Discover nested ligand_file / MSA paths inside OpenDDE complex JSONs
+        complex_docs = []
+        for doc_key in ('complex_json_path', 'opendde_complex_components_file'):
+            if params.get(doc_key):
+                complex_docs.append(_contained(params[doc_key], input_roots))
+        if params.get('complex_batch_dir'):
+            batch_root = _contained(params['complex_batch_dir'], input_roots)
+            if batch_root.is_dir():
+                complex_docs.extend(sorted(item for item in batch_root.glob('*.json') if item.is_file()))
+        existing_ref_paths = {ref['source_path'] for ref in (references or [])}
+        for doc_path in complex_docs:
+            if not doc_path.is_file():
+                continue
+            try:
+                doc = json.loads(doc_path.read_bytes())
+            except Exception as exc:
+                raise RemoteBundleError(f'Invalid OpenDDE complex JSON {doc_path}: {exc}') from exc
+            for child_selector, child_raw, child_role in native_reference_fields(doc, 'protenix-complex'):
+                child_path = Path(str(child_raw))
+                if not child_path.is_absolute():
+                    child_path = doc_path.parent / child_path
+                resolved_child = _contained(child_path, input_roots)
+                c_digest = hashlib.sha256(str(resolved_child).encode('utf-8')).hexdigest()[:16]
+                selected.setdefault(resolved_child, f'{c_digest}/{resolved_child.name}')
+                if references is not None and str(resolved_child) not in existing_ref_paths and resolved_child.is_file():
+                    file_sha = _sha256_file(resolved_child)
+                    file_size = resolved_child.stat().st_size
+                    identity_blob = json.dumps(['opendde', native_invocation.mode, str(doc_path), list(child_selector), file_sha], separators=(',', ':'))
+                    ref_record = {
+                        'logical_id': 'native-input:' + hashlib.sha256(identity_blob.encode('utf-8')).hexdigest(),
+                        'role': child_role,
+                        'format': resolved_child.suffix.lstrip('.') or 'binary',
+                        'source_path': str(resolved_child),
+                        'sha256': file_sha,
+                        'size_bytes': file_size,
+                        'owner': str(doc_path),
+                        'lineage': [],
+                        'selector': list(child_selector),
+                    }
+                    if os.path.abspath(str(child_path)) != str(resolved_child):
+                        ref_record['reference_path'] = os.path.abspath(str(child_path))
+                    references.append(ref_record)
+                    existing_ref_paths.add(str(resolved_child))
     if native_invocation.model_id == 'nanopore':
         # Both native reference readers resolve declared FASTAs beside their
         # manifest. Preserve that layout, not unrelated retained revisions.
@@ -1981,6 +2052,23 @@ def prepare_remote_bundle(
                   and effective_params.get('protenix_msa_backend') not in {'none', 'esm'})
         if search and not effective_params.get('protenix_prepared_msa_dir'):
             raise RemoteBundleError('Controller-prepared Protenix MSA inputs are required before remote bundling')
+    if str(job.model_id).lower() == 'opendde':
+        if effective_params.get('pred_method', 'opendde') != 'opendde':
+            raise RemoteBundleError('A mixed model invocation requires separate model-native MSA preparation')
+        raw_ckpt = str(effective_params.get('opendde_checkpoint') or 'opendde_v2').strip().lower()
+        if 'v1' in raw_ckpt or raw_ckpt not in {'opendde_v2', 'opendde_v2_co'}:
+            raise RemoteBundleError(f'OpenDDE v1 or unsupported checkpoint rejected before remote bundling: {raw_ckpt}')
+        if str(effective_params.get('opendde_use_template', False)).lower() == 'true':
+            raise RemoteBundleError('OpenDDE v2 template search is forbidden for remote execution')
+        if str(effective_params.get('opendde_use_rna_msa', False)).lower() == 'true':
+            raise RemoteBundleError('OpenDDE v2 RNA MSA search is forbidden for remote execution')
+        raw_backend = str(effective_params.get('opendde_msa_backend') or 'auto').strip().lower()
+        if raw_backend == 'local':
+            raise RemoteBundleError('OpenDDE local MSA search is forbidden for remote execution')
+        search = (str(effective_params.get('opendde_use_msa', True)).lower() != 'false'
+                  and raw_backend != 'none')
+        if search and not effective_params.get('opendde_prepared_msa_dir'):
+            raise RemoteBundleError('Controller-prepared OpenDDE MSA inputs are required before remote bundling')
     binding = (getattr(target, "capabilities", None) or {}).get("critical_runtime_binding")
     if binding and binding.get('environment', {}).get('BMS_CONTAINER_BACKEND') == 'udocker':
         bound_paths, bound_environment = binding.get('paths', {}), binding.get('environment', {})

@@ -1,7 +1,7 @@
-"""Discovery for distinct native structure dialects; not a submission gate.
+'''Discovery for distinct native structure dialects; not a submission gate.
 
 The native preparation owners retain numerical and validation authority.
-"""
+'''
 
 
 def _object(properties, required=()):
@@ -12,8 +12,134 @@ def _array(items):
     return {'type': 'array', 'items': items}
 
 
+def _opendde_parameter_schema():
+    string = {'type': 'string', 'minLength': 1}
+    raw_string = {'type': 'string'}
+    number = {'type': 'number'}
+    boolean = {'type': 'boolean'}
+    one = {'type': 'integer', 'minimum': 1}
+    ids = {'oneOf': [string, _array(string)]}
+    ccd = {'type': 'string', 'pattern': '^CCD_.+'}
+    atom_ref = {'oneOf': [string, one]}
+
+    protein_mod = _object({'ptmPosition': one, 'ptmType': ccd}, ('ptmPosition', 'ptmType'))
+    base_mod = _object({'basePosition': one, 'modificationType': ccd}, ('basePosition', 'modificationType'))
+    legacy_msa = _object({'precomputed_msa_dir': string}, ('precomputed_msa_dir',))
+    component = {
+        'type': {'enum': ['protein', 'peptide', 'dna', 'rna', 'ligand', 'ion']},
+        'id': ids, 'copy_ids': _array(string), 'count': one, 'name': raw_string,
+        'sequence': string, 'smiles': string, 'ccd': string, 'ligand_file': string,
+        'ion': string, 'element': string,
+        'modifications': {'oneOf': [_array(protein_mod), _array(base_mod)]},
+        'unpairedMsa': raw_string, 'pairedMsa': raw_string,
+        'unpairedMsaPath': string, 'pairedMsaPath': string, 'msa': legacy_msa,
+    }
+
+    bond = {
+        'left_entity': one, 'entity1': one,
+        'right_entity': one, 'entity2': one,
+        'left_position': one, 'position1': one,
+        'right_position': one, 'position2': one,
+        'left_atom': atom_ref, 'atom1': atom_ref,
+        'right_atom': atom_ref, 'atom2': atom_ref,
+        'left_copy': one, 'copy1': one,
+        'right_copy': one, 'copy2': one,
+    }
+
+    dist_selector = _object({
+        'entity': one,
+        'copy': one,
+        'positions': {'type': 'array', 'items': one, 'minItems': 1},
+    }, ('entity',))
+    dist_pair = _object({
+        'left': {'type': 'array', 'items': dist_selector, 'minItems': 1},
+        'right': {'type': 'array', 'items': dist_selector, 'minItems': 1},
+        'min_distance': {'type': 'number', 'minimum': 0.0, 'maximum': 32.0},
+        'max_distance': {'type': 'number', 'exclusiveMinimum': 0.0, 'maximum': 32.0},
+    }, ('left', 'right', 'max_distance'))
+    dist_site = _object({
+        'source': {'type': 'array', 'items': dist_selector, 'minItems': 1},
+        'site': {'type': 'array', 'items': dist_selector, 'minItems': 1},
+        'max_distance': {'type': 'number', 'exclusiveMinimum': 0.0, 'maximum': 32.0},
+    }, ('source', 'site', 'max_distance'))
+    distance_constraint = _object({
+        'pair': _array(dist_pair),
+        'site': _array(dist_site),
+    })
+
+    tfg_contact = _object({
+        'left_entity': one, 'entity1': one,
+        'right_entity': one, 'entity2': one,
+        'left_position': one, 'position1': one,
+        'right_position': one, 'position2': one,
+        'left_copy': one, 'copy1': one,
+        'right_copy': one, 'copy2': one,
+        'left_atom': atom_ref, 'atom1': atom_ref,
+        'right_atom': atom_ref, 'atom2': atom_ref,
+        'min_distance': {'type': 'number', 'minimum': 0.0},
+        'max_distance': {'type': 'number', 'exclusiveMinimum': 0.0},
+    })
+    tfg_epitope_res = _object({
+        'entity': one, 'copy': one, 'position': one, 'residue': string,
+    }, ('entity', 'copy', 'position'))
+    tfg_window = {'type': 'array', 'items': one, 'minItems': 2, 'maxItems': 2}
+    tfg_paratope = {'oneOf': [
+        {'enum': ['all', 'cdr']},
+        _object({'windows': {'type': 'object', 'minProperties': 1, 'additionalProperties': {'type': 'array', 'items': tfg_window, 'minItems': 1}}}, ('windows',)),
+    ]}
+    tfg_epitope = _object({
+        'residues': {'type': 'array', 'items': tfg_epitope_res, 'minItems': 1},
+        'min_fraction': {'type': 'number', 'exclusiveMinimum': 0.0, 'maximum': 1.0},
+        'paratope': tfg_paratope,
+    }, ('residues',))
+    tfg_constraint = _object({
+        'movable_chains': {'type': 'array', 'items': string, 'minItems': 1, 'uniqueItems': True},
+        'contact': _array(tfg_contact),
+        'epitope': tfg_epitope,
+    })
+
+    fields = {
+        'complex_components': _array(_object(component)),
+        'covalent_bonds': _array(_object(bond)),
+        'distance_constraint': distance_constraint,
+        'constraint': tfg_constraint,
+        'opendde_checkpoint': {'enum': ['opendde_v2', 'opendde_v2_co']},
+        'opendde_use_msa': boolean,
+        'opendde_msa_backend': {'enum': ['auto', 'colabfold_api', 'neurosnap_api', 'none']},
+        'opendde_seeds': {'oneOf': [string, _array({'type': 'integer', 'minimum': 0})]},
+        'opendde_n_sample': {'type': 'integer', 'minimum': 1, 'maximum': 32},
+        'opendde_n_step': {'type': 'integer', 'minimum': 1, 'maximum': 1000},
+        'opendde_n_cycle': {'type': 'integer', 'minimum': 1, 'maximum': 20},
+        'opendde_dtype': {'enum': ['bf16', 'fp32']},
+        'opendde_enable_cache': boolean,
+        'opendde_enable_fusion': boolean,
+        'opendde_enable_tf32': boolean,
+        'opendde_deterministic': boolean,
+        'opendde_kernel_mode': {'enum': ['auto', '1', '0']},
+        'opendde_low_memory': boolean,
+        'opendde_numeric_mode': {'enum': ['default', 'compat']},
+        'opendde_triatt_kernel': {'enum': ['auto', 'cuequivariance', 'torch']},
+        'opendde_trimul_kernel': {'enum': ['auto', 'cuequivariance', 'torch']},
+        'opendde_use_tfg_guidance': boolean,
+        'opendde_tfg_rigid': _array(string),
+        'opendde_need_atom_confidence': boolean,
+        'opendde_cp_size': {'type': 'integer', 'minimum': 1, 'maximum': 8},
+    }
+    return {
+        '$schema': 'https://json-schema.org/draft/2020-12/schema',
+        'title': 'opendde native molecular settings',
+        'schema_name': 'opendde_native_structure',
+        'schema_version': 1,
+        'type': 'object',
+        'properties': fields,
+        'description': 'OpenDDE v2 native chemistry, distance_constraint (<=32 A), TFG constraint, and v2-only sampling/runtime/kernel/CP settings.',
+    }
+
+
 def parameter_schema(model_id):
-    """Expose model-native chemistry alongside the model's scalar catalog."""
+    '''Expose model-native chemistry alongside the model scalar catalog.'''
+    if model_id == 'opendde':
+        return _opendde_parameter_schema()
     string = {'type': 'string'}
     number = {'type': 'number'}
     boolean = {'type': 'boolean'}

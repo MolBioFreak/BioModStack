@@ -71,6 +71,9 @@ def generated_msa_service_supported(service) -> bool:
             'modules/protenix.nf:ProtenixFromComplex',
             'modules/conformational_mapping_protenix.nf:CanonicalProtenixEnsemble',
             'modules/conformational_mapping_confornets.nf:RunCanonicalConforNets'},
+        'opendde:generated_msa': {
+            'modules/opendde.nf:OpenDDEPredict',
+            'modules/opendde.nf:OpenDDEFromComplex'},
     }
     return (get('state') == 'planned_from_generated_candidates'
             and get('provider') in {'colabfold_api', 'neurosnap_api'}
@@ -79,6 +82,9 @@ def generated_msa_service_supported(service) -> bool:
 
 
 def _generated_policy_model(service):
+    get = service.get if isinstance(service, dict) else lambda key: getattr(service, key, None)
+    if (get('logical_id') or '') == 'opendde:generated_msa':
+        return 'opendde'
     return 'protenix'
 
 
@@ -102,6 +108,187 @@ def generated_protenix_request(payload: list) -> list:
     return native
 
 
+def opendde_msa_settings(params: dict) -> dict:
+    """Normalize and validate OpenDDE v2 controller MSA settings (no local search)."""
+    from biomodstack_msa_policy import apply_msa_policy
+    system_keys = {
+        'msa_cache_dir', 'msa_local_db', 'opendde_container_path',
+        'opendde_weights', 'opendde_prepared_msa_dir', 'opendde_prepared_msa_sha256',
+    }
+    raw = {
+        key: value for key, value in (params or {}).items()
+        if key.startswith(('msa_', 'opendde_use_msa', 'opendde_msa_', 'colabfold_'))
+        and key not in system_keys
+    }
+    backend = str(raw.get('opendde_msa_backend') or 'auto').strip().lower()
+    if backend == 'local':
+        raise ValueError('OpenDDE local MSA search is forbidden; use Neurosnap or ColabFold API controller preparation')
+    if backend == 'neurosnap':
+        backend = 'neurosnap_api'
+    if backend not in {'auto', 'colabfold_api', 'neurosnap_api', 'none'}:
+        raise ValueError(f'Unsupported opendde_msa_backend: {backend!r}')
+    explicit_provider = raw.get('msa_provider')
+    if explicit_provider is not None:
+        norm_prov = str(explicit_provider).strip().lower()
+        if norm_prov == 'neurosnap':
+            norm_prov = 'neurosnap_api'
+        if backend in {'colabfold_api', 'neurosnap_api'} and norm_prov != backend:
+            raise ValueError(f'Conflicting opendde_msa_backend={backend!r} and msa_provider={explicit_provider!r}')
+        raw['msa_provider'] = norm_prov
+        if backend == 'auto' and norm_prov in {'colabfold_api', 'neurosnap_api'}:
+            backend = norm_prov
+    if backend in {'colabfold_api', 'neurosnap_api'}:
+        raw['msa_provider'] = backend
+    raw['opendde_msa_backend'] = backend
+    return apply_msa_policy('opendde', raw)
+
+
+def generated_opendde_request(payload: list) -> list:
+    """Validate generated OpenDDE v2 roster without leaking worker paths."""
+    from scripts.prepare_opendde_msa import build_native_opendde_input, iter_protein_chains
+    native = build_native_opendde_input(seeds=[], native_payload=payload)
+    chains = list(iter_protein_chains(native))
+    if not chains:
+        raise ValueError('Generated OpenDDE MSA roster requires protein chains')
+    for _, _, chain in chains:
+        if any(chain.get(key) for key in ('pairedMsaPath', 'unpairedMsaPath', 'msa')):
+            raise ValueError('Generated service cannot read worker supplied alignment paths')
+        sequence = chain.get('sequence')
+        if not isinstance(sequence, str) or not sequence or not sequence.isascii() or not sequence.isalpha() or not sequence.isupper():
+            raise ValueError('Generated OpenDDE MSA requires exact native protein sequences')
+    return native
+
+
+def export_opendde_inputs(payload: list, destination: Path, settings: dict, provenance: dict) -> dict:
+    """Package supplied or provider-prepared OpenDDE v2 A3M alignments portably."""
+    from biomodstack_msa_handoff import package_alignments
+    from scripts.prepare_opendde_msa import all_protein_chains_have_msa, iter_protein_chains
+    payload = copy.deepcopy(payload)
+    if not all_protein_chains_have_msa(payload):
+        raise ValueError('Prepared OpenDDE v2 input has missing protein alignments')
+    chains = []
+    for task, index, chain in iter_protein_chains(payload):
+        for role, key in [('paired', 'pairedMsaPath'), ('unpaired', 'unpairedMsaPath')]:
+            if chain.get(key):
+                chains.append({
+                    'chain_id': f'{task}:{index}',
+                    'role': role,
+                    'sequence': chain['sequence'],
+                    'source': chain[key],
+                })
+                del chain[key]
+        msa_block = chain.get('msa')
+        if isinstance(msa_block, dict):
+            pre = msa_block.pop('precomputed_msa_dir', None)
+            if pre:
+                pre_dir = Path(pre)
+                non_pair = pre_dir / 'non_pairing.a3m'
+                pair = pre_dir / 'pairing.a3m'
+                if non_pair.is_file() and not any(c['chain_id'] == f'{task}:{index}' and c['role'] == 'unpaired' for c in chains):
+                    chains.append({'chain_id': f'{task}:{index}', 'role': 'unpaired', 'sequence': chain['sequence'], 'source': str(non_pair)})
+                if pair.is_file() and not any(c['chain_id'] == f'{task}:{index}' and c['role'] == 'paired' for c in chains):
+                    chains.append({'chain_id': f'{task}:{index}', 'role': 'paired', 'sequence': chain['sequence'], 'source': str(pair)})
+            if not msa_block:
+                del chain['msa']
+    manifest = package_alignments(destination, chains=chains, settings=settings, provenance=provenance)
+    manifest['model_input'] = payload
+    (destination / 'msa-inputs.json').write_text(json.dumps(manifest, sort_keys=True, indent=2), encoding='utf-8')
+    return manifest
+
+
+def prepare_opendde_inputs(input_json: Path, destination: Path, settings: dict) -> dict:
+    """Controller-side OpenDDE v2 MSA packaging via Neurosnap or ColabFold API (never local)."""
+    from biomodstack_msa_api import validate_settings
+    from services.msa_provider_setup import selected_provider, provider_settings
+    from services.msa_preparation import prepare_model_msa, _protenix_paired_headers
+    from scripts.prepare_opendde_msa import all_protein_chains_have_msa, iter_protein_chains
+    effective = opendde_msa_settings(settings)
+    payload = json.loads(Path(input_json).read_text(encoding='utf-8'))
+    if all_protein_chains_have_msa(payload):
+        return export_opendde_inputs(payload, destination, effective, {'backend': 'supplied'})
+    if effective.get('opendde_use_msa') in (False, 'false', 0) or effective.get('opendde_msa_backend') == 'none':
+        raise ValueError('Preparation cannot search for no-MSA OpenDDE requests')
+    provider = selected_provider(effective)
+    if provider not in {'colabfold_api', 'neurosnap_api'}:
+        raise ValueError(f'Unsupported OpenDDE controller MSA provider: {provider!r}')
+    tasks = {}
+    for task, index, chain in iter_protein_chains(payload):
+        tasks.setdefault(task, []).append((index, chain))
+    if not tasks:
+        raise ValueError('OpenDDE MSA preparation requires protein chains')
+    scientific = validate_settings(provider, provider_settings(effective))
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    receipts = []
+    with tempfile.TemporaryDirectory(prefix='.opendde-pairing-', dir=destination.parent) as scratch:
+        for task, roster in tasks.items():
+            if all_protein_chains_have_msa([payload[task]]):
+                continue
+            chains = [chain for _, chain in roster]
+            supplied = [
+                chain for chain in chains
+                if chain.get('pairedMsaPath') or chain.get('unpairedMsaPath')
+                or (isinstance(chain.get('msa'), dict) and chain['msa'].get('precomputed_msa_dir'))
+                or any(chain.get(key) is not None for key in ('pairedMsa', 'unpairedMsa'))
+            ]
+            if supplied and (scientific['pairing_mode'] != 'unpaired'
+                             or any(chain.get('pairedMsaPath') for chain in supplied)):
+                raise ValueError('Cannot combine supplied and generated paired groups without shared pairing identity')
+            missing = [chain for chain in chains if chain not in supplied]
+            result = prepare_model_msa(sequences=[chain['sequence'] for chain in missing], params=effective)
+            seen = set()
+            paired_depths = {}
+            for artifact in result['artifacts']:
+                index, role = artifact['chain_index'], artifact['role']
+                if type(index) is not int or not 0 <= index < len(missing):
+                    raise ValueError('MSA provider returned an invalid chain identity')
+                key = {'unpaired': 'unpairedMsaPath', 'paired': 'pairedMsaPath'}.get(role)
+                if key is None or (index, role) in seen:
+                    raise ValueError('MSA provider returned a duplicate or invalid alignment role')
+                seen.add((index, role))
+                data = verified_provider_a3m(artifact, missing[index]['sequence'])
+                if role == 'paired':
+                    paired_depths[index] = len(a3m_rows(data))
+                    if result['provider'] == 'colabfold_api':
+                        data = _protenix_paired_headers(data)
+                path = Path(scratch) / f'task-{task}-chain-{index}-{role}.a3m'
+                path.write_bytes(data)
+                missing[index][key] = str(path)
+            if paired_depths and (set(paired_depths) != set(range(len(missing)))
+                                  or len(set(paired_depths.values())) != 1):
+                raise ValueError('Paired alignments require equal row counts for every native task chain')
+            mode = scientific['pairing_mode']
+            roles = {'paired', 'unpaired'} if mode == 'unpaired_paired' else {mode}
+            if seen != {(index, role) for index in range(len(missing)) for role in roles}:
+                raise ValueError('MSA provider result does not cover requested chain roles')
+            receipts.append({
+                **result['provenance'],
+                'backend': result['provider'],
+                'task_index': task,
+                'task_name': payload[task].get('name'),
+                'request_digest': result['request_digest'],
+                'cache_hit': result['cache_hit'],
+                'paired_conversion': 'opendde-v2-native-row-group-headers-v1'
+                    if paired_depths and result['provider'] == 'colabfold_api' else None,
+            })
+        provenance = receipts[0] if len(receipts) == 1 else {
+            'backend': provider,
+            'task_receipts': receipts,
+            'cache_hit': all(receipt['cache_hit'] for receipt in receipts),
+        }
+        return export_opendde_inputs(payload, destination, effective, provenance)
+
+
+def prepare_remote_opendde_inputs(params: dict, destination: Path) -> dict:
+    """Compile OpenDDE v2 native input and package controller-prepared MSAs."""
+    from scripts.prepare_opendde_msa import load_native_opendde_input
+    payload = load_native_opendde_input(params)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix='.opendde-msa-input-', dir=destination.parent) as scratch:
+        input_json = Path(scratch) / 'input.json'
+        input_json.write_text(json.dumps(payload), encoding='utf-8')
+        return prepare_opendde_inputs(input_json, destination, params)
+
+
 def prepare_generated_msa(request: dict, destination: Path) -> str:
     """Controller-only adapter for an already declared native external service."""
     from component_runtime import canonical_bytes, digest as request_digest
@@ -114,13 +301,17 @@ def prepare_generated_msa(request: dict, destination: Path) -> str:
     service = request['service']
     if not generated_msa_service_supported(service):
         raise ValueError('Unsupported generated native service')
-    payload = generated_protenix_request(request['native_input'])
+    policy_model = _generated_policy_model(service)
+    payload = generated_opendde_request(request['native_input']) if policy_model == 'opendde' else generated_protenix_request(request['native_input'])
     destination.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=destination.parent, prefix='.generated-roster-') as scratch:
         input_json = Path(scratch) / 'input.json'
         input_json.write_bytes(canonical_bytes(payload))
-        manifest = prepare_protenix_inputs(None, input_json, destination, service['settings_json'],
-                                           policy_model=_generated_policy_model(service))
+        if policy_model == 'opendde':
+            manifest = prepare_opendde_inputs(input_json, destination, service['settings_json'])
+        else:
+            manifest = prepare_protenix_inputs(None, input_json, destination, service['settings_json'],
+                                               policy_model=policy_model)
     manifest['external_service_request_id'] = identity
     path = destination / 'msa-inputs.json'
     path.write_text(json.dumps(manifest, sort_keys=True, indent=2))
@@ -255,10 +446,21 @@ def prepare_launch_msa(model_id: str, params: dict, destination: Path, *, native
     """
     model_id = model_id.lower()
     effective = copy.deepcopy(params)
-    if native_invocation is not None and model_id in {'protenix', 'boltz2', 'boltz_cp_experimental'}:
+    if native_invocation is not None and model_id in {'protenix', 'opendde', 'boltz2', 'boltz_cp_experimental'}:
         if native_invocation.model_id != model_id:
             raise ValueError('MSA native invocation model mismatch')
         effective.update(copy.deepcopy(native_invocation.native_parameters))
+    if model_id == 'opendde':
+        backend = str(effective.get('opendde_msa_backend') or 'auto').strip().lower()
+        if backend == 'local':
+            raise ValueError('OpenDDE local MSA search is forbidden; use Neurosnap or ColabFold API controller preparation')
+        if not enabled(effective.get('opendde_use_msa'), True) or backend == 'none':
+            return effective
+        effective.setdefault('sequence_input', effective.get('sequence', ''))
+        prepare_remote_opendde_inputs(effective, destination)
+        effective['opendde_prepared_msa_dir'] = str(destination.resolve())
+        effective['opendde_prepared_msa_sha256'] = digest((destination / 'msa-inputs.json').read_bytes())
+        return effective
     if model_id == 'protenix':
         if not enabled(effective.get('protenix_use_msa'), True) or effective.get('protenix_msa_backend') in {'none', 'esm'}:
             return effective
