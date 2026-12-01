@@ -111,6 +111,10 @@ interface LauncherState {
     referenceStagedIndex: number;
     referenceSourceContentSha256: string;
     referenceStagedReceiptSha256: string;
+    frustratometerEnabled: boolean;
+    frustratometerMaxCandidates: number | null;
+    frustratometerSelectionMode: 'evenly_spaced' | 'first_n';
+    frustratometerExcludePhysicalityRejected: boolean;
     frustratometerSettings: FrustratometerSettings;
 }
 
@@ -145,6 +149,10 @@ const DEFAULT_STATE: LauncherState = {
     referenceOrderedSeed: 101, referenceSampleIndex: 0, referenceTask: 'diversity', referenceId: '',
     referenceRunIndex: 0, referenceSavedStep: 0, referenceConfornetIndex: 0, referenceStagedIndex: 0,
     referenceSourceContentSha256: '', referenceStagedReceiptSha256: '',
+    frustratometerEnabled: false,
+    frustratometerMaxCandidates: null,
+    frustratometerSelectionMode: 'evenly_spaced',
+    frustratometerExcludePhysicalityRejected: false,
     frustratometerSettings: enforceCmFrustratometerSettings(undefined),
 };
 
@@ -181,7 +189,10 @@ const hydrateState = (values?: Record<string, unknown>): LauncherState => {
     const editableState = Object.fromEntries(
         Object.entries(merged).filter(([key]) => key !== 'analysis'
             && key !== 'analysis_policy'
-            && key !== 'frustratometerSelectionSourceId'),
+            && key !== 'frustratometerSelectionSourceId'
+            && key !== 'frustratometer_requiredness'
+            && key !== 'frustratometer_selection'
+            && key !== 'frustratometer_settings'),
     );
     const confornets = asObject(merged.confornets) || {};
     const feature = asObject(merged.feature_policy) || {};
@@ -207,6 +218,40 @@ const hydrateState = (values?: Record<string, unknown>): LauncherState => {
         || (typeof merged.registered_artifact_id === 'string' ? [merged.registered_artifact_id] : undefined)
         || merged.importIds,
     ).slice(0, 1);
+    const frustratometerSelection = asObject(merged.frustratometer_selection);
+    const hasSavedFrustratometerSettings = asObject(values?.frustratometer_settings) !== null
+        || asObject(projectRequest.frustratometer_settings) !== null;
+    const hasSavedStateComparison = comparison.mode === 'pairwise' || comparison.mode === 'reference';
+    const frustratometerEnabled = typeof stored.frustratometerEnabled === 'boolean'
+        ? stored.frustratometerEnabled
+        : merged.frustratometer_requiredness === 'disabled'
+            ? false
+            : (merged.frustratometer_requiredness === 'required' || merged.frustratometer_requiredness === 'optional')
+                ? true
+                : typeof merged.frustratometerEnabled === 'boolean'
+                    ? merged.frustratometerEnabled
+                    : (hasSavedFrustratometerSettings || frustratometerSelection !== null || hasSavedStateComparison);
+    const rawMaxCandidates = Object.prototype.hasOwnProperty.call(stored, 'frustratometerMaxCandidates')
+        ? stored.frustratometerMaxCandidates
+        : frustratometerSelection && Object.prototype.hasOwnProperty.call(frustratometerSelection, 'max_candidates')
+            ? frustratometerSelection.max_candidates
+            : merged.frustratometerMaxCandidates;
+    const frustratometerMaxCandidates = rawMaxCandidates === null || rawMaxCandidates === undefined || rawMaxCandidates === ''
+        ? null
+        : (typeof rawMaxCandidates === 'number' && Number.isFinite(rawMaxCandidates) ? rawMaxCandidates : null);
+    const rawSelectionMode = stored.frustratometerSelectionMode
+        ?? frustratometerSelection?.selection_mode
+        ?? merged.frustratometerSelectionMode;
+    const frustratometerSelectionMode: 'evenly_spaced' | 'first_n' = rawSelectionMode === 'first_n'
+        ? 'first_n'
+        : 'evenly_spaced';
+    const frustratometerExcludePhysicalityRejected = typeof stored.frustratometerExcludePhysicalityRejected === 'boolean'
+        ? stored.frustratometerExcludePhysicalityRejected
+        : typeof frustratometerSelection?.exclude_physicality_rejected === 'boolean'
+            ? frustratometerSelection.exclude_physicality_rejected
+            : typeof merged.frustratometerExcludePhysicalityRejected === 'boolean'
+                ? merged.frustratometerExcludePhysicalityRejected
+                : false;
     const frustratometerSettings = enforceCmFrustratometerSettings(
         (merged.frustratometer_settings ?? merged.frustratometerSettings) as Partial<FrustratometerSettings> | Record<string, unknown> | undefined,
     );
@@ -253,7 +298,7 @@ const hydrateState = (values?: Record<string, unknown>): LauncherState => {
         computeConfidence: Boolean(confornets.compute_confidence ?? merged.computeConfidence ?? DEFAULT_STATE.computeConfidence),
         saveFullConfidence: Boolean(confornets.save_full_confidence ?? merged.saveFullConfidence ?? DEFAULT_STATE.saveFullConfidence),
         computeEvaluation: Boolean(confornets.compute_evaluation ?? merged.computeEvaluation ?? DEFAULT_STATE.computeEvaluation),
-        stateComparisonMode: comparisonMode,
+        stateComparisonMode: frustratometerEnabled ? comparisonMode : 'off',
         stateComparisonTargetId: String(comparison.target_id || merged.stateComparisonTargetId || ''),
         referenceBackend,
         referenceOrderedSeed: finite(reference.ordered_seed ?? merged.referenceOrderedSeed, DEFAULT_STATE.referenceOrderedSeed),
@@ -266,6 +311,10 @@ const hydrateState = (values?: Record<string, unknown>): LauncherState => {
         referenceStagedIndex: finite(reference.staged_index ?? merged.referenceStagedIndex, DEFAULT_STATE.referenceStagedIndex),
         referenceSourceContentSha256: String(reference.source_content_sha256 || merged.referenceSourceContentSha256 || ''),
         referenceStagedReceiptSha256: String(reference.staged_receipt_sha256 || merged.referenceStagedReceiptSha256 || ''),
+        frustratometerEnabled,
+        frustratometerMaxCandidates,
+        frustratometerSelectionMode,
+        frustratometerExcludePhysicalityRejected,
         frustratometerSettings,
     };
 };
@@ -538,7 +587,7 @@ export function ConformationalMappingLauncher({ onBack, initialValues, onDraftCh
         queryFn: () => (services?.inspectFrustratometerSource || inspectCmFrustratometerSource)(
             frustratometerInspectionSourceId,
         ),
-        enabled: Boolean(frustratometerInspectionSourceId),
+        enabled: Boolean(form.frustratometerEnabled && frustratometerInspectionSourceId),
         retry: false,
     });
     const frustratometerInspectionReady = Boolean(
@@ -666,16 +715,22 @@ export function ConformationalMappingLauncher({ onBack, initialValues, onDraftCh
 
     const validationErrors = useMemo(() => {
         const errors: string[] = [];
-        if (!frustratometerConfigurationReady) {
-            errors.push('PyTorch Frustratometer integration configuration is unavailable. Launch is blocked.');
-        }
-        if (form.frustratometerSettings.chains && form.frustratometerSettings.chains.length > 0) {
-            if (!frustratometerRequestedSourceId
-                || frustratometerSelectionSourceId !== frustratometerRequestedSourceId) {
-                errors.push('Source-specific PyTorch Frustratometer chain selection is not bound to the selected source.');
+        if (form.frustratometerEnabled) {
+            if (!frustratometerConfigurationReady) {
+                errors.push('PyTorch Frustratometer integration configuration is unavailable. Launch is blocked.');
             }
-            if (!frustratometerInspectionReady) {
-                errors.push('Source-specific PyTorch Frustratometer chain selection requires a current exact source inspection.');
+            if (form.frustratometerSettings.chains && form.frustratometerSettings.chains.length > 0) {
+                if (!frustratometerRequestedSourceId
+                    || frustratometerSelectionSourceId !== frustratometerRequestedSourceId) {
+                    errors.push('Source-specific PyTorch Frustratometer chain selection is not bound to the selected source.');
+                }
+                if (!frustratometerInspectionReady) {
+                    errors.push('Source-specific PyTorch Frustratometer chain selection requires a current exact source inspection.');
+                }
+            }
+            if (form.frustratometerMaxCandidates !== null
+                && (!Number.isInteger(form.frustratometerMaxCandidates) || form.frustratometerMaxCandidates < 1)) {
+                errors.push('Max candidates to score must be a positive integer or left blank for all candidates.');
             }
         }
         if (!form.name.trim()) errors.push('Request name is required.');
@@ -734,7 +789,7 @@ export function ConformationalMappingLauncher({ onBack, initialValues, onDraftCh
             if (form.learningRate <= 0 || form.gradientClip <= 0) errors.push('Learning rate and gradient clip must be positive.');
             if (!seedValues || seedValues.length !== 1) errors.push('ConforNets requires exactly one explicit seed.');
         }
-        if (form.stateComparisonMode !== 'off') {
+        if (form.frustratometerEnabled && form.stateComparisonMode !== 'off') {
             if (form.backend === 'external_import') {
                 errors.push('State-landscape comparison requires at least two planned coordinates.');
             } else if (!form.stateComparisonTargetId.trim()) {
@@ -874,11 +929,25 @@ export function ConformationalMappingLauncher({ onBack, initialValues, onDraftCh
             // Analysis policy is server-owned. Keep the typed field for the backend
             // contract, but never accept it from editable/session/clone state.
             analysis_policy: CANONICAL_CM_ANALYSIS_POLICY,
-            frustratometer_settings: enforceCmFrustratometerSettings(form.frustratometerSettings),
+            frustratometer_requiredness: !form.frustratometerEnabled
+                ? 'disabled'
+                : form.frustratometerMaxCandidates !== null
+                    ? 'optional'
+                    : 'required',
         };
+        if (form.frustratometerEnabled) {
+            payload.frustratometer_settings = enforceCmFrustratometerSettings(form.frustratometerSettings);
+            if (form.frustratometerMaxCandidates !== null) {
+                payload.frustratometer_selection = {
+                    max_candidates: form.frustratometerMaxCandidates,
+                    selection_mode: form.frustratometerSelectionMode,
+                    exclude_physicality_rejected: form.frustratometerExcludePhysicalityRejected,
+                };
+            }
+        }
         if (form.backend === 'protenix_v2_ensemble') {
             payload.registered_snapshot_id = form.snapshotId;
-            if (form.stateComparisonMode !== 'off' && form.stateComparisonTargetId.trim()) {
+            if (form.frustratometerEnabled && form.stateComparisonMode !== 'off' && form.stateComparisonTargetId.trim()) {
                 if (form.stateComparisonMode === 'reference') {
                     const referenceCoordinates: CmBackendCoordinates = {
                         backend: 'protenix_v2_ensemble',
@@ -921,7 +990,7 @@ export function ConformationalMappingLauncher({ onBack, initialValues, onDraftCh
                 confornets.output_count = form.task === 'diversity' ? form.outputCount! : candidatePoolCount;
             }
             payload.confornets = confornets;
-            if (form.stateComparisonMode !== 'off' && form.stateComparisonTargetId.trim()) {
+            if (form.frustratometerEnabled && form.stateComparisonMode !== 'off' && form.stateComparisonTargetId.trim()) {
                 const targetId = form.stateComparisonTargetId.trim();
                 if (form.stateComparisonMode === 'pairwise') {
                     payload.state_landscape_comparison = {
@@ -986,11 +1055,16 @@ export function ConformationalMappingLauncher({ onBack, initialValues, onDraftCh
             return `${selectedSource ? `${selectedSource.source_id}@${selectedSource.sha256}` : 'source unresolved'} · immutable mmCIF normalized at admission · ${effectivePayload.feature_policy.mode} · installed runtime defaults · ${analysisPolicySummary}`;
         })()
         : 'Resolve blocking issues to compile the normalized request.';
+    const frustratometerOutputsSummary = effectivePayload?.frustratometer_requiredness === 'disabled'
+        ? 'PyTorch Frustratometer skipped'
+        : effectivePayload?.frustratometer_requiredness === 'optional' && effectivePayload.frustratometer_selection?.max_candidates != null
+            ? `PyTorch Frustratometer landscapes (up to ${effectivePayload.frustratometer_selection.max_candidates} candidates via ${effectivePayload.frustratometer_selection.selection_mode}) · support and ranking receipts`
+            : 'PyTorch Frustratometer landscapes · support and ranking receipts';
     const expectedOutputsSummary = effectivePayload?.backend === 'confornets'
-        ? `Native structures · saved-step artifacts · residue maps${effectivePayload.confornets?.compute_confidence ? ' · confidence' : ''}${effectivePayload.confornets?.compute_evaluation ? ' · evaluation' : ''} · PyTorch Frustratometer landscapes · support and ranking receipts`
+        ? `Native structures · saved-step artifacts · residue maps${effectivePayload.confornets?.compute_confidence ? ' · confidence' : ''}${effectivePayload.confornets?.compute_evaluation ? ' · evaluation' : ''} · ${frustratometerOutputsSummary}`
         : effectivePayload?.backend === 'external_import'
-            ? 'Normalized structure snapshot · residue map · PyTorch Frustratometer landscape · support and ranking receipts'
-            : 'Native structures · residue maps · state-conditioned PyTorch Frustratometer landscapes · support and ranking receipts';
+            ? `Normalized structure snapshot · residue map · ${frustratometerOutputsSummary}`
+            : `Native structures · residue maps · ${frustratometerOutputsSummary}`;
 
     const submit = useMutation({
         mutationFn: async () => (services?.submitRequest || submitCmRequest)(buildPayload()),
@@ -1103,8 +1177,9 @@ export function ConformationalMappingLauncher({ onBack, initialValues, onDraftCh
         <div className="mt-4 rounded-xl border border-slate-800 bg-slate-950/30 p-3 text-xs text-slate-500">State-landscape comparison is unavailable for a single imported coordinate. Register one immutable structure and compare it in the canonical results viewer.</div>
     ) : (
         <div className="mt-4 space-y-3 rounded-xl border border-slate-800 bg-slate-950/30 p-3">
-            <label className="block space-y-1 text-sm">State-landscape comparison<select aria-label="State-landscape comparison mode" value={form.stateComparisonMode} onChange={(event) => update('stateComparisonMode', event.target.value as LauncherState['stateComparisonMode'])} className={inputClass}><option value="off">Off</option><option value="pairwise">Pairwise within target</option><option value="reference">Compare against explicit reference coordinate</option></select></label>
-            {form.stateComparisonMode !== 'off' && <>
+            <label className="block space-y-1 text-sm">State-landscape comparison<select aria-label="State-landscape comparison mode" disabled={!form.frustratometerEnabled} value={form.frustratometerEnabled ? form.stateComparisonMode : 'off'} onChange={(event) => update('stateComparisonMode', event.target.value as LauncherState['stateComparisonMode'])} className={inputClass}><option value="off">Off</option><option value="pairwise">Pairwise within target</option><option value="reference">Compare against explicit reference coordinate</option></select></label>
+            {!form.frustratometerEnabled && <p className="text-xs text-slate-500">State-landscape comparison requires PyTorch Frustratometer. Enable Run PyTorch Frustratometer below to configure pairwise or reference landscape comparisons.</p>}
+            {form.frustratometerEnabled && form.stateComparisonMode !== 'off' && <>
                 <label className="block space-y-1 text-sm">Comparison target ID<input value={form.stateComparisonTargetId} onChange={(event) => update('stateComparisonTargetId', event.target.value)} placeholder="Target identifier" className={inputClass} /></label>
                 {form.stateComparisonMode === 'reference' && form.backend === 'protenix_v2_ensemble' && <div className="grid gap-3 sm:grid-cols-2"><label className="space-y-1 text-sm">Reference ordered seed<input aria-label="Reference ordered seed" type="number" value={form.referenceOrderedSeed} onChange={(event) => update('referenceOrderedSeed', Number(event.target.value))} className={inputClass} /></label><label className="space-y-1 text-sm">Reference sample index<input aria-label="Reference sample index" type="number" min={0} value={form.referenceSampleIndex} onChange={(event) => update('referenceSampleIndex', Number(event.target.value))} className={inputClass} /></label><p className="sm:col-span-2 text-xs text-slate-500">Reference backend: Protenix v2 ensemble. The server resolves the registered snapshot and candidate authority.</p></div>}
                 {form.stateComparisonMode === 'reference' && form.backend === 'confornets' && <div className="grid gap-3 sm:grid-cols-2"><label className="space-y-1 text-sm">Reference task<select aria-label="Reference ConforNets task" value={form.referenceTask} onChange={(event) => update('referenceTask', event.target.value as CmTask)} className={inputClass}><option value="diversity">Diversity</option><option value="mse">Reference-guided MSE</option><option value="transfer">Transfer state</option></select></label>{form.referenceTask === 'mse' && <label className="space-y-1 text-sm">Reference structure ID<input aria-label="Reference structure ID" value={form.referenceId} onChange={(event) => update('referenceId', event.target.value)} className={inputClass} /></label>}<label className="space-y-1 text-sm">Reference run index<input aria-label="Reference run index" type="number" min={0} value={form.referenceRunIndex} onChange={(event) => update('referenceRunIndex', Number(event.target.value))} className={inputClass} /></label><label className="space-y-1 text-sm">Reference saved step<input aria-label="Reference saved step" type="number" min={0} value={form.referenceSavedStep} onChange={(event) => update('referenceSavedStep', Number(event.target.value))} className={inputClass} /></label><label className="space-y-1 text-sm">Reference ConforNet index<input aria-label="Reference ConforNet index" type="number" min={0} value={form.referenceConfornetIndex} onChange={(event) => update('referenceConfornetIndex', Number(event.target.value))} className={inputClass} /></label><label className="space-y-1 text-sm">Reference sample index<input aria-label="Reference sample index" type="number" min={0} value={form.referenceSampleIndex} onChange={(event) => update('referenceSampleIndex', Number(event.target.value))} className={inputClass} /></label><p className="sm:col-span-2 text-xs text-slate-500">Reference backend: canonical ConforNets. Chain, test case, and benchmark identity remain server-owned.</p></div>}
@@ -1226,29 +1301,91 @@ export function ConformationalMappingLauncher({ onBack, initialValues, onDraftCh
                         </div>}
                         {form.backend === 'external_import' && <div className="mt-4 rounded-xl border border-sky-500/20 bg-sky-500/5 p-3 text-sm text-sky-100"><strong>External import accepts registered mmCIF handles only.</strong><p className="mt-1 text-xs leading-5 text-slate-400">Snapshot and residue identity are derived server-side from immutable staged bytes. Ambiguous structures fail closed.</p></div>}
                         <div className="mt-4 rounded-xl border border-cyan-500/20 bg-cyan-500/5 p-3" data-model-integration="pytorch_frustratometer">
-                            {frustratometerConfigurationReady ? (
-                                <>
-                                    <FrustratometerSettingsPanel
-                                        value={form.frustratometerSettings}
-                                        onChange={updateFrustratometerSettings}
-                                        availableChains={inspectedChains}
-                                        lockSingleresidueScan
-                                        title="PyTorch Frustratometer settings"
-                                    />
-                                    {frustratometerSourceInspection.isFetching && (
-                                        <p className="mt-2 text-xs text-cyan-100" role="status">Resolving exact source sequence identities…</p>
+                            <label className="flex cursor-pointer items-start gap-2.5 text-sm text-slate-100">
+                                <input
+                                    type="checkbox"
+                                    aria-label="Run PyTorch Frustratometer"
+                                    checked={form.frustratometerEnabled}
+                                    onChange={(event) => {
+                                        const enabled = event.target.checked;
+                                        setForm((current) => ({
+                                            ...current,
+                                            frustratometerEnabled: enabled,
+                                            stateComparisonMode: enabled ? current.stateComparisonMode : 'off',
+                                        }));
+                                    }}
+                                    className={`${checkClass} mt-0.5`}
+                                />
+                                <span>
+                                    <span className="block font-medium text-white">Run PyTorch Frustratometer</span>
+                                    <span className="block text-xs text-slate-400">
+                                        {form.frustratometerEnabled
+                                            ? 'Post-hoc PyTorch Frustratometer scoring will run on the ensemble.'
+                                            : 'Optional (off by default). Enable to compute post-hoc frustration landscapes, cross-conformer analysis, or state-landscape comparisons.'}
+                                    </span>
+                                </span>
+                            </label>
+                            {form.frustratometerEnabled && (
+                                <div className="mt-3 space-y-3">
+                                    {frustratometerConfigurationReady ? (
+                                        <>
+                                            <FrustratometerSettingsPanel
+                                                value={form.frustratometerSettings}
+                                                onChange={updateFrustratometerSettings}
+                                                availableChains={inspectedChains}
+                                                lockSingleresidueScan
+                                                title="PyTorch Frustratometer settings"
+                                            />
+                                            <div className="grid gap-3 rounded-xl border border-slate-800 bg-slate-950/40 p-3 sm:grid-cols-2">
+                                                <label className="space-y-1 text-xs text-slate-300">
+                                                    Max candidates to score
+                                                    <input
+                                                        aria-label="Max candidates to score"
+                                                        type="number"
+                                                        min={1}
+                                                        step={1}
+                                                        value={form.frustratometerMaxCandidates ?? ''}
+                                                        placeholder="All candidates"
+                                                        onChange={(event) => {
+                                                            const raw = event.target.value.trim();
+                                                            update('frustratometerMaxCandidates', raw === '' ? null : Number(raw));
+                                                        }}
+                                                        className={inputClass}
+                                                    />
+                                                    <span className="block text-[11px] text-slate-500">Leave blank to score all candidates. Set a positive integer to cap candidate fanout.</span>
+                                                </label>
+                                                {form.frustratometerMaxCandidates !== null && (
+                                                    <label className="space-y-1 text-xs text-slate-300">
+                                                        Candidate selection mode
+                                                        <select
+                                                            aria-label="Selection mode"
+                                                            value={form.frustratometerSelectionMode}
+                                                            onChange={(event) => update('frustratometerSelectionMode', event.target.value as 'evenly_spaced' | 'first_n')}
+                                                            className={inputClass}
+                                                        >
+                                                            <option value="evenly_spaced">Evenly spaced</option>
+                                                            <option value="first_n">First N</option>
+                                                        </select>
+                                                        <span className="block text-[11px] text-slate-500">Deterministic subset order over canonical ensemble candidates.</span>
+                                                    </label>
+                                                )}
+                                            </div>
+                                            {frustratometerSourceInspection.isFetching && (
+                                                <p className="mt-2 text-xs text-cyan-100" role="status">Resolving exact source sequence identities…</p>
+                                            )}
+                                            {frustratometerSourceInspection.isError && (
+                                                <div role="alert" className="mt-2 rounded-lg border border-red-500/30 bg-red-500/10 p-3 text-xs text-red-200">
+                                                    {cmApiError(frustratometerSourceInspection.error, 'PyTorch Frustratometer source inspection failed.')}
+                                                </div>
+                                            )}
+                                            {!frustratometerInspectionSourceId && (
+                                                <p className="mt-2 text-xs text-slate-400">Chain controls require one registered protein source. All-chain single-residue analysis remains available for this input.</p>
+                                            )}
+                                        </>
+                                    ) : (
+                                        <div role="alert" className="rounded-lg border border-red-500/30 bg-red-500/10 p-3 text-xs text-red-200">PyTorch Frustratometer integration configuration is loading or unavailable. Launch remains blocked.</div>
                                     )}
-                                    {frustratometerSourceInspection.isError && (
-                                        <div role="alert" className="mt-2 rounded-lg border border-red-500/30 bg-red-500/10 p-3 text-xs text-red-200">
-                                            {cmApiError(frustratometerSourceInspection.error, 'PyTorch Frustratometer source inspection failed.')}
-                                        </div>
-                                    )}
-                                    {!frustratometerInspectionSourceId && (
-                                        <p className="mt-2 text-xs text-slate-400">Chain controls require one registered protein source. All-chain single-residue analysis remains available for this input.</p>
-                                    )}
-                                </>
-                            ) : (
-                                <div role="alert" className="rounded-lg border border-red-500/30 bg-red-500/10 p-3 text-xs text-red-200">PyTorch Frustratometer integration configuration is loading or unavailable. Launch remains blocked.</div>
+                                </div>
                             )}
                         </div>
                         {form.backend !== 'external_import' && <details className="mt-4 rounded-xl border border-slate-800 p-3">

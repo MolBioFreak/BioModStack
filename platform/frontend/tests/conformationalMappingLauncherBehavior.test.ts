@@ -213,6 +213,9 @@ test('rendered external import refresh clears stale IDs, filters formats, become
         minimum_common_ranked_universe_size: 3,
     });
     assert.equal('registered_snapshot_id' in submissions[0], false);
+    assert.equal(submissions[0].frustratometer_requiredness, 'disabled');
+    assert.equal('frustratometer_settings' in submissions[0], false);
+    assert.equal('frustratometer_selection' in submissions[0], false);
 
     await act(async () => { renderer!.unmount(); });
     client.clear();
@@ -329,6 +332,79 @@ test('rendered stale Protenix source handle remains blocked after registry refre
     assert.ok(submit);
     assert.equal(submit.props.disabled, true);
     assert.equal(hasText(root, 'Ready for typed admission'), false);
+    await act(async () => { renderer!.unmount(); });
+    client.clear();
+});
+
+
+test('default opt-in OFF allows submission without Frustratometer integration config and disables state comparison', async () => {
+    memory.clear();
+    const submissions: CmSubmitRequest[] = [];
+    const sources = [source('valid-mmcif-no-frustra', 'mmcif')];
+    const receipt: CmSubmitReceipt = {
+        request_id: '22222222-2222-4222-8222-222222222222',
+        job_id: '22222222-2222-4222-8222-222222222222',
+        status: 'queued',
+        backend: 'external_import',
+        request_sha256: 'a'.repeat(64),
+        coordinate_plan_sha256: 'b'.repeat(64),
+        expected_cardinality: 1,
+    };
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } });
+    let renderer: ReactTestRenderer;
+    await act(async () => {
+        renderer = create(React.createElement(
+            QueryClientProvider,
+            { client },
+            React.createElement(
+                MemoryRouter,
+                null,
+                React.createElement(ConformationalMappingLauncher, {
+                    initialValues: {
+                        name: 'No frustra import',
+                        backend: 'external_import',
+                        registered_artifact_ids: ['valid-mmcif-no-frustra'],
+                    },
+                    services: {
+                        listSources: async () => sources,
+                        loadFrustratometerIntegration: async () => { throw new Error('integration offline'); },
+                        inspectFrustratometerSource: async () => { throw new Error('inspection must not run when disabled'); },
+                        submitRequest: async (payload: CmSubmitRequest) => {
+                            submissions.push(payload);
+                            return receipt;
+                        },
+                    },
+                }),
+            ),
+        ));
+        await new Promise<void>((resolve) => setTimeout(resolve, 25));
+    });
+    await act(async () => {
+        await new Promise<void>((resolve) => setTimeout(resolve, 25));
+    });
+    await act(async () => {
+        await new Promise<void>((resolve) => setTimeout(resolve, 0));
+    });
+    const root = renderer!.root;
+    const toggle = root.findByProps({ 'aria-label': 'Run PyTorch Frustratometer' });
+    assert.equal(toggle.props.checked, false);
+    const submit = root.findAllByType('button').find((node) =>
+        node.props.children === 'Launch conformational mapping');
+    assert.ok(submit);
+    assert.equal(
+        submit.props.disabled,
+        false,
+        root.findAll(() => true).flatMap((node) => node.children.filter((child): child is string => typeof child === 'string')).join(' | '),
+    );
+    await act(async () => {
+        submit.props.onClick();
+        await new Promise<void>((resolve) => setImmediate(resolve));
+    });
+    assert.equal(submissions.length, 1);
+    assert.equal(submissions[0].frustratometer_requiredness, 'disabled');
+    assert.equal('frustratometer_settings' in submissions[0], false);
+    assert.equal('frustratometer_selection' in submissions[0], false);
+    assert.equal('state_landscape_comparison' in submissions[0], false);
     await act(async () => { renderer!.unmount(); });
     client.clear();
 });

@@ -10,8 +10,12 @@ import {
     candidateStructureArtifact,
     candidateStructureMap,
     canonicalAnalysis,
+    canonicalFrustratometerSummary,
+    canonicalRequestFrustratometerRequiredness,
     ensembleCandidates,
     groupLegacyExact20Landscape,
+    isFrustratometerSkipped,
+    optionalCanonicalAnalysis,
     requireApprovedCmResults,
 } from '../src/components/conformationalMapping/conformationalMappingSemantics.js';
 
@@ -213,4 +217,130 @@ test('canonical landscape display requires exact 20 API slots', () => {
         () => groupLegacyExact20Landscape([...rows, ...rows], 'candidate-a'),
         /repeats one residue identity/i,
     );
+});
+
+
+test('optional frustratometer summary and request requiredness parse skipped, partial, complete, and fail closed on invalid records', () => {
+    const legacy = baseResults();
+    assert.equal(canonicalFrustratometerSummary(legacy), null);
+    assert.equal(canonicalRequestFrustratometerRequiredness(legacy), null);
+    assert.equal(isFrustratometerSkipped(legacy), false);
+    assert.throws(() => optionalCanonicalAnalysis(legacy), /explicitly unavailable/);
+
+    const skippedViaSummary = baseResults();
+    skippedViaSummary.records.push({
+        type: 'frustratometer_summary',
+        key: 'cm_frustratometer_summary_v1',
+        sha256: sha('9'),
+        payload: {
+            schema_name: 'cm_frustratometer_summary',
+            schema_version: 1,
+            requiredness: 'disabled',
+            status: 'skipped',
+            total_candidates: 1,
+            selected_candidate_ids: [],
+            scored_candidate_ids: [],
+            skipped_candidate_ids: ['candidate-a'],
+            max_candidates: null,
+            selection_mode: 'all',
+            exclude_physicality_rejected: false,
+        },
+    });
+    const parsedSkipped = canonicalFrustratometerSummary(skippedViaSummary);
+    assert.equal(parsedSkipped?.status, 'skipped');
+    assert.deepEqual(parsedSkipped?.skipped_candidate_ids, ['candidate-a']);
+    assert.equal(isFrustratometerSkipped(skippedViaSummary, parsedSkipped), true);
+    assert.equal(optionalCanonicalAnalysis(skippedViaSummary, parsedSkipped), null);
+
+    const skippedViaRequest = baseResults();
+    skippedViaRequest.records.push({
+        type: 'request',
+        key: 'primary',
+        sha256: sha('8'),
+        payload: {
+            schema_name: 'cm_request',
+            schema_version: 1,
+            frustratometer_requiredness: 'disabled',
+        },
+    });
+    assert.equal(canonicalRequestFrustratometerRequiredness(skippedViaRequest), 'disabled');
+    assert.equal(isFrustratometerSkipped(skippedViaRequest), true);
+    assert.equal(optionalCanonicalAnalysis(skippedViaRequest), null);
+
+    const partial = baseResults();
+    partial.records.push({
+        type: 'frustratometer_summary',
+        key: 'cm_frustratometer_summary_v1',
+        sha256: sha('7'),
+        payload: {
+            schema_name: 'cm_frustratometer_summary',
+            schema_version: 1,
+            requiredness: 'optional',
+            status: 'partial',
+            total_candidates: 4,
+            selected_candidate_ids: ['candidate-a', 'candidate-c'],
+            scored_candidate_ids: ['candidate-a', 'candidate-c'],
+            skipped_candidate_ids: ['candidate-b', 'candidate-d'],
+            max_candidates: 2,
+            selection_mode: 'evenly_spaced',
+            exclude_physicality_rejected: false,
+        },
+    });
+    const parsedPartial = canonicalFrustratometerSummary(partial);
+    assert.equal(parsedPartial?.status, 'partial');
+    assert.equal(parsedPartial?.max_candidates, 2);
+    assert.equal(parsedPartial?.selection_mode, 'evenly_spaced');
+    assert.equal(isFrustratometerSkipped(partial, parsedPartial), false);
+    assert.throws(() => optionalCanonicalAnalysis(partial, parsedPartial), /explicitly unavailable/);
+
+    const complete = baseResults();
+    complete.records.push({
+        type: 'frustratometer_summary',
+        key: 'cm_frustratometer_summary_v1',
+        sha256: sha('6'),
+        payload: {
+            schema_name: 'cm_frustratometer_summary',
+            schema_version: 1,
+            requiredness: 'required',
+            status: 'complete',
+            total_candidates: 1,
+            selected_candidate_ids: ['candidate-a'],
+            scored_candidate_ids: ['candidate-a'],
+            skipped_candidate_ids: [],
+            max_candidates: null,
+            selection_mode: 'all',
+            exclude_physicality_rejected: false,
+        },
+    });
+    assert.equal(canonicalFrustratometerSummary(complete)?.status, 'complete');
+
+    const overlapping = baseResults();
+    overlapping.records.push({
+        type: 'frustratometer_summary',
+        key: 'cm_frustratometer_summary_v1',
+        sha256: sha('5'),
+        payload: {
+            schema_name: 'cm_frustratometer_summary',
+            schema_version: 1,
+            requiredness: 'optional',
+            status: 'partial',
+            total_candidates: 2,
+            selected_candidate_ids: ['candidate-a'],
+            scored_candidate_ids: ['candidate-a'],
+            skipped_candidate_ids: ['candidate-a'],
+            max_candidates: 1,
+            selection_mode: 'first_n',
+            exclude_physicality_rejected: false,
+        },
+    });
+    assert.throws(() => canonicalFrustratometerSummary(overlapping), /overlaps/);
+
+    const invalidRequiredness = baseResults();
+    invalidRequiredness.records.push({
+        type: 'request',
+        key: 'primary',
+        sha256: sha('4'),
+        payload: { frustratometer_requiredness: 'unknown' },
+    });
+    assert.throws(() => canonicalRequestFrustratometerRequiredness(invalidRequiredness), /invalid/);
 });

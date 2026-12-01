@@ -8,7 +8,7 @@ import { MemoryRouter, useLocation, useNavigate } from 'react-router-dom';
 
 import { CmEvidencePage } from '../../src/components/conformationalMapping/CmEvidencePage.js';
 import { ConformationalMappingViewer } from '../../src/components/conformationalMapping/ConformationalMappingViewer.js';
-import type { CmResults } from '../../src/components/conformationalMapping/conformationalMappingApi.js';
+import type { CmFrustratometerSummary, CmResults } from '../../src/components/conformationalMapping/conformationalMappingApi.js';
 import { CANONICAL_AMINO_ACIDS } from '../../src/components/conformationalMapping/conformationalMappingSemantics.js';
 
 const sha = (letter: string) => letter.repeat(64);
@@ -525,4 +525,167 @@ test('CM contradictory selected candidate digest fails closed without substituti
     assert.equal(mounted.renderer.root.findAllByProps({ 'data-workbench': 'stub' }).length, 0);
     assert.match(mounted.renderer.root.findAllByProps({ role: 'alert' }).map(text).join(' '), /validation failed closed/);
     await act(async () => mounted.renderer.unmount()); mounted.client.clear();
+});
+
+
+test('mounted viewer renders skipped Frustratometer run cleanly without analysis/landscape errors and disables Frustratometer view', async () => {
+    const mounted = await mount(
+        2,
+        'protenix_v2_ensemble',
+        'global',
+        '?result_model=pytorch_frustratometer&frustratometer_candidate=candidate-1',
+        false,
+        (value) => {
+            value.records = value.records.filter((r) =>
+                r.type !== 'analysis'
+                && r.type !== 'landscape'
+                && r.type !== 'frustratometer_result_references'
+                && r.type !== 'structure_map',
+            );
+            value.records.push(
+                {
+                    type: 'request',
+                    key: 'primary',
+                    sha256: sha('1'),
+                    payload: { schema_name: 'cm_request', schema_version: 1, frustratometer_requiredness: 'disabled' },
+                },
+                {
+                    type: 'frustratometer_summary',
+                    key: 'cm_frustratometer_summary_v1',
+                    sha256: sha('2'),
+                    payload: {
+                        schema_name: 'cm_frustratometer_summary',
+                        schema_version: 1,
+                        requiredness: 'disabled',
+                        status: 'skipped',
+                        total_candidates: 2,
+                        selected_candidate_ids: [],
+                        scored_candidate_ids: [],
+                        skipped_candidate_ids: ['candidate-1', 'candidate-2'],
+                        max_candidates: null,
+                        selection_mode: 'all',
+                        exclude_physicality_rejected: false,
+                    },
+                },
+            );
+        },
+    );
+    assert.equal(mounted.renderer.root.findAllByProps({ role: 'alert' }).length, 0);
+    assert.equal(mounted.renderer.root.findAllByProps({ 'data-workbench': 'stub' }).length, 1);
+    assert.equal(mounted.renderer.root.findAllByProps({ 'data-frustra-workbench': 'stub' }).length, 0);
+    const skippedNotice = mounted.renderer.root.findByProps({ 'data-cm-frustratometer-status': 'skipped' });
+    assert.match(text(skippedNotice), /PyTorch Frustratometer skipped for this run/);
+    const skippedViewButton = mounted.renderer.root.findByProps({ 'data-cm-frustratometer-view': 'skipped' });
+    assert.equal(skippedViewButton.props.disabled, true);
+
+    const analysisTab = mounted.renderer.root.findAllByType('button').find((node) => text(node) === 'Analysis')!;
+    await act(async () => analysisTab.props.onClick());
+    await flush();
+    assert.equal(mounted.renderer.root.findAllByProps({ role: 'alert' }).length, 0);
+    assert.match(text(mounted.renderer.root), /PyTorch Frustratometer skipped for this run/);
+
+    const mappingTab = mounted.renderer.root.findAllByType('button').find((node) => text(node) === 'Residue mapping')!;
+    await act(async () => mappingTab.props.onClick());
+    await flush();
+    assert.equal(mounted.renderer.root.findAllByProps({ role: 'alert' }).length, 0);
+    await act(async () => mounted.renderer.unmount());
+    mounted.client.clear();
+
+    // Also verify skipped detection purely via request.frustratometer_requiredness === disabled
+    const viaRequest = await mount(
+        2,
+        'protenix_v2_ensemble',
+        'global',
+        '',
+        false,
+        (value) => {
+            value.records = value.records.filter((r) =>
+                r.type !== 'analysis'
+                && r.type !== 'landscape'
+                && r.type !== 'frustratometer_result_references'
+                && r.type !== 'structure_map',
+            );
+            value.records.push({
+                type: 'request',
+                key: 'primary',
+                sha256: sha('1'),
+                payload: { schema_name: 'cm_request', schema_version: 1, frustratometer_requiredness: 'disabled' },
+            });
+        },
+    );
+    assert.equal(viaRequest.renderer.root.findAllByProps({ role: 'alert' }).length, 0);
+    assert.equal(viaRequest.renderer.root.findAllByProps({ 'data-workbench': 'stub' }).length, 1);
+    assert.match(text(viaRequest.renderer.root), /PyTorch Frustratometer skipped for this run/);
+    assert.equal(viaRequest.renderer.root.findByProps({ 'data-cm-frustratometer-view': 'skipped' }).props.disabled, true);
+    await act(async () => viaRequest.renderer.unmount());
+    viaRequest.client.clear();
+});
+
+test('mounted viewer renders partial Frustratometer coverage notice, scored views, and explicit unscored state for skipped candidates', async () => {
+    const summary: CmFrustratometerSummary = {
+        schema_name: 'cm_frustratometer_summary',
+        schema_version: 1,
+        requiredness: 'optional',
+        status: 'partial',
+        total_candidates: 4,
+        selected_candidate_ids: ['candidate-1', 'candidate-3'],
+        scored_candidate_ids: ['candidate-1', 'candidate-3'],
+        skipped_candidate_ids: ['candidate-2', 'candidate-4'],
+        max_candidates: 2,
+        selection_mode: 'evenly_spaced',
+        exclude_physicality_rejected: false,
+    };
+    const attachPartialSummary = (value: CmResults) => {
+        value.records.push({
+            type: 'frustratometer_summary',
+            key: 'cm_frustratometer_summary_v1',
+            sha256: sha('2'),
+            payload: summary as unknown as Record<string, unknown>,
+        });
+    };
+    const click = async (renderer: ReactTestRenderer, label: RegExp) => {
+        const btn = renderer.root.findAllByType('button').find((node) => label.test(text(node)));
+        assert.ok(btn, `button ${String(label)} missing`);
+        await act(async () => btn.props.onClick());
+        await flush();
+    };
+
+    const mounted = await mount(4, 'protenix_v2_ensemble', 'global', '', false, attachPartialSummary);
+    const coverageNotice = mounted.renderer.root.findByProps({ 'data-cm-frustratometer-status': 'partial' });
+    assert.match(text(coverageNotice), /PyTorch Frustratometer scored 2 of 4 candidates/);
+    assert.equal(mounted.renderer.root.findAllByProps({ 'data-cm-candidate-frustra': 'scored' }).length, 2);
+    assert.equal(mounted.renderer.root.findAllByProps({ 'data-cm-candidate-frustra': 'unscored' }).length, 2);
+
+    // Scored candidate-1 opens FrustraWorkbench
+    await click(mounted.renderer, /^PyTorch Frustratometer data$/);
+    assert.equal(mounted.renderer.root.findAllByProps({ 'data-frustra-workbench': 'stub' }).length, 1);
+    assert.equal(mounted.renderer.root.findAllByProps({ 'data-cm-frustratometer-unscored': 'true' }).length, 0);
+
+    // Switch back, pick skipped candidate-2, open Frustratometer view -> explicit unscored state
+    await click(mounted.renderer, /^Protenix V2 data$/);
+    await click(mounted.renderer, /Candidate 2/);
+    await click(mounted.renderer, /^PyTorch Frustratometer data$/);
+    assert.equal(mounted.renderer.root.findAllByProps({ 'data-frustra-workbench': 'stub' }).length, 0);
+    const unscored = mounted.renderer.root.findByProps({ 'data-cm-frustratometer-unscored': 'true' });
+    assert.match(text(unscored), /Candidate not scored by PyTorch Frustratometer/i);
+    assert.match(text(unscored), /candidate-2/);
+
+    // Jump directly to scored candidate-3 -> mounts FrustraWorkbench
+    await click(mounted.renderer, /Inspect scored candidate-3/);
+    assert.equal(mounted.renderer.root.findAllByProps({ 'data-frustra-workbench': 'stub' }).length, 1);
+    assert.equal(new URLSearchParams(mounted.search()).get('frustratometer_candidate'), 'candidate-3');
+    await act(async () => mounted.renderer.unmount());
+    mounted.client.clear();
+
+    // Persisted-landscape-only partial run (no job_id, no global references)
+    const persisted = await mount(4, 'protenix_v2_ensemble', 'legacy', '', false, attachPartialSummary, null);
+    await click(persisted.renderer, /Candidate 2/);
+    await click(persisted.renderer, /^PyTorch Frustratometer data$/);
+    assert.equal(persisted.legacyLandscapeRequests.length, 0);
+    assert.equal(persisted.renderer.root.findAllByProps({ 'data-cm-frustratometer-unscored': 'true' }).length, 1);
+    await click(persisted.renderer, /Inspect scored candidate-1/);
+    assert.deepEqual(persisted.legacyLandscapeRequests, [{ candidateId: 'candidate-1', offset: 0, limit: 1000 }]);
+    assert.match(text(persisted.renderer.root), /Persisted exact-20 PyTorch Frustratometer landscape/i);
+    await act(async () => persisted.renderer.unmount());
+    persisted.client.clear();
 });

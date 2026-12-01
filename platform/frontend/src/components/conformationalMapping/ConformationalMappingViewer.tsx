@@ -37,11 +37,14 @@ import {
     candidateLabel,
     candidateStructureArtifact,
     candidateStructureMap,
-    canonicalAnalysis,
     canonicalEnsemble,
+    canonicalFrustratometerSummary,
+    canonicalRequestFrustratometerRequiredness,
     CM_SCIENTIFIC_LIMIT,
     formatCoordinate,
     groupLegacyExact20Landscape,
+    isFrustratometerSkipped,
+    optionalCanonicalAnalysis,
     type CmAnalysisResult,
     type CmStructureMapRow,
     validateCanonicalAnalysisRows,
@@ -329,18 +332,44 @@ export function ConformationalMappingViewer({
             if (value.request_id !== requestId) throw new Error('Canonical response request identity mismatch');
             const ensemble = canonicalEnsemble(value);
             const candidates = ensemble.candidates;
-            let analysis: ReturnType<typeof canonicalAnalysis> | null = null;
+            const requestFrustratometerRequiredness = canonicalRequestFrustratometerRequiredness(value);
+            const frustratometerSummary = canonicalFrustratometerSummary(value);
+            if (frustratometerSummary && frustratometerSummary.total_candidates !== candidates.length) {
+                throw new Error('Canonical frustratometer summary candidate count does not match ensemble');
+            }
+            const frustratometerSkipped = isFrustratometerSkipped(value, frustratometerSummary);
+            let analysis: ReturnType<typeof optionalCanonicalAnalysis> = null;
             let analysisError: string | null = null;
-            try { analysis = canonicalAnalysis(value); }
+            try { analysis = optionalCanonicalAnalysis(value, frustratometerSummary); }
             catch (error) { analysisError = error instanceof Error ? error.message : 'Canonical analysis unavailable'; }
             candidates.forEach((candidate) => {
                 candidateStructureArtifact(candidate, value.artifacts);
             });
-            return { data: { value, ensemble, candidates, analysis, analysisError }, error: null };
+            return {
+                data: {
+                    value,
+                    ensemble,
+                    candidates,
+                    analysis,
+                    analysisError,
+                    requestFrustratometerRequiredness,
+                    frustratometerSummary,
+                    frustratometerSkipped,
+                },
+                error: null,
+            };
         } catch (value) {
             return { data: null, error: value instanceof Error ? value.message : 'Canonical response validation failed.' };
         }
     }, [results.data, requestId]);
+    const frustratometerSummary = parsed.data?.frustratometerSummary ?? null;
+    const frustratometerSkipped = Boolean(parsed.data?.frustratometerSkipped);
+    const isPartialFrustratometer = frustratometerSummary?.status === 'partial';
+    const scoredCandidateIdSet = useMemo(
+        () => new Set(frustratometerSummary?.scored_candidate_ids ?? []),
+        [frustratometerSummary],
+    );
+    const effectiveModelDataView: ModelDataView = frustratometerSkipped ? 'producer' : modelDataView;
     const hasGlobalFrustratometerData = Boolean(
         parsed.data && parsed.data.value.records.filter((record) => record.type === 'frustratometer_result_references').length
     );
@@ -406,8 +435,13 @@ export function ConformationalMappingViewer({
         }
         catch (value) { return { data: null, error: value instanceof Error ? value.message : 'State-analysis projection is malformed.' }; }
     }, [stateAnalysisSummary.data, stateAnalysisSummary.error, stateAnalysisSummary.isError, stateLandscapeAuthority.data, stateLandscapeAuthority.error]);
-    const stateAnalysisSummaryError = stateAnalysisSummaryParsed.error
-        || (stateAnalysisSummary.isError ? cmApiError(stateAnalysisSummary.error, 'State-analysis summary is unavailable.') : null);
+    const hasStateLandscapeRecord = Boolean(
+        parsed.data?.value.records.some((record) => record.type === 'state_landscape_analysis'),
+    );
+    const stateAnalysisSummaryError = frustratometerSkipped && !hasStateLandscapeRecord
+        ? null
+        : (stateAnalysisSummaryParsed.error
+            || (stateAnalysisSummary.isError ? cmApiError(stateAnalysisSummary.error, 'State-analysis summary is unavailable.') : null));
     const stateAnalysisPage = useQuery({
         queryKey: ['cm-state-landscape-analysis-rows', requestId, stateAnalysisSummaryParsed.data?.analysis_id, selectedPairId, stateAnalysisOffset],
         queryFn: () => (services?.getStateAnalysisRows || getCmStateLandscapeAnalysisRows)(requestId, stateAnalysisSummaryParsed.data!.analysis_id, selectedPairId, stateAnalysisOffset, 50),
@@ -423,10 +457,19 @@ export function ConformationalMappingViewer({
         catch (value) { return { data: null, error: value instanceof Error ? value.message : 'State-analysis rows are malformed.' }; }
     }, [selectedPairId, stateAnalysisOffset, stateAnalysisPage.data, stateAnalysisPage.error, stateAnalysisPage.isError, stateAnalysisSummaryParsed.data]);
 
-    const exactCandidateId = modelDataView === 'pytorch_frustratometer' && frustratometerCandidateId ? frustratometerCandidateId : selectedCandidateId;
+    const exactCandidateId = effectiveModelDataView === 'pytorch_frustratometer' && frustratometerCandidateId ? frustratometerCandidateId : selectedCandidateId;
     const selected = exactCandidateId
         ? parsed.data?.candidates.find((candidate) => candidate.candidate_id === exactCandidateId) ?? null
         : parsed.data?.candidates[0] ?? null;
+    const selectedCandidateScored = !frustratometerSkipped
+        && (!isPartialFrustratometer || !parsed.data || (selected ? scoredCandidateIdSet.has(selected.candidate_id) : false));
+    const selectedCandidateUnscored = Boolean(isPartialFrustratometer && selected && !scoredCandidateIdSet.has(selected.candidate_id));
+    const openScoredCandidateFrustratometer = (candidateId: string) => {
+        const next = new URLSearchParams(updateWorkflowResultViewSearch(location.search, { model: 'pytorch_frustratometer' }));
+        next.set('cm_candidate_id', candidateId);
+        next.set('frustratometer_candidate', candidateId);
+        navigate({ pathname: location.pathname, search: `?${next}` });
+    };
     const selectedStructureMapRecord = selected && parsed.data
         ? parsed.data.value.records.find((record) => record.type === 'structure_map' && record.key === selected.candidate_id) || null
         : null;
@@ -598,7 +641,7 @@ export function ConformationalMappingViewer({
                 : 'completed',
             model_id: 'conformational_mapping',
             mode: 'analysis',
-            params: { run_frustratometer: true },
+            params: { run_frustratometer: !frustratometerSkipped },
             created_at: '',
             design_count: 0,
             output_dir: null,
@@ -669,12 +712,55 @@ export function ConformationalMappingViewer({
                         onToggleInspector={() => setStateInspectorMinimized((current) => !current)}
                         onLoadMore={() => { if (stateAnalysisRows?.next_offset != null) setStateAnalysisOffset(stateAnalysisRows.next_offset); }}
                     />}
+                {!statusContractError && frustratometerSkipped && (
+                    <div role="status" data-cm-frustratometer-status="skipped" className="rounded-xl border border-slate-700 bg-slate-900/80 p-3 text-xs text-slate-200">
+                        <span className="font-semibold text-white">PyTorch Frustratometer skipped for this run</span>
+                        <span className="ml-2 text-slate-400">Ensemble candidates, 3D structures, and native confidence metadata remain available.</span>
+                    </div>
+                )}
+                {!statusContractError && isPartialFrustratometer && frustratometerSummary && (
+                    <div role="status" data-cm-frustratometer-status="partial" className="rounded-xl border border-cyan-500/30 bg-cyan-500/10 p-3 text-xs text-cyan-100">
+                        <span className="font-semibold text-white">PyTorch Frustratometer scored {frustratometerSummary.scored_candidate_ids.length} of {frustratometerSummary.total_candidates} candidates</span>
+                        <span className="ml-2 text-cyan-200/80">Selection mode: {frustratometerSummary.selection_mode}{frustratometerSummary.max_candidates != null ? ` (max ${frustratometerSummary.max_candidates})` : ''}. Skipped candidates display an explicit unscored state in the Frustratometer view.</span>
+                    </div>
+                )}
                 {!statusContractError && <>
                     <nav className="flex flex-wrap gap-2 rounded-2xl border border-slate-800 bg-slate-900/70 p-3" aria-label="Workflow model data views">
-                        <button type="button" aria-pressed={modelDataView === 'producer'} onClick={() => setModelDataView('producer')} className={tabClass(modelDataView === 'producer')}>{producerModelLabel} data</button>
-                        {(hasFrustratometerData || hasFrustratometerJob) && <button type="button" aria-pressed={modelDataView === 'pytorch_frustratometer'} onClick={() => setModelDataView('pytorch_frustratometer')} className={tabClass(modelDataView === 'pytorch_frustratometer')}>PyTorch Frustratometer data</button>}
+                        <button type="button" aria-pressed={effectiveModelDataView === 'producer'} onClick={() => setModelDataView('producer')} className={tabClass(effectiveModelDataView === 'producer')}>{producerModelLabel} data</button>
+                        {frustratometerSkipped ? (
+                            <button type="button" disabled aria-disabled="true" data-cm-frustratometer-view="skipped" title="PyTorch Frustratometer skipped for this run" className="cursor-not-allowed rounded-lg border border-slate-800 px-3 py-2 text-xs font-medium text-slate-500 opacity-50">PyTorch Frustratometer (skipped)</button>
+                        ) : (hasFrustratometerData || hasFrustratometerJob) && (
+                            <button type="button" aria-pressed={effectiveModelDataView === 'pytorch_frustratometer'} onClick={() => setModelDataView('pytorch_frustratometer')} className={tabClass(effectiveModelDataView === 'pytorch_frustratometer')}>PyTorch Frustratometer data</button>
+                        )}
                     </nav>
-                    {modelDataView === 'pytorch_frustratometer' && hasFrustratometerJob && (
+                    {effectiveModelDataView === 'pytorch_frustratometer' && selectedCandidateUnscored && selected && frustratometerSummary && (
+                        <section role="status" data-cm-frustratometer-unscored="true" className="rounded-2xl border border-slate-800 bg-slate-900/70 p-5">
+                            <h2 className="text-base font-semibold text-white">Candidate not scored by PyTorch Frustratometer</h2>
+                            <p className="mt-2 text-sm text-slate-300">
+                                {candidateLabel(selected)} (<span className="font-mono text-xs text-slate-400">{selected.candidate_id}</span>) was skipped under the PyTorch Frustratometer candidate cap ({frustratometerSummary.scored_candidate_ids.length} of {frustratometerSummary.total_candidates} candidates scored).
+                            </p>
+                            <div className="mt-4 flex flex-wrap items-center gap-2">
+                                {frustratometerSummary.scored_candidate_ids.map((candidateId) => (
+                                    <button
+                                        key={candidateId}
+                                        type="button"
+                                        onClick={() => openScoredCandidateFrustratometer(candidateId)}
+                                        className="rounded-lg border border-cyan-500/40 bg-cyan-500/10 px-3 py-1.5 text-xs text-cyan-100 hover:border-cyan-400"
+                                    >
+                                        Inspect scored {candidateId}
+                                    </button>
+                                ))}
+                                <button
+                                    type="button"
+                                    onClick={() => setModelDataView('producer')}
+                                    className="rounded-lg border border-slate-700 px-3 py-1.5 text-xs text-slate-200 hover:border-slate-500"
+                                >
+                                    Back to {producerModelLabel} data
+                                </button>
+                            </div>
+                        </section>
+                    )}
+                    {effectiveModelDataView === 'pytorch_frustratometer' && hasFrustratometerJob && selectedCandidateScored && (
                         <FrustraWorkbench
                             job={frustratometerJob}
                             onBack={() => setModelDataView('producer')}
@@ -684,9 +770,9 @@ export function ConformationalMappingViewer({
                     )}
                 </>}
                 {!statusContractError && parsed.data && selected && selectedArtifact && <>
-                    {modelDataView === 'producer' && <>
+                    {effectiveModelDataView === 'producer' && <>
                     <section className="grid gap-4 xl:grid-cols-[360px_minmax(0,1fr)]">
-                        <aside className="max-h-[760px] overflow-auto rounded-2xl border border-slate-800 bg-slate-900/70 p-3" aria-label="Canonical structural hypotheses in API order"><div className="sticky top-0 z-10 mb-2 bg-slate-900 pb-2"><h2 className="text-sm font-semibold text-white">Structural hypotheses in API order</h2><p className="mt-1 text-[11px] text-slate-500">Choose the primary coordinate set, then compare immutable alternative candidate coordinates as overlays. These are predicted hypotheses, not time-resolved sampling or state populations.</p></div>{parsed.data.candidates.map((candidate, index) => <div key={candidate.candidate_id} className={`mb-2 rounded-lg border p-2 ${candidate.candidate_id === selected.candidate_id ? 'border-orange-400/60 bg-orange-500/10' : 'border-slate-800'}`}><button type="button" onClick={() => selectCandidateForStateAnalysis(candidate.candidate_id)} className="w-full text-left"><div className="text-xs font-medium text-white">{candidate.candidate_id === selected.candidate_id ? `Primary hypothesis · Candidate ${index + 1}` : `Candidate ${index + 1}`}</div><div className="mt-1 text-[11px] leading-4 text-slate-400">{candidateLabel(candidate)}</div><div className="mt-1 truncate font-mono text-[10px] text-slate-600">{candidate.candidate_id}</div></button><label className="mt-2 flex items-center gap-2 text-[11px] text-slate-400"><input type="checkbox" checked={overlayIds.includes(candidate.candidate_id)} disabled={candidate.candidate_id === selected.candidate_id || (!overlayIds.includes(candidate.candidate_id) && overlayIds.length >= 5)} onChange={(event) => setOverlayIds((current) => event.target.checked ? [...current, candidate.candidate_id] : current.filter((id) => id !== candidate.candidate_id))} />Compare as structural overlay</label></div>)}</aside>
+                        <aside className="max-h-[760px] overflow-auto rounded-2xl border border-slate-800 bg-slate-900/70 p-3" aria-label="Canonical structural hypotheses in API order"><div className="sticky top-0 z-10 mb-2 bg-slate-900 pb-2"><h2 className="text-sm font-semibold text-white">Structural hypotheses in API order</h2><p className="mt-1 text-[11px] text-slate-500">Choose the primary coordinate set, then compare immutable alternative candidate coordinates as overlays. These are predicted hypotheses, not time-resolved sampling or state populations.</p></div>{parsed.data.candidates.map((candidate, index) => <div key={candidate.candidate_id} className={`mb-2 rounded-lg border p-2 ${candidate.candidate_id === selected.candidate_id ? 'border-orange-400/60 bg-orange-500/10' : 'border-slate-800'}`}><button type="button" onClick={() => selectCandidateForStateAnalysis(candidate.candidate_id)} className="w-full text-left"><div className="text-xs font-medium text-white">{candidate.candidate_id === selected.candidate_id ? `Primary hypothesis · Candidate ${index + 1}` : `Candidate ${index + 1}`}</div><div className="mt-1 text-[11px] leading-4 text-slate-400">{candidateLabel(candidate)}</div><div className="mt-1 truncate font-mono text-[10px] text-slate-600">{candidate.candidate_id}</div>{isPartialFrustratometer && (scoredCandidateIdSet.has(candidate.candidate_id) ? <span data-cm-candidate-frustra="scored" className="mt-1 inline-block rounded border border-emerald-500/30 bg-emerald-500/10 px-1.5 py-0.5 text-[10px] text-emerald-200">Frustratometer scored</span> : <span data-cm-candidate-frustra="unscored" className="mt-1 inline-block rounded border border-slate-700 bg-slate-800/70 px-1.5 py-0.5 text-[10px] text-slate-400">Unscored (Frustratometer skipped)</span>)}</button><label className="mt-2 flex items-center gap-2 text-[11px] text-slate-400"><input type="checkbox" checked={overlayIds.includes(candidate.candidate_id)} disabled={candidate.candidate_id === selected.candidate_id || (!overlayIds.includes(candidate.candidate_id) && overlayIds.length >= 5)} onChange={(event) => setOverlayIds((current) => event.target.checked ? [...current, candidate.candidate_id] : current.filter((id) => id !== candidate.candidate_id))} />Compare as structural overlay</label></div>)}</aside>
                         <div className="space-y-3">
                             <section
                                 ref={viewerShellRef}
@@ -773,9 +859,11 @@ export function ConformationalMappingViewer({
 
                     {detailTab === 'ensemble' && <CandidateNativeConfidence key={`${requestId}:${selected.candidate_id}`} requestId={requestId} backend={parsed.data.ensemble.backend} candidate={selected} artifacts={parsed.data.value.artifacts} artifactUrl={services?.artifactUrl || cmArtifactUrl} />}
 
-                    {detailTab === 'mapping' && selectedMapping.error && <p role="alert">Selected candidate mapping unavailable: {selectedMapping.error}</p>}
+                    {detailTab === 'mapping' && !selectedStructureMapRecord && (frustratometerSkipped || selectedCandidateUnscored) && <div role="status" className="rounded-2xl border border-slate-800 bg-slate-900/70 p-4 text-sm text-slate-400">{frustratometerSkipped ? 'Residue mapping was not materialized because PyTorch Frustratometer was skipped for this run.' : 'Residue mapping was not materialized for this unscored candidate.'}</div>}
+                    {detailTab === 'mapping' && selectedMapping.error && (Boolean(selectedStructureMapRecord) || (!frustratometerSkipped && !selectedCandidateUnscored)) && <p role="alert">Selected candidate mapping unavailable: {selectedMapping.error}</p>}
                     {detailTab === 'mapping' && structureMap && <section className="overflow-hidden rounded-2xl border border-slate-800 bg-slate-900/70"><div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800 p-4"><div><h2 className="font-semibold text-white">Structure-map identity and residue mapping</h2><p className="mt-1 text-xs text-slate-500">{structureMap.source_format} · source model {structureMap.selected_source_model} · {structureMap.normalizer_version} · {structureMap.altloc_policy}</p></div><select value={mappingFilter} onChange={(event) => setMappingFilter(event.target.value as typeof mappingFilter)} className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs"><option value="all">All rows</option><option value="mapped">Mapped</option><option value="issues">Issues only</option></select></div><div className="grid gap-2 border-b border-slate-800 p-3 text-[11px] sm:grid-cols-3"><div>Original CIF: <span className="font-mono">{shortHash(structureMap.original_cif_sha256)}</span></div><div>Source: <span className="font-mono">{shortHash(structureMap.source_sha256)}</span></div><div>Normalized PDB: <span className="font-mono">{shortHash(structureMap.normalized_pdb_sha256)}</span></div></div><div className="max-h-[560px] overflow-auto"><table className="w-full text-left text-xs"><thead className="sticky top-0 bg-slate-900 text-slate-400"><tr><th className="p-2">Sequence</th><th className="p-2">Source identity</th><th className="p-2">Author identity</th><th className="p-2">Normalized PDB</th><th className="p-2">Backbone</th><th className="p-2">Status / reason</th></tr></thead><tbody>{filteredMapRows.map((row) => <tr key={`${row.entity_instance_id}:${row.sequence_index}`} className="border-t border-slate-800 align-top"><td className="p-2">{row.sequence_index} · {row.residue_name}</td><td className="p-2">{row.source_entity_id} · {row.label_asym_id}:{row.label_seq_id}</td><td className="p-2">{row.auth_asym_id}:{row.auth_seq_id}{row.insertion_code}</td><td className="p-2">{row.pdb_chain_id}:{row.pdb_residue_id}{row.pdb_insertion_code}</td><td className="p-2 font-mono text-[10px]">{Object.entries(row.backbone_atoms).map(([atom, value]) => `${atom}:${value || 'missing'}`).join(' ')}</td><td className="p-2"><span className={row.status === 'mapped' ? 'text-emerald-300' : 'text-amber-200'}>{row.status}</span>{row.reason && <div className="mt-1 text-slate-500">{row.reason}</div>}</td></tr>)}</tbody></table></div>{!filteredMapRows.length && <p className="p-4 text-sm text-slate-500">No mapping rows match this filter.</p>}</section>}
 
+                    {detailTab === 'analysis' && !parsed.data.analysis && frustratometerSkipped && <section role="status" className="rounded-2xl border border-slate-800 bg-slate-900/70 p-4"><h2 className="font-semibold text-white">Canonical analysis ranking</h2><p className="mt-2 text-sm text-slate-400">PyTorch Frustratometer skipped for this run. Cross-conformer frustration analysis is not generated when PyTorch Frustratometer is disabled.</p></section>}
                     {detailTab === 'analysis' && parsed.data.analysis && <section className="overflow-hidden rounded-2xl border border-slate-800 bg-slate-900/70"><div className="flex flex-wrap items-start justify-between gap-3 border-b border-slate-800 p-4"><div><h2 className="font-semibold text-white">Canonical analysis ranking</h2><p className="mt-1 text-xs text-slate-500">Server-persisted ranking order. Each row retains its reconstructable components, sort keys, support, and robustness status.</p></div><div className="flex flex-wrap items-center gap-2 text-xs has-[[data-inline-stats-panel=true]]:w-full">{parsed.data.analysis.stats_status === 'unavailable' && <span role="status" data-stats-unavailable="true" className="rounded border border-rose-500/40 bg-rose-500/15 px-2 py-0.5 font-medium text-rose-300">Stats unavailable</span>}{parsed.data.analysis.stats_runs?.[0]?.run_id && <a href={`${mountedApplicationBase()}stats?run_id=${encodeURIComponent(parsed.data.analysis.stats_runs[0].run_id)}`} data-open-in-stats="true" className="rounded border border-sky-400/40 bg-sky-500/10 px-2 py-1 text-xs text-sky-200 underline hover:bg-sky-500/20">Open in Stats{parsed.data.analysis.stats_runs.length > 1 ? ` (${parsed.data.analysis.stats_runs.length} runs)` : ''}</a>}{parsed.data.analysis.stats_runs?.[0]?.run_id && <InlineStatsToolkitEmbed runId={parsed.data.analysis.stats_runs[0].run_id} title="Canonical analysis ranking in Stats Toolkit" />}<button type="button" disabled={recomputeCmStats.isPending} onClick={() => recomputeCmStats.mutate()} className="rounded border border-slate-700 bg-slate-950 px-2.5 py-1 text-xs text-slate-200 hover:border-orange-400 disabled:opacity-50">{recomputeCmStats.isPending ? 'Recomputing…' : parsed.data.analysis.stats_status === 'unavailable' ? 'Compute' : 'Recompute'}</button></div></div><div className="grid gap-2 border-b border-slate-800 p-3 text-[11px] sm:grid-cols-3"><div>Analysis: <span className="font-mono">{parsed.data.analysis.analysis_id}</span></div><div>Formula: <span className="font-mono">{parsed.data.analysis.formula_version}</span></div><div>Expected strata: {parsed.data.analysis.expected_strata.length}</div></div><div className="max-h-[680px] overflow-auto"><table className="w-full min-w-[1100px] text-left text-xs"><thead className="sticky top-0 bg-slate-900 text-slate-400"><tr><th className="p-2">Rank / identity</th><th className="p-2">Robustness</th><th className="p-2">Valid support</th><th className="p-2">Outer</th><th className="p-2">Coordinate</th><th className="p-2">Hierarchical mean</th><th className="p-2">Hotspot</th><th className="p-2">Switch</th><th className="p-2">Components</th></tr></thead><tbody>{analysisRows.map((row, index) => <><tr key={row.source_row_key} className="border-t border-slate-800 align-top"><td className="p-2"><div className="font-medium text-white">{index + 1}. {analysisIdentity(row)}</div><div className="mt-1 max-w-64 truncate font-mono text-[10px] text-slate-600">{row.source_row_key}</div>{row.failure_reason && <div className="mt-1 text-red-300">{row.failure_reason}</div>}</td><td className={`p-2 ${row.status === 'robust' ? 'text-emerald-300' : row.status === 'conditional' ? 'text-amber-200' : 'text-red-200'}`}>{row.status}</td><td className="p-2">{row.valid_coordinate_count}/{row.expected_coordinate_count}</td><td className="p-2">{pct(row.outer_support_fraction)}</td><td className="p-2">{pct(row.coordinate_support_fraction)}</td><td className="p-2 font-mono">{scalar(row.hierarchical_mean)}</td><td className="p-2 font-mono">{scalar(row.hotspot_score)}</td><td className="p-2 font-mono">{scalar(row.switch_score)}</td><td className="p-2"><button type="button" onClick={() => setExpandedAnalysis((current) => current === row.source_row_key ? null : row.source_row_key)} className="rounded border border-slate-700 px-2 py-1 text-[10px]">{expandedAnalysis === row.source_row_key ? 'Hide' : 'Inspect'}</button></td></tr>{expandedAnalysis === row.source_row_key && <tr key={`${row.source_row_key}:detail`} className="border-t border-slate-800 bg-slate-950/40"><td colSpan={9} className="p-3"><div className="grid gap-3 lg:grid-cols-3"><div><div className="mb-1 text-[11px] text-slate-500">Persisted components</div>{json(row.components)}</div><div><div className="mb-1 text-[11px] text-slate-500">Persisted sort keys</div>{json(row.sort_keys)}</div><div><div className="mb-1 text-[11px] text-slate-500">Identity</div>{json(row.identity)}</div></div></td></tr>}</>)}</tbody></table></div><div className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-800 p-3 text-xs text-slate-400"><span>Showing {analysisRows.length.toLocaleString()} of {(analysisRecord?.pages?.results?.total_count ?? analysisRows.length).toLocaleString()} ranking rows. Dense analysis data remains artifact-backed.</span>{analysisNextOffset != null && <button type="button" disabled={analysisPageRequested || analysisPage.isFetching} onClick={() => setAnalysisPageRequested(true)} className="rounded border border-slate-700 px-3 py-1.5 text-slate-200 disabled:opacity-40">{analysisPageRequested || analysisPage.isFetching ? 'Loading…' : 'Load next ranking page'}</button>}</div>{!analysisRows.length && <p className="p-4 text-sm text-slate-500">Canonical analysis is explicitly unavailable.</p>}<details className="border-t border-slate-800 p-4"><summary className="cursor-pointer text-sm font-medium text-slate-300">Ranking policy and exclusions</summary><div className="mt-3 grid gap-3 lg:grid-cols-2"><div>{json(parsed.data.analysis.ranking_policy)}</div><div>{json(parsed.data.analysis.exclusions)}</div></div></details></section>}
 
                     {detailTab === 'ensemble' && <section className="grid gap-3 lg:grid-cols-2"><details className="rounded-xl border border-slate-800 bg-slate-900/70 p-3"><summary className="cursor-pointer text-sm font-medium text-white">Selected candidate artifact provenance</summary><div className="mt-3">{json({ artifact_id: selectedArtifact.artifact_id, sha256: selectedArtifact.sha256, bytes: selectedArtifact.bytes, media_type: selectedArtifact.media_type, metadata: selectedArtifact.metadata })}</div></details><details className="rounded-xl border border-slate-800 bg-slate-900/70 p-3"><summary className="cursor-pointer text-sm font-medium text-white">Authoritative sidecar identities</summary><div className="mt-3">{json(selected.sidecar_paths)}</div></details></section>}
@@ -789,7 +877,7 @@ export function ConformationalMappingViewer({
 
                     {detailTab === 'downloads' && <section className="rounded-2xl border border-slate-800 bg-slate-900/70 p-4"><h2 className="font-semibold text-white">Native and canonical content-addressed downloads</h2><p className="mt-1 text-xs text-slate-500">Every link uses the authenticated artifact identity returned by the canonical API. Hash, byte count, role, and candidate binding are shown verbatim.</p><div className="mt-4 grid gap-2 md:grid-cols-2 xl:grid-cols-3">{parsed.data.value.artifacts.map((artifact) => <a key={artifact.artifact_id} href={cmArtifactUrl(requestId, artifact.artifact_id)} className="rounded-lg border border-slate-800 p-3 text-xs hover:border-slate-600 focus:border-orange-400"><div className="truncate font-medium text-slate-200">{artifact.relative_path}</div><div className="mt-1 text-slate-500">{artifact.role} · {artifact.bytes.toLocaleString()} bytes</div><div className="mt-1 truncate font-mono text-[10px] text-slate-600" title={artifact.sha256}>{artifact.sha256}</div><div className="mt-1 truncate font-mono text-[10px] text-slate-600">{artifact.candidate_id || 'request-level'}</div></a>)}</div></section>}
                     </>}
-                    {modelDataView === 'pytorch_frustratometer' && !hasFrustratometerJob && !hasGlobalFrustratometerData && hasPersistedLandscapeData && selected && (
+                    {effectiveModelDataView === 'pytorch_frustratometer' && !hasFrustratometerJob && !hasGlobalFrustratometerData && hasPersistedLandscapeData && selected && selectedCandidateScored && (
                         <PersistedCmLandscapeView
                             key={`${requestId}:${selected.candidate_id}`}
                             requestId={requestId}
