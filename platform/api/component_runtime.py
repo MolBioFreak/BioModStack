@@ -304,6 +304,7 @@ class SelectedExecutionMetadata:
 # are not scientific reselection and are intentionally outside the plan digest.
 _LAUNCH_BINDING_KEYS = frozenset({
     'protenix_prepared_msa_dir', 'protenix_prepared_msa_sha256',
+    'opendde_prepared_msa_dir', 'opendde_prepared_msa_sha256',
     'boltz_prepared_msa_dir', 'boltz_prepared_msa_sha256', 'bcp_input_path',
     'boltz_launch_authority_base64', 'boltz_launch_authority_path',
     'boltz_launch_authority_sha256', 'protein_science_contract_revision',

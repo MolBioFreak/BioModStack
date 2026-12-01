@@ -58,10 +58,10 @@ type PredictorOption = {
     disabledReason?: string;
 };
 
-test('predict mode exposes all 6 active Structure predictors including Boltz + Protenix', () => {
+test('predict mode exposes all 7 active Structure predictors including OpenDDE v2 and Boltz + Protenix', () => {
     const options = getStructurePredictorOptions('predict');
 
-    assert.deepEqual(options.map((option: PredictorOption) => option.id), ['boltz', 'fold_cp', 'boltz_api', 'protenix', 'esmfold2', 'boltz_protenix']);
+    assert.deepEqual(options.map((option: PredictorOption) => option.id), ['boltz', 'fold_cp', 'boltz_api', 'protenix', 'opendde', 'esmfold2', 'boltz_protenix']);
     assert.equal(options.every((option: PredictorOption) => option.disabled !== true), true);
     assert.deepEqual(resolveStructurePredictorSelection('predict', 'boltz_protenix'), {
         requestedSelection: 'boltz_protenix',
@@ -75,7 +75,7 @@ test('predict mode exposes all 6 active Structure predictors including Boltz + P
 test('complex mode exposes truthful active predictor choices without misleading Protenix template copy', () => {
     const options = getStructurePredictorOptions('complex');
 
-    assert.deepEqual(options.map((option: PredictorOption) => option.id), ['boltz', 'fold_cp', 'boltz_api', 'protenix', 'esmfold2', 'boltz_protenix']);
+    assert.deepEqual(options.map((option: PredictorOption) => option.id), ['boltz', 'fold_cp', 'boltz_api', 'protenix', 'opendde', 'esmfold2', 'boltz_protenix']);
     const protenixOption = options.find((option) => option.id === 'protenix');
     assert.ok(protenixOption);
     assert.doesNotMatch(protenixOption.desc, /Template-guided complex prediction/i);

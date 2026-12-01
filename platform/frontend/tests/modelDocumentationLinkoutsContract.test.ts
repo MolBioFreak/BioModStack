@@ -48,6 +48,7 @@ const expectedUniqueTopics: ModelDocumentationTopic[] = [
   'fold_cp',
   'laproteina',
   'ligandmpnn',
+  'opendde',
   'ppiflow',
   'proteinmpnn',
   'protenix',
@@ -137,8 +138,8 @@ test('workflow model inventory is source-grounded and exposes the total unique m
 
   const workflowsById = new Map(WORKFLOW_MODEL_INVENTORY.map((entry) => [entry.workflowId, entry]));
   assert.equal(workflowsById.has('mutagenesis'), false);
-  assert.deepEqual(getWorkflowModelTopics('mutagenesis'), ['boltz2', 'fold_cp', 'protenix', 'esmfold2', 'pytorch_frustratometer']);
-  assert.deepEqual(workflowsById.get('structure_prediction')?.modelTopics, ['boltz2', 'fold_cp', 'protenix', 'esmfold2', 'pytorch_frustratometer']);
+  assert.deepEqual(getWorkflowModelTopics('mutagenesis'), ['boltz2', 'fold_cp', 'protenix', 'opendde', 'esmfold2', 'pytorch_frustratometer']);
+  assert.deepEqual(workflowsById.get('structure_prediction')?.modelTopics, ['boltz2', 'fold_cp', 'protenix', 'opendde', 'esmfold2', 'pytorch_frustratometer']);
   assert.equal(workflowsById.has('antibody_child'), false);
   assert.equal(workflowsById.has('antibody_denovo'), false);
   assert.deepEqual(workflowsById.get('binder_design')?.modelTopics, ['boltzgen', 'ppiflow', 'bindcraft2', 'fampnn', 'caliby', 'proteinmpnn', 'protonpottsmpnn', 'protenix', 'boltz2', 'esmfold2']);
@@ -147,7 +148,7 @@ test('workflow model inventory is source-grounded and exposes the total unique m
   assert.equal(workflowsById.has('protein_local_redesign'), false);
   assert.equal(workflowsById.has('protein_cad_experimental'), false);
   assert.equal(workflowsById.has('esmfold2'), false);
-  assert.deepEqual(getWorkflowModelTopics('esmfold2'), ['boltz2', 'fold_cp', 'protenix', 'esmfold2', 'pytorch_frustratometer']);
+  assert.deepEqual(getWorkflowModelTopics('esmfold2'), ['boltz2', 'fold_cp', 'protenix', 'opendde', 'esmfold2', 'pytorch_frustratometer']);
 
   for (const workflow of WORKFLOW_MODEL_INVENTORY) {
     assert.ok(workflow.sourceFiles.length > 0, `${workflow.workflowId} should name source files`);

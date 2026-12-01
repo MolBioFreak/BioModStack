@@ -21,7 +21,7 @@ REVISION = 1
 # routes. No inference from the generic protein_design.nf fallback. ESMFold2
 # complex is deliberately absent: its registry admits only predict today.
 SUPPORTED_CALLERS = MappingProxyType({
-    **{(model, mode): "structure_prediction" for model in ("boltz2", "protenix") for mode in ("predict", "complex")},
+    **{(model, mode): "structure_prediction" for model in ("boltz2", "protenix", "opendde") for mode in ("predict", "complex")},
     ("esmfold2", "predict"): "structure_prediction",
     **{("boltzgen", mode): "boltzgen" for mode in (
         "ligand_binder", "ntp_binder", "scaffold_around_ligand", "backbone_docking", "nanobody_binder", "peptide_binder", "protein_binder", "antibody_binder")},
@@ -258,6 +258,9 @@ async def native_spatial_consumer(design, session):
         if job.model_id == 'protenix':
             from services import protenix_scientific_consumer
             return protenix_scientific_consumer
+        if job.model_id == 'opendde':
+            from services import opendde_scientific_consumer
+            return opendde_scientific_consumer
         if job.model_id == 'esmfold2':
             from services import esmfold2_scientific_consumer
             return esmfold2_scientific_consumer

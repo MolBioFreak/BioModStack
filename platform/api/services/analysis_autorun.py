@@ -128,7 +128,7 @@ def _viewer_minimum_analysis_types(job: Job, design: Design) -> list[str]:
         # Native confidence has its own immutable publication; it need not have
         # the legacy Design aligned_error_path fields. These are observations,
         # not success conditions for the prediction or its source candidate.
-        if job.model_id in {"protenix", "boltz2"}:
+        if job.model_id in {"protenix", "opendde", "boltz2"}:
             analysis_types.extend([PAE_MATRIX_ANALYSIS, IPSAE_INTERFACE_ANALYSIS])
         analysis_types.append(BINDER_POSE_COMPARISON_ANALYSIS)
     if _is_antibody_like_job(job):

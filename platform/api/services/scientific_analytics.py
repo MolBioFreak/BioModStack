@@ -137,6 +137,9 @@ def projection(design, *, records=(), invalid_reason=None, model_id=None, source
         if model_id == 'protenix':
             from services.protenix_scientific_consumer import SCALAR_DESCRIPTORS
             expected = {d['metric_key']: (d['unit'], d['scope']) for d in SCALAR_DESCRIPTORS}
+        if model_id == 'opendde':
+            from services.opendde_scientific_consumer import SCALAR_DESCRIPTORS
+            expected = {d['metric_key']: (d['unit'], d['scope']) for d in SCALAR_DESCRIPTORS}
         if model_id == 'bindcraft2':
             from services.bindcraft2_scientific_consumer import DESCRIPTORS
             expected = {k: (unit, scope) for k, (unit, scope, _) in DESCRIPTORS.items()}
@@ -215,6 +218,9 @@ async def persisted_projection(design, session):
                 return projection(design, records=selected['block']['metrics'].values())
             if job.model_id == 'protenix':
                 from services.protenix_scientific_consumer import verified_scalar_metrics
+                return projection(design, records=await verified_scalar_metrics(design, session))
+            if job.model_id == 'opendde':
+                from services.opendde_scientific_consumer import verified_scalar_metrics
                 return projection(design, records=await verified_scalar_metrics(design, session))
             # Other model adapters must independently validate native source
             # bytes before contributing canonical scalar records here.
@@ -311,6 +317,8 @@ async def bulk_scalar_projections(designs, owners, session):
                     from services.esmfold2_scientific_consumer import scalar_records_from_publication
                 elif job.model_id == 'protenix':
                     from services.protenix_scientific_consumer import scalar_records_from_publication
+                elif job.model_id == 'opendde':
+                    from services.opendde_scientific_consumer import scalar_records_from_publication
                 else:
                     continue  # Unchanged non-prediction native owners below.
                 result[design.id] = projection(design, records=scalar_records_from_publication(design, job, read))
