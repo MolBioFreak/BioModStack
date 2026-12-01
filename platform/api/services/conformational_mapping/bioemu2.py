@@ -28,8 +28,11 @@ from .bioemu2_contract import (
     BIOEMU2_PAIRWISE_RMSD_FILENAME,
     BIOEMU2_PHYSICALITY_MODES,
     BIOEMU2_PHYSICALITY_STATUSES,
+    BIOEMU2_PROPAGATION_MODES,
+    BIOEMU2_ROLLOUT_RMSD_FILENAME,
     BioEmu2ContractError,
     build_bioemu2_coordinates,
+    is_bioemu2_propagation_settings,
     normalize_bioemu2_contacts,
     normalize_candidate_physicality,
     normalize_cm_bioemu2_settings,
@@ -142,11 +145,43 @@ def _target_slug(target_id: str) -> str:
     return slug
 
 
+_EQUILIBRIUM_COORD_KEYS = {"backend", "target_id", "ordered_seed", "sample_index"}
+_PROPAGATION_COORD_KEYS = _EQUILIBRIUM_COORD_KEYS | {
+    "sampling_kind",
+    "propagation_mode",
+    "x0_index",
+    "x0_source_sha256",
+    "x0_candidate_id",
+    "lag_time_ns",
+    "step_index",
+    "time_ns",
+}
+
+
+def _public_propagation_summary(propagation: Mapping[str, Any]) -> dict[str, Any]:
+    return {
+        "propagation_mode": str(propagation["propagation_mode"]),
+        "lag_time_ns": float(propagation["lag_time_ns"]),
+        "rollout_steps": int(propagation["rollout_steps"]),
+        "x0_sources": [
+            {
+                "x0_index": int(x0["x0_index"]),
+                "source_id": str(x0["source_id"]),
+                "content_sha256": str(x0["content_sha256"]),
+                "x0_candidate_id": x0.get("x0_candidate_id"),
+                "x0_source_request_id": x0.get("x0_source_request_id"),
+                "label": x0.get("label"),
+            }
+            for x0 in propagation["x0_sources"]
+        ],
+    }
+
+
 def normalize_bioemu2_coordinates(coordinates: Mapping[str, Any]) -> dict[str, Any]:
     if not isinstance(coordinates, Mapping):
         raise BioEmu2MappingError("bioemu2_coordinates must be an object")
-    allowed = {"backend", "target_id", "ordered_seed", "sample_index"}
-    if set(coordinates.keys()) != allowed:
+    keys = set(coordinates.keys())
+    if keys not in (_EQUILIBRIUM_COORD_KEYS, _PROPAGATION_COORD_KEYS):
         raise BioEmu2MappingError("bioemu2_coordinates keys are invalid")
     if coordinates.get("backend") != BIOEMU2_BACKEND:
         raise BioEmu2MappingError("bioemu2_coordinates.backend must be bioemu2_ensemble")
@@ -159,11 +194,65 @@ def normalize_bioemu2_coordinates(coordinates: Mapping[str, Any]) -> dict[str, A
         raise BioEmu2MappingError("bioemu2_coordinates.ordered_seed must be a signed 32-bit int")
     if type(sample_index) is not int or sample_index < 0:
         raise BioEmu2MappingError("bioemu2_coordinates.sample_index must be a non-negative int")
+    if keys == _EQUILIBRIUM_COORD_KEYS:
+        return {
+            "backend": BIOEMU2_BACKEND,
+            "target_id": target_id,
+            "ordered_seed": ordered_seed,
+            "sample_index": sample_index,
+        }
+    if coordinates.get("sampling_kind") != "propagation":
+        raise BioEmu2MappingError("bioemu2_propagation_coordinates.sampling_kind must be propagation")
+    propagation_mode = coordinates.get("propagation_mode")
+    if not isinstance(propagation_mode, str) or propagation_mode not in BIOEMU2_PROPAGATION_MODES:
+        raise BioEmu2MappingError(
+            f"bioemu2_propagation_coordinates.propagation_mode must be one of {BIOEMU2_PROPAGATION_MODES}"
+        )
+    x0_index = coordinates.get("x0_index")
+    if type(x0_index) is not int or x0_index < 0 or x0_index >= 64:
+        raise BioEmu2MappingError("bioemu2_propagation_coordinates.x0_index must be an int in [0, 63]")
+    x0_source_sha256 = coordinates.get("x0_source_sha256")
+    if not isinstance(x0_source_sha256, str) or not SHA256_RE.fullmatch(x0_source_sha256):
+        raise BioEmu2MappingError("bioemu2_propagation_coordinates.x0_source_sha256 must be a 64-hex sha256")
+    x0_candidate_id = coordinates.get("x0_candidate_id")
+    if x0_candidate_id is not None and (not isinstance(x0_candidate_id, str) or not x0_candidate_id.strip()):
+        raise BioEmu2MappingError("bioemu2_propagation_coordinates.x0_candidate_id must be null or a non-empty string")
+    raw_lag = coordinates.get("lag_time_ns")
+    if isinstance(raw_lag, bool) or not isinstance(raw_lag, (int, float)):
+        raise BioEmu2MappingError("bioemu2_propagation_coordinates.lag_time_ns must be a finite positive number")
+    lag_time_ns = float(raw_lag)
+    if not math.isfinite(lag_time_ns) or lag_time_ns <= 0.0 or lag_time_ns > 1_000_000.0:
+        raise BioEmu2MappingError("bioemu2_propagation_coordinates.lag_time_ns must be in (0, 1000000]")
+    step_index = coordinates.get("step_index")
+    if propagation_mode == "endpoints":
+        if type(step_index) is not int or step_index != 1:
+            raise BioEmu2MappingError("bioemu2_propagation_coordinates.step_index must be 1 for endpoints")
+        expected_time_ns = lag_time_ns
+    else:
+        if type(step_index) is not int or step_index < 0 or step_index > 2000:
+            raise BioEmu2MappingError("bioemu2_propagation_coordinates.step_index must be an int in [0, 2000]")
+        expected_time_ns = round(step_index * lag_time_ns, 9)
+    raw_time = coordinates.get("time_ns")
+    if isinstance(raw_time, bool) or not isinstance(raw_time, (int, float)):
+        raise BioEmu2MappingError("bioemu2_propagation_coordinates.time_ns must be a finite non-negative number")
+    time_ns = float(raw_time)
+    if not math.isfinite(time_ns) or time_ns < 0.0 or not math.isclose(time_ns, expected_time_ns, rel_tol=0.0, abs_tol=1e-9):
+        raise BioEmu2MappingError(
+            f"bioemu2_propagation_coordinates.time_ns ({time_ns}) does not match step_index * lag_time_ns ({expected_time_ns})"
+        )
     return {
         "backend": BIOEMU2_BACKEND,
         "target_id": target_id,
         "ordered_seed": ordered_seed,
         "sample_index": sample_index,
+        "sampling_kind": "propagation",
+        "propagation_mode": propagation_mode,
+        "x0_index": x0_index,
+        "x0_source_sha256": x0_source_sha256,
+        "x0_candidate_id": x0_candidate_id.strip() if isinstance(x0_candidate_id, str) else None,
+        "lag_time_ns": lag_time_ns,
+        "step_index": step_index,
+        "time_ns": expected_time_ns,
     }
 
 
@@ -200,6 +289,21 @@ def validate_bioemu2_schema(schema_key: str, instance: Mapping[str, Any]) -> Non
             raise BioEmu2MappingError(f"{schema_key} missing keys: {sorted(required - set(instance))}")
         if instance.get("schema_name") != "cm_bioemu2_execution_snapshot" or instance.get("schema_version") != 1:
             raise BioEmu2MappingError(f"{schema_key} schema header mismatch")
+        if "x0_plan" in instance:
+            x0_plan = instance["x0_plan"]
+            req_x0_keys = {"propagation_mode", "lag_time_ns", "rollout_steps", "staged_count", "manifest_path", "sources"}
+            if not isinstance(x0_plan, Mapping) or not req_x0_keys.issubset(x0_plan):
+                raise BioEmu2MappingError(f"{schema_key} x0_plan is malformed")
+            sources = x0_plan.get("sources")
+            if not isinstance(sources, list) or not sources or len(sources) != x0_plan.get("staged_count"):
+                raise BioEmu2MappingError(f"{schema_key} x0_plan.sources is invalid")
+            req_src_keys = {
+                "x0_index", "source_id", "source_path", "snapshot_path", "expected_sha256",
+                "observed_source", "verified_snapshot", "x0_candidate_id", "x0_source_request_id", "label",
+            }
+            for src in sources:
+                if not isinstance(src, Mapping) or not req_src_keys.issubset(src):
+                    raise BioEmu2MappingError(f"{schema_key} x0_plan source receipt is malformed")
     elif schema_key == "cm_bioemu2_runtime_attestation_v1":
         required = {
             "schema_name", "schema_version", "status", "runtime_image", "execution_snapshot",
@@ -737,6 +841,7 @@ def build_bioemu2_runtime_bundle(
             request["targets"],
             request["ordered_seeds"],
             int(request["samples_per_seed"]),
+            bioemu2_settings=bioemu2_settings,
         )
     except (BioEmu2ContractError, KeyError, TypeError, ValueError) as exc:
         raise BioEmu2MappingError(str(exc)) from exc
@@ -766,20 +871,24 @@ def build_bioemu2_runtime_bundle(
         )
         audits.append(audit)
 
+    coordinate_context: dict[str, Any] = {
+        "schema_name": "cm_bioemu2_coordinate_context",
+        "schema_version": 1,
+        "request_id": request["request_id"],
+        "request_sha256": request["request_sha256"],
+        "target_ids": requested_target_ids,
+        "ordered_seeds": [int(seed) for seed in request["ordered_seeds"]],
+        "samples_per_seed": int(request["samples_per_seed"]),
+    }
+    if is_bioemu2_propagation_settings(bioemu2_settings):
+        coordinate_context["sampling_kind"] = "propagation"
+        coordinate_context["propagation"] = _public_propagation_summary(bioemu2_settings["propagation"])
     return {
         "bioemu2_settings": bioemu2_settings,
         "targets": targets_bundle,
         "composition_audits": audits,
         "expected_coordinates": expected_coordinates,
-        "coordinate_context": {
-            "schema_name": "cm_bioemu2_coordinate_context",
-            "schema_version": 1,
-            "request_id": request["request_id"],
-            "request_sha256": request["request_sha256"],
-            "target_ids": requested_target_ids,
-            "ordered_seeds": [int(seed) for seed in request["ordered_seeds"]],
-            "samples_per_seed": int(request["samples_per_seed"]),
-        },
+        "coordinate_context": coordinate_context,
     }
 
 
@@ -1052,6 +1161,150 @@ def _snapshot_wrapper_file(source: Path, destination: Path) -> dict[str, Any]:
             temporary.unlink(missing_ok=True)
 
 
+def _snapshot_pinned_x0_file(
+    source: Path,
+    destination: Path,
+    *,
+    expected_sha256: str,
+    source_relpath: str,
+    snapshot_relpath: str,
+    x0_meta: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Verify a staged x0 CIF without following symlinks and copy atomically into preflight."""
+    target = Path(os.path.abspath(source))
+    try:
+        file_fd, parent_fd, leaf, opened, path_before = _open_pinned_file(target)
+    except OSError as exc:
+        raise BioEmu2MappingError(
+            f"x0 source file is missing, symlinked, or unavailable: {source_relpath}: {exc}"
+        ) from exc
+    temporary: Path | None = None
+    try:
+        if not stat.S_ISREG(opened.st_mode):
+            raise BioEmu2MappingError(f"x0 source path is not a regular file: {source_relpath}")
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        dest_fd, temp_name = tempfile.mkstemp(prefix=f".{destination.name}.", dir=destination.parent)
+        temporary = Path(temp_name)
+        digest = hashlib.sha256()
+        size = 0
+        try:
+            while True:
+                chunk = os.read(file_fd, 1024 * 1024)
+                if not chunk:
+                    break
+                digest.update(chunk)
+                size += len(chunk)
+                view = memoryview(chunk)
+                while view:
+                    written = os.write(dest_fd, view)
+                    if written <= 0:
+                        raise OSError("short write while snapshotting x0 structure")
+                    view = view[written:]
+            os.fsync(dest_fd)
+        finally:
+            os.close(dest_fd)
+        observed_sha256 = digest.hexdigest()
+        after = os.fstat(file_fd)
+        path_after = os.stat(leaf, dir_fd=parent_fd, follow_symlinks=False)
+        visible_after = os.lstat(target)
+        if (
+            not _same_identity(opened, after)
+            or not _same_identity(path_before, path_after)
+            or not _same_identity(opened, visible_after)
+            or size != opened.st_size
+        ):
+            raise BioEmu2MappingError(f"x0 source file changed during verification: {source_relpath}")
+        if observed_sha256 != expected_sha256:
+            raise BioEmu2MappingError(
+                f"x0 source SHA256 mismatch for {source_relpath}: expected {expected_sha256}, observed {observed_sha256}"
+            )
+        os.chmod(temporary, 0o444)
+        os.link(temporary, destination)
+        temporary.unlink()
+        temporary = None
+        verified_sha, verified_size, verified_stat = measure_pinned_file(destination, resolve_source=False)
+        if verified_sha != expected_sha256 or verified_size != size:
+            raise BioEmu2MappingError(f"verified staged x0 snapshot mismatch for {snapshot_relpath}")
+        return {
+            "x0_index": int(x0_meta["x0_index"]),
+            "source_id": str(x0_meta["source_id"]),
+            "source_path": source_relpath,
+            "snapshot_path": snapshot_relpath,
+            "expected_sha256": expected_sha256,
+            "observed_source": _file_identity_dict(opened, observed_sha256, size),
+            "verified_snapshot": {
+                "sha256": verified_sha,
+                "bytes": verified_size,
+                "mode": int(stat.S_IMODE(verified_stat.st_mode)),
+                "logical_reference_only": False,
+            },
+            "x0_candidate_id": x0_meta.get("x0_candidate_id"),
+            "x0_source_request_id": x0_meta.get("x0_source_request_id"),
+            "label": x0_meta.get("label"),
+        }
+    finally:
+        os.close(file_fd)
+        os.close(parent_fd)
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
+def stage_bioemu2_x0_sources(
+    request_root: Path,
+    bioemu2_settings: Mapping[str, Any],
+    *,
+    out_dir: Path,
+) -> tuple[dict[str, Any], dict[str, Any]] | None:
+    """Verify pinned x0 CIFs under request_root without following symlinks and copy into out_dir/x0."""
+    if not is_bioemu2_propagation_settings(bioemu2_settings):
+        return None
+    resolved_root = request_root.resolve(strict=True)
+    root_stat = os.lstat(resolved_root)
+    if stat.S_ISLNK(root_stat.st_mode) or not stat.S_ISDIR(root_stat.st_mode):
+        raise BioEmu2MappingError(f"request root is not a real directory: {request_root}")
+    prop = bioemu2_settings["propagation"]
+    x0_sources = prop["x0_sources"]
+    receipts: list[dict[str, Any]] = []
+    for idx, x0 in enumerate(x0_sources):
+        x0_index = int(x0["x0_index"])
+        if x0_index != idx:
+            raise BioEmu2MappingError(f"x0_sources[{idx}].x0_index must equal {idx}")
+        staged_rel = _relative(x0["staged_path"])
+        src_path = resolved_root / Path(*PurePosixPath(staged_rel).parts)
+        if src_path.suffix.lower() not in {".cif", ".mmcif"}:
+            raise BioEmu2MappingError(f"x0 source must be a .cif or .mmcif file: {staged_rel}")
+        expected_sha = str(x0["content_sha256"])
+        snapshot_rel = f"x0/x0_{x0_index}.cif"
+        dest_path = out_dir / Path(*PurePosixPath(snapshot_rel).parts)
+        receipt = _snapshot_pinned_x0_file(
+            src_path,
+            dest_path,
+            expected_sha256=expected_sha,
+            source_relpath=staged_rel,
+            snapshot_relpath=snapshot_rel,
+            x0_meta=x0,
+        )
+        receipts.append(receipt)
+    x0_plan_doc: dict[str, Any] = {
+        "schema_name": "cm_bioemu2_x0_plan",
+        "schema_version": 1,
+        "propagation_mode": str(prop["propagation_mode"]),
+        "lag_time_ns": float(prop["lag_time_ns"]),
+        "rollout_steps": int(prop["rollout_steps"]),
+        "staged_count": len(receipts),
+        "sources": receipts,
+    }
+    x0_plan_summary: dict[str, Any] = {
+        "propagation_mode": str(prop["propagation_mode"]),
+        "lag_time_ns": float(prop["lag_time_ns"]),
+        "rollout_steps": int(prop["rollout_steps"]),
+        "staged_count": len(receipts),
+        "manifest_path": "x0_plan.json",
+        "sources": receipts,
+    }
+    return x0_plan_doc, x0_plan_summary
+
+
 def prepare_bioemu2_execution_snapshot(
     *,
     weights_root: Path,
@@ -1066,6 +1319,7 @@ def prepare_bioemu2_execution_snapshot(
     expected_config_sha256: str = BIOEMU2_CONFIG_SHA256,
     expected_config_bytes: int | None = BIOEMU2_CONFIG_BYTES,
     msa_plan_summary: Mapping[str, Any] | None = None,
+    x0_plan: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Verify sealed BioEmu2 weights by logical reference (ZERO copy of 2.05 GB checkpoint)."""
     if runtime_root.exists() or runtime_root.is_symlink():
@@ -1130,6 +1384,8 @@ def prepare_bioemu2_execution_snapshot(
     }
     if msa_plan_summary is not None:
         receipt["msa_plan"] = dict(msa_plan_summary)
+    if x0_plan is not None:
+        receipt["x0_plan"] = dict(x0_plan)
 
     validate_bioemu2_schema("cm_bioemu2_execution_snapshot_v1", receipt)
     _atomic_json(receipt_path, receipt)
@@ -1228,6 +1484,136 @@ def validate_pairwise_rmsd_payload(
                 raise BioEmu2MappingError(f"pairwise RMSD matrix is asymmetric at [{i}][{j}]: {fval} != {other}")
 
 
+def validate_rollout_rmsd_payload(
+    payload: Mapping[str, Any],
+    *,
+    expected_candidate_ids: Sequence[str] | None = None,
+    expected_lag_time_ns: float | None = None,
+    expected_rollout_steps: int | None = None,
+) -> None:
+    """Validate raw deterministic CA-RMSD-to-x0 rollout payload (zero statistics)."""
+    if not isinstance(payload, Mapping):
+        raise BioEmu2MappingError("rollout RMSD payload must be an object")
+    expected_keys = {
+        "schema_name",
+        "schema_version",
+        "lag_time_ns",
+        "atom_selection",
+        "units",
+        "time_units",
+        "rollouts",
+    }
+    if set(payload.keys()) != expected_keys:
+        raise BioEmu2MappingError(f"rollout RMSD payload has unexpected keys: {sorted(set(payload) ^ expected_keys)}")
+    if payload["schema_name"] != "bioemu2_rollout_rmsd" or payload["schema_version"] != 1:
+        raise BioEmu2MappingError("rollout RMSD schema header mismatch")
+    if payload["atom_selection"] != "CA" or payload["units"] != "angstrom" or payload["time_units"] != "ns":
+        raise BioEmu2MappingError("rollout RMSD must use atom_selection=CA, units=angstrom, time_units=ns")
+    raw_lag = payload["lag_time_ns"]
+    if isinstance(raw_lag, bool) or not isinstance(raw_lag, (int, float)):
+        raise BioEmu2MappingError("rollout RMSD lag_time_ns must be a finite positive number")
+    lag_time_ns = float(raw_lag)
+    if not math.isfinite(lag_time_ns) or lag_time_ns <= 0.0 or lag_time_ns > 1_000_000.0:
+        raise BioEmu2MappingError("rollout RMSD lag_time_ns must be in (0, 1000000]")
+    if expected_lag_time_ns is not None and not math.isclose(lag_time_ns, float(expected_lag_time_ns), rel_tol=0.0, abs_tol=1e-9):
+        raise BioEmu2MappingError("rollout RMSD lag_time_ns disagrees with request settings")
+    rollouts = payload["rollouts"]
+    if not isinstance(rollouts, list) or not rollouts:
+        raise BioEmu2MappingError("rollout RMSD rollouts must be a nonempty list")
+    entry_keys = {
+        "rollout_id",
+        "target_id",
+        "x0_index",
+        "x0_source_sha256",
+        "x0_candidate_id",
+        "ordered_seed",
+        "sample_index",
+        "candidate_ids",
+        "step_indices",
+        "time_ns",
+        "rmsd_to_x0_angstrom",
+    }
+    expected_cid_set = set(expected_candidate_ids) if expected_candidate_ids is not None else None
+    seen_rollout_ids: set[str] = set()
+    seen_candidate_ids: set[str] = set()
+    for r_idx, entry in enumerate(rollouts):
+        if not isinstance(entry, Mapping):
+            raise BioEmu2MappingError(f"rollout RMSD rollouts[{r_idx}] must be an object")
+        if set(entry.keys()) != entry_keys:
+            raise BioEmu2MappingError(
+                f"rollout RMSD rollouts[{r_idx}] has unexpected keys: {sorted(set(entry) ^ entry_keys)}"
+            )
+        rid = entry["rollout_id"]
+        if not isinstance(rid, str) or not rid.strip():
+            raise BioEmu2MappingError(f"rollout RMSD rollouts[{r_idx}].rollout_id must be a non-empty string")
+        if rid in seen_rollout_ids:
+            raise BioEmu2MappingError(f"duplicate rollout_id in rollout RMSD payload: {rid!r}")
+        seen_rollout_ids.add(rid)
+        target_id = entry["target_id"]
+        if not isinstance(target_id, str) or not target_id:
+            raise BioEmu2MappingError(f"rollout RMSD rollouts[{r_idx}].target_id must be a non-empty string")
+        x0_index = entry["x0_index"]
+        if type(x0_index) is not int or x0_index < 0 or x0_index >= 64:
+            raise BioEmu2MappingError(f"rollout RMSD rollouts[{r_idx}].x0_index is invalid")
+        x0_sha = entry["x0_source_sha256"]
+        if not isinstance(x0_sha, str) or not SHA256_RE.fullmatch(x0_sha):
+            raise BioEmu2MappingError(f"rollout RMSD rollouts[{r_idx}].x0_source_sha256 must be a 64-hex sha256")
+        x0_cid = entry["x0_candidate_id"]
+        if x0_cid is not None and (not isinstance(x0_cid, str) or not x0_cid.strip()):
+            raise BioEmu2MappingError(f"rollout RMSD rollouts[{r_idx}].x0_candidate_id must be null or non-empty string")
+        seed = entry["ordered_seed"]
+        if type(seed) is not int or seed < -(2**31) or seed > 2**31 - 1:
+            raise BioEmu2MappingError(f"rollout RMSD rollouts[{r_idx}].ordered_seed must be a signed 32-bit int")
+        sample_idx = entry["sample_index"]
+        if type(sample_idx) is not int or sample_idx < 0:
+            raise BioEmu2MappingError(f"rollout RMSD rollouts[{r_idx}].sample_index must be a non-negative int")
+        cids = entry["candidate_ids"]
+        steps = entry["step_indices"]
+        times = entry["time_ns"]
+        rmsds = entry["rmsd_to_x0_angstrom"]
+        if not isinstance(cids, list) or not cids or not all(isinstance(c, str) and c for c in cids):
+            raise BioEmu2MappingError(f"rollout RMSD rollouts[{r_idx}].candidate_ids must be a nonempty string list")
+        n_frames = len(cids)
+        if expected_rollout_steps is not None and n_frames != expected_rollout_steps + 1:
+            raise BioEmu2MappingError(
+                f"rollout RMSD rollouts[{r_idx}] length {n_frames} != expected rollout_steps + 1 ({expected_rollout_steps + 1})"
+            )
+        if not isinstance(steps, list) or len(steps) != n_frames:
+            raise BioEmu2MappingError(f"rollout RMSD rollouts[{r_idx}].step_indices length mismatch")
+        if not isinstance(times, list) or len(times) != n_frames:
+            raise BioEmu2MappingError(f"rollout RMSD rollouts[{r_idx}].time_ns length mismatch")
+        if not isinstance(rmsds, list) or len(rmsds) != n_frames:
+            raise BioEmu2MappingError(f"rollout RMSD rollouts[{r_idx}].rmsd_to_x0_angstrom length mismatch")
+        for cid in cids:
+            if cid in seen_candidate_ids:
+                raise BioEmu2MappingError(f"duplicate candidate_id in rollout RMSD payload: {cid!r}")
+            if expected_cid_set is not None and cid not in expected_cid_set:
+                raise BioEmu2MappingError(f"rollout RMSD references unknown candidate_id: {cid!r}")
+            seen_candidate_ids.add(cid)
+        for k in range(n_frames):
+            if type(steps[k]) is not int or steps[k] != k:
+                raise BioEmu2MappingError(f"rollout RMSD rollouts[{r_idx}].step_indices[{k}] must equal {k}")
+            raw_t = times[k]
+            if isinstance(raw_t, bool) or not isinstance(raw_t, (int, float)):
+                raise BioEmu2MappingError(f"rollout RMSD rollouts[{r_idx}].time_ns[{k}] must be numeric")
+            ft = float(raw_t)
+            expected_t = round(k * lag_time_ns, 9)
+            if not math.isfinite(ft) or not math.isclose(ft, expected_t, rel_tol=0.0, abs_tol=1e-9):
+                raise BioEmu2MappingError(
+                    f"rollout RMSD rollouts[{r_idx}].time_ns[{k}] ({ft}) != expected ({expected_t})"
+                )
+            raw_r = rmsds[k]
+            if isinstance(raw_r, bool) or not isinstance(raw_r, (int, float)):
+                raise BioEmu2MappingError(f"rollout RMSD rollouts[{r_idx}].rmsd_to_x0_angstrom[{k}] must be numeric")
+            fr = float(raw_r)
+            if not math.isfinite(fr) or fr < 0.0:
+                raise BioEmu2MappingError(f"rollout RMSD rollouts[{r_idx}].rmsd_to_x0_angstrom[{k}] invalid: {fr}")
+            if k == 0 and fr != 0.0:
+                raise BioEmu2MappingError(
+                    f"rollout RMSD rollouts[{r_idx}].rmsd_to_x0_angstrom[0] must be 0.0, got {fr}"
+                )
+
+
 def _read_coordinate_ledger(path: Path) -> list[dict[str, Any]]:
     try:
         raw_text = _read_stable_bytes(path).decode("utf-8")
@@ -1294,6 +1680,7 @@ def _validate_runtime_attestation(runtime: Mapping[str, Any]) -> None:
     if runtime.get("config", {}).get("sha256") != runtime.get("config_sha256"):
         raise BioEmu2MappingError("runtime attestation config_sha256 disagrees with config.sha256")
     exec_snap = runtime.get("execution_snapshot", {}).get("receipt", {})
+    validate_bioemu2_schema("cm_bioemu2_execution_snapshot_v1", exec_snap)
     if exec_snap.get("checkpoint", {}).get("verified_snapshot", {}).get("logical_reference_only") is not True:
         raise BioEmu2MappingError("execution snapshot must use logical_reference_only=True for checkpoint")
     if exec_snap.get("checkpoint", {}).get("verified_snapshot", {}).get("sha256") != runtime.get("checkpoint_sha256"):
@@ -1320,11 +1707,45 @@ def finalize_bioemu2_ensemble(
             request["targets"],
             request["ordered_seeds"],
             int(request["samples_per_seed"]),
+            bioemu2_settings=bioemu2_settings,
         )
     except (BioEmu2ContractError, KeyError, TypeError, ValueError) as exc:
         raise BioEmu2MappingError(str(exc)) from exc
 
+    is_propagation = is_bioemu2_propagation_settings(bioemu2_settings)
+    propagation_cfg = bioemu2_settings["propagation"] if is_propagation else None
+    propagation_mode = str(propagation_cfg["propagation_mode"]) if propagation_cfg is not None else None
+
     _validate_runtime_attestation(runtime_attestation)
+    if is_propagation:
+        assert propagation_cfg is not None
+        exec_snap_receipt = runtime_attestation.get("execution_snapshot", {}).get("receipt", {})
+        x0_plan = exec_snap_receipt.get("x0_plan")
+        if not isinstance(x0_plan, Mapping):
+            raise BioEmu2MappingError("propagation execution snapshot receipt is missing x0_plan")
+        plan_sources = x0_plan.get("sources")
+        req_x0_sources = propagation_cfg["x0_sources"]
+        if (
+            x0_plan.get("propagation_mode") != propagation_mode
+            or not math.isclose(float(x0_plan.get("lag_time_ns", -1.0)), float(propagation_cfg["lag_time_ns"]), rel_tol=0.0, abs_tol=1e-9)
+            or x0_plan.get("rollout_steps") != propagation_cfg["rollout_steps"]
+            or not isinstance(plan_sources, list)
+            or len(plan_sources) != len(req_x0_sources)
+        ):
+            raise BioEmu2MappingError("execution snapshot x0_plan disagrees with request propagation settings")
+        for req_x0, plan_x0 in zip(req_x0_sources, plan_sources, strict=True):
+            if (
+                plan_x0.get("x0_index") != req_x0["x0_index"]
+                or plan_x0.get("source_id") != req_x0["source_id"]
+                or plan_x0.get("expected_sha256") != req_x0["content_sha256"]
+                or plan_x0.get("verified_snapshot", {}).get("sha256") != req_x0["content_sha256"]
+                or plan_x0.get("x0_candidate_id") != req_x0.get("x0_candidate_id")
+                or plan_x0.get("x0_source_request_id") != req_x0.get("x0_source_request_id")
+                or plan_x0.get("label") != req_x0.get("label")
+            ):
+                raise BioEmu2MappingError(
+                    f"execution snapshot x0_plan entry {req_x0['x0_index']} disagrees with request x0_sources"
+                )
     root = native_root.resolve(strict=True)
     output = output_dir.resolve()
     if output.exists():
@@ -1382,10 +1803,12 @@ def finalize_bioemu2_ensemble(
         if phys_rel not in phys_cache:
             phys_cache[phys_rel] = _load_run_physicality_records(_native_file(root, phys_rel))
         run_phys = phys_cache[phys_rel]
-        sample_idx = int(coords["sample_index"])
-        if sample_idx >= len(run_phys):
-            raise BioEmu2MappingError(f"physicality.json missing frame {sample_idx} for {stable_id}")
-        raw_entry = run_phys[sample_idx]
+        frame_idx = int(coords["step_index"]) if propagation_mode == "rollout" else int(coords["sample_index"])
+        if row.get("frame_index") is not None and row.get("frame_index") != frame_idx:
+            raise BioEmu2MappingError(f"ledger frame_index disagrees with coordinate frame {frame_idx} for {stable_id}")
+        if frame_idx >= len(run_phys):
+            raise BioEmu2MappingError(f"physicality.json missing frame {frame_idx} for {stable_id}")
+        raw_entry = run_phys[frame_idx]
         if raw_entry["status"] != physicality["status"] or raw_entry["reason"] != physicality["reason"]:
             raise BioEmu2MappingError(
                 f"candidate physicality metadata disagrees with raw physicality.json for {stable_id}"
@@ -1420,9 +1843,10 @@ def finalize_bioemu2_ensemble(
             }
         )
 
-    # Verify every raw per-(target, seed) upstream artifact exists
+    # Verify every raw per-run upstream artifact exists
+    xtc_filename = "rollout.xtc" if propagation_mode == "rollout" else "samples.xtc"
     for run_dir_rel in sorted(expected_run_dirs):
-        for req_name in ("topology.cif", "samples.xtc", "physicality.json", "system.yaml"):
+        for req_name in ("topology.cif", xtc_filename, "physicality.json", "system.yaml"):
             rel = f"{run_dir_rel}/{req_name}"
             target_file = _native_file(root, rel)
             if not target_file.is_file():
@@ -1436,6 +1860,61 @@ def finalize_bioemu2_ensemble(
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
             raise BioEmu2MappingError(f"invalid {BIOEMU2_PAIRWISE_RMSD_FILENAME}: {exc}") from exc
         validate_pairwise_rmsd_payload(rmsd_payload, [c["candidate_id"] for c in candidates])
+
+    # Verify raw deterministic CA-RMSD-to-x0 rollout payload in rollout mode
+    rollout_rmsd_path = root / BIOEMU2_ROLLOUT_RMSD_FILENAME
+    if propagation_mode == "rollout":
+        assert propagation_cfg is not None
+        has_protein = any(
+            str(ent.get("entity_type") or "") == "protein"
+            for snap in snapshots
+            for ent in (snap.get("entities") or [])
+            if isinstance(ent, Mapping)
+        )
+        if rollout_rmsd_path.is_file():
+            try:
+                rollout_rmsd_payload = json.loads(_read_stable_bytes(rollout_rmsd_path).decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                raise BioEmu2MappingError(f"invalid {BIOEMU2_ROLLOUT_RMSD_FILENAME}: {exc}") from exc
+            validate_rollout_rmsd_payload(
+                rollout_rmsd_payload,
+                expected_candidate_ids=[c["candidate_id"] for c in candidates],
+                expected_lag_time_ns=float(propagation_cfg["lag_time_ns"]),
+                expected_rollout_steps=int(propagation_cfg["rollout_steps"]),
+            )
+            expected_rollout_cids: dict[tuple[str, int, int, int, str, str | None], list[str]] = {}
+            for cand in candidates:
+                cc = cand["backend_coordinates"]
+                rkey = (
+                    str(cc["target_id"]),
+                    int(cc["x0_index"]),
+                    int(cc["ordered_seed"]),
+                    int(cc["sample_index"]),
+                    str(cc["x0_source_sha256"]),
+                    cc.get("x0_candidate_id"),
+                )
+                expected_rollout_cids.setdefault(rkey, []).append(str(cand["candidate_id"]))
+            observed_rollout_cids: dict[tuple[str, int, int, int, str, str | None], list[str]] = {}
+            for r_entry in rollout_rmsd_payload["rollouts"]:
+                rkey = (
+                    str(r_entry["target_id"]),
+                    int(r_entry["x0_index"]),
+                    int(r_entry["ordered_seed"]),
+                    int(r_entry["sample_index"]),
+                    str(r_entry["x0_source_sha256"]),
+                    r_entry.get("x0_candidate_id"),
+                )
+                observed_rollout_cids[rkey] = list(r_entry["candidate_ids"])
+            if observed_rollout_cids != expected_rollout_cids:
+                raise BioEmu2MappingError(
+                    f"{BIOEMU2_ROLLOUT_RMSD_FILENAME} rollout candidate sequences disagree with expected coordinates"
+                )
+        elif has_protein:
+            raise BioEmu2MappingError(
+                f"missing required {BIOEMU2_ROLLOUT_RMSD_FILENAME} for protein rollout propagation run"
+            )
+    elif rollout_rmsd_path.is_file():
+        raise BioEmu2MappingError(f"unexpected {BIOEMU2_ROLLOUT_RMSD_FILENAME} in non-rollout BioEmu2 run")
 
     mandatory_globals = runtime_attestation.get("global_artifacts")
     if not isinstance(mandatory_globals, list):
@@ -1479,7 +1958,7 @@ def finalize_bioemu2_ensemble(
         referenced.add(rel)
         digest, size, _ = measure_pinned_file(artifact)
         suffix = artifact.suffix.lower()
-        if artifact.name == BIOEMU2_PAIRWISE_RMSD_FILENAME or artifact.name == "physicality.json":
+        if artifact.name in {BIOEMU2_PAIRWISE_RMSD_FILENAME, BIOEMU2_ROLLOUT_RMSD_FILENAME, "physicality.json"}:
             role = "optional_analytics"
         elif artifact.name == "system.yaml":
             role = "runtime_input"
@@ -1588,6 +2067,10 @@ def finalize_bioemu2_ensemble(
         "resumable": True,
         "resume_descriptor": resume_descriptor,
     }
+    if is_propagation:
+        assert propagation_cfg is not None
+        ensemble_manifest["sampling_kind"] = "propagation"
+        ensemble_manifest["propagation"] = _public_propagation_summary(propagation_cfg)
 
     output.parent.mkdir(parents=True, exist_ok=True)
     temporary = Path(tempfile.mkdtemp(prefix=f".{output.name}.", dir=output.parent))

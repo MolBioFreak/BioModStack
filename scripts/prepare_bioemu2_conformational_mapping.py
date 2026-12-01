@@ -39,6 +39,7 @@ from services.conformational_mapping.bioemu2 import (  # noqa: E402
     canonical_json_bytes,
     prepare_bioemu2_execution_snapshot,
     stage_bioemu2_msas,
+    stage_bioemu2_x0_sources,
 )
 from services.conformational_mapping.bioemu2_contract import (  # noqa: E402
     BIOEMU2_CHECKPOINT_BYTES,
@@ -136,6 +137,16 @@ def prepare_bioemu2_preflight(
             "staged_count": int(msa_plan["staged_count"]),
             "manifest_path": "msa_plan.json",
         }
+        x0_staged = stage_bioemu2_x0_sources(
+            request_path.parent,
+            bundle["bioemu2_settings"],
+            out_dir=out_dir,
+        )
+        x0_plan_doc: dict[str, Any] | None = None
+        x0_plan_summary: dict[str, Any] | None = None
+        if x0_staged is not None:
+            x0_plan_doc, x0_plan_summary = x0_staged
+            (out_dir / "x0_plan.json").write_bytes(canonical_json_bytes(x0_plan_doc))
         execution_snapshot = prepare_bioemu2_execution_snapshot(
             weights_root=weights_root,
             runner_script=resolved_runner,
@@ -149,6 +160,7 @@ def prepare_bioemu2_preflight(
             expected_config_sha256=expected_config_sha256,
             expected_config_bytes=expected_config_bytes,
             msa_plan_summary=msa_plan_summary,
+            x0_plan=x0_plan_summary,
         )
 
         # Stage tiny pure-Python helper modules alongside wrapper for self-contained container execution.
@@ -171,11 +183,14 @@ def prepare_bioemu2_preflight(
         (out_dir / "cm_bioemu2_coordinate_context_v1.json").write_bytes(
             canonical_json_bytes(bundle["coordinate_context"])
         )
-        return {
+        result: dict[str, Any] = {
             "bundle": bundle,
             "msa_plan": msa_plan,
             "execution_snapshot": execution_snapshot,
         }
+        if x0_plan_doc is not None:
+            result["x0_plan"] = x0_plan_doc
+        return result
     except BaseException:
         shutil.rmtree(out_dir, ignore_errors=True)
         raise
