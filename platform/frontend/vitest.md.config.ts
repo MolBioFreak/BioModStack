@@ -268,6 +268,7 @@ export default defineConfig({
                     'tests/vitest/globalExperimentContext.test.tsx',
             './src/components/__tests__/OpenDDEChemistryControls.test.tsx',
             './tests/vitest/openddeBackboneDesignMounted.test.tsx',
+            './tests/vitest/openddeValidatorsMounted.test.tsx',
         ],
     },
 });
