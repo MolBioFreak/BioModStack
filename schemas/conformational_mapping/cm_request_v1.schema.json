@@ -36,6 +36,7 @@
     "backend": {
       "enum": [
         "protenix_v2_ensemble",
+        "bioemu2_ensemble",
         "confornets",
         "external_import"
       ]
@@ -161,6 +162,9 @@
     },
     "request_sha256": {
       "$ref": "#/$defs/sha256"
+    },
+    "bioemu2": {
+      "$ref": "#/$defs/bioemu2"
     }
   },
   "$defs": {
@@ -824,6 +828,9 @@
           "$ref": "#/$defs/protenix_coordinates"
         },
         {
+          "$ref": "#/$defs/bioemu2_coordinates"
+        },
+        {
           "$ref": "#/$defs/confornets_coordinates"
         },
         {
@@ -858,6 +865,177 @@
           "type": "boolean"
         }
       }
+    },
+    "bioemu2_contact": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "chain_a",
+        "residue_a",
+        "chain_b",
+        "residue_b",
+        "max_distance_angstrom"
+      ],
+      "properties": {
+        "chain_a": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_.-]{1,16}$"
+        },
+        "residue_a": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "chain_b": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_.-]{1,16}$"
+        },
+        "residue_b": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "max_distance_angstrom": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "maximum": 200
+        },
+        "min_distance_angstrom": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 200
+        }
+      }
+    },
+    "bioemu2": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "mode",
+        "sampler_preset",
+        "num_steps",
+        "batch_size",
+        "precision",
+        "matmul_precision",
+        "physicality_filter_mode",
+        "contacts",
+        "compute_pairwise_rmsd"
+      ],
+      "properties": {
+        "mode": {
+          "enum": [
+            "equilibrium",
+            "structure"
+          ]
+        },
+        "sampler_preset": {
+          "enum": [
+            "default",
+            "physicality"
+          ]
+        },
+        "num_steps": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 2000
+        },
+        "batch_size": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 128
+        },
+        "precision": {
+          "enum": [
+            "bf16-mixed",
+            "32-true"
+          ]
+        },
+        "matmul_precision": {
+          "enum": [
+            "high",
+            "highest",
+            "medium"
+          ]
+        },
+        "physicality_filter_mode": {
+          "enum": [
+            "high_quality",
+            "high_quality_per_residue",
+            "no_violations",
+            "no_filter"
+          ]
+        },
+        "contacts": {
+          "type": "array",
+          "maxItems": 512,
+          "items": {
+            "$ref": "#/$defs/bioemu2_contact"
+          }
+        },
+        "compute_pairwise_rmsd": {
+          "type": "boolean"
+        }
+      }
+    },
+    "bioemu2_coordinates": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "backend",
+        "target_id",
+        "ordered_seed",
+        "sample_index"
+      ],
+      "properties": {
+        "backend": {
+          "const": "bioemu2_ensemble"
+        },
+        "target_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "ordered_seed": {
+          "type": "integer",
+          "minimum": -2147483648,
+          "maximum": 2147483647
+        },
+        "sample_index": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
     }
-  }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "backend": {
+            "const": "bioemu2_ensemble"
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "bioemu2"
+        ]
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "backend": {
+            "not": {
+              "const": "bioemu2_ensemble"
+            }
+          }
+        }
+      },
+      "then": {
+        "not": {
+          "required": [
+            "bioemu2"
+          ]
+        }
+      }
+    }
+  ]
 }

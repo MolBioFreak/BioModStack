@@ -126,6 +126,7 @@ _CM_RESULT_COLLECTIONS: dict[str, tuple[str, ...]] = {
     "support": ("records", "pair_ledger", "clash_records"),
     "missingness": ("result_records", "coordinate_exclusions"),
     "structure_map": ("rows",),
+    "bioemu2_mds": ("coordinates",),
 }
 _CM_RESULT_SUMMARY_FIELDS: dict[str, tuple[str, ...]] = {
     "analysis": (
@@ -145,6 +146,11 @@ _CM_RESULT_SUMMARY_FIELDS: dict[str, tuple[str, ...]] = {
         "schema_name", "schema_version", "target_id", "candidate_id", "original_cif_sha256",
         "source_format", "source_sha256", "source_bytes", "normalized_pdb_sha256",
         "selected_source_model", "altloc_policy", "normalizer_version",
+    ),
+    "bioemu2_mds": (
+        "schema_name", "schema_version", "status", "stats_backend", "stats_tool_id",
+        "stats_run", "candidate_ids", "cluster_labels", "medoid_indices",
+        "silhouette_score", "cluster_summary", "reason", "analysis_run_id",
     ),
 }
 
@@ -1561,7 +1567,7 @@ async def submit_request(
         )
         request_payload = json.loads(materialized.request_path.read_text(encoding="utf-8"))
         coordinate_plan = json.loads(materialized.coordinate_plan_path.read_text(encoding="utf-8"))
-        analysis_targets = request_payload["targets"]
+        analysis_targets = snapshots if body.backend == "bioemu2_ensemble" and snapshots else request_payload["targets"]
         if body.backend == "external_import":
             if staged_import is None:
                 raise ImportSnapshotError("external import staging did not produce an immutable receipt")
