@@ -140,6 +140,25 @@ export type CmBioEmu2SamplerPreset = 'default' | 'physicality';
 export type CmBioEmu2Precision = 'bf16-mixed' | '32-true';
 export type CmBioEmu2MatmulPrecision = 'high' | 'highest' | 'medium';
 export type CmBioEmu2PhysicalityMode = 'high_quality' | 'high_quality_per_residue' | 'no_violations' | 'no_filter';
+export type CmBioEmu2SamplingKind = 'equilibrium' | 'propagation';
+export type CmBioEmu2PropagationMode = 'endpoints' | 'rollout';
+
+export interface CmBioEmu2PropagationX0Source {
+    x0_index: number;
+    source_id: string;
+    staged_path?: string;
+    content_sha256: string;
+    x0_candidate_id: string | null;
+    x0_source_request_id: string | null;
+    label: string | null;
+}
+
+export interface CmBioEmu2PropagationSettings {
+    propagation_mode: CmBioEmu2PropagationMode;
+    lag_time_ns: number;
+    rollout_steps: number;
+    x0_sources?: CmBioEmu2PropagationX0Source[];
+}
 
 export interface CmBioEmu2Contact {
     chain_a: string;
@@ -160,6 +179,8 @@ export interface CmBioEmu2Settings {
     physicality_filter_mode: CmBioEmu2PhysicalityMode;
     contacts: CmBioEmu2Contact[];
     compute_pairwise_rmsd: boolean;
+    sampling_kind?: CmBioEmu2SamplingKind;
+    propagation?: CmBioEmu2PropagationSettings;
 }
 
 export const DEFAULT_CM_BIOEMU2_SETTINGS: CmBioEmu2Settings = Object.freeze({
@@ -228,9 +249,85 @@ export interface CmBioEmu2MdsSummary {
     stale?: boolean;
 }
 
+export type CmBioEmu2ConvergenceStatus =
+    | 'available'
+    | 'unavailable'
+    | 'insufficient_frames'
+    | 'not_computed'
+    | 'failed';
+
+export type CmBioEmu2ConvergenceRolloutStatus =
+    | 'available'
+    | 'insufficient_frames'
+    | 'failed';
+
+export interface CmBioEmu2ConvergenceRollout {
+    rollout_id: string;
+    target_id: string;
+    x0_index: number;
+    x0_source_sha256: string;
+    x0_candidate_id: string | null;
+    ordered_seed: number;
+    sample_index: number;
+    n_frames: number;
+    status: CmBioEmu2ConvergenceRolloutStatus;
+    reason: string | null;
+    stats_run: CmBioEmu2MdsStatsRunRef | null;
+    autocorrelation_time: number | null;
+    effective_sample_size: number | null;
+    block_sem: number | null;
+    converged: boolean | null;
+    diagnostics: Record<string, unknown> | null;
+}
+
+export interface CmBioEmu2ConvergenceSummary {
+    schema_name: 'cm_bioemu2_convergence';
+    schema_version: 1;
+    status: CmBioEmu2ConvergenceStatus;
+    reason: string | null;
+    minimum_frames: number;
+    lag_time_ns: number | null;
+    stats_backend: string | null;
+    stats_tool_id: string | null;
+    stats_method_version?: string | null;
+    stats_run: CmBioEmu2MdsStatsRunRef | null;
+    stats_runs: CmBioEmu2MdsStatsRunRef[];
+    analysis_run_id: string | null;
+    rollouts: CmBioEmu2ConvergenceRollout[];
+    errors: string[];
+}
+
+export interface CmBioEmu2PropagationCoordinates {
+    backend: 'bioemu2_ensemble';
+    target_id: string;
+    ordered_seed: number;
+    sample_index: number;
+    sampling_kind: 'propagation';
+    propagation_mode: CmBioEmu2PropagationMode;
+    x0_index: number;
+    x0_source_sha256: string;
+    x0_candidate_id: string | null;
+    lag_time_ns: number;
+    step_index: number;
+    time_ns: number;
+}
+
 export type CmBackendCoordinates =
     | { backend: 'protenix_v2_ensemble'; target_id: string; ordered_seed: number; sample_index: number }
-    | { backend: 'bioemu2_ensemble'; target_id: string; ordered_seed: number; sample_index: number }
+    | {
+        backend: 'bioemu2_ensemble';
+        target_id: string;
+        ordered_seed: number;
+        sample_index: number;
+        sampling_kind?: CmBioEmu2SamplingKind;
+        propagation_mode?: CmBioEmu2PropagationMode;
+        x0_index?: number;
+        x0_source_sha256?: string;
+        x0_candidate_id?: string | null;
+        lag_time_ns?: number;
+        step_index?: number;
+        time_ns?: number;
+    }
     | { backend: 'confornets'; target_id: string; task: string; test_case_id: string; reference_id: string | null; run_index: number; saved_step: number; confornet_index: number; sample_index: number }
     | { backend: 'external_import'; target_id: string; staged_index: number; source_content_sha256: string; staged_receipt_sha256: string };
 
@@ -281,6 +378,8 @@ export interface CmSubmitRequest extends ExecutionPlacement {
     registered_snapshot_id?: string;
     /** Bounded wire collection containing exactly one completed-run or uploaded mmCIF source. */
     registered_artifact_ids?: [string];
+    /** Registered mmCIF starting conformations (x0) for BioEmu2 time-lagged propagation. */
+    registered_x0_artifact_ids?: string[];
     registered_sequence_id?: string;
     registered_reference_ids?: string[];
     registered_checkpoint_id?: string;

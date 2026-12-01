@@ -1,11 +1,20 @@
 import type {
     CmArtifact,
+    CmBioEmu2ConvergenceRollout,
+    CmBioEmu2ConvergenceRolloutStatus,
+    CmBioEmu2ConvergenceStatus,
+    CmBioEmu2ConvergenceSummary,
     CmBioEmu2MdsClusterSummary,
     CmBioEmu2MdsCoordinate,
     CmBioEmu2MdsStatsRunRef,
     CmBioEmu2MdsStatus,
     CmBioEmu2MdsSummary,
     CmBioEmu2PhysicalityMode,
+    CmBioEmu2PropagationCoordinates,
+    CmBioEmu2PropagationMode,
+    CmBioEmu2PropagationSettings,
+    CmBioEmu2PropagationX0Source,
+    CmBioEmu2SamplingKind,
     CmCandidatePhysicality,
     CmCandidatePhysicalityStatus,
     CmFrustratometerRequiredness,
@@ -62,6 +71,8 @@ export interface CmEnsemble {
     completed_at: string;
     resumable: boolean;
     resume_key: string;
+    sampling_kind?: CmBioEmu2SamplingKind;
+    propagation?: CmBioEmu2PropagationSettings;
 }
 
 export interface CmStructureMapRow {
@@ -191,6 +202,140 @@ const integer = (value: unknown, message: string, minimum?: number): number => {
     if (!Number.isInteger(value) || (minimum !== undefined && (value as number) < minimum)) throw new Error(message);
     return value as number;
 };
+const BIOEMU2_PROPAGATION_EXTRA_KEYS = [
+    'sampling_kind',
+    'propagation_mode',
+    'x0_index',
+    'x0_source_sha256',
+    'x0_candidate_id',
+    'lag_time_ns',
+    'step_index',
+    'time_ns',
+] as const;
+const BIOEMU2_PROPAGATION_COORD_KEYS = new Set<string>([
+    'backend',
+    'target_id',
+    'ordered_seed',
+    'sample_index',
+    ...BIOEMU2_PROPAGATION_EXTRA_KEYS,
+]);
+const BIOEMU2_ENSEMBLE_PROPAGATION_KEYS = new Set([
+    'propagation_mode',
+    'lag_time_ns',
+    'rollout_steps',
+    'x0_sources',
+]);
+const BIOEMU2_X0_SOURCE_KEYS = new Set([
+    'x0_index',
+    'source_id',
+    'staged_path',
+    'content_sha256',
+    'x0_candidate_id',
+    'x0_source_request_id',
+    'label',
+]);
+const isSafeRelativePath = (value: string): boolean => (
+    value.length > 0
+    && !value.startsWith('/')
+    && !value.endsWith('/')
+    && !value.includes('//')
+    && !value.includes(String.fromCharCode(92))
+    && value.split('/').every((segment) => segment !== '.' && segment !== '..')
+);
+
+export const formatPropagationTimeNs = (value: number): string => {
+    if (!Number.isFinite(value)) return String(value);
+    return Number(value.toFixed(6)).toString();
+};
+
+export const isBioEmu2PropagationCoordinate = (
+    value: Record<string, unknown>,
+): value is Record<string, unknown> & CmBioEmu2PropagationCoordinates => (
+    value.backend === 'bioemu2_ensemble' && value.sampling_kind === 'propagation'
+);
+
+export const isBioEmu2PropagationEnsemble = (ensemble: CmEnsemble): boolean => (
+    ensemble.backend === 'bioemu2_ensemble'
+    && (
+        ensemble.sampling_kind === 'propagation'
+        || ensemble.candidates.some((candidate) => isBioEmu2PropagationCoordinate(candidate.backend_coordinates))
+    )
+);
+
+const parseEnsemblePropagation = (value: unknown): CmBioEmu2PropagationSettings => {
+    const rec = object(value, 'Canonical ensemble propagation metadata is malformed');
+    const unknownKeys = Object.keys(rec).filter((key) => !BIOEMU2_ENSEMBLE_PROPAGATION_KEYS.has(key));
+    if (unknownKeys.length > 0) {
+        throw new Error(`Canonical ensemble propagation has unknown keys: ${unknownKeys.sort().join(', ')}`);
+    }
+    if (rec.propagation_mode !== 'endpoints' && rec.propagation_mode !== 'rollout') {
+        throw new Error('Canonical ensemble propagation_mode is invalid');
+    }
+    const propagationMode = rec.propagation_mode as CmBioEmu2PropagationMode;
+    if (typeof rec.lag_time_ns !== 'number'
+        || !Number.isFinite(rec.lag_time_ns)
+        || rec.lag_time_ns <= 0
+        || rec.lag_time_ns > 1_000_000) {
+        throw new Error('Canonical ensemble propagation lag_time_ns is invalid');
+    }
+    const rolloutSteps = integer(rec.rollout_steps, 'Canonical ensemble propagation rollout_steps is malformed', 1);
+    if (propagationMode === 'endpoints' && rolloutSteps !== 1) {
+        throw new Error('Canonical ensemble endpoints propagation rollout_steps must be 1');
+    }
+    if (propagationMode === 'rollout' && rolloutSteps > 2000) {
+        throw new Error('Canonical ensemble rollout propagation rollout_steps exceeds maximum');
+    }
+    if (!Array.isArray(rec.x0_sources) || rec.x0_sources.length === 0 || rec.x0_sources.length > 64) {
+        throw new Error('Canonical ensemble propagation x0_sources must contain 1 to 64 entries');
+    }
+    const x0Sources: CmBioEmu2PropagationX0Source[] = rec.x0_sources.map((item, idx) => {
+        const entry = object(item, `Canonical ensemble propagation x0_sources[${idx}] is malformed`);
+        const extra = Object.keys(entry).filter((key) => !BIOEMU2_X0_SOURCE_KEYS.has(key));
+        if (extra.length > 0) {
+            throw new Error(`Canonical ensemble propagation x0_sources[${idx}] has unknown keys: ${extra.sort().join(', ')}`);
+        }
+        const x0Index = integer(entry.x0_index, `Canonical ensemble propagation x0_sources[${idx}].x0_index is malformed`, 0);
+        if (x0Index !== idx) {
+            throw new Error(`Canonical ensemble propagation x0_sources[${idx}].x0_index must equal ${idx}`);
+        }
+        const sourceId = string(entry.source_id, `Canonical ensemble propagation x0_sources[${idx}].source_id is missing`).trim();
+        if (!sourceId) {
+            throw new Error(`Canonical ensemble propagation x0_sources[${idx}].source_id is missing`);
+        }
+        let stagedPath: string | undefined;
+        if (entry.staged_path !== undefined) {
+            if (typeof entry.staged_path !== 'string' || !isSafeRelativePath(entry.staged_path)) {
+                throw new Error(`Canonical ensemble propagation x0_sources[${idx}].staged_path is invalid`);
+            }
+            stagedPath = entry.staged_path;
+        }
+        const contentSha = sha(entry.content_sha256, `Canonical ensemble propagation x0_sources[${idx}].content_sha256 is malformed`);
+        const x0CandidateId = entry.x0_candidate_id === undefined
+            ? null
+            : (optionalNullableString(entry.x0_candidate_id, `Canonical ensemble propagation x0_sources[${idx}].x0_candidate_id`) ?? null);
+        const x0SourceRequestId = entry.x0_source_request_id === undefined
+            ? null
+            : (optionalNullableString(entry.x0_source_request_id, `Canonical ensemble propagation x0_sources[${idx}].x0_source_request_id`) ?? null);
+        const label = entry.label === undefined
+            ? null
+            : (optionalNullableString(entry.label, `Canonical ensemble propagation x0_sources[${idx}].label`) ?? null);
+        return {
+            x0_index: x0Index,
+            source_id: sourceId,
+            ...(stagedPath !== undefined ? { staged_path: stagedPath } : {}),
+            content_sha256: contentSha,
+            x0_candidate_id: x0CandidateId,
+            x0_source_request_id: x0SourceRequestId,
+            label,
+        };
+    });
+    return {
+        propagation_mode: propagationMode,
+        lag_time_ns: rec.lag_time_ns,
+        rollout_steps: rolloutSteps,
+        x0_sources: x0Sources,
+    };
+};
 const validateCoordinates = (value: Record<string, unknown>): void => {
     string(value.target_id, 'Candidate target coordinate is missing');
     if (value.backend === 'protenix_v2_ensemble') {
@@ -203,6 +348,58 @@ const validateCoordinates = (value: Record<string, unknown>): void => {
         const seedValue = integer(value.ordered_seed, 'BioEmu2 seed coordinate is malformed');
         if (seedValue < -2147483648 || seedValue > 2147483647) throw new Error('BioEmu2 seed coordinate is outside signed 32-bit range');
         integer(value.sample_index, 'BioEmu2 sample coordinate is malformed', 0);
+        const unknownKeys = Object.keys(value).filter((key) => !BIOEMU2_PROPAGATION_COORD_KEYS.has(key));
+        if (unknownKeys.length > 0) {
+            throw new Error(`BioEmu2 coordinate has unknown keys: ${unknownKeys.sort().join(', ')}`);
+        }
+        const presentPropagationKeys = BIOEMU2_PROPAGATION_EXTRA_KEYS.filter(
+            (key) => Object.prototype.hasOwnProperty.call(value, key),
+        );
+        if (presentPropagationKeys.length === 0) {
+            return;
+        }
+        if (presentPropagationKeys.length !== BIOEMU2_PROPAGATION_EXTRA_KEYS.length) {
+            throw new Error('BioEmu2 propagation coordinate is partially populated');
+        }
+        if (value.sampling_kind !== 'propagation') {
+            throw new Error('BioEmu2 propagation coordinate sampling_kind must be propagation');
+        }
+        if (value.propagation_mode !== 'endpoints' && value.propagation_mode !== 'rollout') {
+            throw new Error('BioEmu2 propagation coordinate propagation_mode is invalid');
+        }
+        integer(value.x0_index, 'BioEmu2 propagation coordinate x0_index is malformed', 0);
+        sha(value.x0_source_sha256, 'BioEmu2 propagation coordinate x0_source_sha256 is malformed');
+        if (value.x0_candidate_id !== null
+            && (typeof value.x0_candidate_id !== 'string' || !value.x0_candidate_id.trim())) {
+            throw new Error('BioEmu2 propagation coordinate x0_candidate_id is malformed');
+        }
+        if (typeof value.lag_time_ns !== 'number'
+            || !Number.isFinite(value.lag_time_ns)
+            || value.lag_time_ns <= 0
+            || value.lag_time_ns > 1_000_000) {
+            throw new Error('BioEmu2 propagation coordinate lag_time_ns is invalid');
+        }
+        const stepIndex = integer(
+            value.step_index,
+            'BioEmu2 propagation coordinate step_index is malformed',
+            0,
+        );
+        if (value.propagation_mode === 'endpoints' && stepIndex !== 1) {
+            throw new Error('BioEmu2 endpoints propagation coordinate step_index must equal 1');
+        }
+        if (value.propagation_mode === 'rollout' && stepIndex > 2000) {
+            throw new Error('BioEmu2 rollout propagation coordinate step_index exceeds maximum');
+        }
+        if (typeof value.time_ns !== 'number' || !Number.isFinite(value.time_ns) || value.time_ns < 0) {
+            throw new Error('BioEmu2 propagation coordinate time_ns is invalid');
+        }
+        if (stepIndex === 0 && value.time_ns !== 0) {
+            throw new Error('BioEmu2 propagation coordinate time_ns must be 0 at step 0');
+        }
+        const expectedTimeNs = Number((stepIndex * value.lag_time_ns).toFixed(9));
+        if (Math.abs(value.time_ns - expectedTimeNs) > 1e-6) {
+            throw new Error('BioEmu2 propagation coordinate time_ns does not match step_index * lag_time_ns');
+        }
         return;
     }
     if (value.backend === 'confornets') {
@@ -325,6 +522,72 @@ export const canonicalEnsemble = (results: CmResults): CmEnsemble => {
         || !Array.isArray(payload.omissions) || payload.omissions.some((item) => typeof item !== 'string')) {
         throw new Error('Ensemble warnings are malformed');
     }
+    const hasTopLevelSamplingKind = Object.prototype.hasOwnProperty.call(payload, 'sampling_kind') && payload.sampling_kind !== undefined;
+    const hasTopLevelPropagation = Object.prototype.hasOwnProperty.call(payload, 'propagation') && payload.propagation !== undefined;
+    let parsedPropagation: CmBioEmu2PropagationSettings | undefined;
+    if (hasTopLevelSamplingKind) {
+        if (payload.sampling_kind !== 'equilibrium' && payload.sampling_kind !== 'propagation') {
+            throw new Error('Canonical ensemble sampling_kind is invalid');
+        }
+        if (payload.sampling_kind === 'propagation') {
+            if (payload.backend !== 'bioemu2_ensemble') {
+                throw new Error('Canonical ensemble propagation metadata is only valid for bioemu2_ensemble');
+            }
+            if (!hasTopLevelPropagation) {
+                throw new Error('Canonical ensemble propagation metadata is missing');
+            }
+        } else if (hasTopLevelPropagation) {
+            throw new Error('Canonical ensemble propagation metadata is invalid for equilibrium sampling_kind');
+        }
+    }
+    if (hasTopLevelPropagation) {
+        if (payload.backend !== 'bioemu2_ensemble' || payload.sampling_kind !== 'propagation') {
+            throw new Error('Canonical ensemble propagation metadata requires bioemu2_ensemble sampling_kind=propagation');
+        }
+        parsedPropagation = parseEnsemblePropagation(payload.propagation);
+    }
+    if (payload.backend === 'bioemu2_ensemble') {
+        const propagationFlags = candidates.map((candidateValue) => {
+            const candidate = candidateValue as Record<string, unknown>;
+            const coords = candidate.backend_coordinates as Record<string, unknown>;
+            return coords.sampling_kind === 'propagation';
+        });
+        const anyPropagation = propagationFlags.some(Boolean);
+        const allPropagation = propagationFlags.length > 0 && propagationFlags.every(Boolean);
+        if (anyPropagation && !allPropagation) {
+            throw new Error('Canonical ensemble cannot mix equilibrium and propagation coordinates');
+        }
+        if (payload.sampling_kind === 'equilibrium' && anyPropagation) {
+            throw new Error('Canonical ensemble sampling_kind=equilibrium cannot contain propagation coordinates');
+        }
+        if (payload.sampling_kind === 'propagation' && parsedPropagation) {
+            if (candidates.length > 0 && !allPropagation) {
+                throw new Error('Canonical ensemble sampling_kind=propagation requires propagation candidate coordinates');
+            }
+            const x0ByIndex = new Map((parsedPropagation.x0_sources || []).map((source) => [source.x0_index, source]));
+            candidates.forEach((candidateValue) => {
+                const candidate = candidateValue as Record<string, unknown>;
+                const coords = candidate.backend_coordinates as Record<string, unknown>;
+                if (coords.propagation_mode !== parsedPropagation!.propagation_mode) {
+                    throw new Error('Canonical ensemble candidate propagation_mode does not match ensemble propagation');
+                }
+                if (Math.abs(Number(coords.lag_time_ns) - parsedPropagation!.lag_time_ns) > 1e-6) {
+                    throw new Error('Canonical ensemble candidate lag_time_ns does not match ensemble propagation');
+                }
+                if (parsedPropagation!.propagation_mode === 'rollout'
+                    && Number(coords.step_index) > parsedPropagation!.rollout_steps) {
+                    throw new Error('Canonical ensemble candidate step_index exceeds rollout_steps');
+                }
+                const source = x0ByIndex.get(Number(coords.x0_index));
+                if (!source || source.content_sha256 !== coords.x0_source_sha256) {
+                    throw new Error('Canonical ensemble candidate x0 provenance does not match ensemble x0_sources');
+                }
+                if ((source.x0_candidate_id ?? null) !== (coords.x0_candidate_id ?? null)) {
+                    throw new Error('Canonical ensemble candidate x0_candidate_id does not match ensemble x0_sources');
+                }
+            });
+        }
+    }
     return payload as unknown as CmEnsemble;
 };
 
@@ -344,6 +607,18 @@ export const candidateLabel = (candidate: CmCandidate): string => {
     const coordinate = candidate.backend_coordinates;
     const backend = coordinate.backend;
     const target = string(coordinate.target_id, 'Candidate target coordinate is missing');
+    if (backend === 'bioemu2_ensemble' && coordinate.sampling_kind === 'propagation') {
+        const x0Number = Number(coordinate.x0_index) + 1;
+        const seed = String(coordinate.ordered_seed);
+        const sampleNumber = Number(coordinate.sample_index) + 1;
+        if (coordinate.propagation_mode === 'endpoints') {
+            return `${target} · x0 #${x0Number} · seed ${seed} · sample ${sampleNumber} · t=${formatPropagationTimeNs(Number(coordinate.lag_time_ns))} ns`;
+        }
+        if (coordinate.propagation_mode === 'rollout') {
+            return `${target} · x0 #${x0Number} · seed ${seed} · rollout ${sampleNumber} · step ${Number(coordinate.step_index)} (t=${formatPropagationTimeNs(Number(coordinate.time_ns))} ns)`;
+        }
+        throw new Error('BioEmu2 propagation coordinate propagation_mode is invalid');
+    }
     if (backend === 'protenix_v2_ensemble' || backend === 'bioemu2_ensemble') {
         return `${target} · seed ${String(coordinate.ordered_seed)} · sample ${Number(coordinate.sample_index) + 1}`;
     }
@@ -697,6 +972,213 @@ export const canonicalBioEmu2Mds = (results: CmResults): CmBioEmu2MdsSummary | n
         ...(payload.analysis_run_id !== undefined ? { analysis_run_id: optionalNullableString(payload.analysis_run_id, 'Canonical BioEmu2 MDS analysis_run_id') } : {}),
         ...(payload.method !== undefined ? { method: optionalNullableString(payload.method, 'Canonical BioEmu2 MDS method') } : {}),
         ...(payload.stale !== undefined ? { stale: payload.stale } : {}),
+    };
+};
+
+const CM_BIOEMU2_CONVERGENCE_STATUSES = new Set<CmBioEmu2ConvergenceStatus>([
+    'available',
+    'unavailable',
+    'insufficient_frames',
+    'not_computed',
+    'failed',
+]);
+const CM_BIOEMU2_CONVERGENCE_ROLLOUT_STATUSES = new Set<CmBioEmu2ConvergenceRolloutStatus>([
+    'available',
+    'insufficient_frames',
+    'failed',
+]);
+
+const parseOptionalFiniteMetric = (
+    value: unknown,
+    label: string,
+    minimum?: number,
+): number | null => {
+    if (value === undefined || value === null) return null;
+    if (typeof value !== 'number' || !Number.isFinite(value)
+        || (minimum !== undefined && value < minimum)) {
+        throw new Error(`${label} must be null or a valid finite number`);
+    }
+    return value;
+};
+
+export const canonicalBioEmu2Convergence = (results: CmResults): CmBioEmu2ConvergenceSummary | null => {
+    requireApprovedCmResults(results);
+    const matches = results.records.filter((item) => item.type === 'bioemu2_convergence');
+    if (matches.length === 0) return null;
+    if (matches.length !== 1) throw new Error('Canonical BioEmu2 convergence authority is ambiguous');
+    const payload = object(matches[0].payload, 'Canonical BioEmu2 convergence record is malformed');
+    if (payload.schema_name !== 'cm_bioemu2_convergence' || payload.schema_version !== 1) {
+        throw new Error('Canonical BioEmu2 convergence contract is malformed');
+    }
+    if (typeof payload.status !== 'string'
+        || !CM_BIOEMU2_CONVERGENCE_STATUSES.has(payload.status as CmBioEmu2ConvergenceStatus)) {
+        throw new Error('Canonical BioEmu2 convergence status is invalid');
+    }
+    const status = payload.status as CmBioEmu2ConvergenceStatus;
+    const reason = optionalNullableString(payload.reason, 'Canonical BioEmu2 convergence reason') ?? null;
+    const minimumFrames = integer(
+        payload.minimum_frames,
+        'Canonical BioEmu2 convergence minimum_frames is malformed',
+        1,
+    );
+    let lagTimeNs: number | null = null;
+    if (payload.lag_time_ns !== undefined && payload.lag_time_ns !== null) {
+        if (typeof payload.lag_time_ns !== 'number'
+            || !Number.isFinite(payload.lag_time_ns)
+            || payload.lag_time_ns <= 0
+            || payload.lag_time_ns > 1_000_000) {
+            throw new Error('Canonical BioEmu2 convergence lag_time_ns is invalid');
+        }
+        lagTimeNs = payload.lag_time_ns;
+    }
+    const statsBackend = optionalNullableString(payload.stats_backend, 'Canonical BioEmu2 convergence stats_backend') ?? null;
+    const statsToolId = optionalNullableString(payload.stats_tool_id, 'Canonical BioEmu2 convergence stats_tool_id') ?? null;
+    const statsMethodVersion = payload.stats_method_version !== undefined
+        ? (optionalNullableString(payload.stats_method_version, 'Canonical BioEmu2 convergence stats_method_version') ?? null)
+        : undefined;
+    const statsRun = parseBioEmu2MdsStatsRun(payload.stats_run) ?? null;
+    if (payload.stats_runs !== undefined && !Array.isArray(payload.stats_runs)) {
+        throw new Error('Canonical BioEmu2 convergence stats_runs must be an array');
+    }
+    const statsRuns: CmBioEmu2MdsStatsRunRef[] = Array.isArray(payload.stats_runs)
+        ? payload.stats_runs.map((entry) => {
+            const parsedRun = parseBioEmu2MdsStatsRun(entry);
+            if (!parsedRun) throw new Error('Canonical BioEmu2 convergence stats_runs entry is malformed');
+            return parsedRun;
+        })
+        : [];
+    const analysisRunId = optionalNullableString(payload.analysis_run_id, 'Canonical BioEmu2 convergence analysis_run_id') ?? null;
+    if (payload.errors !== undefined
+        && (!Array.isArray(payload.errors) || payload.errors.some((item) => typeof item !== 'string'))) {
+        throw new Error('Canonical BioEmu2 convergence errors must be a string array');
+    }
+    const errors = Array.isArray(payload.errors) ? payload.errors as string[] : [];
+    if (!Array.isArray(payload.rollouts)) {
+        throw new Error('Canonical BioEmu2 convergence rollouts must be an array');
+    }
+    const seenRolloutIds = new Set<string>();
+    const rollouts: CmBioEmu2ConvergenceRollout[] = payload.rollouts.map((item) => {
+        const rec = object(item, 'Canonical BioEmu2 convergence rollout entry is malformed');
+        const rolloutId = string(rec.rollout_id, 'Canonical BioEmu2 convergence rollout_id is missing');
+        if (seenRolloutIds.has(rolloutId)) {
+            throw new Error('Canonical BioEmu2 convergence rollouts contain duplicate rollout_id');
+        }
+        seenRolloutIds.add(rolloutId);
+        const targetId = string(rec.target_id, 'Canonical BioEmu2 convergence rollout target_id is missing');
+        const x0Index = integer(rec.x0_index, 'Canonical BioEmu2 convergence rollout x0_index is malformed', 0);
+        const x0SourceSha = sha(rec.x0_source_sha256, 'Canonical BioEmu2 convergence rollout x0_source_sha256 is malformed');
+        const x0CandidateId = rec.x0_candidate_id === undefined
+            ? null
+            : (optionalNullableString(rec.x0_candidate_id, 'Canonical BioEmu2 convergence rollout x0_candidate_id') ?? null);
+        const orderedSeed = integer(rec.ordered_seed, 'Canonical BioEmu2 convergence rollout ordered_seed is malformed');
+        if (orderedSeed < -2147483648 || orderedSeed > 2147483647) {
+            throw new Error('Canonical BioEmu2 convergence rollout ordered_seed is outside signed 32-bit range');
+        }
+        const sampleIndex = integer(rec.sample_index, 'Canonical BioEmu2 convergence rollout sample_index is malformed', 0);
+        const nFrames = integer(rec.n_frames, 'Canonical BioEmu2 convergence rollout n_frames is malformed', 0);
+        if (typeof rec.status !== 'string'
+            || !CM_BIOEMU2_CONVERGENCE_ROLLOUT_STATUSES.has(rec.status as CmBioEmu2ConvergenceRolloutStatus)) {
+            throw new Error('Canonical BioEmu2 convergence rollout status is invalid');
+        }
+        const rolloutStatus = rec.status as CmBioEmu2ConvergenceRolloutStatus;
+        const rolloutReason = optionalNullableString(rec.reason, 'Canonical BioEmu2 convergence rollout reason') ?? null;
+        const rolloutStatsRun = parseBioEmu2MdsStatsRun(rec.stats_run) ?? null;
+        const autocorrelationTime = parseOptionalFiniteMetric(
+            rec.autocorrelation_time,
+            'Canonical BioEmu2 convergence rollout autocorrelation_time',
+        );
+        const effectiveSampleSize = parseOptionalFiniteMetric(
+            rec.effective_sample_size,
+            'Canonical BioEmu2 convergence rollout effective_sample_size',
+            0,
+        );
+        const blockSem = parseOptionalFiniteMetric(
+            rec.block_sem,
+            'Canonical BioEmu2 convergence rollout block_sem',
+            0,
+        );
+        if (rec.converged !== undefined && rec.converged !== null && typeof rec.converged !== 'boolean') {
+            throw new Error('Canonical BioEmu2 convergence rollout converged flag must be boolean or null');
+        }
+        const converged = rec.converged === undefined ? null : (rec.converged as boolean | null);
+        let diagnostics: Record<string, unknown> | null = null;
+        if (rec.diagnostics !== undefined && rec.diagnostics !== null) {
+            diagnostics = object(rec.diagnostics, 'Canonical BioEmu2 convergence rollout diagnostics must be an object or null');
+        }
+        const hasComputedMetrics = autocorrelationTime !== null
+            || effectiveSampleSize !== null
+            || blockSem !== null
+            || converged !== null
+            || rolloutStatsRun !== null;
+        if (rolloutStatus === 'insufficient_frames') {
+            if (nFrames >= minimumFrames) {
+                throw new Error('Canonical BioEmu2 convergence insufficient_frames rollout contradicts minimum_frames');
+            }
+            if (hasComputedMetrics) {
+                throw new Error('Canonical BioEmu2 convergence insufficient_frames rollout cannot include fallback stats');
+            }
+        }
+        if (rolloutStatus === 'failed' && hasComputedMetrics) {
+            throw new Error('Canonical BioEmu2 convergence failed rollout cannot include fallback stats');
+        }
+        if (rolloutStatus === 'available') {
+            if (nFrames < minimumFrames) {
+                throw new Error('Canonical BioEmu2 convergence available rollout has fewer frames than minimum_frames');
+            }
+            if (!rolloutStatsRun && !statsRun) {
+                throw new Error('Canonical BioEmu2 convergence available rollout requires a Stats Toolkit run identity');
+            }
+        }
+        return {
+            rollout_id: rolloutId,
+            target_id: targetId,
+            x0_index: x0Index,
+            x0_source_sha256: x0SourceSha,
+            x0_candidate_id: x0CandidateId,
+            ordered_seed: orderedSeed,
+            sample_index: sampleIndex,
+            n_frames: nFrames,
+            status: rolloutStatus,
+            reason: rolloutReason,
+            stats_run: rolloutStatsRun,
+            autocorrelation_time: autocorrelationTime,
+            effective_sample_size: effectiveSampleSize,
+            block_sem: blockSem,
+            converged,
+            diagnostics,
+        };
+    });
+    if (status === 'unavailable' || status === 'insufficient_frames' || status === 'not_computed') {
+        if (statsRun !== null || statsRuns.length > 0
+            || rollouts.some((row) => (
+                row.status === 'available'
+                || row.autocorrelation_time !== null
+                || row.effective_sample_size !== null
+                || row.block_sem !== null
+                || row.converged !== null
+                || row.stats_run !== null
+            ))) {
+            throw new Error('Canonical BioEmu2 convergence unavailable record cannot include fallback stats');
+        }
+    }
+    if (status === 'available' && !rollouts.some((row) => row.status === 'available')) {
+        throw new Error('Canonical BioEmu2 convergence available record must include at least one available rollout');
+    }
+    return {
+        schema_name: 'cm_bioemu2_convergence',
+        schema_version: 1,
+        status,
+        reason,
+        minimum_frames: minimumFrames,
+        lag_time_ns: lagTimeNs,
+        stats_backend: statsBackend,
+        stats_tool_id: statsToolId,
+        ...(statsMethodVersion !== undefined ? { stats_method_version: statsMethodVersion } : {}),
+        stats_run: statsRun,
+        stats_runs: statsRuns,
+        analysis_run_id: analysisRunId,
+        rollouts,
+        errors,
     };
 };
 

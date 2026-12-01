@@ -4,7 +4,10 @@ import type {
     CmBioEmu2Mode,
     CmBioEmu2PhysicalityMode,
     CmBioEmu2Precision,
+    CmBioEmu2PropagationMode,
+    CmBioEmu2PropagationSettings,
     CmBioEmu2SamplerPreset,
+    CmBioEmu2SamplingKind,
     CmBioEmu2Settings,
 } from './conformationalMapping/conformationalMappingApi';
 
@@ -21,6 +24,8 @@ export type DedicatedLauncherTemplateId = typeof DEDICATED_LAUNCHER_TEMPLATE_IDS
 
 export const BIOEMU2_CM_DEFAULT_ORDERED_SEEDS = [42] as const;
 export const BIOEMU2_CM_DEFAULT_SAMPLES_PER_SEED = 16;
+export const BIOEMU2_CM_DEFAULT_LAG_TIME_NS = 10;
+export const BIOEMU2_CM_DEFAULT_ROLLOUT_STEPS = 12;
 export const BIOEMU2_CM_DEFAULT_SETTINGS: CmBioEmu2Settings = {
     mode: 'equilibrium',
     sampler_preset: 'default',
@@ -34,6 +39,8 @@ export const BIOEMU2_CM_DEFAULT_SETTINGS: CmBioEmu2Settings = {
 };
 
 const BIOEMU2_MODES: readonly CmBioEmu2Mode[] = ['equilibrium', 'structure'];
+const BIOEMU2_SAMPLING_KINDS: readonly CmBioEmu2SamplingKind[] = ['equilibrium', 'propagation'];
+const BIOEMU2_PROPAGATION_MODES: readonly CmBioEmu2PropagationMode[] = ['endpoints', 'rollout'];
 const BIOEMU2_SAMPLER_PRESETS: readonly CmBioEmu2SamplerPreset[] = ['default', 'physicality'];
 const BIOEMU2_PRECISIONS: readonly CmBioEmu2Precision[] = ['bf16-mixed', '32-true'];
 const BIOEMU2_MATMUL_PRECISIONS: readonly CmBioEmu2MatmulPrecision[] = ['high', 'highest', 'medium'];
@@ -102,8 +109,11 @@ export const normalizeBioEmu2TemplateDraft = (raw: unknown): CmBioEmu2Settings =
             }];
         })
         : [];
-    return {
-        mode,
+    const samplingKind = BIOEMU2_SAMPLING_KINDS.includes(source.sampling_kind as CmBioEmu2SamplingKind)
+        ? source.sampling_kind as CmBioEmu2SamplingKind
+        : 'equilibrium';
+    const base: CmBioEmu2Settings = {
+        mode: samplingKind === 'propagation' ? 'equilibrium' : mode,
         sampler_preset,
         num_steps,
         batch_size,
@@ -113,6 +123,39 @@ export const normalizeBioEmu2TemplateDraft = (raw: unknown): CmBioEmu2Settings =
         contacts,
         compute_pairwise_rmsd,
     };
+    if (samplingKind !== 'propagation') {
+        return base;
+    }
+    const rawProp = source.propagation && typeof source.propagation === 'object' && !Array.isArray(source.propagation)
+        ? source.propagation as Record<string, unknown>
+        : {};
+    const propagation_mode: CmBioEmu2PropagationMode = BIOEMU2_PROPAGATION_MODES.includes(rawProp.propagation_mode as CmBioEmu2PropagationMode)
+        ? rawProp.propagation_mode as CmBioEmu2PropagationMode
+        : 'endpoints';
+    const lag_time_ns = typeof rawProp.lag_time_ns === 'number'
+        && Number.isFinite(rawProp.lag_time_ns)
+        && rawProp.lag_time_ns > 0
+        && rawProp.lag_time_ns <= 1_000_000
+        ? rawProp.lag_time_ns
+        : BIOEMU2_CM_DEFAULT_LAG_TIME_NS;
+    const rollout_steps = propagation_mode === 'endpoints'
+        ? 1
+        : (typeof rawProp.rollout_steps === 'number'
+            && Number.isInteger(rawProp.rollout_steps)
+            && rawProp.rollout_steps >= 1
+            && rawProp.rollout_steps <= 2000
+            ? rawProp.rollout_steps
+            : BIOEMU2_CM_DEFAULT_ROLLOUT_STEPS);
+    const propagation: CmBioEmu2PropagationSettings = {
+        propagation_mode,
+        lag_time_ns,
+        rollout_steps,
+    };
+    return {
+        ...base,
+        sampling_kind: 'propagation',
+        propagation,
+    };
 };
 
 export const serializeConformationalMappingTemplateDraft = (
@@ -121,9 +164,19 @@ export const serializeConformationalMappingTemplateDraft = (
 ): Record<string, unknown> => {
     const copy = { ...payload };
     if (backend === 'bioemu2_ensemble') {
-        copy.bioemu2 = normalizeBioEmu2TemplateDraft(copy.bioemu2);
+        const normalizedBioemu2 = normalizeBioEmu2TemplateDraft(copy.bioemu2);
+        copy.bioemu2 = normalizedBioemu2;
+        if (normalizedBioemu2.sampling_kind === 'propagation') {
+            const rawX0 = Array.isArray(copy.registered_x0_artifact_ids)
+                ? copy.registered_x0_artifact_ids.filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
+                : [];
+            copy.registered_x0_artifact_ids = Array.from(new Set(rawX0)).slice(0, 64);
+        } else {
+            delete copy.registered_x0_artifact_ids;
+        }
     } else {
         delete copy.bioemu2;
+        delete copy.registered_x0_artifact_ids;
     }
     return copy;
 };
