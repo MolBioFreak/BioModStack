@@ -224,6 +224,8 @@ export default defineConfig({
             './tests/vitest/bioxpHistoryPolling.test.tsx',
             './tests/vitest/bioxpManualAvailabilityRecovery.test.tsx',
             './tests/vitest/bioxpErrorBounds.test.ts',
+            './tests/vitest/bioxpAuditFixes.test.tsx',
+            './tests/vitest/bioxpBetaUiLayout.test.tsx',
             './tests/vitest/ontInstrumentPanel.test.tsx',
             './tests/vitest/ontRawSignalPanel.test.tsx',
             './tests/vitest/ngsThemeSafeColors.test.ts',
