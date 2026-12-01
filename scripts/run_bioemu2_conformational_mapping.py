@@ -61,7 +61,9 @@ from services.conformational_mapping.bioemu2 import (  # noqa: E402
     canonical_json_bytes,
     canonical_sha256,
     compute_pairwise_ca_rmsd_matrix,
+    kabsch_rmsd_angstrom,
     measure_pinned_file,
+    validate_rollout_rmsd_payload,
 )
 from services.conformational_mapping.bioemu2_contract import (  # noqa: E402
     BIOEMU2_BACKEND,
@@ -69,9 +71,11 @@ from services.conformational_mapping.bioemu2_contract import (  # noqa: E402
     BIOEMU2_HF_REVISION,
     BIOEMU2_MODEL_ID,
     BIOEMU2_PAIRWISE_RMSD_FILENAME,
+    BIOEMU2_ROLLOUT_RMSD_FILENAME,
     BIOEMU2_UPSTREAM_COMMIT,
     BIOEMU2_UPSTREAM_REPO,
     BIOEMU2_UPSTREAM_TAG,
+    is_bioemu2_propagation_settings,
     normalize_cm_bioemu2_settings,
 )
 
@@ -520,6 +524,256 @@ def _resolve_runtime_image_record(
     }, f"sha256:{prov_sha}"
 
 
+def _atomic_save_npy(path: Path, array: Any) -> None:
+    import numpy as np
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, temp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".npy", dir=path.parent)
+    temp_path = Path(temp_name)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            np.save(handle, array, allow_pickle=False)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(temp_path, 0o644)
+        os.replace(temp_path, path)
+    finally:
+        temp_path.unlink(missing_ok=True)
+
+
+def _atomic_save_rng_state(path: Path, state: Mapping[str, Any]) -> None:
+    import torch
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, temp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".pt", dir=path.parent)
+    temp_path = Path(temp_name)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            torch.save(dict(state), handle)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(temp_path, 0o644)
+        os.replace(temp_path, path)
+    finally:
+        temp_path.unlink(missing_ok=True)
+
+
+def _verify_or_write_partial_fingerprint(run_partial_dir: Path, fingerprint: Mapping[str, Any]) -> None:
+    run_partial_dir.mkdir(parents=True, exist_ok=True)
+    fp_path = run_partial_dir / "run_fingerprint.json"
+    expected = canonical_json_bytes(dict(fingerprint))
+    if fp_path.is_file():
+        if fp_path.read_bytes() != expected:
+            raise BioEmu2MappingError(
+                f"partial_dir checkpoint fingerprint mismatch in {run_partial_dir}; refusing mixed resume"
+            )
+        return
+    _atomic_json(fp_path, fingerprint)
+
+
+def _load_and_verify_staged_x0_trajs(
+    *,
+    preflight: Path,
+    exec_snap: Mapping[str, Any],
+    propagation_cfg: Mapping[str, Any],
+    system: Any,
+) -> list[tuple[dict[str, Any], Any]]:
+    import numpy as np
+    from bioemu2.trajectory_io import map_cif_atom_order
+
+    x0_plan = exec_snap.get("x0_plan")
+    if not isinstance(x0_plan, Mapping):
+        raise BioEmu2MappingError("execution snapshot is missing x0_plan for propagation run")
+    plan_sources = x0_plan.get("sources")
+    req_sources = propagation_cfg["x0_sources"]
+    if not isinstance(plan_sources, list) or len(plan_sources) != len(req_sources):
+        raise BioEmu2MappingError("execution snapshot x0_plan sources count disagrees with request")
+    x0_plan_file = preflight / "x0_plan.json"
+    if not x0_plan_file.is_file():
+        raise BioEmu2MappingError("preflight x0_plan.json is missing for propagation run")
+    x0_plan_doc = json.loads(x0_plan_file.read_text(encoding="utf-8"))
+    if x0_plan_doc.get("sources") != plan_sources:
+        raise BioEmu2MappingError("preflight x0_plan.json disagrees with execution snapshot receipt")
+
+    verified: list[tuple[dict[str, Any], Any]] = []
+    for req_x0, plan_x0 in zip(req_sources, plan_sources, strict=True):
+        x0_index = int(req_x0["x0_index"])
+        expected_sha = str(req_x0["content_sha256"])
+        if (
+            plan_x0.get("x0_index") != x0_index
+            or plan_x0.get("source_id") != req_x0["source_id"]
+            or plan_x0.get("expected_sha256") != expected_sha
+            or plan_x0.get("verified_snapshot", {}).get("sha256") != expected_sha
+        ):
+            raise BioEmu2MappingError(f"x0_plan entry {x0_index} disagrees with request x0_sources")
+        snap_rel = str(plan_x0["snapshot_path"])
+        x0_cif_path = preflight / Path(*PurePosixPath(snap_rel).parts)
+        obs_sha, obs_bytes, _ = measure_pinned_file(x0_cif_path, resolve_source=False)
+        if obs_sha != expected_sha or obs_bytes != int(plan_x0["verified_snapshot"]["bytes"]):
+            raise BioEmu2MappingError(
+                f"staged x0 CIF digest changed after preflight for x0_index={x0_index}: {snap_rel}"
+            )
+        try:
+            x0_traj = map_cif_atom_order(system, x0_cif_path)
+        except (OSError, ValueError, KeyError, RuntimeError) as exc:
+            raise BioEmu2MappingError(
+                f"x0 CIF atom/topology mismatch for x0_index={x0_index} ({req_x0['source_id']}): {exc}"
+            ) from exc
+        if x0_traj.n_frames != 1 or x0_traj.topology != system.topology:
+            raise BioEmu2MappingError(
+                f"x0 CIF did not map to a single-frame matching topology for x0_index={x0_index}"
+            )
+        if not np.isfinite(x0_traj.xyz).all():
+            raise BioEmu2MappingError(f"x0 CIF contains non-finite coordinates for x0_index={x0_index}")
+        verified.append((dict(req_x0), x0_traj))
+    return verified
+
+
+def _run_endpoints_propagation(
+    *,
+    system: Any,
+    trunk_embeddings: Any,
+    x0_traj: Any,
+    lag_time_ns: float,
+    model: Any,
+    samples_per_seed: int,
+    batch_size: int,
+    configured_sampler: Any,
+    seed: int,
+    run_partial_dir: Path | None,
+    partial_fingerprint: Mapping[str, Any],
+) -> Any:
+    import mdtraj
+    import numpy as np
+    from bioemu2.propagation import propagate_with_embeddings
+
+    eff_batch = min(batch_size, samples_per_seed)
+    if run_partial_dir is not None:
+        _verify_or_write_partial_fingerprint(run_partial_dir, partial_fingerprint)
+    batch_trajs: list[Any] = []
+    n_atoms = system.topology.n_atoms
+    for start in range(0, samples_per_seed, eff_batch):
+        size = min(eff_batch, samples_per_seed - start)
+        batch_idx = start // eff_batch
+        batch_seed = seed + batch_idx
+        batch_path = (run_partial_dir / f"endpoints_{start:06d}-{start + size:06d}.npy") if run_partial_dir is not None else None
+        done_marker = batch_path.with_suffix(".done") if batch_path is not None else None
+        if batch_path is not None and done_marker is not None and batch_path.is_file() and done_marker.is_file():
+            arr = np.load(batch_path, allow_pickle=False)
+            if arr.shape != (size, n_atoms, 3) or not np.isfinite(arr).all():
+                raise BioEmu2MappingError(f"corrupt cached endpoints batch in {batch_path}")
+            batch_trajs.append(mdtraj.Trajectory(xyz=arr, topology=system.topology))
+            continue
+        if done_marker is not None:
+            done_marker.unlink(missing_ok=True)
+        x0_rep = x0_traj[[0] * size]
+        batch_traj = propagate_with_embeddings(
+            system,
+            trunk_embeddings,
+            x0=x0_rep,
+            lag_time_ns=lag_time_ns,
+            model=model,
+            batch_size=size,
+            sampler=configured_sampler,
+            seed=batch_seed,
+            progress=False,
+        )
+        if batch_path is not None and done_marker is not None:
+            _atomic_save_npy(batch_path, np.asarray(batch_traj.xyz, dtype=np.float32))
+            done_marker.touch()
+        batch_trajs.append(batch_traj)
+    traj = mdtraj.join(batch_trajs)
+    traj.time = np.full(samples_per_seed, lag_time_ns * 1000.0, dtype=np.float32)
+    return traj
+
+
+def _run_rollout_propagation(
+    *,
+    system: Any,
+    trunk_embeddings: Any,
+    x0_traj: Any,
+    lag_time_ns: float,
+    rollout_steps: int,
+    model: Any,
+    samples_per_seed: int,
+    batch_size: int,
+    configured_sampler: Any,
+    seed: int,
+    resolved_device: Any,
+    run_partial_dir: Path | None,
+    partial_fingerprint: Mapping[str, Any],
+) -> list[Any]:
+    import mdtraj
+    import numpy as np
+    import torch
+    from bioemu2.propagation import join_trajectory_steps, propagate_with_embeddings
+    from bioemu2.sampling import rng_seed
+
+    if (
+        getattr(configured_sampler, "resampling_interval", None) is not None
+        or getattr(configured_sampler, "ess_threshold", None) is not None
+    ):
+        raise BioEmu2MappingError(
+            "Multi-step rollout propagation does not support samplers with resampling enabled"
+        )
+    eff_batch = min(batch_size, samples_per_seed)
+    n_atoms = system.topology.n_atoms
+    step_frames: list[Any] = [x0_traj[[0] * samples_per_seed]]
+    last_done = 0
+    if run_partial_dir is not None:
+        _verify_or_write_partial_fingerprint(run_partial_dir, partial_fingerprint)
+        for step_k in range(1, rollout_steps + 1):
+            npy_path = run_partial_dir / f"step_{step_k:06d}.npy"
+            rng_path = run_partial_dir / f"step_{step_k:06d}.rng.pt"
+            done_path = run_partial_dir / f"step_{step_k:06d}.done"
+            if npy_path.is_file() and rng_path.is_file() and done_path.is_file():
+                arr = np.load(npy_path, allow_pickle=False)
+                if arr.shape != (samples_per_seed, n_atoms, 3) or not np.isfinite(arr).all():
+                    raise BioEmu2MappingError(f"corrupt cached rollout step in {npy_path}")
+                step_frames.append(mdtraj.Trajectory(xyz=arr, topology=system.topology))
+                last_done = step_k
+            else:
+                done_path.unlink(missing_ok=True)
+                break
+    if last_done < rollout_steps:
+        with rng_seed(seed):
+            if last_done > 0 and run_partial_dir is not None:
+                rng_path = run_partial_dir / f"step_{last_done:06d}.rng.pt"
+                rng_state = torch.load(rng_path, map_location="cpu", weights_only=True)
+                torch.set_rng_state(rng_state["cpu"])
+                if resolved_device.type == "cuda":
+                    if rng_state.get("cuda") is None:
+                        raise BioEmu2MappingError(f"missing CUDA RNG state in {rng_path}")
+                    torch.cuda.set_rng_state(rng_state["cuda"], resolved_device)
+            for step_k in range(last_done + 1, rollout_steps + 1):
+                if run_partial_dir is not None:
+                    (run_partial_dir / f"step_{step_k:06d}.done").unlink(missing_ok=True)
+                next_frame = propagate_with_embeddings(
+                    system,
+                    trunk_embeddings,
+                    x0=step_frames[-1],
+                    lag_time_ns=lag_time_ns,
+                    model=model,
+                    batch_size=eff_batch,
+                    sampler=configured_sampler,
+                    seed=None,
+                    progress=False,
+                )
+                step_frames.append(next_frame)
+                if run_partial_dir is not None:
+                    _atomic_save_npy(
+                        run_partial_dir / f"step_{step_k:06d}.npy",
+                        np.asarray(next_frame.xyz, dtype=np.float32),
+                    )
+                    state_payload: dict[str, Any] = {
+                        "cpu": torch.get_rng_state(),
+                        "cuda": torch.cuda.get_rng_state(resolved_device) if resolved_device.type == "cuda" else None,
+                    }
+                    _atomic_save_rng_state(run_partial_dir / f"step_{step_k:06d}.rng.pt", state_payload)
+                    (run_partial_dir / f"step_{step_k:06d}.done").touch()
+    return join_trajectory_steps(step_frames, lag_time_ns=lag_time_ns)
+
+
 def run_bioemu2_conformational_mapping(
     *,
     preflight_dir: Path,
@@ -557,6 +811,9 @@ def run_bioemu2_conformational_mapping(
     registry = json.loads(registry_path.read_text(encoding="utf-8")) if registry_path.is_file() else None
 
     settings = normalize_cm_bioemu2_settings(request.get("bioemu2"))
+    is_propagation = is_bioemu2_propagation_settings(settings)
+    propagation_cfg = settings["propagation"] if is_propagation else None
+    propagation_mode = str(propagation_cfg["propagation_mode"]) if propagation_cfg is not None else None
     ordered_seeds = [int(s) for s in request["ordered_seeds"]]
     samples_per_seed = int(request["samples_per_seed"])
 
@@ -590,6 +847,11 @@ def run_bioemu2_conformational_mapping(
     shutil.copy2(coord_ctx_path, runtime_dir / "coordinate-context.json")
     shutil.copy2(msa_plan_path, runtime_dir / "msa-record.json")
     shutil.copy2(exec_snap_path, runtime_dir / "execution-snapshot-receipt.json")
+    if is_propagation:
+        x0_plan_path = preflight / "x0_plan.json"
+        if not x0_plan_path.is_file():
+            raise BioEmu2MappingError("preflight x0_plan.json missing for propagation run")
+        shutil.copy2(x0_plan_path, runtime_dir / "x0-plan.json")
     resolved_img_receipt = image_receipt_path
     if resolved_img_receipt is None and (preflight / "runtime-image-receipt.json").is_file():
         resolved_img_receipt = preflight / "runtime-image-receipt.json"
@@ -602,6 +864,8 @@ def run_bioemu2_conformational_mapping(
     ca_coords_list: list[Any] = []
     ca_atom_count: int | None = None
     ca_compatible = bool(settings["compute_pairwise_rmsd"])
+    rollout_rmsd_entries: list[dict[str, Any]] = []
+    rollout_ca_compatible = (propagation_mode == "rollout")
 
     with _block_inet_sockets() as blocked_attempts:
         import mdtraj
@@ -627,6 +891,8 @@ def run_bioemu2_conformational_mapping(
                 precision=settings["precision"],
                 matmul_precision=settings["matmul_precision"] if resolved_device.type == "cuda" else None,
             )
+            if is_propagation and not getattr(model, "supports_propagation", False):
+                raise BioEmu2MappingError("Loaded BioEmu2 checkpoint does not support time-lagged propagation")
             upstream_sampler_preset = _SAMPLER_PRESET_MAP[settings["sampler_preset"]]
             configured_sampler = sampler_from_preset(
                 upstream_sampler_preset,
@@ -634,6 +900,9 @@ def run_bioemu2_conformational_mapping(
                 num_steps=int(settings["num_steps"]),
             )
             phys_mode = PhysicalityFilterMode(settings["physicality_filter_mode"])
+
+            if is_propagation and len(bundle["targets"]) != 1:
+                raise BioEmu2MappingError("BioEmu2 propagation requires exactly one target complex")
 
             for target in bundle["targets"]:
                 target_id = str(target["target_id"])
@@ -649,6 +918,309 @@ def run_bioemu2_conformational_mapping(
                     preflight_dir=preflight,
                     staged_runtime_msa_dir=runtime_dir / "msa",
                 )
+                template_structure = AllAtomStructure.from_system(
+                    system,
+                    mode=settings["mode"],
+                    contacts=contacts,
+                )
+                chain_output_map = translation.get("chain_output_map") or {}
+
+                if is_propagation:
+                    assert propagation_cfg is not None
+                    verified_x0_items = _load_and_verify_staged_x0_trajs(
+                        preflight=preflight,
+                        exec_snap=exec_snap,
+                        propagation_cfg=propagation_cfg,
+                        system=system,
+                    )
+                    lag_time_ns = float(propagation_cfg["lag_time_ns"])
+                    rollout_steps = int(propagation_cfg["rollout_steps"])
+                    trunk_embeddings = model.embed(
+                        system,
+                        msa=msa,
+                        mode="equilibrium",
+                        contacts=contacts,
+                    )
+                    for req_x0, x0_traj in verified_x0_items:
+                        x0_index = int(req_x0["x0_index"])
+                        x0_sha = str(req_x0["content_sha256"])
+                        x0_cid = req_x0.get("x0_candidate_id")
+                        for seed in ordered_seeds:
+                            seed_partial_dir = (
+                                (partial_dir / target_slug / f"x0_{x0_index}" / f"seed_{seed}")
+                                if partial_dir is not None
+                                else None
+                            )
+                            partial_fp = {
+                                "target_id": target_id,
+                                "x0_index": x0_index,
+                                "x0_source_sha256": x0_sha,
+                                "ordered_seed": seed,
+                                "samples_per_seed": samples_per_seed,
+                                "propagation_mode": propagation_mode,
+                                "lag_time_ns": lag_time_ns,
+                                "sampler_preset": settings["sampler_preset"],
+                                "num_steps": int(settings["num_steps"]),
+                                "batch_size": int(settings["batch_size"]),
+                                "precision": settings["precision"],
+                            }
+                            if propagation_mode == "endpoints":
+                                run_rel = f"runs/{target_slug}/x0_{x0_index}/seed_{seed}"
+                                run_dir = out / Path(*PurePosixPath(run_rel).parts)
+                                run_dir.mkdir(parents=True, exist_ok=True)
+                                traj = _run_endpoints_propagation(
+                                    system=system,
+                                    trunk_embeddings=trunk_embeddings,
+                                    x0_traj=x0_traj,
+                                    lag_time_ns=lag_time_ns,
+                                    model=model,
+                                    samples_per_seed=samples_per_seed,
+                                    batch_size=int(settings["batch_size"]),
+                                    configured_sampler=configured_sampler,
+                                    seed=seed,
+                                    run_partial_dir=seed_partial_dir,
+                                    partial_fingerprint=partial_fp,
+                                )
+                                phys_report = check_physicality(traj, phys_mode, system=system)
+                                write_sampling_system(
+                                    system,
+                                    mode=settings["mode"],
+                                    contacts=contacts,
+                                    out=run_dir,
+                                )
+                                save_topology_cif(
+                                    template_structure,
+                                    system,
+                                    traj.xyz[0] * 10.0,
+                                    run_dir / "topology.cif",
+                                )
+                                traj.save_xtc(str(run_dir / "samples.xtc"))
+                                phys_report.save(run_dir / "physicality.json")
+
+                                reloaded = mdtraj.load(str(run_dir / "samples.xtc"), top=str(run_dir / "topology.cif"))
+                                if reloaded.n_frames != samples_per_seed:
+                                    raise BioEmu2MappingError(
+                                        f"reloaded XTC frame count {reloaded.n_frames} != expected {samples_per_seed}"
+                                    )
+                                phys_records = json.loads((run_dir / "physicality.json").read_text(encoding="utf-8"))
+                                ca_indices = reloaded.topology.select("name CA")
+                                if len(ca_indices) == 0:
+                                    ca_compatible = False
+                                elif ca_atom_count is None:
+                                    ca_atom_count = int(len(ca_indices))
+                                elif int(len(ca_indices)) != ca_atom_count:
+                                    ca_compatible = False
+
+                                for sample_index in range(samples_per_seed):
+                                    coords = {
+                                        "backend": BIOEMU2_BACKEND,
+                                        "target_id": target_id,
+                                        "ordered_seed": seed,
+                                        "sample_index": sample_index,
+                                        "sampling_kind": "propagation",
+                                        "propagation_mode": "endpoints",
+                                        "x0_index": x0_index,
+                                        "x0_source_sha256": x0_sha,
+                                        "x0_candidate_id": x0_cid,
+                                        "lag_time_ns": lag_time_ns,
+                                        "step_index": 1,
+                                        "time_ns": lag_time_ns,
+                                    }
+                                    cid = bioemu2_candidate_id(coords)
+                                    cif_rel = f"conformers/{cid}.cif"
+                                    cif_path = out / Path(*PurePosixPath(cif_rel).parts)
+                                    frame_coords_angstrom = reloaded.xyz[sample_index] * 10.0
+                                    _write_canonical_candidate_mmcif(
+                                        template_structure=template_structure,
+                                        system=system,
+                                        coords_angstrom=frame_coords_angstrom,
+                                        chain_output_map=chain_output_map,
+                                        out_path=cif_path,
+                                    )
+                                    cif_sha, cif_bytes, _ = measure_pinned_file(cif_path)
+                                    raw_phys = phys_records[sample_index]
+                                    phys_meta = {
+                                        "status": str(raw_phys["status"]),
+                                        "reason": raw_phys["reason"],
+                                        "mode": settings["physicality_filter_mode"],
+                                        "checked": str(raw_phys["status"]) != "not_checked",
+                                    }
+                                    ledger_row = {
+                                        "coordinates": coords,
+                                        "candidate_id": cid,
+                                        "run_dir": run_rel,
+                                        "frame_index": sample_index,
+                                        "physicality": phys_meta,
+                                        "artifacts": [
+                                            {
+                                                "semantic_role": "authoritative_cif",
+                                                "relative_path": cif_rel,
+                                                "sha256": cif_sha,
+                                                "bytes": cif_bytes,
+                                            }
+                                        ],
+                                    }
+                                    ledger_lines.append(canonical_json_bytes(ledger_row).decode("utf-8"))
+                                    if ca_compatible:
+                                        ca_xyz = frame_coords_angstrom[ca_indices]
+                                        if np.isfinite(ca_xyz).all():
+                                            ca_candidate_ids.append(cid)
+                                            ca_coords_list.append(ca_xyz)
+                                        else:
+                                            ca_compatible = False
+                            else:
+                                rollout_trajs = _run_rollout_propagation(
+                                    system=system,
+                                    trunk_embeddings=trunk_embeddings,
+                                    x0_traj=x0_traj,
+                                    lag_time_ns=lag_time_ns,
+                                    rollout_steps=rollout_steps,
+                                    model=model,
+                                    samples_per_seed=samples_per_seed,
+                                    batch_size=int(settings["batch_size"]),
+                                    configured_sampler=configured_sampler,
+                                    seed=seed,
+                                    resolved_device=resolved_device,
+                                    run_partial_dir=seed_partial_dir,
+                                    partial_fingerprint=partial_fp,
+                                )
+                                for sample_index, r_traj in enumerate(rollout_trajs):
+                                    run_rel = f"runs/{target_slug}/x0_{x0_index}/seed_{seed}/rollout_{sample_index}"
+                                    run_dir = out / Path(*PurePosixPath(run_rel).parts)
+                                    run_dir.mkdir(parents=True, exist_ok=True)
+                                    phys_report = check_physicality(r_traj, phys_mode, system=system)
+                                    write_sampling_system(
+                                        system,
+                                        mode=settings["mode"],
+                                        contacts=contacts,
+                                        out=run_dir,
+                                    )
+                                    save_topology_cif(
+                                        template_structure,
+                                        system,
+                                        r_traj.xyz[0] * 10.0,
+                                        run_dir / "topology.cif",
+                                    )
+                                    r_traj.save_xtc(str(run_dir / "rollout.xtc"))
+                                    phys_report.save(run_dir / "physicality.json")
+
+                                    reloaded = mdtraj.load(str(run_dir / "rollout.xtc"), top=str(run_dir / "topology.cif"))
+                                    expected_frames = rollout_steps + 1
+                                    if reloaded.n_frames != expected_frames:
+                                        raise BioEmu2MappingError(
+                                            f"reloaded rollout.xtc frame count {reloaded.n_frames} != expected {expected_frames}"
+                                        )
+                                    phys_records = json.loads((run_dir / "physicality.json").read_text(encoding="utf-8"))
+                                    ca_indices = reloaded.topology.select("name CA")
+                                    if len(ca_indices) == 0:
+                                        ca_compatible = False
+                                        rollout_ca_compatible = False
+                                    elif ca_atom_count is None:
+                                        ca_atom_count = int(len(ca_indices))
+                                    elif int(len(ca_indices)) != ca_atom_count:
+                                        ca_compatible = False
+
+                                    rollout_cids: list[str] = []
+                                    rollout_steps_list: list[int] = []
+                                    rollout_times_list: list[float] = []
+                                    rollout_rmsds_list: list[float] = []
+                                    x0_ca_angstrom = (
+                                        (reloaded.xyz[0] * 10.0)[ca_indices] if rollout_ca_compatible else None
+                                    )
+                                    for step_index in range(0, rollout_steps + 1):
+                                        step_time_ns = round(step_index * lag_time_ns, 9)
+                                        coords = {
+                                            "backend": BIOEMU2_BACKEND,
+                                            "target_id": target_id,
+                                            "ordered_seed": seed,
+                                            "sample_index": sample_index,
+                                            "sampling_kind": "propagation",
+                                            "propagation_mode": "rollout",
+                                            "x0_index": x0_index,
+                                            "x0_source_sha256": x0_sha,
+                                            "x0_candidate_id": x0_cid,
+                                            "lag_time_ns": lag_time_ns,
+                                            "step_index": step_index,
+                                            "time_ns": step_time_ns,
+                                        }
+                                        cid = bioemu2_candidate_id(coords)
+                                        cif_rel = f"conformers/{cid}.cif"
+                                        cif_path = out / Path(*PurePosixPath(cif_rel).parts)
+                                        frame_coords_angstrom = reloaded.xyz[step_index] * 10.0
+                                        _write_canonical_candidate_mmcif(
+                                            template_structure=template_structure,
+                                            system=system,
+                                            coords_angstrom=frame_coords_angstrom,
+                                            chain_output_map=chain_output_map,
+                                            out_path=cif_path,
+                                        )
+                                        cif_sha, cif_bytes, _ = measure_pinned_file(cif_path)
+                                        raw_phys = phys_records[step_index]
+                                        phys_meta = {
+                                            "status": str(raw_phys["status"]),
+                                            "reason": raw_phys["reason"],
+                                            "mode": settings["physicality_filter_mode"],
+                                            "checked": str(raw_phys["status"]) != "not_checked",
+                                        }
+                                        ledger_row = {
+                                            "coordinates": coords,
+                                            "candidate_id": cid,
+                                            "run_dir": run_rel,
+                                            "frame_index": step_index,
+                                            "physicality": phys_meta,
+                                            "artifacts": [
+                                                {
+                                                    "semantic_role": "authoritative_cif",
+                                                    "relative_path": cif_rel,
+                                                    "sha256": cif_sha,
+                                                    "bytes": cif_bytes,
+                                                }
+                                            ],
+                                        }
+                                        ledger_lines.append(canonical_json_bytes(ledger_row).decode("utf-8"))
+                                        if ca_compatible:
+                                            ca_xyz = frame_coords_angstrom[ca_indices]
+                                            if np.isfinite(ca_xyz).all():
+                                                ca_candidate_ids.append(cid)
+                                                ca_coords_list.append(ca_xyz)
+                                            else:
+                                                ca_compatible = False
+                                        if rollout_ca_compatible and x0_ca_angstrom is not None:
+                                            step_ca = frame_coords_angstrom[ca_indices]
+                                            if np.isfinite(step_ca).all() and np.isfinite(x0_ca_angstrom).all():
+                                                rmsd_val = (
+                                                    0.0
+                                                    if step_index == 0
+                                                    else round(float(kabsch_rmsd_angstrom(step_ca, x0_ca_angstrom)), 6)
+                                                )
+                                                rollout_cids.append(cid)
+                                                rollout_steps_list.append(step_index)
+                                                rollout_times_list.append(step_time_ns)
+                                                rollout_rmsds_list.append(rmsd_val)
+                                            else:
+                                                rollout_ca_compatible = False
+                                    if rollout_ca_compatible:
+                                        rollout_rmsd_entries.append(
+                                            {
+                                                "rollout_id": f"x{x0_index}_s{seed}_r{sample_index}",
+                                                "target_id": target_id,
+                                                "x0_index": x0_index,
+                                                "x0_source_sha256": x0_sha,
+                                                "x0_candidate_id": x0_cid,
+                                                "ordered_seed": seed,
+                                                "sample_index": sample_index,
+                                                "candidate_ids": rollout_cids,
+                                                "step_indices": rollout_steps_list,
+                                                "time_ns": rollout_times_list,
+                                                "rmsd_to_x0_angstrom": rollout_rmsds_list,
+                                            }
+                                        )
+                    del trunk_embeddings
+                    gc.collect()
+                    if resolved_device.type == "cuda":
+                        torch.cuda.empty_cache()
+                    continue
+
                 session = EmuSession(
                     system,
                     model=model,
@@ -656,12 +1228,6 @@ def run_bioemu2_conformational_mapping(
                     msa=msa,
                     contacts=contacts,
                 )
-                template_structure = AllAtomStructure.from_system(
-                    system,
-                    mode=settings["mode"],
-                    contacts=contacts,
-                )
-                chain_output_map = translation.get("chain_output_map") or {}
 
                 for seed in ordered_seeds:
                     run_rel = f"runs/{target_slug}/seed_{seed}"
@@ -780,6 +1346,25 @@ def run_bioemu2_conformational_mapping(
         rmsd_payload = compute_pairwise_ca_rmsd_matrix(ca_candidate_ids, ca_coords_list)
         _atomic_json(out / BIOEMU2_PAIRWISE_RMSD_FILENAME, rmsd_payload)
 
+    # Raw deterministic CA-RMSD-to-x0 rollout geometry (zero stats)
+    if propagation_mode == "rollout" and rollout_ca_compatible and rollout_rmsd_entries:
+        assert propagation_cfg is not None
+        rollout_rmsd_payload = {
+            "schema_name": "bioemu2_rollout_rmsd",
+            "schema_version": 1,
+            "lag_time_ns": float(propagation_cfg["lag_time_ns"]),
+            "atom_selection": "CA",
+            "units": "angstrom",
+            "time_units": "ns",
+            "rollouts": rollout_rmsd_entries,
+        }
+        validate_rollout_rmsd_payload(
+            rollout_rmsd_payload,
+            expected_lag_time_ns=float(propagation_cfg["lag_time_ns"]),
+            expected_rollout_steps=int(propagation_cfg["rollout_steps"]),
+        )
+        _atomic_json(out / BIOEMU2_ROLLOUT_RMSD_FILENAME, rollout_rmsd_payload)
+
     completed_at = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
     build_provenance = _load_build_provenance()
     try:
@@ -815,10 +1400,20 @@ def run_bioemu2_conformational_mapping(
             "semantic_role": "runtime_image_receipt",
             "relative_path": "runtime/runtime-image-receipt.json",
         })
+    if (runtime_dir / "x0-plan.json").is_file():
+        global_artifacts.append({
+            "semantic_role": "runtime_input",
+            "relative_path": "runtime/x0-plan.json",
+        })
     if (out / BIOEMU2_PAIRWISE_RMSD_FILENAME).is_file():
         global_artifacts.append({
             "semantic_role": "optional_analytics",
             "relative_path": BIOEMU2_PAIRWISE_RMSD_FILENAME,
+        })
+    if (out / BIOEMU2_ROLLOUT_RMSD_FILENAME).is_file():
+        global_artifacts.append({
+            "semantic_role": "optional_analytics",
+            "relative_path": BIOEMU2_ROLLOUT_RMSD_FILENAME,
         })
 
     cmd_list = list(command_argv) if command_argv else [Path(__file__).name, *sys.argv[1:]]
