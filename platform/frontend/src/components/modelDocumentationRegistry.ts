@@ -64,6 +64,11 @@ export const MODEL_DOCUMENTATION_LINKS = {
         { label: 'LigandMPNN GitHub', href: 'https://github.com/dauparas/LigandMPNN' },
         { label: 'LigandMPNN DOI', href: 'https://doi.org/10.1038/s41592-025-02626-1' },
     ],
+    opendde: [
+        { label: 'OpenDDE GitHub', href: 'https://github.com/aurekaresearch/OpenDDE' },
+        { label: 'OpenDDE-Kernel GitHub', href: 'https://github.com/aurekaresearch/OpenDDE-Kernel' },
+        { label: 'OpenDDE v2 Weights (OpenDDE-v2 Community License)', href: 'https://huggingface.co/aurekaresearch/OpenDDE' },
+    ],
     ppiflow: [
         { label: 'PPIFlow preprint DOI', href: 'https://doi.org/10.1101/2025.11.28.691195' },
     ],

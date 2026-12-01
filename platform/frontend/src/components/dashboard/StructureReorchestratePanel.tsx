@@ -1,4 +1,5 @@
 import { Esmfold2SettingsControls } from '../Esmfold2SettingsControls';
+import { OpenDDERuntimeControls } from '../OpenDDEChemistryControls';
 import { MsaProviderReadiness } from '../MsaProviderReadiness';
 import { ColabfoldMsaControls } from '../ColabfoldMsaControls';
 import { NeurosnapMsaControls } from '../NeurosnapMsaControls';
@@ -20,6 +21,7 @@ const predictorLabel: Record<StructurePredictor, string> = {
     boltz: 'Boltz-2',
     fold_cp: 'NVIDIA Fold-CP',
     protenix: 'Protenix',
+    opendde: 'OpenDDE v2',
     esmfold2: 'ESMFold2',
 };
 
@@ -87,6 +89,7 @@ export function StructureReorchestratePanel({
                             checked={settings.skipMsa}
                             onChange={(event) => update({ skipMsa: event.target.checked,
                                 ...(settings.predictors.includes('esmfold2') ? { esmfold2: { ...settings.esmfold2, use_msa: !event.target.checked } } : {}),
+                                ...(settings.predictors.includes('opendde') ? { opendde: { ...settings.opendde, opendde_use_msa: !event.target.checked } } : {}),
                             })}
                             className="rounded border-slate-600 bg-slate-950"
                             disabled={disabled}
@@ -391,6 +394,28 @@ export function StructureReorchestratePanel({
                             />
                         </label>
                     </div>
+                </div>
+            )}
+
+            {settings.predictors.includes('opendde') && (
+                <div className={sectionClass}>
+                    <div className="mb-3">
+                        <h3 className="text-base font-semibold text-slate-100">OpenDDE v2 settings</h3>
+                        <p className="mt-1 text-sm text-slate-400">OpenDDE v2 runtime settings for retry (v2 checkpoints only).</p>
+                    </div>
+                    <OpenDDERuntimeControls
+                        settings={{ ...settings.opendde, opendde_use_msa: settings.skipMsa ? false : settings.opendde.opendde_use_msa }}
+                        onSettingsChange={(opendde) =>
+                            update({
+                                opendde,
+                                ...(opendde.opendde_use_msa !== (settings.skipMsa ? false : settings.opendde.opendde_use_msa)
+                                    ? { skipMsa: !opendde.opendde_use_msa }
+                                    : {}),
+                            })
+                        }
+                        disabled={disabled}
+                        showTfgControls
+                    />
                 </div>
             )}
         </div>

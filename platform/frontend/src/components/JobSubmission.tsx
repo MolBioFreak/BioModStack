@@ -71,7 +71,7 @@ import { FileBrowser } from './FileBrowser';
 
 const MODEL_DOCUMENTATION_TOPIC_KEYS = new Set<ModelDocumentationTopic>([
     'alphafold2', 'boltz2', 'boltzgen', 'caliby', 'chai1', 'confornets', 'disco', 'esmfold2',
-    'fampnn', 'fold_cp', 'laproteina', 'ligandmpnn', 'ppiflow', 'proteinmpnn', 'protenix',
+    'fampnn', 'fold_cp', 'laproteina', 'ligandmpnn', 'opendde', 'ppiflow', 'proteinmpnn', 'protenix',
     'rfantibody',
 ]);
 
@@ -96,6 +96,7 @@ const getTemplateDocumentationTopics = (
     if (identity.includes('boltz_cp_experimental') || identity.includes('fold-cp')) return ['fold_cp', 'boltz2'];
     if (identity.includes('confornets')) return ['confornets'];
     if (identity.includes('esmfold2')) return ['esmfold2'];
+    if (identity.includes('opendde')) return ['opendde'];
     if (identity.includes('protein_modification_experimental') || identity.includes('protein_local_redesign') || identity.includes('local redesign')) return ['rfd4_proteina', 'disco', 'laproteina', 'complexa', 'proteinmpnn', 'fampnn', 'ligandmpnn', 'caliby', 'protonpottsmpnn', 'protenix', 'boltz2', 'esmfold2'];
     if (identity.includes('binder_design') || identity.includes('antibody_denovo') || identity.includes('nanobody') || identity.includes('rfantibody')) return ['boltzgen', 'ppiflow', 'bindcraft2', 'fampnn', 'caliby', 'proteinmpnn', 'protonpottsmpnn', 'protenix', 'boltz2', 'esmfold2'];
 
@@ -114,6 +115,7 @@ const getModelDocumentationTopics = (model: UntypedApiValue | null | undefined):
     if (identity.includes('confornets')) return ['confornets'];
     if (identity.includes('esmfold2')) return ['esmfold2'];
     if (identity.includes('protenix')) return ['protenix'];
+    if (identity.includes('opendde')) return ['opendde'];
     if (identity.includes('rfd4_proteina') || identity.includes('rfd4-proteina')) return ['rfd4_proteina'];
     if (identity.includes('complexa')) return ['complexa'];
     if (identity.includes('bindcraft2')) return ['bindcraft2'];
@@ -406,7 +408,7 @@ export function JobSubmission() {
             !context?.launch_context_id
             || hydratedLaunchContextRef.current === context.launch_context_id
             || !scheduler
-            || !['esmfold2', 'boltz2', 'protenix', 'molecular_dynamics'].includes(String(scheduler.model_id))
+            || !['esmfold2', 'boltz2', 'protenix', 'opendde', 'molecular_dynamics'].includes(String(scheduler.model_id))
             || !schedulerParams
             || typeof schedulerParams !== 'object'
             || Array.isArray(schedulerParams)
@@ -559,7 +561,7 @@ export function JobSubmission() {
             setClonedValues({ ...data.params, name: data.name, ...(data.mode !== undefined ? { mode: data.mode } : {}) });
         }
         else if ((data.params?.mutagenesis_variants || data.params?.mutation_variant)
-            && ['boltz2', 'esmfold2', 'protenix', 'boltz_cp_experimental'].includes(data.model_id)) {
+            && ['boltz2', 'esmfold2', 'protenix', 'opendde', 'boltz_cp_experimental'].includes(data.model_id)) {
             setWizardMode('templates');
             setSelectedTemplateId('structure_prediction');
             // Expanded child Jobs retain only their own sequence and components, not the library.
@@ -571,9 +573,11 @@ export function JobSubmission() {
                 ? 'esmfold2'
                 : data.model_id === 'protenix'
                     ? 'protenix'
-                    : data.model_id === 'boltz_cp_experimental'
-                        ? 'fold_cp'
-                        : 'boltz';
+                    : data.model_id === 'opendde'
+                        ? 'opendde'
+                        : data.model_id === 'boltz_cp_experimental'
+                            ? 'fold_cp'
+                            : 'boltz';
             setClonedValues({ ...data.params, name: data.name, model_id: data.model_id,
                 pred_method: predMethod,
                 mutagenesis_variants: variants,
@@ -652,9 +656,9 @@ export function JobSubmission() {
             setDedicatedTemplateVersion(version => version + 1);
             navigateDeNovo(deNovoNavigation(draft), true);
         }
-        else if (['boltz2', 'protenix'].includes(data.model_id) && (data.source_structure || ['predict', 'complex'].includes(data.mode))) {
+        else if (['boltz2', 'protenix', 'opendde'].includes(data.model_id) && (data.source_structure || ['predict', 'complex'].includes(data.mode))) {
             setWizardMode('templates'); setSelectedTemplateId('structure_prediction');
-            setClonedValues({ ...data.params, name: data.name, pred_method: data.params.pred_method ?? (data.model_id === 'boltz2' ? 'boltz' : 'protenix') });
+            setClonedValues({ ...data.params, name: data.name, pred_method: data.params.pred_method ?? (data.model_id === 'boltz2' ? 'boltz' : data.model_id === 'opendde' ? 'opendde' : 'protenix') });
         }
         // 7. Manual Mode
         else {
@@ -745,6 +749,7 @@ export function JobSubmission() {
         boltz_cp_experimental: 'structure_prediction',
         conformational_mapping: 'conformational_mapping',
         esmfold2: 'structure_prediction',
+        opendde: 'structure_prediction',
     };
     const visibleApiTemplates = useMemo(() => visibleLauncherTemplates(
         templatesData?.data ?? [], Boolean((window as UntypedApiValue).__DEBUG_MODE__)
@@ -870,6 +875,7 @@ export function JobSubmission() {
         if (dedicatedTemplateId) {
             const templateModelId = template.model_id || template.params?.template_model_id;
             const isLegacyEsmfold2 = templateModelId === 'esmfold2';
+            const isLegacyOpendde = templateModelId === 'opendde';
             const isLegacyFoldCp = templateModelId === 'boltz_cp_experimental' || rawApiTemplateId === 'boltz_cp_experimental';
             const isLegacyBoltzGen = templateModelId === 'boltzgen';
             if (dedicatedTemplateId === 'conformational_mapping') {
@@ -882,11 +888,12 @@ export function JobSubmission() {
                 ...template.params,
                 name: loadedJobName,
                 job_name: loadedJobName,
-                template_model_id: isLegacyEsmfold2 || isLegacyFoldCp || isLegacyBoltzGen ? undefined : templateModelId,
+                template_model_id: isLegacyEsmfold2 || isLegacyOpendde || isLegacyFoldCp || isLegacyBoltzGen ? undefined : templateModelId,
                 modification_mode: templateModelId === 'protein_local_redesign'
                     ? 'redesign_structure'
                     : template.params?.modification_mode,
                 ...(isLegacyEsmfold2 ? { pred_method: 'esmfold2' } : {}),
+                ...(isLegacyOpendde ? { pred_method: 'opendde' } : {}),
                 ...(isLegacyFoldCp ? { pred_method: 'fold_cp' } : {}),
                 ...(isLegacyBoltzGen ? { denovo_generator: 'boltzgen' } : {}),
                 ...(templateModelId === 'bindcraft2' ? { denovo_generator: 'bindcraft2', model_id: 'bindcraft2', mode: template.mode ?? template.params?.mode ?? 'campaign' } : {}),
@@ -1457,6 +1464,7 @@ export function JobSubmission() {
                     fold_cp: { model_id: 'boltz_cp_experimental', mode: 'design' },
                     boltz_api: { model_id: 'boltz_api', mode: 'predict' },
                     protenix: { model_id: 'protenix', mode: 'predict' },
+                    opendde: { model_id: 'opendde', mode: 'predict' },
                     esmfold2: { model_id: 'esmfold2', mode: 'predict' },
                     boltz_protenix: { model_id: 'boltz2', mode: 'complex' },
                 };
@@ -1622,7 +1630,7 @@ export function JobSubmission() {
     const savedTemplatesQuery = useLauncherSavedTemplates(isChooserLanding && !projectSetup.active);
 
     const preparedStructureModelId = launchContextQuery.data?.pinned_scheduler?.model_id;
-    const isPreparedStructureFamily = ['boltz2', 'protenix'].includes(String(preparedStructureModelId));
+    const isPreparedStructureFamily = ['boltz2', 'protenix', 'opendde'].includes(String(preparedStructureModelId));
     const preparedStructureScheduler = (() => {
         const context = launchContextQuery.data;
         const scheduler = context?.pinned_scheduler;
@@ -1634,7 +1642,7 @@ export function JobSubmission() {
         if (
             !context?.launch_context_id
             || context.state !== 'reserved'
-            || !['boltz2', 'protenix'].includes(String(modelId))
+            || !['boltz2', 'protenix', 'opendde'].includes(String(modelId))
             || mode !== 'predict'
             || typeof name !== 'string'
             || !name.trim()
