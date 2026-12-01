@@ -10,8 +10,11 @@ import {
     candidateStructureArtifact,
     candidateStructureMap,
     canonicalAnalysis,
+    canonicalBioEmu2Convergence,
     canonicalBioEmu2Mds,
+    canonicalEnsemble,
     canonicalFrustratometerSummary,
+    isBioEmu2PropagationEnsemble,
     canonicalRequestFrustratometerRequiredness,
     ensembleCandidates,
     groupLegacyExact20Landscape,
@@ -547,4 +550,510 @@ test('bioemu2_ensemble coordinates, physicality metadata, and bioemu2_mds parse 
         },
     });
     assert.throws(() => canonicalBioEmu2Mds(badStatsRun), /run_id/);
+});
+
+
+test('bioemu2_ensemble propagation coordinates (endpoints and rollout), ensemble metadata, and candidateLabel parse strictly and fail closed', () => {
+    const x0ShaA = sha('a');
+    const x0ShaB = sha('b');
+    const x0Sources = [
+        {
+            x0_index: 0,
+            source_id: 'cm_src_x0_prior',
+            content_sha256: x0ShaA,
+            x0_candidate_id: 'cm_be2_prior_cand_1',
+            x0_source_request_id: 'req-eq-prior',
+            label: 'Prior equilibrium state',
+        },
+        {
+            x0_index: 1,
+            source_id: 'cm_src_x0_upload',
+            content_sha256: x0ShaB,
+            x0_candidate_id: null,
+            x0_source_request_id: null,
+            label: 'Uploaded holo mmCIF',
+        },
+    ];
+    const makePropCoord = (overrides: Record<string, unknown> = {}) => ({
+        backend: 'bioemu2_ensemble',
+        target_id: 'target-b',
+        ordered_seed: 42,
+        sample_index: 0,
+        sampling_kind: 'propagation',
+        propagation_mode: 'endpoints',
+        x0_index: 0,
+        x0_source_sha256: x0ShaA,
+        x0_candidate_id: 'cm_be2_prior_cand_1',
+        lag_time_ns: 10,
+        step_index: 1,
+        time_ns: 10,
+        ...overrides,
+    });
+    const makeResults = (
+        coords: Array<Record<string, unknown>>,
+        extraEnsemble: Record<string, unknown> = {},
+    ): CmResults => ({
+        request_id: 'request-prop',
+        result_contract_id: 'conformational_mapping_bioemu2_v1',
+        records: [{
+            type: 'ensemble',
+            key: 'primary',
+            sha256: sha('3'),
+            payload: {
+                ...ensemble,
+                request_id: 'request-prop',
+                backend: 'bioemu2_ensemble',
+                runtime_identity: 'bioemu2-preview',
+                expected_cardinality: coords.length,
+                expected_coordinates: coords,
+                candidates: coords.map((backend_coordinates, idx) => ({
+                    candidate_id: `prop-c${idx}`,
+                    backend_coordinates,
+                    authoritative_structure_path: `native/target-b/cand_${idx}.cif`,
+                    authoritative_structure_sha256: sha(String((idx % 9) + 1)),
+                    sidecar_paths: [],
+                })),
+                ...extraEnsemble,
+            },
+        }],
+        artifacts: coords.map((_, idx) => ({
+            artifact_id: `art-prop-${idx}`,
+            candidate_id: `prop-c${idx}`,
+            role: 'authoritative_cif',
+            relative_path: `native/target-b/cand_${idx}.cif`,
+            sha256: sha(String((idx % 9) + 1)),
+            bytes: 32,
+            media_type: 'chemical/x-mmcif',
+            metadata: {},
+        })),
+    });
+
+    // Equilibrium BioEmu2 stays unchanged
+    const eqEnsemble = canonicalEnsemble(makeResults([
+        { backend: 'bioemu2_ensemble', target_id: 'target-b', ordered_seed: 42, sample_index: 0 },
+    ]));
+    assert.equal(isBioEmu2PropagationEnsemble(eqEnsemble), false);
+    assert.equal(candidateLabel(eqEnsemble.candidates[0]), 'target-b · seed 42 · sample 1');
+
+    // Endpoints propagation
+    const endpointsRes = makeResults(
+        [
+            makePropCoord({ x0_index: 0, x0_source_sha256: x0ShaA, x0_candidate_id: 'cm_be2_prior_cand_1', lag_time_ns: 10, step_index: 1, time_ns: 10 }),
+            makePropCoord({ x0_index: 1, x0_source_sha256: x0ShaB, x0_candidate_id: null, sample_index: 1, lag_time_ns: 10, step_index: 1, time_ns: 10 }),
+        ],
+        {
+            sampling_kind: 'propagation',
+            propagation: { propagation_mode: 'endpoints', lag_time_ns: 10, rollout_steps: 1, x0_sources: x0Sources },
+        },
+    );
+    const parsedEndpoints = canonicalEnsemble(endpointsRes);
+    assert.equal(isBioEmu2PropagationEnsemble(parsedEndpoints), true);
+    assert.equal(candidateLabel(parsedEndpoints.candidates[0]), 'target-b · x0 #1 · seed 42 · sample 1 · t=10 ns');
+    assert.equal(candidateLabel(parsedEndpoints.candidates[1]), 'target-b · x0 #2 · seed 42 · sample 2 · t=10 ns');
+
+    // Rollout propagation (steps 0..2)
+    const rolloutRes = makeResults(
+        [0, 1, 2].map((step) => makePropCoord({
+            propagation_mode: 'rollout',
+            lag_time_ns: 12.5,
+            step_index: step,
+            time_ns: step * 12.5,
+        })),
+        {
+            sampling_kind: 'propagation',
+            propagation: { propagation_mode: 'rollout', lag_time_ns: 12.5, rollout_steps: 2, x0_sources: [x0Sources[0]] },
+        },
+    );
+    const parsedRollout = canonicalEnsemble(rolloutRes);
+    assert.equal(isBioEmu2PropagationEnsemble(parsedRollout), true);
+    assert.equal(candidateLabel(parsedRollout.candidates[0]), 'target-b · x0 #1 · seed 42 · rollout 1 · step 0 (t=0 ns)');
+    assert.equal(candidateLabel(parsedRollout.candidates[1]), 'target-b · x0 #1 · seed 42 · rollout 1 · step 1 (t=12.5 ns)');
+    assert.equal(candidateLabel(parsedRollout.candidates[2]), 'target-b · x0 #1 · seed 42 · rollout 1 · step 2 (t=25 ns)');
+
+    // Fail-closed: partially populated propagation coordinate
+    assert.throws(
+        () => ensembleCandidates(makeResults([{
+            backend: 'bioemu2_ensemble', target_id: 'target-b', ordered_seed: 42, sample_index: 0,
+            sampling_kind: 'propagation', lag_time_ns: 10,
+        }])),
+        /partially populated/,
+    );
+    // Fail-closed: unknown coordinate key
+    assert.throws(
+        () => ensembleCandidates(makeResults([makePropCoord({ extra_key: true })])),
+        /unknown keys/,
+    );
+    // Fail-closed: invalid x0_source_sha256
+    assert.throws(
+        () => ensembleCandidates(makeResults([makePropCoord({ x0_source_sha256: 'not-a-sha' })])),
+        /x0_source_sha256/,
+    );
+    // Fail-closed: invalid lag_time_ns
+    assert.throws(
+        () => ensembleCandidates(makeResults([makePropCoord({ lag_time_ns: 0, time_ns: 0 })])),
+        /lag_time_ns/,
+    );
+    // Fail-closed: endpoints step_index != 1
+    assert.throws(
+        () => ensembleCandidates(makeResults([makePropCoord({ propagation_mode: 'endpoints', step_index: 2, time_ns: 20 })])),
+        /step_index must equal 1/,
+    );
+    // Fail-closed: mismatched time_ns vs step_index * lag_time_ns
+    assert.throws(
+        () => ensembleCandidates(makeResults([makePropCoord({ propagation_mode: 'rollout', lag_time_ns: 10, step_index: 2, time_ns: 15 })])),
+        /time_ns/,
+    );
+    // Fail-closed: mixed equilibrium and propagation coordinates
+    assert.throws(
+        () => ensembleCandidates(makeResults([
+            { backend: 'bioemu2_ensemble', target_id: 'target-b', ordered_seed: 42, sample_index: 0 },
+            makePropCoord({ sample_index: 1 }),
+        ])),
+        /cannot mix equilibrium and propagation/,
+    );
+    // Fail-closed: x0 provenance mismatch between coordinate and ensemble x0_sources
+    assert.throws(
+        () => canonicalEnsemble(makeResults(
+            [makePropCoord({ x0_index: 0, x0_source_sha256: x0ShaB })],
+            {
+                sampling_kind: 'propagation',
+                propagation: { propagation_mode: 'endpoints', lag_time_ns: 10, rollout_steps: 1, x0_sources: [x0Sources[0]] },
+            },
+        )),
+        /x0 provenance/,
+    );
+    // Fail-closed: raw host absolute path in x0_sources staged_path
+    assert.throws(
+        () => canonicalEnsemble(makeResults(
+            [makePropCoord()],
+            {
+                sampling_kind: 'propagation',
+                propagation: {
+                    propagation_mode: 'endpoints',
+                    lag_time_ns: 10,
+                    rollout_steps: 1,
+                    x0_sources: [{ ...x0Sources[0], staged_path: '/etc/passwd' }],
+                },
+            },
+        )),
+        /staged_path/,
+    );
+});
+
+test('canonicalBioEmu2Convergence parses available, insufficient_frames, unavailable, not_computed, failed and rejects fake fallback stats', () => {
+    const x0Sha = sha('a');
+    const baseRolloutResults = (): CmResults => ({
+        request_id: 'request-conv',
+        result_contract_id: 'conformational_mapping_bioemu2_v1',
+        records: [{
+            type: 'ensemble',
+            key: 'primary',
+            sha256: sha('3'),
+            payload: {
+                ...ensemble,
+                request_id: 'request-conv',
+                backend: 'bioemu2_ensemble',
+                runtime_identity: 'bioemu2-preview',
+                expected_cardinality: 1,
+                expected_coordinates: [{
+                    backend: 'bioemu2_ensemble', target_id: 'target-b', ordered_seed: 42, sample_index: 0,
+                    sampling_kind: 'propagation', propagation_mode: 'rollout', x0_index: 0,
+                    x0_source_sha256: x0Sha, x0_candidate_id: null, lag_time_ns: 10, step_index: 0, time_ns: 0,
+                }],
+                candidates: [{
+                    candidate_id: 'conv-c0',
+                    backend_coordinates: {
+                        backend: 'bioemu2_ensemble', target_id: 'target-b', ordered_seed: 42, sample_index: 0,
+                        sampling_kind: 'propagation', propagation_mode: 'rollout', x0_index: 0,
+                        x0_source_sha256: x0Sha, x0_candidate_id: null, lag_time_ns: 10, step_index: 0, time_ns: 0,
+                    },
+                    authoritative_structure_path: 'native/target-b/c0.cif',
+                    authoritative_structure_sha256: sha('1'),
+                    sidecar_paths: [],
+                }],
+            },
+        }],
+        artifacts: [{
+            artifact_id: 'art-conv-0',
+            candidate_id: 'conv-c0',
+            role: 'authoritative_cif',
+            relative_path: 'native/target-b/c0.cif',
+            sha256: sha('1'),
+            bytes: 32,
+            media_type: 'chemical/x-mmcif',
+            metadata: {},
+        }],
+    });
+
+    // Absent returns null
+    assert.equal(canonicalBioEmu2Convergence(baseRolloutResults()), null);
+
+    const withConvergence = (payload: Record<string, unknown>): CmResults => {
+        const res = baseRolloutResults();
+        res.records.push({
+            type: 'bioemu2_convergence',
+            key: 'cm_bioemu2_convergence_v1',
+            sha256: sha('7'),
+            payload,
+        });
+        return res;
+    };
+
+    // Valid available convergence record
+    const parsedAvail = canonicalBioEmu2Convergence(withConvergence({
+        schema_name: 'cm_bioemu2_convergence',
+        schema_version: 1,
+        status: 'available',
+        reason: null,
+        minimum_frames: 12,
+        lag_time_ns: 10.0,
+        stats_backend: 'stats_toolkit',
+        stats_tool_id: 'timeseries.convergence_diagnostics',
+        stats_method_version: '1.0.0',
+        stats_run: { run_id: 'stats-conv-1', tool_id: 'timeseries.convergence_diagnostics' },
+        stats_runs: [{ run_id: 'stats-conv-1', tool_id: 'timeseries.convergence_diagnostics' }],
+        analysis_run_id: 'ar-conv-1',
+        rollouts: [
+            {
+                rollout_id: 'x0_s42_r0',
+                target_id: 'target-b',
+                x0_index: 0,
+                x0_source_sha256: x0Sha,
+                x0_candidate_id: 'cm_be2_prior_1',
+                ordered_seed: 42,
+                sample_index: 0,
+                n_frames: 13,
+                status: 'available',
+                reason: null,
+                stats_run: { run_id: 'stats-conv-1' },
+                autocorrelation_time: 1.5,
+                effective_sample_size: 8.2,
+                block_sem: 0.14,
+                converged: true,
+                diagnostics: { method: 'block_averaging' },
+            },
+        ],
+        errors: [],
+    }));
+    assert.ok(parsedAvail);
+    assert.equal(parsedAvail.status, 'available');
+    assert.equal(parsedAvail.rollouts[0].autocorrelation_time, 1.5);
+    assert.equal(parsedAvail.rollouts[0].effective_sample_size, 8.2);
+    assert.equal(parsedAvail.rollouts[0].block_sem, 0.14);
+    assert.equal(parsedAvail.rollouts[0].converged, true);
+
+    // Valid insufficient_frames record
+    const parsedInsufficient = canonicalBioEmu2Convergence(withConvergence({
+        schema_name: 'cm_bioemu2_convergence',
+        schema_version: 1,
+        status: 'unavailable',
+        reason: 'insufficient_frames',
+        minimum_frames: 12,
+        lag_time_ns: 10.0,
+        stats_backend: 'stats_toolkit',
+        stats_tool_id: 'timeseries.convergence_diagnostics',
+        stats_run: null,
+        stats_runs: [],
+        analysis_run_id: null,
+        rollouts: [
+            {
+                rollout_id: 'x0_s42_r0',
+                target_id: 'target-b',
+                x0_index: 0,
+                x0_source_sha256: x0Sha,
+                x0_candidate_id: null,
+                ordered_seed: 42,
+                sample_index: 0,
+                n_frames: 5,
+                status: 'insufficient_frames',
+                reason: 'insufficient_frames',
+                stats_run: null,
+                autocorrelation_time: null,
+                effective_sample_size: null,
+                block_sem: null,
+                converged: null,
+                diagnostics: null,
+            },
+        ],
+        errors: [],
+    }));
+    assert.ok(parsedInsufficient);
+    assert.equal(parsedInsufficient.reason, 'insufficient_frames');
+    assert.equal(parsedInsufficient.rollouts[0].n_frames, 5);
+
+    // Valid unavailable Stats Toolkit record
+    const parsedUnavailable = canonicalBioEmu2Convergence(withConvergence({
+        schema_name: 'cm_bioemu2_convergence',
+        schema_version: 1,
+        status: 'unavailable',
+        reason: 'stats_toolkit_unavailable',
+        minimum_frames: 12,
+        lag_time_ns: 10.0,
+        stats_backend: 'stats_toolkit',
+        stats_tool_id: 'timeseries.convergence_diagnostics',
+        stats_run: null,
+        stats_runs: [],
+        analysis_run_id: null,
+        rollouts: [],
+        errors: [],
+    }));
+    assert.ok(parsedUnavailable);
+    assert.equal(parsedUnavailable.status, 'unavailable');
+    assert.equal(parsedUnavailable.reason, 'stats_toolkit_unavailable');
+
+    // Fail-closed: unavailable record sneaking in fake fallback stats
+    assert.throws(
+        () => canonicalBioEmu2Convergence(withConvergence({
+            schema_name: 'cm_bioemu2_convergence',
+            schema_version: 1,
+            status: 'unavailable',
+            reason: 'stats_toolkit_unavailable',
+            minimum_frames: 12,
+            lag_time_ns: 10.0,
+            stats_backend: 'stats_toolkit',
+            stats_tool_id: 'timeseries.convergence_diagnostics',
+            stats_run: null,
+            stats_runs: [],
+            analysis_run_id: null,
+            rollouts: [
+                {
+                    rollout_id: 'x0_s42_r0',
+                    target_id: 'target-b',
+                    x0_index: 0,
+                    x0_source_sha256: x0Sha,
+                    x0_candidate_id: null,
+                    ordered_seed: 42,
+                    sample_index: 0,
+                    n_frames: 13,
+                    status: 'failed',
+                    reason: 'stats_toolkit_unavailable',
+                    stats_run: null,
+                    autocorrelation_time: 1.5,
+                    effective_sample_size: null,
+                    block_sem: null,
+                    converged: null,
+                    diagnostics: null,
+                },
+            ],
+            errors: [],
+        })),
+        /fallback stats/,
+    );
+
+    // Fail-closed: available rollout with fewer frames than minimum_frames
+    assert.throws(
+        () => canonicalBioEmu2Convergence(withConvergence({
+            schema_name: 'cm_bioemu2_convergence',
+            schema_version: 1,
+            status: 'available',
+            reason: null,
+            minimum_frames: 12,
+            lag_time_ns: 10.0,
+            stats_backend: 'stats_toolkit',
+            stats_tool_id: 'timeseries.convergence_diagnostics',
+            stats_run: { run_id: 'stats-conv-1' },
+            stats_runs: [{ run_id: 'stats-conv-1' }],
+            analysis_run_id: null,
+            rollouts: [
+                {
+                    rollout_id: 'x0_s42_r0',
+                    target_id: 'target-b',
+                    x0_index: 0,
+                    x0_source_sha256: x0Sha,
+                    x0_candidate_id: null,
+                    ordered_seed: 42,
+                    sample_index: 0,
+                    n_frames: 8,
+                    status: 'available',
+                    reason: null,
+                    stats_run: { run_id: 'stats-conv-1' },
+                    autocorrelation_time: 1.1,
+                    effective_sample_size: 6.0,
+                    block_sem: 0.2,
+                    converged: false,
+                    diagnostics: null,
+                },
+            ],
+            errors: [],
+        })),
+        /fewer frames/,
+    );
+
+    // Fail-closed: available rollout without Stats Toolkit run identity
+    assert.throws(
+        () => canonicalBioEmu2Convergence(withConvergence({
+            schema_name: 'cm_bioemu2_convergence',
+            schema_version: 1,
+            status: 'available',
+            reason: null,
+            minimum_frames: 12,
+            lag_time_ns: 10.0,
+            stats_backend: 'stats_toolkit',
+            stats_tool_id: 'timeseries.convergence_diagnostics',
+            stats_run: null,
+            stats_runs: [],
+            analysis_run_id: null,
+            rollouts: [
+                {
+                    rollout_id: 'x0_s42_r0',
+                    target_id: 'target-b',
+                    x0_index: 0,
+                    x0_source_sha256: x0Sha,
+                    x0_candidate_id: null,
+                    ordered_seed: 42,
+                    sample_index: 0,
+                    n_frames: 13,
+                    status: 'available',
+                    reason: null,
+                    stats_run: null,
+                    autocorrelation_time: 1.1,
+                    effective_sample_size: 6.0,
+                    block_sem: 0.2,
+                    converged: true,
+                    diagnostics: null,
+                },
+            ],
+            errors: [],
+        })),
+        /Stats Toolkit run identity/,
+    );
+
+    // Fail-closed: non-finite metric
+    assert.throws(
+        () => canonicalBioEmu2Convergence(withConvergence({
+            schema_name: 'cm_bioemu2_convergence',
+            schema_version: 1,
+            status: 'available',
+            reason: null,
+            minimum_frames: 12,
+            lag_time_ns: 10.0,
+            stats_backend: 'stats_toolkit',
+            stats_tool_id: 'timeseries.convergence_diagnostics',
+            stats_run: { run_id: 'stats-conv-1' },
+            stats_runs: [{ run_id: 'stats-conv-1' }],
+            analysis_run_id: null,
+            rollouts: [
+                {
+                    rollout_id: 'x0_s42_r0',
+                    target_id: 'target-b',
+                    x0_index: 0,
+                    x0_source_sha256: x0Sha,
+                    x0_candidate_id: null,
+                    ordered_seed: 42,
+                    sample_index: 0,
+                    n_frames: 13,
+                    status: 'available',
+                    reason: null,
+                    stats_run: { run_id: 'stats-conv-1' },
+                    autocorrelation_time: 1.1,
+                    effective_sample_size: 6.0,
+                    block_sem: Number.NaN,
+                    converged: true,
+                    diagnostics: null,
+                },
+            ],
+            errors: [],
+        })),
+        /finite number/,
+    );
 });

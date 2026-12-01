@@ -896,3 +896,355 @@ test('mounted viewer renders explicit unavailable notice for unavailable bioemu2
     await act(async () => malformed.renderer.unmount());
     malformed.client.clear();
 });
+
+
+test('mounted viewer separates BioEmu2 rollout propagation from equilibrium hypotheses, navigates ordered time-axis steps, and renders Stats Toolkit convergence diagnostics', async () => {
+    const x0Sha = sha('a');
+    const mutateToRollout = (value: CmResults, convergencePayload?: Record<string, unknown>) => {
+        value.records = value.records.filter((r) =>
+            r.type !== 'analysis'
+            && r.type !== 'landscape'
+            && r.type !== 'frustratometer_result_references'
+            && r.type !== 'structure_map',
+        );
+        const ensemblePayload = value.records.find((r) => r.type === 'ensemble')!.payload as Record<string, unknown>;
+        const rolloutCoords = [0, 1, 2].map((step) => ({
+            backend: 'bioemu2_ensemble',
+            target_id: 'target-a',
+            ordered_seed: 42,
+            sample_index: 0,
+            sampling_kind: 'propagation',
+            propagation_mode: 'rollout',
+            x0_index: 0,
+            x0_source_sha256: x0Sha,
+            x0_candidate_id: 'cm_be2_eq_cand_7',
+            lag_time_ns: 10,
+            step_index: step,
+            time_ns: step * 10,
+        }));
+        ensemblePayload.sampling_kind = 'propagation';
+        ensemblePayload.propagation = {
+            propagation_mode: 'rollout',
+            lag_time_ns: 10,
+            rollout_steps: 2,
+            x0_sources: [{
+                x0_index: 0,
+                source_id: 'cm_src_x0_eq',
+                content_sha256: x0Sha,
+                x0_candidate_id: 'cm_be2_eq_cand_7',
+                x0_source_request_id: 'req-eq-prev',
+                label: 'Active state x0',
+            }],
+        };
+        ensemblePayload.expected_coordinates = rolloutCoords;
+        const candidates = ensemblePayload.candidates as Array<Record<string, unknown>>;
+        candidates.forEach((cand, idx) => {
+            cand.backend_coordinates = rolloutCoords[idx];
+            cand.physicality = { status: 'passed', reason: null, mode: 'high_quality', checked: true };
+        });
+        value.records.push({
+            type: 'request',
+            key: 'primary',
+            sha256: sha('1'),
+            payload: { schema_name: 'cm_request', schema_version: 1, frustratometer_requiredness: 'disabled' },
+        });
+        if (convergencePayload) {
+            value.records.push({
+                type: 'bioemu2_convergence',
+                key: 'cm_bioemu2_convergence_v1',
+                sha256: sha('4'),
+                payload: convergencePayload,
+            });
+        }
+    };
+
+    const mounted = await mount(
+        3,
+        'bioemu2_ensemble',
+        'global',
+        '',
+        false,
+        (value) => mutateToRollout(value, {
+            schema_name: 'cm_bioemu2_convergence',
+            schema_version: 1,
+            status: 'available',
+            reason: null,
+            minimum_frames: 12,
+            lag_time_ns: 10,
+            stats_backend: 'stats_toolkit',
+            stats_tool_id: 'timeseries.convergence_diagnostics',
+            stats_method_version: '1.0.0',
+            stats_run: { run_id: 'conv-stats-run-77', tool_id: 'timeseries.convergence_diagnostics' },
+            stats_runs: [{ run_id: 'conv-stats-run-77', tool_id: 'timeseries.convergence_diagnostics' }],
+            analysis_run_id: 'ar-conv-77',
+            rollouts: [
+                {
+                    rollout_id: 'x0_s42_r0',
+                    target_id: 'target-a',
+                    x0_index: 0,
+                    x0_source_sha256: x0Sha,
+                    x0_candidate_id: 'cm_be2_eq_cand_7',
+                    ordered_seed: 42,
+                    sample_index: 0,
+                    n_frames: 13,
+                    status: 'available',
+                    reason: null,
+                    stats_run: { run_id: 'conv-stats-run-77' },
+                    autocorrelation_time: 1.5,
+                    effective_sample_size: 8.2,
+                    block_sem: 0.14,
+                    converged: true,
+                    diagnostics: { method: 'block_averaging' },
+                },
+            ],
+            errors: [],
+        }),
+    );
+
+    assert.equal(mounted.renderer.root.findAllByProps({ role: 'alert' }).length, 0);
+    assert.equal(mounted.renderer.root.findAllByProps({ 'data-workbench': 'stub' }).length, 1);
+
+    // Distinct propagation banner (never conflated with unordered equilibrium hypotheses banner)
+    const banner = mounted.renderer.root.findByProps({ 'data-cm-propagation-banner': 'true' });
+    assert.ok(text(banner).includes('Time-lagged BioEmu2 propagation'));
+    assert.ok(!text(mounted.renderer.root).includes('Independent structural hypotheses with empirical backend confidence'));
+    assert.equal(mounted.renderer.root.findAllByProps({ 'aria-label': 'Canonical propagation conformations in API order' }).length, 1);
+
+    // Propagation timeline card displays mode, lag, x0 provenance, and ordered step chips
+    const propSection = mounted.renderer.root.findByProps({ 'data-cm-bioemu2-propagation': 'rollout' });
+    const propText = text(propSection);
+    assert.ok(propText.includes('Sequential rollout'));
+    assert.ok(propText.includes('10 ns'));
+    assert.ok(propText.includes('Active state x0'));
+    assert.ok(propText.includes('cm_be2_eq_cand_7'));
+    assert.ok(propText.includes(x0Sha.slice(0, 12)));
+    const stepChips = propSection.findAll((node) => node.type === 'button' && Boolean(node.props['data-cm-propagation-step-chip']));
+    assert.deepEqual(stepChips.map((chip) => chip.props['data-step-index']), [0, 1, 2]);
+    assert.deepEqual(stepChips.map((chip) => chip.props['data-time-ns']), ['0', '10', '20']);
+
+    // Clicking step 2 chip selects candidate-3; clicking Previous step returns to step 1 (candidate-2)
+    await act(async () => stepChips[2].props.onClick());
+    await flush();
+    assert.equal(new URLSearchParams(mounted.search()).get('cm_candidate_id'), 'candidate-3');
+    const prevBtn = propSection.findByProps({ 'data-cm-propagation-prev-step': 'true' });
+    await act(async () => prevBtn.props.onClick());
+    await flush();
+    assert.equal(new URLSearchParams(mounted.search()).get('cm_candidate_id'), 'candidate-2');
+
+    // Controller-backed Stats Toolkit convergence diagnostics section
+    const convSection = mounted.renderer.root.findByProps({ 'data-cm-bioemu2-convergence': 'available' });
+    const convText = text(convSection);
+    assert.ok(convText.includes('Status: available'));
+    assert.ok(convText.includes('x0_s42_r0'));
+    assert.ok(convText.includes('13'));
+    assert.ok(convText.includes('1.5'));
+    assert.ok(convText.includes('8.2'));
+    assert.ok(convText.includes('0.14'));
+    assert.ok(convText.includes('Converged'));
+    assert.equal(convSection.findAllByProps({ 'data-cm-rollout-converged': 'true' }).length, 1);
+    const openInStats = convSection.findByProps({ 'data-open-in-stats': 'true' });
+    assert.ok(String(openInStats.props.href).endsWith('stats?run_id=conv-stats-run-77'));
+    assert.equal(convSection.findAllByProps({ 'data-inline-stats-toggle': 'true' }).length, 1);
+
+    await act(async () => mounted.renderer.unmount());
+    mounted.client.clear();
+
+    // Insufficient frames (< 12) notice rendered cleanly without fake stats
+    const insufficient = await mount(
+        3,
+        'bioemu2_ensemble',
+        'global',
+        '',
+        false,
+        (value) => mutateToRollout(value, {
+            schema_name: 'cm_bioemu2_convergence',
+            schema_version: 1,
+            status: 'unavailable',
+            reason: 'insufficient_frames',
+            minimum_frames: 12,
+            lag_time_ns: 10,
+            stats_backend: 'stats_toolkit',
+            stats_tool_id: 'timeseries.convergence_diagnostics',
+            stats_run: null,
+            stats_runs: [],
+            analysis_run_id: null,
+            rollouts: [
+                {
+                    rollout_id: 'x0_s42_r0',
+                    target_id: 'target-a',
+                    x0_index: 0,
+                    x0_source_sha256: x0Sha,
+                    x0_candidate_id: 'cm_be2_eq_cand_7',
+                    ordered_seed: 42,
+                    sample_index: 0,
+                    n_frames: 5,
+                    status: 'insufficient_frames',
+                    reason: 'insufficient_frames',
+                    stats_run: null,
+                    autocorrelation_time: null,
+                    effective_sample_size: null,
+                    block_sem: null,
+                    converged: null,
+                    diagnostics: null,
+                },
+            ],
+            errors: [],
+        }),
+    );
+    assert.equal(insufficient.renderer.root.findAllByProps({ role: 'alert' }).length, 0);
+    const insSection = insufficient.renderer.root.findByProps({ 'data-cm-bioemu2-convergence': 'insufficient_frames' });
+    assert.ok(text(insSection.findByProps({ 'data-cm-bioemu2-convergence-insufficient': 'true' })).includes('Minimum 12 frames'));
+    assert.equal(insSection.findAllByProps({ 'data-cm-rollout-insufficient': 'true' }).length, 1);
+    assert.equal(insSection.findAllByProps({ 'data-open-in-stats': 'true' }).length, 0);
+    await act(async () => insufficient.renderer.unmount());
+    insufficient.client.clear();
+
+    // Unavailable Stats Toolkit notice rendered cleanly without fake stats
+    const unavailable = await mount(
+        3,
+        'bioemu2_ensemble',
+        'global',
+        '',
+        false,
+        (value) => mutateToRollout(value, {
+            schema_name: 'cm_bioemu2_convergence',
+            schema_version: 1,
+            status: 'unavailable',
+            reason: 'stats_toolkit_unavailable',
+            minimum_frames: 12,
+            lag_time_ns: 10,
+            stats_backend: 'stats_toolkit',
+            stats_tool_id: 'timeseries.convergence_diagnostics',
+            stats_run: null,
+            stats_runs: [],
+            analysis_run_id: null,
+            rollouts: [],
+            errors: [],
+        }),
+    );
+    assert.equal(unavailable.renderer.root.findAllByProps({ role: 'alert' }).length, 0);
+    const unavailSection = unavailable.renderer.root.findByProps({ 'data-cm-bioemu2-convergence': 'unavailable' });
+    assert.equal(unavailSection.findAllByProps({ 'data-stats-unavailable': 'true' }).length, 1);
+    assert.ok(text(unavailSection.findByProps({ 'data-cm-bioemu2-convergence-unavailable': 'true' })).includes('stats_toolkit_unavailable'));
+    assert.equal(unavailSection.findAllByProps({ 'data-open-in-stats': 'true' }).length, 0);
+    await act(async () => unavailable.renderer.unmount());
+    unavailable.client.clear();
+
+    // Malformed unavailable convergence record sneaking in fake stats alerts explicitly while keeping 3D review
+    const malformed = await mount(
+        3,
+        'bioemu2_ensemble',
+        'global',
+        '',
+        false,
+        (value) => mutateToRollout(value, {
+            schema_name: 'cm_bioemu2_convergence',
+            schema_version: 1,
+            status: 'unavailable',
+            reason: 'stats_toolkit_unavailable',
+            minimum_frames: 12,
+            lag_time_ns: 10,
+            stats_backend: 'stats_toolkit',
+            stats_tool_id: 'timeseries.convergence_diagnostics',
+            stats_run: null,
+            stats_runs: [],
+            analysis_run_id: null,
+            rollouts: [
+                {
+                    rollout_id: 'x0_s42_r0',
+                    target_id: 'target-a',
+                    x0_index: 0,
+                    x0_source_sha256: x0Sha,
+                    x0_candidate_id: null,
+                    ordered_seed: 42,
+                    sample_index: 0,
+                    n_frames: 13,
+                    status: 'failed',
+                    reason: 'stats_toolkit_unavailable',
+                    stats_run: null,
+                    autocorrelation_time: 1.5,
+                    effective_sample_size: null,
+                    block_sem: null,
+                    converged: null,
+                    diagnostics: null,
+                },
+            ],
+            errors: [],
+        }),
+    );
+    assert.equal(malformed.renderer.root.findAllByProps({ 'data-workbench': 'stub' }).length, 1);
+    assert.ok(malformed.renderer.root.findAllByProps({ role: 'alert' }).map(text).join(' ').includes('BioEmu2 rollout convergence unavailable'));
+    await act(async () => malformed.renderer.unmount());
+    malformed.client.clear();
+
+    // Endpoints propagation run mounts endpoints navigator without rollout step arrows
+    const endpoints = await mount(2, 'bioemu2_ensemble', 'global', '', false, (value) => {
+        value.records = value.records.filter((r) => r.type !== 'analysis' && r.type !== 'landscape' && r.type !== 'frustratometer_result_references' && r.type !== 'structure_map');
+        const ensemblePayload = value.records.find((r) => r.type === 'ensemble')!.payload as Record<string, unknown>;
+        const epCoords = [0, 1].map((sampleIdx) => ({
+            backend: 'bioemu2_ensemble',
+            target_id: 'target-a',
+            ordered_seed: 42,
+            sample_index: sampleIdx,
+            sampling_kind: 'propagation',
+            propagation_mode: 'endpoints',
+            x0_index: 0,
+            x0_source_sha256: x0Sha,
+            x0_candidate_id: null,
+            lag_time_ns: 25,
+            step_index: 1,
+            time_ns: 25,
+        }));
+        ensemblePayload.sampling_kind = 'propagation';
+        ensemblePayload.propagation = {
+            propagation_mode: 'endpoints',
+            lag_time_ns: 25,
+            rollout_steps: 1,
+            x0_sources: [{
+                x0_index: 0,
+                source_id: 'cm_src_x0_ep',
+                content_sha256: x0Sha,
+                x0_candidate_id: null,
+                x0_source_request_id: null,
+                label: 'Holo endpoint x0',
+            }],
+        };
+        ensemblePayload.expected_coordinates = epCoords;
+        const candidates = ensemblePayload.candidates as Array<Record<string, unknown>>;
+        candidates.forEach((cand, idx) => {
+            cand.backend_coordinates = epCoords[idx];
+            cand.physicality = { status: 'passed', reason: null, mode: 'high_quality', checked: true };
+        });
+        value.records.push({
+            type: 'request',
+            key: 'primary',
+            sha256: sha('1'),
+            payload: { schema_name: 'cm_request', schema_version: 1, frustratometer_requiredness: 'disabled' },
+        });
+    });
+    assert.equal(endpoints.renderer.root.findAllByProps({ role: 'alert' }).length, 0);
+    const epSection = endpoints.renderer.root.findByProps({ 'data-cm-bioemu2-propagation': 'endpoints' });
+    assert.ok(text(epSection).includes('Endpoints'));
+    assert.ok(text(epSection).includes('25 ns'));
+    assert.ok(text(epSection).includes('Holo endpoint x0'));
+    assert.ok(text(endpoints.renderer.root).includes('target-a · x0 #1 · seed 42 · sample 1 · t=25 ns'));
+    assert.equal(epSection.findAllByProps({ 'data-cm-propagation-prev-step': 'true' }).length, 0);
+    await act(async () => endpoints.renderer.unmount());
+    endpoints.client.clear();
+
+    // Equilibrium BioEmu2 run preserves exact equilibrium banner and does not mount propagation panel
+    const equilibrium = await mount(2, 'bioemu2_ensemble', 'global', '', false, (value) => {
+        value.records = value.records.filter((r) => r.type !== 'analysis' && r.type !== 'landscape' && r.type !== 'frustratometer_result_references' && r.type !== 'structure_map');
+        value.records.push({
+            type: 'request',
+            key: 'primary',
+            sha256: sha('1'),
+            payload: { schema_name: 'cm_request', schema_version: 1, frustratometer_requiredness: 'disabled' },
+        });
+    });
+    assert.equal(equilibrium.renderer.root.findAllByProps({ 'data-cm-propagation-banner': 'true' }).length, 0);
+    assert.equal(equilibrium.renderer.root.findAllByProps({ 'data-cm-bioemu2-propagation-panel': 'true' }).length, 0);
+    assert.ok(text(equilibrium.renderer.root).includes('Independent structural hypotheses'));
+    await act(async () => equilibrium.renderer.unmount());
+    equilibrium.client.clear();
+});

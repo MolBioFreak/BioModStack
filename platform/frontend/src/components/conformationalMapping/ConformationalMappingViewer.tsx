@@ -37,6 +37,7 @@ import {
     candidateLabel,
     candidateStructureArtifact,
     candidateStructureMap,
+    canonicalBioEmu2Convergence,
     canonicalBioEmu2Mds,
     canonicalEnsemble,
     canonicalFrustratometerSummary,
@@ -44,6 +45,7 @@ import {
     CM_SCIENTIFIC_LIMIT,
     formatCoordinate,
     groupLegacyExact20Landscape,
+    isBioEmu2PropagationEnsemble,
     isFrustratometerSkipped,
     optionalCanonicalAnalysis,
     type CmAnalysisResult,
@@ -66,6 +68,7 @@ import {
     type StateLandscapeWorkspaceTab,
 } from './stateLandscapeWorkspace';
 import { CmEvidencePage } from './CmEvidencePage';
+import { BioEmu2PropagationPanel } from './BioEmu2PropagationPanel';
 import { CandidateNativeConfidence, CandidatePhysicalityBadge } from './CandidateNativeConfidence';
 import { ProjectAttachmentDialog } from '../project-manager/ProjectAttachmentDialog';
 
@@ -353,6 +356,10 @@ export function ConformationalMappingViewer({
             let bioemu2MdsError: string | null = null;
             try { bioemu2Mds = canonicalBioEmu2Mds(value); }
             catch (error) { bioemu2MdsError = error instanceof Error ? error.message : 'Canonical BioEmu2 MDS summary unavailable'; }
+            let bioemu2Convergence: ReturnType<typeof canonicalBioEmu2Convergence> = null;
+            let bioemu2ConvergenceError: string | null = null;
+            try { bioemu2Convergence = canonicalBioEmu2Convergence(value); }
+            catch (error) { bioemu2ConvergenceError = error instanceof Error ? error.message : 'Canonical BioEmu2 convergence summary unavailable'; }
             candidates.forEach((candidate) => {
                 candidateStructureArtifact(candidate, value.artifacts);
             });
@@ -365,6 +372,8 @@ export function ConformationalMappingViewer({
                     analysisError,
                     bioemu2Mds,
                     bioemu2MdsError,
+                    bioemu2Convergence,
+                    bioemu2ConvergenceError,
                     requestFrustratometerRequiredness,
                     frustratometerSummary,
                     frustratometerSkipped,
@@ -375,6 +384,7 @@ export function ConformationalMappingViewer({
             return { data: null, error: value instanceof Error ? value.message : 'Canonical response validation failed.' };
         }
     }, [results.data, requestId]);
+    const isBioEmu2Propagation = Boolean(parsed.data && isBioEmu2PropagationEnsemble(parsed.data.ensemble));
     const frustratometerSummary = parsed.data?.frustratometerSummary ?? null;
     const frustratometerSkipped = Boolean(parsed.data?.frustratometerSkipped);
     const isPartialFrustratometer = frustratometerSummary?.status === 'partial';
@@ -674,7 +684,13 @@ export function ConformationalMappingViewer({
                         <div><p className="text-xs font-semibold uppercase tracking-[0.18em] text-orange-300">Canonical ensemble lens</p><h1 className="mt-1 text-2xl font-semibold text-white">{title}</h1><p className="mt-1 break-all font-mono text-xs text-slate-500">{requestId}</p></div>
                         <div className="flex flex-wrap items-center gap-2"><button type="button" onClick={() => navigate('/designs')} className="rounded-lg border border-slate-700 px-3 py-2 text-xs hover:border-slate-500">All results</button><button type="button" onClick={() => setAddToProjectOpen(true)} className="rounded-lg border border-orange-500/40 px-3 py-2 text-xs text-orange-200 hover:border-orange-400">Add to Project / Experiment</button><button type="button" onClick={() => navigate('/submit')} className="rounded-lg border border-slate-700 px-3 py-2 text-xs hover:border-slate-500">New request</button><span className={`rounded-full border px-3 py-1.5 text-xs font-medium ${statusLabel === 'completed' ? 'border-emerald-500/40 text-emerald-200' : statusLabel === 'failed' ? 'border-red-500/40 text-red-200' : 'border-slate-700 text-slate-300'}`}>{statusLabel}</span>{['prepared', 'queued', 'running'].includes(statusLabel) && <button type="button" aria-label="Cancel request" disabled={lifecycle.isPending} onClick={() => { if (window.confirm('Cancel this conformational-mapping request?')) lifecycle.mutate('cancel'); }} className="rounded-lg border border-red-500/40 px-3 py-2 text-xs text-red-200 disabled:opacity-40">Cancel request</button>}{status.data?.retry_eligible && <button type="button" aria-label="Retry request" disabled={lifecycle.isPending} onClick={() => lifecycle.mutate('retry')} className="rounded-lg border border-blue-500/40 px-3 py-2 text-xs text-blue-200 disabled:opacity-40">Retry request</button>}</div>
                     </div>
-                    <p className="mt-4 rounded-lg border border-sky-500/20 bg-sky-500/5 p-3 text-xs leading-5 text-sky-100">{CM_SCIENTIFIC_LIMIT}</p>
+                    {isBioEmu2Propagation ? (
+                        <p data-cm-propagation-banner="true" className="mt-4 rounded-lg border border-indigo-400/30 bg-indigo-500/10 p-3 text-xs leading-5 text-indigo-100">
+                            Time-lagged BioEmu2 propagation conformations conditioned on verified starting structures (x0) at fixed lag time Δt. Candidates represent ordered propagation / sequential rollout conformations rather than unordered equilibrium hypotheses; rollout convergence diagnostics are computed server-side by BioModStack Stats Toolkit.
+                        </p>
+                    ) : (
+                        <p className="mt-4 rounded-lg border border-sky-500/20 bg-sky-500/5 p-3 text-xs leading-5 text-sky-100">{CM_SCIENTIFIC_LIMIT}</p>
+                    )}
                     {receipt && <div className="mt-3 rounded-xl border border-emerald-500/20 bg-emerald-500/5 p-3"><div className="text-xs font-semibold text-emerald-200">Authenticated submission receipt</div><div className="mt-2 grid gap-2 text-[11px] sm:grid-cols-2 lg:grid-cols-4"><div>Backend: <span className="font-mono text-slate-300">{receipt.backend}</span></div><div>Cardinality: <span className="text-slate-300">{receipt.expected_cardinality}</span></div><div title={receipt.request_sha256}>Request: <span className="font-mono text-slate-300">{shortHash(receipt.request_sha256)}</span></div><div title={receipt.coordinate_plan_sha256}>Coordinate plan: <span className="font-mono text-slate-300">{shortHash(receipt.coordinate_plan_sha256)}</span></div></div></div>}
                     {(status.isError || actionError || statusContractError) && <div role="alert" className="mt-3 rounded-lg border border-red-500/30 bg-red-500/10 p-3 text-sm text-red-200">{actionError || statusContractError || cmApiError(status.error, 'Unable to open this authenticated typed request.')}</div>}
                 </header>
@@ -696,6 +712,7 @@ export function ConformationalMappingViewer({
                 {[['Analysis page', analysisPage], ['Structure-map page', structureMapPage]].map(([label, query]) => typeof query !== 'string' && query.isError && <div role="alert" key={String(label)}>{String(label)} unavailable: {cmApiError(query.error, 'Scientific section could not be read.')}</div>)}
                 {parsed.data?.analysisError && <div role="alert">Analysis unavailable: {parsed.data.analysisError}</div>}
                 {parsed.data?.bioemu2MdsError && <div role="alert">BioEmu2 MDS unavailable: {parsed.data.bioemu2MdsError}</div>}
+                {parsed.data?.bioemu2ConvergenceError && <div role="alert">BioEmu2 rollout convergence unavailable: {parsed.data.bioemu2ConvergenceError}</div>}
                 {results.data?.section_errors?.map((error) => <div role="alert" key={`${error.type}:${error.key}`}>Unavailable {error.type} · {error.key}: {error.detail}</div>)}
                 {exactCandidateId && parsed.data && !selected && <div role="alert">The exact requested candidate is unavailable. No alternative candidate was selected.</div>}
                 {stateAnalysisSummaryError && <StateLandscapeStatusAlert error={stateAnalysisSummaryError} />}
@@ -790,7 +807,7 @@ export function ConformationalMappingViewer({
                 {!statusContractError && parsed.data && selected && selectedArtifact && <>
                     {effectiveModelDataView === 'producer' && <>
                     <section className="grid gap-4 xl:grid-cols-[360px_minmax(0,1fr)]">
-                        <aside className="max-h-[760px] overflow-auto rounded-2xl border border-slate-800 bg-slate-900/70 p-3" aria-label="Canonical structural hypotheses in API order"><div className="sticky top-0 z-10 mb-2 bg-slate-900 pb-2"><h2 className="text-sm font-semibold text-white">Structural hypotheses in API order</h2><p className="mt-1 text-[11px] text-slate-500">Choose the primary coordinate set, then compare immutable alternative candidate coordinates as overlays. These are predicted hypotheses, not time-resolved sampling or state populations.</p></div>{parsed.data.candidates.map((candidate, index) => <div key={candidate.candidate_id} className={`mb-2 rounded-lg border p-2 ${candidate.candidate_id === selected.candidate_id ? 'border-orange-400/60 bg-orange-500/10' : 'border-slate-800'}`}><button type="button" onClick={() => selectCandidateForStateAnalysis(candidate.candidate_id)} className="w-full text-left"><div className="text-xs font-medium text-white">{candidate.candidate_id === selected.candidate_id ? `Primary hypothesis · Candidate ${index + 1}` : `Candidate ${index + 1}`}</div><div className="mt-1 text-[11px] leading-4 text-slate-400">{candidateLabel(candidate)}</div><div className="mt-1 truncate font-mono text-[10px] text-slate-600">{candidate.candidate_id}</div><div className="mt-1 flex flex-wrap gap-1">{(parsed.data.ensemble.backend === 'bioemu2_ensemble' || candidate.physicality) && <CandidatePhysicalityBadge physicality={candidate.physicality} />}{isPartialFrustratometer && (scoredCandidateIdSet.has(candidate.candidate_id) ? <span data-cm-candidate-frustra="scored" className="inline-block rounded border border-emerald-500/30 bg-emerald-500/10 px-1.5 py-0.5 text-[10px] text-emerald-200">Frustratometer scored</span> : <span data-cm-candidate-frustra="unscored" className="inline-block rounded border border-slate-700 bg-slate-800/70 px-1.5 py-0.5 text-[10px] text-slate-400">Unscored (Frustratometer skipped)</span>)}</div></button><label className="mt-2 flex items-center gap-2 text-[11px] text-slate-400"><input type="checkbox" checked={overlayIds.includes(candidate.candidate_id)} disabled={candidate.candidate_id === selected.candidate_id || (!overlayIds.includes(candidate.candidate_id) && overlayIds.length >= 5)} onChange={(event) => setOverlayIds((current) => event.target.checked ? [...current, candidate.candidate_id] : current.filter((id) => id !== candidate.candidate_id))} />Compare as structural overlay</label></div>)}</aside>
+                        <aside className="max-h-[760px] overflow-auto rounded-2xl border border-slate-800 bg-slate-900/70 p-3" aria-label={isBioEmu2Propagation ? 'Canonical propagation conformations in API order' : 'Canonical structural hypotheses in API order'}><div className="sticky top-0 z-10 mb-2 bg-slate-900 pb-2"><h2 className="text-sm font-semibold text-white">{isBioEmu2Propagation ? 'Propagation conformations in API order' : 'Structural hypotheses in API order'}</h2><p className="mt-1 text-[11px] text-slate-500">{isBioEmu2Propagation ? 'Choose the primary time-lagged propagation or sequential rollout conformation, then compare immutable alternative conformations as overlays.' : 'Choose the primary coordinate set, then compare immutable alternative candidate coordinates as overlays. These are predicted hypotheses, not time-resolved sampling or state populations.'}</p></div>{parsed.data.candidates.map((candidate, index) => <div key={candidate.candidate_id} className={`mb-2 rounded-lg border p-2 ${candidate.candidate_id === selected.candidate_id ? 'border-orange-400/60 bg-orange-500/10' : 'border-slate-800'}`}><button type="button" onClick={() => selectCandidateForStateAnalysis(candidate.candidate_id)} className="w-full text-left"><div className="text-xs font-medium text-white">{candidate.candidate_id === selected.candidate_id ? (isBioEmu2Propagation ? `Primary conformation · Candidate ${index + 1}` : `Primary hypothesis · Candidate ${index + 1}`) : `Candidate ${index + 1}`}</div><div className="mt-1 text-[11px] leading-4 text-slate-400">{candidateLabel(candidate)}</div><div className="mt-1 truncate font-mono text-[10px] text-slate-600">{candidate.candidate_id}</div><div className="mt-1 flex flex-wrap gap-1">{(parsed.data.ensemble.backend === 'bioemu2_ensemble' || candidate.physicality) && <CandidatePhysicalityBadge physicality={candidate.physicality} />}{isPartialFrustratometer && (scoredCandidateIdSet.has(candidate.candidate_id) ? <span data-cm-candidate-frustra="scored" className="inline-block rounded border border-emerald-500/30 bg-emerald-500/10 px-1.5 py-0.5 text-[10px] text-emerald-200">Frustratometer scored</span> : <span data-cm-candidate-frustra="unscored" className="inline-block rounded border border-slate-700 bg-slate-800/70 px-1.5 py-0.5 text-[10px] text-slate-400">Unscored (Frustratometer skipped)</span>)}</div></button><label className="mt-2 flex items-center gap-2 text-[11px] text-slate-400"><input type="checkbox" checked={overlayIds.includes(candidate.candidate_id)} disabled={candidate.candidate_id === selected.candidate_id || (!overlayIds.includes(candidate.candidate_id) && overlayIds.length >= 5)} onChange={(event) => setOverlayIds((current) => event.target.checked ? [...current, candidate.candidate_id] : current.filter((id) => id !== candidate.candidate_id))} />Compare as structural overlay</label></div>)}</aside>
                         <div className="space-y-3">
                             <section
                                 ref={viewerShellRef}
@@ -799,9 +816,9 @@ export function ConformationalMappingViewer({
                             >
                                 <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 p-3">
                                     <div>
-                                        <span className="text-sm font-medium text-white">Primary structural hypothesis</span>
+                                        <span className="text-sm font-medium text-white">{isBioEmu2Propagation ? 'Primary propagation conformation' : 'Primary structural hypothesis'}</span>
                                         <span className="ml-2 text-xs text-slate-500">{overlays.length ? `${overlays.length} immutable alternative coordinate overlay${overlays.length === 1 ? '' : 's'}` : 'no alternative selected'}</span>
-                                        <p className="mt-1 text-[11px] text-slate-500">Overlay visibility compares registered candidate coordinates only; it does not estimate conformer populations, kinetics, thermodynamics, or trajectories.</p>
+                                        <p className="mt-1 text-[11px] text-slate-500">{isBioEmu2Propagation ? 'Overlay visibility compares registered time-lagged propagation conformations in 3D only.' : 'Overlay visibility compares registered candidate coordinates only; it does not estimate conformer populations, kinetics, thermodynamics, or trajectories.'}</p>
                                     </div>
                                     <div className="flex items-center gap-2">
                                         <button type="button" onClick={() => void toggleViewerFullscreen()} className="rounded border border-slate-700 px-3 py-1.5 text-xs text-slate-200 hover:border-orange-400" title={isViewerFullscreen ? 'Exit fullscreen' : 'Open fullscreen'}>{isViewerFullscreen ? 'Exit fullscreen' : 'Fullscreen'}</button>
@@ -881,6 +898,15 @@ export function ConformationalMappingViewer({
                                 </p>
                             )}
                         </section>
+                    )}
+                    {detailTab === 'ensemble' && (isBioEmu2Propagation || parsed.data.bioemu2Convergence) && (
+                        <BioEmu2PropagationPanel
+                            ensemble={parsed.data.ensemble}
+                            candidates={parsed.data.candidates}
+                            selectedCandidateId={selected.candidate_id}
+                            onSelectCandidate={selectCandidateForStateAnalysis}
+                            convergence={parsed.data.bioemu2Convergence}
+                        />
                     )}
                     {detailTab === 'ensemble' && parsed.data.bioemu2Mds && (() => {
                         const mds = parsed.data.bioemu2Mds;
