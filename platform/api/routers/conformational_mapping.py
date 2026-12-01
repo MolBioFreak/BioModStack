@@ -127,6 +127,7 @@ _CM_RESULT_COLLECTIONS: dict[str, tuple[str, ...]] = {
     "missingness": ("result_records", "coordinate_exclusions"),
     "structure_map": ("rows",),
     "bioemu2_mds": ("coordinates",),
+    "bioemu2_convergence": ("rollouts",),
 }
 _CM_RESULT_SUMMARY_FIELDS: dict[str, tuple[str, ...]] = {
     "analysis": (
@@ -151,6 +152,11 @@ _CM_RESULT_SUMMARY_FIELDS: dict[str, tuple[str, ...]] = {
         "schema_name", "schema_version", "status", "stats_backend", "stats_tool_id",
         "stats_run", "candidate_ids", "cluster_labels", "medoid_indices",
         "silhouette_score", "cluster_summary", "reason", "analysis_run_id",
+    ),
+    "bioemu2_convergence": (
+        "schema_name", "schema_version", "status", "reason", "minimum_frames",
+        "lag_time_ns", "stats_backend", "stats_tool_id", "stats_method_version",
+        "stats_run", "stats_runs", "analysis_run_id", "errors",
     ),
 }
 
@@ -1504,6 +1510,7 @@ async def submit_request(
     references = normalized.references
     config_source = normalized.config_source
     transfer_source = normalized.transfer_source
+    x0_sources = normalized.x0_sources
 
     request_id = (
         str(uuid.uuid5(uuid.NAMESPACE_URL, f"bms:cm:submit:{principal_id}:{body.idempotency_key}"))
@@ -1553,6 +1560,21 @@ async def submit_request(
                 item["staged_path"] = staged_assets[source.source_id].relative_to(root).as_posix()
             if transfer_source is not None:
                 settings["transfer_source"]["staged_path"] = staged_assets[transfer_source.source_id].relative_to(root).as_posix()
+        if x0_sources:
+            staged_x0 = stage_registered_assets(
+                [cm_submission._registered(source) for source in x0_sources],
+                principal_id=principal_id,
+                destination_root=root / "registered",
+                maximum_bytes=MAX_IMPORT_MMCIF_BYTES,
+            )
+            params["bioemu2"]["propagation"]["x0_sources"] = [
+                cm_submission.build_bioemu2_x0_source_entry(
+                    source,
+                    x0_index=idx,
+                    staged_path=staged_x0[source.source_id].relative_to(root).as_posix(),
+                )
+                for idx, source in enumerate(x0_sources)
+            ]
         if import_sources:
             staged_import = stage_registered_artifacts(
                 [cm_submission._registered(source) for source in import_sources], principal_id=principal_id,

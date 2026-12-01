@@ -28,6 +28,7 @@ from services.conformational_mapping.bioemu2_contract import (
     BIOEMU2_UPSTREAM_COMMIT,
     BIOEMU2_UPSTREAM_TAG,
     BioEmu2ContractError,
+    is_bioemu2_propagation_settings,
     normalize_cm_bioemu2_settings,
 )
 from services.conformational_mapping import frustratometer_adapter
@@ -37,7 +38,7 @@ from services.conformational_mapping.frustratometer_adapter import (
     default_cm_frustratometer_settings,
     normalize_cm_frustratometer_settings,
 )
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from paths import get_container_dir, get_data_root, get_weights_root
 from scripts.lib.runtime_image_lifecycle import load_state, object_path
@@ -169,6 +170,7 @@ class SubmitRequest(BaseModel):
     analysis_policy: dict[str, Any]
     registered_snapshot_id: str | None = None
     registered_artifact_ids: list[str] = Field(default_factory=list, max_length=1)
+    registered_x0_artifact_ids: list[str] = Field(default_factory=list, max_length=64)
     registered_sequence_id: str | None = None
     registered_reference_ids: list[str] = Field(default_factory=list, max_length=2)
     registered_checkpoint_id: str | None = None
@@ -202,8 +204,16 @@ class SubmitRequest(BaseModel):
     def _validate_bioemu2_settings(cls, value: Any) -> dict[str, Any] | None:
         if value is None:
             return None
+        if isinstance(value, Mapping):
+            raw_prop = value.get('propagation')
+            if isinstance(raw_prop, Mapping) and 'x0_sources' in raw_prop:
+                raw_x0 = raw_prop.get('x0_sources')
+                if raw_x0 is not None and raw_x0 != []:
+                    raise ValueError(
+                        'bioemu2.propagation.x0_sources is server-owned; supply registered_x0_artifact_ids instead'
+                    )
         try:
-            return normalize_cm_bioemu2_settings(value)
+            return normalize_cm_bioemu2_settings(value, require_x0_sources=False)
         except BioEmu2ContractError as exc:
             raise ValueError(str(exc)) from exc
 
@@ -214,6 +224,19 @@ class SubmitRequest(BaseModel):
                 self.bioemu2 = normalize_cm_bioemu2_settings(None)
         elif self.bioemu2 is not None:
             raise ValueError('bioemu2 settings are only valid for bioemu2_ensemble')
+        is_propagation = (
+            self.backend == BIOEMU2_BACKEND
+            and is_bioemu2_propagation_settings(self.bioemu2)
+        )
+        if is_propagation:
+            if not self.registered_x0_artifact_ids:
+                raise ValueError('registered_x0_artifact_ids is required for BioEmu2 propagation')
+            if any(not isinstance(sid, str) or not sid.strip() for sid in self.registered_x0_artifact_ids):
+                raise ValueError('registered_x0_artifact_ids entries must be non-empty strings')
+            if len(set(self.registered_x0_artifact_ids)) != len(self.registered_x0_artifact_ids):
+                raise ValueError('registered_x0_artifact_ids must not contain duplicates')
+        elif self.registered_x0_artifact_ids:
+            raise ValueError('registered_x0_artifact_ids is only valid for BioEmu2 propagation')
         if self.frustratometer_requiredness == 'disabled':
             if self.state_landscape_comparison is not None:
                 raise ValueError('state_landscape_comparison requires PyTorch Frustratometer')
@@ -700,6 +723,52 @@ def _read_registered_json(source: ConformationalMappingSource) -> Any:
         raise HTTPException(status_code=422, detail="registered source is not valid JSON") from exc
 
 
+def build_bioemu2_x0_source_entry(
+    source: ConformationalMappingSource,
+    *,
+    x0_index: int,
+    staged_path: str,
+) -> dict[str, Any]:
+    """Build one server-bound BioEmu2 propagation x0_sources entry from an authorized source."""
+    metadata = source.metadata_json if isinstance(source.metadata_json, Mapping) else {}
+    raw_candidate_id = metadata.get("candidate_id")
+    x0_candidate_id = (
+        raw_candidate_id.strip()
+        if isinstance(raw_candidate_id, str) and raw_candidate_id.strip()
+        else None
+    )
+    x0_source_request_id: str | None = None
+    authority = _read_source_authority(source)
+    if (
+        isinstance(authority, Mapping)
+        and authority.get("authority_kind") == "completed_run_artifact"
+    ):
+        auth_payload = authority.get("payload")
+        if isinstance(auth_payload, Mapping):
+            raw_req_id = auth_payload.get("request_id")
+            if isinstance(raw_req_id, str) and raw_req_id.strip():
+                x0_source_request_id = raw_req_id.strip()
+            if x0_candidate_id is None:
+                auth_cid = auth_payload.get("candidate_id")
+                if isinstance(auth_cid, str) and auth_cid.strip():
+                    x0_candidate_id = auth_cid.strip()
+    raw_label = metadata.get("name")
+    label = (
+        raw_label.strip()
+        if isinstance(raw_label, str) and raw_label.strip()
+        else source.source_id
+    )
+    return {
+        "x0_index": x0_index,
+        "source_id": source.source_id,
+        "staged_path": staged_path,
+        "content_sha256": source.content_sha256,
+        "x0_candidate_id": x0_candidate_id,
+        "x0_source_request_id": x0_source_request_id,
+        "label": label,
+    }
+
+
 @dataclass
 class _NormalizedCmSubmission:
     params: dict[str, Any]
@@ -713,6 +782,7 @@ class _NormalizedCmSubmission:
     references: list[ConformationalMappingSource]
     config_source: ConformationalMappingSource | None
     transfer_source: ConformationalMappingSource | None
+    x0_sources: list[ConformationalMappingSource] = field(default_factory=list)
 
 
 async def _normalize_cm_submission(
@@ -750,6 +820,7 @@ async def _normalize_cm_submission(
         params['state_landscape_comparison'] = body.state_landscape_comparison
     import_sources: list[ConformationalMappingSource] = []
     confor_sources: list[ConformationalMappingSource] = []
+    x0_sources: list[ConformationalMappingSource] = []
     snapshot_source: ConformationalMappingSource | None = None
     sequence_source: ConformationalMappingSource | None = None
     snapshots: list[Any] = []
@@ -759,7 +830,7 @@ async def _normalize_cm_submission(
             body.registered_artifact_ids or body.registered_sequence_id or body.confornets
             or body.registered_reference_ids or body.registered_checkpoint_id
             or body.registered_config_id or body.registered_transfer_id
-            or (body.backend == "protenix_v2_ensemble" and body.bioemu2 is not None)
+            or (body.backend == "protenix_v2_ensemble" and (body.bioemu2 is not None or bool(body.registered_x0_artifact_ids)))
         ):
             raise HTTPException(status_code=422, detail="inactive backend fields are forbidden")
         snapshot_source = await _source(
@@ -783,15 +854,69 @@ async def _normalize_cm_submission(
         if body.backend == "protenix_v2_ensemble":
             params["protenix_snapshot_id"] = snapshot_source.source_id
         else:
+            raw_prop = body.bioemu2.get("propagation") if isinstance(body.bioemu2, Mapping) else None
+            if isinstance(raw_prop, Mapping) and "x0_sources" in raw_prop:
+                raw_x0 = raw_prop.get("x0_sources")
+                if raw_x0 is not None and raw_x0 != []:
+                    raise HTTPException(
+                        status_code=422,
+                        detail="bioemu2.propagation.x0_sources is server-owned; supply registered_x0_artifact_ids instead",
+                    )
             try:
-                params["bioemu2"] = normalize_cm_bioemu2_settings(body.bioemu2)
+                bioemu2_settings = normalize_cm_bioemu2_settings(body.bioemu2, require_x0_sources=False)
             except BioEmu2ContractError as exc:
                 raise HTTPException(status_code=422, detail=str(exc)) from exc
+            if is_bioemu2_propagation_settings(bioemu2_settings):
+                if len(snapshots) != 1:
+                    raise HTTPException(
+                        status_code=422,
+                        detail="bioemu2 propagation currently requires exactly one target complex",
+                    )
+                if not body.registered_x0_artifact_ids:
+                    raise HTTPException(
+                        status_code=422,
+                        detail="registered_x0_artifact_ids is required for BioEmu2 propagation",
+                    )
+                if len(set(body.registered_x0_artifact_ids)) != len(body.registered_x0_artifact_ids):
+                    raise HTTPException(
+                        status_code=422,
+                        detail="registered_x0_artifact_ids must not contain duplicates",
+                    )
+                x0_entries: list[dict[str, Any]] = []
+                for idx, sid in enumerate(body.registered_x0_artifact_ids):
+                    x0_src = await _source(
+                        session, sid, principal_id, {"structure_upload", "structure_artifact"}
+                    )
+                    suffix = Path(x0_src.relative_path).suffix.lower()
+                    if suffix not in {".cif", ".mmcif"}:
+                        raise HTTPException(
+                            status_code=422,
+                            detail="BioEmu2 propagation x0 sources must be mmCIF (.cif or .mmcif)",
+                        )
+                    x0_sources.append(x0_src)
+                    x0_entries.append(
+                        build_bioemu2_x0_source_entry(
+                            x0_src,
+                            x0_index=idx,
+                            staged_path=f"registered/{x0_src.source_id}{suffix}",
+                        )
+                    )
+                bioemu2_settings["propagation"]["x0_sources"] = x0_entries
+                try:
+                    bioemu2_settings = normalize_cm_bioemu2_settings(bioemu2_settings, require_x0_sources=True)
+                except BioEmu2ContractError as exc:
+                    raise HTTPException(status_code=422, detail=str(exc)) from exc
+            elif body.registered_x0_artifact_ids:
+                raise HTTPException(
+                    status_code=422,
+                    detail="registered_x0_artifact_ids is only valid for BioEmu2 propagation",
+                )
+            params["bioemu2"] = bioemu2_settings
     elif body.backend == "external_import":
         if (
             body.registered_sequence_id or body.confornets or body.registered_reference_ids
             or body.registered_checkpoint_id or body.registered_config_id
-            or body.registered_transfer_id
+            or body.registered_transfer_id or body.registered_x0_artifact_ids
         ):
             raise HTTPException(status_code=422, detail="inactive backend fields are forbidden")
         if not body.registered_artifact_ids:
@@ -813,7 +938,7 @@ async def _normalize_cm_submission(
         params["ordered_seeds"] = [0]
         params["samples_per_seed"] = 1
     else:
-        if body.registered_snapshot_id or body.registered_artifact_ids:
+        if body.registered_snapshot_id or body.registered_artifact_ids or body.registered_x0_artifact_ids:
             raise HTTPException(status_code=422, detail="inactive backend fields are forbidden")
         sequence_source = await _source(session, body.registered_sequence_id, principal_id, {"protein_sequence"})
         checkpoint_source = await _managed_checkpoint_for_submission(
@@ -901,7 +1026,7 @@ async def _normalize_cm_submission(
     return _NormalizedCmSubmission(
         params, validated.request_fields, import_sources, confor_sources,
         snapshot_source, sequence_source, snapshots, checkpoint_source, references,
-        config_source, transfer_source,
+        config_source, transfer_source, x0_sources,
     )
 
 
@@ -913,7 +1038,7 @@ async def normalize_cm_provision_request(
     with session.no_autoflush:
         normalized = await _normalize_cm_submission(body, principal_id, session)
     effective = normalized.request_fields
-    sources = [*normalized.import_sources, *normalized.confor_sources]
+    sources = [*normalized.import_sources, *normalized.confor_sources, *normalized.x0_sources]
     if normalized.snapshot_source is not None:
         sources.append(normalized.snapshot_source)
     bindings = tuple({
