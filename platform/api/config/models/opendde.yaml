@@ -1,0 +1,477 @@
+# OpenDDE v2 model configuration (v2-only; opendde_v1 is excluded)
+
+id: opendde
+name: OpenDDE v2
+version: "2.0.0"
+category: structure_prediction
+description: >
+  OpenDDE v2 (1B parameters) all-atom co-folding, native distance-constraint
+  conditioning (site and pair up to 32 A), Training-Free Guidance (TFG), and
+  masked polymer backbone design. BioModStack pins this model exclusively to
+  v2 checkpoints (opendde_v2.pt and opendde_v2_co.pt) under the OpenDDE-v2
+  Community License (internal R&D only; excluded from public guest surfaces).
+container: opendde.sif
+
+ui_icon: cube
+ui_color: "#6366F1"
+
+inputs:
+  - fasta
+  - json
+outputs:
+  - cif
+  - json
+
+modes:
+  - id: predict
+    name: Structure Prediction
+    description: Predict a protein structure with OpenDDE v2
+    params:
+      - colabfold_use_env
+      - colabfold_use_filter
+      - colabfold_use_templates
+      - colabfold_pairing_mode
+      - colabfold_pairing_strategy
+      - msa_provider
+      - msa_neurosnap_coverage_percent
+      - msa_neurosnap_identity_percent
+      - msa_neurosnap_max_sequences
+      - msa_neurosnap_force_uppercase
+      - msa_neurosnap_pad_sequences
+      - sequence
+      - sequence_name
+      - complex_components
+      - covalent_bonds
+      - distance_constraint
+      - constraint
+      - opendde_checkpoint
+      - opendde_use_msa
+      - opendde_msa_backend
+      - opendde_seeds
+      - opendde_n_sample
+      - opendde_n_step
+      - opendde_n_cycle
+      - opendde_dtype
+      - opendde_enable_cache
+      - opendde_enable_fusion
+      - opendde_enable_tf32
+      - opendde_deterministic
+      - opendde_kernel_mode
+      - opendde_low_memory
+      - opendde_numeric_mode
+      - opendde_triatt_kernel
+      - opendde_trimul_kernel
+      - opendde_use_tfg_guidance
+      - opendde_tfg_rigid
+      - opendde_need_atom_confidence
+      - opendde_cp_size
+      - run_frustratometer
+      - frustratometer_mode
+      - frustratometer_seq_dist
+      - frustratometer_neighbors
+      - frustratometer_n_decoys
+      - frustratometer_max_parallel_jobs
+      - num_parallel_jobs
+
+  - id: complex
+    name: Complex Prediction
+    description: Predict a protein, nucleic-acid, ligand, or ion complex with OpenDDE v2
+    params:
+      - colabfold_use_env
+      - colabfold_use_filter
+      - colabfold_use_templates
+      - colabfold_pairing_mode
+      - colabfold_pairing_strategy
+      - msa_provider
+      - msa_neurosnap_coverage_percent
+      - msa_neurosnap_identity_percent
+      - msa_neurosnap_max_sequences
+      - msa_neurosnap_force_uppercase
+      - msa_neurosnap_pad_sequences
+      - sequence
+      - sequence_name
+      - complex_components
+      - covalent_bonds
+      - distance_constraint
+      - constraint
+      - opendde_checkpoint
+      - opendde_use_msa
+      - opendde_msa_backend
+      - opendde_seeds
+      - opendde_n_sample
+      - opendde_n_step
+      - opendde_n_cycle
+      - opendde_dtype
+      - opendde_enable_cache
+      - opendde_enable_fusion
+      - opendde_enable_tf32
+      - opendde_deterministic
+      - opendde_kernel_mode
+      - opendde_low_memory
+      - opendde_numeric_mode
+      - opendde_triatt_kernel
+      - opendde_trimul_kernel
+      - opendde_use_tfg_guidance
+      - opendde_tfg_rigid
+      - opendde_need_atom_confidence
+      - opendde_cp_size
+      - run_frustratometer
+      - frustratometer_mode
+      - frustratometer_seq_dist
+      - frustratometer_neighbors
+      - frustratometer_n_decoys
+      - frustratometer_max_parallel_jobs
+      - num_parallel_jobs
+
+params:
+  - name: complex_components
+    type: array
+    description: "Ordered OpenDDE v2 chemistry entities (protein, dna, rna, ligand, ion). Nested contract exposed by mode parameter_schema."
+
+  - name: covalent_bonds
+    type: array
+    description: "Native 1-based entity/copy/position/atom covalent bond endpoints preserving component ordering."
+
+  - name: distance_constraint
+    type: object
+    description: "Native OpenDDE v2 trunk distance_constraint object (site and pair bounds up to 32 A)."
+
+  - name: constraint
+    type: object
+    description: "Optional Training-Free Guidance (TFG) constraint object (movable_chains, contact, epitope)."
+
+  - name: colabfold_use_env
+    type: boolean
+    description: "ColabFold API only — Include environmental sequence databases. Native use_env."
+    default: true
+
+  - name: colabfold_use_filter
+    type: boolean
+    description: "ColabFold API only — Filter alignments; unfiltered paired search unsupported. Native use_filter."
+    default: true
+
+  - name: colabfold_use_templates
+    type: boolean
+    description: "ColabFold API only — Retrieve templates; unsupported by current MSA artifact contract. Native use_templates."
+    default: false
+
+  - name: colabfold_pairing_mode
+    type: string
+    description: "ColabFold API only — Unpaired, paired, or both alignment roles. Native pairing_mode."
+    default: unpaired
+    enum: ["unpaired", "paired", "unpaired_paired"]
+
+  - name: colabfold_pairing_strategy
+    type: string
+    description: "ColabFold API only — ColabFold species pairing strategy. Native pairing_strategy."
+    default: greedy
+    enum: ["greedy", "complete"]
+
+  - name: msa_provider
+    type: string
+    description: "External MSA provider; auto selects ColabFold. Local search disabled."
+    default: colabfold_api
+    enum: [auto, colabfold_api, neurosnap_api]
+
+  - name: msa_neurosnap_coverage_percent
+    type: number
+    description: "Neurosnap API only — Coverage: Minimum query coverage (%)."
+    default: 35
+    minimum: 10
+    maximum: 90
+
+  - name: msa_neurosnap_identity_percent
+    type: number
+    description: "Neurosnap API only — Identity threshold: Provider minimum identity to query (%)."
+    default: 50
+    minimum: 25
+    maximum: 100
+
+  - name: msa_neurosnap_max_sequences
+    type: integer
+    description: "Neurosnap API only — Max Sequences: Final MSA depth limit."
+    default: 1000000
+    minimum: 10
+    maximum: 1000000
+
+  - name: msa_neurosnap_force_uppercase
+    type: boolean
+    description: "Neurosnap API only — Force Uppercase: Uppercase residues including A3M insertions."
+    default: false
+
+  - name: msa_neurosnap_pad_sequences
+    type: boolean
+    description: "Neurosnap API only — Pad Sequences: C-terminal gap padding to longest row."
+    default: false
+
+  - name: sequence
+    type: text
+    description: Amino-acid sequence for standalone OpenDDE v2 prediction
+    required: true
+    preset_type: sequence
+
+  - name: sequence_name
+    type: string
+    description: Name for output structure files
+    required: false
+    default: predicted
+
+  - name: opendde_checkpoint
+    label: OpenDDE v2 checkpoint
+    type: string
+    description: OpenDDE v2 checkpoint variant (v2-only; opendde_v1 is excluded)
+    required: false
+    default: opendde_v2
+    enum:
+      - opendde_v2
+      - opendde_v2_co
+
+  - name: opendde_use_msa
+    label: Use MSA
+    type: boolean
+    description: Use controller-prepared protein MSA features (disabling runs sequence-only mode)
+    required: false
+    default: true
+
+  - name: opendde_msa_backend
+    label: MSA backend
+    type: string
+    description: "Controller-owned Neurosnap or ColabFold API MSA backend; local search is disabled."
+    required: false
+    default: auto
+    enum:
+      - auto
+      - colabfold_api
+      - neurosnap_api
+      - none
+
+  - name: opendde_seeds
+    label: Random seeds
+    group: sampling
+    type: string
+    description: Comma-separated integer model seeds
+    required: false
+    default: "101"
+
+  - name: opendde_n_sample
+    label: Diffusion samples per seed
+    ui_control: slider
+    step: 1
+    group: sampling
+    type: integer
+    description: Number of diffusion samples per seed
+    required: false
+    default: 5
+    minimum: 1
+    maximum: 32
+
+  - name: opendde_n_step
+    label: Diffusion steps
+    ui_control: slider
+    step: 1
+    group: sampling
+    type: integer
+    description: Number of diffusion denoising steps (200 recommended full quality; 25 available for fast exploration)
+    required: false
+    default: 200
+    minimum: 1
+    maximum: 1000
+
+  - name: opendde_n_cycle
+    label: Recycling cycles
+    ui_control: slider
+    step: 1
+    group: sampling
+    type: integer
+    description: Number of Pairformer trunk recycling cycles
+    required: false
+    default: 10
+    minimum: 1
+    maximum: 20
+
+  - name: opendde_dtype
+    label: Inference precision
+    group: runtime
+    type: string
+    description: Inference numerical precision (bf16 default; fp32 full precision)
+    required: false
+    default: bf16
+    enum:
+      - bf16
+      - fp32
+
+  - name: opendde_enable_cache
+    label: Enable diffusion cache
+    group: runtime
+    type: boolean
+    description: Cache shareable variables in the diffusion module
+    required: false
+    default: true
+
+  - name: opendde_enable_fusion
+    label: Enable kernel fusion
+    group: runtime
+    type: boolean
+    description: Enable efficient kernel fusion in the diffusion transformer
+    required: false
+    default: true
+
+  - name: opendde_enable_tf32
+    label: Enable TF32
+    group: runtime
+    type: boolean
+    description: Enable TF32 for FP32 matrix multiplications (disable when running tuned TFG guidance)
+    required: false
+    default: true
+
+  - name: opendde_deterministic
+    label: Deterministic mode
+    group: runtime
+    type: boolean
+    description: Enable deterministic PyTorch algorithms for reproducible inference
+    required: false
+    default: false
+
+  - name: opendde_kernel_mode
+    label: OpenDDE-Kernel mode
+    group: runtime
+    type: string
+    description: OpenDDE-Kernel acceleration switch (OPENDDE_KERNEL=auto|1|0)
+    required: false
+    default: auto
+    enum:
+      - auto
+      - "1"
+      - "0"
+
+  - name: opendde_low_memory
+    label: Low-memory kernel mode
+    group: runtime
+    type: boolean
+    description: Enable row-owned low-memory mode (OPENDDE_KERNEL_MEMORY_MODE=low_memory) for long complexes
+    required: false
+    default: false
+
+  - name: opendde_numeric_mode
+    label: Kernel numeric mode
+    group: runtime
+    type: string
+    description: OpenDDE-Kernel numeric parity mode (default or compat)
+    required: false
+    default: default
+    enum:
+      - default
+      - compat
+
+  - name: opendde_triatt_kernel
+    label: Triangle attention kernel
+    group: runtime
+    type: string
+    description: Triangle attention backend (auto, cuequivariance, or torch)
+    required: false
+    default: auto
+    enum:
+      - auto
+      - cuequivariance
+      - torch
+
+  - name: opendde_trimul_kernel
+    label: Triangle multiplication kernel
+    group: runtime
+    type: string
+    description: Triangle multiplicative update backend (auto, cuequivariance, or torch)
+    required: false
+    default: auto
+    enum:
+      - auto
+      - cuequivariance
+      - torch
+
+  - name: opendde_use_tfg_guidance
+    label: Enable TFG guidance
+    group: guidance
+    type: boolean
+    description: Enable Training-Free Guidance (--use_tfg_guidance) for constraint.contact / constraint.epitope
+    required: false
+    default: false
+
+  - name: opendde_tfg_rigid
+    label: TFG rigid overrides
+    group: guidance
+    type: string_list
+    description: Repeatable --tfg_rigid KEY=VALUE overrides (e.g. contact=off, late_start=150)
+    required: false
+
+  - name: opendde_need_atom_confidence
+    label: Emit atom confidence and PAE
+    group: sampling
+    type: boolean
+    description: Compute full_data_sample_*.json (atom pLDDT, token-pair PAE/PDE, contact_probs)
+    required: false
+    default: true
+
+  - name: opendde_cp_size
+    label: Context-parallel GPU count
+    group: runtime
+    type: integer
+    description: Multi-GPU context parallelism degree via torchrun + OpenDDE-Kernel (1 = single GPU)
+    required: false
+    default: 1
+    minimum: 1
+    maximum: 8
+
+  - name: run_frustratometer
+    type: boolean
+    description: Run PyTorch Frustratometer energetic frustration analysis on predicted structures
+    required: false
+    default: false
+
+  - name: frustratometer_mode
+    type: string
+    description: Frustratometer calculation mode
+    required: false
+    default: configurational
+    enum: [configurational, mutational, singleresidue]
+
+  - name: frustratometer_seq_dist
+    type: integer
+    description: Frustratometer sequence distance cutoff
+    required: false
+    default: 12
+    minimum: 1
+    maximum: 100
+
+  - name: frustratometer_neighbors
+    type: integer
+    description: Frustratometer neighbors cutoff
+    required: false
+    default: 10
+    minimum: 1
+    maximum: 100
+
+  - name: frustratometer_n_decoys
+    type: integer
+    description: Frustratometer decoy count
+    required: false
+    default: 1000
+    minimum: 10
+    maximum: 10000
+
+  - name: frustratometer_max_parallel_jobs
+    type: integer
+    description: Max parallel Frustratometer jobs
+    required: false
+    default: 4
+    minimum: 1
+    maximum: 32
+
+  - name: num_parallel_jobs
+    type: integer
+    description: Number of independent prediction jobs
+    required: false
+    default: 1
+    minimum: 1
+    maximum: 32
+
+enabled: true
+experimental: false

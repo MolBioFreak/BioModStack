@@ -1,0 +1,156 @@
+"""Slice 0 offline foundation tests for OpenDDE v2 runtime, registry, packs, and launcher."""
+from __future__ import annotations
+
+import hashlib
+import json
+import sys
+from pathlib import Path
+
+import pytest
+
+API_ROOT = Path(__file__).resolve().parents[1]
+REPO_ROOT = API_ROOT.parents[1]
+for p in (str(API_ROOT), str(REPO_ROOT), str(REPO_ROOT / "scripts")):
+    if p not in sys.path:
+        sys.path.insert(0, p)
+
+import biomodstack_tools
+import model_registry
+import native_components
+import attest_opendde_runtime
+import run_opendde_inference
+from services import gpu_config
+from services.remote_execution import images as remote_images
+
+
+def test_opendde_model_yaml_loads_v2_only():
+    reg = model_registry.ModelRegistry(config_dir=API_ROOT / "config" / "models")
+    model = reg.get_model("opendde")
+    assert model is not None
+    assert model.enabled is True
+    assert model.container == "opendde.sif"
+    assert model.version == "2.0.0"
+    ckpt_param = next(p for p in model.params if p.name == "opendde_checkpoint")
+    assert ckpt_param.default == "opendde_v2"
+    assert ckpt_param.enum == ["opendde_v2", "opendde_v2_co"]
+    assert "opendde_v1" not in (ckpt_param.enum or [])
+    # Reject v1 via registry validation
+    errors = reg.validate_job_params("opendde", "predict", {"sequence": "MKT", "opendde_checkpoint": "opendde_v1"})
+    assert errors
+    # Accept full native settings
+    ok_errors = reg.validate_job_params(
+        "opendde",
+        "complex",
+        {
+            "sequence": "MKT",
+            "opendde_checkpoint": "opendde_v2_co",
+            "opendde_n_step": 200,
+            "opendde_n_cycle": 10,
+            "opendde_n_sample": 5,
+            "opendde_dtype": "bf16",
+            "opendde_kernel_mode": "auto",
+            "opendde_low_memory": True,
+            "opendde_numeric_mode": "compat",
+            "opendde_use_tfg_guidance": True,
+            "opendde_tfg_rigid": ["late_start=150"],
+            "opendde_cp_size": 2,
+        },
+    )
+    assert ok_errors == []
+
+
+def test_opendde_selectors_and_gpu_config():
+    assert biomodstack_tools._STORE_SELECTORS["opendde.sif"] == "BMS_OPENDDE_CONTAINER_PATH"
+    assert remote_images.IMAGE_SELECTORS["opendde.sif"] == (
+        "opendde_container_path",
+        "BMS_OPENDDE_CONTAINER_PATH",
+    )
+    assert native_components.LABEL_ASSETS["OpenDDE"] == ("opendde.sif", "opendde_container_path", None, None)
+    assert gpu_config.MANDATORY_CONCURRENCY_CAPS["opendde"] == 1
+
+
+def test_native_checkpoint_dependencies_v2_only_and_no_templates():
+    deps, blockers = model_registry.native_checkpoint_dependencies("OpenDDEPredict", {})
+    assert blockers == ()
+    rels = {d.relative_path for d in deps}
+    assert "opendde/checkpoint/opendde_v2.pt" in rels
+    assert "opendde/checkpoint/opendde_v2_co.pt" not in rels
+    assert "opendde/common/components.cif" in rels
+    assert not any("search_database" in r or "mmcif" in r for r in rels)
+
+    deps_co, blockers_co = model_registry.native_checkpoint_dependencies("OpenDDEDesignBackbone", {})
+    assert blockers_co == ()
+    assert "opendde/checkpoint/opendde_v2_co.pt" in {d.relative_path for d in deps_co}
+
+    deps_v1, blockers_v1 = model_registry.native_checkpoint_dependencies(
+        "OpenDDEPredict", {"opendde_checkpoint": "opendde_v1"}
+    )
+    assert deps_v1 == ()
+    assert blockers_v1 and "v2-only" in blockers_v1[0]
+
+
+def test_run_opendde_inference_dry_run_single_and_multigpu_cp(tmp_path: Path):
+    inp = tmp_path / "in.json"
+    inp.write_text("[]", encoding="utf-8")
+    out1 = tmp_path / "out1"
+    rc = run_opendde_inference.main([
+        "--input", str(inp),
+        "--out-dir", str(out1),
+        "--checkpoint", "opendde_v2",
+        "--seeds", "101,102",
+        "--sample", "2",
+        "--step", "200",
+        "--cycle", "10",
+        "--use-tfg-guidance", "true",
+        "--tfg-rigid", "late_start=150",
+        "--enable-tf32", "false",
+        "--dry-run",
+    ])
+    assert rc == 0
+    m1 = json.loads((out1 / "opendde_run_manifest.json").read_text(encoding="utf-8"))
+    assert m1["v2_only"] is True
+    assert m1["weights_license"] == "OpenDDE-v2 Community License"
+    assert m1["cmd"][0] == "opendde"
+    assert "--use_template" in m1["cmd"]
+    assert m1["cmd"][m1["cmd"].index("--use_template") + 1] == "false"
+    assert "--tfg_rigid" in m1["cmd"]
+
+    # Multi-GPU CP mode
+    out2 = tmp_path / "out2"
+    rc2 = run_opendde_inference.main([
+        "--input", str(inp),
+        "--out-dir", str(out2),
+        "--checkpoint", "opendde_v2_co",
+        "--cp-size", "4",
+        "--low-memory", "true",
+        "--numeric-mode", "compat",
+        "--dry-run",
+    ])
+    assert rc2 == 0
+    m2 = json.loads((out2 / "opendde_run_manifest.json").read_text(encoding="utf-8"))
+    assert m2["cmd"][:4] == ["torchrun", "--standalone", "--nproc-per-node=4", "-m"]
+    assert m2["cmd"][4] == "runner.batch_inference"
+    assert m2["env_overrides"]["OPENDDE_KERNEL"] == "1"
+    assert m2["env_overrides"]["OPENDDE_KERNEL_MEMORY_MODE"] == "low_memory"
+    assert m2["env_overrides"]["OPENDDE_KERNEL_NUMERIC_MODE"] == "compat"
+    assert m2["checkpoint_filename"] == "opendde_v2_co.pt"
+
+    # Reject v1
+    with pytest.raises(ValueError, match="forbidden"):
+        run_opendde_inference.resolve_checkpoint_name("opendde_v1")
+
+
+def test_attest_opendde_runtime_rejects_v1_and_bad_provenance(tmp_path: Path):
+    with pytest.raises(attest_opendde_runtime.OpenDDERuntimeAttestationError, match="v2-only"):
+        attest_opendde_runtime.validate_checkpoint_name("opendde_v1")
+    good_prov = {
+        "schema_name": "opendde_build_provenance",
+        "schema_version": 1,
+        "v2_only": True,
+        "upstream_commit": attest_opendde_runtime.PINNED_UPSTREAM_COMMIT,
+        "opendde_kernel_commit": attest_opendde_runtime.PINNED_KERNEL_COMMIT,
+    }
+    assert attest_opendde_runtime.validate_build_provenance(good_prov)["v2_only"] is True
+    bad_prov = dict(good_prov, upstream_commit="0" * 40)
+    with pytest.raises(attest_opendde_runtime.OpenDDERuntimeAttestationError, match="upstream_commit"):
+        attest_opendde_runtime.validate_build_provenance(bad_prov)

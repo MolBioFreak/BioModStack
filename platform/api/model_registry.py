@@ -120,7 +120,7 @@ class RuntimeDependencyRef(BaseModel):
 # native workflows. These are logical bindings; the existing image/runtime
 # owners bind immutable bytes. A model's composed workflow may select more.
 INDEPENDENT_RUNTIME_MODELS = frozenset({
-    "protenix", "esmfold2", "fampnn",
+    "protenix", "opendde", "esmfold2", "fampnn",
     "boltz2", "proteinmpnn", "protein_modification_experimental",
     "caliby_binder", "caliby_experimental", "ligandmpnn", "bindcraft2", "protonpottsmpnn",
     # Fold-CP uses its own image with the native BoltzCP shared Boltz tree.
@@ -187,7 +187,7 @@ def model_runtime_dependencies(model_id: str, *, internal: bool = False) -> tupl
         selected, _ = native_checkpoint_dependencies('RunCalibyBinder', defaults)
         refs.extend(RuntimeDependencyRef(kind=item.kind, relative_path=item.relative_path)
                     for item in selected)
-    weights = {"protenix": "protenix", "esmfold2": "esmfold2",
+    weights = {"protenix": "protenix", "opendde": "opendde", "esmfold2": "esmfold2",
                "boltz2": "boltz", "boltz_cp_experimental": "boltz"}
     if model_id in weights:
         refs.append(RuntimeDependencyRef(kind="weights", relative_path=weights[model_id]))
@@ -220,11 +220,15 @@ def _denovo_runtime_dependencies() -> tuple[RuntimeDependencyRef, ...]:
         refs.extend(model_runtime_dependencies(peer))
     refs.extend(model_image_dependencies('caliby_experimental'))
     refs.extend(model_image_dependencies('protenix'))
+    refs.extend(model_image_dependencies('opendde'))
     refs.extend(model_image_dependencies('boltz2'))
     for process in ('RunLaProteina', 'RunCalibyResequence', 'RunBoltz', 'ProtenixPredict'):
         dependencies, _ = native_checkpoint_dependencies(process, {})
         refs.extend(RuntimeDependencyRef(kind=dep.kind, relative_path=dep.relative_path)
                     for dep in dependencies)
+    dependencies, _ = native_checkpoint_dependencies('OpenDDEPredict', {'opendde_checkpoint': 'both'})
+    refs.extend(RuntimeDependencyRef(kind=dep.kind, relative_path=dep.relative_path)
+                for dep in dependencies)
     return tuple(dict.fromkeys(refs))
 
 
@@ -261,6 +265,8 @@ def workflow_pack_weight_groups(workflow_id: str) -> dict[str, tuple[str, ...]]:
                                      if ref.kind == 'weights')
         groups['protenix'] = tuple(ref.relative_path for ref in
             native_checkpoint_dependencies('ProtenixPredict', {})[0])
+        groups['opendde'] = tuple(ref.relative_path for ref in
+            native_checkpoint_dependencies('OpenDDEPredict', {'opendde_checkpoint': 'both'})[0])
         return groups
     if workflow_id == 'antibody_denovo':
         from services.ppiflow_generation import MODES
@@ -281,6 +287,8 @@ def workflow_pack_weight_groups(workflow_id: str) -> dict[str, tuple[str, ...]]:
                        for mode, fields in MODES.items()})
         groups['protenix'] = tuple(dep.relative_path for dep in
             native_checkpoint_dependencies('ProtenixPredict', {})[0])
+        groups['opendde'] = tuple(dep.relative_path for dep in
+            native_checkpoint_dependencies('OpenDDEPredict', {'opendde_checkpoint': 'both'})[0])
         return groups
     if workflow_id == 'nanopore':
         from native_components import ngs_dorado_model_dependencies
@@ -291,6 +299,7 @@ def workflow_pack_weight_groups(workflow_id: str) -> dict[str, tuple[str, ...]]:
         return {
             'openfold3': ('openfold3/of3-p2-155k.pt',),
             'protenix': tuple(dep.relative_path for dep in native_checkpoint_dependencies('ProtenixPredict', {})[0]),
+            'opendde': tuple(dep.relative_path for dep in native_checkpoint_dependencies('OpenDDEPredict', {})[0]),
         }
     if workflow_id == 'molecular_dynamics':
         return {}
@@ -300,7 +309,8 @@ def workflow_pack_weight_groups(workflow_id: str) -> dict[str, tuple[str, ...]]:
     native_boltz = tuple(d.relative_path for d in boltz)
     groups = {'boltz': ('boltz',), 'fold_cp': ('boltz',),
               'boltz_native': native_boltz,
-              'esmfold2_fast': ('esmfold2',), 'esmfold2_full': ('esmfold2',)}
+              'esmfold2_fast': ('esmfold2',), 'esmfold2_full': ('esmfold2',),
+              'opendde': tuple(d.relative_path for d in native_checkpoint_dependencies('OpenDDEPredict', {'opendde_checkpoint': 'both'})[0])}
     for name, process, settings in (
         ('protenix', 'ProtenixPredict', {'protenix_use_template': False}),
         ('protenix_anchored', 'ProtenixFromComplex', {
@@ -330,7 +340,7 @@ def workflow_pack_weight_owners(workflow_id: str) -> dict[str, str]:
         if workflow_id == 'antibody_denovo'
         else {
             'boltz': 'boltz2', 'esmfold2_fast': 'esmfold2',
-            'protenix_anchored': 'protenix',
+            'protenix_anchored': 'protenix', 'opendde': 'opendde',
         }
     )
     return {member: owner for group, owner in owners.items()
@@ -352,6 +362,7 @@ DENOVO_PACK_COMPONENTS = (
     ('caliby_experimental', 'Caliby', False),
     ('pytorch_frustratometer', 'PyTorch Frustratometer', True),
     ('protenix', 'Protenix v2', True),
+    ('opendde', 'OpenDDE v2', False),
     ('boltz2', 'Boltz-2', False),
     ('esmfold2', 'ESMFold2', False),
     ('molecular_dynamics', 'Molecular dynamics', False),
@@ -385,6 +396,8 @@ def _denovo_component_dependencies(component_id: str) -> tuple[RuntimeDependency
         refs = list(model_runtime_dependencies(component_id, internal=True))
     elif component_id == 'protenix':
         refs = [*model_image_dependencies('protenix'), *native('ProtenixPredict')]
+    elif component_id == 'opendde':
+        refs = [*model_image_dependencies('opendde'), *native('OpenDDEPredict', {'opendde_checkpoint': 'both'})]
     elif component_id == 'molecular_dynamics':
         refs = [image('MolecularDynamicsPreparation'), image('MolecularDynamicsGromacs'),
                 image('MolecularDynamicsAnalysis'),
@@ -404,7 +417,7 @@ def workflow_pack_components(workflow_id: str):
     registry = get_registry()
     return tuple({'model_id': model_id, 'label': registry.get_internal_model_definition(model_id).name,
                   'selected_by_default': model_id in {'protenix', 'pytorch_frustratometer'}}
-                 for model_id in ('protenix', 'pytorch_frustratometer', 'esmfold2', 'boltz2', 'boltz_cp_experimental'))
+                 for model_id in ('protenix', 'opendde', 'pytorch_frustratometer', 'esmfold2', 'boltz2', 'boltz_cp_experimental'))
 
 
 def workflow_pack_dependencies(workflow_id: str, component_ids=None):
@@ -422,6 +435,10 @@ def workflow_pack_dependencies(workflow_id: str, component_ids=None):
                 refs.extend(model_image_dependencies(model_id))
                 refs.extend(native_checkpoint_dependencies('ProtenixFromComplex', {
                     'protenix_anchor_target': True, 'protenix_use_template': False})[0])
+            elif model_id == 'opendde':
+                refs.extend(model_image_dependencies(model_id))
+                refs.extend(RuntimeDependencyRef(kind=item.kind, relative_path=item.relative_path)
+                            for item in native_checkpoint_dependencies('OpenDDEPredict', {'opendde_checkpoint': 'both'})[0])
             else:
                 refs.extend(model_runtime_dependencies(model_id))
         return tuple({(ref.kind, ref.relative_path): ref for ref in refs}.values())
@@ -452,7 +469,7 @@ def workflow_pack_dependencies(workflow_id: str, component_ids=None):
             'BoltzGen', 'PPIFlow', 'MPNN', 'FAMPNN', 'Caliby', 'Antiberty',
             'pyrosetta_tools', 'Foundry', 'MolecularDynamicsPreparation',
             'MolecularDynamicsGromacs', 'MolecularDynamicsAnalysis'))
-        images.update(ref.relative_path for model_id in ('protenix', 'boltz2', 'esmfold2')
+        images.update(ref.relative_path for model_id in ('protenix', 'opendde', 'boltz2', 'esmfold2')
                       for ref in model_image_dependencies(model_id))
         images.update(ref.relative_path for ref in model_runtime_dependencies('pytorch_frustratometer')
                       if ref.kind == 'image')
@@ -475,6 +492,7 @@ def workflow_pack_dependencies(workflow_id: str, component_ids=None):
         refs = [
             RuntimeDependencyRef(kind='image', relative_path=LABEL_ASSETS['ConforNetsCanonical'][0]),
             RuntimeDependencyRef(kind='image', relative_path=LABEL_ASSETS['Protenix'][0]),
+            RuntimeDependencyRef(kind='image', relative_path=LABEL_ASSETS['OpenDDE'][0]),
             *(ref for ref in model_runtime_dependencies('pytorch_frustratometer', internal=True) if ref.kind == 'image'),
         ]
         refs.extend(RuntimeDependencyRef(kind='weights', relative_path=member)
@@ -643,6 +661,43 @@ def native_checkpoint_dependencies(process: str, params: dict):
         for member in members:
             dependencies.append(SelectedDependency('weights:protenix:' + member, 'weights',
                 'protenix/' + member, owner, selector='protenix_weights', selector_subpath=member))
+    elif process in {'OpenDDEPredict', 'OpenDDEFromComplex', 'BatchOpenDDEValidation',
+                     'CanonicalOpenDDEEnsemble', 'PrepareOpenDDEExecution',
+                     'OpenDDEDesignBackbone'}:
+        # Pinned OpenDDE v2.0.0 + OpenDDE-Kernel 1.0.0 (v2-only; v1 is excluded).
+        owner = ('OpenDDE:runner/batch_inference.py; opendde/config/model_registry.py; '
+                 'scripts/run_opendde_inference.py')
+        requested = str(params.get('opendde_checkpoint') or '').strip().lower()
+        if requested and ('v1' in requested or requested in {'opendde', 'opendde_abag', 'opendde.pt', 'opendde_abag.pt'}):
+            blockers.append(f'OpenDDE v1 checkpoint {requested!r} is disabled (v2-only policy)')
+            return tuple(dependencies), tuple(blockers)
+        if process in {'CanonicalOpenDDEEnsemble', 'PrepareOpenDDEExecution'}:
+            checkpoint_member = (params.get('cm_runtime_registry') or {}).get(
+                'checkpoint_relative_path', 'checkpoint/opendde_v2.pt')
+            if (not isinstance(checkpoint_member, str) or Path(checkpoint_member).is_absolute()
+                    or any(part in {'', '.', '..'} for part in checkpoint_member.split('/'))
+                    or 'v1' in checkpoint_member.lower()):
+                raise ValueError('CM OpenDDE registry checkpoint member is invalid')
+            checkpoint_members = [checkpoint_member]
+        elif requested == 'both':
+            checkpoint_members = ['checkpoint/opendde_v2.pt', 'checkpoint/opendde_v2_co.pt']
+        elif requested == 'opendde_v2_co' or (process == 'OpenDDEDesignBackbone' and not requested):
+            checkpoint_members = ['checkpoint/opendde_v2_co.pt']
+        elif requested in {'', 'opendde_v2'}:
+            checkpoint_members = ['checkpoint/opendde_v2.pt']
+        else:
+            blockers.append(f'Unsupported OpenDDE v2 checkpoint: {requested!r}')
+            return tuple(dependencies), tuple(blockers)
+        members = [
+            *checkpoint_members,
+            'common/components.cif',
+            'common/components.cif.rdkit_mol.pkl',
+            'common/obsolete_to_successor.json',
+            'common/release_date_cache.json',
+        ]
+        for member in members:
+            dependencies.append(SelectedDependency('weights:opendde:' + member, 'weights',
+                'opendde/' + member, owner, selector='opendde_weights', selector_subpath=member))
     elif process == 'RunBoltz':
         owner = 'boltz/main.py:download_boltz2'
         # RunBoltz accepts opaque native CLI overrides (including --model).
@@ -1400,18 +1455,21 @@ def selected_execution_metadata(model_id: str, mode: str, effective_params: Dict
         assert definition is not None  # Managed resolution checked this definition.
         ids = []
         for ref in refs:
-            if selected_model == 'protenix' and ref.kind == 'weights':
+            if selected_model in {'protenix', 'opendde'} and ref.kind == 'weights':
                 continue  # The selected native process below owns member selection.
             key = f'{ref.kind}:{ref.relative_path}'
             ids.append(key)
             selector = {'protenix.sif': 'protenix_container_path',
+                        'opendde.sif': 'opendde_container_path',
                         'pytorch_frustratometer.sif': 'pytorch_frustratometer_container_path',
                         'esmfold2.sif': 'esmf_container_path',
-                        'protenix': 'protenix_weights', 'boltz': 'boltz_models'}.get(ref.relative_path)
+                        'protenix': 'protenix_weights', 'opendde': 'opendde_weights',
+                        'boltz': 'boltz_models'}.get(ref.relative_path)
             dependencies[key] = SelectedDependency(key, ref.kind, ref.relative_path,
                 definition.execution_authority + '; nextflow.config:process labels',
                 definition.version if ref.kind == 'image' and ref.relative_path == definition.container else
-                'protenix-v2' if selected_model == 'protenix' else None,
+                'protenix-v2' if selected_model == 'protenix' else
+                'opendde_v2' if selected_model == 'opendde' else None,
                 selector, 'docs/Shared_Scientific_Runtime_Images.md')
         return tuple(ids)
 
@@ -1438,9 +1496,10 @@ def selected_execution_metadata(model_id: str, mode: str, effective_params: Dict
     if prediction:
         if workflow == 'complex_prediction':
             selected = (['protenix'] if method == 'protenix' else
+                        ['opendde'] if method == 'opendde' else
                         ['boltz2', 'protenix'] if method == 'boltz_protenix' else ['boltz2'])
         else:
-            selected = {'boltz': ['boltz2'], 'protenix': ['protenix'],
+            selected = {'boltz': ['boltz2'], 'protenix': ['protenix'], 'opendde': ['opendde'],
                         'boltz_protenix': ['boltz2', 'protenix'], 'esmfold2': ['esmfold2']}.get(method, [])
         if not selected:
             unresolved(workflow, 'dependency_closure', 'modules/structure_prediction.nf:structure_prediction_wf',
@@ -1472,6 +1531,9 @@ def selected_execution_metadata(model_id: str, mode: str, effective_params: Dict
         if predictor == 'protenix':
             module = 'modules/protenix.nf'
             process = 'ProtenixFromComplex' if complex_input else 'ProtenixPredict'
+        elif predictor == 'opendde':
+            module = 'modules/opendde.nf'
+            process = 'OpenDDEFromComplex' if complex_input else 'OpenDDEPredict'
         elif predictor == 'boltz2':
             module = 'modules/structure_prediction.nf'
             process = ('BoltzFromComplex' if complex_input else
@@ -1495,6 +1557,8 @@ def selected_execution_metadata(model_id: str, mode: str, effective_params: Dict
             if complex_input:
                 helpers.extend(('prepare_protenix_constraints.py', 'protenix_constraint_utils.py', 'write_structure_producer_manifest.py',
                     'extract_target_templates.py', 'prepare_protenix_exact_templates.py', 'finalize_target_geometry.py'))
+        elif predictor == 'opendde':
+            helpers.extend(('run_opendde_inference.py', 'prepare_opendde_msa.py', 'opendde_chemistry.py', 'write_structure_producer_manifest.py'))
         elif predictor == 'boltz2':
             helpers.extend(('run_boltz_wrapper.py', 'lib/boltz_fidelity.py'))
             helpers.append('write_structure_producer_manifest.py' if complex_input else
@@ -1539,10 +1603,13 @@ def selected_execution_metadata(model_id: str, mode: str, effective_params: Dict
             unresolved('GenerateLocalMSA', 'external_service_roles', 'scripts/run_local_msa.py',
                        'Hosted handoff must bind native first-sequence fanout before launch; no local search authorized')
         if complex_input:
-            prep = 'PrepProtenixComplex' if predictor == 'protenix' else 'PrepareComplexWithMSA'
+            prep = ('PrepProtenixComplex' if predictor == 'protenix' else
+                    'PrepOpenDDEComplex' if predictor == 'opendde' else
+                    'PrepareComplexWithMSA')
             prediction_input_role = predictor + ':prepared_input'
             roles.append(NativeArtifactRole(prediction_input_role, prep, 'output',
-                'protenix_json_and_prepared_msa' if predictor == 'protenix' else 'boltz_yaml_and_msa',
+                'protenix_json_and_prepared_msa' if predictor == 'protenix' else
+                'opendde_json_and_prepared_msa' if predictor == 'opendde' else 'boltz_yaml_and_msa',
                 module + ':' + prep, identity_authority=module + ':' + prep,
                 cardinality_authority=module + ':' + prep + ':output'))
             components.append(NativeComponent(prep, module + ':' + prep,
@@ -1561,7 +1628,7 @@ def selected_execution_metadata(model_id: str, mode: str, effective_params: Dict
         # Keep optional native outputs distinct from the canonical structure
         # join. Optional output channels do not make inference optional.
         native_outputs = ({'confidence': ('json', True), 'full_confidence': ('json', True),
-                           'msa_report': ('json', True), 'logs': ('text', True)} if predictor == 'protenix' else
+                           'msa_report': ('json', True), 'logs': ('text', True)} if predictor in {'protenix', 'opendde'} else
                           {'jsons': ('json', True), 'native_identity_artifacts': ('npz', True)} if predictor == 'boltz2' else
                           {'metrics': ('json', False), 'telemetry': ('json', False),
                            'manifest': ('json', False), 'summary': ('tsv', False)})
@@ -1569,7 +1636,7 @@ def selected_execution_metadata(model_id: str, mode: str, effective_params: Dict
             native_outputs['cifs'] = ('mmcif', True)
         elif predictor == 'boltz2' and not native_bool('boltz_use_msa'):
             native_outputs['msa'] = ('a3m', True)
-        elif predictor not in {'boltz2', 'protenix'} and process == 'ESMFold2MSAPredict':
+        elif predictor not in {'boltz2', 'protenix', 'opendde'} and process == 'ESMFold2MSAPredict':
             native_outputs['effective_settings'] = ('json', False)
         extra_role_ids = []
         for name, (fmt, optional) in native_outputs.items():
@@ -1579,9 +1646,10 @@ def selected_execution_metadata(model_id: str, mode: str, effective_params: Dict
                 requiredness='optional' if optional else 'required', identity_authority=source,
                 publication_authority=entrypoint, format=fmt, cardinality_authority=source + ':output'))
         components[-1] = replace(components[-1], output_role_ids=(output_role, *extra_role_ids))
-        if predictor in {'boltz2', 'protenix'}:
-            use_key = 'protenix_use_msa' if predictor == 'protenix' else 'boltz_use_msa'
-            enabled = native_bool(use_key, predictor == 'protenix')
+        if predictor in {'boltz2', 'protenix', 'opendde'}:
+            use_key = ('protenix_use_msa' if predictor == 'protenix' else
+                       'opendde_use_msa' if predictor == 'opendde' else 'boltz_use_msa')
+            enabled = native_bool(use_key, predictor in {'protenix', 'opendde'})
             supplied = bool(p.get('msa_path'))
             state = 'disabled' if not enabled else 'supplied_or_prepared' if supplied else 'planned'
             # Complex manifests can contain chain-specific supplied alignments.
@@ -1589,7 +1657,7 @@ def selected_execution_metadata(model_id: str, mode: str, effective_params: Dict
             if complex_input and enabled:
                 state = 'unresolved'
             msa_settings = {key: value for key, value in p.items()
-                            if key.startswith(('msa_', 'colabfold_', 'protenix_', 'boltz_'))}
+                            if key.startswith(('msa_', 'colabfold_', 'protenix_', 'opendde_', 'boltz_'))}
             services.append(ExternalServiceIntent(predictor + ':msa', p.get('msa_provider'),
                 'platform/api/services/msa_preparation.py; platform/api/services/model_msa_handoff.py',
                 canonical_bytes(msa_settings), (input_role,), (predictor + ':msa_artifacts',), state))

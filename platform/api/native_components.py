@@ -246,6 +246,7 @@ LABEL_ASSETS = {
     'Antiberty': ('antibody_tools.sif', None, None, None),
     'PPIFlow': ('ppiflow.sif', None, 'ppiflow', 'ppiflow_weights_dir'),
     'Protenix': ('protenix.sif', 'protenix_container_path', None, None),
+    'OpenDDE': ('opendde.sif', 'opendde_container_path', None, None),
     'dorado_gpu': ('dorado.sif', 'dorado_runtime_sif', 'dorado', None),
     'dorado_cpu': ('dorado.sif', 'dorado_runtime_sif', None, None),
     'fastq_qc_cpu': ('dorado.sif', 'dorado_runtime_sif', None, None),

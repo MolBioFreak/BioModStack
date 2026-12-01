@@ -21,6 +21,7 @@ TYPED_CORE_JOB_MODELS = {
     "protein_local_redesign",
     "protein_modification_experimental",
     "protenix",
+    "opendde",
     "sequence_qc",
     "template_antibody_denovo",
     "antibody_denovo",

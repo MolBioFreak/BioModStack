@@ -1,0 +1,175 @@
+# OpenDDE v2, built from upstream sources only.
+#   apptainer build --fakeroot opendde.sif apptainer/opendde.def
+# Inputs, all public:
+# - nvidia/cuda:13.0.1-base-ubuntu24.04 slim base
+# - Python 3.13 + PyTorch 2.12 (CUDA 13.0) + OpenDDE-Kernel 1.0.0 + cuEquivariance cu13 + BioIR 0.2.1
+# - https://github.com/aurekaresearch/OpenDDE pinned at tag v2.0.0 (19bd569566c62e19879f1fd7cf77b55490336b69)
+# Weights (opendde_v2.pt, opendde_v2_co.pt) and common/ are NOT baked into the image; they are bound at run time.
+Bootstrap: docker
+From: nvidia/cuda:13.0.1-base-ubuntu24.04
+
+%post
+    set -eu
+    export DEBIAN_FRONTEND=noninteractive
+    export PYTHONDONTWRITEBYTECODE=1
+    export PYTHONUNBUFFERED=1
+    export UV_LINK_MODE=copy
+    export UV_NO_CACHE=1
+    export UV_PYTHON_INSTALL_DIR=/opt/python
+    export UV_PYTHON_BIN_DIR=/usr/local/bin
+
+    apt-get -q update
+    apt-get install --no-install-recommends -y \
+        ca-certificates \
+        curl \
+        gcc \
+        git \
+        hmmer \
+        ibverbs-providers \
+        kalign \
+        libc6-dev \
+        libgl1 \
+        libglib2.0-0 \
+        libgomp1 \
+        libibverbs1 \
+        librdmacm1 \
+        libxrender1 \
+        tzdata \
+        zstd
+    apt-get clean
+    rm -rf /var/lib/apt/lists/*
+
+    # Install pinned uv 0.13.10 with SHA256 verification
+    UV_VERSION="0.13.10"
+    case "$(uname -m)" in
+        x86_64|amd64)
+            UV_TARGET="x86_64-unknown-linux-gnu"
+            UV_SHA256="bf65ac1a0af10f92c522d91ac096c7c0a39657647b155577e7836c2cbbb4526c"
+            ;;
+        aarch64|arm64)
+            UV_TARGET="aarch64-unknown-linux-gnu"
+            UV_SHA256="14590f644805a6234ffe071154340669e38137f38e60aa9629690119704107d2"
+            ;;
+        *)
+            echo "Unsupported architecture for uv: $(uname -m)" >&2
+            exit 1
+            ;;
+    esac
+    UV_TMP="$(mktemp -d)"
+    curl -fsSL --retry 3 --retry-delay 2 \
+        "https://github.com/astral-sh/uv/releases/download/${UV_VERSION}/uv-${UV_TARGET}.tar.gz" \
+        -o "${UV_TMP}/uv.tar.gz"
+    printf '%s  %s\n' "${UV_SHA256}" "${UV_TMP}/uv.tar.gz" | sha256sum -c -
+    tar -xzf "${UV_TMP}/uv.tar.gz" -C "${UV_TMP}"
+    install -D -m 0755 "${UV_TMP}/uv-${UV_TARGET}/uv" /usr/local/bin/uv
+    install -D -m 0755 "${UV_TMP}/uv-${UV_TARGET}/uvx" /usr/local/bin/uvx
+    rm -rf "${UV_TMP}"
+
+    uv python install 3.13
+    uv venv --python 3.13 /opt/venv
+    export PATH="/opt/venv/bin:${PATH}"
+    export VIRTUAL_ENV=/opt/venv
+    export PYTHONNOUSERSITE=1
+
+    OPENDDE_COMMIT="19bd569566c62e19879f1fd7cf77b55490336b69"
+    git clone https://github.com/aurekaresearch/OpenDDE.git /opt/opendde-src
+    git -C /opt/opendde-src checkout "${OPENDDE_COMMIT}"
+
+    # Pin opendde-kernel==1.0.0 alongside OpenDDE 2.0.0 GPU stack (PyTorch 2.12 CUDA 13.0, BioIR 0.2.1, cuEquivariance cu13)
+    printf '%s\n' 'opendde-kernel==1.0.0' > /opt/bms-opendde-constraints.txt
+    uv pip install --python /opt/venv/bin/python --compile --no-cache \
+        --constraint /opt/bms-opendde-constraints.txt \
+        "/opt/opendde-src[gpu]"
+
+    mkdir -p /opt/opendde
+    cp /opt/opendde-src/LICENSE /opt/opendde/LICENSE
+    cp /opt/opendde-src/LICENSE-OpenDDE-v2.md /opt/opendde/LICENSE-OpenDDE-v2.md
+    cp /opt/opendde-src/opendde/config/model_manifest.json /opt/opendde/model_manifest.json
+
+    /opt/venv/bin/python - << 'PY'
+import importlib.metadata
+import json
+import sys
+from pathlib import Path
+import torch
+import opendde
+import opendde_kernel
+
+def pkg_ver(name):
+    try:
+        return importlib.metadata.version(name)
+    except importlib.metadata.PackageNotFoundError:
+        return None
+
+provenance = {
+    "schema_name": "opendde_build_provenance",
+    "schema_version": 1,
+    "upstream_repo": "https://github.com/aurekaresearch/OpenDDE",
+    "upstream_tag": "v2.0.0",
+    "upstream_commit": "19bd569566c62e19879f1fd7cf77b55490336b69",
+    "opendde_version": getattr(opendde, "__version__", pkg_ver("opendde")),
+    "opendde_kernel_version": getattr(opendde_kernel, "__version__", pkg_ver("opendde-kernel")),
+    "opendde_kernel_commit": "badbf50812aabb98b92ad6efd80d4df21275a0b3fce3a18cc5b24ff0c9c68b2f",
+    "torch_version": torch.__version__,
+    "cuda_version": torch.version.cuda,
+    "python_version": sys.version.split()[0],
+    "bionemo_ir_version": pkg_ver("bionemo-ir"),
+    "cuequivariance_version": pkg_ver("cuequivariance"),
+    "cuequivariance_ops_cu13_version": pkg_ver("cuequivariance-ops-cu13"),
+    "rdkit_version": pkg_ver("rdkit"),
+    "hf_repo": "aurekaresearch/OpenDDE",
+    "hf_revision": "e37b53cd1a703bb96a51daa48981126721768369",
+    "v2_only": True,
+}
+Path("/opt/opendde/BUILD_PROVENANCE.json").write_text(
+    json.dumps(provenance, indent=2, sort_keys=True) + "\n",
+    encoding="utf-8",
+)
+print("Wrote /opt/opendde/BUILD_PROVENANCE.json:", json.dumps(provenance, sort_keys=True))
+PY
+
+    rm -rf /opt/opendde-src /root/.cache
+    chmod 0444 /opt/opendde/BUILD_PROVENANCE.json /opt/opendde/LICENSE /opt/opendde/LICENSE-OpenDDE-v2.md /opt/opendde/model_manifest.json
+
+%environment
+    export PATH="/opt/venv/bin:$PATH"
+    export PYTHONNOUSERSITE=1
+    export OPENDDE_ROOT_DIR="${OPENDDE_ROOT_DIR:-/opendde_weights}"
+    export OPEN_DDE_KERNEL_CACHE_DIR="${OPEN_DDE_KERNEL_CACHE_DIR:-/tmp/opendde-kernel}"
+    export TRITON_CACHE_DIR="${TRITON_CACHE_DIR:-/tmp/triton}"
+    export XDG_CACHE_HOME="${XDG_CACHE_HOME:-/tmp}"
+    export LAYERNORM_TYPE="${LAYERNORM_TYPE:-torch}"
+
+%test
+    set -eu
+    export PATH="/opt/venv/bin:$PATH"
+    export PYTHONNOUSERSITE=1
+    export MPLCONFIGDIR=/tmp/matplotlib
+    mkdir -p "$MPLCONFIGDIR"
+
+    opendde --version
+    opendde --help >/dev/null
+    python3 - << 'PY'
+import json
+from pathlib import Path
+import torch
+import opendde
+import opendde_kernel
+import rdkit
+import biotite
+
+prov = json.loads(Path("/opt/opendde/BUILD_PROVENANCE.json").read_text(encoding="utf-8"))
+assert prov["upstream_commit"] == "19bd569566c62e19879f1fd7cf77b55490336b69"
+assert prov["opendde_version"] == "2.0.0"
+assert prov["opendde_kernel_version"] == "1.0.0"
+assert getattr(opendde, "__version__", None) == "2.0.0"
+assert getattr(opendde_kernel, "__version__", None) == "1.0.0"
+assert "/home/" not in str(Path(opendde.__file__)), f"opendde imported from user/home: {opendde.__file__}"
+print("OpenDDE", opendde.__version__, "OpenDDE-Kernel", opendde_kernel.__version__, "torch", torch.__version__, "cuda", torch.version.cuda)
+PY
+    echo "OpenDDE v2 container tests passed"
+
+%labels
+    Author BioModStack
+    Version 2.0.0-upstream
+    Description "OpenDDE v2.0.0 with OpenDDE-Kernel 1.0.0 (CUDA 13.0, Python 3.13, v2-only)"
