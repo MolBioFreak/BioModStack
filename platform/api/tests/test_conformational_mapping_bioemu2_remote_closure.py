@@ -10,7 +10,7 @@ from services.conformational_mapping.bioemu2_contract import (
     BIOEMU2_CONFIG_RELPATH,
     default_cm_bioemu2_settings,
 )
-from services.conformational_mapping.contracts import _OPTIONAL_SCHEMA_FILENAMES, SCHEMA_DIR
+from services.conformational_mapping.contracts import _OPTIONAL_SCHEMA_FILENAMES
 from services.result_contracts import RESULT_CONTRACTS
 from services.workflow_adapter_registry import WORKFLOW_ADAPTER_REGISTRY
 
@@ -103,5 +103,6 @@ def test_bioemu2_remote_closure_optional_frustratometer_includes_both_images() -
 
 
 def test_bioemu2_merged_schemas_draft2020_active() -> None:
-    assert (SCHEMA_DIR / _OPTIONAL_SCHEMA_FILENAMES['cm_bioemu2_execution_snapshot_v1']).is_file()
-    assert (SCHEMA_DIR / _OPTIONAL_SCHEMA_FILENAMES['cm_bioemu2_runtime_attestation_v1']).is_file()
+    schema_dir = Path(__file__).resolve().parents[3] / 'schemas' / 'conformational_mapping'
+    assert (schema_dir / _OPTIONAL_SCHEMA_FILENAMES['cm_bioemu2_execution_snapshot_v1']).is_file()
+    assert (schema_dir / _OPTIONAL_SCHEMA_FILENAMES['cm_bioemu2_runtime_attestation_v1']).is_file()
