@@ -267,6 +267,7 @@ export default defineConfig({
             './tests/vitest/plotlyFigureTools.test.tsx',
                     'tests/vitest/globalExperimentContext.test.tsx',
             './src/components/__tests__/OpenDDEChemistryControls.test.tsx',
+            './tests/vitest/openddeBackboneDesignMounted.test.tsx',
         ],
     },
 });
