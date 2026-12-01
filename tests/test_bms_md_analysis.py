@@ -72,3 +72,62 @@ def test_pull_coordinate_reports_skips_header_and_respects_max_points(tmp_path: 
 def test_collect_analysis_exports_wham_runner_and_collector() -> None:
     assert callable(collect_analysis.run_native_wham)
     assert callable(collect_analysis.collect_analysis)
+
+
+def test_collect_analysis_publishes_verified_sidecar_and_manifest(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import json
+
+    monkeypatch.delenv("BMS_COMPONENT_RUNTIME", raising=False)
+    parent_root = tmp_path / "parent"
+    replica_dir = parent_root / "replicas" / "replica_0"
+    replica_dir.mkdir(parents=True)
+    replica_manifest = replica_dir / "manifest.json"
+    replica_bytes = json.dumps({"replica": 0, "config": {}}).encode("utf-8")
+    replica_manifest.write_bytes(replica_bytes)
+    replica_sha = hashlib.sha256(replica_bytes).hexdigest()
+
+    aggregate_manifest = parent_root / "manifest.json"
+    aggregate_manifest.write_text(
+        json.dumps(
+            {
+                "schema": "bms.md.aggregate.v1",
+                "status": "completed",
+                "job_id": "job-md-test",
+                "replicas": [{"replica_index": 0}],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    child_dir = tmp_path / "child_0"
+    child_dir.mkdir()
+    report_bytes = json.dumps({"rmsd": [0.1, 0.2]}).encode("utf-8")
+    (child_dir / "md_analysis_replica_0.json").write_bytes(report_bytes)
+    sidecar = {
+        "schema": "bms.md.analysis-artifacts.v1",
+        "status": "completed",
+        "job_id": "job-md-test",
+        "replica": 0,
+        "input_manifest_sha256": replica_sha,
+        "artifacts": {
+            "summary": {
+                "path": "md_analysis_replica_0.json",
+                "bytes": len(report_bytes),
+                "sha256": hashlib.sha256(report_bytes).hexdigest(),
+                "semantic_role": "analysis_summary",
+            }
+        },
+    }
+    (child_dir / "md_analysis_replica_0.artifacts.json").write_text(json.dumps(sidecar), encoding="utf-8")
+
+    child_status = tmp_path / "child_status.json"
+    child_status.write_text(
+        json.dumps({"child_output_dirs": [str(child_dir)], "child_ids": ["child-0"], "failed": 0, "cancelled": 0}),
+        encoding="utf-8",
+    )
+
+    collection = collect_analysis.collect_analysis(child_status, aggregate_manifest, parent_root)
+    assert collection["status"] == "completed"
+    assert collection["completed_analysis_children"] == 1
+    assert (parent_root / "analysis" / "manifest.json").is_file()
+    assert (parent_root / "analysis" / "md_analysis_replica_0.json").read_bytes() == report_bytes

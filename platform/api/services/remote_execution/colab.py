@@ -52,7 +52,7 @@ COLAB_GPU_VRAM_MB: dict[str, int] = {
 }
 # Accelerators that only exist in a single high-RAM machine shape in Colab;
 # passing shape=hm to /tun/m/assign for these GPUs returns HTTP 400.
-HIGH_MEM_ONLY_ACCELERATORS: frozenset[str] = frozenset({"L4", "G4"})
+HIGH_MEM_ONLY_ACCELERATORS: frozenset[str] = frozenset({"L4", "G4", "H100"})
 TPU_ACCELERATORS: frozenset[str] = frozenset({"V5E1", "V5P1", "V6E1", "TPU"})
 SUPPORTED_AUTH_MODES: frozenset[str] = frozenset({"adc", "oauth2"})
 _ALLOWED_PROXY_DOMAIN_SUFFIXES: tuple[str, ...] = (
