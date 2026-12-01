@@ -112,6 +112,48 @@ PROCESS_CONTRACTS = {
     'modules/protenix.nf:ProtenixPredict': (('Protenix', 'gpu'), ('tuple val(producer_meta), val(sequence), val(sequence_name), path(prepared_msa)',), ('tuple val(producer_meta), path("producer_candidates.json"), path("predictions/**/*.cif"), emit: typed_cifs', 'path "producer_publication/**/*.json", emit: producer_publication', 'path "structure_publication/**/*.{cif,pdb,json}", emit: publication_files', 'path "predictions/**/*confidence*.json", emit: confidence, optional: true', 'path "predictions/**/*full_data*.json", emit: full_confidence, optional: true', 'path "msa_prepared/msa_report.json", emit: msa_report, optional: true', 'path "*.log", emit: logs, optional: true'), ('scripts/prepare_protenix_msa.py', 'scripts/protenix_chemistry.py', 'scripts/run_protenix_inference.py', 'scripts/write_structure_producer_manifest.py'), ()),
     'modules/protenix.nf:PrepProtenixComplex': (('CPU',), ('tuple val(name), path(complex_json), path(msa_file), path(prepared_msa)',), ('tuple val(name), path("protenix_input.json"), path(prepared_msa), emit: protenix_json',), ('scripts/prepare_protenix_msa.py', 'scripts/protenix_chemistry.py', 'scripts/run_protenix_inference.py'), ()),
     'modules/protenix.nf:ProtenixFromComplex': (('Protenix', 'gpu'), ('tuple val(input_sample), path(complex_json), path(prepared_msa)',), ('tuple val(input_sample), path("producer_candidates.json"), path("predictions/**/*.${protenixComplexFinalizesGeometry(params) ? \'pdb\' : \'cif\'}"), emit: canonical_structures', 'path "producer_publication/**/*.json", emit: producer_publication', 'path "structure_publication/**/*.{cif,pdb,json}", emit: publication_files', 'path "predictions/**/*.cif", emit: raw_structures', 'path "predictions/**/*confidence*.json", emit: confidence, optional: true', 'path "predictions/**/*full_data*.json", emit: full_confidence, optional: true', 'path "msa_prepared/msa_report.json", emit: msa_report, optional: true', 'path "*.log", emit: logs, optional: true'), ('scripts/extract_target_templates.py', 'scripts/finalize_target_geometry.py', 'scripts/protenix_constraint_utils.py', 'scripts/prepare_protenix_constraints.py', 'scripts/prepare_protenix_exact_templates.py', 'scripts/prepare_protenix_msa.py', 'scripts/protenix_chemistry.py', 'scripts/run_protenix_inference.py', 'scripts/write_structure_producer_manifest.py'), ("errorStrategy { params.containsKey('plr_validator_suite_active') && params.plr_validator_suite_active == true ? 'ignore' : 'terminate' }",)),
+    'modules/opendde.nf:OpenDDEPredict': (
+        ('OpenDDE', 'gpu'),
+        ('tuple val(producer_meta), val(sequence), val(sequence_name), path(prepared_msa)',),
+        (
+            'tuple val(producer_meta), path("producer_candidates.json"), path("predictions/**/*.cif"), emit: typed_cifs',
+            'path "producer_publication/**/*.json", emit: producer_publication',
+            'path "structure_publication/**/*.{cif,pdb,json}", emit: publication_files',
+            'path "original/**", emit: original_outputs, optional: true',
+            'path "opendde_run_manifest.json", emit: run_manifest',
+            'path "predictions/**/*confidence*.json", emit: confidence, optional: true',
+            'path "predictions/**/*full_data*.json", emit: full_confidence, optional: true',
+            'path "msa_prepared/msa_report.json", emit: msa_report, optional: true',
+            'path "*.log", emit: logs, optional: true',
+        ),
+        ('scripts/prepare_opendde_msa.py', 'scripts/opendde_chemistry.py', 'scripts/run_opendde_inference.py'),
+        (),
+    ),
+    'modules/opendde.nf:PrepOpenDDEComplex': (
+        ('CPU',),
+        ('tuple val(name), path(complex_json), path(msa_file), path(prepared_msa)',),
+        ('tuple val(name), path("opendde_input.json"), path(prepared_msa), emit: opendde_json',),
+        ('scripts/prepare_opendde_msa.py', 'scripts/opendde_chemistry.py'),
+        (),
+    ),
+    'modules/opendde.nf:OpenDDEFromComplex': (
+        ('OpenDDE', 'gpu'),
+        ('tuple val(input_sample), path(complex_json), path(prepared_msa)',),
+        (
+            'tuple val(input_sample), path("producer_candidates.json"), path("predictions/**/*.cif"), emit: canonical_structures',
+            'path "producer_publication/**/*.json", emit: producer_publication',
+            'path "structure_publication/**/*.{cif,pdb,json}", emit: publication_files',
+            'path "original/**", emit: original_outputs, optional: true',
+            'path "opendde_run_manifest.json", emit: run_manifest',
+            'path "predictions/**/*.cif", emit: raw_structures',
+            'path "predictions/**/*confidence*.json", emit: confidence, optional: true',
+            'path "predictions/**/*full_data*.json", emit: full_confidence, optional: true',
+            'path "msa_prepared/msa_report.json", emit: msa_report, optional: true',
+            'path "*.log", emit: logs, optional: true',
+        ),
+        ('scripts/prepare_opendde_msa.py', 'scripts/opendde_chemistry.py', 'scripts/run_opendde_inference.py'),
+        (),
+    ),
     'modules/publish.nf:PublishResults': (('pyrosetta_tools',), ('path final_pdbs', 'path csv_scores', 'val rfd_count', 'val filter_rfd_count', 'val seq_count', 'val filter_seq_count', 'val filter_pred_count'), ('path "all_designs.csv"', 'path ("best_designs*"), optional: true', 'path "filter_best_designs.log"', 'path "success_metrics.json"'), (), ()),
     'modules/structure_prediction.nf:GenerateLocalMSA': (('CPU',), ('tuple val(sequence), val(sequence_name)',), ('tuple val(sequence), val(sequence_name), path("${sequence_name}.a3m"), emit: msa', 'path "*_msa_quality.json", emit: quality_report, optional: true', 'path "*.log"'), ('scripts/run_local_msa.py',), ()),
     'modules/structure_prediction.nf:BoltzFromSequenceTask': (('Boltz', 'gpu'), ('tuple val(producer_meta), val(sequence), val(sequence_name)',), ("path 'boltz_task_binding.json'", 'tuple val(producer_meta), path("producer_candidates.json"), path("predictions/*.{pdb,cif}"), emit: canonical_structures', 'path "predictions/*.json", emit: jsons, optional: true', 'path "predictions/*.npz", emit: native_identity_artifacts, optional: true', 'path "msa/*.a3m", emit: msa, optional: true', 'path "*.log"'), ('scripts/run_boltz_wrapper.py', 'scripts/lib/boltz_fidelity.py'), ()),
@@ -552,22 +594,30 @@ class _NativeAnnotations:
         key = predictor + ':generated_msa'
         if consumer in {'modules/antibody_batch.nf:BatchProtenixValidation',
                         'modules/protenix.nf:ProtenixFromComplex',
+                        'modules/opendde.nf:OpenDDEPredict',
+                        'modules/opendde.nf:OpenDDEFromComplex',
                         'modules/conformational_mapping_protenix.nf:CanonicalProtenixEnsemble',
                         'modules/conformational_mapping_confornets.nf:RunCanonicalConforNets'}:
             self.asset('support_tool', 'scripts/lib/component_adapter.py', consumer)
-        enabled = self.p.get('protenix_use_msa', True) is not False if predictor == 'protenix' else self.p.get('boltz_use_msa') is True
+        enabled = (
+            self.p.get('protenix_use_msa', True) is not False if predictor == 'protenix'
+            else self.p.get('opendde_use_msa', True) is not False if predictor == 'opendde'
+            else self.p.get('boltz_use_msa') is True
+        )
         self.roles.append(NativeArtifactRole(key, predictor, 'input', 'native_chain_alignments',
             'platform/api/services/model_msa_handoff.py', requiredness='required' if enabled else 'optional',
             format='native_msa_handoff', identity_authority='biomodstack_msa_handoff.py'))
-        backend = self.p.get('protenix_msa_backend')
+        backend = self.p.get('opendde_msa_backend') if predictor == 'opendde' else self.p.get('protenix_msa_backend')
         provider = self.p.get('msa_provider') or (backend if backend in {'colabfold_api', 'neurosnap_api'} else None)
         self.services.append(ExternalServiceIntent(key, provider,
             'platform/api/services/model_msa_handoff.py; platform/api/services/msa_preparation.py'
                 + ('; ' + consumer if consumer else ''),
             canonical_bytes({k: v for k, v in self.p.items()
-                             if k.startswith(('msa_', 'boltz_', 'protenix_', 'colabfold_'))
+                             if k.startswith(('msa_', 'boltz_', 'protenix_', 'opendde_', 'colabfold_'))
                              and k not in {'msa_cache_dir', 'msa_local_db', 'protenix_container_path',
-                                           'protenix_model_dir', 'protenix_download_cache_dir'}}),
+                                           'protenix_model_dir', 'protenix_download_cache_dir',
+                                           'opendde_container_path', 'opendde_weights',
+                                           'opendde_prepared_msa_dir', 'opendde_prepared_msa_sha256'}}),
             tuple(role.role_id for role in self.roles if role.component_key in after and role.direction == 'output'),
             (key,), 'planned_from_generated_candidates' if enabled else 'disabled'))
 

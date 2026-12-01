@@ -19,7 +19,11 @@ class Setting(Closed):
     key: Literal['seed','model_variant','local_files_only','num_loops','num_sampling_steps',
         'num_diffusion_samples','msa_format','msa_max_sequences','msa_remove_insertions',
         'pdb_include_dna_rna','chain_id','cdr_only','force_field','max_iterations',
-        'energy_tolerance','restraint_mode','antibody_chain','fix_structure']
+        'energy_tolerance','restraint_mode','antibody_chain','fix_structure',
+        'checkpoint','seeds','n_sample','n_step','n_cycle','dtype','use_msa','msa_backend',
+        'use_tfg_guidance','tfg_rigid','need_atom_confidence','cp_size','kernel_mode',
+        'low_memory','numeric_mode','triatt_kernel','trimul_kernel','use_template',
+        'use_rna_msa','enable_cache','enable_fusion','enable_tf32','deterministic']
     scope: str = Field(min_length=1, max_length=160)
     requested: Scalar
     effective: Scalar
@@ -31,7 +35,7 @@ class Source(Closed):
     size_bytes: int | None = Field(default=None, ge=0)
 
 class ExecutionReceipt(Closed):
-    model: Literal['esmfold2']
+    model: Literal['esmfold2', 'opendde']
     artifact_sha256: str = Field(pattern=r'^[0-9a-f]{64}$')
     settings: list[Setting]
     sources: list[Source]
@@ -44,6 +48,41 @@ class ExecutionSettings(Closed):
 ESM_KEYS = {'seed','model_variant','local_files_only','num_loops','num_sampling_steps',
     'num_diffusion_samples','msa_format','msa_max_sequences','msa_remove_insertions',
     'pdb_include_dna_rna','chain_id'}
+
+OPENDDE_V2_CHECKPOINTS = ('opendde_v2', 'opendde_v2_co')
+OPENDDE_WEIGHTS_LICENSE = 'OpenDDE-v2 Community License'
+OPENDDE_KEYS = {
+    'checkpoint', 'seeds', 'n_sample', 'n_step', 'n_cycle', 'dtype', 'use_msa',
+    'msa_backend', 'use_tfg_guidance', 'tfg_rigid', 'need_atom_confidence',
+    'cp_size', 'kernel_mode', 'low_memory', 'numeric_mode', 'triatt_kernel',
+    'trimul_kernel', 'use_template', 'use_rna_msa', 'enable_cache',
+    'enable_fusion', 'enable_tf32', 'deterministic',
+}
+OPENDDE_DEFAULTS = {
+    'checkpoint': 'opendde_v2',
+    'seeds': '101',
+    'n_sample': 5,
+    'n_step': 200,
+    'n_cycle': 10,
+    'dtype': 'bf16',
+    'use_msa': True,
+    'msa_backend': 'colabfold_api',
+    'use_tfg_guidance': False,
+    'tfg_rigid': None,
+    'need_atom_confidence': True,
+    'cp_size': 1,
+    'kernel_mode': 'auto',
+    'low_memory': False,
+    'numeric_mode': 'default',
+    'triatt_kernel': 'auto',
+    'trimul_kernel': 'auto',
+    'use_template': False,
+    'use_rna_msa': False,
+    'enable_cache': True,
+    'enable_fusion': True,
+    'enable_tf32': True,
+    'deterministic': False,
+}
 
 
 def canonical(value):
@@ -165,6 +204,150 @@ def _esm_sources(original, effective, components, raw_sources, preparation=None)
         raise ValueError('missing required source identity')
 
 
+
+def _parse_bool_flag(raw):
+    if isinstance(raw, bool):
+        return raw
+    s = str(raw).strip().lower()
+    if s in ('true', '1', 'yes', 'on'):
+        return True
+    if s in ('false', '0', 'no', 'off'):
+        return False
+    raise ValueError(f'invalid boolean execution flag: {raw!r}')
+
+
+def _extract_opendde_cmd_flags(cmd):
+    parsed = {}
+    tfg_rigid = []
+    tokens = list(cmd or [])
+    i = 0
+    while i < len(tokens):
+        tok = str(tokens[i])
+        nxt = tokens[i + 1] if i + 1 < len(tokens) else None
+        if tok in ('-s', '--seeds') and nxt is not None:
+            parsed['seeds'] = str(nxt); i += 2; continue
+        if tok == '--sample' and nxt is not None:
+            parsed['n_sample'] = int(nxt); i += 2; continue
+        if tok == '--step' and nxt is not None:
+            parsed['n_step'] = int(nxt); i += 2; continue
+        if tok == '--cycle' and nxt is not None:
+            parsed['n_cycle'] = int(nxt); i += 2; continue
+        if tok == '--dtype' and nxt is not None:
+            parsed['dtype'] = str(nxt); i += 2; continue
+        if tok == '--use_msa' and nxt is not None:
+            parsed['use_msa'] = _parse_bool_flag(nxt); i += 2; continue
+        if tok == '--use_template' and nxt is not None:
+            parsed['use_template'] = _parse_bool_flag(nxt); i += 2; continue
+        if tok == '--use_rna_msa' and nxt is not None:
+            parsed['use_rna_msa'] = _parse_bool_flag(nxt); i += 2; continue
+        if tok == '--need_atom_confidence' and nxt is not None:
+            parsed['need_atom_confidence'] = _parse_bool_flag(nxt); i += 2; continue
+        if tok == '--use_tfg_guidance' and nxt is not None:
+            parsed['use_tfg_guidance'] = _parse_bool_flag(nxt); i += 2; continue
+        if tok == '--tfg_rigid' and nxt is not None:
+            tfg_rigid.append(str(nxt)); i += 2; continue
+        if tok == '--trimul_kernel' and nxt is not None:
+            parsed['trimul_kernel'] = str(nxt); i += 2; continue
+        if tok == '--triatt_kernel' and nxt is not None:
+            parsed['triatt_kernel'] = str(nxt); i += 2; continue
+        if tok == '--enable_cache' and nxt is not None:
+            parsed['enable_cache'] = _parse_bool_flag(nxt); i += 2; continue
+        if tok == '--enable_fusion' and nxt is not None:
+            parsed['enable_fusion'] = _parse_bool_flag(nxt); i += 2; continue
+        if tok == '--enable_tf32' and nxt is not None:
+            parsed['enable_tf32'] = _parse_bool_flag(nxt); i += 2; continue
+        if tok == '--deterministic' and nxt is not None:
+            parsed['deterministic'] = _parse_bool_flag(nxt); i += 2; continue
+        i += 1
+    if tfg_rigid:
+        parsed['tfg_rigid'] = ','.join(tfg_rigid)
+    return parsed
+
+
+def _normalize_opendde_scalar(key, value):
+    if value is None:
+        return None
+    if key == 'tfg_rigid' and isinstance(value, (list, tuple)):
+        items = [str(v).strip() for v in value if str(v).strip()]
+        return ','.join(items) if items else None
+    if key == 'seeds' and isinstance(value, (list, tuple)):
+        return ','.join(str(v).strip() for v in value)
+    if key == 'seeds' and isinstance(value, int) and not isinstance(value, bool):
+        return str(value)
+    return value
+
+
+def _opendde_requested(original, key):
+    alias = 'opendde_' + key
+    has_alias = alias in original
+    has_key = key in original
+    if has_alias and has_key:
+        va = _normalize_opendde_scalar(key, original[alias])
+        vk = _normalize_opendde_scalar(key, original[key])
+        if canonical(va) != canonical(vk):
+            raise ValueError('conflicting request aliases')
+    if has_alias:
+        return True, _normalize_opendde_scalar(key, original[alias])
+    if has_key:
+        return True, _normalize_opendde_scalar(key, original[key])
+    return False, None
+
+
+def resolve_opendde_execution_settings(requested, manifest, *, artifact_sha256=None, sources=None):
+    if not isinstance(manifest, dict):
+        raise ValueError('OpenDDE execution manifest must be an object')
+    req = dict(requested or {})
+    for ck_key in ('opendde_checkpoint', 'checkpoint', 'model_version'):
+        raw = req.get(ck_key)
+        if raw is not None and ('v1' in str(raw).strip().lower() or str(raw).strip().lower() in ('opendde', 'opendde_abag')):
+            raise ValueError('OpenDDE v1 is forbidden; v2-only policy enforced')
+    if str(req.get('opendde_msa_backend', '')).strip().lower() == 'local':
+        raise ValueError('OpenDDE local MSA search is forbidden')
+    if manifest.get('schema_name') not in (None, 'opendde_run_manifest'):
+        raise ValueError('invalid OpenDDE execution manifest schema')
+    if manifest.get('v2_only') is not True or manifest.get('model_version') != 'opendde_v2':
+        raise ValueError('OpenDDE v1 or unversioned manifest rejected; v2-only required')
+    checkpoint = manifest.get('checkpoint_name')
+    if checkpoint not in OPENDDE_V2_CHECKPOINTS:
+        raise ValueError(f'invalid OpenDDE v2 checkpoint in manifest: {checkpoint!r}')
+    if manifest.get('use_template') is not False or manifest.get('use_rna_msa') is not False:
+        raise ValueError('OpenDDE manifest violates --use_template false / --use_rna_msa false policy')
+    if manifest.get('weights_license') != OPENDDE_WEIGHTS_LICENSE:
+        raise ValueError('OpenDDE manifest weights_license mismatch')
+    cmd_flags = _extract_opendde_cmd_flags(manifest.get('cmd'))
+    if cmd_flags.get('use_template') is True or cmd_flags.get('use_rna_msa') is True:
+        raise ValueError('OpenDDE cmd violates --use_template false / --use_rna_msa false policy')
+    effective = dict(OPENDDE_DEFAULTS)
+    effective.update(cmd_flags)
+    effective['checkpoint'] = checkpoint
+    for mkey in ('cp_size', 'dtype', 'use_msa', 'use_template', 'use_rna_msa', 'use_tfg_guidance', 'kernel_mode', 'low_memory', 'numeric_mode'):
+        if mkey in manifest and manifest[mkey] is not None:
+            effective[mkey] = manifest[mkey]
+    if 'msa_backend' in manifest and manifest['msa_backend'] is not None:
+        effective['msa_backend'] = str(manifest['msa_backend']).strip().lower()
+    elif req.get('opendde_msa_backend'):
+        backend = str(req['opendde_msa_backend']).strip().lower()
+        effective['msa_backend'] = 'colabfold_api' if backend == 'auto' else backend
+    elif not effective['use_msa']:
+        effective['msa_backend'] = 'none'
+    if effective['msa_backend'] == 'local':
+        raise ValueError('OpenDDE local MSA search is forbidden')
+    settings = []
+    for key in sorted(OPENDDE_KEYS):
+        present, req_val = _opendde_requested(req, key)
+        eff_val = _normalize_opendde_scalar(key, effective[key])
+        if present:
+            origin = 'request'
+        elif key in ('checkpoint', 'use_template', 'use_rna_msa', 'msa_backend', 'use_msa', 'dtype', 'kernel_mode', 'low_memory', 'numeric_mode', 'cp_size', 'use_tfg_guidance'):
+            origin = 'workflow_default'
+        else:
+            origin = 'runner_default'
+        settings.append(Setting(key=key, scope='run', requested=req_val, effective=eff_val, origin=origin))
+    src_list = [Source(scope=s['scope'], sha256=s['sha256'], size_bytes=s.get('size_bytes')) for s in (sources or [])]
+    digest_hex = artifact_sha256 or hashlib.sha256(canonical(manifest)).hexdigest()
+    return ExecutionReceipt(model='opendde', artifact_sha256=digest_hex, settings=settings, sources=src_list).model_dump()
+
+
 def prepare_receipt(job, root: Path, path: Path):
     """Hash the retained receipt bytes and independently bind requested origin.
 
@@ -176,6 +359,17 @@ def prepare_receipt(job, root: Path, path: Path):
     payload = json.loads(content)
     if not isinstance(payload, dict):
         raise ValueError('execution receipt must be an object')
+    if payload.get('schema_name') == 'opendde_run_manifest' or payload.get('model') == 'opendde':
+        if type(payload.get('schema_version')) is not int or payload['schema_version'] != 1:
+            raise ValueError('invalid execution receipt revision')
+        manifest = payload.get('manifest', payload)
+        original = (job.provenance or {}).get(REQUEST_KEY)
+        if not isinstance(original, dict):
+            original = dict(getattr(job, 'parameters', None) or {})
+        projection = resolve_opendde_execution_settings(
+            original, manifest, artifact_sha256=evidence['sha256'], sources=payload.get('sources') or []
+        )
+        return {'artifact': evidence, 'receipt': projection}
     if type(payload.get('schema_version')) is not int or payload['schema_version'] != 1 or type(payload.get('core_protein_scientific_contract')) is not int or payload['core_protein_scientific_contract'] != 1:
         raise ValueError('invalid execution receipt revision')
     original = (job.provenance or {}).get(REQUEST_KEY)

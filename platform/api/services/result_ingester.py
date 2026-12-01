@@ -2609,6 +2609,170 @@ async def _ingest_protenix_primary_publications(
                       }}
 
 
+_OPENDDE_V2_CHECKPOINTS = frozenset({"opendde_v2", "opendde_v2_co"})
+_OPENDDE_WEIGHTS_LICENSE = "OpenDDE-v2 Community License"
+
+
+def _load_opendde_run_manifest(output_root: Path) -> tuple[Optional[dict[str, Any]], Optional[Path]]:
+    candidates = [
+        output_root / "run" / "opendde" / "opendde_run_manifest.json",
+        output_root / "run" / "opendde_complex" / "opendde_run_manifest.json",
+        output_root / "run" / "opendde" / "original" / "opendde_run_manifest.json",
+        output_root / "run" / "opendde_complex" / "original" / "opendde_run_manifest.json",
+    ]
+    manifest_path = next((p for p in candidates if p.is_file()), None)
+    if manifest_path is None:
+        return None, None
+    raw = json.loads(manifest_path.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        raise RuntimeError("OpenDDE run manifest is not a JSON object")
+    if raw.get("schema_name") != "opendde_run_manifest" or raw.get("schema_version") != 1:
+        raise RuntimeError("OpenDDE run manifest schema is invalid")
+    if raw.get("v2_only") is not True or raw.get("model_version") != "opendde_v2":
+        raise RuntimeError("OpenDDE v1 run manifest rejected; v2-only policy enforced")
+    checkpoint = raw.get("checkpoint_name")
+    if checkpoint not in _OPENDDE_V2_CHECKPOINTS:
+        raise RuntimeError(f"OpenDDE v1 or invalid checkpoint rejected: {checkpoint!r}")
+    if raw.get("weights_license") != _OPENDDE_WEIGHTS_LICENSE:
+        raise RuntimeError("OpenDDE run manifest weights_license mismatch")
+    if raw.get("use_template") is not False or raw.get("use_rna_msa") is not False:
+        raise RuntimeError("OpenDDE run manifest violates --use_template false / --use_rna_msa false policy")
+    provenance = {
+        "model_version": "opendde_v2",
+        "v2_only": True,
+        "checkpoint_name": checkpoint,
+        "checkpoint_filename": raw.get("checkpoint_filename"),
+        "weights_license": raw.get("weights_license"),
+        "code_license": raw.get("code_license"),
+        "cp_size": raw.get("cp_size"),
+        "dtype": raw.get("dtype"),
+        "use_msa": raw.get("use_msa"),
+        "use_template": False,
+        "use_rna_msa": False,
+        "use_tfg_guidance": raw.get("use_tfg_guidance"),
+        "kernel_mode": raw.get("kernel_mode"),
+        "low_memory": raw.get("low_memory"),
+        "numeric_mode": raw.get("numeric_mode"),
+    }
+    return provenance, manifest_path
+
+
+async def _ingest_opendde_primary_publications(
+    job: Job, output_root: Path, session: AsyncSession,
+) -> None:
+    """Bind existing native OpenDDE v2 Designs to exact published producer keys and bytes."""
+    from .core_protein_result_contract import _artifact, validate_candidate_accounting
+    from .core_protein_execution_settings import KEY as EXEC_SETTINGS_KEY, prepare_receipt
+
+    def artifact(raw: str) -> tuple[dict[str, Any], bytes]:
+        return _artifact(output_root, os.fspath(_stage_path(raw, output_root)))
+
+    v2_provenance, manifest_path = _load_opendde_run_manifest(output_root)
+    exec_receipts = None
+    if manifest_path is not None:
+        exec_receipts = [prepare_receipt(job, output_root, manifest_path)]
+
+    publications = sorted((output_root / "run/opendde/producer").glob("*/publication.json"))
+    if not publications:
+        if v2_provenance is not None:
+            updated_prov = {**(job.provenance or {}), "opendde_v2_provenance": v2_provenance}
+            if exec_receipts is not None:
+                updated_prov[EXEC_SETTINGS_KEY] = exec_receipts
+            job.provenance = updated_prov
+        return
+    rows = list((await session.execute(select(Design).where(
+        Design.job_id == str(job.id), Design.source_stage.is_(None),
+    ))).scalars())
+    rows_by_path: dict[Path, list[Design]] = {}
+    for row in rows:
+        if row.pdb_path:
+            path = Path(row.pdb_path)
+            rows_by_path.setdefault((path if path.is_absolute() else output_root / path).resolve(), []).append(row)
+    prepared: dict[str, tuple[Design, dict[str, Any], dict[str, Any]]] = {}
+    inventory = []
+    seen_keys: set[str] = set()
+    for publication_path in publications:
+        publication_artifact, raw = artifact(str(publication_path))
+        publication = json.loads(raw)
+        if (publication.get("schema_name") != "structure_producer_publication"
+                or publication.get("schema_version") != 1):
+            raise RuntimeError("OpenDDE native publication schema is invalid")
+        descriptor = publication["producer_manifest"]
+        manifest_artifact, manifest_raw = artifact(descriptor["relative_path"])
+        if manifest_artifact["sha256"] != descriptor["sha256"]:
+            raise RuntimeError("OpenDDE original producer manifest hash mismatch")
+        manifest = json.loads(manifest_raw)
+        if (manifest.get("schema_name") not in {"structure_producer_candidates", "sequence_structure_producer_candidates"}
+                or manifest.get("schema_version") != 1 or not isinstance(manifest.get("candidates"), list)):
+            raise RuntimeError("OpenDDE original producer candidate schema is invalid")
+        candidates = {item["producer_output_key"]: item for item in manifest["candidates"]}
+        bindings = publication.get("bindings")
+        if (len(candidates) != len(manifest["candidates"]) or not candidates or not isinstance(bindings, list)
+                or len(bindings) != len(candidates) or {item["producer_output_key"] for item in bindings} != set(candidates)):
+            raise RuntimeError("OpenDDE native publication candidate set is incomplete or duplicated")
+        inventory.append({"publication": publication_artifact, "producer_manifest": manifest_artifact})
+        for binding in bindings:
+            key = binding["producer_output_key"]
+            candidate = candidates[key]
+            if key in seen_keys or candidate.get("producer_method") != "opendde":
+                raise RuntimeError("OpenDDE native producer identity is foreign or duplicated")
+            seen_keys.add(key)
+            structure, structure_bytes = artifact(binding["published_relative_path"])
+            if (structure["sha256"] != binding["sha256"] or len(structure_bytes) != binding["size_bytes"]
+                    or structure["sha256"] != candidate["producer_artifact_sha256"]
+                    or binding["source_format"] != candidate["source_format"]):
+                raise RuntimeError("OpenDDE native structure identity differs from original producer")
+            matches = rows_by_path.get(Path(structure["path"]).resolve(), [])
+            if len(matches) != 1:
+                raise RuntimeError("OpenDDE publication must match exactly one primary Design path")
+            design = matches[0]
+            if design.name in prepared:
+                raise RuntimeError("OpenDDE primary Design identity is duplicated")
+            metrics, _ = artifact(design.json_path)
+            artifacts = {"structure": structure, "metrics": metrics}
+            provenance = design.provenance if isinstance(design.provenance, dict) else {}
+            prior = provenance.get("native_producer")
+            if prior is not None and not _strict_canonical_json_equal(prior, candidate):
+                raise RuntimeError("OpenDDE immutable native producer replay conflicts")
+            confidence = design.confidence_metrics if isinstance(design.confidence_metrics, dict) else {}
+            prior_artifacts = confidence.get("core_protein_candidate_artifacts")
+            if prior_artifacts is not None and not _strict_canonical_json_equal(prior_artifacts, artifacts):
+                raise RuntimeError("OpenDDE immutable native artifact replay conflicts")
+            prepared[design.name] = (design, candidate, artifacts)
+    summary = validate_candidate_accounting(
+        stage_id="opendde", requested_count=None, generated_ids=list(prepared),
+        dispositions=[{"candidate_id": name, "disposition": "selected"} for name in prepared],
+        expected_publication_ids=list(prepared), persisted_ids=[row.name for row in rows],
+    )
+    prior_inventory = (job.provenance or {}).get("opendde_primary_publication")
+    if prior_inventory is not None and not _strict_canonical_json_equal(prior_inventory, inventory):
+        raise RuntimeError("OpenDDE native publication inventory replay conflicts")
+    for design, candidate, artifacts in prepared.values():
+        design.producer_model_id = candidate["producer_method"]
+        design_prov = {**(design.provenance or {}), "native_producer": candidate}
+        if v2_provenance is not None:
+            design_prov["opendde_v2_provenance"] = v2_provenance
+        design.provenance = design_prov
+        design_conf = {**(design.confidence_metrics or {}), "core_protein_candidate_artifacts": artifacts}
+        if exec_receipts is not None:
+            design_conf[EXEC_SETTINGS_KEY] = exec_receipts
+        design.confidence_metrics = design_conf
+    job_prov = {
+        **(job.provenance or {}),
+        "opendde_primary_publication": inventory,
+        "core_protein_candidate_publication": {
+            "summary": summary,
+            "manifest": inventory[0]["publication"],
+            "candidates": {name: value[2] for name, value in prepared.items()},
+        },
+    }
+    if v2_provenance is not None:
+        job_prov["opendde_v2_provenance"] = v2_provenance
+    if exec_receipts is not None:
+        job_prov[EXEC_SETTINGS_KEY] = exec_receipts
+    job.provenance = job_prov
+
+
 async def ingest_component_projection(
     job: Job,
     output_dir: str,
@@ -2983,6 +3147,11 @@ async def _publish_primary_results(
         output_path = (resolve_runtime_data_path(output_path) if output_path.is_absolute()
                        else get_data_root() / output_dir)
         await _ingest_protenix_primary_publications(job, output_path, session)
+    if model_id == "opendde" and job is not None:
+        output_path = Path(output_dir)
+        output_path = (resolve_runtime_data_path(output_path) if output_path.is_absolute()
+                       else get_data_root() / output_dir)
+        await _ingest_opendde_primary_publications(job, output_path, session)
     await session.flush()
     if closeout is not None and job is not None:
         job.provenance = {**(job.provenance or {}),
@@ -4956,7 +5125,9 @@ async def ingest_loose_files(
         if not protenix_base.exists():
             protenix_base = output_path / "run" / "protenix" / "predictions"
         protenix_run_base = output_path / "run" / "protenix_complex" / "predictions"
-        for pbase in [protenix_base, protenix_run_base]:
+        opendde_run_base = output_path / "run" / "opendde" / "predictions"
+        opendde_complex_base = output_path / "run" / "opendde_complex" / "predictions"
+        for pbase in [protenix_base, protenix_run_base, opendde_run_base, opendde_complex_base]:
             if pbase.exists():
                 for subdir in pbase.iterdir():
                     if subdir.is_dir():
@@ -5337,7 +5508,11 @@ async def ingest_loose_files(
                                 import re
                                 label = re.sub(r"[^A-Za-z0-9._-]", "_", relative.with_suffix('').as_posix())[:100]
                                 digest = hashlib.sha256(relative.as_posix().encode()).hexdigest()[:12]
-                                design_name = f"protenix_{label}_{digest}"
+                                _is_opendde = (
+                                    str(getattr(current_job, "model_id", "") or "").strip().lower() == "opendde"
+                                    or str(job_params.get("pred_method", "")).strip().lower() == "opendde"
+                                )
+                                design_name = f"{'opendde' if _is_opendde else 'protenix'}_{label}_{digest}"
 
                 if design_name in ingested_names:
                     metric_results_found = True
@@ -5376,7 +5551,11 @@ async def ingest_loose_files(
                 if plddt is not None and plddt <= 1.0:
                     plddt = plddt * 100.0
 
-                conf_score = metrics.get('ranking_score') or metrics.get('confidence_score')
+                conf_score = (
+                    metrics.get('ranking_score') if metrics.get('ranking_score') is not None
+                    else metrics.get('pb_ranking_score') if metrics.get('pb_ranking_score') is not None
+                    else metrics.get('confidence_score')
+                )
                 ptm = metrics.get('full_ptm') or metrics.get('ptm')
                 iptm = metrics.get('full_iptm') or metrics.get('iptm')
                 protein_iptm = metrics.get('protein_iptm')
@@ -5466,7 +5645,10 @@ async def ingest_loose_files(
                     stage_mode=(metrics.get("stage_mode") or job_context.get("stage_mode")),
                     selected_loop_scope=job_context.get("selected_loop_scope"),
                     provenance=job_context.get("provenance", {}),
-                    producer_model_id="protenix",
+                    producer_model_id=("opendde" if (
+                        str(getattr(current_job, "model_id", "") or "").strip().lower() == "opendde"
+                        or str(job_params.get("pred_method", "")).strip().lower() == "opendde"
+                    ) else "protenix"),
                     **_geometry_design_fields(geometry_fields),
 
                     plddt_overall=safe_float(plddt),
