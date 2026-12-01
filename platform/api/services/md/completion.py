@@ -168,7 +168,7 @@ async def _ingest_durable_artifacts(job: MDJobRecord, session: Any, *, _inventor
         key = (item.replica_index, item.path.relative_to(root).as_posix())
         by_file.setdefault(key, []).append(item)
     for aliases in by_file.values():
-        item = aliases[0]
+        item = next((alias for alias in aliases if alias.semantic_role), aliases[0])
         if any((alias.sha256, alias.bytes, alias.path) != (item.sha256, item.bytes, item.path)
                for alias in aliases):
             raise MDResultError("MD_ARTIFACT_PROVENANCE_INVALID", "MD file aliases have conflicting byte identity", 409)

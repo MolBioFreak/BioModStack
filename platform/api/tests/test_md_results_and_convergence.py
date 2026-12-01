@@ -354,3 +354,65 @@ def test_stream_verified_artifact_etag_304_and_range_416() -> None:
     res_416 = _stream_verified_artifact(h2, name="trajectory.xtc", size=6, request=req_416, sha256=digest)
     assert res_416.status_code == 416
     assert h2.closed
+
+
+@pytest.mark.asyncio
+async def test_project_durable_md_artifacts_accepts_aliased_analysis_trajectory(tmp_path: Path) -> None:
+    from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+    from database import Base, Job, JobArtifact, MdAttemptSegment, MdReplicaRun, MdRun
+    from services.md.artifacts import project_durable_md_artifacts
+
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'md_alias.db'}")
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    Session = async_sessionmaker(engine, expire_on_commit=False)
+    try:
+        async with Session() as session:
+            parent = Job(id="md-parent", name="md", model_id="molecular_dynamics", mode="simulate", status="completed", params={})
+            child = Job(id="md-child-0", name="md-r0", model_id="molecular_dynamics", mode="simulate",
+                        status="completed", params={}, parent_job_id="md-parent", child_stage="md_replica")
+            md_run = MdRun(job_id="md-parent", normalized_request={}, request_sha256="0" * 64, phase="completed",
+                           chemistry_profile_id="amber", chemistry_profile_sha256="d" * 64, chemistry_assurance="qualified")
+            replica = MdReplicaRun(id="rep-0", md_job_id="md-parent", replica_index=0, child_job_id="md-child-0", attempt=1, state="completed", engine="gromacs")
+            segment = MdAttemptSegment(id="seg-0", replica_run_id="rep-0", segment_index=0, state="completed", execution_plan_sha256="c" * 64, compatibility_key="gromacs:test")
+            traj_sha = "a" * 64
+            map_sha = "b" * 64
+            traj_art = JobArtifact(
+                id="art-traj", owner_job_id="md-child-0", attempt=1,
+                logical_path="replicas/replica_0/production/production.xtc",
+                storage_path=str(tmp_path / "production.xtc"),
+                sha256=traj_sha, bytes=128, media_type="application/octet-stream",
+                provenance={
+                    "schema": "bms.md.artifact-provenance.v1",
+                    "md_job_id": "md-parent",
+                    "replica_run_id": "rep-0",
+                    "segment_id": "seg-0",
+                    "semantic_role": "md_artifact:stage_production_trajectory",
+                    "semantic_roles": ["analysis_trajectory", "md_artifact:stage_production_trajectory"],
+                    "sources": [],
+                },
+            )
+            map_art = JobArtifact(
+                id="art-map", owner_job_id="md-child-0", attempt=1,
+                logical_path="replicas/replica_0/analysis/trajectory-frame-map.json",
+                storage_path=str(tmp_path / "trajectory-frame-map.json"),
+                sha256=map_sha, bytes=64, media_type="application/json",
+                provenance={
+                    "schema": "bms.md.artifact-provenance.v1",
+                    "md_job_id": "md-parent",
+                    "replica_run_id": "rep-0",
+                    "segment_id": "seg-0",
+                    "semantic_role": "trajectory_frame_map",
+                    "sources": [{"artifact_id": "art-traj", "sha256": traj_sha}],
+                },
+            )
+            session.add_all([parent, child, md_run, replica, segment, traj_art, map_art])
+            await session.commit()
+
+            projection = await project_durable_md_artifacts(
+                session, job_id="md-parent", replicas=[replica], segments=[segment], checkpoints=[]
+            )
+            assert projection.payload["status"] == "bound"
+            assert len(projection.payload["artifacts"]) == 2
+    finally:
+        await engine.dispose()
