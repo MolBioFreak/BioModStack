@@ -7,6 +7,11 @@ import { MemoryRouter } from 'react-router-dom';
 
 import { ConformationalMappingLauncher } from '../src/components/conformationalMapping/ConformationalMappingLauncher.js';
 import { compileCmRuntimePolicy } from '../src/components/conformationalMapping/conformationalMappingApi.js';
+import {
+    getDedicatedTemplateInitialValues,
+    normalizeBioEmu2TemplateDraft,
+    serializeConformationalMappingTemplateDraft,
+} from '../src/components/jobSubmissionTemplateState.js';
 import type { ModelIntegrationConfig } from '../src/lib/api.js';
 import type {
     CmSource,
@@ -100,6 +105,7 @@ test('runtime policy overrides are executable only for Protenix', () => {
     assert.deepEqual(compileCmRuntimePolicy('protenix_v2_ensemble', true, 12, 240), { use_default_params: true });
     assert.deepEqual(compileCmRuntimePolicy('confornets', false, 12, 240), { use_default_params: true });
     assert.deepEqual(compileCmRuntimePolicy('external_import', false, 12, 240), { use_default_params: true });
+    assert.deepEqual(compileCmRuntimePolicy('bioemu2_ensemble', false, 12, 240), { use_default_params: true });
 });
 
 test('rendered external import refresh clears stale IDs, filters formats, becomes ready, and submits exact payload', async () => {
@@ -407,4 +413,158 @@ test('default opt-in OFF allows submission without Frustratometer integration co
     assert.equal('state_landscape_comparison' in submissions[0], false);
     await act(async () => { renderer!.unmount(); });
     client.clear();
+});
+
+
+test('rendered BioEmu2 launcher defaults seeds=[42] and samples=16, submits exact bioemu2 payload, and omits bioemu2 on other backends', async () => {
+    memory.clear();
+    const submissions: CmSubmitRequest[] = [];
+    const snapshotSource: CmSource = {
+        source_id: 'snap-bioemu2',
+        source_kind: 'complex_snapshot',
+        format: 'json',
+        sha256: 'c'.repeat(64),
+        bytes: 2048,
+        metadata: { target_ids: ['target-bio'] },
+        created_at: '2026-12-01T00:00:00Z',
+        authority_receipt: {
+            schema_name: 'cm_source_authority_receipt',
+            schema_version: 1,
+            source_id: 'snap-bioemu2',
+            source_kind: 'complex_snapshot',
+            content_sha256: 'c'.repeat(64),
+            authority_kind: 'complex_snapshot_normalization',
+            payload: { target_ids: ['target-bio'], chain_ids: ['A', 'B'] },
+            receipt_sha256: 'd'.repeat(64),
+        },
+    };
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } });
+    let renderer: ReactTestRenderer;
+    await act(async () => {
+        renderer = create(React.createElement(
+            QueryClientProvider,
+            { client },
+            React.createElement(
+                MemoryRouter,
+                null,
+                React.createElement(ConformationalMappingLauncher, {
+                    initialValues: {
+                        name: 'BioEmu2 ensemble run',
+                        backend: 'protenix_v2_ensemble',
+                        registered_snapshot_id: 'snap-bioemu2',
+                    },
+                    services: {
+                        listSources: async () => [snapshotSource],
+                        loadFrustratometerIntegration,
+                        submitRequest: async (payload: CmSubmitRequest) => {
+                            submissions.push(payload);
+                            return {
+                                request_id: `req-${submissions.length}`,
+                                job_id: `req-${submissions.length}`,
+                                status: 'queued',
+                                backend: payload.backend,
+                                request_sha256: 'a'.repeat(64),
+                                coordinate_plan_sha256: 'b'.repeat(64),
+                                expected_cardinality: 16,
+                            };
+                        },
+                    },
+                }),
+            ),
+        ));
+        await new Promise<void>((resolve) => setTimeout(resolve, 25));
+    });
+    await act(async () => { await new Promise<void>((resolve) => setTimeout(resolve, 0)); });
+
+    const root = renderer!.root;
+    // Protenix submission must omit bioemu2
+    const submitBtn = () => root.findAllByType('button').find((node) => node.props.children === 'Launch conformational mapping')!;
+    await act(async () => {
+        submitBtn().props.onClick();
+        await new Promise<void>((resolve) => setImmediate(resolve));
+    });
+    assert.equal(submissions.length, 1);
+    assert.equal(submissions[0].backend, 'protenix_v2_ensemble');
+    assert.equal('bioemu2' in submissions[0], false);
+
+    // Switch to BioEmu2 (All-Atom Ensemble)
+    const bioBtn = root.findAllByType('button').find((node) => hasText(node, 'BioEmu2 (All-Atom Ensemble)'));
+    assert.ok(bioBtn, 'BioEmu2 backend button was not rendered');
+    await act(async () => { bioBtn.props.onClick(); });
+    assert.equal(root.findByProps({ 'aria-label': 'Ordered seeds' }).props.value, '42');
+    assert.equal(root.findByProps({ 'aria-label': 'Samples per seed' }).props.value, 16);
+    // Opt-in exclude checkbox hidden when Frustratometer is OFF
+    assert.equal(root.findAllByProps({ 'aria-label': 'Exclude physicality-rejected frames from Frustratometer' }).length, 0);
+
+    // Add a contact constraint
+    const addContactBtn = root.findAllByType('button').find((node) => node.props.children === 'Add contact');
+    assert.ok(addContactBtn, 'Add contact button missing');
+    await act(async () => { addContactBtn.props.onClick(); });
+    await act(async () => {
+        root.findByProps({ 'aria-label': 'Contact 1 residue A' }).props.onChange({ target: { value: '12' } });
+        root.findByProps({ 'aria-label': 'Contact 1 residue B' }).props.onChange({ target: { value: '45' } });
+        root.findByProps({ 'aria-label': 'Contact 1 max distance (Å)' }).props.onChange({ target: { value: '7.5' } });
+    });
+
+    await act(async () => {
+        submitBtn().props.onClick();
+        await new Promise<void>((resolve) => setImmediate(resolve));
+    });
+    assert.equal(submissions.length, 2);
+    assert.equal(submissions[1].backend, 'bioemu2_ensemble');
+    assert.equal(submissions[1].registered_snapshot_id, 'snap-bioemu2');
+    assert.deepEqual(submissions[1].ordered_seeds, [42]);
+    assert.equal(submissions[1].samples_per_seed, 16);
+    assert.deepEqual(submissions[1].bioemu2, {
+        mode: 'equilibrium',
+        sampler_preset: 'default',
+        num_steps: 200,
+        batch_size: 4,
+        precision: 'bf16-mixed',
+        matmul_precision: 'high',
+        physicality_filter_mode: 'high_quality',
+        contacts: [{ chain_a: 'A', residue_a: 12, chain_b: 'B', residue_b: 45, max_distance_angstrom: 7.5 }],
+        compute_pairwise_rmsd: true,
+    });
+
+    await act(async () => { renderer!.unmount(); });
+    client.clear();
+});
+
+
+test('jobSubmissionTemplateState normalizes BioEmu2 drafts and strips bioemu2 on non-BioEmu2 backends', () => {
+    const template = getDedicatedTemplateInitialValues('conformational_mapping');
+    assert.ok(template);
+    assert.deepEqual(template.bioemu2, {
+        mode: 'equilibrium',
+        sampler_preset: 'default',
+        num_steps: 200,
+        batch_size: 4,
+        precision: 'bf16-mixed',
+        matmul_precision: 'high',
+        physicality_filter_mode: 'high_quality',
+        contacts: [],
+        compute_pairwise_rmsd: true,
+    });
+    const normalized = normalizeBioEmu2TemplateDraft({
+        mode: 'structure',
+        sampler_preset: 'physicality',
+        num_steps: 100,
+        batch_size: 8,
+        precision: '32-true',
+        matmul_precision: 'highest',
+        physicality_filter_mode: 'no_filter',
+        compute_pairwise_rmsd: false,
+        contacts: [
+            { chain_a: 'A', residue_a: 10, chain_b: 'B', residue_b: 20, max_distance_angstrom: 8, min_distance_angstrom: 2.5 },
+            { chain_a: '', residue_a: 0, chain_b: 'B', residue_b: 20, max_distance_angstrom: -1 },
+        ],
+    });
+    assert.deepEqual(normalized.contacts, [
+        { chain_a: 'A', residue_a: 10, chain_b: 'B', residue_b: 20, max_distance_angstrom: 8, min_distance_angstrom: 2.5 },
+    ]);
+    const stripped = serializeConformationalMappingTemplateDraft('protenix_v2_ensemble', { backend: 'protenix_v2_ensemble', bioemu2: normalized });
+    assert.equal('bioemu2' in stripped, false);
+    const kept = serializeConformationalMappingTemplateDraft('bioemu2_ensemble', { backend: 'bioemu2_ensemble', bioemu2: normalized });
+    assert.deepEqual(kept.bioemu2, normalized);
 });

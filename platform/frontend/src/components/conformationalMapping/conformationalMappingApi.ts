@@ -44,7 +44,7 @@ export interface CmFrustratometerSourceInspection {
     mapped_residues: CmFrustratometerInspectableResidue[];
 }
 
-export type CmBackend = 'protenix_v2_ensemble' | 'confornets' | 'external_import';
+export type CmBackend = 'protenix_v2_ensemble' | 'bioemu2_ensemble' | 'confornets' | 'external_import';
 export type CmSourceKind =
     | 'complex_snapshot'
     | 'structure_upload'
@@ -135,8 +135,102 @@ export interface CmConfornetsControls {
     compute_evaluation: boolean;
 }
 
+export type CmBioEmu2Mode = 'equilibrium' | 'structure';
+export type CmBioEmu2SamplerPreset = 'default' | 'physicality';
+export type CmBioEmu2Precision = 'bf16-mixed' | '32-true';
+export type CmBioEmu2MatmulPrecision = 'high' | 'highest' | 'medium';
+export type CmBioEmu2PhysicalityMode = 'high_quality' | 'high_quality_per_residue' | 'no_violations' | 'no_filter';
+
+export interface CmBioEmu2Contact {
+    chain_a: string;
+    residue_a: number;
+    chain_b: string;
+    residue_b: number;
+    max_distance_angstrom: number;
+    min_distance_angstrom?: number;
+}
+
+export interface CmBioEmu2Settings {
+    mode: CmBioEmu2Mode;
+    sampler_preset: CmBioEmu2SamplerPreset;
+    num_steps: number;
+    batch_size: number;
+    precision: CmBioEmu2Precision;
+    matmul_precision: CmBioEmu2MatmulPrecision;
+    physicality_filter_mode: CmBioEmu2PhysicalityMode;
+    contacts: CmBioEmu2Contact[];
+    compute_pairwise_rmsd: boolean;
+}
+
+export const DEFAULT_CM_BIOEMU2_SETTINGS: CmBioEmu2Settings = Object.freeze({
+    mode: 'equilibrium',
+    sampler_preset: 'default',
+    num_steps: 200,
+    batch_size: 4,
+    precision: 'bf16-mixed',
+    matmul_precision: 'high',
+    physicality_filter_mode: 'high_quality',
+    contacts: [],
+    compute_pairwise_rmsd: true,
+});
+
+export type CmCandidatePhysicalityStatus = 'passed' | 'rejected' | 'not_checked';
+
+export interface CmCandidatePhysicality {
+    status: CmCandidatePhysicalityStatus;
+    reason: string | null;
+    mode: CmBioEmu2PhysicalityMode;
+    checked: boolean;
+}
+
+export interface CmBioEmu2MdsCoordinate {
+    candidate_id: string;
+    x: number;
+    y: number;
+    cluster_id?: number | string | null;
+}
+
+export interface CmBioEmu2MdsStatsRunRef {
+    run_id: string;
+    workspace_id?: string | null;
+    tool_id?: string | null;
+    tool_version?: string | null;
+    method_version?: string | null;
+    role?: string | null;
+}
+
+export interface CmBioEmu2MdsClusterSummary {
+    cluster_count?: number;
+    n_clusters?: number;
+    silhouette?: number | null;
+    silhouette_score?: number | null;
+    medoids?: Array<string | number>;
+    medoid_candidate_ids?: string[];
+    cluster_sizes?: Record<string, number> | number[];
+    [key: string]: unknown;
+}
+
+export type CmBioEmu2MdsStatus = 'available' | 'unavailable' | 'not_computed';
+
+export interface CmBioEmu2MdsSummary {
+    schema_name?: string;
+    schema_version?: number;
+    status: CmBioEmu2MdsStatus;
+    reason?: string | null;
+    stats_backend?: string | null;
+    stats_tool_id?: string | null;
+    stats_run?: CmBioEmu2MdsStatsRunRef | null;
+    candidate_ids: string[];
+    coordinates: CmBioEmu2MdsCoordinate[];
+    cluster_summary?: CmBioEmu2MdsClusterSummary | null;
+    analysis_run_id?: string | null;
+    method?: string | null;
+    stale?: boolean;
+}
+
 export type CmBackendCoordinates =
     | { backend: 'protenix_v2_ensemble'; target_id: string; ordered_seed: number; sample_index: number }
+    | { backend: 'bioemu2_ensemble'; target_id: string; ordered_seed: number; sample_index: number }
     | { backend: 'confornets'; target_id: string; task: string; test_case_id: string; reference_id: string | null; run_index: number; saved_step: number; confornet_index: number; sample_index: number }
     | { backend: 'external_import'; target_id: string; staged_index: number; source_content_sha256: string; staged_receipt_sha256: string };
 
@@ -193,6 +287,7 @@ export interface CmSubmitRequest extends ExecutionPlacement {
     registered_config_id?: string;
     registered_transfer_id?: string;
     confornets?: CmConfornetsControls;
+    bioemu2?: CmBioEmu2Settings;
 }
 
 export interface CmSubmitReceipt extends ExecutionPlacement {

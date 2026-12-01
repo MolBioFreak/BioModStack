@@ -1,5 +1,13 @@
 import type {
     CmArtifact,
+    CmBioEmu2MdsClusterSummary,
+    CmBioEmu2MdsCoordinate,
+    CmBioEmu2MdsStatsRunRef,
+    CmBioEmu2MdsStatus,
+    CmBioEmu2MdsSummary,
+    CmBioEmu2PhysicalityMode,
+    CmCandidatePhysicality,
+    CmCandidatePhysicalityStatus,
     CmFrustratometerRequiredness,
     CmFrustratometerSelectionMode,
     CmFrustratometerSummary,
@@ -12,6 +20,7 @@ import type {
 
 export const APPROVED_CM_CONTRACTS = new Set([
     'conformational_mapping_protenix_v1',
+    'conformational_mapping_bioemu2_v1',
     'conformational_mapping_confornets_v1',
     'conformational_mapping_import_v1',
     'conformational_mapping_analysis_v1',
@@ -27,6 +36,7 @@ export interface CmCandidate {
     authoritative_structure_path: string;
     authoritative_structure_sha256: string;
     sidecar_paths: string[];
+    physicality?: CmCandidatePhysicality;
 }
 
 export interface CmEnsemble {
@@ -189,6 +199,12 @@ const validateCoordinates = (value: Record<string, unknown>): void => {
         integer(value.sample_index, 'Protenix sample coordinate is malformed', 0);
         return;
     }
+    if (value.backend === 'bioemu2_ensemble') {
+        const seedValue = integer(value.ordered_seed, 'BioEmu2 seed coordinate is malformed');
+        if (seedValue < -2147483648 || seedValue > 2147483647) throw new Error('BioEmu2 seed coordinate is outside signed 32-bit range');
+        integer(value.sample_index, 'BioEmu2 sample coordinate is malformed', 0);
+        return;
+    }
     if (value.backend === 'confornets') {
         if (!['diversity', 'mse', 'transfer'].includes(string(value.task, 'ConforNets task coordinate is missing'))) {
             throw new Error('ConforNets task coordinate is unknown');
@@ -283,10 +299,19 @@ export const canonicalEnsemble = (results: CmResults): CmEnsemble => {
         if (coordinates.backend !== payload.backend) throw new Error('Candidate backend coordinate is inconsistent');
         string(candidate.authoritative_structure_path, 'Candidate structure authority is missing');
         sha(candidate.authoritative_structure_sha256, 'Candidate structure hash is malformed');
-        const expectedSidecarCount = payload.backend === 'external_import' ? 0 : 2;
-        if (!Array.isArray(candidate.sidecar_paths) || candidate.sidecar_paths.length !== expectedSidecarCount
+        if (!Array.isArray(candidate.sidecar_paths)
             || candidate.sidecar_paths.some((item) => typeof item !== 'string' || !item)) {
             throw new Error('Candidate sidecar authority is malformed');
+        }
+        if (payload.backend === 'external_import' && candidate.sidecar_paths.length !== 0) {
+            throw new Error('Candidate sidecar authority is malformed');
+        }
+        if ((payload.backend === 'protenix_v2_ensemble' || payload.backend === 'confornets')
+            && candidate.sidecar_paths.length !== 2) {
+            throw new Error('Candidate sidecar authority is malformed');
+        }
+        if (Object.prototype.hasOwnProperty.call(candidate, 'physicality') && candidate.physicality !== undefined) {
+            parseCandidatePhysicality(candidate.physicality);
         }
     });
     sha(payload.request_sha256, 'Ensemble request hash is malformed');
@@ -319,7 +344,7 @@ export const candidateLabel = (candidate: CmCandidate): string => {
     const coordinate = candidate.backend_coordinates;
     const backend = coordinate.backend;
     const target = string(coordinate.target_id, 'Candidate target coordinate is missing');
-    if (backend === 'protenix_v2_ensemble') {
+    if (backend === 'protenix_v2_ensemble' || backend === 'bioemu2_ensemble') {
         return `${target} · seed ${String(coordinate.ordered_seed)} · sample ${Number(coordinate.sample_index) + 1}`;
     }
     if (backend === 'confornets') {
@@ -478,6 +503,200 @@ export const canonicalFrustratometerSummary = (results: CmResults): CmFrustratom
         max_candidates: maxCandidates,
         selection_mode: payload.selection_mode as CmFrustratometerSelectionMode,
         exclude_physicality_rejected: payload.exclude_physicality_rejected,
+    };
+};
+
+const CM_BIOEMU2_PHYSICALITY_STATUSES = new Set<CmCandidatePhysicalityStatus>([
+    'passed',
+    'rejected',
+    'not_checked',
+]);
+const CM_BIOEMU2_PHYSICALITY_MODES = new Set<CmBioEmu2PhysicalityMode>([
+    'high_quality',
+    'high_quality_per_residue',
+    'no_violations',
+    'no_filter',
+]);
+const CM_BIOEMU2_PHYSICALITY_KEYS = new Set(['status', 'reason', 'mode', 'checked']);
+
+export const parseCandidatePhysicality = (value: unknown): CmCandidatePhysicality => {
+    const rec = object(value, 'Candidate physicality metadata is malformed');
+    const unknownKeys = Object.keys(rec).filter((key) => !CM_BIOEMU2_PHYSICALITY_KEYS.has(key));
+    if (unknownKeys.length > 0) {
+        throw new Error(`Candidate physicality metadata has unknown keys: ${unknownKeys.sort().join(', ')}`);
+    }
+    if (typeof rec.status !== 'string'
+        || !CM_BIOEMU2_PHYSICALITY_STATUSES.has(rec.status as CmCandidatePhysicalityStatus)) {
+        throw new Error('Candidate physicality status is invalid');
+    }
+    const reason = rec.reason;
+    if (reason !== null && (typeof reason !== 'string' || !reason.trim())) {
+        throw new Error('Candidate physicality reason must be null or a non-empty string');
+    }
+    if (typeof rec.mode !== 'string'
+        || !CM_BIOEMU2_PHYSICALITY_MODES.has(rec.mode as CmBioEmu2PhysicalityMode)) {
+        throw new Error('Candidate physicality mode is invalid');
+    }
+    if (typeof rec.checked !== 'boolean') {
+        throw new Error('Candidate physicality checked flag must be a boolean');
+    }
+    return {
+        status: rec.status as CmCandidatePhysicalityStatus,
+        reason,
+        mode: rec.mode as CmBioEmu2PhysicalityMode,
+        checked: rec.checked,
+    };
+};
+
+export const formatCandidatePhysicalityLabel = (
+    physicality?: CmCandidatePhysicality | null,
+): string => {
+    if (!physicality || physicality.status === 'not_checked') {
+        return 'Physicality: Not checked';
+    }
+    if (physicality.status === 'passed') {
+        return 'Physicality: Passed';
+    }
+    return physicality.reason
+        ? `Physicality: Rejected (${physicality.reason})`
+        : 'Physicality: Rejected';
+};
+
+const CM_BIOEMU2_MDS_STATUSES = new Set<CmBioEmu2MdsStatus>([
+    'available',
+    'unavailable',
+    'not_computed',
+]);
+
+const optionalNullableString = (value: unknown, label: string): string | null | undefined => {
+    if (value === undefined) return undefined;
+    if (value === null) return null;
+    if (typeof value !== 'string' || !value.trim()) {
+        throw new Error(`${label} must be null or a non-empty string`);
+    }
+    return value;
+};
+
+const parseBioEmu2MdsStatsRun = (value: unknown): CmBioEmu2MdsStatsRunRef | null | undefined => {
+    if (value === undefined) return undefined;
+    if (value === null) return null;
+    const rec = object(value, 'Canonical BioEmu2 MDS stats_run is malformed');
+    const runId = string(rec.run_id, 'Canonical BioEmu2 MDS stats_run.run_id is missing');
+    return {
+        run_id: runId,
+        ...(rec.workspace_id !== undefined ? { workspace_id: optionalNullableString(rec.workspace_id, 'BioEmu2 MDS stats_run.workspace_id') } : {}),
+        ...(rec.tool_id !== undefined ? { tool_id: optionalNullableString(rec.tool_id, 'BioEmu2 MDS stats_run.tool_id') } : {}),
+        ...(rec.tool_version !== undefined ? { tool_version: optionalNullableString(rec.tool_version, 'BioEmu2 MDS stats_run.tool_version') } : {}),
+        ...(rec.method_version !== undefined ? { method_version: optionalNullableString(rec.method_version, 'BioEmu2 MDS stats_run.method_version') } : {}),
+        ...(rec.role !== undefined ? { role: optionalNullableString(rec.role, 'BioEmu2 MDS stats_run.role') } : {}),
+    };
+};
+
+const parseBioEmu2MdsClusterSummary = (value: unknown): CmBioEmu2MdsClusterSummary | null | undefined => {
+    if (value === undefined) return undefined;
+    if (value === null) return null;
+    const rec = object(value, 'Canonical BioEmu2 MDS cluster_summary is malformed');
+    if (rec.cluster_count !== undefined && rec.cluster_count !== null) {
+        integer(rec.cluster_count, 'BioEmu2 MDS cluster_summary.cluster_count is malformed', 0);
+    }
+    if (rec.n_clusters !== undefined && rec.n_clusters !== null) {
+        integer(rec.n_clusters, 'BioEmu2 MDS cluster_summary.n_clusters is malformed', 0);
+    }
+    if (rec.silhouette !== undefined && rec.silhouette !== null
+        && (typeof rec.silhouette !== 'number' || !Number.isFinite(rec.silhouette))) {
+        throw new Error('BioEmu2 MDS cluster_summary.silhouette is malformed');
+    }
+    if (rec.silhouette_score !== undefined && rec.silhouette_score !== null
+        && (typeof rec.silhouette_score !== 'number' || !Number.isFinite(rec.silhouette_score))) {
+        throw new Error('BioEmu2 MDS cluster_summary.silhouette_score is malformed');
+    }
+    if (rec.medoids !== undefined && rec.medoids !== null) {
+        if (!Array.isArray(rec.medoids) || rec.medoids.some((item) => (typeof item !== 'string' || !item) && !Number.isInteger(item))) {
+            throw new Error('BioEmu2 MDS cluster_summary.medoids is malformed');
+        }
+    }
+    if (rec.medoid_candidate_ids !== undefined && rec.medoid_candidate_ids !== null) {
+        uniqueCandidateIdList(rec.medoid_candidate_ids, 'BioEmu2 MDS cluster_summary.medoid_candidate_ids');
+    }
+    if (rec.cluster_sizes !== undefined && rec.cluster_sizes !== null) {
+        if (Array.isArray(rec.cluster_sizes)) {
+            rec.cluster_sizes.forEach((item) => integer(item, 'BioEmu2 MDS cluster_summary.cluster_sizes entry is malformed', 0));
+        } else {
+            const sizes = object(rec.cluster_sizes, 'BioEmu2 MDS cluster_summary.cluster_sizes is malformed');
+            Object.values(sizes).forEach((item) => integer(item, 'BioEmu2 MDS cluster_summary.cluster_sizes entry is malformed', 0));
+        }
+    }
+    return rec as CmBioEmu2MdsClusterSummary;
+};
+
+export const canonicalBioEmu2Mds = (results: CmResults): CmBioEmu2MdsSummary | null => {
+    requireApprovedCmResults(results);
+    const matches = results.records.filter((item) => item.type === 'bioemu2_mds');
+    if (matches.length === 0) return null;
+    if (matches.length !== 1) throw new Error('Canonical BioEmu2 MDS authority is ambiguous');
+    const payload = object(matches[0].payload, 'Canonical BioEmu2 MDS record is malformed');
+    if (typeof payload.status !== 'string' || !CM_BIOEMU2_MDS_STATUSES.has(payload.status as CmBioEmu2MdsStatus)) {
+        throw new Error('Canonical BioEmu2 MDS status is invalid');
+    }
+    const status = payload.status as CmBioEmu2MdsStatus;
+    const reason = optionalNullableString(payload.reason, 'Canonical BioEmu2 MDS reason');
+    const candidateIds = uniqueCandidateIdList(payload.candidate_ids, 'Canonical BioEmu2 MDS candidate_ids');
+    if (!Array.isArray(payload.coordinates)) {
+        throw new Error('Canonical BioEmu2 MDS coordinates must be an array');
+    }
+    const seenCoordIds = new Set<string>();
+    const coordinates: CmBioEmu2MdsCoordinate[] = payload.coordinates.map((item) => {
+        const coord = object(item, 'Canonical BioEmu2 MDS coordinate is malformed');
+        const candidateId = string(coord.candidate_id, 'Canonical BioEmu2 MDS coordinate candidate_id is missing');
+        if (seenCoordIds.has(candidateId)) {
+            throw new Error('Canonical BioEmu2 MDS coordinates contain duplicate candidate_id');
+        }
+        seenCoordIds.add(candidateId);
+        if (typeof coord.x !== 'number' || !Number.isFinite(coord.x)
+            || typeof coord.y !== 'number' || !Number.isFinite(coord.y)) {
+            throw new Error('Canonical BioEmu2 MDS coordinate x/y must be finite numbers');
+        }
+        let clusterId: number | string | null | undefined;
+        if (coord.cluster_id !== undefined) {
+            if (coord.cluster_id === null) {
+                clusterId = null;
+            } else if (typeof coord.cluster_id === 'number') {
+                clusterId = integer(coord.cluster_id, 'Canonical BioEmu2 MDS coordinate cluster_id is malformed');
+            } else if (typeof coord.cluster_id === 'string' && coord.cluster_id.trim()) {
+                clusterId = coord.cluster_id;
+            } else {
+                throw new Error('Canonical BioEmu2 MDS coordinate cluster_id is malformed');
+            }
+        }
+        return {
+            candidate_id: candidateId,
+            x: coord.x,
+            y: coord.y,
+            ...(clusterId !== undefined ? { cluster_id: clusterId } : {}),
+        };
+    });
+    if (status === 'unavailable' && coordinates.length > 0) {
+        throw new Error('Canonical BioEmu2 MDS unavailable record cannot include fallback coordinates');
+    }
+    const statsRun = parseBioEmu2MdsStatsRun(payload.stats_run);
+    const clusterSummary = parseBioEmu2MdsClusterSummary(payload.cluster_summary);
+    if (payload.stale !== undefined && typeof payload.stale !== 'boolean') {
+        throw new Error('Canonical BioEmu2 MDS stale flag must be a boolean');
+    }
+    return {
+        ...(typeof payload.schema_name === 'string' ? { schema_name: payload.schema_name } : {}),
+        ...(typeof payload.schema_version === 'number' && Number.isInteger(payload.schema_version) ? { schema_version: payload.schema_version } : {}),
+        status,
+        ...(reason !== undefined ? { reason } : {}),
+        ...(payload.stats_backend !== undefined ? { stats_backend: optionalNullableString(payload.stats_backend, 'Canonical BioEmu2 MDS stats_backend') } : {}),
+        ...(payload.stats_tool_id !== undefined ? { stats_tool_id: optionalNullableString(payload.stats_tool_id, 'Canonical BioEmu2 MDS stats_tool_id') } : {}),
+        ...(statsRun !== undefined ? { stats_run: statsRun } : {}),
+        candidate_ids: candidateIds,
+        coordinates,
+        ...(clusterSummary !== undefined ? { cluster_summary: clusterSummary } : {}),
+        ...(payload.analysis_run_id !== undefined ? { analysis_run_id: optionalNullableString(payload.analysis_run_id, 'Canonical BioEmu2 MDS analysis_run_id') } : {}),
+        ...(payload.method !== undefined ? { method: optionalNullableString(payload.method, 'Canonical BioEmu2 MDS method') } : {}),
+        ...(payload.stale !== undefined ? { stale: payload.stale } : {}),
     };
 };
 

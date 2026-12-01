@@ -10,12 +10,15 @@ import {
     candidateStructureArtifact,
     candidateStructureMap,
     canonicalAnalysis,
+    canonicalBioEmu2Mds,
     canonicalFrustratometerSummary,
     canonicalRequestFrustratometerRequiredness,
     ensembleCandidates,
     groupLegacyExact20Landscape,
     isFrustratometerSkipped,
+    formatCandidatePhysicalityLabel,
     optionalCanonicalAnalysis,
+    parseCandidatePhysicality,
     requireApprovedCmResults,
 } from '../src/components/conformationalMapping/conformationalMappingSemantics.js';
 
@@ -343,4 +346,205 @@ test('optional frustratometer summary and request requiredness parse skipped, pa
         payload: { frustratometer_requiredness: 'unknown' },
     });
     assert.throws(() => canonicalRequestFrustratometerRequiredness(invalidRequiredness), /invalid/);
+});
+
+
+test('bioemu2_ensemble coordinates, physicality metadata, and bioemu2_mds parse strictly and fail closed on invalid records', () => {
+    const bioCoord0 = { backend: 'bioemu2_ensemble', target_id: 'target-b', ordered_seed: 42, sample_index: 0 };
+    const bioCoord1 = { backend: 'bioemu2_ensemble', target_id: 'target-b', ordered_seed: 42, sample_index: 1 };
+    const bioCoord2 = { backend: 'bioemu2_ensemble', target_id: 'target-b', ordered_seed: 42, sample_index: 2 };
+    const bioCandidates = [
+        {
+            candidate_id: 'bio-c0',
+            backend_coordinates: bioCoord0,
+            authoritative_structure_path: 'native/conformers/bio-c0.cif',
+            authoritative_structure_sha256: sha('1'),
+            sidecar_paths: ['native/target-b/seed_42/physicality.json'],
+            physicality: { status: 'passed' as const, reason: null, mode: 'high_quality' as const, checked: true },
+        },
+        {
+            candidate_id: 'bio-c1',
+            backend_coordinates: bioCoord1,
+            authoritative_structure_path: 'native/conformers/bio-c1.cif',
+            authoritative_structure_sha256: sha('2'),
+            sidecar_paths: [],
+            physicality: { status: 'rejected' as const, reason: 'steric_clash', mode: 'high_quality' as const, checked: true },
+        },
+        {
+            candidate_id: 'bio-c2',
+            backend_coordinates: bioCoord2,
+            authoritative_structure_path: 'native/conformers/bio-c2.cif',
+            authoritative_structure_sha256: sha('3'),
+            sidecar_paths: [],
+            physicality: { status: 'not_checked' as const, reason: null, mode: 'no_filter' as const, checked: false },
+        },
+    ];
+    const bioResults = (): CmResults => ({
+        request_id: 'request-bioemu2',
+        result_contract_id: 'conformational_mapping_bioemu2_v1',
+        records: [{
+            type: 'ensemble',
+            key: 'primary',
+            sha256: sha('a'),
+            payload: {
+                schema_name: 'cm_ensemble',
+                schema_version: 1,
+                request_id: 'request-bioemu2',
+                request_sha256: sha('b'),
+                source_snapshot_sha256: sha('c'),
+                backend: 'bioemu2_ensemble',
+                runtime_identity: 'bioemu2-preview',
+                container_digest: `sha256:${sha('d')}`,
+                checkpoint_sha256: sha('e'),
+                feature_policy_sha256: sha('f'),
+                expected_cardinality: 3,
+                expected_coordinates: [bioCoord0, bioCoord1, bioCoord2],
+                candidates: bioCandidates.map((item) => ({ ...item, physicality: { ...item.physicality } })),
+                native_manifest_path: 'cm_native_artifacts_v1.json',
+                native_manifest_sha256: sha('4'),
+                warnings: [],
+                omissions: [],
+                terminal_status: 'complete',
+                started_at: '2026-12-01T00:00:00Z',
+                completed_at: '2026-12-01T00:01:00Z',
+                resumable: true,
+                resume_key: sha('5'),
+            },
+        }],
+        artifacts: bioCandidates.map((item, idx) => ({
+            artifact_id: `bio-art-${idx}`,
+            candidate_id: item.candidate_id,
+            role: 'authoritative_cif',
+            relative_path: item.authoritative_structure_path,
+            sha256: item.authoritative_structure_sha256,
+            bytes: 32,
+            media_type: 'chemical/x-mmcif',
+            metadata: {},
+        })),
+    });
+
+    const parsedCandidates = ensembleCandidates(bioResults());
+    assert.equal(parsedCandidates.length, 3);
+    assert.equal(candidateLabel(parsedCandidates[0]), 'target-b · seed 42 · sample 1');
+    assert.equal(formatCandidatePhysicalityLabel(parsedCandidates[0].physicality), 'Physicality: Passed');
+    assert.equal(formatCandidatePhysicalityLabel(parsedCandidates[1].physicality), 'Physicality: Rejected (steric_clash)');
+    assert.equal(formatCandidatePhysicalityLabel(parsedCandidates[2].physicality), 'Physicality: Not checked');
+    assert.equal(formatCandidatePhysicalityLabel(undefined), 'Physicality: Not checked');
+    assert.equal(canonicalBioEmu2Mds(bioResults()), null);
+
+    // Invalid BioEmu2 coordinates fail closed
+    const badSeed = bioResults();
+    const badSeedCoord = { ...bioCoord0, ordered_seed: 2147483648 };
+    (badSeed.records[0].payload as Record<string, unknown>).expected_coordinates = [badSeedCoord, bioCoord1, bioCoord2];
+    ((badSeed.records[0].payload as Record<string, unknown>).candidates as Array<Record<string, unknown>>)[0].backend_coordinates = badSeedCoord;
+    assert.throws(() => ensembleCandidates(badSeed), /signed 32-bit range/);
+
+    const badSample = bioResults();
+    const badSampleCoord = { ...bioCoord0, sample_index: -1 };
+    (badSample.records[0].payload as Record<string, unknown>).expected_coordinates = [badSampleCoord, bioCoord1, bioCoord2];
+    ((badSample.records[0].payload as Record<string, unknown>).candidates as Array<Record<string, unknown>>)[0].backend_coordinates = badSampleCoord;
+    assert.throws(() => ensembleCandidates(badSample), /BioEmu2 sample coordinate/);
+
+    // Physicality strict parser checks
+    assert.deepEqual(parseCandidatePhysicality({ status: 'passed', reason: null, mode: 'no_violations', checked: true }), {
+        status: 'passed', reason: null, mode: 'no_violations', checked: true,
+    });
+    assert.throws(() => parseCandidatePhysicality(null), /malformed/);
+    assert.throws(() => parseCandidatePhysicality({ status: 'passed', reason: null, mode: 'high_quality', checked: true, extra: 1 }), /unknown keys/);
+    assert.throws(() => parseCandidatePhysicality({ status: 'unknown', reason: null, mode: 'high_quality', checked: true }), /status is invalid/);
+    assert.throws(() => parseCandidatePhysicality({ status: 'rejected', reason: '   ', mode: 'high_quality', checked: true }), /reason must be null or a non-empty string/);
+    assert.throws(() => parseCandidatePhysicality({ status: 'passed', reason: null, mode: 'bad_mode', checked: true }), /mode is invalid/);
+    assert.throws(() => parseCandidatePhysicality({ status: 'passed', reason: null, mode: 'high_quality', checked: 'yes' }), /checked flag/);
+
+    const malformedCandidatePhys = bioResults();
+    ((malformedCandidatePhys.records[0].payload as Record<string, unknown>).candidates as Array<Record<string, unknown>>)[1].physicality = null;
+    assert.throws(() => ensembleCandidates(malformedCandidatePhys), /physicality/);
+
+    // Available bioemu2_mds record
+    const withMds = bioResults();
+    withMds.records.push({
+        type: 'bioemu2_mds',
+        key: 'cm_bioemu2_mds_v1',
+        sha256: sha('6'),
+        payload: {
+            status: 'available',
+            stats_run: { run_id: 'stats-run-123', tool_id: 'multivariate.distance_clustering' },
+            candidate_ids: ['bio-c0', 'bio-c1', 'bio-c2'],
+            coordinates: [
+                { candidate_id: 'bio-c0', x: -0.5, y: 0.25, cluster_id: 0 },
+                { candidate_id: 'bio-c1', x: 0.4, y: -0.1, cluster_id: 1 },
+                { candidate_id: 'bio-c2', x: 0.1, y: -0.15, cluster_id: 1 },
+            ],
+            cluster_summary: { cluster_count: 2, silhouette: 0.62, medoid_candidate_ids: ['bio-c0', 'bio-c1'] },
+        },
+    });
+    const parsedMds = canonicalBioEmu2Mds(withMds);
+    assert.equal(parsedMds?.status, 'available');
+    assert.equal(parsedMds?.stats_run?.run_id, 'stats-run-123');
+    assert.equal(parsedMds?.coordinates.length, 3);
+    assert.equal(parsedMds?.coordinates[0].cluster_id, 0);
+    assert.equal(parsedMds?.cluster_summary?.cluster_count, 2);
+
+    // Unavailable bioemu2_mds record
+    const unavailableMds = bioResults();
+    unavailableMds.records.push({
+        type: 'bioemu2_mds',
+        key: 'cm_bioemu2_mds_v1',
+        sha256: sha('7'),
+        payload: {
+            status: 'unavailable',
+            reason: 'stats_toolkit_unavailable',
+            stats_run: null,
+            candidate_ids: ['bio-c0', 'bio-c1', 'bio-c2'],
+            coordinates: [],
+        },
+    });
+    const parsedUnavailable = canonicalBioEmu2Mds(unavailableMds);
+    assert.equal(parsedUnavailable?.status, 'unavailable');
+    assert.equal(parsedUnavailable?.reason, 'stats_toolkit_unavailable');
+    assert.deepEqual(parsedUnavailable?.coordinates, []);
+
+    // Unavailable with fallback coordinates must fail closed
+    const illegalFallback = bioResults();
+    illegalFallback.records.push({
+        type: 'bioemu2_mds',
+        key: 'cm_bioemu2_mds_v1',
+        sha256: sha('8'),
+        payload: {
+            status: 'unavailable',
+            reason: 'stats_toolkit_unavailable',
+            candidate_ids: ['bio-c0'],
+            coordinates: [{ candidate_id: 'bio-c0', x: 0, y: 0 }],
+        },
+    });
+    assert.throws(() => canonicalBioEmu2Mds(illegalFallback), /fallback coordinates/);
+
+    // Non-finite coordinate fails closed
+    const badCoord = bioResults();
+    badCoord.records.push({
+        type: 'bioemu2_mds',
+        key: 'cm_bioemu2_mds_v1',
+        sha256: sha('9'),
+        payload: {
+            status: 'available',
+            candidate_ids: ['bio-c0'],
+            coordinates: [{ candidate_id: 'bio-c0', x: Number.NaN, y: 0 }],
+        },
+    });
+    assert.throws(() => canonicalBioEmu2Mds(badCoord), /finite numbers/);
+
+    // Invalid stats_run without run_id fails closed
+    const badStatsRun = bioResults();
+    badStatsRun.records.push({
+        type: 'bioemu2_mds',
+        key: 'cm_bioemu2_mds_v1',
+        sha256: sha('0'),
+        payload: {
+            status: 'available',
+            stats_run: { tool_id: 'multivariate.distance_clustering' },
+            candidate_ids: [],
+            coordinates: [],
+        },
+    });
+    assert.throws(() => canonicalBioEmu2Mds(badStatsRun), /run_id/);
 });

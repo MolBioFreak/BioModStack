@@ -20,6 +20,12 @@ import {
     submitCmRequest,
     type CmBackendCoordinates,
     type CmBackend,
+    type CmBioEmu2Contact,
+    type CmBioEmu2MatmulPrecision,
+    type CmBioEmu2Mode,
+    type CmBioEmu2PhysicalityMode,
+    type CmBioEmu2Precision,
+    type CmBioEmu2SamplerPreset,
     type CmFeaturePolicy,
     type CmRcsbEntry,
     type CmRcsbSearchResponse,
@@ -43,6 +49,13 @@ import {
 import MolstarViewer from '../MolstarViewer';
 import { HostedMsaControls } from '../HostedMsaControls';
 import { hydrateHostedMsaSettings, type HostedMsaSettings } from '../../lib/msaPolicy';
+import {
+    BIOEMU2_CM_DEFAULT_ORDERED_SEEDS,
+    BIOEMU2_CM_DEFAULT_SAMPLES_PER_SEED,
+    BIOEMU2_CM_DEFAULT_SETTINGS,
+    normalizeBioEmu2TemplateDraft,
+    serializeConformationalMappingTemplateDraft,
+} from '../jobSubmissionTemplateState';
 
 interface Props {
     onBack?: () => void;
@@ -116,6 +129,25 @@ interface LauncherState {
     frustratometerSelectionMode: 'evenly_spaced' | 'first_n';
     frustratometerExcludePhysicalityRejected: boolean;
     frustratometerSettings: FrustratometerSettings;
+    bioemu2Mode: CmBioEmu2Mode;
+    bioemu2SamplerPreset: CmBioEmu2SamplerPreset;
+    bioemu2NumSteps: number;
+    bioemu2BatchSize: number;
+    bioemu2Precision: CmBioEmu2Precision;
+    bioemu2MatmulPrecision: CmBioEmu2MatmulPrecision;
+    bioemu2PhysicalityFilterMode: CmBioEmu2PhysicalityMode;
+    bioemu2ComputePairwiseRmsd: boolean;
+    bioemu2Contacts: BioEmu2ContactDraft[];
+}
+
+interface BioEmu2ContactDraft {
+    id: string;
+    chain_a: string;
+    residue_a: string;
+    chain_b: string;
+    residue_b: string;
+    max_distance_angstrom: string;
+    min_distance_angstrom: string;
 }
 
 const enforceCmFrustratometerSettings = (
@@ -154,6 +186,99 @@ const DEFAULT_STATE: LauncherState = {
     frustratometerSelectionMode: 'evenly_spaced',
     frustratometerExcludePhysicalityRejected: false,
     frustratometerSettings: enforceCmFrustratometerSettings(undefined),
+    bioemu2Mode: BIOEMU2_CM_DEFAULT_SETTINGS.mode,
+    bioemu2SamplerPreset: BIOEMU2_CM_DEFAULT_SETTINGS.sampler_preset,
+    bioemu2NumSteps: BIOEMU2_CM_DEFAULT_SETTINGS.num_steps,
+    bioemu2BatchSize: BIOEMU2_CM_DEFAULT_SETTINGS.batch_size,
+    bioemu2Precision: BIOEMU2_CM_DEFAULT_SETTINGS.precision,
+    bioemu2MatmulPrecision: BIOEMU2_CM_DEFAULT_SETTINGS.matmul_precision,
+    bioemu2PhysicalityFilterMode: BIOEMU2_CM_DEFAULT_SETTINGS.physicality_filter_mode,
+    bioemu2ComputePairwiseRmsd: BIOEMU2_CM_DEFAULT_SETTINGS.compute_pairwise_rmsd,
+    bioemu2Contacts: [],
+};
+
+const CM_BACKENDS: readonly CmBackend[] = ['protenix_v2_ensemble', 'bioemu2_ensemble', 'confornets', 'external_import'];
+const DEFAULT_BIOEMU2_SEEDS = BIOEMU2_CM_DEFAULT_ORDERED_SEEDS.join(',');
+const DEFAULT_BIOEMU2_SAMPLES = BIOEMU2_CM_DEFAULT_SAMPLES_PER_SEED;
+const BIOEMU2_CHAIN_ID_RE = /^[A-Za-z0-9_.-]{1,16}$/;
+const BIOEMU2_MODES: readonly CmBioEmu2Mode[] = ['equilibrium', 'structure'];
+const BIOEMU2_SAMPLER_PRESETS: readonly CmBioEmu2SamplerPreset[] = ['default', 'physicality'];
+const BIOEMU2_PRECISIONS: readonly CmBioEmu2Precision[] = ['bf16-mixed', '32-true'];
+const BIOEMU2_MATMUL_PRECISIONS: readonly CmBioEmu2MatmulPrecision[] = ['high', 'highest', 'medium'];
+const BIOEMU2_PHYSICALITY_MODES: readonly CmBioEmu2PhysicalityMode[] = [
+    'high_quality',
+    'high_quality_per_residue',
+    'no_violations',
+    'no_filter',
+];
+
+const toBioEmu2ContactDrafts = (raw: unknown): BioEmu2ContactDraft[] => {
+    if (!Array.isArray(raw)) return [];
+    return raw.flatMap((entry, idx) => {
+        if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return [];
+        const item = entry as Record<string, unknown>;
+        const minRaw = item.min_distance_angstrom;
+        return [{
+            id: typeof item.id === 'string' && item.id ? item.id : `contact-${idx + 1}`,
+            chain_a: item.chain_a == null ? '' : String(item.chain_a),
+            residue_a: item.residue_a == null ? '' : String(item.residue_a),
+            chain_b: item.chain_b == null ? '' : String(item.chain_b),
+            residue_b: item.residue_b == null ? '' : String(item.residue_b),
+            max_distance_angstrom: item.max_distance_angstrom == null ? '' : String(item.max_distance_angstrom),
+            min_distance_angstrom: minRaw == null || minRaw === '' || minRaw === 0 || minRaw === '0' ? '' : String(minRaw),
+        }];
+    });
+};
+
+const parseBioEmu2Contacts = (drafts: BioEmu2ContactDraft[]): { contacts: CmBioEmu2Contact[]; errors: string[] } => {
+    const contacts: CmBioEmu2Contact[] = [];
+    const errors: string[] = [];
+    if (drafts.length > 512) {
+        errors.push('BioEmu2 contact conditioning cannot exceed 512 constraints.');
+    }
+    drafts.forEach((row, idx) => {
+        const label = `Contact ${idx + 1}`;
+        const chainA = row.chain_a.trim();
+        const chainB = row.chain_b.trim();
+        if (!BIOEMU2_CHAIN_ID_RE.test(chainA) || !BIOEMU2_CHAIN_ID_RE.test(chainB)) {
+            errors.push(`${label} requires valid chain_a and chain_b identifiers.`);
+            return;
+        }
+        const resAStr = row.residue_a.trim();
+        const resBStr = row.residue_b.trim();
+        const resA = /^[0-9]+$/.test(resAStr) ? Number(resAStr) : Number.NaN;
+        const resB = /^[0-9]+$/.test(resBStr) ? Number(resBStr) : Number.NaN;
+        if (!Number.isInteger(resA) || resA < 1 || !Number.isInteger(resB) || resB < 1) {
+            errors.push(`${label} requires positive integer residue_a and residue_b.`);
+            return;
+        }
+        const maxStr = row.max_distance_angstrom.trim();
+        const maxD = maxStr === '' ? Number.NaN : Number(maxStr);
+        if (!Number.isFinite(maxD) || maxD <= 0 || maxD > 200) {
+            errors.push(`${label} max distance must be a number in (0, 200] Å.`);
+            return;
+        }
+        const minStr = row.min_distance_angstrom.trim();
+        const entry: CmBioEmu2Contact = {
+            chain_a: chainA,
+            residue_a: resA,
+            chain_b: chainB,
+            residue_b: resB,
+            max_distance_angstrom: maxD,
+        };
+        if (minStr !== '') {
+            const minD = Number(minStr);
+            if (!Number.isFinite(minD) || minD < 0 || minD >= maxD) {
+                errors.push(`${label} min distance must be in [0, max distance).`);
+                return;
+            }
+            if (minD > 0) {
+                entry.min_distance_angstrom = minD;
+            }
+        }
+        contacts.push(entry);
+    });
+    return { contacts, errors };
 };
 
 const STATE_KEY = 'bms.conformational-mapping.launcher.v1';
@@ -192,25 +317,87 @@ const hydrateState = (values?: Record<string, unknown>): LauncherState => {
             && key !== 'frustratometerSelectionSourceId'
             && key !== 'frustratometer_requiredness'
             && key !== 'frustratometer_selection'
-            && key !== 'frustratometer_settings'),
+            && key !== 'frustratometer_settings'
+            && key !== 'bioemu2'),
     );
     const confornets = asObject(merged.confornets) || {};
+    const rawBioemu2 = asObject(merged.bioemu2);
+    const bioemu2 = normalizeBioEmu2TemplateDraft(rawBioemu2);
     const feature = asObject(merged.feature_policy) || {};
     const runtime = asObject(merged.runtime_policy) || {};
     const comparison = asObject(merged.state_landscape_comparison) || {};
     const reference = asObject(comparison.reference_backend_coordinates) || {};
     const orderedSeeds = Array.isArray(merged.ordered_seeds) ? merged.ordered_seeds.join(',') : merged.seeds;
     const savedSteps = Array.isArray(confornets.saved_steps) ? confornets.saved_steps.join(',') : merged.savedSteps;
-    const backend = ['protenix_v2_ensemble', 'confornets', 'external_import'].includes(String(merged.backend))
+    const backend = CM_BACKENDS.includes(String(merged.backend) as CmBackend)
         ? merged.backend as CmBackend
         : DEFAULT_STATE.backend;
-    const hydratedSeeds = typeof orderedSeeds === 'string' ? orderedSeeds : DEFAULT_STATE.seeds;
+    const defaultSeedsForBackend = backend === 'bioemu2_ensemble' ? DEFAULT_BIOEMU2_SEEDS : DEFAULT_STATE.seeds;
+    const defaultSamplesForBackend = backend === 'bioemu2_ensemble' ? DEFAULT_BIOEMU2_SAMPLES : DEFAULT_STATE.samples;
+    const hydratedSeeds = typeof orderedSeeds === 'string' ? orderedSeeds : defaultSeedsForBackend;
     const firstSeed = hydratedSeeds.split(',')[0].trim();
     const comparisonMode = comparison.mode === 'pairwise' || comparison.mode === 'reference'
         ? comparison.mode : (merged.stateComparisonMode === 'pairwise' || merged.stateComparisonMode === 'reference'
             ? merged.stateComparisonMode : DEFAULT_STATE.stateComparisonMode);
-    const referenceBackend = ['protenix_v2_ensemble', 'confornets', 'external_import'].includes(String(reference.backend))
-        ? reference.backend as CmBackend : DEFAULT_STATE.referenceBackend;
+    const referenceBackend = CM_BACKENDS.includes(String(reference.backend) as CmBackend)
+        ? reference.backend as CmBackend : backend;
+    const bioemu2Mode = BIOEMU2_MODES.includes(stored.bioemu2Mode as CmBioEmu2Mode)
+        ? stored.bioemu2Mode as CmBioEmu2Mode
+        : rawBioemu2 && BIOEMU2_MODES.includes(rawBioemu2.mode as CmBioEmu2Mode)
+            ? bioemu2.mode
+            : BIOEMU2_MODES.includes(merged.bioemu2Mode as CmBioEmu2Mode)
+                ? merged.bioemu2Mode as CmBioEmu2Mode
+                : bioemu2.mode;
+    const bioemu2SamplerPreset = BIOEMU2_SAMPLER_PRESETS.includes(stored.bioemu2SamplerPreset as CmBioEmu2SamplerPreset)
+        ? stored.bioemu2SamplerPreset as CmBioEmu2SamplerPreset
+        : rawBioemu2 && BIOEMU2_SAMPLER_PRESETS.includes(rawBioemu2.sampler_preset as CmBioEmu2SamplerPreset)
+            ? bioemu2.sampler_preset
+            : BIOEMU2_SAMPLER_PRESETS.includes(merged.bioemu2SamplerPreset as CmBioEmu2SamplerPreset)
+                ? merged.bioemu2SamplerPreset as CmBioEmu2SamplerPreset
+                : bioemu2.sampler_preset;
+    const bioemu2NumSteps = finite(
+        stored.bioemu2NumSteps ?? (rawBioemu2 ? rawBioemu2.num_steps : undefined) ?? merged.bioemu2NumSteps,
+        bioemu2.num_steps,
+    );
+    const bioemu2BatchSize = finite(
+        stored.bioemu2BatchSize ?? (rawBioemu2 ? rawBioemu2.batch_size : undefined) ?? merged.bioemu2BatchSize,
+        bioemu2.batch_size,
+    );
+    const bioemu2Precision = BIOEMU2_PRECISIONS.includes(stored.bioemu2Precision as CmBioEmu2Precision)
+        ? stored.bioemu2Precision as CmBioEmu2Precision
+        : rawBioemu2 && BIOEMU2_PRECISIONS.includes(rawBioemu2.precision as CmBioEmu2Precision)
+            ? bioemu2.precision
+            : BIOEMU2_PRECISIONS.includes(merged.bioemu2Precision as CmBioEmu2Precision)
+                ? merged.bioemu2Precision as CmBioEmu2Precision
+                : bioemu2.precision;
+    const bioemu2MatmulPrecision = BIOEMU2_MATMUL_PRECISIONS.includes(stored.bioemu2MatmulPrecision as CmBioEmu2MatmulPrecision)
+        ? stored.bioemu2MatmulPrecision as CmBioEmu2MatmulPrecision
+        : rawBioemu2 && BIOEMU2_MATMUL_PRECISIONS.includes(rawBioemu2.matmul_precision as CmBioEmu2MatmulPrecision)
+            ? bioemu2.matmul_precision
+            : BIOEMU2_MATMUL_PRECISIONS.includes(merged.bioemu2MatmulPrecision as CmBioEmu2MatmulPrecision)
+                ? merged.bioemu2MatmulPrecision as CmBioEmu2MatmulPrecision
+                : bioemu2.matmul_precision;
+    const bioemu2PhysicalityFilterMode = BIOEMU2_PHYSICALITY_MODES.includes(stored.bioemu2PhysicalityFilterMode as CmBioEmu2PhysicalityMode)
+        ? stored.bioemu2PhysicalityFilterMode as CmBioEmu2PhysicalityMode
+        : rawBioemu2 && BIOEMU2_PHYSICALITY_MODES.includes(rawBioemu2.physicality_filter_mode as CmBioEmu2PhysicalityMode)
+            ? bioemu2.physicality_filter_mode
+            : BIOEMU2_PHYSICALITY_MODES.includes(merged.bioemu2PhysicalityFilterMode as CmBioEmu2PhysicalityMode)
+                ? merged.bioemu2PhysicalityFilterMode as CmBioEmu2PhysicalityMode
+                : bioemu2.physicality_filter_mode;
+    const bioemu2ComputePairwiseRmsd = typeof stored.bioemu2ComputePairwiseRmsd === 'boolean'
+        ? stored.bioemu2ComputePairwiseRmsd
+        : rawBioemu2 && typeof rawBioemu2.compute_pairwise_rmsd === 'boolean'
+            ? rawBioemu2.compute_pairwise_rmsd
+            : typeof merged.bioemu2ComputePairwiseRmsd === 'boolean'
+                ? merged.bioemu2ComputePairwiseRmsd
+                : bioemu2.compute_pairwise_rmsd;
+    const bioemu2Contacts = Array.isArray(stored.bioemu2Contacts)
+        ? toBioEmu2ContactDrafts(stored.bioemu2Contacts)
+        : rawBioemu2 && Array.isArray(rawBioemu2.contacts)
+            ? toBioEmu2ContactDrafts(bioemu2.contacts)
+            : Array.isArray(merged.bioemu2Contacts)
+                ? toBioEmu2ContactDrafts(merged.bioemu2Contacts)
+                : [];
     const snapshotId = String(merged.registered_snapshot_id || merged.snapshotId || '');
     const sequenceId = String(merged.registered_sequence_id || merged.sequenceId || '');
     const importIds = asStringArray(
@@ -270,7 +457,7 @@ const hydrateState = (values?: Record<string, unknown>): LauncherState => {
         importIds,
 
         seeds: backend === 'confornets' && /^-?\d+$/.test(firstSeed) ? firstSeed : hydratedSeeds,
-        samples: finite(merged.samples_per_seed ?? merged.samples, DEFAULT_STATE.samples),
+        samples: finite(merged.samples_per_seed ?? merged.samples, defaultSamplesForBackend),
         featureMode: (feature.mode || merged.featureMode || DEFAULT_STATE.featureMode) as CmFeaturePolicy['mode'],
         proteinMsa: typeof feature.protein_msa_enabled === 'boolean' ? feature.protein_msa_enabled : Boolean(merged.proteinMsa ?? DEFAULT_STATE.proteinMsa),
         templates: typeof feature.templates_enabled === 'boolean' ? feature.templates_enabled : Boolean(merged.templates ?? DEFAULT_STATE.templates),
@@ -301,7 +488,7 @@ const hydrateState = (values?: Record<string, unknown>): LauncherState => {
         stateComparisonMode: frustratometerEnabled ? comparisonMode : 'off',
         stateComparisonTargetId: String(comparison.target_id || merged.stateComparisonTargetId || ''),
         referenceBackend,
-        referenceOrderedSeed: finite(reference.ordered_seed ?? merged.referenceOrderedSeed, DEFAULT_STATE.referenceOrderedSeed),
+        referenceOrderedSeed: finite(reference.ordered_seed ?? merged.referenceOrderedSeed, backend === 'bioemu2_ensemble' ? 42 : DEFAULT_STATE.referenceOrderedSeed),
         referenceSampleIndex: finite(reference.sample_index ?? merged.referenceSampleIndex, DEFAULT_STATE.referenceSampleIndex),
         referenceTask: (reference.task || merged.referenceTask || DEFAULT_STATE.referenceTask) as CmTask,
         referenceId: String(reference.reference_id || merged.referenceId || ''),
@@ -316,6 +503,15 @@ const hydrateState = (values?: Record<string, unknown>): LauncherState => {
         frustratometerSelectionMode,
         frustratometerExcludePhysicalityRejected,
         frustratometerSettings,
+        bioemu2Mode,
+        bioemu2SamplerPreset,
+        bioemu2NumSteps,
+        bioemu2BatchSize,
+        bioemu2Precision,
+        bioemu2MatmulPrecision,
+        bioemu2PhysicalityFilterMode,
+        bioemu2ComputePairwiseRmsd,
+        bioemu2Contacts,
     };
 };
 
@@ -424,7 +620,7 @@ const cmCoordinateCardinality = (input: {
     networkCount: number;
     importCount: number;
 }): number => {
-    if (input.backend === 'protenix_v2_ensemble') {
+    if (input.backend === 'protenix_v2_ensemble' || input.backend === 'bioemu2_ensemble') {
         return input.targetCount * input.seedCount * input.samples;
     }
     if (input.backend === 'external_import') {
@@ -563,13 +759,14 @@ export function ConformationalMappingLauncher({ onBack, initialValues, onDraftCh
     const inspectedSource = exactSources.find((source) => source.source_id === inspectedSourceId);
     const selectedSnapshot = exactSources.find((source) =>
         source.source_id === form.snapshotId && source.source_kind === 'complex_snapshot');
-    const frustratometerRequestedSourceId = form.backend === 'protenix_v2_ensemble'
+    const isComplexSnapshotBackend = form.backend === 'protenix_v2_ensemble' || form.backend === 'bioemu2_ensemble';
+    const frustratometerRequestedSourceId = isComplexSnapshotBackend
         ? form.snapshotId
         : form.backend === 'confornets'
             ? form.sequenceId
             : form.importIds[0] || '';
     const selectedSource = exactSources.find((source) => source.source_id === frustratometerRequestedSourceId && (
-        (form.backend === 'protenix_v2_ensemble' && source.source_kind === 'complex_snapshot')
+        (isComplexSnapshotBackend && source.source_kind === 'complex_snapshot')
         || (form.backend === 'confornets' && source.source_kind === 'protein_sequence')
         || (form.backend === 'external_import' && ['structure_upload', 'structure_artifact'].includes(source.source_kind))
     ));
@@ -662,7 +859,7 @@ export function ConformationalMappingLauncher({ onBack, initialValues, onDraftCh
     }, [availableChainIds, frustratometerInspectionReady, frustratometerSourceInspection.data]);
 
     const compatibleSources = useMemo(() => sourceRegistry.filter((source) => {
-        if (form.backend === 'protenix_v2_ensemble') return source.source_kind === 'complex_snapshot';
+        if (form.backend === 'protenix_v2_ensemble' || form.backend === 'bioemu2_ensemble') return source.source_kind === 'complex_snapshot';
         if (form.backend === 'confornets') return source.source_kind === 'protein_sequence';
         return ['structure_upload', 'structure_artifact'].includes(source.source_kind) && source.format === 'mmcif';
     }), [form.backend, sourceRegistry]);
@@ -710,7 +907,14 @@ export function ConformationalMappingLauncher({ onBack, initialValues, onDraftCh
     const selectedInputBytes = form.backend === 'external_import'
         ? form.importIds.reduce((total, id) => total + (sourceRegistry.find((source) => source.source_id === id)?.bytes || 0), 0)
         : selectedSnapshot?.bytes || 0;
-    const planningMiBPerCandidate = form.backend === 'protenix_v2_ensemble' ? 80 : form.backend === 'confornets' ? 45 : 24;
+    const planningMiBPerCandidate = form.backend === 'protenix_v2_ensemble'
+        ? 80
+        : form.backend === 'bioemu2_ensemble'
+            ? 40
+            : form.backend === 'confornets'
+                ? 45
+                : 24;
+    const parsedBioEmu2Contacts = useMemo(() => parseBioEmu2Contacts(form.bioemu2Contacts), [form.bioemu2Contacts]);
     const estimatedStorageGiB = (selectedInputBytes + expectedCount * planningMiBPerCandidate * 1024 * 1024) / (1024 ** 3);
 
     const validationErrors = useMemo(() => {
@@ -752,6 +956,19 @@ export function ConformationalMappingLauncher({ onBack, initialValues, onDraftCh
             if (!form.defaultRuntime && (![form.nCycle, form.nStep].every((value) => Number.isInteger(value) && value > 0))) {
                 errors.push('Exact Protenix cycle and step controls must be positive integers.');
             }
+        }
+        if (form.backend === 'bioemu2_ensemble') {
+            if (!selectedSnapshot) errors.push('Select a registered complete-complex snapshot.');
+            if (form.featureMode === 'features_disabled_control_v1' && form.proteinMsa) {
+                errors.push('The feature-disabled control cannot enable MSA or templates.');
+            }
+            if (!Number.isInteger(form.bioemu2NumSteps) || form.bioemu2NumSteps < 1 || form.bioemu2NumSteps > 2000) {
+                errors.push('BioEmu2 denoising steps must be an integer from 1 to 2000.');
+            }
+            if (!Number.isInteger(form.bioemu2BatchSize) || form.bioemu2BatchSize < 1 || form.bioemu2BatchSize > 128) {
+                errors.push('BioEmu2 batch size must be an integer from 1 to 128.');
+            }
+            errors.push(...parsedBioEmu2Contacts.errors);
         }
         if (form.backend === 'external_import') {
             if (form.importIds.length !== 1) errors.push('Select exactly one registered mmCIF handle.');
@@ -796,7 +1013,7 @@ export function ConformationalMappingLauncher({ onBack, initialValues, onDraftCh
                 errors.push('State-landscape comparison target is required.');
             } else if (form.stateComparisonMode === 'reference') {
                 if (form.referenceBackend !== form.backend) errors.push('Reference coordinates must use the selected backend.');
-                if (form.backend === 'protenix_v2_ensemble'
+                if ((form.backend === 'protenix_v2_ensemble' || form.backend === 'bioemu2_ensemble')
                     && (!Number.isInteger(form.referenceOrderedSeed) || !Number.isInteger(form.referenceSampleIndex))) {
                     errors.push('Reference seed and sample must be integers.');
                 }
@@ -810,8 +1027,8 @@ export function ConformationalMappingLauncher({ onBack, initialValues, onDraftCh
         if (expectedCount < 1) errors.push('The current controls produce no candidate coordinates.');
         return errors;
     }, [candidatePoolCount, expectedCount, form, frustratometerConfigurationReady, frustratometerInspectionReady,
-        frustratometerRequestedSourceId, frustratometerSelectionSourceId, referenceSources.length, seedValues, selectedCheckpoint, selectedConfig,
-        selectedSnapshot, selectedSource?.submission_policy, selectedTransfer, stepValues, structureSources]);
+        frustratometerRequestedSourceId, frustratometerSelectionSourceId, parsedBioEmu2Contacts.errors, referenceSources.length, seedValues,
+        selectedCheckpoint, selectedConfig, selectedSnapshot, selectedSource?.submission_policy, selectedTransfer, stepValues, structureSources]);
 
     const register = useMutation({
         mutationFn: async ({ file, kind }: { file: File; kind: CmSourceKind }) => (services?.registerSource || registerCmSource)(kind, file, {
@@ -918,7 +1135,11 @@ export function ConformationalMappingLauncher({ onBack, initialValues, onDraftCh
         if (requireValid && validationErrors.length) throw new Error(validationErrors.join(' '));
         const featurePolicy: CmFeaturePolicy = form.backend === 'protenix_v2_ensemble'
             ? { mode: form.featureMode, protein_msa_enabled: form.proteinMsa, templates_enabled: form.templates, rna_msa_enabled: form.rnaMsa, msa_settings: form.msaSettings }
-            : { mode: form.featureMode, ...(form.backend === 'confornets' ? { msa_settings: form.msaSettings } : {}) };
+            : form.backend === 'bioemu2_ensemble'
+                ? { mode: form.featureMode, protein_msa_enabled: form.proteinMsa, templates_enabled: false, rna_msa_enabled: false, msa_settings: form.msaSettings }
+                : { mode: form.featureMode, ...(form.backend === 'confornets' ? { msa_settings: form.msaSettings } : {}) };
+        const excludePhysicalityRejected = form.backend === 'bioemu2_ensemble' && form.frustratometerExcludePhysicalityRejected;
+        const hasFrustratometerSelection = form.frustratometerMaxCandidates !== null || excludePhysicalityRejected;
         const payload: CmSubmitRequest = {
             name: form.name.trim(), notes: form.notes.trim(), idempotency_key: idempotencyKey, backend: form.backend,
 
@@ -931,17 +1152,17 @@ export function ConformationalMappingLauncher({ onBack, initialValues, onDraftCh
             analysis_policy: CANONICAL_CM_ANALYSIS_POLICY,
             frustratometer_requiredness: !form.frustratometerEnabled
                 ? 'disabled'
-                : form.frustratometerMaxCandidates !== null
+                : hasFrustratometerSelection
                     ? 'optional'
                     : 'required',
         };
         if (form.frustratometerEnabled) {
             payload.frustratometer_settings = enforceCmFrustratometerSettings(form.frustratometerSettings);
-            if (form.frustratometerMaxCandidates !== null) {
+            if (hasFrustratometerSelection) {
                 payload.frustratometer_selection = {
                     max_candidates: form.frustratometerMaxCandidates,
-                    selection_mode: form.frustratometerSelectionMode,
-                    exclude_physicality_rejected: form.frustratometerExcludePhysicalityRejected,
+                    selection_mode: form.frustratometerMaxCandidates === null ? 'all' : form.frustratometerSelectionMode,
+                    exclude_physicality_rejected: excludePhysicalityRejected,
                 };
             }
         }
@@ -951,6 +1172,38 @@ export function ConformationalMappingLauncher({ onBack, initialValues, onDraftCh
                 if (form.stateComparisonMode === 'reference') {
                     const referenceCoordinates: CmBackendCoordinates = {
                         backend: 'protenix_v2_ensemble',
+                        target_id: form.stateComparisonTargetId.trim(),
+                        ordered_seed: form.referenceOrderedSeed,
+                        sample_index: form.referenceSampleIndex,
+                    };
+                    payload.state_landscape_comparison = {
+                        mode: 'reference', target_id: form.stateComparisonTargetId.trim(),
+                        scope: 'all_other_within_target', reference_backend_coordinates: referenceCoordinates,
+                    };
+                } else if (form.stateComparisonMode === 'pairwise') {
+                    payload.state_landscape_comparison = {
+                        mode: 'pairwise', target_id: form.stateComparisonTargetId.trim(), scope: 'all_within_target',
+                    };
+                }
+            }
+        }
+        if (form.backend === 'bioemu2_ensemble') {
+            payload.registered_snapshot_id = form.snapshotId;
+            payload.bioemu2 = {
+                mode: form.bioemu2Mode,
+                sampler_preset: form.bioemu2SamplerPreset,
+                num_steps: form.bioemu2NumSteps,
+                batch_size: form.bioemu2BatchSize,
+                precision: form.bioemu2Precision,
+                matmul_precision: form.bioemu2MatmulPrecision,
+                physicality_filter_mode: form.bioemu2PhysicalityFilterMode,
+                contacts: parsedBioEmu2Contacts.contacts,
+                compute_pairwise_rmsd: form.bioemu2ComputePairwiseRmsd,
+            };
+            if (form.frustratometerEnabled && form.stateComparisonMode !== 'off' && form.stateComparisonTargetId.trim()) {
+                if (form.stateComparisonMode === 'reference') {
+                    const referenceCoordinates: CmBackendCoordinates = {
+                        backend: 'bioemu2_ensemble',
                         target_id: form.stateComparisonTargetId.trim(),
                         ordered_seed: form.referenceOrderedSeed,
                         sample_index: form.referenceSampleIndex,
@@ -1014,7 +1267,13 @@ export function ConformationalMappingLauncher({ onBack, initialValues, onDraftCh
     };
 
     const effectivePayload = validationErrors.length === 0 ? buildPayload() : null;
-    const projectDraftJson = JSON.stringify({ backend: form.backend, request: buildPayload(false) });
+    const projectDraftJson = JSON.stringify({
+        backend: form.backend,
+        request: serializeConformationalMappingTemplateDraft(
+            form.backend,
+            buildPayload(false) as unknown as Record<string, unknown>,
+        ),
+    });
     useEffect(() => {
         onDraftChange?.(JSON.parse(projectDraftJson) as Record<string, unknown>);
     }, [onDraftChange, projectDraftJson]);
@@ -1036,6 +1295,17 @@ export function ConformationalMappingLauncher({ onBack, initialValues, onDraftCh
                     : 'state comparison off';
                 return `${effectivePayload.ordered_seeds.join(', ')} ordered seeds · ${effectivePayload.samples_per_seed} samples/seed · ${featureSummary} · ${runtime} · ${comparison} · ${analysisPolicySummary}`;
             }
+            if (effectivePayload.backend === 'bioemu2_ensemble') {
+                const settings = effectivePayload.bioemu2;
+                const feature = effectivePayload.feature_policy;
+                const featureSummary = feature.mode === 'features_disabled_control_v1'
+                    ? feature.mode
+                    : `${feature.mode} · protein MSA ${feature.protein_msa_enabled ? 'on' : 'off'}`;
+                const comparison = effectivePayload.state_landscape_comparison
+                    ? `state comparison ${effectivePayload.state_landscape_comparison.target_id}`
+                    : 'state comparison off';
+                return `${effectivePayload.ordered_seeds.join(', ')} ordered seeds · ${effectivePayload.samples_per_seed} samples/seed · mode ${String(settings?.mode || 'equilibrium')} · sampler ${String(settings?.sampler_preset || 'default')} · ${String(settings?.num_steps ?? 200)} steps · batch ${String(settings?.batch_size ?? 4)} · ${String(settings?.precision || 'bf16-mixed')} · physicality ${String(settings?.physicality_filter_mode || 'high_quality')} · ${settings?.contacts.length ?? 0} contacts · pairwise CA-RMSD ${settings?.compute_pairwise_rmsd ? 'on' : 'off'} · ${featureSummary} · ${comparison} · ${analysisPolicySummary}`;
+            }
             if (effectivePayload.backend === 'confornets') {
                 const settings = effectivePayload.confornets;
                 const policy = selectedSource?.submission_policy;
@@ -1055,16 +1325,21 @@ export function ConformationalMappingLauncher({ onBack, initialValues, onDraftCh
             return `${selectedSource ? `${selectedSource.source_id}@${selectedSource.sha256}` : 'source unresolved'} · immutable mmCIF normalized at admission · ${effectivePayload.feature_policy.mode} · installed runtime defaults · ${analysisPolicySummary}`;
         })()
         : 'Resolve blocking issues to compile the normalized request.';
+    const excludeRejectedNote = effectivePayload?.frustratometer_selection?.exclude_physicality_rejected
+        ? ' (excluding physicality-rejected frames)'
+        : '';
     const frustratometerOutputsSummary = effectivePayload?.frustratometer_requiredness === 'disabled'
         ? 'PyTorch Frustratometer skipped'
         : effectivePayload?.frustratometer_requiredness === 'optional' && effectivePayload.frustratometer_selection?.max_candidates != null
-            ? `PyTorch Frustratometer landscapes (up to ${effectivePayload.frustratometer_selection.max_candidates} candidates via ${effectivePayload.frustratometer_selection.selection_mode}) · support and ranking receipts`
-            : 'PyTorch Frustratometer landscapes · support and ranking receipts';
+            ? `PyTorch Frustratometer landscapes (up to ${effectivePayload.frustratometer_selection.max_candidates} candidates via ${effectivePayload.frustratometer_selection.selection_mode}${excludeRejectedNote}) · support and ranking receipts`
+            : `PyTorch Frustratometer landscapes${excludeRejectedNote} · support and ranking receipts`;
     const expectedOutputsSummary = effectivePayload?.backend === 'confornets'
         ? `Native structures · saved-step artifacts · residue maps${effectivePayload.confornets?.compute_confidence ? ' · confidence' : ''}${effectivePayload.confornets?.compute_evaluation ? ' · evaluation' : ''} · ${frustratometerOutputsSummary}`
-        : effectivePayload?.backend === 'external_import'
-            ? `Normalized structure snapshot · residue map · ${frustratometerOutputsSummary}`
-            : `Native structures · residue maps · ${frustratometerOutputsSummary}`;
+        : effectivePayload?.backend === 'bioemu2_ensemble'
+            ? `All-atom structures · physicality annotations${effectivePayload.bioemu2?.compute_pairwise_rmsd ? ' · pairwise CA-RMSD (Stats Toolkit MDS)' : ''} · ${frustratometerOutputsSummary}`
+            : effectivePayload?.backend === 'external_import'
+                ? `Normalized structure snapshot · residue map · ${frustratometerOutputsSummary}`
+                : `Native structures · residue maps · ${frustratometerOutputsSummary}`;
 
     const submit = useMutation({
         mutationFn: async () => (services?.submitRequest || submitCmRequest)(buildPayload()),
@@ -1086,7 +1361,7 @@ export function ConformationalMappingLauncher({ onBack, initialValues, onDraftCh
     }));
 
     const uploadSourceKinds = useMemo(() => SOURCE_KINDS.filter((item) => {
-        if (form.backend === 'protenix_v2_ensemble') return item.value === 'complex_snapshot';
+        if (form.backend === 'protenix_v2_ensemble' || form.backend === 'bioemu2_ensemble') return item.value === 'complex_snapshot';
         if (form.backend === 'external_import') {
             // Prior-run authority is issued only by the typed Your Runs
             // registration flow. A caller cannot upload and self-declare it.
@@ -1113,17 +1388,71 @@ export function ConformationalMappingLauncher({ onBack, initialValues, onDraftCh
     const selectedSourceId = selectedSource?.source_id || '';
     const backendLabel = form.backend === 'protenix_v2_ensemble'
         ? 'Protenix v2 ensemble'
-        : form.backend === 'confornets' ? 'ConforNets' : 'Immutable structure import';
+        : form.backend === 'bioemu2_ensemble'
+            ? 'BioEmu2 (All-Atom Ensemble)'
+            : form.backend === 'confornets' ? 'ConforNets' : 'Immutable structure import';
     const cardClass = 'rounded-2xl border border-slate-800 bg-slate-900/70 p-4 sm:p-5';
     const backendChanged = (backend: CmBackend) => {
+        setForm((current) => {
+            const enteringBioEmu2 = backend === 'bioemu2_ensemble' && current.backend !== 'bioemu2_ensemble';
+            const leavingBioEmu2Defaults = current.backend === 'bioemu2_ensemble'
+                && backend !== 'bioemu2_ensemble'
+                && current.seeds === DEFAULT_BIOEMU2_SEEDS
+                && current.samples === DEFAULT_BIOEMU2_SAMPLES;
+            const nextSeeds = enteringBioEmu2
+                ? DEFAULT_BIOEMU2_SEEDS
+                : backend === 'confornets'
+                    ? String(integerList(leavingBioEmu2Defaults ? DEFAULT_STATE.seeds : current.seeds)?.[0] ?? 101)
+                    : leavingBioEmu2Defaults
+                        ? DEFAULT_STATE.seeds
+                        : current.seeds;
+            const nextSamples = enteringBioEmu2
+                ? DEFAULT_BIOEMU2_SAMPLES
+                : leavingBioEmu2Defaults
+                    ? DEFAULT_STATE.samples
+                    : current.samples;
+            return {
+                ...current,
+                backend,
+                referenceBackend: backend,
+                seeds: nextSeeds,
+                samples: nextSamples,
+                referenceOrderedSeed: enteringBioEmu2 ? 42 : current.referenceOrderedSeed,
+            };
+        });
+        setSourceKind(backend === 'protenix_v2_ensemble' || backend === 'bioemu2_ensemble'
+            ? 'complex_snapshot' : backend === 'confornets' ? 'protein_sequence' : 'structure_upload');
+    };
+    const addBioEmu2Contact = () => {
+        const defaultChainA = availableChainIds[0] || 'A';
+        const defaultChainB = availableChainIds[1] || defaultChainA;
         setForm((current) => ({
             ...current,
-            backend,
-            referenceBackend: backend,
-            seeds: backend === 'confornets' ? String(integerList(current.seeds)?.[0] ?? 101) : current.seeds,
+            bioemu2Contacts: [
+                ...current.bioemu2Contacts,
+                {
+                    id: crypto.randomUUID(),
+                    chain_a: defaultChainA,
+                    residue_a: '1',
+                    chain_b: defaultChainB,
+                    residue_b: '2',
+                    max_distance_angstrom: '8',
+                    min_distance_angstrom: '',
+                },
+            ],
         }));
-        setSourceKind(backend === 'protenix_v2_ensemble'
-            ? 'complex_snapshot' : backend === 'confornets' ? 'protein_sequence' : 'structure_upload');
+    };
+    const updateBioEmu2Contact = (id: string, field: keyof Omit<BioEmu2ContactDraft, 'id'>, value: string) => {
+        setForm((current) => ({
+            ...current,
+            bioemu2Contacts: current.bioemu2Contacts.map((row) => row.id === id ? { ...row, [field]: value } : row),
+        }));
+    };
+    const removeBioEmu2Contact = (id: string) => {
+        setForm((current) => ({
+            ...current,
+            bioemu2Contacts: current.bioemu2Contacts.filter((row) => row.id !== id),
+        }));
     };
     const selectSourceTab = (tab: SourceTab) => {
         setActiveSourceTab(tab);
@@ -1181,7 +1510,7 @@ export function ConformationalMappingLauncher({ onBack, initialValues, onDraftCh
             {!form.frustratometerEnabled && <p className="text-xs text-slate-500">State-landscape comparison requires PyTorch Frustratometer. Enable Run PyTorch Frustratometer below to configure pairwise or reference landscape comparisons.</p>}
             {form.frustratometerEnabled && form.stateComparisonMode !== 'off' && <>
                 <label className="block space-y-1 text-sm">Comparison target ID<input value={form.stateComparisonTargetId} onChange={(event) => update('stateComparisonTargetId', event.target.value)} placeholder="Target identifier" className={inputClass} /></label>
-                {form.stateComparisonMode === 'reference' && form.backend === 'protenix_v2_ensemble' && <div className="grid gap-3 sm:grid-cols-2"><label className="space-y-1 text-sm">Reference ordered seed<input aria-label="Reference ordered seed" type="number" value={form.referenceOrderedSeed} onChange={(event) => update('referenceOrderedSeed', Number(event.target.value))} className={inputClass} /></label><label className="space-y-1 text-sm">Reference sample index<input aria-label="Reference sample index" type="number" min={0} value={form.referenceSampleIndex} onChange={(event) => update('referenceSampleIndex', Number(event.target.value))} className={inputClass} /></label><p className="sm:col-span-2 text-xs text-slate-500">Reference backend: Protenix v2 ensemble. The server resolves the registered snapshot and candidate authority.</p></div>}
+                {form.stateComparisonMode === 'reference' && (form.backend === 'protenix_v2_ensemble' || form.backend === 'bioemu2_ensemble') && <div className="grid gap-3 sm:grid-cols-2"><label className="space-y-1 text-sm">Reference ordered seed<input aria-label="Reference ordered seed" type="number" value={form.referenceOrderedSeed} onChange={(event) => update('referenceOrderedSeed', Number(event.target.value))} className={inputClass} /></label><label className="space-y-1 text-sm">Reference sample index<input aria-label="Reference sample index" type="number" min={0} value={form.referenceSampleIndex} onChange={(event) => update('referenceSampleIndex', Number(event.target.value))} className={inputClass} /></label><p className="sm:col-span-2 text-xs text-slate-500">Reference backend: {form.backend === 'bioemu2_ensemble' ? 'BioEmu2 (All-Atom Ensemble)' : 'Protenix v2 ensemble'}. The server resolves the registered snapshot and candidate authority.</p></div>}
                 {form.stateComparisonMode === 'reference' && form.backend === 'confornets' && <div className="grid gap-3 sm:grid-cols-2"><label className="space-y-1 text-sm">Reference task<select aria-label="Reference ConforNets task" value={form.referenceTask} onChange={(event) => update('referenceTask', event.target.value as CmTask)} className={inputClass}><option value="diversity">Diversity</option><option value="mse">Reference-guided MSE</option><option value="transfer">Transfer state</option></select></label>{form.referenceTask === 'mse' && <label className="space-y-1 text-sm">Reference structure ID<input aria-label="Reference structure ID" value={form.referenceId} onChange={(event) => update('referenceId', event.target.value)} className={inputClass} /></label>}<label className="space-y-1 text-sm">Reference run index<input aria-label="Reference run index" type="number" min={0} value={form.referenceRunIndex} onChange={(event) => update('referenceRunIndex', Number(event.target.value))} className={inputClass} /></label><label className="space-y-1 text-sm">Reference saved step<input aria-label="Reference saved step" type="number" min={0} value={form.referenceSavedStep} onChange={(event) => update('referenceSavedStep', Number(event.target.value))} className={inputClass} /></label><label className="space-y-1 text-sm">Reference ConforNet index<input aria-label="Reference ConforNet index" type="number" min={0} value={form.referenceConfornetIndex} onChange={(event) => update('referenceConfornetIndex', Number(event.target.value))} className={inputClass} /></label><label className="space-y-1 text-sm">Reference sample index<input aria-label="Reference sample index" type="number" min={0} value={form.referenceSampleIndex} onChange={(event) => update('referenceSampleIndex', Number(event.target.value))} className={inputClass} /></label><p className="sm:col-span-2 text-xs text-slate-500">Reference backend: canonical ConforNets. Chain, test case, and benchmark identity remain server-owned.</p></div>}
             </>}
         </div>
@@ -1277,9 +1606,10 @@ export function ConformationalMappingLauncher({ onBack, initialValues, onDraftCh
                 <div className="min-w-0 space-y-5 self-start" data-cm-launcher-column="science-preview">
                     <section className={`${cardClass}`} aria-labelledby="cm-science-heading">
                         <p className="text-[10px] font-semibold uppercase tracking-[0.18em] text-orange-300">2</p><h3 id="cm-science-heading" className="mt-1 font-semibold text-white">Scientific controls</h3><p className="mt-1 text-xs text-slate-500">One workflow and backend authority</p>
-                        <div className="mt-4 grid gap-2 md:grid-cols-3">
+                        <div className="mt-4 grid gap-2 sm:grid-cols-2">
                             {([
                                 ['protenix_v2_ensemble', 'Complete-complex ensemble', 'Target × seed × sample'],
+                                ['bioemu2_ensemble', 'BioEmu2 (All-Atom Ensemble)', 'All-atom sampling + physicality'],
                                 ['confornets', 'Canonical ConforNets', 'One explicit seed and chain'],
                                 ['external_import', 'Immutable import', 'One registered protein mmCIF'],
                             ] as const).map(([value, title, detail]) => <button key={value} type="button" onClick={() => backendChanged(value)} aria-pressed={form.backend === value} className={`rounded-xl border p-3 text-left ${form.backend === value ? 'border-orange-400/60 bg-orange-500/10' : 'border-slate-800 bg-slate-950/30 hover:border-slate-700'}`}><span className="text-sm font-medium text-white">{title}</span><span className="mt-1 block text-xs text-slate-500">{detail}</span></button>)}
@@ -1289,6 +1619,48 @@ export function ConformationalMappingLauncher({ onBack, initialValues, onDraftCh
                             <div className="grid gap-2 sm:grid-cols-3">{([['proteinMsa', 'Protein MSA'], ['templates', 'Templates'], ['rnaMsa', 'RNA MSA']] as const).map(([key, label]) => <label key={key} className="flex items-center gap-2 rounded-lg border border-slate-800 p-3 text-sm"><input type="checkbox" checked={form[key]} onChange={(event) => update(key, event.target.checked)} className={checkClass} />{label}</label>)}</div>
                             <HostedMsaControls value={form.msaSettings} onChange={value => update('msaSettings', value)} />
                             {form.rnaMsa && <p role="alert">RNA MSA is selected and preserved, but is not supported by the hosted protein-MSA consumer. Execution will reject this selection; it is never silently disabled.</p>}
+                            {comparisonControls}
+                        </div>}
+                        {form.backend === 'bioemu2_ensemble' && <div className="mt-4 space-y-4" data-bioemu2-controls="true">
+                            <div className="grid gap-4 md:grid-cols-2">
+                                <label className="space-y-1 text-sm">Ordered seeds<input aria-label="Ordered seeds" value={form.seeds} onChange={(event) => update('seeds', event.target.value)} className={inputClass} inputMode="numeric" /></label>
+                                <label className="space-y-1 text-sm">Samples per seed<span className="flex items-center gap-3"><input aria-label="Samples per seed" type="range" min={1} max={100} value={form.samples} onChange={(event) => update('samples', Number(event.target.value))} className="w-full accent-orange-500" /><output className="w-10 text-right text-white">{form.samples}</output></span></label>
+                                <label className="space-y-1 text-sm">Mode<select aria-label="BioEmu2 mode" value={form.bioemu2Mode} onChange={(event) => update('bioemu2Mode', event.target.value as CmBioEmu2Mode)} className={inputClass}><option value="equilibrium">Equilibrium sampling</option><option value="structure">Structure prediction</option></select></label>
+                                <label className="space-y-1 text-sm">Sampler preset<select aria-label="BioEmu2 sampler preset" value={form.bioemu2SamplerPreset} onChange={(event) => update('bioemu2SamplerPreset', event.target.value as CmBioEmu2SamplerPreset)} className={inputClass}><option value="default">Default</option><option value="physicality">Physicality steering</option></select></label>
+                                <label className="space-y-1 text-sm">Denoising steps<input aria-label="BioEmu2 denoising steps" type="number" min={1} max={2000} step={1} value={form.bioemu2NumSteps} onChange={(event) => update('bioemu2NumSteps', Number(event.target.value))} className={inputClass} /></label>
+                                <label className="space-y-1 text-sm">Batch size<input aria-label="BioEmu2 batch size" type="number" min={1} max={128} step={1} value={form.bioemu2BatchSize} onChange={(event) => update('bioemu2BatchSize', Number(event.target.value))} className={inputClass} /></label>
+                                <label className="space-y-1 text-sm">Precision<select aria-label="BioEmu2 precision" value={form.bioemu2Precision} onChange={(event) => update('bioemu2Precision', event.target.value as CmBioEmu2Precision)} className={inputClass}><option value="bf16-mixed">bf16-mixed</option><option value="32-true">32-true</option></select></label>
+                                <label className="space-y-1 text-sm">Physicality check mode<select aria-label="BioEmu2 physicality check mode" value={form.bioemu2PhysicalityFilterMode} onChange={(event) => update('bioemu2PhysicalityFilterMode', event.target.value as CmBioEmu2PhysicalityMode)} className={inputClass}><option value="high_quality">High quality</option><option value="high_quality_per_residue">High quality per residue</option><option value="no_violations">No violations</option><option value="no_filter">No filter</option></select><span className="block text-[11px] text-slate-500">All generated frames are retained in the ensemble with physicality status annotations.</span></label>
+                            </div>
+                            <label className="flex cursor-pointer items-center gap-2 rounded-lg border border-slate-800 p-3 text-sm"><input type="checkbox" aria-label="Compute pairwise CA-RMSD" checked={form.bioemu2ComputePairwiseRmsd} onChange={(event) => update('bioemu2ComputePairwiseRmsd', event.target.checked)} className={checkClass} />Compute pairwise CA-RMSD (for controller Stats Toolkit MDS)</label>
+                            <div className="space-y-3 rounded-xl border border-slate-800 bg-slate-950/40 p-3" data-bioemu2-contacts-editor="true">
+                                <div className="flex flex-wrap items-center justify-between gap-2">
+                                    <div><h4 className="text-sm font-medium text-white">Contact conditioning</h4><p className="text-xs text-slate-500">Optional declarative inter-residue distance constraints (Å).</p></div>
+                                    <button type="button" onClick={addBioEmu2Contact} className="rounded-lg border border-orange-400/40 px-3 py-1.5 text-xs font-medium text-orange-200 hover:border-orange-400">Add contact</button>
+                                </div>
+                                {form.bioemu2Contacts.length === 0 ? (
+                                    <p className="text-xs text-slate-500">No contact constraints configured.</p>
+                                ) : (
+                                    <div className="space-y-2">
+                                        {form.bioemu2Contacts.map((row, idx) => (
+                                            <div key={row.id} data-bioemu2-contact-row={idx} className="grid gap-2 rounded-lg border border-slate-800 bg-slate-900/60 p-2.5 sm:grid-cols-6">
+                                                <label className="space-y-1 text-[11px] text-slate-400">Chain A<input aria-label={`Contact ${idx + 1} chain A`} value={row.chain_a} onChange={(event) => updateBioEmu2Contact(row.id, 'chain_a', event.target.value)} className={inputClass} /></label>
+                                                <label className="space-y-1 text-[11px] text-slate-400">Residue A<input aria-label={`Contact ${idx + 1} residue A`} type="number" min={1} step={1} value={row.residue_a} onChange={(event) => updateBioEmu2Contact(row.id, 'residue_a', event.target.value)} className={inputClass} /></label>
+                                                <label className="space-y-1 text-[11px] text-slate-400">Chain B<input aria-label={`Contact ${idx + 1} chain B`} value={row.chain_b} onChange={(event) => updateBioEmu2Contact(row.id, 'chain_b', event.target.value)} className={inputClass} /></label>
+                                                <label className="space-y-1 text-[11px] text-slate-400">Residue B<input aria-label={`Contact ${idx + 1} residue B`} type="number" min={1} step={1} value={row.residue_b} onChange={(event) => updateBioEmu2Contact(row.id, 'residue_b', event.target.value)} className={inputClass} /></label>
+                                                <label className="space-y-1 text-[11px] text-slate-400">Max dist (Å)<input aria-label={`Contact ${idx + 1} max distance (Å)`} type="number" min={0.1} max={200} step={0.5} value={row.max_distance_angstrom} onChange={(event) => updateBioEmu2Contact(row.id, 'max_distance_angstrom', event.target.value)} className={inputClass} /></label>
+                                                <div className="flex items-end gap-1.5">
+                                                    <label className="min-w-0 flex-1 space-y-1 text-[11px] text-slate-400">Min dist (Å)<input aria-label={`Contact ${idx + 1} min distance (Å)`} type="number" min={0} max={200} step={0.5} placeholder="Opt" value={row.min_distance_angstrom} onChange={(event) => updateBioEmu2Contact(row.id, 'min_distance_angstrom', event.target.value)} className={inputClass} /></label>
+                                                    <button type="button" aria-label={`Remove contact ${idx + 1}`} onClick={() => removeBioEmu2Contact(row.id)} className="rounded-lg border border-red-500/40 px-2.5 py-2 text-xs text-red-200 hover:border-red-400">Remove</button>
+                                                </div>
+                                            </div>
+                                        ))}
+                                    </div>
+                                )}
+                            </div>
+                            <label className="block space-y-1 text-sm">Feature policy<select value={form.featureMode} onChange={(event) => update('featureMode', event.target.value as CmFeaturePolicy['mode'])} className={inputClass}><option value="regenerate_mutated_protein_v1">Regenerate changed protein</option><option value="paired_regenerate_changed_protein_v1">Regenerate matched WT and mutant</option><option value="features_disabled_control_v1">Feature-disabled control</option></select></label>
+                            <label className="flex items-center gap-2 rounded-lg border border-slate-800 p-3 text-sm"><input type="checkbox" checked={form.proteinMsa} onChange={(event) => update('proteinMsa', event.target.checked)} className={checkClass} />Protein MSA (via BMS MSA policy)</label>
+                            <HostedMsaControls value={form.msaSettings} onChange={value => update('msaSettings', value)} />
                             {comparisonControls}
                         </div>}
                         {form.backend === 'confornets' && <div className="mt-4 space-y-4">
@@ -1369,6 +1741,21 @@ export function ConformationalMappingLauncher({ onBack, initialValues, onDraftCh
                                                         <span className="block text-[11px] text-slate-500">Deterministic subset order over canonical ensemble candidates.</span>
                                                     </label>
                                                 )}
+                                                {form.backend === 'bioemu2_ensemble' && (
+                                                    <label className="sm:col-span-2 flex cursor-pointer items-start gap-2.5 rounded-lg border border-slate-800 bg-slate-900/50 p-2.5 text-xs text-slate-200">
+                                                        <input
+                                                            type="checkbox"
+                                                            aria-label="Exclude physicality-rejected frames from Frustratometer"
+                                                            checked={form.frustratometerExcludePhysicalityRejected}
+                                                            onChange={(event) => update('frustratometerExcludePhysicalityRejected', event.target.checked)}
+                                                            className={`${checkClass} mt-0.5`}
+                                                        />
+                                                        <span>
+                                                            <span className="block font-medium text-white">Exclude physicality-rejected frames from Frustratometer</span>
+                                                            <span className="block text-[11px] text-slate-400">Opt-in filter (off by default). Rejected frames remain retained in the canonical ensemble; enabling this skips them during PyTorch Frustratometer scoring.</span>
+                                                        </span>
+                                                    </label>
+                                                )}
                                             </div>
                                             {frustratometerSourceInspection.isFetching && (
                                                 <p className="mt-2 text-xs text-cyan-100" role="status">Resolving exact source sequence identities…</p>
@@ -1392,6 +1779,21 @@ export function ConformationalMappingLauncher({ onBack, initialValues, onDraftCh
                             <summary className="cursor-pointer text-sm font-medium text-slate-300">Advanced settings</summary>
                             {form.backend === 'protenix_v2_ensemble' && <label className="mt-3 flex items-center gap-2 text-xs"><input type="checkbox" checked={form.defaultRuntime} onChange={(event) => update('defaultRuntime', event.target.checked)} className={checkClass} />Use installed runtime defaults</label>}
                             {!form.defaultRuntime && form.backend === 'protenix_v2_ensemble' && <div className="mt-3 grid gap-3 sm:grid-cols-2"><label className="space-y-1 text-xs text-slate-400">Recycling cycles<input type="number" min={1} value={form.nCycle} onChange={(event) => update('nCycle', Number(event.target.value))} className={inputClass} /></label><label className="space-y-1 text-xs text-slate-400">Sampling steps<input type="number" min={1} value={form.nStep} onChange={(event) => update('nStep', Number(event.target.value))} className={inputClass} /></label></div>}
+                            {form.backend === 'bioemu2_ensemble' && (
+                                <label className="mt-3 block max-w-xs space-y-1 text-xs text-slate-400">
+                                    Matmul precision
+                                    <select
+                                        aria-label="BioEmu2 matmul precision"
+                                        value={form.bioemu2MatmulPrecision}
+                                        onChange={(event) => update('bioemu2MatmulPrecision', event.target.value as CmBioEmu2MatmulPrecision)}
+                                        className={inputClass}
+                                    >
+                                        <option value="high">high</option>
+                                        <option value="highest">highest</option>
+                                        <option value="medium">medium</option>
+                                    </select>
+                                </label>
+                            )}
                             {form.backend === 'confornets' && <>
                                 {checkpointSources.length > 1 ? <label className="mt-3 block space-y-1 text-xs text-slate-400">Checkpoint authority<select value={form.checkpointId} onChange={(event) => update('checkpointId', event.target.value)} className={inputClass}><option value="">Select…</option>{checkpointSources.map((source) => <option key={source.source_id} value={source.source_id}>{sourceLabel(source)}</option>)}</select></label> : <div className="mt-3 rounded-lg border border-slate-800 p-3 text-xs"><span className="text-slate-500">Canonical checkpoint</span><div className="mt-1 text-slate-200">{checkpointSources[0] ? sourceLabel(checkpointSources[0]) : 'No registered checkpoint authority'}</div></div>}
                                 <label className="mt-3 block space-y-1 text-xs text-slate-400">Registered ConforNets config<select aria-label="Registered ConforNets config" value={form.configId} onChange={(event) => update('configId', event.target.value)} className={inputClass}><option value="">Installed defaults</option>{byKind('confornets_config').map((source) => <option key={source.source_id} value={source.source_id}>{sourceLabel(source)}</option>)}</select></label>
