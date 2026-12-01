@@ -1824,8 +1824,23 @@ async def compute_analysis(
     session: AsyncSession = Depends(get_session),
 ):
     source_record = await _authorized_record(request_id, request, session, mutation=bool(_body.recompute))
-    analysis = resolve_json_value((await _canonical_record(session, request_id, "analysis")).payload_json)
-    if _body.recompute and not (analysis.get("pair_ledger") or []):
+    summary_row = (
+        await session.execute(
+            select(ConformationalMappingRecord).where(
+                ConformationalMappingRecord.request_id == request_id,
+                ConformationalMappingRecord.record_type == 'frustratometer_summary',
+                ConformationalMappingRecord.record_key == 'cm_frustratometer_summary_v1',
+            )
+        )
+    ).scalar_one_or_none()
+    summary_payload = resolve_json_value(summary_row.payload_json) if summary_row is not None else None
+    if (
+        (source_record.request_json or {}).get('frustratometer_requiredness') == 'disabled'
+        or (isinstance(summary_payload, Mapping) and summary_payload.get('status') == 'skipped')
+    ):
+        raise HTTPException(status_code=409, detail='PyTorch Frustratometer was skipped for this run')
+    analysis = resolve_json_value((await _canonical_record(session, request_id, 'analysis')).payload_json)
+    if _body.recompute and not (analysis.get('pair_ledger') or []):
         from starlette.concurrency import run_in_threadpool
         from services.conformational_mapping.analysis import refresh_cm_analysis_on_controller
         from services.conformational_mapping.persistence import (
@@ -1833,9 +1848,14 @@ async def compute_analysis(
             supersede_cm_analysis_bundle,
         )
 
-        ensemble = resolve_json_value((await _canonical_record(session, request_id, "ensemble", "primary")).payload_json)
+        ensemble = resolve_json_value((await _canonical_record(session, request_id, 'ensemble', 'primary')).payload_json)
         landscapes_map = await load_cm_landscapes_from_job_artifacts(session, source_record)
-        cm_policy = (source_record.request_json or {}).get("analysis_policy") or analysis.get("ranking_policy")
+        cm_policy = (source_record.request_json or {}).get('analysis_policy') or analysis.get('ranking_policy')
+        scored_ids = (
+            list(summary_payload['scored_candidate_ids'])
+            if isinstance(summary_payload, Mapping) and summary_payload.get('status') == 'partial'
+            else None
+        )
         if landscapes_map and isinstance(cm_policy, dict):
             analysis, support, missingness = await run_in_threadpool(
                 lambda: refresh_cm_analysis_on_controller(
@@ -1844,6 +1864,7 @@ async def compute_analysis(
                     landscapes_by_candidate=landscapes_map,
                     policy=cm_policy,
                     existing_analysis=analysis,
+                    scored_candidate_ids=scored_ids,
                 )
             )
             await supersede_cm_analysis_bundle(
