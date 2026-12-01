@@ -49,6 +49,7 @@ WORKFLOW_ADAPTER_REGISTRY: dict[str, set[str]] = {
     "conformational_mapping": {
         "bms.cm.protenix_v2.adapter.v1",
         "bms.cm.confornets.adapter.v1",
+        "bms.cm.bioemu2.adapter.v1",
     },
 }
 
