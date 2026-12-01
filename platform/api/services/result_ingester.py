@@ -3178,7 +3178,7 @@ async def _ingest_job_results(
                     "records", "analysis", "lineage", "support", "missingness", "resampling",
                     "structure_maps", "landscapes",
                 }
-                allowed_index_fields = required_index_fields | {"state_landscape_analyses"}
+                allowed_index_fields = required_index_fields | {"state_landscape_analyses", "frustratometer_summary"}
                 if (
                     not required_index_fields.issubset(derived)
                     or set(derived) - allowed_index_fields
@@ -3222,6 +3222,14 @@ async def _ingest_job_results(
                 bundle["cm_support"] = derived.get("support")
                 bundle["cm_missingness"] = derived.get("missingness")
                 bundle["cm_resampling_v1"] = derived.get("resampling")
+                if derived.get("frustratometer_summary") is not None:
+                    bundle["cm_frustratometer_summary_v1"] = derived["frustratometer_summary"]
+                if bundle.get("cm_analysis_v1") is None:
+                    bundle.pop("cm_analysis_v1", None)
+                if bundle.get("cm_support") is None:
+                    bundle.pop("cm_support", None)
+                if bundle.get("cm_missingness") is None:
+                    bundle.pop("cm_missingness", None)
                 bundle["cm_derived_files"] = records
             except (OSError, KeyError, TypeError, json.JSONDecodeError) as exc:
                 raise ConformationalPersistenceError(
