@@ -15,7 +15,7 @@ test('retired binder v1 identifier stays absent while the BC2 draft routes throu
   assert.equal(isDedicatedLauncherTemplate(retiredBinderId), false);
   assert.equal(WORKFLOW_MODEL_INVENTORY.some((entry) => entry.workflowId === retiredBinderId), false);
   assert.equal(submissionSource.includes(`'${retiredBinderId}'`), false);
-  assert.match(submissionSource, /bindcraft2: 'antibody_denovo'/);
+  assert.match(submissionSource, /bindcraft2: 'binder_design'/);
   assert.match(launcherSource, /bindcraft2settings/);
   assert.match(launcherSource, /native-settings/);
 });

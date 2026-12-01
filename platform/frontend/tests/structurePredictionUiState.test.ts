@@ -110,7 +110,7 @@ test('RF3-only selections remain rejected in both predict and complex modes', ()
         const resolved = resolveStructurePredictorSelection(mode, 'rf3');
         assert.equal(resolved.valid, false);
         assert.deepEqual(resolved.families, []);
-        assert.match(resolved.error || '', /RF3 is not accepted by the standalone or complex sequence-prediction API/i);
+        assert.match(resolved.error || '', /Unknown saved predictor rf3/i);
     }
 });
 

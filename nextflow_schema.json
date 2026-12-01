@@ -116,7 +116,7 @@
                 "pred_method": {
                     "type": "string",
                     "default": "boltz",
-                    "description": "Structure prediction method. Choose from 'boltz' (Boltz-2), 'rf3' (RosettaFold3) or 'protenix'.",
+                    "description": "Structure prediction method. Choose from 'boltz' (Boltz-2) or 'protenix'.",
                     "enum": [
                         "boltz"
                     ]

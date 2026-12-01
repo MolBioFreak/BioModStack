@@ -770,7 +770,7 @@ def _derive_job_stage_tags(model_id: str, mode: str, params: Dict[str, Any], chi
         return "caliby", caliby_mode or "sequence_design"
     if "fampnn" in model_normalized:
         return "fampnn", mode_normalized or "sequence_design"
-    if model_normalized in {"protenix", "boltz2", "rf3"} and mode_normalized in {"predict", "complex"}:
+    if model_normalized in {"protenix", "boltz2"} and mode_normalized in {"predict", "complex"}:
         return "validation", model_normalized
     if "antibody" in mode_normalized or "antibody" in model_normalized:
         return "antibody", mode_normalized or model_normalized

@@ -4,7 +4,7 @@ import { hydrateInitialStageSelection, resolveExistingDeNovoGenerator } from '..
 import { launcherWorkflowTemplates } from '../src/lib/launcherCatalog.js';
 
 test('launcher retains every existing generator and describes exact supported modality', () => {
-    const card = launcherWorkflowTemplates.find(item => item.id === 'antibody_denovo');
+    const card = launcherWorkflowTemplates.find(item => item.id === 'binder_design');
     assert.equal(card?.name, 'De Novo Binder Design');
     assert.deepEqual(card?.stages[0].tool.split(' / '), ['BindCraft2', 'BoltzGen', 'PPIFlow']);
     assert.match(card?.description ?? '', /model-native inputs and settings/);

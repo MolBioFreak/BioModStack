@@ -111,7 +111,6 @@ def test_prediction_cli_zero_confidence_and_dispositions(tmp_path):
     (tmp_path/'a.cif').write_text('same')
     source = tmp_path/'a_summary_confidences.json'
     source.write_text('{"plddt": 0, "plddt_units": "percent", "ptm": 0}')
-    bind_summary_fixture(tmp_path / 'a.cif', source)
     result = subprocess.run([sys.executable, str(SCRIPTS/'filter_structures.py'), 'prediction', '--input-dir', str(tmp_path), '--output-dir', str(tmp_path/'out'), '--min-plddt', '0', '--core-protein-scientific-contract', '1'], text=True, capture_output=True, cwd=tmp_path)
     assert result.returncode == 0, result.stderr
     record = json.loads((tmp_path/'filtered.jsonl').read_text())
@@ -149,22 +148,6 @@ def test_unit_schema_rejects_wrong_native_metric_units():
     assert result['disposition'] == 'invalid_evidence'
 
 
-def test_filter_transport_publishes_rf3_dispositions():
-    for name in ('rf3',):
-        source = (SCRIPTS.parent/f'modules/{name}.nf').read_text()
-        assert '--core-protein-scientific-contract' in source
-        assert f'pattern: "{name}_data_*.jsonl"' in source
-
-
-
-
-def bind_summary_fixture(structure, summary):
-    from lib.filtering.rf3_association import SCHEMA, binding_path, descriptor
-    binding_path(structure).write_text(json.dumps({'schema': SCHEMA,
-        'structure': descriptor(structure.name, structure.read_bytes()),
-        'summary': descriptor(summary.name, summary.read_bytes())}))
-
-
 class Filter(StructureFilter):
     def extract_metrics(self, structure_path, metadata):
         return metadata
@@ -189,11 +172,10 @@ def test_secondary_failure_not_real_zero(monkeypatch):
     assert sm.calculate_secondary_structure(None, core_protein_scientific_contract=1)['helices'] is None
 
 
-def test_exact_rf3_sidecar_and_all_dispositions(tmp_path):
+def test_exact_summary_sidecar_and_all_dispositions(tmp_path):
     for name in ['a','b']:
         (tmp_path / f'{name}.cif').write_text('same')
     (tmp_path / 'a_summary_confidences.json').write_text('{"ptm": 0.8}')
-    bind_summary_fixture(tmp_path / 'a.cif', tmp_path / 'a_summary_confidences.json')
     (tmp_path / 'foreign_summary_confidences.json').write_text('{"ptm": 0.9}')
     f = Filter(tmp_path, tmp_path/'out', {'ptm': (.8,None)}, core_protein_scientific_contract=1)
     assert f.find_metadata_file(tmp_path/'a.cif').name == 'a_summary_confidences.json'

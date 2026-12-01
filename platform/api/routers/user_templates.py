@@ -137,7 +137,7 @@ def _is_antibody_template(template: UserTemplate) -> bool:
     # into RFantibody/VHH framework and epitope defaults.
     return model_id == "template_antibody_denovo" or (
         not model_id
-        and base_template_id == "antibody_denovo"
+        and base_template_id in {"binder_design", "antibody_denovo"}
         and is_antibody_pipeline_mode(mode)
     )
 

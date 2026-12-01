@@ -20,7 +20,7 @@ import {
     buildStructureReorchestrateOverrides,
     canChangeStructureExecutionTarget,
     deriveStructureReorchestrateSettings,
-    isLegacyRf3StructureJob,
+    isLegacyEnsembleStructureJob,
     isStructureReorchestrateJob,
     type StructureReorchestrateSettings,
 } from './dashboard/reorchestrateStructureSettings';
@@ -323,8 +323,8 @@ export function Dashboard() {
             navigate(`/designs/${encodeURIComponent(detailedJob.id)}`);
             return;
         }
-        if (isLegacyRf3StructureJob(detailedJob)) {
-            alert('RF3 is available for historical result review only. New Structure submissions and retries use current predictors.');
+        if (isLegacyEnsembleStructureJob(detailedJob)) {
+            alert('Legacy predict ensemble jobs are available for historical result review only. New Structure submissions and retries use current predictors.');
             return;
         }
 

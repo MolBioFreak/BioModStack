@@ -28,7 +28,7 @@ export const WORKFLOW_MODEL_INVENTORY: WorkflowModelInventoryEntry[] = [
         ],
     },
     {
-        workflowId: 'antibody_denovo',
+        workflowId: 'binder_design',
         label: 'De Novo Binder Design',
         modelTopics: ['boltzgen', 'ppiflow', 'bindcraft2', 'fampnn', 'caliby', 'proteinmpnn', 'protonpottsmpnn', 'protenix', 'boltz2', 'esmfold2'],
         sourceFiles: [
@@ -85,7 +85,7 @@ export const WORKFLOW_MODEL_INVENTORY: WorkflowModelInventoryEntry[] = [
     {
         workflowId: 'structure_validation',
         label: 'Structure Validation',
-        modelTopics: ['alphafold2', 'boltz2', 'rf3'],
+        modelTopics: ['alphafold2', 'boltz2'],
         sourceFiles: [
             'platform/api/config/templates/structure_validation.yaml',
             'main.nf',
@@ -103,11 +103,13 @@ export const getWorkflowModelTopics = (workflowId: string | null | undefined): M
     if (!workflowId) return [];
     const canonicalWorkflowId = workflowId === 'esmfold2' || workflowId === 'mutagenesis'
         ? 'structure_prediction'
-        : workflowId === 'protein_cad_experimental'
-            ? 'protein_modification_experimental'
-            : workflowId === 'protein_local_redesign'
+        : workflowId === 'antibody_denovo'
+            ? 'binder_design'
+            : workflowId === 'protein_cad_experimental'
                 ? 'protein_modification_experimental'
-                : workflowId;
+                : workflowId === 'protein_local_redesign'
+                    ? 'protein_modification_experimental'
+                    : workflowId;
     return WORKFLOW_MODEL_INVENTORY.find((workflow) => workflow.workflowId === canonicalWorkflowId)?.modelTopics ?? [];
 };
 

@@ -1759,8 +1759,6 @@ _ACCEPTED_PREDICTION_PRODUCERS = frozenset(
         ("boltz_cp_experimental", "design"),
         ("boltz2", "predict"),
         ("boltz2", "complex"),
-        ("rf3", "predict"),
-        ("rf3", "complex"),
         ("protenix", "predict"),
         ("protenix", "complex"),
     }

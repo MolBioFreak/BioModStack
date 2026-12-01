@@ -3060,7 +3060,7 @@ class NativeBinderJobResultAdapter:
 
 _TYPED_CORE_RESULT_MODELS = {
     "boltz2", "boltz_cp_experimental", "boltzgen", "esmfold2", "ppiflow",
-    "protein_modification_experimental", "protenix", "rf3", "template_antibody_denovo",
+    "protein_modification_experimental", "protenix", "template_antibody_denovo",
 }
 
 

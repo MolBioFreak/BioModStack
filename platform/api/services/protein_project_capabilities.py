@@ -639,8 +639,8 @@ for _model_id, _modes in _NATIVE_BINDER_SETUP_PAIRS.items():
         _id = f'protein.native.{_model_id}.{_mode}'
         # Project setup storage owns the universal binder-editor route. Native
         # model/mode selection is explicit draft state, not a synthetic template.
-        _owner = 'antibody_denovo'
-        _destination = '/submit?template=antibody_denovo'
+        _owner = 'binder_design'
+        _destination = '/submit?template=binder_design'
         _native_schema = _schema(_id, f'{_model_id} native editor draft', {
             'native_job_request': {'type': 'object', 'description': 'The typed native JobCreate request; validated by its model owner at preparation.'},
             'editor_state': {'type': 'object', 'default': {'model_id': _model_id, 'mode': _mode,

@@ -36,7 +36,7 @@ ACTIVE_CANCELLATION_COMMAND_STATES = {"pending", "leased", "retryable", "applied
 DOMAIN_JOB_MODELS = {
     "protein_in_silico": {
         "boltz2", "boltz_cp_experimental", "boltzgen", "esmfold2", "molecular_dynamics",
-        "ppiflow", "protein_local_redesign", "protein_modification_experimental", "protenix", "rf3",
+        "ppiflow", "protein_local_redesign", "protein_modification_experimental", "protenix",
         "template_antibody_denovo", "antibody_denovo", "bindcraft2", "binder_refinement",
         "caliby_binder", "caliby_experimental", "proteinmpnn", "fampnn", "pytorch_frustratometer", "ligandmpnn", "protonpottsmpnn",
         "laproteina", "rfd4_proteina", "complexa", "family_msa_protein",

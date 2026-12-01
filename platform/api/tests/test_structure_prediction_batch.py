@@ -94,8 +94,8 @@ def test_normalize_structure_prediction_pred_method_rejects_complex_rf3_only_run
         assert exc.status_code == 422
         detail = exc.detail
         assert isinstance(detail, dict)
-        assert "RF3" in detail["validation_errors"][0]
-        assert "predict-only" in detail["validation_errors"][0]
+        assert "rf3" in detail["validation_errors"][0].lower()
+        assert "unsupported structure predictor" in detail["validation_errors"][0].lower()
     else:
         raise AssertionError("Expected complex RF3 normalization to raise HTTPException")
 

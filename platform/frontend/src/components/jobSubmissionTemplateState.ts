@@ -1,5 +1,5 @@
 export const DEDICATED_LAUNCHER_TEMPLATE_IDS = [
-    'antibody_denovo',
+    'binder_design',
     'structure_prediction',
     'protein_modification_experimental',
 
@@ -8,6 +8,12 @@ export const DEDICATED_LAUNCHER_TEMPLATE_IDS = [
 ] as const;
 
 export type DedicatedLauncherTemplateId = typeof DEDICATED_LAUNCHER_TEMPLATE_IDS[number];
+
+export const canonicalLauncherTemplateId = (templateId: string | null | undefined): string | null => {
+    if (!templateId) return null;
+    if (templateId === 'antibody_denovo') return 'binder_design';
+    return templateId;
+};
 
 type DedicatedTemplateInitialValues = Record<string, unknown>;
 

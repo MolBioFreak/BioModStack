@@ -535,7 +535,6 @@ MODEL_MODE_WORKFLOW_ENTRYPOINTS: Dict[Tuple[str, str], str] = {
     ("template_antibody_denovo", "maturation_child"): "workflows/maturation_child.nf",
 
     ("boltz2", "predict"): STRUCTURE_PREDICTION_ENTRYPOINT,
-    ("rf3", "predict"): STRUCTURE_PREDICTION_ENTRYPOINT,
     ("protenix", "predict"): STRUCTURE_PREDICTION_ENTRYPOINT,
     ("esmfold2", "predict"): STRUCTURE_PREDICTION_ENTRYPOINT,
     ("esmfold2", "complex"): STRUCTURE_PREDICTION_ENTRYPOINT,
@@ -2601,8 +2600,6 @@ def _map_nextflow_process_to_stage(raw_stage: str) -> str:
         stage = 'rfantibody'
     elif 'boltz' in stage_clean:
         stage = 'boltz2' # Frontend uses boltz2
-    elif 'rf3' in stage_clean:
-        stage = 'rf3'
     # ──────────────────────────────────────────────────────────────
     # MPNN VARIANTS - Check specific variants BEFORE generic 'mpnn'
     # Order matters: most specific first, generic last
@@ -3529,8 +3526,6 @@ async def launch_nextflow_job(
                 env.update(image_environment)
                 cmd = list(invocation.command)
                 launch_source_root = _local_nextflow_source_root(invocation, launch_params, env)
-                from services import rf_filter_task_roster
-                await rf_filter_task_roster.begin_command(session, job, cmd)
                 cmd = _component_launch_command(invocation, job, cmd, env,
                     attempt=attempt, output_dir=output_dir)
                 if env.get('BMS_COMPONENT_CONTEXT'):
@@ -3561,10 +3556,6 @@ async def launch_nextflow_job(
                     nonlocal last_oom_line, last_resume_lock_line, last_stage
                     attempt_log.append(line_str)
                     full_log.append(line_str)
-                    if ('Submitted process >' in line_str or 'Cached process >' in line_str):
-                        await session.refresh(job)
-                        if rf_filter_task_roster.observe(job, line_str):
-                            await session.commit()
                     if resume_lock_pattern in line_str:
                         attempt_resume_lock_seen = True
                         last_resume_lock_line = line_str.strip()
@@ -3756,11 +3747,6 @@ async def launch_nextflow_job(
                     finally:
                         _running_units.pop(job_id, None)
 
-                # EOF was drained above; only the existing runtime owner may
-                # seal a complete roster. Failed/lost attempts remain open.
-                await session.refresh(job)
-                if rf_filter_task_roster.finish(job, exit_code):
-                    await session.commit()
                 lock_failed = exit_code != 0 and attempt_resume_lock_seen
                 if lock_failed and resume_lock_retries_used < max_resume_lock_retries:
                     resume_lock_retries_used += 1
@@ -6368,8 +6354,6 @@ def compile_nextflow_invocation(
         normalized = str(pred_method or 'boltz').strip().lower()
         if normalized == 'protenix':
             return 'protenix'
-        if normalized == 'rf3':
-            return 'rf3'
         if normalized == 'esmfold2':
             return 'esmfold2'
         return 'boltz'
@@ -6392,11 +6376,10 @@ def compile_nextflow_invocation(
         **{pair: 'protein_sequence_design' for pair in PUBLIC_SEQUENCE_MODES},
         ('boltz2', 'predict'): 'boltz',
         ('boltz2', 'complex'): 'boltz',
-        ('rf3', 'predict'): 'rf3',
 
         # Mutagenesis batch workflow - routes to boltz for structure prediction
         ('mutagenesis', 'batch_predict'): 'boltz',
-        # De Novo Nanobody workflow uses Boltz-2 as its structure predictor.
+        # De Novo Binder Design workflow uses Boltz-2 as its structure predictor.
         ('antibody_denovo', ANTIBODY_DENOVO_PIPELINE): 'boltz',
         ('antibody_denovo', ANTIBODY_REFINEMENT_PIPELINE): 'boltz',
         ('antibody_denovo', 'default'): 'boltz',
@@ -6841,10 +6824,6 @@ def compile_nextflow_invocation(
         'boltz_sampling_steps_affinity': 'boltz_sampling_steps_affinity',
         'boltz_diffusion_samples_affinity': 'boltz_diffusion_samples_affinity',
         'boltz_affinity_mw_correction': 'boltz_affinity_mw_correction',
-        # RF3 structure prediction params
-        'rf3_num_recycles': 'rf3_num_recycles',
-        'rf3_num_samples': 'rf3_num_samples',
-        'rf3_early_stopping_plddt': 'rf3_early_stopping_plddt',
         # Protenix structure prediction params
         'protenix_model_weights': 'protenix_model_weights',
         'protenix_seeds': 'protenix_seeds',

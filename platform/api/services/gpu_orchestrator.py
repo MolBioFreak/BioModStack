@@ -244,7 +244,6 @@ VRAM_PROFILES = {
     'boltz': {'base': 5000, 'scale': 20},       # Boltz-2 structure prediction (~6-8GB observed)
     'boltz_batch': {'base': 6000, 'scale': 25}, # Boltz-2 batch mode
     'boltzgen': {'base': 5000, 'scale': 20},    # BoltzGen design
-    'rf3': {'base': 10000, 'scale': 55},        # RosettaFold3 (high VRAM)
     'rfantibody': {'base': 6000, 'scale': 25},  # RFantibody antibody generation
     'rfantibody_child': {'base': 6000, 'scale': 25},  # RFantibody child (same as parent)
     # ──────────────────────────────────────────────────────────────────────────
@@ -274,7 +273,6 @@ VRAM_PROFILES = {
 
 # Models that need heavy GPUs (exclude 5060 Ti)
 HEAVY_MODELS = {
-    'rf3',
     'maturation_child',
     'esmfold2',
 }
@@ -4220,7 +4218,7 @@ if __name__ == "__main__":
     
     test_jobs = [
         JobInfo("1", "boltz_job_1", "boltz", 12000, 500, 0, None, datetime.now()),
-        JobInfo("2", "rf3_job_1", "rf3", 14000, 600, 0, None, datetime.now()),
+        JobInfo("2", "protenix_job_1", "protenix", 14000, 600, 0, None, datetime.now()),
         JobInfo("3", "mpnn_job_1", "mpnn", 2000, 200, 0, None, datetime.now()),
         JobInfo("4", "mpnn_job_2", "mpnn", 2000, 200, 0, None, datetime.now()),
         JobInfo("5", "mpnn_job_3", "mpnn", 2000, 200, 0, None, datetime.now()),

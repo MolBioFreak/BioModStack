@@ -2773,7 +2773,7 @@ export const AntibodyDenovoTemplate: React.FC<AntibodyDenovoTemplateProps> = ({ 
                         </>
                     ) : (
                         <>
-                            Launch De Novo Nanobody Pipeline ({selectedResidues.size} hotspots)
+                            Launch De Novo Binder Pipeline ({selectedResidues.size} hotspots)
                         </>
                     )}
                 </button>
@@ -3026,7 +3026,7 @@ export const AntibodyDenovoTemplate: React.FC<AntibodyDenovoTemplateProps> = ({ 
                 currentParams={{ ...authoringDraft, execution_target_id: sessionStorage.getItem(EXECUTION_TARGET_STORAGE_KEY) || null }}
                 currentModelId="template_antibody_denovo"
                 currentMode={isRefinementMode ? ANTIBODY_REFINEMENT_PIPELINE_MODE : ANTIBODY_DENOVO_PIPELINE_MODE}
-                baseTemplateId="antibody_denovo"
+                baseTemplateId="binder_design"
             />    </>;
 
     const bc2Workspace = !isRefinementMode && deNovoGenerator === 'bindcraft2' ? (
@@ -3083,7 +3083,7 @@ export const AntibodyDenovoTemplate: React.FC<AntibodyDenovoTemplateProps> = ({ 
                         ? params.bindcraft2_settings : {});
                 }}
                 currentParams={templateIntent === 'save' ? { ...authoringDraft, execution_target_id: sessionStorage.getItem(EXECUTION_TARGET_STORAGE_KEY) || null, job_name: jobName, denovo_generator: 'bindcraft2', bindcraft2_settings: requestedBc2Settings } : undefined}
-                currentModelId="bindcraft2" currentMode="campaign" baseTemplateId="antibody_denovo" initialIntent={templateIntent} />
+                currentModelId="bindcraft2" currentMode="campaign" baseTemplateId="binder_design" initialIntent={templateIntent} />
                 {showTemplateManager && incompatibleTemplate && <div role="alert" className="fixed bottom-4 left-4 right-4 z-[60] rounded-xl border bg-[var(--bg-secondary)] p-4">
                     <p>{incompatibleTemplate.name} belongs to another workflow. The current campaign is unchanged.</p>
                     {onLoadTemplate && <button type="button" onClick={() => onLoadTemplate(incompatibleTemplate)}>Load in its own workflow</button>}

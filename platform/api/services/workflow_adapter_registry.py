@@ -21,7 +21,6 @@ TYPED_CORE_JOB_MODELS = {
     "protein_local_redesign",
     "protein_modification_experimental",
     "protenix",
-    "rf3",
     "sequence_qc",
     "template_antibody_denovo",
     "antibody_denovo",
@@ -55,6 +54,11 @@ WORKFLOW_ADAPTER_REGISTRY: dict[str, set[str]] = {
 
 PROJECT_NATIVE_OWNER_REGISTRY: dict[str, dict[str, Any]] = {
     "structure_prediction": {
+        "setup_path": "/submit",
+        "supports_initial_values": True,
+        "supports_draft_reporting": True,
+    },
+    "binder_design": {
         "setup_path": "/submit",
         "supports_initial_values": True,
         "supports_draft_reporting": True,

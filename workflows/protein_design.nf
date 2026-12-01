@@ -6,7 +6,6 @@ import groovy.json.JsonSlurper
 import java.util.Arrays
 
 include { sequenceSubmissionMetadata; normalizeProteinDesignSequenceBatchEntries } from '../modules/sequence_submission.nf'
-include { RunRF3 ; FilterRF3 } from '../modules/rf3.nf'
 include { PrepFAMPNN ; FilterFAMPNN ; RunFAMPNN } from '../modules/fampnn.nf'
 include { FilterMPNN ; PrepMPNN ; RunMPNN } from '../modules/proteinmpnn.nf'
 include { AnalyseBestDesigns } from '../modules/analysis.nf'
@@ -53,7 +52,6 @@ def proteinDesignTerminalCandidate(rawPath, branch, method, producer = [:]) {
     def branchAuthorities = [
         early_sequence_prediction: [producer_branch: 'early_sequence_prediction'],
         boltz_terminal: [producer_branch: 'boltz_terminal'],
-        rf3_terminal: [producer_branch: 'rf3_terminal'],
         protenix_terminal: [producer_branch: 'protenix_terminal'],
         boltzgen_direct: [producer_branch: 'boltzgen_direct'],
         boltzgen_child: [producer_branch: 'boltzgen_child'],
@@ -187,12 +185,7 @@ process StageProteinDesignPublishStructure {
     """
 }
 
-include { PublishRFFilterStage as PublishProteinDesignRF3Stage } from '../modules/rf_filter_stage'
-
 workflow PROTEIN_DESIGN {
-    def rf3StageTasks = Channel.empty()
-    def rf3StageExpected = Channel.value(0)
-    def rf3StageRole = 'skipped'
     try {
         nextflow.preview.topic = true
     }
@@ -601,32 +594,8 @@ workflow PROTEIN_DESIGN {
                 .collect()
                 .set { analysis_input_pdbs }
         }
-        else if (params.pred_method == "rf3") {
-            println("Using RosettaFold3 (Foundry) for structure prediction")
-
-            pred_input_pdbs
-                .collect()
-                .map { allPdbs -> partitionGpuBatches(allPdbs, params.gpus) }
-                .flatten()
-                .groupTuple()
-                .set { pred_input_tuple }
-
-            RunRF3(pred_input_tuple)
-
-            rebatchTuples(RunRF3.out.structures_metadata, 200)
-                .set { rf3_tuple }
-
-            FilterRF3(rf3_tuple)
-            rf3StageTasks = FilterRF3.out.stage_receipt
-            rf3StageExpected = rf3_tuple.count()
-            rf3StageRole = 'selected_publication'
-            FilterRF3.out.structures
-                .flatten()
-                .collect()
-                .set { analysis_input_pdbs }
-        }
         else {
-            error("Not a valid structure prediction method. Choose from: boltz, rf3, protenix")
+            error("Not a valid structure prediction method. Choose from: boltz, protenix")
         }
     }
     else if (!params.run_rfd_only && params.diffusion_method != 'boltzgen') {
@@ -687,10 +656,8 @@ workflow PROTEIN_DESIGN {
                         : params.skip_rfd == true
                             ? 'skip_rfd'
                             : params.pred_method == 'boltz'
-                                    ? 'boltz_terminal'
-                                    : params.pred_method == 'rf3'
-                                        ? 'rf3_terminal'
-                                        : 'protenix_terminal'
+                                ? 'boltz_terminal'
+                                : 'protenix_terminal'
         )
         def terminalMethod = params.diffusion_method == 'boltzgen'
             ? 'boltzgen'
@@ -728,9 +695,6 @@ workflow PROTEIN_DESIGN {
 
     CombineMetadata(metadata_fold, metadata_fold_seq).csv.set { all_designs_metadata }
     BindProteinDesignTerminalMetadata.out.manifest.toList().set { terminal_candidate_manifests }
-    if (params.get('core_protein_scientific_contract') == 1) {
-        PublishProteinDesignRF3Stage('protein_design', 'rf3_prediction_filter', rf3StageRole, rf3StageExpected, rf3StageTasks.toList(), rf3StageRole == 'selected_publication' ? terminal_candidate_manifests : Channel.value([]))
-    }
     ProjectProteinDesignMetadata(all_designs_metadata, terminal_candidate_manifests)
     projected_design_metadata = ProjectProteinDesignMetadata.out.csv
 

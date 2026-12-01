@@ -9,7 +9,7 @@ export const launcherWorkflowTemplates = [
         },
 
         {
-            id: 'antibody_denovo',
+            id: 'binder_design',
             name: 'De Novo Binder Design',
             description: 'Choose BC2, BoltzGen, or PPIFlow with model-native inputs and settings, then review candidates for optional selected refinement or GROMACS MD.',
             icon: 'flask',

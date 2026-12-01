@@ -66,7 +66,7 @@ def apply_msa_policy(model_id: str, params: Mapping[str, Any] | None) -> dict[st
     if model_id == "msa_batch":
         # This launcher still runs local batch search. It is NOT an API adapter.
         reject_local_search()
-    if model_id in {"boltz2", "rf3", "protenix", "boltz_cp_experimental"}:
+    if model_id in {"boltz2", "protenix", "boltz_cp_experimental"}:
         effective.setdefault("msa_provider", "colabfold_api")
     if model_id == "protenix":
         if "msa_provider" not in (params or {}) and effective.get("protenix_msa_backend") in POLICY["enabled_search_backends"]:

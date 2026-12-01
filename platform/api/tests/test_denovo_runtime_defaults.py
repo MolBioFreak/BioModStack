@@ -106,24 +106,6 @@ def test_native_runners_set_the_environment_their_images_require():
     assert 'env.setdefault("HF_HUB_OFFLINE", "1")' in disco
 
 
-def test_framed_native_log_scheduling_event_is_decoded_and_idempotent(tmp_path):
-    from database import Job
-    from services import rf_filter_task_roster as roster
-    job = Job(id='roster', name='roster', model_id='antibody_denovo', mode='nanobody_binder',
-              params={'pred_method': 'rf3', 'skip_rfd_seq': True}, output_dir=str(tmp_path),
-              status='running', provenance={'core_protein_scientific_contract': 1})
-    assert roster.begin(job, job.params)
-    bare = '[30/cfa1c7] Submitted process > FilterRF3 (1)'
-    framed = 'Oct-29 14:06:17.649 [Task submitter] INFO  nextflow.Session - ' + bare
-    assert roster.observe(job, bare)
-    assert roster.observe(job, framed)
-    task = job.provenance[roster.KEY]['stages']['rf3_prediction_filter']['tasks']['1']
-    assert len(task['executions']) == 1
-    with pytest.raises(ValueError, match='decoded'):
-        roster.observe(job, 'Oct-29 14:06:17.649 [Task submitter] INFO  nextflow.Session - '
-                            '[30/cfa1c7] Submitted process > FilterRF3 (bad)')
-
-
 def test_filter_stage_label_never_replaces_canonical_candidate_identity(tmp_path):
     import csv
     import json

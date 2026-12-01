@@ -487,7 +487,7 @@ def _supports_colabfold_api_single_job(model_id: str, mode: str) -> bool:
     if normalized_model == "boltz_cp_experimental":
         return normalized_mode == "design"
 
-    return normalized_model in {"boltz2", "rf3", "protenix"} and normalized_mode in {"predict", "complex"}
+    return normalized_model in {"boltz2", "protenix"} and normalized_mode in {"predict", "complex"}
 
 
 def _default_msa_provider_for_job(model_id: str, mode: str) -> str:
@@ -1663,7 +1663,7 @@ async def _create_job(
                 status_code=422,
                 detail=(
                     "API MSA preparation is supported for "
-                    "structure launches (boltz2/rf3/protenix/esmfold2 predict|complex, "
+                    "structure launches (boltz2/protenix/esmfold2 predict|complex, "
                     "boltz_cp_experimental design)."
                 ),
             )

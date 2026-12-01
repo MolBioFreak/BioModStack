@@ -53,7 +53,6 @@ const expectedUniqueTopics: ModelDocumentationTopic[] = [
   'protenix',
   'protonpottsmpnn',
   'pytorch_frustratometer',
-  'rf3',
   'rfd4_proteina',
 ];
 
@@ -141,7 +140,9 @@ test('workflow model inventory is source-grounded and exposes the total unique m
   assert.deepEqual(getWorkflowModelTopics('mutagenesis'), ['boltz2', 'fold_cp', 'protenix', 'esmfold2', 'pytorch_frustratometer']);
   assert.deepEqual(workflowsById.get('structure_prediction')?.modelTopics, ['boltz2', 'fold_cp', 'protenix', 'esmfold2', 'pytorch_frustratometer']);
   assert.equal(workflowsById.has('antibody_child'), false);
-  assert.deepEqual(workflowsById.get('antibody_denovo')?.modelTopics, ['boltzgen', 'ppiflow', 'bindcraft2', 'fampnn', 'caliby', 'proteinmpnn', 'protonpottsmpnn', 'protenix', 'boltz2', 'esmfold2']);
+  assert.equal(workflowsById.has('antibody_denovo'), false);
+  assert.deepEqual(workflowsById.get('binder_design')?.modelTopics, ['boltzgen', 'ppiflow', 'bindcraft2', 'fampnn', 'caliby', 'proteinmpnn', 'protonpottsmpnn', 'protenix', 'boltz2', 'esmfold2']);
+  assert.deepEqual(getWorkflowModelTopics('antibody_denovo'), ['boltzgen', 'ppiflow', 'bindcraft2', 'fampnn', 'caliby', 'proteinmpnn', 'protonpottsmpnn', 'protenix', 'boltz2', 'esmfold2']);
   assert.deepEqual(workflowsById.get('protein_modification_experimental')?.modelTopics, ['rfd4_proteina', 'disco', 'laproteina', 'complexa', 'proteinmpnn', 'fampnn', 'ligandmpnn', 'caliby', 'protonpottsmpnn', 'protenix', 'boltz2', 'esmfold2']);
   assert.equal(workflowsById.has('protein_local_redesign'), false);
   assert.equal(workflowsById.has('protein_cad_experimental'), false);

@@ -86,14 +86,13 @@ async def test_execution_targets_router_enforces_local_admin_gate_over_asgi(tmp_
         await engine.dispose()
 
 
-def test_rf3_internal_only_and_antibody_pipeline_compatibility_only():
+def test_rf3_removed_and_antibody_pipeline_compatibility_only():
     from model_registry import get_registry
 
     registry = get_registry()
     assert registry.get_model("rf3") is None
     assert "rf3" not in {model.id for model in registry.list_models(enabled_only=False)}
-    rf3_internal = registry.get_internal_model_definition("rf3")
-    assert rf3_internal is not None and rf3_internal.public_launch is False
+    assert registry.get_internal_model_definition("rf3") is None
 
     antibody = registry.get_model("antibody_denovo")
     assert antibody is not None

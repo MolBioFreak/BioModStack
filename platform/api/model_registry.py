@@ -720,14 +720,6 @@ def native_checkpoint_dependencies(process: str, params: dict):
             dependencies.append(SelectedDependency('weights:laproteina:' + name, 'weights',
                 None if selected else 'laproteina', owner,
                 selector=selector if selected else None))
-    elif process == 'RunRF3':
-        owner = 'scripts/run_rf3.py:main overrides; modules/rf3.nf:RunRF3'
-        if params.get('rf3_extra_config'):
-            require('weights:rf3:selected-checkpoint', owner,
-                'Native RF3 Hydra overrides require resolved ckpt_path metadata; do not substitute the default checkpoint')
-        else:
-            dependencies.append(SelectedDependency('weights:rf3:checkpoint', 'weights',
-                'foundry/checkpoints/rf3_foundry_01_24_latest_remapped.ckpt', owner))
     elif process == 'RunBoltzGen':
         owner = 'boltzgen/cli/boltzgen.py:ARTIFACTS,BinderDesignPipeline; modules/boltzgen.nf:RunBoltzGen'
         mode = str(params.get('boltzgen_checkpoint_mode') or 'both')

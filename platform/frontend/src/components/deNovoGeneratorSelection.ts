@@ -21,7 +21,7 @@ export function resolveExistingDeNovoGenerator(values: Record<string, unknown> =
     if (stage === 'campaign' && (values.model_id === 'bindcraft2' || values.stage_family === 'bindcraft2')) return 'bindcraft2';
     if (values.boltzgen_mode === 'nanobody_binder' || values.mode === 'nanobody_binder') return 'boltzgen';
     if (typeof stage === 'string' && stage.trim() && ![
-        'antibody_denovo', 'antibody_denovo_pipeline', 'antibody_refinement_pipeline',
+        'binder_design', 'antibody_denovo', 'antibody_denovo_pipeline', 'antibody_refinement_pipeline',
     ].includes(stage)) return null;
     return 'boltzgen';
 }

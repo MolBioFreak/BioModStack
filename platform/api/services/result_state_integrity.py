@@ -175,7 +175,6 @@ def job_expects_design_results(job: Job) -> bool:
         "protein_modification_experimental",
         "proteinmpnn",
         "protenix",
-        "rf3",
         "rfantibody",
         "rfdesign",
     }
@@ -563,16 +562,6 @@ async def finalize_successful_job(
             details["reason"] = getattr(exc, "reason")
         if no_candidates:
             details["reason"] = getattr(exc, "reason", {"code": "no_candidates", "message": message})
-        # A terminal result failure must not erase separately verified upstream
-        # filter dispositions. Re-read after rollback; never retain failed reads.
-        from services.rf_filter_stage_accounting import prepare_filter_stages, retain_filter_stages
-        try:
-            from paths import get_data_root, resolve_runtime_data_path
-            filter_root = Path(output_dir)
-            filter_root = resolve_runtime_data_path(filter_root) if filter_root.is_absolute() else get_data_root() / filter_root
-            retain_filter_stages(job, prepare_filter_stages(job, filter_root))
-        except (ValueError, RuntimeError, OSError, KeyError, TypeError):
-            pass
         failure_provenance = _integrity_provenance(
             job,
             details,

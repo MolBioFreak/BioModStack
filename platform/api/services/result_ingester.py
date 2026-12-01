@@ -3094,9 +3094,6 @@ async def _ingest_job_results(
         from services.ligandmpnn_interface_publication import publish_selected
         await publish_selected(current_job, output_path, session)
         return 0
-    if current_job is not None:
-        from services.rf_filter_stage_accounting import prepare_filter_stages, retain_filter_stages
-        retain_filter_stages(current_job, prepare_filter_stages(current_job, output_path))
     if _is_esmfold2_job(current_job):
         from services.core_protein_scientific_contract import revision_for_job
         if revision_for_job(current_job) == 1:
@@ -4935,7 +4932,6 @@ async def ingest_loose_files(
 
     # Locations to search for confidence/metrics JSONs
     # Boltz outputs often in pdb_files/predictions/
-    # RF3 outputs in pdb_files/rf3/output/*/
     if is_fold_cp:
         search_paths = [output_path / "json_files" / "predictions"]
     elif plr_final_path is not None:
@@ -4954,18 +4950,6 @@ async def ingest_loose_files(
             output_path,
         ]
     
-    # Also search RF3 nested output directories
-    if plr_final_path is None and boltzgen_filtered_path is None:
-        rf3_base = output_path / "pdb_files" / "rf3" / "output"
-        if rf3_base.exists():
-            for subdir in rf3_base.iterdir():
-                if subdir.is_dir():
-                    search_paths.append(subdir)
-                    # Also search seed-*/sample-* subdirs
-                    for sample_dir in subdir.glob("seed-*_sample-*"):
-                        if sample_dir.is_dir():
-                            search_paths.append(sample_dir)
-
     # Protenix outputs: predictions/{design_name}/ containing .cif + confidence.json
     if plr_final_path is None and boltzgen_filtered_path is None:
         protenix_base = output_path / "pdb_files" / "predictions"
@@ -5306,136 +5290,6 @@ async def ingest_loose_files(
             except Exception as e:
                 print(f"[Ingester] Error parsing Boltz2 file {json_file}: {e}")
         
-        # RF3: Look for *_summary_confidences.json patterns
-        rf3_jsons = list(search_dir.rglob("*_summary_confidences.json")) if recursive_scan else list(search_dir.glob("*_summary_confidences.json"))
-        for json_file in rf3_jsons:
-            try:
-                # Filename format: DESIGNNAME_summary_confidences.json
-                design_name = json_file.stem.replace("_summary_confidences", "")
-                
-                if design_name in ingested_names:
-                    metric_results_found = True
-                    continue
-                
-                # Look for corresponding structure file (RF3 outputs .cif not .pdb)
-                # Try CIF first (RF3 default), then PDB as fallback
-                structure_path = None
-                
-                # Check for CIF with _model suffix
-                cif_path = search_dir / f"{design_name}_model.cif"
-                if not cif_path.exists():
-                    cif_path = search_dir / f"{design_name}.cif"
-                if not cif_path.exists():
-                    cif_path = search_dir.parent / f"{design_name}_model.cif"
-                if not cif_path.exists():
-                    cif_path = search_dir.parent / f"{design_name}.cif"
-                
-                if cif_path.exists():
-                    structure_path = cif_path
-                else:
-                    # Fallback to PDB
-                    pdb_path = search_dir / f"{design_name}.pdb"
-                    if not pdb_path.exists():
-                        pdb_path = search_dir.parent / f"{design_name}.pdb"
-                    if not pdb_path.exists():
-                        pdb_path = search_dir.parent.parent / f"{design_name}.pdb"
-                    if not pdb_path.exists():
-                        # Try without seed/sample suffix
-                        base_name = design_name.rsplit("_seed-", 1)[0]
-                        pdb_path = output_path / "pdb_files" / f"{base_name}.pdb"
-                    if pdb_path.exists():
-                        structure_path = pdb_path
-                
-                if not structure_path:
-                    print(f"[Ingester] No structure file found for RF3 design {design_name}")
-                    continue
-                    
-                # Read RF3 metrics
-                with open(json_file, 'r') as f:
-                    metrics = json.load(f)
-                
-                # RF3 format: overall_plddt, ptm, iptm, overall_pae, ranking_score
-                plddt = metrics.get('overall_plddt')
-                if plddt is not None and plddt <= 1.0:
-                    plddt = plddt * 100.0
-                
-                pae = metrics.get('overall_pae')
-                ptm = metrics.get('ptm')
-                iptm = metrics.get('iptm')
-                ranking_score = metrics.get('ranking_score')
-                
-                # Use ranking_score as confidence if available
-                conf_score = ranking_score if ranking_score is not None else None
-                
-                # Extract per-residue pLDDT from structure B-factors (works for both PDB and CIF via Biotite)
-                from .structure_utils import get_residue_plddt
-                _, residue_plddt = get_residue_plddt(structure_path)
-                structure_cdr_lengths = _parse_hlt_cdr_lengths(Path(structure_path))
-                lineage = await _resolve_parent_design_lineage(
-                    session,
-                    job_context,
-                    design_name,
-                    cache=lineage_cache,
-                )
-                aligned_error_fields = _strict_aligned_error_fields(
-                    structure_path=Path(structure_path),
-                    summary_json_path=Path(json_file),
-                    detected_antibody_chains=detected_antibody_chains,
-                    detected_target_chain=detected_target_chain,
-                )
-                
-                # Create design
-                design = Design(
-                    id=str(uuid.uuid4()),
-                    job_id=job_id,
-                    name=design_name,
-                    pdb_path=str(structure_path),  # Can be .cif or .pdb
-                    json_path=str(json_file),
-                    
-                    # Backbone grouping
-                    backbone_id=parse_backbone_id(design_name),
-                    **_design_lineage_fields(
-                        job_context,
-                        lineage,
-                        producer_job=current_job,
-                        producer_payload=metrics,
-                    ),
-                    stage_family=job_context.get("stage_family"),
-                    stage_mode=job_context.get("stage_mode"),
-                    selected_loop_scope=job_context.get("selected_loop_scope"),
-                    provenance=job_context.get("provenance", {}),
-                    producer_model_id="rf3",
-                    
-                    # Metrics
-                    plddt_overall=safe_float(plddt),
-                    pae_overall=safe_float(pae),
-                    ptm=safe_float(ptm),
-                    iptm=safe_float(iptm),  # NEW: Store RF3 iptm
-                    conf_score=safe_float(conf_score),
-                    residue_plddt=residue_plddt,
-                    confidence_metrics=metrics,
-                    detected_antibody_chains=detected_antibody_chains,
-                    detected_target_chain=detected_target_chain,
-                    cdr_h1_length=structure_cdr_lengths.get("H1"),
-                    cdr_h2_length=structure_cdr_lengths.get("H2"),
-                    cdr_h3_length=structure_cdr_lengths.get("H3"),
-                    cdr_l1_length=structure_cdr_lengths.get("L1"),
-                    cdr_l2_length=structure_cdr_lengths.get("L2"),
-                    cdr_l3_length=structure_cdr_lengths.get("L3"),
-                    **aligned_error_fields,
-                    
-                    # Defaults for others
-                    is_favorite=False,
-                    created_at=datetime.utcnow()
-                )
-                
-                session.add(design)
-                designs_created += 1
-                ingested_names.add(design_name)
-                
-            except Exception as e:
-                print(f"[Ingester] Error parsing RF3 file {json_file}: {e}")
-
         # PROTENIX: Current CLI emits *_summary_confidence_sample_*.json alongside
         # *_sample_*.cif in predictions/. Keep legacy confidence.json parsing too.
         protenix_jsons = set()
@@ -5899,8 +5753,7 @@ def extract_pdb_files(output_path: Path) -> Path:
     # Look for result tar.gz files to extract
     tar_locations = [
         output_path / "run" / "af2" / "af2_results.tar.gz",
-        output_path / "run" / "boltz" / "boltz_results.tar.gz", 
-        output_path / "run" / "rf3" / "rf3_results.tar.gz",
+        output_path / "run" / "boltz" / "boltz_results.tar.gz",
         output_path / "results" / "best_designs.tar.gz",
     ]
     

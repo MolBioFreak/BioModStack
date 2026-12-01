@@ -13,7 +13,7 @@ Usage:
     python filter_structures.py sequence --input-dir . --output-dir filtered/ \\
         --max-score 1.5
     
-    # Prediction filtering (AF2/Boltz/RF3)
+    # Prediction filtering (AF2/Boltz)
     python filter_structures.py prediction --input-dir . --output-dir filtered/ \\
         --min-plddt 70 --max-rmsd 3.0
 """
@@ -110,7 +110,7 @@ class SequenceFilter(StructureFilter):
 
 
 class PredictionFilter(StructureFilter):
-    """Filter predictions from AF2/Boltz/RF3."""
+    """Filter predictions from AF2/Boltz."""
     
     def extract_metrics(self, structure_path: Path, metadata: dict) -> Dict[str, Any]:
         """Extract confidence and RMSD metrics from predictions."""
@@ -248,7 +248,7 @@ def main():
     sequence.add_argument('--max-score', type=float, help='Max MPNN score')
     sequence.add_argument('--max-psce', type=float, help='Max FAMPNN PSCE')
     
-    # Prediction subparser (AF2/Boltz/RF3)
+    # Prediction subparser (AF2/Boltz)
     prediction = subparsers.add_parser('prediction', parents=[common],
                                         help='Filter structure predictions')
     prediction.add_argument('--min-plddt', type=float, help='Min pLDDT')
@@ -256,25 +256,8 @@ def main():
     prediction.add_argument('--max-pae', type=float, help='Max PAE')
     prediction.add_argument('--max-rmsd', type=float, help='Max overall RMSD')
     prediction.add_argument('--max-rmsd-binder', type=float, help='Max binder RMSD')
-    # Legacy compat args
-    prediction.add_argument('--rf3-min-plddt', type=float, dest='min_plddt')
-    prediction.add_argument('--rf3-min-ptm', type=float, dest='min_ptm')
-    prediction.add_argument('--rf3-max-pae', type=float, dest='max_pae')
-    prediction.add_argument('--rf3-max-rmsd-overall', type=float, dest='max_rmsd')
-    prediction.add_argument('--rf3-max-rmsd-binder', type=float, dest='max_rmsd_binder')
     
-    # Stage receipts belong only to the existing RF3 workflow filters.
-    for stage_parser in (backbone, prediction):
-        stage_parser.add_argument('--stage-receipt-dir')
-        stage_parser.add_argument('--stage-id')
-        stage_parser.add_argument('--job-id')
-        stage_parser.add_argument('--task-id')
     args = parser.parse_args()
-    receipt_dir = getattr(args, 'stage_receipt_dir', None)
-    if receipt_dir and (args.core_protein_scientific_contract != 1 or not all(
-        getattr(args, key, None) for key in ('stage_id', 'job_id', 'task_id')
-    )):
-        parser.error('Stage receipt requires revision 1 and explicit stage/job/task identity')
     
     # Parse thresholds
     thresholds = parse_thresholds(args, args.stage)
@@ -302,11 +285,6 @@ def main():
         core_protein_scientific_contract=args.core_protein_scientific_contract,
     )
     
-    filter_instance.require_rf3_binding = (args.core_protein_scientific_contract == 1
-        and getattr(args, 'stage_id', None) == 'rf3_prediction_filter')
-    if receipt_dir:
-        from lib.filtering.stage_receipt import snapshot_inputs
-        snapshot_inputs(filter_instance, Path(receipt_dir))
     results = filter_instance.run()
     
     # Write results JSONL to working directory (not output_dir) for Nextflow
@@ -359,10 +337,6 @@ def main():
                 if 'candidate_failure' in r:
                     record['candidate_failure'] = r['candidate_failure']
             f.write(json.dumps(record, allow_nan=args.core_protein_scientific_contract != 1) + '\n')
-    if receipt_dir:
-        from lib.filtering.stage_receipt import publish_invocation
-        publish_invocation(filter_instance, results, jsonl_path, Path(receipt_dir),
-                           args.stage_id, args.job_id, args.task_id)
     logger.info(f"Results written to {jsonl_path}")
     
     # Exit with error if nothing passed

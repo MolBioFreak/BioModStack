@@ -356,7 +356,7 @@ describe('workflow pack & scope provisioning', () => {
     it('prepares whole workflow packs in one click, survives active claim arrival, and blocks on host asset blockers', async () => {
         target = { ...target, active_job_ids: [] };
         await renderPreloadOpen();
-        await selectOption('Preparation workflow', 'antibody_denovo');
+        await selectOption('Preparation workflow', 'binder_design');
         await click('Prepare entire workflow', { twice: true });
         expect(posts).toEqual([
             { url: '/api/execution-targets/vast%3A123/provision/preview', body: { kind: 'workflow_pack', workflow_id: 'antibody_denovo' } },

@@ -5,8 +5,8 @@
 
 // Mode display names (job.mode -> human readable)
 export const MODE_DISPLAY_NAMES: Record<string, string> = {
-    // Antibody workflows
-    'antibody_denovo_pipeline': 'De Novo Nanobody Toolkit',
+    // Binder / antibody workflows
+    'antibody_denovo_pipeline': 'De Novo Binder Design',
     'antibody_refinement_pipeline': 'Antibody Refinement',
     'validation_batch': 'Batch Validation',
     'antibody_child': 'Antibody Validation',
@@ -49,7 +49,6 @@ export const MODE_DISPLAY_NAMES: Record<string, string> = {
 export const MODEL_DISPLAY_NAMES: Record<string, string> = {
     'boltz2': 'Boltz-2',
     'protenix': 'Protenix',
-    'rf3': 'RoseTTAFold3',
     'af2': 'AlphaFold2',
     'fampnn': 'FAMPNN',
     'proteinmpnn': 'ProteinMPNN',
@@ -59,8 +58,9 @@ export const MODEL_DISPLAY_NAMES: Record<string, string> = {
     'thermompnn': 'ThermoMPNN',
     'antifold': 'AntiFold',
     'iggm': 'IgGM',
-    'antibody_denovo': 'De Novo Nanobody Toolkit',
-    'template_antibody_denovo': 'De Novo Nanobody Toolkit',
+    'binder_design': 'De Novo Binder Design',
+    'antibody_denovo': 'De Novo Binder Design',
+    'template_antibody_denovo': 'De Novo Binder Design',
 
     'antibody_child': 'Antibody Validation',
     'protein_local_redesign': 'Protein Local Redesign',
@@ -113,7 +113,6 @@ export const STAGE_DISPLAY_NAMES: Record<string, string> = {
     'fastqalign': 'FASTQ Align',
     'runclonevalidation': 'wf-clone-validation',
     'af2': 'AlphaFold2',
-    'rf3': 'RoseTTAFold3',
     'esmfold2': 'ESMFold2',
     'ppiflow_backbone': 'PPIFlow Backbone',
     'ppiflow_maturation': 'PPIFlow Maturation',

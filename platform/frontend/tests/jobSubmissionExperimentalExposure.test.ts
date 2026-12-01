@@ -52,7 +52,7 @@ describe('workflow-only capability boundaries', () => {
         assert.equal(fs.existsSync(path.join(frontendRoot, 'src/components/MutagenesisTemplate.tsx')), false);
         assert.equal(fs.existsSync(path.join(frontendRoot, 'src/lib/mutagenesisWorkflowRequest.ts')), false);
         assert.equal(structureState.includes("export type StructurePredictorFamily = 'boltz' | 'fold_cp' | 'protenix' | 'esmfold2'"), true);
-        assert.equal(structureState.includes("export type LegacyStructurePredictorFamily = 'rf3'"), true);
+        assert.equal(structureState.includes("export type LegacyStructurePredictorSelection = 'both' | 'all'"), true);
         assert.equal(structureState.includes("StructureLaunchVariant = 'default' | 'boltz_cp_experimental' | 'esmfold2'"), false);
         assert.equal(structureTemplate.includes("predictorFamilies.includes('esmfold2')"), true);
         assert.equal(structureTemplate.includes('StructureMutagenesisPanel'), true);

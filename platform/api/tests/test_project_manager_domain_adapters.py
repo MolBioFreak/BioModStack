@@ -31,7 +31,7 @@ from experiment_services import ValidationFailure
 from services.global_experiments.result_surfaces import result_surface_for_receipt
 PROTEIN_TYPED_CORE_JOB_MODELS = {
     "boltz2", "boltz_cp_experimental", "boltzgen", "esmfold2", "ppiflow",
-    "protein_modification_experimental", "protenix", "pytorch_frustratometer", "rf3", "template_antibody_denovo",
+    "protein_modification_experimental", "protenix", "pytorch_frustratometer", "template_antibody_denovo",
 }
 NATIVE_BINDER_MODELS = {
     "bindcraft2", "boltzgen", "caliby_experimental", "complexa", "esmfold2", "fampnn",

@@ -218,7 +218,7 @@ def convert_cif_to_pdb(cif_path: Union[str, Path], output_path: Union[str, Path]
     """
     Convert CIF file to PDB format.
     
-    Useful for RF3 outputs that need PDB for frontend visualization.
+    Useful for mmCIF outputs that need PDB for frontend visualization.
     
     Args:
         cif_path: Input CIF file

@@ -1,4 +1,4 @@
-# De Novo Antibody Design Workflow Configuration
+# De Novo Binder Design Workflow Configuration
 # Two-phase pipeline: Generation → Validation & Scoring
 
 id: antibody_denovo

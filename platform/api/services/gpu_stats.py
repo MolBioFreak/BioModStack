@@ -107,7 +107,6 @@ def _infer_gpu_process_label(proc_name: str, cmdline: Optional[List[str]]) -> st
         ("ligandmpnn", "LigandMPNN"),
         ("proteinmpnn", "ProteinMPNN"),
         ("mpnn", "ProteinMPNN"),
-        ("rf3", "RoseTTAFold3"),
         ("antiberty", "AntiBERTy"),
         ("anarcii", "ANARCII"),
         ("immunebuilder", "ImmuneBuilder"),

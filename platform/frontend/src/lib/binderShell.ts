@@ -15,7 +15,7 @@ export function initialRoundSteps(generator: string | null, round: BinderRoundRe
 }
 export function binderEngineSearch(search: string, engine: string): string {
     const query = new URLSearchParams(search);
-    query.set('template', 'antibody_denovo'); query.set('engine', engine);
+    query.set('template', 'binder_design'); query.set('engine', engine);
     query.delete('model'); query.delete('mode');
     return `?${query}`;
 }

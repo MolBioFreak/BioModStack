@@ -103,7 +103,6 @@ function getModelBadge(modelId: string): string {
     if (key.includes('nanopore')) return 'NGS';
     if (key.includes('boltzgen')) return 'BG';
     if (key.includes('boltz')) return 'B2';
-    if (key.includes('rf3')) return 'RF';
     if (key.includes('fampnn') || key.includes('mpnn')) return 'PN';
     if (key.includes('diff')) return 'RD';
     if (key.includes('dock')) return 'DD';

@@ -131,7 +131,7 @@ def extract_confidence_metrics(metadata: dict, core_protein_scientific_contract=
     """
     Extract confidence metrics from prediction metadata.
     
-    Handles different naming conventions from AF2, Boltz, RF3.
+    Handles different naming conventions from AF2 and Boltz.
     
     Args:
         metadata: Dict from JSON metadata file

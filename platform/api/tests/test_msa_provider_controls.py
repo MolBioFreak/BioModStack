@@ -4,7 +4,7 @@ import pytest
 from services.msa_policy import POLICY, apply_msa_policy, requires_msa_search
 from schemas import JobCreate
 
-MODELS = ("protenix", "boltz2", "boltz_cp_experimental", "rf3")
+MODELS = ("protenix", "boltz2", "boltz_cp_experimental")
 FIELDS = POLICY["neurosnap_settings"]
 
 @pytest.mark.parametrize("model", MODELS)

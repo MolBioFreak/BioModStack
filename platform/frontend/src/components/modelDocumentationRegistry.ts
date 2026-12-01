@@ -78,10 +78,6 @@ export const MODEL_DOCUMENTATION_LINKS = {
     protonpottsmpnn: [
         { label: 'ProtonPottsMPNN GitHub', href: 'https://github.com/christian-creator/ProtonPottsMPNN' },
     ],
-    rf3: [
-        { label: 'RoseTTAFold All-Atom DOI', href: 'https://doi.org/10.1126/science.adl2528' },
-        { label: 'RosettaCommons', href: 'https://github.com/RosettaCommons' },
-    ],
     rfantibody: [
         { label: 'RFantibody GitHub', href: 'https://github.com/RosettaCommons/RFantibody' },
         { label: 'RFantibody preprint DOI', href: 'https://doi.org/10.1101/2024.03.14.585103' },

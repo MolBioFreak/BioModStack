@@ -29,7 +29,7 @@ export const canChangeStructureExecutionTarget = (job: Job): boolean => (
     && ((['boltz2', 'protenix', 'esmfold2'].includes(job.model_id) && ['predict', 'complex'].includes(job.mode))
         || (job.model_id === 'boltz_cp_experimental' && job.mode === 'design'))
     && !job.parent_job_id && !job.child_stage && !job.awaiting_input
-    && !isLegacyRf3StructureJob(job)
+    && !isLegacyEnsembleStructureJob(job)
 );
 
 export interface StructureReorchestrateSettings {
@@ -211,7 +211,7 @@ const resolvePredictors = (job: StructureRetryJob): StructurePredictor[] => {
     if (predictionMode === 'complex' && (explicit === 'both' || explicit === 'all')) {
         return ['boltz', 'protenix'];
     }
-    if (isLegacyRf3StructureJob(job)) {
+    if (isLegacyEnsembleStructureJob(job)) {
         return [];
     }
     if (explicit) {
@@ -243,17 +243,11 @@ const resolvePredictors = (job: StructureRetryJob): StructurePredictor[] => {
     return hintedPredictors;
 };
 
-export const isLegacyRf3StructureJob = (job: StructureRetryJob): boolean => {
+export const isLegacyEnsembleStructureJob = (job: StructureRetryJob): boolean => {
     const params = job.params || {};
     const explicit = String(params.pred_method || '').trim().toLowerCase();
     const predictionMode: StructurePredictionMode = String(job.mode || '').trim().toLowerCase() === 'complex' ? 'complex' : 'predict';
-    const validator = String(params.structure_validator || '').trim().toLowerCase();
-    const modelId = String(job.model_id || '').trim().toLowerCase();
-    return explicit === 'rf3'
-        || (predictionMode === 'predict' && (explicit === 'both' || explicit === 'all'))
-        || validator.includes('rf3')
-        || modelId.includes('rf3')
-        || ['rf3_use_msa', 'rf3_num_recycles', 'rf3_num_samples'].some((key) => key in params);
+    return predictionMode === 'predict' && (explicit === 'both' || explicit === 'all');
 };
 
 export const isStructureReorchestrateJob = (job: StructureRetryJob): boolean => resolvePredictors(job).length > 0;
@@ -321,8 +315,8 @@ export const buildStructureReorchestrateOverrides = (
     next: StructureReorchestrateSettings,
     targetFallbackGpuIds?: string,
 ): Record<string, unknown> => {
-    if (isLegacyRf3StructureJob(job)) {
-        throw new Error('RF3 is retained for historical result review only and cannot be retried.');
+    if (isLegacyEnsembleStructureJob(job)) {
+        throw new Error('Legacy predict ensemble jobs are retained for historical result review only and cannot be retried.');
     }
     const previous = deriveStructureReorchestrateSettings(job);
     const overrides: Record<string, unknown> = {};

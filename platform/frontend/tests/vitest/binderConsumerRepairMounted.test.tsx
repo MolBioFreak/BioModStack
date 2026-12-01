@@ -83,7 +83,7 @@ it('legacy full-loop caller carries the exact Results return into the existing r
     await mount(<Routes><Route path="/designs/:jobId" element={<ResultsViewer />} /><Route path="/submit" element={<Receiver />} /></Routes>);
     await click('Legacy full-loop refinement');
     const route = new URL(text(tree.root.findByProps({ 'data-refinement-receiver': true })), 'http://fixture');
-    expect(route.searchParams.get('template')).toBe('antibody_denovo');
+    expect(route.searchParams.get('template')).toBe('binder_design');
     expect(route.searchParams.get('refinement')).toBe('1');
     expect(route.searchParams.get('return_to')).toBe('/designs/parent');
 });

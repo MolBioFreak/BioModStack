@@ -420,7 +420,7 @@ def test_selected_descriptor_roster_matches_actual_compiler_dispatch():
     for model, mode, path in routes:
         params = {'md_config': {'engine': 'gromacs', 'replicas': 2},
                   'cm_request': {'backend': 'external_import'},
-                  'pred_method': 'rf3' if model == 'rf3' else 'protenix',
+                  'pred_method': 'protenix',
                   'protenix_use_msa': False, 'run_frustratometer': False,
                   'bam_path': '/logical/reads.bam', 'reference_fasta': '/logical/reference.fasta'}
         metadata = selected_execution_metadata(model, mode, params, path)
@@ -430,10 +430,6 @@ def test_selected_descriptor_roster_matches_actual_compiler_dispatch():
             assert not metadata.complete
             assert any(row.component_or_dependency_id == 'protein_sequence_design'
                        and row.field == 'dependency_closure' for row in metadata.blockers)
-        elif model == 'rf3':
-            # Compiler routing does not establish a native RF3 sequence branch.
-            assert not metadata.dependency_closure_complete
-            assert any(row.field == 'dependency_closure' for row in metadata.blockers)
         else:
             assert metadata.static_components or metadata.dynamic_templates, (model, mode, path)
         if metadata.availability in {'disabled', 'unknown', 'unavailable'}:

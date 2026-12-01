@@ -270,11 +270,7 @@ def prepare_launch_msa(model_id: str, params: dict, destination: Path, *, native
         effective['protenix_prepared_msa_dir'] = str(destination.resolve())
         effective['protenix_prepared_msa_sha256'] = digest((destination / 'msa-inputs.json').read_bytes())
         return effective
-    if model_id not in {'boltz2', 'boltz_cp_experimental', 'esmfold2', 'rf3'}:
-        return effective
-    if model_id == 'rf3':
-        if enabled(params.get('rf3_use_msa')):
-            raise ValueError('RF3 has no executable prediction workflow in this source revision (structure_prediction rejects pred_method=rf3). Native RF3 accepts per-component msa_path A3M with TaxID= pairing, not separate paired A3M or Boltz CSV; see docs/Native_MSA_Consumer_Contracts.md')
+    if model_id not in {'boltz2', 'boltz_cp_experimental', 'esmfold2'}:
         return effective
     is_boltz = model_id in {'boltz2', 'boltz_cp_experimental'}
     if (model_id == 'boltz_cp_experimental'

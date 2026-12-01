@@ -4,8 +4,7 @@ import type { FrustratometerSettings } from '../lib/frustratometerApi';
 
 export type StructurePredictionMode = 'predict' | 'complex';
 export type StructurePredictorFamily = 'boltz' | 'fold_cp' | 'protenix' | 'esmfold2';
-export type LegacyStructurePredictorFamily = 'rf3';
-export type LegacyStructurePredictorSelection = LegacyStructurePredictorFamily | 'both' | 'all';
+export type LegacyStructurePredictorSelection = 'both' | 'all';
 export type StructurePredictorSelection = StructurePredictorFamily | 'boltz_api' | 'boltz_protenix';
 export type StructurePredictorRequest = StructurePredictorSelection | LegacyStructurePredictorSelection;
 export type BoltzQualityPresetId = 'quick' | 'balanced' | 'max' | 'custom';
@@ -417,7 +416,7 @@ export const isLegacyStructurePredictorSelection = (
     value: string | null | undefined,
 ): value is LegacyStructurePredictorSelection => {
     const normalized = String(value || '').trim().toLowerCase();
-    return normalized === 'rf3' || normalized === 'both' || normalized === 'all';
+    return normalized === 'both' || normalized === 'all';
 };
 
 const toPredictorSelection = (value: string | null | undefined): string => {
@@ -441,7 +440,7 @@ export const resolveStructurePredictorSelection = (
 ): ResolvedStructurePredictorSelection => {
     const requestedSelection = toPredictorSelection(selection);
 
-    if (!['boltz', 'boltz_api', 'fold_cp', 'protenix', 'esmfold2', 'boltz_protenix', 'rf3', 'both', 'all'].includes(requestedSelection)) {
+    if (!['boltz', 'boltz_api', 'fold_cp', 'protenix', 'esmfold2', 'boltz_protenix', 'both', 'all'].includes(requestedSelection)) {
         return { requestedSelection, canonicalSelection: 'boltz', families: [], valid: false,
             error: `Unknown saved predictor ${requestedSelection}. Select a supported predictor explicitly.` };
     }
@@ -465,9 +464,7 @@ export const resolveStructurePredictorSelection = (
             canonicalSelection: 'boltz',
             families: [],
             valid: false,
-            error: requestedSelection === 'rf3'
-                ? 'RF3 is not accepted by the standalone or complex sequence-prediction API. Embedded PDB-input uses and historical results remain separate contexts.'
-                : `Saved ${requestedSelection} has no established non-complex replay interpretation. Its original token is retained; select a current predictor explicitly.`,
+            error: `Saved ${requestedSelection} has no established non-complex replay interpretation. Its original token is retained; select a current predictor explicitly.`,
         };
     }
 

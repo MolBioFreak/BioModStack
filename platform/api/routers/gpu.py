@@ -2906,7 +2906,7 @@ async def get_workflow_pins():
     return {
         "workflow_pins": config.get("workflow_pins", {}),
         "available_workflows": [
-            "boltz", "fampnn", "rfantibody", "rf3",
+            "boltz", "fampnn", "rfantibody",
             "mpnn", "boltzgen",
             "antibody_child"
         ]

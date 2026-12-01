@@ -191,11 +191,11 @@ it('OFF summary is generation-only, provenance and explicit clears remain lossle
     expect(binderShellError({ response: { data: { detail: 'max_trajectories is required' } } })).toMatchObject({ section: 'campaign', field: 'max_trajectories' });
 });
 it('dedicated direct link canonicalization preserves context and all supported action aliases', async () => {
-    expect(canonicalBindCraft2Entry('?model=bindcraft2&mode=campaign&project_id=P')).toBe('?project_id=P&template=antibody_denovo&engine=bindcraft2');
+    expect(canonicalBindCraft2Entry('?model=bindcraft2&mode=campaign&project_id=P')).toBe('?project_id=P&template=binder_design&engine=bindcraft2');
     expect(canonicalBindCraft2Entry('?model=bindcraft2&mode=resume')).toBe('?model=bindcraft2&mode=resume');
     const host = document.createElement('div'); document.body.append(host); root = createRoot(host);
     await act(async () => root.render(<MemoryRouter initialEntries={['/submit?project_id=P']}><BindCraft2Tab actions={['resume', 'validate']} /></MemoryRouter>));
-    expect(document.querySelector<HTMLAnchorElement>('a')?.href).toContain('template=antibody_denovo'); expect(document.body.textContent).toContain('resume');
+    expect(document.querySelector<HTMLAnchorElement>('a')?.href).toContain('template=binder_design'); expect(document.body.textContent).toContain('resume');
 });
 
 it.each(['pdb', 'cif'] as const)('BC2 model-2 %s target preserves exact conformation through RF draft reopen and submission', async format => {

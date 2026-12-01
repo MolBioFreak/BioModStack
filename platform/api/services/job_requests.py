@@ -125,7 +125,7 @@ def _should_normalize_antibody_job_params(
     if normalized_model_id in {"bindcraft2", "ligandmpnn"}:
         return False
     if (
-        normalized_model_id in {"boltz2", "protenix", "esmfold2", "rf3", "template_structure_prediction"}
+        normalized_model_id in {"boltz2", "protenix", "esmfold2", "template_structure_prediction"}
         and normalized_mode in {"predict", "complex", "structure_prediction"}
         and not _is_antibody_launch(model_id, params)
     ):
@@ -353,7 +353,7 @@ def _normalize_antibody_runtime_paths(model_id: str, params: dict) -> dict:
 
 
 def _normalize_structure_runtime_paths(model_id: str, params: dict) -> dict:
-    if model_id not in {"protenix", "boltz2", "rf3", "fampnn", "proteinmpnn"} or not isinstance(params, dict):
+    if model_id not in {"protenix", "boltz2", "fampnn", "proteinmpnn"} or not isinstance(params, dict):
         return params
 
     normalized = dict(params)
@@ -378,9 +378,6 @@ MIN_BOLTZ_NO_MSA_RECYCLING_STEPS = 3
 MIN_BOLTZ_NO_MSA_SAMPLING_STEPS = 50
 
 
-STRUCTURE_PREDICTION_COMPLEX_RF3_ERROR = "RF3 is predict-only and cannot be launched in complex mode."
-
-
 BOLTZ_CP_STRUCTURE_LAUNCHER_INPUT_SENTINEL = "__boltz_cp_structure_launcher_input__"
 
 
@@ -402,8 +399,6 @@ def _largest_square_divisor(value_count: int, requested_size_cp: Optional[int] =
 
 def _default_structure_prediction_pred_method(model_id: str) -> str:
     normalized_model_id = str(model_id or "").strip().lower()
-    if normalized_model_id == "rf3":
-        return "rf3"
     if normalized_model_id == "protenix":
         return "protenix"
     if normalized_model_id == "esmfold2":
@@ -443,7 +438,7 @@ def _normalize_structure_prediction_pred_method(
     normalized_model_id = str(model_id or "").strip().lower()
 
     structure_modes = {"predict", "complex", "structure_prediction", "structure_validation"}
-    structure_models = {"boltz2", "protenix", "rf3", "template_structure_prediction"}
+    structure_models = {"boltz2", "protenix", "template_structure_prediction"}
     if normalized_mode not in structure_modes and normalized_model_id not in structure_models:
         return normalized
 
@@ -451,7 +446,7 @@ def _normalize_structure_prediction_pred_method(
     if not requested_pred_method:
         requested_pred_method = _default_structure_prediction_pred_method(normalized_model_id)
 
-    if requested_pred_method not in {"boltz", "protenix", "esmfold2", "rf3", "boltz_protenix"}:
+    if requested_pred_method not in {"boltz", "protenix", "esmfold2", "boltz_protenix"}:
         raise HTTPException(status_code=422, detail={"validation_errors": [
             f"Unsupported structure predictor: {requested_pred_method}; explicit selections are never replaced"
         ]})
@@ -459,18 +454,6 @@ def _normalize_structure_prediction_pred_method(
         raise HTTPException(status_code=422, detail={"validation_errors": [
             "ESMFold2 cannot execute boltz_protenix; use the Boltz or Protenix prediction route"
         ]})
-    if normalized_mode != "complex" and (normalized_model_id == "rf3" or requested_pred_method == "rf3"):
-        raise HTTPException(status_code=422, detail={"validation_errors": [
-            "Standalone RF3 sequence prediction is not implemented by the native structure_prediction workflow; "
-            "retained PDB-input RF3 design/validation components are not a sequence-prediction substitute."
-        ]})
-
-    if normalized_mode == "complex":
-        if requested_pred_method == "rf3" or normalized_model_id == "rf3":
-            raise HTTPException(
-                status_code=422,
-                detail={"validation_errors": [STRUCTURE_PREDICTION_COMPLEX_RF3_ERROR]},
-            )
 
     normalized["pred_method"] = requested_pred_method
     return normalized

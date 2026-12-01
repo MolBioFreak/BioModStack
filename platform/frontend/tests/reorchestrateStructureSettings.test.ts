@@ -5,7 +5,7 @@ import test from 'node:test';
 import {
     buildStructureReorchestrateOverrides,
     deriveStructureReorchestrateSettings,
-    isLegacyRf3StructureJob,
+    isLegacyEnsembleStructureJob,
     isStructureReorchestrateJob,
 } from '../src/components/dashboard/reorchestrateStructureSettings.js';
 
@@ -126,7 +126,7 @@ test('builds focused overrides for re-orchestrating a boltz structure run', () =
     });
 });
 
-test('recognizes legacy RF3 ensemble jobs without reopening their retry surface', () => {
+test('recognizes legacy predict ensemble jobs without reopening their retry surface', () => {
     const job = {
         model_id: 'boltz2',
         mode: 'predict',
@@ -134,12 +134,11 @@ test('recognizes legacy RF3 ensemble jobs without reopening their retry surface'
             pred_method: 'all',
             msa_provider: 'local',
             boltz_use_msa: true,
-            rf3_use_msa: true,
             protenix_use_msa: false,
         },
     };
 
-    assert.equal(isLegacyRf3StructureJob(job), true);
+    assert.equal(isLegacyEnsembleStructureJob(job), true);
     assert.equal(isStructureReorchestrateJob(job), false);
 });
 
@@ -155,7 +154,7 @@ test('preserves historical complex all semantics as Boltz plus Protenix', () => 
     };
 
     const settings = deriveStructureReorchestrateSettings(job);
-    assert.equal(isLegacyRf3StructureJob(job), false);
+    assert.equal(isLegacyEnsembleStructureJob(job), false);
     assert.equal(isStructureReorchestrateJob(job), true);
     assert.deepEqual(settings.predictors, ['boltz', 'protenix']);
 });

@@ -229,14 +229,6 @@ class StructureFilter(ABC):
                     result['_structure_sha256'] = hashlib.sha256(structure_raw).hexdigest()
                     if metadata.get('structure_sha256') is not None and metadata['structure_sha256'] != hashlib.sha256(structure_raw).hexdigest():
                         raise ValueError('foreign_metadata_structure')
-                    if (getattr(self, 'require_rf3_binding', False) or identity.endswith('_model')
-                            or (metadata_path and metadata_path.name.endswith('_summary_confidences.json'))):
-                        from .rf3_association import binding_path, validate
-                        from .evidence import load_object
-                        binding = load_object(binding_path(structure_path).read_bytes())
-                        if metadata_path is None:
-                            raise ValueError('RF3 producer summary missing')
-                        validate(binding, structure_path.name, structure_raw, metadata_path.name, self.source_raw)
                     result['source_sha256'] = self.source_sha256 if metadata_path else None
                 
                 # Extract metrics

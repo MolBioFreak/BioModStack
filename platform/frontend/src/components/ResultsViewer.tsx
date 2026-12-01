@@ -5014,7 +5014,7 @@ function ResultsViewerContent() {
 
         saveAntibodyRefinementLaunchState(refinementLaunchState);
 
-        const refinementQuery = new URLSearchParams({ template: 'antibody_denovo', refinement: '1', return_to: `${location.pathname}${location.search}${location.hash}` });
+        const refinementQuery = new URLSearchParams({ template: 'binder_design', refinement: '1', return_to: `${location.pathname}${location.search}${location.hash}` });
         for (const key of ['launch_context_id', 'project_id', 'setup_context_id']) {
             const value = new URLSearchParams(location.search).get(key);
             if (value) refinementQuery.set(key, value);

@@ -46,7 +46,7 @@ import {
 const ConformationalMappingLauncher = lazy(() => import('./conformationalMapping/ConformationalMappingLauncher').then(m => ({ default: m.ConformationalMappingLauncher })));
 import { LigandSelector, type LigandEntry } from './LigandSelector';
 import { ModelDocumentationLinks, getModelDocumentationLinks, type ModelDocumentationTopic } from './ModelDocumentationLinks';
-import { getDedicatedTemplateInitialValues, isDedicatedLauncherTemplate } from './jobSubmissionTemplateState.js';
+import { canonicalLauncherTemplateId, getDedicatedTemplateInitialValues, isDedicatedLauncherTemplate } from './jobSubmissionTemplateState.js';
 import { getWorkflowModelTopics } from './workflowModelInventory.js';
 import { isAntibodyPipelineMode } from '../lib/antibodyModes';
 import { ModelIntegrationControl, useModelIntegrationConfig } from './ModelIntegrationControl';
@@ -71,7 +71,7 @@ import { FileBrowser } from './FileBrowser';
 
 const MODEL_DOCUMENTATION_TOPIC_KEYS = new Set<ModelDocumentationTopic>([
     'alphafold2', 'boltz2', 'boltzgen', 'caliby', 'chai1', 'confornets', 'disco', 'esmfold2',
-    'fampnn', 'fold_cp', 'laproteina', 'ligandmpnn', 'ppiflow', 'proteinmpnn', 'protenix', 'rf3',
+    'fampnn', 'fold_cp', 'laproteina', 'ligandmpnn', 'ppiflow', 'proteinmpnn', 'protenix',
     'rfantibody',
 ]);
 
@@ -97,7 +97,7 @@ const getTemplateDocumentationTopics = (
     if (identity.includes('confornets')) return ['confornets'];
     if (identity.includes('esmfold2')) return ['esmfold2'];
     if (identity.includes('protein_modification_experimental') || identity.includes('protein_local_redesign') || identity.includes('local redesign')) return ['rfd4_proteina', 'disco', 'laproteina', 'complexa', 'proteinmpnn', 'fampnn', 'ligandmpnn', 'caliby', 'protonpottsmpnn', 'protenix', 'boltz2', 'esmfold2'];
-    if (identity.includes('antibody_denovo') || identity.includes('nanobody') || identity.includes('rfantibody')) return ['boltzgen', 'ppiflow', 'bindcraft2', 'fampnn', 'caliby', 'proteinmpnn', 'protonpottsmpnn', 'protenix', 'boltz2', 'esmfold2'];
+    if (identity.includes('binder_design') || identity.includes('antibody_denovo') || identity.includes('nanobody') || identity.includes('rfantibody')) return ['boltzgen', 'ppiflow', 'bindcraft2', 'fampnn', 'caliby', 'proteinmpnn', 'protonpottsmpnn', 'protenix', 'boltz2', 'esmfold2'];
 
     if (identity.includes('structure_prediction') || identity.includes('structure prediction')) return ['boltz2', 'fold_cp', 'protenix', 'esmfold2'];
     if (identity.includes('molecular_dynamics') || identity.includes('gromacs')) return ['gromacs'];
@@ -114,7 +114,6 @@ const getModelDocumentationTopics = (model: UntypedApiValue | null | undefined):
     if (identity.includes('confornets')) return ['confornets'];
     if (identity.includes('esmfold2')) return ['esmfold2'];
     if (identity.includes('protenix')) return ['protenix'];
-    if (identity.includes('rf3') || identity.includes('rosettafold')) return ['rf3'];
     if (identity.includes('rfd4_proteina') || identity.includes('rfd4-proteina')) return ['rfd4_proteina'];
     if (identity.includes('complexa')) return ['complexa'];
     if (identity.includes('bindcraft2')) return ['bindcraft2'];
@@ -129,8 +128,9 @@ const getCompactTemplateDescription = (template: UntypedApiValue): string => {
     switch (template.id) {
         case 'structure_prediction':
             return 'Predict proteins, nucleic acids, and complexes.';
+        case 'binder_design':
         case 'antibody_denovo':
-            return 'Generate, refine, validate, and review nanobody candidates.';
+            return 'Generate, refine, validate, and review binder candidates.';
 
         case 'protein_modification_experimental':
         case 'protein_local_redesign':
@@ -231,8 +231,8 @@ export function JobSubmission() {
     // Read template from URL, allows page refresh and bookmarking
     const urlTemplate = searchParams.get('template');
     const legacyMutagenesisRoute = urlTemplate === 'mutagenesis';
-    const normalizedUrlTemplate = legacyMutagenesisRoute ? 'structure_prediction' : urlTemplate;
-    const routeTemplateId = bc2DirectEntry ? 'antibody_denovo' : isDeNovoModel(normalizedUrlTemplate) || isDeNovoModel(searchParams.get('model'))
+    const normalizedUrlTemplate = legacyMutagenesisRoute ? 'structure_prediction' : canonicalLauncherTemplateId(urlTemplate);
+    const routeTemplateId = bc2DirectEntry ? 'binder_design' : isDeNovoModel(normalizedUrlTemplate) || isDeNovoModel(searchParams.get('model'))
         ? DE_NOVO_TEMPLATE
         : normalizedUrlTemplate;
     const [selectedTemplateId, setSelectedTemplateIdInternal] = useState<string | null>(routeTemplateId);
@@ -241,7 +241,7 @@ export function JobSubmission() {
     const pendingTemplateRoute = useRef<string | null | undefined>(undefined);
     // Wrapper to sync state with URL
     const setSelectedTemplateId = useCallback((id: string | null) => {
-        const canonicalId = id === 'mutagenesis' ? 'structure_prediction' : id;
+        const canonicalId = id === 'mutagenesis' ? 'structure_prediction' : canonicalLauncherTemplateId(id);
         pendingTemplateRoute.current = canonicalId;
         setSelectedTemplateIdInternal(canonicalId);
         setEngineChooserOpen(false);
@@ -475,21 +475,24 @@ export function JobSubmission() {
     const handleDedicatedTemplateBack = () => {
         const returnTo = sourceResultReturn(searchParams.get('return_to'));
         if (returnTo) { navigate(returnTo); return; }
-        if (selectedTemplateId === 'antibody_denovo') setBinderInitialDraft(binderDraftRef.current);
+        if (selectedTemplateId === 'binder_design') setBinderInitialDraft(binderDraftRef.current);
         setSelectedTemplateId(null);
         setClonedValues(undefined);
     };
 
     const handleTemplateCardSelect = (templateId: string) => {
-        const retainedDeNovo = templateId === DE_NOVO_TEMPLATE ? deNovoDraftRef.current : undefined;
-        const projectTemplate = projectSetup.setup
-            ? new URLSearchParams(projectSetup.setup.setup_destination.split('?')[1] ?? '').get('template')
-            : null;
-        const retainedProject = projectSetup.active && projectTemplate === templateId
+        const canonicalTemplateId = canonicalLauncherTemplateId(templateId) ?? templateId;
+        const retainedDeNovo = canonicalTemplateId === DE_NOVO_TEMPLATE ? deNovoDraftRef.current : undefined;
+        const projectTemplate = canonicalLauncherTemplateId(
+            projectSetup.setup
+                ? new URLSearchParams(projectSetup.setup.setup_destination.split('?')[1] ?? '').get('template')
+                : null,
+        );
+        const retainedProject = projectSetup.active && projectTemplate === canonicalTemplateId
             ? projectDraftValues.editor_state ?? projectDraftValues
             : undefined;
-        setClonedValues(retainedProject ?? retainedDeNovo ?? getDedicatedTemplateInitialValues(templateId));
-        if (isDedicatedLauncherTemplate(templateId)) {
+        setClonedValues(retainedProject ?? retainedDeNovo ?? getDedicatedTemplateInitialValues(canonicalTemplateId));
+        if (isDedicatedLauncherTemplate(canonicalTemplateId)) {
             setDedicatedTemplateVersion((prev) => prev + 1);
         }
         if (retainedDeNovo) {
@@ -498,28 +501,28 @@ export function JobSubmission() {
             navigateDeNovo(deNovoNavigation(retainedDeNovo), true);
             return;
         }
-        if (templateId === 'antibody_denovo') {
+        if (canonicalTemplateId === 'binder_design') {
             const retained = binderDraftRef.current;
             if (retained?.model_id === 'bindcraft2' && retained.mode && retained.mode !== 'campaign') {
-                setClonedValues(retained); setSelectedTemplateIdInternal(templateId);
-                pendingTemplateRoute.current = templateId;
+                setClonedValues(retained); setSelectedTemplateIdInternal(canonicalTemplateId);
+                pendingTemplateRoute.current = canonicalTemplateId;
                 const next = new URLSearchParams(searchParams); next.delete('template'); next.delete('engine');
                 next.set('model', 'bindcraft2'); next.set('mode', retained.mode);
                 setSearchParams(next, { replace: true });
                 return;
             }
             if (retained?.denovo_generator) {
-                pendingTemplateRoute.current = templateId;
-                setSelectedTemplateIdInternal(templateId);
+                pendingTemplateRoute.current = canonicalTemplateId;
+                setSelectedTemplateIdInternal(canonicalTemplateId);
                 setEngineChooserOpen(false);
                 setSearchParams(new URLSearchParams(binderEngineSearch(searchParams.toString(), retained.denovo_generator)), { replace: true });
                 return;
             }
-            setSelectedTemplateId(templateId);
+            setSelectedTemplateId(canonicalTemplateId);
             setEngineChooserOpen(!retained && !clonedValues && Object.keys(binderNativeDrafts.current).length === 0 && !projectSetup.active && !searchParams.has('engine'));
             return;
         }
-        setSelectedTemplateId(templateId);
+        setSelectedTemplateId(canonicalTemplateId);
     };
 
     const [cloningJobId, setCloningJobId] = useState<string | null>(null);
@@ -547,12 +550,12 @@ export function JobSubmission() {
         // Determine routing
         if (data.model_id === 'bindcraft2') {
             setWizardMode('templates');
-            setSelectedTemplateId('antibody_denovo');
+            setSelectedTemplateId('binder_design');
             setClonedValues({ ...data.params, name: data.name, job_name: data.name, model_id: data.model_id, denovo_generator: 'bindcraft2', mode: data.mode });
         }
         else if (data.model_id === 'antibody_denovo' || data.model_id === 'template_antibody_denovo' || data.mode === 'antibody_denovo' || isAntibodyPipelineMode(data.mode) || data.params?.antibody_pipeline_steps) {
             setWizardMode('templates');
-            setSelectedTemplateId('antibody_denovo');
+            setSelectedTemplateId('binder_design');
             setClonedValues({ ...data.params, name: data.name, ...(data.mode !== undefined ? { mode: data.mode } : {}) });
         }
         else if ((data.params?.mutagenesis_variants || data.params?.mutation_variant)
@@ -613,7 +616,7 @@ export function JobSubmission() {
         }
         else if (data.model_id === 'boltzgen' && data.mode === 'nanobody_binder' && !data.params?.native_generation_authoring) {
             setWizardMode('templates');
-            setSelectedTemplateId('antibody_denovo');
+            setSelectedTemplateId('binder_design');
             setClonedValues({ ...data.params, name: data.name, denovo_generator: 'boltzgen' });
         }
 
@@ -733,8 +736,8 @@ export function JobSubmission() {
 
     // Dedicated launcher templates that use specialized components instead of API-driven config
     const dedicatedTemplateByModelId: Record<string, string> = {
-        template_antibody_denovo: 'antibody_denovo',
-        bindcraft2: 'antibody_denovo',
+        template_antibody_denovo: 'binder_design',
+        bindcraft2: 'binder_design',
 
         protein_modification_experimental: 'protein_modification_experimental',
         protein_local_redesign: 'protein_modification_experimental',
@@ -749,7 +752,7 @@ export function JobSubmission() {
     const workflowTemplateCards = useMemo(() => {
         const preferredOrder = [
             'structure_prediction',
-            'antibody_denovo',
+            'binder_design',
             'protein_modification_experimental',
             'conformational_mapping',
             'molecular_dynamics',
@@ -802,7 +805,7 @@ export function JobSubmission() {
             window.dispatchEvent(new Event('bms:execution-target-change'));
         }
         if (template.model_id === 'bindcraft2' && template.mode && template.mode !== 'campaign') {
-            setWizardMode('templates'); setSelectedTemplateId('antibody_denovo');
+            setWizardMode('templates'); setSelectedTemplateId('binder_design');
             setClonedValues({ ...template.params, model_id: 'bindcraft2', mode: template.mode });
             setDedicatedTemplateVersion(version => version + 1);
             return;
@@ -837,7 +840,7 @@ export function JobSubmission() {
         const rawApiTemplateId = typeof template.base_template_id === 'string' ? template.base_template_id : null;
         const apiTemplateId = rawApiTemplateId === 'boltz_cp_experimental'
             ? 'structure_prediction'
-            : rawApiTemplateId;
+            : canonicalLauncherTemplateId(rawApiTemplateId);
         const matchedApiTemplate = apiTemplateId
             ? visibleApiTemplates.find((candidate: UntypedApiValue) => candidate.id === apiTemplateId)
             : null;
@@ -862,7 +865,7 @@ export function JobSubmission() {
 
         const dedicatedTemplateId =
             (isDedicatedLauncherTemplate(apiTemplateId) && apiTemplateId) ||
-            (template.model_id === 'boltzgen' && template.mode === 'nanobody_binder' && !template.params?.native_generation_authoring ? 'antibody_denovo' : template.model_id ? dedicatedTemplateByModelId[template.model_id] : null);
+            (template.model_id === 'boltzgen' && template.mode === 'nanobody_binder' && !template.params?.native_generation_authoring ? 'binder_design' : template.model_id ? dedicatedTemplateByModelId[template.model_id] : null);
 
         if (dedicatedTemplateId) {
             const templateModelId = template.model_id || template.params?.template_model_id;
@@ -1093,7 +1096,7 @@ export function JobSubmission() {
         const persist = () => {
             if (isNativeBinderGeneration && initializedModelParams.current?.clone === clonedValues) {
                 writeBinderAuthoringSession(sessionStorage, binderAuthoringKey(location.search), { ...nativeBinderDraft(params, jobName), binder_workflow_draft: binderDraftRef.current, binder_native_drafts: binderNativeDrafts.current });
-            } else if (selectedTemplateId === 'antibody_denovo' && binderDraftRef.current) {
+            } else if (selectedTemplateId === 'binder_design' && binderDraftRef.current) {
                 writeBinderAuthoringSession(sessionStorage, binderAuthoringKey(location.search), { ...binderDraftRef.current, binder_native_drafts: binderNativeDrafts.current });
             }
         };
@@ -1459,7 +1462,6 @@ export function JobSubmission() {
                 };
                 const compatibilityMethodMap: Record<string, { model_id: string; mode: string }> = {
                     boltz: { model_id: 'boltz2', mode: 'predict' },
-                    rf3: { model_id: 'rf3', mode: 'predict' },
                     protenix: { model_id: 'protenix', mode: 'predict' },
                     both: { model_id: 'boltz2', mode: 'predict' },
                     all: { model_id: 'boltz2', mode: 'predict' },
@@ -1609,7 +1611,7 @@ export function JobSubmission() {
     ) : null;
 
     // Dedicated templates that handle their own header/navigation
-    const dedicatedTemplates = ['antibody_denovo', 'structure_prediction', 'protein_modification_experimental', 'molecular_dynamics', 'conformational_mapping'];
+    const dedicatedTemplates = ['binder_design', 'structure_prediction', 'protein_modification_experimental', 'molecular_dynamics', 'conformational_mapping'];
     const showMainHeader = !isNativeBinderGeneration && (!selectedTemplateId || !dedicatedTemplates.includes(selectedTemplateId));
     const hasPendingCloneOrRoute = Boolean(
         routeTemplateId
@@ -1770,7 +1772,7 @@ export function JobSubmission() {
                 try { await projectSetup.saveDraft((selectedTemplateId === DE_NOVO_TEMPLATE ? await prepareDeNovoDraft() : isSequenceContinuation ? sequenceDraft() : selectedModelId === 'protonpottsmpnn' ? { ...projectDraftValues, execution_target_id: sessionStorage.getItem(EXECUTION_TARGET_STORAGE_KEY) || null } : projectDraftValues) as JsonObject); }
                 catch (error) { setProjectActionError(error instanceof Error ? error.message : String(error)); }
                 finally { setProjectActionBusy(false); }
-            }}>Save draft</button>{selectedTemplateId === 'antibody_denovo'
+            }}>Save draft</button>{selectedTemplateId === 'binder_design'
                 ? <span className="text-xs text-blue-200">Launch with the native editor below; this Project remains the destination.</span>
                 : <button type="button" className="rounded-lg bg-blue-500 px-3 py-2 text-xs font-semibold text-white" disabled={projectActionBusy || (isNativeBinderGeneration && !isReady)} onClick={async () => {
                     if (isNativeBinderGeneration) { handleSubmit(); return; }
@@ -1779,8 +1781,8 @@ export function JobSubmission() {
                     catch (error) { setProjectActionError(error instanceof Error ? error.message : String(error)); }
                     finally { setProjectActionBusy(false); }
                 }}>Start run</button>}{projectActionError && <p role="alert">{projectActionError}</p>}<ProjectTechnicalDetails setup={projectSetup.setup}/></section></>}
-            {!isChooserLanding && !isNativeBinderGeneration && !(isTemplateMode && ['structure_prediction', 'antibody_denovo', 'protein_modification_experimental', 'molecular_dynamics', 'conformational_mapping'].includes(selectedTemplateId ?? '')) && <ExecutionTargetPicker workflowRequest={workflowRequest} />}
-            {!isChooserLanding && !isNativeBinderGeneration && selectedTemplateId !== DE_NOVO_TEMPLATE && selectedTemplateId !== 'antibody_denovo' && <ExecutionPolicyControl initialPolicy={initialReturnPolicy} />}
+            {!isChooserLanding && !isNativeBinderGeneration && !(isTemplateMode && ['structure_prediction', 'binder_design', 'protein_modification_experimental', 'molecular_dynamics', 'conformational_mapping'].includes(selectedTemplateId ?? '')) && <ExecutionTargetPicker workflowRequest={workflowRequest} />}
+            {!isChooserLanding && !isNativeBinderGeneration && selectedTemplateId !== DE_NOVO_TEMPLATE && selectedTemplateId !== 'binder_design' && <ExecutionPolicyControl initialPolicy={initialReturnPolicy} />}
             {launchContextId && (
                 <aside className="mb-4 rounded-lg border border-blue-500/40 bg-blue-950/40 px-4 py-3 text-sm text-blue-100" aria-label="Project launch destination">
                     {launchContextQuery.isLoading && 'Resolving Project launch destination…'}
@@ -1900,14 +1902,14 @@ export function JobSubmission() {
                     {/* Templates Mode */}
                     {(wizardMode === 'templates' || wizardMode === 'experimental') && (
                         <div className="space-y-4">
-                            {selectedTemplateId === 'antibody_denovo' && clonedValues?.model_id === 'bindcraft2' && clonedValues.mode && clonedValues.mode !== 'campaign' ? (
+                            {selectedTemplateId === 'binder_design' && clonedValues?.model_id === 'bindcraft2' && clonedValues.mode && clonedValues.mode !== 'campaign' ? (
                                 <BindCraft2LifecycleDraft key={`bc2-action:${dedicatedTemplateVersion}:${clonedValues.mode}`}
                                     initialValues={clonedValues} onBack={handleDedicatedTemplateBack}
                                     onDraftChange={draft => { binderDraftRef.current = draft; if (projectSetup.active) setProjectDraftValues(draft); }}
                                     onSubmitRequest={submitBinderRequest} />
-                            ) : selectedTemplateId === 'antibody_denovo' ? (
+                            ) : selectedTemplateId === 'binder_design' ? (
                                 <AntibodyDenovoTemplate
-                                    key={`antibody_denovo:${dedicatedTemplateVersion}`}
+                                    key={`binder_design:${dedicatedTemplateVersion}`}
                                     onBack={handleDedicatedTemplateBack}
                                     initialValues={clonedValues}
                                     initialDraft={binderInitialDraft}
@@ -2090,7 +2092,7 @@ export function JobSubmission() {
                     )}
 
                 </section>
-                {selectedTemplateId === 'antibody_denovo' && <ExecutionPolicyControl initialPolicy={initialReturnPolicy} />}
+                {selectedTemplateId === 'binder_design' && <ExecutionPolicyControl initialPolicy={initialReturnPolicy} />}
 
                 {/* 3. Template Configuration - Only show if template selected and NOT a dedicated template */}
                 {selectedTemplateId && !isDedicatedLauncherTemplate(selectedTemplateId) && templateDetail && (
@@ -2273,7 +2275,7 @@ export function JobSubmission() {
                                             selected_residues: params.selected_residues, target_model_number: params.target_model_number };
                                         setBinderInitialDraft({ ...inherited, ...saved });
                                         setClonedValues(undefined);
-                                        setWizardMode('templates'); setSelectedTemplateId('antibody_denovo');
+                                        setWizardMode('templates'); setSelectedTemplateId('binder_design');
                                         setEngineChooserOpen(true);
                                     }}>Change generation engine</button>
                                     {nativeGenerationQuery.error && <p role="status" className="text-sm text-amber-500">{nativeGenerationQuery.error.message} Catalog controls remain available; the native inventory may contain additional settings.</p>}
