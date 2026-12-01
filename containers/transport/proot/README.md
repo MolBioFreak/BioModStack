@@ -1,5 +1,16 @@
 # PRoot canonical-image reads and lazy private rootfs
 
+## Never follow symlinks in fake_id0 override_permissions (bms5)
+
+`override_permissions()` previously called `stat(path, &perms)` and `chmod(path, new_mode)`,
+which follows symbolic links on the host outside PRoot's bind table. When a guest process
+unlinked a symlink whose raw target string matched a protected host path shadowed by a CoW
+bind (`-b cow:src`), `fake_id0` followed the symlink directly onto the host `0555` directory,
+mutated it to `0755`, and then failed to restore `0555` after `unlink()` removed the link.
+Switch `override_permissions()` to `lstat()` and return immediately when `S_ISLNK(perms.st_mode)`
+(symlinks have no independent mode bits in POSIX and must never be `chmod()`ed). The versioned
+`bms5` installation leaves `bms4` consumers untouched.
+
 ## Read-only access, openat2, execve, and pre-launch path lookups (bms4)
 
 `override_permissions()` previously checked only `open`, `openat`, and `stat*`
@@ -143,7 +154,7 @@ The critical-runtime producer bundles this artifact as
 `lib/proot-x86_64-4_8_0`, alongside the changed bootstrap and container launcher.
 Its normal managed installation invokes bootstrap's udocker mode, which verifies
 upstream archives and the bundled engine and publishes a **new** tool directory:
-`<worker-root>/tools/udocker-1.3.17-bms4`. Existing tool directories are not edited.
+`<worker-root>/tools/udocker-1.3.17-bms5`. Existing tool directories are not edited.
 `bms_managed_runtime.container_environment` selects that directory.
 
 A controller-only update is insufficient. Deployment must include these source

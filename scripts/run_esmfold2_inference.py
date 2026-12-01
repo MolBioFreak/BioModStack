@@ -1085,7 +1085,12 @@ def main(argv: list[str] | None = None, *, model_cache: dict | None = None) -> i
             StructurePredictionInput,
         )
         from esm.utils.msa import MSA
-        from transformers.models.esmfold2.modeling_esmfold2 import ESMFold2Model
+        try:
+            from transformers.models.esmfold2.modeling_esmfold2 import (
+                EsmFold2Model as ESMFold2Model,
+            )
+        except ImportError:
+            from transformers.models.esmfold2.modeling_esmfold2 import ESMFold2Model
     except Exception as exc:  # pragma: no cover - depends on external runtime image
         raise SystemExit(
             "ESMFold2 runtime import failed. Build/install the pinned Biohub esm + Biohub transformers "

@@ -277,10 +277,17 @@ def main() -> None:
     env["HF_HOME"] = str(hf_cache)
     env["HF_HUB_CACHE"] = str(hf_cache / "hub")
     env["HF_HUB_DISABLE_TELEMETRY"] = "1"
-    if not os.access(hf_cache / "hub", os.W_OK):
+    if (hf_cache / "hub").is_dir() and (
+        not os.access(hf_cache / "hub", os.W_OK)
+        or os.geteuid() == 0
+        or bool(env.get("BMS_PROOT_COW_MAP"))
+    ):
         # A read-only pinned cache is read in place. Without this, hf_hub_download
-        # tries to create its blobs directory even for files already present.
+        # tries to create its blobs/.locks/.no_exist files even for files already
+        # present; under root or PRoot fake-root, os.access(..., os.W_OK) returns
+        # True on projected immutable weight mounts unless checked explicitly.
         env.setdefault("HF_HUB_OFFLINE", "1")
+        env.setdefault("TRANSFORMERS_OFFLINE", "1")
     cache_root = Path(env.get("XDG_CACHE_HOME") or work_dir / "cache")
     for key, name in (("XDG_CACHE_HOME", "general"), ("TRITON_CACHE_DIR", "triton"),
                       ("TORCH_EXTENSIONS_DIR", "torch_extensions")):

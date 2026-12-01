@@ -1569,7 +1569,7 @@ async def _create_job(
 
     try:
         scientific_revision = scientific_contract.admission_revision(
-            normalized_model_id, normalized_mode,
+            normalized_model_id, normalized_mode, params=job_data.params,
         )
         if scientific_revision == 1 and normalized_model_id in {'boltzgen', 'boltzgen_child'}:
             from services.boltzgen_request_compatibility import compile_boltzgen_settings
@@ -3118,7 +3118,7 @@ async def create_resubmitted_job(
         resubmit_params.pop('fampnn_analysis_policy', None)
         scientific_contract.reject_reserved_marker(resubmit_params)
         resubmit_revision = scientific_contract.admission_revision(
-            original_job.model_id, original_job.mode,
+            original_job.model_id, original_job.mode, params=resubmit_params,
         )
 
         if resubmit_revision is not None:
@@ -3349,7 +3349,9 @@ async def create_resumed_job(
         if fresh_execution:
             # Match fresh resubmission: current admission, no silent downgrade,
             # and current registry validation rather than historical authority.
-            resume_revision = scientific_contract.admission_revision(job.model_id, job.mode)
+            resume_revision = scientific_contract.admission_revision(
+                job.model_id, job.mode, params=merged_params,
+            )
 
             if resume_revision is not None:
                 errors = get_registry().validate_job_params(

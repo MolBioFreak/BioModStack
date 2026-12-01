@@ -216,11 +216,29 @@ def evaluate_native(request: dict, output_dir: Path, *, prepare_only=False):
             receipt['proteinmpnn_weights'] = str(weights)
         os.chdir(attempt)
         from proteinfoundation import evaluate
+        try:
+            from proteinfoundation.metrics import designability as _la_designability
+        except ImportError:
+            _la_designability = None
+        _orig_run_proteinmpnn = getattr(_la_designability, 'run_proteinmpnn', None) if _la_designability else None
+        _patched_mpnn = False
+        if (callable(_orig_run_proteinmpnn)
+                and (attempt / 'ProteinMPNN/vanilla_model_weights').exists()
+                and not (attempt / 'ProteinMPNN/ca_model_weights').exists()):
+            def _vanilla_default_run_proteinmpnn(*args, **kwargs):
+                kwargs.setdefault('ca_only', False)
+                return _orig_run_proteinmpnn(*args, **kwargs)
+            _la_designability.run_proteinmpnn = _vanilla_default_run_proteinmpnn
+            _patched_mpnn = True
         evaluate.cfg = cfg
         evaluate.root_path = str(samples)
         paths = evaluate.split_by_job(cfg, request['job_id'], is_des=True)
-        frame = evaluate.compute_traditional_metrics(cfg.generation.metric, paths,
-                                                     request['job_id'], request['ncpus'])
+        try:
+            frame = evaluate.compute_traditional_metrics(cfg.generation.metric, paths,
+                                                         request['job_id'], request['ncpus'])
+        finally:
+            if _patched_mpnn:
+                _la_designability.run_proteinmpnn = _orig_run_proteinmpnn
         result = attempt / 'results.csv'
         frame.to_csv(result, index=False)
         receipt.update(execution_status='completed', result_path=str(result), sample_count=len(paths))

@@ -27,7 +27,7 @@ def identity(path):
 
 
 def test_shipped_proot_pin():
-    assert hashlib.sha256(PROOT.read_bytes()).hexdigest() == '16332a6fd9dc887069c1f66fd6a36785b538a54335168a4baeacb72cd1d7b294'
+    assert hashlib.sha256(PROOT.read_bytes()).hexdigest() == 'ec158d179ad55c8984af063c7660d0e7c164d0efc85ca8c5edbb8341837b8c54'
 
 
 def test_readonly_access_openat2_exec_and_python_script_preserve_identity(tmp_path):
@@ -189,3 +189,44 @@ assert str(p)==sys.argv[6]
                             text=True, capture_output=True, timeout=30)
     assert result.returncode != 0
     assert 'identity changed since preflight' in result.stderr
+
+
+def test_unlink_symlink_does_not_escape_bind_or_mutate_readonly_target(tmp_path):
+    """Unlinking a symlink whose raw target matches a bound host path must never
+    follow the symlink in fake_id0.override_permissions() or chmod the host target."""
+    src = tmp_path / 'host_weights'
+    target_dir = src / 'vanilla_model_weights'
+    target_dir.mkdir(parents=True)
+    blob = target_dir / 'v_48_020.pt'
+    blob.write_bytes(b'weights')
+    blob.chmod(0o444)
+    target_dir.chmod(0o555)
+    src.chmod(0o555)
+
+    cow = tmp_path / 'cow_view'
+    (cow / 'vanilla_model_weights').mkdir(parents=True)
+    (cow / 'vanilla_model_weights' / 'v_48_020.pt').write_bytes(b'weights')
+    work = tmp_path / 'work'
+    work.mkdir()
+
+    before_dir = identity(target_dir)
+    before_blob = identity(blob)
+    try:
+        snippet = (
+            'from pathlib import Path; import sys; '
+            'lnk = Path(sys.argv[1]); lnk.symlink_to(sys.argv[2], target_is_directory=True); '
+            'lnk.unlink()'
+        )
+        result = subprocess.run(
+            [str(PROOT), '-0', '-r', '/', '-b', f'{cow}:{src}', '-w', str(work),
+             sys.executable, '-B', '-c', snippet, str(work / 'link'), str(target_dir)],
+            text=True, capture_output=True, timeout=30,
+        )
+        assert result.returncode == 0, result.stderr
+        assert identity(target_dir) == before_dir
+        assert identity(blob) == before_blob
+    finally:
+        src.chmod(0o755)
+        target_dir.chmod(0o755)
+        blob.chmod(0o644)
+

@@ -2,12 +2,12 @@
   "source_repository": "https://github.com/jorge-lip/proot-udocker.git",
   "source_commit": "fe64598e08ca3b4e9884c4cf8ecb83f6dc9720b8",
   "uthash_commit": "e493aa90a2833b4655927598f169c31cfcdf7861",
-  "patch_sha256": "4d26e8f309811fd9adc140d60fc8474c44bdd505133ff2469b4c2c38ed76e8c0",
-  "artifact_sha256": "16332a6fd9dc887069c1f66fd6a36785b538a54335168a4baeacb72cd1d7b294",
+  "patch_sha256": "6ae1940e27316ce0a04ea51fd4c9e39897c4ddd05f044656e34c01211d775f56",
+  "artifact_sha256": "ec158d179ad55c8984af063c7660d0e7c164d0efc85ca8c5edbb8341837b8c54",
   "artifact_size": 1166840,
   "original_englib_sha256": "2a4804ba82e087ca3e99305fce9887227925d2b56aaefcad6474c4cb86b7a157",
   "original_modern_engine_sha256": "a9a3161b733b7114c87fd81e0d50381b5ec2cccad7f2b981257a834b8220cc34",
-  "installed_manifest_sha256": "d617ccdd08d0f918dc01f11cc030e2d45897c62c4b32111ebc8317a6cb3b1f45",
+  "installed_manifest_sha256": "cdc07bafff90b287d31bfacc820881a36afae7040ca080bd04d64d8f548e876b",
   "lazy_patch_sha256": "95d7a5bd3e2e04b6f4f4498a87e14a4b7994234d6b1b8389b1cb26190be14751",
   "cow_source_sha256": "12982e4be54ed2c2724b9c5bbba12bc41f225c047b67c8847f18c1900e01a07f"
 }

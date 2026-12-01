@@ -4374,7 +4374,7 @@ def compile_workflow_provision_request(request):
         raise ValueError('Workflow provision requires a supported typed model and mode')
     typed.params = apply_msa_policy(typed.model_id, typed.params)
     typed = normalize_job_request(typed, registry=registry, native_entrypoint=native_entrypoint)
-    revision = scientific_contract.admission_revision(typed.model_id, typed.mode)
+    revision = scientific_contract.admission_revision(typed.model_id, typed.mode, params=typed.params)
     if revision is None and typed.fampnn_analysis_overrides is not None:
         raise ValueError('FA-MPNN analysis overrides require a supported core-protein caller')
     provenance = {}

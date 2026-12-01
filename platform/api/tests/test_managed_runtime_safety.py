@@ -380,3 +380,23 @@ def test_request_document_damage_is_refused_by_name(tmp_path, damage, code):
         managed.resolve_manifest(reference, root, cache)
     assert error.value.code == code
     assert error.value.code in managed.REQUEST_CODES
+
+
+def test_normalize_nextflow_launcher_strips_dist_payload(tmp_path):
+    from services.remote_execution.critical_runtime import _normalize_nextflow_launcher
+
+    thin_src = tmp_path / 'thin_nf'
+    thin_src.write_bytes(b'#!/usr/bin/env bash\nNXF_PACK=one\necho "$NXF_VER"\n')
+    assert _normalize_nextflow_launcher(thin_src, tmp_path / 'stage1') == thin_src
+
+    dist_src = tmp_path / 'dist_nf'
+    header = b'#!/usr/bin/env bash\nNXF_VER=${NXF_VER:-25.10.1}\nNXF_PACK=dist\necho "$NXF_VER"\n'
+    dist_src.write_bytes(header + b'PK\x03\x04FAKE_EMBEDDED_JAR_PAYLOAD')
+    normalized = _normalize_nextflow_launcher(dist_src, tmp_path / 'stage2')
+    assert normalized != dist_src
+    content = normalized.read_bytes()
+    assert b'PK\x03\x04' not in content
+    assert b'\nNXF_PACK=one\n' in content
+    assert b'\nNXF_PACK=dist\n' not in content
+    assert normalized.stat().st_mode & 0o111 == 0o111
+

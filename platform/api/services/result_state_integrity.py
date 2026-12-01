@@ -501,13 +501,21 @@ async def finalize_successful_job(
             # Native/canonical owners prevalidate their own stronger contracts.
             native_owner = False
             if strict_revision == 1:
-                native_owner = str(job.model_id or "").strip().lower() in {
+                from scripts.sequence_design_results import MODES as public_sequence_modes
+                model_key = str(job.model_id or "").strip().lower()
+                mode_key = str(job.mode or "").strip().lower()
+                native_owner = model_key in {
                     "protein_local_redesign", "conformational_mapping",
                 } or (
-                    str(job.model_id or "").strip().lower() == "protein_modification_experimental"
+                    model_key == "protein_modification_experimental"
                     # Resequence (region_redesign) is the protein_local_redesign workflow under its current
                     # model id; it publishes no generic candidate record, so it is its own native owner.
-                    and str(job.mode or "").strip().lower() == "region_redesign"
+                    and mode_key == "region_redesign"
+                ) or (
+                    # Public sequence-design callers (fampnn design/fixed_backbone/binder_design)
+                    # validate and publish their own byte-bound sequence_design_results.json index
+                    # via _ingest_public_sequence_results rather than core_protein_candidate_publication.
+                    default_ingester and mode_key in public_sequence_modes.get(model_key, set())
                 )
             primary_prevalidated = job_id in session.info.get("protein_design_primary_prevalidated", set())
             if strict_revision == 1 and not native_owner and not primary_prevalidated:

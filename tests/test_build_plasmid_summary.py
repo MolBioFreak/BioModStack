@@ -95,3 +95,13 @@ def test_read_lengths_table_gives_the_same_reads_and_missing_statistics_are_not_
     assert summary["alignment"] == {"mapped_reads": None, "unmapped_reads": None, "source": None}
     assert summary["features"] == [] and summary["features_source"] is None
     assert "Mapped reads: not available (no alignment statistics)" in (root / "o/sample_summary.txt").read_text()
+
+
+def test_fastq_plasmid_qc_finalizes_log_before_manifest_digest():
+    module_text = (ROOT / "modules/ngs/fastq_plasmid_qc.nf").read_text(encoding="utf-8")
+    summary_pos = module_text.index('scripts/build_plasmid_summary.py"')
+    manifest_pos = module_text.rindex('scripts/build_sequence_qc_manifest.py"')
+    assert summary_pos < manifest_pos, (
+        "build_plasmid_summary.py appends to fastq_qc.log and must run before "
+        "build_sequence_qc_manifest.py hashes fastq_qc.log"
+    )

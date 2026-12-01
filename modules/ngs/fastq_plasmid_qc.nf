@@ -515,6 +515,19 @@ process FastqPlasmidQC {
         --consensus-method samtools_consensus \\
         --out-dir construct_verification_input
 
+    # Summary page files, restated from the outputs above; an extra, never a completion condition.
+    # Run BEFORE build_sequence_qc_manifest.py so fastq_qc.log is finalized before its digest is recorded.
+    if [[ -f fastq_consensus.fasta ]]; then
+        "\${PYTHON_CMD[@]}" "${codeRoot}/scripts/build_plasmid_summary.py" \\
+            --sample "${manifestJobId}" \\
+            --consensus-fasta fastq_consensus.fasta \\
+            --per-base-support per_base_support.tsv \\
+            --alignment-stats fastq_alignment_stats.tsv \\
+            --read-lengths read_lengths.tsv \\
+            --coordinates reference --expected-sequence-provided \\
+            --out-dir plasmid_summary >> fastq_qc.log 2>&1 || rm -rf plasmid_summary
+    fi
+
     "\${PYTHON_CMD[@]}" "${codeRoot}/scripts/build_sequence_qc_manifest.py" \\
         --out qc_manifest.json \\
         --job-id "${manifestJobId}" \\
@@ -552,17 +565,6 @@ process FastqPlasmidQC {
         --igv-report-log igv_report.log \\
         "\${pileup_args[@]}" \\
         --log fastq_qc.log
-    # Summary page files, restated from the outputs above; an extra, never a completion condition.
-    if [[ -f fastq_consensus.fasta ]]; then
-        "\${PYTHON_CMD[@]}" "${codeRoot}/scripts/build_plasmid_summary.py" \\
-            --sample "${manifestJobId}" \\
-            --consensus-fasta fastq_consensus.fasta \\
-            --per-base-support per_base_support.tsv \\
-            --alignment-stats fastq_alignment_stats.tsv \\
-            --read-lengths read_lengths.tsv \\
-            --coordinates reference --expected-sequence-provided \\
-            --out-dir plasmid_summary >> fastq_qc.log 2>&1 || rm -rf plasmid_summary
-    fi
     # Native writers are finished; metadata/logs remain private publications.
     for completed in aligned.bam aligned.bam.bai reference_qc.fasta reference_qc.fasta.fai fastq_consensus.fasta fastq_consensus.fasta.fai; do
         if [[ -f "\${completed}" && ! -L "\${completed}" ]] && (( (8#\$(stat -c %a "\${completed}") & 8#222) != 0 )); then chmod 0444 "\${completed}"; fi

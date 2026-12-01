@@ -98,6 +98,30 @@ def _links(root):
                        sha256=hashlib.sha256(data).hexdigest(), size_bytes=len(data), mode=0o777)
 
 
+def _normalize_nextflow_launcher(launcher: Path, staging_root: Path) -> Path:
+    """Use the thin NXF_PACK=one launcher when host Nextflow is a self-contained dist binary.
+
+    The critical runtime always stages the pinned framework JAR under
+    nextflow/home/framework/<ver>/nextflow-<ver>-one.jar. Keeping a dist fat
+    binary as nextflow/nextflow would duplicate ~38 MiB and hardcode NXF_BIN=$0,
+    preventing nested version-pinned workflows (such as wf_clone_validation on
+    25.10.0) from selecting their staged framework JAR via NXF_VER/NXF_DIST.
+    """
+    data = launcher.read_bytes()
+    zip_offset = data.find(b'PK\x03\x04')
+    if zip_offset <= 0:
+        return launcher
+    header = data[:zip_offset]
+    if b'\nNXF_PACK=dist\n' not in header:
+        return launcher
+    thin = header.replace(b'\nNXF_PACK=dist\n', b'\nNXF_PACK=one\n', 1)
+    staging_root.mkdir(parents=True, exist_ok=True)
+    staged = staging_root / 'nextflow-launcher'
+    staged.write_bytes(thin)
+    staged.chmod(0o755)
+    return staged
+
+
 def project_runtime(remote_root, staging_root):
     """Return (manifest, existing CacheTransferArtifact tuple), without networking.
 
@@ -120,6 +144,8 @@ def project_runtime(remote_root, staging_root):
     jar = nxf_home / 'framework' / version / f'nextflow-{version}-one.jar'
     if not jar.is_file():
         raise CriticalRuntimeBlocked('Pinned Nextflow framework JAR is unavailable')
+    staging_root = Path(staging_root)
+    launcher = _normalize_nextflow_launcher(launcher, staging_root)
     support = selected_support_root()
     runner = Path(__file__).resolve().parents[2] / 'tools/bms_remote_worker.py'
     sources = [('runner/bms_remote_worker.py', runner), ('nextflow/nextflow', launcher), (jar_name, jar)]

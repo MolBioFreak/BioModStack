@@ -78,6 +78,40 @@ def test_writable_cwd_selected_cache_native_fallback_and_unchanged_options(tmp_p
     assert json.loads((output / "design_manifest.json").read_text()) == []
 
 
+def test_proot_fake_root_populated_hf_cache_sets_offline_env(tmp_path, monkeypatch):
+    source = tmp_path / "native"
+    source.mkdir()
+    checkpoint = tmp_path / "selected" / "DISCO.pt"
+    hf = tmp_path / "managed-hf"
+    (hf / "hub").mkdir(parents=True)
+    inputs = tmp_path / "inputs.json"
+    inputs.write_text("[]")
+    request = tmp_path / "request.json"
+    request.write_text(json.dumps({"job_name": "proot-offline", "task": "unconditional", "disco": {
+        "input_json_path": str(inputs), "checkpoint_path": str(checkpoint),
+        "hf_cache_path": str(hf), "effort": "fast", "use_deepspeed_evo_attention": False,
+    }}))
+    output = tmp_path / "output"
+    monkeypatch.setenv("DISCO_REPO", str(source))
+    monkeypatch.setenv("BMS_PROOT_COW_MAP", str(tmp_path / "cow.json"))
+    for key in ("HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setattr(wrapper, "bind_native_document", lambda doc, *args, **kwargs: doc)
+    monkeypatch.setattr(sys, "argv", ["wrapper", "--request", str(request), "--input-dir", str(tmp_path), "--output-dir", str(output)])
+    seen_env = {}
+
+    def run(cmd, **kwargs):
+        seen_env.update(kwargs["env"])
+        return wrapper.subprocess.CompletedProcess(cmd, 0)
+
+    monkeypatch.setattr(wrapper.subprocess, "run", run)
+    wrapper.main()
+    assert seen_env["HF_HOME"] == str(hf)
+    assert seen_env["HF_HUB_CACHE"] == str(hf / "hub")
+    assert seen_env.get("HF_HUB_OFFLINE") == "1"
+    assert seen_env.get("TRANSFORMERS_OFFLINE") == "1"
+
+
 def test_recipe_pins_native_and_cuda_stack():
     recipe = (ROOT / "apptainer/disco.def").read_text()
     assert "82b594f838eb61dd8c78ae3a403ccb8f00cf7abf" in recipe

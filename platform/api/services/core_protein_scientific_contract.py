@@ -73,8 +73,37 @@ def revision_for_job(job: Any) -> int | None:
     return _revision(provenance[REVISION_KEY]) if REVISION_KEY in provenance else None
 
 
+def _boltz_complex_has_non_protein(params: Mapping[str, Any] | None) -> bool:
+    if not isinstance(params, Mapping):
+        return False
+    components = params.get("complex_components")
+    if isinstance(components, (list, tuple)) and components:
+        for comp in components:
+            if isinstance(comp, Mapping):
+                ctype = str(comp.get("type") or "").strip().lower()
+                if ctype and ctype != "protein":
+                    return True
+    complex_json_path = params.get("complex_json_path")
+    if isinstance(complex_json_path, str) and complex_json_path.strip():
+        try:
+            from pathlib import Path
+            raw = Path(complex_json_path).read_text(encoding="utf-8")
+            parsed = json.loads(raw)
+            file_components = parsed.get("components") if isinstance(parsed, dict) else None
+            if isinstance(file_components, list):
+                for comp in file_components:
+                    if isinstance(comp, Mapping):
+                        ctype = str(comp.get("type") or "").strip().lower()
+                        if ctype and ctype != "protein":
+                            return True
+        except (OSError, ValueError, TypeError):
+            pass
+    return False
+
+
 def admission_revision(model_id: str, mode: str, *, parent: Any = None,
-                       scientific_child: bool = False) -> int | None:
+                       scientific_child: bool = False,
+                       params: Mapping[str, Any] | None = None) -> int | None:
     """Assign the current contract to every new supported core-protein job.
 
     Parent/child metadata is not revision authority. Existing persisted rows and
@@ -82,6 +111,8 @@ def admission_revision(model_id: str, mode: str, *, parent: Any = None,
     """
     caller = (model_id, mode)
     if caller not in SUPPORTED_CALLERS:
+        return None
+    if caller == ("boltz2", "complex") and _boltz_complex_has_non_protein(params):
         return None
     return REVISION
 

@@ -18,7 +18,7 @@ from services.result_ingester import ingest_job_results
 from test_core_protein_scientific_admission import admission
 
 
-def native_fixture(tmp_path, engine, selected, *, note="explicit inference output fixture"):
+def native_fixture(tmp_path, engine, selected, *, note="explicit inference output fixture", mode="design"):
     output = tmp_path / 'results'; output.mkdir()
     unfiltered = output / 'pdb_files'; unfiltered.mkdir()
     subdir = 'fampnn_filtered' if engine == 'fampnn' else 'mpnn_filtered'
@@ -28,7 +28,7 @@ def native_fixture(tmp_path, engine, selected, *, note="explicit inference outpu
     source.write_text(pdb)
     settings = tmp_path / 'settings.json'
     settings.write_text(json.dumps({'sequence_design_engine': engine,
-        'sequence_design_mode': 'design', 'mpnn_omitAAs': '', 'fampnn_repack_last': False,
+        'sequence_design_mode': mode, 'mpnn_omitAAs': '', 'fampnn_repack_last': False,
         'fampnn_psce_threshold': 0.0, 'input_note': note}))
     for i in range(2):
         name = f'source_seq_{i}'
@@ -40,7 +40,7 @@ def native_fixture(tmp_path, engine, selected, *, note="explicit inference outpu
         if i in selected:
             shutil.copy2(structure, filtered / structure.name)
             shutil.copy2(metrics, filtered / metrics.name)
-    index = build_result_index(engine=engine, mode='design', source=source,
+    index = build_result_index(engine=engine, mode=mode, source=source,
         settings=settings, unfiltered_dir=unfiltered, filtered_dir=filtered)
     manifest = output / RESULT_PATH; manifest.parent.mkdir(parents=True)
     manifest.write_text(json.dumps(index))
@@ -152,3 +152,28 @@ def test_producer_rejects_partial_and_changed_filter_files(tmp_path):
         build_result_index(engine='proteinmpnn', mode='design', source=tmp_path / 'source.pdb',
             settings=tmp_path / 'settings.json', unfiltered_dir=output / 'pdb_files',
             filtered_dir=target.parent)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('mode', ['design', 'fixed_backbone'])
+async def test_fampnn_strict_contract_finalizes_via_public_sequence_results(admission, tmp_path, mode):
+    from services.result_state_integrity import finalize_successful_job
+    output, _ = native_fixture(tmp_path, 'fampnn', [0, 1], mode=mode)
+    job = Job(
+        id=f'fampnn-strict-{mode}',
+        name=f'fampnn strict {mode}',
+        model_id='fampnn',
+        mode=mode,
+        status='running',
+        queue_status='running',
+        params={'core_protein_scientific_contract': 1},
+        provenance={'core_protein_scientific_contract': 1},
+        output_dir=str(output),
+    )
+    admission.add(job)
+    await admission.commit()
+    result = await finalize_successful_job(job, str(output), admission)
+    await admission.refresh(job)
+    assert result.completed is True, (job.error_message, job.provenance)
+    assert job.status == 'completed'
+    assert result.design_count == 2
