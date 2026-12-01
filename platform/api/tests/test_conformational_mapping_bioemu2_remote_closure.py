@@ -11,7 +11,7 @@ from services.conformational_mapping.bioemu2_contract import (
     default_cm_bioemu2_settings,
 )
 from services.conformational_mapping.contracts import _OPTIONAL_SCHEMA_FILENAMES
-from services.result_contracts import RESULT_CONTRACTS
+from services.result_contracts import RESULT_CONTRACT_DEFINITIONS
 from services.workflow_adapter_registry import WORKFLOW_ADAPTER_REGISTRY
 
 
@@ -49,7 +49,7 @@ def _sample_bioemu2_request(*, requiredness: str = 'disabled', msa_mode: str = '
 
 
 def test_bioemu2_static_registrations_and_process_contracts() -> None:
-    assert 'conformational_mapping_bioemu2_v1' in {c.contract_id for c in RESULT_CONTRACTS}
+    assert 'conformational_mapping_bioemu2_v1' in {c.contract_id for c in RESULT_CONTRACT_DEFINITIONS}
     assert 'bms.cm.bioemu2.adapter.v1' in WORKFLOW_ADAPTER_REGISTRY['conformational_mapping']
     root = Path(__file__).resolve().parents[3]
     for proc in ('PrepareBioEmu2Execution', 'CanonicalBioEmu2Ensemble'):
