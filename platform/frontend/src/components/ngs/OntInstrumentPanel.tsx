@@ -20,6 +20,7 @@ import {
     type OntProtocolOption,
     type OntRunSummary,
 } from '../../lib/api';
+import { listNativeProjectWorkspaces, type NativeWorkspace } from '../../lib/nativeProjectWorkspace';
 import { jobPollingInterval } from '../../lib/queryPolling';
 import { useGlobalExperimentContext } from '../experiments/GlobalExperimentContext';
 
@@ -107,12 +108,35 @@ function runSelectionKey(run: { run_id: string; observed_generation: number }): 
 
 export function OntInstrumentPanel({ onAnalyzeExistingData }: OntInstrumentPanelProps) {
     const {
-        selectedDomainExperiment,
+        selectedDomainExperiment, workspaceId, workspaces, globalExperimentId, domainExperimentId,
+        updateQueryParams, availability,
         contextHref,
     } = useGlobalExperimentContext();
     const location = useLocation();
     const queryClient = useQueryClient();
     const exactDomainExperimentId = selectedDomainExperiment?.domain_experiment_id ?? null;
+    const projectId = workspaceId ?? new URLSearchParams(location.search).get('project_id');
+    const projects = workspaces.filter(project => project.lifecycle_state !== 'archived');
+    const project = projects.find(item => item.id === projectId);
+    const destinations = useQuery({
+        queryKey: ['project-manager', 'attachment-workspaces', projectId],
+        queryFn: () => listNativeProjectWorkspaces(projectId!), enabled: Boolean(project), retry: false,
+    });
+    const choices = destinations.data ?? [];
+    const destination = choices.find(item => item.domainExperimentId === domainExperimentId && item.globalExperimentId === globalExperimentId);
+    const chooseDestination = (id: string | null, choice?: NativeWorkspace, replace = false) => {
+        updateQueryParams({ section: 'instrument', project_id: null, workspace_id: id,
+            global_experiment_id: choice?.globalExperimentId, domain_experiment_id: choice?.domainExperimentId,
+            state_revision_id: null, sample_id: null, sample_revision_id: null, reference_id: null,
+            reference_revision_id: null, run_id: null, observed_generation: null }, { replace });
+    };
+    const sole = choices.length === 1 ? choices[0] : null;
+    useEffect(() => {
+        // Never silently replace an explicit (possibly stale) experiment from a shared URL.
+        if (project && !domainExperimentId && sole && (!globalExperimentId || globalExperimentId === sole.globalExperimentId) && destinations.isSuccess && !destinations.isFetching) {
+            chooseDestination(project.id, sole, true);
+        }
+    }, [project, domainExperimentId, globalExperimentId, sole, destinations.isSuccess, destinations.isFetching, updateQueryParams]);
     const currentDomainId = useRef(exactDomainExperimentId);
     currentDomainId.current = exactDomainExperimentId;
     const requestedRunGeneration = useMemo<SelectedRunGeneration | null>(() => {
@@ -162,6 +186,7 @@ export function OntInstrumentPanel({ onAnalyzeExistingData }: OntInstrumentPanel
     const barcodeSampleError = barcodeSamples.some(item => !/^barcode\d{2}$/.test(item.barcode) || !/^[A-Za-z0-9_-]{1,40}$/.test(item.alias))
         ? 'Use one line per barcode: barcode01, then a comma or tab, then a name of letters, numbers, _ or -.' : '';
     const [sampleSelection, setSampleSelection] = useState<{ domainId: string; sampleId: string } | null>(null);
+    useEffect(() => { setSampleSelection(current => current?.domainId === domainExperimentId ? current : null); }, [domainExperimentId]);
     const [selectedRunGeneration, setSelectedRunGeneration] = useState<SelectedRunGeneration | null>(null);
     const [message, setMessage] = useState('');
 
@@ -338,7 +363,7 @@ export function OntInstrumentPanel({ onAnalyzeExistingData }: OntInstrumentPanel
 
     const startRun = useMutation({
         mutationFn: async () => {
-            if (!exactDomainExperimentId) throw new Error('Choose a Project to start sequencing.');
+            if (!exactDomainExperimentId || domainIntentBlocker) throw new Error(domainIntentBlocker ?? 'Choose an Experiment to start sequencing.');
             if (!selectedDevice?.position || !selectedOption) throw new Error('No server-issued protocol option is available');
             if (barcodeSampleError) throw new Error(barcodeSampleError);
             if (minQscoreError) throw new Error(minQscoreError);
@@ -408,9 +433,12 @@ export function OntInstrumentPanel({ onAnalyzeExistingData }: OntInstrumentPanel
     });
 
     const blockers = effectiveProtocolOptions?.blockers ?? [];
-    const domainIntentBlocker = exactDomainExperimentId
-        ? null
-        : 'Choose a Project (Projects button above) to start sequencing.';
+    const domainIntentBlocker = !project ? (availability.error?.message ?? 'Choose a Project below to start sequencing.')
+        : destinations.isError ? `Experiments could not be loaded: ${errorMessage(destinations.error, 'unknown error')}. Retry loading experiments.`
+        : destinations.isLoading ? 'Loading experiments for this Project…'
+        : !choices.length ? 'No active NGS/MolBio experiment in this Project. Choose another Project or add an experiment.'
+        : !destination ? 'Choose an Experiment for this Project to start sequencing.'
+        : !exactDomainExperimentId ? `The selected experiment is not ready. ${availability.reason}` : null;
     const canStart = Boolean(
         !instrumentEvidenceError
         && !domainIntentBlocker
@@ -516,7 +544,7 @@ export function OntInstrumentPanel({ onAnalyzeExistingData }: OntInstrumentPanel
                 <div className="rounded-xl border border-[var(--border-primary)] bg-[var(--bg-primary)] p-3"><div className="text-xs uppercase tracking-wide text-[var(--text-secondary)]">Available</div><div className="mt-1 text-base font-semibold text-[var(--text-primary)]">{minknowReachable ? availableCount : '—'}</div></div>
             </div>
 
-            {domainIntentBlocker ? <p role="alert" className="rounded-lg border border-[color-mix(in_srgb,var(--warning)_40%,transparent)] bg-[color-mix(in_srgb,var(--warning)_10%,transparent)] p-3 text-sm text-[var(--warning)]">{domainIntentBlocker}</p> : null}
+
             {instrumentEvidenceError ? <p role="alert" className="rounded-lg border border-[color-mix(in_srgb,var(--warning)_40%,transparent)] bg-[color-mix(in_srgb,var(--warning)_10%,transparent)] p-3 text-sm text-[var(--warning)]">Device or protocol status could not be refreshed. Refresh the connection before starting sequencing.</p> : null}
 
             {reconnectMk1d.isPending || reconnectMk1d.data || reconnectMk1d.isError ? (
@@ -549,8 +577,22 @@ export function OntInstrumentPanel({ onAnalyzeExistingData }: OntInstrumentPanel
 
                 <div className="space-y-3 rounded-xl border border-[var(--border-primary)] bg-[var(--bg-primary)] p-4">
                     <div><h3 className="text-sm font-semibold uppercase tracking-wide text-[var(--text-secondary)]">New sequencing run</h3><p className="text-xs text-[var(--text-secondary)]">BNS picks the matching MinKNOW protocol for the kit and flow cell. Basecalling accuracy, modified bases and the read-quality cutoff appear once a kit is chosen.</p></div>
+                    <label className="block text-xs font-semibold">Project
+                        <select aria-label="Project" value={project?.id ?? ''} onChange={event => chooseDestination(event.target.value || null)} className="mt-1 block w-full rounded-lg border bg-[var(--bg-secondary)] px-3 py-2 text-sm">
+                            <option value="">Choose a Project…</option>
+                            {projects.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
+                        </select>
+                    </label>
+                    <label className="block text-xs font-semibold">Experiment
+                        <select aria-label="Experiment" value={destination?.domainExperimentId ?? ''} disabled={!project || !choices.length || destinations.isError} onChange={event => chooseDestination(projectId, choices.find(item => item.domainExperimentId === event.target.value))} className="mt-1 block w-full rounded-lg border bg-[var(--bg-secondary)] px-3 py-2 text-sm">
+                            <option value="" disabled>Choose an Experiment…</option>
+                            {choices.map(item => <option key={item.domainExperimentId} value={item.domainExperimentId}>{item.label || item.domainExperimentId}</option>)}
+                        </select>
+                    </label>
+                    {domainIntentBlocker && <p role="status" className="text-sm text-[var(--warning)]">{domainIntentBlocker} {destinations.isError && <button type="button" onClick={() => void destinations.refetch()}>Retry</button>}</p>}
                     <label className="block text-xs font-semibold text-[var(--text-secondary)]">Sample
                         <select
+                            aria-label="Sample"
                             value={selectedSample?.id ?? ''}
                             onChange={(event) => setSampleSelection(exactDomainExperimentId && event.target.value ? { domainId: exactDomainExperimentId, sampleId: event.target.value } : null)}
                             disabled={!exactDomainExperimentId || samplesQuery.isLoading}

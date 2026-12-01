@@ -38,7 +38,7 @@ vi.mock('../../src/lib/api', async (importOriginal) => {
     };
 });
 vi.mock('../../src/components/experiments/GlobalExperimentContext', () => ({
-    useGlobalExperimentContext: () => ({ workspaceId: 'workspace-1', globalExperimentId: 'global-1',
+    useGlobalExperimentContext: () => ({ workspaces: [], domainExperimentId: mock.domain, workspaceId: 'workspace-1', globalExperimentId: 'global-1',
         selectedDomainExperiment: { domain_experiment_id: mock.domain }, stateRevisionId: mock.state,
         availability: { canMutateDomain: true, reason: '' }, contextHref: (path: string, params: Record<string, string> = {}) => `${path}?${new URLSearchParams(Object.entries(params).filter(([, value]) => Boolean(value))).toString()}` }),
 }));

@@ -623,12 +623,28 @@ export async function getProjectSequences(
     })).data;
 }
 
+async function listHierarchyHeads(path: string, signal?: AbortSignal): Promise<HierarchyMutationResult[]> {
+    const items: HierarchyMutationResult[] = [];
+    const seen = new Set<string>();
+    let cursor: string | undefined;
+    do {
+        const page = await api.get<{ items: HierarchyMutationResult[]; next_cursor?: string | null }>(path, {
+            params: { limit: 100, cursor }, signal,
+        });
+        items.push(...page.data.items);
+        cursor = page.data.next_cursor ?? undefined;
+        if (cursor && seen.has(cursor)) throw new Error('Project hierarchy returned a repeated page cursor.');
+        if (cursor) seen.add(cursor);
+    } while (cursor);
+    return items;
+}
+
 export async function listGlobalExperiments(projectId: string, signal?: AbortSignal): Promise<HierarchyMutationResult[]> {
-    return (await api.get<{ items: HierarchyMutationResult[] }>(`/api/projects/${segment(projectId)}/experiments`, { signal })).data.items;
+    return listHierarchyHeads(`/api/projects/${segment(projectId)}/experiments`, signal);
 }
 
 export async function listDomainExperiments(projectId: string, experimentId: string, signal?: AbortSignal): Promise<HierarchyMutationResult[]> {
-    return (await api.get<{ items: HierarchyMutationResult[] }>(`/api/projects/${segment(projectId)}/experiments/${segment(experimentId)}/domains`, { signal })).data.items;
+    return listHierarchyHeads(`/api/projects/${segment(projectId)}/experiments/${segment(experimentId)}/domains`, signal);
 }
 
 export async function getGlobalExperiment(projectId: string, experimentId: string, signal?: AbortSignal): Promise<HierarchyMutationResult> {

@@ -1,7 +1,7 @@
 import React, { act } from 'react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { createRoot, type Root } from 'react-dom/client';
-import { MemoryRouter } from 'react-router-dom';
+import { MemoryRouter, useLocation } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const ont = vi.hoisted(() => ({
@@ -58,7 +58,7 @@ vi.mock('../../src/lib/api', async (importOriginal) => {
         ...actual,
         fetchOntDeviceStatus: ont.fetchDevice,
         fetchOntProtocolOptions: ont.fetchOptions,
-        fetchMolBioNgsSummaries: vi.fn().mockResolvedValue({ items: [], next_cursor: null, total: 0 }),
+        fetchMolBioNgsSummaries: vi.fn().mockResolvedValue({ items: [{ id: 'sample', current_revision_id: 'rev' }], next_cursor: null, total: 1 }),
         fetchOntInstrumentRuns: ont.fetchRuns,
         stopOntInstrumentRun: ont.stopRun,
         fetchOntInstrumentRunLive: ont.fetchLive,
@@ -72,16 +72,10 @@ vi.mock('../../src/lib/api', async (importOriginal) => {
     };
 });
 
-vi.mock('../../src/components/experiments/GlobalExperimentContext', () => ({
-    useGlobalExperimentContext: () => ({
-        workspaceId: 'workspace-test',
-        globalExperimentId: 'global-experiment-test',
-        selectedDomainExperiment: { domain_experiment_id: 'domain-experiment-test' },
-        availability: { state: 'available', reason: null },
-        contextHref: (href: string) => href,
-    }),
-}));
-
+import { GlobalExperimentProvider } from '../../src/components/experiments/GlobalExperimentContext';
+import { listNativeProjectWorkspaces } from '../../src/lib/nativeProjectWorkspace';
+vi.mock('../../src/lib/nativeProjectWorkspace', () => ({ listNativeProjectWorkspaces: vi.fn() }));
+function Address() { const location = useLocation(); return <output data-address>{location.pathname}{location.search}</output>; }
 import { OntInstrumentPanel } from '../../src/components/ngs/OntInstrumentPanel';
 
 let container: HTMLDivElement;
@@ -106,11 +100,11 @@ async function flush() {
     });
 }
 
-function panel() {
+function panel(address = '/ngs?section=instrument&workspace_id=workspace-test&global_experiment_id=g1&domain_experiment_id=domain-experiment-test') {
     return (
-        <MemoryRouter>
+        <MemoryRouter initialEntries={[address]}>
             <QueryClientProvider client={client}>
-                <OntInstrumentPanel onAnalyzeExistingData={() => undefined} />
+                <GlobalExperimentProvider><Address /><OntInstrumentPanel onAnalyzeExistingData={() => undefined} /></GlobalExperimentProvider>
             </QueryClientProvider>
         </MemoryRouter>
     );
@@ -140,6 +134,15 @@ beforeEach(() => {
     ont.fetchDevice.mockResolvedValue(deviceResponse);
     ont.fetchOptions.mockResolvedValue(optionsResponse);
     client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const projects = ['workspace-test', 'second'];
+    client.setQueryData(['global-workspaces'], projects.map(id => ({ id, name: id })));
+    const rows = (project: string) => project === projects[0] ? [['g1', 'domain-experiment-test']] : [['g2', 'd2'], ['g3', 'd3']];
+    for (const project of projects) {
+        client.setQueryData(['global-experiments', project], rows(project).map(([id]) => ({ id, workspace_id: project })));
+        client.setQueryData(['molbio-ngs-project-domain-experiments', project], rows(project).map(([g, d]) => ({ project_id: project, global_experiment_id: g, domain_experiment_id: d })));
+        for (const [g, d] of [...rows(project), ['stale', 'old']]) client.setQueryData(['ngs-molbio-binding', project, g, d], {});
+    }
+    vi.mocked(listNativeProjectWorkspaces).mockImplementation(async project => rows(project).map(([g,d]) => ({globalExperimentId:g, domainExperimentId:d, label:d})));
     container = document.createElement('div');
     document.body.appendChild(container);
     root = createRoot(container);
@@ -153,6 +156,52 @@ afterEach(async () => {
 });
 
 describe('OntInstrumentPanel opaque intent lifecycle', () => {
+    it('preserves the run draft while repairing a stale experiment and switching projects inline', async () => {
+        ont.fetchOptions.mockResolvedValue({ data: { ...optionsResponse.data, available_kits: ['SQK-RBK114-24'], options: [{ ...optionsResponse.data.options[0], basecalling_choices: [
+            { quality: 'hac', default: true, modified_bases: [] }, { quality: 'sup', modified_bases: [{ id: '6mA', canonical_base: 'A' }] },
+        ] }] } });
+        await act(async () => root.render(panel('/ngs?section=instrument&workspace_id=second&global_experiment_id=stale&domain_experiment_id=old&keep=yes')));
+        const field = (label: string) => container.querySelector<HTMLSelectElement>(`[aria-label="${label}"]`)!;
+        const change = async (label: string, value: string) => act(async () => { const el = field(label); el.value = value; el.dispatchEvent(new Event('change', {bubbles:true})); });
+        const type = async (label: string, value: string) => act(async () => { const el = field(label); Object.getOwnPropertyDescriptor(Object.getPrototypeOf(el), 'value')!.set!.call(el, value); el.dispatchEvent(new Event('input', {bubbles:true})); });
+        const start = () => [...container.querySelectorAll('button')].find(b => b.textContent === 'Start sequencing')!;
+        await waitUntil(() => expect(field('Experiment')?.options.length).toBe(3));
+        expect(field('Experiment').value).toBe('');
+        expect(start().disabled).toBe(true);
+        await change('Sequencing kit', 'SQK-RBK114-24'); await flush();
+        await type('Run length in hours', '12'); await flush();
+        await type('Barcode sample names', 'barcode01,library_A');
+        await change('Basecalling accuracy', 'sup'); await act(async () => field('Call 6mA').click());
+        await change('Adaptive sampling', 'barcode_balance');
+        await change('Experiment', 'd3'); await waitUntil(() => expect(start().disabled).toBe(false));
+        await waitUntil(() => expect(field('Sample').options.length).toBe(2));
+        await change('Sample', 'sample');
+        const names = field('Barcode sample names');
+        await change('Project', 'workspace-test');
+        await waitUntil(() => expect(field('Experiment').value).toBe('domain-experiment-test'));
+        await change('Project', 'second'); await waitUntil(() => expect(field('Experiment').options.length).toBe(3));
+        expect(field('Experiment').value).toBe(''); expect(start().disabled).toBe(true);
+        await change('Experiment', 'd3'); await waitUntil(() => expect(field('Sample').options.length).toBe(2));
+        expect(field('Sample').value).toBe('');
+        await change('Experiment', 'd2'); await waitUntil(() => expect(start().disabled).toBe(false));
+        const address = new URL(container.querySelector('[data-address]')!.textContent!, 'http://test');
+        expect(address.pathname).toBe('/ngs'); expect(Object.fromEntries(address.searchParams)).toEqual({ section:'instrument', workspace_id:'second', global_experiment_id:'g2', domain_experiment_id:'d2', keep:'yes' });
+        expect(field('Barcode sample names')).toBe(names); expect(names.value).toBe('barcode01,library_A');
+        expect(field('Sequencing kit').value).toBe('SQK-RBK114-24'); expect(field('Run length in hours').value).toBe('12');
+        expect(field('Basecalling accuracy').value).toBe('sup'); expect((field('Call 6mA') as unknown as HTMLInputElement).checked).toBe(true);
+        expect(field('Adaptive sampling').value).toBe('barcode_balance'); expect(ont.createIntent).not.toHaveBeenCalled();
+    });
+    it('does not treat the first catalog page as the only destination', async () => {
+        const { api } = await import('../../src/lib/api');
+        const { listNativeProjectWorkspaces: list } = await vi.importActual<typeof import('../../src/lib/nativeProjectWorkspace')>('../../src/lib/nativeProjectWorkspace');
+        vi.spyOn(api, 'get').mockImplementation(async (url, config) => {
+            const more = config?.params?.cursor === 'more';
+            if (url.endsWith('/experiments')) return { data: { items: [{id: more ? 'g2' : 'g1'}], next_cursor: more ? null : 'more' } };
+            const global = url.includes('/g1/') ? 'g1' : 'g2';
+            return { data: { items: [{id: global + (more ? 'b' : 'a'), domain_kind:'ngs_molbio'}], next_cursor: more ? null : 'more' } };
+        });
+        expect((await list('project')).map(item => item.domainExperimentId)).toEqual(['g1a','g1b','g2a','g2b']);
+    });
     it('keeps internal project IDs and unused revision inspection out of the default view', async () => {
         await act(async () => root.render(panel()));
         await flush();
@@ -491,7 +540,7 @@ describe('OntInstrumentPanel opaque intent lifecycle', () => {
         ont.fetchRuns
             .mockResolvedValueOnce(Array.from({ length: 100 }, (_, index) => run(index)))
             .mockResolvedValueOnce([run(100), run(101)]);
-        await act(async () => root.render(panel(true)));
+        await act(async () => root.render(panel()));
         await flush();
         expect(ont.fetchRuns).toHaveBeenNthCalledWith(1, 100, { experimentGroup: 'domain-experiment-test', offset: 0 });
         await waitUntil(() => expect(container.textContent).toContain('100 runs loaded · older runs available'));
