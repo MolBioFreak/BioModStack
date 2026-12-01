@@ -110,6 +110,56 @@
       ]
     },
     {
+      "adapter_id": "bms.cm.opendde_v2.adapter.v1",
+      "adapter_version": 1,
+      "allowed_dataset_roles": [
+        "protein_cm_ensemble"
+      ],
+      "allowed_local_roles": [
+        "protein_cm_ensemble"
+      ],
+      "baseline_state": "present",
+      "contract_class": "direct_native_adapter",
+      "digest_contract": {
+        "algorithm": "sha256",
+        "scope": "exact OpenDDE v2 request, coordinate plan, bounded ensemble records, and artifact digest set",
+        "serialization": "rfc8785_canonical_json",
+        "source_fields": [
+          "request_sha256",
+          "coordinate_plan_sha256",
+          "digest_set_sha256"
+        ]
+      },
+      "entity_kind": "conformational_mapping_request",
+      "identity_contract": {
+        "binding_fields": [],
+        "fixed_revision_marker": null,
+        "generation_fields": [],
+        "key_fields": [
+          "request_id"
+        ],
+        "revision_fields": [
+          "request_sha256"
+        ]
+      },
+      "implementation_owner": "services.global_experiments.adapters.ConformationalMappingOpenDDEAdapter",
+      "reopen_contract": {
+        "head_resolution_forbidden": true,
+        "parameter_fields": [
+          "request_id"
+        ],
+        "path": "/designs/{request_id}"
+      },
+      "source_contracts": [
+        {
+          "artifact_schema_version": null,
+          "normalized_schema_id": null,
+          "schema_presence": "absent",
+          "source_schema": "conformational_mapping_request"
+        }
+      ]
+    },
+    {
       "adapter_id": "bms.core.protein-result-reference.adapter.v1",
       "adapter_version": 1,
       "allowed_dataset_roles": [

@@ -973,5 +973,164 @@
       }
     ],
     "attestation_sha256": "d2a415146383aca8c3220ce94383bdc7719aec9e11d7a75cc461b952dbf98431"
+  },
+  "cm_opendde_execution_snapshot_v1": {
+    "schema_name": "cm_opendde_execution_snapshot",
+    "schema_version": 1,
+    "status": "verified_before_execution",
+    "v2_only": true,
+    "checkpoint_name": "opendde_v2",
+    "checkpoint_sha256": "7befb64c6007abc3c76bad105e9bb9ab44130eab937e82b85d4f65d4662fe492",
+    "wrapper_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "checkpoint": {
+      "source_path": "checkpoint/opendde_v2.pt",
+      "snapshot_path": "checkpoint/opendde_v2.pt",
+      "expected_sha256": "7befb64c6007abc3c76bad105e9bb9ab44130eab937e82b85d4f65d4662fe492",
+      "observed_source": {
+        "device": 1,
+        "inode": 100,
+        "mode": 292,
+        "size": 1024,
+        "mtime_ns": 1700000000000000000,
+        "sha256": "7befb64c6007abc3c76bad105e9bb9ab44130eab937e82b85d4f65d4662fe492",
+        "bytes": 1024
+      },
+      "verified_snapshot": {
+        "sha256": "7befb64c6007abc3c76bad105e9bb9ab44130eab937e82b85d4f65d4662fe492",
+        "bytes": 1024,
+        "mode": 292
+      }
+    },
+    "wrapper": {
+      "source_path": "run_opendde_inference.py",
+      "snapshot_path": "bms-wrapper/run_opendde_inference.py",
+      "expected_sha256": null,
+      "observed_source": {
+        "device": 1,
+        "inode": 101,
+        "mode": 292,
+        "size": 256,
+        "mtime_ns": 1700000000000000000,
+        "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "bytes": 256
+      },
+      "verified_snapshot": {
+        "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "bytes": 256,
+        "mode": 292
+      }
+    }
+  },
+  "cm_opendde_runtime_attestation_v1": {
+    "schema_name": "cm_opendde_runtime_attestation",
+    "schema_version": 1,
+    "status": "observed_and_verified",
+    "model_version": "opendde_v2",
+    "checkpoint_name": "opendde_v2",
+    "weights_license": "OpenDDE-v2 Community License",
+    "code_license": "Apache-2.0",
+    "v2_only": true,
+    "runtime_image": {
+      "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "bytes": 2048,
+      "receipt_sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+      "receipt_bytes": 128
+    },
+    "execution_snapshot": {
+      "receipt_path": "execution-snapshot-receipt.json",
+      "receipt_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+      "receipt_bytes": 512,
+      "checkpoint_sha256": "7befb64c6007abc3c76bad105e9bb9ab44130eab937e82b85d4f65d4662fe492",
+      "checkpoint_bytes": 1024,
+      "wrapper_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "wrapper_bytes": 256,
+      "receipt": {
+        "schema_name": "cm_opendde_execution_snapshot",
+        "schema_version": 1,
+        "status": "verified_before_execution",
+        "v2_only": true,
+        "checkpoint_name": "opendde_v2",
+        "checkpoint_sha256": "7befb64c6007abc3c76bad105e9bb9ab44130eab937e82b85d4f65d4662fe492",
+        "wrapper_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "checkpoint": {
+          "source_path": "checkpoint/opendde_v2.pt",
+          "snapshot_path": "checkpoint/opendde_v2.pt",
+          "expected_sha256": "7befb64c6007abc3c76bad105e9bb9ab44130eab937e82b85d4f65d4662fe492",
+          "observed_source": {
+            "device": 1,
+            "inode": 100,
+            "mode": 292,
+            "size": 1024,
+            "mtime_ns": 1700000000000000000,
+            "sha256": "7befb64c6007abc3c76bad105e9bb9ab44130eab937e82b85d4f65d4662fe492",
+            "bytes": 1024
+          },
+          "verified_snapshot": {
+            "sha256": "7befb64c6007abc3c76bad105e9bb9ab44130eab937e82b85d4f65d4662fe492",
+            "bytes": 1024,
+            "mode": 292
+          }
+        },
+        "wrapper": {
+          "source_path": "run_opendde_inference.py",
+          "snapshot_path": "bms-wrapper/run_opendde_inference.py",
+          "expected_sha256": null,
+          "observed_source": {
+            "device": 1,
+            "inode": 101,
+            "mode": 292,
+            "size": 256,
+            "mtime_ns": 1700000000000000000,
+            "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "bytes": 256
+          },
+          "verified_snapshot": {
+            "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "bytes": 256,
+            "mode": 292
+          }
+        }
+      }
+    },
+    "build_provenance": {
+      "schema_name": "opendde_build_provenance",
+      "schema_version": 1,
+      "v2_only": true,
+      "opendde_version": "2.0.0",
+      "opendde_kernel_version": "1.0.0",
+      "upstream_commit": "19bd569566c62e19879f1fd7cf77b55490336b69",
+      "opendde_kernel_commit": "badbf50812aabb98b92ad6efd80d4df21275a0b3fce3a18cc5b24ff0c9c68b2f"
+    },
+    "checkpoint": {
+      "name": "opendde_v2",
+      "sha256": "7befb64c6007abc3c76bad105e9bb9ab44130eab937e82b85d4f65d4662fe492",
+      "bytes": 1024,
+      "relative_path": "checkpoint/opendde_v2.pt"
+    },
+    "wrapper": {
+      "path": "bms-wrapper/run_opendde_inference.py",
+      "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "bytes": 256
+    },
+    "backend_version": "2.0.0",
+    "backend_commit": "19bd569566c62e19879f1fd7cf77b55490336b69",
+    "runtime_identity": "apptainer-sif-sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa+checkpoint-sha256:7befb64c6007abc3c76bad105e9bb9ab44130eab937e82b85d4f65d4662fe492+opendde-provenance-sha256:1495e2ac8f3c21e487e3627229ec89f8bf4dbf58638cd1849deac073dabbaa56+wrapper-sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "container_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "checkpoint_sha256": "7befb64c6007abc3c76bad105e9bb9ab44130eab937e82b85d4f65d4662fe492",
+    "model_id": "opendde_v2",
+    "started_at": "2026-12-01T00:00:00Z",
+    "completed_at": "2026-12-01T00:01:00Z",
+    "command": [
+      "run_opendde_inference.py",
+      "--checkpoint",
+      "opendde_v2"
+    ],
+    "global_artifacts": [
+      {
+        "semantic_role": "runtime_input",
+        "relative_path": "runtime/input.json"
+      }
+    ],
+    "attestation_sha256": "ca96662d981f40a264b5469224dda4eb7d4cb9361c466476f082c77ee9942a6b"
   }
 }

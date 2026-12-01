@@ -192,7 +192,13 @@ export function ConformationalMappingViewer({
     const params = new URLSearchParams(location.search);
     const selectedCandidateId = params.get('cm_candidate_id') || '';
     const frustratometerCandidateId = params.get('frustratometer_candidate') || '';
-    const producerModelId = status.data?.backend === 'protenix_v2_ensemble' ? 'protenix_v2' : status.data?.backend === 'external_import' ? 'external_import' : 'confornets';
+    const producerModelId = status.data?.backend === 'protenix_v2_ensemble'
+        ? 'protenix_v2'
+        : status.data?.backend === 'opendde_v2_ensemble'
+            ? 'opendde_v2'
+            : status.data?.backend === 'external_import'
+                ? 'external_import'
+                : 'confornets';
     const resultView = parseWorkflowResultViewState(location.search, { availableModelIds: [producerModelId, 'pytorch_frustratometer'], primaryModelId: frustratometerCandidateId ? 'pytorch_frustratometer' : producerModelId });
     const modelDataView: ModelDataView = resultView.model === 'pytorch_frustratometer' ? 'pytorch_frustratometer' : 'producer';
     const setModelDataView = (model: ModelDataView) => {
@@ -352,9 +358,11 @@ export function ConformationalMappingViewer({
         ? 'ConforNets'
         : parsed.data?.ensemble.backend === 'protenix_v2_ensemble'
             ? 'Protenix V2'
-            : parsed.data?.ensemble.backend === 'external_import'
-                ? 'Imported structures'
-                : 'Structural producer';
+            : parsed.data?.ensemble.backend === 'opendde_v2_ensemble'
+                ? 'OpenDDE v2'
+                : parsed.data?.ensemble.backend === 'external_import'
+                    ? 'Imported structures'
+                    : 'Structural producer';
 
 
     const analysisRecord = parsed.data?.value.records.find((record) => record.type === 'analysis') || null;
@@ -588,7 +596,9 @@ export function ConformationalMappingViewer({
     const filteredMapRows = structureMap?.rows.filter((row) => mappingFilter === 'all' || (mappingFilter === 'mapped' ? row.status === 'mapped' : row.status !== 'mapped')) || [];
     const projectAdapterId = status.data?.backend === 'confornets'
         ? 'bms.cm.confornets.adapter.v1'
-        : 'bms.cm.protenix_v2.adapter.v1';
+        : status.data?.backend === 'opendde_v2_ensemble'
+            ? 'bms.cm.opendde_v2.adapter.v1'
+            : 'bms.cm.protenix_v2.adapter.v1';
     const frustratometerJob: Job = {
         ...(job ?? {
             id: requestId,

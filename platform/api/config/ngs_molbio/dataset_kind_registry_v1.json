@@ -432,6 +432,14 @@
           "receipt_kind": "conformational_mapping_request"
         },
         {
+          "adapter_id": "bms.cm.opendde_v2.adapter.v1",
+          "allowed_roles": [
+            "protein_cm_ensemble"
+          ],
+          "compatibility_rule": "exact_immutable_revision_only",
+          "receipt_kind": "conformational_mapping_request"
+        },
+        {
           "adapter_id": "bms.cm.confornets.adapter.v1",
           "allowed_roles": [
             "protein_cm_ensemble"

@@ -10,7 +10,7 @@
     "schema_version": {"const": 1},
     "request_id": {"type": "string", "format": "uuid"},
     "run_record": {"$ref": "#/$defs/run_record"},
-    "backend": {"enum": ["protenix_v2_ensemble", "confornets", "external_import"]},
+    "backend": {"enum": ["protenix_v2_ensemble", "opendde_v2_ensemble", "confornets", "external_import"]},
     "targets": {
       "type": "array",
       "minItems": 1,
@@ -41,7 +41,9 @@
     "frustratometer_requiredness": {"const": "required"},
     "state_landscape_comparison": {"$ref": "#/$defs/state_landscape_comparison"},
     "confornets": {"$ref": "#/$defs/confornets"},
+    "opendde": {"$ref": "#/$defs/opendde"},
     "protenix_snapshot_id": {"type": "string", "minLength": 1},
+    "opendde_snapshot_id": {"type": "string", "minLength": 1},
     "import_receipt_id": {"type": "string", "minLength": 1},
     "source_snapshot_sha256": {"$ref": "#/$defs/sha256"},
     "source": {
@@ -231,11 +233,39 @@
         }
       ]
     },
+    "opendde": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["checkpoint", "dtype", "kernel_mode", "low_memory", "numeric_mode", "enable_tf32", "enable_cache", "enable_fusion", "deterministic", "triatt_kernel", "trimul_kernel", "cp_size"],
+      "properties": {
+        "checkpoint": {"const": "opendde_v2"},
+        "dtype": {"enum": ["bf16", "fp32"]},
+        "kernel_mode": {"enum": ["auto", "1", "0"]},
+        "low_memory": {"type": "boolean"},
+        "numeric_mode": {"enum": ["default", "compat"]},
+        "enable_tf32": {"type": "boolean"},
+        "enable_cache": {"type": "boolean"},
+        "enable_fusion": {"type": "boolean"},
+        "deterministic": {"type": "boolean"},
+        "triatt_kernel": {"enum": ["auto", "cuequivariance", "torch"]},
+        "trimul_kernel": {"enum": ["auto", "cuequivariance", "torch"]},
+        "cp_size": {"type": "integer", "minimum": 1, "maximum": 8}
+      }
+    },
     "protenix_coordinates": {
       "type": "object", "additionalProperties": false,
       "required": ["backend", "target_id", "ordered_seed", "sample_index"],
       "properties": {
         "backend": {"const": "protenix_v2_ensemble"}, "target_id": {"type": "string", "minLength": 1},
+        "ordered_seed": {"type": "integer", "minimum": -2147483648, "maximum": 2147483647},
+        "sample_index": {"type": "integer", "minimum": 0}
+      }
+    },
+    "opendde_coordinates": {
+      "type": "object", "additionalProperties": false,
+      "required": ["backend", "target_id", "ordered_seed", "sample_index"],
+      "properties": {
+        "backend": {"const": "opendde_v2_ensemble"}, "target_id": {"type": "string", "minLength": 1},
         "ordered_seed": {"type": "integer", "minimum": -2147483648, "maximum": 2147483647},
         "sample_index": {"type": "integer", "minimum": 0}
       }
@@ -262,8 +292,8 @@
     },
     "backend_coordinates": {
       "oneOf": [
-        {"$ref": "#/$defs/protenix_coordinates"}, {"$ref": "#/$defs/confornets_coordinates"},
-        {"$ref": "#/$defs/import_coordinates"}
+        {"$ref": "#/$defs/protenix_coordinates"}, {"$ref": "#/$defs/opendde_coordinates"},
+        {"$ref": "#/$defs/confornets_coordinates"}, {"$ref": "#/$defs/import_coordinates"}
       ]
     }
   }

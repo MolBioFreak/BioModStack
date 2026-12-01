@@ -649,7 +649,7 @@ def scheduler_job_identity(attempt_id: str, scheduler: Mapping[str, Any]) -> str
 
 def _cm_submission_source_ids(submission: dict[str, Any]) -> list[str]:
     backend = submission.get("backend")
-    if backend == "protenix_v2_ensemble":
+    if backend in {"protenix_v2_ensemble", "opendde_v2_ensemble"}:
         values = [submission.get("registered_snapshot_id")]
     elif backend == "confornets":
         values = [
@@ -732,6 +732,7 @@ def _validate_workflow_payload(
         stage = payload.get("stage")
         stage_by_adapter = {
             "bms.cm.protenix_v2.adapter.v1": ("protenix_v2_sampling", "protenix_v2_ensemble"),
+            "bms.cm.opendde_v2.adapter.v1": ("opendde_v2_sampling", "opendde_v2_ensemble"),
             "bms.cm.confornets.adapter.v1": ("confornets_sampling", "confornets"),
         }
         if adapter_id not in stage_by_adapter:
@@ -3735,6 +3736,7 @@ class ExistingJobMaterializer:
 
     _CM_MATERIALIZERS = {
         "bms.cm.protenix_v2.adapter.v1",
+        "bms.cm.opendde_v2.adapter.v1",
         "bms.cm.confornets.adapter.v1",
     }
 

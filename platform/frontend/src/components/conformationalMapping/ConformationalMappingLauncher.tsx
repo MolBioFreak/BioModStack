@@ -28,6 +28,7 @@ import {
     type CmSource,
     type CmSourceKind,
     type CmSubmitRequest,
+    type CmOpenDDEControls,
     type CmTask,
 } from './conformationalMappingApi';
 import { CM_SCIENTIFIC_LIMIT } from './conformationalMappingSemantics';
@@ -84,6 +85,17 @@ interface LauncherState {
     defaultRuntime: boolean;
     nCycle: number;
     nStep: number;
+    openddeDtype: CmOpenDDEControls['dtype'];
+    openddeKernelMode: CmOpenDDEControls['kernel_mode'];
+    openddeLowMemory: boolean;
+    openddeNumericMode: CmOpenDDEControls['numeric_mode'];
+    openddeEnableTf32: boolean;
+    openddeEnableCache: boolean;
+    openddeEnableFusion: boolean;
+    openddeDeterministic: boolean;
+    openddeTriattKernel: CmOpenDDEControls['triatt_kernel'];
+    openddeTrimulKernel: CmOpenDDEControls['trimul_kernel'];
+    openddeCpSize: number;
     task: CmTask;
     runs: number;
     networks: number;
@@ -137,6 +149,9 @@ const DEFAULT_STATE: LauncherState = {
     featureMode: 'regenerate_mutated_protein_v1', proteinMsa: true, templates: false, rnaMsa: false,
     msaSettings: hydrateHostedMsaSettings(),
     defaultRuntime: true, nCycle: 10, nStep: 200,
+    openddeDtype: 'bf16', openddeKernelMode: 'auto', openddeLowMemory: false, openddeNumericMode: 'default',
+    openddeEnableTf32: true, openddeEnableCache: true, openddeEnableFusion: true, openddeDeterministic: false,
+    openddeTriattKernel: 'auto', openddeTrimulKernel: 'auto', openddeCpSize: 1,
     task: 'diversity',
     runs: 2, networks: 2, outputCount: DEFAULT_OUTPUT_COUNT, savedSteps: '5,10,15,20', maxSteps: 20,
     numRecycles: 0, numDiffusionSteps: 200, learningRate: 0.001, gradientClip: 10,
@@ -184,13 +199,14 @@ const hydrateState = (values?: Record<string, unknown>): LauncherState => {
             && key !== 'frustratometerSelectionSourceId'),
     );
     const confornets = asObject(merged.confornets) || {};
+    const opendde = asObject(merged.opendde) || {};
     const feature = asObject(merged.feature_policy) || {};
     const runtime = asObject(merged.runtime_policy) || {};
     const comparison = asObject(merged.state_landscape_comparison) || {};
     const reference = asObject(comparison.reference_backend_coordinates) || {};
     const orderedSeeds = Array.isArray(merged.ordered_seeds) ? merged.ordered_seeds.join(',') : merged.seeds;
     const savedSteps = Array.isArray(confornets.saved_steps) ? confornets.saved_steps.join(',') : merged.savedSteps;
-    const backend = ['protenix_v2_ensemble', 'confornets', 'external_import'].includes(String(merged.backend))
+    const backend = ['protenix_v2_ensemble', 'opendde_v2_ensemble', 'confornets', 'external_import'].includes(String(merged.backend))
         ? merged.backend as CmBackend
         : DEFAULT_STATE.backend;
     const hydratedSeeds = typeof orderedSeeds === 'string' ? orderedSeeds : DEFAULT_STATE.seeds;
@@ -198,7 +214,7 @@ const hydrateState = (values?: Record<string, unknown>): LauncherState => {
     const comparisonMode = comparison.mode === 'pairwise' || comparison.mode === 'reference'
         ? comparison.mode : (merged.stateComparisonMode === 'pairwise' || merged.stateComparisonMode === 'reference'
             ? merged.stateComparisonMode : DEFAULT_STATE.stateComparisonMode);
-    const referenceBackend = ['protenix_v2_ensemble', 'confornets', 'external_import'].includes(String(reference.backend))
+    const referenceBackend = ['protenix_v2_ensemble', 'opendde_v2_ensemble', 'confornets', 'external_import'].includes(String(reference.backend))
         ? reference.backend as CmBackend : DEFAULT_STATE.referenceBackend;
     const snapshotId = String(merged.registered_snapshot_id || merged.snapshotId || '');
     const sequenceId = String(merged.registered_sequence_id || merged.sequenceId || '');
@@ -234,6 +250,17 @@ const hydrateState = (values?: Record<string, unknown>): LauncherState => {
         defaultRuntime: typeof runtime.use_default_params === 'boolean' ? runtime.use_default_params : Boolean(merged.defaultRuntime ?? true),
         nCycle: finite(runtime.n_cycle ?? merged.nCycle, DEFAULT_STATE.nCycle),
         nStep: finite(runtime.n_step ?? merged.nStep, DEFAULT_STATE.nStep),
+        openddeDtype: (opendde.dtype === 'fp32' || merged.openddeDtype === 'fp32') ? 'fp32' : 'bf16',
+        openddeKernelMode: (['auto', '1', '0'].includes(String(opendde.kernel_mode ?? merged.openddeKernelMode)) ? String(opendde.kernel_mode ?? merged.openddeKernelMode) : 'auto') as CmOpenDDEControls['kernel_mode'],
+        openddeLowMemory: Boolean(opendde.low_memory ?? merged.openddeLowMemory ?? false),
+        openddeNumericMode: (opendde.numeric_mode === 'compat' || merged.openddeNumericMode === 'compat') ? 'compat' : 'default',
+        openddeEnableTf32: Boolean(opendde.enable_tf32 ?? merged.openddeEnableTf32 ?? true),
+        openddeEnableCache: Boolean(opendde.enable_cache ?? merged.openddeEnableCache ?? true),
+        openddeEnableFusion: Boolean(opendde.enable_fusion ?? merged.openddeEnableFusion ?? true),
+        openddeDeterministic: Boolean(opendde.deterministic ?? merged.openddeDeterministic ?? false),
+        openddeTriattKernel: (['auto', 'cuequivariance', 'torch'].includes(String(opendde.triatt_kernel ?? merged.openddeTriattKernel)) ? String(opendde.triatt_kernel ?? merged.openddeTriattKernel) : 'auto') as CmOpenDDEControls['triatt_kernel'],
+        openddeTrimulKernel: (['auto', 'cuequivariance', 'torch'].includes(String(opendde.trimul_kernel ?? merged.openddeTrimulKernel)) ? String(opendde.trimul_kernel ?? merged.openddeTrimulKernel) : 'auto') as CmOpenDDEControls['trimul_kernel'],
+        openddeCpSize: finite(opendde.cp_size ?? merged.openddeCpSize, 1),
         task: (confornets.task || merged.task || DEFAULT_STATE.task) as CmTask,
 
         runs: finite(confornets.runs ?? merged.runs, DEFAULT_STATE.runs),
@@ -375,7 +402,7 @@ const cmCoordinateCardinality = (input: {
     networkCount: number;
     importCount: number;
 }): number => {
-    if (input.backend === 'protenix_v2_ensemble') {
+    if (input.backend === 'protenix_v2_ensemble' || input.backend === 'opendde_v2_ensemble') {
         return input.targetCount * input.seedCount * input.samples;
     }
     if (input.backend === 'external_import') {
@@ -514,13 +541,13 @@ export function ConformationalMappingLauncher({ onBack, initialValues, onDraftCh
     const inspectedSource = exactSources.find((source) => source.source_id === inspectedSourceId);
     const selectedSnapshot = exactSources.find((source) =>
         source.source_id === form.snapshotId && source.source_kind === 'complex_snapshot');
-    const frustratometerRequestedSourceId = form.backend === 'protenix_v2_ensemble'
+    const frustratometerRequestedSourceId = (form.backend === 'protenix_v2_ensemble' || form.backend === 'opendde_v2_ensemble')
         ? form.snapshotId
         : form.backend === 'confornets'
             ? form.sequenceId
             : form.importIds[0] || '';
     const selectedSource = exactSources.find((source) => source.source_id === frustratometerRequestedSourceId && (
-        (form.backend === 'protenix_v2_ensemble' && source.source_kind === 'complex_snapshot')
+        ((form.backend === 'protenix_v2_ensemble' || form.backend === 'opendde_v2_ensemble') && source.source_kind === 'complex_snapshot')
         || (form.backend === 'confornets' && source.source_kind === 'protein_sequence')
         || (form.backend === 'external_import' && ['structure_upload', 'structure_artifact'].includes(source.source_kind))
     ));
@@ -613,7 +640,7 @@ export function ConformationalMappingLauncher({ onBack, initialValues, onDraftCh
     }, [availableChainIds, frustratometerInspectionReady, frustratometerSourceInspection.data]);
 
     const compatibleSources = useMemo(() => sourceRegistry.filter((source) => {
-        if (form.backend === 'protenix_v2_ensemble') return source.source_kind === 'complex_snapshot';
+        if (form.backend === 'protenix_v2_ensemble' || form.backend === 'opendde_v2_ensemble') return source.source_kind === 'complex_snapshot';
         if (form.backend === 'confornets') return source.source_kind === 'protein_sequence';
         return ['structure_upload', 'structure_artifact'].includes(source.source_kind) && source.format === 'mmcif';
     }), [form.backend, sourceRegistry]);
@@ -661,7 +688,7 @@ export function ConformationalMappingLauncher({ onBack, initialValues, onDraftCh
     const selectedInputBytes = form.backend === 'external_import'
         ? form.importIds.reduce((total, id) => total + (sourceRegistry.find((source) => source.source_id === id)?.bytes || 0), 0)
         : selectedSnapshot?.bytes || 0;
-    const planningMiBPerCandidate = form.backend === 'protenix_v2_ensemble' ? 80 : form.backend === 'confornets' ? 45 : 24;
+    const planningMiBPerCandidate = (form.backend === 'protenix_v2_ensemble' || form.backend === 'opendde_v2_ensemble') ? 80 : form.backend === 'confornets' ? 45 : 24;
     const estimatedStorageGiB = (selectedInputBytes + expectedCount * planningMiBPerCandidate * 1024 * 1024) / (1024 ** 3);
 
     const validationErrors = useMemo(() => {
@@ -689,13 +716,18 @@ export function ConformationalMappingLauncher({ onBack, initialValues, onDraftCh
             if (!seedValues?.length || new Set(seedValues).size !== seedValues.length) errors.push('Ordered seeds must be unique integers.');
             if (seedValues?.some((seed) => seed < -2147483648 || seed > 2147483647)) errors.push('Seeds must be signed 32-bit integers.');
         }
-        if (form.backend === 'protenix_v2_ensemble') {
+        if (form.backend === 'protenix_v2_ensemble' || form.backend === 'opendde_v2_ensemble') {
             if (!selectedSnapshot) errors.push('Select a registered complete-complex snapshot.');
-            if (form.featureMode === 'features_disabled_control_v1' && (form.proteinMsa || form.templates || form.rnaMsa)) {
+            const effectiveTemplates = form.backend === 'opendde_v2_ensemble' ? false : form.templates;
+            const effectiveRnaMsa = form.backend === 'opendde_v2_ensemble' ? false : form.rnaMsa;
+            if (form.featureMode === 'features_disabled_control_v1' && (form.proteinMsa || effectiveTemplates || effectiveRnaMsa)) {
                 errors.push('The feature-disabled control cannot enable MSA or templates.');
             }
             if (!form.defaultRuntime && (![form.nCycle, form.nStep].every((value) => Number.isInteger(value) && value > 0))) {
-                errors.push('Exact Protenix cycle and step controls must be positive integers.');
+                errors.push('Exact cycle and step controls must be positive integers.');
+            }
+            if (form.backend === 'opendde_v2_ensemble' && (!Number.isInteger(form.openddeCpSize) || form.openddeCpSize < 1 || form.openddeCpSize > 8)) {
+                errors.push('OpenDDE v2 context-parallel GPU count must be an integer from 1 to 8.');
             }
         }
         if (form.backend === 'external_import') {
@@ -741,7 +773,7 @@ export function ConformationalMappingLauncher({ onBack, initialValues, onDraftCh
                 errors.push('State-landscape comparison target is required.');
             } else if (form.stateComparisonMode === 'reference') {
                 if (form.referenceBackend !== form.backend) errors.push('Reference coordinates must use the selected backend.');
-                if (form.backend === 'protenix_v2_ensemble'
+                if ((form.backend === 'protenix_v2_ensemble' || form.backend === 'opendde_v2_ensemble')
                     && (!Number.isInteger(form.referenceOrderedSeed) || !Number.isInteger(form.referenceSampleIndex))) {
                     errors.push('Reference seed and sample must be integers.');
                 }
@@ -863,7 +895,9 @@ export function ConformationalMappingLauncher({ onBack, initialValues, onDraftCh
         if (requireValid && validationErrors.length) throw new Error(validationErrors.join(' '));
         const featurePolicy: CmFeaturePolicy = form.backend === 'protenix_v2_ensemble'
             ? { mode: form.featureMode, protein_msa_enabled: form.proteinMsa, templates_enabled: form.templates, rna_msa_enabled: form.rnaMsa, msa_settings: form.msaSettings }
-            : { mode: form.featureMode, ...(form.backend === 'confornets' ? { msa_settings: form.msaSettings } : {}) };
+            : form.backend === 'opendde_v2_ensemble'
+                ? { mode: form.featureMode, protein_msa_enabled: form.proteinMsa, templates_enabled: false, rna_msa_enabled: false, msa_settings: form.msaSettings }
+                : { mode: form.featureMode, ...(form.backend === 'confornets' ? { msa_settings: form.msaSettings } : {}) };
         const payload: CmSubmitRequest = {
             name: form.name.trim(), notes: form.notes.trim(), idempotency_key: idempotencyKey, backend: form.backend,
 
@@ -876,12 +910,28 @@ export function ConformationalMappingLauncher({ onBack, initialValues, onDraftCh
             analysis_policy: CANONICAL_CM_ANALYSIS_POLICY,
             frustratometer_settings: enforceCmFrustratometerSettings(form.frustratometerSettings),
         };
-        if (form.backend === 'protenix_v2_ensemble') {
+        if (form.backend === 'protenix_v2_ensemble' || form.backend === 'opendde_v2_ensemble') {
             payload.registered_snapshot_id = form.snapshotId;
+            if (form.backend === 'opendde_v2_ensemble') {
+                payload.opendde = {
+                    checkpoint: 'opendde_v2',
+                    dtype: form.openddeDtype,
+                    kernel_mode: form.openddeKernelMode,
+                    low_memory: form.openddeLowMemory,
+                    numeric_mode: form.openddeNumericMode,
+                    enable_tf32: form.openddeEnableTf32,
+                    enable_cache: form.openddeEnableCache,
+                    enable_fusion: form.openddeEnableFusion,
+                    deterministic: form.openddeDeterministic,
+                    triatt_kernel: form.openddeTriattKernel,
+                    trimul_kernel: form.openddeTrimulKernel,
+                    cp_size: form.openddeCpSize,
+                };
+            }
             if (form.stateComparisonMode !== 'off' && form.stateComparisonTargetId.trim()) {
                 if (form.stateComparisonMode === 'reference') {
                     const referenceCoordinates: CmBackendCoordinates = {
-                        backend: 'protenix_v2_ensemble',
+                        backend: form.backend,
                         target_id: form.stateComparisonTargetId.trim(),
                         ordered_seed: form.referenceOrderedSeed,
                         sample_index: form.referenceSampleIndex,
@@ -954,7 +1004,7 @@ export function ConformationalMappingLauncher({ onBack, initialValues, onDraftCh
         : 'analysis unresolved';
     const scientificSummary = effectivePayload
         ? (() => {
-            if (effectivePayload.backend === 'protenix_v2_ensemble') {
+            if (effectivePayload.backend === 'protenix_v2_ensemble' || effectivePayload.backend === 'opendde_v2_ensemble') {
                 const feature = effectivePayload.feature_policy;
                 const featureSummary = feature.mode === 'features_disabled_control_v1'
                     ? feature.mode
@@ -1012,7 +1062,7 @@ export function ConformationalMappingLauncher({ onBack, initialValues, onDraftCh
     }));
 
     const uploadSourceKinds = useMemo(() => SOURCE_KINDS.filter((item) => {
-        if (form.backend === 'protenix_v2_ensemble') return item.value === 'complex_snapshot';
+        if (form.backend === 'protenix_v2_ensemble' || form.backend === 'opendde_v2_ensemble') return item.value === 'complex_snapshot';
         if (form.backend === 'external_import') {
             // Prior-run authority is issued only by the typed Your Runs
             // registration flow. A caller cannot upload and self-declare it.
@@ -1039,7 +1089,9 @@ export function ConformationalMappingLauncher({ onBack, initialValues, onDraftCh
     const selectedSourceId = selectedSource?.source_id || '';
     const backendLabel = form.backend === 'protenix_v2_ensemble'
         ? 'Protenix v2 ensemble'
-        : form.backend === 'confornets' ? 'ConforNets' : 'Immutable structure import';
+        : form.backend === 'opendde_v2_ensemble'
+            ? 'OpenDDE v2 ensemble'
+            : form.backend === 'confornets' ? 'ConforNets' : 'Immutable structure import';
     const cardClass = 'rounded-2xl border border-slate-800 bg-slate-900/70 p-4 sm:p-5';
     const backendChanged = (backend: CmBackend) => {
         setForm((current) => ({
@@ -1048,7 +1100,7 @@ export function ConformationalMappingLauncher({ onBack, initialValues, onDraftCh
             referenceBackend: backend,
             seeds: backend === 'confornets' ? String(integerList(current.seeds)?.[0] ?? 101) : current.seeds,
         }));
-        setSourceKind(backend === 'protenix_v2_ensemble'
+        setSourceKind((backend === 'protenix_v2_ensemble' || backend === 'opendde_v2_ensemble')
             ? 'complex_snapshot' : backend === 'confornets' ? 'protein_sequence' : 'structure_upload');
     };
     const selectSourceTab = (tab: SourceTab) => {
@@ -1106,7 +1158,7 @@ export function ConformationalMappingLauncher({ onBack, initialValues, onDraftCh
             <label className="block space-y-1 text-sm">State-landscape comparison<select aria-label="State-landscape comparison mode" value={form.stateComparisonMode} onChange={(event) => update('stateComparisonMode', event.target.value as LauncherState['stateComparisonMode'])} className={inputClass}><option value="off">Off</option><option value="pairwise">Pairwise within target</option><option value="reference">Compare against explicit reference coordinate</option></select></label>
             {form.stateComparisonMode !== 'off' && <>
                 <label className="block space-y-1 text-sm">Comparison target ID<input value={form.stateComparisonTargetId} onChange={(event) => update('stateComparisonTargetId', event.target.value)} placeholder="Target identifier" className={inputClass} /></label>
-                {form.stateComparisonMode === 'reference' && form.backend === 'protenix_v2_ensemble' && <div className="grid gap-3 sm:grid-cols-2"><label className="space-y-1 text-sm">Reference ordered seed<input aria-label="Reference ordered seed" type="number" value={form.referenceOrderedSeed} onChange={(event) => update('referenceOrderedSeed', Number(event.target.value))} className={inputClass} /></label><label className="space-y-1 text-sm">Reference sample index<input aria-label="Reference sample index" type="number" min={0} value={form.referenceSampleIndex} onChange={(event) => update('referenceSampleIndex', Number(event.target.value))} className={inputClass} /></label><p className="sm:col-span-2 text-xs text-slate-500">Reference backend: Protenix v2 ensemble. The server resolves the registered snapshot and candidate authority.</p></div>}
+                {form.stateComparisonMode === 'reference' && (form.backend === 'protenix_v2_ensemble' || form.backend === 'opendde_v2_ensemble') && <div className="grid gap-3 sm:grid-cols-2"><label className="space-y-1 text-sm">Reference ordered seed<input aria-label="Reference ordered seed" type="number" value={form.referenceOrderedSeed} onChange={(event) => update('referenceOrderedSeed', Number(event.target.value))} className={inputClass} /></label><label className="space-y-1 text-sm">Reference sample index<input aria-label="Reference sample index" type="number" min={0} value={form.referenceSampleIndex} onChange={(event) => update('referenceSampleIndex', Number(event.target.value))} className={inputClass} /></label><p className="sm:col-span-2 text-xs text-slate-500">Reference backend: {backendLabel}. The server resolves the registered snapshot and candidate authority.</p></div>}
                 {form.stateComparisonMode === 'reference' && form.backend === 'confornets' && <div className="grid gap-3 sm:grid-cols-2"><label className="space-y-1 text-sm">Reference task<select aria-label="Reference ConforNets task" value={form.referenceTask} onChange={(event) => update('referenceTask', event.target.value as CmTask)} className={inputClass}><option value="diversity">Diversity</option><option value="mse">Reference-guided MSE</option><option value="transfer">Transfer state</option></select></label>{form.referenceTask === 'mse' && <label className="space-y-1 text-sm">Reference structure ID<input aria-label="Reference structure ID" value={form.referenceId} onChange={(event) => update('referenceId', event.target.value)} className={inputClass} /></label>}<label className="space-y-1 text-sm">Reference run index<input aria-label="Reference run index" type="number" min={0} value={form.referenceRunIndex} onChange={(event) => update('referenceRunIndex', Number(event.target.value))} className={inputClass} /></label><label className="space-y-1 text-sm">Reference saved step<input aria-label="Reference saved step" type="number" min={0} value={form.referenceSavedStep} onChange={(event) => update('referenceSavedStep', Number(event.target.value))} className={inputClass} /></label><label className="space-y-1 text-sm">Reference ConforNet index<input aria-label="Reference ConforNet index" type="number" min={0} value={form.referenceConfornetIndex} onChange={(event) => update('referenceConfornetIndex', Number(event.target.value))} className={inputClass} /></label><label className="space-y-1 text-sm">Reference sample index<input aria-label="Reference sample index" type="number" min={0} value={form.referenceSampleIndex} onChange={(event) => update('referenceSampleIndex', Number(event.target.value))} className={inputClass} /></label><p className="sm:col-span-2 text-xs text-slate-500">Reference backend: canonical ConforNets. Chain, test case, and benchmark identity remain server-owned.</p></div>}
             </>}
         </div>
@@ -1126,7 +1178,7 @@ export function ConformationalMappingLauncher({ onBack, initialValues, onDraftCh
                 </div>
                 <div className="mt-4 grid gap-2 sm:grid-cols-2 xl:grid-cols-4" aria-label="Conformational Mapping workflow stages">
                     {[
-                        ['1', 'Complete-complex Protenix v2 ensembles'],
+                        ['1', 'Complete-complex Protenix v2 / OpenDDE v2 ensembles'],
                         ['2', 'Residue mapping'],
                         ['3', 'PyTorch Frustratometer landscapes'],
                         ['4', 'Support + ranking'],
@@ -1202,18 +1254,19 @@ export function ConformationalMappingLauncher({ onBack, initialValues, onDraftCh
                 <div className="min-w-0 space-y-5 self-start" data-cm-launcher-column="science-preview">
                     <section className={`${cardClass}`} aria-labelledby="cm-science-heading">
                         <p className="text-[10px] font-semibold uppercase tracking-[0.18em] text-orange-300">2</p><h3 id="cm-science-heading" className="mt-1 font-semibold text-white">Scientific controls</h3><p className="mt-1 text-xs text-slate-500">One workflow and backend authority</p>
-                        <div className="mt-4 grid gap-2 md:grid-cols-3">
+                        <div className="mt-4 grid gap-2 md:grid-cols-2 lg:grid-cols-4">
                             {([
-                                ['protenix_v2_ensemble', 'Complete-complex ensemble', 'Target × seed × sample'],
+                                ['protenix_v2_ensemble', 'Protenix v2 ensemble', 'Target × seed × sample'],
+                                ['opendde_v2_ensemble', 'OpenDDE v2 ensemble', 'Unbiased v2 Target × seed × sample'],
                                 ['confornets', 'Canonical ConforNets', 'One explicit seed and chain'],
                                 ['external_import', 'Immutable import', 'One registered protein mmCIF'],
                             ] as const).map(([value, title, detail]) => <button key={value} type="button" onClick={() => backendChanged(value)} aria-pressed={form.backend === value} className={`rounded-xl border p-3 text-left ${form.backend === value ? 'border-orange-400/60 bg-orange-500/10' : 'border-slate-800 bg-slate-950/30 hover:border-slate-700'}`}><span className="text-sm font-medium text-white">{title}</span><span className="mt-1 block text-xs text-slate-500">{detail}</span></button>)}
                         </div>
-                        {form.backend === 'protenix_v2_ensemble' && <div className="mt-4 space-y-4">
+                        {(form.backend === 'protenix_v2_ensemble' || form.backend === 'opendde_v2_ensemble') && <div className="mt-4 space-y-4">
                             <div className="grid gap-4 md:grid-cols-2"><label className="space-y-1 text-sm">Ordered seeds<input value={form.seeds} onChange={(event) => update('seeds', event.target.value)} className={inputClass} inputMode="numeric" /></label><label className="space-y-1 text-sm">Samples per seed<span className="flex items-center gap-3"><input type="range" min={1} max={100} value={form.samples} onChange={(event) => update('samples', Number(event.target.value))} className="w-full accent-orange-500" /><output className="w-10 text-right text-white">{form.samples}</output></span></label><label className="space-y-1 text-sm md:col-span-2">Feature policy<select value={form.featureMode} onChange={(event) => update('featureMode', event.target.value as CmFeaturePolicy['mode'])} className={inputClass}><option value="regenerate_mutated_protein_v1">Regenerate changed protein</option><option value="paired_regenerate_changed_protein_v1">Regenerate matched WT and mutant</option><option value="features_disabled_control_v1">Feature-disabled control</option></select></label></div>
-                            <div className="grid gap-2 sm:grid-cols-3">{([['proteinMsa', 'Protein MSA'], ['templates', 'Templates'], ['rnaMsa', 'RNA MSA']] as const).map(([key, label]) => <label key={key} className="flex items-center gap-2 rounded-lg border border-slate-800 p-3 text-sm"><input type="checkbox" checked={form[key]} onChange={(event) => update(key, event.target.checked)} className={checkClass} />{label}</label>)}</div>
+                            {form.backend === 'protenix_v2_ensemble' ? <div className="grid gap-2 sm:grid-cols-3">{([['proteinMsa', 'Protein MSA'], ['templates', 'Templates'], ['rnaMsa', 'RNA MSA']] as const).map(([key, label]) => <label key={key} className="flex items-center gap-2 rounded-lg border border-slate-800 p-3 text-sm"><input type="checkbox" checked={form[key]} onChange={(event) => update(key, event.target.checked)} className={checkClass} />{label}</label>)}</div> : <div className="space-y-2"><label className="flex items-center gap-2 rounded-lg border border-slate-800 p-3 text-sm"><input type="checkbox" checked={form.proteinMsa} onChange={(event) => update('proteinMsa', event.target.checked)} className={checkClass} />Protein MSA (controller-prepared Neurosnap / ColabFold)</label><p className="text-xs text-slate-500">OpenDDE v2 CM runs unbiased with templates and RNA MSA disabled (--use_template false --use_rna_msa false).</p></div>}
                             <HostedMsaControls value={form.msaSettings} onChange={value => update('msaSettings', value)} />
-                            {form.rnaMsa && <p role="alert">RNA MSA is selected and preserved, but is not supported by the hosted protein-MSA consumer. Execution will reject this selection; it is never silently disabled.</p>}
+                            {form.backend === 'protenix_v2_ensemble' && form.rnaMsa && <p role="alert">RNA MSA is selected and preserved, but is not supported by the hosted protein-MSA consumer. Execution will reject this selection; it is never silently disabled.</p>}
                             {comparisonControls}
                         </div>}
                         {form.backend === 'confornets' && <div className="mt-4 space-y-4">
@@ -1253,8 +1306,9 @@ export function ConformationalMappingLauncher({ onBack, initialValues, onDraftCh
                         </div>
                         {form.backend !== 'external_import' && <details className="mt-4 rounded-xl border border-slate-800 p-3">
                             <summary className="cursor-pointer text-sm font-medium text-slate-300">Advanced settings</summary>
-                            {form.backend === 'protenix_v2_ensemble' && <label className="mt-3 flex items-center gap-2 text-xs"><input type="checkbox" checked={form.defaultRuntime} onChange={(event) => update('defaultRuntime', event.target.checked)} className={checkClass} />Use installed runtime defaults</label>}
-                            {!form.defaultRuntime && form.backend === 'protenix_v2_ensemble' && <div className="mt-3 grid gap-3 sm:grid-cols-2"><label className="space-y-1 text-xs text-slate-400">Recycling cycles<input type="number" min={1} value={form.nCycle} onChange={(event) => update('nCycle', Number(event.target.value))} className={inputClass} /></label><label className="space-y-1 text-xs text-slate-400">Sampling steps<input type="number" min={1} value={form.nStep} onChange={(event) => update('nStep', Number(event.target.value))} className={inputClass} /></label></div>}
+                            {(form.backend === 'protenix_v2_ensemble' || form.backend === 'opendde_v2_ensemble') && <label className="mt-3 flex items-center gap-2 text-xs"><input type="checkbox" checked={form.defaultRuntime} onChange={(event) => update('defaultRuntime', event.target.checked)} className={checkClass} />Use installed runtime defaults</label>}
+                            {!form.defaultRuntime && (form.backend === 'protenix_v2_ensemble' || form.backend === 'opendde_v2_ensemble') && <div className="mt-3 grid gap-3 sm:grid-cols-2"><label className="space-y-1 text-xs text-slate-400">Recycling cycles<input type="number" min={1} value={form.nCycle} onChange={(event) => update('nCycle', Number(event.target.value))} className={inputClass} /></label><label className="space-y-1 text-xs text-slate-400">Sampling steps<input type="number" min={1} value={form.nStep} onChange={(event) => update('nStep', Number(event.target.value))} className={inputClass} /></label></div>}
+                            {form.backend === 'opendde_v2_ensemble' && <div className="mt-3 grid gap-3 sm:grid-cols-2"><label className="space-y-1 text-xs text-slate-400">OpenDDE dtype<select aria-label="OpenDDE dtype" value={form.openddeDtype} onChange={(event) => update('openddeDtype', event.target.value as CmOpenDDEControls['dtype'])} className={inputClass}><option value="bf16">bf16</option><option value="fp32">fp32</option></select></label><label className="space-y-1 text-xs text-slate-400">Kernel mode<select aria-label="OpenDDE kernel mode" value={form.openddeKernelMode} onChange={(event) => update('openddeKernelMode', event.target.value as CmOpenDDEControls['kernel_mode'])} className={inputClass}><option value="auto">auto</option><option value="1">1 (OpenDDE-Kernel)</option><option value="0">0 (PyTorch fallback)</option></select></label><label className="space-y-1 text-xs text-slate-400">Numeric mode<select aria-label="OpenDDE numeric mode" value={form.openddeNumericMode} onChange={(event) => update('openddeNumericMode', event.target.value as CmOpenDDEControls['numeric_mode'])} className={inputClass}><option value="default">default</option><option value="compat">compat</option></select></label><label className="space-y-1 text-xs text-slate-400">Context-parallel GPUs<input aria-label="OpenDDE context-parallel GPUs" type="number" min={1} max={8} value={form.openddeCpSize} onChange={(event) => update('openddeCpSize', Number(event.target.value))} className={inputClass} /></label><label className="flex items-center gap-2 text-xs"><input type="checkbox" checked={form.openddeLowMemory} onChange={(event) => update('openddeLowMemory', event.target.checked)} className={checkClass} />Low-memory kernel mode</label><label className="flex items-center gap-2 text-xs"><input type="checkbox" checked={form.openddeDeterministic} onChange={(event) => update('openddeDeterministic', event.target.checked)} className={checkClass} />Deterministic kernels</label></div>}
                             {form.backend === 'confornets' && <>
                                 {checkpointSources.length > 1 ? <label className="mt-3 block space-y-1 text-xs text-slate-400">Checkpoint authority<select value={form.checkpointId} onChange={(event) => update('checkpointId', event.target.value)} className={inputClass}><option value="">Select…</option>{checkpointSources.map((source) => <option key={source.source_id} value={source.source_id}>{sourceLabel(source)}</option>)}</select></label> : <div className="mt-3 rounded-lg border border-slate-800 p-3 text-xs"><span className="text-slate-500">Canonical checkpoint</span><div className="mt-1 text-slate-200">{checkpointSources[0] ? sourceLabel(checkpointSources[0]) : 'No registered checkpoint authority'}</div></div>}
                                 <label className="mt-3 block space-y-1 text-xs text-slate-400">Registered ConforNets config<select aria-label="Registered ConforNets config" value={form.configId} onChange={(event) => update('configId', event.target.value)} className={inputClass}><option value="">Installed defaults</option>{byKind('confornets_config').map((source) => <option key={source.source_id} value={source.source_id}>{sourceLabel(source)}</option>)}</select></label>

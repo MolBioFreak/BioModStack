@@ -1649,6 +1649,10 @@ async def submit_request(
                 "cm_principal_id": principal_id,
                 "cm_submission_sha256": submission_sha256,
                 "cm_retry_authority_v1": retry_authority,
+                **({
+                    "model_version": "opendde_v2",
+                    "weights_license": "OpenDDE-v2 Community License",
+                } if body.backend == "opendde_v2_ensemble" else {}),
             },
         )
         cm_record = await register_prepared_request(
@@ -1962,8 +1966,13 @@ async def launch_resampling(
             _resampling_snapshot(pair["mutant_snapshot"], target_id=mutant_target_id),
         ]
         settings = handoff["resampling_settings"]
+        resampling_backend = (
+            "opendde_v2_ensemble"
+            if source_record.backend == "opendde_v2_ensemble"
+            else "protenix_v2_ensemble"
+        )
         params = {
-            "backend": "protenix_v2_ensemble",
+            "backend": resampling_backend,
             "targets": [
                 {"target_id": wt_target_id, "target_order": 0},
                 {"target_id": mutant_target_id, "target_order": 1},
@@ -1973,7 +1982,12 @@ async def launch_resampling(
             "feature_policy": handoff["feature_policy"],
             "runtime_policy": settings["runtime_policy"],
             "analysis_policy": source_record.request_json["analysis_policy"],
-            "protenix_snapshot_id": f"cm_resampling_pair:{pair['pair_id']}",
+            **((
+                {"opendde_snapshot_id": f"cm_resampling_pair:{pair['pair_id']}"}
+                | ({"opendde": source_record.request_json["opendde"]} if isinstance(source_record.request_json.get("opendde"), Mapping) else {})
+            ) if resampling_backend == "opendde_v2_ensemble" else {
+                "protenix_snapshot_id": f"cm_resampling_pair:{pair['pair_id']}",
+            }),
         }
         root = get_results_dir() / f"conformational_mapping_{child_request_id}"
         if root.exists():
@@ -1990,19 +2004,19 @@ async def launch_resampling(
             json.dumps(pair, sort_keys=True, separators=(",", ":")), encoding="utf-8"
         )
         (root / "cm_runtime_registry_v1.json").write_text(
-            json.dumps(_runtime_registry("protenix_v2_ensemble"), sort_keys=True, separators=(",", ":")),
+            json.dumps(_runtime_registry(resampling_backend), sort_keys=True, separators=(",", ":")),
             encoding="utf-8",
         )
         retry_authority = _build_retry_authority(root)
         request_payload = json.loads(materialized.request_path.read_text(encoding="utf-8"))
         plan = json.loads(materialized.coordinate_plan_path.read_text(encoding="utf-8"))
         token, token_digest = issue_request_capability()
-        admission = _cm_job_admission("protenix_v2_ensemble", request_payload)
+        admission = _cm_job_admission(resampling_backend, request_payload)
         target_fields = await _cm_target_fields(
             session,
             source_job.execution_target_id,
             parent_job=source_job,
-            backend="protenix_v2_ensemble",
+            backend=resampling_backend,
             admission=admission,
             request_payload=request_payload,
         )

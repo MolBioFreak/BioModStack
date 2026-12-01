@@ -13,7 +13,7 @@ import { CANONICAL_AMINO_ACIDS } from '../../src/components/conformationalMappin
 
 const sha = (letter: string) => letter.repeat(64);
 
-type ProducerBackend = 'protenix_v2_ensemble' | 'confornets';
+type ProducerBackend = 'protenix_v2_ensemble' | 'opendde_v2_ensemble' | 'confornets';
 type FrustraDataShape = 'global' | 'legacy' | 'legacy_mixed' | 'legacy_page_extra' | 'legacy_refetch_error';
 
 const results = (
@@ -36,7 +36,7 @@ const results = (
     }));
     return {
         request_id: 'request-viewer', backend, status: 'completed',
-        result_contract_id: backend === 'confornets' ? 'conformational_mapping_confornets_v1' : 'conformational_mapping_protenix_v1',
+        result_contract_id: backend === 'confornets' ? 'conformational_mapping_confornets_v1' : backend === 'opendde_v2_ensemble' ? 'conformational_mapping_opendde_v1' : 'conformational_mapping_protenix_v1',
         records: [{
             type: 'ensemble', key: 'primary', sha256: sha('a'), payload: {
                 schema_name: 'cm_ensemble', schema_version: 1, request_id: 'request-viewer', request_sha256: sha('b'),
@@ -117,7 +117,7 @@ const mount = async (
     const services = {
         getStatus: async () => ({
             request_id: 'request-viewer', backend, status: 'completed', job_id: statusJobId ?? '', job_status: 'completed',
-            result_contract_id: backend === 'confornets' ? 'conformational_mapping_confornets_v1' : 'conformational_mapping_protenix_v1', retry_eligible: false,
+            result_contract_id: backend === 'confornets' ? 'conformational_mapping_confornets_v1' : backend === 'opendde_v2_ensemble' ? 'conformational_mapping_opendde_v1' : 'conformational_mapping_protenix_v1', retry_eligible: false,
             progress: { phase: 'completed', completed_coordinates: candidateCount, expected_coordinates: candidateCount },
             failure_receipt: null,
         } as never),

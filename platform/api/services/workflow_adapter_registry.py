@@ -49,6 +49,7 @@ WORKFLOW_ADAPTER_REGISTRY: dict[str, set[str]] = {
     "typed_core_job": set(TYPED_CORE_JOB_ADAPTERS),
     "conformational_mapping": {
         "bms.cm.protenix_v2.adapter.v1",
+        "bms.cm.opendde_v2.adapter.v1",
         "bms.cm.confornets.adapter.v1",
     },
 }
