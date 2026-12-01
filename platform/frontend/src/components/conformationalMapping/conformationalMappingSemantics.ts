@@ -2,6 +2,7 @@ import type { CmArtifact, CmLandscapeRow, CmLegacyLandscapeRow, CmRecord, CmResu
 
 export const APPROVED_CM_CONTRACTS = new Set([
     'conformational_mapping_protenix_v1',
+    'conformational_mapping_opendde_v1',
     'conformational_mapping_confornets_v1',
     'conformational_mapping_import_v1',
     'conformational_mapping_analysis_v1',
@@ -173,10 +174,11 @@ const integer = (value: unknown, message: string, minimum?: number): number => {
 };
 const validateCoordinates = (value: Record<string, unknown>): void => {
     string(value.target_id, 'Candidate target coordinate is missing');
-    if (value.backend === 'protenix_v2_ensemble') {
-        const seedValue = integer(value.ordered_seed, 'Protenix seed coordinate is malformed');
-        if (seedValue < -2147483648 || seedValue > 2147483647) throw new Error('Protenix seed coordinate is outside signed 32-bit range');
-        integer(value.sample_index, 'Protenix sample coordinate is malformed', 0);
+    if (value.backend === 'protenix_v2_ensemble' || value.backend === 'opendde_v2_ensemble') {
+        const label = value.backend === 'opendde_v2_ensemble' ? 'OpenDDE v2' : 'Protenix';
+        const seedValue = integer(value.ordered_seed, `${label} seed coordinate is malformed`);
+        if (seedValue < -2147483648 || seedValue > 2147483647) throw new Error(`${label} seed coordinate is outside signed 32-bit range`);
+        integer(value.sample_index, `${label} sample coordinate is malformed`, 0);
         return;
     }
     if (value.backend === 'confornets') {
@@ -309,7 +311,7 @@ export const candidateLabel = (candidate: CmCandidate): string => {
     const coordinate = candidate.backend_coordinates;
     const backend = coordinate.backend;
     const target = string(coordinate.target_id, 'Candidate target coordinate is missing');
-    if (backend === 'protenix_v2_ensemble') {
+    if (backend === 'protenix_v2_ensemble' || backend === 'opendde_v2_ensemble') {
         return `${target} · seed ${String(coordinate.ordered_seed)} · sample ${Number(coordinate.sample_index) + 1}`;
     }
     if (backend === 'confornets') {

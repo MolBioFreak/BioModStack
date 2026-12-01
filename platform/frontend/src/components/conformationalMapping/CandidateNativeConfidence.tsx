@@ -23,8 +23,8 @@ export function candidateConfidenceSummary(backend: string, candidate: CmCandida
         return { metrics: body.status === 'computed' ? body.metrics as Record<string, unknown> : {}, status: body.status,
             reason: typeof body.reason === 'string' ? body.reason : null };
     }
-    if (backend !== 'protenix_v2_ensemble' || 'schema_name' in body || !['plddt', 'gpde', 'ptm', 'iptm', 'ranking_score'].some(key => typeof body[key] === 'number')) {
-        throw new Error('Native Protenix summary confidence is unavailable in this payload.');
+    if ((backend !== 'protenix_v2_ensemble' && backend !== 'opendde_v2_ensemble') || 'schema_name' in body || !['plddt', 'gpde', 'ptm', 'iptm', 'ranking_score'].some(key => typeof body[key] === 'number')) {
+        throw new Error(`Native ${backend === 'opendde_v2_ensemble' ? 'OpenDDE v2' : 'Protenix'} summary confidence is unavailable in this payload.`);
     }
     return { metrics: body, status: 'retained native summary', reason: null };
 }
@@ -49,7 +49,7 @@ export function CandidateNativeConfidence({ requestId, backend, candidate, artif
         && candidate.sidecar_paths.includes(artifact.relative_path));
     const summaries = candidateArtifacts.filter(artifact => artifact.role === 'confidence_json');
     const summary = summaries.length === 1 ? summaries[0] : null;
-    const supported = backend === 'protenix_v2_ensemble' || backend === 'confornets';
+    const supported = backend === 'protenix_v2_ensemble' || backend === 'opendde_v2_ensemble' || backend === 'confornets';
     const confidence = useQuery({
         queryKey: ['cm-candidate-native-confidence', requestId, candidate.candidate_id, candidate.authoritative_structure_sha256, summary?.artifact_id],
         queryFn: async () => candidateConfidenceSummary(backend, candidate, (await api.get(artifactUrl(requestId, summary!.artifact_id))).data),
@@ -58,12 +58,13 @@ export function CandidateNativeConfidence({ requestId, backend, candidate, artif
         staleTime: Infinity,
     });
     return <details className="rounded-xl border border-slate-800 bg-slate-900/70 p-4" onToggle={event => setOpen(event.currentTarget.open)}>
-        <summary className="cursor-pointer text-sm font-medium text-white">Selected candidate · {backend === 'protenix_v2_ensemble' ? 'Protenix' : backend === 'confornets' ? 'ConforNets' : 'Imported structure'} native confidence</summary>
+        <summary className="cursor-pointer text-sm font-medium text-white">Selected candidate · {backend === 'protenix_v2_ensemble' ? 'Protenix' : backend === 'opendde_v2_ensemble' ? 'OpenDDE v2' : backend === 'confornets' ? 'ConforNets' : 'Imported structure'} native confidence</summary>
         {open && <div className="mt-3 space-y-3 text-xs text-slate-400">
             <p>Independent saved hypothesis. Sample/run indices and saved optimization steps are not physical time, kinetics, occupancy or population weights.</p>
             <p className="break-all font-mono">{candidate.candidate_id} · coordinates SHA-256 {candidate.authoritative_structure_sha256}</p>
             {backend === 'confornets' && <p>ConforNets reports scalar gPDE and optional saved PDE tensors, not PAE. Its full_data_json role can contain evaluation evidence, not a confidence matrix.</p>}
             {backend === 'protenix_v2_ensemble' && <p>Protenix gPDE is distinct from token-pair PAE. Native full-data and chain fields retain their producer axes and units; no molecular identities are inferred here.</p>}
+            {backend === 'opendde_v2_ensemble' && <p>OpenDDE v2 gPDE is distinct from token-pair PAE. Native summary and full-data fields retain their unaltered producer axes, units, and ranking scores; no molecular identities are inferred here.</p>}
             {!supported && <p>Imported coordinates do not establish predictor confidence.</p>}
             {supported && !summary && <p>Candidate-bound native confidence summary unavailable{summaries.length > 1 ? ' (ambiguous artifact identity)' : ''}. Coordinate review remains available.</p>}
             {confidence.isLoading && <p>Loading selected candidate confidence…</p>}

@@ -4,6 +4,7 @@ nextflow.enable.dsl = 2
 
 include { CONFORMATIONAL_MAPPING_CONFORNETS } from '../modules/conformational_mapping_confornets.nf'
 include { CONFORMATIONAL_MAPPING_PROTENIX } from '../modules/conformational_mapping_protenix.nf'
+include { CONFORMATIONAL_MAPPING_OPENDDE } from '../modules/conformational_mapping_opendde.nf'
 include { CONFORMATIONAL_MAPPING_IMPORT } from '../modules/conformational_mapping_import.nf'
 include { PrepareConformationalMappingFrustratometer; CanonicalConformationalAnalysisPlane } from '../modules/conformational_mapping_frustratometer.nf'
 include { FrustratometerParentFanout } from '../modules/frustratometer_parent.nf'
@@ -49,6 +50,13 @@ workflow {
         canonicalInputs = CONFORMATIONAL_MAPPING_PROTENIX.out.canonical.map {
             request_id, canonical_dir ->
             tuple(request_id, 'canonical_protenix', requestRootPath, canonical_dir)
+        }
+    }
+    else if (request.backend == 'opendde_v2_ensemble') {
+        CONFORMATIONAL_MAPPING_OPENDDE(requestTuples)
+        canonicalInputs = CONFORMATIONAL_MAPPING_OPENDDE.out.canonical.map {
+            request_id, canonical_dir ->
+            tuple(request_id, 'canonical_opendde', requestRootPath, canonical_dir)
         }
     }
     else if (request.backend == 'confornets') {

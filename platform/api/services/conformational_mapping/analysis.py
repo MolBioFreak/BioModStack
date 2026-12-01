@@ -34,7 +34,7 @@ def _ranked_universe_reference(common: Iterable[tuple[Any, ...]]) -> dict[str, A
 def _coordinate_axes(coordinate: Mapping[str, Any]) -> tuple[str, str]:
     backend = coordinate.get("backend")
     target_id = str(coordinate["target_id"])
-    if backend == "protenix_v2_ensemble":
+    if backend in {"protenix_v2_ensemble", "opendde_v2_ensemble"}:
         return canonical_json_bytes([target_id, coordinate["ordered_seed"]]).decode("utf-8"), str(coordinate["sample_index"])
     if backend == "confornets":
         outer = canonical_json_bytes(
@@ -51,7 +51,7 @@ def _coordinate_axes(coordinate: Mapping[str, Any]) -> tuple[str, str]:
 
 def _pair_coordinate_axes(coordinate: Mapping[str, Any]) -> tuple[str, str]:
     backend = coordinate.get("backend")
-    if backend == "protenix_v2_ensemble":
+    if backend in {"protenix_v2_ensemble", "opendde_v2_ensemble"}:
         return str(coordinate["ordered_seed"]), str(coordinate["sample_index"])
     if backend == "confornets":
         return canonical_json_bytes([

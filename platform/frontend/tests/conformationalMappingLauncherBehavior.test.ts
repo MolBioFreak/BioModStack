@@ -98,6 +98,12 @@ test('runtime policy overrides are executable only for Protenix', () => {
         n_step: 240,
     });
     assert.deepEqual(compileCmRuntimePolicy('protenix_v2_ensemble', true, 12, 240), { use_default_params: true });
+    assert.deepEqual(compileCmRuntimePolicy('opendde_v2_ensemble', false, 12, 240), {
+        use_default_params: false,
+        n_cycle: 12,
+        n_step: 240,
+    });
+    assert.deepEqual(compileCmRuntimePolicy('opendde_v2_ensemble', true, 12, 240), { use_default_params: true });
     assert.deepEqual(compileCmRuntimePolicy('confornets', false, 12, 240), { use_default_params: true });
     assert.deepEqual(compileCmRuntimePolicy('external_import', false, 12, 240), { use_default_params: true });
 });

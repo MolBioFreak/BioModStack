@@ -50,6 +50,7 @@ from experiment_services import (
 
 _GENERATOR_ADAPTERS = {
     "bms.cm.protenix_v2.adapter.v1": "protenix_v2_ensemble",
+    "bms.cm.opendde_v2.adapter.v1": "opendde_v2_ensemble",
     "bms.cm.confornets.adapter.v1": "confornets",
 }
 EXECUTABLE_CM_ADAPTERS = frozenset(_GENERATOR_ADAPTERS)
@@ -323,7 +324,7 @@ async def _materialize_preallocated_cm_job(
         if field in submission:
             request_params[field] = copy.deepcopy(submission[field])
     analysis_targets: list[dict[str, Any]]
-    if backend == "protenix_v2_ensemble":
+    if backend in {"protenix_v2_ensemble", "opendde_v2_ensemble"}:
         snapshot_source = await _source(core_session, str(submission["registered_snapshot_id"]), "complex_snapshot")
         staged = stage_registered_assets(
             [_registered(snapshot_source)],
@@ -334,14 +335,19 @@ async def _materialize_preallocated_cm_job(
         if isinstance(snapshots, dict):
             snapshots = [snapshots]
         if not isinstance(snapshots, list) or not snapshots:
-            raise DispatchFailure("CM Protenix snapshot bundle is empty")
+            raise DispatchFailure("CM complete-complex snapshot bundle is empty")
         for snapshot in snapshots:
             validate_schema("cm_complex_snapshot_v1", snapshot)
         request_params["targets"] = [
             {"target_id": snapshot["target_id"], "target_order": index}
             for index, snapshot in enumerate(snapshots)
         ]
-        request_params["protenix_snapshot_id"] = snapshot_source.source_id
+        if backend == "protenix_v2_ensemble":
+            request_params["protenix_snapshot_id"] = snapshot_source.source_id
+        else:
+            request_params["opendde_snapshot_id"] = snapshot_source.source_id
+            if isinstance(submission.get("opendde"), Mapping):
+                request_params["opendde"] = copy.deepcopy(dict(submission["opendde"]))
         (output_root / "cm_complex_snapshots_v1.json").write_text(
             json.dumps(snapshots, sort_keys=True, separators=(",", ":")),
             encoding="utf-8",
@@ -494,6 +500,10 @@ async def _materialize_preallocated_cm_job(
             "cm_submission_sha256": submission_sha256,
             "global_run_group_id": run_group_id,
             "global_attempt_id": attempt_id,
+            **({
+                "model_version": "opendde_v2",
+                "weights_license": "OpenDDE-v2 Community License",
+            } if backend == "opendde_v2_ensemble" else {}),
         },
     )
     record = await register_prepared_request(

@@ -225,6 +225,17 @@ _RESULT_CONTRACT_DEFINITIONS: List[ResultContractDefinition] = [
         notes="Complete-complex Protenix conformational hypotheses with seed/sample authority.",
     ),
     ResultContractDefinition(
+        contract_id="conformational_mapping_opendde_v1",
+        model_ids=["conformational_mapping"],
+        artifact_classes=["monomer_conformation"],
+        result_sets=["cm_opendde_ensemble"],
+        supported_analyzers=list(_CM_ANALYZERS),
+        viewer_capabilities=list(_CM_VIEWER_CAPABILITIES),
+        required_fields=["artifact_class", "candidate_id", "backend_coordinates", "manifest_sha256"],
+        required_artifacts=["structure", "confidence", "full_data", "native_manifest", "ensemble_manifest"],
+        notes="Complete-complex OpenDDE v2 conformational hypotheses with seed/sample authority.",
+    ),
+    ResultContractDefinition(
         contract_id="conformational_mapping_confornets_v1",
         model_ids=["conformational_mapping"],
         artifact_classes=["monomer_conformation"],

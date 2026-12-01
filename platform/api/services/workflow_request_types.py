@@ -25,7 +25,7 @@ class SubmitRequest(BaseModel):
     execution_policy: ExecutionPolicy = Field(default_factory=ExecutionPolicy)
     notes: str = Field(default="", max_length=4000)
     idempotency_key: str | None = Field(default=None, min_length=1, max_length=128)
-    backend: Literal["protenix_v2_ensemble", "confornets", "external_import"]
+    backend: Literal["protenix_v2_ensemble", "opendde_v2_ensemble", "confornets", "external_import"]
     ordered_seeds: list[int] = Field(min_length=1)
     samples_per_seed: int = Field(ge=1, le=100)
     feature_policy: Annotated[dict[str, Any], WithJsonSchema(FeaturePolicy.model_json_schema())]
@@ -42,6 +42,7 @@ class SubmitRequest(BaseModel):
     registered_config_id: str | None = None
     registered_transfer_id: str | None = None
     confornets: dict[str, Any] | None = None
+    opendde: dict[str, Any] | None = None
     state_landscape_comparison: dict[str, Any] | None = None
     frustratometer_settings: dict[str, Any] = Field(
         default_factory=default_cm_frustratometer_settings

@@ -9,7 +9,7 @@
     "schema_name": {"const": "cm_coordinate_plan"},
     "schema_version": {"const": 1},
     "request_id": {"type": "string", "format": "uuid"},
-    "backend": {"enum": ["protenix_v2_ensemble", "confornets", "external_import"]},
+    "backend": {"enum": ["protenix_v2_ensemble", "opendde_v2_ensemble", "confornets", "external_import"]},
     "request_sha256": {"$ref": "#/$defs/sha256"},
     "expected_cardinality": {"type": "integer", "minimum": 1},
     "coordinates": {
@@ -18,6 +18,7 @@
       "items": {
         "oneOf": [
           {"$ref": "#/$defs/protenix_coordinate"},
+          {"$ref": "#/$defs/opendde_coordinate"},
           {"$ref": "#/$defs/confornets_coordinate"},
           {"$ref": "#/$defs/external_import_coordinate"}
         ]
@@ -35,6 +36,17 @@
       "required": ["backend", "target_id", "ordered_seed", "sample_index"],
       "properties": {
         "backend": {"const": "protenix_v2_ensemble"},
+        "target_id": {"$ref": "#/$defs/nonempty"},
+        "ordered_seed": {"type": "integer", "minimum": -2147483648, "maximum": 2147483647},
+        "sample_index": {"$ref": "#/$defs/nonnegative"}
+      }
+    },
+    "opendde_coordinate": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["backend", "target_id", "ordered_seed", "sample_index"],
+      "properties": {
+        "backend": {"const": "opendde_v2_ensemble"},
         "target_id": {"$ref": "#/$defs/nonempty"},
         "ordered_seed": {"type": "integer", "minimum": -2147483648, "maximum": 2147483647},
         "sample_index": {"$ref": "#/$defs/nonnegative"}

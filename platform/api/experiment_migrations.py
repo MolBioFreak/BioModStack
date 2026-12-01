@@ -3562,6 +3562,7 @@ def _migrate_classifiable_domain_ownership(connection: sqlite3.Connection) -> No
     """Bind registered CM workflows; leave every unclassifiable legacy row explicit."""
     cm_adapter_ids = (
         "bms.cm.protenix_v2.adapter.v1",
+        "bms.cm.opendde_v2.adapter.v1",
         "bms.cm.confornets.adapter.v1",
         "bms.cm.comparison.adapter.v1",
     )

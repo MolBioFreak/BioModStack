@@ -59,6 +59,7 @@ from .state_landscape_analysis import (
 
 RESULT_CONTRACT_BY_BACKEND = {
     "protenix_v2_ensemble": "conformational_mapping_protenix_v1",
+    "opendde_v2_ensemble": "conformational_mapping_opendde_v1",
     "confornets": "conformational_mapping_confornets_v1",
     "external_import": "conformational_mapping_import_v1",
 }
@@ -740,7 +741,8 @@ async def ingest_result_bundle(
                        "cm_ensemble_v1", "cm_structure_map_v1",
                        "cm_frustration_landscape_v1", "cm_analysis_v1",
                        "cm_mutagenesis_handoff_v1", "cm_runtime_image_receipt_v1",
-                       "cm_protenix_execution_snapshot_v1", "cm_protenix_runtime_attestation_v1"}
+                       "cm_protenix_execution_snapshot_v1", "cm_protenix_runtime_attestation_v1",
+                       "cm_opendde_execution_snapshot_v1", "cm_opendde_runtime_attestation_v1"}
         }
         allowed_extensions = {
             "cm_structure_maps", "cm_frustration_landscapes", "cm_mutagenesis_handoffs",
@@ -782,13 +784,13 @@ async def ingest_result_bundle(
         raise ConformationalPersistenceError("result coordinates do not equal stored request authority")
     if ensemble["native_manifest_path"] != "cm_native_artifacts_v1.json":
         raise ConformationalPersistenceError("native manifest path is not canonical")
-    if record.backend == "protenix_v2_ensemble":
+    if record.backend in {"protenix_v2_ensemble", "opendde_v2_ensemble"}:
         runtime_attestations = [
             item for item in native["files"]
             if item.get("candidate_id") is None and item.get("semantic_role") == "runtime_attestation"
         ]
         if len(runtime_attestations) != 1 or ensemble.get("runtime_attestation_sha256") != runtime_attestations[0]["sha256"]:
-            raise ConformationalPersistenceError("Protenix runtime attestation is not bound to the ensemble")
+            raise ConformationalPersistenceError("ensemble runtime attestation is not bound to the ensemble")
     descriptor = ensemble.get("resume_descriptor")
     if ensemble.get("resumable") is True and ensemble.get("resume_key") == "0" * 64:
         raise ConformationalPersistenceError("resumable canonical result has no immutable resume identity")

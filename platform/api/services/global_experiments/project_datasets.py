@@ -58,6 +58,7 @@ PROTEIN_DATASET_KINDS: dict[str, dict[str, frozenset[str]]] = {
     },
     "protein.cm_ensemble_conformer_cohort.v1": {
         "bms.cm.protenix_v2.adapter.v1": frozenset({"protein_cm_ensemble"}),
+        "bms.cm.opendde_v2.adapter.v1": frozenset({"protein_cm_ensemble"}),
         "bms.cm.confornets.adapter.v1": frozenset({"protein_cm_ensemble"}),
     },
     "protein.md_replica_analysis_cohort.v1": {
