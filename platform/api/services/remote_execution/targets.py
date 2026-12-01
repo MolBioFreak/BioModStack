@@ -2313,8 +2313,20 @@ def selected_plan_target_resources(target, plan, *, gpu_ids, scratch_bytes) -> d
         components = tuple(SimpleNamespace(**dict(row,
             resources_json=json.dumps(row['resources_json'])))
             for key in ('static_components', 'dynamic_templates') for row in metadata[key])
+        raw_native_params = plan.get('native_parameters_json')
     else:
         components = (*plan.metadata.static_components, *plan.metadata.dynamic_templates)
+        raw_native_params = getattr(plan, 'native_parameters_json', None)
+    native_params: dict[str, Any] = {}
+    if isinstance(raw_native_params, dict):
+        native_params = raw_native_params
+    elif isinstance(raw_native_params, (str, bytes)) and raw_native_params:
+        try:
+            parsed_params = json.loads(raw_native_params)
+            if isinstance(parsed_params, dict):
+                native_params = parsed_params
+        except (TypeError, ValueError):
+            native_params = {}
     if not components:
         raise ExecutionTargetError("Selected plan has no native resource declarations")
     # Coordinator waiters are lightweight sequential polling loops (maxForks=1)
@@ -2346,6 +2358,22 @@ def selected_plan_target_resources(target, plan, *, gpu_ids, scratch_bytes) -> d
             count = gpu["count"] if gpu is not None else 0
             if type(count) is not int or count < 0:
                 raise ValueError("unresolved GPU count")
+            authority_text = str(getattr(component, "authority", "") or "").lower()
+            if gpu is not None and "opendde" in authority_text and "opendde_cp_size" in native_params:
+                raw_cp = native_params.get("opendde_cp_size")
+                if isinstance(raw_cp, bool):
+                    raise ValueError("invalid opendde_cp_size")
+                if isinstance(raw_cp, str) and raw_cp.strip().isdigit():
+                    cp_size = int(raw_cp.strip())
+                elif isinstance(raw_cp, int):
+                    cp_size = raw_cp
+                else:
+                    raise ValueError("invalid opendde_cp_size")
+                if not 1 <= cp_size <= 8:
+                    raise ValueError("opendde_cp_size out of bounds (1..8)")
+                if cp_size > count:
+                    count = cp_size
+                    resource = dict(resource, gpu={**gpu, "count": count})
             floor = gpu.get("minimum_gpu_memory_mb", 0) if gpu else 0
             if type(floor) is not int or floor < 0:
                 raise ValueError("unresolved physical GPU capacity floor")
@@ -2378,6 +2406,13 @@ def selected_plan_target_resources(target, plan, *, gpu_ids, scratch_bytes) -> d
     compute_budget = {'cpus': cpus, 'memory_bytes': memory}
     cpus += coordinator_budget['cpus']
     memory += coordinator_budget['memory_bytes']
+    caps = getattr(target, "capabilities", None)
+    raw_target_gpus = caps.get("gpu_count") if isinstance(caps, dict) else None
+    if isinstance(raw_target_gpus, int) and not isinstance(raw_target_gpus, bool) and raw_target_gpus > 0:
+        if required_gpus > raw_target_gpus:
+            raise ExecutionTargetError(
+                f"Selected plan requires {required_gpus} GPU(s), exceeding target capacity ({raw_target_gpus})"
+            )
     if len(gpu_ids) < required_gpus:
         raise ExecutionTargetError("Selected plan GPU requirement exceeds assigned target devices")
     return {"schema": "bms.selected-plan-target-resources.v1",

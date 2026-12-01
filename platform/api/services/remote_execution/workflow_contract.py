@@ -608,6 +608,24 @@ class Rfd4WorkflowAdapter(WorkflowLifecycleAdapter):
         )
 
 
+class OpenDDEWorkflowAdapter(WorkflowLifecycleAdapter):
+    name = "opendde"
+    staged_inputs = (
+        StagedInputDecl("opendde_prepared_msa_dir", role="msa", kind="dir"),
+        StagedInputDecl("complex_json_path", kind="path"),
+        StagedInputDecl("opendde_complex_components_file", kind="path"),
+        StagedInputDecl("opendde_distance_constraint_file", kind="path"),
+        StagedInputDecl("opendde_tfg_constraint_file", kind="path"),
+    )
+    derived_bindings = (
+        DerivedBinding("env", "BMS_OPENDDE_CONTAINER_PATH"),
+        DerivedBinding("env", "BMS_OPENDDE_GPU_IDS"),
+    )
+
+    def matches(self, model_id: str, mode: str) -> bool:
+        return model_id == "opendde"
+
+
 _DEFAULT_ADAPTER = GenericNextflowAdapter()
 _WORKFLOW_ADAPTERS: list[WorkflowLifecycleAdapter] = [
     NanoporeWorkflowAdapter(),
@@ -618,6 +636,7 @@ _WORKFLOW_ADAPTERS: list[WorkflowLifecycleAdapter] = [
     BinderWorkflowAdapter(),
     ResequenceWorkflowAdapter(),
     Rfd4WorkflowAdapter(),
+    OpenDDEWorkflowAdapter(),
 ]
 
 
