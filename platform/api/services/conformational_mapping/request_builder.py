@@ -18,6 +18,12 @@ from .contracts import (
     validate_schema,
     validate_seed_sources,
 )
+from .bioemu2_contract import (
+    BIOEMU2_BACKEND,
+    BioEmu2ContractError,
+    build_bioemu2_coordinates,
+    normalize_cm_bioemu2_settings,
+)
 from .clash import CLASH_DETECTOR_ID, CLASH_DETECTOR_VERSION
 from .state_landscape_analysis import (
     MAX_STATE_LANDSCAPE_COMPARISON_ROWS,
@@ -33,7 +39,7 @@ from .frustratometer_adapter import (
 )
 
 
-BACKENDS = frozenset({"protenix_v2_ensemble", "confornets", "external_import"})
+BACKENDS = frozenset({"protenix_v2_ensemble", BIOEMU2_BACKEND, "confornets", "external_import"})
 
 
 def canonical_msa_params(request: Mapping[str, Any]) -> dict[str, Any]:
@@ -44,6 +50,20 @@ def canonical_msa_params(request: Mapping[str, Any]) -> dict[str, Any]:
         # ConforNets owns skip_msa and native feature flags. Only project the
         # shared provider settings here; do not invent Protenix science flags.
         return protenix_msa_settings(policy.get("msa_settings", {}), enabled=not request.get("confornets", {}).get("skip_msa", False))
+    if request.get("backend") == BIOEMU2_BACKEND:
+        policy = validate_feature_policy(request.get("feature_policy", {}))
+        protein_msa_enabled = policy.get("protein_msa_enabled")
+        if protein_msa_enabled is None:
+            protein_msa_enabled = policy.get("mode") != "features_disabled_control_v1"
+        elif type(protein_msa_enabled) is not bool:
+            raise ValueError("CM BioEmu2 protein_msa_enabled must be a boolean")
+        if policy.get("mode") == "features_disabled_control_v1" and protein_msa_enabled:
+            raise ValueError("feature-disabled control cannot enable features")
+        if policy.get("rna_msa_enabled") is True:
+            raise ValueError("CM RNA-MSA is unsupported by the hosted protein-MSA artifact contract")
+        if protein_msa_enabled or "msa_settings" in policy:
+            return protenix_msa_settings(policy.get("msa_settings", {}), enabled=protein_msa_enabled)
+        return {}
     if request.get("backend") != "protenix_v2_ensemble":
         if request.get("feature_policy", {}).get("msa_settings") is not None:
             raise ValueError("CM hosted MSA settings require a prediction backend")
@@ -102,6 +122,7 @@ _TOP_LEVEL_FIELDS = frozenset(
         "analysis_policy",
         "state_landscape_comparison",
         "confornets",
+        "bioemu2",
         "protenix_snapshot_id",
         "import_receipt_id",
         "resolved_import_entries",
@@ -858,16 +879,39 @@ def _validate_request_params(
             "confornets controls are invalid for the selected backend"
         )
 
+    if backend == BIOEMU2_BACKEND:
+        if "bioemu2" not in values or values["bioemu2"] is None:
+            raise ConformationalMappingRequestError("bioemu2 settings are required")
+        try:
+            bioemu2_settings = normalize_cm_bioemu2_settings(values["bioemu2"])
+        except BioEmu2ContractError as exc:
+            raise ConformationalMappingRequestError(str(exc)) from exc
+        request_fields["bioemu2"] = bioemu2_settings
+    elif values.get("bioemu2") is not None:
+        raise ConformationalMappingRequestError(
+            "bioemu2 controls are invalid for the selected backend"
+        )
+
     from .contracts import validate_feature_policy, protenix_msa_settings
     try:
         feature = validate_feature_policy(request_fields["feature_policy"])
-        if backend in {"protenix_v2_ensemble", "confornets"} and "msa_settings" in feature:
-            enabled = (feature.get("protein_msa_enabled") is not False if backend == "protenix_v2_ensemble"
-                else not request_fields["confornets"]["skip_msa"])
+        if backend == BIOEMU2_BACKEND and feature.get("rna_msa_enabled") is True:
+            raise ValueError("CM RNA-MSA is unsupported by the hosted protein-MSA artifact contract")
+        if backend in {"protenix_v2_ensemble", BIOEMU2_BACKEND, "confornets"} and "msa_settings" in feature:
+            if backend == "protenix_v2_ensemble":
+                enabled = feature.get("protein_msa_enabled") is not False
+            elif backend == BIOEMU2_BACKEND:
+                enabled = (
+                    feature["protein_msa_enabled"]
+                    if "protein_msa_enabled" in feature
+                    else feature.get("mode") != "features_disabled_control_v1"
+                )
+            else:
+                enabled = not request_fields["confornets"]["skip_msa"]
             protenix_msa_settings(feature["msa_settings"], enabled=enabled)
     except ValueError as exc:
         raise ConformationalMappingRequestError(str(exc)) from exc
-    if backend not in {"protenix_v2_ensemble", "confornets"} and "msa_settings" in request_fields["feature_policy"]:
+    if backend not in {"protenix_v2_ensemble", BIOEMU2_BACKEND, "confornets"} and "msa_settings" in request_fields["feature_policy"]:
         raise ConformationalMappingRequestError("CM hosted MSA settings require a prediction backend")
 
     if backend != "protenix_v2_ensemble" and values.get("protenix_snapshot_id") not in (None, ""):
@@ -915,6 +959,22 @@ def _validate_request_params(
                     )
     elif backend == "protenix_v2_ensemble":
         raise ConformationalMappingRequestError("a registered complete-complex snapshot is required")
+    if backend == BIOEMU2_BACKEND:
+        if not targets:
+            raise ConformationalMappingRequestError("BioEmu2 requires at least one target")
+        for target in targets:
+            if (
+                not isinstance(target, Mapping)
+                or not isinstance(target.get("target_id"), str)
+                or not target.get("target_id")
+                or type(target.get("target_order")) is not int
+                or target["target_order"] < 0
+            ):
+                raise ConformationalMappingRequestError("BioEmu2 target identity is invalid")
+        try:
+            coordinate_plan = build_bioemu2_coordinates(targets, ordered_seeds, samples_per_seed)
+        except BioEmu2ContractError as exc:
+            raise ConformationalMappingRequestError(str(exc)) from exc
     if backend == "external_import" and values.get("import_receipt_id") not in (None, ""):
         request_fields["import_receipt_id"] = _strict_nonempty_string(
             values["import_receipt_id"], field="import_receipt_id"
@@ -983,7 +1043,7 @@ def validate_materialized_coordinate_plan(
     recoverable_fields = {
         "backend", "targets", "ordered_seeds", "samples_per_seed",
         "feature_policy", "runtime_policy", "analysis_policy", "run_record",
-        "state_landscape_comparison", "confornets", "protenix_snapshot_id",
+        "state_landscape_comparison", "confornets", "bioemu2", "protenix_snapshot_id",
         "import_receipt_id", "resolved_import_entries",
         "frustratometer_requiredness", "frustratometer_selection", "frustratometer_settings",
     }

@@ -31,6 +31,7 @@ from services.workflow_adapter_registry import (
     WORKFLOW_ADAPTER_REGISTRY,
     register_workflow_adapter,
 )
+register_workflow_adapter("conformational_mapping", "bms.cm.bioemu2.adapter.v1")
 from model_registry import get_registry
 from services.resource_usage_evidence import (
     GLOBAL_DISPATCH_AUTHORITY_PARAM,
@@ -649,7 +650,7 @@ def scheduler_job_identity(attempt_id: str, scheduler: Mapping[str, Any]) -> str
 
 def _cm_submission_source_ids(submission: dict[str, Any]) -> list[str]:
     backend = submission.get("backend")
-    if backend == "protenix_v2_ensemble":
+    if backend in {"protenix_v2_ensemble", "bioemu2_ensemble"}:
         values = [submission.get("registered_snapshot_id")]
     elif backend == "confornets":
         values = [
@@ -732,6 +733,7 @@ def _validate_workflow_payload(
         stage = payload.get("stage")
         stage_by_adapter = {
             "bms.cm.protenix_v2.adapter.v1": ("protenix_v2_sampling", "protenix_v2_ensemble"),
+            "bms.cm.bioemu2.adapter.v1": ("bioemu2_sampling", "bioemu2_ensemble"),
             "bms.cm.confornets.adapter.v1": ("confornets_sampling", "confornets"),
         }
         if adapter_id not in stage_by_adapter:
@@ -3735,6 +3737,7 @@ class ExistingJobMaterializer:
 
     _CM_MATERIALIZERS = {
         "bms.cm.protenix_v2.adapter.v1",
+        "bms.cm.bioemu2.adapter.v1",
         "bms.cm.confornets.adapter.v1",
     }
 

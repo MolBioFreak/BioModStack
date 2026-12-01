@@ -39,6 +39,7 @@ from services.scientific_artifacts import (
     resolve_json_value,
 )
 
+from .bioemu2_contract import BIOEMU2_BACKEND
 from .contracts import (
     ContractValidationError,
     canonical_json_bytes,
@@ -59,9 +60,33 @@ from .state_landscape_analysis import (
 
 RESULT_CONTRACT_BY_BACKEND = {
     "protenix_v2_ensemble": "conformational_mapping_protenix_v1",
+    BIOEMU2_BACKEND: "conformational_mapping_bioemu2_v1",
     "confornets": "conformational_mapping_confornets_v1",
     "external_import": "conformational_mapping_import_v1",
 }
+
+
+def _ensure_bioemu2_result_contract_registered() -> None:
+    from services import result_contracts as _rc
+
+    if any(item.contract_id == "conformational_mapping_bioemu2_v1" for item in _rc._RESULT_CONTRACT_DEFINITIONS):
+        return
+    _rc._RESULT_CONTRACT_DEFINITIONS.append(
+        _rc.ResultContractDefinition(
+            contract_id="conformational_mapping_bioemu2_v1",
+            model_ids=["conformational_mapping"],
+            artifact_classes=["monomer_conformation"],
+            result_sets=["cm_bioemu2_ensemble"],
+            supported_analyzers=list(_rc._CM_ANALYZERS),
+            viewer_capabilities=list(_rc._CM_VIEWER_CAPABILITIES),
+            required_fields=["artifact_class", "candidate_id", "backend_coordinates", "manifest_sha256"],
+            required_artifacts=["structure", "native_manifest", "ensemble_manifest"],
+            notes="Complete-complex BioEmu2 all-atom conformational hypotheses with physicality metadata.",
+        )
+    )
+
+
+_ensure_bioemu2_result_contract_registered()
 TERMINAL_STATES = frozenset({"completed", "failed", "cancelled"})
 RETRYABLE_STATES = frozenset({"failed", "cancelled"})
 # A state-analysis artifact cannot materialize more rows than this derivation cap.
@@ -72,7 +97,7 @@ _RECORD_TYPES = frozenset(
     {
         "ensemble", "native_manifest", "structure_map", "landscape", "frustratometer_summary", "analysis",
         "state_landscape_analysis", "handoff", "resampling", "lineage", "support", "missingness",
-        "failure_receipt",
+        "failure_receipt", "bioemu2_mds",
     }
 )
 _CM_LANDSCAPE_PARQUET_SCHEMA = pa.schema([
@@ -477,6 +502,62 @@ async def persist_derived_record(
     await _replace_record(session, request_id, record_type, record_key, payload)
 
 
+async def persist_bioemu2_mds_record(
+    session: AsyncSession,
+    request_id: str,
+    payload: Mapping[str, Any],
+    *,
+    record_key: str = "cm_bioemu2_mds_v1",
+) -> None:
+    """Persist or upgrade a controller-computed BioEmu2 Stats Toolkit MDS record."""
+
+    digest = canonical_sha256(payload)
+    existing = (
+        await session.execute(
+            select(ConformationalMappingRecord).where(
+                ConformationalMappingRecord.request_id == request_id,
+                ConformationalMappingRecord.record_type == "bioemu2_mds",
+                ConformationalMappingRecord.record_key == record_key,
+            )
+        )
+    ).scalar_one_or_none()
+    if existing is not None:
+        if existing.content_sha256 == digest:
+            return
+        existing_payload = resolve_json_value(existing.payload_json)
+        if isinstance(existing_payload, Mapping) and existing_payload.get("status") == "unavailable":
+            await session.execute(
+                delete(ConformationalMappingRecord).where(
+                    ConformationalMappingRecord.id == existing.id,
+                )
+            )
+            await session.flush()
+            artifact_ref = await publish_json_payload(
+                session,
+                owner_kind="conformational_mapping_record",
+                owner_id=f"{request_id}:bioemu2_mds:{record_key}:{digest[:16]}",
+                role="payload",
+                schema_id="bms.cm.bioemu2_mds.v1",
+                payload=payload,
+                source_sha256=digest,
+            )
+            session.add(
+                ConformationalMappingRecord(
+                    id=str(uuid.uuid4()),
+                    request_id=request_id,
+                    record_type="bioemu2_mds",
+                    record_key=record_key,
+                    content_sha256=digest,
+                    payload_json=artifact_ref,
+                )
+            )
+            await session.flush()
+            return
+        raise ConformationalPersistenceError("bioemu2_mds record conflicts with previously ingested bytes")
+    await _replace_record(session, request_id, "bioemu2_mds", record_key, payload)
+    await session.flush()
+
+
 async def supersede_cm_analysis_bundle(
     session: AsyncSession,
     request_id: str,
@@ -741,7 +822,8 @@ async def ingest_result_bundle(
             'cm_frustration_landscape_v1', 'cm_frustratometer_summary_v1',
             'cm_analysis_v1', 'cm_mutagenesis_handoff_v1',
             'cm_runtime_image_receipt_v1', 'cm_protenix_execution_snapshot_v1',
-            'cm_protenix_runtime_attestation_v1',
+            'cm_protenix_runtime_attestation_v1', 'cm_bioemu2_execution_snapshot_v1',
+            'cm_bioemu2_runtime_attestation_v1',
         }
         core_bundle = {
             key: value for key, value in bundle.items()
@@ -787,13 +869,14 @@ async def ingest_result_bundle(
         raise ConformationalPersistenceError("result coordinates do not equal stored request authority")
     if ensemble["native_manifest_path"] != "cm_native_artifacts_v1.json":
         raise ConformationalPersistenceError("native manifest path is not canonical")
-    if record.backend == "protenix_v2_ensemble":
+    if record.backend in {"protenix_v2_ensemble", BIOEMU2_BACKEND}:
         runtime_attestations = [
             item for item in native["files"]
             if item.get("candidate_id") is None and item.get("semantic_role") == "runtime_attestation"
         ]
         if len(runtime_attestations) != 1 or ensemble.get("runtime_attestation_sha256") != runtime_attestations[0]["sha256"]:
-            raise ConformationalPersistenceError("Protenix runtime attestation is not bound to the ensemble")
+            label = "Protenix" if record.backend == "protenix_v2_ensemble" else "BioEmu2"
+            raise ConformationalPersistenceError(f"{label} runtime attestation is not bound to the ensemble")
     descriptor = ensemble.get("resume_descriptor")
     if ensemble.get("resumable") is True and ensemble.get("resume_key") == "0" * 64:
         raise ConformationalPersistenceError("resumable canonical result has no immutable resume identity")

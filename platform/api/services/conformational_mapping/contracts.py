@@ -20,6 +20,12 @@ from jsonschema import Draft202012Validator, FormatChecker
 from referencing import Registry, Resource
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError, WithJsonSchema, computed_field, model_validator
 from services.frustratometer.settings import classify_frustration_index as _classify_frustration_index
+from .bioemu2_contract import (
+    BIOEMU2_BACKEND,
+    BioEmu2ContractError,
+    normalize_candidate_physicality,
+    normalize_cm_bioemu2_settings,
+)
 
 
 def _cm_singleresidue_class(score: float) -> str:
@@ -48,6 +54,10 @@ SCHEMA_FILENAMES = {
     "cm_runtime_image_receipt_v1": "cm_runtime_image_receipt_v1.schema.json",
     "cm_protenix_execution_snapshot_v1": "cm_protenix_execution_snapshot_v1.schema.json",
     "cm_protenix_runtime_attestation_v1": "cm_protenix_runtime_attestation_v1.schema.json",
+}
+_OPTIONAL_SCHEMA_FILENAMES = {
+    "cm_bioemu2_execution_snapshot_v1": "cm_bioemu2_execution_snapshot_v1.schema.json",
+    "cm_bioemu2_runtime_attestation_v1": "cm_bioemu2_runtime_attestation_v1.schema.json",
 }
 _SCHEMA_ROOT = Path(__file__).resolve().parents[4] / "schemas" / "conformational_mapping"
 _ALLOWED_ENTITY_TYPES = {"protein", "dna", "rna", "ligand_ccd", "ligand_smiles", "ion"}
@@ -98,6 +108,7 @@ _PROTEIN_ATOMS = {
 }
 _CANDIDATE_ROLES = {
     "protenix_v2_ensemble": ("authoritative_cif", "confidence_json", "full_data_json"),
+    BIOEMU2_BACKEND: ("authoritative_cif",),
     "confornets": ("authoritative_cif", "confidence_json", "full_data_json"),
     "external_import": ("authoritative_cif",),
 }
@@ -107,6 +118,13 @@ _GLOBAL_ROLES = {
         "coordinate_ledger", "coordinate_context", "preprocessing_record", "msa_record",
         "template_record", "runtime_attestation", "runtime_image_receipt",
         "execution_snapshot_receipt", "preprocess", "optional_analytics", "native_state",
+    },
+    BIOEMU2_BACKEND: {
+        "runtime_input", "feature_policy", "log", "runtime_config", "composition_audit",
+        "coordinate_ledger", "coordinate_context", "preprocessing_record", "msa_record",
+        "template_record", "runtime_attestation", "runtime_image_receipt",
+        "execution_snapshot_receipt", "preprocess", "optional_analytics", "native_state",
+        "command_log", "runtime_provenance", "request", "receipt",
     },
     "confornets": {
         "request", "preprocess", "native_state", "loss", "optional_analytics",
@@ -120,6 +138,9 @@ _REQUIRED_GLOBAL_ROLES = {
         "coordinate_ledger", "coordinate_context", "preprocessing_record", "msa_record",
         "template_record", "runtime_attestation", "runtime_image_receipt",
         "execution_snapshot_receipt",
+    },
+    BIOEMU2_BACKEND: {
+        "runtime_attestation",
     },
     "confornets": {
         "request", "preprocess", "command_log", "runtime_provenance",
@@ -222,10 +243,9 @@ def _require_sha256(value: str, field: str) -> None:
 
 
 def load_schema(schema_key: str) -> dict[str, Any]:
-    try:
-        filename = SCHEMA_FILENAMES[schema_key]
-    except KeyError as exc:
-        raise ContractValidationError(f"unknown schema key: {schema_key}") from exc
+    filename = SCHEMA_FILENAMES.get(schema_key) or _OPTIONAL_SCHEMA_FILENAMES.get(schema_key)
+    if filename is None:
+        raise ContractValidationError(f"unknown schema key: {schema_key}")
     path = _SCHEMA_ROOT / filename
     try:
         schema = canonical_json_loads(path.read_bytes())
@@ -283,6 +303,15 @@ def validate_schema(schema_key: str, instance: Any) -> None:
             selection = instance["frustratometer_selection"]
             if selection["max_candidates"] is not None and selection["selection_mode"] == "all":
                 raise ContractValidationError("frustratometer_selection.selection_mode cannot be all when max_candidates is set")
+        if instance["backend"] == BIOEMU2_BACKEND:
+            if "bioemu2" not in instance:
+                raise ContractValidationError("bioemu2 settings are required for bioemu2_ensemble")
+            try:
+                normalize_cm_bioemu2_settings(instance["bioemu2"])
+            except BioEmu2ContractError as exc:
+                raise ContractValidationError(str(exc)) from exc
+        elif "bioemu2" in instance:
+            raise ContractValidationError("bioemu2 settings are invalid for the selected backend")
         if "state_landscape_comparison" in instance:
             validate_state_landscape_comparison_request(instance, instance["state_landscape_comparison"])
         expected_request_hash = request_sha256(instance)
@@ -623,6 +652,13 @@ class ProtenixCoordinates(_StrictModel):
     sample_index: int = Field(ge=0)
 
 
+class BioEmu2Coordinates(_StrictModel):
+    backend: Literal["bioemu2_ensemble"]
+    target_id: str = Field(min_length=1)
+    ordered_seed: int = Field(ge=-(2**31), le=2**31 - 1)
+    sample_index: int = Field(ge=0)
+
+
 class ConforNetsCoordinates(_StrictModel):
     backend: Literal["confornets"]
     target_id: str = Field(min_length=1)
@@ -644,13 +680,15 @@ class ExternalImportCoordinates(_StrictModel):
 
 
 BackendCoordinates = Annotated[
-    ProtenixCoordinates | ConforNetsCoordinates | ExternalImportCoordinates,
+    ProtenixCoordinates | BioEmu2Coordinates | ConforNetsCoordinates | ExternalImportCoordinates,
     Field(discriminator="backend"),
 ]
 _COORDINATE_ADAPTER = TypeAdapter(BackendCoordinates)
 
 
-def parse_backend_coordinates(value: Any) -> ProtenixCoordinates | ConforNetsCoordinates | ExternalImportCoordinates:
+def parse_backend_coordinates(
+    value: Any,
+) -> ProtenixCoordinates | BioEmu2Coordinates | ConforNetsCoordinates | ExternalImportCoordinates:
     return _COORDINATE_ADAPTER.validate_python(value, strict=True)
 
 
@@ -667,6 +705,8 @@ def candidate_id(coordinates: Mapping[str, Any] | BackendCoordinates) -> str:
     slug = _target_slug(parsed.target_id)
     if isinstance(parsed, ProtenixCoordinates):
         return f"cm_ptx_{slug}_{canonical_sha256(value)[:20]}"
+    if isinstance(parsed, BioEmu2Coordinates):
+        return f"cm_be2_{slug}_{canonical_sha256(value)[:20]}"
     if isinstance(parsed, ConforNetsCoordinates):
         return f"cm_cn_{slug}_{canonical_sha256(value)[:20]}"
     return f"cm_imp_{slug}_{parsed.staged_index:06d}_{parsed.source_content_sha256[:16]}"
@@ -715,7 +755,7 @@ class ResumeDescriptor(_StrictModel):
     request_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
     source_snapshot_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
     complex_snapshot_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
-    backend: Literal["protenix_v2_ensemble", "confornets", "external_import"]
+    backend: Literal["protenix_v2_ensemble", "bioemu2_ensemble", "confornets", "external_import"]
     backend_version: str = Field(min_length=1)
     backend_commit: str = Field(min_length=1)
     runtime_identity: str = Field(min_length=1)
@@ -760,8 +800,12 @@ class ResumeDescriptor(_StrictModel):
             raise ValueError("coordinate plan contains duplicates")
         if self.expected_candidate_cardinality != len(self.coordinate_plan):
             raise ValueError("expected candidate cardinality does not match coordinate plan")
-        if self.backend == "protenix_v2_ensemble":
-            seeds = [coordinate.ordered_seed for coordinate in parsed if isinstance(coordinate, ProtenixCoordinates)]
+        if self.backend in {"protenix_v2_ensemble", BIOEMU2_BACKEND}:
+            seeds = [
+                coordinate.ordered_seed
+                for coordinate in parsed
+                if isinstance(coordinate, (ProtenixCoordinates, BioEmu2Coordinates))
+            ]
             if set(seeds) != set(self.ordered_seeds):
                 raise ValueError("coordinate plan seed set does not match ordered seeds")
             expected_pairs = {
@@ -772,7 +816,7 @@ class ResumeDescriptor(_StrictModel):
             actual_pairs = {
                 (coordinate.ordered_seed, coordinate.sample_index)
                 for coordinate in parsed
-                if isinstance(coordinate, ProtenixCoordinates)
+                if isinstance(coordinate, (ProtenixCoordinates, BioEmu2Coordinates))
             }
             if actual_pairs != expected_pairs:
                 raise ValueError("coordinate plan does not equal ordered seed/sample product")
@@ -916,6 +960,18 @@ def validate_ensemble(instance: Mapping[str, Any]) -> None:
             raise ContractValidationError("ensemble candidate backend mismatch")
         if candidate["candidate_id"] != candidate_id(coordinate):
             raise ContractValidationError("ensemble candidate ID does not match coordinates")
+        if instance["backend"] == BIOEMU2_BACKEND:
+            if "physicality" not in candidate:
+                raise ContractValidationError("BioEmu2 ensemble candidate requires physicality metadata")
+            try:
+                normalize_candidate_physicality(candidate["physicality"])
+            except BioEmu2ContractError as exc:
+                raise ContractValidationError(str(exc)) from exc
+        elif "physicality" in candidate:
+            try:
+                normalize_candidate_physicality(candidate["physicality"])
+            except BioEmu2ContractError as exc:
+                raise ContractValidationError(str(exc)) from exc
         paths.append(candidate["authoritative_structure_path"])
         paths.extend(candidate["sidecar_paths"])
     for path in paths:
@@ -1103,14 +1159,55 @@ def validate_handoff(instance: Mapping[str, Any]) -> None:
         raise ContractValidationError("handoff idempotency_key mismatch")
 
 
+def _validate_optional_bioemu2_bundle_member(schema_key: str, instance: Any) -> None:
+    schema_path = _SCHEMA_ROOT / _OPTIONAL_SCHEMA_FILENAMES[schema_key]
+    if schema_path.is_file():
+        validate_schema(schema_key, instance)
+        return
+    _check_canonical_value(instance)
+    if not isinstance(instance, Mapping):
+        raise ContractValidationError(f"{schema_key} must be an object")
+    if schema_key == "cm_bioemu2_execution_snapshot_v1":
+        if (
+            instance.get("schema_name") != "cm_bioemu2_execution_snapshot"
+            or instance.get("schema_version") != 1
+            or instance.get("status") != "verified_before_execution"
+        ):
+            raise ContractValidationError("cm_bioemu2_execution_snapshot_v1 header is invalid")
+        checkpoint = instance.get("checkpoint")
+        if not isinstance(checkpoint, Mapping):
+            raise ContractValidationError("cm_bioemu2_execution_snapshot_v1 requires checkpoint receipt")
+        return
+    if schema_key == "cm_bioemu2_runtime_attestation_v1":
+        if (
+            instance.get("schema_name") != "cm_bioemu2_runtime_attestation"
+            or instance.get("schema_version") != 1
+            or instance.get("status") != "observed_and_verified"
+        ):
+            raise ContractValidationError("cm_bioemu2_runtime_attestation_v1 header is invalid")
+        digest = instance.get("container_digest")
+        if not isinstance(digest, str) or not re.fullmatch(r"^sha256:[0-9a-f]{64}$", digest):
+            raise ContractValidationError("cm_bioemu2_runtime_attestation_v1 container_digest is invalid")
+        for sha_field in ("checkpoint_sha256", "attestation_sha256"):
+            value = instance.get(sha_field)
+            if not isinstance(value, str) or not SHA256_RE.fullmatch(value):
+                raise ContractValidationError(f"cm_bioemu2_runtime_attestation_v1 {sha_field} is invalid")
+        return
+    raise ContractValidationError(f"unknown optional schema key: {schema_key}")
+
+
 def validate_contract_bundle(bundle: Mapping[str, Any], *, resume_descriptor: Mapping[str, Any] | None = None) -> None:
     """Validate all present v1 records and their authoritative cross-bindings."""
 
-    unknown = set(bundle) - set(SCHEMA_FILENAMES)
+    allowed_keys = set(SCHEMA_FILENAMES) | set(_OPTIONAL_SCHEMA_FILENAMES)
+    unknown = set(bundle) - allowed_keys
     if unknown:
         raise ContractValidationError(f"unknown contract bundle members: {sorted(unknown)}")
     for schema_key, instance in bundle.items():
-        validate_schema(schema_key, instance)
+        if schema_key in _OPTIONAL_SCHEMA_FILENAMES:
+            _validate_optional_bioemu2_bundle_member(schema_key, instance)
+        else:
+            validate_schema(schema_key, instance)
 
     request = bundle.get("cm_request_v1")
     snapshot = bundle.get("cm_complex_snapshot_v1")
@@ -1187,13 +1284,14 @@ def validate_contract_bundle(bundle: Mapping[str, Any], *, resume_descriptor: Ma
         ]
         if Counter(candidate_native_paths) != Counter(required_native_paths):
             raise ContractValidationError("native candidate artifacts are missing, extra, or duplicated")
-        if ensemble["backend"] == "protenix_v2_ensemble":
+        if ensemble["backend"] in {"protenix_v2_ensemble", BIOEMU2_BACKEND}:
             attestation_records = [
                 record for record in native["files"]
                 if record["candidate_id"] is None and record["semantic_role"] == "runtime_attestation"
             ]
             if len(attestation_records) != 1:
-                raise ContractValidationError("Protenix native manifest must contain one runtime attestation")
+                label = "Protenix" if ensemble["backend"] == "protenix_v2_ensemble" else "BioEmu2"
+                raise ContractValidationError(f"{label} native manifest must contain one runtime attestation")
             if ensemble.get("runtime_attestation_sha256") != attestation_records[0]["sha256"]:
                 raise ContractValidationError("ensemble runtime attestation hash mismatch")
     if snapshot and structure_map:

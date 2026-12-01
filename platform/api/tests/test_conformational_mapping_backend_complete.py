@@ -101,6 +101,7 @@ def test_external_import_contract_is_singular() -> None:
 def test_registered_global_cm_adapters_equal_executable_materializers() -> None:
     expected = {
         "bms.cm.protenix_v2.adapter.v1",
+        "bms.cm.bioemu2.adapter.v1",
         "bms.cm.confornets.adapter.v1",
     }
     assert set(global_adapter.EXECUTABLE_CM_ADAPTERS) == expected

@@ -20,6 +20,16 @@ from services.conformational_mapping.import_snapshot import MAX_IMPORT_MMCIF_BYT
 from services.workflow_request_types import NativeWorkflowDependencyRequest
 from pathlib import Path
 from services.conformational_mapping.contracts import FeaturePolicy, canonical_sha256, validate_feature_policy
+from services.conformational_mapping.bioemu2_contract import (
+    BIOEMU2_BACKEND,
+    BIOEMU2_CHECKPOINT_SHA256,
+    BIOEMU2_CONFIG_SHA256,
+    BIOEMU2_MODEL_ID,
+    BIOEMU2_UPSTREAM_COMMIT,
+    BIOEMU2_UPSTREAM_TAG,
+    BioEmu2ContractError,
+    normalize_cm_bioemu2_settings,
+)
 from services.conformational_mapping import frustratometer_adapter
 from services.conformational_mapping.frustratometer_adapter import (
     FrustratometerAdapterError,
@@ -151,7 +161,7 @@ class SubmitRequest(BaseModel):
     execution_policy: ExecutionPolicy = Field(default_factory=ExecutionPolicy)
     notes: str = Field(default="", max_length=4000)
     idempotency_key: str | None = Field(default=None, min_length=1, max_length=128)
-    backend: Literal["protenix_v2_ensemble", "confornets", "external_import"]
+    backend: Literal["protenix_v2_ensemble", "bioemu2_ensemble", "confornets", "external_import"]
     ordered_seeds: list[int] = Field(min_length=1)
     samples_per_seed: int = Field(ge=1, le=100)
     feature_policy: Annotated[dict[str, Any], WithJsonSchema(FeaturePolicy.model_json_schema())]
@@ -165,6 +175,7 @@ class SubmitRequest(BaseModel):
     registered_config_id: str | None = None
     registered_transfer_id: str | None = None
     confornets: dict[str, Any] | None = None
+    bioemu2: dict[str, Any] | None = None
     state_landscape_comparison: dict[str, Any] | None = None
     frustratometer_requiredness: Literal['required', 'optional', 'disabled'] = 'required'
     frustratometer_selection: FrustratometerSelectionRequest | None = None
@@ -186,8 +197,23 @@ class SubmitRequest(BaseModel):
         except FrustratometerAdapterError as exc:
             raise ValueError(str(exc)) from exc
 
+    @field_validator('bioemu2', mode='before')
+    @classmethod
+    def _validate_bioemu2_settings(cls, value: Any) -> dict[str, Any] | None:
+        if value is None:
+            return None
+        try:
+            return normalize_cm_bioemu2_settings(value)
+        except BioEmu2ContractError as exc:
+            raise ValueError(str(exc)) from exc
+
     @model_validator(mode='after')
     def _validate_frustratometer_controls(self) -> 'SubmitRequest':
+        if self.backend == BIOEMU2_BACKEND:
+            if self.bioemu2 is None:
+                self.bioemu2 = normalize_cm_bioemu2_settings(None)
+        elif self.bioemu2 is not None:
+            raise ValueError('bioemu2 settings are only valid for bioemu2_ensemble')
         if self.frustratometer_requiredness == 'disabled':
             if self.state_landscape_comparison is not None:
                 raise ValueError('state_landscape_comparison requires PyTorch Frustratometer')
@@ -728,11 +754,12 @@ async def _normalize_cm_submission(
     sequence_source: ConformationalMappingSource | None = None
     snapshots: list[Any] = []
     settings: dict[str, Any] = {}
-    if body.backend == "protenix_v2_ensemble":
+    if body.backend in {"protenix_v2_ensemble", BIOEMU2_BACKEND}:
         if (
             body.registered_artifact_ids or body.registered_sequence_id or body.confornets
             or body.registered_reference_ids or body.registered_checkpoint_id
             or body.registered_config_id or body.registered_transfer_id
+            or (body.backend == "protenix_v2_ensemble" and body.bioemu2 is not None)
         ):
             raise HTTPException(status_code=422, detail="inactive backend fields are forbidden")
         snapshot_source = await _source(
@@ -753,7 +780,13 @@ async def _normalize_cm_submission(
             {"target_id": snapshot["target_id"], "target_order": index}
             for index, snapshot in enumerate(snapshots)
         ]
-        params["protenix_snapshot_id"] = snapshot_source.source_id
+        if body.backend == "protenix_v2_ensemble":
+            params["protenix_snapshot_id"] = snapshot_source.source_id
+        else:
+            try:
+                params["bioemu2"] = normalize_cm_bioemu2_settings(body.bioemu2)
+            except BioEmu2ContractError as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
     elif body.backend == "external_import":
         if (
             body.registered_sequence_id or body.confornets or body.registered_reference_ids
@@ -835,7 +868,7 @@ async def _normalize_cm_submission(
         ]
         params["confornets"] = settings
 
-    if body.backend == "protenix_v2_ensemble":
+    if body.backend in {"protenix_v2_ensemble", BIOEMU2_BACKEND}:
         if snapshot_source is None:
             raise HTTPException(status_code=422, detail="registered snapshot authority is unavailable")
         selected_source = snapshot_source
@@ -907,6 +940,7 @@ CM_VRAM_ESTIMATE_MB = {
     # packable under default 0.90 fill + 2,048 MiB safety margin), while still
     # rejecting 15,360 MiB T4 targets and keeping one job per 23-24 GB card.
     "protenix_v2_ensemble": 16_000,
+    BIOEMU2_BACKEND: 10_000,
 }
 
 RETRY_REQUIRED_SIDECARS = frozenset({
@@ -1075,6 +1109,35 @@ def runtime_registry(backend: str, *, run_frustratometer: bool = True) -> dict[s
             "container_digest": f"sha256:{digest}",
             "checkpoint_sha256": _sha256_path(checkpoint),
             "checkpoint_relative_path": "checkpoint/protenix-v2.pt",
+            "analysis_runtime": analysis_runtime,
+        }
+    if backend == BIOEMU2_BACKEND:
+        digest = _registered_image_digest("BMS_BIOEMU2_CONTAINER_PATH")
+        weights_env = os.environ.get("BMS_BIOEMU2_WEIGHTS", "").strip()
+        weights_root = Path(weights_env) if weights_env else (get_weights_root() / "bioemu2")
+        checkpoint = weights_root / BIOEMU2_MODEL_ID / "checkpoint.ckpt"
+        config = weights_root / BIOEMU2_MODEL_ID / "config.yaml"
+        if (
+            not checkpoint.is_file()
+            or checkpoint.is_symlink()
+            or not config.is_file()
+            or config.is_symlink()
+        ):
+            raise HTTPException(status_code=503, detail="registered BioEmu2 runtime is unavailable")
+        return {
+            "schema_name": "cm_runtime_registry",
+            "schema_version": 1,
+            "backend_version": BIOEMU2_UPSTREAM_TAG,
+            "backend_commit": BIOEMU2_UPSTREAM_COMMIT,
+            "runtime_identity": f"installed-{BIOEMU2_MODEL_ID}",
+            "model_id": BIOEMU2_MODEL_ID,
+            "container_digest": f"sha256:{digest}",
+            "checkpoint_sha256": _sha256_path(checkpoint),
+            "checkpoint_relative_path": f"{BIOEMU2_MODEL_ID}/checkpoint.ckpt",
+            "config_sha256": _sha256_path(config),
+            "config_relative_path": f"{BIOEMU2_MODEL_ID}/config.yaml",
+            "expected_checkpoint_sha256": BIOEMU2_CHECKPOINT_SHA256,
+            "expected_config_sha256": BIOEMU2_CONFIG_SHA256,
             "analysis_runtime": analysis_runtime,
         }
     return {

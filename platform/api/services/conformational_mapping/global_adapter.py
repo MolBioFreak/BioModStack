@@ -22,6 +22,11 @@ from services.conformational_mapping.submission import (
     validate_cm_submission_target_capacity as _validate_cm_submission_target_capacity,
 )
 from services.conformational_mapping.submission import _PERSONAL_WORKFLOW_PRINCIPAL, _bind_analysis_policy, _bind_confornets_submission_policy, _bind_runtime_policy, _managed_checkpoint_for_submission, _server_confornets_identity
+from services.conformational_mapping.bioemu2_contract import (
+    BIOEMU2_BACKEND,
+    BioEmu2ContractError,
+    normalize_cm_bioemu2_settings,
+)
 from services.conformational_mapping.contracts import (
     canonical_json_loads,
     canonical_sha256,
@@ -50,6 +55,7 @@ from experiment_services import (
 
 _GENERATOR_ADAPTERS = {
     "bms.cm.protenix_v2.adapter.v1": "protenix_v2_ensemble",
+    "bms.cm.bioemu2.adapter.v1": BIOEMU2_BACKEND,
     "bms.cm.confornets.adapter.v1": "confornets",
 }
 EXECUTABLE_CM_ADAPTERS = frozenset(_GENERATOR_ADAPTERS)
@@ -319,11 +325,16 @@ async def _materialize_preallocated_cm_job(
         "runtime_policy": runtime_policy,
         "analysis_policy": analysis_policy,
     }
-    for field in ("frustratometer_settings", "state_landscape_comparison"):
+    for field in (
+        "frustratometer_settings",
+        "frustratometer_requiredness",
+        "frustratometer_selection",
+        "state_landscape_comparison",
+    ):
         if field in submission:
             request_params[field] = copy.deepcopy(submission[field])
     analysis_targets: list[dict[str, Any]]
-    if backend == "protenix_v2_ensemble":
+    if backend in {"protenix_v2_ensemble", BIOEMU2_BACKEND}:
         snapshot_source = await _source(core_session, str(submission["registered_snapshot_id"]), "complex_snapshot")
         staged = stage_registered_assets(
             [_registered(snapshot_source)],
@@ -334,14 +345,21 @@ async def _materialize_preallocated_cm_job(
         if isinstance(snapshots, dict):
             snapshots = [snapshots]
         if not isinstance(snapshots, list) or not snapshots:
-            raise DispatchFailure("CM Protenix snapshot bundle is empty")
+            label = "Protenix" if backend == "protenix_v2_ensemble" else "BioEmu2"
+            raise DispatchFailure(f"CM {label} snapshot bundle is empty")
         for snapshot in snapshots:
             validate_schema("cm_complex_snapshot_v1", snapshot)
         request_params["targets"] = [
             {"target_id": snapshot["target_id"], "target_order": index}
             for index, snapshot in enumerate(snapshots)
         ]
-        request_params["protenix_snapshot_id"] = snapshot_source.source_id
+        if backend == "protenix_v2_ensemble":
+            request_params["protenix_snapshot_id"] = snapshot_source.source_id
+        else:
+            try:
+                request_params["bioemu2"] = normalize_cm_bioemu2_settings(submission.get("bioemu2"))
+            except BioEmu2ContractError as exc:
+                raise DispatchFailure(str(exc)) from exc
         (output_root / "cm_complex_snapshots_v1.json").write_text(
             json.dumps(snapshots, sort_keys=True, separators=(",", ":")),
             encoding="utf-8",
@@ -453,8 +471,17 @@ async def _materialize_preallocated_cm_job(
     )
     request_payload = json.loads(materialized.request_path.read_text(encoding="utf-8"))
     coordinate_plan = json.loads(materialized.coordinate_plan_path.read_text(encoding="utf-8"))
+    run_frustratometer = request_payload.get("frustratometer_requiredness", "required") != "disabled"
+    if run_frustratometer:
+        registry_payload = _runtime_registry(backend)
+    else:
+        import inspect
+        if "run_frustratometer" in inspect.signature(_runtime_registry).parameters:
+            registry_payload = _runtime_registry(backend, run_frustratometer=False)
+        else:
+            registry_payload = _runtime_registry(backend)
     (output_root / "cm_runtime_registry_v1.json").write_text(
-        json.dumps(_runtime_registry(backend), sort_keys=True, separators=(",", ":")),
+        json.dumps(registry_payload, sort_keys=True, separators=(",", ":")),
         encoding="utf-8",
     )
     token, token_digest = issue_request_capability()
