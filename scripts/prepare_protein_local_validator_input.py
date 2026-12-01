@@ -7,6 +7,7 @@ Do not substitute an ancestor sequence or reduce its noncanonical chemistry.
 from __future__ import annotations
 
 import argparse
+import copy
 import hashlib
 import json
 import re
@@ -174,16 +175,27 @@ def extract_protein_components(path: Path) -> list[dict]:
     return [component for component in _molecules(path)[0] if component["molecule_type"] == "protein"]
 
 
-def build_contract(path: Path, model_seeds: list[int], requested_candidate_id: str | None = None) -> dict[str, object]:
+def build_contract(
+    path: Path,
+    model_seeds: list[int],
+    requested_candidate_id: str | None = None,
+    *,
+    opendde_seeds: list[int] | None = None,
+) -> dict[str, object]:
     resolved = path.resolve()
     components, sequences, bonds, mapping = _molecules(resolved)
     name = candidate_id(Path(requested_candidate_id)) if requested_candidate_id else candidate_id(resolved)
     task = {"name": name, "modelSeeds": model_seeds, "sequences": sequences}
     if bonds:
         task["covalent_bonds"] = bonds
+    resolved_opendde_seeds = list(opendde_seeds) if opendde_seeds is not None else list(model_seeds)
+    opendde_task = {"name": name, "modelSeeds": resolved_opendde_seeds, "sequences": copy.deepcopy(sequences)}
+    if bonds:
+        opendde_task["covalent_bonds"] = copy.deepcopy(bonds)
     return {"schema_version": 1, "candidate_id": name, "source_file": resolved.name,
             "source_sha256": hashlib.sha256(resolved.read_bytes()).hexdigest(),
-            "components": components, "source_residue_map": mapping, "protenix_input": [task]}
+            "components": components, "source_residue_map": mapping,
+            "protenix_input": [task], "opendde_input": [opendde_task]}
 
 
 def parse_args() -> argparse.Namespace:
@@ -192,7 +204,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--candidate-id")
     parser.add_argument("--contract-out", required=True, type=Path)
     parser.add_argument("--protenix-out", required=True, type=Path)
+    parser.add_argument("--opendde-out", type=Path, default=None)
     parser.add_argument("--model-seeds", default="42")
+    parser.add_argument("--opendde-seeds", default="101")
     return parser.parse_args()
 
 
@@ -201,9 +215,14 @@ def main() -> int:
     seeds = [int(value.strip()) for value in args.model_seeds.split(",") if value.strip()]
     if not seeds:
         raise ValueError("at least one Protenix model seed is required")
-    contract = build_contract(args.input_pdb, seeds, args.candidate_id)
+    opendde_seeds = [int(value.strip()) for value in args.opendde_seeds.split(",") if value.strip()]
+    if not opendde_seeds:
+        raise ValueError("at least one OpenDDE v2 model seed is required")
+    contract = build_contract(args.input_pdb, seeds, args.candidate_id, opendde_seeds=opendde_seeds)
     args.contract_out.write_text(json.dumps(contract, indent=2) + "\n", encoding="utf-8")
     args.protenix_out.write_text(json.dumps(contract["protenix_input"], indent=2) + "\n", encoding="utf-8")
+    if args.opendde_out is not None:
+        args.opendde_out.write_text(json.dumps(contract["opendde_input"], indent=2) + "\n", encoding="utf-8")
     return 0
 
 

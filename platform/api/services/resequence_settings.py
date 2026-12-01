@@ -31,6 +31,14 @@ VALIDATORS: dict[str, tuple[str, str, tuple[str, ...], dict[str, str]]] = {
     "protenix_v2": ("protenix", "predict", (
         "protenix_n_sample", "protenix_n_step", "protenix_n_cycle", "protenix_seeds", "protenix_use_msa",
     ), {}),
+    "opendde_v2": ("opendde", "predict", (
+        "opendde_checkpoint", "opendde_n_sample", "opendde_n_step", "opendde_n_cycle",
+        "opendde_seeds", "opendde_use_msa", "opendde_dtype", "opendde_kernel_mode",
+        "opendde_low_memory", "opendde_numeric_mode", "opendde_triatt_kernel",
+        "opendde_trimul_kernel", "opendde_enable_cache", "opendde_enable_fusion",
+        "opendde_enable_tf32", "opendde_deterministic", "opendde_use_tfg_guidance",
+        "opendde_need_atom_confidence", "opendde_cp_size",
+    ), {}),
     "boltz2": ("boltz2", "predict", (
         "boltz_recycling_steps", "boltz_sampling_steps", "boltz_diffusion_samples", "boltz_max_parallel_samples",
         "boltz_seed", "boltz_use_potentials", "boltz_method",

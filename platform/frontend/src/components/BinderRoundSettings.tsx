@@ -9,7 +9,7 @@ import { binderRoundDesigners, binderRoundPredictors, blindFixedParameters, chan
 
 import { roundCatalogFields, roundControlGroups, roundControlLabel } from '../lib/binderRoundControls';
 
-const names: Record<string, string> = { proteinmpnn: 'ProteinMPNN', fampnn: 'FA-MPNN', caliby_binder: 'Caliby', protenix: 'Protenix V2 (recommended)', boltz2: 'Boltz-2', esmfold2: 'ESMFold2' };
+const names: Record<string, string> = { proteinmpnn: 'ProteinMPNN', fampnn: 'FA-MPNN', caliby_binder: 'Caliby', protenix: 'Protenix V2 (recommended)', opendde: 'OpenDDE v2', boltz2: 'Boltz-2', esmfold2: 'ESMFold2' };
 const models = [...binderRoundDesigners, ...binderRoundPredictors];
 const input = 'rounded-lg border border-[var(--border-primary)] bg-[var(--bg-primary)] p-2 text-sm';
 
@@ -178,7 +178,7 @@ export function InitialInvocationSettings({ draft, onChange }: {
                     <div className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">Stage 3 · {predOn ? 'Enabled' : 'Optional'}</div>
                     <div className="mt-0.5 text-xs font-semibold text-slate-100">Structure Verification</div>
                     <div className={`mt-0.5 text-[11px] ${predOn ? 'text-emerald-300' : 'text-slate-400'}`}>
-                        {predInfo.models.length > 0 ? `${predInfo.models.join(', ')} · Frustratometer slot ready` : 'Add Boltz-2, Protenix, Fold-CP, or ESMFold2'}
+                        {predInfo.models.length > 0 ? `${predInfo.models.join(', ')} · Frustratometer slot ready` : 'Add Boltz-2, Protenix, OpenDDE v2, Fold-CP, or ESMFold2'}
                     </div>
                 </div>
                 <div className={`rounded-lg border px-3 py-2.5 ${mdOn ? 'border-emerald-500/45 bg-emerald-500/10' : 'border-slate-800 bg-[#151d2e]/70 opacity-75'}`}>

@@ -500,12 +500,14 @@ export const AntibodyDenovoTemplate: React.FC<AntibodyDenovoTemplateProps> = ({ 
                 ? 'post_fampnn'
                 : 'post_rfantibody'
     );
-    const [structureValidator, setStructureValidator] = useState<'boltz2' | 'protenix' | 'esmfold2'>(
+    const [structureValidator, setStructureValidator] = useState<'boltz2' | 'protenix' | 'esmfold2' | 'opendde'>(
         initialValues?.structure_validator === 'protenix'
             ? 'protenix'
-            : initialValues?.structure_validator === 'esmfold2'
-                ? 'esmfold2'
-                : 'boltz2'
+            : initialValues?.structure_validator === 'opendde' || initialValues?.structure_validator === 'opendde_v2'
+                ? 'opendde'
+                : initialValues?.structure_validator === 'esmfold2'
+                    ? 'esmfold2'
+                    : 'boltz2'
     );
     // explorationMode is now always true - parallelism controlled via parallelMode
     const [seqsPerDesign, setSeqsPerDesign] = useState(8); // Number of sequence variants per backbone
@@ -1484,7 +1486,8 @@ export const AntibodyDenovoTemplate: React.FC<AntibodyDenovoTemplateProps> = ({ 
                 setShowDnaInput(true);
             }
 
-            if (['protenix', 'boltz2', 'esmfold2'].includes(initialValues.structure_validator)) setStructureValidator(initialValues.structure_validator);
+            if (['protenix', 'boltz2', 'esmfold2', 'opendde'].includes(initialValues.structure_validator)) setStructureValidator(initialValues.structure_validator);
+            else if (initialValues.structure_validator === 'opendde_v2') setStructureValidator('opendde');
 
             // Sequence Designer
             if (initialValues.seq_design_fampnn) setSeqDesigner('fampnn');
@@ -1916,6 +1919,27 @@ export const AntibodyDenovoTemplate: React.FC<AntibodyDenovoTemplateProps> = ({ 
                     protenix_enable_fusion: qualitySettings.protenix_enable_fusion,
                     protenix_auto_oom_retry: qualitySettings.protenix_auto_oom_retry,
                     protenix_oom_retry_attempts: qualitySettings.protenix_oom_retry_attempts,
+                    // OpenDDE v2 structure validation settings (v2-only)
+                    opendde_checkpoint: qualitySettings.opendde_checkpoint,
+                    opendde_seeds: qualitySettings.opendde_seeds,
+                    opendde_n_sample: qualitySettings.opendde_n_sample,
+                    opendde_n_step: qualitySettings.opendde_n_step,
+                    opendde_n_cycle: qualitySettings.opendde_n_cycle,
+                    opendde_use_msa: qualitySettings.opendde_use_msa,
+                    opendde_msa_backend: qualitySettings.opendde_msa_backend,
+                    opendde_dtype: qualitySettings.opendde_dtype,
+                    opendde_kernel_mode: qualitySettings.opendde_kernel_mode,
+                    opendde_low_memory: qualitySettings.opendde_low_memory,
+                    opendde_numeric_mode: qualitySettings.opendde_numeric_mode,
+                    opendde_triatt_kernel: qualitySettings.opendde_triatt_kernel,
+                    opendde_trimul_kernel: qualitySettings.opendde_trimul_kernel,
+                    opendde_enable_cache: qualitySettings.opendde_enable_cache,
+                    opendde_enable_fusion: qualitySettings.opendde_enable_fusion,
+                    opendde_enable_tf32: qualitySettings.opendde_enable_tf32,
+                    opendde_deterministic: qualitySettings.opendde_deterministic,
+                    opendde_use_tfg_guidance: qualitySettings.opendde_use_tfg_guidance,
+                    opendde_need_atom_confidence: qualitySettings.opendde_need_atom_confidence,
+                    opendde_cp_size: qualitySettings.opendde_cp_size,
                     colabfold_api_host: qualitySettings.colabfold_api_host.trim() || undefined,
                     msa_use_gpu: qualitySettings.msa_use_gpu,
                     msa_local_db: qualitySettings.msa_local_db.trim() || undefined,
@@ -2370,6 +2394,27 @@ export const AntibodyDenovoTemplate: React.FC<AntibodyDenovoTemplateProps> = ({ 
                     boltz_anchor_strict: qualitySettings.boltz_anchor_strict,
                     protenix_auto_oom_retry: qualitySettings.protenix_auto_oom_retry,
                     protenix_oom_retry_attempts: qualitySettings.protenix_oom_retry_attempts,
+                    // OpenDDE v2 structure validation settings (v2-only)
+                    opendde_checkpoint: qualitySettings.opendde_checkpoint,
+                    opendde_seeds: qualitySettings.opendde_seeds,
+                    opendde_n_sample: qualitySettings.opendde_n_sample,
+                    opendde_n_step: qualitySettings.opendde_n_step,
+                    opendde_n_cycle: qualitySettings.opendde_n_cycle,
+                    opendde_use_msa: qualitySettings.opendde_use_msa,
+                    opendde_msa_backend: qualitySettings.opendde_msa_backend,
+                    opendde_dtype: qualitySettings.opendde_dtype,
+                    opendde_kernel_mode: qualitySettings.opendde_kernel_mode,
+                    opendde_low_memory: qualitySettings.opendde_low_memory,
+                    opendde_numeric_mode: qualitySettings.opendde_numeric_mode,
+                    opendde_triatt_kernel: qualitySettings.opendde_triatt_kernel,
+                    opendde_trimul_kernel: qualitySettings.opendde_trimul_kernel,
+                    opendde_enable_cache: qualitySettings.opendde_enable_cache,
+                    opendde_enable_fusion: qualitySettings.opendde_enable_fusion,
+                    opendde_enable_tf32: qualitySettings.opendde_enable_tf32,
+                    opendde_deterministic: qualitySettings.opendde_deterministic,
+                    opendde_use_tfg_guidance: qualitySettings.opendde_use_tfg_guidance,
+                    opendde_need_atom_confidence: qualitySettings.opendde_need_atom_confidence,
+                    opendde_cp_size: qualitySettings.opendde_cp_size,
                     colabfold_api_host: qualitySettings.colabfold_api_host.trim() || undefined,
                     msa_use_gpu: qualitySettings.msa_use_gpu,
                     msa_local_db: qualitySettings.msa_local_db.trim() || undefined,
@@ -3233,7 +3278,7 @@ export const AntibodyDenovoTemplate: React.FC<AntibodyDenovoTemplateProps> = ({ 
                     </div>
                     <div className="flex flex-wrap justify-end gap-2 text-[11px]">
                         {isRefinementMode && <span className="rounded-full border px-2.5 py-1" style={themedMutedInsetStyle}>
-                            Validator: <span className="font-medium text-[var(--accent-primary)]">{structureValidator === 'protenix' ? 'Protenix' : structureValidator === 'esmfold2' ? 'ESMFold2' : 'Boltz2'}</span>
+                            Validator: <span className="font-medium text-[var(--accent-primary)]">{structureValidator === 'protenix' ? 'Protenix' : structureValidator === 'opendde' ? 'OpenDDE v2' : structureValidator === 'esmfold2' ? 'ESMFold2' : 'Boltz2'}</span>
                         </span>}
                         {interactiveWorkflow && (
                             <span className="rounded-full border px-2.5 py-1" style={themedTagStyle('var(--warning)')}>
@@ -3285,7 +3330,7 @@ export const AntibodyDenovoTemplate: React.FC<AntibodyDenovoTemplateProps> = ({ 
                                 optional: true,
                             },
                             {
-                                title: structureValidator === 'protenix' ? 'Protenix' : structureValidator === 'esmfold2' ? 'ESMFold2' : 'Boltz2',
+                                title: structureValidator === 'protenix' ? 'Protenix' : structureValidator === 'opendde' ? 'OpenDDE v2' : structureValidator === 'esmfold2' ? 'ESMFold2' : 'Boltz2',
                                 detail: effectiveRunStructureValidation ? 'Structure validation' : 'Hidden until enabled',
                                 accent: effectiveRunStructureValidation ? 'var(--accent-primary)' : undefined,
                                 muted: !effectiveRunStructureValidation,
@@ -3359,7 +3404,7 @@ export const AntibodyDenovoTemplate: React.FC<AntibodyDenovoTemplateProps> = ({ 
                             {([
                                 ['full_loop', 'Full Loop'],
                                 ['fampnn_only', 'FAMPNN Only'],
-                                ['validation_only', structureValidator === 'protenix' ? 'Protenix Only' : 'Boltz2 Only'],
+                                ['validation_only', structureValidator === 'protenix' ? 'Protenix Only' : structureValidator === 'opendde' ? 'OpenDDE v2 Only' : structureValidator === 'esmfold2' ? 'ESMFold2 Only' : 'Boltz2 Only'],
                                 ['ppiflow_only', 'PPIFlow Only'],
                                 ['manual_mutagenesis', 'Manual Mutagenesis'],
                             ] as Array<[RefinementPreset, string]>).map(([preset, label]) => (
@@ -3479,13 +3524,14 @@ export const AntibodyDenovoTemplate: React.FC<AntibodyDenovoTemplateProps> = ({ 
                                 value={structureValidator}
                                 onChange={(e) => {
                                     setRefinementPreset('custom');
-                                    setStructureValidator(e.target.value as 'boltz2' | 'protenix' | 'esmfold2');
+                                    setStructureValidator(e.target.value as 'boltz2' | 'protenix' | 'esmfold2' | 'opendde');
                                 }}
                                 className="mt-2 w-full rounded border border-slate-700 bg-slate-950 px-2 py-1 text-xs text-slate-200 disabled:opacity-50"
                                 disabled={!runStructureValidation}
                             >
                                 <option value="boltz2">Boltz-2</option>
                                 <option value="protenix">Protenix</option>
+                                <option value="opendde">OpenDDE v2</option>
                                 <option value="esmfold2">ESMFold2</option>
                             </select>
                         </label>
@@ -5528,7 +5574,7 @@ export const AntibodyDenovoTemplate: React.FC<AntibodyDenovoTemplateProps> = ({ 
                             </p>
                         </div>
 
-                        <div className="grid grid-cols-3 gap-3">
+                        <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
                             <button
                                 type="button"
                                 onClick={() => setStructureValidator('boltz2')}
@@ -5547,6 +5593,14 @@ export const AntibodyDenovoTemplate: React.FC<AntibodyDenovoTemplateProps> = ({ 
                             </button>
                             <button
                                 type="button"
+                                onClick={() => setStructureValidator('opendde')}
+                                className="rounded-lg border px-3 py-2 text-sm transition-colors"
+                                style={structureValidator === 'opendde' ? themedSelectedStyle('var(--accent-secondary)') : themedInsetStyle}
+                            >
+                                OpenDDE v2
+                            </button>
+                            <button
+                                type="button"
                                 onClick={() => setStructureValidator('esmfold2')}
                                 className="rounded-lg border px-3 py-2 text-sm transition-colors"
                                 style={structureValidator === 'esmfold2' ? themedSelectedStyle('var(--success)') : themedInsetStyle}
@@ -5557,9 +5611,11 @@ export const AntibodyDenovoTemplate: React.FC<AntibodyDenovoTemplateProps> = ({ 
                         <p className="text-xs text-[var(--text-secondary)]">
                             {structureValidator === 'protenix'
                                 ? 'Protenix runtime controls live in Quality Settings; flexible co-fold is default.'
-                                : structureValidator === 'esmfold2'
-                                    ? 'ESMFold2 performs fast MSA-free sequence/complex co-folding. It does not provide ipSAE, and iPTM is not used as a substitute.'
-                                    : 'Boltz-2 runtime controls and filters live in Quality Settings.'}
+                                : structureValidator === 'opendde'
+                                    ? 'OpenDDE v2 (v2-only) runtime, kernel, and context-parallel controls live in Quality Settings; controller-prepared API MSAs only, no templates or local MSA search.'
+                                    : structureValidator === 'esmfold2'
+                                        ? 'ESMFold2 performs fast MSA-free sequence/complex co-folding. It does not provide ipSAE, and iPTM is not used as a substitute.'
+                                        : 'Boltz-2 runtime controls and filters live in Quality Settings.'}
                         </p>
                     </div>
                     )}

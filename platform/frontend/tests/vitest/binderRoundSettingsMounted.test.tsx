@@ -14,7 +14,7 @@ import { binderRoundDesigners, binderRoundPredictors, hydrateBinderRound, roundP
 // Read the actual global contracts, not a reduced collection of hand-written
 // sampling fields. This subprocess only decodes repository YAML; no science runs.
 const catalogs = JSON.parse(execFileSync(process.env.BMS_TEST_PYTHON || 'python3', ['-c',
-    "import json,yaml; from pathlib import Path; p=Path('../api/config/models'); print(json.dumps([yaml.safe_load((p/(x+'.yaml')).read_text()) for x in ['proteinmpnn','fampnn','caliby_binder','protenix','boltz2','esmfold2']]))"], { encoding: 'utf8' }));
+    "import json,yaml; from pathlib import Path; p=Path('../api/config/models'); print(json.dumps([yaml.safe_load((p/(x+'.yaml')).read_text()) for x in ['proteinmpnn','fampnn','caliby_binder','protenix','opendde','boltz2','esmfold2']]))"], { encoding: 'utf8' }));
 vi.mock('../../src/components/MolstarViewerImpl', () => ({ default: () => <div data-webgl-fixture /> }));
 const nativeModels = ['ppiflow', 'boltzgen'].map(id => ({ id, name: id, category: 'generative_design', params: [], modes: [{ id: 'protein_binder', name: 'Protein binder', params: ['target_pdb', 'dataset_seed', 'self_condition'] }] }));
 let root: Root | undefined; let client: QueryClient;

@@ -482,6 +482,266 @@ ESM_BATCH_INPUTS
     """
 }
 
+process BatchOpenDDEValidation {
+    label 'OpenDDE'
+    label 'gpu'
+
+    publishDir "${params.out_dir}/pdb_files", mode: 'copy', pattern: "predictions/*.pdb"
+    publishDir "${params.out_dir}/pdb_files", mode: 'copy', pattern: "predictions/*.cif"
+    publishDir "${params.out_dir}/pdb_files", mode: 'copy', pattern: "predictions/*.json"
+    publishDir "${params.out_dir}/pdb_files/aligned_error", mode: 'copy', pattern: "predictions/aligned_error/*.json"
+    publishDir "${params.out_dir}/run/opendde", mode: 'copy', pattern: "*.log"
+    publishDir "${params.out_dir}/run/opendde", mode: 'copy', pattern: "opendde_run_manifest.json"
+    publishDir "${params.out_dir}/run/opendde/original", mode: 'copy', pattern: "original/**", saveAs: { filename -> filename.substring('original/'.length()) }
+
+    input:
+    path pdbs
+    path msa
+
+    output:
+    path "predictions/*.pdb", emit: pdbs
+    path "predictions/*.json", emit: scores
+    path "predictions/*.cif", emit: cifs, optional: true
+    path "predictions/aligned_error/*.json", emit: aligned_error, optional: true
+    path "original/**", emit: original_outputs, optional: true
+    path "opendde_run_manifest.json", emit: run_manifest
+    path "opendde_batch.log", emit: log
+
+    script:
+    def revision = params.get('core_protein_scientific_contract')
+    if (revision != null && (revision instanceof Boolean || revision.toString() != '1')) {
+        throw new IllegalArgumentException('core_protein_scientific_contract must be exactly 1')
+    }
+    def scientificArgs = revision == null ? '' : '--core_protein_scientific_contract 1'
+    def rawCkpt = (params.get('opendde_checkpoint', 'opendde_v2') ?: 'opendde_v2').toString().trim().toLowerCase()
+    if (rawCkpt in ['opendde_v1', 'opendde', 'opendde_abag', 'opendde.pt', 'opendde_abag.pt'] || rawCkpt.contains('v1')) {
+        throw new IllegalArgumentException("OpenDDE v1 (${params.opendde_checkpoint}) is forbidden in BioModStack (v2-only); use opendde_v2 or opendde_v2_co")
+    }
+    if (!(rawCkpt in ['opendde_v2', 'opendde_v2_co'])) {
+        throw new IllegalArgumentException("Unsupported OpenDDE v2 checkpoint: ${params.opendde_checkpoint}; expected opendde_v2 or opendde_v2_co")
+    }
+    def checkpoint = rawCkpt
+    def parseBoolParam = { String key, boolean defaultVal ->
+        if (!params.containsKey(key) || params[key] == null) return defaultVal
+        def v = params[key]
+        if (v instanceof Boolean) return v
+        return v.toString().trim().toLowerCase() in ['true', '1', 'yes', 'on']
+    }
+    if (parseBoolParam('opendde_use_template', false)) {
+        throw new IllegalArgumentException('OpenDDE v2 local template search (opendde_use_template=true) is disabled in BioModStack')
+    }
+    if (parseBoolParam('opendde_use_rna_msa', false)) {
+        throw new IllegalArgumentException('OpenDDE v2 local RNA MSA search (opendde_use_rna_msa=true) is disabled in BioModStack')
+    }
+    def msa_backend = (params.get('opendde_msa_backend', 'auto') ?: 'auto').toString().trim().toLowerCase()
+    if (msa_backend == 'local') {
+        throw new IllegalArgumentException('OpenDDE local MSA search is disabled; use Neurosnap or ColabFold API controller preparation')
+    }
+    def use_msa = parseBoolParam('opendde_use_msa', true) && msa_backend != 'none'
+    def seeds = (params.get('opendde_seeds', null) != null ? params.opendde_seeds : '101').toString()
+    def n_sample = params.get('opendde_n_sample', 5) ?: 5
+    def n_step = params.get('opendde_n_step', 200) ?: 200
+    def n_cycle = params.get('opendde_n_cycle', 10) ?: 10
+    def dtype = (params.get('opendde_dtype', 'bf16') ?: 'bf16').toString()
+    def enable_cache = parseBoolParam('opendde_enable_cache', true)
+    def enable_fusion = parseBoolParam('opendde_enable_fusion', true)
+    def enable_tf32 = parseBoolParam('opendde_enable_tf32', true)
+    def deterministic = parseBoolParam('opendde_deterministic', false)
+    def kernel_mode = (params.get('opendde_kernel_mode', 'auto') ?: 'auto').toString()
+    def low_memory = parseBoolParam('opendde_low_memory', false)
+    def numeric_mode = (params.get('opendde_numeric_mode', 'default') ?: 'default').toString()
+    def triatt_kernel = (params.get('opendde_triatt_kernel', 'auto') ?: 'auto').toString()
+    def trimul_kernel = (params.get('opendde_trimul_kernel', 'auto') ?: 'auto').toString()
+    def need_atom_conf = parseBoolParam('opendde_need_atom_confidence', true)
+    def use_tfg = parseBoolParam('opendde_use_tfg_guidance', false)
+    def cp_size = params.get('opendde_cp_size', 1) ?: 1
+    def rawTfgRigid = params.get('opendde_tfg_rigid', null)
+    def tfgFlags = []
+    if (rawTfgRigid != null) {
+        def items = rawTfgRigid instanceof Collection ? (rawTfgRigid as List) : rawTfgRigid.toString().split(',') as List
+        items.each { entry ->
+            def token = entry?.toString()?.trim()
+            if (token) {
+                if (!token.contains('=')) {
+                    throw new IllegalArgumentException("Invalid opendde_tfg_rigid entry '${token}'; expected KEY=VALUE")
+                }
+                def escaped = token.replace("'", "'\"'\"'")
+                tfgFlags << "--tfg-rigid '${escaped}'"
+            }
+        }
+    }
+    def tfg_rigid_flags = tfgFlags.join(' ')
+    def enableEpitopeConstraint = parseBoolParam('opendde_enable_epitope_constraint', false)
+    def epitopeMaxDist = params.get('opendde_epitope_max_distance', 8.0) ?: 8.0
+    def externalTargetAsTarget = (
+        params.get('opendde_external_target_as_target') == true ||
+        params.get('opendde_external_target_as_target') == 'true' ||
+        (params.get('opendde_external_target_as_target') == null && params.get('target_pdb'))
+    )
+    def explicitBinderSourceChains = (params.get('opendde_binder_source_chains') ?: '').toString()
+    def defaultBinderChains = (params.get('antibody_chains') ?: params.get('binder_chains') ?: '').toString()
+    def fallbackAlignmentBinderChains = externalTargetAsTarget ? (defaultBinderChains ?: explicitBinderSourceChains ?: 'A') : (defaultBinderChains ?: 'H,L')
+    def fallbackAlignmentTargetChains = (params.get('antigen_chains') ?: params.get('target_chains') ?: 'T').toString()
+    def targetPdbVal = (params.get('target_pdb') ?: '').toString()
+    def targetChainsVal = (params.get('antigen_chains') ?: params.get('target_chains') ?: '').toString()
+    def designType = (params.get('design_type') ?: (targetPdbVal || targetChainsVal ? 'binder' : 'monomer')).toString()
+    if (!(designType in ['binder', 'monomer'])) designType = 'binder'
+    def preparedMsaDir = (params.get('opendde_prepared_msa_dir') ?: '').toString()
+    def preparedSha = (params.get('opendde_prepared_msa_sha256') ?: '').toString()
+    def msa_cache_only_flag = parseBoolParam('msa_cache_only', false) ? '--cache-only' : ''
+    def msaAuthFlags = preparedMsaDir
+        ? "--prepared-inputs \"${preparedMsaDir}\" --prepared-sha256 \"${preparedSha}\""
+        : '--generated-service opendde:generated_msa'
+
+    """
+    #!/bin/bash
+    set -euo pipefail
+    shopt -s nullglob
+
+    mkdir -p validation_designs raw_predictions predictions
+
+    export PYTHONNOUSERSITE=1
+    export PIP_NO_USER=1
+
+    if ! command -v python3 &> /dev/null; then
+        echo "[BatchOpenDDEValidation] ERROR: python3 not found in container image" >&2
+        exit 127
+    fi
+
+    echo "[BatchOpenDDEValidation] Checkpoint: ${checkpoint} (v2-only) | Seeds: ${seeds} | Samples: ${n_sample} | Steps: ${n_step} | Cycles: ${n_cycle}" | tee opendde_batch.log
+    echo "[BatchOpenDDEValidation] Dtype: ${dtype} | MSA: ${use_msa} (${msa_backend}) | Kernel: ${kernel_mode} | LowMem: ${low_memory} | CP: ${cp_size}" | tee -a opendde_batch.log
+
+    python3 ${params.code_root}/scripts/prep_opendde_batch.py \\
+        --pdb_files ${pdbs} \\
+        --out_json input.json \\
+        --chain_roles_json chain_roles.json \\
+        --out_pdb_dir validation_designs \\
+        --checkpoint "${checkpoint}" \\
+        --seeds "${seeds}" \\
+        --use_template false \\
+        --use_rna_msa false \\
+        ${targetPdbVal ? '--target_pdb "' + targetPdbVal + '"' : ''} \\
+        --target_chains "${targetChainsVal}" \\
+        ${params.epitope_residues ? '--epitope_residues "' + params.epitope_residues + '"' : ''} \\
+        ${enableEpitopeConstraint ? '--enable_epitope_constraint --epitope_max_distance ' + epitopeMaxDist : ''} \\
+        ${externalTargetAsTarget ? '--external-target-as-target' : ''} \\
+        ${explicitBinderSourceChains ? '--binder_source_chains "' + explicitBinderSourceChains + '"' : ''} \\
+        ${defaultBinderChains ? '--default_binder_chains "' + defaultBinderChains + '"' : ''} \\
+        ${params.target_model_number ? '--target_model_number ' + params.target_model_number : ''} \\
+        2>&1 | tee -a opendde_batch.log
+
+    if [ ! -s chain_roles.json ]; then
+        echo "[BatchOpenDDEValidation] ERROR: prep_opendde_batch.py did not emit chain role metadata" >&2
+        exit 1
+    fi
+
+    OPENDDE_BINDER_CHAINS="\$(python3 - <<'PY'
+import json
+from pathlib import Path
+payload = json.loads(Path('chain_roles.json').read_text())
+print(','.join(payload.get('all_binder_chain_ids') or []))
+PY
+)"
+    OPENDDE_TARGET_CHAINS="\$(python3 - <<'PY'
+import json
+from pathlib import Path
+payload = json.loads(Path('chain_roles.json').read_text())
+print(','.join(payload.get('all_target_chain_ids') or []))
+PY
+)"
+    if [ "${revision == null}" = "true" ] && [ -z "\$OPENDDE_BINDER_CHAINS" ]; then
+        OPENDDE_BINDER_CHAINS="${fallbackAlignmentBinderChains}"
+    fi
+    if [ "${revision == null}" = "true" ] && [ -z "\$OPENDDE_TARGET_CHAINS" ]; then
+        OPENDDE_TARGET_CHAINS="${fallbackAlignmentTargetChains}"
+    fi
+
+    OPENDDE_INPUT_JSON="input.json"
+    if [ "${use_msa}" = "true" ]; then
+        OPENDDE_MSA_CACHE_DIR="${params.msa_cache_dir}"
+        if [ -z "\$OPENDDE_MSA_CACHE_DIR" ] || ! mkdir -p "\$OPENDDE_MSA_CACHE_DIR/.locks" 2>/dev/null; then
+            OPENDDE_MSA_CACHE_DIR="\$PWD/msa_prepared/cache"
+            mkdir -p "\$OPENDDE_MSA_CACHE_DIR"
+            echo "[BatchOpenDDEValidation] Shared MSA cache unavailable; using task-local cache at \$OPENDDE_MSA_CACHE_DIR" | tee -a opendde_batch.log
+        else
+            echo "[BatchOpenDDEValidation] Using shared MSA cache at \$OPENDDE_MSA_CACHE_DIR" | tee -a opendde_batch.log
+        fi
+        python3 ${params.code_root}/scripts/prepare_opendde_msa.py \\
+            ${msaAuthFlags} \\
+            --input_json input.json \\
+            --output_json prepared_input.json \\
+            --out_dir msa_prepared \\
+            --report_json msa_prepared/msa_report.json \\
+            --backend "${msa_backend}" \\
+            --colabfold-api-host "${params.colabfold_api_host ?: 'https://api.colabfold.com'}" \\
+            --cache-dir "\$OPENDDE_MSA_CACHE_DIR" \\
+            ${msa_cache_only_flag} \\
+            2>&1 | tee opendde_msa_prep.log
+        OPENDDE_INPUT_JSON="prepared_input.json"
+    fi
+
+    python3 ${params.code_root}/scripts/run_opendde_inference.py \\
+        --weights-dir /opendde_weights \\
+        --work-cache "\$PWD/.opendde_cache" \\
+        --checkpoint "${checkpoint}" \\
+        --input "\$OPENDDE_INPUT_JSON" \\
+        --out-dir raw_predictions/ \\
+        --seeds "${seeds}" \\
+        --sample ${n_sample} \\
+        --step ${n_step} \\
+        --cycle ${n_cycle} \\
+        --dtype "${dtype}" \\
+        --use-msa ${use_msa} \\
+        --trimul-kernel "${trimul_kernel}" \\
+        --triatt-kernel "${triatt_kernel}" \\
+        --enable-cache ${enable_cache} \\
+        --enable-fusion ${enable_fusion} \\
+        --enable-tf32 ${enable_tf32} \\
+        --deterministic ${deterministic} \\
+        --need-atom-confidence ${need_atom_conf} \\
+        --use-tfg-guidance ${use_tfg} \\
+        ${tfg_rigid_flags} \\
+        --kernel-mode "${kernel_mode}" \\
+        --low-memory ${low_memory} \\
+        --numeric-mode "${numeric_mode}" \\
+        --cp-size ${cp_size} \\
+        --manifest-out opendde_run_manifest.json \\
+        2>&1 | tee -a opendde_batch.log
+
+    raw_cif_count=\$(find raw_predictions -type f -name '*.cif' | wc -l)
+    raw_summary_json_count=\$(find raw_predictions -type f -name '*_summary_confidence_sample_*.json' | wc -l)
+    raw_full_json_count=\$(find raw_predictions -type f -name '*full_data*.json' | wc -l)
+    if [ "\$raw_cif_count" -eq 0 ] || [ "\$raw_summary_json_count" -eq 0 ] || [ "\$raw_full_json_count" -eq 0 ]; then
+        echo "[BatchOpenDDEValidation] ERROR: OpenDDE v2 produced no CIF/summary/full-data outputs; strict ipSAE requires raw aligned-error artifacts" >&2
+        exit 1
+    fi
+
+    mkdir -p original
+    cp -a raw_predictions/. original/
+    cp -a "\$OPENDDE_INPUT_JSON" original/opendde_input.json
+    cp -a opendde_run_manifest.json original/opendde_run_manifest.json
+
+    python3 ${params.code_root}/scripts/align_opendde.py \\
+        --design_dir ./validation_designs \\
+        --opendde_dir ./raw_predictions \\
+        --output_dir predictions \\
+        --design_type "${designType}" \\
+        --binder_chains "\$OPENDDE_BINDER_CHAINS" \\
+        --target_chains "\$OPENDDE_TARGET_CHAINS" \\
+        --chain_roles_json chain_roles.json ${scientificArgs} \\
+        --checkpoint "${checkpoint}" \\
+        --ncpus ${task.cpus} \\
+        2>&1 | tee alignment_opendde.log
+
+    aligned_pdb_count=\$(find predictions -maxdepth 1 -name '*.pdb' | wc -l)
+    aligned_json_count=\$(find predictions -maxdepth 1 -name '*.json' | wc -l)
+    if [ "\$aligned_pdb_count" -eq 0 ] || [ "\$aligned_json_count" -eq 0 ]; then
+        echo "[BatchOpenDDEValidation] ERROR: alignment produced no usable PDB/JSON outputs" >&2
+        exit 1
+    fi
+    """
+}
+
 process BatchImmunogenicity {
     label 'Antiberty'
     container "${params.container_dir}/antibody_tools.sif"

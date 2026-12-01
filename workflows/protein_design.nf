@@ -21,6 +21,7 @@ include { MergeUncroppedTarget } from '../modules/merge_uncropped_target.nf'
 include { BoltzFromSequence } from '../modules/structure_prediction.nf'
 include { structure_prediction_wf } from '../modules/structure_prediction.nf'
 include { FrustratometerParentFanout } from '../modules/frustratometer_parent.nf'
+include { BatchOpenDDEValidation } from '../modules/antibody_batch'
 
 def proteinDesignSha256(rawPath) {
     def digest = java.security.MessageDigest.getInstance('SHA-256')
@@ -53,6 +54,7 @@ def proteinDesignTerminalCandidate(rawPath, branch, method, producer = [:]) {
         early_sequence_prediction: [producer_branch: 'early_sequence_prediction'],
         boltz_terminal: [producer_branch: 'boltz_terminal'],
         protenix_terminal: [producer_branch: 'protenix_terminal'],
+        opendde_terminal: [producer_branch: 'opendde_terminal'],
         boltzgen_direct: [producer_branch: 'boltzgen_direct'],
         boltzgen_child: [producer_branch: 'boltzgen_child'],
         skip_rfd: [producer_branch: 'skip_rfd'],
@@ -248,6 +250,10 @@ workflow PROTEIN_DESIGN {
 
 
 
+    def normalizedPredMethod = (params.pred_method ?: 'boltz').toString().trim().toLowerCase()
+    if (normalizedPredMethod in ['opendde_v1', 'opendde_abag'] || (normalizedPredMethod.contains('opendde') && normalizedPredMethod.contains('v1'))) {
+        error("OpenDDE v1 ('${params.pred_method}') is forbidden in BioModStack (v2-only); use opendde")
+    }
     if (params.sequence_input || params.sequence_batch_json_path) {
         def numParallelJobs = params.num_parallel_jobs ?: 1
         println("Running sequence-based structure prediction")
@@ -594,8 +600,18 @@ workflow PROTEIN_DESIGN {
                 .collect()
                 .set { analysis_input_pdbs }
         }
+        else if (normalizedPredMethod in ['opendde', 'opendde_v2', 'opendde_v2_co']) {
+            BatchOpenDDEValidation(
+                pred_input_pdbs.flatten().collect(),
+                Channel.value(file("${params.code_root}/lib/NO_MSA"))
+            )
+            BatchOpenDDEValidation.out.pdbs
+                .flatten()
+                .collect()
+                .set { analysis_input_pdbs }
+        }
         else {
-            error("Not a valid structure prediction method. Choose from: boltz, protenix")
+            error("Not a valid structure prediction method. Choose from: boltz, protenix, opendde")
         }
     }
     else if (!params.run_rfd_only && params.diffusion_method != 'boltzgen') {
@@ -657,7 +673,9 @@ workflow PROTEIN_DESIGN {
                             ? 'skip_rfd'
                             : params.pred_method == 'boltz'
                                 ? 'boltz_terminal'
-                                : 'protenix_terminal'
+                                : normalizedPredMethod in ['opendde', 'opendde_v2', 'opendde_v2_co']
+                                    ? 'opendde_terminal'
+                                    : 'protenix_terminal'
         )
         def terminalMethod = params.diffusion_method == 'boltzgen'
             ? 'boltzgen'
