@@ -18,11 +18,12 @@ from typing import Annotated, Any, Literal, Mapping, Sequence
 
 from jsonschema import Draft202012Validator, FormatChecker
 from referencing import Registry, Resource
-from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError, WithJsonSchema, computed_field, model_validator
+from pydantic import BaseModel, ConfigDict, Discriminator, Field, Tag, TypeAdapter, ValidationError, WithJsonSchema, computed_field, model_validator
 from services.frustratometer.settings import classify_frustration_index as _classify_frustration_index
 from .bioemu2_contract import (
     BIOEMU2_BACKEND,
     BioEmu2ContractError,
+    is_bioemu2_propagation_settings,
     normalize_candidate_physicality,
     normalize_cm_bioemu2_settings,
 )
@@ -242,6 +243,67 @@ def _require_sha256(value: str, field: str) -> None:
         raise ContractValidationError(f"{field} must be a lowercase SHA-256")
 
 
+def _bioemu2_propagation_coordinates_schema_def() -> dict[str, Any]:
+    return {
+        "type": "object",
+        "additionalProperties": False,
+        "required": [
+            "backend",
+            "target_id",
+            "ordered_seed",
+            "sample_index",
+            "sampling_kind",
+            "propagation_mode",
+            "x0_index",
+            "x0_source_sha256",
+            "x0_candidate_id",
+            "lag_time_ns",
+            "step_index",
+            "time_ns",
+        ],
+        "properties": {
+            "backend": {"const": "bioemu2_ensemble"},
+            "target_id": {"type": "string", "minLength": 1},
+            "ordered_seed": {"type": "integer", "minimum": -2147483648, "maximum": 2147483647},
+            "sample_index": {"type": "integer", "minimum": 0},
+            "sampling_kind": {"const": "propagation"},
+            "propagation_mode": {"enum": ["endpoints", "rollout"]},
+            "x0_index": {"type": "integer", "minimum": 0, "maximum": 63},
+            "x0_source_sha256": {"$ref": "#/$defs/sha256"},
+            "x0_candidate_id": {"anyOf": [{"type": "string", "minLength": 1}, {"type": "null"}]},
+            "lag_time_ns": {"type": "number", "exclusiveMinimum": 0, "maximum": 1000000},
+            "step_index": {"type": "integer", "minimum": 0, "maximum": 2000},
+            "time_ns": {"type": "number", "minimum": 0},
+        },
+        "allOf": [
+            {
+                "if": {
+                    "required": ["propagation_mode"],
+                    "properties": {"propagation_mode": {"const": "endpoints"}},
+                },
+                "then": {"properties": {"step_index": {"const": 1}}},
+            }
+        ],
+    }
+
+
+def _augment_unmerged_propagation_coordinate_schema(schema_key: str, schema: dict[str, Any]) -> None:
+    """Idempotent bridge while unowned native/state-landscape schemas await Wave-2 merge."""
+    if schema_key not in {"cm_native_artifacts_v1", "cm_state_landscape_analysis_v1"}:
+        return
+    defs = schema.get("$defs")
+    if not isinstance(defs, dict) or "bioemu2_propagation_coordinates" in defs:
+        return
+    union_key = "coordinates" if schema_key == "cm_native_artifacts_v1" else "backend_coordinates"
+    coord_union = defs.get(union_key)
+    if not isinstance(coord_union, dict) or not isinstance(coord_union.get("oneOf"), list):
+        return
+    defs["bioemu2_propagation_coordinates"] = _bioemu2_propagation_coordinates_schema_def()
+    ref = {"$ref": "#/$defs/bioemu2_propagation_coordinates"}
+    if ref not in coord_union["oneOf"]:
+        coord_union["oneOf"].append(ref)
+
+
 def load_schema(schema_key: str) -> dict[str, Any]:
     filename = SCHEMA_FILENAMES.get(schema_key) or _OPTIONAL_SCHEMA_FILENAMES.get(schema_key)
     if filename is None:
@@ -253,6 +315,7 @@ def load_schema(schema_key: str) -> dict[str, Any]:
         raise ContractValidationError(f"cannot read schema {schema_key}: {exc}") from exc
     if not isinstance(schema, dict):
         raise ContractValidationError(f"schema {schema_key} is not an object")
+    _augment_unmerged_propagation_coordinate_schema(schema_key, schema)
     Draft202012Validator.check_schema(schema)
     return schema
 
@@ -307,9 +370,11 @@ def validate_schema(schema_key: str, instance: Any) -> None:
             if "bioemu2" not in instance:
                 raise ContractValidationError("bioemu2 settings are required for bioemu2_ensemble")
             try:
-                normalize_cm_bioemu2_settings(instance["bioemu2"])
+                bioemu2_normalized = normalize_cm_bioemu2_settings(instance["bioemu2"])
             except BioEmu2ContractError as exc:
                 raise ContractValidationError(str(exc)) from exc
+            if is_bioemu2_propagation_settings(bioemu2_normalized) and len(instance["targets"]) != 1:
+                raise ContractValidationError("bioemu2 propagation currently requires exactly one target complex")
         elif "bioemu2" in instance:
             raise ContractValidationError("bioemu2 settings are invalid for the selected backend")
         if "state_landscape_comparison" in instance:
@@ -317,6 +382,15 @@ def validate_schema(schema_key: str, instance: Any) -> None:
         expected_request_hash = request_sha256(instance)
         if instance["request_sha256"] != expected_request_hash:
             raise ContractValidationError("request_sha256 does not match canonical request bytes")
+    elif schema_key == "cm_coordinate_plan_v1":
+        if instance["backend"] == BIOEMU2_BACKEND:
+            parsed_coords = [parse_backend_coordinates(item) for item in instance["coordinates"]]
+            has_eq = any(isinstance(item, BioEmu2Coordinates) for item in parsed_coords)
+            has_prop = any(isinstance(item, BioEmu2PropagationCoordinates) for item in parsed_coords)
+            if has_eq and has_prop:
+                raise ContractValidationError(
+                    "coordinate plan cannot mix equilibrium and propagation BioEmu2 coordinates"
+                )
     elif schema_key == "cm_complex_snapshot_v1":
         validate_complex_case(instance)
         roundtrip_instance_mappings(instance)
@@ -659,6 +733,38 @@ class BioEmu2Coordinates(_StrictModel):
     sample_index: int = Field(ge=0)
 
 
+class BioEmu2PropagationCoordinates(_StrictModel):
+    backend: Literal["bioemu2_ensemble"]
+    target_id: str = Field(min_length=1)
+    ordered_seed: int = Field(ge=-(2**31), le=2**31 - 1)
+    sample_index: int = Field(ge=0)
+    sampling_kind: Literal["propagation"]
+    propagation_mode: Literal["endpoints", "rollout"]
+    x0_index: int = Field(ge=0, le=63)
+    x0_source_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    x0_candidate_id: str | None
+    lag_time_ns: float = Field(gt=0.0, le=1_000_000.0)
+    step_index: int = Field(ge=0, le=2000)
+    time_ns: float = Field(ge=0.0)
+
+    @model_validator(mode="after")
+    def _validate_propagation_coordinate(self) -> "BioEmu2PropagationCoordinates":
+        if not math.isfinite(self.lag_time_ns) or not math.isfinite(self.time_ns):
+            raise ValueError("propagation lag_time_ns and time_ns must be finite")
+        if self.x0_candidate_id is not None and not self.x0_candidate_id.strip():
+            raise ValueError("x0_candidate_id must be null or a non-empty string")
+        if self.propagation_mode == "endpoints":
+            if self.step_index != 1:
+                raise ValueError("endpoints propagation requires step_index == 1")
+            if abs(self.time_ns - self.lag_time_ns) > 1e-9:
+                raise ValueError("endpoints propagation requires time_ns == lag_time_ns")
+        else:
+            expected_time = round(self.step_index * self.lag_time_ns, 9)
+            if abs(self.time_ns - expected_time) > 1e-9:
+                raise ValueError("rollout propagation time_ns must equal round(step_index * lag_time_ns, 9)")
+        return self
+
+
 class ConforNetsCoordinates(_StrictModel):
     backend: Literal["confornets"]
     target_id: str = Field(min_length=1)
@@ -679,16 +785,38 @@ class ExternalImportCoordinates(_StrictModel):
     staged_receipt_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
 
 
+def _backend_coordinate_discriminator(value: Any) -> str | None:
+    if isinstance(value, Mapping):
+        backend = value.get("backend")
+        if backend == BIOEMU2_BACKEND and "sampling_kind" in value:
+            return "bioemu2_propagation"
+        return backend if isinstance(backend, str) else None
+    backend = getattr(value, "backend", None)
+    if backend == BIOEMU2_BACKEND and hasattr(value, "sampling_kind"):
+        return "bioemu2_propagation"
+    return backend if isinstance(backend, str) else None
+
+
 BackendCoordinates = Annotated[
-    ProtenixCoordinates | BioEmu2Coordinates | ConforNetsCoordinates | ExternalImportCoordinates,
-    Field(discriminator="backend"),
+    Annotated[ProtenixCoordinates, Tag("protenix_v2_ensemble")]
+    | Annotated[BioEmu2Coordinates, Tag("bioemu2_ensemble")]
+    | Annotated[BioEmu2PropagationCoordinates, Tag("bioemu2_propagation")]
+    | Annotated[ConforNetsCoordinates, Tag("confornets")]
+    | Annotated[ExternalImportCoordinates, Tag("external_import")],
+    Discriminator(_backend_coordinate_discriminator),
 ]
 _COORDINATE_ADAPTER = TypeAdapter(BackendCoordinates)
 
 
 def parse_backend_coordinates(
     value: Any,
-) -> ProtenixCoordinates | BioEmu2Coordinates | ConforNetsCoordinates | ExternalImportCoordinates:
+) -> (
+    ProtenixCoordinates
+    | BioEmu2Coordinates
+    | BioEmu2PropagationCoordinates
+    | ConforNetsCoordinates
+    | ExternalImportCoordinates
+):
     return _COORDINATE_ADAPTER.validate_python(value, strict=True)
 
 
@@ -705,7 +833,7 @@ def candidate_id(coordinates: Mapping[str, Any] | BackendCoordinates) -> str:
     slug = _target_slug(parsed.target_id)
     if isinstance(parsed, ProtenixCoordinates):
         return f"cm_ptx_{slug}_{canonical_sha256(value)[:20]}"
-    if isinstance(parsed, BioEmu2Coordinates):
+    if isinstance(parsed, (BioEmu2Coordinates, BioEmu2PropagationCoordinates)):
         return f"cm_be2_{slug}_{canonical_sha256(value)[:20]}"
     if isinstance(parsed, ConforNetsCoordinates):
         return f"cm_cn_{slug}_{canonical_sha256(value)[:20]}"
@@ -731,6 +859,17 @@ def validate_state_landscape_comparison_request(
         raise ContractValidationError("state landscape reference target does not match comparison target")
     if parsed.backend != request["backend"]:
         raise ContractValidationError("state landscape reference backend does not match request backend")
+    if request["backend"] == BIOEMU2_BACKEND:
+        req_is_prop = is_bioemu2_propagation_settings(request.get("bioemu2"))
+        coord_is_prop = isinstance(parsed, BioEmu2PropagationCoordinates)
+        if req_is_prop and not coord_is_prop:
+            raise ContractValidationError(
+                "state landscape reference coordinates must be propagation coordinates for propagation requests"
+            )
+        if not req_is_prop and coord_is_prop:
+            raise ContractValidationError(
+                "state landscape reference coordinates cannot use propagation coordinates for equilibrium requests"
+            )
 
 
 def ensure_candidate_id_uniqueness(records: Sequence[Mapping[str, Any]]) -> None:
@@ -801,10 +940,15 @@ class ResumeDescriptor(_StrictModel):
         if self.expected_candidate_cardinality != len(self.coordinate_plan):
             raise ValueError("expected candidate cardinality does not match coordinate plan")
         if self.backend in {"protenix_v2_ensemble", BIOEMU2_BACKEND}:
+            if self.backend == BIOEMU2_BACKEND:
+                has_eq = any(isinstance(c, BioEmu2Coordinates) for c in parsed)
+                has_prop = any(isinstance(c, BioEmu2PropagationCoordinates) for c in parsed)
+                if has_eq and has_prop:
+                    raise ValueError("coordinate plan cannot mix equilibrium and propagation BioEmu2 coordinates")
             seeds = [
                 coordinate.ordered_seed
                 for coordinate in parsed
-                if isinstance(coordinate, (ProtenixCoordinates, BioEmu2Coordinates))
+                if isinstance(coordinate, (ProtenixCoordinates, BioEmu2Coordinates, BioEmu2PropagationCoordinates))
             ]
             if set(seeds) != set(self.ordered_seeds):
                 raise ValueError("coordinate plan seed set does not match ordered seeds")
@@ -816,7 +960,7 @@ class ResumeDescriptor(_StrictModel):
             actual_pairs = {
                 (coordinate.ordered_seed, coordinate.sample_index)
                 for coordinate in parsed
-                if isinstance(coordinate, (ProtenixCoordinates, BioEmu2Coordinates))
+                if isinstance(coordinate, (ProtenixCoordinates, BioEmu2Coordinates, BioEmu2PropagationCoordinates))
             }
             if actual_pairs != expected_pairs:
                 raise ValueError("coordinate plan does not equal ordered seed/sample product")
@@ -952,12 +1096,73 @@ def validate_ensemble(instance: Mapping[str, Any]) -> None:
     actual_bytes = [canonical_json_bytes(candidate["backend_coordinates"]) for candidate in candidates]
     if Counter(expected_bytes) != Counter(actual_bytes):
         raise ContractValidationError("candidate coordinate multiset does not equal expected coordinates")
+    sampling_kind = instance.get("sampling_kind")
+    propagation = instance.get("propagation")
+    if instance["backend"] != BIOEMU2_BACKEND and (sampling_kind is not None or propagation is not None):
+        raise ContractValidationError("propagation metadata is only valid for bioemu2_ensemble")
+    is_propagation = sampling_kind == "propagation" or propagation is not None
+    x0_by_index: dict[int, Mapping[str, Any]] = {}
+    prop_mode = ""
+    prop_lag = 0.0
+    prop_steps = 0
+    if is_propagation:
+        if instance["backend"] != BIOEMU2_BACKEND:
+            raise ContractValidationError("propagation metadata is only valid for bioemu2_ensemble")
+        if sampling_kind != "propagation" or not isinstance(propagation, Mapping):
+            raise ContractValidationError(
+                "propagation ensemble requires sampling_kind=propagation and propagation summary"
+            )
+        raw_x0 = propagation.get("x0_sources")
+        if not isinstance(raw_x0, list) or not raw_x0:
+            raise ContractValidationError("propagation ensemble requires non-empty propagation.x0_sources")
+        for idx, entry in enumerate(raw_x0):
+            if not isinstance(entry, Mapping) or entry.get("x0_index") != idx:
+                raise ContractValidationError(f"propagation ensemble x0_sources[{idx}].x0_index must equal {idx}")
+            if "staged_path" in entry:
+                raise ContractValidationError("propagation ensemble x0_sources must not expose staged or host paths")
+            x0_by_index[idx] = entry
+        prop_mode = str(propagation["propagation_mode"])
+        prop_lag = float(propagation["lag_time_ns"])
+        prop_steps = int(propagation["rollout_steps"])
+
+    parsed_expected = [parse_backend_coordinates(coordinate) for coordinate in expected]
+    if instance["backend"] == BIOEMU2_BACKEND:
+        if is_propagation:
+            if any(not isinstance(item, BioEmu2PropagationCoordinates) for item in parsed_expected):
+                raise ContractValidationError("propagation ensemble expected_coordinates must be propagation coordinates")
+            if len({item.target_id for item in parsed_expected}) != 1:
+                raise ContractValidationError("bioemu2 propagation currently requires exactly one target complex")
+        else:
+            if any(isinstance(item, BioEmu2PropagationCoordinates) for item in parsed_expected):
+                raise ContractValidationError("equilibrium BioEmu2 ensemble forbids propagation coordinates")
+
     paths: list[str] = []
     for candidate in candidates:
         coordinate = candidate["backend_coordinates"]
         parsed = parse_backend_coordinates(coordinate)
         if parsed.backend != instance["backend"]:
             raise ContractValidationError("ensemble candidate backend mismatch")
+        if instance["backend"] == BIOEMU2_BACKEND:
+            if is_propagation:
+                if not isinstance(parsed, BioEmu2PropagationCoordinates):
+                    raise ContractValidationError("propagation ensemble candidate must use propagation coordinates")
+                if parsed.propagation_mode != prop_mode:
+                    raise ContractValidationError("propagation candidate propagation_mode disagrees with ensemble summary")
+                if abs(parsed.lag_time_ns - prop_lag) > 1e-9:
+                    raise ContractValidationError("propagation candidate lag_time_ns disagrees with ensemble summary")
+                if parsed.x0_index not in x0_by_index:
+                    raise ContractValidationError("propagation candidate x0_index is absent from ensemble summary")
+                x0_ref = x0_by_index[parsed.x0_index]
+                if parsed.x0_source_sha256 != x0_ref["content_sha256"]:
+                    raise ContractValidationError("propagation candidate x0_source_sha256 disagrees with ensemble summary")
+                if parsed.x0_candidate_id != x0_ref["x0_candidate_id"]:
+                    raise ContractValidationError("propagation candidate x0_candidate_id disagrees with ensemble summary")
+                if prop_mode == "endpoints" and parsed.step_index != 1:
+                    raise ContractValidationError("endpoints propagation candidate requires step_index == 1")
+                if prop_mode == "rollout" and parsed.step_index > prop_steps:
+                    raise ContractValidationError("rollout propagation candidate step_index exceeds rollout_steps")
+            elif isinstance(parsed, BioEmu2PropagationCoordinates):
+                raise ContractValidationError("equilibrium BioEmu2 ensemble forbids propagation coordinates")
         if candidate["candidate_id"] != candidate_id(coordinate):
             raise ContractValidationError("ensemble candidate ID does not match coordinates")
         if instance["backend"] == BIOEMU2_BACKEND:
@@ -1226,6 +1431,32 @@ def validate_contract_bundle(bundle: Mapping[str, Any], *, resume_descriptor: Ma
             raise ContractValidationError("ensemble is not bound to request identity/backend")
         if ensemble["request_sha256"] != request["request_sha256"]:
             raise ContractValidationError("ensemble request hash mismatch")
+        if request["backend"] == BIOEMU2_BACKEND:
+            req_is_prop = is_bioemu2_propagation_settings(request.get("bioemu2"))
+            ens_is_prop = ensemble.get("sampling_kind") == "propagation"
+            if req_is_prop != ens_is_prop:
+                raise ContractValidationError("ensemble sampling_kind disagrees with request bioemu2 settings")
+            if req_is_prop:
+                req_prop = request["bioemu2"]["propagation"]
+                ens_prop = ensemble.get("propagation") or {}
+                expected_x0 = [
+                    {
+                        "x0_index": item["x0_index"],
+                        "source_id": item["source_id"],
+                        "content_sha256": item["content_sha256"],
+                        "x0_candidate_id": item["x0_candidate_id"],
+                        "x0_source_request_id": item["x0_source_request_id"],
+                        "label": item["label"],
+                    }
+                    for item in req_prop["x0_sources"]
+                ]
+                if (
+                    ens_prop.get("propagation_mode") != req_prop["propagation_mode"]
+                    or abs(float(ens_prop.get("lag_time_ns", -1.0)) - float(req_prop["lag_time_ns"])) > 1e-9
+                    or ens_prop.get("rollout_steps") != req_prop["rollout_steps"]
+                    or ens_prop.get("x0_sources") != expected_x0
+                ):
+                    raise ContractValidationError("ensemble propagation metadata disagrees with request authority")
     if request and snapshot:
         request_target_ids = {target["target_id"] for target in request["targets"]}
         if snapshot["target_id"] not in request_target_ids:

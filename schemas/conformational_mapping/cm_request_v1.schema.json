@@ -831,6 +831,9 @@
           "$ref": "#/$defs/bioemu2_coordinates"
         },
         {
+          "$ref": "#/$defs/bioemu2_propagation_coordinates"
+        },
+        {
           "$ref": "#/$defs/confornets_coordinates"
         },
         {
@@ -972,8 +975,62 @@
         },
         "compute_pairwise_rmsd": {
           "type": "boolean"
+        },
+        "sampling_kind": {
+          "enum": [
+            "equilibrium",
+            "propagation"
+          ]
+        },
+        "propagation": {
+          "$ref": "#/$defs/bioemu2_propagation"
         }
-      }
+      },
+      "allOf": [
+        {
+          "if": {
+            "required": [
+              "sampling_kind"
+            ],
+            "properties": {
+              "sampling_kind": {
+                "const": "propagation"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "propagation"
+            ],
+            "properties": {
+              "mode": {
+                "const": "equilibrium"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "not": {
+              "required": [
+                "sampling_kind"
+              ],
+              "properties": {
+                "sampling_kind": {
+                  "const": "propagation"
+                }
+              }
+            }
+          },
+          "then": {
+            "not": {
+              "required": [
+                "propagation"
+              ]
+            }
+          }
+        }
+      ]
     },
     "bioemu2_coordinates": {
       "type": "object",
@@ -1002,6 +1059,230 @@
           "minimum": 0
         }
       }
+    },
+    "relative_path": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^(?!/)(?!.*//)(?!.*(?:^|/)\\.{1,2}(?:/|$))(?!.*\\\\)(?!.*\\/$).+$"
+    },
+    "bioemu2_x0_source": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "x0_index",
+        "source_id",
+        "staged_path",
+        "content_sha256",
+        "x0_candidate_id",
+        "x0_source_request_id",
+        "label"
+      ],
+      "properties": {
+        "x0_index": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 63
+        },
+        "source_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "staged_path": {
+          "$ref": "#/$defs/relative_path"
+        },
+        "content_sha256": {
+          "$ref": "#/$defs/sha256"
+        },
+        "x0_candidate_id": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "x0_source_request_id": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "label": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    "bioemu2_propagation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "propagation_mode",
+        "lag_time_ns",
+        "rollout_steps",
+        "x0_sources"
+      ],
+      "properties": {
+        "propagation_mode": {
+          "enum": [
+            "endpoints",
+            "rollout"
+          ]
+        },
+        "lag_time_ns": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "maximum": 1000000
+        },
+        "rollout_steps": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 2000
+        },
+        "x0_sources": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 64,
+          "items": {
+            "$ref": "#/$defs/bioemu2_x0_source"
+          }
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "required": [
+              "propagation_mode"
+            ],
+            "properties": {
+              "propagation_mode": {
+                "const": "endpoints"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "rollout_steps": {
+                "const": 1
+              }
+            }
+          }
+        }
+      ]
+    },
+    "bioemu2_propagation_coordinates": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "backend",
+        "target_id",
+        "ordered_seed",
+        "sample_index",
+        "sampling_kind",
+        "propagation_mode",
+        "x0_index",
+        "x0_source_sha256",
+        "x0_candidate_id",
+        "lag_time_ns",
+        "step_index",
+        "time_ns"
+      ],
+      "properties": {
+        "backend": {
+          "const": "bioemu2_ensemble"
+        },
+        "target_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "ordered_seed": {
+          "type": "integer",
+          "minimum": -2147483648,
+          "maximum": 2147483647
+        },
+        "sample_index": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "sampling_kind": {
+          "const": "propagation"
+        },
+        "propagation_mode": {
+          "enum": [
+            "endpoints",
+            "rollout"
+          ]
+        },
+        "x0_index": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 63
+        },
+        "x0_source_sha256": {
+          "$ref": "#/$defs/sha256"
+        },
+        "x0_candidate_id": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "lag_time_ns": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "maximum": 1000000
+        },
+        "step_index": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 2000
+        },
+        "time_ns": {
+          "type": "number",
+          "minimum": 0
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "required": [
+              "propagation_mode"
+            ],
+            "properties": {
+              "propagation_mode": {
+                "const": "endpoints"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "step_index": {
+                "const": 1
+              }
+            }
+          }
+        }
+      ]
     }
   },
   "allOf": [
@@ -1034,6 +1315,32 @@
           "required": [
             "bioemu2"
           ]
+        }
+      }
+    },
+    {
+      "if": {
+        "required": [
+          "bioemu2"
+        ],
+        "properties": {
+          "bioemu2": {
+            "required": [
+              "sampling_kind"
+            ],
+            "properties": {
+              "sampling_kind": {
+                "const": "propagation"
+              }
+            }
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "targets": {
+            "maxItems": 1
+          }
         }
       }
     }

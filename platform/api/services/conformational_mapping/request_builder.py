@@ -972,7 +972,7 @@ def _validate_request_params(
             ):
                 raise ConformationalMappingRequestError("BioEmu2 target identity is invalid")
         try:
-            coordinate_plan = build_bioemu2_coordinates(targets, ordered_seeds, samples_per_seed)
+            coordinate_plan = build_bioemu2_coordinates(targets, ordered_seeds, samples_per_seed, bioemu2_settings=bioemu2_settings)
         except BioEmu2ContractError as exc:
             raise ConformationalMappingRequestError(str(exc)) from exc
     if backend == "external_import" and values.get("import_receipt_id") not in (None, ""):
