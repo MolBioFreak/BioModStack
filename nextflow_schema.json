@@ -893,6 +893,25 @@
             "description": "Physical device identities the external scheduler assigns and the pipeline reads at config time. These are system-owned values, never operator scientific settings.",
             "default": "",
             "properties": {}
+        },
+        "bioemu2_parameters": {
+            "title": "BioEmu2 Parameters",
+            "type": "object",
+            "description": "BioEmu2 conformational mapping container and read-only weights paths.",
+            "properties": {
+                "bioemu2_container_path": {
+                    "type": "string",
+                    "default": null,
+                    "description": "Reviewed BioEmu2 container image used for local or remote execution.",
+                    "hidden": true
+                },
+                "bioemu2_weights": {
+                    "type": "string",
+                    "default": null,
+                    "description": "Root directory holding sealed BioEmu2 checkpoint weights (mounted read-only).",
+                    "hidden": true
+                }
+            }
         }
     },
     "allOf": [
@@ -937,6 +956,9 @@
         },
         {
             "$ref": "#/definitions/scheduler_assignment_parameters"
+        },
+        {
+            "$ref": "#/definitions/bioemu2_parameters"
         }
     ]
 }
