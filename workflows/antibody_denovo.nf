@@ -256,7 +256,7 @@ include { BoltzFromSequence } from '../modules/structure_prediction'
 include { ANARCII } from '../modules/utils/anarci'
 include { PredictTargetComplex } from '../modules/predict_target_complex'
 include { FrustratometerParentFanout } from '../modules/frustratometer_parent.nf'
-include { BatchBoltzValidation ; BatchProtenixValidation ; BatchESMFold2Validation } from '../modules/antibody_batch'
+include { BatchBoltzValidation ; BatchProtenixValidation ; BatchESMFold2Validation ; BatchOpenDDEValidation } from '../modules/antibody_batch'
 
 include { FinalizeSequentialValidationOutputs ; FinalizeTerminalAntibodyOutputs } from '../modules/antibody_output_finalization'
 
@@ -448,7 +448,7 @@ process CheckZeroYield {
 
     script:
     def structureValidator = (params.structure_validator ?: 'boltz2').toString().toLowerCase()
-    def validationLabel = structureValidator == 'protenix' ? 'Protenix' : 'Boltz2'
+    def validationLabel = structureValidator in ['protenix', 'protenix_v2'] ? 'Protenix' : (structureValidator in ['opendde', 'opendde_v2', 'opendde_v2_co'] ? 'OpenDDE v2' : (structureValidator == 'esmfold2' ? 'ESMFold2' : 'Boltz2'))
     def reportJson = groovy.json.JsonOutput.prettyPrint(
         groovy.json.JsonOutput.toJson([
             status: "completed_zero_yield",
@@ -1635,7 +1635,7 @@ with open('wait_result.json') as f:
             child_idx="\$TOTAL_CHILDREN"
             
             # Search multiple possible locations where validator outputs may be published
-            for subdir in "pdb_files/predictions" "pdb_files/aligned_error" "pdb_files" "run/boltz/predictions" "run/boltz" "run/protenix/predictions/aligned_error" "run/protenix/predictions" "run/protenix" ""; do
+            for subdir in "pdb_files/predictions" "pdb_files/aligned_error" "pdb_files" "run/boltz/predictions" "run/boltz" "run/protenix/predictions/aligned_error" "run/protenix/predictions" "run/protenix" "run/opendde/predictions/aligned_error" "run/opendde/predictions" "run/opendde" ""; do
                 search_path="\$child_dir/\$subdir"
                 if [ -d "\$search_path" ]; then
                     while IFS= read -r -d '' artifact_path; do
@@ -2374,14 +2374,18 @@ if (shouldPauseAfterFampnn || shouldPauseAfterCaliby) {
 
         pdb_designs_for_boltz = pdb_designs
 
-        def structure_validator = (params.structure_validator ?: 'boltz2').toString().toLowerCase()
+        def structure_validator = (params.structure_validator ?: 'boltz2').toString().trim().toLowerCase()
+        if (structure_validator in ['opendde_v1', 'opendde_abag'] || (structure_validator.contains('opendde') && structure_validator.contains('v1'))) {
+            error("OpenDDE v1 ('${params.structure_validator}') is forbidden in BioModStack (v2-only); use opendde or opendde_v2")
+        }
         if (structure_validator == 'protenix_v2') structure_validator = 'protenix'
-        if (!(structure_validator in ['boltz2', 'protenix', 'esmfold2'])) {
+        if (structure_validator in ['opendde_v2', 'opendde_v2_co']) structure_validator = 'opendde'
+        if (!(structure_validator in ['boltz2', 'protenix', 'esmfold2', 'opendde'])) {
             log.warn("Unknown structure_validator '${structure_validator}', defaulting to boltz2")
             structure_validator = 'boltz2'
         }
         def validation_stage_name = "structure_validation"
-        def validation_label = structure_validator == 'protenix' ? 'Protenix' : (structure_validator == 'esmfold2' ? 'ESMFold2' : 'Boltz2')
+        def validation_label = structure_validator == 'protenix' ? 'Protenix' : (structure_validator == 'opendde' ? 'OpenDDE v2' : (structure_validator == 'esmfold2' ? 'ESMFold2' : 'Boltz2'))
 
         log.info("Step 3: Validating structures with ${validation_label}...")
 
@@ -2415,6 +2419,8 @@ if (shouldPauseAfterFampnn || shouldPauseAfterCaliby) {
             def msa_file_ch = Channel.value(file("${params.code_root}/lib/NO_MSA"))
             if (structure_validator == 'protenix') {
                 log.info("Protenix validation uses its built-in MSA/update pipeline; skipping parent GenerateLocalMSA step.")
+            } else if (structure_validator == 'opendde') {
+                log.info("OpenDDE v2 validation uses controller-prepared Neurosnap/ColabFold API MSAs; skipping parent GenerateLocalMSA step.")
             } else if (structure_validator == 'esmfold2') {
                 log.info("ESMFold2 validation is MSA-free; skipping parent GenerateLocalMSA step.")
             } else {
@@ -2484,7 +2490,7 @@ if (shouldPauseAfterFampnn || shouldPauseAfterCaliby) {
                 // Preserve effective predictor settings instead of maintaining
                 // divergent child-only whitelists or replacing falsey values.
                 def child_params = groovy.json.JsonOutput.toJson(params.findAll { key, value ->
-                    ['protenix_', 'boltz_', 'esmfold2_', 'esmf_'].any { prefix -> key.toString().startsWith(prefix) }
+                    ['protenix_', 'opendde_', 'boltz_', 'esmfold2_', 'esmf_'].any { prefix -> key.toString().startsWith(prefix) }
                 } + [
                     epitope_residues: params.epitope_residues,
                     structure_validator: structure_validator,
@@ -2494,6 +2500,7 @@ if (shouldPauseAfterFampnn || shouldPauseAfterCaliby) {
                     antigen_chains: params.antigen_chains,
                     target_chains: params.antigen_chains,
                     protenix_binder_source_chains: params.protenix_binder_source_chains ?: params.antibody_chains,
+                    opendde_binder_source_chains: params.opendde_binder_source_chains ?: params.antibody_chains,
                     msa_preset: params.msa_preset,
                     msa_use_gpu: params.msa_use_gpu,
                     msa_local_db: params.msa_local_db,
@@ -2583,6 +2590,37 @@ if (shouldPauseAfterFampnn || shouldPauseAfterCaliby) {
                         .combine(BatchProtenixValidation.out.cifs.collect().ifEmpty([]))
                         .combine(BatchProtenixValidation.out.scores.collect().ifEmpty([]))
                         .combine(BatchProtenixValidation.out.aligned_error.collect().ifEmpty([]))
+                        .map { pdbs, cifs, scores, aligned_error ->
+                            buildValidationArtifactManifestJson([
+                                pdbs: pdbs,
+                                cifs: cifs,
+                                scores: scores,
+                                aligned_error: aligned_error,
+                            ])
+                        }
+                        .filter { manifest_json ->
+                            def data = new groovy.json.JsonSlurper().parseText(manifest_json)
+                            (data.pdbs ?: []).size() > 0
+                        }
+
+                    sequential_validation_manifest_file = sequential_validation_manifest
+                        .collectFile(name: 'validation_artifacts.json', newLine: false) { manifest_json -> manifest_json }
+
+                    FinalizeSequentialValidationOutputs(sequential_validation_manifest_file)
+                } else if (structure_validator == 'opendde') {
+                    opendde_validation_pdbs = pdb_design_sequences
+                        .map { sequence, name, pdb -> pdb }
+                        .buffer(size: effectiveValidationBatchSize, remainder: true)
+
+                    BatchOpenDDEValidation(
+                        opendde_validation_pdbs,
+                        msa_file_ch
+                    )
+
+                    sequential_validation_manifest = BatchOpenDDEValidation.out.pdbs.collect()
+                        .combine(BatchOpenDDEValidation.out.cifs.collect().ifEmpty([]))
+                        .combine(BatchOpenDDEValidation.out.scores.collect().ifEmpty([]))
+                        .combine(BatchOpenDDEValidation.out.aligned_error.collect().ifEmpty([]))
                         .map { pdbs, cifs, scores, aligned_error ->
                             buildValidationArtifactManifestJson([
                                 pdbs: pdbs,
@@ -2854,17 +2892,20 @@ if (shouldPauseAfterFampnn || shouldPauseAfterCaliby) {
 
     final_designs = stable_designs
 
+    def normalizedTerminalValidator = (params.structure_validator ?: 'boltz2').toString().trim().toLowerCase()
+    if (normalizedTerminalValidator == 'protenix_v2') normalizedTerminalValidator = 'protenix'
+    if (normalizedTerminalValidator in ['opendde_v2', 'opendde_v2_co']) normalizedTerminalValidator = 'opendde'
     def terminalStage = params.run_post_validation_maturation == true
             ? 'maturation_post_validation'
             : params.run_structure_validation != false
-                ? "structure_validation_${(params.structure_validator ?: 'boltz2').toString().toLowerCase()}"
+                ? "structure_validation_${normalizedTerminalValidator}"
                 : params.run_ppiflow_maturation == true || params.run_maturation == true
                     ? 'ppiflow_maturation'
                     : 'sequence_design_terminal'
     def terminalMethod = params.run_post_validation_maturation == true || params.run_ppiflow_maturation == true || params.run_maturation == true
             ? 'ppiflow'
             : params.run_structure_validation != false
-                ? (params.structure_validator ?: 'boltz2').toString().toLowerCase()
+                ? normalizedTerminalValidator
                 : params.seq_design_caliby == true
                     ? 'caliby'
                     : 'fampnn'

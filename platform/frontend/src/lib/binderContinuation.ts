@@ -27,7 +27,7 @@ export function writeBinderNativeSources(jobId: string, sources: NativeCandidate
     try { localStorage.setItem(`bms:selected-designs:${jobId}:native`, JSON.stringify(sources)); } catch { /* storage unavailable */ }
 }
 
-export type BinderOperation = 'refine' | 'caliby' | 'pytorch_frustratometer' | 'fampnn' | 'proteinmpnn' | 'protonpottsmpnn' | 'predict_boltz2' | 'predict_protenix' | 'predict_esmfold2';
+export type BinderOperation = 'refine' | 'caliby' | 'pytorch_frustratometer' | 'fampnn' | 'proteinmpnn' | 'protonpottsmpnn' | 'predict_boltz2' | 'predict_protenix' | 'predict_opendde' | 'predict_esmfold2';
 export interface BinderSelectedRequest {
     source_job_id: string;
     design_ids: string[];

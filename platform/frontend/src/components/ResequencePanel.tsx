@@ -12,7 +12,7 @@ import { DE_NOVO_PRELOAD_SELECTION } from './dashboard/IndependentProvisionPanel
 
 const ENGINES = [['mpnn', 'ProteinMPNN'], ['fampnn', 'FAMPNN'], ['ligandmpnn', 'LigandMPNN'], ['caliby', 'Caliby'], ['protonpottsmpnn', 'ProtonPottsMPNN (pH-specific redesign)']] as const;
 const LIGAND_MODES = [['ligand_aware', 'Ligand-aware'], ['ntp_aware', 'NTP-aware'], ['metal_aware', 'Metal-aware'], ['dna_aware', 'DNA-aware']] as const;
-const VALIDATORS = [['protenix_v2', 'Protenix v2'], ['esmfold2', 'ESMFold2 (optional)'], ['boltz2', 'Boltz-2']] as const;
+const VALIDATORS = [['protenix_v2', 'Protenix v2'], ['opendde_v2', 'OpenDDE v2'], ['esmfold2', 'ESMFold2 (optional)'], ['boltz2', 'Boltz-2']] as const;
 
 /** Resequence existing designs from any generator, then validate. Positions are caller-selected. */
 export function ResequencePanel({ initialValues = {}, onDraftChange, runDetails }: { initialValues?: Record<string, unknown>; onDraftChange?: (draft: Record<string, unknown>) => void; runDetails?: ReactNode }) {
@@ -51,7 +51,7 @@ export function ResequencePanel({ initialValues = {}, onDraftChange, runDetails 
     const [targetId, setTargetId] = useState<string | null>(saved.execution_target_id ?? null);
     const [policy, setPolicy] = useState<ExecutionPolicy>(() => saved.execution_policy ?? submissionExecutionPolicy());
     useEffect(() => { const receive = () => setPolicy(submissionExecutionPolicy()); window.addEventListener('bms:execution-policy-change', receive); return () => window.removeEventListener('bms:execution-policy-change', receive); }, []);
-    const [msaProvider, setMsaProvider] = useState<string>(saved.msa_provider ?? saved.protenix_msa_backend ?? '');
+    const [msaProvider, setMsaProvider] = useState<string>(saved.msa_provider ?? saved.protenix_msa_backend ?? saved.opendde_msa_backend ?? '');
     const [error, setError] = useState<string | null>(null);
     const binding = bindings?.input;
     const source: StructureSourceSelection | null = binding && !('kind' in binding) ? binding : null;

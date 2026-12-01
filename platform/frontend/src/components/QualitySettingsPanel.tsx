@@ -55,6 +55,28 @@ export interface QualitySettings extends Partial<ColabfoldMsaSettings> {
     protenix_enable_fusion: boolean;
     protenix_auto_oom_retry: boolean;
     protenix_oom_retry_attempts: number;
+
+    // OpenDDE v2 settings (structure validation, v2-only)
+    opendde_checkpoint: 'opendde_v2' | 'opendde_v2_co';
+    opendde_seeds: string;
+    opendde_n_sample: number;
+    opendde_n_step: number;
+    opendde_n_cycle: number;
+    opendde_use_msa: boolean;
+    opendde_msa_backend: 'auto' | 'neurosnap_api' | 'colabfold_api' | 'none';
+    opendde_dtype: 'bf16' | 'fp32';
+    opendde_kernel_mode: 'auto' | '1' | '0';
+    opendde_low_memory: boolean;
+    opendde_numeric_mode: 'default' | 'compat';
+    opendde_triatt_kernel: 'auto' | 'cuequivariance' | 'torch';
+    opendde_trimul_kernel: 'auto' | 'cuequivariance' | 'torch';
+    opendde_enable_cache: boolean;
+    opendde_enable_fusion: boolean;
+    opendde_enable_tf32: boolean;
+    opendde_deterministic: boolean;
+    opendde_use_tfg_guidance: boolean;
+    opendde_need_atom_confidence: boolean;
+    opendde_cp_size: number;
     colabfold_api_host: string;
     msa_use_gpu: boolean;
     msa_local_db: string;
@@ -185,7 +207,7 @@ const MSA_PRESET_INFO: Record<QualitySettings['msa_preset'], { label: string; de
 interface QualitySettingsPanelProps {
     settings: QualitySettings;
     onSettingsChange: (settings: QualitySettings) => void;
-    structureValidator?: 'boltz2' | 'protenix' | 'esmfold2';
+    structureValidator?: 'boltz2' | 'protenix' | 'esmfold2' | 'opendde';
     allowPostPpiFlowRetry?: boolean;
     showRfantibodySettings?: boolean;
     showStructureValidationSettings?: boolean;
@@ -1000,9 +1022,15 @@ export const QualitySettingsPanel: React.FC<QualitySettingsPanelProps> = ({
         onSettingsChange({ ...settings, [key]: value });
     };
 
-    const msaEnabled = structureValidator === 'protenix' ? settings.protenix_use_msa : settings.boltz_use_msa;
+    const msaEnabled = structureValidator === 'protenix'
+        ? settings.protenix_use_msa
+        : structureValidator === 'opendde'
+            ? settings.opendde_use_msa
+            : settings.boltz_use_msa;
     const showProtenixMsaProvider = structureValidator === 'protenix' && settings.protenix_use_msa;
-    const showRemoteMsaHost = showProtenixMsaProvider && ['auto', 'colabfold_api'].includes(settings.protenix_msa_backend);
+    const showOpenDDEMsaProvider = structureValidator === 'opendde' && settings.opendde_use_msa;
+    const showRemoteMsaHost = (showProtenixMsaProvider && ['auto', 'colabfold_api'].includes(settings.protenix_msa_backend))
+        || (showOpenDDEMsaProvider && ['auto', 'colabfold_api'].includes(settings.opendde_msa_backend));
     const showLocalMsaRuntime = false; // Interim policy: never offer local search controls.
 
     return (
@@ -1380,6 +1408,143 @@ export const QualitySettingsPanel: React.FC<QualitySettingsPanelProps> = ({
                                     </div>
                                 )}
                             </>
+                        ) : structureValidator === 'opendde' ? (
+                            <>
+                                <div className="flex items-center gap-2 text-sm font-medium text-violet-300">
+                                    Structure Validation (OpenDDE v2)
+                                </div>
+                                <p className="text-xs text-slate-500">
+                                    OpenDDE v2 refolding (v2-only, OpenDDE-v2 Community License weights). Templates, local RNA MSA, and local MSA search are disabled; controller-prepared API MSAs only.
+                                </p>
+                                <div className="grid grid-cols-2 gap-4">
+                                    <div>
+                                        <label className="block text-xs text-slate-500 mb-1">Checkpoint (v2-only)</label>
+                                        <select
+                                            aria-label="OpenDDE v2 checkpoint"
+                                            value={settings.opendde_checkpoint}
+                                            onChange={(e) => updateSetting('opendde_checkpoint', e.target.value as 'opendde_v2' | 'opendde_v2_co')}
+                                            className="w-full bg-slate-800 border border-slate-700 rounded px-2 py-1 text-sm text-slate-300"
+                                        >
+                                            <option value="opendde_v2">opendde_v2 (structure prediction)</option>
+                                            <option value="opendde_v2_co">opendde_v2_co (co-design / masked)</option>
+                                        </select>
+                                    </div>
+                                    <div>
+                                        <label className="block text-xs text-slate-500 mb-1">Seeds</label>
+                                        <input
+                                            aria-label="OpenDDE v2 seeds"
+                                            type="text"
+                                            value={settings.opendde_seeds}
+                                            onChange={(e) => updateSetting('opendde_seeds', e.target.value.replace(/[^0-9,]/g, ''))}
+                                            placeholder="101"
+                                            className="w-full bg-slate-800 border border-slate-700 rounded px-2 py-1 text-sm text-slate-300"
+                                        />
+                                    </div>
+                                </div>
+                                <div className="grid grid-cols-3 gap-4">
+                                    <div>
+                                        <label className="block text-xs text-slate-500 mb-1">
+                                            Samples / Seed <span className="text-slate-600">({settings.opendde_n_sample})</span>
+                                        </label>
+                                        <input
+                                            aria-label="OpenDDE samples per seed"
+                                            type="number"
+                                            min={1}
+                                            max={32}
+                                            value={settings.opendde_n_sample}
+                                            onChange={(e) => updateSetting('opendde_n_sample', Math.max(1, Math.min(32, parseInt(e.target.value, 10) || 1)))}
+                                            className="w-full bg-slate-800 border border-slate-700 rounded px-2 py-1 text-sm text-slate-300"
+                                        />
+                                    </div>
+                                    <div>
+                                        <label className="block text-xs text-slate-500 mb-1">
+                                            Diffusion Steps <span className="text-slate-600">({settings.opendde_n_step})</span>
+                                        </label>
+                                        <input
+                                            aria-label="OpenDDE diffusion steps"
+                                            type="number"
+                                            min={1}
+                                            max={1000}
+                                            value={settings.opendde_n_step}
+                                            onChange={(e) => updateSetting('opendde_n_step', Math.max(1, Math.min(1000, parseInt(e.target.value, 10) || 200)))}
+                                            className="w-full bg-slate-800 border border-slate-700 rounded px-2 py-1 text-sm text-slate-300"
+                                        />
+                                    </div>
+                                    <div>
+                                        <label className="block text-xs text-slate-500 mb-1">
+                                            Recycle Iterations <span className="text-slate-600">({settings.opendde_n_cycle})</span>
+                                        </label>
+                                        <input
+                                            aria-label="OpenDDE recycling cycles"
+                                            type="number"
+                                            min={1}
+                                            max={20}
+                                            value={settings.opendde_n_cycle}
+                                            onChange={(e) => updateSetting('opendde_n_cycle', Math.max(1, Math.min(20, parseInt(e.target.value, 10) || 10)))}
+                                            className="w-full bg-slate-800 border border-slate-700 rounded px-2 py-1 text-sm text-slate-300"
+                                        />
+                                    </div>
+                                </div>
+                                <div className="grid grid-cols-2 gap-4">
+                                    <label className="flex items-center gap-2 cursor-pointer">
+                                        <input
+                                            aria-label="OpenDDE use MSA"
+                                            type="checkbox"
+                                            checked={settings.opendde_use_msa}
+                                            onChange={(e) => updateSetting('opendde_use_msa', e.target.checked)}
+                                            className="w-4 h-4 rounded border-slate-600 bg-slate-800 text-violet-500"
+                                        />
+                                        <span className="text-sm text-slate-300">Use controller-prepared MSA</span>
+                                    </label>
+                                    <div>
+                                        <label className="block text-xs text-slate-500 mb-1">Precision</label>
+                                        <select
+                                            aria-label="OpenDDE precision"
+                                            value={settings.opendde_dtype}
+                                            onChange={(e) => updateSetting('opendde_dtype', e.target.value as 'bf16' | 'fp32')}
+                                            className="w-full bg-slate-800 border border-slate-700 rounded px-2 py-1 text-sm text-slate-300"
+                                        >
+                                            <option value="bf16">bf16</option>
+                                            <option value="fp32">fp32</option>
+                                        </select>
+                                    </div>
+                                </div>
+                                <details className="rounded-lg border border-slate-800 bg-slate-950/40 p-3 text-xs text-slate-300">
+                                    <summary className="cursor-pointer font-medium">OpenDDE-Kernel, runtime &amp; context parallelism</summary>
+                                    <div className="mt-3 grid grid-cols-2 md:grid-cols-3 gap-3">
+                                        <label className="block"><span>Kernel mode</span>
+                                            <select aria-label="OpenDDE kernel mode" value={settings.opendde_kernel_mode} onChange={(e) => updateSetting('opendde_kernel_mode', e.target.value as 'auto' | '1' | '0')} className="mt-1 w-full bg-slate-900 border border-slate-700 rounded px-2 py-1">
+                                                <option value="auto">auto</option><option value="1">1</option><option value="0">0</option>
+                                            </select>
+                                        </label>
+                                        <label className="block"><span>Numeric mode</span>
+                                            <select aria-label="OpenDDE numeric mode" value={settings.opendde_numeric_mode} onChange={(e) => updateSetting('opendde_numeric_mode', e.target.value as 'default' | 'compat')} className="mt-1 w-full bg-slate-900 border border-slate-700 rounded px-2 py-1">
+                                                <option value="default">default</option><option value="compat">compat</option>
+                                            </select>
+                                        </label>
+                                        <label className="block"><span>CP GPUs</span>
+                                            <input aria-label="OpenDDE CP GPUs" type="number" min={1} max={8} value={settings.opendde_cp_size} onChange={(e) => updateSetting('opendde_cp_size', Math.max(1, Math.min(8, parseInt(e.target.value, 10) || 1)))} className="mt-1 w-full bg-slate-900 border border-slate-700 rounded px-2 py-1" />
+                                        </label>
+                                        <label className="block"><span>TriAtt kernel</span>
+                                            <select aria-label="OpenDDE TriAtt kernel" value={settings.opendde_triatt_kernel} onChange={(e) => updateSetting('opendde_triatt_kernel', e.target.value as 'auto' | 'cuequivariance' | 'torch')} className="mt-1 w-full bg-slate-900 border border-slate-700 rounded px-2 py-1">
+                                                <option value="auto">auto</option><option value="cuequivariance">cuequivariance</option><option value="torch">torch</option>
+                                            </select>
+                                        </label>
+                                        <label className="block"><span>TriMul kernel</span>
+                                            <select aria-label="OpenDDE TriMul kernel" value={settings.opendde_trimul_kernel} onChange={(e) => updateSetting('opendde_trimul_kernel', e.target.value as 'auto' | 'cuequivariance' | 'torch')} className="mt-1 w-full bg-slate-900 border border-slate-700 rounded px-2 py-1">
+                                                <option value="auto">auto</option><option value="cuequivariance">cuequivariance</option><option value="torch">torch</option>
+                                            </select>
+                                        </label>
+                                        <label className="flex items-center gap-2"><input type="checkbox" checked={settings.opendde_low_memory} onChange={(e) => updateSetting('opendde_low_memory', e.target.checked)} />Low memory</label>
+                                        <label className="flex items-center gap-2"><input type="checkbox" checked={settings.opendde_enable_cache} onChange={(e) => updateSetting('opendde_enable_cache', e.target.checked)} />Cache</label>
+                                        <label className="flex items-center gap-2"><input type="checkbox" checked={settings.opendde_enable_fusion} onChange={(e) => updateSetting('opendde_enable_fusion', e.target.checked)} />Fusion</label>
+                                        <label className="flex items-center gap-2"><input type="checkbox" checked={settings.opendde_enable_tf32} onChange={(e) => updateSetting('opendde_enable_tf32', e.target.checked)} />TF32</label>
+                                        <label className="flex items-center gap-2"><input type="checkbox" checked={settings.opendde_deterministic} onChange={(e) => updateSetting('opendde_deterministic', e.target.checked)} />Deterministic</label>
+                                        <label className="flex items-center gap-2"><input type="checkbox" checked={settings.opendde_use_tfg_guidance} onChange={(e) => updateSetting('opendde_use_tfg_guidance', e.target.checked)} />TFG guidance</label>
+                                        <label className="flex items-center gap-2"><input type="checkbox" checked={settings.opendde_need_atom_confidence} onChange={(e) => updateSetting('opendde_need_atom_confidence', e.target.checked)} />Atom confidence</label>
+                                    </div>
+                                </details>
+                            </>
                         ) : (
                             <>
                                 <div className="flex items-center gap-2 text-sm font-medium text-accent">
@@ -1517,7 +1682,9 @@ export const QualitySettingsPanel: React.FC<QualitySettingsPanelProps> = ({
                             <p className="text-xs text-slate-500">
                                 {structureValidator === 'protenix'
                                     ? 'MSA controls for Protenix validation. Provider/runtime only.'
-                                    : 'MSA controls for Boltz-2 validation.'}
+                                    : structureValidator === 'opendde'
+                                        ? 'MSA controls for OpenDDE v2 validation. Controller-prepared API providers only.'
+                                        : 'MSA controls for Boltz-2 validation.'}
                             </p>
 
                             <div>
@@ -1579,8 +1746,41 @@ export const QualitySettingsPanel: React.FC<QualitySettingsPanelProps> = ({
                                 </div>
                             )}
 
+                            {showOpenDDEMsaProvider && (
+                                <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+                                    <div>
+                                        <label className="block text-xs text-slate-500 mb-1">OpenDDE v2 MSA Provider</label>
+                                        <select
+                                            aria-label="OpenDDE v2 MSA provider"
+                                            value={settings.opendde_msa_backend}
+                                            onChange={(e) => updateSetting('opendde_msa_backend', e.target.value as QualitySettings['opendde_msa_backend'])}
+                                            className="w-full bg-slate-900 border border-slate-700 rounded px-3 py-2 text-sm text-slate-300"
+                                        >
+                                            <option value="auto">Auto (Neurosnap / ColabFold API)</option>
+                                            <option value="neurosnap_api">Neurosnap API — external keyed service</option>
+                                            <option value="colabfold_api">{MSA_POLICY.label}</option>
+                                            <option value="none">None (MSA off)</option>
+                                        </select>
+                                        <p className="mt-1 text-[10px] text-slate-600">
+                                            {MSA_POLICY.local_disabled} {MSA_POLICY.disclosure}
+                                        </p>
+                                    </div>
+                                    {showRemoteMsaHost && (
+                                        <div>
+                                            <label className="block text-xs text-slate-500 mb-1">ColabFold API Host</label>
+                                            <input
+                                                type="text"
+                                                value={settings.colabfold_api_host}
+                                                onChange={(e) => updateSetting('colabfold_api_host', e.target.value)}
+                                                className="w-full bg-slate-900 border border-slate-700 rounded px-3 py-2 text-sm text-slate-300 font-mono"
+                                            />
+                                        </div>
+                                    )}
+                                </div>
+                            )}
+
                             {showRemoteMsaHost && <ColabfoldMsaControls value={hydrateColabfoldMsaSettings(settings)} onChange={value => onSettingsChange({ ...settings, ...value })} />}
-                            {showProtenixMsaProvider && settings.protenix_msa_backend === 'neurosnap_api' && <NeurosnapMsaControls value={hydrateNeurosnapMsaSettings(settings)} onChange={value => onSettingsChange({ ...settings, ...value })} />}
+                            {((showProtenixMsaProvider && settings.protenix_msa_backend === 'neurosnap_api') || (showOpenDDEMsaProvider && settings.opendde_msa_backend === 'neurosnap_api')) && <NeurosnapMsaControls value={hydrateNeurosnapMsaSettings(settings)} onChange={value => onSettingsChange({ ...settings, ...value })} />}
                             {showLocalMsaRuntime && (
                                 <div className="rounded-lg border border-slate-800 overflow-hidden">
                                     <button
