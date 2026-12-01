@@ -3134,6 +3134,7 @@ async def _ingest_job_results(
             )
         backend_directory = {
             "protenix_v2_ensemble": "canonical_protenix",
+            "bioemu2_ensemble": "canonical_bioemu2",
             "confornets": "canonical_confornets",
             "external_import": "canonical_import",
         }.get(cm_request.backend)
@@ -3281,6 +3282,16 @@ async def _ingest_job_results(
             await ingest_confornets_mds_for_job(
                 session,
                 current_job,
+                result_root=result_root,
+                output_path=output_path,
+            )
+        if cm_request.backend == "bioemu2_ensemble":
+            from .conformational_mapping.bioemu2_mds import ingest_bioemu2_mds_for_job
+
+            await ingest_bioemu2_mds_for_job(
+                session,
+                current_job,
+                request_id=str(cm_request.request_id),
                 result_root=result_root,
                 output_path=output_path,
             )
