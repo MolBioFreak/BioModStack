@@ -243,67 +243,6 @@ def _require_sha256(value: str, field: str) -> None:
         raise ContractValidationError(f"{field} must be a lowercase SHA-256")
 
 
-def _bioemu2_propagation_coordinates_schema_def() -> dict[str, Any]:
-    return {
-        "type": "object",
-        "additionalProperties": False,
-        "required": [
-            "backend",
-            "target_id",
-            "ordered_seed",
-            "sample_index",
-            "sampling_kind",
-            "propagation_mode",
-            "x0_index",
-            "x0_source_sha256",
-            "x0_candidate_id",
-            "lag_time_ns",
-            "step_index",
-            "time_ns",
-        ],
-        "properties": {
-            "backend": {"const": "bioemu2_ensemble"},
-            "target_id": {"type": "string", "minLength": 1},
-            "ordered_seed": {"type": "integer", "minimum": -2147483648, "maximum": 2147483647},
-            "sample_index": {"type": "integer", "minimum": 0},
-            "sampling_kind": {"const": "propagation"},
-            "propagation_mode": {"enum": ["endpoints", "rollout"]},
-            "x0_index": {"type": "integer", "minimum": 0, "maximum": 63},
-            "x0_source_sha256": {"$ref": "#/$defs/sha256"},
-            "x0_candidate_id": {"anyOf": [{"type": "string", "minLength": 1}, {"type": "null"}]},
-            "lag_time_ns": {"type": "number", "exclusiveMinimum": 0, "maximum": 1000000},
-            "step_index": {"type": "integer", "minimum": 0, "maximum": 2000},
-            "time_ns": {"type": "number", "minimum": 0},
-        },
-        "allOf": [
-            {
-                "if": {
-                    "required": ["propagation_mode"],
-                    "properties": {"propagation_mode": {"const": "endpoints"}},
-                },
-                "then": {"properties": {"step_index": {"const": 1}}},
-            }
-        ],
-    }
-
-
-def _augment_unmerged_propagation_coordinate_schema(schema_key: str, schema: dict[str, Any]) -> None:
-    """Idempotent bridge while unowned native/state-landscape schemas await Wave-2 merge."""
-    if schema_key not in {"cm_native_artifacts_v1", "cm_state_landscape_analysis_v1"}:
-        return
-    defs = schema.get("$defs")
-    if not isinstance(defs, dict) or "bioemu2_propagation_coordinates" in defs:
-        return
-    union_key = "coordinates" if schema_key == "cm_native_artifacts_v1" else "backend_coordinates"
-    coord_union = defs.get(union_key)
-    if not isinstance(coord_union, dict) or not isinstance(coord_union.get("oneOf"), list):
-        return
-    defs["bioemu2_propagation_coordinates"] = _bioemu2_propagation_coordinates_schema_def()
-    ref = {"$ref": "#/$defs/bioemu2_propagation_coordinates"}
-    if ref not in coord_union["oneOf"]:
-        coord_union["oneOf"].append(ref)
-
-
 def load_schema(schema_key: str) -> dict[str, Any]:
     filename = SCHEMA_FILENAMES.get(schema_key) or _OPTIONAL_SCHEMA_FILENAMES.get(schema_key)
     if filename is None:
@@ -315,7 +254,6 @@ def load_schema(schema_key: str) -> dict[str, Any]:
         raise ContractValidationError(f"cannot read schema {schema_key}: {exc}") from exc
     if not isinstance(schema, dict):
         raise ContractValidationError(f"schema {schema_key} is not an object")
-    _augment_unmerged_propagation_coordinate_schema(schema_key, schema)
     Draft202012Validator.check_schema(schema)
     return schema
 
