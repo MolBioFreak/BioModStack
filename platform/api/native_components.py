@@ -18,6 +18,9 @@ PROCESS_CONTRACTS = {
     'modules/antibody_batch.nf:AlignBoltzValidation': (('pyrosetta_tools',), ('path raw_pdbs', 'path raw_scores', 'path raw_aligned_error', 'path original_designs'), ('path "predictions/*.pdb", emit: pdbs', 'path "predictions/*.json", emit: scores', 'path "predictions/*.npz", emit: aligned_error', 'path "alignment_batch.log"'), ('scripts/align_boltz.py',), ()),
     'modules/antibody_batch.nf:BatchProtenixValidation': (('Protenix', 'gpu'), ('path pdbs', 'path msa'), ('path "predictions/*.pdb", emit: pdbs', 'path "predictions/*.json", emit: scores', 'path "predictions/*.cif", emit: cifs, optional: true', 'path "predictions/aligned_error/*.json", emit: aligned_error, optional: true', 'path "protenix_batch.log"'), ('scripts/align_protenix.py', 'scripts/extract_target_templates.py', 'scripts/prepare_protenix_exact_templates.py', 'scripts/protenix_constraint_utils.py', 'scripts/prep_protenix_batch.py', 'scripts/prepare_protenix_msa.py', 'scripts/protenix_chemistry.py', 'scripts/run_protenix_inference.py'), ('container { params.protenix_container_path ?: "${params.container_dir}/protenix.sif" }',)),
     'modules/antibody_batch.nf:BatchESMFold2Validation': (('ESMFold2',), ('path pdbs', 'path msa_files'), ('path "predictions/*_esmfold2.pdb", emit: pdbs', 'path "predictions/*_esmfold2.cif", emit: cifs', 'path "predictions/*_esmfold2.metrics.json", emit: metrics', 'path "predictions/esmfold2_validation_summary.json", emit: summary', 'path "esmfold2_batch.log", emit: log', 'path "predictions/*.confidence.npz", optional: true, emit: native_confidence', 'path "raw_predictions/*/effective_settings.json", emit: effective_settings'), ('scripts/run_esmfold2_batch.py', 'scripts/run_esmfold2_inference.py', 'scripts/normalize_esmfold2_validation.py'), ('container "${params.container_dir}/esmfold2.sif"',)),
+    'modules/antibody_batch.nf:BatchOpenDDEValidation': (('OpenDDE', 'gpu'), ('path pdbs', 'path msa'), ('path "predictions/*.pdb", emit: pdbs', 'path "predictions/*.json", emit: scores', 'path "predictions/*.cif", emit: cifs, optional: true', 'path "predictions/aligned_error/*.json", emit: aligned_error, optional: true', 'path "original/**", emit: original_outputs, optional: true', 'path "opendde_run_manifest.json", emit: run_manifest', 'path "opendde_batch.log", emit: log'), ('scripts/align_opendde.py', 'scripts/prep_opendde_batch.py', 'scripts/prepare_opendde_msa.py', 'scripts/opendde_chemistry.py', 'scripts/run_opendde_inference.py'), ()),
+    'modules/opendde_design.nf:PrepOpenDDEDesignRequest': (('process_low',), (), ("path 'protein_cad_request.json', emit: request", "path 'protein_cad_inputs', emit: input_dir"), ('scripts/opendde_backbone_design.py', 'scripts/opendde_chemistry.py'), ()),
+    'modules/opendde_design.nf:OpenDDEDesignBackbone': (('OpenDDE', 'gpu'), ('path request_json', 'path input_dir'), ("path 'raw/pdbs/*.pdb', optional: true, emit: pdbs", "path 'raw/metadata/*.json', optional: true, emit: jsons", "path 'design_manifest.json', emit: manifest", "path 'raw', emit: native_raw", "path 'original', emit: original_unk", "path 'opendde_co_publication.json', emit: publication", "path 'opendde_run_manifest.json', optional: true, emit: run_manifest", "path '*.log'"), ('scripts/opendde_backbone_design.py', 'scripts/opendde_chemistry.py', 'scripts/prepare_opendde_msa.py', 'scripts/run_opendde_inference.py'), ()),
     'modules/antibody_batch.nf:BatchImmunogenicity': (('Antiberty',), ('path pdbs',), ('path "immunogenicity_scores.csv", emit: scores',), ('scripts/batch_antiberty.py',), ('container "${params.container_dir}/antibody_tools.sif"',)),
     'modules/antibody_output_finalization.nf:FinalizeSequentialValidationOutputs': (('process_low',), ('path artifact_manifest_file',), ('path "validated_designs/*.pdb", emit: pdbs, optional: true', 'path "validated_designs/*.cif", emit: cifs, optional: true', 'path "validated_designs/*.json", emit: scores, optional: true', 'path "validated_designs/*.npz", emit: aligned_error, optional: true', 'path "validated_designs/aligned_error/*.json", emit: aligned_error_json, optional: true', 'path "aggregation_report.json", emit: report'), ('scripts/result_ingester.py', 'scripts/stage_reporter.py', 'scripts/child_job_utils.py'), ()),
     'modules/antibody_output_finalization.nf:FinalizeTerminalAntibodyOutputs': (('process_low',), ('path terminal_pdb_list_file',), ('path "terminal_closeout_report.json", emit: report',), ('scripts/result_ingester.py',), ()),
@@ -207,10 +210,10 @@ PROCESS_CONTRACTS = {
     'workflows/protein_design.nf:BindProteinDesignTerminalMetadata': (('pyrosetta_tools',), ('tuple val(candidate_meta), path(terminal_structure)',), ('path "bound_${candidate_meta.candidate_id}.jsonl", topic: metadata_ch_fold_seq', 'path "terminal_${candidate_meta.candidate_id}.json", emit: manifest', 'path "analysis_${candidate_meta.candidate_id}.log", emit: log'), ('scripts/project_protein_design_metadata.py',), ()),
     'workflows/protein_design.nf:ProjectProteinDesignMetadata': (('CPU',), ('path combined_metadata', 'path terminal_manifests'), ("path 'all_designs.csv', emit: csv",), ('scripts/project_protein_design_metadata.py',), ()),
     'workflows/protein_design.nf:StageProteinDesignPublishStructure': (('CPU',), ('tuple val(candidate_meta), path(terminal_structure)',), ('path "candidate_${candidate_meta.candidate_id}.*", emit: structure',), (), ()),
-    'workflows/region_redesign.nf:PrepareProteinLocalValidatorInput': (('process_low',), ('tuple val(producer_meta), path(source_pdb)',), ("tuple val(producer_meta), path(source_pdb), path('*.validator_contract.json'), path('*.protenix.json'), emit: prepared",), ('scripts/prepare_protein_local_validator_input.py',), ("errorStrategy 'ignore'",)),
+    'workflows/region_redesign.nf:PrepareProteinLocalValidatorInput': (('process_low',), ('tuple val(producer_meta), path(source_pdb)',), ("tuple val(producer_meta), path(source_pdb), path('*.validator_contract.json'), path('*.protenix.json'), path('*.opendde.json'), emit: prepared",), ('scripts/prepare_protein_local_validator_input.py',), ("errorStrategy 'ignore'",)),
     'workflows/region_redesign.nf:FinalizeProteinLocalValidatorSuite': (('process_low',), ('val requested_validators', 'val expected_candidate_count', 'val validator_summaries'), ("path 'validator_suite_receipt.json', emit: receipt",), (), ()),
     'workflows/region_redesign.nf:EnforceProteinLocalValidatorSuite': (('process_low',), ('path suite_receipt',), ("path 'validator_suite_complete', emit: complete",), (), ()),
-    'workflows/region_redesign.nf:StageProteinLocalValidatedCandidates': (('process_low',), ('path candidate_pdbs', 'path suite_receipt', 'path validator_suite_complete', "path boltz_scores, stageAs: 'score_inputs/boltz2/*'", "path esm_scores, stageAs: 'score_inputs/esmfold2/*'", "path protenix_scores, stageAs: 'score_inputs/protenix_v2??/*'"), ("path 'review_candidates/*.pdb', emit: candidates", "path 'review_scores', emit: scores"), (), ()),
+    'workflows/region_redesign.nf:StageProteinLocalValidatedCandidates': (('process_low',), ('path candidate_pdbs', 'path suite_receipt', 'path validator_suite_complete', "path boltz_scores, stageAs: 'score_inputs/boltz2/*'", "path esm_scores, stageAs: 'score_inputs/esmfold2/*'", "path protenix_scores, stageAs: 'score_inputs/protenix_v2??/*'", "path opendde_scores, stageAs: 'score_inputs/opendde_v2??/*'"), ("path 'review_candidates/*.pdb', emit: candidates", "path 'review_scores', emit: scores"), (), ()),
     'workflows/region_redesign.nf:FinalizeProteinLocalSelectedResults': (('process_low',), ("path candidate_pdbs, stageAs: 'selected/*'",), ("path '*.pdb', emit: candidates",), (), ()),
     'workflows/region_redesign.nf:OpenInteractiveGate': (('process_low',), ('val job_id', 'val stage_name', 'val gate_trigger', 'val candidate_dir', 'val raw_dir', 'val filtered_dir', 'val framework_type', 'val antibody_chains', 'val structure_validator'), ('path "gate_${stage_name}.json", emit: report',), ('scripts/open_stage_gate.py',), ()),
     'workflows/region_redesign.nf:RunLigandMPNNResequence': (('Foundry', 'gpu'), ('tuple path(pdb_files), path(json_files)', 'path template', 'val position_args'), ("path('designs/*.pdb'), emit: pdbs", "path('native_results'), emit: native_results"), ('scripts/run_resequence_designer.py', 'scripts/run_ligandmpnn_design.py', 'scripts/designer_outputs_to_pdb.py', 'scripts/add_fixed_labels_from_spec.py'), ()),
@@ -220,6 +223,7 @@ PROCESS_CONTRACTS = {
     'workflows/region_redesign.nf:PrepProteinLocalMPNN': (('pyrosetta_tools',), ('tuple path(pdb_files), path(json_files)', 'val designable_args'), ("path('mpnn_fixed/*.pdb'), emit: pdbs",), ('scripts/add_fixed_labels_from_spec.py', 'scripts/prep_mpnn_designs.py', 'scripts/proteinmpnn_native_binding.py'), ()),
     'workflows/region_redesign.nf:ExportProteinLocalMPNNResults': (('process_low',), ('tuple path(pdb_files), path(json_files)',), ("path('published/*.pdb'), emit: pdbs", "path('published/*.json'), emit: jsons"), (), ()),
     'workflows/region_redesign.nf:ExportProteinLocalBoltzPredictions': (('process_low',), ('tuple val(batch_id), path(sample_dir), path(completion_receipt)',), ("path('published/*.pdb'), emit: pdbs", "path('published/*.json'), emit: jsons", "path('published/*.npz'), emit: pae, optional: true", "path('published/*.manifest'), emit: manifests"), (), ("errorStrategy 'ignore'",)),
+    'workflows/region_redesign.nf:ExportProteinLocalOpenDDEPredictions': (('process_low',), ("tuple val(producer_meta), path(producer_candidates), path(cifs, stageAs: 'cifs??/*')", "path all_confidence, stageAs: 'all_conf??/*'", "path all_full_confidence, stageAs: 'all_full??/*'"), ("tuple val(producer_meta), path('published/**/*.cif'), emit: cifs", "path 'published/**/*_summary_confidence_sample_*.json', emit: confidence, optional: true", "path 'published/**/*_full_data_sample_*.json', emit: full_confidence, optional: true", "path 'published/producer_candidates.json', emit: manifest"), (), ("errorStrategy 'ignore'",)),
 }
 
 
@@ -609,9 +613,11 @@ class _NativeAnnotations:
         from component_runtime import ExternalServiceIntent, NativeArtifactRole, canonical_bytes
         key = predictor + ':generated_msa'
         if consumer in {'modules/antibody_batch.nf:BatchProtenixValidation',
+                        'modules/antibody_batch.nf:BatchOpenDDEValidation',
                         'modules/protenix.nf:ProtenixFromComplex',
                         'modules/opendde.nf:OpenDDEPredict',
                         'modules/opendde.nf:OpenDDEFromComplex',
+                        'modules/opendde_design.nf:OpenDDEDesignBackbone',
                         'modules/conformational_mapping_protenix.nf:CanonicalProtenixEnsemble',
                         'modules/conformational_mapping_opendde.nf:CanonicalOpenDDEEnsemble',
                         'modules/conformational_mapping_confornets.nf:RunCanonicalConforNets'}:
@@ -687,6 +693,8 @@ def append_native_workflow_metadata(model_id, mode, params, entrypoint, componen
     def validation(after, predictor):
         name = {'boltz2': 'BatchBoltzValidation', 'protenix': 'BatchProtenixValidation',
                 'protenix_v2': 'BatchProtenixValidation',
+                'opendde': 'BatchOpenDDEValidation', 'opendde_v2': 'BatchOpenDDEValidation',
+                'opendde_v2_co': 'BatchOpenDDEValidation',
                 'esmfold2': 'BatchESMFold2Validation'}.get(predictor)
         if name is None:
             unresolved(workflow, 'dependency_closure', entrypoint,
@@ -704,9 +712,11 @@ def append_native_workflow_metadata(model_id, mode, params, entrypoint, componen
         result = (a.stage(name, after, expansion=expansion),)
         if predictor == 'boltz2':
             result = a.chain(['AlignBoltzValidation'], result)
-        if predictor in {'boltz2', 'protenix', 'protenix_v2'}:
-            a.msa('protenix' if predictor in {'protenix', 'protenix_v2'} else 'boltz2', after,
-                  consumer='modules/antibody_batch.nf:' + name)
+        if predictor in {'boltz2', 'protenix', 'protenix_v2', 'opendde', 'opendde_v2', 'opendde_v2_co'}:
+            msa_pred = ('protenix' if predictor in {'protenix', 'protenix_v2'}
+                        else 'opendde' if predictor in {'opendde', 'opendde_v2', 'opendde_v2_co'}
+                        else 'boltz2')
+            a.msa(msa_pred, after, consumer='modules/antibody_batch.nf:' + name)
         return result
 
     if workflow == 'protein_sequence_design':
@@ -897,7 +907,12 @@ def append_native_workflow_metadata(model_id, mode, params, entrypoint, componen
         return True
 
     if workflow == 'denovo_generation':
-        backend = p.get('pcad_backend') or 'disco'
+        backend = p.get('pcad_backend') or ('opendde_co' if model_id == 'opendde' else 'disco')
+        if backend == 'opendde_co':
+            after = a.chain(['PrepOpenDDEDesignRequest', 'OpenDDEDesignBackbone'])
+            if yes('opendde_use_msa', False) and not p.get('opendde_prepared_msa_dir'):
+                a.msa('opendde', after[:1], consumer='modules/opendde_design.nf:OpenDDEDesignBackbone')
+            return True
         after = a.chain(['PrepProteinCadRequest', 'RunLaProteina' if backend == 'laproteina' else 'RunDISCO'])
         if backend == 'disco':
             selector = ('pcad_disco_cutlass_path' if p.get('pcad_disco_cutlass_path')
@@ -1041,6 +1056,10 @@ def append_native_workflow_metadata(model_id, mode, params, entrypoint, componen
                     branches.extend(a.chain(['ProtenixFromComplex'], typed))
                     a.msa('protenix', typed, consumer='modules/protenix.nf:ProtenixFromComplex'
                           if yes('plr_validator_suite_active') and not p.get('protenix_prepared_msa_dir') else None)
+                elif validator == 'opendde_v2':
+                    branches.extend(a.chain(['OpenDDEFromComplex', 'ExportProteinLocalOpenDDEPredictions'], typed))
+                    a.msa('opendde', typed, consumer='modules/opendde.nf:OpenDDEFromComplex'
+                          if yes('plr_validator_suite_active') and not p.get('opendde_prepared_msa_dir') else None)
                 else:unresolved(workflow, 'dependency_closure', entrypoint, 'Unsupported validator: ' + str(validator))
             after = a.chain(['FinalizeProteinLocalValidatorSuite', 'EnforceProteinLocalValidatorSuite', 'StageProteinLocalValidatedCandidates'], tuple(branches))
         # workflows/region_redesign.nf defaults interactive_gating

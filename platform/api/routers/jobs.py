@@ -1666,6 +1666,8 @@ async def _prepare_resequence_job(request: ResequenceLaunchRequest, session: Asy
             params: Dict[str, Any] = dict(backbone_input_pdbs=str(selection_dir), resequence_sources=roster,
                 design_chains=request.design_chains, seq_method=request.seq_method,
                 structure_validators=request.structure_validators, protenix_msa_backend=request.msa_provider)
+            if "opendde_v2" in (request.structure_validators or []) and request.msa_provider:
+                params["opendde_msa_backend"] = request.msa_provider
             if request.fixed_positions.strip():
                 params["fixed_positions"] = request.fixed_positions.strip()
             if request.designable_positions.strip():

@@ -787,6 +787,7 @@ def _validate_plr_validator_availability(registry, params: dict) -> None:
         "boltz2": "boltz2",
         "esmfold2": "esmfold2",
         "protenix_v2": "protenix",
+        "opendde_v2": "opendde",
     }
     unavailable = [
         validator

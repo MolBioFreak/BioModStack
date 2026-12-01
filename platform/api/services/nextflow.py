@@ -543,6 +543,7 @@ MODEL_MODE_WORKFLOW_ENTRYPOINTS: Dict[Tuple[str, str], str] = {
     ("protenix", "complex"): COMPLEX_PREDICTION_ENTRYPOINT,
     ("opendde", "predict"): STRUCTURE_PREDICTION_ENTRYPOINT,
     ("opendde", "complex"): COMPLEX_PREDICTION_ENTRYPOINT,
+    ("opendde", "design_backbone"): "workflows/denovo_generation.nf",
 
     # Internal generators selected through the supported antibody parent only.
     ("antibody_denovo", "nanobody_binder"): "workflows/protein_design.nf",
@@ -623,7 +624,7 @@ def resolve_nextflow_entrypoint(
         and normalized_mode == "de_novo_design"
     ):
         gen = str((params or {}).get("generator") or "rfd4_proteina").strip().lower()
-        if gen in {"disco", "laproteina"}:
+        if gen in {"disco", "laproteina", "opendde_co"}:
             return "workflows/denovo_generation.nf"
         raise ValueError(f"Unsupported de_novo_design generator: '{gen}'")
 
@@ -1346,7 +1347,21 @@ def _is_opendde_job(model_id: str, params: Dict[str, Any]) -> bool:
     if (model_id or "").lower() == "opendde":
         return True
     pred_method = str(params.get("pred_method", "")).strip().lower()
-    return pred_method == "opendde"
+    if pred_method in {"opendde", "opendde_v2", "opendde_v2_co"}:
+        return True
+    structure_validator = str(params.get("structure_validator", "")).strip().lower()
+    if structure_validator in {"opendde", "opendde_v2", "opendde_v2_co"}:
+        return True
+    if str(params.get("pcad_backend", "")).strip().lower() == "opendde_co":
+        return True
+    raw_validators = params.get("structure_validators") or params.get("plr_structure_validators")
+    if isinstance(raw_validators, list):
+        tokens = [str(v).strip().lower() for v in raw_validators]
+    elif isinstance(raw_validators, str):
+        tokens = [v.strip().lower() for v in raw_validators.split(",") if v.strip()]
+    else:
+        tokens = []
+    return any(tok in {"opendde", "opendde_v2", "opendde_v2_co"} for tok in tokens)
 
 
 def _normalize_opendde_msa_backend(value: object) -> str:
@@ -3970,7 +3985,7 @@ def resolve_nextflow_executable() -> str:
     )
 
 
-PLR_STRUCTURE_VALIDATORS = ("boltz2", "esmfold2", "protenix_v2")
+PLR_STRUCTURE_VALIDATORS = ("boltz2", "esmfold2", "protenix_v2", "opendde_v2")
 
 
 def normalize_plr_structure_validators(params: Dict[str, Any]) -> Dict[str, Any]:
@@ -3982,7 +3997,7 @@ def normalize_plr_structure_validators(params: Dict[str, Any]) -> Dict[str, Any]
         if legacy is True:
             selected = ["boltz2"]
         elif legacy is False:
-            raise ValueError("structure_validators must select between one and three validators")
+            raise ValueError("structure_validators must select between one and four validators")
         else:
             selected = ["protenix_v2"]
     else:
@@ -3991,7 +4006,7 @@ def normalize_plr_structure_validators(params: Dict[str, Any]) -> Dict[str, Any]
     if not isinstance(selected, list):
         raise ValueError("structure_validators must be a list")
     if not 1 <= len(selected) <= len(PLR_STRUCTURE_VALIDATORS):
-        raise ValueError("structure_validators must select between one and three validators")
+        raise ValueError("structure_validators must select between one and four validators")
     if any(not isinstance(value, str) or value not in PLR_STRUCTURE_VALIDATORS for value in selected):
         raise ValueError("structure_validators contains an unsupported validator")
     if len(set(selected)) != len(selected):
@@ -5759,6 +5774,10 @@ def _apply_model_specific_nextflow_params(
                 requested_msa_provider = str(params.get('msa_provider', '')).strip().lower()
                 if requested_msa_provider in {'local', 'colabfold_api'}:
                     params['protenix_msa_backend'] = requested_msa_provider
+            if 'opendde_v2' in selected_validators and not params.get('opendde_msa_backend'):
+                requested_msa_provider = str(params.get('msa_provider', '')).strip().lower()
+                if requested_msa_provider in {'auto', 'colabfold_api', 'neurosnap_api'}:
+                    params['opendde_msa_backend'] = requested_msa_provider
 
         if 'plr_num_designs' in params and 'rfd_num_designs' not in params:
             params['rfd_num_designs'] = params['plr_num_designs']
@@ -5768,6 +5787,13 @@ def _apply_model_specific_nextflow_params(
             params['rfd_mode'] = 'protein_local_redesign'
         if model_id == 'protein_modification_experimental':
             params['modification_mode'] = 'region_redesign'
+    elif (
+        model_id == 'protein_modification_experimental'
+        and mode == 'de_novo_design'
+        and str(params.get('generator') or '').strip().lower() == 'opendde_co'
+    ):
+        params.setdefault('pcad_backend', 'opendde_co')
+        params.setdefault('opendde_checkpoint', 'opendde_v2_co')
     elif (
         model_id == 'protein_modification_experimental'
         and mode == 'de_novo_design'
@@ -6499,6 +6525,7 @@ def compile_nextflow_invocation(
         ('boltz2', 'complex'): 'boltz',
         ('opendde', 'predict'): 'opendde',
         ('opendde', 'complex'): 'opendde',
+        ('opendde', 'design_backbone'): 'opendde',
 
         # Mutagenesis batch workflow - routes to boltz for structure prediction
         ('mutagenesis', 'batch_predict'): 'boltz',
@@ -6581,6 +6608,8 @@ def compile_nextflow_invocation(
             return 'protenix'
         if validator == 'esmfold2':
             return 'esmfold2'
+        if validator in {'opendde', 'opendde_v2', 'opendde_v2_co'}:
+            return 'opendde'
         return 'boltz'
     
     # Determine profile based on model and mode
@@ -6595,7 +6624,7 @@ def compile_nextflow_invocation(
         model_id == 'protein_modification_experimental'
         and mode == 'de_novo_design'
         and str(params.get('generator') or 'rfd4_proteina').strip().lower()
-        in {'disco', 'laproteina'}
+        in {'disco', 'laproteina', 'opendde_co'}
     ):
         effective_profile = 'workstation_ryzen7960x'
 
@@ -6633,12 +6662,18 @@ def compile_nextflow_invocation(
     uses_opendde = (
         model_id == 'opendde'
         or effective_profile == 'opendde'
-        or str(params.get('pred_method') or '').strip().lower() == 'opendde'
+        or str(params.get('pred_method') or '').strip().lower() in {'opendde', 'opendde_v2', 'opendde_v2_co'}
+        or str(params.get('structure_validator') or '').strip().lower() in {'opendde', 'opendde_v2', 'opendde_v2_co'}
+        or str(params.get('pcad_backend') or '').strip().lower() == 'opendde_co'
+        or 'opendde_v2' in (params.get('structure_validators') or [])
     )
     if uses_opendde:
         from scripts.opendde_chemistry import validate_checkpoint_name
-        selected_opendde_ckpt = validate_checkpoint_name(params.get('opendde_checkpoint') or 'opendde_v2')
+        default_ckpt = 'opendde_v2_co' if (mode == 'design_backbone' or str(params.get('pcad_backend') or '').strip().lower() == 'opendde_co') else 'opendde_v2'
+        selected_opendde_ckpt = validate_checkpoint_name(params.get('opendde_checkpoint') or default_ckpt)
         params['opendde_checkpoint'] = selected_opendde_ckpt
+        if mode == 'design_backbone' and model_id == 'opendde':
+            params.setdefault('pcad_backend', 'opendde_co')
         if _coerce_bool(params.get('opendde_use_template', False), default=False):
             raise ValueError('OpenDDE v2 template search is disabled (--use_template false is mandatory)')
         if _coerce_bool(params.get('opendde_use_rna_msa', False), default=False):
@@ -6649,7 +6684,7 @@ def compile_nextflow_invocation(
         if opendde_dtype not in {'bf16', 'fp32'}:
             raise ValueError(f'Unsupported opendde_dtype: {opendde_dtype!r}; expected bf16 or fp32')
         opendde_kernel_mode = str(params.get('opendde_kernel_mode') or 'auto').strip()
-        if opendde_kernel_mode not in {'auto', 'torch', 'triton', 'cuEquivariance', 'layernorm', 'all'}:
+        if opendde_kernel_mode not in {'auto', '1', '0', 'torch', 'triton', 'cuEquivariance', 'layernorm', 'all'}:
             raise ValueError(f'Unsupported opendde_kernel_mode: {opendde_kernel_mode!r}')
         opendde_numeric_mode = str(params.get('opendde_numeric_mode') or 'default').strip().lower()
         if opendde_numeric_mode not in {'default', 'compat'}:
@@ -6670,7 +6705,8 @@ def compile_nextflow_invocation(
                 tok = str(entry).strip()
                 if tok and '=' not in tok:
                     raise ValueError(f'Invalid opendde_tfg_rigid entry {tok!r}; expected KEY=VALUE')
-        params['pred_method'] = 'opendde'
+        if (model_id == 'opendde' and mode in {'predict', 'complex'}) or str(params.get('pred_method') or '').strip().lower() in {'opendde', 'opendde_v2', 'opendde_v2_co'}:
+            params['pred_method'] = 'opendde'
 
     if model_id == 'nanopore' or str(effective_profile).startswith('ont_') or effective_profile == 'nanopore_methylation':
         effective_profile = resolve_ont_workflow_alias(effective_profile)
@@ -7036,6 +7072,30 @@ def compile_nextflow_invocation(
         'opendde_complex_components_file': 'opendde_complex_components_file',
         'opendde_distance_constraint_file': 'opendde_distance_constraint_file',
         'opendde_tfg_constraint_file': 'opendde_tfg_constraint_file',
+        'opendde_gpu_ids': 'opendde_gpu_ids',
+        'opendde_enable_epitope_constraint': 'opendde_enable_epitope_constraint',
+        'opendde_epitope_max_distance': 'opendde_epitope_max_distance',
+        'opendde_binder_source_chains': 'opendde_binder_source_chains',
+        'opendde_design_task': 'opendde_design_task',
+        'opendde_target_lengths': 'opendde_target_lengths',
+        'opendde_masked_sequence': 'opendde_masked_sequence',
+        'opendde_binder_polymer_type': 'opendde_binder_polymer_type',
+        'opendde_binder_count': 'opendde_binder_count',
+        'opendde_motif_structure_path': 'opendde_motif_structure_path',
+        'opendde_motif_contig': 'opendde_motif_contig',
+        'opendde_motif_ranges': 'opendde_motif_ranges',
+        'opendde_target_structure_path': 'opendde_target_structure_path',
+        'opendde_target_chains': 'opendde_target_chains',
+        'opendde_target_sequence': 'opendde_target_sequence',
+        'opendde_target_dna_sequence': 'opendde_target_dna_sequence',
+        'opendde_target_rna_sequence': 'opendde_target_rna_sequence',
+        'opendde_target_ligand_smiles': 'opendde_target_ligand_smiles',
+        'opendde_target_ligand_ccd': 'opendde_target_ligand_ccd',
+        'opendde_target_ligand_sdf': 'opendde_target_ligand_sdf',
+        'opendde_target_ion': 'opendde_target_ion',
+        'opendde_emit_poly_gly_pdb': 'opendde_emit_poly_gly_pdb',
+        'opendde_preserve_original_unk_cif': 'opendde_preserve_original_unk_cif',
+        'pcad_opendde_co_settings_json': 'pcad_opendde_co_settings_json',
         # Sequence input
         'sequence': 'sequence_input',
         'sequence_name': 'sequence_name',
