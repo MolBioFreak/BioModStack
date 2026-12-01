@@ -24,14 +24,20 @@ import { Rfd4ExpertSettings, NativeProfileSnapshot } from './Rfd4ExpertSettings'
 import { ComplexaTaskWorkspace } from './ComplexaTaskWorkspace';
 import type { MetricSelection } from '../structureViewer/metrics/metricContracts';
 import { DocumentCaptureContext, DocumentCaptureRegistry, DeNovoDraftPreparationContext } from '../lib/deNovoDocumentCapture';
+import { OpenDDEBackboneDesignControls } from './OpenDDEBackboneDesignControls';
 
 const record = (value: unknown): Record<string, any> => value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, any> : {};
 
 /** Typed advanced CAD overrides; old simple controls remain the defaults. */
 export function LegacyNativeGenerationControls({ model, task, value, onChange }: {
-    model: 'laproteina' | 'disco'; task: string; value: Record<string, unknown>;
+    model: 'laproteina' | 'disco' | 'opendde_co'; task: string; value: Record<string, unknown>;
     onChange: (value: Record<string, unknown>) => void;
 }) {
+    if (model === 'opendde_co') {
+        return <NativeSettingsDisclosure summary={<span>OpenDDE v2-CO masked backbone settings</span>}>
+            {() => <OpenDDEBackboneDesignControls value={value} onChange={onChange} />}
+        </NativeSettingsDisclosure>;
+    }
     const inventory = useQuery({ queryKey: ['legacy-native-settings', model, task],
         queryFn: async () => (await api.get<{ parameter_schema: Schema; input_schema?: Schema }>(
             '/api/models/protein_modification_experimental/generation-settings',

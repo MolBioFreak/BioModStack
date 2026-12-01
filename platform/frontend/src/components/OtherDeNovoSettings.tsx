@@ -3,13 +3,17 @@ import { api } from '../lib/api';
 import { BioXpSchemaInput } from './BioXpSchemaInput';
 import type { BioXpOperatorJsonSchema as Schema } from '../lib/bioxpClient';
 import { NativeSettingsDisclosure } from './NativeSettingsDisclosure';
+import { OpenDDEBackboneDesignControls } from './OpenDDEBackboneDesignControls';
 
 /** Presentation groups only. Types and scientific defaults come from the current model owner. */
 export function OtherDeNovoSettings({ model, task, value, onChange, primaryOverrideFields = [], selectedPreset, requestParams = {} }: {
     primaryOverrideFields?: string[]; selectedPreset?: string; requestParams?: Record<string, unknown>;
-    model: 'laproteina' | 'disco'; task: string; value: Record<string, unknown>;
+    model: 'laproteina' | 'disco' | 'opendde_co'; task: string; value: Record<string, unknown>;
     onChange: (value: Record<string, unknown>) => void;
 }) {
+    if (model === 'opendde_co') {
+        return <OpenDDEBackboneDesignControls value={value} onChange={onChange} />;
+    }
     const inventory = useQuery({ queryKey: ['other-denovo-settings', model, task], queryFn: async () => (await api.get<{
         parameter_schema?: Schema; execution?: Record<string, Schema & { authority?: string; default_source?: string }>;
         profiles?: Record<string, { ld: string; ae: string; task: string }>;

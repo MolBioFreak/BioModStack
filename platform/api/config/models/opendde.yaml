@@ -123,6 +123,56 @@ modes:
       - frustratometer_max_parallel_jobs
       - num_parallel_jobs
 
+  - id: design_backbone
+    name: Masked Backbone Design (v2-CO)
+    description: Generate de novo, motif-scaffolded, or target-conditioned binder backbones using OpenDDE v2-CO (opendde_v2_co.pt) with UNK->GLY inverse-folding handoff
+    params:
+      - opendde_design_task
+      - opendde_target_lengths
+      - opendde_masked_sequence
+      - opendde_binder_polymer_type
+      - opendde_binder_count
+      - opendde_motif_structure_path
+      - opendde_motif_contig
+      - opendde_motif_ranges
+      - opendde_target_structure_path
+      - opendde_target_chains
+      - opendde_target_sequence
+      - opendde_target_dna_sequence
+      - opendde_target_rna_sequence
+      - opendde_target_ligand_smiles
+      - opendde_target_ligand_ccd
+      - opendde_target_ligand_sdf
+      - opendde_target_ion
+      - opendde_emit_poly_gly_pdb
+      - opendde_preserve_original_unk_cif
+      - complex_components
+      - covalent_bonds
+      - distance_constraint
+      - constraint
+      - opendde_checkpoint
+      - opendde_use_msa
+      - opendde_msa_backend
+      - opendde_seeds
+      - opendde_n_sample
+      - opendde_n_step
+      - opendde_n_cycle
+      - opendde_dtype
+      - opendde_enable_cache
+      - opendde_enable_fusion
+      - opendde_enable_tf32
+      - opendde_deterministic
+      - opendde_kernel_mode
+      - opendde_low_memory
+      - opendde_numeric_mode
+      - opendde_triatt_kernel
+      - opendde_trimul_kernel
+      - opendde_use_tfg_guidance
+      - opendde_tfg_rigid
+      - opendde_need_atom_confidence
+      - opendde_cp_size
+      - num_parallel_jobs
+
 params:
   - name: complex_components
     type: array
@@ -464,6 +514,149 @@ params:
     default: 4
     minimum: 1
     maximum: 32
+
+  - name: opendde_design_task
+    label: Backbone design task
+    group: design
+    type: string
+    description: Masked backbone design mode (unconditional, motif_scaffolding, or binder_design)
+    required: false
+    default: unconditional
+    enum: [unconditional, motif_scaffolding, binder_design]
+
+  - name: opendde_target_lengths
+    label: Target lengths
+    group: design
+    type: string
+    description: Comma-separated designed polymer lengths (e.g. 80,120)
+    required: false
+    default: "100"
+
+  - name: opendde_masked_sequence
+    label: Masked sequence
+    group: design
+    type: text
+    description: Explicit wildcard sequence (X for protein, N for RNA/DNA) with optional fixed motif residues
+    required: false
+
+  - name: opendde_binder_polymer_type
+    label: Designed polymer type
+    group: design
+    type: string
+    description: Polymer chemistry for designed masked chain (protein -> UNK, rna/dna -> N)
+    required: false
+    default: protein
+    enum: [protein, rna, dna]
+
+  - name: opendde_binder_count
+    label: Designed chain copies
+    group: design
+    type: integer
+    description: Copy count for the designed masked chain
+    required: false
+    default: 1
+    minimum: 1
+    maximum: 8
+
+  - name: opendde_motif_structure_path
+    label: Motif structure (PDB/mmCIF)
+    group: design
+    type: string
+    description: Managed PDB/mmCIF structure for motif_scaffolding contig extraction
+    required: false
+
+  - name: opendde_motif_contig
+    label: Motif contig
+    group: design
+    type: string
+    description: Contig specification mixing fixed chain spans and masked lengths (e.g. 10-20/A1-12/10)
+    required: false
+
+  - name: opendde_motif_ranges
+    label: Motif ranges
+    group: design
+    type: array
+    description: Structured motif residue ranges with left/right masked scaffold padding
+    required: false
+
+  - name: opendde_target_structure_path
+    label: Target structure (PDB/mmCIF)
+    group: design
+    type: string
+    description: Managed target PDB/mmCIF structure for binder_design
+    required: false
+
+  - name: opendde_target_chains
+    label: Target chains
+    group: design
+    type: string
+    description: Comma-separated chain IDs to extract from target structure
+    required: false
+
+  - name: opendde_target_sequence
+    label: Target protein sequence
+    group: design
+    type: text
+    description: Fixed target protein sequence for binder_design
+    required: false
+
+  - name: opendde_target_dna_sequence
+    label: Target DNA sequence
+    group: design
+    type: text
+    description: Fixed target DNA sequence for binder_design
+    required: false
+
+  - name: opendde_target_rna_sequence
+    label: Target RNA sequence
+    group: design
+    type: text
+    description: Fixed target RNA sequence for binder_design
+    required: false
+
+  - name: opendde_target_ligand_smiles
+    label: Target ligand SMILES
+    group: design
+    type: string
+    description: Small-molecule target ligand SMILES string for binder_design
+    required: false
+
+  - name: opendde_target_ligand_ccd
+    label: Target ligand CCD
+    group: design
+    type: string
+    description: Small-molecule target ligand CCD code (e.g. CCD_ATP)
+    required: false
+
+  - name: opendde_target_ligand_sdf
+    label: Target ligand file
+    group: design
+    type: string
+    description: Managed target ligand SDF/MOL/MOL2/PDB file for binder_design
+    required: false
+
+  - name: opendde_target_ion
+    label: Target ion
+    group: design
+    type: string
+    description: Target ion code (e.g. ZN, MG, CA)
+    required: false
+
+  - name: opendde_emit_poly_gly_pdb
+    label: Emit UNK->GLY inverse-folding PDBs
+    group: design
+    type: boolean
+    description: Emit poly-GLY backbone PDBs for ProteinMPNN/LigandMPNN/FAMPNN/Caliby while preserving raw UNK CIFs
+    required: false
+    default: true
+
+  - name: opendde_preserve_original_unk_cif
+    label: Preserve raw UNK mmCIFs
+    group: design
+    type: boolean
+    description: Always retain untouched raw UNK backbone mmCIF outputs in original/
+    required: false
+    default: true
 
   - name: num_parallel_jobs
     type: integer
