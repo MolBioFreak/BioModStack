@@ -221,8 +221,8 @@ export function BioXpOperatorControlTabs({ generation, connected, zTargetSteps, 
     const actionEnabled = preview?.enabled ?? selected?.enabled ?? false;
     const disabledReason = preview?.disabled_reason ?? selected?.disabled_reason ?? 'Robot did not admit this action.';
     const dependencies = preview?.dependencies ?? selected?.dependencies ?? [];
-    const latestReceipt = connected && authoritativeCatalog && authoritativeHistory
-        ? invoke.data ?? authoritativeHistory.items.find(isCurrentActionReceipt)
+    const latestReceipt = connected && authoritativeCatalog
+        ? invoke.data ?? authoritativeHistory?.items.find(isCurrentActionReceipt)
         : undefined;
     const latestReceiptCommandId = latestReceipt?.command_id ?? null;
     const xLifecycle = dashboard?.x_axis?.provider?.lifecycle ?? null;
@@ -506,8 +506,6 @@ export function BioXpOperatorControlTabs({ generation, connected, zTargetSteps, 
 
             {actionError && <p className="mt-3 text-sm text-red-300">{actionError}</p>}
             {connected && interrupt.error && <p role="alert" className="mt-3 text-sm text-red-300">Stop request: {bioXpErrorText(interrupt.error)}</p>}
-            {connected && interrupt.data && <div data-testid="advanced-stop-receipt" className="mt-4"><ReceiptCard receipt={interrupt.data} /></div>}
-            {interrupt.error && <p role="alert" className="mt-3 text-sm text-red-300">Stop request: {bioXpErrorText(interrupt.error)}</p>}
             {connected && interrupt.data && <section data-testid="advanced-stop-receipt" className="mt-4"><h3>Independent Stop receipt</h3><ReceiptCard receipt={interrupt.data} /></section>}
             {awaitingXObservationReceiptId && pane !== 'logs' && (
                 <section className="mt-4 rounded border border-amber-700/70 bg-amber-950/30 p-3 text-sm text-amber-100" data-x-provider-observation-required>

@@ -230,6 +230,8 @@ describe('Robot controls layout transport parity (inert)', () => {
         expect(vi.mocked(api.post).mock.calls[1]).toEqual(['/api/bioxp/connection/connect']);
         const restart = host.querySelector('[aria-label="Robot service restart"] button') as HTMLButtonElement;
         await click(restart);
+        expect(api.post).toHaveBeenCalledTimes(2);
+        await click(button('Restart now'));
         expect(vi.mocked(api.post).mock.calls[2]).toEqual(['/api/bioxp/service/restart', {}, { timeout: 75000 }]);
         expect(api.post).toHaveBeenCalledTimes(3);
     });

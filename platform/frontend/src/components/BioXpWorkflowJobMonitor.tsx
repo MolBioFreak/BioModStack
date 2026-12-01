@@ -66,27 +66,37 @@ export function BioXpWorkflowJobMonitor({ jobId, generation, connected, controls
     const wakeReached = workflow?.gate === 'deferred_pause' && workflow.requested_control === null
         && workflow.reached_control_id != null && workflow.reached_control_id !== workflow.gate_id
         && workflow.reached_control_id === workflow.last_control_id;
-    const recoveryKeys = useRef(new Map<string, { key: string; body: string }>());
+    const recoveryKeys = useRef(new Map<string, { key: string; body: string; pending: boolean }>());
     async function send(action: BioXpWorkflowAction, always = false) {
         const owner = command ?? (knownCommand.current?.jobId === jobId ? knownCommand.current.command : null);
         if (!jobId || busyRef.current || !always && (!mutable || !command)) return;
         busyRef.current = true; onBusyChange(true);
         setLocalError(null);
         setAbortConfirmed(false);
+        const recoveryIdentity = action.action === 'recover' ? JSON.stringify([generation, owner?.ownership_generation, jobId, action.gate_id]) : null;
+        const bodyJson = recoveryIdentity ? JSON.stringify(action) : '';
+        let dispatchedRecoveryKey: string | null = null;
         try {
             // Without any readback the canonical command is the job itself; the
             // robot checks ownership and reports a mismatch rather than acting.
-            const recoveryIdentity = action.action === 'recover' ? JSON.stringify([generation, owner?.ownership_generation, jobId, action.gate_id]) : null;
-            const frozen = recoveryIdentity && recoveryKeys.current.get(recoveryIdentity);
-            if (frozen && frozen.body !== JSON.stringify(action)) throw new Error('A decision is already pending reconciliation for this hold.');
-            const key: string = frozen ? frozen.key : crypto.randomUUID();
-            if (recoveryIdentity) recoveryKeys.current.set(recoveryIdentity, { key, body: JSON.stringify(action) });
+            const frozen = recoveryIdentity ? recoveryKeys.current.get(recoveryIdentity) : undefined;
+            if (frozen && frozen.pending && frozen.body !== bodyJson) throw new Error('A decision is already pending reconciliation for this hold.');
+            const key: string = frozen && frozen.body === bodyJson ? frozen.key : crypto.randomUUID();
+            if (recoveryIdentity) {
+                recoveryKeys.current.set(recoveryIdentity, { key, body: bodyJson, pending: true });
+                dispatchedRecoveryKey = key;
+            }
             const receipt = await control.mutateAsync({ jobId, request: { ...action, command_id: owner?.command_id ?? jobId,
                 expected_ownership_generation: owner?.ownership_generation ?? 0,
                 expected_connection_generation: generation, idempotency_key: key } });
             if (recoveryIdentity && receipt.accepted === false && receipt.idempotency_key === key && receipt.command_id === jobId && receipt.ownership_generation === owner?.ownership_generation) recoveryKeys.current.delete(recoveryIdentity);
             void query.refetch();
         } catch (error) {
+            if (recoveryIdentity && dispatchedRecoveryKey) {
+                const hasHttpResponse = Boolean((error as { response?: unknown })?.response);
+                if (hasHttpResponse) recoveryKeys.current.delete(recoveryIdentity);
+                else recoveryKeys.current.set(recoveryIdentity, { key: dispatchedRecoveryKey, body: bodyJson, pending: false });
+            }
             if (identity.current.jobId === jobId && identity.current.generation === generation) setLocalError(bioXpErrorText(error));
         }
         finally { busyRef.current = false; onBusyChange(false); }
@@ -140,9 +150,9 @@ export function BioXpWorkflowJobMonitor({ jobId, generation, connected, controls
     return <>
         {jobId && <p className="text-sm">Status: {job?.command?.status ?? job?.status ?? (query.isError ? 'not readable right now' : 'checking…')}{workflow?.phase ? ` · ${workflow.phase.replaceAll('_', ' ')}` : ''} <BioXpCopyId label="job ID" value={jobId} /></p>}
         {jobId && <div className="flex flex-wrap gap-2" aria-label="Run controls">
-            <button className={buttonClass} disabled={control.isPending || review.isPending} onClick={() => void send({ action: 'pause', mode: 'ordinary' }, true)}>Pause workflow</button>
+            <button className={buttonClass} disabled={busy || !connected || Boolean(command?.terminal)} onClick={() => void send({ action: 'pause', mode: 'ordinary' }, true)}>Pause workflow</button>
             <label className="text-sm"><input type="checkbox" checked={abortConfirmed} onChange={event => setAbortConfirmed(event.target.checked)} /> Confirm Abort</label>
-            <button className={buttonClass} disabled={!abortConfirmed || control.isPending || review.isPending} onClick={() => void send({ action: 'abort' }, true)}>Abort workflow</button>
+            <button className={buttonClass} disabled={!abortConfirmed || busy || !connected || Boolean(command?.terminal)} onClick={() => void send({ action: 'abort' }, true)}>Abort workflow</button>
         </div>}
         {(query.isError || discoveryError) && <p role="status">Workflow readback unavailable; checking again. Do not resubmit uncertain work.</p>}
         {pending && !job && <p role="status">Submission outcome not yet reconciled. Checking the original job; no automatic retry.</p>}

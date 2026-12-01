@@ -54,7 +54,7 @@ export function BioXpMethodStartingDeck({ plan, station, wells, onChange, genera
                 {(['full', 'empty', 'wells'] as const).map(choice => <button key={choice} type="button" aria-pressed={mode === choice} onClick={() => setRack({ tips: choice === 'wells' ? { available: wells.length ? allWells.filter(w => wells.includes(w)) : present } : choice })}>{choice === 'full' ? 'Full' : choice === 'empty' ? 'Empty' : 'Pick wells'}</button>)}
                 {rack && <button type="button" onClick={() => setRack(null)}>Not set</button>}
             </div>
-            {rack && <BioXpTipGrid label={`Tip rack ${tray} wells`} wells={present} onChange={paint} />}
+            {rack && <BioXpTipGrid key={tray} label={`Tip rack ${tray} wells`} wells={present} onChange={paint} />}
             {generation > 0 && <div className="bioxp-plan-actions"><button type="button" onClick={() => void copyRobot()}>Copy the robot's record for this rack</button>{copyNote && <small role="status">{copyNote}</small>}</div>}
             <label>Tip type<select aria-label={`Tip rack ${tray} tip type`} value={rack?.tip_type ?? ''} onChange={e => setRack({ tip_type: (e.target.value || null) as WorkflowTipRack['tip_type'] })}><option value="">Not set</option>{TIP_TYPES.map(t => <option key={t} value={t}>{t === 'T201' ? 'Unknown' : `${t.slice(1)} µL`}</option>)}</select></label>
             {profiles.length > 0 && <section aria-label="Assign rack profile"><h4>Tips stored in this rack</h4><div>{profiles.map(profile => <button type="button" key={String(profile.id)} aria-pressed={rack?.profile_id === profile.id} onClick={() => {

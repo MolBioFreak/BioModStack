@@ -19,7 +19,7 @@ type DepthTable = { standard: { offset_mm: number; label: string; source: string
 // Plate (gripper) stations the robot applies a plate's saved height at.
 const GRIP_STATIONS: [string, string][] = [['LOC_P_MS', 'Magnet station'], ['LOC_P_TC', 'Thermal cycler'], ['LOC_P_OC', 'Output chiller']];
 const DEPTH_STATIONS: [string, string][] = [['LOC_STRIP1', 'Strip 1'], ['LOC_STRIP2', 'Strip 2'], ['LOC_STRIP3', 'Strip 3'], ['LOC_STRIP4', 'Strip 4'],
-    ['LOC_RC', 'Reagent chiller'], ['LOC_OC', 'Output chiller'], ['LOC_TC', 'Thermal cycler'], ['LOC_MS', 'Magnet station'], ['LOC_TROUGH', 'Bulk holder']];
+    ['LOC_RC', 'Reagent chiller'], ['LOC_OC', 'Output chiller'], ['LOC_TC', 'Thermal cycler'], ['LOC_MS', 'Magnet station'], ['LOC_TROUGH', 'Bulk reagent holder']];
 const TIPS = [10, 50, 200];
 const stationName = (id: string | null) => DEPTH_STATIONS.find(([v]) => v === id)?.[1] ?? GRIP_STATIONS.find(([v]) => v === id)?.[1] ?? id ?? 'any';
 const steps = (n: number) => `${n < 0 ? '\u2212' : ''}${Math.abs(n).toString().replace(/\B(?=(\d{3})+(?!\d))/g, ' ')}`;

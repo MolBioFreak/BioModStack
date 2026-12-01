@@ -3961,7 +3961,10 @@ describe('operator-requested recovery controls', () => {
         await render(); await act(async () => { await new Promise(resolve => setTimeout(resolve, 20)); });
         const restart = [...container.querySelectorAll('button')].find(b => b.textContent === 'Restart service')!;
         expect(restart.disabled).toBe(false);
-        await act(async () => { restart.click(); restart.click(); });
+        await act(async () => { restart.click(); });
+        expect(api.post).not.toHaveBeenCalled();
+        const confirmRestart = [...container.querySelectorAll('button')].find(b => b.textContent === 'Restart now')!;
+        await act(async () => { confirmRestart.click(); confirmRestart.click(); });
         expect(api.post).toHaveBeenCalledTimes(1);
         expect(vi.mocked(api.post).mock.calls[0][0]).toBe('/api/bioxp/service/restart');
         expect(state.lifecycleInvokeCalls).toHaveLength(0);

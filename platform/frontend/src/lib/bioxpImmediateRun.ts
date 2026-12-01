@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { useBioXpDocumentVisible } from '../components/BioXpObservationVisibility';
-import { bioXpErrorText, useBioXpChildEvidence, useBioXpWorkflowJob, useSubmitBioXpProtocol, type BioXpWorkflowJob } from './bioxpClient';
-import { methodsPost, newMethod, type MethodCompile, type MethodValue } from './bioxpMethods';
+import { bioXpErrorText, useBioXpChildEvidence, useBioXpWorkflowFeedback, useSubmitBioXpProtocol, type BioXpWorkflowJob } from './bioxpClient';
+import { definiteMethodRefusal, methodsPost, newMethod, type MethodCompile, type MethodValue } from './bioxpMethods';
 import { pipetteResults } from './bioxpPipetteResults';
 import { useInvalidateSettings } from './bioxpSettingsObservations';
 
@@ -23,22 +23,26 @@ export function useBioXpImmediateRun(generation: number, connected: boolean, vis
     connection.current = { generation, connected };
     useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
     const [attempt, setAttempt] = useState<{ id: string; key: string; generation: number } | null>(null);
+    const [submittedId, setSubmittedId] = useState<string | null>(null);
     const [accepted, setAccepted] = useState<BioXpWorkflowJob | null>(null);
     const submit = useSubmitBioXpProtocol();
     const sameConnection = !attempt || attempt.generation === generation;
     const documentVisible = useBioXpDocumentVisible();
     const [settledJob, setSettledJob] = useState<string | null>(null);
-    const observationId = attempt?.id ?? null;
+    const observationId = attempt && submittedId === attempt.id ? attempt.id : null;
     const observeJob = documentVisible && (visible || (observationId !== null && settledJob !== observationId));
-    const query = useBioXpWorkflowJob(observationId, attempt?.generation ?? generation, connected && sameConnection && observeJob);
+    const query = useBioXpWorkflowFeedback(observationId, attempt?.generation ?? generation, connected && sameConnection && observeJob);
     useEffect(() => {
         if (query.data?.command?.terminal && query.data.job_id === observationId) {
             setSettledJob(observationId);
             if (query.data.execution?.runtime_state.action_results?.some(result => pipetteResults(result).some(value => value.saved_revision_id !== undefined))) void invalidateSettings();
         }
     }, [query.data, observationId]);
-    const mismatch = !!query.data && !!attempt && (query.data.job_id !== attempt.id || query.data.command?.idempotency_key !== attempt.key);
-    const job = mismatch ? null : query.data ?? accepted;
+    const mismatch = !!query.data && !!attempt && (query.data.job_id !== attempt.id || (query.data.command?.idempotency_key != null && query.data.command.idempotency_key !== attempt.key));
+    const observedJob = mismatch ? null : query.data ?? accepted;
+    const job = (observedJob && !observedJob.protocol && accepted?.job_id === observedJob.job_id && accepted.protocol
+        ? { ...observedJob, protocol: accepted.protocol }
+        : observedJob) as BioXpWorkflowJob | null;
     const evidence = useBioXpChildEvidence(job, attempt?.generation ?? generation, connected && sameConnection);
     const enabled = connected && !pending;
     async function run(build: () => MethodValue | Promise<MethodValue>) {
@@ -51,12 +55,24 @@ export function useBioXpImmediateRun(generation: number, connected: boolean, vis
             const id = `protocol-live-${Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('')}`;
             if (!mounted.current) return;
             if (!connection.current.connected || connection.current.generation !== generation) throw new Error('Connection changed before submission.');
-            setAttempt({ id, key, generation }); setAccepted(null);
-            const result = await submit.mutateAsync({ source_type: 'native', document, dry_run: false,
-                live_execution: { live_execution_ack: true }, idempotency_key: key, expected_connection_generation: generation });
-            if (!mounted.current) return;
-            if (result.job_id !== id || result.command?.idempotency_key !== key) throw new Error('Robot returned a different submission identity.');
-            setAccepted(result);
+            setAttempt({ id, key, generation }); setAccepted(null); setSubmittedId(null);
+            let observeAfterError = false;
+            try {
+                const result = await submit.mutateAsync({ source_type: 'native', document, dry_run: false,
+                    live_execution: { live_execution_ack: true }, idempotency_key: key, expected_connection_generation: generation });
+                if (!mounted.current) return;
+                if (result.job_id !== id || result.command?.idempotency_key !== key) throw new Error('Robot returned a different submission identity.');
+                setAccepted(result);
+                setSubmittedId(id);
+            } catch (submitCause) {
+                if (mounted.current && !definiteMethodRefusal(submitCause)
+                    && !(submitCause instanceof Error && submitCause.message === 'Robot returned a different submission identity.')) {
+                    observeAfterError = true;
+                }
+                throw submitCause;
+            } finally {
+                if (mounted.current && observeAfterError) setSubmittedId(id);
+            }
         } catch (cause) { if (mounted.current) setError(bioXpErrorText(cause)); }
         finally { busy.current = false; if (mounted.current) setPending(false); }
     }

@@ -133,7 +133,9 @@ export function BioXpPipetteCalibration({ generation, connected, destinations, v
 
     async function saveOffset(row: TipRow) {
         setSaveError(null);
-        const value = Number(edits[row.tip_type]);
+        const raw = edits[row.tip_type];
+        if (raw == null || String(raw).trim() === '') { setSaveError('Enter the offset in mm.'); return; }
+        const value = Number(raw);
         if (!Number.isFinite(value)) { setSaveError('Enter the offset in mm.'); return; }
         try {
             await api.put('/api/bioxp/tip-offsets', { expected_connection_generation: generation, tip_type: row.tip_type,
@@ -146,7 +148,9 @@ export function BioXpPipetteCalibration({ generation, connected, destinations, v
         if (!latest) return;
         const rows: [number, number][] = [];
         for (const [key, value] of Object.entries(latest.channels ?? {}) as [string, any][]) {
-            const volume = Number(knownUl[Number(key)]);
+            const raw = knownUl[Number(key)];
+            if (raw == null || String(raw).trim() === '') continue;
+            const volume = Number(raw);
             if (!value?.found || value.height_above_floor_mm == null || !Number.isFinite(volume)) continue;
             rows.push([Number(value.height_above_floor_mm) + ranClearance, volume]);   // height above calibrated low
         }

@@ -73,7 +73,7 @@ beforeEach(() => {
 });
 afterEach(async () => { await act(async () => root.unmount()); client.clear(); host.remove(); vi.restoreAllMocks(); vi.useRealTimers(); });
 
-it('service restart remains a single-click action while the native API is unreachable and the BMS link is disconnected', async () => {
+it('service restart remains available with two-click confirmation while the native API is unreachable and the BMS link is disconnected', async () => {
     connection.active = false; connection.reachable = false;
     await mount();
     const panel = host.querySelector('[aria-label="Robot service restart"]')!;
@@ -82,6 +82,9 @@ it('service restart remains a single-click action while the native API is unreac
     expect(button.disabled).toBe(false);
     expect(api.post).not.toHaveBeenCalled();
     await click(button);
+    expect(api.post).not.toHaveBeenCalled();
+    const confirm = [...panel.querySelectorAll('button')].find(b => b.textContent === 'Restart now')!;
+    await click(confirm);
     expect(api.post).toHaveBeenCalledTimes(1);
     expect(api.post).toHaveBeenCalledWith('/api/bioxp/service/restart', {}, { timeout: 75000 });
     expect(panel.textContent).toContain('Robot service restarted');
@@ -95,6 +98,7 @@ it('service restart reports an inactive unit honestly instead of claiming that t
     vi.mocked(api.post).mockResolvedValueOnce({ data: { restarted: true, unit: 'bioxp-api.service', active_state: 'failed', sub_state: 'failed', invocation_id: '', pid: 0 } });
     const panel = host.querySelector('[aria-label="Robot service restart"]')!;
     await click(panel.querySelector('button')!);
+    await click([...panel.querySelectorAll('button')].find(b => b.textContent === 'Restart now')!);
     expect(panel.querySelector('[role="status"]')?.textContent).toContain('robot service reports failed / failed');
     expect(panel.textContent).not.toContain('Robot service restarted.');
     expect(api.post).toHaveBeenCalledTimes(1);
@@ -115,9 +119,11 @@ it('service restart suppresses a rapid second click and never retries an uncerta
     vi.mocked(api.post).mockImplementationOnce(() => new Promise((_resolve, fail) => { reject = fail; }));
     const panel = host.querySelector('[aria-label="Robot service restart"]')!;
     const button = panel.querySelector('button')!;
+    await click(button);
+    const confirm = [...panel.querySelectorAll('button')].find(b => b.textContent === 'Restart now')!;
     await act(async () => {
-        button.dispatchEvent(new MouseEvent('click', { bubbles: true }));
-        button.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+        confirm.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+        confirm.dispatchEvent(new MouseEvent('click', { bubbles: true }));
     });
     await tick();
     expect(api.post).toHaveBeenCalledTimes(1);

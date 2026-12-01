@@ -1603,7 +1603,7 @@ export const useBioXpOperatorControlCatalog = (
     zTargetSteps?: number,
 ) => {
     const queryClient = useQueryClient();
-    const queryKey = [...operatorCatalogKey, connectionGeneration, enabled, lifecycleState ?? null, zTargetSteps];
+    const queryKey = [...operatorCatalogKey, connectionGeneration, lifecycleState ?? null, zTargetSteps];
     // One generation-scoped baseline entry in the existing QueryClient survives
     // draft-key disposal. Not a per-draft history or an independent poll owner.
     const baselineKey = [...operatorCatalogKey, connectionGeneration, 'assessment-base'];
@@ -1620,8 +1620,18 @@ export const useBioXpOperatorControlCatalog = (
                     ...(Number.isInteger(zTargetSteps) ? { z_target_steps: zTargetSteps } : {}) },
             })).data;
             if (update.catalog_view !== 'assessment' || update.canonical?.catalog_view !== 'assessment') throw new Error('Robot catalog split-view release required');
-            const legacy = applyBioXpCatalogUpdate(update, previous?.legacy);
-            const canonical = applyBioXpCatalogUpdate(update.canonical, previous?.canonical);
+            let legacy: ReturnType<typeof applyBioXpCatalogUpdate>;
+            let canonical: ReturnType<typeof applyBioXpCatalogUpdate>;
+            try {
+                legacy = applyBioXpCatalogUpdate(update, previous?.legacy);
+                canonical = applyBioXpCatalogUpdate(update.canonical, previous?.canonical);
+            } catch (error) {
+                if (error instanceof Error && error.message === 'Robot catalog update baseline missing') {
+                    queryClient.removeQueries({ queryKey: baselineKey, exact: true });
+                    queryClient.setQueryData<CatalogObservation>(queryKey, current => current ? { ...current, assessmentBases: undefined } : current);
+                }
+                throw error;
+            }
             const assessment = { ...legacy.body, canonical: canonical.body } as CatalogAssessment;
             const metadata = await queryClient.fetchQuery<CatalogMetadata>({
                 queryKey: ['bioxp', 'operator-definitions', connectionGeneration, assessment.metadata_revision, assessment.canonical.metadata_revision],
@@ -2133,6 +2143,10 @@ function subscribeOperatorUpdates(client: QueryClient, generation: number) {
                             });
                         }
                         void client.invalidateQueries(filter);
+                    }
+                    if (ids.size > 0) {
+                        void client.invalidateQueries({ queryKey: ['bioxp', 'protocols', 'jobs'] });
+                        void client.invalidateQueries({ queryKey: ['bioxp', 'methods', 'active-runs'] });
                     }
                 }
             } catch (error) {
@@ -2884,7 +2898,7 @@ export const useBioXpWorkflowJob = (jobId: string | null, generation: number, en
 // The monitor consumes control/review truth, never source trays or retained
 // action evidence. Explicit detail/clone and their query keys remain full.
 export const useBioXpWorkflowJobObservation = (jobId: string | null, generation: number, enabled: boolean, facade = false) => useQuery({
-    queryKey: [...workflowJobsKey, generation, jobId, 'observation'],
+    queryKey: [...workflowJobsKey, generation, jobId, 'observation', facade],
     queryFn: async () => (await api.get<BioXpWorkflowJobObservation | BioXpWorkflowJob>(`${facade ? '/api/bioxp/methods/runs' : '/api/bioxp/protocols/jobs'}/${encodeURIComponent(jobId!)}`, {
         params: { expected_connection_generation: generation, observation: true },
     })).data,
@@ -3111,10 +3125,14 @@ export async function confirmBioXpTipRemoval(
     const uniqueChannels = [...new Set(request.channels)].filter(
         (channel): channel is number => Number.isInteger(channel) && channel >= 0 && channel <= 3,
     );
-    return (await api.post<BioXpConfirmTipRemovalResult>('/api/bioxp/confirm-tip-removal', {
-        expected_connection_generation: request.expected_connection_generation,
-        channels: uniqueChannels.length > 0 ? uniqueChannels : [0, 1, 2, 3],
-    })).data;
+    return (await api.post<BioXpConfirmTipRemovalResult>(
+        '/api/bioxp/confirm-tip-removal',
+        {
+            expected_connection_generation: request.expected_connection_generation,
+            channels: uniqueChannels.length > 0 ? uniqueChannels : [0, 1, 2, 3],
+        },
+        { headers: { 'Idempotency-Key': crypto.randomUUID() } },
+    )).data;
 }
 
 export interface BioXpPipetteReinitializeRequest {
@@ -3134,7 +3152,11 @@ export interface BioXpPipetteReinitializeResult {
 export async function reinitializeBioXpPipettes(
     request: BioXpPipetteReinitializeRequest,
 ): Promise<BioXpPipetteReinitializeResult> {
-    return (await api.post<BioXpPipetteReinitializeResult>('/api/bioxp/pipette/reinitialize', {
-        expected_connection_generation: request.expected_connection_generation,
-    })).data;
+    return (await api.post<BioXpPipetteReinitializeResult>(
+        '/api/bioxp/pipette/reinitialize',
+        {
+            expected_connection_generation: request.expected_connection_generation,
+        },
+        { headers: { 'Idempotency-Key': crypto.randomUUID() } },
+    )).data;
 }

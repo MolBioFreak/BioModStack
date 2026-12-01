@@ -90,7 +90,6 @@
 .bld-card > h3 { font-size: 15px; font-weight: 650; margin: 0 0 8px; }
 .bld-move-card button { padding: 5px 6px; white-space: nowrap; }
 .bld-transfer-card > section + section { margin-top: 10px; border-top: 1px solid var(--border-primary); padding-top: 10px; }
-.bld-transfer-card section > p.text-sm, .bld-transfer-card section > p.text-xs { display: none; }
 .bld-transfer-card section h3 { font-size: 13px; }
 .bld-transfer-card button { padding: 5px 10px; margin-top: 6px; }
 .bld-plate-types text { fill: var(--text-secondary); font-size: 14.5px; font-weight: 600; pointer-events: none; }

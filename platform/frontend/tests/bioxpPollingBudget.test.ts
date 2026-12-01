@@ -17,7 +17,7 @@ const hookSource = (start: string, end: string): string => {
 
 test('one catalog owns live enablement and embedded dashboards; camera status is request-driven', () => {
     const catalog = hookSource('export const useBioXpOperatorControlCatalog', 'export const BIOXP_Y_RELATIVE_MIN_STEPS');
-    assert.match(catalog, /operatorCatalogKey, connectionGeneration, enabled, lifecycleState \?\? null, zTargetSteps/);
+    assert.match(catalog, /operatorCatalogKey, connectionGeneration, lifecycleState \?\? null, zTargetSteps/);
     assert.match(catalog, /cached_projection_stale/);
     assert.match(catalog, /1_000 : 5_000/);
     assert.match(catalog, /signal, timeout: 12_000/);

@@ -210,7 +210,7 @@ it.runIf(!!process.env.BIOXP_NATIVE_METHOD_PRODUCER)('renders the real native AS
     const progress = host.querySelector('[aria-label="Occurrence outcomes"]')!;
     expect(progress.querySelectorAll('tbody tr')).toHaveLength(native.length);
     for (const row of native) expect(progress.textContent).toContain(row.source_occurrence_id);
-    expect(submits()).toHaveLength(0); expect(button('Pause workflow').disabled).toBe(false);
+    expect(submits()).toHaveLength(0); expect(button('Pause workflow').disabled).toBe(Boolean(producer.command?.terminal));
     expect(requests.filter(r => r.method !== 'get')).toHaveLength(0);
 });
 it.runIf(!!process.env.BIOXP_NATIVE_METHOD_EXPORTS).each(['cavro-device-pause_for_operator.json', 'cavro-device-stop.json', 'cavro-missing-stop.json'])('renders actual native partial/held producer %s without retry/Continue or outcome rewriting', async filename => {
@@ -506,7 +506,7 @@ it('retains active reconciliation across subtabs and settles ambiguous terminal 
     await act(async () => { await client.refetchQueries({ predicate: q => q.queryKey.includes('observation') }); }); await settle();
     const settled = reads().length;
     await act(async () => { await new Promise(resolve => setTimeout(resolve, 2200)); });
-    expect(reads()).toHaveLength(settled); expect(button('Pause workflow').disabled).toBe(false);
+    expect(reads()).toHaveLength(settled); expect(button('Pause workflow').disabled).toBe(true);
 }, 10000);
 it('does not interpret HTTP status or absent ACK as definitive refusal and displays non-XY without coordinates', () => {
     expect(definiteMethodRefusal({ response: { status: 422, data: { detail: 'invalid' } } })).toBe(false);

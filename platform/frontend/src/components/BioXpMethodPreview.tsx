@@ -39,7 +39,7 @@ export function BioXpMethodPreview({ result, initialState, custodyDestinations =
         <select aria-label="Preview occurrence" value={String(row?.occurrence_id ?? '')} onChange={e => { setSelected(e.target.value); setChild(0); }}>{provenance.map(p => <option key={String(p.occurrence_id)} value={String(p.occurrence_id)}>{String(p.step_id)} · {String(p.occurrence_id)} · {JSON.stringify(p.loop_path)}</option>)}</select>
         <ol>{actions.map((a, i) => <li key={String(a.action_id)}><button type="button" onClick={() => setChild(i)}>{String(a.action_id)} · {String(a.kind)}</button></li>)}</ol>
         <p>Station: {destination.station ?? 'No emitted station / non-XY action'} · head-reference well: {destination.well ?? 'unspecified'}</p>
-        <BioXpWorkflowDeck readOnly selection={{ station: destination.station ?? '', wells: destination.well ? [destination.well] : [] }} onChange={() => {}} overlay={<g aria-label="Simulated contents after occurrence">{vessels.map(vessel => {
+        <BioXpWorkflowDeck readOnly canvas compact selection={{ station: destination.station ?? '', wells: destination.well ? [destination.well] : [] }} onChange={() => {}} overlay={<g aria-label="Simulated contents after occurrence">{vessels.map(vessel => {
             const resource = deckResources.find(r => r.id === vessel.station || r.locationId != null && String(r.locationId) === String(vessel.station));
             const point = resource?.points.find(p => p.well === vessel.well);
             if (!point) return null;
@@ -62,9 +62,25 @@ export function BioXpMethodApplicationFields({ value }: { value: unknown }) {
         else for (const [key, child] of Object.entries(v)) walk(child, `${path}/${key}`);
     };
     walk(value, '');
-    if (!fields.length) return null;
+    const root = object(value);
+    const reportedEnvelope = object(root.reported_applied);
+    const rawExecutionFields = Array.isArray(reportedEnvelope.fields)
+        ? reportedEnvelope.fields
+        : Array.isArray(root.fields) && root.fields.every(item => item && typeof item === 'object' && Object.hasOwn(item as object, 'reported_applied'))
+            ? root.fields
+            : [];
+    const executionFields = rawExecutionFields
+        .map(object)
+        .filter(row => typeof row.field === 'string' && Object.hasOwn(row, 'reported_applied'));
+    if (!fields.length && !executionFields.length) return null;
     const display = (v: unknown) => v === undefined ? 'not reported / unspecified' : v === null ? 'explicit null' : typeof v === 'object' ? JSON.stringify(v) : String(v);
-    return <section aria-label="Field application records"><h4>Per-field application records</h4><table><thead><tr><th>Field / context</th><th>Requested (including absence)</th><th>Resolved / source revision</th><th>Applicability / adapter / options</th><th>Emitted</th><th>Reported applied</th></tr></thead><tbody>{fields.map(({ path, data }) => <tr key={path}><td>{path}</td><td>{display(data.requested)}</td><td>{display(data.resolved)} · {display(data.source ?? data.ref ?? object(data.resolved).reference)}</td><td>{display(data.applicability ?? data.applicable)} · {display(data.adapter)} · {display(data.options)}</td><td>{display(data.emitted)}</td><td>{display(data.applied ?? data.reported_applied)}</td></tr>)}</tbody></table><p>Unknown, unsupported and not-emitted are not applied. Applicability and adapter/options evidence are not inferred from a number.</p></section>;
+    const executionEvidence = (row: MethodValue) => {
+        const parts: string[] = [];
+        if (row.physical_effect_verified !== undefined) parts.push(`physical_effect_verified=${display(row.physical_effect_verified)}`);
+        if (Array.isArray(row.channels) && row.channels.length > 0) parts.push(`channels=${display(row.channels)}`);
+        return parts.length ? parts.join(' · ') : 'not reported / unspecified';
+    };
+    return <section aria-label="Field application records"><h4>Per-field application records</h4>{fields.length > 0 && <table><thead><tr><th>Field / context</th><th>Requested (including absence)</th><th>Resolved / source revision</th><th>Applicability / adapter / options</th><th>Emitted</th><th>Reported applied</th></tr></thead><tbody>{fields.map(({ path, data }) => <tr key={path}><td>{path}</td><td>{display(data.requested)}</td><td>{display(data.resolved)} · {display(data.source ?? data.ref ?? object(data.resolved).reference)}</td><td>{display(data.applicability ?? data.applicable)} · {display(data.adapter)} · {display(data.options)}</td><td>{display(data.emitted)}</td><td>{display(data.applied ?? data.reported_applied)}</td></tr>)}</tbody></table>}{executionFields.length > 0 && <table aria-label="Execution reported application fields"><thead><tr><th>Action / operation</th><th>Field</th><th>Status</th><th>Reported applied</th><th>Channels / physical effect</th></tr></thead><tbody>{executionFields.map((row, index) => <tr key={`${String(row.action_id ?? index)}:${String(row.field)}:${String(row.operation_index ?? index)}`}><td>{String(row.action_id ?? 'unknown')}{row.operation ? ` · ${String(row.operation)}` : ''}{row.operation_index != null ? ` #${String(row.operation_index)}` : ''}</td><td>{String(row.field)}</td><td>{display(row.status)}</td><td>{display(row.reported_applied)}</td><td>{executionEvidence(row)}</td></tr>)}</tbody></table>}<p>Unknown, unsupported and not-emitted are not applied. Applicability and adapter/options evidence are not inferred from a number.</p></section>;
 }
 export function methodOccurrence(workflow: MethodValue, context?: MethodValue) {
     const occurrence = workflow.source_occurrence_id;
@@ -99,15 +115,17 @@ export function BioXpMethodProgress({ report, context }: { report: MethodValue; 
     const [focus, setFocus] = useState(0);
     const target = targets[focus] ?? targets[0];
     const rows = Array.isArray(report.occurrences) && report.occurrences.length ? report.occurrences : Array.isArray(report.occurrence_outcomes) && report.occurrence_outcomes.length ? report.occurrence_outcomes : Array.isArray(report.action_results) ? report.action_results : [];
+    const phase = typeof workflow.phase === 'string' ? workflow.phase.toLowerCase() : '';
+    const waitingForOutcomes = ['active', 'running', 'executing', 'queued', 'dispatched', 'waiting', 'starting'].includes(phase);
     return <section aria-label="Occurrence outcomes"><h4>Exact occurrence progress and partial effects</h4>{context && <div className="bxw-preview">
         <p>{index >= 0 ? `Current step ${index + 1} of ${provenance.length}: ${label ?? current?.step_id}` : 'Current authored step not reported'}</p>
         {index >= 0 && <progress aria-label="Current step in original plan" max={provenance.length} value={index + 1} />}
         <details open><summary>Run deck · planned targets, not measured position</summary>
             {targets.length > 1 && <label>Show target <select value={targets[focus] ? focus : 0} onChange={e => setFocus(Number(e.target.value))}>{targets.map((t,i) => <option key={i} value={i}>{t.station} {t.well}</option>)}</select></label>}
             {!target && <p>No deck target reported for this action.</p>}
-            <BioXpWorkflowDeck readOnly selection={{ station: target?.station ?? '', wells: target?.well ? [target.well] : [] }} onChange={() => {}} />
+            <BioXpWorkflowDeck readOnly canvas compact selection={{ station: target?.station ?? '', wells: target?.well ? [target.well] : [] }} onChange={() => {}} />
         </details></div>}{occurrence != null && <p role="status">Current occurrence: {label ?? String(occurrence)} · {String(current?.occurrence_id ?? occurrence)} · {String(workflow.phase ?? 'unknown')}{current && ` · ${JSON.stringify({ call_path: current.call_path, loop_path: current.loop_path })}`}</p>}{(Array.isArray(report.events) ? report.events : []).filter(e => object(e).event === 'recovery_decision').map((event, i) => {
         const detail = object(object(event).detail);
         return <p key={i}>Operator decision: {String(detail.decision ?? 'not reported').replaceAll('_', ' ')} · {String(detail.source_occurrence_id ?? '')} · {String(detail.native_action_id ?? '')} · attempt {String(detail.expected_attempt ?? 'not reported')}. Decision recorded, not physical verification.</p>;
-    })}<table><thead><tr><th>Authored occurrence</th><th>Call / loop path</th><th>Reported status</th><th>Generated native actions / partial effects</th></tr></thead><tbody>{rows.map((value, i) => { const row = object(value); const source = object(object(row.metadata).bms_method); return <tr key={String(row.occurrence_id ?? i)}><td>{String(row.occurrence_id ?? row.source_occurrence_id ?? object(row.metadata).occurrence_id ?? row.step_id ?? 'unknown')}</td><td>{JSON.stringify({ path: row.path ?? source.path, call_path: row.call_path ?? source.call_path, loop_path: row.loop_path ?? source.loop_path })}</td><td>{String(row.status ?? 'unknown')}</td><td><AttemptEvidence actions={row.children} />{JSON.stringify(row.children ?? row.native_actions ?? row.effects ?? row.child_outcomes ?? row.native_action_ids ?? null)}</td></tr>; })}</tbody></table>{(Array.isArray(report.action_results) ? report.action_results : []).map((action, index) => <BioXpPipetteResults key={index} value={action} />)}{rows.length === 0 && <p>No occurrence outcomes reported. An absent ACK or HTTP error does not establish that nothing started.</p>}</section>;
+    })}<table><thead><tr><th>Authored occurrence</th><th>Call / loop path</th><th>Reported status</th><th>Generated native actions / partial effects</th></tr></thead><tbody>{rows.map((value, i) => { const row = object(value); const source = object(object(row.metadata).bms_method); return <tr key={String(row.occurrence_id ?? i)}><td>{String(row.occurrence_id ?? row.source_occurrence_id ?? object(row.metadata).occurrence_id ?? row.step_id ?? 'unknown')}</td><td>{JSON.stringify({ path: row.path ?? source.path, call_path: row.call_path ?? source.call_path, loop_path: row.loop_path ?? source.loop_path })}</td><td>{String(row.status ?? 'unknown')}</td><td><AttemptEvidence actions={row.children} />{JSON.stringify(row.children ?? row.native_actions ?? row.effects ?? row.child_outcomes ?? row.native_action_ids ?? null)}</td></tr>; })}</tbody></table>{(Array.isArray(report.action_results) ? report.action_results : []).map((action, index) => <BioXpPipetteResults key={index} value={action} />)}{rows.length === 0 && (waitingForOutcomes ? <p role="status">Waiting for step outcomes…</p> : <p>No occurrence outcomes reported. An absent ACK or HTTP error does not establish that nothing started.</p>)}</section>;
 }
