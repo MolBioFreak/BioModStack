@@ -1,0 +1,296 @@
+# BioEmu2 v0.1.0rc0, built from upstream public sources only (all MIT, ungated).
+#   apptainer build bioemu2.sif apptainer/bioemu2.def
+# Build inputs are public:
+# - nvidia/cuda:12.9.1-cudnn-devel-ubuntu24.04 (Python 3.12 + dev headers for Triton JIT)
+# - PyTorch 2.13.0+cu129 (sm_75 Turing through sm_120 Blackwell; CUDA 12.x driver >=525.60.13 / Blackwell >=570.26)
+# - cuEquivariance 0.11.1 CUDA 12 packages (cuequivariance, cuequivariance-torch, cuequivariance-ops-cu12, cuequivariance-ops-torch-cu12)
+# - https://github.com/microsoft/bioemu2 @ v0.1.0rc0 (0d58383376d717fa0192ac02629256f8aeda095a) without dev/viz extras
+# Model weights are kept separate and bind-mounted read-only at runtime.
+Bootstrap: docker
+From: nvidia/cuda:12.9.1-cudnn-devel-ubuntu24.04
+
+%labels
+    Author BioModStack
+    Version 0.1.0rc0
+    Description BioEmu2 v0.1.0rc0 with CUDA 12.9, PyTorch 2.13.0+cu129, and cuEquivariance 0.11.1 (sm_75..sm_120)
+
+%post
+    set -eu
+    export DEBIAN_FRONTEND=noninteractive
+    export TZ=UTC
+    ln -snf /usr/share/zoneinfo/$TZ /etc/localtime && echo $TZ > /etc/timezone
+
+    apt-get -q update
+    apt-get install --no-install-recommends -y \
+        git curl ca-certificates build-essential \
+        python3.12 python3.12-dev python3.12-venv \
+        libxrender1 libxext6
+    apt-get clean
+    rm -rf /var/lib/apt/lists/*
+
+    # Install pinned uv 0.13.10 with SHA256 verification
+    UV_VERSION="0.13.10"
+    case "$(uname -m)" in
+        x86_64|amd64)
+            UV_TARGET="x86_64-unknown-linux-gnu"
+            UV_SHA256="bf65ac1a0af10f92c522d91ac096c7c0a39657647b155577e7836c2cbbb4526c"
+            ;;
+        aarch64|arm64)
+            UV_TARGET="aarch64-unknown-linux-gnu"
+            UV_SHA256="14590f644805a6234ffe071154340669e38137f38e60aa9629690119704107d2"
+            ;;
+        *)
+            echo "Unsupported architecture for uv: $(uname -m)" >&2
+            exit 1
+            ;;
+    esac
+    UV_TMP="$(mktemp -d)"
+    curl -fsSL --retry 3 --retry-delay 2 \
+        "https://github.com/astral-sh/uv/releases/download/${UV_VERSION}/uv-${UV_TARGET}.tar.gz" \
+        -o "${UV_TMP}/uv.tar.gz"
+    printf '%s  %s\n' "${UV_SHA256}" "${UV_TMP}/uv.tar.gz" | sha256sum -c -
+    tar -xzf "${UV_TMP}/uv.tar.gz" -C "${UV_TMP}"
+    install -D -m 0755 "${UV_TMP}/uv-${UV_TARGET}/uv" /usr/local/bin/uv
+    install -D -m 0755 "${UV_TMP}/uv-${UV_TARGET}/uvx" /usr/local/bin/uvx
+    rm -rf "${UV_TMP}"
+    uv --version
+
+    # Create Python 3.12 virtual environment with uv (system Python 3.12 includes python3.12-dev headers for Triton JIT)
+    uv venv --python /usr/bin/python3.12 /opt/venv
+    export VIRTUAL_ENV=/opt/venv
+    export PATH="/opt/venv/bin:${PATH}"
+    export PYTHONNOUSERSITE=1
+    export UV_LINK_MODE=copy
+
+    # Hold the chosen CUDA 12.9 PyTorch + cuEquivariance 0.11.1 wheels in /opt (not /tmp) during later dependency resolution.
+    export UV_CONSTRAINT=/opt/bms-gpu-constraints.txt
+    export UV_INDEX="https://download.pytorch.org/whl/cu129"
+    export UV_DEFAULT_INDEX="https://pypi.org/simple"
+    printf '%s\n' \
+        'torch==2.13.0+cu129' \
+        'triton==3.7.1' \
+        'cuequivariance==0.11.1' \
+        'cuequivariance-torch==0.11.1' \
+        'cuequivariance-ops-cu12==0.11.1' \
+        'cuequivariance-ops-torch-cu12==0.11.1' \
+        > "$UV_CONSTRAINT"
+
+    # PyTorch 2.13.0+cu129 covers sm_75, sm_80, sm_86, sm_90, sm_100, sm_120 (Turing through Blackwell).
+    uv pip install --no-config --python /opt/venv/bin/python --compile --no-cache \
+        torch==2.13.0+cu129 \
+        --index https://download.pytorch.org/whl/cu129 --default-index https://pypi.org/simple
+
+    # Install pinned cuEquivariance CUDA 12 kernels (0.11.1).
+    uv pip install --no-config --python /opt/venv/bin/python --compile --no-cache \
+        --override "$UV_CONSTRAINT" --index-strategy unsafe-best-match \
+        --index https://download.pytorch.org/whl/cu129 --default-index https://pypi.org/simple \
+        cuequivariance==0.11.1 \
+        cuequivariance-torch==0.11.1 \
+        cuequivariance-ops-cu12==0.11.1 \
+        cuequivariance-ops-torch-cu12==0.11.1
+
+    # Clone pinned BioEmu2 v0.1.0rc0 (MIT) and install without dev/viz extras.
+    BIOEMU2_COMMIT="0d58383376d717fa0192ac02629256f8aeda095a"
+    mkdir -p /opt/bioemu2
+    git clone https://github.com/microsoft/bioemu2.git /opt/bioemu2/src
+    git -C /opt/bioemu2/src checkout --detach "${BIOEMU2_COMMIT}"
+    ACTUAL_COMMIT="$(git -C /opt/bioemu2/src rev-parse HEAD)"
+    if [ "${ACTUAL_COMMIT}" != "${BIOEMU2_COMMIT}" ]; then
+        echo "Unexpected BioEmu2 commit: ${ACTUAL_COMMIT} (expected ${BIOEMU2_COMMIT})" >&2
+        exit 1
+    fi
+    uv pip install --no-config --python /opt/venv/bin/python --compile --no-cache \
+        --override "$UV_CONSTRAINT" --index-strategy unsafe-best-match \
+        --index https://download.pytorch.org/whl/cu129 --default-index https://pypi.org/simple \
+        /opt/bioemu2/src
+    rm -rf /opt/bioemu2/src
+
+    # Verify dependency graph integrity and record lockfile.
+    uv pip check --python /opt/venv/bin/python
+    uv pip freeze --python /opt/venv/bin/python > /opt/venv/requirements.lock
+    uv cache clean
+    rm -rf /root/.cache/uv
+
+    # Bake build provenance (no .git dependency at runtime) and verify runtime installation.
+    /opt/venv/bin/python - << 'PY'
+from datetime import datetime, timezone
+import hashlib
+import importlib.metadata
+import importlib.util
+import json
+from pathlib import Path
+import platform
+import shutil
+import sysconfig
+import torch
+import bioemu2
+import bioemu2.cli
+import bioemu2.model
+import bioemu2.physicality
+import bioemu2.sampling
+import Bio
+import biotite.structure.io.pdbx
+import mdtraj
+import openmm
+from rdkit import Chem
+
+assert torch.__version__ == '2.13.0+cu129', f'Unexpected torch: {torch.__version__}'
+assert torch.version.cuda == '12.9', f'Unexpected torch CUDA: {torch.version.cuda}'
+arch_flags = torch._C._cuda_getArchFlags().split()
+required_arches = {'sm_75', 'sm_80', 'sm_86', 'sm_90', 'sm_100', 'sm_120'}
+missing_arches = sorted(required_arches - set(arch_flags))
+assert not missing_arches, f'Missing CUDA arch flags: {missing_arches} (got {arch_flags})'
+assert importlib.metadata.version('bioemu2') == '0.1.0rc0'
+for dist_name in ('cuequivariance', 'cuequivariance-torch', 'cuequivariance-ops-cu12', 'cuequivariance-ops-torch-cu12'):
+    assert importlib.metadata.version(dist_name) == '0.11.1', f'Unexpected {dist_name}'
+for mod_name in ('cuequivariance', 'cuequivariance_torch', 'cuequivariance_ops', 'cuequivariance_ops_torch'):
+    assert importlib.util.find_spec(mod_name) is not None, f'Missing module spec: {mod_name}'
+cueq_ops_spec = importlib.util.find_spec('cuequivariance_ops')
+assert cueq_ops_spec is not None and cueq_ops_spec.submodule_search_locations
+cueq_sos = sorted(Path(list(cueq_ops_spec.submodule_search_locations)[0]).rglob('libcue_ops*.so*'))
+assert cueq_sos, 'Missing libcue_ops shared library in cuequivariance_ops'
+
+# Verify Triton JIT prerequisites (Python.h headers + C compiler)
+python_h = Path(sysconfig.get_path('include')) / 'Python.h'
+assert python_h.is_file(), f'Missing Python.h at {python_h}'
+assert shutil.which('gcc') is not None, 'Missing gcc for Triton JIT'
+
+# Verify packaged BioEmu2 assets exist without git tree
+pkg_root = Path(bioemu2.__file__).resolve().parent
+assert (pkg_root / 'assets' / 'polymer_templates.pt').is_file()
+assert (pkg_root / 'assets' / 'stereo_chemistry.yaml').is_file()
+assert not Path('/opt/bioemu2/src').exists()
+assert Chem.MolFromSmiles('CCO') is not None
+
+# Verify dev/viz extras are not installed
+for forbidden in ('pytest', 'matplotlib', 'playwright', 'py3Dmol', 'ipykernel', 'pre-commit'):
+    try:
+        importlib.metadata.version(forbidden)
+    except importlib.metadata.PackageNotFoundError:
+        continue
+    raise AssertionError(f'Unexpected dev/viz package installed: {forbidden}')
+
+lock_path = Path('/opt/venv/requirements.lock')
+lock_sha256 = hashlib.sha256(lock_path.read_bytes()).hexdigest()
+key_packages = [
+    'bioemu2', 'torch', 'triton',
+    'cuequivariance', 'cuequivariance-torch',
+    'cuequivariance-ops-cu12', 'cuequivariance-ops-torch-cu12',
+    'nvidia-cuda-runtime-cu12', 'nvidia-cublas-cu12', 'nvidia-cudnn-cu12', 'nvidia-nvjitlink-cu12',
+    'numpy', 'scipy', 'mdtraj', 'openmm', 'biopython', 'biotite', 'rdkit',
+    'huggingface-hub', 'hydra-core', 'omegaconf', 'pydantic', 'numba', 'einops', 'pdbecif',
+]
+packages = {}
+for name in key_packages:
+    try:
+        packages[name] = importlib.metadata.version(name)
+    except importlib.metadata.PackageNotFoundError:
+        pass
+
+provenance = {
+    'schema_name': 'bms_bioemu2_build_provenance',
+    'schema_version': 1,
+    'upstream_repo': 'https://github.com/microsoft/bioemu2',
+    'upstream_tag': 'v0.1.0rc0',
+    'upstream_commit': '0d58383376d717fa0192ac02629256f8aeda095a',
+    'upstream_license': 'MIT',
+    'hf_weights_repo': 'microsoft/bioemu2',
+    'hf_weights_revision': 'dd4b0c1b69984b68edcb6200a544213be4d75242',
+    'base_image': 'nvidia/cuda:12.9.1-cudnn-devel-ubuntu24.04',
+    'uv_version': '0.13.10',
+    'python_version': platform.python_version(),
+    'torch_version': torch.__version__,
+    'torch_cuda_version': torch.version.cuda,
+    'cudnn_version': torch.backends.cudnn.version(),
+    'triton_version': importlib.metadata.version('triton'),
+    'cuda_arch_flags': arch_flags,
+    'cuequivariance_packages_installed': True,
+    'cuequivariance_ops_libs': [str(x) for x in cueq_sos],
+    'extras_installed': [],
+    'packages': packages,
+    'requirements_lock_path': str(lock_path),
+    'requirements_lock_sha256': lock_sha256,
+    'built_at_utc': datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'),
+}
+prov_path = Path('/opt/bioemu2/BUILD_PROVENANCE.json')
+prov_path.write_text(json.dumps(provenance, indent=2, sort_keys=True) + chr(10), encoding='utf-8')
+prov_path.chmod(0o444)
+print('BIOEMU2_BUILD_PROVENANCE_OK', provenance['torch_version'], provenance['cuda_arch_flags'])
+PY
+
+    mkdir -p /weights/bioemu2
+    /opt/venv/bin/bioemu2 --help > /dev/null
+    /opt/venv/bin/bioemu2 sample-equilibrium --help > /dev/null
+
+%environment
+    export PATH="/opt/venv/bin:${PATH}"
+    export VIRTUAL_ENV=/opt/venv
+    export PYTHONNOUSERSITE=1
+    export CUDA_DEVICE_ORDER=PCI_BUS_ID
+    export HF_HUB_OFFLINE=1
+    export TRANSFORMERS_OFFLINE=1
+    export HF_HUB_DISABLE_TELEMETRY=1
+    export TRITON_CACHE_DIR="${TRITON_CACHE_DIR:-/tmp/bioemu2-triton}"
+    export XDG_CACHE_HOME="${XDG_CACHE_HOME:-/tmp/bioemu2-cache}"
+    export LC_ALL=C.UTF-8
+    export LANG=C.UTF-8
+
+%runscript
+    exec bioemu2 "$@"
+
+%test
+    set -eu
+    /opt/venv/bin/bioemu2 --help > /dev/null
+    /opt/venv/bin/bioemu2 sample-equilibrium --help > /dev/null
+    /opt/venv/bin/python - << 'PY'
+import json
+import os
+from pathlib import Path
+import importlib.util
+import torch
+
+assert os.environ.get('HF_HUB_OFFLINE') == '1', 'HF_HUB_OFFLINE must be 1'
+assert os.environ.get('TRANSFORMERS_OFFLINE') == '1', 'TRANSFORMERS_OFFLINE must be 1'
+prov = json.loads(Path('/opt/bioemu2/BUILD_PROVENANCE.json').read_text(encoding='utf-8'))
+assert prov['upstream_commit'] == '0d58383376d717fa0192ac02629256f8aeda095a'
+assert prov['torch_version'] == '2.13.0+cu129'
+assert prov['cuequivariance_packages_installed'] is True
+arch_flags = torch._C._cuda_getArchFlags().split()
+for arch in ('sm_75', 'sm_80', 'sm_86', 'sm_90', 'sm_100', 'sm_120'):
+    assert arch in arch_flags, f'Missing {arch} in {arch_flags}'
+for mod_name in ('cuequivariance', 'cuequivariance_torch', 'cuequivariance_ops', 'cuequivariance_ops_torch'):
+    assert importlib.util.find_spec(mod_name) is not None, f'Missing {mod_name}'
+print('BioEmu2 runtime metadata OK:', prov['packages'].get('bioemu2'), torch.__version__, arch_flags)
+if torch.cuda.is_available():
+    import cuequivariance_torch as cueq_torch
+    from bioemu2.biomoa.ops.triangle_multiplication import HAS_CUEQ
+    assert HAS_CUEQ is True, 'HAS_CUEQ must be True when CUDA driver is mounted'
+    x = torch.randn(1, 32, 32, 128, device='cuda', dtype=torch.bfloat16)
+    m = torch.ones(1, 32, 32, device='cuda', dtype=torch.bool)
+    w = lambda a, b: torch.randn(a, b, device='cuda', dtype=torch.bfloat16) * 0.02
+    ones = torch.ones(128, device='cuda', dtype=torch.bfloat16)
+    zeros = torch.zeros(128, device='cuda', dtype=torch.bfloat16)
+    out = cueq_torch.triangle_multiplicative_update(
+        x, direction='outgoing', mask=m,
+        norm_in_weight=ones, norm_in_bias=zeros,
+        p_in_weight=w(256, 128), g_in_weight=w(256, 128),
+        norm_out_weight=ones, norm_out_bias=zeros,
+        p_out_weight=w(128, 128), g_out_weight=w(128, 128),
+        precision='ieee',
+    )
+    torch.cuda.synchronize()
+    assert torch.isfinite(out).all()
+    print('CUDA cuEquivariance triangle_multiplicative_update OK:', torch.cuda.get_device_name(0), tuple(out.shape))
+PY
+
+%help
+    BioEmu2 v0.1.0rc0 container for equilibrium conformational sampling and structure prediction.
+
+    Key properties:
+    - Pinned upstream microsoft/bioemu2 v0.1.0rc0 (0d58383376d717fa0192ac02629256f8aeda095a), MIT
+    - CUDA 12.9 + PyTorch 2.13.0+cu129 + cuEquivariance 0.11.1 (cu12) covering sm_75..sm_120
+    - Offline by default (HF_HUB_OFFLINE=1, TRANSFORMERS_OFFLINE=1); mount weights read-only
+    - Baked build provenance at /opt/bioemu2/BUILD_PROVENANCE.json and lockfile at /opt/venv/requirements.lock
+
+    Usage:
+        apptainer run --nv --bind /path/to/weights/bioemu2:/weights/bioemu2:ro bioemu2.sif sample-equilibrium --checkpoint-path /weights/bioemu2/bioemu2-preview/checkpoint.ckpt --system system.yaml --out out/
