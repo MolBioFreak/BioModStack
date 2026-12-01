@@ -147,6 +147,9 @@ async def test_family_msa_remote_compile_execute_and_ingest_end_to_end(tmp_path,
 
     meta = selected_execution_metadata("family_msa_protein", "family_msa", payload, "workflows/family_msa.nf")
     assert meta.dependency_closure_complete
+    assert meta.complete, meta.blockers
+    assert meta.blockers == ()
+    assert json.loads(meta.result_contract_json) == family_msa_result_contract("family_msa_protein")
     assert any(dep.relative_path == "msa_engines.sif" for dep in meta.dependencies)
 
     invocation = compile_nextflow_invocation(
@@ -206,3 +209,49 @@ async def test_family_msa_remote_compile_execute_and_ingest_end_to_end(tmp_path,
         assert {"input", "alignment", "engine_log", "receipt"} <= roles
 
     await engine.dispose()
+
+
+@pytest.mark.parametrize(
+    ("model_id", "molecule", "seq1", "seq2"),
+    [
+        ("family_msa_protein", "protein", "ACDEFGHIK", "ACDEYGHIK"),
+        ("family_msa_nucleic", "dna", "ACGTACGTAC", "ACGTTCGTAC"),
+    ],
+)
+def test_family_msa_execution_plan_preview_admits_protein_and_nucleic(
+    tmp_path, monkeypatch, model_id, molecule, seq1, seq2,
+):
+    import paths
+    from schemas import JobCreate
+    from services import job_requests
+    from services.family_msa.remote import family_msa_result_contract
+    from services.remote_execution.bundle import resolve_job_result_contract
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(paths, "get_results_dir", lambda: tmp_path)
+    monkeypatch.setattr(paths, "get_data_root", lambda: tmp_path)
+    monkeypatch.setattr(paths, "get_inputs_dir", lambda: tmp_path)
+    launcher = tmp_path / "nextflow"
+    launcher.write_text("#!/bin/sh\nexit 125\n", encoding="utf-8")
+    launcher.chmod(0o755)
+    monkeypatch.setenv("BMS_NEXTFLOW_BIN", str(launcher))
+
+    payload = {
+        "roster": {
+            "molecule": molecule,
+            "rows": [
+                {"row_id": "row_00000001", "header": "seq1", "sequence": seq1},
+                {"row_id": "row_00000002", "header": "seq2", "sequence": seq2},
+            ],
+        },
+        "settings": {"engine": "mafft", "threads": 2, "strategy": "fft_ns_2"},
+    }
+    preview = job_requests._execution_plan_preview(
+        JobCreate(name=f"Preview {model_id}", model_id=model_id, mode="family_msa", params=payload)
+    )
+    assert preview["admissible"] is True, preview["blockers"]
+    assert preview["blockers"] == []
+    plan_contract = preview["plan"]["metadata"]["result_contract_json"]
+    expected = family_msa_result_contract(model_id)
+    assert plan_contract == expected
+    assert resolve_job_result_contract(SimpleNamespace(model_id=model_id, mode="family_msa", provenance={})) == expected

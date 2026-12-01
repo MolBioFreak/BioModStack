@@ -251,3 +251,57 @@ async def test_appending_during_read_is_allowed(active, monkeypatch):
 
     monkeypatch.setattr(reader.os, 'open', racing)
     assert reader.read_logs(str(attempt), identity, 200)['command_log'] == 'component launch failure'
+
+
+def test_remote_attempt_status_accepts_staging_state():
+    status = RemoteAttemptStatus(job_id='job', attempt_id='attempt', state='staging')
+    assert status.state == 'staging'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(('job_status', 'remote_state'), [
+    ('failed', 'staging'),
+    ('failed', 'launch_failed'),
+    ('cancelled', 'staging'),
+])
+async def test_logs_route_handles_staging_receipt_without_pydantic_validation_error(
+    store, active, job_status, remote_state,
+):
+    async with store() as s:
+        job = await s.get(Job, 'job')
+        job.status = job_status
+        job.queue_status = job_status
+        job.remote_state = remote_state
+        receipt = dict(job.provenance['remote_execution_receipt'])
+        receipt['state'] = 'staging'
+        job.provenance = {'remote_execution_receipt': receipt}
+        await s.commit()
+    async with mounted(store) as client:
+        response = await client.get('/api/jobs/job/logs')
+    assert response.status_code == 200, response.text
+    data = response.json()
+    assert data['nextflow_log'] is None
+    assert data['remote_read_error']
+    assert 'validation error' not in data['remote_read_error'].lower()
+    assert 'input should be' not in data['remote_read_error'].lower()
+    assert 'literal_error' not in data['remote_read_error'].lower()
+
+
+@pytest.mark.asyncio
+async def test_logs_route_handles_launch_failed_without_attempt_or_receipt(store, active):
+    async with store() as s:
+        job = await s.get(Job, 'job')
+        job.status = 'failed'
+        job.queue_status = 'failed'
+        job.remote_state = 'launch_failed'
+        job.remote_attempt_id = None
+        job.error_message = 'canonical conformational-mapping launch parameters fail closed: test'
+        job.provenance = {}
+        await s.commit()
+    async with mounted(store) as client:
+        response = await client.get('/api/jobs/job/logs')
+    assert response.status_code == 200, response.text
+    data = response.json()
+    assert data['nextflow_log'] is None
+    assert data['remote_read_error'] == 'Retained terminal control authority is unavailable'
+    assert data['parsed_error'] == 'canonical conformational-mapping launch parameters fail closed: test'

@@ -651,7 +651,17 @@ async def test_colab_create_runtime_shape_reconcile_retries_rollback_and_cancel_
     assert assign_calls == []
 
     l4 = await colab_module.create_runtime(gpu="L4", high_mem=True, name="L4 Worker")
-    assert l4.gpu_vram_mb == 23034 and "SECRET_L4" not in l4.model_dump_json()
+    assert l4.gpu_vram_mb == 23034 and l4.machine_shape == "hm" and "SECRET_L4" not in l4.model_dump_json()
+    assert all("shape" not in params for _, params in assign_calls)
+
+    assign_calls.clear()
+    g4 = await colab_module.create_runtime(gpu="G4", high_mem=True, name="G4 Worker")
+    assert g4.gpu_vram_mb == 98304 and g4.machine_shape == "hm" and "SECRET_G4" not in g4.model_dump_json()
+    assert all("shape" not in params for _, params in assign_calls)
+
+    assign_calls.clear()
+    g4_default = await colab_module.create_runtime(gpu="G4", high_mem=False)
+    assert g4_default.gpu_vram_mb == 98304 and g4_default.machine_shape == "hm"
     assert all("shape" not in params for _, params in assign_calls)
 
     assign_calls.clear()

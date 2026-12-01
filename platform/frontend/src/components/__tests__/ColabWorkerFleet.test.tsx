@@ -292,6 +292,13 @@ describe('ColabWorkerFleet', () => {
             expect(container.textContent).not.toContain('not available on L4');
 
             await act(async () => {
+                setSelectValue(gpuSelect, 'G4');
+            });
+            expect(highMemCheckbox.disabled).toBe(true);
+            expect(highMemCheckbox.checked).toBe(true);
+            expect(container.textContent).toContain('included on G4');
+
+            await act(async () => {
                 setSelectValue(gpuSelect, 'A100');
             });
             expect(highMemCheckbox.disabled).toBe(false);

@@ -505,7 +505,7 @@ class RemoteAttemptStatus(StrictModel):
     attempt_id: str
     job_id: str
     state: Literal[
-        "prepared", "running", "paused", "awaiting_input", "cancelling", "cancelled", "succeeded", "failed", "lost"
+        "staging", "prepared", "running", "paused", "awaiting_input", "cancelling", "cancelled", "succeeded", "failed", "lost"
     ]
     supervisor_pid: int | None = None
     supervisor_start_ticks: int | None = None

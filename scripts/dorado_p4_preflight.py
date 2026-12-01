@@ -279,6 +279,19 @@ def verify_model_identity(model: dict[str, Any], model_dir: Path, binding: dict 
     return result
 
 
+def _container_probe_timeout_seconds() -> int:
+    """Allow time for cold udocker/bms-container rootfs extraction on large SIFs."""
+    configured = os.environ.get("BMS_DORADO_PROBE_TIMEOUT_SECONDS", "").strip()
+    if configured:
+        try:
+            parsed = int(configured)
+            if parsed > 0:
+                return parsed
+        except ValueError:
+            pass
+    return 600 if os.environ.get("BMS_CONTAINER_BACKEND") == "udocker" else 60
+
+
 def _verify_scientific_tools(runtime_sif: Path, lock: dict[str, Any],
                              selected: set[str] | None = None) -> dict[str, Any]:
     """Check the tools this run uses. With no selection every tool is checked."""
@@ -299,13 +312,14 @@ def _verify_scientific_tools(runtime_sif: Path, lock: dict[str, Any],
             raise ValueError(f"unknown scientific tool selection: {unknown}")
         commands = {name: command for name, command in commands.items() if name in selected}
     observed: dict[str, dict[str, Any]] = {}
+    timeout = _container_probe_timeout_seconds()
     for name, command in commands.items():
         completed = subprocess.run(
             [container_executable("apptainer"), "exec", str(runtime_sif), *command],
             text=True,
             capture_output=True,
             check=False,
-            timeout=60,
+            timeout=timeout,
         )
         output = ((completed.stdout or "") + "\n" + (completed.stderr or "")).strip()
         if completed.returncode != 0:
@@ -342,10 +356,11 @@ def _verify_runtime_capabilities(runtime_sif: Path, lock: dict[str, Any], *, mod
     if modified_bases != "none":
         commands["basecaller"].update(required["basecaller_modified_bases"])
     evidence: dict[str, Any] = {"scientific_tools": _verify_scientific_tools(runtime_sif, lock, scientific_tools)}
+    timeout = _container_probe_timeout_seconds()
     for command, options in sorted(commands.items()):
         completed = subprocess.run(
             [container_executable("apptainer"), "exec", str(runtime_sif), "dorado", command, "--help"],
-            text=True, capture_output=True, check=False, timeout=60,
+            text=True, capture_output=True, check=False, timeout=timeout,
         )
         help_text = (completed.stdout or "") + "\n" + (completed.stderr or "")
         missing = sorted(option for option in options if option not in help_text)
@@ -731,7 +746,13 @@ def build_preflight(*, lock_path: Path, pod5_root: Path, molecule: str, quality:
         runtime_sif, image_identity = _verified_runtime_location(
             Path(runtime_sif), lock["dorado"]["sif_sha256"]
         )
-        completed = subprocess.run([container_executable("apptainer"), "exec", str(runtime_sif), "dorado", "--version"], text=True, capture_output=True, check=False, timeout=60)
+        completed = subprocess.run(
+            [container_executable("apptainer"), "exec", str(runtime_sif), "dorado", "--version"],
+            text=True,
+            capture_output=True,
+            check=False,
+            timeout=_container_probe_timeout_seconds(),
+        )
         version = (completed.stdout or completed.stderr).strip().splitlines()[0] if (completed.stdout or completed.stderr).strip() else ""
         if completed.returncode != 0 or not _dorado_version_compatible(version, lock["dorado"]["version"]):
             raise ValueError("Dorado runtime version identity mismatch")

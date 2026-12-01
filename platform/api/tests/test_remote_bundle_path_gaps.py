@@ -348,6 +348,8 @@ def test_real_bundle_nested_md_v1_native_copy_and_identity(roots, tmp_path, monk
         else:
             shutil.copy2(transfer.source, destination)
     env = prepared.envelope.environment
+    from services.md.results import expected_analysis_implementation_sha256
+    assert env['BMS_MD_ANALYSIS_IMPLEMENTATION_SHA256'] == expected_analysis_implementation_sha256()
     assert env['BMS_PORTABLE_INPUT_BINDINGS'] == env['APPTAINERENV_BMS_PORTABLE_INPUT_BINDINGS']
     metadata = Path(env['BMS_PORTABLE_INPUT_BINDINGS'])
     assert any(r.relative_path == 'inputs/.bms/portable-input-bindings.json'
@@ -610,3 +612,20 @@ def test_declared_cp_source_cannot_fall_back_to_generated_owner(roots, tmp_path,
         path.symlink_to(target)
     with pytest.raises(bundle.RemoteBundleError):
         discover({'bcp_input_path': str(path)})
+
+
+def test_md_remote_config_binds_portable_inputs_and_selected_images():
+    config_text = (Path(__file__).resolve().parents[3] / 'nextflow.config').read_text(encoding='utf-8')
+    assert "BMS_SELECTED_IMAGE_MD_ANALYSIS_1_0_0_SIF" in config_text
+    assert "BMS_SELECTED_IMAGE_MD_PREPARATION_V2_SIF" in config_text
+    assert "BMS_SELECTED_IMAGE_GROMACS_MD_2026_2_SIF" in config_text
+    for label in (
+        "withLabel: MolecularDynamicsPreparation",
+        "withLabel: MolecularDynamicsAnalysis",
+        "withLabel: MolecularDynamicsGromacs",
+    ):
+        start = config_text.rindex(label)
+        next_label = config_text.find("withLabel:", start + len(label))
+        block = config_text[start:next_label if next_label != -1 else len(config_text)]
+        assert "BMS_PORTABLE_INPUT_BINDINGS" in block, f"{label} must bind BMS_PORTABLE_INPUT_BINDINGS"
+

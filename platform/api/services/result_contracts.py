@@ -263,6 +263,34 @@ _RESULT_CONTRACT_DEFINITIONS: List[ResultContractDefinition] = [
         required_artifacts=["structure"],
         notes="Conformational mapping monomer outputs with normalized conformer artifacts.",
     ),
+    ResultContractDefinition(
+        contract_id="family_msa_protein_v1",
+        model_ids=["family_msa_protein"],
+        stage_families=["family_msa_protein"],
+        stage_modes=[],
+        artifact_classes=[],
+        result_sets=[],
+        supported_analyzers=[],
+        viewer_capabilities=["family_msa_viewer", "content_addressed_download"],
+        required_fields=["job_id", "publication_id", "status", "artifacts"],
+        required_artifacts=["input", "alignment", "engine_log", "receipt", "result_manifest"],
+        notes="Protein family multiple sequence alignment outputs published under family_msa/ "
+              "with result-manifest.json; not a Design structure result.",
+    ),
+    ResultContractDefinition(
+        contract_id="family_msa_nucleic_v1",
+        model_ids=["family_msa_nucleic"],
+        stage_families=["family_msa_nucleic"],
+        stage_modes=[],
+        artifact_classes=[],
+        result_sets=[],
+        supported_analyzers=[],
+        viewer_capabilities=["family_msa_viewer", "content_addressed_download"],
+        required_fields=["job_id", "publication_id", "status", "artifacts"],
+        required_artifacts=["input", "alignment", "engine_log", "receipt", "result_manifest"],
+        notes="Nucleic acid family multiple sequence alignment outputs published under family_msa/ "
+              "with result-manifest.json; not a Design structure result.",
+    ),
 ]
 
 

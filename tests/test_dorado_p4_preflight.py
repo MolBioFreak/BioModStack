@@ -380,3 +380,15 @@ def test_multiple_runs_are_refused_by_default_and_accepted_when_allowed(tmp_path
     assert len(allowed["inputs"]["run_ids"]) == 2 and allowed["inputs"]["read_count"] == 14
     # One run is unaffected by the setting.
     assert len(_preflight(module, _fixtures() / "barcode", allow_multiple_runs=True)["inputs"]["run_ids"]) == 1
+
+
+def test_container_probe_timeout_scales_for_udocker_and_env_override(monkeypatch) -> None:
+    module = _load_module()
+    monkeypatch.delenv("BMS_CONTAINER_BACKEND", raising=False)
+    monkeypatch.delenv("BMS_DORADO_PROBE_TIMEOUT_SECONDS", raising=False)
+    assert module._container_probe_timeout_seconds() == 60
+    monkeypatch.setenv("BMS_CONTAINER_BACKEND", "udocker")
+    assert module._container_probe_timeout_seconds() == 600
+    monkeypatch.setenv("BMS_DORADO_PROBE_TIMEOUT_SECONDS", "900")
+    assert module._container_probe_timeout_seconds() == 900
+

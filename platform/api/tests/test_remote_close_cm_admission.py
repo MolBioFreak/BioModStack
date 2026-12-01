@@ -169,3 +169,63 @@ async def test_actual_cm_operator_route_stored_job_bundle(placement, monkeypatch
             with pytest.raises(bundle.RemoteBundleError, match='Native input closure is invalid: CM checkpoint digest is not a selected dependency'):
                 pack((roots,job,target),invocation)
     await engine.dispose()
+
+
+@pytest.mark.parametrize("backend", ["confornets", "protenix_v2_ensemble"])
+def test_cm_compile_strips_scheduler_and_resource_execution_metadata(placement, backend):
+    from services.execution_ownership import (
+        EXECUTION_ATTEMPTS_PARAM,
+        SCHEDULER_GPU_ASSIGNMENT_PARAM,
+        attach_scheduler_gpu_assignment,
+    )
+    from services.resource_usage_evidence import (
+        GLOBAL_DISPATCH_AUTHORITY_PARAM,
+        GLOBAL_RESOURCE_ADMISSION_PARAM,
+    )
+
+    roots, job, _ = placement
+    controls = _request_params(backend)
+    if backend == 'confornets':
+        checkpoint = roots['weights'] / 'openfold3/of3-p2-155k.pt'
+        checkpoint.parent.mkdir(parents=True, exist_ok=True)
+        checkpoint.write_bytes(b'explicit offline checkpoint transport double')
+        import hashlib
+        controls['confornets']['checkpoint'] = dict(
+            path=str(checkpoint),
+            sha256=hashlib.sha256(checkpoint.read_bytes()).hexdigest(),
+        )
+        controls['confornets']['backend_identity']['repo_path'] = str(roots['inputs'])
+        controls['confornets']['skip_msa'] = False
+        controls['confornets']['backend_identity']['backend_commit'] = '4df561a1fbd0fd2b9c7a230fa62957a837d9f72d'
+        controls['feature_policy']['msa_settings'] = dict(msa_provider='colabfold_api', colabfold_use_env=False)
+    else:
+        controls['feature_policy'].update(
+            rna_msa_enabled=False,
+            msa_settings=dict(msa_provider='colabfold_api', colabfold_use_env=False),
+        )
+    materialized = materialize_trusted_internal_request(
+        controls,
+        output_dir=roots['results'] / f'canonical-{backend}',
+        request_id='9d0a1104-01bf-4a12-8e2e-5d9a2baec3cb',
+        principal_id='offline-operator',
+    )
+    (materialized.request_path.parent / "cm_runtime_registry_v1.json").write_text(
+        json.dumps({"schema_name": "cm_runtime_registry", "schema_version": 1})
+    )
+    base_params = dict(materialized.launch_params, run_frustratometer=True)
+    claimed = attach_scheduler_gpu_assignment(base_params, 0)
+    claimed[EXECUTION_ATTEMPTS_PARAM] = [{'attempt': 1}]
+    claimed[GLOBAL_RESOURCE_ADMISSION_PARAM] = {'schema': 'test'}
+    claimed[GLOBAL_DISPATCH_AUTHORITY_PARAM] = {'schema': 'test'}
+    job.params = claimed
+    invocation = compile_installed(placement, 'conformational_mapping', 'map')
+    assert invocation.execution_plan.complete, invocation.execution_plan.blockers
+    effective = json.loads(invocation.effective_json.decode('utf-8'))
+    for forbidden in (
+        SCHEDULER_GPU_ASSIGNMENT_PARAM,
+        EXECUTION_ATTEMPTS_PARAM,
+        GLOBAL_RESOURCE_ADMISSION_PARAM,
+        GLOBAL_DISPATCH_AUTHORITY_PARAM,
+    ):
+        assert forbidden not in effective
+        assert not any(forbidden in arg for arg in invocation.command)

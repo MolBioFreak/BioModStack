@@ -109,3 +109,26 @@ def test_result_contract_registry_rejects_unknown_even_with_known_metric_names()
     assert contract.analysis_contract_id is None
     assert contract.supported_analyzers == []
     assert contract.contract_source == "unsupported"
+
+
+def test_result_contract_registry_resolves_family_msa_protein_and_nucleic() -> None:
+    definitions = {definition.contract_id: definition for definition in get_result_contract_definitions()}
+    assert "family_msa_protein_v1" in definitions
+    assert "family_msa_nucleic_v1" in definitions
+    assert definitions["family_msa_protein_v1"].model_ids == ["family_msa_protein"]
+    assert definitions["family_msa_nucleic_v1"].model_ids == ["family_msa_nucleic"]
+
+    for model_id, expected_id in (
+        ("family_msa_protein", "family_msa_protein_v1"),
+        ("family_msa_nucleic", "family_msa_nucleic_v1"),
+    ):
+        contract = resolve_result_contract(model_type=model_id, stage_mode="family_msa")
+        assert contract.analysis_contract_id == expected_id
+        assert contract.contract_source == "registry"
+        assert contract.supported_analyzers == []
+        assert "family_msa_viewer" in contract.viewer_capabilities
+        assert "alignment" in contract.required_artifacts
+        assert "result_manifest" in contract.required_artifacts
+
+    # Mode alone without model identity must still fail closed.
+    assert resolve_result_contract(stage_mode="family_msa").analysis_contract_id is None

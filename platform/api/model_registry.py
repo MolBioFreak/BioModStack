@@ -1719,6 +1719,10 @@ def selected_execution_metadata(model_id: str, mode: str, effective_params: Dict
             'publication_authority': 'platform/api/services/bindcraft2_publication.py:publish_native_results',
             'publication_schema': 'bindcraft2.native-publication.v1',
         }
+    elif reviewed and workflow == 'family_msa' and model_id in {'family_msa_protein', 'family_msa_nucleic'}:
+        from services.family_msa.remote import family_msa_result_contract
+        result_payload = family_msa_result_contract(model_id)
+        retrieval_authority = 'platform/api/services/family_msa/remote.py:ingest_remote_family_msa_results'
     elif result.analysis_contract_id is None:
         unresolved(model_id, 'result_contract', retrieval_authority,
                    'Native result resolver does not establish a contract for selected identity')

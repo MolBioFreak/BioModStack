@@ -848,7 +848,10 @@ async def normalize_cm_provision_request(
 CM_VRAM_ESTIMATE_MB = {
     "external_import": 2_048,
     "confornets": 16_000,
-    "protenix_v2_ensemble": 24_000,
+    # Protenix V2 runs cleanly on an NVIDIA L4 (23,034 MiB physical / ~18,682 MiB
+    # packable under default 0.90 fill + 2,048 MiB safety margin), while still
+    # rejecting 15,360 MiB T4 targets and keeping one job per 23-24 GB card.
+    "protenix_v2_ensemble": 16_000,
 }
 
 RETRY_REQUIRED_SIDECARS = frozenset({
@@ -881,6 +884,112 @@ def cm_job_admission(backend: str, request_payload: Mapping[str, Any]) -> dict[s
         "vram_estimate_mb": requirements.get("gpu_memory_mb") or CM_VRAM_ESTIMATE_MB[backend],
         "sequence_length": sequence_length or 300,
     }
+
+
+def _parse_positive_int(value: Any) -> int | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        return None
+    return parsed if parsed > 0 else None
+
+
+def _target_reported_gpu_vram_mb(target: Any) -> int | None:
+    """Return the target's reported single-GPU VRAM in MiB, or None if unobserved."""
+    capabilities = getattr(target, "capabilities", None)
+    if not isinstance(capabilities, Mapping):
+        return None
+    readiness = capabilities.get("readiness")
+    if isinstance(readiness, Mapping):
+        gpus = readiness.get("gpus")
+        if isinstance(gpus, list):
+            observed = [
+                mem
+                for gpu in gpus
+                if isinstance(gpu, Mapping)
+                and (mem := _parse_positive_int(gpu.get("memory_total_mb"))) is not None
+            ]
+            if observed:
+                return max(observed)
+        readiness_vram = _parse_positive_int(readiness.get("gpu_vram_mb"))
+        if readiness_vram is not None:
+            return readiness_vram
+    return _parse_positive_int(capabilities.get("gpu_vram_mb"))
+
+
+def validate_cm_target_vram(
+    target: Any,
+    *,
+    backend: str,
+    admission: Mapping[str, Any],
+    request_payload: Mapping[str, Any] | None = None,
+) -> None:
+    """Reject CM remote targets whose total or partition VRAM cannot ever fit the job."""
+    from services.gpu_orchestrator import extract_partition_policy
+    from services.remote_execution.targets import ExecutionTargetError
+
+    vram_estimate_mb = _parse_positive_int(admission.get("vram_estimate_mb"))
+    if vram_estimate_mb is None:
+        return
+    minimum_gpu_memory_mb = 0
+    if isinstance(request_payload, Mapping):
+        from native_components import cm_gpu_requirements
+
+        minimum_gpu_memory_mb = int(cm_gpu_requirements(dict(request_payload)).get("minimum_gpu_memory_mb") or 0)
+    gpu_vram_mb = _target_reported_gpu_vram_mb(target)
+    partition = extract_partition_policy(getattr(target, "provider_metadata", None))
+    max_vram_mb = partition.get("max_vram_mb")
+    reserved_vram_mb = int(partition.get("reserved_vram_mb") or 0)
+    target_id = str(getattr(target, "id", "") or "unknown")
+
+    if gpu_vram_mb is not None:
+        if minimum_gpu_memory_mb > 0 and gpu_vram_mb < minimum_gpu_memory_mb:
+            raise ExecutionTargetError(
+                f"Execution target '{target_id}' reports {gpu_vram_mb} MiB GPU VRAM, "
+                f"below the {minimum_gpu_memory_mb} MiB minimum required for conformational mapping backend '{backend}'"
+            )
+        available_vram_mb = max(0, gpu_vram_mb - reserved_vram_mb) if reserved_vram_mb > 0 else gpu_vram_mb
+        if available_vram_mb < vram_estimate_mb:
+            if reserved_vram_mb > 0:
+                raise ExecutionTargetError(
+                    f"Execution target '{target_id}' has {available_vram_mb} MiB unreserved GPU VRAM "
+                    f"({gpu_vram_mb} MiB total minus {reserved_vram_mb} MiB reserved), below the estimated "
+                    f"{vram_estimate_mb} MiB required for conformational mapping backend '{backend}'"
+                )
+            raise ExecutionTargetError(
+                f"Execution target '{target_id}' reports {gpu_vram_mb} MiB GPU VRAM, below the estimated "
+                f"{vram_estimate_mb} MiB required for conformational mapping backend '{backend}'"
+            )
+    if max_vram_mb is not None and max_vram_mb < vram_estimate_mb:
+        raise ExecutionTargetError(
+            f"Execution target '{target_id}' partition max_vram_mb ({max_vram_mb} MiB) is below the estimated "
+            f"{vram_estimate_mb} MiB required for conformational mapping backend '{backend}'"
+        )
+
+
+async def validate_cm_submission_target_capacity(
+    session: AsyncSession,
+    execution_target_id: str | None,
+    *,
+    backend: str,
+    admission: Mapping[str, Any],
+    request_payload: Mapping[str, Any] | None = None,
+) -> None:
+    if not execution_target_id:
+        return
+    from database import ExecutionTarget
+
+    target = await session.get(ExecutionTarget, execution_target_id, populate_existing=True)
+    if target is None:
+        return
+    validate_cm_target_vram(
+        target,
+        backend=backend,
+        admission=admission,
+        request_payload=request_payload,
+    )
 
 
 def runtime_registry(backend: str) -> dict[str, Any]:

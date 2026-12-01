@@ -26,6 +26,7 @@ type ExecutionTargetsQuery = Pick<
 >;
 
 const COLAB_GPU_OPTIONS: ReadonlyArray<ColabCreateRuntimeRequest['gpu']> = ['T4', 'L4', 'G4', 'A100', 'H100'];
+const HIGH_MEM_INCLUDED_GPUS: ReadonlySet<ColabCreateRuntimeRequest['gpu']> = new Set(['L4', 'G4']);
 const ACTIVE_PRELOAD_PHASES = new Set(['checking', 'transferring', 'verifying', 'cancelling', 'recovery_blocked']);
 
 function colabOperationErrorMessage(error: unknown): string {
@@ -99,7 +100,7 @@ export function ColabWorkerFleet({
     const submittingAttachRef = useRef<Set<string>>(new Set());
     const [submittingAttachIds, setSubmittingAttachIds] = useState<ReadonlySet<string>>(() => new Set());
 
-    const isHighMemIncluded = selectedGpu === 'L4';
+    const isHighMemIncluded = HIGH_MEM_INCLUDED_GPUS.has(selectedGpu);
     const effectiveHighMem = isHighMemIncluded ? true : highMem;
     const trimmedName = runtimeName.trim();
 
@@ -365,7 +366,7 @@ export function ColabWorkerFleet({
                             />
                             <span>High-RAM</span>
                             {isHighMemIncluded && (
-                                <span className="text-[var(--text-muted)]">(included on L4)</span>
+                                <span className="text-[var(--text-muted)]">(included on {selectedGpu})</span>
                             )}
                         </label>
                         <label className="flex min-w-[10rem] flex-1 flex-col gap-1 text-[var(--text-secondary)]">

@@ -19,6 +19,7 @@ from services.conformational_mapping.submission import (
     build_retry_authority as _build_retry_authority,
     cm_job_admission as _cm_job_admission,
     runtime_registry as _runtime_registry,
+    validate_cm_submission_target_capacity as _validate_cm_submission_target_capacity,
 )
 from services.conformational_mapping.submission import _PERSONAL_WORKFLOW_PRINCIPAL, _bind_analysis_policy, _bind_confornets_submission_policy, _bind_runtime_policy, _managed_checkpoint_for_submission, _server_confornets_identity
 from services.conformational_mapping.contracts import (
@@ -457,8 +458,16 @@ async def _materialize_preallocated_cm_job(
         encoding="utf-8",
     )
     token, token_digest = issue_request_capability()
-    admission = _cm_job_admission(backend, {**request_payload, "targets": analysis_targets})
+    admission_request = {**request_payload, "targets": analysis_targets}
+    admission = _cm_job_admission(backend, admission_request)
     placement = await submission_target_fields(core_session, scheduler.get("execution_target_id"))
+    await _validate_cm_submission_target_capacity(
+        core_session,
+        scheduler.get("execution_target_id"),
+        backend=backend,
+        admission=admission,
+        request_payload=admission_request,
+    )
     execution_policy = ExecutionPolicy.model_validate(scheduler.get("execution_policy", {}))
     job = Job(
         id=attempt_id,

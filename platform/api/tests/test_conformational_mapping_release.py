@@ -328,3 +328,184 @@ def test_cm12_release_manifest_records_stop_for_factual_failure(tmp_path: Path, 
     review = adjudicate(12, tmp_path, _manifest(tmp_path, "run-1", records), tmp_path / "review.json")
     assert review["decision"] == "STOP"
     assert {item["check"] for item in review["checks"] if not item["passed"]} == {"workflow_report"}
+
+
+@pytest.mark.asyncio
+async def test_cm_protenix_v2_ensemble_vram_estimate_admits_on_nvidia_l4(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from datetime import datetime, timezone
+    from fastapi import HTTPException
+    from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+    from database import Base, ExecutionTarget, Job
+    from routers.conformational_mapping import _cm_target_fields
+    from services import gpu_orchestrator as scheduler
+    from services.gpu_config import get_default_config
+    from services.remote_execution import bundle as remote_bundle
+
+    request_payload = {
+        "backend": "protenix_v2_ensemble",
+        "targets": [{"target_id": "ubq", "entities": [{"entity_type": "protein", "sequence": "M" * 76}]}],
+    }
+    admission = _cm_job_admission("protenix_v2_ensemble", request_payload)
+    assert admission["vram_estimate_mb"] == 16_000
+    assert admission["vram_estimate_mb"] < 23_034
+
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'cm-l4.db'}")
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    factory = async_sessionmaker(engine, expire_on_commit=False)
+
+    monkeypatch.setattr(remote_bundle, "current_source_identity", lambda: ("a" * 40, "b" * 40))
+    monkeypatch.setattr(scheduler, "read_scheduler_config", lambda: get_default_config())
+
+    def _ready_target(
+        target_id: str,
+        *,
+        capabilities: dict,
+        provider_metadata: dict | None = None,
+    ) -> ExecutionTarget:
+        now = datetime.now(timezone.utc).replace(tzinfo=None)
+        metadata = {
+            "inventory": {"status": "complete", "present": True, "running": True, "checked_at": now.isoformat()},
+            **(provider_metadata or {}),
+        }
+        return ExecutionTarget(
+            id=target_id,
+            provider="colab",
+            provider_instance_id=target_id.split(":", 1)[-1],
+            name=target_id,
+            state="ready",
+            active=True,
+            host="127.0.0.1",
+            port=8443,
+            username="root",
+            remote_root="/opt/bms",
+            host_key_sha256="c" * 64,
+            capabilities=capabilities,
+            pricing={},
+            provider_metadata=metadata,
+            last_seen_at=now,
+        )
+
+    try:
+        async with factory() as session:
+            session.add_all([
+                _ready_target(
+                    "colab:l4",
+                    capabilities={"accelerator": "L4", "gpu_count": 1, "gpu_vram_mb": 23_034},
+                    provider_metadata={
+                        "managed_boot_id": "colab-boot-l4",
+                        "telemetry": {
+                            "available": True,
+                            "observed_at": datetime.now(timezone.utc).isoformat(),
+                            "gpus": [{
+                                "index": 0,
+                                "uuid": "GPU-L4-0",
+                                "name": "NVIDIA L4",
+                                "memory_total_mb": 23_034,
+                                "memory_used_mb": 256,
+                                "utilization": 0,
+                            }],
+                            "processes": [],
+                        },
+                    },
+                ),
+                _ready_target(
+                    "colab:t4",
+                    capabilities={"accelerator": "T4", "gpu_count": 1, "gpu_vram_mb": 15_360},
+                ),
+                _ready_target(
+                    "colab:l4-capped",
+                    capabilities={"accelerator": "L4", "gpu_count": 1, "gpu_vram_mb": 23_034},
+                    provider_metadata={"partition": {"max_vram_mb": 12_000}},
+                ),
+                _ready_target(
+                    "colab:l4-reserved",
+                    capabilities={"accelerator": "L4", "gpu_count": 1, "gpu_vram_mb": 23_034},
+                    provider_metadata={"partition": {"reserved_vram_mb": 8_000}},
+                ),
+                _ready_target("colab:unprobed", capabilities={}),
+            ])
+            await session.commit()
+
+        async with factory() as session:
+            # 1. NVIDIA L4 (23,034 MiB) admits submission and reserves remote capacity cleanly.
+            fields = await _cm_target_fields(
+                session,
+                "colab:l4",
+                backend="protenix_v2_ensemble",
+                admission=admission,
+                request_payload=request_payload,
+            )
+            assert fields["execution_target_id"] == "colab:l4"
+
+            job = Job(
+                id="cm-l4-job",
+                name="CM Protenix L4",
+                status="queued",
+                queue_status="queued",
+                model_id="conformational_mapping",
+                mode="map",
+                execution_target_id="colab:l4",
+                output_dir=str(tmp_path / "cm-l4-out"),
+                params=request_payload,
+                **admission,
+            )
+            session.add(job)
+            await session.flush()
+            l4_target = await session.get(ExecutionTarget, "colab:l4")
+            assignment = await scheduler._reserve_remote_capacity(
+                session,
+                job,
+                l4_target,
+                vram_estimate_mb=admission["vram_estimate_mb"],
+                gpu_ids=[],
+                admission_snapshot={"telemetry": dict(l4_target.provider_metadata["telemetry"])},
+            )
+            assert assignment is not None
+            assert assignment["gpu_index"] == 0
+            assert assignment["gpu_indices"] == [0]
+            await session.rollback()
+
+            # 2. Undersized T4 (15,360 MiB), capped partition, reserved VRAM, and 5-model ConforNets on L4 reject with 422.
+            for bad_target in ("colab:t4", "colab:l4-capped", "colab:l4-reserved"):
+                with pytest.raises(HTTPException) as exc:
+                    await _cm_target_fields(
+                        session,
+                        bad_target,
+                        backend="protenix_v2_ensemble",
+                        admission=admission,
+                        request_payload=request_payload,
+                    )
+                assert exc.value.status_code == 422
+
+            heavy_confornets = {
+                "backend": "confornets",
+                "confornets": {"confornet_count": 5},
+                "targets": [{"target_id": "t1", "sequence": "A" * 100}],
+            }
+            heavy_admission = _cm_job_admission("confornets", heavy_confornets)
+            assert heavy_admission["vram_estimate_mb"] == 24_000
+            with pytest.raises(HTTPException) as exc:
+                await _cm_target_fields(
+                    session,
+                    "colab:l4",
+                    backend="confornets",
+                    admission=heavy_admission,
+                    request_payload=heavy_confornets,
+                )
+            assert exc.value.status_code == 422
+
+            # 3. Targets whose gpu_vram_mb has not been populated yet are still admitted cleanly.
+            unprobed = await _cm_target_fields(
+                session,
+                "colab:unprobed",
+                backend="protenix_v2_ensemble",
+                admission=admission,
+                request_payload=request_payload,
+            )
+            assert unprobed["execution_target_id"] == "colab:unprobed"
+    finally:
+        await engine.dispose()

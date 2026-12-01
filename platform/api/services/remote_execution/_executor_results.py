@@ -589,7 +589,10 @@ def _retained_terminal_status(job, receipt):
                 'result_manifest_sha256', 'boot_id', 'quiescent', 'generation',
                 'plan_sha256', 'native_output_directory', 'continuation_lease_id',
                 'supervisor_pid', 'supervisor_start_ticks', 'control_group') if key in receipt})
-    status = RemoteAttemptStatus.model_validate(saved)
+    try:
+        status = RemoteAttemptStatus.model_validate(saved)
+    except ValueError as exc:
+        raise RemoteExecutionError('Retained terminal control authority is unavailable') from exc
     if (status.job_id != str(job.id) or status.attempt_id != str(job.remote_attempt_id)
             or status.state not in _exec.TERMINAL_REMOTE_STATES
             or status.state != receipt.get('state') or status.exit_code != receipt.get('exit_code')

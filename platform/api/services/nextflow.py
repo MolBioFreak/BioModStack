@@ -4868,6 +4868,13 @@ def compile_component_nextflow_invocation(request, context: dict):
         if continuation:
             params.update({key: value for key, value in continuation.items() if key.startswith('md_resume_')})
 
+    if (model_id, mode) == ('molecular_dynamics', 'analyze'):
+        from services.md.results import expected_analysis_implementation_sha256
+        params.setdefault(
+            'md_analysis_implementation_sha256',
+            os.environ.get('BMS_MD_ANALYSIS_IMPLEMENTATION_SHA256') or expected_analysis_implementation_sha256(),
+        )
+
     if (model_id, mode) == ('pytorch_frustratometer', 'analyze'):
         from paths import get_inputs_dir, get_results_dir
         prep_dir = output_dir / 'inputs' / 'frustratometer-analysis'
@@ -6226,6 +6233,9 @@ def compile_nextflow_invocation(
     from services.msa_policy import apply_msa_policy
     params = apply_msa_policy(model_id, params)
     # Controller execution metadata is not a scientific Nextflow parameter.
+    from services.execution_ownership import strip_execution_metadata
+    from services.resource_usage_evidence import strip_resource_execution_metadata
+    params = strip_resource_execution_metadata(strip_execution_metadata(params))
     params.pop("remote_result_policy", None)
     params.pop("execution_policy", None)
     # Only the persisted launch owner may add this transport after compilation.

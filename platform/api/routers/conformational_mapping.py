@@ -238,6 +238,7 @@ from services.conformational_mapping.submission import (
     retry_authority_paths as _retry_authority_paths,
     runtime_registry as _runtime_registry,
     stable_file_identity as _stable_file_identity,
+    validate_cm_submission_target_capacity as _validate_cm_submission_target_capacity,
 )
 
 
@@ -248,9 +249,26 @@ def _cm_placement_projection(job: Job | None) -> dict[str, Any]:
     }
 
 
-async def _cm_target_fields(session: AsyncSession, target_id: str | None, *, parent_job: Job | None = None) -> dict[str, Any]:
+async def _cm_target_fields(
+    session: AsyncSession,
+    target_id: str | None,
+    *,
+    parent_job: Job | None = None,
+    backend: str | None = None,
+    admission: Mapping[str, Any] | None = None,
+    request_payload: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
     try:
-        return await submission_target_fields(session, target_id, parent_job=parent_job)
+        fields = await submission_target_fields(session, target_id, parent_job=parent_job)
+        if target_id and admission is not None:
+            await _validate_cm_submission_target_capacity(
+                session,
+                target_id,
+                backend=str(backend or "conformational_mapping"),
+                admission=admission,
+                request_payload=request_payload,
+            )
+        return fields
     except ExecutionTargetError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
@@ -1609,12 +1627,21 @@ async def submit_request(
         # successful ingestion; no partial output is resumable before then.
         resume_key = "0" * 64
         token, token_digest = issue_request_capability()
+        admission_request = {**request_payload, "targets": analysis_targets}
+        admission = _cm_job_admission(body.backend, admission_request)
+        target_fields = await _cm_target_fields(
+            session,
+            body.execution_target_id,
+            backend=body.backend,
+            admission=admission,
+            request_payload=admission_request,
+        )
         job = Job(
             id=request_id, name=body.name.strip(), status="queued", model_id="conformational_mapping",
             mode="map", params={**materialized.launch_params, "remote_result_policy": body.execution_policy.remote_result_policy},
             output_dir=str(root), queue_status="queued",
-            **await _cm_target_fields(session, body.execution_target_id),
-            **_cm_job_admission(body.backend, {**request_payload, "targets": analysis_targets}),
+            **target_fields,
+            **admission,
             lineage_root_job_id=request_id, stage_family="conformational_mapping", stage_mode=body.backend,
             provenance={
                 "cm_request_sha256": request_payload["request_sha256"],
@@ -1970,13 +1997,22 @@ async def launch_resampling(
         request_payload = json.loads(materialized.request_path.read_text(encoding="utf-8"))
         plan = json.loads(materialized.coordinate_plan_path.read_text(encoding="utf-8"))
         token, token_digest = issue_request_capability()
+        admission = _cm_job_admission("protenix_v2_ensemble", request_payload)
+        target_fields = await _cm_target_fields(
+            session,
+            source_job.execution_target_id,
+            parent_job=source_job,
+            backend="protenix_v2_ensemble",
+            admission=admission,
+            request_payload=request_payload,
+        )
         job = Job(
             id=child_request_id, name=f"CM resampling {handoff['mutation_set_string']}",
             status="queued", model_id="conformational_mapping", mode="map",
             params={**materialized.launch_params, "remote_result_policy": ExecutionPolicy.from_params(source_job.params).remote_result_policy},
             output_dir=str(root), queue_status="queued",
-            **await _cm_target_fields(session, source_job.execution_target_id, parent_job=source_job),
-            **_cm_job_admission("protenix_v2_ensemble", request_payload),
+            **target_fields,
+            **admission,
             parent_job_id=source_job.id, lineage_root_job_id=source_job.lineage_root_job_id or source_job.id,
             stage_family="conformational_mapping", stage_mode="resampling",
             provenance={

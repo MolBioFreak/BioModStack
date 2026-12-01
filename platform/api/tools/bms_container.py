@@ -477,6 +477,46 @@ def snapshot(path, excluded=()):
     return views.snapshot_tree(path, excluded=excluded)
 
 
+_LAUNCH_SOURCE_RUNTIME_EXCLUDED = (
+    '.nextflow',
+    '.nextflow.log',
+    *(f'.nextflow.log.{index}' for index in range(1, 10)),
+    '.nextflow.pid',
+    'component-root.log',
+    'component-retries',
+    'component-resumes',
+)
+
+
+def _is_launch_source_root(source: Path) -> bool:
+    home = os.environ.get('BMS_HOME')
+    if not home:
+        return False
+    try:
+        return source == Path(home).resolve(strict=False)
+    except OSError:
+        return False
+
+
+def _excluded_for_source(source: Path, writable: set[Path]) -> list[str]:
+    excluded = [p.relative_to(source).as_posix() for p in writable if p != source and p.is_relative_to(source)]
+    if _is_launch_source_root(source):
+        excluded.extend(_LAUNCH_SOURCE_RUNTIME_EXCLUDED)
+    return excluded
+
+
+def _source_snapshot(source: Path, excluded=()):
+    snap = snapshot(source, excluded)
+    if _is_launch_source_root(source) and '.' in snap:
+        # Nextflow and component_adapter run with cwd == BMS_HOME and write/rotate
+        # excluded launch logs or runtime state directly under BMS_HOME. Keep every
+        # non-excluded source entry and the root directory's inode/mode strictly pinned.
+        root = snap['.']
+        snap = dict(snap)
+        snap['.'] = (root[0], root[1], root[2], root[-1])
+    return snap
+
+
 def _weight_acquisition_object(path):
     # Pinned weight acquisitions share the filename runtime.sif, not the image
     # store or its execution/attestation contract. Declared weight roots only.
@@ -601,18 +641,21 @@ def project_bindings(requested, inputs, direct_images, *, shared=None, writable_
             direct_images.append(pair)
     for index, source in enumerate(roots):
         view = inputs / str(index)
-        excluded = [p.relative_to(source).as_posix() for p in writable if p != source and p.is_relative_to(source)]
+        writable_excluded = [p.relative_to(source).as_posix() for p in writable if p != source and p.is_relative_to(source)]
+        runtime_omitted = list(_LAUNCH_SOURCE_RUNTIME_EXCLUDED) if _is_launch_source_root(source) else []
+        excluded = [*writable_excluded, *runtime_omitted]
         # Guard the original layout, including omitted aliases, but allocate
         # private bytes only for this task's bindings.
-        before = snapshot(source, excluded)
+        before = _source_snapshot(source, excluded)
         root_direct = []
-        copy_input(source, view, str(source), root_direct, excluded=excluded,
-                   omitted=[p.relative_to(source).as_posix() for p in omitted if p.is_relative_to(source)],
+        copy_input(source, view, str(source), root_direct, excluded=writable_excluded,
+                   omitted=[*(p.relative_to(source).as_posix() for p in omitted if p.is_relative_to(source)),
+                            *runtime_omitted],
                    writable=shared is not None and source.is_relative_to(shared), allocation=allocation)
         root_direct_images[source] = [Path(orig) for orig, _ in root_direct]
         for orig, host_guest in root_direct:
             _record_direct(orig, host_guest)
-        if snapshot(source, excluded) != before:
+        if _source_snapshot(source, excluded) != before:
             raise ValueError('declared input changed during projection')
         strict = any(mode == 'ro' and source == path for path, _, mode in requested)
         # The strict view snapshot is taken below, after the object mirrors hardlink into the view.
@@ -709,7 +752,8 @@ def project_bindings(requested, inputs, direct_images, *, shared=None, writable_
         if mode == 'ro' and source not in projected:
             donor = next(root for root in roots if source.is_relative_to(root))
             view = projected[donor] / source.relative_to(donor)
-            guarded.append((source, snapshot(source), view, snapshot(view)))
+            excluded = _excluded_for_source(source, writable)
+            guarded.append((source, _source_snapshot(source, excluded), view, snapshot(view, excluded)))
     guarded = [(source, _without_writable(before, source, writable), view,
                 _without_writable(original, source, writable) if original is not None else None)
                for source, before, view, original in guarded]
@@ -897,8 +941,8 @@ def execute(invocation, identity):
         writable = {Path(s).resolve(strict=True) for s, _, mode in invocation.binds if mode == "rw"}
         writable -= {Path(s).resolve(strict=True) for s, _, mode in invocation.binds if mode == "ro"}
         for source, before, projected, original_view in guarded:
-            excluded = [p.relative_to(source).as_posix() for p in writable if p != source and p.is_relative_to(source)]
-            if snapshot(source, excluded) != before or (original_view is not None and snapshot(projected, excluded) != original_view):
+            excluded = _excluded_for_source(source, writable)
+            if _source_snapshot(source, excluded) != before or (original_view is not None and snapshot(projected, excluded) != original_view):
                 raise ValueError('declared scientific input changed during execution')
         return result
 
