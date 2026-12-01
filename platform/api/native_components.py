@@ -563,6 +563,14 @@ class _NativeAnnotations:
             if cp_size > 1:
                 resources['gpu']['count'] = cp_size
                 resources['gpu']['count_authority'] = 'modules/conformational_mapping_opendde.nf:opendde.cp_size'
+        if 'OpenDDE' in labels and native_name != 'CanonicalOpenDDEEnsemble':
+            raw_cp = self.p.get('opendde_cp_size', 1)
+            cp_size = int(raw_cp) if isinstance(raw_cp, int) and not isinstance(raw_cp, bool) else (
+                int(raw_cp.strip()) if isinstance(raw_cp, str) and raw_cp.strip().isdigit() else 1
+            )
+            if cp_size > 1:
+                resources['gpu']['count'] = cp_size
+                resources['gpu']['count_authority'] = authority + ':opendde_cp_size'
         component = NativeComponent(name, authority, canonical_bytes({'native_process': native_name,
             'labels': list(labels), 'directives': list(directives)}), depends_on=tuple(after),
             dependency_ids=tuple(dict.fromkeys(deps)), input_role_ids=tuple(input_ids), output_role_ids=tuple(output_ids),
