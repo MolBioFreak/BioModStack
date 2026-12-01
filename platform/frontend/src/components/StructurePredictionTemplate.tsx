@@ -3,6 +3,8 @@ import { BoltzChemistryControls, type BoltzConstraint, type BoltzProperty } from
 import type { ContinuationRecipe } from '../lib/deNovoContinuation';
 import { ProtenixChemistryControls } from './ProtenixChemistryControls';
 import { transportProtenixComponent, identifyProtenixComponent, protenixEntityKey, remapProtenixEndpoints, protenixEndpointErrors, orderedProtenixComponents, updateProtenixComponent, type ProtenixComponent, type ProtenixBond, type ProtenixConstraint } from './protenixChemistry';
+import { OpenDDEChemistryControls, OpenDDERuntimeControls } from './OpenDDEChemistryControls';
+import { buildOpenDDEParams, hydrateOpenDDESettings, openddeChemistryErrors, openddeSettingsErrors, remapOpenDDEEndpoints, serializeOpenDDEDistanceConstraint, serializeOpenDDETfgConstraint, type OpenDDEDistanceConstraint, type OpenDDEMsaBackend, type OpenDDESettings, type OpenDDETfgConstraint } from './openddeChemistry';
 import { Esmfold2SettingsControls } from './Esmfold2SettingsControls';
 import { Esmfold2ChemistryControls, hydrateEsmfold2Document, esmfold2ComponentSettings, withoutEsmfold2Annotations, projectEsmfold2Component, type Esmfold2ComponentSettings, type Esmfold2Bond, type Esmfold2Distogram } from './Esmfold2ChemistryControls';
 import { hydrateEsmfold2Settings, buildEsmfold2Params, esmfold2SettingsError } from './esmfold2Settings';
@@ -377,6 +379,10 @@ export function StructurePredictionTemplate({ onBack, initialValues: savedInitia
     const [bcpSeed, setBcpSeed] = useState(initialBoltzCpSeed != null ? String(initialBoltzCpSeed) : '');
 
     const [esmfold2Settings, setEsmfold2Settings] = useState(() => hydrateEsmfold2Settings(initialValues?.esmfold2_editor_settings ?? initialValues));
+    const initialIsOpendde = String(initialValues?.pred_method ?? initialValues?.model_id ?? '').trim().toLowerCase() === 'opendde';
+    const [openddeSettings, setOpenddeSettings] = useState<OpenDDESettings>(() => hydrateOpenDDESettings(initialValues?.opendde_editor_settings ?? initialValues));
+    const [openddeDistanceConstraint, setOpenddeDistanceConstraint] = useState<OpenDDEDistanceConstraint | undefined>(() => structuredClone(initialValues?.opendde_distance_constraint ?? initialValues?.distance_constraint));
+    const [openddeTfgConstraint, setOpenddeTfgConstraint] = useState<OpenDDETfgConstraint | undefined>(() => structuredClone(initialValues?.opendde_tfg_constraint ?? (initialIsOpendde ? initialValues?.constraint : undefined)));
 
     // Error handling
     const [allowRetries, setAllowRetries] = useState(initialValues?.allow_retries ?? false);
@@ -391,7 +397,7 @@ export function StructurePredictionTemplate({ onBack, initialValues: savedInitia
         key: string; state: string; error: string | null;
     } | null>(null);
     const [msaProvider, setMsaProvider] = useState<SavedMsaProvider>(
-        hydrateMsaProvider(initialValues?.msa_provider ?? (['none', 'esm'].includes(initialValues?.protenix_msa_backend) ? undefined : initialValues?.protenix_msa_backend) ?? DEFAULT_STRUCTURE_MSA_PROVIDER)
+        hydrateMsaProvider(initialValues?.msa_provider ?? (['none', 'esm'].includes(initialValues?.protenix_msa_backend) ? undefined : initialValues?.protenix_msa_backend) ?? (initialValues?.opendde_msa_backend === 'none' ? undefined : initialValues?.opendde_msa_backend) ?? DEFAULT_STRUCTURE_MSA_PROVIDER)
     );
     const [msaBackend, setMsaBackend] = useState<string>(initialValues?.protenix_msa_backend ?? msaProvider);
     const [colabfoldMsa, setColabfoldMsa] = useState(() => hydrateColabfoldMsaSettings(initialValues ?? {}));
@@ -428,7 +434,7 @@ export function StructurePredictionTemplate({ onBack, initialValues: savedInitia
         setPrimaryChemistry(previous => previous.sequence === sequence.trim() ? previous : updateProtenixComponent(previous, { sequence: sequence.trim() }));
     }, [protenixSelected, sequence]);
     const [protenixBonds, setProtenixBonds] = useState<ProtenixBond[] | undefined>(() => structuredClone(initialValues?.covalent_bonds));
-    const [protenixConstraint, setProtenixConstraint] = useState<ProtenixConstraint | undefined>(() => structuredClone(initialValues?.constraint));
+    const [protenixConstraint, setProtenixConstraint] = useState<ProtenixConstraint | undefined>(() => structuredClone(initialIsOpendde ? initialValues?.protenix_constraint : initialValues?.constraint));
     const originalComponentIds = useRef<string[]>((initialValues?.complex_components ?? []).map((_: ProtenixComponent, index: number) => `saved:${index}`));
     // Complex components (ligands, DNA, RNA)
     // Initialize from cloned job data if present (complex_components array)
@@ -616,6 +622,8 @@ export function StructurePredictionTemplate({ onBack, initialValues: savedInitia
         || primaryChemistry.templatesPath
         || protenixBonds?.length
         || protenixConstraint
+        || Boolean(serializeOpenDDEDistanceConstraint(openddeDistanceConstraint))
+        || Boolean(serializeOpenDDETfgConstraint(openddeTfgConstraint))
         || esmBonds?.length
         || esmDistograms?.length
         || Object.values(esmComponents).some((v) => v && (v.modifications?.length || v.msa !== undefined || v.msa_path))
@@ -662,6 +670,7 @@ export function StructurePredictionTemplate({ onBack, initialValues: savedInitia
     const usesBoltz = predictorFamilies.includes('boltz');
     const usesFoldCp = predictorFamilies.includes('fold_cp');
     const usesProtenix = predictorFamilies.includes('protenix');
+    const usesOpendde = predictorFamilies.includes('opendde');
     // Render-phase state adjustment prevents drafts/effects seeing stale scientific ordinals.
     const chemistryComponents = buildComplexComponents([], true).components as ProtenixComponent[];
     const chemistryRoster = chemistryComponents.map(protenixEntityKey);
@@ -682,9 +691,12 @@ export function StructurePredictionTemplate({ onBack, initialValues: savedInitia
     }, [sequence, ligands]);
     if (JSON.stringify(chemistryRoster) !== JSON.stringify(endpointRoster)) {
         const remapped = remapProtenixEndpoints(endpointRoster, chemistryRoster, protenixBonds, protenixConstraint);
+        const openddeRemapped = remapOpenDDEEndpoints(endpointRoster, chemistryRoster, undefined, openddeDistanceConstraint, openddeTfgConstraint);
         setEndpointRoster(chemistryRoster);
         setProtenixBonds(remapped.bonds);
         setProtenixConstraint(remapped.constraint);
+        setOpenddeDistanceConstraint(openddeRemapped.distanceConstraint);
+        setOpenddeTfgConstraint(openddeRemapped.tfgConstraint);
     }
     const changeChemistryComponent = (id: string, patch: Partial<ProtenixComponent>) => {
         if (patch.id !== undefined && chemistryComponents.find(c => protenixEntityKey(c) === id)?.id === sequenceBatchComponentId) setSequenceBatchComponentId(patch.id);
@@ -695,13 +707,28 @@ export function StructurePredictionTemplate({ onBack, initialValues: savedInitia
             if (patch.sequence !== undefined) setSequence(patch.sequence);
         } else setLigands(previous => previous.map(component => protenixEntityKey(component) === id ? { ...updateProtenixComponent(component, patch), name: patch.name ?? component.name } : component));
     };
-    const chemistryErrors = usesProtenix ? protenixEndpointErrors(chemistryComponents.map(c => c.id), protenixBonds, protenixConstraint) : [];
+    const chemistryErrors = [
+        ...(usesProtenix ? protenixEndpointErrors(chemistryComponents.map(c => c.id), protenixBonds, protenixConstraint) : []),
+        ...(usesOpendde ? [
+            ...openddeSettingsErrors(openddeSettings),
+            ...openddeChemistryErrors(chemistryComponents.map(c => c.id), protenixBonds, openddeDistanceConstraint, openddeTfgConstraint),
+        ] : []),
+    ];
+
+    const handleOpenddeSettingsChange = (next: OpenDDESettings) => {
+        setOpenddeSettings(next);
+        if (next.opendde_msa_backend !== openddeSettings.opendde_msa_backend && next.opendde_msa_backend !== 'none') {
+            setMsaProvider(next.opendde_msa_backend);
+            setMsaBackend(next.opendde_msa_backend);
+        }
+    };
 
     const usesEsmFold2 = predictorFamilies.includes('esmfold2');
     const msaNeeded =
         (usesBoltz && !isBoltzApi && boltzUseMsa) ||
         (usesFoldCp && boltzUseMsa) ||
         (usesProtenix && protenixUseMsa) ||
+        (usesOpendde && openddeSettings.opendde_use_msa && openddeSettings.opendde_msa_backend !== 'none') ||
         (usesEsmFold2 && esmfold2Settings.use_msa);
 
     useEffect(() => {
@@ -754,6 +781,10 @@ export function StructurePredictionTemplate({ onBack, initialValues: savedInitia
             esmfold2_editor_settings: esmfold2Settings,
             esmfold2_component_settings: Object.fromEntries(chemistryComponents.map(c => [c.id, esmComponents[protenixEntityKey(c)] ?? {}])),
             esmf_covalent_bonds: esmBonds, esmf_distogram_conditioning: esmDistograms,
+            opendde_editor_settings: openddeSettings,
+            opendde_distance_constraint: openddeDistanceConstraint,
+            opendde_tfg_constraint: openddeTfgConstraint,
+            protenix_constraint: usesOpendde ? protenixConstraint : undefined,
             bcp_size_cp: bcpRequestedSizeCp, bcp_output_format: bcpOutputFormat,
             bcp_write_full_pae: bcpWriteFullPae, bcp_seed: bcpSeed, bcp_cp_topology: bcpCpTopology,
             sequence_annotation_origins: Object.fromEntries(chemistryComponents.filter(c => c.sequence).map(c => [c.id, sequenceAnnotationOrigins[protenixEntityKey(c)] ?? c.sequence])),
@@ -826,6 +857,10 @@ export function StructurePredictionTemplate({ onBack, initialValues: savedInitia
         }
 
         { // Retain inactive settings in editor persistence; submission remains model-specific.
+            Object.assign(params, buildOpenDDEParams(openddeSettings));
+        }
+
+        { // Retain inactive settings in editor persistence; submission remains model-specific.
             // Preserve historical local draft intent; submission rejects it below.
             if (msaProvider === 'local') {
                 Object.assign(params, { msa_provider: msaProvider, msa_preset: msaPreset });
@@ -884,7 +919,7 @@ export function StructurePredictionTemplate({ onBack, initialValues: savedInitia
         return Object.fromEntries(
             Object.entries(params).filter(([, value]) => value !== undefined)
         );
-    }, [primaryInput, primaryRecord.error, batchError, esmComponents, esmBonds, esmDistograms, sequenceAnnotationOrigins, boltzSeed, boltzConstraints, boltzProperties, savedProtenixUseTemplate, protenixBonds, protenixConstraint, continuationSource, continuationChain, initialValues, executionTargetId, jobName, sequence, sequenceName, resolvedPredictorSelection.canonicalSelection, resolvedPredictorSelection.requestedSelection, resolvedPredictorSelection.valid, launchConfig.showParallelJobs, numParallelJobs, pinnedGpus, lockGpus, allowRetries, runFrustratometer, frustratometerSettings, isBoltzCpLaunch, esmfold2Settings, usesEsmFold2, usesBoltz, usesFoldCp, usesProtenix, msaNeeded, targetSource, targetSourcePath, targetSourceChainId, selectedTargetModel, targetSourceSequence, complexMode, batchEntriesPreview, bcpCpTopology, bcpRequestedSizeCp, bcpOutputFormat, bcpWriteFullPae, bcpSeed, boltzCpGpuSettings.gpuIds, boltzCpGpuSettings.sizeCp, boltzUseMsa, boltzRecyclingSteps, boltzSamplingSteps, boltzNumSamples, boltzUsePotentials, boltzMaxParallelSamples, boltzTargetGeometryMode, boltzMethod, protenixModelWeights, protenixSeeds, protenixNSample, protenixNStep, protenixNCycle, protenixUseMsa, protenixTargetGeometryMode, msaProvider, msaBackend, neurosnapMsa, colabfoldMsa, msaPreset, msaCacheOnly, msaAllowEmptyFallback, colabfoldEndpointConfigurable, colabfoldApiHost, colabfoldApiMinInterval, colabfoldApiPollInterval, buildComplexComponents, sequenceBatchInput, sequenceBatchPrefix, resolvedSequenceBatchComponentId]);
+    }, [primaryInput, primaryRecord.error, batchError, esmComponents, esmBonds, esmDistograms, sequenceAnnotationOrigins, boltzSeed, boltzConstraints, boltzProperties, savedProtenixUseTemplate, protenixBonds, protenixConstraint, openddeSettings, openddeDistanceConstraint, openddeTfgConstraint, continuationSource, continuationChain, initialValues, executionTargetId, jobName, sequence, sequenceName, resolvedPredictorSelection.canonicalSelection, resolvedPredictorSelection.requestedSelection, resolvedPredictorSelection.valid, launchConfig.showParallelJobs, numParallelJobs, pinnedGpus, lockGpus, allowRetries, runFrustratometer, frustratometerSettings, isBoltzCpLaunch, esmfold2Settings, usesEsmFold2, usesBoltz, usesFoldCp, usesProtenix, usesOpendde, msaNeeded, targetSource, targetSourcePath, targetSourceChainId, selectedTargetModel, targetSourceSequence, complexMode, batchEntriesPreview, bcpCpTopology, bcpRequestedSizeCp, bcpOutputFormat, bcpWriteFullPae, bcpSeed, boltzCpGpuSettings.gpuIds, boltzCpGpuSettings.sizeCp, boltzUseMsa, boltzRecyclingSteps, boltzSamplingSteps, boltzNumSamples, boltzUsePotentials, boltzMaxParallelSamples, boltzTargetGeometryMode, boltzMethod, protenixModelWeights, protenixSeeds, protenixNSample, protenixNStep, protenixNCycle, protenixUseMsa, protenixTargetGeometryMode, msaProvider, msaBackend, neurosnapMsa, colabfoldMsa, msaPreset, msaCacheOnly, msaAllowEmptyFallback, colabfoldEndpointConfigurable, colabfoldApiHost, colabfoldApiMinInterval, colabfoldApiPollInterval, buildComplexComponents, sequenceBatchInput, sequenceBatchPrefix, resolvedSequenceBatchComponentId]);
     const targetPreview = targetSource
         ? resolveTargetPreviewSource({
             previewUrl: targetPreviewUrl,
@@ -1142,6 +1177,24 @@ export function StructurePredictionTemplate({ onBack, initialValues: savedInitia
             if (savedProtenixUseTemplate !== undefined) params.protenix_use_template = savedProtenixUseTemplate;
             params.protenix_msa_backend = msaBackend;
             params.protenix_target_geometry_mode = protenixTargetGeometryMode;
+        }
+
+        // OpenDDE v2 parameters
+        if (usesOpendde) {
+            const settingsErrors = openddeSettingsErrors(openddeSettings);
+            if (settingsErrors.length > 0) throw new Error(settingsErrors[0]);
+            const chemErrors = openddeChemistryErrors(
+                chemistryComponents.map(c => c.id),
+                protenixBonds,
+                openddeDistanceConstraint,
+                openddeTfgConstraint,
+            );
+            if (chemErrors.length > 0) throw new Error(chemErrors[0]);
+            Object.assign(params, buildOpenDDEParams(openddeSettings, {
+                bonds: protenixBonds,
+                distanceConstraint: openddeDistanceConstraint,
+                tfgConstraint: openddeTfgConstraint,
+            }));
         }
 
         if (msaNeeded && msaProvider === 'local') {
@@ -1509,6 +1562,7 @@ export function StructurePredictionTemplate({ onBack, initialValues: savedInitia
 
     const showBoltzParams = (usesBoltz || usesFoldCp) && !isBoltzApi;
     const showProtenixParams = usesProtenix;
+    const showOpenddeParams = usesOpendde;
     const showEsmFold2Params = usesEsmFold2;
     const structureTemplateBaseId = 'structure_prediction';
     const structureDocumentationTopics = useMemo<ModelDocumentationTopic[]>(() => {
@@ -1516,9 +1570,10 @@ export function StructurePredictionTemplate({ onBack, initialValues: savedInitia
         const topics: ModelDocumentationTopic[] = [];
         if (usesBoltz) topics.push('boltz2');
         if (usesProtenix) topics.push('protenix');
+        if (usesOpendde) topics.push('opendde');
         if (usesEsmFold2) topics.push('esmfold2');
         return topics.length > 0 ? topics : ['boltz2'];
-    }, [isBoltzCpLaunch, usesBoltz, usesProtenix, usesEsmFold2]);
+    }, [isBoltzCpLaunch, usesBoltz, usesProtenix, usesOpendde, usesEsmFold2]);
 
     return (
         <div className="bg-slate-800/30 border border-slate-700 rounded-xl p-6 animate-in fade-in slide-in-from-bottom-4 duration-500">
@@ -1593,6 +1648,8 @@ export function StructurePredictionTemplate({ onBack, initialValues: savedInitia
                                 setSequence(chosen.sequence ?? ''); setPrimaryChainId(chosen.id);
                                 setProtenixBonds(bonds);
                                 setProtenixConstraint(undefined);
+                                setOpenddeDistanceConstraint(undefined);
+                                setOpenddeTfgConstraint(undefined);
                                 setSequenceAnnotationOrigins(Object.fromEntries(components.filter(c => c.sequence).map(c => [protenixEntityKey(c), c.sequence!])));
                                 setContinuationChain(`${entry.model_number}:${chosen.id}`);
                                 setContinuationSource(continuationCandidateSource ? { ...continuationCandidateSource, model_number: entry.model_number } : undefined);
@@ -1733,7 +1790,7 @@ export function StructurePredictionTemplate({ onBack, initialValues: savedInitia
                 <div>
                     <label className="block text-sm font-medium text-slate-400 mb-3">Structure Predictor</label>
                     {launchConfig.allowPredictorSelection ? (
-                        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
+                        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-7 gap-3">
                             {predictorOptions.map((pred) => {
                                 const isSelected = selectedPredictorId === pred.id || predictor === pred.id;
                                 const selectedClass = pred.color === 'blue'
@@ -1742,9 +1799,11 @@ export function StructurePredictionTemplate({ onBack, initialValues: savedInitia
                                         ? 'bg-green-600/20 border-green-500 text-green-300'
                                         : pred.color === 'violet'
                                             ? 'bg-violet-600/20 border-violet-500 text-violet-300'
-                                            : pred.color === 'amber'
-                                                ? 'bg-amber-600/20 border-amber-500 text-amber-300'
-                                                : 'bg-accent/20 border-accent text-accent';
+                                            : pred.color === 'indigo'
+                                                ? 'bg-indigo-600/20 border-indigo-500 text-indigo-300'
+                                                : pred.color === 'amber'
+                                                    ? 'bg-amber-600/20 border-amber-500 text-amber-300'
+                                                    : 'bg-accent/20 border-accent text-accent';
                                 return (
                                     <button
                                         key={pred.id}
@@ -2528,8 +2587,29 @@ export function StructurePredictionTemplate({ onBack, initialValues: savedInitia
                     </div>
                 )}
 
+                {/* OpenDDE v2 Parameters */}
+                {showOpenddeParams && (
+                    <div className="border border-indigo-500/30 bg-indigo-500/5 rounded-lg p-4 space-y-4" data-bms-opendde-structure-variant="true">
+                        <div className="flex flex-wrap items-center justify-between gap-3">
+                            <h3 className="text-sm font-semibold text-indigo-300">OpenDDE v2 Settings</h3>
+                            <span className="rounded-full border border-indigo-400/25 bg-indigo-500/10 px-2.5 py-1 text-[11px] font-medium text-indigo-200">
+                                1B all-atom · OpenDDE-v2 Community License
+                            </span>
+                        </div>
+                        <ModelDocumentationLinks
+                            topics={structureDocumentationTopics}
+                            summary="OpenDDE v2 (opendde_v2 / opendde_v2_co). Internal R&amp;D only; excluded from public guest surfaces."
+                            compact
+                        />
+                        <OpenDDERuntimeControls
+                            settings={openddeSettings}
+                            onSettingsChange={handleOpenddeSettingsChange}
+                        />
+                    </div>
+                )}
+
                 {/* MSA Quality Options (Advanced) */}
-                {((showBoltzParams && boltzUseMsa) || (showProtenixParams && protenixUseMsa) || (showEsmFold2Params && esmfold2Settings.use_msa)) && (
+                {((showBoltzParams && boltzUseMsa) || (showProtenixParams && protenixUseMsa) || (showOpenddeParams && openddeSettings.opendde_use_msa && openddeSettings.opendde_msa_backend !== 'none') || (showEsmFold2Params && esmfold2Settings.use_msa)) && (
                     <div className="border border-[var(--border-primary)] rounded-lg overflow-hidden">
                         <button
                             onClick={() => setShowMsaOptions(!showMsaOptions)}
@@ -2549,7 +2629,14 @@ export function StructurePredictionTemplate({ onBack, initialValues: savedInitia
                                         <label className="text-xs text-[var(--text-secondary)] block mb-1">MSA Provider</label>
                                         <select
                                             value={msaProvider}
-                                            onChange={(e) => { setMsaProvider(e.target.value as SavedMsaProvider); setMsaBackend(e.target.value); }}
+                                            onChange={(e) => {
+                                                const next = e.target.value as SavedMsaProvider;
+                                                setMsaProvider(next);
+                                                setMsaBackend(next);
+                                                if (next !== 'local') {
+                                                    setOpenddeSettings((prev) => (prev.opendde_msa_backend === 'none' ? prev : { ...prev, opendde_msa_backend: next as OpenDDEMsaBackend }));
+                                                }
+                                            }}
                                             className="w-full bg-[var(--bg-primary)] border border-[var(--border-primary)] rounded px-2 py-1.5 text-[var(--text-primary)] text-sm"
                                         >
                                             {msaProvider === 'local' && <option value="local" disabled>Local search disabled — re-preview with API</option>}
@@ -2701,6 +2788,20 @@ export function StructurePredictionTemplate({ onBack, initialValues: savedInitia
                     onComponentChange={changeChemistryComponent}
                     bonds={protenixBonds} onBondsChange={setProtenixBonds}
                     constraint={protenixConstraint} onConstraintChange={setProtenixConstraint}
+                />}
+                {usesOpendde && <OpenDDEChemistryControls
+                    settings={openddeSettings}
+                    onSettingsChange={handleOpenddeSettingsChange}
+                    components={buildComplexComponents(batchEntriesPreview, true).components as ProtenixComponent[]}
+                    onComponentChange={changeChemistryComponent}
+                    bonds={protenixBonds}
+                    onBondsChange={setProtenixBonds}
+                    distanceConstraint={openddeDistanceConstraint}
+                    onDistanceConstraintChange={setOpenddeDistanceConstraint}
+                    tfgConstraint={openddeTfgConstraint}
+                    onTfgConstraintChange={setOpenddeTfgConstraint}
+                    hideRuntimeControls
+                    hideValidationAlerts
                 />}
                 {chemistryComponents.some(c => sequenceAnnotationOrigins[protenixEntityKey(c)] !== undefined && sequenceAnnotationOrigins[protenixEntityKey(c)] !== c.sequence) && <div role="status" className="rounded-lg border border-amber-500/40 bg-amber-950/40 p-3 text-xs text-amber-200 space-y-2">
                     <p>Sequence changed: previous alignments and template paths were cleared. Retained modifications and bond/contact/pocket residue positions are not remapped; review their positional intent in the model-native controls. Submission behavior is unchanged.</p>

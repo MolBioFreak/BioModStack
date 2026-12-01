@@ -49,6 +49,7 @@ export const MODE_DISPLAY_NAMES: Record<string, string> = {
 export const MODEL_DISPLAY_NAMES: Record<string, string> = {
     'boltz2': 'Boltz-2',
     'protenix': 'Protenix',
+    'opendde': 'OpenDDE v2',
     'af2': 'AlphaFold2',
     'fampnn': 'FAMPNN',
     'proteinmpnn': 'ProteinMPNN',
@@ -98,6 +99,9 @@ export const STAGE_DISPLAY_NAMES: Record<string, string> = {
     'boltz2': 'Boltz-2',
     'boltz': 'Boltz-2',
     'protenix': 'Protenix',
+    'opendde': 'OpenDDE v2',
+    'openddepredict': 'OpenDDE v2',
+    'openddefromcomplex': 'OpenDDE v2',
     'antiberty': 'AntiBERTy',
     'thermompnn': 'ThermoMPNN',
     'iggm': 'IgGM',
