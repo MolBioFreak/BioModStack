@@ -246,6 +246,7 @@ def native_resource_config(plan: dict, resources: dict, lock_path: str, source_r
         if role not in {'compute', 'coordinator'}:
             raise ValueError('unknown selected component execution resource role')
         selection = component['selection_json']
+        comp_labels = set(selection.get('labels') or ())
         name = component['authority'].rsplit(':', 1)[1]
         if selection.get('native_process', name) != name or not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', name):
             raise ValueError('invalid compiled native process authority')
@@ -290,6 +291,25 @@ def native_resource_config(plan: dict, resources: dict, lock_path: str, source_r
                      if 'dependencies' in plan['metadata'] else '')
         cpu = component['resources_json'].get('cpus', {})
         mem_val = _parse_memory_bytes((component['resources_json'].get('memory') or {}).get('value', ''))
+        comp_gpu = component['resources_json'].get('gpu')
+        assigned_gpu_ids = resources.get('gpu_ids') or []
+        is_opendde = 'OpenDDE' in comp_labels or 'opendde' in component['authority'].lower()
+        declared_gpu_count = (
+            int(comp_gpu['count'])
+            if isinstance(comp_gpu, Mapping) and type(comp_gpu.get('count')) is int
+            else 0
+        )
+        projected_gpu_count = max(
+            (
+                int(row['gpu_count'])
+                for row in (resources.get('components') or ())
+                if isinstance(row, Mapping)
+                and row.get('component_key') == component.get('component_key')
+                and type(row.get('gpu_count')) is int
+            ),
+            default=0,
+        )
+        effective_gpu_count = max(declared_gpu_count, projected_gpu_count)
         lines += [f'  withName: {groovy(name)} {{']
         if name == 'MD_GROMACS_REPLICA' and cpu.get('parameter') == 'md_config.execution.ntmpi * md_config.execution.ntomp':
             replica_cpus = min(int(cpu["value"]), compute_cpus) if target_adapted else int(cpu["value"])
@@ -298,6 +318,16 @@ def native_resource_config(plan: dict, resources: dict, lock_path: str, source_r
             lines += [f'    cpus = {compute_cpus}']
         if target_adapted and mem_val is not None and mem_val > compute_mem:
             lines += [f'    memory = {groovy(str(compute_mem) + " B")}']
+        if comp_gpu is not None and (effective_gpu_count > 1 or (is_opendde and len(assigned_gpu_ids) > 1)):
+            if any(type(g) is not int or g < 0 for g in assigned_gpu_ids):
+                raise ValueError('multi-GPU resource binding requires nonnegative integer gpu_ids')
+            if is_opendde and effective_gpu_count > 1 and assigned_gpu_ids and len(assigned_gpu_ids) < effective_gpu_count:
+                raise ValueError('OpenDDE multi-GPU resource binding has fewer gpu_ids than required cp_size')
+            lines += ['    maxForks = 1']
+            if is_opendde and assigned_gpu_ids:
+                selected_ids = assigned_gpu_ids[:effective_gpu_count] if effective_gpu_count > 1 else assigned_gpu_ids
+                gpu_csv = ','.join(str(g) for g in selected_ids)
+                lines += [f'    ext.gpu_ids = {groovy(gpu_csv)}']
         lines += ['    beforeScript = {',
                   f'      def nativeSetup = {expression}',
                   f'      return {groovy(acquire + placement)} + (nativeSetup instanceof Closure ? nativeSetup.call() : nativeSetup)',
