@@ -86,16 +86,20 @@ test('launcher exposes state-conditioned PyTorch Frustratometer comparison as an
     assert.match(api, /state_landscape_comparison\?:/);
 });
 
-test('launcher uses the shared global PyTorch Frustratometer settings plane and fails closed on configuration', () => {
+test('launcher uses the shared global PyTorch Frustratometer settings plane with opt-in default and fail-closed enabled config', () => {
     const launcher = source('conformationalMapping/ConformationalMappingLauncher.tsx');
     const api = source('conformationalMapping/conformationalMappingApi.ts');
     assert.match(launcher, /FrustratometerSettingsPanel/);
     assert.match(launcher, /useModelIntegrationConfig\(/);
     assert.match(launcher, /workflows\?\.conformational_mapping/);
     assert.match(launcher, /frustratometerConfigurationReady/);
-    assert.match(launcher, /frustratometer_settings: enforceCmFrustratometerSettings/);
+    assert.match(launcher, /Run PyTorch Frustratometer/);
+    assert.match(launcher, /frustratometerEnabled: false/);
+    assert.match(launcher, /payload\.frustratometer_settings = enforceCmFrustratometerSettings/);
     assert.match(launcher, /hydrateFrustratometerSettings/);
-    assert.match(api, /frustratometer_settings: FrustratometerSettings/);
+    assert.match(api, /frustratometer_requiredness\?: CmFrustratometerRequiredness/);
+    assert.match(api, /frustratometer_selection\?: CmFrustratometerSelection/);
+    assert.match(api, /frustratometer_settings\?: FrustratometerSettings/);
 });
 
 test('launcher can register a pasted canonical protein sequence into the existing immutable source registry', () => {

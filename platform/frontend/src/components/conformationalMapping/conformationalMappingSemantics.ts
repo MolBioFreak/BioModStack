@@ -1,4 +1,14 @@
-import type { CmArtifact, CmLandscapeRow, CmLegacyLandscapeRow, CmRecord, CmResults } from './conformationalMappingApi';
+import type {
+    CmArtifact,
+    CmFrustratometerRequiredness,
+    CmFrustratometerSelectionMode,
+    CmFrustratometerSummary,
+    CmFrustratometerSummaryStatus,
+    CmLandscapeRow,
+    CmLegacyLandscapeRow,
+    CmRecord,
+    CmResults,
+} from './conformationalMappingApi';
 
 export const APPROVED_CM_CONTRACTS = new Set([
     'conformational_mapping_protenix_v1',
@@ -346,6 +356,148 @@ export const validateStructureMapRows = (values: unknown[]): CmStructureMapRow[]
         }
     });
     return values as CmStructureMapRow[];
+};
+
+const CM_FRUSTRATOMETER_REQUIREDNESS_VALUES = new Set<CmFrustratometerRequiredness>([
+    'required',
+    'optional',
+    'disabled',
+]);
+const CM_FRUSTRATOMETER_SUMMARY_STATUSES = new Set<CmFrustratometerSummaryStatus>([
+    'complete',
+    'partial',
+    'skipped',
+]);
+const CM_FRUSTRATOMETER_SELECTION_MODES = new Set<CmFrustratometerSelectionMode>([
+    'all',
+    'evenly_spaced',
+    'first_n',
+]);
+
+const uniqueCandidateIdList = (value: unknown, label: string): string[] => {
+    if (!Array.isArray(value)) throw new Error(`${label} must be an array`);
+    const seen = new Set<string>();
+    const result: string[] = [];
+    value.forEach((item) => {
+        const candidateId = string(item, `${label} contains an invalid candidate identity`);
+        if (seen.has(candidateId)) throw new Error(`${label} contains a duplicate candidate identity`);
+        seen.add(candidateId);
+        result.push(candidateId);
+    });
+    return result;
+};
+
+export const canonicalRequestFrustratometerRequiredness = (
+    results: CmResults,
+): CmFrustratometerRequiredness | null => {
+    requireApprovedCmResults(results);
+    const matches = results.records.filter((item) => item.type === 'request');
+    if (matches.length === 0) return null;
+    if (matches.length !== 1) throw new Error('Canonical request authority is ambiguous');
+    const payload = object(matches[0].payload, 'Canonical request is malformed');
+    if (payload.frustratometer_requiredness === undefined || payload.frustratometer_requiredness === null) {
+        return null;
+    }
+    if (typeof payload.frustratometer_requiredness !== 'string'
+        || !CM_FRUSTRATOMETER_REQUIREDNESS_VALUES.has(payload.frustratometer_requiredness as CmFrustratometerRequiredness)) {
+        throw new Error('Canonical request frustratometer_requiredness is invalid');
+    }
+    return payload.frustratometer_requiredness as CmFrustratometerRequiredness;
+};
+
+export const canonicalFrustratometerSummary = (results: CmResults): CmFrustratometerSummary | null => {
+    requireApprovedCmResults(results);
+    const matches = results.records.filter((item) => item.type === 'frustratometer_summary');
+    if (matches.length === 0) return null;
+    if (matches.length !== 1) throw new Error('Canonical frustratometer summary authority is ambiguous');
+    const payload = object(matches[0].payload, 'Canonical frustratometer summary is malformed');
+    if (payload.schema_name !== 'cm_frustratometer_summary' || payload.schema_version !== 1) {
+        throw new Error('Canonical frustratometer summary contract is malformed');
+    }
+    if (typeof payload.requiredness !== 'string'
+        || !CM_FRUSTRATOMETER_REQUIREDNESS_VALUES.has(payload.requiredness as CmFrustratometerRequiredness)) {
+        throw new Error('Canonical frustratometer summary requiredness is invalid');
+    }
+    if (typeof payload.status !== 'string'
+        || !CM_FRUSTRATOMETER_SUMMARY_STATUSES.has(payload.status as CmFrustratometerSummaryStatus)) {
+        throw new Error('Canonical frustratometer summary status is invalid');
+    }
+    const totalCandidates = integer(
+        payload.total_candidates,
+        'Canonical frustratometer summary total_candidates is malformed',
+        0,
+    );
+    const selectedCandidateIds = uniqueCandidateIdList(
+        payload.selected_candidate_ids,
+        'Canonical frustratometer summary selected_candidate_ids',
+    );
+    const scoredCandidateIds = uniqueCandidateIdList(
+        payload.scored_candidate_ids,
+        'Canonical frustratometer summary scored_candidate_ids',
+    );
+    const skippedCandidateIds = uniqueCandidateIdList(
+        payload.skipped_candidate_ids,
+        'Canonical frustratometer summary skipped_candidate_ids',
+    );
+    const maxCandidates = payload.max_candidates === null
+        ? null
+        : integer(payload.max_candidates, 'Canonical frustratometer summary max_candidates is malformed', 1);
+    if (typeof payload.selection_mode !== 'string'
+        || !CM_FRUSTRATOMETER_SELECTION_MODES.has(payload.selection_mode as CmFrustratometerSelectionMode)) {
+        throw new Error('Canonical frustratometer summary selection_mode is invalid');
+    }
+    if (typeof payload.exclude_physicality_rejected !== 'boolean') {
+        throw new Error('Canonical frustratometer summary exclude_physicality_rejected is malformed');
+    }
+    const scoredSet = new Set(scoredCandidateIds);
+    if (skippedCandidateIds.some((id) => scoredSet.has(id))) {
+        throw new Error('Canonical frustratometer summary overlaps scored and skipped candidates');
+    }
+    if (scoredCandidateIds.length + skippedCandidateIds.length > totalCandidates) {
+        throw new Error('Canonical frustratometer summary candidate counts exceed total_candidates');
+    }
+    const status = payload.status as CmFrustratometerSummaryStatus;
+    if (status === 'skipped' && scoredCandidateIds.length !== 0) {
+        throw new Error('Canonical frustratometer summary skipped status cannot contain scored candidates');
+    }
+    if (status === 'partial' && (scoredCandidateIds.length === 0 || scoredCandidateIds.length >= totalCandidates)) {
+        throw new Error('Canonical frustratometer summary partial status requires a strict scored subset');
+    }
+    if (status === 'complete' && (scoredCandidateIds.length !== totalCandidates || skippedCandidateIds.length !== 0)) {
+        throw new Error('Canonical frustratometer summary complete status requires all candidates scored');
+    }
+    return {
+        schema_name: 'cm_frustratometer_summary',
+        schema_version: 1,
+        requiredness: payload.requiredness as CmFrustratometerRequiredness,
+        status,
+        total_candidates: totalCandidates,
+        selected_candidate_ids: selectedCandidateIds,
+        scored_candidate_ids: scoredCandidateIds,
+        skipped_candidate_ids: skippedCandidateIds,
+        max_candidates: maxCandidates,
+        selection_mode: payload.selection_mode as CmFrustratometerSelectionMode,
+        exclude_physicality_rejected: payload.exclude_physicality_rejected,
+    };
+};
+
+export const isFrustratometerSkipped = (
+    results: CmResults,
+    summary: CmFrustratometerSummary | null = canonicalFrustratometerSummary(results),
+): boolean => {
+    if (summary?.status === 'skipped') return true;
+    return canonicalRequestFrustratometerRequiredness(results) === 'disabled';
+};
+
+export const optionalCanonicalAnalysis = (
+    results: CmResults,
+    summary: CmFrustratometerSummary | null = canonicalFrustratometerSummary(results),
+): CmAnalysis | null => {
+    const matches = results.records.filter((item) => item.type === 'analysis');
+    if (matches.length === 0 && isFrustratometerSkipped(results, summary)) {
+        return null;
+    }
+    return canonicalAnalysis(results);
 };
 
 export const canonicalAnalysis = (results: CmResults): CmAnalysis => {

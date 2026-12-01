@@ -140,6 +140,32 @@ export type CmBackendCoordinates =
     | { backend: 'confornets'; target_id: string; task: string; test_case_id: string; reference_id: string | null; run_index: number; saved_step: number; confornet_index: number; sample_index: number }
     | { backend: 'external_import'; target_id: string; staged_index: number; source_content_sha256: string; staged_receipt_sha256: string };
 
+export type CmFrustratometerRequiredness = 'required' | 'optional' | 'disabled';
+
+export type CmFrustratometerSelectionMode = 'all' | 'evenly_spaced' | 'first_n';
+
+export interface CmFrustratometerSelection {
+    max_candidates: number | null;
+    selection_mode: CmFrustratometerSelectionMode;
+    exclude_physicality_rejected: boolean;
+}
+
+export type CmFrustratometerSummaryStatus = 'complete' | 'partial' | 'skipped';
+
+export interface CmFrustratometerSummary {
+    schema_name: 'cm_frustratometer_summary';
+    schema_version: 1;
+    requiredness: CmFrustratometerRequiredness;
+    status: CmFrustratometerSummaryStatus;
+    total_candidates: number;
+    selected_candidate_ids: string[];
+    scored_candidate_ids: string[];
+    skipped_candidate_ids: string[];
+    max_candidates: number | null;
+    selection_mode: CmFrustratometerSelectionMode;
+    exclude_physicality_rejected: boolean;
+}
+
 export type CmStateLandscapeComparison =
     | { mode: 'pairwise'; target_id: string; scope: 'all_within_target' }
     | { mode: 'reference'; target_id: string; scope: 'all_other_within_target'; reference_backend_coordinates: CmBackendCoordinates };
@@ -154,7 +180,9 @@ export interface CmSubmitRequest extends ExecutionPlacement {
     feature_policy: CmFeaturePolicy;
     runtime_policy: CmRuntimePolicy;
     analysis_policy: CmAnalysisPolicy;
-    frustratometer_settings: FrustratometerSettings;
+    frustratometer_requiredness?: CmFrustratometerRequiredness;
+    frustratometer_selection?: CmFrustratometerSelection;
+    frustratometer_settings?: FrustratometerSettings;
     state_landscape_comparison?: CmStateLandscapeComparison;
     registered_snapshot_id?: string;
     /** Bounded wire collection containing exactly one completed-run or uploaded mmCIF source. */
