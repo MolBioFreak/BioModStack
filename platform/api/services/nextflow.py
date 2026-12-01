@@ -5164,14 +5164,24 @@ def _compile_conformational_mapping_invocation(
     for key, value in msa_params.items():
         command.extend(['--' + key, str(value).lower() if isinstance(value, bool) else str(value)])
     native_parameters.update(out_dir=str(output_dir), cm_request_path=request_path)
-    if "run_frustratometer" in params:
-        run_fm = bool(params.get("run_frustratometer"))
-        command.extend(["--run_frustratometer", str(run_fm).lower()])
-        native_parameters["run_frustratometer"] = run_fm
-    fm_sif = str(params.get("pytorch_frustratometer_container_path") or os.environ.get("BMS_RUNTIME_IMAGE_PYTORCH_FRUSTRATOMETER_SIF", "")).strip()
-    if fm_sif:
-        command.extend(["--pytorch_frustratometer_container_path", fm_sif])
-        native_parameters["pytorch_frustratometer_container_path"] = fm_sif
+    req_disabled = cm_request.get('frustratometer_requiredness') == 'disabled'
+    if 'run_frustratometer' in params:
+        run_fm = bool(params.get('run_frustratometer'))
+        if req_disabled and run_fm:
+            raise ValueError('run_frustratometer=True conflicts with frustratometer_requiredness=disabled')
+        command.extend(['--run_frustratometer', str(run_fm).lower()])
+        native_parameters['run_frustratometer'] = run_fm
+    elif req_disabled:
+        run_fm = False
+        command.extend(['--run_frustratometer', 'false'])
+        native_parameters['run_frustratometer'] = False
+    else:
+        run_fm = True
+    if run_fm:
+        fm_sif = str(params.get('pytorch_frustratometer_container_path') or os.environ.get('BMS_RUNTIME_IMAGE_PYTORCH_FRUSTRATOMETER_SIF', '')).strip()
+        if fm_sif:
+            command.extend(['--pytorch_frustratometer_container_path', fm_sif])
+            native_parameters['pytorch_frustratometer_container_path'] = fm_sif
     if not _preview_only:
         command.extend(["--gpu_id", str(normalized_gpu_id)])
         native_parameters.update(gpu_id=normalized_gpu_id)

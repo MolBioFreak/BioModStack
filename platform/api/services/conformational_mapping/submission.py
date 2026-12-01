@@ -113,6 +113,36 @@ def _bind_analysis_policy(policy: Mapping[str, Any]) -> dict[str, Any]:
     return canonical
 
 
+class FrustratometerSelectionRequest(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+
+    max_candidates: int | None = Field(default=None, ge=1)
+    selection_mode: Literal['all', 'evenly_spaced', 'first_n'] | None = None
+    exclude_physicality_rejected: bool = False
+
+    @field_validator('max_candidates', mode='before')
+    @classmethod
+    def _strict_max_candidates(cls, value: Any) -> Any:
+        if isinstance(value, bool):
+            raise ValueError('max_candidates must be a positive integer or null')
+        return value
+
+    @field_validator('exclude_physicality_rejected', mode='before')
+    @classmethod
+    def _strict_exclude(cls, value: Any) -> Any:
+        if not isinstance(value, bool):
+            raise ValueError('exclude_physicality_rejected must be a boolean')
+        return value
+
+    @model_validator(mode='after')
+    def _normalize_selection(self) -> 'FrustratometerSelectionRequest':
+        if self.selection_mode is None:
+            self.selection_mode = 'all' if self.max_candidates is None else 'evenly_spaced'
+        if self.max_candidates is not None and self.selection_mode == 'all':
+            raise ValueError('frustratometer_selection.selection_mode cannot be all when max_candidates is set')
+        return self
+
+
 class SubmitRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -136,23 +166,35 @@ class SubmitRequest(BaseModel):
     registered_transfer_id: str | None = None
     confornets: dict[str, Any] | None = None
     state_landscape_comparison: dict[str, Any] | None = None
-    frustratometer_settings: dict[str, Any] = Field(
-        default_factory=default_cm_frustratometer_settings
-    )
+    frustratometer_requiredness: Literal['required', 'optional', 'disabled'] = 'required'
+    frustratometer_selection: FrustratometerSelectionRequest | None = None
+    frustratometer_settings: dict[str, Any] | None = None
 
-    @field_validator("feature_policy")
+    @field_validator('feature_policy')
     @classmethod
     def _feature_policy(cls, value: dict[str, Any]) -> dict[str, Any]:
         validate_feature_policy(value)
         return value
 
-    @field_validator("frustratometer_settings", mode="before")
+    @field_validator('frustratometer_settings', mode='before')
     @classmethod
-    def _validate_frustratometer_settings(cls, value: Any) -> dict[str, Any]:
+    def _validate_frustratometer_settings(cls, value: Any) -> dict[str, Any] | None:
+        if value is None:
+            return None
         try:
             return normalize_cm_frustratometer_settings(value)
         except FrustratometerAdapterError as exc:
             raise ValueError(str(exc)) from exc
+
+    @model_validator(mode='after')
+    def _validate_frustratometer_controls(self) -> 'SubmitRequest':
+        if self.frustratometer_requiredness == 'disabled':
+            if self.state_landscape_comparison is not None:
+                raise ValueError('state_landscape_comparison requires PyTorch Frustratometer')
+            return self
+        if self.frustratometer_settings is None:
+            self.frustratometer_settings = default_cm_frustratometer_settings()
+        return self
 
 
 class RcsbSelection(BaseModel):
@@ -661,12 +703,25 @@ async def _normalize_cm_submission(
         "runtime_policy": _bind_runtime_policy(body.backend, body.runtime_policy),
         "analysis_policy": _bind_analysis_policy(body.analysis_policy),
     }
-    if "frustratometer_settings" in getattr(body, "model_fields_set", set()):
-        params["frustratometer_settings"] = normalize_cm_frustratometer_settings(
+    params['frustratometer_requiredness'] = body.frustratometer_requiredness
+    if body.frustratometer_selection is not None:
+        params['frustratometer_selection'] = body.frustratometer_selection.model_dump(mode='json')
+    if body.frustratometer_requiredness == 'disabled':
+        if body.state_landscape_comparison is not None:
+            raise HTTPException(
+                status_code=422,
+                detail='state_landscape_comparison requires PyTorch Frustratometer',
+            )
+        if body.frustratometer_settings is not None:
+            params['frustratometer_settings'] = normalize_cm_frustratometer_settings(
+                body.frustratometer_settings
+            )
+    elif 'frustratometer_settings' in getattr(body, 'model_fields_set', set()):
+        params['frustratometer_settings'] = normalize_cm_frustratometer_settings(
             body.frustratometer_settings
         )
     if body.state_landscape_comparison is not None:
-        params["state_landscape_comparison"] = body.state_landscape_comparison
+        params['state_landscape_comparison'] = body.state_landscape_comparison
     import_sources: list[ConformationalMappingSource] = []
     confor_sources: list[ConformationalMappingSource] = []
     snapshot_source: ConformationalMappingSource | None = None
@@ -992,15 +1047,17 @@ async def validate_cm_submission_target_capacity(
     )
 
 
-def runtime_registry(backend: str) -> dict[str, Any]:
-    try:
-        analysis_runtime = frustratometer_adapter.cm_analysis_runtime_registry_v1(
-            get_container_dir()
-        )
-    except FrustratometerRuntimeError as exc:
-        raise HTTPException(
-            status_code=503, detail="registered PyTorch Frustratometer runtime is unavailable"
-        ) from exc
+def runtime_registry(backend: str, *, run_frustratometer: bool = True) -> dict[str, Any]:
+    analysis_runtime: dict[str, str] | None = None
+    if run_frustratometer:
+        try:
+            analysis_runtime = frustratometer_adapter.cm_analysis_runtime_registry_v1(
+                get_container_dir()
+            )
+        except FrustratometerRuntimeError as exc:
+            raise HTTPException(
+                status_code=503, detail='registered PyTorch Frustratometer runtime is unavailable'
+            ) from exc
     if backend == "confornets":
         return {
             "schema_name": "cm_runtime_registry", "schema_version": 1,

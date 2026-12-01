@@ -1618,8 +1618,17 @@ async def submit_request(
                 json.dumps([confor_snapshot], sort_keys=True, separators=(",", ":")),
                 encoding="utf-8",
             )
-        (root / "cm_runtime_registry_v1.json").write_bytes(
-            json.dumps(_runtime_registry(body.backend), sort_keys=True, separators=(",", ":")).encode("utf-8")
+        run_frustratometer = request_payload.get('frustratometer_requiredness', 'required') != 'disabled'
+        if run_frustratometer:
+            registry_payload = _runtime_registry(body.backend)
+        else:
+            import inspect
+            if 'run_frustratometer' in inspect.signature(_runtime_registry).parameters:
+                registry_payload = _runtime_registry(body.backend, run_frustratometer=False)
+            else:
+                registry_payload = _runtime_registry(body.backend)
+        (root / 'cm_runtime_registry_v1.json').write_bytes(
+            json.dumps(registry_payload, sort_keys=True, separators=(',', ':')).encode('utf-8')
         )
         retry_authority = _build_retry_authority(root)
         # The producer binds installed runtime/container/checkpoint bytes into the

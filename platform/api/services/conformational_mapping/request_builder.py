@@ -27,6 +27,8 @@ from .state_landscape_analysis import (
 from .frustratometer_adapter import (
     FrustratometerAdapterError,
     default_cm_frustratometer_settings,
+    normalize_cm_frustratometer_requiredness,
+    normalize_cm_frustratometer_selection,
     normalize_cm_frustratometer_settings,
 )
 
@@ -61,10 +63,30 @@ def canonical_msa_params(request: Mapping[str, Any]) -> dict[str, Any]:
     return effective
 
 
-def canonical_launch_params(request_path: Path | str) -> dict[str, Any]:
-    """Project the native request with its mandatory PyTorch Frustratometer selection."""
-
-    return {"cm_request_path": str(request_path), "run_frustratometer": True}
+def canonical_launch_params(
+    request_path: Path | str,
+    *,
+    request: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    req = request
+    if req is None:
+        path = Path(request_path)
+        if path.is_file():
+            try:
+                loaded = json.loads(path.read_text(encoding='utf-8'))
+                if isinstance(loaded, Mapping):
+                    req = loaded
+            except (OSError, ValueError, TypeError):
+                req = None
+    requiredness = (
+        str(req.get('frustratometer_requiredness') or 'required')
+        if isinstance(req, Mapping)
+        else 'required'
+    )
+    return {
+        'cm_request_path': str(request_path),
+        'run_frustratometer': requiredness != 'disabled',
+    }
 
 
 _TOP_LEVEL_FIELDS = frozenset(
@@ -85,6 +107,8 @@ _TOP_LEVEL_FIELDS = frozenset(
         "resolved_import_entries",
         "run_record",
         "frustratometer_settings",
+        "frustratometer_requiredness",
+        "frustratometer_selection",
     }
 )
 _CONFORNETS_FIELDS = frozenset(
@@ -747,18 +771,43 @@ def _validate_request_params(
         "runtime_policy": values["runtime_policy"],
         "analysis_policy": values["analysis_policy"],
     }
-    if "frustratometer_settings" not in values:
-        frustratometer_settings = default_cm_frustratometer_settings()
-    else:
-        frustratometer_settings = _normalize_frustratometer_settings(
-            values["frustratometer_settings"]
+    try:
+        frustratometer_requiredness = normalize_cm_frustratometer_requiredness(
+            values.get('frustratometer_requiredness')
         )
-    request_fields["frustratometer_settings"] = frustratometer_settings
-    request_fields["frustratometer_requiredness"] = "required"
-    if "run_record" in values:
-        request_fields["run_record"] = _normalize_run_record(values["run_record"])
-    if "state_landscape_comparison" in values:
-        request_fields["state_landscape_comparison"] = values["state_landscape_comparison"]
+    except FrustratometerAdapterError as exc:
+        raise ConformationalMappingRequestError(str(exc)) from exc
+    if values.get('frustratometer_selection') is not None:
+        try:
+            frustratometer_selection = normalize_cm_frustratometer_selection(
+                values['frustratometer_selection']
+            )
+        except FrustratometerAdapterError as exc:
+            raise ConformationalMappingRequestError(str(exc)) from exc
+        if frustratometer_selection is not None:
+            request_fields['frustratometer_selection'] = frustratometer_selection
+    if frustratometer_requiredness == 'disabled':
+        if values.get('frustratometer_settings') is not None:
+            request_fields['frustratometer_settings'] = _normalize_frustratometer_settings(
+                values['frustratometer_settings']
+            )
+    else:
+        if 'frustratometer_settings' not in values:
+            frustratometer_settings = default_cm_frustratometer_settings()
+        else:
+            frustratometer_settings = _normalize_frustratometer_settings(
+                values['frustratometer_settings']
+            )
+        request_fields['frustratometer_settings'] = frustratometer_settings
+    request_fields['frustratometer_requiredness'] = frustratometer_requiredness
+    if 'run_record' in values:
+        request_fields['run_record'] = _normalize_run_record(values['run_record'])
+    if 'state_landscape_comparison' in values:
+        if frustratometer_requiredness == 'disabled':
+            raise ConformationalMappingRequestError(
+                'state_landscape_comparison requires PyTorch Frustratometer'
+            )
+        request_fields['state_landscape_comparison'] = values['state_landscape_comparison']
     analysis_policy = values["analysis_policy"]
     if (
         not isinstance(analysis_policy, Mapping)
@@ -936,6 +985,7 @@ def validate_materialized_coordinate_plan(
         "feature_policy", "runtime_policy", "analysis_policy", "run_record",
         "state_landscape_comparison", "confornets", "protenix_snapshot_id",
         "import_receipt_id", "resolved_import_entries",
+        "frustratometer_requiredness", "frustratometer_selection", "frustratometer_settings",
     }
     request_params = {
         key: request_json[key]
@@ -1150,7 +1200,7 @@ def materialize_trusted_internal_request(
     return MaterializedRequest(
         request_path=request_path,
         coordinate_plan_path=coordinate_plan_path,
-        launch_params=canonical_launch_params(request_path),
+        launch_params=canonical_launch_params(request_path, request=request),
         request_sha256=request["request_sha256"],
         coordinate_plan_sha256=plan["coordinate_plan_sha256"],
     )
