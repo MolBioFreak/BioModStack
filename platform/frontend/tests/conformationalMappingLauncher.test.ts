@@ -146,22 +146,10 @@ test('template makes Protenix-only controls conditional on the selected backend'
 
     for (const name of ['ordered_seeds', 'samples_per_seed', 'feature_policy']) {
         const block = paramBlock(name);
-        assert.match(block, /condition:\s*
-\s+param: backend\s*
-\s+values: \[protenix_v2_ensemble, bioemu2_ensemble\]/);
+        assert.match(block, /condition:\s*\n\s+param: backend\s*\n\s+values: \[protenix_v2_ensemble, bioemu2_ensemble\]/);
     }
-    assert.match(
-        paramBlock('runtime_policy'),
-        /condition:\s*
-\s+param: backend\s*
-\s+values: \[protenix_v2_ensemble\]/,
-    );
-    assert.match(
-        paramBlock('bioemu2'),
-        /condition:\s*
-\s+param: backend\s*
-\s+values: \[bioemu2_ensemble\]/,
-    );
+    assert.match(paramBlock('runtime_policy'), /condition:\s*\n\s+param: backend\s*\n\s+values: \[protenix_v2_ensemble\]/);
+    assert.match(paramBlock('bioemu2'), /condition:\s*\n\s+param: backend\s*\n\s+values: \[bioemu2_ensemble\]/);
 });
 
 test('server-owned policy and singular external artifact contracts stay out of editable launcher state', () => {
