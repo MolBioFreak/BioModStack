@@ -97,7 +97,7 @@ _RECORD_TYPES = frozenset(
     {
         "ensemble", "native_manifest", "structure_map", "landscape", "frustratometer_summary", "analysis",
         "state_landscape_analysis", "handoff", "resampling", "lineage", "support", "missingness",
-        "failure_receipt", "bioemu2_mds",
+        "failure_receipt", "bioemu2_mds", "bioemu2_convergence",
     }
 )
 _CM_LANDSCAPE_PARQUET_SCHEMA = pa.schema([
@@ -555,6 +555,62 @@ async def persist_bioemu2_mds_record(
             return
         raise ConformationalPersistenceError("bioemu2_mds record conflicts with previously ingested bytes")
     await _replace_record(session, request_id, "bioemu2_mds", record_key, payload)
+    await session.flush()
+
+
+async def persist_bioemu2_convergence_record(
+    session: AsyncSession,
+    request_id: str,
+    payload: Mapping[str, Any],
+    *,
+    record_key: str = "cm_bioemu2_convergence_v1",
+) -> None:
+    """Persist or upgrade a controller-computed BioEmu2 Stats Toolkit convergence record."""
+
+    digest = canonical_sha256(payload)
+    existing = (
+        await session.execute(
+            select(ConformationalMappingRecord).where(
+                ConformationalMappingRecord.request_id == request_id,
+                ConformationalMappingRecord.record_type == "bioemu2_convergence",
+                ConformationalMappingRecord.record_key == record_key,
+            )
+        )
+    ).scalar_one_or_none()
+    if existing is not None:
+        if existing.content_sha256 == digest:
+            return
+        existing_payload = resolve_json_value(existing.payload_json)
+        if isinstance(existing_payload, Mapping) and existing_payload.get("status") in {"unavailable", "failed"}:
+            await session.execute(
+                delete(ConformationalMappingRecord).where(
+                    ConformationalMappingRecord.id == existing.id,
+                )
+            )
+            await session.flush()
+            artifact_ref = await publish_json_payload(
+                session,
+                owner_kind="conformational_mapping_record",
+                owner_id=f"{request_id}:bioemu2_convergence:{record_key}:{digest[:16]}",
+                role="payload",
+                schema_id="bms.cm.bioemu2_convergence.v1",
+                payload=payload,
+                source_sha256=digest,
+            )
+            session.add(
+                ConformationalMappingRecord(
+                    id=str(uuid.uuid4()),
+                    request_id=request_id,
+                    record_type="bioemu2_convergence",
+                    record_key=record_key,
+                    content_sha256=digest,
+                    payload_json=artifact_ref,
+                )
+            )
+            await session.flush()
+            return
+        raise ConformationalPersistenceError("bioemu2_convergence record conflicts with previously ingested bytes")
+    await _replace_record(session, request_id, "bioemu2_convergence", record_key, payload)
     await session.flush()
 
 

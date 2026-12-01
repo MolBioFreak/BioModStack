@@ -3287,8 +3287,16 @@ async def _ingest_job_results(
             )
         if cm_request.backend == "bioemu2_ensemble":
             from .conformational_mapping.bioemu2_mds import ingest_bioemu2_mds_for_job
+            from .conformational_mapping.bioemu2_convergence import ingest_bioemu2_convergence_for_job
 
             await ingest_bioemu2_mds_for_job(
+                session,
+                current_job,
+                request_id=str(cm_request.request_id),
+                result_root=result_root,
+                output_path=output_path,
+            )
+            await ingest_bioemu2_convergence_for_job(
                 session,
                 current_job,
                 request_id=str(cm_request.request_id),

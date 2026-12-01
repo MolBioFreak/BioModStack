@@ -286,6 +286,12 @@ def native_reference_fields(document, format):
         for i, item in enumerate(settings.get("references", [])):
             yield from field(item, "staged_path", ("confornets", "references", i), "reference")
         yield from field(settings.get("transfer_source"), "staged_path", ("confornets", "transfer_source"), "transfer-source")
+        bioemu2 = document.get("bioemu2")
+        propagation = bioemu2.get("propagation") if isinstance(bioemu2, dict) else None
+        x0_sources = propagation.get("x0_sources") if isinstance(propagation, dict) else None
+        if isinstance(x0_sources, list):
+            for i, item in enumerate(x0_sources):
+                yield from field(item, "staged_path", ("bioemu2", "propagation", "x0_sources", i), "reference")
 
 
 def bind_native_document(document, format, *, owner=None):

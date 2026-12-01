@@ -68,7 +68,15 @@ user_params:
     label: BioEmu2 controls
     type: text
     required: false
-    description: JSON object containing BioEmu2 mode, sampler preset, num_steps, batch_size, precision, matmul_precision, physicality_filter_mode, contacts, and compute_pairwise_rmsd.
+    description: JSON object containing BioEmu2 mode, sampler preset, num_steps, batch_size, precision, matmul_precision, physicality_filter_mode, contacts, compute_pairwise_rmsd, and optional sampling_kind/propagation controls.
+    condition:
+      param: backend
+      values: [bioemu2_ensemble]
+  - name: registered_x0_artifact_ids
+    label: Registered BioEmu2 x0 starting structures
+    type: text
+    required: false
+    description: JSON array of registered mmCIF artifact IDs (1..64) used exclusively as starting structures x0 for BioEmu2 time-lagged propagation runs.
     condition:
       param: backend
       values: [bioemu2_ensemble]
