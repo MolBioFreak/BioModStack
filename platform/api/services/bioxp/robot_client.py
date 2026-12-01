@@ -47,7 +47,7 @@ DEFAULT_ROBOT_ROUTES: Mapping[str, tuple[str, str, float]] = {
     "save_tip_offset": ("PUT", "/liquid/pipette/tip-offsets", 10.0),
     "set_loaded_tip_type": ("POST", "/liquid/pipette/tip-type", 15.0),
     "confirm_tip_removal": ("POST", "/liquid/confirm-tip-removal", 125.0),
-    "pipette_reinitialize": ("POST", "/liquid/reinitialize", 125.0),
+    "pipette_reinitialize": ("POST", "/liquid/reinitialize", 185.0),
     "lld_profiles": ("GET", "/liquid/pipette/lld-profiles", 10.0),
     "save_lld_profile": ("PUT", "/liquid/pipette/lld-profiles", 10.0),
     "depth_offsets": ("GET", "/liquid/pipette/depth-offsets", 10.0),
@@ -98,6 +98,7 @@ DEFAULT_ROBOT_ROUTES: Mapping[str, tuple[str, str, float]] = {
     "operator_deck_state": ("GET", "/operator/deck/state", 10.0),
     "operator_tip_trays": ("GET", "/operator/tip-trays", 10.0),
     "chiller_snapshot": ("GET", "/chiller/snapshot", 5.0),
+    "thermal_snapshot": ("GET", "/thermal/snapshot", 5.0),
     "thermal_fan_services": ("GET", "/thermal/fan-services", 5.0),
     "operator_deck_record": ("POST", "/operator/deck/record", 30.0),
     "operator_command_status_v2": ("GET", "/operator/v2/commands/{command_id}", 5.0),
@@ -679,7 +680,14 @@ class BioXpRobotClient:
                 return payload
             except RobotResponseError:
                 raise
-            except (httpx.ReadTimeout, httpx.ConnectTimeout, httpx.WriteTimeout, httpx.PoolTimeout) as exc:
+            except httpx.PoolTimeout as exc:
+                if attempt + 1 < attempts:
+                    continue
+                raise RobotTimeoutError(
+                    "BioXP robot request timed out waiting for a local connection pool slot",
+                    dispatched=False,
+                ) from exc
+            except (httpx.ReadTimeout, httpx.ConnectTimeout, httpx.WriteTimeout) as exc:
                 if attempt + 1 < attempts:
                     continue
                 raise RobotTimeoutError(

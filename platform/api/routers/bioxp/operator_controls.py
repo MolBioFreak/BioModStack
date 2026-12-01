@@ -7,6 +7,8 @@ not re-validate or reshape them.
 from __future__ import annotations
 
 import asyncio
+import math
+import re
 from typing import Any, Literal
 from urllib.parse import quote
 
@@ -98,9 +100,16 @@ def _query(runtime: BioXpRuntime, route: str, *, require_fresh: bool = True, **k
     ))
 
 
-def _v2_query(runtime: BioXpRuntime, route: str, **kwargs: Any) -> Any:
+def _v2_query(
+    runtime: BioXpRuntime,
+    route: str,
+    *,
+    expected_generation: int | None = None,
+    **kwargs: Any,
+) -> Any:
+    generation = runtime.connection.generation if expected_generation is None else expected_generation
     return _relay(runtime.connection.request_active_v2_query(
-        route, expected_generation=runtime.connection.generation, **kwargs,
+        route, expected_generation=generation, **kwargs,
     ))
 
 
@@ -302,31 +311,71 @@ def clear_deck_contents(station: str | None = Query(default=None, min_length=2, 
     return _deck_contents_call(lambda: _deck_contents().clear(station))
 
 
+def _extract_temps(snapshot: Any, *paths: tuple[str, ...]) -> dict[str, Any] | None:
+    for path in paths:
+        node = snapshot
+        for key in path:
+            node = node.get(key) if isinstance(node, dict) else None
+        if isinstance(node, dict):
+            return node
+    return None
+
+
+def _parse_block_temp_c(sensor: Any) -> float | None:
+    if type(sensor) in (int, float) and math.isfinite(sensor):
+        return float(sensor)
+    if not isinstance(sensor, dict):
+        return None
+    ack = sensor.get("ack")
+    if isinstance(ack, dict):
+        if ack.get("status") != 100:
+            return None
+        value = ack.get("value")
+        if type(value) in (int, float) and math.isfinite(value):
+            return value / 1000
+    temp_c = sensor.get("temp_c")
+    if type(temp_c) in (int, float) and math.isfinite(temp_c):
+        return float(temp_c)
+    return None
+
+
+async def _passive_snapshot(runtime: BioXpRuntime, route: str, generation: int) -> Any:
+    try:
+        return await runtime.connection.request_active_query(
+            route, expected_generation=generation, require_fresh=False,
+        )
+    except RobotTransportError:
+        return {}  # The fan report remains usable when block readings are unavailable.
+    except ConnectionStateError as exc:
+        raise _translate_robot_error(exc) from exc
+
+
 @router.get("/operator-controls/thermal/readings", response_model=None)
 async def operator_thermal_readings(runtime: BioXpRuntime = Depends(get_bioxp_runtime),
                                     include_chiller_blocks: bool = False) -> Any:
-    """Fan service state, optionally accompanied by passive chiller block readings in °C."""
+    """Fan service state, optionally accompanied by passive chiller & thermal block readings in °C."""
     generation = runtime.connection.generation
     fan = await _query(runtime, "thermal_fan_services", require_fresh=False)
     if not include_chiller_blocks:
         return fan
-    try:
-        snapshot = await runtime.connection.request_active_query(
-            "chiller_snapshot", expected_generation=generation, require_fresh=False)
-    except RobotTransportError:
-        snapshot = {}  # The fan report remains usable when block readings are unavailable.
-    except ConnectionStateError as exc:
-        raise _translate_robot_error(exc) from exc
-    temps = snapshot
-    for key in ("domains", "chiller", "observation", "temps"):
-        temps = temps.get(key) if isinstance(temps, dict) else None
-    blocks = {}
-    for bank in ("rc", "oc"):
-        sensor = temps.get(f"{bank}_temp_c") if isinstance(temps, dict) else None
-        ack = sensor.get("ack") if isinstance(sensor, dict) else None
-        value = ack.get("value") if isinstance(ack, dict) and ack.get("status") == 100 else None
-        blocks[bank] = value / 1000 if type(value) in (int, float) else None
-    return {**fan, "chiller_blocks_c": blocks}
+    chiller_snapshot = await _passive_snapshot(runtime, "chiller_snapshot", generation)
+    chiller_temps = _extract_temps(chiller_snapshot, ("domains", "chiller", "observation", "temps"))
+    blocks = {
+        bank: _parse_block_temp_c(chiller_temps.get(f"{bank}_temp_c") if isinstance(chiller_temps, dict) else None)
+        for bank in ("rc", "oc")
+    }
+    thermal_snapshot = await _passive_snapshot(runtime, "thermal_snapshot", generation)
+    thermal_temps = _extract_temps(
+        thermal_snapshot,
+        ("domains", "thermal", "observation", "temps"),
+        ("thermal", "temps"),
+        ("temps",),
+    )
+    thermal_blocks = {
+        label: _parse_block_temp_c(thermal_temps.get(sensor_key) if isinstance(thermal_temps, dict) else None)
+        for label, sensor_key in (("nest", "tc_temp_c"), ("lid", "lid_temp_c"), ("pedestal", "ped_temp_c"))
+    }
+    return {**fan, "chiller_blocks_c": blocks, "thermal_blocks_c": thermal_blocks}
 
 
 @router.post("/operator-controls/deck/record", response_model=None,
@@ -367,20 +416,32 @@ async def operator_command_request_v2(
 async def operator_action_receipt_v2(
     command_id: str,
     detail: bool = Query(default=False),
+    expected_connection_generation: int | None = Query(default=None, ge=1),
     runtime: BioXpRuntime = Depends(get_bioxp_runtime),
 ) -> Any:
-    return await _v2_query(runtime, "operator_action_receipt_v2",
-                           path_params={"command_id": command_id}, params={"detail": detail})
+    return await _v2_query(
+        runtime,
+        "operator_action_receipt_v2",
+        expected_generation=expected_connection_generation,
+        path_params={"command_id": command_id},
+        params={"detail": detail},
+    )
 
 
 @router.get("/operator-controls/v2/commands/{command_id}", response_model=None)
 async def operator_command_status_v2(
     command_id: str,
     detail: bool = Query(default=False),
+    expected_connection_generation: int | None = Query(default=None, ge=1),
     runtime: BioXpRuntime = Depends(get_bioxp_runtime),
 ) -> Any:
-    return await _v2_query(runtime, "operator_command_status_v2",
-                           path_params={"command_id": command_id}, params={"detail": detail})
+    return await _v2_query(
+        runtime,
+        "operator_command_status_v2",
+        expected_generation=expected_connection_generation,
+        path_params={"command_id": command_id},
+        params={"detail": detail},
+    )
 
 
 # --- Legacy (V1) operator plane, still used by manual and Advanced controls ------
@@ -782,6 +843,15 @@ async def operator_report_export_detail(export_id: str, runtime: BioXpRuntime = 
                                            path_params={"export_id": export_id}))
 
 
+_DISALLOWED_EXPORT_FILENAME_CHARS_RE = re.compile(r"[^A-Za-z0-9._-]+")
+
+
+def _safe_export_filename(export_id: str) -> str:
+    sanitized = _DISALLOWED_EXPORT_FILENAME_CHARS_RE.sub("", export_id)
+    sanitized = re.sub(r"\.{2,}", ".", sanitized).strip(".")
+    return f"bioxp-report-{sanitized}" if sanitized else "bioxp-report"
+
+
 @router.get("/operator-controls/reports/exports/{export_id}/download", response_model=None)
 async def operator_report_export_download(export_id: str, runtime: BioXpRuntime = Depends(get_bioxp_runtime)) -> Response:
     artifact = await _relay(runtime.connection.request_active_bytes(
@@ -797,7 +867,7 @@ async def operator_report_export_download(export_id: str, runtime: BioXpRuntime 
         content=artifact.content,
         media_type=content_type,
         headers={
-            "Content-Disposition": f'attachment; filename="bioxp-report-{export_id}"',
+            "Content-Disposition": f'attachment; filename="{_safe_export_filename(export_id)}"',
             "X-Content-SHA256": artifact.sha256,
         },
     )

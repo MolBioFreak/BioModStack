@@ -71,9 +71,13 @@ async def restart_service(
     runtime: BioXpRuntime = Depends(get_bioxp_runtime),
 ) -> ServiceRestartResult:
     try:
-        return await service_control.restart(runtime.connection)
+        result = await service_control.restart(runtime.connection)
     except ServiceControlError as exc:
+        if exc.status_code == 502:
+            await runtime.connection.invalidate_after_service_control()
         raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+    await runtime.connection.invalidate_after_service_control()
+    return result
 
 
 @router.post("/service/reboot", response_model=ServiceRebootResult)
@@ -83,9 +87,13 @@ async def reboot_robot(
 ) -> ServiceRebootResult:
     """Operating-system reboot of the robot computer over the configured service SSH target."""
     try:
-        return await service_control.reboot(runtime.connection)
+        result = await service_control.reboot(runtime.connection)
     except ServiceControlError as exc:
+        if exc.status_code == 502:
+            await runtime.connection.invalidate_after_service_control()
         raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+    await runtime.connection.invalidate_after_service_control()
+    return result
 
 
 @router.get("/profile")

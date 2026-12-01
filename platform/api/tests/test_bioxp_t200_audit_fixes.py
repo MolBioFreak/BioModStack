@@ -379,7 +379,7 @@ def _make_reinit_client(
 
 
 def test_robot_client_pipette_reinitialize_idempotency_and_ok_check():
-    assert DEFAULT_ROBOT_ROUTES["pipette_reinitialize"] == ("POST", "/liquid/reinitialize", 125.0)
+    assert DEFAULT_ROBOT_ROUTES["pipette_reinitialize"] == ("POST", "/liquid/reinitialize", 185.0)
     calls: list[httpx.Request] = []
     next_response = {"ok": True, "outcome": "reinitialized", "process_status_codes": [32, 32, 32, 32]}
 

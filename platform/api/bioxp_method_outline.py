@@ -77,7 +77,13 @@ def step_line(node: dict) -> str:
         elif action == 'move_cover':
             detail = f"{i.get('cover_id') or i.get('source')} → {i.get('target_location') or i.get('destination')}"
         elif action == 'move':
-            detail = f"loc {_num(i.get('location_id'))} {i.get('well', '')}".rstrip()
+            well = str(i['well']) if _text(i.get('well')) else ''
+            if _text(i.get('target')):
+                detail = f"{str(i['target']).strip()} {well}".rstrip()
+            elif _text(i.get('station')):
+                detail = f"{str(i['station']).strip()} {well}".rstrip()
+            else:
+                detail = f"loc {_num(i.get('location_id'))} {well}".rstrip()
         elif action in ('lower', 'lift'):
             detail = f"loc {_num(i.get('location_id'))}"
         elif action == 'wait':

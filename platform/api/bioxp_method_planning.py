@@ -512,12 +512,16 @@ def validate_single_recipe_volume_conservation(recipe):
 def default_transfer_timeout(recipe):
     """Unset command timeout: twice the expected plunger time plus 1 s, at least 2 s.
 
-    Expected time sums each stroke's volume over its speed plus the aspiration
-    delay. Stays unset when any needed speed is unknown; an authored value wins.
+    Expected time sums each stroke's volume over its speed (including multi
+    aliquots, conditioning returns, excess, and reaspiration) plus aspiration,
+    dispense, and dispense-to-reaspiration delays. Stays unset when any needed
+    speed is unknown; an authored value wins.
     """
     if 'timeout_ms' in recipe:
         return
     def number(value):
+        if isinstance(value, bool):
+            return None
         try:
             result = Decimal(str(value))
             return result if result.is_finite() and result > 0 else None
@@ -526,18 +530,61 @@ def default_transfer_timeout(recipe):
     strokes = [(recipe.get('commanded_aspiration_ul') or recipe.get('target_liquid_ul'), recipe.get('aspiration_speed_ul_s'))]
     strokes += [(phase.get('volume_ul'), phase.get('speed_ul_s')) for phase in (recipe.get('leading_air'), recipe.get('trailing_air')) if isinstance(phase, dict)]
     strokes += [(seg.get('volume_ul'), seg.get('speed_ul_s')) for seg in recipe.get('dispense_segments') or [] if isinstance(seg, dict)]
+    multi = recipe.get('multi')
+    extra_empty_volume = Decimal(0)
+    dispense_delay_count = 1
+    reasp_delay_ms = Decimal(0)
+    if isinstance(multi, dict):
+        cond_vol = number(multi.get('conditioning_volume_ul'))
+        raw_cond_count = multi.get('conditioning_back_to_source_count', 1)
+        cond_count = raw_cond_count if isinstance(raw_cond_count, int) and not isinstance(raw_cond_count, bool) and raw_cond_count > 0 else 0
+        if cond_vol is not None and cond_count > 0:
+            strokes.append((cond_vol * Decimal(cond_count), multi.get('conditioning_speed_ul_s')))
+        aliquots = [a for a in (multi.get('aliquots') or []) if isinstance(a, dict)]
+        for aliquot in aliquots:
+            strokes += [(seg.get('volume_ul'), seg.get('speed_ul_s')) for seg in aliquot.get('segments') or [] if isinstance(seg, dict)]
+        excess = multi.get('excess')
+        if isinstance(excess, dict):
+            if 'segments' in excess:
+                strokes += [(seg.get('volume_ul'), seg.get('speed_ul_s')) for seg in excess.get('segments') or [] if isinstance(seg, dict)]
+            elif 'volume_ul' in excess:
+                strokes.append((excess.get('volume_ul'), excess.get('speed_ul_s')))
+        else:
+            retained_excess = number(multi.get('excess_volume_ul'))
+            if retained_excess is not None:
+                extra_empty_volume += retained_excess
+        raw_sample_count = multi.get('sample_count')
+        sample_count = raw_sample_count if isinstance(raw_sample_count, int) and not isinstance(raw_sample_count, bool) and raw_sample_count > 0 else 0
+        aliquot_count = len(aliquots) or sample_count
+        reasp = multi.get('reaspiration')
+        if isinstance(reasp, dict):
+            reasp_vol = number(reasp.get('volume_ul'))
+            if reasp_vol is not None:
+                reasp_total = reasp_vol * Decimal(max(1, aliquot_count))
+                strokes.append((reasp_total, reasp.get('speed_ul_s')))
+                extra_empty_volume += reasp_total
+        reasp_delay = number(multi.get('dispense_to_reaspiration_delay_ms'))
+        if reasp_delay is not None:
+            reasp_delay_ms = reasp_delay * Decimal(max(1, aliquot_count))
+        dispense_delay_count = max(1, aliquot_count + (1 if isinstance(excess, dict) else 0))
     final_empty_speed = number(recipe.get('final_empty_speed_ul_s'))
     if final_empty_speed is not None:
         air_total = sum((number(phase.get('volume_ul')) or Decimal(0) for phase in (recipe.get('leading_air'), recipe.get('trailing_air')) if isinstance(phase, dict)), Decimal(0))
-        if air_total > 0:
-            strokes.append((air_total, final_empty_speed))
+        empty_total = air_total + extra_empty_volume
+        if empty_total > 0:
+            strokes.append((empty_total, final_empty_speed))
     seconds = Decimal(0)
     for volume, speed in strokes:
         volume, speed = number(volume), number(speed)
         if volume is None or speed is None:
             return
         seconds += volume / speed
-    expected_ms = seconds * 1000 + (number(recipe.get('aspiration_delay_ms')) or 0) + (number(recipe.get('dispense_delay_ms')) or 0)
+    expected_ms = (
+        seconds * 1000
+        + (number(recipe.get('aspiration_delay_ms')) or 0)
+        + (number(recipe.get('dispense_delay_ms')) or 0) * Decimal(dispense_delay_count)
+        + reasp_delay_ms
+    )
     timeout = max(2000, int((expected_ms * 2 + 1000).to_integral_value(rounding='ROUND_CEILING')))
     recipe['timeout_ms'] = timeout
     recipe.setdefault('liquid_settings', {})['timeout_default'] = {
