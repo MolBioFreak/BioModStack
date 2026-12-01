@@ -1304,6 +1304,153 @@ test('mounted launcher hydrates disabled, capped optional, and uncapped required
 
 
 
+test('mounted launcher supports BioEmu2 backend controls, contact conditioning editor, opt-in physicality exclusion, and draft hydration', async () => {
+    const submissions: CmSubmitRequest[] = [];
+    const mounted = await mountLauncher({
+        listSources: async () => [snapshot],
+        submitRequest: async (payload: CmSubmitRequest) => {
+            submissions.push(payload);
+            return {
+                request_id: `req-bioemu2-${submissions.length}`,
+                job_id: `req-bioemu2-${submissions.length}`,
+                status: 'queued',
+                backend: payload.backend,
+                request_sha256: sha('a'),
+                coordinate_plan_sha256: sha('b'),
+                expected_cardinality: 16,
+            };
+        },
+    }, {
+        name: 'BioEmu2 mounted run',
+        backend: 'protenix_v2_ensemble',
+        registered_snapshot_id: snapshot.source_id,
+    });
+
+    // Opt-in exclude checkbox is absent on Protenix even when Frustratometer is ON
+    await toggleFrustratometer(mounted.renderer, true);
+    assert.equal(mounted.renderer.root.findAllByProps({ 'aria-label': 'Exclude physicality-rejected frames from Frustratometer' }).length, 0);
+    await toggleFrustratometer(mounted.renderer, false);
+
+    // Switch to BioEmu2 (All-Atom Ensemble)
+    await clickButton(mounted.renderer, /BioEmu2 \(All-Atom Ensemble\)/);
+    assert.equal(mounted.renderer.root.findByProps({ 'aria-label': 'Ordered seeds' }).props.value, '42');
+    assert.equal(mounted.renderer.root.findByProps({ 'aria-label': 'Samples per seed' }).props.value, 16);
+    assert.equal(mounted.renderer.root.findByProps({ 'aria-label': 'BioEmu2 mode' }).props.value, 'equilibrium');
+    assert.equal(mounted.renderer.root.findByProps({ 'aria-label': 'BioEmu2 sampler preset' }).props.value, 'default');
+    assert.equal(mounted.renderer.root.findByProps({ 'aria-label': 'BioEmu2 denoising steps' }).props.value, 200);
+    assert.equal(mounted.renderer.root.findByProps({ 'aria-label': 'BioEmu2 batch size' }).props.value, 4);
+    assert.equal(mounted.renderer.root.findByProps({ 'aria-label': 'BioEmu2 precision' }).props.value, 'bf16-mixed');
+    assert.equal(mounted.renderer.root.findByProps({ 'aria-label': 'BioEmu2 physicality check mode' }).props.value, 'high_quality');
+    assert.equal(mounted.renderer.root.findByProps({ 'aria-label': 'Compute pairwise CA-RMSD' }).props.checked, true);
+
+    // Edit BioEmu2-native controls + add/remove contacts
+    await act(async () => {
+        mounted.renderer.root.findByProps({ 'aria-label': 'BioEmu2 mode' }).props.onChange({ target: { value: 'structure' } });
+        mounted.renderer.root.findByProps({ 'aria-label': 'BioEmu2 sampler preset' }).props.onChange({ target: { value: 'physicality' } });
+        mounted.renderer.root.findByProps({ 'aria-label': 'BioEmu2 denoising steps' }).props.onChange({ target: { value: '120' } });
+        mounted.renderer.root.findByProps({ 'aria-label': 'BioEmu2 batch size' }).props.onChange({ target: { value: '8' } });
+        mounted.renderer.root.findByProps({ 'aria-label': 'BioEmu2 precision' }).props.onChange({ target: { value: '32-true' } });
+        mounted.renderer.root.findByProps({ 'aria-label': 'BioEmu2 physicality check mode' }).props.onChange({ target: { value: 'no_violations' } });
+        mounted.renderer.root.findByProps({ 'aria-label': 'Compute pairwise CA-RMSD' }).props.onChange({ target: { checked: false } });
+    });
+    await flush();
+
+    await clickButton(mounted.renderer, /^Add contact$/);
+    await clickButton(mounted.renderer, /^Add contact$/);
+    assert.equal(mounted.renderer.root.findAllByProps({ 'aria-label': 'Remove contact 2' }).length, 1);
+    await act(async () => {
+        mounted.renderer.root.findByProps({ 'aria-label': 'Contact 1 chain A' }).props.onChange({ target: { value: 'A' } });
+        mounted.renderer.root.findByProps({ 'aria-label': 'Contact 1 residue A' }).props.onChange({ target: { value: '10' } });
+        mounted.renderer.root.findByProps({ 'aria-label': 'Contact 1 chain B' }).props.onChange({ target: { value: 'B' } });
+        mounted.renderer.root.findByProps({ 'aria-label': 'Contact 1 residue B' }).props.onChange({ target: { value: '25' } });
+        mounted.renderer.root.findByProps({ 'aria-label': 'Contact 1 max distance (Å)' }).props.onChange({ target: { value: '9.5' } });
+        mounted.renderer.root.findByProps({ 'aria-label': 'Contact 1 min distance (Å)' }).props.onChange({ target: { value: '3.0' } });
+    });
+    await flush();
+    // Remove second contact
+    await act(async () => mounted.renderer.root.findByProps({ 'aria-label': 'Remove contact 2' }).props.onClick());
+    await flush();
+    assert.equal(mounted.renderer.root.findAllByProps({ 'aria-label': 'Remove contact 2' }).length, 0);
+
+    // Enable Frustratometer -> opt-in exclude physicality-rejected checkbox appears (default false)
+    await toggleFrustratometer(mounted.renderer, true);
+    const excludeBox = mounted.renderer.root.findByProps({ 'aria-label': 'Exclude physicality-rejected frames from Frustratometer' });
+    assert.equal(excludeBox.props.checked, false);
+    await act(async () => excludeBox.props.onChange({ target: { checked: true } }));
+    await flush();
+
+    await clickButton(mounted.renderer, /Launch conformational mapping/i);
+    assert.equal(submissions.length, 1);
+    assert.equal(submissions[0].backend, 'bioemu2_ensemble');
+    assert.equal(submissions[0].frustratometer_requiredness, 'optional');
+    assert.deepEqual(submissions[0].frustratometer_selection, {
+        max_candidates: null,
+        selection_mode: 'all',
+        exclude_physicality_rejected: true,
+    });
+    assert.deepEqual(submissions[0].bioemu2, {
+        mode: 'structure',
+        sampler_preset: 'physicality',
+        num_steps: 120,
+        batch_size: 8,
+        precision: '32-true',
+        matmul_precision: 'high',
+        physicality_filter_mode: 'no_violations',
+        contacts: [{ chain_a: 'A', residue_a: 10, chain_b: 'B', residue_b: 25, max_distance_angstrom: 9.5, min_distance_angstrom: 3 }],
+        compute_pairwise_rmsd: false,
+    });
+
+    // Switch back to Protenix -> omits bioemu2 completely
+    await clickButton(mounted.renderer, /Complete-complex ensemble/);
+    await clickButton(mounted.renderer, /Launch conformational mapping/i);
+    assert.equal(submissions.length, 2);
+    assert.equal(submissions[1].backend, 'protenix_v2_ensemble');
+    assert.equal('bioemu2' in submissions[1], false);
+    assert.equal('frustratometer_selection' in submissions[1], false);
+
+    await act(async () => mounted.renderer.unmount());
+    mounted.client.clear();
+
+    // Hydrate saved/cloned BioEmu2 draft cleanly
+    const hydrated = await mountLauncher({ listSources: async () => [snapshot] }, {
+        name: 'Cloned BioEmu2 draft',
+        backend: 'bioemu2_ensemble',
+        registered_snapshot_id: snapshot.source_id,
+        ordered_seeds: [7, 13],
+        samples_per_seed: 24,
+        bioemu2: {
+            mode: 'structure',
+            sampler_preset: 'physicality',
+            num_steps: 150,
+            batch_size: 6,
+            precision: '32-true',
+            matmul_precision: 'highest',
+            physicality_filter_mode: 'high_quality_per_residue',
+            contacts: [{ chain_a: 'A', residue_a: 5, chain_b: 'B', residue_b: 19, max_distance_angstrom: 8.5 }],
+            compute_pairwise_rmsd: false,
+        },
+        frustratometer_requiredness: 'optional',
+        frustratometer_selection: { max_candidates: 4, selection_mode: 'first_n', exclude_physicality_rejected: true },
+        frustratometer_settings: { modes: ['singleresidue'], singleresidue_scan: true },
+    });
+    assert.equal(hydrated.renderer.root.findByProps({ 'aria-label': 'Ordered seeds' }).props.value, '7,13');
+    assert.equal(hydrated.renderer.root.findByProps({ 'aria-label': 'Samples per seed' }).props.value, 24);
+    assert.equal(hydrated.renderer.root.findByProps({ 'aria-label': 'BioEmu2 mode' }).props.value, 'structure');
+    assert.equal(hydrated.renderer.root.findByProps({ 'aria-label': 'BioEmu2 sampler preset' }).props.value, 'physicality');
+    assert.equal(hydrated.renderer.root.findByProps({ 'aria-label': 'BioEmu2 denoising steps' }).props.value, 150);
+    assert.equal(hydrated.renderer.root.findByProps({ 'aria-label': 'BioEmu2 batch size' }).props.value, 6);
+    assert.equal(hydrated.renderer.root.findByProps({ 'aria-label': 'BioEmu2 precision' }).props.value, '32-true');
+    assert.equal(hydrated.renderer.root.findByProps({ 'aria-label': 'BioEmu2 physicality check mode' }).props.value, 'high_quality_per_residue');
+    assert.equal(hydrated.renderer.root.findByProps({ 'aria-label': 'Compute pairwise CA-RMSD' }).props.checked, false);
+    assert.equal(hydrated.renderer.root.findByProps({ 'aria-label': 'Contact 1 residue A' }).props.value, '5');
+    assert.equal(hydrated.renderer.root.findByProps({ 'aria-label': 'Contact 1 residue B' }).props.value, '19');
+    assert.equal(hydrated.renderer.root.findByProps({ 'aria-label': 'Contact 1 max distance (Å)' }).props.value, '8.5');
+    assert.equal(hydrated.renderer.root.findByProps({ 'aria-label': 'Exclude physicality-rejected frames from Frustratometer' }).props.checked, true);
+    assert.equal(hydrated.renderer.root.findByProps({ 'aria-label': 'Max candidates to score' }).props.value, 4);
+    await act(async () => hydrated.renderer.unmount());
+    hydrated.client.clear();
+});
+
 test('PLR context composes the existing Design workbench instead of a second model viewer', async () => {
     const originalAdapter = api.defaults.adapter;
     const job = { id: 'plr-results', name: 'TEST local redesign', model_id: 'protein_modification_experimental', mode: 'region_redesign', status: 'completed', created_at: '2026-08-09T00:00:00Z', params: {}, design_count: 1 };
