@@ -109,12 +109,16 @@ process RunCloneValidation {
 
     export NXF_SINGULARITY_ENABLED=true
     export NXF_APPTAINER_ENABLED=false
-    ${apiPython} - ${shellQuote(codeRoot)} ${lock} ${shellQuote(assemblyTool)} <<'PY'
+    ${apiPython} - ${shellQuote(codeRoot)} ${lock} ${shellQuote(assemblyTool)} ${shellQuote(task.cpus)} ${shellQuote(task.memory ? task.memory.toString() : '')} <<'PY'
 import sys
 from pathlib import Path
 sys.path.insert(0, sys.argv[1])
 from scripts.lib.component_adapter import wf_clone_container_config
-Path('wf-clone-container.config').write_text(wf_clone_container_config(sys.argv[2], sys.argv[3]))
+max_cpus = int(sys.argv[4]) if len(sys.argv) > 4 and sys.argv[4].strip() else None
+max_memory = sys.argv[5].strip() if len(sys.argv) > 5 and sys.argv[5].strip() else None
+Path('wf-clone-container.config').write_text(
+    wf_clone_container_config(sys.argv[2], sys.argv[3], max_cpus=max_cpus, max_memory=max_memory)
+)
 PY
     runtime_args=(-profile singularity -c "\$PWD/wf-clone-container.config")
 
@@ -123,6 +127,7 @@ PY
     "\${BMS_NEXTFLOW_EXECUTABLE:-\$(${apiPython} ${validator} --lock ${lock} --resolve nextflow.executable)}" -log wf_clone.log run "\$(${apiPython} ${validator} --lock ${lock} --resolve patched_source.path)" \
         -offline \
         -executor.cpus ${task.cpus} ${nestedMemory} \
+        --threads ${task.cpus} \
         --disable_ping \
         "\${runtime_args[@]}" \
         -w wf_clone_work \
@@ -151,6 +156,10 @@ PY
     wf_clone_rc=\$?
     set -e
     if [[ \${wf_clone_rc} -ne 0 ]]; then
+        if [[ -f wf_clone.log ]]; then
+            echo "=== wf_clone.log (last 80 lines) ===" >&2
+            tail -n 80 wf_clone.log >&2 || true
+        fi
         printf 'wf-clone-validation failed (assembly_tool=%s, exit=%s)\n' "${assemblyTool}" "\${wf_clone_rc}" >&2
         exit "\${wf_clone_rc}"
     fi

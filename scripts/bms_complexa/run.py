@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import subprocess
 import shutil
+import sys
 
 from scripts.lib.complexa_contract import Request, PROFILES, SOURCE_REVISION
 from scripts.bms_complexa.config import compose_request, selected_dependencies
@@ -137,6 +138,11 @@ def run(request: Request, *, upstream: Path, weights: Path, output: Path,
         (output / "receipt.json").write_text(json.dumps(receipt, indent=2))
         publish(output, receipt)
     if receipt["returncode"]:
+        log_path = native / "complexa.log"
+        if log_path.is_file():
+            tail = log_path.read_text(errors="replace").splitlines()[-80:]
+            if tail:
+                sys.stderr.write("--- complexa.log (last 80 lines) ---\n" + "\n".join(tail) + "\n")
         raise subprocess.CalledProcessError(receipt["returncode"], command)
     return receipt
 

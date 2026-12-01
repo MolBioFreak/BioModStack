@@ -136,11 +136,21 @@ except ImportError:  # inside a task container another `scripts` package can sha
     from container_runtime import nextflow_container_config as task_container_config
 
 
-def wf_clone_container_config(lock_path: str | Path, assembly_tool: str = "flye") -> str:
+def wf_clone_container_config(
+    lock_path: str | Path,
+    assembly_tool: str = "flye",
+    *,
+    max_cpus: int | None = None,
+    max_memory: str | None = None,
+) -> str:
     """Bind the selected native labels to their actual locked local images.
 
     In particular the current Medaka pack is a reproducible BMS build, not the
     older image named by upstream base.config. Both backends use these paths.
+    When max_cpus / max_memory are given (e.g. a 2-CPU Colab T4 task slot),
+    emit Nextflow process.resourceLimits so nested processes requesting more
+    CPUs or RAM (such as ingress fastcat's cpus 4) clamp cleanly to the outer
+    allocation instead of failing admission.
     """
     lock_path = Path(lock_path).resolve()
     lock = json.loads(lock_path.read_text())
@@ -149,6 +159,13 @@ def wf_clone_container_config(lock_path: str | Path, assembly_tool: str = "flye"
     def groovy(value):
         return "'" + str(value).replace("\\", "\\\\").replace("'", "\\'") + "'"
     lines = [task_container_config(shell_options=('-euo', 'pipefail')), 'process {']
+    limits = []
+    if max_cpus is not None and int(max_cpus) > 0:
+        limits.append(f"cpus: {int(max_cpus)}")
+    if max_memory is not None and str(max_memory).strip():
+        limits.append(f"memory: {groovy(str(max_memory).strip())}")
+    if limits:
+        lines.append(f"    resourceLimits = [ {', '.join(limits)} ]")
     for image in selected_images(lock, assembly_tool):
         lines.append(f"    withLabel: {groovy(image['label'])} {{ container = {groovy(cache / image['cache_file'])} }}")
     return '\n'.join([*lines, '}', ''])

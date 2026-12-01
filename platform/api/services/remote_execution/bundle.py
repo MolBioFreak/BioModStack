@@ -2387,14 +2387,17 @@ def prepare_remote_bundle(
     ):
         if key in os.environ:
             effective_environment[key] = os.environ[key]
-    if (
-        str(job.model_id) == "molecular_dynamics"
-        and "BMS_MD_ANALYSIS_IMPLEMENTATION_SHA256" not in effective_environment
-    ):
-        from services.md.results import expected_analysis_implementation_sha256
-        effective_environment["BMS_MD_ANALYSIS_IMPLEMENTATION_SHA256"] = (
-            expected_analysis_implementation_sha256()
-        )
+    if str(job.model_id) == "molecular_dynamics":
+        if "BMS_MD_ANALYSIS_IMPLEMENTATION_SHA256" not in effective_environment:
+            from services.md.results import expected_analysis_implementation_sha256
+            effective_environment["BMS_MD_ANALYSIS_IMPLEMENTATION_SHA256"] = (
+                expected_analysis_implementation_sha256()
+            )
+        if "BMS_MD_ANALYSIS_SIF_SHA256" not in effective_environment:
+            from scripts.bms_md.spawn_analysis import QUALIFIED_RUNTIME_SHA256
+            effective_environment["BMS_MD_ANALYSIS_SIF_SHA256"] = (
+                QUALIFIED_RUNTIME_SHA256
+            )
 
     for key, value in dict(environment or {}).items():
         if key in {

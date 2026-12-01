@@ -821,7 +821,15 @@ def blocking_job_clause():
         (func.coalesce(Job.awaiting_stage, "") == "remote_results")
         & func.coalesce(Job.remote_state, "").in_(("results_available", "result_pull_failed", "returning"))
     )
-    return Job.status.notin_(("completed", "failed", "cancelled", "canceled")) & ~pending_return
+    # Projected component rows (id='component:...') are read-only logical children
+    # projected from an enclosing root/parent Job; they never own a worker lease
+    # independently of their parent Job (which is checked directly).
+    projected_component = Job.id.like("component:%")
+    return (
+        Job.status.notin_(("completed", "failed", "cancelled", "canceled"))
+        & ~pending_return
+        & ~projected_component
+    )
 
 
 async def _has_nonterminal_jobs(session: AsyncSession, execution_target_id: str) -> bool:

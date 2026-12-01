@@ -1687,3 +1687,27 @@ async def test_telemetry_snapshot_inode_cache_pruning_and_cgroup_v2_probe(db_fac
     timeouts.clear()
     telemetry_probe.gpu_processes(str(tmp_path))
     assert timeouts == [6]
+
+
+@pytest.mark.asyncio
+async def test_projected_paused_component_child_does_not_block_target_detach_or_stop(db_factory):
+    factory, tmp_path = db_factory
+    async with factory() as s:
+        s.add(_make_colab_target("md-deadlock-ep"))
+        parent = _make_job("md-parent-failed", target_id="colab:md-deadlock-ep", model_id="molecular_dynamics", mode="simulate", output_dir=str(tmp_path / "md-p"))
+        parent.status = parent.queue_status = "failed"
+        parent.remote_state = "failed"
+        comp = _make_job("component:" + ("a" * 64), target_id="colab:md-deadlock-ep", model_id="molecular_dynamics", mode="replica", output_dir=str(tmp_path / "md-c"))
+        comp.parent_job_id = parent.id
+        comp.status = comp.queue_status = "paused"
+        comp.paused = True
+        s.add_all([parent, comp])
+        await s.commit()
+
+    async with factory() as s:
+        assert await targets._has_nonterminal_jobs(s, "colab:md-deadlock-ep") is False
+        # Still blocks while the real parent Job itself is nonterminal!
+        parent = await s.get(Job, "md-parent-failed")
+        parent.status = parent.queue_status = "running"
+        await s.commit()
+        assert await targets._has_nonterminal_jobs(s, "colab:md-deadlock-ep") is True
