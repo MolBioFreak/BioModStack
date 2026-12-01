@@ -59,6 +59,8 @@ PROCESS_CONTRACTS = {
     'modules/conformational_mapping_frustratometer.nf:PrepareConformationalMappingFrustratometer': (('CPU',), ('tuple val(request_id), val(backend_dir), path(request_root), path(canonical_dir)',), ("tuple val(request_id), val(backend_dir), path('frustratometer_prepared'), \\", "path('cm_frustratometer_preparation_manifest_v1.json'), emit: prepared"), ('scripts/prepare_conformational_mapping_frustratometer.py',), ("errorStrategy 'terminate'", 'maxRetries 0')),
     'modules/conformational_mapping_frustratometer.nf:CanonicalConformationalAnalysisPlane': (('CPU',), ('tuple val(request_id), val(backend_dir), path(request_root), path(canonical_dir)', 'path(prepared_dir)', 'path(preparation_manifest)', 'path(parent_receipt)'), ("tuple val(request_id), path('canonical_result'), emit: canonical",), ('scripts/postprocess_conformational_mapping_frustratometer.py',), ("errorStrategy 'terminate'", 'maxRetries 0')),
     'modules/conformational_mapping_import.nf:CanonicalConformationalImport': (('local_cpu',), ('tuple val(request_id), path(request_root)',), ("tuple val(request_id), path('canonical_import'), emit: canonical", "path 'canonical_import/cm_native_artifacts_v1.json', emit: native_manifest", "path 'canonical_import/cm_ensemble_v1.json', emit: ensemble_manifest"), ('scripts/finalize_import_conformational_mapping.py',), ()),
+    'modules/conformational_mapping_opendde.nf:PrepareOpenDDEExecution': ((), ('tuple val(request_id), path(request_root)',), ("tuple val(request_id), path('opendde_preflight'), emit: prepared",), ('scripts/prepare_opendde_execution_snapshot.py', 'scripts/prepare_runtime_image_attestation.py', 'scripts/run_opendde_inference.py', 'scripts/lib/portable_inputs.py'), ()),
+    'modules/conformational_mapping_opendde.nf:CanonicalOpenDDEEnsemble': (('OpenDDE', 'gpu'), ('tuple val(request_id), path(preflight), val(runtime_image), val(preflight_source)',), ("tuple val(request_id), path('canonical_opendde'), emit: canonical", "path 'canonical_opendde/cm_native_artifacts_v1.json', emit: native_manifest", "path 'canonical_opendde/cm_ensemble_v1.json', emit: ensemble_manifest"), ('scripts/attest_opendde_runtime.py', 'scripts/finalize_opendde_conformational_mapping.py', 'scripts/prepare_opendde_conformational_mapping.py', 'scripts/prepare_opendde_execution_snapshot.py', 'scripts/prepare_protenix_msa.py', 'scripts/protenix_chemistry.py', 'scripts/prepare_runtime_image_attestation.py'), ('container { runtime_image }', 'beforeScript {\n        def store = params.runtime_image_store ?: System.getenv(\'BMS_RUNTIME_IMAGE_STORE\') ?: "${params.container_dir}/.image-store"\n        """\n        ${params.api_python} ${params.code_root}/scripts/prepare_runtime_image_attestation.py \\\n          --resolve-reference --store-root "${store}" \\\n          --registry "${preflight_source}/request/cm_runtime_registry_v1.json" \\\n          --reference "${preflight_source}/runtime-image-reference.json" \\\n          --receipt "${preflight_source}/runtime-image-receipt.json" \\\n          --executing-image "${runtime_image}" >/dev/null || exit 1\n\n        """\n    }')),
     'modules/conformational_mapping_protenix.nf:PrepareProtenixExecution': ((), ('tuple val(request_id), path(request_root)',), ("tuple val(request_id), path('protenix_preflight'), emit: prepared",), ('scripts/prepare_protenix_execution_snapshot.py', 'scripts/prepare_runtime_image_attestation.py', 'scripts/run_protenix_inference.py', 'scripts/lib/portable_inputs.py'), ()),
     'modules/conformational_mapping_protenix.nf:CanonicalProtenixEnsemble': (('Protenix', 'gpu'), ('tuple val(request_id), path(preflight), val(runtime_image), val(preflight_source)',), ("tuple val(request_id), path('canonical_protenix'), emit: canonical", "path 'canonical_protenix/cm_native_artifacts_v1.json', emit: native_manifest", "path 'canonical_protenix/cm_ensemble_v1.json', emit: ensemble_manifest"), ('scripts/attest_protenix_runtime.py', 'scripts/finalize_protenix_conformational_mapping.py', 'scripts/prepare_protenix_conformational_mapping.py', 'scripts/prepare_protenix_msa.py', 'scripts/protenix_chemistry.py', 'scripts/prepare_runtime_image_attestation.py'), ('container { runtime_image }', 'beforeScript {\n        def store = params.runtime_image_store ?: System.getenv(\'BMS_RUNTIME_IMAGE_STORE\') ?: "${params.container_dir}/.image-store"\n        """\n        ${params.api_python} ${params.code_root}/scripts/prepare_runtime_image_attestation.py \\\n          --resolve-reference --store-root "${store}" \\\n          --registry "${preflight_source}/request/cm_runtime_registry_v1.json" \\\n          --reference "${preflight_source}/runtime-image-reference.json" \\\n          --receipt "${preflight_source}/runtime-image-receipt.json" \\\n          --executing-image "${runtime_image}" >/dev/null || exit 1\n\n        """\n    }')),
     'modules/esmfold2.nf:ESMFold2MSAPredict': (('ESMFold2', 'gpu'), ("tuple val(producer_meta), val(request), val(source_paths), path(staged_files, stageAs: 'inputs/input??/*')",), ("tuple val(producer_meta), path('esmfold2_results/*.cif'), emit: typed_cifs", "path 'esmfold2_results/*.metrics.json', emit: metrics", "path 'esmfold2_results/*.confidence.npz', optional: true, emit: native_confidence", "path 'esmfold2_results/*.telemetry.json', emit: telemetry", "path 'esmfold2_results/manifest.json', emit: manifest", "path 'esmfold2_results/summary.tsv', emit: summary", "path 'esmfold2_results/effective_settings.json', emit: effective_settings"), (), ()),
@@ -555,6 +557,12 @@ class _NativeAnnotations:
             resources['gpu']['count'] = self.p.get('bcp_size_cp', 4)
             resources['gpu']['cp_topology'] = self.p.get('bcp_cp_topology', '2d')
             resources['gpu']['count_authority'] = 'modules/boltz_cp_experimental.nf:size_cp'
+        if native_name == 'CanonicalOpenDDEEnsemble':
+            cm_req = self.p.get('cm_request')
+            cp_size = int(((cm_req.get('opendde') or {}).get('cp_size') or 1)) if isinstance(cm_req, dict) else 1
+            if cp_size > 1:
+                resources['gpu']['count'] = cp_size
+                resources['gpu']['count_authority'] = 'modules/conformational_mapping_opendde.nf:opendde.cp_size'
         component = NativeComponent(name, authority, canonical_bytes({'native_process': native_name,
             'labels': list(labels), 'directives': list(directives)}), depends_on=tuple(after),
             dependency_ids=tuple(dict.fromkeys(deps)), input_role_ids=tuple(input_ids), output_role_ids=tuple(output_ids),
@@ -597,6 +605,7 @@ class _NativeAnnotations:
                         'modules/opendde.nf:OpenDDEPredict',
                         'modules/opendde.nf:OpenDDEFromComplex',
                         'modules/conformational_mapping_protenix.nf:CanonicalProtenixEnsemble',
+                        'modules/conformational_mapping_opendde.nf:CanonicalOpenDDEEnsemble',
                         'modules/conformational_mapping_confornets.nf:RunCanonicalConforNets'}:
             self.asset('support_tool', 'scripts/lib/component_adapter.py', consumer)
         enabled = (
@@ -962,6 +971,11 @@ def append_native_workflow_metadata(model_id, mode, params, entrypoint, componen
                 a.p.update(canonical_msa_params(cfg))
                 after = a.chain(['PrepareProtenixExecution', 'CanonicalProtenixEnsemble'])
                 a.msa('protenix', after, consumer='modules/conformational_mapping_protenix.nf:CanonicalProtenixEnsemble')
+            elif backend == 'opendde_v2_ensemble':
+                from services.conformational_mapping.request_builder import canonical_msa_params
+                a.p.update(canonical_msa_params(cfg))
+                after = a.chain(['PrepareOpenDDEExecution', 'CanonicalOpenDDEEnsemble'])
+                a.msa('protenix', after, consumer='modules/conformational_mapping_opendde.nf:CanonicalOpenDDEEnsemble')
             elif backend == 'confornets':
                 a.stage('PrepCanonicalConforNetsRequest')
                 a.stage('RunCanonicalConforNets', ('PrepCanonicalConforNetsRequest',))

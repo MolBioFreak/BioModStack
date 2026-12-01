@@ -266,6 +266,7 @@ export default defineConfig({
             './tests/vitest/alignmentPresentationStatus.test.tsx',
             './tests/vitest/plotlyFigureTools.test.tsx',
                     'tests/vitest/globalExperimentContext.test.tsx',
+            './src/components/__tests__/OpenDDEChemistryControls.test.tsx',
         ],
     },
 });

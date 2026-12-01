@@ -4233,7 +4233,7 @@ def _native_plan_metadata_settings(model_id, params):
     if not isinstance(document, dict):
         raise ValueError('Selected native configuration must be an object')
     settings[key] = document
-    if key == 'cm_request' and document.get('backend') == 'protenix_v2_ensemble':
+    if key == 'cm_request' and document.get('backend') in {'protenix_v2_ensemble', 'opendde_v2_ensemble'}:
         registry_path = path.parent / 'cm_runtime_registry_v1.json'
         if registry_path.is_file():
             from scripts.lib.portable_inputs import _contained
@@ -5288,6 +5288,11 @@ def _compile_conformational_mapping_invocation(
         if weights.is_dir():
             native_parameters['protenix_weights'] = str(weights.resolve(strict=True))
             command.extend(['--protenix_weights', native_parameters['protenix_weights']])
+    elif cm_request.get('backend') == 'opendde_v2_ensemble':
+        weights = Path(os.environ.get('BMS_OPENDDE_WEIGHTS') or get_weights_root() / 'opendde')
+        if weights.is_dir():
+            native_parameters['opendde_weights'] = str(weights.resolve(strict=True))
+            command.extend(['--opendde_weights', native_parameters['opendde_weights']])
     envelope = cm_portable_bindings(params)
     if envelope is not None:
         binding_path = Path(output_dir) / '.cm-portable-input-bindings.json'

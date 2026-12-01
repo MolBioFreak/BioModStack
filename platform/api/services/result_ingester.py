@@ -3303,6 +3303,7 @@ async def _ingest_job_results(
             )
         backend_directory = {
             "protenix_v2_ensemble": "canonical_protenix",
+            "opendde_v2_ensemble": "canonical_opendde",
             "confornets": "canonical_confornets",
             "external_import": "canonical_import",
         }.get(cm_request.backend)
