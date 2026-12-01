@@ -13,7 +13,7 @@ import { CANONICAL_AMINO_ACIDS } from '../../src/components/conformationalMappin
 
 const sha = (letter: string) => letter.repeat(64);
 
-type ProducerBackend = 'protenix_v2_ensemble' | 'confornets';
+type ProducerBackend = 'protenix_v2_ensemble' | 'bioemu2_ensemble' | 'confornets';
 type FrustraDataShape = 'global' | 'legacy' | 'legacy_mixed' | 'legacy_page_extra' | 'legacy_refetch_error';
 
 const results = (
@@ -24,6 +24,8 @@ const results = (
     const coordinates = Array.from({ length: count }, (_, index) => backend === 'confornets' ? ({
         backend, target_id: 'target-a', task: 'diversity', test_case_id: 'target-a', reference_id: null,
         run_index: 0, saved_step: 0, confornet_index: index, sample_index: 0,
+    }) : backend === 'bioemu2_ensemble' ? ({
+        backend, target_id: 'target-a', ordered_seed: 42, sample_index: index,
     }) : ({
         backend, target_id: 'target-a', ordered_seed: 101 + index, sample_index: index,
     }));
@@ -32,11 +34,17 @@ const results = (
         backend_coordinates,
         authoritative_structure_path: `native/target-a/structure-${index + 1}.cif`,
         authoritative_structure_sha256: sha(String(index + 1)),
-        sidecar_paths: [`native/target-a/confidence-${index + 1}.json`, `native/target-a/full-data-${index + 1}.json`],
+        sidecar_paths: backend === 'bioemu2_ensemble'
+            ? [`native/target-a/seed_42/physicality-${index + 1}.json`]
+            : [`native/target-a/confidence-${index + 1}.json`, `native/target-a/full-data-${index + 1}.json`],
     }));
     return {
         request_id: 'request-viewer', backend, status: 'completed',
-        result_contract_id: backend === 'confornets' ? 'conformational_mapping_confornets_v1' : 'conformational_mapping_protenix_v1',
+        result_contract_id: backend === 'confornets'
+            ? 'conformational_mapping_confornets_v1'
+            : backend === 'bioemu2_ensemble'
+                ? 'conformational_mapping_bioemu2_v1'
+                : 'conformational_mapping_protenix_v1',
         records: [{
             type: 'ensemble', key: 'primary', sha256: sha('a'), payload: {
                 schema_name: 'cm_ensemble', schema_version: 1, request_id: 'request-viewer', request_sha256: sha('b'),
@@ -117,7 +125,11 @@ const mount = async (
     const services = {
         getStatus: async () => ({
             request_id: 'request-viewer', backend, status: 'completed', job_id: statusJobId ?? '', job_status: 'completed',
-            result_contract_id: backend === 'confornets' ? 'conformational_mapping_confornets_v1' : 'conformational_mapping_protenix_v1', retry_eligible: false,
+            result_contract_id: backend === 'confornets'
+                ? 'conformational_mapping_confornets_v1'
+                : backend === 'bioemu2_ensemble'
+                    ? 'conformational_mapping_bioemu2_v1'
+                    : 'conformational_mapping_protenix_v1', retry_eligible: false,
             progress: { phase: 'completed', completed_coordinates: candidateCount, expected_coordinates: candidateCount },
             failure_receipt: null,
         } as never),
@@ -688,4 +700,199 @@ test('mounted viewer renders partial Frustratometer coverage notice, scored view
     assert.match(text(persisted.renderer.root), /Persisted exact-20 PyTorch Frustratometer landscape/i);
     await act(async () => persisted.renderer.unmount());
     persisted.client.clear();
+});
+
+
+test('mounted viewer renders BioEmu2 physicality badges without hiding rejected candidates and shows Stats Toolkit MDS panel', async () => {
+    const mounted = await mount(
+        3,
+        'bioemu2_ensemble',
+        'global',
+        '',
+        false,
+        (value) => {
+            value.records = value.records.filter((r) =>
+                r.type !== 'analysis'
+                && r.type !== 'landscape'
+                && r.type !== 'frustratometer_result_references'
+                && r.type !== 'structure_map',
+            );
+            const ensemblePayload = value.records.find((r) => r.type === 'ensemble')!.payload as Record<string, unknown>;
+            const candidates = ensemblePayload.candidates as Array<Record<string, unknown>>;
+            candidates[0].physicality = { status: 'passed', reason: null, mode: 'high_quality', checked: true };
+            candidates[1].physicality = { status: 'rejected', reason: 'steric_clash', mode: 'high_quality', checked: true };
+            candidates[2].physicality = { status: 'not_checked', reason: null, mode: 'no_filter', checked: false };
+            value.records.push(
+                {
+                    type: 'request',
+                    key: 'primary',
+                    sha256: sha('1'),
+                    payload: { schema_name: 'cm_request', schema_version: 1, frustratometer_requiredness: 'disabled' },
+                },
+                {
+                    type: 'bioemu2_mds',
+                    key: 'cm_bioemu2_mds_v1',
+                    sha256: sha('2'),
+                    payload: {
+                        status: 'available',
+                        stats_backend: 'stats_toolkit',
+                        stats_tool_id: 'multivariate.distance_clustering',
+                        stats_run: { run_id: 'bioemu2-stats-run-42', tool_id: 'multivariate.distance_clustering' },
+                        candidate_ids: ['candidate-1', 'candidate-2', 'candidate-3'],
+                        coordinates: [
+                            { candidate_id: 'candidate-1', x: -0.75, y: 0.25, cluster_id: 0 },
+                            { candidate_id: 'candidate-2', x: 0.5, y: -0.1, cluster_id: 1 },
+                            { candidate_id: 'candidate-3', x: 0.25, y: -0.15, cluster_id: 1 },
+                        ],
+                        cluster_summary: {
+                            cluster_count: 2,
+                            silhouette: 0.71,
+                            medoid_candidate_ids: ['candidate-1', 'candidate-2'],
+                            cluster_sizes: { '0': 1, '1': 2 },
+                        },
+                    },
+                },
+            );
+        },
+    );
+
+    assert.equal(mounted.renderer.root.findAllByProps({ role: 'alert' }).length, 0);
+    assert.equal(mounted.renderer.root.findAllByProps({ 'data-workbench': 'stub' }).length, 1);
+    // All 3 candidates (including rejected candidate-2) remain visible
+    const candidateAside = mounted.renderer.root.findByProps({ 'aria-label': 'Canonical structural hypotheses in API order' });
+    const asideText = text(candidateAside);
+    assert.ok(asideText.includes('Physicality: Passed'));
+    assert.ok(asideText.includes('Physicality: Rejected (steric_clash)'));
+    assert.ok(asideText.includes('Physicality: Not checked'));
+    assert.equal(candidateAside.findAllByProps({ 'data-cm-candidate-physicality': 'passed' }).length, 1);
+    assert.equal(candidateAside.findAllByProps({ 'data-cm-candidate-physicality': 'rejected' }).length, 1);
+    assert.equal(candidateAside.findAllByProps({ 'data-cm-candidate-physicality': 'not_checked' }).length, 1);
+
+    // BioEmu2 Stats Toolkit MDS panel renders server summary, coordinates, Open in Stats link, and InlineStatsToolkitEmbed
+    const mdsSection = mounted.renderer.root.findByProps({ 'data-cm-bioemu2-mds': 'available' });
+    const mdsText = text(mdsSection);
+    assert.ok(mdsText.includes('Status: available'));
+    assert.ok(mdsText.includes('3 / 3 candidates'));
+    assert.ok(mdsText.includes('0.71'));
+    assert.ok(mdsText.includes('candidate-1, candidate-2'));
+    assert.ok(mdsText.includes('Cluster 0: 1'));
+    assert.ok(mdsText.includes('Cluster 1: 2'));
+    assert.ok(mdsText.includes('MDS1 -0.750 · MDS2 0.250'));
+    const openInStats = mdsSection.findByProps({ 'data-open-in-stats': 'true' });
+    assert.ok(String(openInStats.props.href).endsWith('stats?run_id=bioemu2-stats-run-42'));
+    assert.equal(mdsSection.findAllByProps({ 'data-inline-stats-toggle': 'true' }).length, 1);
+
+    // Select rejected candidate-2 and verify CandidateNativeConfidence displays its physicality detail
+    const cand2Btn = candidateAside.findAllByType('button').find((node) => text(node).includes('Candidate 2'))!;
+    await act(async () => cand2Btn.props.onClick());
+    await flush();
+    const detailsNode = mounted.renderer.root.findAllByType('details').find((node) => text(node).includes('BioEmu2 physicality and native artifacts'))!;
+    assert.ok(text(detailsNode).includes('Physicality: Rejected (steric_clash)'));
+    await act(async () => detailsNode.props.onToggle({ currentTarget: { open: true } }));
+    await flush();
+    const physDetail = mounted.renderer.root.findByProps({ 'data-cm-bioemu2-physicality-detail': 'true' });
+    assert.ok(text(physDetail).includes('steric_clash'));
+    assert.ok(text(physDetail).includes('high_quality'));
+
+    // Clicking candidate-3 in MDS grid selects candidate-3
+    const point3 = mdsSection.findByProps({ 'data-cm-bioemu2-mds-point': 'candidate-3' });
+    const point3Btn = point3.findByType('button');
+    await act(async () => point3Btn.props.onClick());
+    await flush();
+    assert.equal(new URLSearchParams(mounted.search()).get('cm_candidate_id'), 'candidate-3');
+
+    await act(async () => mounted.renderer.unmount());
+    mounted.client.clear();
+});
+
+test('mounted viewer renders explicit unavailable notice for unavailable bioemu2_mds and alerts on invalid fallback coordinates', async () => {
+    const unavailable = await mount(
+        2,
+        'bioemu2_ensemble',
+        'global',
+        '',
+        false,
+        (value) => {
+            value.records = value.records.filter((r) =>
+                r.type !== 'analysis'
+                && r.type !== 'landscape'
+                && r.type !== 'frustratometer_result_references'
+                && r.type !== 'structure_map',
+            );
+            const ensemblePayload = value.records.find((r) => r.type === 'ensemble')!.payload as Record<string, unknown>;
+            const candidates = ensemblePayload.candidates as Array<Record<string, unknown>>;
+            candidates[0].physicality = { status: 'passed', reason: null, mode: 'high_quality', checked: true };
+            candidates[1].physicality = { status: 'passed', reason: null, mode: 'high_quality', checked: true };
+            value.records.push(
+                {
+                    type: 'request',
+                    key: 'primary',
+                    sha256: sha('1'),
+                    payload: { schema_name: 'cm_request', schema_version: 1, frustratometer_requiredness: 'disabled' },
+                },
+                {
+                    type: 'bioemu2_mds',
+                    key: 'cm_bioemu2_mds_v1',
+                    sha256: sha('2'),
+                    payload: {
+                        status: 'unavailable',
+                        reason: 'stats_toolkit_unavailable',
+                        stats_run: null,
+                        candidate_ids: ['candidate-1', 'candidate-2'],
+                        coordinates: [],
+                    },
+                },
+            );
+        },
+    );
+    assert.equal(unavailable.renderer.root.findAllByProps({ role: 'alert' }).length, 0);
+    assert.equal(unavailable.renderer.root.findAllByProps({ 'data-workbench': 'stub' }).length, 1);
+    const mdsSection = unavailable.renderer.root.findByProps({ 'data-cm-bioemu2-mds': 'unavailable' });
+    assert.equal(mdsSection.findAllByProps({ 'data-stats-unavailable': 'true' }).length, 1);
+    const notice = mdsSection.findByProps({ 'data-cm-bioemu2-mds-unavailable': 'true' });
+    assert.ok(text(notice).includes('Stats Toolkit is unavailable'));
+    assert.ok(text(notice).includes('stats_toolkit_unavailable'));
+    assert.equal(mdsSection.findAllByProps({ 'data-open-in-stats': 'true' }).length, 0);
+    await act(async () => unavailable.renderer.unmount());
+    unavailable.client.clear();
+
+    // Malformed unavailable bioemu2_mds carrying fallback coordinates raises explicit alert while keeping 3D review
+    const malformed = await mount(
+        2,
+        'bioemu2_ensemble',
+        'global',
+        '',
+        false,
+        (value) => {
+            value.records = value.records.filter((r) =>
+                r.type !== 'analysis'
+                && r.type !== 'landscape'
+                && r.type !== 'frustratometer_result_references'
+                && r.type !== 'structure_map',
+            );
+            value.records.push(
+                {
+                    type: 'request',
+                    key: 'primary',
+                    sha256: sha('1'),
+                    payload: { schema_name: 'cm_request', schema_version: 1, frustratometer_requiredness: 'disabled' },
+                },
+                {
+                    type: 'bioemu2_mds',
+                    key: 'cm_bioemu2_mds_v1',
+                    sha256: sha('3'),
+                    payload: {
+                        status: 'unavailable',
+                        reason: 'stats_toolkit_unavailable',
+                        candidate_ids: ['candidate-1'],
+                        coordinates: [{ candidate_id: 'candidate-1', x: 0, y: 0 }],
+                    },
+                },
+            );
+        },
+    );
+    assert.equal(malformed.renderer.root.findAllByProps({ 'data-workbench': 'stub' }).length, 1);
+    assert.ok(malformed.renderer.root.findAllByProps({ role: 'alert' }).map(text).join(' ').includes('BioEmu2 MDS unavailable'));
+    await act(async () => malformed.renderer.unmount());
+    malformed.client.clear();
 });
