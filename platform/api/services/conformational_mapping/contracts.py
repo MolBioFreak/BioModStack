@@ -41,6 +41,7 @@ SCHEMA_FILENAMES = {
     "cm_ensemble_v1": "cm_ensemble_v1.schema.json",
     "cm_structure_map_v1": "cm_structure_map_v1.schema.json",
     "cm_frustration_landscape_v1": "cm_frustration_landscape_v1.schema.json",
+    "cm_frustratometer_summary_v1": "cm_frustratometer_summary_v1.schema.json",
     "cm_state_landscape_analysis_v1": "cm_state_landscape_analysis_v1.schema.json",
     "cm_analysis_v1": "cm_analysis_v1.schema.json",
     "cm_mutagenesis_handoff_v1": "cm_mutagenesis_handoff_v1.schema.json",
@@ -269,6 +270,19 @@ def validate_schema(schema_key: str, instance: Any) -> None:
             raise ContractValidationError("request target orders must be unique")
         if target_orders != list(range(len(target_orders))):
             raise ContractValidationError("request target orders must be contiguous and ordered")
+        requiredness = instance.get("frustratometer_requiredness", "required")
+        if requiredness == "disabled" and "state_landscape_comparison" in instance:
+            raise ContractValidationError("state_landscape_comparison requires PyTorch Frustratometer")
+        if (
+            requiredness != "disabled"
+            and "frustratometer_settings" in instance
+            and instance["frustratometer_settings"] is None
+        ):
+            raise ContractValidationError("frustratometer_settings cannot be null when PyTorch Frustratometer is enabled")
+        if "frustratometer_selection" in instance:
+            selection = instance["frustratometer_selection"]
+            if selection["max_candidates"] is not None and selection["selection_mode"] == "all":
+                raise ContractValidationError("frustratometer_selection.selection_mode cannot be all when max_candidates is set")
         if "state_landscape_comparison" in instance:
             validate_state_landscape_comparison_request(instance, instance["state_landscape_comparison"])
         expected_request_hash = request_sha256(instance)
@@ -296,6 +310,8 @@ def validate_schema(schema_key: str, instance: Any) -> None:
             if key in residue_keys:
                 raise ContractValidationError("duplicate landscape residue identity")
             residue_keys.add(key)
+    elif schema_key == "cm_frustratometer_summary_v1":
+        validate_frustratometer_summary(instance)
     elif schema_key == "cm_state_landscape_analysis_v1":
         validate_state_landscape_analysis(instance)
     elif schema_key == "cm_analysis_v1":
@@ -303,6 +319,42 @@ def validate_schema(schema_key: str, instance: Any) -> None:
     elif schema_key == "cm_mutagenesis_handoff_v1":
         validate_handoff(instance)
 
+
+
+def validate_frustratometer_summary(instance: Mapping[str, Any]) -> None:
+    selected = instance['selected_candidate_ids']
+    scored = instance['scored_candidate_ids']
+    skipped = instance['skipped_candidate_ids']
+    total = instance['total_candidates']
+    requiredness = instance['requiredness']
+    status = instance['status']
+    if len(set(selected)) != len(selected) or len(set(scored)) != len(scored) or len(set(skipped)) != len(skipped):
+        raise ContractValidationError('frustratometer_summary candidate lists must not contain duplicates')
+    selected_set = set(selected)
+    scored_set = set(scored)
+    skipped_set = set(skipped)
+    if not scored_set.issubset(selected_set):
+        raise ContractValidationError('frustratometer_summary scored candidates must be a subset of selected candidates')
+    if not scored_set.isdisjoint(skipped_set):
+        raise ContractValidationError('frustratometer_summary scored and skipped candidates must be disjoint')
+    if len(scored) + len(skipped) != total:
+        raise ContractValidationError('frustratometer_summary scored + skipped count must equal total_candidates')
+    if instance['max_candidates'] is not None and instance['selection_mode'] == 'all':
+        raise ContractValidationError('frustratometer_summary selection_mode cannot be all when max_candidates is set')
+    if requiredness == 'disabled':
+        if status != 'skipped' or selected or scored:
+            raise ContractValidationError('disabled Frustratometer summary must have skipped status and zero selected/scored candidates')
+    if requiredness == 'required' and status == 'skipped':
+        raise ContractValidationError('required Frustratometer summary cannot have skipped status')
+    if status == 'skipped':
+        if scored or len(skipped) != total:
+            raise ContractValidationError('skipped Frustratometer summary must have zero scored candidates and all candidates skipped')
+    elif status == 'complete':
+        if total <= 0 or len(scored) != total or skipped:
+            raise ContractValidationError('complete Frustratometer summary must score every ensemble candidate')
+    elif status == 'partial':
+        if not (0 < len(scored) < total) or len(skipped) != total - len(scored):
+            raise ContractValidationError('partial Frustratometer summary must score a strict non-empty subset of candidates')
 
 def validate_structure_map(instance: Mapping[str, Any]) -> None:
     """Validate structure-map invariants that JSON Schema cannot express."""
@@ -1066,6 +1118,7 @@ def validate_contract_bundle(bundle: Mapping[str, Any], *, resume_descriptor: Ma
     ensemble = bundle.get("cm_ensemble_v1")
     structure_map = bundle.get("cm_structure_map_v1")
     landscape = bundle.get("cm_frustration_landscape_v1")
+    frustratometer_summary = bundle.get("cm_frustratometer_summary_v1")
     analysis = bundle.get("cm_analysis_v1")
     handoff = bundle.get("cm_mutagenesis_handoff_v1")
     if request and native:
@@ -1158,6 +1211,24 @@ def validate_contract_bundle(bundle: Mapping[str, Any], *, resume_descriptor: Ma
         }
         if not landscape_keys.issubset(mapped_keys):
             raise ContractValidationError("landscape residues are not bound to structure-map rows")
+    if request and frustratometer_summary:
+        req_requiredness = request.get('frustratometer_requiredness', 'required')
+        if frustratometer_summary['requiredness'] != req_requiredness:
+            raise ContractValidationError('frustratometer_summary requiredness disagrees with request')
+    if ensemble and frustratometer_summary:
+        ensemble_ids = {candidate['candidate_id'] for candidate in ensemble['candidates']}
+        if frustratometer_summary['total_candidates'] != len(ensemble_ids):
+            raise ContractValidationError('frustratometer_summary total_candidates disagrees with ensemble')
+        partition = set(frustratometer_summary['scored_candidate_ids']) | set(frustratometer_summary['skipped_candidate_ids'])
+        if partition != ensemble_ids:
+            raise ContractValidationError('frustratometer_summary candidate partition disagrees with ensemble')
+        if not set(frustratometer_summary['selected_candidate_ids']).issubset(ensemble_ids):
+            raise ContractValidationError('frustratometer_summary selected candidates are not in ensemble')
+    if frustratometer_summary and frustratometer_summary['status'] == 'skipped':
+        if landscape is not None:
+            raise ContractValidationError('skipped Frustratometer run must not include frustration landscapes')
+        if analysis is not None:
+            raise ContractValidationError('skipped Frustratometer run must not include frustration analysis')
     if ensemble and analysis and analysis["source_ensemble_sha256"] != canonical_sha256(ensemble):
         raise ContractValidationError("analysis source ensemble hash mismatch")
     if ensemble and handoff and handoff["source_ensemble_sha256"] != canonical_sha256(ensemble):

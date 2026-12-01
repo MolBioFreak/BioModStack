@@ -55,6 +55,8 @@ CM_THRESHOLD_POLICY_ID = "pytorch_frustratometer_singleresidue_v1"
 CM_THRESHOLD_POLICY: dict[str, Any] = dict(NATIVE_THRESHOLDS["singleresidue"])
 CM_THRESHOLD_POLICY_SHA256 = canonical_sha256(CM_THRESHOLD_POLICY)
 FRUSTRATOMETER_SIF_NAME = "pytorch_frustratometer.sif"
+CM_FRUSTRATOMETER_REQUIREDNESS = frozenset({"required", "optional", "disabled"})
+CM_FRUSTRATOMETER_SELECTION_MODES = frozenset({"all", "evenly_spaced", "first_n"})
 FRUSTRATOMETER_IMAGE_ENV_KEYS = (
     "BMS_SELECTED_IMAGE_PYTORCH_FRUSTRATOMETER_SIF",
     "BMS_RUNTIME_IMAGE_PYTORCH_FRUSTRATOMETER_SIF",
@@ -124,6 +126,147 @@ def normalize_cm_frustratometer_settings(raw: Any = None) -> dict[str, Any]:
         )
     normalized["modes"] = [m for m in MODES if m in normalized["modes"]]
     return normalized
+
+
+def normalize_cm_frustratometer_requiredness(raw: Any = None) -> str:
+    if raw is None:
+        return 'required'
+    if not isinstance(raw, str) or raw not in CM_FRUSTRATOMETER_REQUIREDNESS:
+        raise FrustratometerAdapterError('frustratometer_requiredness must be required, optional, or disabled')
+    return raw
+
+
+def default_cm_frustratometer_selection() -> dict[str, Any]:
+    return {
+        'max_candidates': None,
+        'selection_mode': 'all',
+        'exclude_physicality_rejected': False,
+    }
+
+
+def normalize_cm_frustratometer_selection(raw: Any) -> dict[str, Any] | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, Mapping):
+        raise FrustratometerAdapterError('frustratometer_selection must be a JSON object')
+    allowed = {'max_candidates', 'selection_mode', 'exclude_physicality_rejected'}
+    unknown = sorted(set(raw) - allowed)
+    if unknown:
+        raise FrustratometerAdapterError(f'frustratometer_selection has unknown fields: {unknown}')
+    max_candidates = raw.get('max_candidates')
+    if max_candidates is not None:
+        if isinstance(max_candidates, bool) or not isinstance(max_candidates, int) or max_candidates < 1:
+            raise FrustratometerAdapterError('frustratometer_selection.max_candidates must be a positive integer or null')
+    raw_mode = raw.get('selection_mode')
+    if raw_mode is None:
+        selection_mode = 'all' if max_candidates is None else 'evenly_spaced'
+    else:
+        if not isinstance(raw_mode, str) or raw_mode not in CM_FRUSTRATOMETER_SELECTION_MODES:
+            raise FrustratometerAdapterError('frustratometer_selection.selection_mode must be all, evenly_spaced, or first_n')
+        selection_mode = raw_mode
+    if max_candidates is not None and selection_mode == 'all':
+        raise FrustratometerAdapterError('frustratometer_selection.selection_mode cannot be all when max_candidates is set')
+    raw_exclude = raw.get('exclude_physicality_rejected', False)
+    if not isinstance(raw_exclude, bool):
+        raise FrustratometerAdapterError('frustratometer_selection.exclude_physicality_rejected must be a boolean')
+    return {
+        'max_candidates': max_candidates,
+        'selection_mode': selection_mode,
+        'exclude_physicality_rejected': raw_exclude,
+    }
+
+
+def select_cm_frustratometer_candidates(
+    candidates: Sequence[Mapping[str, Any]],
+    *,
+    requiredness: str = 'required',
+    selection: Mapping[str, Any] | None = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
+    norm_requiredness = normalize_cm_frustratometer_requiredness(requiredness)
+    effective_selection = normalize_cm_frustratometer_selection(selection) or default_cm_frustratometer_selection()
+    canonical_candidates = [dict(candidate) for candidate in candidates]
+    seen_ids: set[str] = set()
+    for candidate in canonical_candidates:
+        cid = candidate.get('candidate_id')
+        if not isinstance(cid, str) or not cid or cid in seen_ids:
+            raise FrustratometerAdapterError('ensemble candidates must have unique non-empty candidate_id values')
+        seen_ids.add(cid)
+    if norm_requiredness == 'disabled':
+        return [], canonical_candidates, effective_selection
+    if effective_selection['exclude_physicality_rejected']:
+        eligible = [
+            candidate for candidate in canonical_candidates
+            if not (isinstance(candidate.get('physicality'), Mapping) and candidate['physicality'].get('status') == 'rejected')
+        ]
+    else:
+        eligible = list(canonical_candidates)
+    max_candidates = effective_selection['max_candidates']
+    mode = effective_selection['selection_mode']
+    if max_candidates is None or max_candidates >= len(eligible):
+        selected = list(eligible)
+    else:
+        k = max_candidates
+        m = len(eligible)
+        if mode == 'first_n':
+            selected = list(eligible[:k])
+        elif mode == 'evenly_spaced':
+            if k == 1:
+                selected = [eligible[0]]
+            else:
+                indices: list[int] = []
+                seen_idx: set[int] = set()
+                for i in range(k):
+                    idx = round(i * (m - 1) / (k - 1))
+                    if idx not in seen_idx:
+                        seen_idx.add(idx)
+                        indices.append(idx)
+                selected = [eligible[idx] for idx in indices]
+        else:
+            raise FrustratometerAdapterError(f'unsupported selection_mode: {mode!r}')
+    if norm_requiredness == 'required' and not selected:
+        raise FrustratometerAdapterError('frustratometer_requiredness=required selected zero eligible candidates')
+    selected_id_set = {candidate['candidate_id'] for candidate in selected}
+    skipped = [candidate for candidate in canonical_candidates if candidate['candidate_id'] not in selected_id_set]
+    return selected, skipped, effective_selection
+
+
+def build_cm_frustratometer_summary(
+    *,
+    requiredness: str,
+    all_candidate_ids: Sequence[str],
+    selected_candidate_ids: Sequence[str],
+    scored_candidate_ids: Sequence[str],
+    selection: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    norm_requiredness = normalize_cm_frustratometer_requiredness(requiredness)
+    effective_selection = normalize_cm_frustratometer_selection(selection) or default_cm_frustratometer_selection()
+    all_ids = list(all_candidate_ids)
+    selected_ids = list(selected_candidate_ids)
+    scored_ids = list(scored_candidate_ids)
+    scored_set = set(scored_ids)
+    skipped_ids = [cid for cid in all_ids if cid not in scored_set]
+    total = len(all_ids)
+    if norm_requiredness == 'disabled' or len(scored_ids) == 0:
+        status = 'skipped'
+    elif len(scored_ids) == total:
+        status = 'complete'
+    else:
+        status = 'partial'
+    summary = {
+        'schema_name': 'cm_frustratometer_summary',
+        'schema_version': 1,
+        'requiredness': norm_requiredness,
+        'status': status,
+        'total_candidates': total,
+        'selected_candidate_ids': selected_ids,
+        'scored_candidate_ids': scored_ids,
+        'skipped_candidate_ids': skipped_ids,
+        'max_candidates': effective_selection['max_candidates'],
+        'selection_mode': effective_selection['selection_mode'],
+        'exclude_physicality_rejected': effective_selection['exclude_physicality_rejected'],
+    }
+    validate_schema('cm_frustratometer_summary_v1', summary)
+    return summary
 
 
 def open_regular_no_follow(path: Path | str, *, label: str = "file") -> int:
@@ -1014,7 +1157,14 @@ __all__ = [
     "build_cm_landscape_from_frustratometer_output",
     "cm_analysis_runtime_registry_v1",
     "cm_singleresidue_score_class",
+    "CM_FRUSTRATOMETER_REQUIREDNESS",
+    "CM_FRUSTRATOMETER_SELECTION_MODES",
+    "build_cm_frustratometer_summary",
+    "default_cm_frustratometer_selection",
     "default_cm_frustratometer_settings",
+    "normalize_cm_frustratometer_requiredness",
+    "normalize_cm_frustratometer_selection",
+    "select_cm_frustratometer_candidates",
     "derive_producer_authority",
     "load_frustratometer_candidate_output_roots",
     "normalize_cm_frustratometer_settings",

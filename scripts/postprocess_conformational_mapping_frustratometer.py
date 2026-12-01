@@ -10,7 +10,7 @@ import json
 import os
 import shutil
 import sys
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, Mapping, Sequence
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "platform" / "api"))
@@ -19,8 +19,14 @@ from services.conformational_mapping.analysis import analyze_landscapes  # noqa:
 from services.conformational_mapping.clash import build_clash_rows  # noqa: E402
 from services.conformational_mapping.contracts import canonical_json_bytes, canonical_sha256  # noqa: E402
 from services.conformational_mapping.frustratometer_adapter import (  # noqa: E402
+    bind_cm_candidate_snapshot_bytes,
+    build_cm_frustratometer_summary,
     build_cm_landscape_from_frustratometer_output,
+    normalize_cm_frustratometer_requiredness,
     normalize_cm_frustratometer_settings,
+    normalize_cm_structure,
+    read_structure_bytes_nofollow,
+    select_cm_frustratometer_candidates,
 )
 from services.conformational_mapping.resampling import pair_terminal_manifests  # noqa: E402
 from services.conformational_mapping.state_landscape_analysis import (  # noqa: E402
@@ -82,6 +88,194 @@ def _resolve_candidate_frustratometer_root(
     )
 
 
+
+def _load_snapshots_by_target(
+    canonical_dir: Path, request_path: Path, snapshots_path: Path | None = None
+) -> tuple[list[Any], dict[str, Mapping[str, Any]]]:
+    candidates = []
+    if snapshots_path is not None:
+        candidates.append(snapshots_path)
+    candidates.append(canonical_dir / 'cm_complex_snapshots_v1.json')
+    candidates.append(request_path.parent / 'cm_complex_snapshots_v1.json')
+    for path in candidates:
+        if path.is_file():
+            raw = json.loads(path.read_text(encoding='utf-8'))
+            items = raw if isinstance(raw, list) else [raw]
+            by_target = {
+                str(item.get('target_id')): item
+                for item in items
+                if isinstance(item, Mapping) and item.get('target_id')
+            }
+            return items, by_target
+    return [], {}
+
+
+def _safe_candidate_source(canonical_dir: Path, relative_value: object) -> Path:
+    if not isinstance(relative_value, str) or not relative_value or chr(92) in relative_value:
+        raise CMFrustratometerPostprocessError('candidate authoritative structure path is missing or unsafe')
+    relative = PurePosixPath(relative_value)
+    if relative.is_absolute() or relative.as_posix() != relative_value or any(
+        part in {'', '.', '..'} for part in relative.parts
+    ):
+        raise CMFrustratometerPostprocessError('candidate authoritative structure path is noncanonical')
+    root = canonical_dir.resolve(strict=True)
+    source = root.joinpath(*relative.parts).resolve(strict=True)
+    if not source.is_relative_to(root) or not source.is_file():
+        raise CMFrustratometerPostprocessError('candidate authoritative structure is missing or not a regular file')
+    return source
+
+
+def _materialize_unscored_candidate(
+    *,
+    candidate: Mapping[str, Any],
+    canonical_dir: Path,
+    snapshot_by_target: Mapping[str, Mapping[str, Any]],
+    output_dir: Path,
+    derived: Path,
+) -> tuple[dict[str, Any], list[dict[str, object]]] | None:
+    candidate_id = str(candidate['candidate_id'])
+    coordinates = candidate['backend_coordinates']
+    target_id = str(coordinates['target_id'])
+    snapshot = snapshot_by_target.get(target_id)
+    if snapshot is None:
+        return None
+    source = _safe_candidate_source(canonical_dir, candidate['authoritative_structure_path'])
+    source_bytes = read_structure_bytes_nofollow(source)
+    bound_snapshot = bind_cm_candidate_snapshot_bytes(
+        snapshot,
+        candidate_id=candidate_id,
+        source_bytes=source_bytes,
+        source_suffix=source.suffix,
+        source_relative_path=str(candidate['authoritative_structure_path']),
+    )
+    candidate_out = derived / candidate_id
+    candidate_out.mkdir(parents=True, exist_ok=True)
+    normalized_dst = candidate_out / 'normalized.pdb'
+    map_dst = candidate_out / 'cm_structure_map_v1.json'
+    snap_dst = candidate_out / 'cm_candidate_complex_snapshot_v1.json'
+    structure_map = normalize_cm_structure(
+        input_path=source,
+        output_pdb_path=normalized_dst,
+        map_path=map_dst,
+        target_id=target_id,
+        candidate_id=candidate_id,
+        complex_snapshot=bound_snapshot,
+    )
+    snap_dst.write_bytes(canonical_json_bytes(bound_snapshot))
+    recs = [
+        _record(output_dir, snap_dst, 'candidate_complex_snapshot', candidate_id),
+        _record(output_dir, normalized_dst, 'normalized_pdb', candidate_id),
+        _record(output_dir, map_dst, 'structure_map', candidate_id),
+    ]
+    return structure_map, recs
+
+
+def finalize_ensemble_only(
+    *,
+    request_path: Path,
+    canonical_dir: Path,
+    snapshots_path: Path | None = None,
+    output_dir: Path,
+) -> dict[str, Any]:
+    if output_dir.exists():
+        raise CMFrustratometerPostprocessError('CM postprocessing output already exists')
+    request = json.loads(request_path.read_text(encoding='utf-8'))
+    ensemble = json.loads((canonical_dir / 'cm_ensemble_v1.json').read_text(encoding='utf-8'))
+    candidates = ensemble.get('candidates')
+    expected = ensemble.get('expected_cardinality')
+    if not isinstance(candidates, list) or not candidates or expected != len(candidates):
+        raise CMFrustratometerPostprocessError('canonical CM ensemble cardinality is incomplete')
+    requiredness = normalize_cm_frustratometer_requiredness(
+        request.get('frustratometer_requiredness')
+    )
+    if requiredness == 'required':
+        raise CMFrustratometerPostprocessError(
+            'cannot skip PyTorch Frustratometer when frustratometer_requiredness is required'
+        )
+    selected_candidates, _skipped_candidates, _effective_selection = select_cm_frustratometer_candidates(
+        candidates,
+        requiredness=requiredness,
+        selection=request.get('frustratometer_selection'),
+    )
+    if selected_candidates:
+        raise CMFrustratometerPostprocessError(
+            'cannot skip PyTorch Frustratometer when eligible candidates were selected for scoring'
+        )
+    candidate_ids = [str(item.get('candidate_id') or '') for item in candidates]
+    if len(set(candidate_ids)) != expected or any(not cid for cid in candidate_ids):
+        raise CMFrustratometerPostprocessError('canonical ensemble candidate IDs are invalid')
+    snapshots, snapshot_by_target = _load_snapshots_by_target(
+        canonical_dir, request_path, snapshots_path=snapshots_path
+    )
+    try:
+        def retain_canonical(source: str, destination: str) -> str:
+            relative = Path(source).relative_to(canonical_dir)
+            if relative.parts[0] == 'derived' or relative.name == 'cm_derived_index_v1.json':
+                return shutil.copyfile(source, destination)
+            return _retain_result_file(source, destination)
+
+        shutil.copytree(canonical_dir, output_dir, copy_function=retain_canonical)
+        derived = output_dir / 'derived'
+        derived.mkdir(exist_ok=True)
+        records: list[dict[str, object]] = []
+        structure_maps: list[dict[str, Any]] = []
+        for candidate in candidates:
+            materialized = _materialize_unscored_candidate(
+                candidate=candidate,
+                canonical_dir=canonical_dir,
+                snapshot_by_target=snapshot_by_target,
+                output_dir=output_dir,
+                derived=derived,
+            )
+            if materialized is not None:
+                smap, srecs = materialized
+                structure_maps.append(smap)
+                records.extend(srecs)
+        frustratometer_summary = build_cm_frustratometer_summary(
+            requiredness=requiredness,
+            all_candidate_ids=candidate_ids,
+            selected_candidate_ids=[],
+            scored_candidate_ids=[],
+            selection=request.get('frustratometer_selection'),
+        )
+        summary_path = derived / 'cm_frustratometer_summary_v1.json'
+        summary_path.write_bytes(canonical_json_bytes(frustratometer_summary))
+        records.append(_record(output_dir, summary_path, 'frustratometer_summary'))
+        lineage = {
+            'schema_name': 'cm_lineage', 'schema_version': 1,
+            'request_id': request['request_id'], 'request_sha256': request['request_sha256'],
+            'backend': request['backend'], 'source_ensemble_sha256': canonical_sha256(ensemble),
+            'source_snapshot_sha256': canonical_sha256(snapshots),
+            'resampling_pair_id': None,
+        }
+        lineage_path = derived / 'cm_lineage_v1.json'
+        lineage_path.write_bytes(canonical_json_bytes(lineage))
+        records.append(_record(output_dir, lineage_path, 'lineage'))
+        index_without_hash: dict[str, Any] = {
+            'schema_name': 'cm_derived_index', 'schema_version': 1,
+            'request_id': request['request_id'],
+            'source_ensemble_sha256': canonical_sha256(ensemble),
+            'records': records,
+            'structure_maps': structure_maps,
+            'landscapes': [],
+            'analysis': None,
+            'lineage': lineage,
+            'support': None,
+            'missingness': None,
+            'resampling': None,
+            'frustratometer_summary': frustratometer_summary,
+        }
+        index = {
+            **index_without_hash,
+            'index_sha256': canonical_sha256(index_without_hash),
+        }
+        (output_dir / 'cm_derived_index_v1.json').write_bytes(canonical_json_bytes(index))
+        return index
+    except BaseException:
+        shutil.rmtree(output_dir, ignore_errors=True)
+        raise
+
+
 def postprocess_frustratometer_results(
     *,
     request_path: Path,
@@ -101,24 +295,40 @@ def postprocess_frustratometer_results(
     candidates = ensemble.get("candidates")
     prepared_rows = preparation.get("candidates")
     expected = ensemble.get("expected_cardinality")
+    requiredness = normalize_cm_frustratometer_requiredness(
+        request.get('frustratometer_requiredness')
+    )
+    selected_cardinality = preparation.get('selected_cardinality', preparation.get('expected_cardinality'))
     if (
         not isinstance(candidates, list)
         or not isinstance(prepared_rows, list)
         or expected != len(candidates)
-        or expected != preparation.get("expected_cardinality")
-        or expected != len(prepared_rows)
-        or not isinstance(preparation.get("parent_job_id"), str)
-        or not preparation["parent_job_id"]
+        or expected != preparation.get('expected_cardinality')
+        or selected_cardinality != len(prepared_rows)
+        or not prepared_rows
+        or not isinstance(preparation.get('parent_job_id'), str)
+        or not preparation['parent_job_id']
     ):
         raise CMFrustratometerPostprocessError(
-            "required canonical result cardinality/parent binding is incomplete"
+            'required canonical result cardinality/parent binding is incomplete'
         )
-    candidate_ids = [str(item.get("candidate_id") or "") for item in candidates]
-    prepared_ids = [str(item.get("candidate_id") or "") for item in prepared_rows]
-    if len(set(candidate_ids)) != expected or candidate_ids != prepared_ids:
+    candidate_ids = [str(item.get('candidate_id') or '') for item in candidates]
+    prepared_ids = [str(item.get('candidate_id') or '') for item in prepared_rows]
+    if len(set(candidate_ids)) != expected or len(set(prepared_ids)) != len(prepared_ids):
         raise CMFrustratometerPostprocessError(
-            "canonical result candidate identity/order differs from CM ensemble"
+            'canonical result candidate identity/order differs from CM ensemble'
         )
+    expected_selected, _expected_skipped, _effective_selection = select_cm_frustratometer_candidates(
+        candidates,
+        requiredness=requiredness,
+        selection=request.get('frustratometer_selection'),
+    )
+    expected_selected_ids = [str(item['candidate_id']) for item in expected_selected]
+    if prepared_ids != expected_selected_ids:
+        raise CMFrustratometerPostprocessError(
+            'canonical result candidate identity/order differs from CM ensemble'
+        )
+    candidate_by_id = {str(item['candidate_id']): item for item in candidates}
     prepared_by_id = {str(item["candidate_id"]): item for item in prepared_rows}
     effective_settings = normalize_cm_frustratometer_settings(
         request.get("frustratometer_settings") or preparation.get("settings")
@@ -154,7 +364,7 @@ def postprocess_frustratometer_results(
                     entry, parent_out_dir=parent_out_dir
                 )
 
-    if set(resolved_roots) != set(candidate_ids):
+    if set(resolved_roots) != set(prepared_ids):
         raise CMFrustratometerPostprocessError(
             "required PyTorch Frustratometer candidate outputs are incomplete"
         )
@@ -174,7 +384,21 @@ def postprocess_frustratometer_results(
         structure_maps: list[dict[str, Any]] = []
         clash_rows: dict[tuple[str, str, int, str], bool] = {}
 
+        _all_snapshots, snapshot_by_target = _load_snapshots_by_target(canonical_dir, request_path)
         for candidate_id in candidate_ids:
+            if candidate_id not in prepared_by_id:
+                materialized = _materialize_unscored_candidate(
+                    candidate=candidate_by_id[candidate_id],
+                    canonical_dir=canonical_dir,
+                    snapshot_by_target=snapshot_by_target,
+                    output_dir=output_dir,
+                    derived=derived,
+                )
+                if materialized is not None:
+                    smap, srecs = materialized
+                    structure_maps.append(smap)
+                    records.extend(srecs)
+                continue
             prepared = prepared_by_id[candidate_id]
             pdb_src = prepared_dir / str(prepared["pdb_relative_path"])
             map_src = prepared_dir / str(prepared["structure_map_relative_path"])
@@ -275,8 +499,9 @@ def postprocess_frustratometer_results(
                 raise CMFrustratometerPostprocessError("matched WT/mutant terminal coordinate set is incomplete")
 
         analysis = analyze_landscapes(
-            ensemble, landscapes, policy=request["analysis_policy"],
+            ensemble, landscapes, policy=request['analysis_policy'],
             clash_rows=clash_rows, comparisons=comparisons,
+            scored_candidate_ids=prepared_ids if len(prepared_ids) < len(candidate_ids) else None,
         )
         analysis_path = derived / "cm_analysis_v1.json"
         analysis_path.write_bytes(canonical_json_bytes(analysis))
@@ -347,7 +572,24 @@ def postprocess_frustratometer_results(
             "resampling": resampling_manifest,
         }
         if state_analysis is not None:
-            index_without_hash["state_landscape_analyses"] = [state_analysis]
+            index_without_hash['state_landscape_analyses'] = [state_analysis]
+        emit_summary = (
+            requiredness != 'required'
+            or request.get('frustratometer_selection') is not None
+            or len(prepared_ids) != len(candidate_ids)
+        )
+        if emit_summary:
+            frustratometer_summary = build_cm_frustratometer_summary(
+                requiredness=requiredness,
+                all_candidate_ids=candidate_ids,
+                selected_candidate_ids=prepared_ids,
+                scored_candidate_ids=prepared_ids,
+                selection=request.get('frustratometer_selection'),
+            )
+            summary_path = derived / 'cm_frustratometer_summary_v1.json'
+            summary_path.write_bytes(canonical_json_bytes(frustratometer_summary))
+            records.append(_record(output_dir, summary_path, 'frustratometer_summary'))
+            index_without_hash['frustratometer_summary'] = frustratometer_summary
         index = {
             **index_without_hash,
             "index_sha256": canonical_sha256(index_without_hash),
@@ -371,26 +613,40 @@ def _parse_candidate_outputs(items: Sequence[str]) -> dict[str, Path]:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--request", type=Path, required=True)
-    parser.add_argument("--canonical", type=Path, required=True)
-    parser.add_argument("--prepared-dir", type=Path, required=True)
-    parser.add_argument("--preparation-manifest", type=Path, required=True)
-    parser.add_argument("--parent-receipt", type=Path)
-    parser.add_argument("--parent-out-dir", type=Path)
-    parser.add_argument("--candidate-output", action="append", default=[])
-    parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument('--request', type=Path, required=True)
+    parser.add_argument('--canonical', type=Path, required=True)
+    parser.add_argument('--snapshots', type=Path)
+    parser.add_argument('--skip-frustratometer', action='store_true')
+    parser.add_argument('--prepared-dir', type=Path)
+    parser.add_argument('--preparation-manifest', type=Path)
+    parser.add_argument('--parent-receipt', type=Path)
+    parser.add_argument('--parent-out-dir', type=Path)
+    parser.add_argument('--candidate-output', action='append', default=[])
+    parser.add_argument('--out', type=Path, required=True)
     args = parser.parse_args(argv)
     try:
-        postprocess_frustratometer_results(
-            request_path=args.request,
-            canonical_dir=args.canonical,
-            prepared_dir=args.prepared_dir,
-            preparation_manifest_path=args.preparation_manifest,
-            parent_receipt_path=args.parent_receipt,
-            parent_out_dir=args.parent_out_dir,
-            candidate_outputs=_parse_candidate_outputs(args.candidate_output) if args.candidate_output else None,
-            output_dir=args.out,
-        )
+        if args.skip_frustratometer:
+            finalize_ensemble_only(
+                request_path=args.request,
+                canonical_dir=args.canonical,
+                snapshots_path=args.snapshots,
+                output_dir=args.out,
+            )
+        else:
+            if args.prepared_dir is None or args.preparation_manifest is None:
+                raise CMFrustratometerPostprocessError(
+                    '--prepared-dir and --preparation-manifest are required unless --skip-frustratometer is set'
+                )
+            postprocess_frustratometer_results(
+                request_path=args.request,
+                canonical_dir=args.canonical,
+                prepared_dir=args.prepared_dir,
+                preparation_manifest_path=args.preparation_manifest,
+                parent_receipt_path=args.parent_receipt,
+                parent_out_dir=args.parent_out_dir,
+                candidate_outputs=_parse_candidate_outputs(args.candidate_output) if args.candidate_output else None,
+                output_dir=args.out,
+            )
     except Exception as exc:
         print(f"cm_frustratometer_postprocess_error:{exc}", file=sys.stderr)
         return 2

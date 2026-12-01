@@ -58,6 +58,7 @@ PROCESS_CONTRACTS = {
     'modules/conformational_mapping_confornets.nf:FinalizeCanonicalConforNets': (('local_cpu',), ('tuple path(request_json), path(coordinate_plan_json), path(snapshot_json)', 'path native_results', 'path ledger_root'), ("path 'canonical_confornets', emit: canonical_dir", "path 'canonical_confornets/cm_native_artifacts_v1.json', emit: native_manifest", "path 'canonical_confornets/cm_ensemble_v1.json', emit: ensemble_manifest"), ('scripts/finalize_confornets_conformational_mapping.py',), ()),
     'modules/conformational_mapping_frustratometer.nf:PrepareConformationalMappingFrustratometer': (('CPU',), ('tuple val(request_id), val(backend_dir), path(request_root), path(canonical_dir)',), ("tuple val(request_id), val(backend_dir), path('frustratometer_prepared'), \\", "path('cm_frustratometer_preparation_manifest_v1.json'), emit: prepared"), ('scripts/prepare_conformational_mapping_frustratometer.py',), ("errorStrategy 'terminate'", 'maxRetries 0')),
     'modules/conformational_mapping_frustratometer.nf:CanonicalConformationalAnalysisPlane': (('CPU',), ('tuple val(request_id), val(backend_dir), path(request_root), path(canonical_dir)', 'path(prepared_dir)', 'path(preparation_manifest)', 'path(parent_receipt)'), ("tuple val(request_id), path('canonical_result'), emit: canonical",), ('scripts/postprocess_conformational_mapping_frustratometer.py',), ("errorStrategy 'terminate'", 'maxRetries 0')),
+    'modules/conformational_mapping_frustratometer.nf:FinalizeConformationalMappingEnsembleOnly': (('CPU',), ('tuple val(request_id), val(backend_dir), path(request_root), path(canonical_dir)',), ("tuple val(request_id), path('canonical_result'), emit: canonical",), ('scripts/postprocess_conformational_mapping_frustratometer.py',), ("errorStrategy 'terminate'", 'maxRetries 0')),
     'modules/conformational_mapping_import.nf:CanonicalConformationalImport': (('local_cpu',), ('tuple val(request_id), path(request_root)',), ("tuple val(request_id), path('canonical_import'), emit: canonical", "path 'canonical_import/cm_native_artifacts_v1.json', emit: native_manifest", "path 'canonical_import/cm_ensemble_v1.json', emit: ensemble_manifest"), ('scripts/finalize_import_conformational_mapping.py',), ()),
     'modules/conformational_mapping_protenix.nf:PrepareProtenixExecution': ((), ('tuple val(request_id), path(request_root)',), ("tuple val(request_id), path('protenix_preflight'), emit: prepared",), ('scripts/prepare_protenix_execution_snapshot.py', 'scripts/prepare_runtime_image_attestation.py', 'scripts/run_protenix_inference.py', 'scripts/lib/portable_inputs.py'), ()),
     'modules/conformational_mapping_protenix.nf:CanonicalProtenixEnsemble': (('Protenix', 'gpu'), ('tuple val(request_id), path(preflight), val(runtime_image), val(preflight_source)',), ("tuple val(request_id), path('canonical_protenix'), emit: canonical", "path 'canonical_protenix/cm_native_artifacts_v1.json', emit: native_manifest", "path 'canonical_protenix/cm_ensemble_v1.json', emit: ensemble_manifest"), ('scripts/attest_protenix_runtime.py', 'scripts/finalize_protenix_conformational_mapping.py', 'scripts/prepare_protenix_conformational_mapping.py', 'scripts/prepare_protenix_msa.py', 'scripts/protenix_chemistry.py', 'scripts/prepare_runtime_image_attestation.py'), ('container { runtime_image }', 'beforeScript {\n        def store = params.runtime_image_store ?: System.getenv(\'BMS_RUNTIME_IMAGE_STORE\') ?: "${params.container_dir}/.image-store"\n        """\n        ${params.api_python} ${params.code_root}/scripts/prepare_runtime_image_attestation.py \\\n          --resolve-reference --store-root "${store}" \\\n          --registry "${preflight_source}/request/cm_runtime_registry_v1.json" \\\n          --reference "${preflight_source}/runtime-image-reference.json" \\\n          --receipt "${preflight_source}/runtime-image-receipt.json" \\\n          --executing-image "${runtime_image}" >/dev/null || exit 1\n\n        """\n    }')),
@@ -926,9 +927,17 @@ def append_native_workflow_metadata(model_id, mode, params, entrypoint, componen
                 after = a.chain(['CanonicalConformationalImport'])
             else:
                 unresolved(workflow, 'dependency_closure', entrypoint, 'Invalid native CM backend')
-        after = a.chain(['PrepareConformationalMappingFrustratometer'], after)
-        frustra = a.frustratometer(after, owner='cm_request.targets/ordered_seeds')
-        a.stage('CanonicalConformationalAnalysisPlane', (*after, *frustra))
+        run_fm = True
+        if isinstance(cfg, dict) and cfg.get('frustratometer_requiredness') == 'disabled':
+            run_fm = False
+        if p.get('run_frustratometer') is False:
+            run_fm = False
+        if run_fm:
+            after = a.chain(['PrepareConformationalMappingFrustratometer'], after)
+            frustra = a.frustratometer(after, owner='cm_request.targets/ordered_seeds')
+            a.stage('CanonicalConformationalAnalysisPlane', (*after, *frustra))
+        else:
+            a.stage('FinalizeConformationalMappingEnsembleOnly', after)
         return True
 
     if workflow == 'region_redesign':

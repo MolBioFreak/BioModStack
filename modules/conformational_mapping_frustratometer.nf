@@ -59,3 +59,30 @@ process CanonicalConformationalAnalysisPlane {
       --out canonical_result
     """
 }
+
+process FinalizeConformationalMappingEnsembleOnly {
+    tag "cm-finalize:${request_id}"
+    label 'CPU'
+    errorStrategy 'terminate'
+    maxRetries 0
+    stageInMode 'rellink'
+
+    publishDir "${params.out_dir}/final/conformational_mapping/${backend_dir}", \
+        mode: 'copy', overwrite: true
+
+    input:
+    tuple val(request_id), val(backend_dir), path(request_root), path(canonical_dir)
+
+    output:
+    tuple val(request_id), path('canonical_result'), emit: canonical
+
+    script:
+    """
+    set -euo pipefail
+    '${params.api_python}' '${params.code_root}/scripts/postprocess_conformational_mapping_frustratometer.py' \
+      --skip-frustratometer \
+      --request '${request_root}/cm_request_v1.json' \
+      --canonical '${canonical_dir}' \
+      --out canonical_result
+    """
+}
