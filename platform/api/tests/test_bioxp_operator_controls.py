@@ -614,7 +614,7 @@ class FakeConnection:
         })
         return await self.client.request(route_name, **kwargs)
 
-    async def request_active_v2_query(self, route_name, *, expected_generation, **kwargs):
+    async def request_active_v2_query(self, route_name, *, expected_generation, use_cache=True, **kwargs):
         if kwargs.get("params", {}).get("detail") is True:
             route_name = f"{route_name}_detail"
         return await self.request_active(

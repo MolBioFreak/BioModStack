@@ -12,7 +12,7 @@ import { BioXpWorkflowProfilesContext } from './BioXpWorkflowProfiles';
 export const TIP_TRAYS = [1, 2, 3, 4] as const;
 export type TipTrayNumber = typeof TIP_TRAYS[number];
 
-const TIP_TYPES = ['T10', 'T50', 'T200', 'T201'] as const;
+const SELECTABLE_TIP_TYPES = ['T10', 'T50', 'T200'] as const;
 const TIP_POLICY_MODES = [
     { value: '', label: 'Method default' },
     { value: 'manual', label: 'Manual (explicit steps)' },
@@ -22,7 +22,7 @@ const TIP_POLICY_MODES = [
 ] as const;
 
 const tipTypeForProfile = (id: string): WorkflowTipRack['tip_type'] =>
-    TIP_TYPES.find(t => id.endsWith(`-${t}`)) ?? null;
+    SELECTABLE_TIP_TYPES.find(t => id.endsWith(`-${t}`)) ?? null;
 
 const tipTypeLabel = (tipType: WorkflowTipRack['tip_type'] | undefined): string => {
     if (!tipType) return 'Unset';
@@ -198,6 +198,7 @@ export function BioXpBetaTipsStep({
                                         onChange={e => {
                                             const value = e.target.value;
                                             onSelectTray(tray);
+                                            if (value === 'T201') return;
                                             if (value === '__empty') {
                                                 onPlanChange(updateRackInPlan(plan, tray, { tips: 'empty', tip_type: null }));
                                             } else if (value === '') {
@@ -210,9 +211,10 @@ export function BioXpBetaTipsStep({
                                         }}
                                     >
                                         <option value="">Not set</option>
-                                        <option value="T10">10 µL</option>
-                                        <option value="T50">50 µL</option>
-                                        <option value="T200">200 µL</option>
+                                        {rack?.tip_type === 'T201' && <option value="T201" disabled>Unknown</option>}
+                                        {SELECTABLE_TIP_TYPES.map(t => (
+                                            <option key={t} value={t}>{`${t.slice(1)} µL`}</option>
+                                        ))}
                                         <option value="__empty">Empty</option>
                                     </select>
                                 </label>
@@ -386,14 +388,18 @@ export function BioXpBetaTipRackPanel({ plan, tray, onPlanChange, generation }: 
                         <select
                             aria-label={`Tip rack ${tray} tip type`}
                             value={rack?.tip_type ?? ''}
-                            onChange={e => onPlanChange(updateRackInPlan(plan, tray, {
-                                tip_type: (e.target.value || null) as WorkflowTipRack['tip_type'],
-                                tips: rack?.tips ?? 'full',
-                            }))}
+                            onChange={e => {
+                                if (e.target.value === 'T201') return;
+                                onPlanChange(updateRackInPlan(plan, tray, {
+                                    tip_type: (e.target.value || null) as WorkflowTipRack['tip_type'],
+                                    tips: rack?.tips ?? 'full',
+                                }));
+                            }}
                         >
                             <option value="">Not set</option>
-                            {TIP_TYPES.map(t => (
-                                <option key={t} value={t}>{t === 'T201' ? 'Unknown' : `${t.slice(1)} µL`}</option>
+                            {rack?.tip_type === 'T201' && <option value="T201" disabled>Unknown</option>}
+                            {SELECTABLE_TIP_TYPES.map(t => (
+                                <option key={t} value={t}>{`${t.slice(1)} µL`}</option>
                             ))}
                         </select>
                     </label>

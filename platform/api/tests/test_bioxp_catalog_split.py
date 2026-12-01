@@ -35,7 +35,7 @@ def test_actual_wire_through_http_relay(view):
     assert response.status_code == 200, response.text
     assert response.json() == wire
     assert calls == [("operator_control_catalog", {"params": {"view": view, "z_target_steps": -2147483648}, "expected_generation": 7, "require_fresh": False}),
-                     ("operator_control_catalog_v2", {"expected_generation": 7, "params": {"schema_version": "bioxp.operator_control_catalog.v2", "view": view}})]
+                     ("operator_control_catalog_v2", {"expected_generation": 7, "params": {"schema_version": "bioxp.operator_control_catalog.v2", "view": view}, "use_cache": False})]
 
 
 @pytest.mark.parametrize("cancel", [False, True])

@@ -471,6 +471,7 @@ async def operator_control_catalog(
             params={"schema_version": "bioxp.operator_control_catalog.v2", **view_params,
                     **({"assessment_base": canonical_assessment_base}
                        if view == "assessment" and isinstance(canonical_assessment_base, str) else {})},
+            use_cache=False,
         ),
     )]
     try:

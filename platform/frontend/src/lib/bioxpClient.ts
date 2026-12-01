@@ -2147,6 +2147,7 @@ function subscribeOperatorUpdates(client: QueryClient, generation: number) {
                     if (ids.size > 0) {
                         void client.invalidateQueries({ queryKey: ['bioxp', 'protocols', 'jobs'] });
                         void client.invalidateQueries({ queryKey: ['bioxp', 'methods', 'active-runs'] });
+                        void client.invalidateQueries({ queryKey: ['bioxp', 'beta-active-runs'] });
                     }
                 }
             } catch (error) {

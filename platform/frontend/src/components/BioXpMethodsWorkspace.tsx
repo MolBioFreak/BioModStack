@@ -30,14 +30,6 @@ const TERMINAL_RUN_STATUSES = new Set(['completed', 'succeeded', 'failed', 'abor
 const isTerminalRunStatus = (status: unknown): boolean =>
     typeof status === 'string' && TERMINAL_RUN_STATUSES.has(status.toLowerCase());
 
-/** Treats plain-string 404/422/503 pre-dispatch submission errors as definite refusals (in addition to definiteMethodRefusal). */
-function isPreDispatchSubmissionRefusal(error: unknown): boolean {
-    if (definiteMethodRefusal(error)) return true;
-    const response = (error as { response?: { status?: unknown; data?: { detail?: unknown } } })?.response;
-    const status = response?.status;
-    const detail = response?.data?.detail;
-    return (status === 404 || status === 422 || status === 503) && typeof detail === 'string' && detail.trim().length > 0;
-}
 const enc = encodeURIComponent;
 const clone = <T,>(v: T): T => v === undefined ? v : JSON.parse(JSON.stringify(v));
 const recordEqual = (a: unknown, b: unknown): boolean => {
@@ -321,7 +313,7 @@ export function BioXpMethodsWorkspace({ generation, connected, controlsEnabled, 
             if (result.job_id !== jobId) throw new Error('Returned identity differs; reconcile original canonical identity, no retry.');
             if (authority.current.generation === currentGeneration) setAccepted(result);
         } catch (e) {
-            if (attempt && isPreDispatchSubmissionRefusal(e)) { const refused = { ...attempt, refused: true }; setRun(refused); remember(refused); }
+            if (attempt && definiteMethodRefusal(e)) { const refused = { ...attempt, refused: true }; setRun(refused); remember(refused); }
             setError(bioXpErrorText(e));
         } finally { busyRef.current = false; setBusy(false); }
     }
@@ -553,7 +545,7 @@ export function BioXpMethodsWorkspace({ generation, connected, controlsEnabled, 
                 <BioXpWorkflowProfilesContext.Provider value={{ profiles: [...(Array.isArray(plates.data?.profiles) ? plates.data!.profiles as MethodValue[] : []), ...publishedTipProfiles(methodRows<MethodValue>(starters.data))], custodyObjects: Array.isArray(object(object(catalog.data?.authoring).custody).objects) ? object(object(catalog.data?.authoring).custody).objects as MethodValue[] : [], loading: starters.isLoading, error: starters.isError, pin: profile => { if (dependencies.labware_profiles !== undefined && !Array.isArray(dependencies.labware_profiles)) setNotice('Profile identity assigned. Retained null/expression profile dependencies were not replaced; edit Dependencies explicitly to pin its source metadata.'); editVersion.current++; setValues(previous => ({ ...previous, dependencies: pinLabwareProfile(previous.dependencies, profile) })); } }}>
                 <BioXpMethodDeckWorkbench uiLayout={uiLayout} holderTargets={mapHolderTargets} view={view} onView={setView} advancedHost={advancedHost} checkLeft={checkLeft} checkRight={checkRight} onShowExamples={() => { setMenu('advanced'); const panel = examplesRef.current; if (panel) { panel.open = true; setTimeout(() => panel.querySelector<HTMLSelectElement>('select')?.focus(), 0); } }} key={`method-${authoringEpoch}`} method={activeDraft} onChange={setActive} bindings={bindings} onBindingsChange={setBindings} catalog={catalog.data ?? {}} rootSchema={rootSchema} findings={methodStepFindings(check?.result, check ? object(check.input.method) : draft)} preview={freshCheck?.result} initialState={methodInitialState(freshCheck?.result.simulation, currentInput.initial_state)} dependencies={dependencies} recordedAlignment={typeof headReference.data === 'number' ? headReference.data : null} onRefreshAlignment={() => void headReference.refetch()} executionInput={currentInput} executionContext={{ pinned: unchangedSinceSave && savedMethod ? { id: savedMethod.id, revision: savedMethod.revision } : null, basis: savedMethod ? { id: savedMethod.id, revision: savedMethod.revision, edited: !unchangedSinceSave } : null, generation }} />
                 </BioXpWorkflowProfilesContext.Provider></RepairWorkspaceContext.Provider>
-                {previewOpen && check && <details open className="bxw-preview"><summary>Step-by-step preview</summary><BioXpMethodApplicationFields value={check.result.resolved} /><BioXpMethodPreview result={check.result} initialState={check.input.initial_state} custodyDestinations={Array.isArray(object(object(catalog.data?.authoring).custody).destinations) ? object(object(catalog.data?.authoring).custody).destinations as MethodValue[] : []} /></details>}
+                {previewOpen && check && <details open className="bxw-preview"><summary>Step-by-step preview</summary><BioXpMethodApplicationFields value={check.result.resolved} /><BioXpMethodPreview result={check.result} initialState={check.input.initial_state} custodyDestinations={Array.isArray(object(object(catalog.data?.authoring).custody).destinations) ? object(object(catalog.data?.authoring).custody).destinations as MethodValue[] : []} holderTargets={mapHolderTargets} /></details>}
             </>}
         </div>
         <div role="tabpanel" id="method-runs-panel" aria-labelledby="method-tab-2" hidden={tab !== 'Runs'}>
@@ -609,6 +601,7 @@ export function BioXpMethodsWorkspace({ generation, connected, controlsEnabled, 
                     storageBusy={storageBusy}
                     busyRef={busyRef}
                     onBusyChange={setBusy}
+                    holderTargets={mapHolderTargets}
                 />
             ) : <>
                 <h3>Runs</h3>
@@ -618,10 +611,10 @@ export function BioXpMethodsWorkspace({ generation, connected, controlsEnabled, 
                 {discovery.isError && <p role="status">Robot run discovery unavailable: {bioXpErrorText(discovery.error)}</p>}
                 {run && <section aria-label="Immutable method run"><h3>{runDisplayTitle}</h3><p>Started {when(run.startedAt)}{run.saved ? ` · saved revision ${run.saved.revision}` : Object.keys(run.snapshot).length ? ' · unsaved draft' : ' · robot run'} <BioXpCopyId label="job ID" value={run.jobId} /> <BioXpCopyId label="request key" value={run.key} /></p>{runMessage && <p role="status">{runMessage}</p>}<p>{runContext.data?.method === null ? 'No authored method snapshot was recorded for this robot job.' : 'An exact copy of this method is kept with the run; later edits never change it.'}</p>{runContext.isError && <p role="status">Original method context unavailable; native progress remains visible.</p>}
                     {run.refused ? <p>Definite pre-admission refusal; nothing started for this submission. No nonexistent-job polling.</p> : <BioXpWorkflowJobMonitor onHeld={showHeldRun} recoveryReport={visibleReport} onObserved={setLiveObservation} methodsFacade visible={visible && (tab === 'Runs' || tab === 'Methods')} jobId={run.jobId} generation={generation} connected={connected} controlsEnabled={controlsEnabled} busyRef={busyRef} onBusyChange={setBusy} submitting={busy} pending={runPending} acceptedJob={accepted} />}
-                    {object(liveObservation).job_id === run.jobId && <BioXpMethodProgress report={object(object(object(liveObservation).execution).runtime_state)} context={activeRunContext} />}
+                    {object(liveObservation).job_id === run.jobId && <BioXpMethodProgress report={object(object(object(liveObservation).execution).runtime_state)} context={activeRunContext} holderTargets={mapHolderTargets} />}
                     <button type="button" disabled={storageBusy} onClick={cloneRunToDraft}>Clone original method</button>
                     <button type="button" disabled={storageBusy} onClick={loadRunReport}>Load method report</button>
-                    {visibleReport && <><h4>Report</h4><BioXpMethodProgress report={visibleReport} context={activeRunContext} /><BioXpMethodApplicationFields value={report} /><button type="button" onClick={() => download(report, `${String(report!.job_id)}-report.json`)}>Export report</button>
+                    {visibleReport && <><h4>Report</h4><BioXpMethodProgress report={visibleReport} context={activeRunContext} holderTargets={mapHolderTargets} /><BioXpMethodApplicationFields value={report} /><button type="button" onClick={() => download(report, `${String(report!.job_id)}-report.json`)}>Export report</button>
                         <label>Exact recovery occurrence<select aria-label="Exact recovery occurrence" value={occurrence} onChange={e => { setOccurrence(e.target.value); setNativeAction(''); }}><option value="">Select original occurrence…</option>{reportProvenance(report).map((p: unknown, index: number) => <option key={String(object(p).occurrence_id)} value={String(object(p).occurrence_id)}>Step {index + 1}: {occurrenceSteps({ provenance: reportProvenance(report) } as MethodCompile, object(object(report?.method_snapshot).method)).get(String(object(p).occurrence_id))?.label ?? String(object(p).step_id ?? 'step')}</option>)}</select></label>
                         <label>Exact native action<select aria-label="Recovery native action" value={nativeAction} onChange={e => setNativeAction(e.target.value)}><option value="">Whole authored occurrence (review partial children)</option>{reportProvenance(report).filter(p => p.occurrence_id === occurrence).flatMap(p => Array.isArray(p.native_action_ids) ? p.native_action_ids : []).map((action, index) => <option key={String(action)} value={String(action)}>Robot action {index + 1}</option>)}</select></label>
                         <p>Unspecified recovery assumptions retain the original snapshot. Select null or edit explicitly to override; current next-draft assumptions are separate.</p><MethodFields label="Recovery initial assumptions" value={recoveryInitialState} onChange={setRecoveryInitialState} />{recoveryEvidence && <p role="status">Recovery draft prepared from the original run.</p>}<button type="button" disabled={storageBusy || !occurrence} onClick={() => void recovery()}>Create recovery draft</button><p>Whole original method for editing, not a runnable suffix or a physical inventory. New draft only, never Continue-as-retry. Review partial effects, generated setup and excluded actions explicitly; no automatic lift, load or aspiration replay.</p></>}

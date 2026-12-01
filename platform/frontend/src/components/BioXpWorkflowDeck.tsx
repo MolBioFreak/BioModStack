@@ -259,7 +259,7 @@ export function BioXpWorkflowDeck({ selection, onChange, readOnly = false, live,
                 {deckRegions.map(region => <g key={region.id} className={`bwd-region${selection.station === region.id ? ' is-active' : ''}`} role={readOnly ? 'img' : 'button'} tabIndex={readOnly ? undefined : 0}
                     data-station={region.id} aria-label={`Select ${region.label}`} aria-pressed={selection.station === region.id} aria-disabled={live ? !!live.stationDisabledReason(region.id) : undefined} onClick={e => activate(e, () => chooseStation(region.id))} onKeyDown={e => keyboardStation(e, region.id)} onDoubleClick={live ? () => zoomTo(region.bounds) : undefined}>
                     <title>{region.label} · {live?.stationDisabledReason(region.id) ?? 'illustration-derived outline estimate'}</title>
-                    {region.layers.map(layer => <polygon key={layer.name} className={`bwd-region-${layer.name}`} points={layer.points.map(p => `${p.x},${p.y}`).join(' ')} />)}
+                    {region.layers.filter(layer => !(region.id === 'LOC_TROUGH' && layer.name === 'opening')).map(layer => <polygon key={layer.name} className={`bwd-region-${layer.name}`} points={layer.points.map(p => `${p.x},${p.y}`).join(' ')} />)}
                     <text className="bwd-map-label" x={region.bounds.x} y={region.bounds.y - 15}>{region.label}</text>
                 </g>)}
                 {holder.length > 0 && <g className="bwd-holder" aria-label="Bulk reagent holder positions">

@@ -6,7 +6,7 @@ import { previewActionDestination } from '../lib/bioxpWorkflowPlan';
 import { occurrenceSteps } from './BioXpMethodPlanSummary';
 import { object } from './BioXpMethodFields';
 import { methodStateAfter, methodVessels } from '../lib/bioxpMethodSimulation';
-import { deckResources } from '../lib/bioxpWorkflowDeck';
+import { deckResources, type HolderTarget } from '../lib/bioxpWorkflowDeck';
 export function nativeMethodActions(document: unknown): MethodValue[] {
     return (Array.isArray(object(document).stages) ? object(document).stages as unknown[] : []).flatMap(stage => Array.isArray(object(stage).actions) ? object(stage).actions as MethodValue[] : []);
 }
@@ -21,7 +21,7 @@ function nativeGeometryContext(value: unknown, path = 'params'): { path: string;
         return nativeGeometryContext(child, childPath);
     });
 }
-export function BioXpMethodPreview({ result, initialState, custodyDestinations = [] }: { result: MethodCompile; initialState?: unknown; custodyDestinations?: MethodValue[] }) {
+export function BioXpMethodPreview({ result, initialState, custodyDestinations = [], holderTargets }: { result: MethodCompile; initialState?: unknown; custodyDestinations?: MethodValue[]; holderTargets?: HolderTarget[] }) {
     const [selected, setSelected] = useState('');
     const provenance = result.provenance ?? [];
     const row = provenance.find(p => p.occurrence_id === selected) ?? provenance[0];
@@ -39,7 +39,7 @@ export function BioXpMethodPreview({ result, initialState, custodyDestinations =
         <select aria-label="Preview occurrence" value={String(row?.occurrence_id ?? '')} onChange={e => { setSelected(e.target.value); setChild(0); }}>{provenance.map(p => <option key={String(p.occurrence_id)} value={String(p.occurrence_id)}>{String(p.step_id)} · {String(p.occurrence_id)} · {JSON.stringify(p.loop_path)}</option>)}</select>
         <ol>{actions.map((a, i) => <li key={String(a.action_id)}><button type="button" onClick={() => setChild(i)}>{String(a.action_id)} · {String(a.kind)}</button></li>)}</ol>
         <p>Station: {destination.station ?? 'No emitted station / non-XY action'} · head-reference well: {destination.well ?? 'unspecified'}</p>
-        <BioXpWorkflowDeck readOnly canvas compact selection={{ station: destination.station ?? '', wells: destination.well ? [destination.well] : [] }} onChange={() => {}} overlay={<g aria-label="Simulated contents after occurrence">{vessels.map(vessel => {
+        <BioXpWorkflowDeck readOnly canvas compact holderTargets={holderTargets} selection={{ station: destination.station ?? '', wells: destination.well ? [destination.well] : [] }} onChange={() => {}} overlay={<g aria-label="Simulated contents after occurrence">{vessels.map(vessel => {
             const resource = deckResources.find(r => r.id === vessel.station || r.locationId != null && String(r.locationId) === String(vessel.station));
             const point = resource?.points.find(p => p.well === vessel.well);
             if (!point) return null;
@@ -104,7 +104,7 @@ function AttemptEvidence({ actions }: { actions: unknown }) {
         })}</ul>;
     })}</>;
 }
-export function BioXpMethodProgress({ report, context }: { report: MethodValue; context?: MethodValue }) {
+export function BioXpMethodProgress({ report, context, holderTargets }: { report: MethodValue; context?: MethodValue; holderTargets?: HolderTarget[] }) {
     const workflow = object(report.workflow);
     const { occurrence, current, label } = methodOccurrence(workflow, context);
     const provenance = Array.isArray(context?.provenance) ? context.provenance as MethodValue[] : [];
@@ -123,7 +123,7 @@ export function BioXpMethodProgress({ report, context }: { report: MethodValue; 
         <details open><summary>Run deck · planned targets, not measured position</summary>
             {targets.length > 1 && <label>Show target <select value={targets[focus] ? focus : 0} onChange={e => setFocus(Number(e.target.value))}>{targets.map((t,i) => <option key={i} value={i}>{t.station} {t.well}</option>)}</select></label>}
             {!target && <p>No deck target reported for this action.</p>}
-            <BioXpWorkflowDeck readOnly canvas compact selection={{ station: target?.station ?? '', wells: target?.well ? [target.well] : [] }} onChange={() => {}} />
+            <BioXpWorkflowDeck readOnly canvas compact holderTargets={holderTargets} selection={{ station: target?.station ?? '', wells: target?.well ? [target.well] : [] }} onChange={() => {}} />
         </details></div>}{occurrence != null && <p role="status">Current occurrence: {label ?? String(occurrence)} · {String(current?.occurrence_id ?? occurrence)} · {String(workflow.phase ?? 'unknown')}{current && ` · ${JSON.stringify({ call_path: current.call_path, loop_path: current.loop_path })}`}</p>}{(Array.isArray(report.events) ? report.events : []).filter(e => object(e).event === 'recovery_decision').map((event, i) => {
         const detail = object(object(event).detail);
         return <p key={i}>Operator decision: {String(detail.decision ?? 'not reported').replaceAll('_', ' ')} · {String(detail.source_occurrence_id ?? '')} · {String(detail.native_action_id ?? '')} · attempt {String(detail.expected_attempt ?? 'not reported')}. Decision recorded, not physical verification.</p>;

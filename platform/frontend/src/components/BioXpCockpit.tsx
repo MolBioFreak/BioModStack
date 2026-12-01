@@ -517,9 +517,9 @@ function BioXpCockpitInner({ initialTab, router }: { initialTab?: ControlTab; ro
             '/api/bioxp/methods/runs',
             { params: { expected_connection_generation: generation, limit: 5 }, timeout: 8000 },
         )).data,
-        enabled: uiLayout === 'beta' && linkConnected && documentVisible && generation > 0,
+        enabled: uiLayout === 'beta' && linkConnected && documentVisible && generation > 0 && controlTab !== 'workflows',
         retry: false,
-        refetchInterval: uiLayout === 'beta' && linkConnected && documentVisible ? 10_000 : false,
+        refetchInterval: uiLayout === 'beta' && linkConnected && documentVisible && controlTab !== 'workflows' ? 10_000 : false,
         refetchIntervalInBackground: false,
     });
     const activeBetaRun = useMemo<ActiveBetaRunSummary | null>(() => {
@@ -881,7 +881,7 @@ function BioXpCockpitInner({ initialTab, router }: { initialTab?: ControlTab; ro
         ? liveAbortAction?.enabled === true
         : retainedInterruptsRef.current.abortAction !== undefined
             ? retainedInterruptsRef.current.abortAction.enabled === true
-            : true;
+            : false;
     const liveGripperStopAction = operatorActionForPath('/motion/diagnostics/stop');
     if (catalog !== undefined) {
         retainedInterruptsRef.current.gripperStopAction = liveGripperStopAction;

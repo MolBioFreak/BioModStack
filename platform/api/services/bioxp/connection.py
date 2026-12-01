@@ -283,6 +283,8 @@ class BioXpConnectionService:
                 source = (payload["source_instance_id"], payload["ownership_generation"])
                 replaced = self._update_source is not None and self._update_source[0] != source[0]
                 self._update_source = source
+                # Invalidate cached v2 queries before waking waiters so follow-up reads stay fresh.
+                self._invalidate_v2_query_cache()
                 for future, values in tuple(self._update_waiters.items()):
                     if values[:2] == cursor or replaced:
                         self._update_waiters.pop(future, None)
@@ -625,6 +627,7 @@ class BioXpConnectionService:
         expected_generation: int,
         params: dict[str, Any] | None = None,
         path_params: dict[str, str] | None = None,
+        use_cache: bool = True,
     ) -> dict[str, Any]:
         # These registered GETs are passive observations. Stored status does
         # not grant or revoke admission; connection identity is checked below.
@@ -654,7 +657,7 @@ class BioXpConnectionService:
                     revision = self._v2_query_revision
                     # Uncached reads never queue behind other queries. Only
                     # duplicate cacheable reads share a lock, within this epoch.
-                    if cache_key is not None:
+                    if use_cache and cache_key is not None:
                         if len(self._v2_query_locks) > 64 and cache_key not in self._v2_query_locks:
                             stale_lock_keys = [
                                 k for k, existing_lock in self._v2_query_locks.items()
@@ -667,7 +670,7 @@ class BioXpConnectionService:
                         lock = asyncio.Lock()
                     async with lock:
                         now = asyncio.get_running_loop().time()
-                        if cache_key is not None:
+                        if use_cache and cache_key is not None:
                             cached = self._v2_query_cache.get(cache_key)
                             if cached is not None:
                                 cached_generation, cached_at, cached_payload = cached

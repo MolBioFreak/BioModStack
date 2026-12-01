@@ -93,9 +93,15 @@ export function BioXpWorkflowJobMonitor({ jobId, generation, connected, controls
             void query.refetch();
         } catch (error) {
             if (recoveryIdentity && dispatchedRecoveryKey) {
-                const hasHttpResponse = Boolean((error as { response?: unknown })?.response);
-                if (hasHttpResponse) recoveryKeys.current.delete(recoveryIdentity);
-                else recoveryKeys.current.set(recoveryIdentity, { key: dispatchedRecoveryKey, body: bodyJson, pending: false });
+                const status = (error as { response?: { status?: unknown } })?.response?.status;
+                const definitePreDispatchRejection =
+                    definiteMethodRefusal(error)
+                    || (typeof status === 'number' && status >= 400 && status < 500 && status !== 408 && status !== 429);
+                if (definitePreDispatchRejection) {
+                    recoveryKeys.current.delete(recoveryIdentity);
+                } else {
+                    recoveryKeys.current.set(recoveryIdentity, { key: dispatchedRecoveryKey, body: bodyJson, pending: true });
+                }
             }
             if (identity.current.jobId === jobId && identity.current.generation === generation) setLocalError(bioXpErrorText(error));
         }

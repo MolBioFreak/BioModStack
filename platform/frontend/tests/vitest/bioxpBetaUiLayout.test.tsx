@@ -342,7 +342,7 @@ describe('BioXP Beta UI layout toggle, persistence, and shared fixes', () => {
                 if (submitRefuse422) {
                     throw new AxiosError('Unprocessable', 'ERR_BAD_RESPONSE', config, undefined, {
                         config, status: 422, statusText: 'Unprocessable Entity', headers: {},
-                        data: { detail: 'Method failed pre-dispatch validation' },
+                        data: { detail: { delivery: 'not_submitted', message: 'Method failed pre-dispatch validation' } },
                     });
                 }
                 const body = typeof config.data === 'string' ? JSON.parse(config.data) : config.data;
@@ -500,7 +500,7 @@ describe('BioXP Beta UI layout toggle, persistence, and shared fixes', () => {
         expect(reportFetches).toBe(1);
         expect(split.textContent).toContain('Aspirate beads');
 
-        // Plain-string HTTP 422 submission refusal marks run refused and resets ack immediately in Beta UI!
+        // Structured pre-dispatch HTTP 422 submission refusal marks run refused and resets ack immediately in Beta UI!
         submitRefuse422 = true;
         await act(async () => host.querySelector<HTMLButtonElement>('#method-tab-0')!.click());
         await settle(20);

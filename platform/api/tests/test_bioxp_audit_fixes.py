@@ -750,3 +750,140 @@ async def test_methods_collection_list_avoids_n_plus_one_and_saved_run_404_has_d
             assert "message" in missing_rev.json()["detail"]
     finally:
         await engine.dispose()
+
+@pytest.mark.asyncio
+async def test_combined_catalog_bypasses_v2_cache_for_v1_v2_coherence(tmp_path):
+    clients = []
+    service = _service(tmp_path, clients)
+    await service.save_profile(BioXpProfile(api_url="http://robot:8123"))
+    gen = (await service.connect()).generation
+    version = 1
+    calls = []
+
+    async def fake_request(route_name, **kwargs):
+        calls.append((route_name, deepcopy(kwargs.get("params"))))
+        view = (kwargs.get("params") or {}).get("view")
+        if route_name == "operator_control_catalog":
+            return {
+                "version": version,
+                "actions": [],
+                **({"catalog_view": view, "assessment_revision": f"v1-{version}"} if view else {}),
+            }
+        if route_name == "operator_control_catalog_v2":
+            return {
+                "version": version,
+                "actions": [],
+                "dashboard": {"telemetry": {"pipettes": {"channels": []}}},
+                **({"catalog_view": view, "assessment_revision": f"v2-{version}"} if view else {}),
+            }
+        raise AssertionError(route_name)
+
+    clients[0].request = fake_request
+    app = FastAPI()
+    app.state.bioxp_runtime = SimpleNamespace(connection=service)
+    app.include_router(router, prefix="/api/bioxp")
+    try:
+        warm = await service.request_active_v2_query(
+            "operator_control_catalog_v2",
+            expected_generation=gen,
+            params={"schema_version": "bioxp.operator_control_catalog.v2"},
+        )
+        assert warm["version"] == 1
+        assert len(calls) == 1
+
+        version = 2
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+            resp = await client.get("/api/bioxp/operator-controls/catalog")
+            assert resp.status_code == 200, resp.text
+            body = resp.json()
+            assert body["version"] == 2
+            assert body["canonical"]["version"] == 2
+
+            version = 3
+            resp_assess = await client.get(
+                "/api/bioxp/operator-controls/catalog",
+                params={"view": "assessment"},
+            )
+            assert resp_assess.status_code == 200, resp_assess.text
+            assess_body = resp_assess.json()
+            assert assess_body["version"] == 3
+            assert assess_body["canonical"]["version"] == 3
+    finally:
+        await service.close()
+
+
+@pytest.mark.asyncio
+async def test_operator_updates_loop_invalidates_v2_query_cache(tmp_path):
+    version = 1
+    dashboard_calls = 0
+    update_payload = {
+        "schema_version": "bioxp.operator_updates.v1",
+        "source_instance_id": "native-A",
+        "ownership_generation": 1,
+        "next_after_sequence": 1,
+        "pose_sequence": 1,
+        "changed_command_ids": ["cmd-1"],
+        "active_command_ids": [],
+        "has_more": False,
+        "reset": False,
+        "pose": None,
+    }
+
+    async def transport(request: httpx.Request) -> httpx.Response:
+        nonlocal dashboard_calls
+        if request.url.path == "/status":
+            return httpx.Response(200, json={"runtime_ready": True})
+        if request.url.path == "/operator/v2/dashboard":
+            dashboard_calls += 1
+            return httpx.Response(
+                200,
+                json={
+                    "version": version,
+                    "telemetry": {"pipettes": {"channels": [{"channel": 0, "software_initialized": version > 1}]}},
+                },
+            )
+        if request.url.path == "/operator/updates":
+            return httpx.Response(200, json=deepcopy(update_payload))
+        raise AssertionError(f"Unexpected path {request.url.path}")
+
+    async def resolve(_host: str) -> tuple[str, ...]:
+        return ("100.64.0.10",)
+
+    service = BioXpConnectionService(
+        BioXpProfileStore(tmp_path / "profile.json"),
+        BioXpTargetPolicy(allowed_hosts={"robot"}, allowed_cidrs={"100.64.0.0/10"}, resolver=resolve),
+        client_factory=lambda target: BioXpRobotClient(target, transport=httpx.MockTransport(transport)),
+        initial_generation=0,
+    )
+    await service.save_profile(BioXpProfile(api_url="http://robot:8123"))
+    gen = (await service.connect()).generation
+    params = {"schema_version": "bioxp.operator_dashboard.v2"}
+    try:
+        first = await service.request_active_v2_query("operator_dashboard_v2", expected_generation=gen, params=params)
+        second = await service.request_active_v2_query("operator_dashboard_v2", expected_generation=gen, params=params)
+        assert first["version"] == 1 and second == first
+        assert dashboard_calls == 1
+        assert service._v2_query_cache
+        assert service._last_v2_pipettes is not None
+
+        version = 2
+        update_payload["next_after_sequence"] = 2
+        await service.operator_updates(expected_generation=gen, after_sequence=1, wait_s=0.0)
+        assert service._v2_query_cache == {}
+        assert service._last_v2_pipettes is None
+
+        third = await service.request_active_v2_query("operator_dashboard_v2", expected_generation=gen, params=params)
+        assert third["version"] == 2
+        assert dashboard_calls == 2
+
+        version = 3
+        update_payload["source_instance_id"] = "native-B"
+        update_payload["changed_command_ids"] = []
+        await service.operator_updates(expected_generation=gen, after_sequence=2, wait_s=0.0)
+        assert service._v2_query_cache == {}
+
+        fourth = await service.request_active_v2_query("operator_dashboard_v2", expected_generation=gen, params=params)
+        assert fourth["version"] == 3
+        assert dashboard_calls == 3
+    finally:
+        await service.close()

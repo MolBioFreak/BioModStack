@@ -40,6 +40,12 @@ import { BioXpOperatorControlTabs } from '../../src/components/BioXpOperatorCont
 import { BioXpWorkflowMaterials } from '../../src/components/BioXpWorkflowMaterials';
 import { BioXpSampleSheetImport } from '../../src/components/BioXpSampleSheetImport';
 import { Layout } from '../../src/components/Layout';
+import { BioXpMethodsWorkspace } from '../../src/components/BioXpMethodsWorkspace';
+import { BioXpWorkflowMutationProvider } from '../../src/components/BioXpWorkflowMutationOwner';
+import { BioXpCockpit } from '../../src/components/BioXpCockpit';
+import { BioXpBetaTipsStep, BioXpBetaTipRackPanel } from '../../src/components/BioXpBetaTipsStep';
+import { BioXpBetaRunsSplit } from '../../src/components/BioXpBetaRunsSplit';
+import { BIOXP_UI_LAYOUT_KEY } from '../../src/lib/bioxpUiLayout';
 import { ThemeProvider } from '../../src/components/ThemeProvider';
 import type { WorkflowDeckPlan } from '../../src/lib/bioxpWorkflowPlan';
 import type { MethodCompile } from '../../src/lib/bioxpMethods';
@@ -255,6 +261,7 @@ describe('3. bioxpClient cache, idempotency, updates invalidation, and catalog r
         let sendUpdate!: (wire: BioXpOperatorUpdates) => void;
         let jobsReads = 0;
         let activeRunsReads = 0;
+        let betaActiveRunsReads = 0;
         const baseWire: BioXpOperatorUpdates = {
             schema_version: 'bioxp.operator_updates.v1',
             source_instance_id: 'inst-1',
@@ -277,7 +284,7 @@ describe('3. bioxpClient cache, idempotency, updates invalidation, and catalog r
                 });
             }
             if (config.url === '/api/bioxp/protocols/jobs') { jobsReads += 1; return ok({ rows: [] }); }
-            if (config.url === '/api/bioxp/methods/runs') { activeRunsReads += 1; return ok({ rows: [] }); }
+            if (config.url === '/api/bioxp/methods/runs') { if (config.params?.limit === 5) betaActiveRunsReads += 1; else activeRunsReads += 1; return ok({ rows: [] }); }
             throw new Error(`Unexpected ${config.url}`);
         };
         function Observer() {
@@ -287,12 +294,17 @@ describe('3. bioxpClient cache, idempotency, updates invalidation, and catalog r
                 queryKey: ['bioxp', 'methods', 'active-runs', 7],
                 queryFn: async () => (await api.get('/api/bioxp/methods/runs')).data,
             });
+            useQuery({
+                queryKey: ['bioxp', 'beta-active-runs', 7],
+                queryFn: async () => (await api.get('/api/bioxp/methods/runs', { params: { limit: 5 } })).data,
+            });
             return null;
         }
         await act(async () => root.render(<QueryClientProvider client={client}><Observer /></QueryClientProvider>));
         await act(async () => { await vi.advanceTimersByTimeAsync(20); });
         expect(jobsReads).toBe(1);
         expect(activeRunsReads).toBe(1);
+        expect(betaActiveRunsReads).toBe(1);
 
         await act(async () => {
             sendUpdate({ ...baseWire, next_after_sequence: 2, changed_command_ids: ['cmd-99'] });
@@ -300,6 +312,7 @@ describe('3. bioxpClient cache, idempotency, updates invalidation, and catalog r
         });
         expect(jobsReads).toBe(2);
         expect(activeRunsReads).toBe(2);
+        expect(betaActiveRunsReads).toBe(2);
     });
 
     it('keeps cached catalog across enabled toggles and resets corrupted baseline on baseline-missing error', async () => {
@@ -456,14 +469,14 @@ describe('4. Unified deck canvas, cached Bulk Reagent Holder coordinates, execut
     });
 });
 
-describe('5. Heated lid readout and direct heaters_off primitive', () => {
-    it('displays thermal_blocks_c.lid (and nest/pedestal passive fallbacks) and invokes /thermal/heaters_off when present', async () => {
+describe('5. Heated lid readout (axis: null) and workflow thermal_off', () => {
+    it('displays thermal_blocks_c.lid without claiming nonexistent axis 1 and uses workflow thermal_off for Heaters off', async () => {
         const posts: Array<{ url: string; body: unknown }> = [];
         api.defaults.adapter = async config => {
             if (config.url === '/api/bioxp/operator-controls/thermal/readings') {
                 return {
                     data: {
-                        services: [],
+                        services: [{ board: 6, axis: 1, current_c: 999.0, target_c: 88.0, fan_speed: 255 }],
                         chiller_blocks_c: { rc: 4.1, oc: 8.2 },
                         thermal_blocks_c: { lid: 105.3, nest: 72.4, pedestal: 39.8 },
                     },
@@ -471,6 +484,22 @@ describe('5. Heated lid readout and direct heaters_off primitive', () => {
                 };
             }
             posts.push({ url: config.url!, body: config.data ? JSON.parse(config.data) : undefined });
+            if (config.url === '/api/bioxp/methods/compile') {
+                return { data: { document: { protocol_id: 'heaters-off', stages: [] }, issues: [] }, status: 200, statusText: 'OK', headers: {}, config };
+            }
+            if (config.url === '/api/bioxp/protocols/submit') {
+                const body = JSON.parse(config.data);
+                const id = `protocol-live-${createHash('sha256').update(body.idempotency_key).digest('hex')}`;
+                return {
+                    data: {
+                        job_id: id,
+                        status: 'completed',
+                        command: { command_id: id, idempotency_key: body.idempotency_key, status: 'completed', terminal: true },
+                        execution: { dry_run: false, runtime_state: { workflow: { command_id: id, phase: 'terminal', child_command_ids: [] }, action_results: [] } },
+                    },
+                    status: 202, statusText: 'Accepted', headers: {}, config,
+                };
+            }
             return { data: { status: 'completed', command_id: 'c-1', action_id: 'thermal.off' }, status: 200, statusText: 'OK', headers: {}, config };
         };
         const actions = [{
@@ -487,13 +516,17 @@ describe('5. Heated lid readout and direct heaters_off primitive', () => {
         ));
         await tick();
         expect(host.querySelector('[data-bank="lid"] .bx-th-now')?.textContent).toContain('105.3 °C');
+        expect(host.querySelector('[data-bank="lid"] .bx-th-now')?.textContent).not.toContain('999.0');
+        expect(host.querySelector('[data-bank="lid"] [data-target="lid"]')?.textContent).toBe('—');
         expect(host.querySelector('[data-bank="nest"] .bx-th-now')?.textContent).toContain('72.4 °C');
         expect(host.querySelector('[data-bank="pedestal"] .bx-th-now')?.textContent).toContain('39.8 °C');
 
         const heatersOff = host.querySelector('button[aria-label="Heaters off"]') as HTMLButtonElement;
         await act(async () => heatersOff.click());
-        await tick();
-        expect(posts.some(p => p.url === '/api/bioxp/operator-controls/actions/route.thermal_heaters_off')).toBe(true);
+        await tick(40);
+        expect(posts.some(p => p.url === '/api/bioxp/operator-controls/actions/route.thermal_heaters_off')).toBe(false);
+        expect(posts.some(p => p.url === '/api/bioxp/methods/compile')).toBe(true);
+        expect(posts.some(p => p.url === '/api/bioxp/protocols/submit')).toBe(true);
     });
 });
 
@@ -914,5 +947,516 @@ describe('7. Recovery, Job Monitor, Pipettes, Calibration, Starting Deck, Plates
         expect(cached.devFeatures).toBeTruthy();
         expect(typeof (cached.devFeatures as Record<string, unknown>).bioxp).toBe('boolean');
         expect(host.textContent).toContain('restart required');
+    });
+});
+
+describe('8. Second-pass audit regressions (delivery truth, trough cold-start/preview, abort fallback, T201, Beta poller & recoveryKeys)', () => {
+    it('Item 2: plain-string HTTP 503 does not mark run refused and keeps monitor polling, while structured not_submitted 404 suppresses polling', async () => {
+        let submitMode: 'plain503' | 'structured404' = 'plain503';
+        const jobPolls: string[] = [];
+        const savedMethod = {
+            id: 'm-delivery',
+            revision: 1,
+            name: 'Delivery Check',
+            method: {
+                schema: 'bms.bioxp-method.v1',
+                name: 'Delivery Check',
+                parameters: [],
+                procedures: [],
+                steps: [{ step_id: 's1', type: 'action', action: 'move', label: 'Move', inputs: { location_id: 2, well: 'A1' } }],
+            },
+        };
+        api.defaults.adapter = async config => {
+            const url = config.url ?? '';
+            const method = (config.method ?? 'get').toLowerCase();
+            const ok = (data: unknown) => ({ data, status: 200, statusText: 'OK', headers: {}, config });
+            if (url === '/api/bioxp/operator-controls/updates') return new Promise(() => {});
+            if (url === '/api/bioxp/operator-controls/catalog') return ok({ canonical: { actions: [], dashboard: { deck: { head_alignment: { tip_location: -1 } } } } });
+            if (url.endsWith('/catalog')) return ok({ actions: [] });
+            if (url.endsWith('/schema')) return ok({ method: { type: 'object', properties: {} } });
+            if (url.endsWith('/plates')) return ok({ profiles: [] });
+            if (url.endsWith('/examples') || url.endsWith('/starters') || url.endsWith('/presets')) return ok([]);
+            if (url.endsWith('/library') && method === 'get') return ok([savedMethod]);
+            if (url.endsWith('/liquid-classes') && method === 'get') return ok([]);
+            if (url.endsWith('/library/m-delivery') || url.endsWith('/library/m-delivery/revisions/1')) return ok(savedMethod);
+            if (url.endsWith('/revisions')) return ok([savedMethod]);
+            if (url.endsWith('/check')) return ok({ document: { stages: [] }, digest: 'd1', issues: [] });
+            if (url.endsWith('/runs') && method === 'get') return ok({ rows: [] });
+            if (url.includes('/methods/runs/protocol-live-') && url.endsWith('/context')) return ok({ job_id: url.split('/').at(-2), method: savedMethod.method, provenance: [] });
+            if (url.includes('/methods/runs/protocol-live-') && method === 'get') {
+                const jobId = url.split('/').at(-1)!;
+                jobPolls.push(jobId);
+                return ok({
+                    job_id: jobId,
+                    status: 'running',
+                    command: { command_id: jobId, ownership_generation: 1, status: 'dispatched', terminal: false, state_version: 1 },
+                    execution: { dry_run: false, runtime_state: { workflow: { command_id: jobId, phase: 'executing', requested_control: null } } },
+                });
+            }
+            if ((url.endsWith('/quick-runs') || url.endsWith('/library/m-delivery/runs')) && method === 'post') {
+                if (submitMode === 'plain503') {
+                    throw { response: { status: 503, data: { detail: 'Service Unavailable' } } };
+                }
+                throw { response: { status: 404, data: { detail: { delivery: 'not_submitted', dispatch_state: 'not_dispatched', message: 'Saved method not found' } } } };
+            }
+            throw new Error(`Unexpected ${method} ${url}`);
+        };
+
+        await act(async () => root.render(
+            <QueryClientProvider client={client}>
+                <BioXpWorkflowMutationProvider>
+                    <BioXpMethodsWorkspace generation={7} connected controlsEnabled />
+                </BioXpWorkflowMutationProvider>
+            </QueryClientProvider>,
+        ));
+        await tick(40);
+
+        // Open saved method so it can be submitted.
+        await act(async () => host.querySelector<HTMLButtonElement>('[data-menu-button="open"]')!.click());
+        await act(async () => host.querySelector<HTMLElement>('[aria-label="Library entry"] [data-value="m-delivery"]')!.click());
+        const openBtn = [...host.querySelectorAll<HTMLButtonElement>('[data-menu="open"] button')].find(b => b.textContent === 'Open')!;
+        await act(async () => openBtn.click());
+        await tick(40);
+
+        // Case A: plain-string HTTP 503 -> must NOT set refused:true, monitor MUST poll /runs/<jobId>.
+        const ackBox = host.querySelector<HTMLInputElement>('.bxw-ack input[type="checkbox"]')!;
+        await act(async () => ackBox.click());
+        await act(async () => host.querySelector<HTMLButtonElement>('button.bxw-run')!.click());
+        await tick(60);
+
+        expect(host.textContent).not.toContain('Definite pre-admission refusal');
+        expect(jobPolls.length).toBeGreaterThanOrEqual(1);
+        const polled503Job = jobPolls[0];
+        const storedAfter503 = JSON.parse(localStorage.getItem('bms.bioxp.method-runs.v2') ?? '[]');
+        expect(storedAfter503.find((r: { jobId: string }) => r.jobId === polled503Job)?.refused).not.toBe(true);
+
+        // Case B: structured delivery='not_submitted' 404 -> MUST set refused:true and suppress nonexistent-job polling.
+        submitMode = 'structured404';
+        await act(async () => host.querySelector<HTMLButtonElement>('#method-tab-0')!.click());
+        await tick(20);
+        const pollsBefore404 = jobPolls.length;
+        await act(async () => ackBox.click());
+        await act(async () => host.querySelector<HTMLButtonElement>('button.bxw-run')!.click());
+        await tick(60);
+
+        expect(host.textContent).toContain('Definite pre-admission refusal');
+        const storedAfter404 = JSON.parse(localStorage.getItem('bms.bioxp.method-runs.v2') ?? '[]');
+        const refusedJobId = storedAfter404[0]?.jobId;
+        expect(storedAfter404[0]?.refused).toBe(true);
+        expect(jobPolls.slice(pollsBefore404).includes(refusedJobId)).toBe(false);
+    });
+
+    it('Item 3: Preview and Run deck render passed holderTargets with empty localStorage, and cold-start deck suppresses legacy LOC_TROUGH opening cutout', async () => {
+        const realTargets = holderCatalog.destination_options.filter(o => o.xy != null);
+        const compileResult: MethodCompile = {
+            document: { stages: [{ actions: [{ action_id: 'a1', kind: 'pipette_position', params: { location_id: 2, well: 'A1' } }] }] },
+            issues: [],
+            provenance: [{ occurrence_id: 'occ-1', step_id: 's1', loop_path: [], native_action_ids: ['a1'] }],
+            simulation: {},
+        } as unknown as MethodCompile;
+
+        // Cold-start disconnected deck (empty localStorage, no holderTargets): keeps outer outline + label, suppresses legacy opening polygon, invents zero markers.
+        localStorage.clear();
+        await act(async () => root.render(<BioXpWorkflowDeck selection={{ station: '', wells: [] }} onChange={() => {}} />));
+        expect(host.querySelector('[data-station="LOC_TROUGH"] .bwd-region-outer')).not.toBeNull();
+        expect(host.querySelector('[data-station="LOC_TROUGH"]')?.textContent).toContain('Bulk reagent holder');
+        expect(host.querySelector('[data-station="LOC_TROUGH"] .bwd-region-opening')).toBeNull();
+        expect(host.querySelectorAll('[data-holder-target]')).toHaveLength(0);
+        expect(host.querySelector('[data-station="WASTE_BIN"] .bwd-region-opening')).not.toBeNull();
+
+        // BioXpMethodPreview with empty localStorage renders robot-published M1/M2/P1/P2 markers directly from holderTargets prop.
+        localStorage.clear();
+        await act(async () => root.render(<BioXpMethodPreview result={compileResult} holderTargets={realTargets} />));
+        expect(host.querySelectorAll('[data-holder-target]')).toHaveLength(18);
+        expect(host.querySelector('[data-station="LOC_TROUGH"] .bwd-region-opening')).toBeNull();
+
+        // BioXpMethodProgress with empty localStorage renders robot-published M1/M2/P1/P2 markers directly from holderTargets prop.
+        localStorage.clear();
+        await act(async () => root.render(
+            <BioXpMethodProgress
+                report={{ workflow: { phase: 'executing', native_action_id: 'a1' } }}
+                context={{ provenance: [{ occurrence_id: 'occ-1', step_id: 's1', native_action_ids: ['a1'] }], action_targets: {} }}
+                holderTargets={realTargets}
+            />,
+        ));
+        expect(host.querySelectorAll('[data-holder-target]')).toHaveLength(18);
+        expect(host.querySelector('[data-station="LOC_TROUGH"] .bwd-region-opening')).toBeNull();
+    });
+
+    it('Item 3 & 4 & 6a: BioXpCockpit disables Software Abort before catalog admission, retains across transient failure, passes holderTargets on /bioxp/workflows, and stops Beta active-run polling on Workflows tab', async () => {
+        vi.useFakeTimers();
+        const realTargets = holderCatalog.destination_options.filter(o => o.xy != null);
+        let catalogMode: 'fail' | 'admit' = 'fail';
+        let betaRunsCalls = 0;
+        localStorage.setItem(BIOXP_UI_LAYOUT_KEY, 'beta');
+
+        const fullCatalog = {
+            actions: [{
+                action_id: 'route.stop_gripper',
+                kind: 'primitive',
+                informational_path: '/motion/diagnostics/stop',
+                enabled: true,
+                safety_class: 'stop',
+            }],
+            ownership_generation: 3,
+            machine_serial: '206',
+            dashboard: { pipettes: { channels: [] } },
+            canonical: {
+                ownership_generation: 3,
+                actions: [
+                    {
+                        action_id: 'oem.abort_all',
+                        enabled: true,
+                        interrupt: true,
+                        request_schema_version: 'bioxp.operator_interrupt_request.v1',
+                        response_schema_version: 'bioxp.operator_action_receipt.v2',
+                    },
+                    {
+                        action_id: 'oem.deck.move_to_location',
+                        enabled: true,
+                        interrupt: false,
+                        request_schema_version: 'bioxp.operator_action_request.v2',
+                        response_schema_version: 'bioxp.operator_action_receipt.v2',
+                        destination_options: realTargets,
+                    },
+                ],
+                dashboard: {
+                    generated_at: Date.now() / 1000,
+                    ownership_generation: 3,
+                    active_commands: [],
+                    latest_receipts: [],
+                    deck: { head_alignment: { tip_location: -1 } },
+                    telemetry: {
+                        snapshot: { freshness: { state: 'fresh', age_s: 1 } },
+                        temperatures: [],
+                        motion: { enabled: true },
+                        operation: { state: 'idle' },
+                        enclosure: { door_closed: true, latch_closed: true },
+                        axes: [{ axis: 'z', reference: 'homed', position_steps: 0 }],
+                        x_axis: { status: { reference: 'homed', position_steps: 60 } },
+                        y_axis: { reference_state: 'homed', observed_position_steps: 0 },
+                        pipettes: { channels: [] },
+                    },
+                },
+            },
+        };
+
+        api.defaults.adapter = async config => {
+            const url = config.url ?? '';
+            const ok = (data: unknown) => ({ data: structuredClone(data), status: 200, statusText: 'OK', headers: {}, config });
+            if (url === '/api/bioxp/status') {
+                return ok({
+                    connection: { configured: true, active: true, reachable: true, generation: 5, hardware_fresh: true },
+                    mutation_access: { enabled: true },
+                });
+            }
+            if (url === '/api/bioxp/operator-controls/catalog') {
+                if (catalogMode === 'fail') throw { response: { status: 503, data: { detail: 'Catalog unavailable' } } };
+                const view = config.params?.view === 'metadata' ? 'metadata' : 'assessment';
+                return ok(catalogWireFixture(fullCatalog, view));
+            }
+            if (url === '/api/bioxp/operator-controls/updates') return new Promise(() => {});
+            if (url === '/api/bioxp/operator-controls/history') return ok({ rows: [] });
+            if (url === '/api/bioxp/operator-controls/audit-health') return ok({ ok: true });
+            if (url === '/api/bioxp/operator-controls/thermal/readings') return ok({ services: [], chiller_blocks_c: {}, thermal_blocks_c: {} });
+            if (url === '/api/bioxp/service') return ok({ available: false });
+            if (url === '/api/bioxp/camera/status') return ok({ available: false });
+            if (url === '/api/bioxp/camera/stream/state') return ok({ active: false });
+            if (url === '/api/bioxp/methods/runs') {
+                if (config.params?.limit === 5) betaRunsCalls += 1;
+                return ok({ rows: [] });
+            }
+            if (url.endsWith('/methods/catalog')) return ok({ actions: [] });
+            if (url.endsWith('/methods/schema')) return ok({ method: { type: 'object', properties: {} } });
+            if (url.endsWith('/methods/plates')) return ok({ profiles: [] });
+            if (url.endsWith('/methods/examples') || url.endsWith('/methods/liquid-classes/starters') || url.endsWith('/methods/presets') || url.endsWith('/methods/library') || url.endsWith('/methods/liquid-classes')) return ok([]);
+            return ok({});
+        };
+
+        await act(async () => root.render(
+            <QueryClientProvider client={client}>
+                <MemoryRouter initialEntries={['/bioxp?ui=beta']}>
+                    <BioXpCockpit />
+                </MemoryRouter>
+            </QueryClientProvider>,
+        ));
+        await act(async () => { await vi.advanceTimersByTimeAsync(50); });
+
+        // Before any catalog admission on generation 5, Software Abort MUST be disabled (not fallback true)!
+        const abortBtn = () => [...host.querySelectorAll<HTMLButtonElement>('button')].find(b => b.textContent?.includes('Software Abort'))!;
+        expect(abortBtn().disabled).toBe(true);
+        expect(betaRunsCalls).toBeGreaterThanOrEqual(1);
+
+        // Once catalog admits oem.abort_all, Software Abort enables.
+        catalogMode = 'admit';
+        await act(async () => { await vi.advanceTimersByTimeAsync(5_100); });
+        expect(abortBtn().disabled).toBe(false);
+
+        // Transient catalog failure on the SAME generation keeps Software Abort enabled via retainedInterruptsRef.
+        catalogMode = 'fail';
+        await act(async () => { await vi.advanceTimersByTimeAsync(5_100); });
+        expect(abortBtn().disabled).toBe(false);
+
+        // Switch to Workflows tab: betaActiveRunsQuery (limit=5) stops polling, and holderTargets render with empty localStorage!
+        localStorage.removeItem('bms.bioxp.holder-targets.v1');
+        await act(async () => host.querySelector<HTMLButtonElement>('#control-tab-workflows')!.click());
+        await act(async () => { await vi.advanceTimersByTimeAsync(50); });
+        expect(host.querySelectorAll('#control-panel-workflows [data-holder-target]')).toHaveLength(18);
+        const betaCallsOnWorkflows = betaRunsCalls;
+        await act(async () => { await vi.advanceTimersByTimeAsync(25_000); });
+        expect(betaRunsCalls).toBe(betaCallsOnWorkflows);
+
+        // Direct landing on /bioxp/workflows with empty localStorage also loads catalog and passes holderTargets immediately.
+        await act(async () => root.unmount());
+        client.clear();
+        localStorage.clear();
+        catalogMode = 'admit';
+        root = createRoot(host);
+        await act(async () => root.render(
+            <QueryClientProvider client={client}>
+                <MemoryRouter initialEntries={['/bioxp/workflows']}>
+                    <BioXpCockpit />
+                </MemoryRouter>
+            </QueryClientProvider>,
+        ));
+        await act(async () => { await vi.advanceTimersByTimeAsync(50); });
+        expect(host.querySelectorAll('#control-panel-workflows [data-holder-target]')).toHaveLength(18);
+    });
+
+    it('Item 5: T201 Unknown is displayed as disabled option on both Beta left/right selects and StartingDeck only when already T201, and absent otherwise', async () => {
+        const planWithT201: WorkflowDeckPlan = {
+            tip_racks: [
+                { tray: 1, tip_type: 'T201', tips: 'full' },
+                { tray: 2, tip_type: 'T200', tips: 'full' },
+            ],
+        };
+        const onPlanChange = vi.fn();
+        await act(async () => root.render(
+            <div>
+                <BioXpBetaTipsStep
+                    method={{ schema: 'bms.bioxp-method.v1', name: 'M', steps: [] }}
+                    plan={planWithT201}
+                    selectedTray={1}
+                    onSelectTray={() => {}}
+                    onPlanChange={onPlanChange}
+                    onMethodChange={() => {}}
+                    generation={0}
+                />
+                <BioXpBetaTipRackPanel plan={planWithT201} tray={1} onPlanChange={onPlanChange} generation={0} />
+            </div>,
+        ));
+
+        const left1 = host.querySelector<HTMLSelectElement>('select[aria-label="Tip rack 1 tip size"]')!;
+        const right1 = host.querySelector<HTMLSelectElement>('select[aria-label="Tip rack 1 tip type"]')!;
+        expect(left1.value).toBe('T201');
+        expect(right1.value).toBe('T201');
+        const left1Opt = left1.querySelector<HTMLOptionElement>('option[value="T201"]')!;
+        const right1Opt = right1.querySelector<HTMLOptionElement>('option[value="T201"]')!;
+        expect(left1Opt).not.toBeNull();
+        expect(left1Opt.disabled).toBe(true);
+        expect(left1Opt.textContent).toBe('Unknown');
+        expect(right1Opt).not.toBeNull();
+        expect(right1Opt.disabled).toBe(true);
+        expect(right1Opt.textContent).toBe('Unknown');
+
+        // Rack 2 (T200) and Rack 3 (unset) on left card must NOT expose T201 at all.
+        expect(host.querySelector('select[aria-label="Tip rack 2 tip size"] option[value="T201"]')).toBeNull();
+        expect(host.querySelector('select[aria-label="Tip rack 3 tip size"] option[value="T201"]')).toBeNull();
+
+        // Right panel on rack 2 (T200) and rack 3 (unset) must NOT expose T201.
+        await act(async () => root.render(<BioXpBetaTipRackPanel plan={planWithT201} tray={2} onPlanChange={onPlanChange} generation={0} />));
+        expect(host.querySelector('select[aria-label="Tip rack 2 tip type"] option[value="T201"]')).toBeNull();
+        await act(async () => root.render(<BioXpBetaTipRackPanel plan={planWithT201} tray={3} onPlanChange={onPlanChange} generation={0} />));
+        expect(host.querySelector('select[aria-label="Tip rack 3 tip type"] option[value="T201"]')).toBeNull();
+
+        // BioXpMethodStartingDeck: disabled T201 when present, absent when unset/T200.
+        await act(async () => root.render(<BioXpMethodStartingDeck plan={planWithT201} station="TECANRACK1" wells={[]} onChange={onPlanChange} />));
+        const deck1 = host.querySelector<HTMLSelectElement>('select[aria-label="Tip rack 1 tip type"]')!;
+        expect(deck1.value).toBe('T201');
+        const deck1Opt = deck1.querySelector<HTMLOptionElement>('option[value="T201"]')!;
+        expect(deck1Opt.disabled).toBe(true);
+        expect(deck1Opt.textContent).toBe('Unknown');
+
+        await act(async () => root.render(<BioXpMethodStartingDeck plan={planWithT201} station="TECANRACK2" wells={[]} onChange={onPlanChange} />));
+        expect(host.querySelector('select[aria-label="Tip rack 2 tip type"] option[value="T201"]')).toBeNull();
+    });
+
+    it('Item 6b: recoveryKeys clears on 422, but retains frozen UUID and blocks switching decision on 502, 504, and network errors', async () => {
+        const runCase = async (gateId: string, mode: '422' | '502' | '504' | 'network') => {
+            const jobId = `job-rec-${mode}`;
+            const controls: Array<Record<string, unknown>> = [];
+            let failOnce = true;
+            const wf = { command_id: jobId, phase: 'waiting', gate: 'error_hold', gate_id: gateId, native_action_id: 'a-eject', source_occurrence_id: 'occ-1', attempt: 1 };
+            const row = { action_id: 'a-eject', source_occurrence_id: 'occ-1', attempt: 1, hold_id: gateId, kind: 'tip_eject', ok: false, unresolved_attempt: true };
+            const report = { job_id: jobId, workflow: wf, action_results: [row] };
+
+            api.defaults.adapter = async config => {
+                const ok = (data: unknown) => ({ data, status: 200, statusText: 'OK', headers: {}, config });
+                if (config.url === `/api/bioxp/methods/runs/${jobId}`) {
+                    return ok({
+                        job_id: jobId,
+                        status: 'dispatched',
+                        command: { command_id: jobId, ownership_generation: 3, status: 'dispatched', terminal: false, state_version: 1 },
+                        execution: { dry_run: false, runtime_state: { workflow: wf } },
+                    });
+                }
+                if (config.url === `/api/bioxp/methods/runs/${jobId}/report`) return ok(report);
+                if (config.url === `/api/bioxp/methods/runs/${jobId}/recovery-preview`) {
+                    const body = JSON.parse(config.data);
+                    return ok({ ...body, job_id: jobId, submitted: false, editable_settings: [], attempt_results: [row], sibling_results: [] });
+                }
+                if (config.url === `/api/bioxp/methods/runs/${jobId}/control`) {
+                    const body = JSON.parse(config.data);
+                    controls.push(body);
+                    if (failOnce) {
+                        failOnce = false;
+                        if (mode === '422') throw { response: { status: 422, data: { detail: 'Invalid override' } } };
+                        if (mode === '502') throw { response: { status: 502, data: { detail: 'Bad Gateway' } } };
+                        if (mode === '504') throw { response: { status: 504, data: { detail: 'Gateway Timeout' } } };
+                        throw new Error('Network Error');
+                    }
+                    return ok({ accepted: true, reached: true, command_id: jobId, idempotency_key: body.idempotency_key, ownership_generation: 3 });
+                }
+                throw new Error(`Unexpected ${config.url}`);
+            };
+
+            client.clear();
+            await act(async () => root.render(
+                <QueryClientProvider client={client}>
+                    <BioXpWorkflowJobMonitor
+                        key={jobId}
+                        methodsFacade
+                        jobId={jobId}
+                        generation={4}
+                        connected
+                        controlsEnabled
+                        recoveryReport={report}
+                        busyRef={{ current: false }}
+                        onBusyChange={() => {}}
+                    />
+                </QueryClientProvider>,
+            ));
+            await tick(40);
+
+            const submitBtn = () => [...host.querySelectorAll('button')].find(b => b.textContent === 'Submit recovery decision') as HTMLButtonElement;
+            const previewBtn = () => [...host.querySelectorAll('button')].find(b => b.textContent === 'Preview decision') as HTMLButtonElement;
+            const decisionSel = () => host.querySelector('select[aria-label="Recovery decision"]') as HTMLSelectElement;
+
+            // 1st submit (retry) fails with the configured error.
+            await act(async () => submitBtn().click());
+            await tick(40);
+            expect(controls).toHaveLength(1);
+            const firstKey = String(controls[0].idempotency_key);
+            expect(controls[0].decision).toBe('retry');
+
+            // Switch to skip and attempt submit.
+            await setFieldValue(decisionSel(), 'skip');
+            await act(async () => previewBtn().click());
+            await tick(40);
+            await act(async () => submitBtn().click());
+            await tick(40);
+
+            if (mode === '422') {
+                expect(controls).toHaveLength(2);
+                expect(controls[1].decision).toBe('skip');
+                expect(controls[1].idempotency_key).not.toBe(firstKey);
+            } else {
+                // Must reject switching decision without sending a second POST!
+                expect(controls).toHaveLength(1);
+                expect(host.textContent).toContain('already pending reconciliation');
+
+                // Switching back to exact original decision (retry) MUST reuse the exact same idempotency UUID!
+                await setFieldValue(decisionSel(), 'retry');
+                await act(async () => previewBtn().click());
+                await tick(40);
+                await act(async () => submitBtn().click());
+                await tick(40);
+                expect(controls).toHaveLength(2);
+                expect(controls[1].decision).toBe('retry');
+                expect(controls[1].idempotency_key).toBe(firstKey);
+            }
+        };
+
+        await runCase('g-422', '422');
+        await runCase('g-502', '502');
+        await runCase('g-504', '504');
+        await runCase('g-net', 'network');
+    });
+
+    it('Item 7: BioXpBetaRunsSplit renders Create recovery draft whenever visibleReport is loaded, even when runIsTerminal is false', async () => {
+        const jobId = `protocol-live-${'d'.repeat(64)}`;
+        const provenance = [{ occurrence_id: 'occ-1', step_id: 's1', path: '/steps/0', call_path: [], loop_path: [], native_action_ids: ['a1'] }];
+        const visibleReport = {
+            job_id: jobId,
+            workflow: { command_id: jobId, phase: 'waiting', gate: 'error_hold' },
+            method_snapshot: { method: { name: 'Held Run', steps: [{ step_id: 's1', label: 'Dispense' }] }, compilation: { provenance } },
+            occurrences: [],
+        };
+        api.defaults.adapter = async config => ({
+            data: {
+                job_id: jobId,
+                status: 'waiting',
+                command: { command_id: jobId, ownership_generation: 1, status: 'dispatched', terminal: false, state_version: 1 },
+                execution: { dry_run: false, runtime_state: { workflow: visibleReport.workflow } },
+            },
+            status: 200, statusText: 'OK', headers: {}, config,
+        });
+        await act(async () => root.render(
+            <QueryClientProvider client={client}>
+                <BioXpBetaRunsSplit
+                    history={[]}
+                    robotJobs={[]}
+                    runsLoading={false}
+                    runsSearch=""
+                    runsOffset={0}
+                    onRunsSearchChange={() => {}}
+                    onRunsOffsetChange={() => {}}
+                    onRefreshRuns={() => {}}
+                    discoveryError={null}
+                    run={{ jobId, key: 'k1', generation: 3, snapshot: {}, name: 'Held Run', startedAt: '2026-12-01T00:00:00Z' }}
+                    runTitle="Held Run"
+                    runStatus="waiting"
+                    runPhase="waiting"
+                    runIsTerminal={false}
+                    runPending={false}
+                    runMessage={null}
+                    runContext={undefined}
+                    runContextError={false}
+                    liveObservation={null}
+                    accepted={null}
+                    visibleReport={visibleReport}
+                    provenance={provenance}
+                    occurrence="occ-1"
+                    nativeAction=""
+                    recoveryInitialState={undefined}
+                    recoveryEvidence={null}
+                    onOccurrenceChange={() => {}}
+                    onNativeActionChange={() => {}}
+                    onRecoveryInitialStateChange={() => {}}
+                    onSelectHistory={() => {}}
+                    onSelectRobotJob={() => {}}
+                    onClone={() => {}}
+                    onLoadReport={() => {}}
+                    onExportJson={() => {}}
+                    onCreateRecovery={() => {}}
+                    onHeld={() => {}}
+                    onObserved={() => {}}
+                    jobDisplayName={() => 'Held Run'}
+                    formatWhen={() => 'now'}
+                    generation={3}
+                    connected
+                    controlsEnabled
+                    visible
+                    busy={false}
+                    storageBusy={false}
+                    busyRef={{ current: false }}
+                    onBusyChange={() => {}}
+                />
+            </QueryClientProvider>,
+        ));
+        await tick(30);
+        const recoverySection = host.querySelector('section[aria-label="Create recovery draft"]');
+        expect(recoverySection).not.toBeNull();
+        expect(recoverySection?.textContent).toContain('Create recovery draft');
     });
 });

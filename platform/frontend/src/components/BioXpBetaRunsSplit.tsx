@@ -1,6 +1,7 @@
 import type { RefObject } from 'react';
 import type { BioXpWorkflowJob } from '../lib/bioxpClient';
 import type { MethodCompile, MethodRun, MethodValue } from '../lib/bioxpMethods';
+import type { HolderTarget } from '../lib/bioxpWorkflowDeck';
 import { BioXpCopyId } from './BioXpCopyId';
 import { MethodFields, object } from './BioXpMethodFields';
 import { occurrenceSteps } from './BioXpMethodPlanSummary';
@@ -71,6 +72,7 @@ export interface BioXpBetaRunsSplitProps {
     storageBusy: boolean;
     busyRef: RefObject<boolean>;
     onBusyChange: (busy: boolean) => void;
+    holderTargets?: HolderTarget[];
 }
 
 export function runStatusTone(status: string, phase?: string | null): 'running' | 'hold' | 'completed' | 'failed' | 'interrupted' | 'neutral' {
@@ -132,6 +134,7 @@ export function BioXpBetaRunsSplit({
     storageBusy,
     busyRef,
     onBusyChange,
+    holderTargets,
 }: BioXpBetaRunsSplitProps) {
     const historyById = new Map(history.map(entry => [entry.jobId, entry]));
     const robotIds = new Set(robotJobs.map(job => job.job_id));
@@ -338,16 +341,16 @@ export function BioXpBetaRunsSplit({
                                 <BioXpMethodProgress
                                     report={object(object(object(liveObservation).execution).runtime_state)}
                                     context={runContext}
+                                    holderTargets={holderTargets}
                                 />
                             )}
 
                             {visibleReport && (
                                 <div className="bx-beta-report-section">
-                                    <BioXpMethodProgress report={visibleReport} context={runContext} />
+                                    <BioXpMethodProgress report={visibleReport} context={runContext} holderTargets={holderTargets} />
                                     <BioXpMethodApplicationFields value={visibleReport} />
 
-                                    {runIsTerminal && (
-                                        <section className="bx-beta-recovery-card" aria-label="Create recovery draft">
+                                    <section className="bx-beta-recovery-card" aria-label="Create recovery draft">
                                             <h4>Create recovery draft</h4>
                                             <div className="bx-beta-recovery-fields">
                                                 <label>
@@ -405,7 +408,6 @@ export function BioXpBetaRunsSplit({
                                             </details>
                                             {recoveryEvidence && <p role="status">Recovery draft prepared from the original run.</p>}
                                         </section>
-                                    )}
                                 </div>
                             )}
                         </div>
