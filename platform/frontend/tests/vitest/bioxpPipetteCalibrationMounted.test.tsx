@@ -27,7 +27,9 @@ async function change(label: string, value: string) {
     });
 }
 
+let preferences: Record<string, boolean> | undefined;
 beforeEach(() => {
+    preferences = undefined;
     vi.stubGlobal('crypto', webcrypto); calls = []; job = null;
     host = document.createElement('div'); document.body.append(host); root = createRoot(host);
     client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: Infinity } } });
@@ -37,7 +39,10 @@ beforeEach(() => {
         const ok = (data: unknown) => ({ data, status: 200, statusText: 'OK', headers: {}, config });
         if (config.url === '/api/bioxp/tip-offsets' && config.method === 'get') return ok({ tips });
         if (config.url === '/api/bioxp/tip-offsets') return ok({ tips });
-        if (config.url === '/api/bioxp/lld-profiles') return ok(lld);
+        if (config.url === '/api/bioxp/lld-profiles') {
+            if (body?.filtered_tips_by_type) Object.assign(preferences ??= {}, body.filtered_tips_by_type);
+            return ok({ ...lld, filtered_tips_by_type: preferences && { ...preferences } });
+        }
         if (config.url === '/api/bioxp/depth-offsets') return ok(depth);
         if (config.url === '/api/bioxp/methods/plates') return ok(plates);
         if (config.url === '/api/bioxp/methods/compile') return ok({ document: { stages: [], steps: body.method.steps }, issues: [] });
@@ -124,3 +129,22 @@ it('shows six pLLD rows, marks the in-use kind and saves one threshold without m
     expect(calls.some(c => c.url === '/api/bioxp/protocols/submit')).toBe(false);
 });
 
+it('keeps each tip size on its own profile after a selection or threshold save', async () => {
+    preferences = { '50': true };
+    await mount();
+    await change('200 µL tips in use', 'unfiltered');
+    await tick();
+    const active = (size: string, kind: string) => host.querySelector(`[data-lld-row="${size}:${kind}"]`)!.textContent!.includes('(in use)');
+    expect(active('50', 'filtered')).toBe(true);
+    expect(active('200', 'unfiltered')).toBe(true);
+    expect(active('200', 'filtered')).toBe(false);
+    await change('200 uL filtered threshold', '130');
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-lld-row="200:filtered"] button')!.click());
+    await tick();
+    expect(calls.filter(c => c.method === 'put').map(c => c.body)).toEqual([
+        { expected_connection_generation: 5, filtered_tips_by_type: { '200': false } },
+        { expected_connection_generation: 5, tip_type: 200, kind: 'filtered', threshold_adc: 130, source: expect.any(String) },
+    ]);
+    expect(active('200', 'unfiltered')).toBe(true);
+    expect(active('50', 'filtered')).toBe(true);
+});

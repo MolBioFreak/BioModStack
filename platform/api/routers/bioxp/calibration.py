@@ -218,6 +218,7 @@ class LldProfileRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     expected_connection_generation: Annotated[int, Field(strict=True, ge=0)]
     filtered_tips: bool | None = None
+    filtered_tips_by_type: dict[Literal["10", "50", "200"], StrictBool] | None = None
     tip_type: Literal[10, 50, 200] | None = None
     kind: Literal["filtered", "unfiltered"] | None = None
     threshold_adc: Annotated[int, Field(strict=True, ge=1, le=1000)] | None = None
