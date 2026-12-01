@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import re
 from typing import Any, Mapping, Sequence
 
@@ -21,8 +22,12 @@ BIOEMU2_CONFIG_BYTES = 1672
 BIOEMU2_CONTAINER_NAME = 'bioemu2.sif'
 BIOEMU2_BACKEND_DIR = 'canonical_bioemu2'
 BIOEMU2_PAIRWISE_RMSD_FILENAME = 'bioemu2_pairwise_rmsd_v1.json'
+BIOEMU2_ROLLOUT_RMSD_FILENAME = 'bioemu2_rollout_rmsd_v1.json'
+BIOEMU2_CONVERGENCE_MIN_FRAMES = 12
 
 BIOEMU2_MODES = ('equilibrium', 'structure')
+BIOEMU2_SAMPLING_KINDS = ('equilibrium', 'propagation')
+BIOEMU2_PROPAGATION_MODES = ('endpoints', 'rollout')
 BIOEMU2_SAMPLER_PRESETS = ('default', 'physicality')
 BIOEMU2_PRECISIONS = ('bf16-mixed', '32-true')
 BIOEMU2_MATMUL_PRECISIONS = ('high', 'highest', 'medium')
@@ -30,6 +35,8 @@ BIOEMU2_PHYSICALITY_MODES = ('high_quality', 'high_quality_per_residue', 'no_vio
 BIOEMU2_PHYSICALITY_STATUSES = ('passed', 'rejected', 'not_checked')
 
 _CHAIN_ID_RE = re.compile(r'^[A-Za-z0-9_.-]{1,16}$')
+_SHA256_RE = re.compile(r'^[0-9a-f]{64}$')
+_REL_PATH_RE = re.compile(r'^(?!/)(?!.*//)(?!.*(?:^|/)\.{1,2}(?:/|$))(?!.*\\)(?!.*\/$).+$')
 
 
 class BioEmu2ContractError(ValueError):
@@ -92,16 +99,125 @@ def normalize_bioemu2_contacts(value: Any) -> list[dict[str, Any]]:
     return normalized
 
 
-def normalize_cm_bioemu2_settings(value: Any) -> dict[str, Any]:
+def normalize_bioemu2_x0_sources(value: Any, *, require_nonempty: bool = True) -> list[dict[str, Any]]:
+    if value is None:
+        if require_nonempty:
+            raise BioEmu2ContractError('bioemu2.propagation.x0_sources must be a non-empty list')
+        return []
+    if not isinstance(value, list):
+        raise BioEmu2ContractError('bioemu2.propagation.x0_sources must be a list')
+    if require_nonempty and not value:
+        raise BioEmu2ContractError('bioemu2.propagation.x0_sources must contain at least one starting structure')
+    if len(value) > 64:
+        raise BioEmu2ContractError('bioemu2.propagation.x0_sources exceeds maximum of 64 starting structures')
+    allowed = {
+        'x0_index',
+        'source_id',
+        'staged_path',
+        'content_sha256',
+        'x0_candidate_id',
+        'x0_source_request_id',
+        'label',
+    }
+    normalized: list[dict[str, Any]] = []
+    for idx, item in enumerate(value):
+        if not isinstance(item, Mapping):
+            raise BioEmu2ContractError(f'bioemu2.propagation.x0_sources[{idx}] must be an object')
+        extra = set(item.keys()) - allowed
+        if extra:
+            raise BioEmu2ContractError(f'bioemu2.propagation.x0_sources[{idx}] has unknown keys: {sorted(extra)}')
+        x0_index = item.get('x0_index', idx)
+        if type(x0_index) is not int or x0_index != idx:
+            raise BioEmu2ContractError(f'bioemu2.propagation.x0_sources[{idx}].x0_index must equal {idx}')
+        source_id = item.get('source_id')
+        if not isinstance(source_id, str) or not source_id.strip():
+            raise BioEmu2ContractError(f'bioemu2.propagation.x0_sources[{idx}].source_id must be a non-empty string')
+        staged_path = item.get('staged_path')
+        if not isinstance(staged_path, str) or not _REL_PATH_RE.fullmatch(staged_path):
+            raise BioEmu2ContractError(f'bioemu2.propagation.x0_sources[{idx}].staged_path must be a safe relative path')
+        content_sha256 = item.get('content_sha256')
+        if not isinstance(content_sha256, str) or not _SHA256_RE.fullmatch(content_sha256):
+            raise BioEmu2ContractError(f'bioemu2.propagation.x0_sources[{idx}].content_sha256 must be a 64-hex sha256')
+        x0_candidate_id = item.get('x0_candidate_id')
+        if x0_candidate_id is not None and (not isinstance(x0_candidate_id, str) or not x0_candidate_id.strip()):
+            raise BioEmu2ContractError(f'bioemu2.propagation.x0_sources[{idx}].x0_candidate_id must be null or a non-empty string')
+        x0_source_request_id = item.get('x0_source_request_id')
+        if x0_source_request_id is not None and (not isinstance(x0_source_request_id, str) or not x0_source_request_id.strip()):
+            raise BioEmu2ContractError(f'bioemu2.propagation.x0_sources[{idx}].x0_source_request_id must be null or a non-empty string')
+        label = item.get('label')
+        if label is not None and (not isinstance(label, str) or not label.strip()):
+            raise BioEmu2ContractError(f'bioemu2.propagation.x0_sources[{idx}].label must be null or a non-empty string')
+        entry: dict[str, Any] = {
+            'x0_index': idx,
+            'source_id': source_id.strip(),
+            'staged_path': staged_path,
+            'content_sha256': content_sha256,
+            'x0_candidate_id': x0_candidate_id.strip() if isinstance(x0_candidate_id, str) else None,
+            'x0_source_request_id': x0_source_request_id.strip() if isinstance(x0_source_request_id, str) else None,
+            'label': label.strip() if isinstance(label, str) else None,
+        }
+        normalized.append(entry)
+    return normalized
+
+
+def normalize_bioemu2_propagation(value: Any, *, require_x0_sources: bool = True) -> dict[str, Any]:
+    if not isinstance(value, Mapping):
+        raise BioEmu2ContractError('bioemu2.propagation must be an object when sampling_kind is propagation')
+    allowed = {'propagation_mode', 'lag_time_ns', 'rollout_steps', 'x0_sources'}
+    extra = set(value.keys()) - allowed
+    if extra:
+        raise BioEmu2ContractError(f'bioemu2.propagation has unknown keys: {sorted(extra)}')
+    propagation_mode = str(value.get('propagation_mode') or '')
+    if propagation_mode not in BIOEMU2_PROPAGATION_MODES:
+        raise BioEmu2ContractError(f'bioemu2.propagation.propagation_mode must be one of {BIOEMU2_PROPAGATION_MODES}')
+    raw_lag = value.get('lag_time_ns')
+    if isinstance(raw_lag, bool) or not isinstance(raw_lag, (int, float)):
+        raise BioEmu2ContractError('bioemu2.propagation.lag_time_ns must be a finite positive number')
+    lag_time_ns = float(raw_lag)
+    if not math.isfinite(lag_time_ns) or lag_time_ns <= 0.0 or lag_time_ns > 1_000_000.0:
+        raise BioEmu2ContractError('bioemu2.propagation.lag_time_ns must be in (0, 1000000]')
+    if propagation_mode == 'endpoints':
+        rollout_steps = value.get('rollout_steps', 1)
+        if type(rollout_steps) is not int or rollout_steps != 1:
+            raise BioEmu2ContractError('bioemu2.propagation.rollout_steps must be 1 for endpoints propagation')
+    else:
+        rollout_steps = value.get('rollout_steps')
+        if type(rollout_steps) is not int or rollout_steps < 1 or rollout_steps > 2000:
+            raise BioEmu2ContractError('bioemu2.propagation.rollout_steps must be an integer in [1, 2000] for rollout propagation')
+    result: dict[str, Any] = {
+        'propagation_mode': propagation_mode,
+        'lag_time_ns': lag_time_ns,
+        'rollout_steps': rollout_steps,
+    }
+    if 'x0_sources' in value or require_x0_sources:
+        result['x0_sources'] = normalize_bioemu2_x0_sources(
+            value.get('x0_sources'),
+            require_nonempty=require_x0_sources,
+        )
+    return result
+
+
+def is_bioemu2_propagation_settings(settings: Mapping[str, Any] | None) -> bool:
+    return isinstance(settings, Mapping) and settings.get('sampling_kind') == 'propagation'
+
+
+def normalize_cm_bioemu2_settings(
+    value: Any,
+    *,
+    require_x0_sources: bool = True,
+) -> dict[str, Any]:
     base = default_cm_bioemu2_settings()
     if value is None:
         return base
     if not isinstance(value, Mapping):
         raise BioEmu2ContractError('bioemu2 settings must be an object')
-    allowed = set(base.keys())
+    allowed = set(base.keys()) | {'sampling_kind', 'propagation'}
     extra = set(value.keys()) - allowed
     if extra:
         raise BioEmu2ContractError(f'bioemu2 settings contain unknown keys: {sorted(extra)}')
+    sampling_kind = str(value.get('sampling_kind', 'equilibrium'))
+    if sampling_kind not in BIOEMU2_SAMPLING_KINDS:
+        raise BioEmu2ContractError(f'bioemu2.sampling_kind must be one of {BIOEMU2_SAMPLING_KINDS}')
     mode = str(value.get('mode', base['mode']))
     if mode not in BIOEMU2_MODES:
         raise BioEmu2ContractError(f'bioemu2.mode must be one of {BIOEMU2_MODES}')
@@ -127,7 +243,7 @@ def normalize_cm_bioemu2_settings(value: Any) -> dict[str, Any]:
     if not isinstance(compute_rmsd, bool):
         raise BioEmu2ContractError('bioemu2.compute_pairwise_rmsd must be a boolean')
     contacts = normalize_bioemu2_contacts(value.get('contacts', []))
-    return {
+    normalized: dict[str, Any] = {
         'mode': mode,
         'sampler_preset': sampler_preset,
         'num_steps': num_steps,
@@ -138,16 +254,81 @@ def normalize_cm_bioemu2_settings(value: Any) -> dict[str, Any]:
         'contacts': contacts,
         'compute_pairwise_rmsd': compute_rmsd,
     }
+    if sampling_kind == 'equilibrium':
+        if value.get('propagation') is not None:
+            raise BioEmu2ContractError('bioemu2.propagation is only valid when sampling_kind is propagation')
+        return normalized
+    if mode != 'equilibrium':
+        raise BioEmu2ContractError('bioemu2 propagation requires mode=equilibrium')
+    propagation = normalize_bioemu2_propagation(
+        value.get('propagation'),
+        require_x0_sources=require_x0_sources,
+    )
+    normalized['sampling_kind'] = 'propagation'
+    normalized['propagation'] = propagation
+    return normalized
 
 
 def build_bioemu2_coordinates(
     targets: Sequence[Mapping[str, Any]],
     ordered_seeds: Sequence[int],
     samples_per_seed: int,
+    *,
+    bioemu2_settings: Mapping[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     if not targets or not ordered_seeds or type(samples_per_seed) is not int or samples_per_seed < 1:
         raise BioEmu2ContractError('targets, ordered_seeds, and positive samples_per_seed are required')
-    coords: list[dict[str, Any]] = []
+    if is_bioemu2_propagation_settings(bioemu2_settings):
+        assert bioemu2_settings is not None
+        if len(targets) != 1:
+            raise BioEmu2ContractError('bioemu2 propagation currently requires exactly one target complex')
+        prop = normalize_bioemu2_propagation(bioemu2_settings.get('propagation'), require_x0_sources=True)
+        tid = str(sorted(targets, key=lambda item: int(item['target_order']))[0]['target_id'])
+        propagation_mode = str(prop['propagation_mode'])
+        lag_time_ns = float(prop['lag_time_ns'])
+        rollout_steps = int(prop['rollout_steps'])
+        x0_sources = prop['x0_sources']
+        coords: list[dict[str, Any]] = []
+        for x0 in x0_sources:
+            x0_index = int(x0['x0_index'])
+            x0_sha = str(x0['content_sha256'])
+            x0_cid = x0.get('x0_candidate_id')
+            for seed in ordered_seeds:
+                for sample_index in range(samples_per_seed):
+                    if propagation_mode == 'endpoints':
+                        coords.append({
+                            'backend': BIOEMU2_BACKEND,
+                            'target_id': tid,
+                            'ordered_seed': int(seed),
+                            'sample_index': int(sample_index),
+                            'sampling_kind': 'propagation',
+                            'propagation_mode': 'endpoints',
+                            'x0_index': x0_index,
+                            'x0_source_sha256': x0_sha,
+                            'x0_candidate_id': x0_cid,
+                            'lag_time_ns': lag_time_ns,
+                            'step_index': 1,
+                            'time_ns': lag_time_ns,
+                        })
+                    else:
+                        for step_index in range(0, rollout_steps + 1):
+                            coords.append({
+                                'backend': BIOEMU2_BACKEND,
+                                'target_id': tid,
+                                'ordered_seed': int(seed),
+                                'sample_index': int(sample_index),
+                                'sampling_kind': 'propagation',
+                                'propagation_mode': 'rollout',
+                                'x0_index': x0_index,
+                                'x0_source_sha256': x0_sha,
+                                'x0_candidate_id': x0_cid,
+                                'lag_time_ns': lag_time_ns,
+                                'step_index': int(step_index),
+                                'time_ns': round(step_index * lag_time_ns, 9),
+                            })
+        return coords
+
+    coords = []
     for target in sorted(targets, key=lambda item: int(item['target_order'])):
         tid = str(target['target_id'])
         for seed in ordered_seeds:
