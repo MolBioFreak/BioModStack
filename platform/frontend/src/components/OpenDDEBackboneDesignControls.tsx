@@ -1,3 +1,4 @@
+import React from 'react';
 import {
     DEFAULT_OPENDDE_SETTINGS,
     hydrateOpenDDESettings,
