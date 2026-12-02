@@ -25,7 +25,7 @@ export function BioXpRecoveryDecision(props: RecoveryProps & { held?: HeldAttemp
     const fetched = evidence.data;
     const report = fetched?.job_id === jobId && object(fetched.workflow).gate_id === gateId ? fetched : props.report;
     const rows = Array.isArray(report?.action_results) ? report.action_results.map(object) : [];
-    const failed = held && rows.find(r => r.action_id === held.actionId && r.source_occurrence_id === held.occurrence && r.attempt === held.attempt && r.hold_id === gateId && r.ok === false && r.unresolved_attempt === true && typeof r.kind === 'string' && r.kind.startsWith('pipette_'));
+    const failed = held && rows.find(r => r.action_id === held.actionId && r.source_occurrence_id === held.occurrence && r.attempt === held.attempt && r.hold_id === gateId && r.ok === false && r.unresolved_attempt === true && typeof r.kind === 'string' && (r.kind.startsWith('pipette_') || r.kind === 'tip_eject'));
     const { onHeld } = props;
     const reachedError = !!held;
     useEffect(() => { if (reachedError) onHeld?.(); }, [reachedError, onHeld]);

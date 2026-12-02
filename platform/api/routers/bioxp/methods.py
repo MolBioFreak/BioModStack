@@ -8,13 +8,13 @@ from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, StrictBool, StrictInt, TypeAdapter, field_validator
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.concurrency import run_in_threadpool
 
 from database import UserTemplate, UserTemplateRevision, get_session
 from routers import user_templates
-from services.user_template_revisions import exact_revision
+from services.user_template_revisions import exact_revision, snapshot as template_snapshot
 from services.bioxp.protocol_models import (
     ProtocolSubmission, ProtocolControlRequest, ProtocolReviewRequest, ProtocolJob,
     ProtocolJobObservation, ProtocolControlResponse, RequestedRecovery,
@@ -248,6 +248,65 @@ def _document_requires_initialized_pipettes(document: dict[str, Any]) -> bool:
     return False
 
 
+_MAX_RECENT_RUN_METHOD_NAMES = 500
+_RECENT_RUN_METHOD_NAMES: dict[str, str] = {}
+
+
+def _resolve_submitted_method_name(method: Any, saved: Any = None, based_on: Any = None) -> str | None:
+    for candidate in (
+        method.get("name") if isinstance(method, dict) else None,
+        saved.get("name") if isinstance(saved, dict) else None,
+        based_on.get("name") if isinstance(based_on, dict) else None,
+    ):
+        if isinstance(candidate, str) and candidate.strip():
+            return candidate.strip()
+    return None
+
+
+def _remember_run_method_name(job_id: str, name: str | None) -> None:
+    if not isinstance(job_id, str) or not job_id or not isinstance(name, str) or not name.strip():
+        return
+    clean = name.strip()
+    _RECENT_RUN_METHOD_NAMES.pop(job_id, None)
+    _RECENT_RUN_METHOD_NAMES[job_id] = clean
+    while len(_RECENT_RUN_METHOD_NAMES) > _MAX_RECENT_RUN_METHOD_NAMES:
+        del _RECENT_RUN_METHOD_NAMES[next(iter(_RECENT_RUN_METHOD_NAMES))]
+
+
+def _extract_run_method_name(row: dict[str, Any]) -> str | None:
+    candidates: list[Any] = [row.get("method_name")]
+    snapshot = row.get("method_snapshot")
+    if isinstance(snapshot, dict):
+        snap_method = snapshot.get("method")
+        if isinstance(snap_method, dict):
+            candidates.append(snap_method.get("name"))
+        snap_saved = snapshot.get("saved")
+        if isinstance(snap_saved, dict):
+            candidates.append(snap_saved.get("name"))
+    protocol = row.get("protocol")
+    if isinstance(protocol, dict):
+        doc = protocol.get("document")
+        if isinstance(doc, dict):
+            meta = doc.get("metadata")
+            if isinstance(meta, dict):
+                bms_run = meta.get("bms_method_run")
+                if isinstance(bms_run, dict):
+                    run_method = bms_run.get("method")
+                    if isinstance(run_method, dict):
+                        candidates.append(run_method.get("name"))
+                    run_saved = bms_run.get("saved")
+                    if isinstance(run_saved, dict):
+                        candidates.append(run_saved.get("name"))
+    candidates.extend((row.get("protocol_name"), row.get("label")))
+    job_id = row.get("job_id")
+    if isinstance(job_id, str):
+        candidates.append(_RECENT_RUN_METHOD_NAMES.get(job_id))
+    for value in candidates:
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return None
+
+
 async def _submit(method, data, response, runtime, *, saved=None, based_on=None):
     # Freeze before any network await. Compiler failures never emit a prefix.
     request = deepcopy({"method": method, "bindings": data.bindings, "dependencies": data.dependencies})
@@ -296,6 +355,8 @@ async def _submit(method, data, response, runtime, *, saved=None, based_on=None)
         deck_manifest=deepcopy(method["deck_plan"]) if isinstance(method.get("deck_plan"), dict) else None,
     )
     job_id = "protocol-live-" + sha256(data.idempotency_key.strip().encode("utf-8")).hexdigest()
+    submitted_method_name = _resolve_submitted_method_name(method, saved=saved, based_on=based_on)
+    _remember_run_method_name(job_id, submitted_method_name)
     try:
         job = await protocols.submit_bioxp_protocol(submission, response, runtime)
         if job.job_id != job_id:
@@ -313,6 +374,7 @@ async def _submit(method, data, response, runtime, *, saved=None, based_on=None)
             "job_id": job_id, "idempotency_key": data.idempotency_key,
             "expected_generation": data.expected_generation, "method_snapshot": snapshot,
         }, headers=exc.headers) from exc
+    _remember_run_method_name(job.job_id, submitted_method_name)
     return {**job.model_dump(mode="json", exclude_unset=True), "method_snapshot": snapshot}
 
 
@@ -332,6 +394,14 @@ async def runs(limit: int = Query(20, ge=1, le=100), offset: int = Query(0, ge=0
     native_limit = 100 if search else min(100, offset + limit)
     page = await protocols.list_protocol_jobs(native_limit, expected_connection_generation, runtime)
     rows = page.model_dump(mode="json", exclude_unset=True)["rows"]
+    enriched_rows = []
+    for row in rows:
+        if isinstance(row, dict):
+            method_name = _extract_run_method_name(row)
+            if method_name is not None and "method_name" not in row:
+                row = {**row, "method_name": method_name}
+        enriched_rows.append(row)
+    rows = enriched_rows
     if search:
         rows = [row for row in rows if search.casefold() in json.dumps(row, ensure_ascii=False).casefold()]
     return {"rows": rows[offset:offset + limit],
@@ -579,7 +649,36 @@ async def library(collection: Collection, limit: int = Query(100, ge=1, le=500),
     if search:
         query = query.where(UserTemplate.name.ilike(f"%{search}%") | UserTemplate.description.ilike(f"%{search}%"))
     rows = (await session.scalars(query.order_by(UserTemplate.created_at.desc(), UserTemplate.id).offset(offset).limit(limit))).all()
-    return [await exact_revision(session, row) for row in rows]
+    if not rows:
+        return []
+    ids = [row.id for row in rows]
+    latest_subq = (
+        select(
+            UserTemplateRevision.template_id,
+            func.max(UserTemplateRevision.revision).label("max_revision"),
+        )
+        .where(UserTemplateRevision.template_id.in_(ids))
+        .group_by(UserTemplateRevision.template_id)
+        .subquery()
+    )
+    rev_rows = (
+        await session.scalars(
+            select(UserTemplateRevision).join(
+                latest_subq,
+                (UserTemplateRevision.template_id == latest_subq.c.template_id)
+                & (UserTemplateRevision.revision == latest_subq.c.max_revision),
+            )
+        )
+    ).all()
+    latest_by_id = {rev.template_id: rev for rev in rev_rows}
+    result = []
+    for row in rows:
+        rev = latest_by_id.get(row.id)
+        if rev is None:
+            result.append({**template_snapshot(row), "revision": 0})
+        else:
+            result.append({**deepcopy(rev.snapshot), "revision": rev.revision})
+    return result
 
 
 @router.post("/{collection}", status_code=201, response_model=DraftRecord)
@@ -676,6 +775,22 @@ async def duplicate(collection: Collection, template_id: str, data: Duplicate,
              dependencies=[Depends(require_bioxp_mutation_access)])
 async def saved_run(template_id: str, data: SavedRun, response: Response,
                     session: AsyncSession = Depends(get_session), runtime=Depends(get_bioxp_runtime)):
-    saved = await exact_revision(session, await _template(session, "library", template_id), data.revision)
+    try:
+        saved = await exact_revision(session, await _template(session, "library", template_id), data.revision)
+    except HTTPException as exc:
+        if exc.status_code == 404:
+            message = exc.detail if isinstance(exc.detail, str) else "Template or revision not found"
+            raise HTTPException(
+                404,
+                {
+                    "code": "saved_method_not_found",
+                    "category": "persistence",
+                    "path": "/runs",
+                    "message": message,
+                    "delivery": "not_submitted",
+                    "dispatch_state": "not_dispatched",
+                },
+            ) from exc
+        raise
     return await _submit(saved["method"], data, response, runtime,
                          saved={"id": saved["id"], "revision": saved["revision"], "name": saved["name"]})

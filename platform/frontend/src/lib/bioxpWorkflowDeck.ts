@@ -52,6 +52,56 @@ export const HEAD_CHANNEL_PITCH_STEPS = 4264;
 /** Native catalog fields used to draw Bulk reagent holder positions. Coordinates come only from the robot catalog. */
 export type HolderTarget = { target: string; label: string; xy?: { x: number; y: number } | null; holder_row?: string | null; well_number?: number | null };
 export type HolderMarker = { target: string; label: string; kind: 'micro' | 'pcr'; row: string; short: string; x: number; y: number; channels: { x: number; y: number }[] };
+const HOLDER_TARGETS_CACHE_KEY = 'bioxp.holderTargetsCache';
+
+function validHolderTargets(targets: unknown): HolderTarget[] {
+    if (!Array.isArray(targets)) return [];
+    return targets.filter((item): item is HolderTarget => {
+        if (!item || typeof item !== 'object') return false;
+        const row = item as Record<string, unknown>;
+        const xy = row.xy as Record<string, unknown> | null | undefined;
+        return typeof row.target === 'string' && row.target.length > 0
+            && typeof row.label === 'string'
+            && !!xy && typeof xy === 'object'
+            && typeof xy.x === 'number' && Number.isFinite(xy.x)
+            && typeof xy.y === 'number' && Number.isFinite(xy.y)
+            && (row.holder_row === undefined || row.holder_row === null || typeof row.holder_row === 'string')
+            && (row.well_number === undefined || row.well_number === null || (typeof row.well_number === 'number' && Number.isFinite(row.well_number)));
+    }).map(({ target, label, xy, holder_row, well_number }) => ({
+        target,
+        label,
+        xy: { x: xy!.x, y: xy!.y },
+        ...(holder_row !== undefined ? { holder_row } : {}),
+        ...(well_number !== undefined ? { well_number } : {}),
+    }));
+}
+
+/** Persist real robot-calibrated Bulk reagent holder coordinates for offline/preview reuse. */
+export function cacheHolderTargets(targets: HolderTarget[]): void {
+    const valid = validHolderTargets(targets);
+    if (!valid.length) return;
+    try {
+        if (typeof localStorage === 'undefined') return;
+        const serialized = JSON.stringify(valid);
+        if (localStorage.getItem(HOLDER_TARGETS_CACHE_KEY) !== serialized) {
+            localStorage.setItem(HOLDER_TARGETS_CACHE_KEY, serialized);
+        }
+    } catch {
+        // Ignore storage quota or private-mode errors.
+    }
+}
+
+/** Read previously cached real robot-calibrated Bulk reagent holder coordinates. */
+export function readCachedHolderTargets(): HolderTarget[] {
+    try {
+        if (typeof localStorage === 'undefined') return [];
+        const raw = localStorage.getItem(HOLDER_TARGETS_CACHE_KEY);
+        if (!raw) return [];
+        return validHolderTargets(JSON.parse(raw));
+    } catch {
+        return [];
+    }
+}
 export function holderMarkers(targets: HolderTarget[]): HolderMarker[] {
     return targets.flatMap((target): HolderMarker[] => {
         const xy = target.xy, row = target.holder_row;

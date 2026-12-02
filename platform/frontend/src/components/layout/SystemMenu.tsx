@@ -3,6 +3,7 @@ import { Link } from 'react-router-dom';
 import { useQueryClient } from '@tanstack/react-query';
 import {
     type BmsFeatureKey,
+    DEFAULT_BMS_DEV_FEATURES,
     setBmsFeature as putBmsFeature,
     useBmsFeatures,
 } from '../../runtime/installFeatures';
@@ -51,14 +52,21 @@ export function SystemMenu({
         setResult(null);
         try {
             const features = await putBmsFeature(feature, enabled);
-            queryClient.setQueryData(['bms-install-features'], (previous: unknown) => ({
-                ...(
-                    previous && typeof previous === 'object'
-                        ? previous as Record<string, unknown>
-                        : {}
-                ),
-                features,
-            }));
+            queryClient.setQueryData(['bms-install-features'], (previous: unknown) => {
+                const prev = previous && typeof previous === 'object' ? previous as Record<string, unknown> : null;
+                const devFeatures = prev?.devFeatures && typeof prev.devFeatures === 'object'
+                    ? prev.devFeatures
+                    : { ...DEFAULT_BMS_DEV_FEATURES };
+                const configuredFeatures = prev?.configuredFeatures && typeof prev.configuredFeatures === 'object'
+                    ? prev.configuredFeatures
+                    : { ...features };
+                return {
+                    ...(prev ?? {}),
+                    features,
+                    configuredFeatures,
+                    devFeatures,
+                };
+            });
             setResult(`✓ ${feature} ${enabled ? 'added' : 'removed'}; restart required`);
         } catch (error) {
             setResult(`✗ Add-on update failed: ${error instanceof Error ? error.message : String(error)}`);

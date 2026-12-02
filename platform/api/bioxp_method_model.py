@@ -239,7 +239,7 @@ def method_catalog():
         if entry['action'] == 'seal_separate':
             entry['effects'] = 'Source SS lower-interpreter no-op; not a physical seal actuator or operator completion claim'
         if entry['action'] == 'park':
-            entry['effects'] = 'Source Park; not a well move. Omitted rehome retains native false default'
+            entry['effects'] = 'Source Park; not a well move. Omitted rehome retains native true default'
         if entry['action'] in {'led', 'status_light'}:
             entry['effects'] = 'Source status RGB; separate from camera illumination'
         if entry['action'] == 'inspect':

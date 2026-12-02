@@ -45,10 +45,10 @@ export function tipCounts(row: BioXpTipTrayRowV1 | undefined) {
     const pickups = row?.four_channel_groups_available ?? (typeof row?.available_count === 'number' ? row.available_count : null);
     return { tips, pickups };
 }
-/** Recorded tip size in uL (T10/T50/T200), or null when the robot does not report it. */
+/** Recorded tip size in uL (T10/T50/T200), or null when the robot does not report a known type (including T201 unknown). */
 export function tipSize(row: BioXpTipTrayRowV1 | undefined): 10 | 50 | 200 | null {
     const value = row?.tip_type;
-    return value === 'T10' ? 10 : value === 'T50' ? 50 : value === 'T200' || value === 'T201' ? 200 : null;
+    return value === 'T10' ? 10 : value === 'T50' ? 50 : value === 'T200' ? 200 : null;
 }
 export function occupancyByTray(data: BioXpTipTraysV1 | undefined): Record<number, boolean[]> | undefined {
     if (!data) return undefined;

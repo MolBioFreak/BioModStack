@@ -32,7 +32,11 @@ export function BioXpThermalControls({ variant, generation, ownershipGeneration,
 }) {
     const readings = useQuery({
         queryKey: ['bioxp', 'thermal-readings', generation],
-        queryFn: async ({ signal }) => (await api.get<{ services?: Reading[]; chiller_blocks_c?: Record<string, number | null> }>('/api/bioxp/operator-controls/thermal/readings', { signal, params: { include_chiller_blocks: true } })).data,
+        queryFn: async ({ signal }) => (await api.get<{
+            services?: Reading[];
+            chiller_blocks_c?: Record<string, number | null>;
+            thermal_blocks_c?: Record<string, number | null>;
+        }>('/api/bioxp/operator-controls/thermal/readings', { signal, params: { include_chiller_blocks: true } })).data,
         enabled: connected && visible && generation > 0, retry: false, refetchOnWindowFocus: false,
         refetchInterval: connected && visible ? 10_000 : false, refetchIntervalInBackground: false,
     });
@@ -93,7 +97,12 @@ export function BioXpThermalControls({ variant, generation, ownershipGeneration,
         {heaterJob && <p role="status">Heaters off: {heaterJob}</p>}
         {heaters.error && <p role="alert">Heaters off: {heaters.error}</p>}
     </div>;
-    const current = (bank: Bank) => temp(bank.family === 'chiller' ? readings.data?.chiller_blocks_c?.[bank.id] : reading(bank)?.current_c);
+    const current = (bank: Bank) => {
+        if (bank.family === 'chiller') return temp(readings.data?.chiller_blocks_c?.[bank.id]);
+        if (bank.id === 'lid') return temp(readings.data?.thermal_blocks_c?.lid);
+        if (bank.id === 'pedestal') return temp(reading(CYCLER[0])?.pedestal_c) ?? temp(readings.data?.thermal_blocks_c?.pedestal);
+        return temp(reading(bank)?.current_c) ?? temp(readings.data?.thermal_blocks_c?.[bank.id]);
+    };
     const now = (bank: Bank) => current(bank) ?? <span className="bx-th-muted">not reported</span>;
 
     if (variant === 'compact') {
@@ -103,7 +112,7 @@ export function BioXpThermalControls({ variant, generation, ownershipGeneration,
                 const row = reading(bank);
                 return <div key={bank.id} className="bx-th-row" data-bank={bank.id}>
                     <div><strong>{bank.family === 'thermal' ? `TC ${bank.label.toLowerCase()}` : bank.label}</strong>
-                        <small>{row ? `ped ${temp(row.pedestal_c)?.replace(' °C', '') ?? '—'} · fan ${row.fan_speed ?? '—'}` : 'not reported'}</small></div>
+                        <small>{row ? `ped ${temp(row.pedestal_c)?.replace(' °C', '') ?? '—'} · fan ${row.fan_speed ?? '—'}` : current(bank) && bank.id === 'lid' ? 'shared fan' : 'not reported'}</small></div>
                     <span className="bx-th-now">{current(bank) ?? '—'}<small data-target={bank.id}>set {target(row)}</small></span>
                     <span className="bx-th-set">{setpoint(bank)}</span>
                 </div>;
@@ -148,7 +157,7 @@ export function BioXpThermalControls({ variant, generation, ownershipGeneration,
                 {heatersOff}</div></header>
             <table><thead><tr><th>Bank</th><th>Now</th><th>Setpoint</th><th>Fan</th><th className="bx-th-right">Set to (0 to 120 °C)</th></tr></thead>
                 <tbody>{CYCLER.map(bank => <tr key={bank.id} data-bank={bank.id}><th scope="row">{bank.label}</th>
-                    <td className="bx-th-now">{bank.id === 'pedestal' ? temp(reading(CYCLER[0])?.pedestal_c) ?? <span className="bx-th-muted">not reported</span> : now(bank)}</td><td data-target={bank.id}>{bank.id === 'pedestal' ? '—' : target(reading(bank))}</td>
+                    <td className="bx-th-now">{now(bank)}</td><td data-target={bank.id}>{bank.id === 'pedestal' ? '—' : target(reading(bank))}</td>
                     <td>{reading(bank)?.fan_speed ?? '—'}</td><td className="bx-th-set">{setpoint(bank)}</td></tr>)}</tbody></table>
             {tuning(CYCLER, 'thermal')}
         </section>

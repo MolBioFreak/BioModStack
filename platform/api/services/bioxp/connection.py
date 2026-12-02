@@ -11,7 +11,7 @@ from math import isfinite
 from typing import Any, Protocol
 from urllib.parse import urlsplit
 
-from .errors import ConnectionStateError, ProfileStoreError, RobotTimeoutError, TargetPolicyError
+from .errors import ConnectionStateError, ProfileStoreError, RobotResponseError, RobotTimeoutError, TargetPolicyError
 from .models import (
     DEFAULT_BIOXP_FRESHNESS_BUDGET_SECONDS,
     BioXpProfile,
@@ -121,6 +121,7 @@ class BioXpConnectionService:
         initial_generation: int | None = None,
         v2_enqueue_timeout_seconds: float = 20.0,
         interrupt_timeout_seconds: float = 10.0,
+        drain_timeout_seconds: float = 5.0,
     ) -> None:
         self.profile_store = profile_store
         self.target_policy = target_policy
@@ -128,19 +129,20 @@ class BioXpConnectionService:
         self.freshness_budget_seconds = freshness_budget_seconds
         if active_probe_interval_seconds is not None and active_probe_interval_seconds <= 0:
             raise ValueError("active probe interval must be positive")
-        if v2_enqueue_timeout_seconds <= 0 or interrupt_timeout_seconds <= 0:
+        if v2_enqueue_timeout_seconds <= 0 or interrupt_timeout_seconds <= 0 or drain_timeout_seconds <= 0:
             raise ValueError("BioXP request timeouts must be positive")
         self.active_probe_interval_seconds = active_probe_interval_seconds
         self.v2_enqueue_timeout_seconds = v2_enqueue_timeout_seconds
         self.interrupt_timeout_seconds = interrupt_timeout_seconds
+        self.drain_timeout_seconds = drain_timeout_seconds
         self.clock = clock or _utcnow
         self._transition_lock = asyncio.Lock()
         self._probe_lock = asyncio.Lock()
         self._v1_workflow_lock = asyncio.Lock()
         self._v2_enqueue_lock = asyncio.Lock()
-        self._v2_query_locks: dict[str, asyncio.Lock] = {}
+        self._v2_query_locks: dict[tuple[str, tuple[tuple[str, Any], ...]], asyncio.Lock] = {}
         self._v2_query_revision = 0
-        self._v2_query_cache: dict[str, tuple[int, float, dict[str, Any]]] = {}
+        self._v2_query_cache: dict[tuple[str, tuple[tuple[str, Any], ...]], tuple[int, float, dict[str, Any]]] = {}
         self._last_v2_pipettes: tuple[int, float, list[int]] | None = None
         self._terminal_observations: dict[tuple[int, str], None] = {}
         self._interrupt_lock = asyncio.Lock()
@@ -203,6 +205,24 @@ class BioXpConnectionService:
                 task.cancel()
                 await asyncio.gather(task, return_exceptions=True)
 
+    @staticmethod
+    def _effective_update_wait(
+        waiters: Mapping[asyncio.Future, tuple[int | None, int | None, float]],
+        cursor: tuple[int | None, int | None],
+    ) -> float | None:
+        same = [v[2] for v in waiters.values() if v[:2] == cursor]
+        if not same:
+            return None
+        wait_s = min(same)
+        others = [v[2] for v in waiters.values() if v[:2] != cursor]
+        if others:
+            # Cap the wait so a queued different cursor does not sit behind a
+            # long poll, while keeping a >=0.25 s floor when other waiters are
+            # themselves long-polling so concurrent cursors cannot 0 ms hot-loop.
+            other_min = min(others)
+            wait_s = min(wait_s, 0.25 if other_min > 0 else 0.0)
+        return wait_s
+
     async def _operator_updates_loop(self, generation: int) -> None:
         try:
             while self._update_waiters:
@@ -211,10 +231,9 @@ class BioXpConnectionService:
                 # native SQLite remains the only catch-up history owner.
                 first = next(iter(self._update_waiters.values()))
                 cursor = first[:2]
-                wait_s = min(v[2] for v in self._update_waiters.values() if v[:2] == cursor)
-                # A queued different cursor must not sit behind a long wait.
-                if any(v[:2] != cursor for v in self._update_waiters.values()):
-                    wait_s = 0.0
+                wait_s = self._effective_update_wait(self._update_waiters, cursor)
+                if wait_s is None:
+                    continue
                 self._update_wake.clear()
                 params = {"wait_s": wait_s}
                 for key, value in zip(("after_sequence", "after_pose_sequence"), cursor):
@@ -235,10 +254,10 @@ class BioXpConnectionService:
                             if request in done:
                                 break
                             # Shorten an in-flight wait only when new demand
-                            # cannot share it. Cancellation is GET-only.
-                            if not self._update_waiters or any(
-                                v[:2] != cursor or v[2] < wait_s for v in self._update_waiters.values()
-                            ):
+                            # requires an even shorter deadline or no waiters
+                            # remain for this cursor. Cancellation is GET-only.
+                            next_wait_s = self._effective_update_wait(self._update_waiters, cursor)
+                            if next_wait_s is None or next_wait_s < wait_s:
                                 break
                             self._update_wake.clear()
                             wake = asyncio.create_task(self._update_wake.wait())
@@ -251,9 +270,21 @@ class BioXpConnectionService:
                         await asyncio.gather(request, wake, return_exceptions=True)
                 if generation != self._generation:
                     raise ConnectionStateError("BioXP connection generation changed during update wait")
+                if (
+                    not isinstance(payload, Mapping)
+                    or not isinstance(payload.get("source_instance_id"), str)
+                    or not payload["source_instance_id"]
+                    or type(payload.get("ownership_generation")) is not int
+                ):
+                    raise RobotResponseError(
+                        502,
+                        "BioXP robot returned a malformed operator updates envelope",
+                    )
                 source = (payload["source_instance_id"], payload["ownership_generation"])
                 replaced = self._update_source is not None and self._update_source[0] != source[0]
                 self._update_source = source
+                # Invalidate cached v2 queries before waking waiters so follow-up reads stay fresh.
+                self._invalidate_v2_query_cache()
                 for future, values in tuple(self._update_waiters.items()):
                     if values[:2] == cursor or replaced:
                         self._update_waiters.pop(future, None)
@@ -596,6 +627,7 @@ class BioXpConnectionService:
         expected_generation: int,
         params: dict[str, Any] | None = None,
         path_params: dict[str, str] | None = None,
+        use_cache: bool = True,
     ) -> dict[str, Any]:
         # These registered GETs are passive observations. Stored status does
         # not grant or revoke admission; connection identity is checked below.
@@ -605,8 +637,17 @@ class BioXpConnectionService:
             "operator_command_identity",
             "protocol_jobs", "protocol_job", "calibration_settings", "calibration_run", "tip_offsets", "lld_profiles", "depth_offsets", "plate_profiles",
         }
-        # Only the parameter-free dashboard/catalog representations are cached.
-        cacheable = route_name in {"operator_control_catalog_v2", "operator_dashboard_v2"} and not params and not path_params
+        # Cache dashboard/catalog representations keyed by route + query params.
+        cache_key: tuple[str, tuple[tuple[str, Any], ...]] | None = None
+        if route_name in {"operator_control_catalog_v2", "operator_dashboard_v2"} and not path_params:
+            candidate_key = (route_name, tuple(sorted((params or {}).items())))
+            try:
+                hash(candidate_key)
+            except TypeError:
+                cache_key = None
+            else:
+                cache_key = candidate_key
+        cacheable = cache_key is not None
         async with self.active_query_lease(
             expected_generation=expected_generation,
             require_fresh=not passive,
@@ -616,11 +657,21 @@ class BioXpConnectionService:
                     revision = self._v2_query_revision
                     # Uncached reads never queue behind other queries. Only
                     # duplicate cacheable reads share a lock, within this epoch.
-                    lock = self._v2_query_locks.setdefault(route_name, asyncio.Lock()) if cacheable else asyncio.Lock()
+                    if use_cache and cache_key is not None:
+                        if len(self._v2_query_locks) > 64 and cache_key not in self._v2_query_locks:
+                            stale_lock_keys = [
+                                k for k, existing_lock in self._v2_query_locks.items()
+                                if not existing_lock.locked() and k not in self._v2_query_cache
+                            ]
+                            for k in stale_lock_keys:
+                                self._v2_query_locks.pop(k, None)
+                        lock = self._v2_query_locks.setdefault(cache_key, asyncio.Lock())
+                    else:
+                        lock = asyncio.Lock()
                     async with lock:
                         now = asyncio.get_running_loop().time()
-                        if cacheable:
-                            cached = self._v2_query_cache.get(route_name)
+                        if use_cache and cache_key is not None:
+                            cached = self._v2_query_cache.get(cache_key)
                             if cached is not None:
                                 cached_generation, cached_at, cached_payload = cached
                                 if cached_generation == expected_generation and now - cached_at <= 5.0:
@@ -663,13 +714,24 @@ class BioXpConnectionService:
                                 )
                         if (
                             cacheable
+                            and cache_key is not None
                             and revision == self._v2_query_revision
                             and expected_generation == self._generation
                             and client is self._client
                         ):
-                            self._v2_query_cache[route_name] = (
+                            stored_at = asyncio.get_running_loop().time()
+                            if len(self._v2_query_cache) >= 32 and cache_key not in self._v2_query_cache:
+                                expired = [
+                                    k for k, (_, ts, _) in self._v2_query_cache.items()
+                                    if stored_at - ts > 5.0
+                                ]
+                                for k in expired:
+                                    self._v2_query_cache.pop(k, None)
+                                if len(self._v2_query_cache) >= 32:
+                                    self._v2_query_cache.pop(next(iter(self._v2_query_cache)), None)
+                            self._v2_query_cache[cache_key] = (
                                 expected_generation,
-                                asyncio.get_running_loop().time(),
+                                stored_at,
                                 payload,
                             )
                         return payload
@@ -838,14 +900,13 @@ class BioXpConnectionService:
             cached_gen, cached_at, cached_uninit = self._last_v2_pipettes
             if cached_gen == expected_generation and now - cached_at <= 5.0:
                 return list(cached_uninit)
-        for key in ("operator_dashboard_v2", "operator_control_catalog_v2"):
-            cached = self._v2_query_cache.get(key)
-            if cached is not None:
-                cached_gen, cached_at, cached_payload = cached
-                if cached_gen == expected_generation and now - cached_at <= 5.0:
-                    uninit = _uninitialized_pipette_channels(cached_payload)
-                    if uninit is not None:
-                        return uninit
+        for (cached_route, _), (cached_gen, cached_at, cached_payload) in self._v2_query_cache.items():
+            if cached_route not in {"operator_dashboard_v2", "operator_control_catalog_v2"}:
+                continue
+            if cached_gen == expected_generation and now - cached_at <= 5.0:
+                uninit = _uninitialized_pipette_channels(cached_payload)
+                if uninit is not None:
+                    return uninit
         try:
             payload = await self.request_active_v2_query(
                 "operator_dashboard_v2",
@@ -892,12 +953,17 @@ class BioXpConnectionService:
         task.add_done_callback(self._drain_tasks.discard)
 
     async def _close_drained_lease(self, lease: _GenerationLease) -> None:
-        await lease.zero_lease_event.wait()
-        await lease.client.close()
-        async with self._transition_lock:
-            lease.state = "CLOSED"
-            if self._generation_leases.get(lease.generation) is lease:
-                self._generation_leases.pop(lease.generation, None)
+        try:
+            await asyncio.wait_for(lease.zero_lease_event.wait(), timeout=self.drain_timeout_seconds)
+        except TimeoutError:
+            pass
+        try:
+            await lease.client.close()
+        finally:
+            async with self._transition_lock:
+                lease.state = "CLOSED"
+                if self._generation_leases.get(lease.generation) is lease:
+                    self._generation_leases.pop(lease.generation, None)
 
     async def _wait_for_drains(self) -> None:
         tasks = tuple(self._drain_tasks)
@@ -988,6 +1054,22 @@ class BioXpConnectionService:
         async with self._transition_lock:
             if client is self._client and generation == self._generation:
                 self._apply_probe_payload(payload, request_started_at=request_started_at)
+
+    async def invalidate_after_service_control(self) -> None:
+        """Fence stale callers and clear cached observations after service restart/reboot.
+
+        Deliberately avoids touching the underlying robot HTTP client so service
+        recovery stays independent of an unresponsive native API.
+        """
+        async with self._transition_lock:
+            self._stop_operator_updates_locked()
+            self._generation += 1
+            idle_generations = [
+                gen for gen, lease in self._generation_leases.items() if lease.lease_count == 0
+            ]
+            for gen in idle_generations:
+                self._generation_leases.pop(gen, None)
+            self._clear_observation()
 
     async def disconnect(self) -> BioXpSnapshot:
         async with self._transition_lock:

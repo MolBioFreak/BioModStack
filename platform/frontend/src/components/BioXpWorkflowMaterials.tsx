@@ -81,14 +81,17 @@ export function BioXpWorkflowMaterials({ plan, onChange, selection, methodAuthor
                 {material.barcode && <small>Barcode: {material.barcode}</small>}
                 <label>Material {index + 1} description<input value={material.description ?? ''} onChange={e => onChange({ ...plan, materials: plan.materials.map(m => m.id === material.id ? { ...m, description: e.target.value } : m) })} /></label>
                 {methodAuthoring && <><label>Material {index + 1} concentration<input aria-label={`Material ${index + 1} concentration`} inputMode="decimal" value={material.concentration ?? ''} placeholder="Unknown" onChange={e => onChange({ ...plan, materials: plan.materials.map(m => m.id === material.id ? { ...m, concentration: e.target.value } : m) })} /></label><label>Material {index + 1} concentration unit<input aria-label={`Material ${index + 1} concentration unit`} value={material.concentration_unit ?? ''} placeholder="Authored unit" onChange={e => onChange({ ...plan, materials: plan.materials.map(m => m.id === material.id ? { ...m, concentration_unit: e.target.value } : m) })} /></label></>}
-                <button type="button" onClick={() => onChange({ ...plan, materials: plan.materials.filter(m => m.id !== material.id), assignments: plan.assignments.filter(a => a.material_id !== material.id) })}>Remove material {index + 1} and its assignments</button>
+                <button type="button" onClick={() => {
+                    if (materialId === material.id) setMaterialId('');
+                    onChange({ ...plan, materials: plan.materials.filter(m => m.id !== material.id), assignments: plan.assignments.filter(a => a.material_id !== material.id) });
+                }}>Remove material {index + 1} and its assignments</button>
             </div>)}
         </fieldset>
         <fieldset><legend>Assign selected wells</legend>
             <label>Assignment labware<select value={target?.id ?? ''} onChange={e => { setLabwareId(e.target.value); setAssignmentContext(selectedLabwareId); }}><option value="">Choose labware at selected station</option>{available.map(l => <option key={l.id} value={l.id}>{l.name || 'Unnamed labware'} · {stationLabel(l.station)}</option>)}</select></label>
             <label>Assignment material<select value={plan.materials.some(m => m.id === materialId) ? materialId : ''} onChange={e => setMaterialId(e.target.value)}><option value="">Choose material</option>{plan.materials.map((m, i) => <option key={m.id} value={m.id}>{m.name || `Unnamed ${m.kind} ${i + 1}`}</option>)}</select></label>
             <label>Planned amount per selected well (µL)<input inputMode="decimal" value={amount} onChange={e => setAmount(e.target.value)} placeholder="Unspecified" /></label>
-            <button type="button" disabled={!target || !materialId || !selection.wells.length} onClick={assign}>Assign material to selected wells</button>
+            <button type="button" disabled={!target || !plan.materials.some(m => m.id === materialId) || !selection.wells.length} onClick={assign}>Assign material to selected wells</button>
             <small>Blank amounts remain incomplete. Each click adds associations; existing entries are not overwritten.</small>
         </fieldset>
         <fieldset><legend>Well associations ({plan.assignments.length})</legend>

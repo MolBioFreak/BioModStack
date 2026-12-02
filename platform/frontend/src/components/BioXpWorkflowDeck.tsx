@@ -1,6 +1,6 @@
 import React, { useEffect, useId, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { deckBounds, deckPark, deckRegions, deckResources, deckSize, deckStations, holderMarkers, selectedDeckWells, type HolderTarget,
+import { cacheHolderTargets, deckBounds, deckPark, deckRegions, deckResources, deckSize, deckStations, holderMarkers, readCachedHolderTargets, selectedDeckWells, type HolderTarget,
     type BioXpDeckSelection, type DeckBounds, type DeckResource, type DeckSelectionMode, type DeckWell } from '../lib/bioxpWorkflowDeck';
 import './BioXpWorkflowDeck.css';
 
@@ -48,7 +48,11 @@ const modes: DeckSelectionMode[] = ['well', 'range', 'row', 'column'];
 /** Shared presentation. Authoring defaults remain selection-only; live intents are explicit callbacks. */
 export function BioXpWorkflowDeck({ selection, onChange, readOnly = false, live, resources = deckResources, overlay, connections, compact = false, canvas = false, tipOccupancy, contents, activity, activityLabels, activityKinds, annotations, holderTargets, fit = fullView, navigationLead, toolsHost, navigationHost }: BioXpWorkflowDeckProps) {
     const place = (node: React.ReactNode) => toolsHost === undefined ? node : toolsHost ? createPortal(node, toolsHost) : null;
-    const holder = holderMarkers(holderTargets ?? []);
+    const providedHolder = holderTargets?.length ? holderMarkers(holderTargets) : [];
+    useEffect(() => {
+        if (providedHolder.length > 0 && holderTargets?.length) cacheHolderTargets(holderTargets);
+    }, [providedHolder.length, holderTargets]);
+    const holder = providedHolder.length > 0 ? providedHolder : holderMarkers(readCachedHolderTargets());
     const holderRows = holder.filter((marker, index) => holder.findIndex(other => other.row === marker.row) === index);
     const id = useId();
     const svg = useRef<SVGSVGElement>(null);
@@ -255,7 +259,7 @@ export function BioXpWorkflowDeck({ selection, onChange, readOnly = false, live,
                 {deckRegions.map(region => <g key={region.id} className={`bwd-region${selection.station === region.id ? ' is-active' : ''}`} role={readOnly ? 'img' : 'button'} tabIndex={readOnly ? undefined : 0}
                     data-station={region.id} aria-label={`Select ${region.label}`} aria-pressed={selection.station === region.id} aria-disabled={live ? !!live.stationDisabledReason(region.id) : undefined} onClick={e => activate(e, () => chooseStation(region.id))} onKeyDown={e => keyboardStation(e, region.id)} onDoubleClick={live ? () => zoomTo(region.bounds) : undefined}>
                     <title>{region.label} · {live?.stationDisabledReason(region.id) ?? 'illustration-derived outline estimate'}</title>
-                    {region.layers.map(layer => <polygon key={layer.name} className={`bwd-region-${layer.name}`} points={layer.points.map(p => `${p.x},${p.y}`).join(' ')} />)}
+                    {region.layers.filter(layer => !(region.id === 'LOC_TROUGH' && layer.name === 'opening')).map(layer => <polygon key={layer.name} className={`bwd-region-${layer.name}`} points={layer.points.map(p => `${p.x},${p.y}`).join(' ')} />)}
                     <text className="bwd-map-label" x={region.bounds.x} y={region.bounds.y - 15}>{region.label}</text>
                 </g>)}
                 {holder.length > 0 && <g className="bwd-holder" aria-label="Bulk reagent holder positions">

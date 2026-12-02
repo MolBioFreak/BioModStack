@@ -79,6 +79,17 @@ function DirectLiquidEvidence({ owner }: { owner: Pick<ReturnType<typeof useRead
 /** 201 is the OEM code for an unknown tip type. */
 export const tipTypeLabel = (value: number | null | undefined) => typeof value === 'number' && [10, 50, 200].includes(value) ? `${value} µL` : 'unknown';
 
+export function formatReportAge(ageSeconds: number | null | undefined): string {
+    if (typeof ageSeconds !== 'number' || !Number.isFinite(ageSeconds) || ageSeconds < 0) return 'not read since connect';
+    const total = Math.round(ageSeconds);
+    if (total < 60) return `${total}s ago`;
+    const hours = Math.floor(total / 3600);
+    const minutes = Math.floor((total % 3600) / 60);
+    const seconds = total % 60;
+    if (hours > 0) return `${hours}h ${minutes}m ago`;
+    return `${minutes}m ${seconds}s ago`;
+}
+
 /** Compact status: one row per channel, one read button, debug fields in a single fold. */
 export function BioXpPipetteControlPanel({ generation = 0, connected = true, pipettes, freshness }: Props) {
     const queryClient = useContext(QueryClientContext);
@@ -94,7 +105,7 @@ export function BioXpPipetteControlPanel({ generation = 0, connected = true, pip
         setReinitError(null);
     }, [generation]);
     const returned = !readback.detached && !readback.identityConflict ? readback.data : undefined;
-    const age = typeof freshness?.age_s === 'number' ? `${freshness.age_s} s ago` : 'not read since connect';
+    const age = formatReportAge(freshness?.age_s);
     const transactionOutcome = typeof pipettes?.last_group_transaction?.outcome === 'string' ? pipettes.last_group_transaction.outcome : null;
     const uninitializedChannels = (pipettes?.channels ?? [])
         .filter((channel) => channel.software_initialized === false)

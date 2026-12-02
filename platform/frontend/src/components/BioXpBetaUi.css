@@ -1,0 +1,802 @@
+/* Toggleable Classic | Beta UI styling. Beta layout rules are strictly scoped to [data-bioxp-ui="beta"] or .bx-beta-*. */
+
+/* ---- Header Classic | Beta UI segmented toggle ---- */
+.bx-ui-toggle {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    padding: 2px;
+    border: 1px solid var(--border-primary);
+    border-radius: 999px;
+    background: var(--card-bg, var(--bg-secondary));
+    flex: none;
+}
+
+.bx-ui .bx-ui-toggle button {
+    min-height: 26px;
+    padding: 3px 10px;
+    border: 0;
+    border-radius: 999px;
+    background: transparent;
+    color: var(--text-secondary);
+    font-size: 11.5px;
+    font-weight: 600;
+    white-space: nowrap;
+    transition: background-color 120ms ease, color 120ms ease;
+}
+
+.bx-ui .bx-ui-toggle button:hover {
+    color: var(--text-primary);
+}
+
+.bx-ui .bx-ui-toggle button[aria-pressed="true"] {
+    background: var(--accent-primary, #0e7490);
+    color: var(--text-on-accent, #ffffff);
+}
+
+/* ---- Cross-tab active workflow pill (Beta header) ---- */
+.bx-ui button.bx-beta-run-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    min-height: 28px;
+    padding: 3px 11px;
+    border-radius: 999px;
+    font-size: 12px;
+    font-weight: 600;
+    white-space: nowrap;
+    max-width: 260px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.bx-ui button.bx-beta-run-pill.is-running {
+    background: color-mix(in srgb, var(--accent-primary, #0ea5e9) 18%, var(--card-bg, var(--bg-secondary)));
+    border-color: var(--accent-primary, #0ea5e9);
+    color: var(--text-primary);
+}
+
+.bx-ui button.bx-beta-run-pill.is-hold {
+    background: color-mix(in srgb, var(--warning, #f59e0b) 20%, var(--card-bg, var(--bg-secondary)));
+    border-color: var(--warning, #f59e0b);
+    color: var(--text-primary);
+}
+
+/* ---- Compact single-row status strip (Beta UI) ---- */
+.bx-status.bx-status-beta {
+    grid-template-columns: auto auto minmax(150px, 1fr) auto auto max-content;
+    border-radius: 9px;
+}
+
+.bx-status.bx-status-beta .bx-status-cell {
+    padding: 4px 10px;
+    gap: 7px;
+}
+
+.bx-status.bx-status-beta .bx-status-cell small {
+    font-size: 9.5px;
+    line-height: 1.1;
+}
+
+.bx-status.bx-status-beta .bx-status-cell strong {
+    font-size: 11.5px;
+    line-height: 1.2;
+}
+
+.bx-status.bx-status-beta .bx-status-actions button {
+    min-height: 24px;
+    padding: 2px 8px;
+    font-size: 11.5px;
+}
+
+.bx-homing-badges {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    flex-wrap: nowrap;
+}
+
+.bx-homing-badge {
+    display: inline-grid;
+    place-items: center;
+    min-width: 22px;
+    height: 20px;
+    padding: 0 5px;
+    border-radius: 5px;
+    font-size: 11px;
+    font-weight: 700;
+    line-height: 1;
+    border: 1px solid var(--border-primary);
+    background: var(--bg-tertiary, var(--bg-primary));
+    color: var(--text-secondary);
+}
+
+.bx-homing-badge[data-state="ok"] {
+    background: color-mix(in srgb, var(--success, #22c55e) 20%, var(--card-bg, var(--bg-secondary)));
+    border-color: color-mix(in srgb, var(--success, #22c55e) 65%, transparent);
+    color: var(--text-primary);
+}
+
+.bx-homing-badge[data-state="warn"] {
+    background: color-mix(in srgb, var(--warning, #f59e0b) 22%, var(--card-bg, var(--bg-secondary)));
+    border-color: color-mix(in srgb, var(--warning, #f59e0b) 70%, transparent);
+    color: var(--text-primary);
+}
+
+.bx-homing-badge[data-state="off"] {
+    opacity: 0.72;
+}
+
+.bx-homing-empty {
+    font-size: 11.5px;
+    color: var(--text-secondary);
+    white-space: nowrap;
+}
+
+/* ---- Beta single-row compact Workflows toolbar ---- */
+[data-bioxp-ui="beta"] .bxw-toolbar {
+    flex-wrap: nowrap;
+    gap: 8px 12px;
+    padding: 4px 10px;
+    min-height: 44px;
+}
+
+[data-bioxp-ui="beta"] .bxw-tools {
+    flex: 1 1 auto;
+    flex-wrap: nowrap;
+    gap: 6px;
+    overflow-x: auto;
+    scrollbar-width: thin;
+}
+
+[data-bioxp-ui="beta"] .bioxp-methods input.bxw-name {
+    flex: 1 1 180px;
+    min-width: 120px;
+    max-width: 260px;
+    padding: 4px 8px;
+    font-size: 13.5px;
+}
+
+[data-bioxp-ui="beta"] .bxw-end {
+    flex-wrap: nowrap;
+    gap: 6px 8px;
+}
+
+[data-bioxp-ui="beta"] .bioxp-methods .bxw-views button {
+    padding: 5px 11px;
+    font-size: 12.5px;
+}
+
+[data-bioxp-ui="beta"] .bioxp-methods label.bxw-ack {
+    font-size: 12px;
+    gap: 5px;
+}
+
+[data-bioxp-ui="beta"] .bioxp-methods button.bxw-run {
+    padding: 5px 14px;
+}
+
+.bxw-menu-settings {
+    width: 390px;
+    padding-bottom: 10px;
+}
+
+.bxw-menu-settings-body {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    padding: 10px 12px;
+}
+
+.bxw-menu-settings-body label {
+    display: flex;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 4px;
+    font-size: 12px;
+    color: var(--text-secondary);
+}
+
+.bxw-menu-settings-body label.bxw-settings-check {
+    flex-direction: row;
+    align-items: center;
+    gap: 8px;
+    color: var(--text-primary);
+}
+
+.bxw-menu-settings-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    padding-top: 8px;
+    border-top: 1px solid var(--border-secondary);
+}
+
+/* ---- Beta 4-step "2 Tips" workspace layout ---- */
+.bxw.is-tips .bxw-grid {
+    grid-template-columns: 310px min(calc(var(--bxw-h, 720px) * var(--bxw-aspect, 1.03)), 44%) minmax(320px, 1fr);
+}
+
+.bx-beta-tips-left,
+.bx-beta-rack-editor {
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+}
+
+.bx-beta-tips-left > header,
+.bx-beta-rack-editor > header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex: none;
+    min-height: 38px;
+    padding: 6px 10px;
+    border-bottom: 1px solid var(--border-secondary);
+    position: sticky;
+    top: 0;
+    z-index: 2;
+    background: var(--card-bg, var(--bg-secondary));
+}
+
+.bx-beta-rack-editor > header small {
+    display: block;
+    font-size: 11px;
+    color: var(--text-secondary);
+}
+
+.bx-beta-rack-quick {
+    display: inline-flex;
+    gap: 4px;
+    flex: none;
+}
+
+.bioxp-methods .bx-beta-rack-quick button,
+.bioxp-methods .bx-beta-tips-left > header button {
+    padding: 3px 8px;
+    font-size: 11.5px;
+    white-space: nowrap;
+}
+
+.bx-beta-tips-note {
+    margin: 6px 10px 0;
+    font-size: 11.5px;
+}
+
+.bx-beta-rack-list {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding: 8px 10px;
+}
+
+.bx-beta-rack-card {
+    border: 1px solid var(--border-primary);
+    border-radius: 8px;
+    background: var(--bg-primary);
+    overflow: hidden;
+    transition: border-color 120ms ease;
+}
+
+.bx-beta-rack-card.is-selected {
+    border-color: var(--accent-primary);
+    box-shadow: inset 3px 0 0 var(--accent-primary);
+    background: color-mix(in srgb, var(--accent-primary) 9%, var(--bg-primary));
+}
+
+.bioxp-methods button.bx-beta-rack-select {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    width: 100%;
+    border: 0;
+    border-radius: 0;
+    background: transparent;
+    padding: 7px 10px 4px;
+    font-size: 12.5px;
+}
+
+.bx-beta-rack-count {
+    font-size: 11px;
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+    padding: 1px 7px;
+    border-radius: 999px;
+    background: color-mix(in srgb, var(--accent-primary) 20%, var(--card-bg, var(--bg-secondary)));
+    color: var(--text-primary);
+}
+
+.bx-beta-rack-count.is-empty {
+    background: color-mix(in srgb, var(--warning, #f59e0b) 18%, var(--card-bg, var(--bg-secondary)));
+}
+
+.bx-beta-rack-count.is-unset {
+    background: transparent;
+    border: 1px solid var(--border-primary);
+    color: var(--text-secondary);
+}
+
+.bx-beta-rack-controls {
+    padding: 2px 10px 7px;
+}
+
+.bx-beta-rack-controls label {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    width: 100%;
+    font-size: 11.5px;
+    color: var(--text-secondary);
+    padding: 0;
+}
+
+.bioxp-methods .bx-beta-rack-controls select {
+    padding: 3px 7px;
+    font-size: 12px;
+    min-width: 110px;
+}
+
+.bx-beta-tip-policy,
+.bx-beta-tip-usage {
+    padding: 8px 10px;
+    border-top: 1px solid var(--border-secondary);
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+}
+
+.bx-beta-tip-policy h4,
+.bx-beta-tip-usage h4 {
+    margin: 0;
+    font-size: 11px;
+    font-weight: 600;
+    letter-spacing: 0.05em;
+    text-transform: uppercase;
+    color: var(--text-secondary);
+}
+
+.bx-beta-tip-policy > label {
+    display: flex;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 3px;
+    font-size: 11.5px;
+    color: var(--text-secondary);
+    padding: 0;
+}
+
+.bioxp-methods .bx-beta-tip-policy select,
+.bioxp-methods .bx-beta-tip-policy input {
+    padding: 5px 8px;
+    font-size: 12px;
+}
+
+.bioxp-methods .bx-beta-tip-policy-advanced {
+    margin: 2px 0 0;
+    padding: 6px 0 0;
+    font-size: 12px;
+}
+
+.bx-beta-tip-usage ul {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    font-size: 12px;
+}
+
+.bx-beta-tip-usage li {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-variant-numeric: tabular-nums;
+}
+
+.bx-beta-tip-usage li small {
+    margin-left: auto;
+    color: var(--text-secondary);
+}
+
+.bx-beta-muted {
+    margin: 0;
+    font-size: 11.5px;
+    color: var(--text-secondary);
+    line-height: 1.45;
+}
+
+.bx-beta-rack-editor-body {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    padding: 12px;
+}
+
+.bx-beta-rack-meta {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    padding-top: 8px;
+    border-top: 1px solid var(--border-secondary);
+}
+
+.bx-beta-rack-meta label {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 12px;
+    color: var(--text-secondary);
+}
+
+.bx-beta-rack-profiles {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding-top: 8px;
+    border-top: 1px solid var(--border-secondary);
+}
+
+.bx-beta-rack-profiles h5 {
+    margin: 0;
+    font-size: 11px;
+    font-weight: 600;
+    letter-spacing: 0.05em;
+    text-transform: uppercase;
+    color: var(--text-secondary);
+}
+
+.bx-beta-rack-profiles > div {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+}
+
+.bioxp-methods .bx-beta-rack-profiles button[aria-pressed="true"] {
+    border-color: var(--accent-primary);
+    background: color-mix(in srgb, var(--accent-primary) 20%, var(--card-bg, var(--bg-secondary)));
+    font-weight: 600;
+}
+
+/* ---- Beta split master-detail Runs tab ---- */
+.bx-beta-runs-split {
+    display: grid;
+    grid-template-columns: 340px minmax(0, 1fr);
+    gap: 12px;
+    align-items: start;
+    min-height: min(72vh, 680px);
+}
+
+.bx-beta-runs-master {
+    display: flex;
+    flex-direction: column;
+    max-height: min(78vh, 760px);
+    border: 1px solid var(--border-secondary);
+    border-radius: 10px;
+    background: var(--card-bg, var(--bg-secondary));
+    overflow: hidden;
+}
+
+.bx-beta-runs-master-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 8px 12px;
+    border-bottom: 1px solid var(--border-secondary);
+}
+
+.bx-beta-runs-master-head h3 {
+    margin: 0;
+    font-size: 13.5px;
+    font-weight: 650;
+}
+
+.bx-beta-runs-master-head small {
+    font-size: 11px;
+    color: var(--text-secondary);
+}
+
+.bx-beta-runs-search {
+    padding: 8px 10px;
+    border-bottom: 1px solid var(--border-primary);
+}
+
+.bioxp-methods .bx-beta-runs-search input {
+    width: 100%;
+    box-sizing: border-box;
+    padding: 6px 9px;
+    font-size: 12.5px;
+}
+
+.bx-beta-runs-alert {
+    margin: 6px 10px;
+    font-size: 11.5px;
+}
+
+.bx-beta-runs-list {
+    flex: 1 1 auto;
+    min-height: 0;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    scrollbar-width: thin;
+}
+
+.bioxp-methods button.bx-beta-run-row {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    width: 100%;
+    border: 0;
+    border-radius: 0;
+    border-bottom: 1px solid color-mix(in srgb, var(--border-secondary) 55%, transparent);
+    background: transparent;
+    padding: 9px 12px;
+    text-align: left;
+}
+
+.bioxp-methods button.bx-beta-run-row:hover {
+    background: color-mix(in srgb, var(--accent-primary) 10%, transparent);
+}
+
+.bioxp-methods button.bx-beta-run-row.is-selected {
+    background: color-mix(in srgb, var(--accent-primary) 20%, var(--card-bg, var(--bg-secondary)));
+    box-shadow: inset 3px 0 0 var(--accent-primary);
+}
+
+.bx-beta-run-row-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+}
+
+.bx-beta-run-row-top strong {
+    font-size: 12.5px;
+    font-weight: 600;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.bx-beta-run-row-meta {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    font-size: 11px;
+    color: var(--text-secondary);
+}
+
+.bx-beta-origin-tag {
+    font-size: 10px;
+    padding: 1px 6px;
+    border-radius: 999px;
+    border: 1px solid var(--border-primary);
+    color: var(--text-secondary);
+    white-space: nowrap;
+}
+
+.bx-beta-status-pill {
+    flex: none;
+    font-size: 10.5px;
+    font-weight: 650;
+    text-transform: uppercase;
+    letter-spacing: 0.03em;
+    padding: 2px 7px;
+    border-radius: 999px;
+    border: 1px solid var(--border-primary);
+    color: var(--text-primary);
+    white-space: nowrap;
+}
+
+.bx-beta-status-pill.is-running {
+    background: color-mix(in srgb, #0ea5e9 22%, var(--card-bg, var(--bg-secondary)));
+    border-color: #0ea5e9;
+}
+
+.bx-beta-status-pill.is-hold {
+    background: color-mix(in srgb, var(--warning, #f59e0b) 24%, var(--card-bg, var(--bg-secondary)));
+    border-color: var(--warning, #f59e0b);
+}
+
+.bx-beta-status-pill.is-completed {
+    background: color-mix(in srgb, var(--success, #22c55e) 22%, var(--card-bg, var(--bg-secondary)));
+    border-color: var(--success, #22c55e);
+}
+
+.bx-beta-status-pill.is-failed {
+    background: color-mix(in srgb, var(--error, #ef4444) 22%, var(--card-bg, var(--bg-secondary)));
+    border-color: var(--error, #ef4444);
+}
+
+.bx-beta-status-pill.is-interrupted {
+    background: color-mix(in srgb, #f97316 22%, var(--card-bg, var(--bg-secondary)));
+    border-color: #f97316;
+}
+
+.bx-beta-runs-empty {
+    margin: 0;
+    padding: 16px 12px;
+    font-size: 12px;
+    color: var(--text-secondary);
+}
+
+.bx-beta-runs-pager {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 7px 10px;
+    border-top: 1px solid var(--border-secondary);
+    font-size: 11.5px;
+    color: var(--text-secondary);
+}
+
+.bioxp-methods .bx-beta-runs-pager button {
+    padding: 3px 9px;
+    font-size: 11.5px;
+}
+
+.bx-beta-runs-detail {
+    border: 1px solid var(--border-secondary);
+    border-radius: 10px;
+    background: var(--card-bg, var(--bg-secondary));
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+}
+
+.bioxp-methods #method-runs-panel .bx-beta-runs-detail {
+    margin-block: 0;
+    padding: 0;
+}
+
+.bx-beta-runs-empty-detail {
+    padding: 32px 24px;
+    color: var(--text-secondary);
+}
+
+.bx-beta-runs-empty-detail h3 {
+    margin: 0 0 6px;
+    color: var(--text-primary);
+    font-size: 15px;
+}
+
+.bx-beta-run-detail-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 10px 16px;
+    padding: 12px 16px;
+    border-bottom: 1px solid var(--border-secondary);
+    background: var(--bg-secondary, var(--card-bg));
+}
+
+.bx-beta-run-detail-heading {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+}
+
+.bx-beta-run-detail-heading h3 {
+    margin: 0;
+    font-size: 16px;
+    font-weight: 650;
+}
+
+.bx-beta-run-detail-sub {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-top: 4px;
+    font-size: 12px;
+    color: var(--text-secondary);
+}
+
+.bx-beta-run-detail-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+}
+
+.bx-beta-runs-notice {
+    margin: 8px 16px 0;
+    font-size: 12px;
+}
+
+.bx-beta-run-detail-body {
+    padding: 14px 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    min-width: 0;
+}
+
+.bx-beta-refused-banner {
+    margin: 0;
+    padding: 10px 12px;
+    border-radius: 8px;
+    border: 1px solid var(--error, #ef4444);
+    background: color-mix(in srgb, var(--error, #ef4444) 12%, var(--bg-primary));
+    font-size: 12.5px;
+}
+
+/* Strip duplicate copy button and hide Pause/Abort controls when inspecting already-terminal runs in Beta UI. */
+.bx-beta-monitor > p:first-child .bioxp-copy-id {
+    display: none;
+}
+
+.bx-beta-monitor[data-terminal="true"] [aria-label="Run controls"],
+.bx-beta-monitor[data-terminal="true"] > p.text-xs {
+    display: none;
+}
+
+.bx-beta-report-section {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+}
+
+.bioxp-methods #method-runs-panel .bx-beta-recovery-card {
+    margin: 0;
+    padding: 12px;
+    border: 1px solid var(--border-primary);
+    border-radius: 8px;
+    background: var(--bg-primary);
+}
+
+.bx-beta-recovery-card h4 {
+    margin: 0 0 8px;
+    font-size: 12px;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: var(--text-secondary);
+}
+
+.bx-beta-recovery-fields {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-end;
+    gap: 8px 12px;
+}
+
+.bx-beta-recovery-fields label {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 3px;
+    font-size: 11.5px;
+    color: var(--text-secondary);
+}
+
+.bx-beta-recovery-assumptions {
+    margin-top: 8px;
+}
+
+@media (max-width: 1100px) {
+    .bxw.is-tips .bxw-grid {
+        grid-template-columns: minmax(0, 1fr);
+        height: auto;
+    }
+
+    .bx-beta-runs-split {
+        grid-template-columns: minmax(0, 1fr);
+    }
+
+    .bx-beta-runs-master {
+        max-height: 320px;
+    }
+
+    [data-bioxp-ui="beta"] .bxw-toolbar {
+        flex-wrap: wrap;
+    }
+}

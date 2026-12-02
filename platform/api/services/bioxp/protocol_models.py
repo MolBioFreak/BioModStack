@@ -130,6 +130,7 @@ class ProtocolReviewRequest(ControlBinding):
     action_id: Identity | None = None
     source_occurrence_id: Identity | None = None
     measurements: dict[str, list[JsonValue]] | None = None
+    decision: Literal["ignore", "abort"] | None = None
 
     @field_validator("measurements")
     @classmethod
@@ -196,7 +197,15 @@ class ObservedRecovery(ProtocolWireModel):
     gate_id: Identity
 
 
-RequestedControl = Annotated[ObservedRecovery | RequestedPause | RequestedWake | RequestedContinue | RequestedTermination, Field(discriminator="action")]
+class ObservedReview(ProtocolWireModel):
+    action: Literal["review"]
+    gate_id: Identity | None = None
+
+
+RequestedControl = Annotated[
+    ObservedRecovery | ObservedReview | RequestedPause | RequestedWake | RequestedContinue | RequestedTermination,
+    Field(discriminator="action"),
+]
 
 
 class ProtocolWorkflowState(ProtocolWireModel):
@@ -214,6 +223,7 @@ class ProtocolWorkflowState(ProtocolWireModel):
         "recording_failed", "native_authority_unavailable", "source_error_hold",
         "review_blocks_termination", "source_model_unknown", "termination_boundary_unreached",
         "workflow_owner_lost", "workflow_settlement_unknown",
+        "source_preparation_operator_decision_required",
     ] | None
     child_command_ids: list[Identity]
 
@@ -260,7 +270,7 @@ class ProtocolSourceModel(ProtocolWireModel):
     trays: dict[str, ProtocolSourceTray] = Field(default_factory=dict)
     strips: list[ProtocolSourceTray] = Field(default_factory=list)
     tip_trays: list[ProtocolSourceTray] = Field(default_factory=list)
-    pressure_baseline: list[float] = Field(default_factory=list)
+    pressure_baseline: list[JsonValue] | None = Field(default_factory=list)
     pressure_history: list[list[float]] = Field(default_factory=list)
     fluid_name: str | None = None
     tip_zone_index: StrictInt | None = None
@@ -308,6 +318,9 @@ class ProtocolPendingReview(ProtocolWireModel):
     reason: str | None
     source_occurrence_id: str | None = None
     measurement_form: dict[str, JsonValue] | None = None
+    decisions: list[JsonValue] | None = None
+    inspection_issues: list[JsonValue] | None = None
+    deck_manifest: dict[str, JsonValue] | None = None
 
 
 class ProtocolOperator(ProtocolWireModel):
