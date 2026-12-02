@@ -27,6 +27,7 @@ import type {
     AntibodyDenovoTemplateProps,
     DeNovoGenerator,
     DeNovoOrchestrationStage,
+    MutagenesisPredictor,
     RefinementPreset,
 } from './types';
 
@@ -190,9 +191,20 @@ export const useAntibodyDenovoController = (props: AntibodyDenovoTemplateProps) 
         refinement.setRefinementPreset(preset);
         refinement.setUseManualMutagenesis(preset === 'manual_mutagenesis');
         if (preset === 'manual_mutagenesis') {
+            const nextPredictor: MutagenesisPredictor = settings.structureValidator === 'protenix'
+                ? 'protenix'
+                : settings.structureValidator === 'opendde'
+                    ? 'opendde'
+                    : settings.structureValidator === 'esmfold2'
+                        ? 'esmfold2'
+                        : 'boltz2';
             refinement.setManualMutagenesisConfig((current) => ({
                 ...current,
-                predictor: settings.structureValidator === 'protenix' ? 'protenix' : 'boltz2',
+                predictor: nextPredictor,
+            }));
+            refinement.setCdrIndelConfig((current) => ({
+                ...current,
+                predictor: nextPredictor,
             }));
             refinement.setMutagenesisLaunchMode('seeded_refinement');
             return;

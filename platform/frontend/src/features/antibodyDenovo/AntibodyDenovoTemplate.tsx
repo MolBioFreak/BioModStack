@@ -33,7 +33,7 @@ export const AntibodyDenovoTemplate: React.FC<AntibodyDenovoTemplateProps> = (pr
     } = controller;
     const { isRefinementMode } = controller.refinement;
     const { retainedSourceError } = controller.target;
-    const { workflowRequest } = controller.submission;
+    const { workflowRequest, validationError, clearValidationError } = controller.submission;
 
     if (!isRefinementMode && deNovoGenerator === 'bindcraft2') {
         return <BindCraft2WorkspacePanel controller={controller} />;
@@ -77,6 +77,22 @@ export const AntibodyDenovoTemplate: React.FC<AntibodyDenovoTemplateProps> = (pr
                 >
                     {retainedSourceError && (
                         <p role="status">{retainedSourceError} Saved source identity and settings are retained.</p>
+                    )}
+                    {validationError && (
+                        <div
+                            role="alert"
+                            data-antibody-validation-error="true"
+                            className="mb-4 flex items-start justify-between gap-3 rounded-lg border border-rose-500/50 bg-rose-950/50 px-3.5 py-2.5 text-xs text-rose-100"
+                        >
+                            <span className="whitespace-pre-line">{validationError}</span>
+                            <button
+                                type="button"
+                                onClick={clearValidationError}
+                                className="shrink-0 rounded border border-rose-400/50 px-2 py-0.5 text-[11px] text-rose-100 hover:bg-rose-900/60"
+                            >
+                                Dismiss
+                            </button>
+                        </div>
                     )}
                     {!isRefinementMode && deNovoGenerator === 'boltzgen' && openNativeRoute && hasHistoricalValues && (
                         <div className="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-100">

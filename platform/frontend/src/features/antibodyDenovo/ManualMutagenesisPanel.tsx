@@ -1,4 +1,5 @@
 import { MSA_POLICY } from '../../lib/msaPolicy';
+import type { MutagenesisPredictor } from './types';
 import type { AntibodyDenovoController } from './useAntibodyDenovoController';
 
 interface ManualMutagenesisPanelProps {
@@ -39,7 +40,7 @@ export const ManualMutagenesisPanel = ({ controller }: ManualMutagenesisPanelPro
                 >
                     <div className="text-sm font-medium">Exact Mutant Evaluation</div>
                     <div className="mt-1 text-[11px] text-slate-400">
-                        Evaluate the exact manual variants directly with Protenix or Boltz-2. This bypasses the antibody refinement orchestrator.
+                        Evaluate the exact manual variants directly with Protenix, OpenDDE v2, Boltz-2, or ESMFold2. This bypasses the antibody refinement orchestrator.
                     </div>
                 </button>
             </div>
@@ -94,12 +95,15 @@ export const ManualMutagenesisPanel = ({ controller }: ManualMutagenesisPanelPro
                     <label className="text-xs text-slate-400">
                         Predictor
                         <select
+                            aria-label="Manual mutagenesis predictor"
                             value={manualMutagenesisConfig.predictor}
-                            onChange={(e) => setManualMutagenesisConfig((current) => ({ ...current, predictor: e.target.value as 'protenix' | 'boltz2' }))}
+                            onChange={(e) => setManualMutagenesisConfig((current) => ({ ...current, predictor: e.target.value as MutagenesisPredictor }))}
                             className="mt-1 w-full rounded border border-slate-700 bg-slate-900 px-3 py-2 text-sm text-white focus:ring-2 focus:ring-emerald-500 outline-none"
                         >
                             <option value="protenix">Protenix</option>
+                            <option value="opendde">OpenDDE v2</option>
                             <option value="boltz2">Boltz-2</option>
+                            <option value="esmfold2">ESMFold2</option>
                         </select>
                     </label>
                     <label className="text-xs text-slate-400">
@@ -109,7 +113,9 @@ export const ManualMutagenesisPanel = ({ controller }: ManualMutagenesisPanelPro
                             onChange={(e) => setManualMutagenesisConfig((current) => ({ ...current, msa_provider: e.target.value as 'local' | 'colabfold_api' | 'neurosnap_api' }))}
                             className="mt-1 w-full rounded border border-slate-700 bg-slate-900 px-3 py-2 text-sm text-white focus:ring-2 focus:ring-emerald-500 outline-none"
                         >
-                            <option value="local" disabled>Local search disabled — re-preview with API</option>
+                            {manualMutagenesisConfig.msa_provider === 'local' && (
+                                <option value="local" disabled>Local search disabled — choose an API provider</option>
+                            )}
                             <option value="colabfold_api">ColabFold Server</option>
                             <option value="neurosnap_api">Neurosnap API — external keyed service</option>
                         </select>
@@ -262,15 +268,18 @@ export const ManualMutagenesisPanel = ({ controller }: ManualMutagenesisPanelPro
                             <label className="text-xs text-slate-400">
                                 Predictor
                                 <select
+                                    aria-label="CDR indel predictor"
                                     value={cdrIndelConfig.predictor}
                                     onChange={(e) => setCdrIndelConfig((current) => ({
                                         ...current,
-                                        predictor: e.target.value === 'boltz2' ? 'boltz2' : 'protenix',
+                                        predictor: e.target.value as MutagenesisPredictor,
                                     }))}
                                     className="mt-1 w-full rounded border border-slate-700 bg-slate-900 px-3 py-2 text-sm text-white focus:ring-2 focus:ring-fuchsia-500 outline-none"
                                 >
                                     <option value="protenix">Protenix</option>
+                                    <option value="opendde">OpenDDE v2</option>
                                     <option value="boltz2">Boltz-2</option>
+                                    <option value="esmfold2">ESMFold2</option>
                                 </select>
                             </label>
                             <label className="text-xs text-slate-400">
@@ -283,7 +292,9 @@ export const ManualMutagenesisPanel = ({ controller }: ManualMutagenesisPanelPro
                                     }))}
                                     className="mt-1 w-full rounded border border-slate-700 bg-slate-900 px-3 py-2 text-sm text-white focus:ring-2 focus:ring-fuchsia-500 outline-none"
                                 >
-                                    <option value="local" disabled>Local search disabled — re-preview with API</option>
+                                    {cdrIndelConfig.msa_provider === 'local' && (
+                                        <option value="local" disabled>Local search disabled — choose an API provider</option>
+                                    )}
                                     <option value="colabfold_api">{MSA_POLICY.label}</option>
                             <option value="neurosnap_api">Neurosnap API — external keyed service</option>
                                 </select>
