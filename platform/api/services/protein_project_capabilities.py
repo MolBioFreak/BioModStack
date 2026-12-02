@@ -714,6 +714,7 @@ _NATIVE_BINDER_SETUP_PAIRS = {
     'ppiflow': ('protein_binder', 'antibody_binder', 'nanobody_binder'),
     'bindcraft2': ('campaign',),
     'antibody_denovo': ('antibody_denovo_pipeline',),
+    'opendde': ('design_backbone',),
 }
 for _model_id, _modes in _NATIVE_BINDER_SETUP_PAIRS.items():
     for _mode in _modes:
@@ -750,6 +751,7 @@ _NATIVE_GENERATION_SETUPS = {
     'protein.native.laproteina.evaluate': ('laproteina', 'evaluate', None),
     'protein.de_novo.laproteina': ('protein_modification_experimental', 'de_novo_design', 'laproteina'),
     'protein.de_novo.disco': ('protein_modification_experimental', 'de_novo_design', 'disco'),
+    'protein.de_novo.opendde_co': ('protein_modification_experimental', 'de_novo_design', 'opendde_co'),
     'protein.native.protein_modification_experimental.region_redesign': ('protein_modification_experimental', 'region_redesign', None),
     **{f'protein.native.{model}.{mode}': (model, mode, None)
        for model in ('rfd4_proteina', 'complexa') for mode in ('generate', 'evaluate')},

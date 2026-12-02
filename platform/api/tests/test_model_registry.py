@@ -72,12 +72,13 @@ def test_de_novo_public_references_are_serialized_from_model_registry(monkeypatc
     response = _client_for(registry, monkeypatch).get('/api/models/protein_modification_experimental')
     assert response.status_code == 200
     references = response.json()['engine_references']
-    assert set(references) == {'rfd4_proteina', 'disco', 'laproteina', 'complexa'}
+    assert set(references) == {'rfd4_proteina', 'disco', 'laproteina', 'complexa', 'opendde_co'}
     expected = {
         'rfd4_proteina': ('https://github.com/RosettaCommons/RFD4-Proteina', 'https://rfd4-proteina.org/assets/paper/RFD4-Proteina.pdf', 'https://rfd4-proteina.org/latest/'),
         'disco': ('https://github.com/DISCO-design/DISCO', 'https://arxiv.org/abs/2604.05181', 'https://github.com/DISCO-design/DISCO#readme'),
         'laproteina': ('https://github.com/NVIDIA-BioNeMo/la-proteina', 'https://arxiv.org/abs/2507.09466', 'https://github.com/NVIDIA-BioNeMo/la-proteina#inference'),
         'complexa': ('https://github.com/NVIDIA-BioNeMo/Proteina-Complexa', 'https://arxiv.org/abs/2603.27950', 'https://github.com/NVIDIA-BioNeMo/Proteina-Complexa#readme'),
+        'opendde_co': ('https://github.com/aurekaresearch/OpenDDE', 'https://huggingface.co/aurekaresearch/OpenDDE', 'https://github.com/aurekaresearch/OpenDDE#readme'),
     }
     for key, urls in expected.items():
         entry = references[key]
