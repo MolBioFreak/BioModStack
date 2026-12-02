@@ -136,12 +136,15 @@ export const buildWorkflowRequestPreview = (input: WorkflowRequestPreviewInput) 
             ? (skipRFantibody ? rfantibodyInputPdbs : fampnnCollectedPdbs) : undefined);
         if (hasResolvedTarget && !pdbPath) return null;
         const epitopeString = Array.from(selectedResidues).sort().join(',');
+        const roundAttachment = input.pipelineInput.legacyBinderRoundMode
+            ? { legacyBinderRoundMode: true as const, binderRound: input.pipelineInput.binderRound }
+            : { legacyBinderRoundMode: false as const, initialInvocationDraft: input.pipelineInput.initialInvocationDraft };
         if (deNovoGenerator === 'boltzgen') {
             if (!pdbPath || (input.boltzgenInput.boltzgenUseFrameworkTemplate && input.boltzgenInput.boltzgenScaffoldSource === 'selected_scaffold' && !input.sabdabFramework?.pdbCode && !input.customFrameworkPath)) return null;
             return buildBoltzgenWorkflowRequest(
                 input.pipelineInput.jobName,
                 input.pipelineInput.pinnedGpus,
-                input.pipelineInput.binderRound,
+                roundAttachment,
                 input.boltzgenInput,
                 pdbPath,
                 epitopeString,
@@ -154,7 +157,7 @@ export const buildWorkflowRequestPreview = (input: WorkflowRequestPreviewInput) 
             return buildPpiFlowWorkflowRequest(
                 input.pipelineInput.jobName,
                 input.pipelineInput.pinnedGpus,
-                input.pipelineInput.binderRound,
+                roundAttachment,
                 input.ppiflowInput,
                 pdbPath,
                 epitopeString,

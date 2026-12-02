@@ -11,6 +11,7 @@ import type { CDRDefinition } from '../../components/CDRRangeSelector';
 import type { QualitySettings, PPIFlowStageMode, PPIFlowRegionMode } from '../../components/QualitySettingsPanel';
 import type { RfScreeningScope } from '../../lib/api';
 import type { hydrateBinderRound } from '../../lib/binderRound';
+import { initialInvocationEnvelope, type InitialInvocationDraft } from '../../lib/binderInvocationPlan';
 import {
     DEFAULT_RFA_LOOP_LENGTH_RANGES,
     normalizeOpenDDELayerNormType,
@@ -39,6 +40,8 @@ export interface AuthoringDraftInput {
     retainedDraft: Record<string, UntypedApiValue>;
     isRefinementMode: boolean;
     roundDraft: ReturnType<typeof hydrateBinderRound>;
+    initialInvocationDraft: InitialInvocationDraft;
+    legacyBinderRoundMode: boolean;
     requestedBc2Settings: BC2Request;
     deNovoGenerator: DeNovoGenerator | null;
     fampnnOverrides: unknown;
@@ -138,7 +141,14 @@ export const buildAuthoringDraft = (input: AuthoringDraftInput): Record<string, 
     const openddeTfgRigid = normalizeOpenDDETfgRigid(input.qualitySettings.opendde_tfg_rigid);
     return ({
     ...input.retainedDraft,
-    ...(!input.isRefinementMode ? input.roundDraft : {}),
+    ...(!input.isRefinementMode
+        ? (input.legacyBinderRoundMode
+            ? input.roundDraft
+            : {
+                invocation_draft: input.initialInvocationDraft,
+                sequence_design: initialInvocationEnvelope(input.initialInvocationDraft),
+            })
+        : {}),
     bindcraft2_settings: input.requestedBc2Settings,
     model_id: input.deNovoGenerator === null
         ? input.retainedDraft.model_id

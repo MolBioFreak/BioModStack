@@ -17,6 +17,12 @@ import {
     type OpenDDETfgConstraint,
 } from '../opendde/chemistryModel/types';
 import { hydrateInitialStageSelection } from '../../components/deNovoGeneratorSelection';
+import {
+    activeInvocationPlan,
+    invocationNames,
+    type InitialInvocationDraft,
+} from '../../lib/binderInvocationPlan';
+import type { SelectedRoundStage } from '../../lib/binderSelectedRound';
 import type { LoopLengthRange } from './types';
 
 export const normalizeRfScreeningScope = (value: unknown): RfScreeningScope =>
@@ -316,6 +322,85 @@ export const buildAvailableResidueKeySet = (chains: Chain[]): Set<string> =>
     );
 
 export const hydrateDeNovoStageSelection = hydrateInitialStageSelection;
+
+export const hasLegacySavedBinderRound = (values?: Record<string, UntypedApiValue>): boolean => {
+    if (!values) return false;
+    if (values.invocation_draft) return false;
+    const seqEnvelope = values.sequence_design as { schema_version?: number } | null | undefined;
+    if (seqEnvelope && typeof seqEnvelope === 'object' && seqEnvelope.schema_version === 2) return false;
+    return Boolean(values.binder_round && typeof values.binder_round === 'object' && !Array.isArray(values.binder_round));
+};
+
+export const hydrateInitialInvocationDraft = (values?: Record<string, UntypedApiValue>): InitialInvocationDraft => {
+    const rawDraft = values?.invocation_draft as InitialInvocationDraft | undefined;
+    if (rawDraft && typeof rawDraft === 'object' && Array.isArray(rawDraft.stages)) {
+        return structuredClone(rawDraft);
+    }
+    const seqEnvelope = values?.sequence_design as {
+        schema_version?: number;
+        enabled?: boolean;
+        round_plan?: { stages?: SelectedRoundStage[] };
+    } | null | undefined;
+    if (seqEnvelope && typeof seqEnvelope === 'object' && seqEnvelope.schema_version === 2) {
+        const stages = Array.isArray(seqEnvelope.round_plan?.stages) ? seqEnvelope.round_plan.stages : [];
+        return {
+            enabled: Boolean(seqEnvelope.enabled),
+            stages: stages.map((stage) => ({
+                stage: structuredClone(stage),
+                enabled: true,
+                drafts: {},
+            })),
+        };
+    }
+    return { enabled: false, stages: [] };
+};
+
+const GENERATOR_STEP_NAMES: Record<string, string> = {
+    bindcraft2: 'BindCraft2',
+    ppiflow: 'PPIFlow',
+    boltzgen: 'BoltzGen',
+    opendde_co: 'OpenDDE v2-CO',
+};
+
+export const initialInvocationSteps = (
+    generator: string | null,
+    draft: InitialInvocationDraft,
+): Array<{ title: string; detail: string; accent?: string; muted?: boolean; optional?: boolean }> => {
+    const steps: Array<{ title: string; detail: string; accent?: string; muted?: boolean; optional?: boolean }> = [
+        {
+            title: GENERATOR_STEP_NAMES[generator ?? ''] ?? 'Generator',
+            detail: 'Initial candidate generation',
+        },
+    ];
+    if (!draft.enabled) return steps;
+    const plan = activeInvocationPlan(draft.stages);
+    for (const stage of plan.stages) {
+        if (stage.kind === 'maturation') {
+            steps.push({
+                title: 'Maturation',
+                detail: 'Post-generation binder maturation',
+                optional: true,
+            });
+            continue;
+        }
+        for (const call of stage.models) {
+            const detail = stage.kind === 'sequence_design'
+                ? 'Post-generation sequence design'
+                : stage.kind === 'md'
+                    ? 'Post-generation molecular dynamics'
+                    : 'Post-generation structure verification';
+            steps.push({
+                title: invocationNames[call.model_id] ?? call.model_id,
+                detail,
+                optional: true,
+            });
+        }
+    }
+    return steps;
+};
+
+export const isHistoricalAntibodyBoltzgenValues = (values?: Record<string, UntypedApiValue>): boolean =>
+    Boolean(values && Object.keys(values).length > 0);
 
 export const omitTargetFile = (target: SelectedTarget): Omit<SelectedTarget, 'file'> => {
     const copy: Partial<SelectedTarget> = { ...target };

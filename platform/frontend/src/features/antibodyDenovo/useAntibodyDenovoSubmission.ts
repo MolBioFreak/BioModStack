@@ -12,6 +12,7 @@ import type { BC2Request } from '../../components/BindCraft2Settings';
 import type { SelectedFramework } from '../../components/FrameworkBrowser';
 import type { Chain } from '../../utils/pdbUtils';
 import type { hydrateBinderRound } from '../../lib/binderRound';
+import type { InitialInvocationDraft } from '../../lib/binderInvocationPlan';
 import { REFINEMENT_RF_OVERRIDE_KEYS } from './helpers';
 import {
     buildBc2CampaignRequest,
@@ -44,6 +45,8 @@ export interface SubmissionHookParams {
     authoringDraft: Record<string, UntypedApiValue>;
     requestedBc2Settings: BC2Request;
     roundDraft: ReturnType<typeof hydrateBinderRound>;
+    initialInvocationDraft: InitialInvocationDraft;
+    legacyBinderRoundMode: boolean;
     validateInput: ValidateWorkflowDraftInput;
     pipelineInput: PipelineWorkflowRequestInput;
     boltzgenInput: BoltzgenParamsInput;
@@ -94,10 +97,14 @@ export const useAntibodyDenovoSubmission = (params: SubmissionHookParams) => {
         },
     });
 
+    const initialRoundAttachment = params.legacyBinderRoundMode
+        ? { legacyBinderRoundMode: true as const, binderRound: params.roundDraft.binder_round }
+        : { legacyBinderRoundMode: false as const, initialInvocationDraft: params.initialInvocationDraft };
+
     const bc2CampaignRequest = buildBc2CampaignRequest(
         params.pipelineInput.jobName,
         params.requestedBc2Settings,
-        params.roundDraft.binder_round,
+        initialRoundAttachment,
     );
 
     const handleBoltzgenPreview = async () => {
@@ -178,7 +185,7 @@ export const useAntibodyDenovoSubmission = (params: SubmissionHookParams) => {
                 await submitMutation.mutateAsync(buildBoltzgenWorkflowRequest(
                     params.pipelineInput.jobName,
                     params.pipelineInput.pinnedGpus,
-                    params.pipelineInput.binderRound,
+                    initialRoundAttachment,
                     params.boltzgenInput,
                     pdbPath,
                     epitopeString,
@@ -191,7 +198,7 @@ export const useAntibodyDenovoSubmission = (params: SubmissionHookParams) => {
                 await submitMutation.mutateAsync(buildPpiFlowWorkflowRequest(
                     params.pipelineInput.jobName,
                     params.pipelineInput.pinnedGpus,
-                    params.pipelineInput.binderRound,
+                    initialRoundAttachment,
                     params.ppiflowInput,
                     pdbPath,
                     epitopeString,

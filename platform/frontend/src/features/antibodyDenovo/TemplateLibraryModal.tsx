@@ -6,7 +6,15 @@ import { ANTIBODY_DENOVO_PIPELINE_MODE, ANTIBODY_REFINEMENT_PIPELINE_MODE } from
 import { resolveExistingDeNovoGenerator } from '../../components/deNovoGeneratorSelection';
 import { hydrateBinderRound } from '../../lib/binderRound';
 import { hydrateFrustratometerSettings } from '../../lib/frustratometerApi';
-import { getSavedResidueSelection, hydrateDeNovoStageSelection, mergeQualitySettingsFromParams, normalizeRfScreeningScope, parseLoopLengthRanges } from './helpers';
+import {
+    getSavedResidueSelection,
+    hasLegacySavedBinderRound,
+    hydrateDeNovoStageSelection,
+    hydrateInitialInvocationDraft,
+    mergeQualitySettingsFromParams,
+    normalizeRfScreeningScope,
+    parseLoopLengthRanges,
+} from './helpers';
 import type { AntibodyDenovoController } from './useAntibodyDenovoController';
 
 interface TemplateLibraryModalProps {
@@ -15,7 +23,7 @@ interface TemplateLibraryModalProps {
 
 export const TemplateLibraryModal = ({ controller }: TemplateLibraryModalProps) => {
     const {
-        onLoadTemplate, setRetainedDraft, setRoundDraft, setDeNovoGenerator, setDeNovoStageSelection,
+        onLoadTemplate, setRetainedDraft, setRoundDraft, setInitialInvocationDraft, setLegacyBinderRoundMode, setDeNovoGenerator, setDeNovoStageSelection,
         setJobName, setPinnedGpus, setLockGpus, setNumDesigns, setSeqDesigner,
         setFampnnOverrides, setUseAntiberty, updateRunFrustratometer, setFrustratometerSettings, setRunStructureValidation,
         setRunAnarciiPost, setAnarciiIncludeChildren, setInteractiveWorkflow, setInteractiveGateStage, interactiveWorkflowTouchedRef,
@@ -53,7 +61,11 @@ export const TemplateLibraryModal = ({ controller }: TemplateLibraryModalProps) 
                     // Load template params into state
                     const p = template.params || {};
                     setRetainedDraft(p);
-                    if (!isRefinementMode) setRoundDraft(hydrateBinderRound(p));
+                    if (!isRefinementMode) {
+                        setRoundDraft(hydrateBinderRound(p));
+                        setInitialInvocationDraft(hydrateInitialInvocationDraft(p));
+                        setLegacyBinderRoundMode(hasLegacySavedBinderRound(p));
+                    }
                     setFampnnOverrides(p.fampnn_analysis_overrides);
                     const loaded: string[] = [];
                     const skipped: string[] = [];
@@ -248,6 +260,8 @@ export const TemplateLibraryModal = ({ controller }: TemplateLibraryModalProps) 
                     const hasQualityOverrides = Boolean(
                         p.quality_settings ||
                         p.qualitySettings ||
+                        p.distance_constraint !== undefined ||
+                        p.constraint !== undefined ||
                         (Object.keys(PRESETS.balanced) as Array<keyof QualitySettings>).some((key) => p[key] !== undefined)
                     );
                     if (hasQualityOverrides) {

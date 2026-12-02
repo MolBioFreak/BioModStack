@@ -1,6 +1,6 @@
 import React from 'react';
 import { initialRoundSteps } from '../../lib/binderShell';
-import { themedMutedInsetStyle, themedPanelStyle, themedSelectedStyle, themedTagStyle } from './helpers';
+import { initialInvocationSteps, themedMutedInsetStyle, themedPanelStyle, themedSelectedStyle, themedTagStyle } from './helpers';
 import type { AntibodyDenovoController } from './useAntibodyDenovoController';
 
 interface WorkflowPipelineSummaryProps {
@@ -9,7 +9,7 @@ interface WorkflowPipelineSummaryProps {
 
 export const WorkflowPipelineSummary = ({ controller }: WorkflowPipelineSummaryProps) => {
     const {
-        roundDraft, deNovoGenerator, sectionHidden, interactiveWorkflow, interactiveGateStage,
+        roundDraft, initialInvocationDraft, legacyBinderRoundMode, deNovoGenerator, sectionHidden, interactiveWorkflow, interactiveGateStage,
         structureValidator, effectiveSeqDesigner, effectivePpiFlowStageMode, runPpiFlowBackboneRefine, runPpiFlowMaturation,
         anyPpiFlowStageEnabled, effectiveRunStructureValidation, effectiveUseAntiberty, effectiveRunFrustratometer,
     } = controller;
@@ -58,7 +58,7 @@ export const WorkflowPipelineSummary = ({ controller }: WorkflowPipelineSummaryP
                                 ? 'Initial PPIFlow pass; refinement opens from shortlisted outputs.'
                             : deNovoGenerator === 'boltzgen'
                                 ? 'Initial BoltzGen pass; refinement opens from shortlisted outputs.'
-                                : roundDraft.binder_round.enabled ? 'Initial generation followed by the configured candidate round.' : 'Initial generation only; the candidate round is off.'}
+                                : (legacyBinderRoundMode ? roundDraft.binder_round.enabled : initialInvocationDraft.enabled) ? 'Initial generation followed by configured post-generation operations.' : 'Initial generation only; optional post-generation operations are off.'}
                     </p>
                 </div>
                 <div className="flex flex-wrap justify-end gap-2 text-[11px]">
@@ -82,7 +82,11 @@ export const WorkflowPipelineSummary = ({ controller }: WorkflowPipelineSummaryP
             </div>
             <div className="flex flex-wrap items-stretch gap-2">
                 {(() => {
-                    const steps: Array<{ title: string; detail: string; accent?: string; muted?: boolean; optional?: boolean }> = !isRefinementMode ? initialRoundSteps(deNovoGenerator, roundDraft.binder_round) : [
+                    const steps: Array<{ title: string; detail: string; accent?: string; muted?: boolean; optional?: boolean }> = !isRefinementMode
+                        ? (legacyBinderRoundMode
+                            ? initialRoundSteps(deNovoGenerator, roundDraft.binder_round)
+                            : initialInvocationSteps(deNovoGenerator, initialInvocationDraft))
+                        : [
                         {
                             title: isRefinementMode ? 'Selected Inputs' : (deNovoGenerator === 'boltzgen' ? 'BoltzGen' : deNovoGenerator === 'ppiflow' ? 'PPIFlow Seeded' : 'RFantibody'),
                             detail: isRefinementMode
@@ -124,7 +128,7 @@ export const WorkflowPipelineSummary = ({ controller }: WorkflowPipelineSummaryP
                     ];
 
                     return steps.map((step, idx) => (
-                        <React.Fragment key={step.title}>
+                        <React.Fragment key={`${step.title}-${idx}`}>
                             {idx > 0 && <span className="self-center text-[var(--text-muted)]">-&gt;</span>}
                             <div
                                 className="min-w-[150px] rounded-xl border px-3 py-2"

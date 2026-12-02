@@ -1,6 +1,5 @@
 import { BoltzGenRankControls } from '../../components/BoltzGenRankControls';
-import { themedInsetStyle, themedMutedInsetStyle, themedPanelStyle, themedSelectedStyle, themedTagStyle } from './helpers';
-import type { DeNovoOrchestrationStage } from './types';
+import { themedInsetStyle } from './helpers';
 import type { AntibodyDenovoController } from './useAntibodyDenovoController';
 
 interface DeNovoOperationsHeaderProps {
@@ -9,8 +8,8 @@ interface DeNovoOperationsHeaderProps {
 
 export const DeNovoOperationsHeader = ({ controller }: DeNovoOperationsHeaderProps) => {
     const {
-        deNovoGenerator, deNovoStageSelection, setDeNovoStageSelection, sectionHidden, showOnlyCoreGeneratorStep,
-        deNovoDownstreamLocked,
+        deNovoGenerator, deNovoStageSelection, setDeNovoStageSelection, sectionHidden,
+        deNovoDownstreamLocked, hasEnabledDeNovoDownstreamStages,
     } = controller;
     const { isRefinementMode } = controller.refinement;
     const {
@@ -19,64 +18,17 @@ export const DeNovoOperationsHeader = ({ controller }: DeNovoOperationsHeaderPro
     } = controller.generators;
     return (
         <div hidden={sectionHidden('operations')}>
-        {!isRefinementMode && (
-        <div className="mb-6 space-y-4 rounded-xl border p-4" style={themedPanelStyle}>
-            <div className="rounded-xl border p-4" style={themedInsetStyle}>
-                <div className="flex items-center justify-between gap-3">
-                    <div>
-                        <div className="text-sm font-medium text-[var(--text-primary)]">Initial Orchestration Menu</div>
-                        <p className="mt-1 text-xs text-[var(--text-secondary)]">
-                            Sequence design and blind prediction use the initial candidate round above. These additional operations remain independent.
-                        </p>
-                    </div>
-                    {showOnlyCoreGeneratorStep && (
-                        <span className="rounded-full border px-2.5 py-1 text-[11px]" style={themedTagStyle('var(--success)')}>
-                            No additional operations
-                        </span>
-                    )}
-                </div>
-                <div className="mt-3 grid gap-3 md:grid-cols-4">
-                    {([
-                        ['ppiflow', 'PPIFlow', 'Backbone refine or maturation'],
-                        ['qc', 'Analysis', 'PyTorch Frustratometer / antibody annotation'],
-                    ] as Array<[DeNovoOrchestrationStage, string, string]>).map(([stageKey, label, detail]) => {
-                        // Saved selections remain visible and removable; this standalone route
-                        // refuses to launch with them rather than silently dropping them.
-                        const disabled = deNovoDownstreamLocked && !deNovoStageSelection[stageKey];
-                        const enabled = deNovoStageSelection[stageKey];
-                        return (
-                            <button
-                                key={stageKey}
-                                type="button"
-                                disabled={disabled}
-                                onClick={() => {
-                                    if (disabled) return;
-                                    setDeNovoStageSelection((current) => ({
-                                        ...current,
-                                        [stageKey]: !current[stageKey],
-                                    }));
-                                }}
-                                className="rounded-lg border p-3 text-left transition-colors disabled:cursor-not-allowed disabled:opacity-60"
-                                style={enabled ? themedSelectedStyle('var(--accent-secondary)') : themedMutedInsetStyle}
-                            >
-                                <div className="text-sm font-medium text-[var(--text-primary)]">{label}</div>
-                                <div className="mt-1 text-[11px] text-[var(--text-secondary)]">{detail}</div>
-                            </button>
-                        );
-                    })}
-                </div>
-                {deNovoDownstreamLocked ? (
-                    <p className="mt-3 text-[11px] text-[var(--text-secondary)]">
-                        This standalone generator cannot run these stages in its initial request. Deselect retained stages before launch; review outputs for compatible continuation afterward.
-                    </p>
-                ) : (
-                    <p className="mt-3 text-[11px] text-[var(--text-secondary)]">
-                        Batch-run-filter first; enable downstream stages only when needed.
-                    </p>
-                )}
+        {!isRefinementMode && deNovoDownstreamLocked && hasEnabledDeNovoDownstreamStages && (
+            <div className="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border p-3 text-xs" style={themedInsetStyle}>
+                <span>Saved draft includes incompatible legacy downstream stages ({[deNovoStageSelection.ppiflow && 'PPIFlow', deNovoStageSelection.qc && 'Analysis'].filter(Boolean).join(', ')}). Clear them to launch, and configure post-generation operations in the Generation tab instead.</span>
+                <button
+                    type="button"
+                    onClick={() => setDeNovoStageSelection((current) => ({ ...current, ppiflow: false, qc: false }))}
+                    className="rounded border border-slate-600 px-2.5 py-1 text-xs text-slate-200 hover:bg-slate-800"
+                >
+                    Clear legacy stages
+                </button>
             </div>
-        </div>
-
         )}
         {deNovoGenerator === 'boltzgen' && (
         <div className="grid gap-3 sm:grid-cols-2">

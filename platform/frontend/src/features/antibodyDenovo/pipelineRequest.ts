@@ -14,6 +14,7 @@ import {
 import { buildFrustratometerLaunchParams } from '../../components/frustratometer/frustratometerLaunchParams';
 import type { FrustratometerSettings } from '../../lib/frustratometerApi';
 import type { hydrateBinderRound } from '../../lib/binderRound';
+import { initialInvocationEnvelope, type InitialInvocationDraft } from '../../lib/binderInvocationPlan';
 import {
     DEFAULT_RFA_LOOP_LENGTH_RANGES,
     buildManualCdrPositionsByLoop,
@@ -37,6 +38,8 @@ export interface PipelineWorkflowRequestInput {
     jobName: string;
     isRefinementMode: boolean;
     binderRound: ReturnType<typeof hydrateBinderRound>['binder_round'];
+    initialInvocationDraft: InitialInvocationDraft;
+    legacyBinderRoundMode: boolean;
     pinnedGpus: number[];
     lockGpus: boolean;
     selectedTargetModel: number | null;
@@ -151,7 +154,11 @@ export const buildPipelineWorkflowRequest = (
         name: input.jobName,
         model_id: 'template_antibody_denovo',
         mode: antibodyPipelineMode,
-        ...(!input.isRefinementMode ? { binder_round: input.binderRound } : {}),
+        ...(!input.isRefinementMode
+            ? (input.legacyBinderRoundMode
+                ? { binder_round: input.binderRound }
+                : { sequence_design: initialInvocationEnvelope(input.initialInvocationDraft) })
+            : {}),
         pinned_gpu: input.pinnedGpus.length === 1 ? input.pinnedGpus[0] : null,
         params: {
             ...(input.effectiveSeqDesigner === 'fampnn' ? fampnnOverridePayload(input.fampnnOverrides, false) : {}),

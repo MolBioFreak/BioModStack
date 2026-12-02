@@ -1,3 +1,4 @@
+import { FampnnAnalysisControls } from '../../components/FampnnAnalysisControls';
 import { QualitySettingsPanel } from '../../components/QualitySettingsPanel';
 import { ModelIntegrationControl } from '../../components/ModelIntegrationControl';
 import { FrustratometerSettingsPanel } from '../../components/frustratometer/FrustratometerSettingsPanel';
@@ -16,7 +17,7 @@ export const OperationsSettingsPanel = ({ controller }: OperationsSettingsPanelP
         interactiveGateStageTouchedRef, structureValidator, setStructureValidator, qualitySettings, setQualitySettings,
         showOnlyCoreGeneratorStep, effectiveSeqDesigner, effectiveRunStructureValidation, showExecutionModePanel, showStructureValidatorPanel,
         showQualitySettingsPanel, showQcPanels, showRfQualitySettings, showStructureValidationQualitySettings, showFampnnQualitySettings,
-        showCalibyQualitySettings,
+        showCalibyQualitySettings, fampnnOverrides, setFampnnOverrides,
     } = controller;
     const { isRefinementMode, refinementSourceIsPpiFlow } = controller.refinement;
     const { selectedResidues } = controller.target;
@@ -268,6 +269,16 @@ export const OperationsSettingsPanel = ({ controller }: OperationsSettingsPanelP
                 settingsControl=<FrustratometerSettingsPanel value={frustratometerSettings} onChange={setFrustratometerSettings} />
             />
         </div>
+        )}
+
+        {effectiveSeqDesigner === 'fampnn' && (
+            <FampnnAnalysisControls
+                value={fampnnOverrides}
+                onChange={setFampnnOverrides}
+                allowSummaryOverride={false}
+                summaryDefault="Sequence-designed antibody region, including already-authorized framework design"
+                mutationDefault="Resolved CDR residues minus fixed/protected positions"
+            />
         )}
 
         </div>
