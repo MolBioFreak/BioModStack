@@ -10,7 +10,7 @@
     "lint": "eslint .",
     "test": "pnpm run test:mounted",
     "test:mounted": "vitest run --config vitest.md.config.ts --configLoader runner",
-    "test:ci": "vitest run --config vitest.md.config.ts --configLoader runner --no-file-parallelism tests/vitest/projectHubPage.test.tsx tests/vitest/resultsDemandMounted.test.tsx tests/vitest/alignmentLazyViewers.test.tsx tests/vitest/molBioTrafficLazyMounted.test.tsx tests/vitest/molstarViewerLoadStateMounted.test.tsx tests/vitest/frustratometerUi.test.tsx tests/vitest/uiKit.test.tsx tests/vitest/demoPlasmids.test.ts",
+    "test:ci": "vitest run --config vitest.md.config.ts --configLoader runner --no-file-parallelism tests/vitest/projectHubPage.test.tsx tests/vitest/resultsDemandMounted.test.tsx tests/vitest/resultsViewerSplit.test.tsx tests/vitest/alignmentLazyViewers.test.tsx tests/vitest/molBioTrafficLazyMounted.test.tsx tests/vitest/molBioWorkspace.test.tsx tests/vitest/molstarViewerLoadStateMounted.test.tsx tests/vitest/frustratometerUi.test.tsx tests/vitest/uiKit.test.tsx tests/vitest/demoPlasmids.test.ts tests/vitest/appShellLayout.test.tsx tests/vitest/antibodyDenovo.test.tsx tests/vitest/ngsAndNanopore.test.tsx tests/vitest/structureAndFolding.test.tsx tests/vitest/dashboardAndJobs.test.tsx",
     "test:structure-bytes": ": \"${BMS_STRUCTURE_BYTES_WIRE:?Set to a genuine ASGI structure-byte download wire}\" && vitest run --config vitest.md.config.ts --configLoader runner tests/vitest/scientificStructureBytesMounted.test.tsx",
     "preview": "vite preview"
   },
