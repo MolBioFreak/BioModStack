@@ -139,6 +139,7 @@ export function hydrateOpenDDEBackboneDesignDraft(raw?: Record<string, unknown> 
         opendde_target_ion: String(src.opendde_target_ion ?? ''),
         opendde_emit_poly_gly_pdb: src.opendde_emit_poly_gly_pdb !== false,
         opendde_preserve_original_unk_cif: true,
+        opendde_tfg_rigid: Array.isArray(src.opendde_tfg_rigid) ? src.opendde_tfg_rigid.map((item) => String(item ?? String())) : base.opendde_tfg_rigid,
         ...(src.distance_constraint && typeof src.distance_constraint === 'object' ? { distance_constraint: src.distance_constraint as OpenDDEDistanceConstraint } : {}),
         ...(src.constraint && typeof src.constraint === 'object' ? { constraint: src.constraint as OpenDDETfgConstraint } : {}),
     };
@@ -167,9 +168,8 @@ export function buildOpenDDEBackboneEntityLegend(draft: OpenDDEBackboneDesignDra
         }
         if (draft.opendde_target_ion.trim()) push(`Target ion (${draft.opendde_target_ion.trim()})`);
     }
-    const activeMasked = draft.opendde_masked_chains.filter((mc) => mc.sequence.trim().length > 0);
-    if (activeMasked.length > 0) {
-        activeMasked.forEach((mc, idx) => {
+    if (draft.opendde_masked_chains.length > 0) {
+        draft.opendde_masked_chains.forEach((mc, idx) => {
             const tag = mc.name?.trim() || `Designed chain ${idx + 1}`;
             push(`${tag} (${mc.polymer_type}, x${mc.count})`);
         });
@@ -300,4 +300,88 @@ export function buildOpenDDEBackboneDesignPayload(draft: OpenDDEBackboneDesignDr
         ...(tfg ? { constraint: tfg } : {}),
     };
     return Object.fromEntries(Object.entries(payload).filter(([, v]) => v !== undefined));
+}
+
+const CLEARABLE_BACKBONE_KEYS = [
+    'opendde_masked_sequence',
+    'opendde_masked_chains',
+    'masked_chains',
+    'opendde_motif_structure_path',
+    'opendde_motif_contig',
+    'opendde_target_structure_path',
+    'opendde_target_chains',
+    'opendde_target_sequence',
+    'opendde_target_dna_sequence',
+    'opendde_target_rna_sequence',
+    'opendde_target_ligand_smiles',
+    'opendde_target_ligand_ccd',
+    'opendde_target_ligand_sdf',
+    'opendde_target_ion',
+    'opendde_tfg_rigid',
+    'distance_constraint',
+    'constraint',
+] as const;
+
+export function applyOpenDDEBackboneDesignDraft(
+    base: Record<string, unknown>,
+    draft: OpenDDEBackboneDesignDraft,
+): Record<string, unknown> {
+    const next: Record<string, unknown> = { ...base };
+    for (const key of CLEARABLE_BACKBONE_KEYS) {
+        delete next[key];
+    }
+    const rawOpt = (s: string) => (s.length > 0 ? s : undefined);
+    const draftFields: Record<string, unknown> = {
+        pcad_backend: 'opendde_co',
+        pcad_task: draft.opendde_design_task,
+        opendde_checkpoint: 'opendde_v2_co',
+        opendde_design_task: draft.opendde_design_task,
+        opendde_target_lengths: draft.opendde_target_lengths,
+        opendde_masked_sequence: rawOpt(draft.opendde_masked_sequence),
+        ...(draft.opendde_masked_chains.length > 0 ? { opendde_masked_chains: draft.opendde_masked_chains } : {}),
+        opendde_binder_polymer_type: draft.opendde_binder_polymer_type,
+        opendde_binder_count: draft.opendde_binder_count,
+        opendde_motif_structure_path: rawOpt(draft.opendde_motif_structure_path),
+        opendde_motif_contig: rawOpt(draft.opendde_motif_contig),
+        opendde_target_structure_path: rawOpt(draft.opendde_target_structure_path),
+        opendde_target_chains: rawOpt(draft.opendde_target_chains),
+        opendde_target_sequence: rawOpt(draft.opendde_target_sequence),
+        opendde_target_dna_sequence: rawOpt(draft.opendde_target_dna_sequence),
+        opendde_target_rna_sequence: rawOpt(draft.opendde_target_rna_sequence),
+        opendde_target_ligand_smiles: rawOpt(draft.opendde_target_ligand_smiles),
+        opendde_target_ligand_ccd: rawOpt(draft.opendde_target_ligand_ccd),
+        opendde_target_ligand_sdf: rawOpt(draft.opendde_target_ligand_sdf),
+        opendde_target_ion: rawOpt(draft.opendde_target_ion),
+        opendde_emit_poly_gly_pdb: draft.opendde_emit_poly_gly_pdb,
+        opendde_preserve_original_unk_cif: true,
+        opendde_use_msa: draft.opendde_use_msa,
+        opendde_msa_backend: draft.opendde_msa_backend,
+        opendde_use_template: draft.opendde_use_template,
+        opendde_use_rna_msa: draft.opendde_use_rna_msa,
+        opendde_layernorm_type: draft.opendde_layernorm_type,
+        opendde_seeds: draft.opendde_seeds,
+        opendde_n_sample: draft.opendde_n_sample,
+        opendde_n_step: draft.opendde_n_step,
+        opendde_n_cycle: draft.opendde_n_cycle,
+        opendde_dtype: draft.opendde_dtype,
+        opendde_enable_cache: draft.opendde_enable_cache,
+        opendde_enable_fusion: draft.opendde_enable_fusion,
+        opendde_enable_tf32: draft.opendde_enable_tf32,
+        opendde_deterministic: draft.opendde_deterministic,
+        opendde_kernel_mode: draft.opendde_kernel_mode,
+        opendde_low_memory: draft.opendde_low_memory,
+        opendde_numeric_mode: draft.opendde_numeric_mode,
+        opendde_triatt_kernel: draft.opendde_triatt_kernel,
+        opendde_trimul_kernel: draft.opendde_trimul_kernel,
+        opendde_use_tfg_guidance: draft.opendde_use_tfg_guidance,
+        ...(draft.opendde_tfg_rigid.length > 0 ? { opendde_tfg_rigid: draft.opendde_tfg_rigid } : {}),
+        opendde_need_atom_confidence: draft.opendde_need_atom_confidence,
+        opendde_cp_size: draft.opendde_cp_size,
+        ...(draft.distance_constraint ? { distance_constraint: draft.distance_constraint } : {}),
+        ...(draft.constraint ? { constraint: draft.constraint } : {}),
+    };
+    for (const [k, v] of Object.entries(draftFields)) {
+        if (v !== undefined) next[k] = v;
+    }
+    return next;
 }

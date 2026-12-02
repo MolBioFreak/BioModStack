@@ -4,7 +4,7 @@ import type { OpenDDELayerNormType, OpenDDEMsaBackend } from './openddeChemistry
 import { OpenDDEDistanceConstraintsSection } from '../features/opendde/chemistry/OpenDDEDistanceConstraintsSection';
 import { OpenDDETfgGuidanceSection } from '../features/opendde/chemistry/OpenDDETfgGuidanceSection';
 import {
-    buildOpenDDEBackboneDesignPayload,
+    applyOpenDDEBackboneDesignDraft,
     buildOpenDDEBackboneEntityLegend,
     draftIncludesNucleicDesign,
     hydrateOpenDDEBackboneDesignDraft,
@@ -18,6 +18,7 @@ import { OpenDDEMaskedChainsEditor } from '../features/opendde/backboneDesign/Op
 /* eslint-disable react-refresh/only-export-components */
 export {
     DEFAULT_OPENDDE_BACKBONE_DESIGN_DRAFT,
+    applyOpenDDEBackboneDesignDraft,
     buildOpenDDEBackboneDesignPayload,
     buildOpenDDEBackboneEntityLegend,
     draftIncludesNucleicDesign,
@@ -48,7 +49,7 @@ export function OpenDDEBackboneDesignControls({ value, onChange }: { value: Reco
 
     const patch = (updates: Partial<OpenDDEBackboneDesignDraft>) => {
         const nextDraft: OpenDDEBackboneDesignDraft = { ...draft, ...updates, opendde_checkpoint: 'opendde_v2_co', opendde_preserve_original_unk_cif: true };
-        onChange({ ...value, ...buildOpenDDEBackboneDesignPayload(nextDraft) });
+        onChange(applyOpenDDEBackboneDesignDraft(value, nextDraft));
     };
 
     return (

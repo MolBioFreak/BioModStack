@@ -249,4 +249,88 @@ describe('OpenDDEBackboneDesignControls (v2-CO)', () => {
             api.defaults.adapter = previousAdapter;
         }
     });
+
+    it('preserves newly added masked chains, TFG rigid rows, constraints, and explicit clears in controlled state', async () => {
+        let latestValue: Record<string, unknown> = { opendde_design_task: 'binder_design', opendde_target_sequence: 'MKTAYIAKQRQ' };
+        function ControlledHarness() {
+            const [val, setVal] = React.useState<Record<string, unknown>>(latestValue);
+            return (
+                <OpenDDEBackboneDesignControls
+                    value={val}
+                    onChange={(next) => {
+                        latestValue = next;
+                        setVal(next);
+                    }}
+                />
+            );
+        }
+        const container = document.createElement('div');
+        document.body.appendChild(container);
+        const root: Root = createRoot(container);
+        const findButton = (label: string) => [...container.querySelectorAll('button')].find((b) => b.textContent?.trim() === label) as HTMLButtonElement;
+        try {
+            await domAct(async () => {
+                root.render(<ControlledHarness />);
+            });
+
+            await domAct(async () => {
+                findButton('Add masked chain').click();
+            });
+            const seq1 = container.querySelector('input[aria-label=' + JSON.stringify('Masked chain 1 sequence') + ']') as HTMLInputElement;
+            expect(seq1).not.toBeNull();
+            await domAct(async () => {
+                Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(seq1, 'EVQLXXXXWGQG');
+                seq1.dispatchEvent(new Event('input', { bubbles: true }));
+            });
+            expect(latestValue.opendde_masked_chains).toHaveLength(1);
+
+            await domAct(async () => {
+                findButton('Remove chain 1').click();
+            });
+            expect(latestValue).not.toHaveProperty('opendde_masked_chains');
+
+            const sdfInput = container.querySelector('input[aria-label=' + JSON.stringify('Target ligand file') + ']') as HTMLInputElement;
+            await domAct(async () => {
+                Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(sdfInput, 'inputs/lig.sdf');
+                sdfInput.dispatchEvent(new Event('input', { bubbles: true }));
+            });
+            expect(latestValue.opendde_target_ligand_sdf).toBe('inputs/lig.sdf');
+            await domAct(async () => {
+                Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(sdfInput, '');
+                sdfInput.dispatchEvent(new Event('input', { bubbles: true }));
+            });
+            expect(latestValue).not.toHaveProperty('opendde_target_ligand_sdf');
+
+            await domAct(async () => {
+                findButton('Add site constraint').click();
+            });
+            await domAct(async () => {
+                findButton('Add TFG rigid override').click();
+            });
+            await domAct(async () => {
+                findButton('Add TFG contact').click();
+            });
+            expect(latestValue.distance_constraint).toBeTruthy();
+            expect(latestValue.opendde_tfg_rigid).toEqual(['']);
+            expect(latestValue.constraint).toBeTruthy();
+
+            await domAct(async () => {
+                findButton('Remove site constraint 1').click();
+            });
+            await domAct(async () => {
+                findButton('Remove TFG rigid override 1').click();
+            });
+            await domAct(async () => {
+                findButton('Remove TFG contact 1').click();
+            });
+            expect(latestValue).not.toHaveProperty('distance_constraint');
+            expect(latestValue).not.toHaveProperty('opendde_tfg_rigid');
+            expect(latestValue).not.toHaveProperty('constraint');
+        } finally {
+            await domAct(async () => {
+                root.unmount();
+            });
+            container.remove();
+        }
+    });
 });
