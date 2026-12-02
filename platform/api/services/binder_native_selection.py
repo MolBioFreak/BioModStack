@@ -13,8 +13,27 @@ async def resolve_native_source(session, job_id: str, artifact_id: str) -> tuple
     from services.binder_diagnostic_selection import root_id
     lineage_root = root_id(owner)
     from services.rfd4_proteina_results import has_native_publication, publication_model, PUBLICATIONS
+    producer = None
     if has_native_publication(owner):
         producer = publication_model(owner)
+    else:
+        pub = (owner.provenance or {}).get('native_generation_publication') or {}
+        owner_params = owner.params or {}
+        if pub and (
+            pub.get('contract') == PUBLICATIONS['opendde_co'][2]
+            or (
+                owner.model_id == 'protein_modification_experimental'
+                and owner.mode == 'de_novo_design'
+                and str(
+                    owner_params.get('generator_model_id')
+                    or owner_params.get('generator')
+                    or owner_params.get('pcad_backend')
+                    or ''
+                ).strip().lower() == 'opendde_co'
+            )
+        ):
+            producer = 'opendde_co'
+    if producer is not None:
         prefix = PUBLICATIONS[producer][0] + '/'
         # The native index/ingester registers output-relative JobArtifacts. Do
         # not interpret its observation manifest as a second custody authority.
