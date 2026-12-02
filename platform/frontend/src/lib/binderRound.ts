@@ -33,13 +33,14 @@ const boundInputs = new Set(['input_pdb', 'pdb_paths', 'source_identity_json', '
     'dna_sequence', 'dna_chain_id', 'rna_sequence', 'rna_chain_id', 'ligand_smiles', 'ligand_ccd', 'ligand_chain_id',
     'complex_components', 'complex_components_json']);
 export const roundParameterIsBound = (name: string) => boundInputs.has(name);
-export const blindFixedParameters = new Set(['protenix_use_template', 'colabfold_use_templates',
+export const blindFixedParameters = new Set(['protenix_use_template', 'opendde_use_template', 'colabfold_use_templates',
     'protenix_anchor_target', 'protenix_anchor_strict', 'boltz_anchor_target', 'boltz_anchor_strict']);
 export const roundCountParameter = (model: string) => model === 'caliby_binder' ? 'caliby_num_seqs_per_pdb' : 'seqs_per_design';
 
 export function roundStageParams(model: string, values: Record<string, UntypedApiValue>) {
     const prediction = (binderRoundPredictors as readonly string[]).includes(model);
-    return Object.fromEntries(Object.entries(values).filter(([key]) => !roundParameterIsBound(key))
+    return Object.fromEntries(Object.entries(values)
+        .filter(([key, value]) => value !== undefined && !roundParameterIsBound(key))
         .map(([key, value]) => [key, prediction && blindFixedParameters.has(key) ? false : value]));
 }
 
