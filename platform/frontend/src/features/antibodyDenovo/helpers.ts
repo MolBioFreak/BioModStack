@@ -343,6 +343,36 @@ export const themedTagStyle = (accent: string): React.CSSProperties => ({
 export const residueKeyForChain = (chain: Chain, residue: Chain['residues'][number]): string =>
     `${chain.id}${residue.resNum}${residue.iCode || ''}`;
 
+export const residueKeyMatchesChain = (
+    residueKey: string,
+    selectedChain: string,
+    chains?: Chain[],
+): boolean => {
+    const trimmedKey = residueKey.trim();
+    const trimmedChain = selectedChain.trim();
+    if (!trimmedKey || !trimmedChain) return false;
+    if (chains && chains.length > 0) {
+        const matchedChain = chains.find((chain) => chain.id === trimmedChain);
+        if (matchedChain) {
+            if (matchedChain.residues.some((residue) => residueKeyForChain(matchedChain, residue) === trimmedKey)) {
+                return true;
+            }
+            if (trimmedKey.includes(':')) {
+                return trimmedKey.split(':')[0]?.trim() === trimmedChain;
+            }
+            return false;
+        }
+    }
+    if (trimmedKey.includes(':')) {
+        return trimmedKey.split(':')[0]?.trim() === trimmedChain;
+    }
+    const match = trimmedKey.match(/^([A-Za-z_][A-Za-z0-9_]*?)(-?[0-9]+[A-Za-z]?)$/);
+    if (match) {
+        return match[1] === trimmedChain;
+    }
+    return false;
+};
+
 export const buildAvailableResidueKeySet = (chains: Chain[]): Set<string> =>
     new Set(
         chains.flatMap((chain) => chain.residues.map((residue) => residueKeyForChain(chain, residue)))

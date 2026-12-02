@@ -113,10 +113,9 @@ export const buildWorkflowRequestPreview = (input: WorkflowRequestPreviewInput) 
     try {
         const { hasResolvedTarget } = validateWorkflowDraft(input.validateInput);
         const {
-            selectedChain, parsedTargetStructure, targetSource, uploadedPath,
+            targetSource, uploadedPath,
             selectedResidues, deNovoGenerator,
         } = input.validateInput;
-        if (selectedChain && (input.parsedChains.length > 1 || (parsedTargetStructure?.models.length ?? 0) > 1)) return null;
         const pdbPath = targetSource?.path || uploadedPath || undefined;
         if (hasResolvedTarget && !pdbPath) return null;
         const epitopeString = Array.from(selectedResidues).sort().join(',');

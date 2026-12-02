@@ -171,8 +171,24 @@ export const buildAuthoringDraft = (input: AuthoringDraftInput): Record<string, 
     job_name: input.jobName,
     denovo_generator: input.deNovoGenerator ?? input.retainedDraft.denovo_generator,
     generator: input.deNovoGenerator ?? input.retainedDraft.generator,
-    stage_family: input.deNovoGenerator === 'ppiflow' ? 'ppiflow' : 'boltzgen',
-    stage_mode: input.deNovoGenerator === 'ppiflow' ? 'generator_backbone_refine' : 'nanobody_binder',
+    stage_family: input.deNovoGenerator === null
+        ? input.retainedDraft.stage_family
+        : input.deNovoGenerator === 'bindcraft2'
+            ? 'bindcraft2'
+            : input.deNovoGenerator === 'ppiflow'
+                ? 'ppiflow'
+                : input.deNovoGenerator === 'boltzgen'
+                    ? 'boltzgen'
+                    : input.retainedDraft.stage_family,
+    stage_mode: input.deNovoGenerator === null
+        ? input.retainedDraft.stage_mode
+        : input.deNovoGenerator === 'bindcraft2'
+            ? 'campaign'
+            : input.deNovoGenerator === 'ppiflow'
+                ? 'generator_backbone_refine'
+                : input.deNovoGenerator === 'boltzgen'
+                    ? 'nanobody_binder'
+                    : input.retainedDraft.stage_mode,
     initial_orchestration_sequence_design: input.deNovoStageSelection.sequence_design,
     initial_orchestration_ppiflow: input.deNovoStageSelection.ppiflow,
     initial_orchestration_validation: input.deNovoStageSelection.validation,
@@ -296,7 +312,7 @@ export const buildAuthoringDraft = (input: AuthoringDraftInput): Record<string, 
     rfantibody_target_contact_distance_threshold: input.rfantibodyTargetContactDistanceThreshold,
     protect_tetrad: input.protectTetrad,
     protect_vhh_tetrad: input.protectTetrad,
-    boltzgen_mode: 'nanobody_binder',
+    boltzgen_mode: input.deNovoGenerator === 'boltzgen' ? 'nanobody_binder' : input.retainedDraft.boltzgen_mode,
     boltzgen_use_framework_template: input.boltzgenUseFrameworkTemplate,
     boltzgen_scaffold_source: input.boltzgenScaffoldSource,
     boltzgen_view_reference_structure: input.boltzgenViewReferenceStructure,
@@ -411,7 +427,7 @@ export const buildLaunchReasons = (input: LaunchReasonsInput): LaunchReason[] =>
     { missing: input.isRefinementMode && !input.refinementHasLaunchSource, label: 'Choose refinement source outputs', section: 'sources' },
     { missing: !(input.isRefinementMode || input.deNovoGenerator === 'ppiflow') && !input.hasTarget, label: 'Choose a target structure', section: 'sources' },
     { missing: !(input.isRefinementMode || input.deNovoGenerator === 'ppiflow') && input.selectedResiduesCount === 0, label: 'Select target hotspots', section: 'sources' },
-    { missing: !input.isRefinementMode && input.deNovoGenerator === 'ppiflow' && !input.hasPpiFlowSeedLaunchInput, label: 'Choose a PPIFlow seed', section: 'sources' },
+    { missing: !input.isRefinementMode && input.deNovoGenerator === 'ppiflow' && !input.hasPpiFlowSeedLaunchInput, label: 'Choose a PPIFlow seed', section: 'design' },
     {
         missing: input.isRefinementMode && !input.useManualMutagenesis && input.effectiveSeqDesigner === 'none' && !input.anyPpiFlowStageEnabled && !input.effectiveRunStructureValidation && !input.effectiveRunFrustratometer,
         label: 'Enable a refinement operation',
