@@ -103,6 +103,9 @@ process OpenDDEPredict {
         throw new IllegalArgumentException('OpenDDE local MSA search is disabled; use Neurosnap or ColabFold API controller preparation')
     }
     def use_msa = resolveOpenDDEBool(params, 'opendde_use_msa', true) && msa_backend != 'none'
+    def use_template = resolveOpenDDEBool(params, 'opendde_use_template', false)
+    def use_rna_msa = resolveOpenDDEBool(params, 'opendde_use_rna_msa', false)
+    def layernorm_type = (params.get('opendde_layernorm_type', 'torch') ?: 'torch').toString().trim().toLowerCase()
     def msa_cache_only_flag = resolveOpenDDEBool(params, 'msa_cache_only', false) ? '--cache-only' : ''
     def producerMetadataBase64 = groovy.json.JsonOutput.toJson(producer_meta).getBytes('UTF-8').encodeBase64().toString()
     def preparedSha = (params.get('opendde_prepared_msa_sha256', '') ?: '').toString()
@@ -136,19 +139,21 @@ Path("input.json").write_text(json.dumps(payload, indent=2), encoding="utf-8")
 PY
 
     OPENDDE_INPUT_JSON="input.json"
-    if [ "${use_msa}" = "true" ]; then
+    if [ "${use_msa}" = "true" ] || [ "${use_template}" = "true" ] || [ "${use_rna_msa}" = "true" ]; then
         OPENDDE_MSA_CACHE_DIR="${params.msa_cache_dir}"
         if [ -z "\$OPENDDE_MSA_CACHE_DIR" ] || ! mkdir -p "\$OPENDDE_MSA_CACHE_DIR/.locks" 2>/dev/null; then
             OPENDDE_MSA_CACHE_DIR="\$PWD/msa_prepared/cache"
             mkdir -p "\$OPENDDE_MSA_CACHE_DIR"
         fi
         python3 "${params.code_root}/scripts/prepare_opendde_msa.py" \\
-            ${prepared_msa ? '--prepared-inputs ' + '"' + prepared_msa + '" --prepared-sha256 "' + preparedSha + '"' : ''} \\
+            ${use_msa && prepared_msa ? '--prepared-inputs ' + '"' + prepared_msa + '" --prepared-sha256 "' + preparedSha + '"' : ''} \\
             --input_json "\$OPENDDE_INPUT_JSON" \\
             --output_json prepared_input.json \\
             --out_dir msa_prepared \\
             --report_json msa_prepared/msa_report.json \\
-            --backend "${msa_backend}" \\
+            --backend "${use_msa ? msa_backend : 'none'}" \\
+            --use-template ${use_template} \\
+            --use-rna-msa ${use_rna_msa} \\
             --colabfold-api-host "${params.colabfold_api_host ?: 'https://api.colabfold.com'}" \\
             --cache-dir "\$OPENDDE_MSA_CACHE_DIR" \\
             ${msa_cache_only_flag} \\
@@ -169,6 +174,9 @@ PY
         --cycle ${n_cycle} \\
         --dtype "${dtype}" \\
         --use-msa ${use_msa} \\
+        --use-template ${use_template} \\
+        --use-rna-msa ${use_rna_msa} \\
+        --layernorm-type "${layernorm_type}" \\
         --trimul-kernel "${trimul_kernel}" \\
         --triatt-kernel "${triatt_kernel}" \\
         --enable-cache ${enable_cache} \\
@@ -319,6 +327,9 @@ process OpenDDEFromComplex {
         throw new IllegalArgumentException('OpenDDE local MSA search is disabled; use Neurosnap or ColabFold API controller preparation')
     }
     def use_msa = resolveOpenDDEBool(params, 'opendde_use_msa', true) && msa_backend != 'none'
+    def use_template = resolveOpenDDEBool(params, 'opendde_use_template', false)
+    def use_rna_msa = resolveOpenDDEBool(params, 'opendde_use_rna_msa', false)
+    def layernorm_type = (params.get('opendde_layernorm_type', 'torch') ?: 'torch').toString().trim().toLowerCase()
     def msa_cache_only_flag = resolveOpenDDEBool(params, 'msa_cache_only', false) ? '--cache-only' : ''
     def producerSampleBase64 = input_sample.toString().getBytes('UTF-8').encodeBase64().toString()
     def preparedSha = (params.get('opendde_prepared_msa_sha256', '') ?: '').toString()
@@ -340,7 +351,7 @@ process OpenDDEFromComplex {
     echo "[OPENDDE-COMPLEX] Input JSON: ${complex_json}"
 
     OPENDDE_INPUT_JSON="${complex_json}"
-    if [ "${use_msa}" = "true" ]; then
+    if [ "${use_msa}" = "true" ] || [ "${use_template}" = "true" ] || [ "${use_rna_msa}" = "true" ]; then
         OPENDDE_MSA_CACHE_DIR="${params.msa_cache_dir}"
         if [ -z "\$OPENDDE_MSA_CACHE_DIR" ] || ! mkdir -p "\$OPENDDE_MSA_CACHE_DIR/.locks" 2>/dev/null; then
             OPENDDE_MSA_CACHE_DIR="\$PWD/msa_prepared/cache"
@@ -348,12 +359,14 @@ process OpenDDEFromComplex {
         fi
         python3 "${params.code_root}/scripts/prepare_opendde_msa.py" \\
             ${!prepared_msa && params.containsKey('plr_validator_suite_active') && (params.plr_validator_suite_active == true || params.plr_validator_suite_active == 'true') ? '--generated-service opendde:generated_msa' : ''} \\
-            ${prepared_msa ? '--prepared-inputs ' + '"' + prepared_msa + '" --prepared-sha256 "' + preparedSha + '"' : ''} \\
+            ${use_msa && prepared_msa ? '--prepared-inputs ' + '"' + prepared_msa + '" --prepared-sha256 "' + preparedSha + '"' : ''} \\
             --input_json "\$OPENDDE_INPUT_JSON" \\
             --output_json prepared_input.json \\
             --out_dir msa_prepared \\
             --report_json msa_prepared/msa_report.json \\
-            --backend "${msa_backend}" \\
+            --backend "${use_msa ? msa_backend : 'none'}" \\
+            --use-template ${use_template} \\
+            --use-rna-msa ${use_rna_msa} \\
             --colabfold-api-host "${params.colabfold_api_host ?: 'https://api.colabfold.com'}" \\
             --cache-dir "\$OPENDDE_MSA_CACHE_DIR" \\
             ${msa_cache_only_flag} \\
@@ -374,6 +387,9 @@ process OpenDDEFromComplex {
         --cycle ${n_cycle} \\
         --dtype "${dtype}" \\
         --use-msa ${use_msa} \\
+        --use-template ${use_template} \\
+        --use-rna-msa ${use_rna_msa} \\
+        --layernorm-type "${layernorm_type}" \\
         --trimul-kernel "${trimul_kernel}" \\
         --triatt-kernel "${triatt_kernel}" \\
         --enable-cache ${enable_cache} \\

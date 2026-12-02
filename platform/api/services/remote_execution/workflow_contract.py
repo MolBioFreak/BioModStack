@@ -616,6 +616,9 @@ class OpenDDEWorkflowAdapter(WorkflowLifecycleAdapter):
         StagedInputDecl("opendde_complex_components_file", kind="path"),
         StagedInputDecl("opendde_distance_constraint_file", kind="path"),
         StagedInputDecl("opendde_tfg_constraint_file", kind="path"),
+        StagedInputDecl("opendde_motif_structure_path", kind="path"),
+        StagedInputDecl("opendde_target_structure_path", kind="path"),
+        StagedInputDecl("opendde_target_ligand_sdf", kind="path"),
     )
     derived_bindings = (
         DerivedBinding("env", "BMS_OPENDDE_CONTAINER_PATH"),

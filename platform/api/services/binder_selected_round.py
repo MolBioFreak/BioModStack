@@ -359,6 +359,10 @@ async def resolve_ref(session, root, ref, *, snapshot=True, output_format="pdb")
         document = identity.get('producer_document') or {}
         row.update(binder_chains=document.get('binder_chains') or prior.get('binder_chains', []),
                    target_chains=document.get('target_chains') or prior.get('target_chains', []))
+        if isinstance(document.get('fixed_positions'), dict):
+            row['fixed_positions'] = deepcopy(document['fixed_positions'])
+        if isinstance(document.get('designable_positions'), dict):
+            row['designable_positions'] = deepcopy(document['designable_positions'])
         if ref.get('model') is not None:
             row['model'] = ref['model']
         if snapshot:
@@ -824,6 +828,70 @@ def structural_selection(row, root_id):
         raise
 
 
+def _compress_int_ranges(nums: list[int]) -> list[tuple[int, int]]:
+    ordered = sorted({int(n) for n in nums if isinstance(n, int) and not isinstance(n, bool)})
+    if not ordered:
+        return []
+    spans: list[tuple[int, int]] = []
+    start = prev = ordered[0]
+    for val in ordered[1:]:
+        if val == prev + 1:
+            prev = val
+        else:
+            spans.append((start, prev))
+            start = prev = val
+    spans.append((start, prev))
+    return spans
+
+
+def _partial_mask_fixed_positions(row: dict) -> tuple[dict[str, list[int]], dict[str, list[int]]]:
+    raw_fixed = row.get('fixed_positions')
+    if not isinstance(raw_fixed, dict) or not raw_fixed:
+        return {}, {}
+    binder_chains = [str(c).strip() for c in (row.get('binder_chains') or []) if str(c).strip()]
+    if not binder_chains:
+        return {}, {}
+    cleaned_all: dict[str, list[int]] = {}
+    for ch, positions in raw_fixed.items():
+        if not isinstance(positions, list):
+            continue
+        ints = sorted({int(p) for p in positions if isinstance(p, int) and not isinstance(p, bool)})
+        if ints:
+            cleaned_all[str(ch).strip()] = ints
+    binder_fixed = {ch: cleaned_all[ch] for ch in binder_chains if cleaned_all.get(ch)}
+    if not binder_fixed:
+        return {}, {}
+    return binder_fixed, cleaned_all
+
+
+def _format_colon_fixed_positions(pos_map: dict[str, list[int]], chain_order: list[str] | None = None) -> str:
+    keys = [c for c in (chain_order or list(pos_map)) if pos_map.get(c)]
+    for c in pos_map:
+        if c not in keys and pos_map[c]:
+            keys.append(c)
+    tokens: list[str] = []
+    for ch in keys:
+        for lo, hi in _compress_int_ranges(pos_map[ch]):
+            tokens.append(f'{ch}:{lo}' if lo == hi else f'{ch}:{lo}-{hi}')
+    return ','.join(tokens)
+
+
+def _format_caliby_fixed_positions(pos_map: dict[str, list[int]]) -> str:
+    tokens: list[str] = []
+    for ch, positions in pos_map.items():
+        for lo, hi in _compress_int_ranges(positions):
+            tokens.append(f'{ch}{lo}' if lo == hi else f'{ch}{lo}-{hi}')
+    return ','.join(tokens)
+
+
+def _format_ligandmpnn_fixed_residues(pos_map: dict[str, list[int]]) -> list[str]:
+    tokens: list[str] = []
+    for ch, positions in pos_map.items():
+        for pos in sorted({int(p) for p in positions if isinstance(p, int) and not isinstance(p, bool)}):
+            tokens.append(f'{ch}{pos}')
+    return tokens
+
+
 def role_defaults(model, params, explicit, row):
     """Approved producer-role initialization; saved edits/clears win."""
     result = deepcopy(params)
@@ -835,6 +903,14 @@ def role_defaults(model, params, explicit, row):
     for field, role in fields.items():
         if field not in explicit and row.get(role):
             result[field] = ','.join(row[role])
+    if model in {'proteinmpnn', 'fampnn'}:
+        user_locked = 'fixed_positions' in explicit or (model == 'fampnn' and 'redesign_positions' in explicit)
+        if not user_locked and not result.get('fixed_positions'):
+            binder_fixed, _ = _partial_mask_fixed_positions(row)
+            if binder_fixed:
+                formatted = _format_colon_fixed_positions(binder_fixed, list(row.get('binder_chains') or []))
+                if formatted:
+                    result['fixed_positions'] = formatted
     return result
 
 
@@ -990,13 +1066,21 @@ async def plan(session, root, retained):
                                         if not resolved.get('path'):
                                             raise ValueError('Caliby requires selected coordinates, not an ancestral sequence backbone')
                                         refs.append(resolved['ref'])
-                                        states.append({'state_id': state.state_id, 'path': resolved['path'],
-                                            **(state.settings.model_dump(mode='json') if state.settings is not None else {})})
+                                        st_cfg = state.settings.model_dump(mode='json') if state.settings is not None else {}
+                                        if not any(st_cfg.get(k) for k in ('fixed_pos_seq', 'fixed_pos_scn', 'pos_restrict_aatype')):
+                                            _, all_fixed = _partial_mask_fixed_positions(resolved)
+                                            if all_fixed:
+                                                st_cfg['fixed_pos_seq'] = _format_caliby_fixed_positions(all_fixed)
+                                        states.append({'state_id': state.state_id, 'path': resolved['path'], **st_cfg})
                                     groups.append({'ensemble_id': group.ensemble_id, 'states': states})
                                 if not groups:
                                     if not row.get('path'):
                                         raise ValueError('Caliby requires selected coordinates')
-                                    groups = [{'ensemble_id': digest(row['ref']), 'states': [{'state_id': digest(row['ref']), 'path': row['path']}]}]
+                                    st_cfg = {}
+                                    _, all_fixed = _partial_mask_fixed_positions(row)
+                                    if all_fixed:
+                                        st_cfg['fixed_pos_seq'] = _format_caliby_fixed_positions(all_fixed)
+                                    groups = [{'ensemble_id': digest(row['ref']), 'states': [{'state_id': digest(row['ref']), 'path': row['path'], **st_cfg}]}]
                                     refs = [row['ref']]
                                 child = JobCreate(name='selected-caliby', model_id=model, mode=mode,
                                     params=bind_operation(mode, invocation.params, groups), execution_target_id=placement)
@@ -1006,8 +1090,18 @@ async def plan(session, root, retained):
                                     raise ValueError('LigandMPNN requires selected coordinates')
                                 directory = Path(row['selection_dir'])
                                 manifest = json.loads((directory / 'selection_manifest.json').read_text())
+                                explicit_stage = next(s for s in retained.get('submitted_request', retained['request'])['round_plan']['stages'] if s['id'] == stage.id)
+                                explicit_lmpnn = (explicit_stage['params'] if stage.kind == 'maturation' else
+                                    next(m['params'] for m in explicit_stage['models'] if
+                                         (m.get('invocation_id') or m['model_id']) == invocation_key(invocation)))
+                                lmpnn_params = {**deepcopy(invocation.params), 'target_pdb': manifest['designs'][0]['selection_pdb_path']}
+                                _lmpnn_lock_keys = ('fixed_residues', 'designed_residues', 'fixed_chains', 'designed_chains')
+                                if not any(k in explicit_lmpnn or lmpnn_params.get(k) for k in _lmpnn_lock_keys):
+                                    _, all_fixed = _partial_mask_fixed_positions(row)
+                                    if all_fixed:
+                                        lmpnn_params['fixed_residues'] = _format_ligandmpnn_fixed_residues(all_fixed)
                                 child = JobCreate(name='selected-ligandmpnn', model_id=model, mode=mode,
-                                    params={**deepcopy(invocation.params), 'target_pdb': manifest['designs'][0]['selection_pdb_path']},
+                                    params=lmpnn_params,
                                     execution_target_id=placement)
                             else:
                                 if not row.get('selection_dir'):

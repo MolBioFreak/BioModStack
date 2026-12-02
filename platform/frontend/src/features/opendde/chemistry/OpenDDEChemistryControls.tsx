@@ -1,5 +1,5 @@
 import { useQuery } from '@tanstack/react-query';
-import { fetchModelById } from '../../../lib/api';
+import { fetchModelById, type StructureToOpenDDEJsonResponse } from '../../../lib/api';
 import {
     OPENDDE_WEIGHTS_LICENSE,
     type OpenDDEBond,
@@ -11,6 +11,7 @@ import {
 import { openddeChemistryErrors, openddeSettingsErrors } from '../chemistryModel/validationAndRemap';
 import { OpenDDEDistanceConstraintsSection } from './OpenDDEDistanceConstraintsSection';
 import { OpenDDEEntityChemistrySection } from './OpenDDEEntityChemistrySection';
+import { OpenDDEStructureImportSection } from './OpenDDEStructureImportSection';
 import { OpenDDERuntimeControls } from './OpenDDERuntimeControls';
 import { OpenDDETfgGuidanceSection } from './OpenDDETfgGuidanceSection';
 import { hintClass } from './styles';
@@ -29,6 +30,7 @@ export interface OpenDDEChemistryControlsProps {
     disabled?: boolean;
     hideRuntimeControls?: boolean;
     hideValidationAlerts?: boolean;
+    onImportStructure?: (result: StructureToOpenDDEJsonResponse) => void;
 }
 
 export function OpenDDEChemistryControls({
@@ -45,6 +47,7 @@ export function OpenDDEChemistryControls({
     disabled = false,
     hideRuntimeControls = false,
     hideValidationAlerts = false,
+    onImportStructure,
 }: OpenDDEChemistryControlsProps) {
     const modelQuery = useQuery({
         queryKey: ['model', 'opendde'],
@@ -86,6 +89,13 @@ export function OpenDDEChemistryControls({
                         disabled={disabled}
                     />
                 </>
+            )}
+
+            {onImportStructure && (
+                <OpenDDEStructureImportSection
+                    onImportStructure={onImportStructure}
+                    disabled={disabled}
+                />
             )}
 
             <OpenDDEEntityChemistrySection

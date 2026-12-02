@@ -74,7 +74,8 @@ def generated_msa_service_supported(service) -> bool:
             'modules/conformational_mapping_confornets.nf:RunCanonicalConforNets'},
         'opendde:generated_msa': {
             'modules/opendde.nf:OpenDDEPredict',
-            'modules/opendde.nf:OpenDDEFromComplex'},
+            'modules/opendde.nf:OpenDDEFromComplex',
+            'modules/opendde_design.nf:OpenDDEDesignBackbone'},
     }
     return (get('state') == 'planned_from_generated_candidates'
             and get('provider') in {'colabfold_api', 'neurosnap_api'}
@@ -197,12 +198,57 @@ def export_opendde_inputs(payload: list, destination: Path, settings: dict, prov
     return manifest
 
 
+def _is_opendde_backbone_design(params: dict | None) -> bool:
+    if not isinstance(params, dict):
+        return False
+    if str(params.get('mode') or '').strip().lower() == 'design_backbone':
+        return True
+    if str(params.get('pcad_backend') or params.get('generator') or '').strip().lower() == 'opendde_co':
+        return True
+    if params.get('pcad_opendde_co_settings_json') is not None or params.get('opendde_design_task') is not None:
+        return True
+    return False
+
+
+def _merge_opendde_co_settings(params: dict) -> dict:
+    merged = copy.deepcopy(params or {})
+    nested = merged.get('pcad_opendde_co_settings_json') or merged.get('opendde_co_settings')
+    if isinstance(nested, str) and nested.strip():
+        try:
+            nested = json.loads(nested)
+        except Exception:
+            nested = None
+    if isinstance(nested, dict):
+        for k, v in nested.items():
+            if merged.get(k) is None and v is not None:
+                merged[k] = copy.deepcopy(v)
+    return merged
+
+
+def load_opendde_msa_tasks(params: dict) -> list:
+    if _is_opendde_backbone_design(params):
+        from services.opendde_design_service import build_backbone_design_tasks
+        from paths import resolve_allowed_path
+        resolved_params = _merge_opendde_co_settings(params)
+        for key in ('opendde_motif_structure_path', 'opendde_target_structure_path', 'opendde_target_ligand_sdf'):
+            raw = str(resolved_params.get(key) or '').strip()
+            if raw and not Path(raw).is_absolute():
+                try:
+                    resolved_params[key] = str(resolve_allowed_path(raw))
+                except ValueError:
+                    pass
+        tasks, _ = build_backbone_design_tasks(resolved_params)
+        return tasks
+    from scripts.prepare_opendde_msa import load_native_opendde_input
+    return load_native_opendde_input(params)
+
+
 def prepare_opendde_inputs(input_json: Path, destination: Path, settings: dict) -> dict:
     """Controller-side OpenDDE v2 MSA packaging via Neurosnap or ColabFold API (never local)."""
     from biomodstack_msa_api import validate_settings
     from services.msa_provider_setup import selected_provider, provider_settings
     from services.msa_preparation import prepare_model_msa, _protenix_paired_headers
-    from scripts.prepare_opendde_msa import all_protein_chains_have_msa, iter_protein_chains
+    from scripts.prepare_opendde_msa import all_protein_chains_have_msa, is_masked_protein_sequence, iter_protein_chains
     effective = opendde_msa_settings(settings)
     payload = json.loads(Path(input_json).read_text(encoding='utf-8'))
     if all_protein_chains_have_msa(payload):
@@ -220,10 +266,9 @@ def prepare_opendde_inputs(input_json: Path, destination: Path, settings: dict) 
     scientific = validate_settings(provider, provider_settings(effective))
     destination.parent.mkdir(parents=True, exist_ok=True)
     receipts = []
+    saw_masked = False
     with tempfile.TemporaryDirectory(prefix='.opendde-pairing-', dir=destination.parent) as scratch:
         for task, roster in tasks.items():
-            if all_protein_chains_have_msa([payload[task]]):
-                continue
             chains = [chain for _, chain in roster]
             supplied = [
                 chain for chain in chains
@@ -231,10 +276,22 @@ def prepare_opendde_inputs(input_json: Path, destination: Path, settings: dict) 
                 or (isinstance(chain.get('msa'), dict) and chain['msa'].get('precomputed_msa_dir'))
                 or any(chain.get(key) is not None for key in ('pairedMsa', 'unpairedMsa'))
             ]
+            masked = [
+                chain for chain in chains
+                if chain not in supplied and is_masked_protein_sequence(str(chain.get('sequence') or ''))
+            ]
+            for m_idx, m_chain in enumerate(masked):
+                saw_masked = True
+                seq = str(m_chain.get('sequence') or '').strip()
+                m_path = Path(scratch) / f'task-{task}-masked-{m_idx}-unpaired.a3m'
+                m_path.write_text(f'>query{chr(10)}{seq}{chr(10)}', encoding='utf-8')
+                m_chain['unpairedMsaPath'] = str(m_path)
+            missing = [chain for chain in chains if chain not in supplied and chain not in masked]
+            if not missing:
+                continue
             if supplied and (scientific['pairing_mode'] != 'unpaired'
                              or any(chain.get('pairedMsaPath') for chain in supplied)):
                 raise ValueError('Cannot combine supplied and generated paired groups without shared pairing identity')
-            missing = [chain for chain in chains if chain not in supplied]
             result = prepare_model_msa(sequences=[chain['sequence'] for chain in missing], params=effective)
             seen = set()
             paired_depths = {}
@@ -271,23 +328,28 @@ def prepare_opendde_inputs(input_json: Path, destination: Path, settings: dict) 
                 'paired_conversion': 'opendde-v2-native-row-group-headers-v1'
                     if paired_depths and result['provider'] == 'colabfold_api' else None,
             })
-        provenance = receipts[0] if len(receipts) == 1 else {
-            'backend': provider,
-            'task_receipts': receipts,
-            'cache_hit': all(receipt['cache_hit'] for receipt in receipts),
-        }
+        if not receipts:
+            provenance = {'backend': 'masked_query_only' if saw_masked else 'supplied', 'cache_hit': True}
+        elif len(receipts) == 1:
+            provenance = receipts[0]
+        else:
+            provenance = {
+                'backend': provider,
+                'task_receipts': receipts,
+                'cache_hit': all(receipt['cache_hit'] for receipt in receipts),
+            }
         return export_opendde_inputs(payload, destination, effective, provenance)
 
 
 def prepare_remote_opendde_inputs(params: dict, destination: Path) -> dict:
     """Compile OpenDDE v2 native input and package controller-prepared MSAs."""
-    from scripts.prepare_opendde_msa import load_native_opendde_input
-    payload = load_native_opendde_input(params)
+    merged = _merge_opendde_co_settings(params)
+    payload = load_opendde_msa_tasks(merged)
     destination.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='.opendde-msa-input-', dir=destination.parent) as scratch:
         input_json = Path(scratch) / 'input.json'
         input_json.write_text(json.dumps(payload), encoding='utf-8')
-        return prepare_opendde_inputs(input_json, destination, params)
+        return prepare_opendde_inputs(input_json, destination, merged)
 
 
 def prepare_generated_msa(request: dict, destination: Path) -> str:
@@ -447,16 +509,30 @@ def prepare_launch_msa(model_id: str, params: dict, destination: Path, *, native
     """
     model_id = model_id.lower()
     effective = copy.deepcopy(params)
-    if native_invocation is not None and model_id in {'protenix', 'opendde', 'boltz2', 'boltz_cp_experimental'}:
+    is_opendde_co_design = (
+        (model_id == 'opendde' and _is_opendde_backbone_design(effective))
+        or (model_id == 'protein_modification_experimental' and _is_opendde_backbone_design(effective))
+    )
+    if native_invocation is not None and (model_id in {'protenix', 'opendde', 'boltz2', 'boltz_cp_experimental'} or is_opendde_co_design):
         if native_invocation.model_id != model_id:
             raise ValueError('MSA native invocation model mismatch')
         effective.update(copy.deepcopy(native_invocation.native_parameters))
-    if model_id == 'opendde':
-        backend = str(effective.get('opendde_msa_backend') or 'auto').strip().lower()
+        is_opendde_co_design = (
+            (model_id == 'opendde' and _is_opendde_backbone_design(effective))
+            or (model_id == 'protein_modification_experimental' and _is_opendde_backbone_design(effective))
+        )
+    if model_id == 'opendde' or is_opendde_co_design:
+        merged = _merge_opendde_co_settings(effective)
+        default_use_msa = not is_opendde_co_design
+        default_backend = 'none' if is_opendde_co_design else 'auto'
+        backend = str(merged.get('opendde_msa_backend') or default_backend).strip().lower()
         if backend == 'local':
             raise ValueError('OpenDDE local MSA search is forbidden; use Neurosnap or ColabFold API controller preparation')
-        if not enabled(effective.get('opendde_use_msa'), True) or backend == 'none':
+        if not enabled(merged.get('opendde_use_msa'), default_use_msa) or backend == 'none':
             return effective
+        if is_opendde_co_design:
+            effective['opendde_use_msa'] = True
+            effective['opendde_msa_backend'] = backend
         effective.setdefault('sequence_input', effective.get('sequence', ''))
         prepare_remote_opendde_inputs(effective, destination)
         effective['opendde_prepared_msa_dir'] = str(destination.resolve())

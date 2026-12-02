@@ -28,6 +28,9 @@ export type OpenDDETriangleKernel = (typeof OPENDDE_TRIANGLE_KERNELS)[number];
 export const OPENDDE_MSA_BACKENDS = ['auto', 'colabfold_api', 'neurosnap_api', 'none'] as const;
 export type OpenDDEMsaBackend = (typeof OPENDDE_MSA_BACKENDS)[number];
 
+export const OPENDDE_LAYERNORM_TYPES = ['torch', 'fast_layernorm'] as const;
+export type OpenDDELayerNormType = (typeof OPENDDE_LAYERNORM_TYPES)[number];
+
 export const OPENDDE_MAX_DISTANCE_CONSTRAINT_ANGSTROM = 32;
 export const OPENDDE_WEIGHTS_LICENSE = 'OpenDDE-v2 Community License';
 export const OPENDDE_CODE_LICENSE = 'Apache-2.0';
@@ -39,6 +42,9 @@ export interface OpenDDESettings {
     opendde_checkpoint: OpenDDECheckpoint;
     opendde_use_msa: boolean;
     opendde_msa_backend: OpenDDEMsaBackend;
+    opendde_use_template: boolean;
+    opendde_use_rna_msa: boolean;
+    opendde_layernorm_type: OpenDDELayerNormType;
     opendde_seeds: string;
     opendde_n_sample: number;
     opendde_n_step: number;
@@ -63,6 +69,9 @@ export const DEFAULT_OPENDDE_SETTINGS: OpenDDESettings = {
     opendde_checkpoint: 'opendde_v2',
     opendde_use_msa: true,
     opendde_msa_backend: 'auto',
+    opendde_use_template: false,
+    opendde_use_rna_msa: false,
+    opendde_layernorm_type: 'torch',
     opendde_seeds: '101',
     opendde_n_sample: 5,
     opendde_n_step: 200,

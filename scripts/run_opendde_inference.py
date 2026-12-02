@@ -7,7 +7,7 @@ duplicating read-only weights:
 - Symlinks pinned read-only weights + common CCD files into a writable task cache root
   so `/opendde_weights` remains strictly read-only and Triton/OpenDDE-Kernel caches
   stay inside writable task/scratch space.
-- Enforces `--use_template false --use_rna_msa false` (no local search DBs).
+- Supports optional user-supplied templates (`--use-template`) and RNA MSA (`--use-rna-msa`), defaulting false with no local DB search, plus optional `LAYERNORM_TYPE` (`torch` or `fast_layernorm`).
 - Supports single-GPU (`opendde pred`) and multi-GPU Context Parallelism
   (`torchrun --standalone --nproc-per-node=N -m runner.batch_inference pred ...`)
   with `OPENDDE_KERNEL`, `OPENDDE_KERNEL_MEMORY_MODE=low_memory`, and
@@ -125,6 +125,13 @@ def build_execution_plan(args: argparse.Namespace, *, cache_root: Path, checkpoi
             raise ValueError(f"Unsupported {label} {val!r}; expected auto, cuequivariance, or torch")
 
     use_msa = parse_bool(args.use_msa)
+    use_template = parse_bool(getattr(args, 'use_template', False))
+    use_rna_msa = parse_bool(getattr(args, 'use_rna_msa', False))
+    if use_rna_msa and not use_msa:
+        raise ValueError('--use-rna-msa true requires --use-msa true (upstream OpenDDE requires global --use_msa true for RNA MSA featurization).')
+    layernorm_type = str(getattr(args, 'layernorm_type', 'torch') or 'torch').strip().lower()
+    if layernorm_type not in {'torch', 'fast_layernorm'}:
+        raise ValueError(f'Unsupported layernorm_type {layernorm_type!r}; expected torch or fast_layernorm')
     enable_cache = parse_bool(args.enable_cache)
     enable_fusion = parse_bool(args.enable_fusion)
     enable_tf32 = parse_bool(args.enable_tf32)
@@ -145,8 +152,8 @@ def build_execution_plan(args: argparse.Namespace, *, cache_root: Path, checkpoi
         "-d", dtype,
         "--device", str(args.device or "auto"),
         "--use_msa", "true" if use_msa else "false",
-        "--use_template", "false",
-        "--use_rna_msa", "false",
+        "--use_template", "true" if use_template else "false",
+        "--use_rna_msa", "true" if use_rna_msa else "false",
         "--trimul_kernel", trimul,
         "--triatt_kernel", triatt,
         "--enable_cache", "true" if enable_cache else "false",
@@ -186,6 +193,7 @@ def build_execution_plan(args: argparse.Namespace, *, cache_root: Path, checkpoi
         "MPLCONFIGDIR": str(cache_root / "matplotlib"),
         "OPENDDE_KERNEL": kernel_mode,
         "PYTHONNOUSERSITE": "1",
+        "LAYERNORM_TYPE": layernorm_type,
     }
     if low_memory:
         env_overrides["OPENDDE_KERNEL_MEMORY_MODE"] = "low_memory"
@@ -205,8 +213,9 @@ def build_execution_plan(args: argparse.Namespace, *, cache_root: Path, checkpoi
         "cp_size": cp_size,
         "dtype": dtype,
         "use_msa": use_msa,
-        "use_template": False,
-        "use_rna_msa": False,
+        "use_template": use_template,
+        "use_rna_msa": use_rna_msa,
+        "layernorm_type": layernorm_type,
         "use_tfg_guidance": use_tfg,
         "kernel_mode": kernel_mode,
         "low_memory": low_memory,
@@ -233,6 +242,9 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--dtype", default="bf16")
     parser.add_argument("--device", default="auto")
     parser.add_argument("--use-msa", default="true")
+    parser.add_argument("--use-template", default="false")
+    parser.add_argument("--use-rna-msa", default="false")
+    parser.add_argument("--layernorm-type", default="torch", choices=["torch", "fast_layernorm"])
     parser.add_argument("--trimul-kernel", default="auto")
     parser.add_argument("--triatt-kernel", default="auto")
     parser.add_argument("--enable-cache", default="true")

@@ -8,6 +8,7 @@ export * from './md';
 export * from './typesDesigns';
 export * from './typesProteins';
 export * from './proteins';
+export * from './opendde';
 export * from './proteinLaunch';
 export * from './proteinAnalytics';
 export * from './sabdab';

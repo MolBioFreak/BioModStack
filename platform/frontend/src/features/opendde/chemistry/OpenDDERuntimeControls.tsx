@@ -4,6 +4,7 @@ import {
     type OpenDDECheckpoint,
     type OpenDDEDtype,
     type OpenDDEKernelMode,
+    type OpenDDELayerNormType,
     type OpenDDEMsaBackend,
     type OpenDDENumericMode,
     type OpenDDESettings,
@@ -169,7 +170,7 @@ export function OpenDDERuntimeControls({
                 </div>
             </div>
             <p className={hintClass}>
-                Protein MSAs run through BioModStack&apos;s controller-prepared Neurosnap or ColabFold API pipeline. Local MSA search, template search, and RNA MSA search are disabled.
+                Protein MSAs run through BioModStack&apos;s controller-prepared Neurosnap or ColabFold API pipeline. User-supplied protein templates (.hhr/.a3m) and RNA MSAs are supported; local database searches remain disabled.
             </p>
 
             <details className={detailsClass} data-opendde-section="runtime">
@@ -249,6 +250,19 @@ export function OpenDDERuntimeControls({
                             <option value="torch">PyTorch</option>
                         </select>
                     </label>
+                    <label className={labelClass}>
+                        LayerNorm Backend
+                        <select
+                            aria-label="OpenDDE LayerNorm backend"
+                            className={inputClass}
+                            value={settings.opendde_layernorm_type}
+                            disabled={disabled}
+                            onChange={(e) => updateSettings({ opendde_layernorm_type: e.target.value as OpenDDELayerNormType })}
+                        >
+                            <option value="torch">PyTorch (default)</option>
+                            <option value="fast_layernorm">fast_layernorm (falls back to PyTorch if unavailable)</option>
+                        </select>
+                    </label>
                 </div>
                 <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 md:grid-cols-3 pt-1">
                     <label className={checkboxLabelClass}>
@@ -305,6 +319,28 @@ export function OpenDDERuntimeControls({
                             onChange={(e) => updateSettings({ opendde_deterministic: e.target.checked })}
                         />
                         <span>Deterministic mode</span>
+                    </label>
+                    <label className={checkboxLabelClass}>
+                        <input
+                            aria-label="OpenDDE use supplied templates"
+                            type="checkbox"
+                            className={checkboxClass}
+                            checked={settings.opendde_use_template}
+                            disabled={disabled}
+                            onChange={(e) => updateSettings({ opendde_use_template: e.target.checked })}
+                        />
+                        <span>Use supplied protein templates (--use_template)</span>
+                    </label>
+                    <label className={checkboxLabelClass}>
+                        <input
+                            aria-label="OpenDDE use supplied RNA MSA"
+                            type="checkbox"
+                            className={checkboxClass}
+                            checked={settings.opendde_use_rna_msa}
+                            disabled={disabled}
+                            onChange={(e) => updateSettings({ opendde_use_rna_msa: e.target.checked })}
+                        />
+                        <span>Use supplied RNA MSA (--use_rna_msa)</span>
                     </label>
                 </div>
                 {showTfgControls && (

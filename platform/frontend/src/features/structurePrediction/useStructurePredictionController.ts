@@ -38,6 +38,7 @@ import {
     openddeChemistryErrors,
     openddeSettingsErrors,
     remapOpenDDEEndpoints,
+    prepareImportedOpenDDERoster,
     serializeOpenDDEDistanceConstraint,
     serializeOpenDDETfgConstraint,
     type OpenDDESettings,
@@ -407,6 +408,17 @@ export function useStructurePredictionController({
         setContinuationSource(continuationCandidateSource ? { ...continuationCandidateSource, model_number: entry.model_number } : undefined);
     };
     const handleClearContinuation = () => { setContinuationSource(undefined); setContinuationChain(''); setSequence(''); };
+    const handleImportOpenDDEStructure = useCallback((result: import('../../lib/api').StructureToOpenDDEJsonResponse) => {
+        const roster = prepareImportedOpenDDERoster(result.complex_components, result.covalent_bonds);
+        if (!roster) return;
+        setOriginalComponentIds(roster.keys); setEndpointRoster(roster.keys);
+        setPrimaryChemistry(roster.primary); setNativeLigands(roster.others);
+        setSequence(roster.primary.sequence ?? ''); setPrimaryChainId(roster.primary.id);
+        if (!sequenceName.trim() && result.name) setSequenceName(result.name);
+        setProtenixBonds(roster.bonds); setProtenixConstraint(undefined);
+        setOpenddeDistanceConstraint(undefined); setOpenddeTfgConstraint(undefined);
+        setSequenceAnnotationOrigins(roster.annotationOrigins);
+    }, [sequenceName, setOpenddeDistanceConstraint, setOpenddeTfgConstraint, setSequence, setSequenceName]);
 
     const handleSubmit = async () => {
         if (chemistryErrors.length) { setLaunchError(chemistryErrors.join('\n')); return; }
@@ -458,7 +470,7 @@ export function useStructurePredictionController({
         launchError, submitMutation, boltzApiSubmitMutation, batchEntriesPreview, hasBatchEntries, complexMode,
         proteinBatchTargets, resolvedSequenceBatchComponentId, replacementError, sequenceError, predictionMode,
         resolvedPredictorSelection, predictorOptions, selectedPredictorId, isBoltzApi, isBoltzCpLaunch, submitTarget,
-        usesBoltz, usesFoldCp, usesProtenix, usesOpendde, usesEsmFold2, handleOpenddeSettingsChange, chemistryComponents, changeChemistryComponent, chemistryErrors,
+        usesBoltz, usesFoldCp, usesProtenix, usesOpendde, usesEsmFold2, handleOpenddeSettingsChange, handleImportOpenDDEStructure, chemistryComponents, changeChemistryComponent, chemistryErrors,
         boltzCpPlacementError, currentTemplateParams, workflowRequest,
         msaCacheLoading, msaCacheError, msaCacheReady, msaCacheSummary,
         activeBatchTargetChainId, activeBatchTargetSequence, activeBatchTargetChain, handleApplyVariantsToBatch,

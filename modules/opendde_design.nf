@@ -39,6 +39,7 @@ process PrepOpenDDEDesignRequest {
         --num-designs ${numDesigns} \
         --target-lengths "${targetLengths}" \
         --masked-sequence "${params.opendde_masked_sequence ?: ''}" \
+        --masked-chains-json ${jsonArg(params.opendde_masked_chains, 'null')} \
         --binder-polymer-type "${params.opendde_binder_polymer_type ?: 'protein'}" \
         --binder-count ${params.opendde_binder_count ?: 1} \
         --motif-structure-path "${params.opendde_motif_structure_path ?: ''}" \
@@ -61,6 +62,9 @@ process PrepOpenDDEDesignRequest {
         --checkpoint opendde_v2_co \
         --use-msa ${params.opendde_use_msa == true ? 'true' : 'false'} \
         --msa-backend "${params.opendde_msa_backend ?: 'none'}" \
+        --use-template ${params.opendde_use_template == true ? 'true' : 'false'} \
+        --use-rna-msa ${params.opendde_use_rna_msa == true ? 'true' : 'false'} \
+        --layernorm-type "${params.opendde_layernorm_type ?: 'torch'}" \
         --seeds "${params.opendde_seeds ?: '101'}" \
         --n-sample ${params.opendde_n_sample ?: 5} \
         --n-step ${params.opendde_n_step ?: 200} \
@@ -91,6 +95,7 @@ process OpenDDEDesignBackbone {
 
     publishDir "${params.out_dir}/collected/protein_cad_native", mode: 'copy', pattern: '{raw,original,predictions,design_manifest.json,opendde_co_publication.json,opendde_run_manifest.json}'
     publishDir "${params.out_dir}/collected/protein_cad_raw", mode: 'copy', pattern: 'raw/pdbs/*.pdb', saveAs: { filename -> filename.replace('raw/pdbs/', '') }
+    publishDir "${params.out_dir}/collected/protein_cad_raw", mode: 'copy', pattern: 'raw/cifs/*.cif', saveAs: { filename -> filename.replace('raw/cifs/', '') }
     publishDir "${params.out_dir}/collected/protein_cad_raw", mode: 'copy', pattern: 'raw/metadata/*.json', saveAs: { filename -> filename.replace('raw/metadata/', '') }
     publishDir "${params.out_dir}/metadata", mode: 'copy', pattern: 'design_manifest.json'
     publishDir "${params.out_dir}/run/protein_cad", mode: 'copy', pattern: '*.log'
@@ -98,9 +103,11 @@ process OpenDDEDesignBackbone {
     input:
     path request_json
     path input_dir
+    path prepared_msa
 
     output:
     path 'raw/pdbs/*.pdb', optional: true, emit: pdbs
+    path 'raw/cifs/*.cif', optional: true, emit: cifs
     path 'raw/metadata/*.json', optional: true, emit: jsons
     path 'design_manifest.json', emit: manifest
     path 'raw', emit: native_raw
@@ -112,7 +119,7 @@ process OpenDDEDesignBackbone {
     script:
     def sq = { String s -> "'" + s.replace("'", "'\"'\"'") + "'" }
     def nativeDestination = sq("${params.out_dir}/collected/protein_cad_native")
-    def preparedMsaFlag = params.opendde_prepared_msa_dir ? '--prepared-msa ' + sq(params.opendde_prepared_msa_dir.toString()) : ''
+    def preparedMsaFlag = prepared_msa ? '--prepared-msa ' + sq(prepared_msa.toString()) : (params.opendde_prepared_msa_dir ? '--prepared-msa ' + sq(params.opendde_prepared_msa_dir.toString()) : '')
     def preparedShaFlag = params.opendde_prepared_msa_sha256 ? '--prepared-msa-sha256 ' + sq(params.opendde_prepared_msa_sha256.toString()) : ''
     """
     #!/bin/bash

@@ -526,7 +526,7 @@ def test_provider_inventory_gpu_counts_colab_vs_vast():
 @pytest.mark.parametrize("bad_override,pattern", [
     ({"opendde_checkpoint": "opendde_v1"}, "v1"),
     ({"opendde_checkpoint": "opendde_v1.pt"}, "v1"),
-    ({"opendde_use_template": True}, "template"),
+    ({"opendde_layernorm_type": "bogus"}, "opendde_layernorm_type"),
     ({"opendde_use_rna_msa": True}, "RNA MSA"),
     ({"opendde_msa_backend": "local"}, "local MSA"),
     ({"msa_provider": "local"}, "local MSA"),
@@ -540,6 +540,23 @@ def test_validate_remote_opendde_contract_rejections(bad_override: dict, pattern
     params = {"pred_method": "opendde", "opendde_use_msa": False, **bad_override}
     with pytest.raises(remote_bundle.RemoteBundleError, match=pattern):
         remote_bundle._validate_remote_opendde_contract(job, params, None)
+
+
+def test_validate_remote_opendde_contract_allows_supplied_templates_rna_msa_and_fast_layernorm(tmp_path: Path):
+    job = SimpleNamespace(model_id="opendde", mode="complex")
+    remote_bundle._validate_remote_opendde_contract(
+        job,
+        {
+            "pred_method": "opendde",
+            "opendde_use_msa": True,
+            "opendde_msa_backend": "colabfold_api",
+            "opendde_use_template": True,
+            "opendde_use_rna_msa": True,
+            "opendde_layernorm_type": "fast_layernorm",
+            "opendde_prepared_msa_dir": str(tmp_path),
+        },
+        None,
+    )
 
 
 def test_validate_remote_opendde_contract_rejects_v1_plan_dependency():

@@ -116,11 +116,25 @@ def _cad_manifest(native, raw, model):
             and (native / _relative(row['original_cif_path'])).is_file()
         ):
             document_path = row['original_cif_path']
-        records.append({**{k: copy.deepcopy(v) for k, v in row.items() if k != 'design_id'},
+        rec = {**{k: copy.deepcopy(v) for k, v in row.items() if k != 'design_id'},
             'native_output_id': row.get('design_id'), 'document': document_path,
             'population': 'sample', 'native_record': metadata,
             'metrics': metadata.get('native_summary_confidence') or {},
-            'sequence': row.get('sequence') or metadata.get('designed_sequence')})
+            'sequence': row.get('sequence') or metadata.get('designed_sequence')}
+        if model == 'opendde_co':
+            binder_c = row.get('binder_chains') or row.get('designed_chains') or metadata.get('designed_chains')
+            target_c = row.get('target_chains') or row.get('fixed_chains') or metadata.get('fixed_chains')
+            fixed_pos = row.get('fixed_positions') if row.get('fixed_positions') is not None else metadata.get('fixed_positions')
+            design_pos = row.get('designable_positions') if row.get('designable_positions') is not None else metadata.get('designable_positions')
+            if binder_c:
+                rec['binder_chains'] = list(binder_c)
+            if target_c:
+                rec['target_chains'] = list(target_c)
+            if isinstance(fixed_pos, dict):
+                rec['fixed_positions'] = copy.deepcopy(fixed_pos)
+            if isinstance(design_pos, dict):
+                rec['designable_positions'] = copy.deepcopy(design_pos)
+        records.append(rec)
     # The canonical directory is the native retained tree, including observations,
     # trajectories and partial/unpaired documents; never scan the historical PDB projection.
     artifacts = [{'path': p.relative_to(native).as_posix()} for p in sorted(native.rglob('*'))
@@ -207,7 +221,7 @@ async def publish_native_generation(session, job, output_path):
     for relative, info in inventory.items():
         identity = str(uuid.uuid5(uuid.NAMESPACE_URL, f'bms:native:{job.id}:{attempt}:{prefix}/{relative}'))
         matching_records = records_by_document.get(relative, [])
-        declared_roles = {key: matching_records[0][key] for key in ('binder_chains', 'target_chains', 'target_state')
+        declared_roles = {key: matching_records[0][key] for key in ('binder_chains', 'target_chains', 'target_state', 'fixed_positions', 'designable_positions')
                           if len(matching_records) == 1 and key in matching_records[0]}
         provenance = {'model_id': job.model_id, 'native_document': {
             **declared_roles, 'path': relative, 'sha256': info['sha256'], 'producer_model_id': model}}

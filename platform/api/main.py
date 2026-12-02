@@ -31,7 +31,7 @@ from dev_issue_screenshot_upload_limit import DevIssueScreenshotUploadLimitMiddl
 from routers import atomworks_studio, molecular_construction, molecular_geometry
 from routers import binder_blind_pose, binder_continuation
 from routers import ligandmpnn_interface_context, sequence_native, protonpottsmpnn, protonpottsmpnn_prediction
-from routers import analyses, analytics, boltz_api_jobs, boltzgen, conformational_mapping, designs, dev_issues, execution_targets, external_imports, files, frameworks, frustratometer, gpu, inputs, jobs, md_results, mobile_apk_updates, mobile_ui_updates, models, molecular_dynamics, molbio_end_operations, molbio_ngs_experiments, molbio_ops, molbio_restriction, msa, ngs_alignment_sessions, ngs_molbio_n5, nucleotide_sequences, ont_devices, ont_runs, ont_signal_workbench, plr_results, projects, queue, rcsb, ribocentre, rna_structure, sequence_qc, smiles_converter, system, telemetry, templates, user_sequences, user_templates, viewer_resources
+from routers import analyses, analytics, boltz_api_jobs, boltzgen, conformational_mapping, designs, dev_issues, execution_targets, external_imports, files, frameworks, frustratometer, gpu, inputs, jobs, md_results, mobile_apk_updates, mobile_ui_updates, models, molecular_dynamics, molbio_end_operations, molbio_ngs_experiments, molbio_ops, molbio_restriction, msa, ngs_alignment_sessions, ngs_molbio_n5, nucleotide_sequences, ont_devices, opendde, ont_runs, ont_signal_workbench, plr_results, projects, queue, rcsb, ribocentre, rna_structure, sequence_qc, smiles_converter, system, telemetry, templates, user_sequences, user_templates, viewer_resources
 from runtime_policy import (
     WorkflowAdmissionBlocked,
     workflow_launch_block_detail,
@@ -322,6 +322,7 @@ if _PROTEIN_COMPUTE_ENABLED:
     app.include_router(boltzgen.router)
     app.include_router(msa.router)
     app.include_router(frustratometer.router)
+    app.include_router(opendde.router)
 else:
     # Keep retained protein result readers mounted while blocking protein compute launches.
     app.include_router(_read_only_router(binder_blind_pose.router), prefix="/api/blind-pose", tags=["blind-pose"])

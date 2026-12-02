@@ -14,7 +14,8 @@ workflow PROTEIN_CAD_EXPERIMENTAL {
 
         if (backend == 'opendde_co') {
             PrepOpenDDEDesignRequest()
-            OpenDDEDesignBackbone(PrepOpenDDEDesignRequest.out.request, PrepOpenDDEDesignRequest.out.input_dir)
+            def openddePreparedMsa = params.opendde_prepared_msa_dir ? file(params.opendde_prepared_msa_dir, checkIfExists: true) : []
+            OpenDDEDesignBackbone(PrepOpenDDEDesignRequest.out.request, PrepOpenDDEDesignRequest.out.input_dir, openddePreparedMsa)
             native_pdbs = OpenDDEDesignBackbone.out.pdbs
             native_jsons = OpenDDEDesignBackbone.out.jsons
             native_manifest = OpenDDEDesignBackbone.out.manifest

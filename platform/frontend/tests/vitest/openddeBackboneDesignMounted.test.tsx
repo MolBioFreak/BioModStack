@@ -29,6 +29,72 @@ describe('OpenDDEBackboneDesignControls (v2-CO)', () => {
         expect(JSON.stringify(payload).toLowerCase()).not.toContain('opendde_v1');
     });
 
+    it('supports paired multi-chain masked design, live entity legend, constraints, ligand SDF, NA notice, and runtime toggles', async () => {
+        let latest: Record<string, unknown> = {
+            opendde_design_task: 'binder_design',
+            opendde_target_sequence: 'MKTAYIAKQRQ',
+            opendde_target_ligand_sdf: 'inputs/lig.sdf',
+            opendde_masked_chains: [
+                { sequence: 'EVQLXXXXWGQG', polymer_type: 'protein', count: 1, name: 'VH' },
+                { sequence: 'DIQMXXXXFGQG', polymer_type: 'protein', count: 1, name: 'VL' },
+            ],
+            distance_constraint: {
+                pair: [{ left: [{ entity: 1, copy: 1 }], right: [{ entity: 3, copy: 1 }], max_distance: 10 }],
+            },
+            opendde_layernorm_type: 'fast_layernorm',
+            opendde_use_template: true,
+        };
+        const validDraft = hydrateOpenDDEBackboneDesignDraft(latest);
+        expect(validateOpenDDEBackboneDesignDraft(validDraft)).toEqual([]);
+        const built = buildOpenDDEBackboneDesignPayload(validDraft);
+        expect(built.opendde_masked_chains).toHaveLength(2);
+        expect(built.opendde_target_ligand_sdf).toBe('inputs/lig.sdf');
+        expect(built.opendde_layernorm_type).toBe('fast_layernorm');
+        expect(built.opendde_use_template).toBe(true);
+
+        const badConstraintDraft = hydrateOpenDDEBackboneDesignDraft({
+            ...latest,
+            distance_constraint: {
+                pair: [{ left: [{ entity: 1, copy: 1 }], right: [{ entity: 9, copy: 1 }], max_distance: 40 }],
+            },
+        });
+        const constraintErrs = validateOpenDDEBackboneDesignDraft(badConstraintDraft);
+        expect(constraintErrs.some((e) => e.includes('32'))).toBe(true);
+        expect(constraintErrs.some((e) => e.includes('unresolved entity endpoint'))).toBe(true);
+
+        let renderer: ReactTestRenderer | undefined;
+        try {
+            await act(async () => {
+                renderer = create(<OpenDDEBackboneDesignControls value={latest} onChange={(next) => { latest = next; }} />);
+            });
+            const extractText = (node: unknown): string => {
+                if (typeof node === 'string' || typeof node === 'number') return String(node);
+                if (Array.isArray(node)) return node.map(extractText).join('');
+                if (node && typeof node === 'object' && 'children' in node) return extractText((node as { children: unknown }).children);
+                return '';
+            };
+            const legend = renderer!.root.findByProps({ 'data-testid': 'opendde-backbone-entity-legend' });
+            const legendText = extractText(legend);
+            expect(legendText).toContain('Entity 1: Target protein');
+            expect(legendText).toContain('Entity 2: Target ligand');
+            expect(legendText).toContain('Entity 3: VH');
+            expect(legendText).toContain('Entity 4: VL');
+            expect(renderer!.root.findByProps({ 'aria-label': 'Target ligand file' }).props.value).toBe('inputs/lig.sdf');
+            expect(renderer!.root.findByProps({ 'aria-label': 'Browse target ligand file' })).toBeTruthy();
+            expect(renderer!.root.findByProps({ 'aria-label': 'OpenDDE LayerNorm backend' }).props.value).toBe('fast_layernorm');
+
+            const polySelect = renderer!.root.findByProps({ 'aria-label': 'Masked chain 1 polymer' });
+            await act(async () => {
+                polySelect.props.onChange({ target: { value: 'rna' } });
+                renderer!.update(<OpenDDEBackboneDesignControls value={latest} onChange={(next) => { latest = next; }} />);
+            });
+            const note = renderer!.root.findByProps({ role: 'note' });
+            expect(extractText(note)).toContain('Nucleic-acid masked backbones');
+        } finally {
+            await act(async () => renderer?.unmount());
+        }
+    });
+
     it('validates task requirements and CP/kernel compatibility', () => {
         const badBinder = hydrateOpenDDEBackboneDesignDraft({ opendde_design_task: 'binder_design' });
         expect(validateOpenDDEBackboneDesignDraft(badBinder).length).toBeGreaterThan(0);
@@ -50,7 +116,7 @@ describe('OpenDDEBackboneDesignControls (v2-CO)', () => {
                 renderer = create(<OpenDDEBackboneDesignControls value={latest} onChange={(next) => { latest = next; }} />);
             });
             const details = renderer!.root.findAllByType('details');
-            expect(details.length).toBe(2);
+            expect(details.length).toBeGreaterThanOrEqual(3);
             expect(details.every((node) => !node.props.open)).toBe(true);
             const taskSelect = renderer!.root.findByProps({ 'aria-label': 'OpenDDE design task' });
             await act(async () => {

@@ -91,6 +91,7 @@ class Component(Record):
     pairedMsa: StrictStr | None = None
     unpairedMsaPath: Text | None = None
     pairedMsaPath: Text | None = None
+    templatesPath: Text | None = None
     msa: LegacyMSA | None = None
 
     @model_validator(mode='after')
@@ -125,12 +126,18 @@ class Component(Record):
             raise ValueError('FILE ligands use managed ligand_file, not smiles')
         if self.type == 'ion' and not (self.ion or self.element or self.ccd):
             raise ValueError('ion requires ion, element or ccd')
-        protein_msa_fields = ('pairedMsa', 'pairedMsaPath', 'unpairedMsa', 'unpairedMsaPath', 'msa')
+        protein_only_msa_fields = ('pairedMsa', 'pairedMsaPath', 'msa', 'templatesPath')
         if self.type not in ('protein', 'peptide') and any(
-            getattr(self, key) is not None for key in protein_msa_fields
+            getattr(self, key) is not None for key in protein_only_msa_fields
         ):
             raise ValueError(
-                'OpenDDE v2 MSA fields apply only to proteins (RNA MSA search is disabled in BMS)'
+                'OpenDDE v2 paired MSA and templatesPath fields apply only to protein/peptide entities'
+            )
+        if self.type not in ('protein', 'peptide', 'rna') and any(
+            getattr(self, key) is not None for key in ('unpairedMsa', 'unpairedMsaPath')
+        ):
+            raise ValueError(
+                'OpenDDE v2 unpairedMsa/unpairedMsaPath fields apply only to protein/peptide or RNA entities'
             )
         return self
 
@@ -317,6 +324,9 @@ class OpenDDEChemistry(Record):
     opendde_checkpoint: StrictStr | None = None
     opendde_use_tfg_guidance: StrictBool | None = None
     opendde_tfg_rigid: list[Text] | None = None
+    opendde_use_template: StrictBool | None = None
+    opendde_use_rna_msa: StrictBool | None = None
+    opendde_layernorm_type: Literal['torch', 'fast_layernorm'] | None = None
 
     @model_validator(mode='after')
     def task_shape(self):
@@ -443,20 +453,54 @@ def resolve_ligand_file(value: str) -> Path:
     return source
 
 
+def resolve_managed_aux_file(value: str, *, allowed_suffixes: tuple[str, ...], field_name: str) -> Path:
+    from paths import resolve_allowed_path
+    source = resolve_allowed_path(value)
+    suffix = ''.join(source.suffixes[-2:]).lower() if source.name.lower().endswith('.a3m.gz') else source.suffix.lower()
+    if not source.is_file() or suffix not in allowed_suffixes:
+        exts = '/'.join(s.lstrip('.') for s in allowed_suffixes)
+        raise ValueError(f'{field_name} must select an existing managed {exts} file')
+    return source
+
+
 def validate_component_files(params: dict[str, Any]) -> None:
     for component in params.get('complex_components') or []:
-        if isinstance(component, dict) and component.get('ligand_file'):
+        if not isinstance(component, dict):
+            continue
+        if component.get('ligand_file'):
             resolve_ligand_file(component['ligand_file'])
+        for field_name, allowed in (
+            ('templatesPath', ('.a3m', '.hhr')),
+            ('unpairedMsaPath', ('.a3m', '.a3m.gz', '.sto', '.fasta', '.fa')),
+            ('pairedMsaPath', ('.a3m', '.a3m.gz', '.sto', '.fasta', '.fa')),
+        ):
+            val = component.get(field_name)
+            if isinstance(val, str) and val.strip() and not Path(val).is_absolute():
+                resolve_managed_aux_file(val.strip(), allowed_suffixes=allowed, field_name=field_name)
 
 
 def stage_component_files(params: dict[str, Any], *, output_dir: str | Path, write_input) -> dict[str, Any]:
     copied = deepcopy(params)
     for index, component in enumerate(copied.get('complex_components') or []):
-        if isinstance(component, dict) and component.get('ligand_file'):
+        if not isinstance(component, dict):
+            continue
+        if component.get('ligand_file'):
             source = resolve_ligand_file(component['ligand_file'])
             destination = Path(output_dir) / 'opendde_ligands' / f'{index + 1}{source.suffix.lower()}'
             write_input(destination, source.read_bytes())
             component['ligand_file'] = str(destination)
+        for field_name, allowed, subdir in (
+            ('templatesPath', ('.a3m', '.hhr'), 'opendde_templates'),
+            ('unpairedMsaPath', ('.a3m', '.a3m.gz', '.sto', '.fasta', '.fa'), 'opendde_user_msa'),
+            ('pairedMsaPath', ('.a3m', '.a3m.gz', '.sto', '.fasta', '.fa'), 'opendde_user_msa'),
+        ):
+            val = component.get(field_name)
+            if isinstance(val, str) and val.strip() and not Path(val).is_absolute():
+                source = resolve_managed_aux_file(val.strip(), allowed_suffixes=allowed, field_name=field_name)
+                suffix = ''.join(source.suffixes[-2:]).lower() if source.name.lower().endswith('.a3m.gz') else source.suffix.lower()
+                destination = Path(output_dir) / subdir / f'{index + 1}_{field_name}{suffix}'
+                write_input(destination, source.read_bytes())
+                component[field_name] = str(destination)
     return copied
 
 

@@ -67,6 +67,7 @@ THREE_TO_ONE_AA: dict[str, str] = {
 }
 DNA_RES_MAP: dict[str, str] = {'DA': 'A', 'DC': 'C', 'DG': 'G', 'DT': 'T', 'DN': 'N', 'DU': 'T'}
 RNA_RES_MAP: dict[str, str] = {'A': 'A', 'C': 'C', 'G': 'G', 'U': 'U', 'N': 'N'}
+MASKED_RES_COMP_IDS = frozenset({'UNK', 'N', 'DN'})
 
 _CONTIG_MOTIF_RE = re.compile(r'^([A-Za-z])(\d+)(?:-(\d+))?$')
 _CONTIG_SPAN_RE = re.compile(r'^(\d+)(?:-(\d+))?$')
@@ -217,6 +218,48 @@ def wildcard_char_for_polymer(polymer_type: str) -> str:
     if poly in {'rna', 'dna'}:
         return 'N'
     raise ValueError(f'Unsupported polymer type {polymer_type!r}')
+
+
+def is_masked_protein_sequence(sequence: str) -> bool:
+    return 'X' in str(sequence or '').upper()
+
+
+def normalize_masked_chains(
+    raw: Any,
+    *,
+    default_polymer_type: str = 'protein',
+) -> list[dict[str, Any]]:
+    if raw is None:
+        return []
+    if isinstance(raw, str):
+        stripped = raw.strip()
+        if not stripped or stripped == 'null':
+            return []
+        raw = json.loads(stripped)
+    if not isinstance(raw, list):
+        raise ValueError('masked_chains must be a list of chain definitions')
+    normalized: list[dict[str, Any]] = []
+    for idx, item in enumerate(raw):
+        if not isinstance(item, dict):
+            raise ValueError(f'masked_chains[{idx}] must be an object')
+        poly = str(item.get('polymer_type') or item.get('type') or default_polymer_type or 'protein').strip().lower()
+        if poly == 'peptide':
+            poly = 'protein'
+        seq = normalize_masked_sequence(str(item.get('sequence') or ''), poly)
+        count = int(item.get('count') or 1)
+        if count < 1 or count > 8:
+            raise ValueError(f'masked_chains[{idx}].count must be between 1 and 8, got {count}')
+        entry: dict[str, Any] = {'polymer_type': poly, 'sequence': seq, 'count': count}
+        name = str(item.get('name') or '').strip()
+        if name:
+            entry['name'] = name
+        copy_ids = item.get('copy_ids')
+        if copy_ids is not None:
+            if not isinstance(copy_ids, list) or len(copy_ids) != count or len(set(copy_ids)) != count:
+                raise ValueError(f'masked_chains[{idx}].copy_ids must contain {count} unique non-empty IDs')
+            entry['copy_ids'] = [str(c).strip() for c in copy_ids]
+        normalized.append(entry)
+    return normalized
 
 
 # ---------------------------------------------------------------------------
@@ -489,6 +532,7 @@ def convert_unk_cif_to_poly_gly_pdb(cif_path: Path, pdb_path: Path) -> dict[str,
         alt_char = ' ' if alt_id in {'.', '?', ''} else alt_id[:1]
 
         is_unk = raw_comp == 'UNK'
+        is_masked_na = raw_comp in {'N', 'DN'}
         if is_unk:
             if atom_name not in BACKBONE_ATOM_NAMES:
                 unk_atoms_dropped += 1
@@ -508,7 +552,7 @@ def convert_unk_cif_to_poly_gly_pdb(cif_path: Path, pdb_path: Path) -> dict[str,
             pdb_lines.append(f'TER   {serial:5d}      {prev_comp:>3s} {prev_chain[:1]:1s}{prev_resseq:4d}')
 
         res_key = (resseq, icode.strip())
-        if is_unk:
+        if is_unk or is_masked_na:
             dset = seen_designable.setdefault(chain_id, set())
             if res_key not in dset:
                 dset.add(res_key)
@@ -590,6 +634,9 @@ def inspect_raw_cif_chains(cif_path: Path) -> dict[str, Any]:
     fixed_positions: dict[str, list[int]] = {}
     seen_res: dict[str, set[tuple[int, str]]] = {}
     chain_res_masked: dict[str, list[str]] = {}
+    chain_comp_ids: dict[str, list[str]] = {}
+    unk_protein_count = 0
+    masked_na_count = 0
     for row in atom_sites:
         if row.get('pdbx_PDB_model_num', '1') not in {'1', '.', '?'}:
             continue
@@ -613,24 +660,37 @@ def inspect_raw_cif_chains(cif_path: Path) -> dict[str, Any]:
             continue
         seen_res[chain_id].add(res_key)
         comp = (row.get('auth_comp_id') or row.get('label_comp_id') or 'UNK').strip().upper()
+        chain_comp_ids.setdefault(chain_id, []).append(comp)
         if comp == 'UNK':
+            unk_protein_count += 1
             designable_positions.setdefault(chain_id, []).append(resseq)
             chain_res_masked.setdefault(chain_id, []).append('X')
+        elif comp in {'N', 'DN'}:
+            masked_na_count += 1
+            designable_positions.setdefault(chain_id, []).append(resseq)
+            chain_res_masked.setdefault(chain_id, []).append('N')
         else:
             fixed_positions.setdefault(chain_id, []).append(resseq)
             one = THREE_TO_ONE_AA.get(comp) or DNA_RES_MAP.get(comp) or RNA_RES_MAP.get(comp) or 'X'
             chain_res_masked.setdefault(chain_id, []).append(one)
+
+    polymer_types = {ch: _classify_chain_residues(comps) for ch, comps in chain_comp_ids.items()}
     designed_chains = [ch for ch in chain_order if designable_positions.get(ch)]
     fixed_chains = [ch for ch in chain_order if not designable_positions.get(ch) and fixed_positions.get(ch)]
     return {
         'original_cif_sha256': _sha256_file(cif_path),
+        'pdb_sha256': None,
+        'unk_to_gly_converted_residues': 0,
+        'unk_residue_count': unk_protein_count,
+        'masked_nucleic_residues': masked_na_count,
         'chains': chain_order,
+        'polymer_types': polymer_types,
         'designed_chains': designed_chains,
         'fixed_chains': fixed_chains,
         'designable_positions': designable_positions,
         'fixed_positions': fixed_positions,
         'chain_sequences_masked': {ch: ''.join(seq) for ch, seq in chain_res_masked.items()},
-        'unk_to_gly_converted_residues': 0,
+        'chain_sequences_inverse_fold': {},
         'inverse_fold_handoff_ready': False,
     }
 
@@ -990,6 +1050,66 @@ def compile_backbone_design_tasks(spec: dict[str, Any]) -> tuple[list[dict[str, 
         tasks.append(entry)
         task_metas.append({'input_index': len(tasks) - 1, 'input_name': entry['name'], **extra_meta})
 
+    raw_masked_chains = spec.get('masked_chains') if spec.get('masked_chains') is not None else spec.get('opendde_masked_chains')
+    masked_chains = normalize_masked_chains(raw_masked_chains, default_polymer_type=polymer_type)
+
+    if masked_chains:
+        has_wildcard = any(
+            wildcard_char_for_polymer(mc['polymer_type']) in mc['sequence']
+            for mc in masked_chains
+        )
+        if not has_wildcard:
+            raise ValueError('masked_chains must include at least one wildcard position (X for protein, N for RNA/DNA)')
+        if task_mode == 'motif_scaffolding':
+            has_fixed = any(
+                any(ch != wildcard_char_for_polymer(mc['polymer_type']) for ch in mc['sequence'])
+                for mc in masked_chains
+            )
+            if not has_fixed:
+                raise ValueError('Motif scaffolding masked_chains must contain at least one fixed residue')
+        designed_bms: list[dict[str, Any]] = []
+        designed_entries: list[dict[str, Any]] = []
+        for mc in masked_chains:
+            comp: dict[str, Any] = {'type': mc['polymer_type'], 'sequence': mc['sequence'], 'count': mc['count']}
+            if mc.get('name'):
+                comp['name'] = mc['name']
+            if mc.get('copy_ids'):
+                comp['copy_ids'] = list(mc['copy_ids'])
+            designed_bms.append(comp)
+            entry = _polymer_entry(mc['polymer_type'], mc['sequence'], count=mc['count'])
+            if mc.get('copy_ids'):
+                next(iter(entry.values()))['id'] = list(mc['copy_ids'])
+            designed_entries.append(entry)
+
+        ctx_comps: list[dict[str, Any]] = []
+        ctx_entries: list[dict[str, Any]] = []
+        if task_mode in {'motif_scaffolding', 'binder_design'}:
+            ctx_comps, ctx_entries = _collect_target_components(spec)
+        if task_mode == 'binder_design' and not ctx_comps:
+            raise ValueError(
+                'Target-conditioned binder_design requires at least one target chain/entity '
+                '(target_structure_path, complex_components, target_sequence, DNA/RNA, ligand, or ion).'
+            )
+        total_len = sum(len(mc['sequence']) * mc['count'] for mc in masked_chains)
+        joined_seq = ':'.join(mc['sequence'] for mc in masked_chains)
+        suffix_tag = 'uncond' if task_mode == 'unconditional' else ('motif' if task_mode == 'motif_scaffolding' else 'binder')
+        _attach_and_validate(
+            f'{job_prefix}_{suffix_tag}_multichain_{len(masked_chains)}c_L{total_len}',
+            [*copy.deepcopy(ctx_comps), *designed_bms],
+            [*copy.deepcopy(ctx_entries), *designed_entries],
+            {
+                'design_task': task_mode,
+                'polymer_type': masked_chains[0]['polymer_type'],
+                'polymer_types': [mc['polymer_type'] for mc in masked_chains],
+                'designed_length': total_len,
+                'designed_chain_count': sum(mc['count'] for mc in masked_chains),
+                'masked_sequence': joined_seq,
+                'masked_chains': masked_chains,
+                'target_component_count': len(ctx_comps),
+            },
+        )
+        return tasks, task_metas
+
     if task_mode == 'unconditional':
         raw_masked = str(spec.get('masked_sequence') or '').strip()
         if raw_masked:
@@ -1103,16 +1223,33 @@ def compile_backbone_design_tasks(spec: dict[str, Any]) -> tuple[list[dict[str, 
 
 
 def strip_msa_from_fully_masked_chains(tasks: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    '''Ensure fully masked chains never carry external MSA bindings.'''
+    '''Ensure fully or partially masked protein chains never carry external target MSA bindings.'''
     cleaned = copy.deepcopy(tasks)
     for task in cleaned:
         for entry in task.get('sequences', []):
             if 'proteinChain' in entry:
                 seq = str(entry['proteinChain'].get('sequence', '')).upper()
-                if seq and all(ch == 'X' for ch in seq):
+                if seq and is_masked_protein_sequence(seq):
                     for key in ('unpairedMsa', 'pairedMsa', 'unpairedMsaPath', 'pairedMsaPath', 'msa'):
                         entry['proteinChain'].pop(key, None)
     return cleaned
+
+
+def materialize_masked_chain_empty_msas(tasks: list[dict[str, Any]], msa_dir: Path) -> list[dict[str, Any]]:
+    updated = strip_msa_from_fully_masked_chains(tasks)
+    msa_dir = Path(msa_dir).resolve()
+    for task_idx, task in enumerate(updated):
+        for seq_idx, entry in enumerate(task.get('sequences', [])):
+            if 'proteinChain' not in entry:
+                continue
+            chain = entry['proteinChain']
+            seq = str(chain.get('sequence', '') or '').strip().upper()
+            if seq and is_masked_protein_sequence(seq):
+                dst = msa_dir / f'task_{task_idx}_chain_{seq_idx}_empty.a3m'
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                dst.write_text(f'>query{NL}{seq}{NL}', encoding='utf-8')
+                chain['unpairedMsaPath'] = str(dst)
+    return updated
 
 
 def build_inference_cli_args(
@@ -1131,6 +1268,11 @@ def build_inference_cli_args(
     if msa_backend == 'local':
         raise ValueError('OpenDDE local MSA search is forbidden; use Neurosnap or ColabFold API or none')
     use_msa = parse_bool(spec.get('opendde_use_msa'), default=False) and msa_backend != 'none'
+    use_template = parse_bool(spec.get('opendde_use_template'), default=False)
+    use_rna_msa = parse_bool(spec.get('opendde_use_rna_msa'), default=False)
+    layernorm_type = str(spec.get('opendde_layernorm_type') or 'torch').strip().lower()
+    if layernorm_type not in {'torch', 'fast_layernorm'}:
+        raise ValueError(f'Unsupported opendde_layernorm_type {layernorm_type!r}; expected torch or fast_layernorm')
     seeds_str = ','.join(str(s) for s in parse_seeds(spec.get('opendde_seeds', '101')))
 
     argv = [
@@ -1146,6 +1288,9 @@ def build_inference_cli_args(
         '--dtype', str(spec.get('opendde_dtype') or 'bf16'),
         '--device', str(spec.get('opendde_device') or 'auto'),
         '--use-msa', 'true' if use_msa else 'false',
+        '--use-template', 'true' if use_template else 'false',
+        '--use-rna-msa', 'true' if use_rna_msa else 'false',
+        '--layernorm-type', layernorm_type,
         '--trimul-kernel', str(spec.get('opendde_trimul_kernel') or 'auto'),
         '--triatt-kernel', str(spec.get('opendde_triatt_kernel') or 'auto'),
         '--enable-cache', 'true' if parse_bool(spec.get('opendde_enable_cache'), True) else 'false',
@@ -1291,17 +1436,44 @@ def publish_backbone_designs(
 
             design_id = f'{prefix}_opendde_co_input_{input_index}_seed_{seed_label}_sample_{sample_id}'
 
+            raw_conv = inspect_raw_cif_chains(retained_cif)
+            polymer_types = raw_conv.get('polymer_types', {})
+            has_protein_designed = any(
+                polymer_types.get(ch) == 'protein' for ch in raw_conv.get('designed_chains', [])
+            ) or raw_conv.get('unk_residue_count', 0) > 0
+            has_any_protein = any(pt == 'protein' for pt in polymer_types.values())
+            nucleic_only_design = bool(raw_conv.get('designed_chains')) and not has_protein_designed and not has_any_protein
+
             pdb_path: Path | None = None
-            if emit_poly_gly:
+            inverse_fold_note: str | None = None
+            if emit_poly_gly and not nucleic_only_design:
                 pdb_path = raw_pdb_dir / f'{design_id}.pdb'
                 conv = convert_unk_cif_to_poly_gly_pdb(retained_cif, pdb_path)
+                conv['polymer_types'] = polymer_types
+                conv['masked_nucleic_residues'] = raw_conv.get('masked_nucleic_residues', 0)
             else:
-                conv = inspect_raw_cif_chains(retained_cif)
+                conv = raw_conv
+                if nucleic_only_design:
+                    inverse_fold_note = (
+                        'Nucleic-acid masked backbones are published as native mmCIFs (N/DN); '
+                        'protein inverse-folding models do not decode RNA/DNA sequences.'
+                    )
 
             designed_chains = conv.get('designed_chains', [])
-            primary_chain = designed_chains[0] if designed_chains else (conv.get('chains') or [''])[0]
-            masked_seq = conv.get('chain_sequences_masked', {}).get(primary_chain) or task_meta.get('masked_sequence')
-            invfold_seq = conv.get('chain_sequences_inverse_fold', {}).get(primary_chain) if emit_poly_gly else None
+            fixed_chains = conv.get('fixed_chains', [])
+            if len(designed_chains) > 1:
+                masked_seq = ':'.join(
+                    conv.get('chain_sequences_masked', {}).get(ch, '') for ch in designed_chains
+                ) or task_meta.get('masked_sequence')
+                invfold_seq = (
+                    ':'.join(conv.get('chain_sequences_inverse_fold', {}).get(ch, '') for ch in designed_chains)
+                    if pdb_path is not None
+                    else None
+                )
+            else:
+                primary_chain = designed_chains[0] if designed_chains else (conv.get('chains') or [''])[0]
+                masked_seq = conv.get('chain_sequences_masked', {}).get(primary_chain) or task_meta.get('masked_sequence')
+                invfold_seq = conv.get('chain_sequences_inverse_fold', {}).get(primary_chain) if pdb_path is not None else None
 
             native_scores = {
                 k: (summary.get(k) if isinstance(summary, dict) else None)
@@ -1343,9 +1515,14 @@ def publish_backbone_designs(
                 'inverse_fold_pdb_path': _rel(pdb_path),
                 'inverse_fold_pdb_sha256': conv.get('pdb_sha256'),
                 'inverse_fold_handoff_ready': bool(conv.get('inverse_fold_handoff_ready')),
+                'inverse_fold_note': inverse_fold_note,
                 'unk_to_gly_converted_residues': int(conv.get('unk_to_gly_converted_residues', 0)),
+                'masked_nucleic_residues': int(conv.get('masked_nucleic_residues', 0)),
+                'polymer_types': conv.get('polymer_types', {}),
                 'designed_chains': designed_chains,
-                'fixed_chains': conv.get('fixed_chains', []),
+                'fixed_chains': fixed_chains,
+                'binder_chains': designed_chains,
+                'target_chains': fixed_chains,
                 'designable_positions': conv.get('designable_positions', {}),
                 'fixed_positions': conv.get('fixed_positions', {}),
                 'motif_mapping': task_meta.get('motif_mapping'),
@@ -1368,9 +1545,16 @@ def publish_backbone_designs(
                 'metadata_path': _rel(meta_path),
                 'native_identity': metadata['native_identity'],
                 'designed_chains': designed_chains,
+                'fixed_chains': fixed_chains,
+                'binder_chains': designed_chains,
+                'target_chains': fixed_chains,
+                'polymer_types': metadata['polymer_types'],
                 'designable_positions': metadata['designable_positions'],
                 'fixed_positions': metadata['fixed_positions'],
                 'unk_to_gly_converted_residues': metadata['unk_to_gly_converted_residues'],
+                'masked_nucleic_residues': metadata['masked_nucleic_residues'],
+                'inverse_fold_handoff_ready': metadata['inverse_fold_handoff_ready'],
+                'inverse_fold_note': metadata['inverse_fold_note'],
                 'plddt': native_scores['plddt'],
                 'ptm': native_scores['ptm'],
                 'iptm': native_scores['iptm'],
@@ -1398,8 +1582,9 @@ def publish_backbone_designs(
         'emitted_sample_count': len(manifest),
         'emit_poly_gly_pdb': emit_poly_gly,
         'preserve_original_unk_cif': True,
-        'use_template': False,
-        'use_rna_msa': False,
+        'use_template': parse_bool(spec.get('opendde_use_template'), default=False),
+        'use_rna_msa': parse_bool(spec.get('opendde_use_rna_msa'), default=False),
+        'layernorm_type': str(spec.get('opendde_layernorm_type') or 'torch').strip().lower(),
         'manifest': 'design_manifest.json',
         'original_root': 'original',
         'native_raw_root': 'native_raw',
@@ -1424,6 +1609,7 @@ def prepare_request_bundle(args: argparse.Namespace) -> dict[str, Any]:
         'design_task': args.task,
         'target_lengths': args.target_lengths,
         'masked_sequence': args.masked_sequence,
+        'masked_chains': args.masked_chains_json,
         'binder_polymer_type': args.binder_polymer_type,
         'binder_count': args.binder_count,
         'motif_structure_path': args.motif_structure_path,
@@ -1445,6 +1631,9 @@ def prepare_request_bundle(args: argparse.Namespace) -> dict[str, Any]:
         'opendde_checkpoint': args.checkpoint,
         'opendde_use_msa': parse_bool(args.use_msa, False),
         'opendde_msa_backend': args.msa_backend,
+        'opendde_use_template': parse_bool(args.use_template, False),
+        'opendde_use_rna_msa': parse_bool(args.use_rna_msa, False),
+        'opendde_layernorm_type': args.layernorm_type,
         'opendde_seeds': args.seeds,
         'opendde_n_sample': args.n_sample,
         'opendde_n_step': args.n_step,
@@ -1559,6 +1748,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument('--num-designs', type=int, default=5)
     parser.add_argument('--target-lengths', default='100')
     parser.add_argument('--masked-sequence', default='')
+    parser.add_argument('--masked-chains-json', default=None)
     parser.add_argument('--binder-polymer-type', default='protein')
     parser.add_argument('--binder-count', type=int, default=1)
     parser.add_argument('--motif-structure-path', default='')
@@ -1582,6 +1772,9 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument('--checkpoint', default=DESIGN_CHECKPOINT)
     parser.add_argument('--use-msa', default='false')
     parser.add_argument('--msa-backend', default='none')
+    parser.add_argument('--use-template', default='false')
+    parser.add_argument('--use-rna-msa', default='false')
+    parser.add_argument('--layernorm-type', default='torch')
     parser.add_argument('--seeds', default='101')
     parser.add_argument('--n-sample', type=int, default=5)
     parser.add_argument('--n-step', type=int, default=200)
@@ -1652,6 +1845,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     effective_input = compiled_input
     msa_backend = str(spec.get('opendde_msa_backend') or 'none').strip().lower()
     use_msa = parse_bool(spec.get('opendde_use_msa'), default=False) and msa_backend != 'none'
+    use_template = parse_bool(spec.get('opendde_use_template'), default=False)
+    use_rna_msa = parse_bool(spec.get('opendde_use_rna_msa'), default=False)
     if use_msa and args.prepared_msa is not None:
         prep_out = output_dir / 'opendde_co_prepared_input.json'
         msa_dir = output_dir / 'msa_prepared'
@@ -1664,12 +1859,43 @@ def main(argv: Sequence[str] | None = None) -> int:
             '--out_dir', str(msa_dir),
             '--report_json', str(msa_dir / 'msa_report.json'),
             '--backend', msa_backend,
+            '--use-template', 'true' if use_template else 'false',
+            '--use-rna-msa', 'true' if use_rna_msa else 'false',
         ]
         if args.prepared_msa_sha256:
             msa_cmd.extend(['--prepared-sha256', args.prepared_msa_sha256])
         subprocess.run(msa_cmd, check=True)
-        prepared_tasks = strip_msa_from_fully_masked_chains(json.loads(prep_out.read_text(encoding='utf-8')))
+        prepared_tasks = materialize_masked_chain_empty_msas(
+            json.loads(prep_out.read_text(encoding='utf-8')),
+            msa_dir / 'masked_empty_msa',
+        )
         _write_json(prep_out, prepared_tasks)
+        effective_input = prep_out
+    elif use_msa:
+        prep_out = output_dir / 'opendde_co_prepared_input.json'
+        raw_tasks = json.loads(compiled_input.read_text(encoding='utf-8'))
+        prepared_tasks = materialize_masked_chain_empty_msas(raw_tasks, output_dir / 'msa_prepared' / 'masked_empty_msa')
+        if use_template or use_rna_msa:
+            import prepare_opendde_msa
+            prepare_opendde_msa.materialize_aux_opendde_inputs(
+                prepared_tasks,
+                output_dir / 'aux_inputs',
+                use_template=use_template,
+                use_rna_msa=use_rna_msa,
+            )
+        _write_json(prep_out, prepared_tasks)
+        effective_input = prep_out
+    elif use_template or use_rna_msa:
+        import prepare_opendde_msa
+        prep_out = output_dir / 'opendde_co_aux_input.json'
+        aux_tasks = json.loads(compiled_input.read_text(encoding='utf-8'))
+        prepare_opendde_msa.materialize_aux_opendde_inputs(
+            aux_tasks,
+            output_dir / 'aux_inputs',
+            use_template=use_template,
+            use_rna_msa=use_rna_msa,
+        )
+        _write_json(prep_out, aux_tasks)
         effective_input = prep_out
 
     work_cache = args.work_cache or (output_dir / '.opendde_cache')

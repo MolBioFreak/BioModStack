@@ -124,7 +124,9 @@ def _convert_complex_entry(
             entry['sequence'] = comp['sequence']
             fields = ['modifications']
             if t in ('protein', 'peptide'):
-                fields += ['unpairedMsa', 'pairedMsa', 'unpairedMsaPath', 'pairedMsaPath', 'msa']
+                fields += ['unpairedMsa', 'pairedMsa', 'unpairedMsaPath', 'pairedMsaPath', 'templatesPath', 'msa']
+            elif t == 'rna':
+                fields += ['unpairedMsa', 'unpairedMsaPath']
             for key in fields:
                 if key in comp:
                     entry[key] = copy.deepcopy(comp[key])
@@ -279,6 +281,23 @@ def dump_json(path: Path, payload: List[Dict[str, Any]]) -> None:
     path.write_text(json.dumps(payload, indent=2), encoding='utf-8')
 
 
+def iter_rna_chains(payload: List[Dict[str, Any]]) -> Iterable[Tuple[int, int, Dict[str, Any]]]:
+    for task_idx, task in enumerate(payload):
+        sequences = task.get('sequences', [])
+        if not isinstance(sequences, list):
+            continue
+        for seq_idx, wrapper in enumerate(sequences):
+            if not isinstance(wrapper, dict):
+                continue
+            chain = wrapper.get('rnaSequence')
+            if isinstance(chain, dict):
+                yield task_idx, seq_idx, chain
+
+
+def is_masked_protein_sequence(sequence: str) -> bool:
+    return 'X' in str(sequence or '').upper()
+
+
 def iter_protein_chains(payload: List[Dict[str, Any]]) -> Iterable[Tuple[int, int, Dict[str, Any]]]:
     for task_idx, task in enumerate(payload):
         sequences = task.get('sequences', [])
@@ -349,8 +368,10 @@ def all_protein_chains_have_msa(payload: List[Dict[str, Any]]) -> bool:
         if not supplied and not any(chain.get(key) is not None for key in ('unpairedMsa', 'pairedMsa')):
             complete = False
             continue
-        for path in supplied:
-            validate_a3m(path, str(chain.get('sequence', '')))
+        seq_str = str(chain.get('sequence', ''))
+        if not is_masked_protein_sequence(seq_str):
+            for path in supplied:
+                validate_a3m(path, seq_str)
     return saw_protein and complete
 
 
@@ -386,7 +407,7 @@ def materialize_inline_opendde_msa(payload: List[Dict[str, Any]], inline_dir: Pa
             if inline_key not in chain or chain[inline_key] is None:
                 continue
             text = str(chain[inline_key])
-            if not text.strip():
+            if not text.strip() or is_masked_protein_sequence(sequence):
                 a3m_bytes = f'>query\n{sequence}\n'.encode('utf-8')
             else:
                 a3m_bytes = _validate_a3m(Path(filename), text.encode('utf-8'), sequence)
@@ -396,6 +417,50 @@ def materialize_inline_opendde_msa(payload: List[Dict[str, Any]], inline_dir: Pa
                 target = target_dir / filename
                 target.write_bytes(a3m_bytes)
                 chain[path_key] = str(target)
+
+
+def materialize_aux_opendde_inputs(
+    payload: List[Dict[str, Any]],
+    aux_dir: Path,
+    *,
+    use_template: bool = False,
+    use_rna_msa: bool = False,
+) -> None:
+    # Materialize user-supplied RNA MSAs and guard unsupplied chains so local DB search never triggers.
+    aux_dir = aux_dir.resolve()
+    for task_idx, seq_idx, rna in iter_rna_chains(payload):
+        sequence = str(rna.get('sequence', '') or '').strip()
+        raw_inline = rna.get('unpairedMsa')
+        existing_path = rna.get('unpairedMsaPath')
+        if raw_inline is not None and not existing_path:
+            text = str(raw_inline)
+            content = text if text.strip() else f'>query\n{sequence}\n'
+            if not content.endswith('\n'):
+                content += '\n'
+            dst = aux_dir / 'rna_msa' / f'task_{task_idx}_chain_{seq_idx}.a3m'
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            dst.write_text(content, encoding='utf-8')
+            rna['unpairedMsaPath'] = str(dst)
+            rna.pop('unpairedMsa', None)
+            existing_path = str(dst)
+        if use_rna_msa and (not existing_path or not Path(str(existing_path)).is_file()):
+            if existing_path and not Path(str(existing_path)).is_file():
+                raise FileNotFoundError(f'Supplied RNA unpairedMsaPath does not exist: {existing_path}')
+            dst = aux_dir / 'rna_msa' / f'task_{task_idx}_chain_{seq_idx}_empty.a3m'
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            dst.write_text(f'>query\n{sequence}\n', encoding='utf-8')
+            rna['unpairedMsaPath'] = str(dst)
+    if use_template:
+        for task_idx, seq_idx, chain in iter_protein_chains(payload):
+            existing_tpl = chain.get('templatesPath')
+            if existing_tpl:
+                if not Path(str(existing_tpl)).is_file():
+                    raise FileNotFoundError(f'Supplied protein templatesPath does not exist: {existing_tpl}')
+                continue
+            dst = aux_dir / 'templates' / f'task_{task_idx}_chain_{seq_idx}_empty.a3m'
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            dst.write_text('', encoding='utf-8')
+            chain['templatesPath'] = str(dst)
 
 
 def choose_backend(requested: str) -> str:
@@ -741,6 +806,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument('--colabfold-api-host', default=DEFAULT_COLABFOLD_API_HOST)
     parser.add_argument('--cache-dir', default=os.getenv('BMS_MSA_CACHE') or '')
     parser.add_argument('--cache-only', action='store_true')
+    parser.add_argument('--use-template', default='false')
+    parser.add_argument('--use-rna-msa', default='false')
     parser.add_argument('--report_json', default='')
     return parser.parse_args(argv)
 
@@ -786,7 +853,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     t_cnt, p_cnt, u_cnt, r_cnt = stats['tasks'], stats['protein_chains'], stats['unique_sequences'], stats['total_residues']
     print(f'[prepare_opendde_msa] input stats: tasks={t_cnt} protein_chains={p_cnt} unique_sequences={u_cnt} total_residues={r_cnt}', flush=True)
 
+    use_template = str(args.use_template).strip().lower() in {'1', 'true', 'yes', 'on'}
+    use_rna_msa = str(args.use_rna_msa).strip().lower() in {'1', 'true', 'yes', 'on'}
+
     if stats['protein_chains'] == 0 or selected_backend == 'none':
+        materialize_aux_opendde_inputs(payload, out_dir / 'aux_inputs', use_template=use_template, use_rna_msa=use_rna_msa)
         dump_json(output_json, payload)
         if args.report_json:
             write_msa_report(Path(args.report_json).expanduser().resolve(), payload, 'none', stats)
@@ -808,6 +879,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         from biomodstack_msa_handoff import hydrate_prepared_protenix_task
         payload = hydrate_prepared_protenix_task(payload, Path(args.prepared_inputs), args.prepared_sha256)
         materialize_inline_opendde_msa(payload, out_dir / 'inline_msa')
+        materialize_aux_opendde_inputs(payload, out_dir / 'aux_inputs', use_template=use_template, use_rna_msa=use_rna_msa)
         if args.msa_layout == 'precomputed_dir':
             _materialize_precomputed_dirs(payload, out_dir / 'precomputed_msa')
         dump_json(output_json, payload)
@@ -818,6 +890,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     materialize_inline_opendde_msa(payload, out_dir / 'inline_msa')
     hydrated = hydrate_chains_from_shared_cache(payload, out_dir, args.cache_dir) if args.cache_dir else 0
     if all_protein_chains_have_msa(payload):
+        materialize_aux_opendde_inputs(payload, out_dir / 'aux_inputs', use_template=use_template, use_rna_msa=use_rna_msa)
         if args.msa_layout == 'precomputed_dir':
             _materialize_precomputed_dirs(payload, out_dir / 'precomputed_msa')
         dump_json(output_json, payload)

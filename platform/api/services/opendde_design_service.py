@@ -65,6 +65,16 @@ class MotifRangeItem(BaseModel):
         return self
 
 
+class MaskedChainItem(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+
+    sequence: Annotated[StrictStr, Field(min_length=1)]
+    polymer_type: Literal['protein', 'rna', 'dna'] = 'protein'
+    count: Annotated[StrictInt, Field(ge=1, le=8)] = 1
+    name: str | None = None
+    copy_ids: list[str] | None = None
+
+
 class OpenDDEBackboneDesignSettings(BaseModel):
     '''Typed OpenDDE v2-CO masked backbone design settings contract.'''
 
@@ -89,6 +99,11 @@ class OpenDDEBackboneDesignSettings(BaseModel):
         default=None,
         title='Masked sequence',
         description='Explicit wildcard sequence (X for protein, N for RNA/DNA) with optional fixed motif/framework residues.',
+    )
+    opendde_masked_chains: list[MaskedChainItem] | None = Field(
+        default=None,
+        title='Multi-chain masked design',
+        description='Ordered list of designed masked chains (e.g. paired VH CDR-H3 + VL CDR-L3 redesign).',
     )
     opendde_binder_polymer_type: Literal['protein', 'rna', 'dna'] = Field(
         default='protein',
@@ -200,6 +215,21 @@ class OpenDDEBackboneDesignSettings(BaseModel):
         title='MSA backend',
         description='Controller-owned MSA backend (local search disabled).',
     )
+    opendde_use_template: bool = Field(
+        default=False,
+        title='Use supplied templates',
+        description='Enable user-supplied templatesPath (.hhr/.a3m) on fixed target chains without local database search.',
+    )
+    opendde_use_rna_msa: bool = Field(
+        default=False,
+        title='Use supplied RNA MSA',
+        description='Enable user-supplied RNA MSA on fixed target RNA chains (requires opendde_use_msa=true).',
+    )
+    opendde_layernorm_type: Literal['torch', 'fast_layernorm'] = Field(
+        default='torch',
+        title='LayerNorm backend',
+        description='LayerNorm backend (torch default; fast_layernorm falls back to torch if CUDA extension is unavailable).',
+    )
     opendde_seeds: str = Field(
         default='101',
         title='Random seeds',
@@ -284,6 +314,7 @@ def _canonicalize_params(raw: dict[str, Any] | None) -> dict[str, Any]:
         'opendde_target_lengths': 'target_lengths',
         'pcad_target_lengths': 'target_lengths',
         'opendde_masked_sequence': 'masked_sequence',
+        'opendde_masked_chains': 'masked_chains',
         'opendde_binder_polymer_type': 'binder_polymer_type',
         'opendde_binder_count': 'binder_count',
         'opendde_motif_structure_path': 'motif_structure_path',
@@ -395,15 +426,29 @@ def validate_backbone_design_params(params: dict[str, Any] | None) -> list[str]:
         if kval not in {'auto', 'cuequivariance', 'torch'}:
             errors.append(f'Unsupported {kname} {kval!r}; expected auto, cuequivariance, or torch.')
 
+    layernorm_type = str(spec.get('opendde_layernorm_type') or 'torch').strip().lower()
+    if layernorm_type not in {'torch', 'fast_layernorm'}:
+        errors.append(f'Unsupported opendde_layernorm_type {layernorm_type!r}; expected torch or fast_layernorm.')
+
+    use_msa_flag = design_engine.parse_bool(spec.get('opendde_use_msa'), default=False) and msa_backend != 'none'
+    use_rna_msa_flag = design_engine.parse_bool(spec.get('opendde_use_rna_msa'), default=False)
+    if use_rna_msa_flag and not use_msa_flag:
+        errors.append('opendde_use_rna_msa=true requires opendde_use_msa=true and opendde_msa_backend != none.')
+
     if spec.get('opendde_preserve_original_unk_cif') is False:
         errors.append('Raw UNK mmCIF preservation is mandatory and cannot be disabled.')
 
     if not errors:
-        # Validate task-specific structure, masked sequence, and chemistry/constraints
+        # Validate task-specific structure, masked sequence(s), and chemistry/constraints
         try:
+            raw_masked_chains = spec.get('masked_chains') if spec.get('masked_chains') is not None else spec.get('opendde_masked_chains')
+            masked_chains = design_engine.normalize_masked_chains(raw_masked_chains, default_polymer_type=poly)
             if task == 'unconditional':
                 raw_masked = str(spec.get('masked_sequence') or '').strip()
-                if raw_masked:
+                if masked_chains:
+                    if not any(design_engine.wildcard_char_for_polymer(mc['polymer_type']) in mc['sequence'] for mc in masked_chains):
+                        errors.append('Unconditional masked_chains must contain at least one wildcard position.')
+                elif raw_masked:
                     seq = design_engine.normalize_masked_sequence(raw_masked, poly)
                     wc = design_engine.wildcard_char_for_polymer(poly)
                     if wc not in seq:
@@ -411,18 +456,23 @@ def validate_backbone_design_params(params: dict[str, Any] | None) -> list[str]:
                 else:
                     lengths = design_engine.parse_target_lengths(spec.get('target_lengths') or '100')
                     if not lengths:
-                        errors.append('Unconditional design requires target_lengths or masked_sequence.')
+                        errors.append('Unconditional design requires target_lengths, masked_sequence, or masked_chains.')
             elif task == 'motif_scaffolding':
                 raw_masked = str(spec.get('masked_sequence') or '').strip()
                 has_struct = bool(str(spec.get('motif_structure_path') or '').strip())
                 has_contig = bool(str(spec.get('motif_contig') or '').strip()) or bool(spec.get('motif_ranges'))
-                if raw_masked:
+                if masked_chains:
+                    has_wc = any(design_engine.wildcard_char_for_polymer(mc['polymer_type']) in mc['sequence'] for mc in masked_chains)
+                    has_fix = any(any(ch != design_engine.wildcard_char_for_polymer(mc['polymer_type']) for ch in mc['sequence']) for mc in masked_chains)
+                    if not (has_wc and has_fix):
+                        errors.append('Motif scaffolding masked_chains must mix fixed residues and wildcard scaffold spans.')
+                elif raw_masked:
                     seq = design_engine.normalize_masked_sequence(raw_masked, poly)
                     wc = design_engine.wildcard_char_for_polymer(poly)
                     if wc not in seq or all(ch == wc for ch in seq):
                         errors.append(f'Motif scaffolding masked_sequence must mix fixed residues and {wc!r} scaffold spans.')
                 elif not (has_struct and has_contig):
-                    errors.append('Motif scaffolding requires masked_sequence or motif_structure_path + motif_contig/motif_ranges.')
+                    errors.append('Motif scaffolding requires masked_chains, masked_sequence, or motif_structure_path + motif_contig/motif_ranges.')
             elif task == 'binder_design':
                 has_target = any([
                     bool(str(spec.get('target_structure_path') or '').strip()),
@@ -439,7 +489,10 @@ def validate_backbone_design_params(params: dict[str, Any] | None) -> list[str]:
                 if not has_target:
                     errors.append('Binder design requires at least one target structure, component, sequence, ligand, or ion.')
                 raw_masked = str(spec.get('masked_sequence') or '').strip()
-                if raw_masked:
+                if masked_chains:
+                    if not any(design_engine.wildcard_char_for_polymer(mc['polymer_type']) in mc['sequence'] for mc in masked_chains):
+                        errors.append('Binder masked_chains must contain at least one wildcard position.')
+                elif raw_masked:
                     seq = design_engine.normalize_masked_sequence(raw_masked, poly)
                     wc = design_engine.wildcard_char_for_polymer(poly)
                     if wc not in seq:
@@ -447,7 +500,7 @@ def validate_backbone_design_params(params: dict[str, Any] | None) -> list[str]:
                 else:
                     lengths = design_engine.parse_target_lengths(spec.get('target_lengths') or '80')
                     if not lengths:
-                        errors.append('Binder design requires target_lengths or masked_sequence.')
+                        errors.append('Binder design requires target_lengths, masked_sequence, or masked_chains.')
         except ValueError as exc:
             errors.append(str(exc))
 

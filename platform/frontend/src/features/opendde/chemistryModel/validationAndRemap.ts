@@ -2,6 +2,7 @@ import {
     OPENDDE_DTYPES,
     OPENDDE_KERNEL_MODES,
     OPENDDE_MAX_DISTANCE_CONSTRAINT_ANGSTROM,
+    OPENDDE_LAYERNORM_TYPES,
     OPENDDE_MSA_BACKENDS,
     OPENDDE_NUMERIC_MODES,
     OPENDDE_TRIANGLE_KERNELS,
@@ -51,6 +52,12 @@ export function openddeSettingsErrors(settings: OpenDDESettings): string[] {
     }
     if (!(OPENDDE_MSA_BACKENDS as readonly string[]).includes(settings.opendde_msa_backend)) {
         errors.push('OpenDDE MSA backend must be auto, colabfold_api, neurosnap_api, or none.');
+    }
+    if (!(OPENDDE_LAYERNORM_TYPES as readonly string[]).includes(settings.opendde_layernorm_type)) {
+        errors.push('OpenDDE LayerNorm backend must be torch or fast_layernorm.');
+    }
+    if (settings.opendde_use_rna_msa && (!settings.opendde_use_msa || settings.opendde_msa_backend === 'none')) {
+        errors.push('OpenDDE RNA MSA (opendde_use_rna_msa) requires opendde_use_msa to be enabled with a non-none MSA backend.');
     }
     if (Number.isInteger(settings.opendde_cp_size) && settings.opendde_cp_size > 1 && settings.opendde_kernel_mode === '0') {
         errors.push('Multi-GPU context parallelism (opendde_cp_size > 1) requires OpenDDE-Kernel mode != 0.');

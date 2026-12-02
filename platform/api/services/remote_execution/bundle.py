@@ -194,13 +194,15 @@ def _validate_remote_opendde_contract(job: Any, effective_params: dict[str, Any]
         rel = str(getattr(dependency, 'relative_path', '') or '')
         if rel.lower().startswith('opendde/') and 'v1' in Path(rel).name.lower():
             raise RemoteBundleError(f'OpenDDE v1 checkpoint dependency rejected before remote bundling: {rel}')
-    if str(effective_params.get('opendde_use_template', False)).lower() == 'true':
-        raise RemoteBundleError('OpenDDE v2 template search is forbidden for remote execution')
-    if str(effective_params.get('opendde_use_rna_msa', False)).lower() == 'true':
-        raise RemoteBundleError('OpenDDE v2 RNA MSA search is forbidden for remote execution')
     raw_backend = str(effective_params.get('opendde_msa_backend') or 'auto').strip().lower()
     if raw_backend == 'local':
         raise RemoteBundleError('OpenDDE local MSA search is forbidden for remote execution')
+    raw_ln = str(effective_params.get('opendde_layernorm_type') or 'torch').strip().lower()
+    if raw_ln not in {'torch', 'fast_layernorm'}:
+        raise RemoteBundleError(f'Unsupported opendde_layernorm_type before remote bundling: {raw_ln!r}')
+    use_msa_flag = str(effective_params.get('opendde_use_msa', True)).lower() != 'false' and raw_backend != 'none'
+    if str(effective_params.get('opendde_use_rna_msa', False)).lower() == 'true' and not use_msa_flag:
+        raise RemoteBundleError('OpenDDE v2 RNA MSA (opendde_use_rna_msa=true) requires opendde_use_msa=true')
     if effective_params.get('opendde_cp_size') is not None:
         raw_cp = effective_params.get('opendde_cp_size')
         if isinstance(raw_cp, bool):
@@ -1108,7 +1110,14 @@ def _input_assets(
                 raise RemoteBundleError('Prepared OpenDDE MSA manifest digest mismatch')
             msa_digest = hashlib.sha256(str(resolved_msa).encode('utf-8')).hexdigest()[:16]
             selected.setdefault(resolved_msa, f'{msa_digest}/{resolved_msa.name}')
-        for file_key in ('opendde_distance_constraint_file', 'opendde_tfg_constraint_file', 'opendde_complex_components_file'):
+        for file_key in (
+            'opendde_distance_constraint_file',
+            'opendde_tfg_constraint_file',
+            'opendde_complex_components_file',
+            'opendde_motif_structure_path',
+            'opendde_target_structure_path',
+            'opendde_target_ligand_sdf',
+        ):
             raw_file = params.get(file_key)
             if not raw_file:
                 continue
@@ -1160,6 +1169,11 @@ def _input_assets(
                                 for msa_k in ('unpairedMsaPath', 'pairedMsaPath'):
                                     if pc.get(msa_k):
                                         nested_refs.append(((item_idx, seq_key, s_idx, 'proteinChain', msa_k), pc[msa_k], 'msa'))
+                                if pc.get('templatesPath'):
+                                    nested_refs.append(((item_idx, seq_key, s_idx, 'proteinChain', 'templatesPath'), pc['templatesPath'], 'template'))
+                            rc = entry.get('rnaSequence')
+                            if isinstance(rc, dict) and rc.get('unpairedMsaPath'):
+                                nested_refs.append(((item_idx, seq_key, s_idx, 'rnaSequence', 'unpairedMsaPath'), rc['unpairedMsaPath'], 'msa'))
             for child_selector, child_raw, child_role in nested_refs:
                 child_path = Path(str(child_raw))
                 if not child_path.is_absolute():

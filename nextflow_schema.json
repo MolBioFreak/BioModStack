@@ -935,6 +935,34 @@
                     "default": null,
                     "description": "Staged Training-Free Guidance (TFG) constraint JSON.",
                     "hidden": true
+                },
+                "opendde_use_template": {
+                    "type": "boolean",
+                    "default": false,
+                    "description": "Enable OpenDDE v2 template featurization using user-supplied templatesPath (.a3m/.hhr); local DB search remains disabled."
+                },
+                "opendde_use_rna_msa": {
+                    "type": "boolean",
+                    "default": false,
+                    "description": "Enable OpenDDE v2 RNA MSA featurization using user-supplied rnaSequence unpairedMsa/unpairedMsaPath (requires opendde_use_msa=true); local RNA DB search remains disabled."
+                },
+                "opendde_layernorm_type": {
+                    "type": "string",
+                    "default": "torch",
+                    "enum": [
+                        "torch",
+                        "fast_layernorm"
+                    ],
+                    "description": "OpenDDE LayerNorm backend (LAYERNORM_TYPE: torch default or fast_layernorm)."
+                },
+                "opendde_masked_chains": {
+                    "type": [
+                        "array",
+                        "string",
+                        "null"
+                    ],
+                    "default": null,
+                    "description": "Optional multi-chain masked design list for OpenDDE v2-CO (e.g. paired VH/VL CDR design)."
                 }
             }
         },

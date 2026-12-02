@@ -70,6 +70,7 @@ export function ChemistryAndSubmitSection({ ctrl }: ChemistryAndSubmitSectionPro
                     onDistanceConstraintChange={ctrl.setOpenddeDistanceConstraint}
                     tfgConstraint={ctrl.openddeTfgConstraint}
                     onTfgConstraintChange={ctrl.setOpenddeTfgConstraint}
+                    onImportStructure={ctrl.handleImportOpenDDEStructure}
                     hideRuntimeControls
                     hideValidationAlerts
                 />

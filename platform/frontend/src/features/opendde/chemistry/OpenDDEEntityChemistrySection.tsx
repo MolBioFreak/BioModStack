@@ -1,4 +1,5 @@
 import { useState } from 'react';
+import { FileBrowser } from '../../../components/FileBrowser';
 import { uploadFile } from '../../../lib/api';
 import {
     openddeEntityKey,
@@ -33,6 +34,7 @@ export function OpenDDEEntityChemistrySection({
     disabled = false,
 }: OpenDDEEntityChemistrySectionProps) {
     const [fileError, setFileError] = useState('');
+    const [browsingAux, setBrowsingAux] = useState<{ key: string; field: 'pairedMsaPath' | 'unpairedMsaPath' | 'templatesPath'; accept: string; title: string } | null>(null);
 
     return (
         <details className={detailsClass} data-opendde-section="chemistry">
@@ -185,16 +187,16 @@ export function OpenDDEEntityChemistrySection({
                         {(component.type === 'protein' || component.type === 'peptide' || component.type === 'rna') && (
                             <details className="rounded-lg border border-slate-800 bg-slate-900/40 p-2.5 space-y-2">
                                 <summary className="cursor-pointer text-xs font-medium text-slate-300">
-                                    Per-chain alignment inputs
+                                    Per-chain alignment &amp; template inputs
                                 </summary>
                                 <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
                                     {(component.type === 'rna'
                                         ? (['unpairedMsa', 'unpairedMsaPath'] as const)
-                                        : (['pairedMsa', 'unpairedMsa', 'pairedMsaPath', 'unpairedMsaPath'] as const)
+                                        : (['pairedMsa', 'unpairedMsa', 'pairedMsaPath', 'unpairedMsaPath', 'templatesPath'] as const)
                                     ).map((field) => (
                                         <div key={field} className="space-y-1">
                                             <label className={labelClass}>
-                                                {field}
+                                                {field === 'templatesPath' ? 'templatesPath (.hhr / .a3m)' : field}
                                                 {field === 'pairedMsa' || field === 'unpairedMsa' ? (
                                                     <textarea
                                                         aria-label={`OpenDDE entity ${entity + 1} ${field}`}
@@ -205,13 +207,29 @@ export function OpenDDEEntityChemistrySection({
                                                         onChange={(e) => change({ [field]: e.target.value })}
                                                     />
                                                 ) : (
-                                                    <input
-                                                        aria-label={`OpenDDE entity ${entity + 1} ${field}`}
-                                                        className={inputClass}
-                                                        value={component[field] ?? ''}
-                                                        disabled={disabled}
-                                                        onChange={(e) => change({ [field]: e.target.value || undefined })}
-                                                    />
+                                                    <div className="flex gap-1.5">
+                                                        <input
+                                                            aria-label={`OpenDDE entity ${entity + 1} ${field}`}
+                                                            className={inputClass}
+                                                            value={component[field] ?? ''}
+                                                            disabled={disabled}
+                                                            onChange={(e) => change({ [field]: e.target.value || undefined })}
+                                                        />
+                                                        <button
+                                                            type="button"
+                                                            aria-label={`Browse OpenDDE entity ${entity + 1} ${field}`}
+                                                            className={addButtonClass}
+                                                            disabled={disabled}
+                                                            onClick={() => setBrowsingAux({
+                                                                key,
+                                                                field,
+                                                                accept: field === 'templatesPath' ? '.hhr,.a3m,.a3m.gz' : '.a3m,.a3m.gz',
+                                                                title: field === 'templatesPath' ? 'Select template file (.hhr / .a3m)' : `Select ${field} (.a3m)`,
+                                                            })}
+                                                        >
+                                                            Browse
+                                                        </button>
+                                                    </div>
                                                 )}
                                             </label>
                                             <button
@@ -347,6 +365,17 @@ export function OpenDDEEntityChemistrySection({
                     Add OpenDDE covalent bond
                 </button>
             </div>
+            {browsingAux && (
+                <FileBrowser
+                    title={browsingAux.title}
+                    accept={browsingAux.accept}
+                    onSelect={(selectedPath) => {
+                        onComponentChange(browsingAux.key, { [browsingAux.field]: selectedPath });
+                        setBrowsingAux(null);
+                    }}
+                    onCancel={() => setBrowsingAux(null)}
+                />
+            )}
         </details>
     );
 }

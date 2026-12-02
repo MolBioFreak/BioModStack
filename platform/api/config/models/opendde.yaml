@@ -47,6 +47,9 @@ modes:
       - opendde_checkpoint
       - opendde_use_msa
       - opendde_msa_backend
+      - opendde_use_template
+      - opendde_use_rna_msa
+      - opendde_layernorm_type
       - opendde_seeds
       - opendde_n_sample
       - opendde_n_step
@@ -97,6 +100,9 @@ modes:
       - opendde_checkpoint
       - opendde_use_msa
       - opendde_msa_backend
+      - opendde_use_template
+      - opendde_use_rna_msa
+      - opendde_layernorm_type
       - opendde_seeds
       - opendde_n_sample
       - opendde_n_step
@@ -130,6 +136,7 @@ modes:
       - opendde_design_task
       - opendde_target_lengths
       - opendde_masked_sequence
+      - opendde_masked_chains
       - opendde_binder_polymer_type
       - opendde_binder_count
       - opendde_motif_structure_path
@@ -153,6 +160,9 @@ modes:
       - opendde_checkpoint
       - opendde_use_msa
       - opendde_msa_backend
+      - opendde_use_template
+      - opendde_use_rna_msa
+      - opendde_layernorm_type
       - opendde_seeds
       - opendde_n_sample
       - opendde_n_step
@@ -294,6 +304,33 @@ params:
       - colabfold_api
       - neurosnap_api
       - none
+
+  - name: opendde_use_template
+    label: Use supplied templates
+    group: runtime
+    type: boolean
+    description: Enable user-supplied protein templatesPath (.hhr/.a3m); local pdb_seqres database search stays disabled
+    required: false
+    default: false
+
+  - name: opendde_use_rna_msa
+    label: Use supplied RNA MSA
+    group: runtime
+    type: boolean
+    description: Enable user-supplied RNA unpairedMsa/unpairedMsaPath (requires opendde_use_msa=true); local RNA DB search stays disabled
+    required: false
+    default: false
+
+  - name: opendde_layernorm_type
+    label: LayerNorm backend
+    group: runtime
+    type: string
+    description: LayerNorm backend (torch default; fast_layernorm requests upstream fast_layernorm and falls back to torch if CUDA extension is unavailable)
+    required: false
+    default: torch
+    enum:
+      - torch
+      - fast_layernorm
 
   - name: opendde_seeds
     label: Random seeds
@@ -537,6 +574,13 @@ params:
     group: design
     type: text
     description: Explicit wildcard sequence (X for protein, N for RNA/DNA) with optional fixed motif residues
+    required: false
+
+  - name: opendde_masked_chains
+    label: Multi-chain masked design
+    group: design
+    type: array
+    description: Ordered list of designed masked chains (e.g. paired VH/VL CDR redesign) with sequence, polymer_type, and count
     required: false
 
   - name: opendde_binder_polymer_type

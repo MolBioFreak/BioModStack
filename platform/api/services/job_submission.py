@@ -741,15 +741,18 @@ def _validate_opendde_checkpoint_requirements(model_id: str, params: dict) -> No
                 ]
             },
         )
-    if _to_bool(params.get("opendde_use_template", False)):
+    raw_layernorm = str(params.get("opendde_layernorm_type") or "torch").strip().lower()
+    if raw_layernorm not in {"torch", "fast_layernorm"}:
         raise HTTPException(
             status_code=422,
-            detail={"validation_errors": ["OpenDDE v2 template search is disabled (--use_template false is mandatory)."]},
+            detail={"validation_errors": [f"Unsupported opendde_layernorm_type {raw_layernorm!r}; expected torch or fast_layernorm."]},
         )
-    if _to_bool(params.get("opendde_use_rna_msa", False)):
+    use_msa_default = False if (model_normalized == "opendde" and str(params.get("mode") or "").strip().lower() == "design_backbone") else True
+    use_msa_effective = _to_bool(params.get("opendde_use_msa", use_msa_default)) and raw_backend != "none"
+    if _to_bool(params.get("opendde_use_rna_msa", False)) and not use_msa_effective:
         raise HTTPException(
             status_code=422,
-            detail={"validation_errors": ["OpenDDE v2 RNA MSA search is disabled (--use_rna_msa false is mandatory)."]},
+            detail={"validation_errors": ["OpenDDE v2 RNA MSA (opendde_use_rna_msa=true) requires opendde_use_msa=true and opendde_msa_backend != none."]},
         )
     raw_cp = params.get("opendde_cp_size")
     if raw_cp is None or raw_cp == "":

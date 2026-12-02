@@ -1,8 +1,9 @@
-import { transportProtenixComponent } from '../../../components/protenixChemistry';
+import { identifyProtenixComponent, protenixEntityKey, transportProtenixComponent } from '../../../components/protenixChemistry';
 import {
     DEFAULT_OPENDDE_SETTINGS,
     OPENDDE_DTYPES,
     OPENDDE_KERNEL_MODES,
+    OPENDDE_LAYERNORM_TYPES,
     OPENDDE_MSA_BACKENDS,
     OPENDDE_NUMERIC_MODES,
     OPENDDE_TRIANGLE_KERNELS,
@@ -67,6 +68,9 @@ export function hydrateOpenDDESettings(saved?: Record<string, unknown> | null): 
         opendde_checkpoint: normalizeOpenDDECheckpoint(source.opendde_checkpoint),
         opendde_use_msa: toBoolean(source.opendde_use_msa, DEFAULT_OPENDDE_SETTINGS.opendde_use_msa),
         opendde_msa_backend: toEnum(rawBackend, OPENDDE_MSA_BACKENDS, DEFAULT_OPENDDE_SETTINGS.opendde_msa_backend),
+        opendde_use_template: toBoolean(source.opendde_use_template, DEFAULT_OPENDDE_SETTINGS.opendde_use_template),
+        opendde_use_rna_msa: toBoolean(source.opendde_use_rna_msa, DEFAULT_OPENDDE_SETTINGS.opendde_use_rna_msa),
+        opendde_layernorm_type: toEnum(source.opendde_layernorm_type, OPENDDE_LAYERNORM_TYPES, DEFAULT_OPENDDE_SETTINGS.opendde_layernorm_type),
         opendde_seeds: seeds,
         opendde_n_sample: toNumberOrFallback(source.opendde_n_sample, DEFAULT_OPENDDE_SETTINGS.opendde_n_sample),
         opendde_n_step: toNumberOrFallback(source.opendde_n_step, DEFAULT_OPENDDE_SETTINGS.opendde_n_step),
@@ -245,6 +249,9 @@ export function buildOpenDDEParams(
         opendde_checkpoint: settings.opendde_checkpoint,
         opendde_use_msa: settings.opendde_use_msa,
         opendde_msa_backend: settings.opendde_msa_backend,
+        opendde_use_template: settings.opendde_use_template,
+        opendde_use_rna_msa: settings.opendde_use_rna_msa,
+        opendde_layernorm_type: settings.opendde_layernorm_type,
         opendde_seeds: settings.opendde_seeds.trim(),
         opendde_n_sample: settings.opendde_n_sample,
         opendde_n_step: settings.opendde_n_step,
@@ -302,6 +309,7 @@ export function toOpenDDESequenceEntries(components: OpenDDEComponent[]): Array<
                     ...(component.unpairedMsa !== undefined ? { unpairedMsa: component.unpairedMsa } : {}),
                     ...(component.pairedMsaPath ? { pairedMsaPath: component.pairedMsaPath } : {}),
                     ...(component.unpairedMsaPath ? { unpairedMsaPath: component.unpairedMsaPath } : {}),
+                    ...(component.templatesPath ? { templatesPath: component.templatesPath } : {}),
                     ...(component.msa?.precomputed_msa_dir ? { msa: component.msa } : {}),
                 },
             };
@@ -352,4 +360,36 @@ export function toOpenDDESequenceEntries(components: OpenDDEComponent[]): Array<
             },
         };
     });
+}
+
+export function prepareImportedOpenDDERoster(
+    importedComponents: OpenDDEComponent[],
+    importedBonds: OpenDDEBond[] | undefined,
+): {
+    primary: OpenDDEComponent;
+    others: Array<OpenDDEComponent & { name: string }>;
+    keys: string[];
+    bonds: OpenDDEBond[] | undefined;
+    annotationOrigins: Record<string, string>;
+} | null {
+    if (!Array.isArray(importedComponents) || importedComponents.length === 0) return null;
+    const stamped = importedComponents.map((comp, index) =>
+        identifyProtenixComponent(structuredClone(comp), `opendde-import:${index}`),
+    );
+    const primaryIndex = stamped.findIndex((c) => c.type === 'protein' || c.type === 'peptide');
+    const chosen = primaryIndex >= 0 ? stamped[primaryIndex] : stamped[0];
+    const others = stamped
+        .filter((c) => c !== chosen)
+        .map((c) => ({ ...c, name: c.name ?? '' }));
+    const keys = stamped.map(protenixEntityKey);
+    const annotationOrigins = Object.fromEntries(
+        stamped.filter((c) => c.sequence).map((c) => [protenixEntityKey(c), c.sequence!]),
+    );
+    return {
+        primary: chosen,
+        others,
+        keys,
+        bonds: importedBonds && importedBonds.length > 0 ? structuredClone(importedBonds) : undefined,
+        annotationOrigins,
+    };
 }
