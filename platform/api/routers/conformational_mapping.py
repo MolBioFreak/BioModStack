@@ -126,6 +126,8 @@ _CM_RESULT_COLLECTIONS: dict[str, tuple[str, ...]] = {
     "support": ("records", "pair_ledger", "clash_records"),
     "missingness": ("result_records", "coordinate_exclusions"),
     "structure_map": ("rows",),
+    "bioemu2_mds": ("coordinates",),
+    "bioemu2_convergence": ("rollouts",),
 }
 _CM_RESULT_SUMMARY_FIELDS: dict[str, tuple[str, ...]] = {
     "analysis": (
@@ -145,6 +147,16 @@ _CM_RESULT_SUMMARY_FIELDS: dict[str, tuple[str, ...]] = {
         "schema_name", "schema_version", "target_id", "candidate_id", "original_cif_sha256",
         "source_format", "source_sha256", "source_bytes", "normalized_pdb_sha256",
         "selected_source_model", "altloc_policy", "normalizer_version",
+    ),
+    "bioemu2_mds": (
+        "schema_name", "schema_version", "status", "stats_backend", "stats_tool_id",
+        "stats_run", "candidate_ids", "cluster_labels", "medoid_indices",
+        "silhouette_score", "cluster_summary", "reason", "analysis_run_id",
+    ),
+    "bioemu2_convergence": (
+        "schema_name", "schema_version", "status", "reason", "minimum_frames",
+        "lag_time_ns", "stats_backend", "stats_tool_id", "stats_method_version",
+        "stats_run", "stats_runs", "analysis_run_id", "errors",
     ),
 }
 
@@ -1498,6 +1510,7 @@ async def submit_request(
     references = normalized.references
     config_source = normalized.config_source
     transfer_source = normalized.transfer_source
+    x0_sources = normalized.x0_sources
 
     request_id = (
         str(uuid.uuid5(uuid.NAMESPACE_URL, f"bms:cm:submit:{principal_id}:{body.idempotency_key}"))
@@ -1547,6 +1560,21 @@ async def submit_request(
                 item["staged_path"] = staged_assets[source.source_id].relative_to(root).as_posix()
             if transfer_source is not None:
                 settings["transfer_source"]["staged_path"] = staged_assets[transfer_source.source_id].relative_to(root).as_posix()
+        if x0_sources:
+            staged_x0 = stage_registered_assets(
+                [cm_submission._registered(source) for source in x0_sources],
+                principal_id=principal_id,
+                destination_root=root / "registered",
+                maximum_bytes=MAX_IMPORT_MMCIF_BYTES,
+            )
+            params["bioemu2"]["propagation"]["x0_sources"] = [
+                cm_submission.build_bioemu2_x0_source_entry(
+                    source,
+                    x0_index=idx,
+                    staged_path=staged_x0[source.source_id].relative_to(root).as_posix(),
+                )
+                for idx, source in enumerate(x0_sources)
+            ]
         if import_sources:
             staged_import = stage_registered_artifacts(
                 [cm_submission._registered(source) for source in import_sources], principal_id=principal_id,
@@ -1561,7 +1589,7 @@ async def submit_request(
         )
         request_payload = json.loads(materialized.request_path.read_text(encoding="utf-8"))
         coordinate_plan = json.loads(materialized.coordinate_plan_path.read_text(encoding="utf-8"))
-        analysis_targets = request_payload["targets"]
+        analysis_targets = snapshots if body.backend == "bioemu2_ensemble" and snapshots else request_payload["targets"]
         if body.backend == "external_import":
             if staged_import is None:
                 raise ImportSnapshotError("external import staging did not produce an immutable receipt")
@@ -1618,8 +1646,17 @@ async def submit_request(
                 json.dumps([confor_snapshot], sort_keys=True, separators=(",", ":")),
                 encoding="utf-8",
             )
-        (root / "cm_runtime_registry_v1.json").write_bytes(
-            json.dumps(_runtime_registry(body.backend), sort_keys=True, separators=(",", ":")).encode("utf-8")
+        run_frustratometer = request_payload.get('frustratometer_requiredness', 'required') != 'disabled'
+        if run_frustratometer:
+            registry_payload = _runtime_registry(body.backend)
+        else:
+            import inspect
+            if 'run_frustratometer' in inspect.signature(_runtime_registry).parameters:
+                registry_payload = _runtime_registry(body.backend, run_frustratometer=False)
+            else:
+                registry_payload = _runtime_registry(body.backend)
+        (root / 'cm_runtime_registry_v1.json').write_bytes(
+            json.dumps(registry_payload, sort_keys=True, separators=(',', ':')).encode('utf-8')
         )
         retry_authority = _build_retry_authority(root)
         # The producer binds installed runtime/container/checkpoint bytes into the
@@ -1819,8 +1856,23 @@ async def compute_analysis(
     session: AsyncSession = Depends(get_session),
 ):
     source_record = await _authorized_record(request_id, request, session, mutation=bool(_body.recompute))
-    analysis = resolve_json_value((await _canonical_record(session, request_id, "analysis")).payload_json)
-    if _body.recompute and not (analysis.get("pair_ledger") or []):
+    summary_row = (
+        await session.execute(
+            select(ConformationalMappingRecord).where(
+                ConformationalMappingRecord.request_id == request_id,
+                ConformationalMappingRecord.record_type == 'frustratometer_summary',
+                ConformationalMappingRecord.record_key == 'cm_frustratometer_summary_v1',
+            )
+        )
+    ).scalar_one_or_none()
+    summary_payload = resolve_json_value(summary_row.payload_json) if summary_row is not None else None
+    if (
+        (source_record.request_json or {}).get('frustratometer_requiredness') == 'disabled'
+        or (isinstance(summary_payload, Mapping) and summary_payload.get('status') == 'skipped')
+    ):
+        raise HTTPException(status_code=409, detail='PyTorch Frustratometer was skipped for this run')
+    analysis = resolve_json_value((await _canonical_record(session, request_id, 'analysis')).payload_json)
+    if _body.recompute and not (analysis.get('pair_ledger') or []):
         from starlette.concurrency import run_in_threadpool
         from services.conformational_mapping.analysis import refresh_cm_analysis_on_controller
         from services.conformational_mapping.persistence import (
@@ -1828,9 +1880,14 @@ async def compute_analysis(
             supersede_cm_analysis_bundle,
         )
 
-        ensemble = resolve_json_value((await _canonical_record(session, request_id, "ensemble", "primary")).payload_json)
+        ensemble = resolve_json_value((await _canonical_record(session, request_id, 'ensemble', 'primary')).payload_json)
         landscapes_map = await load_cm_landscapes_from_job_artifacts(session, source_record)
-        cm_policy = (source_record.request_json or {}).get("analysis_policy") or analysis.get("ranking_policy")
+        cm_policy = (source_record.request_json or {}).get('analysis_policy') or analysis.get('ranking_policy')
+        scored_ids = (
+            list(summary_payload['scored_candidate_ids'])
+            if isinstance(summary_payload, Mapping) and summary_payload.get('status') == 'partial'
+            else None
+        )
         if landscapes_map and isinstance(cm_policy, dict):
             analysis, support, missingness = await run_in_threadpool(
                 lambda: refresh_cm_analysis_on_controller(
@@ -1839,6 +1896,7 @@ async def compute_analysis(
                     landscapes_by_candidate=landscapes_map,
                     policy=cm_policy,
                     existing_analysis=analysis,
+                    scored_candidate_ids=scored_ids,
                 )
             )
             await supersede_cm_analysis_bundle(

@@ -84,6 +84,12 @@ const clickButton = async (renderer: ReactTestRenderer, label: RegExp) => {
     await flush();
 };
 
+const toggleFrustratometer = async (renderer: ReactTestRenderer, checked: boolean) => {
+    const toggle = renderer.root.findByProps({ 'aria-label': 'Run PyTorch Frustratometer' });
+    await act(async () => toggle.props.onChange({ target: { checked } }));
+    await flush();
+};
+
 afterEach(() => sessionStorage.clear());
 
 test('mounted launcher uses independent record/source and science/preview columns', async () => {
@@ -107,8 +113,10 @@ test('mounted launcher uses independent record/source and science/preview column
     assert.doesNotMatch(leftText, /Scientific controls|Input preview/);
     assert.ok(rightText.indexOf('Scientific controls') < rightText.indexOf('Input preview'));
     assert.doesNotMatch(rightText, /Run record|Source browser/);
+    assert.doesNotMatch(rightText, /Chain controls require one registered protein source\./);
+    await toggleFrustratometer(mounted.renderer, true);
     assert.match(
-        rightText,
+        text(mounted.renderer.root.findByProps({ 'data-cm-launcher-column': 'science-preview' })),
         /Chain controls require one registered protein source\./,
     );
 
@@ -234,6 +242,8 @@ test('mounted launcher inspects external-import structures for PyTorch Frustrato
         ordered_seeds: [0], samples_per_seed: 1,
     });
 
+    assert.deepEqual(inspectedSources, []);
+    await toggleFrustratometer(mounted.renderer, true);
     assert.deepEqual(inspectedSources, [externalSource.source_id]);
     await clickButton(mounted.renderer, /^Chain A$/);
     const sourceSelectorText = text(mounted.renderer.root);
@@ -288,11 +298,15 @@ test('mounted launcher loads source-backed chains and submits PyTorch Frustratom
         registered_snapshot_id: snapshot.source_id, ordered_seeds: [101], samples_per_seed: 1,
     });
 
+    await toggleFrustratometer(mounted.renderer, true);
     assert.deepEqual(inspectedSources, [snapshot.source_id]);
     await clickButton(mounted.renderer, /^Chain A$/);
     await clickButton(mounted.renderer, /Launch conformational mapping/i);
 
     assert.equal(submissions.length, 1);
+    assert.equal(submissions[0].frustratometer_requiredness, 'required');
+    assert.equal('frustratometer_selection' in submissions[0], false);
+    assert.ok(submissions[0].frustratometer_settings);
     assert.equal(submissions[0].frustratometer_settings.singleresidue_scan, true);
     assert.equal(submissions[0].frustratometer_settings.modes.includes('singleresidue'), true);
     assert.deepEqual(submissions[0].frustratometer_settings.chains, ['A']);
@@ -356,6 +370,7 @@ test('mounted launcher clears source-specific PyTorch Frustratometer chain inten
         registered_snapshot_id: snapshot.source_id, ordered_seeds: [101], samples_per_seed: 1,
     });
 
+    await toggleFrustratometer(mounted.renderer, true);
     await clickButton(mounted.renderer, /^Chain A$/);
     assert.match(text(mounted.renderer.root), /Reset to all chains/i);
 
@@ -364,6 +379,7 @@ test('mounted launcher clears source-specific PyTorch Frustratometer chain inten
     assert.doesNotMatch(text(mounted.renderer.root), /Reset to all chains/i);
     await clickButton(mounted.renderer, /Launch conformational mapping/i);
     assert.equal(submissions[0]?.registered_snapshot_id, secondSnapshot.source_id);
+    assert.ok(submissions[0]?.frustratometer_settings);
     assert.equal(submissions[0]?.frustratometer_settings.chains, null);
     assert.equal(submissions[0]?.frustratometer_settings.singleresidue_scan, true);
     assert.equal(submissions[0]?.frustratometer_settings.modes.includes('singleresidue'), true);
@@ -469,6 +485,7 @@ test('mounted launcher requires a selector edit before rebinding reopened source
     assert.equal(launch.props.disabled, false);
     await clickButton(mounted.renderer, /Launch conformational mapping/i);
     assert.equal(submissions.length, 1);
+    assert.ok(submissions[0]?.frustratometer_settings);
     assert.deepEqual(submissions[0]?.frustratometer_settings.chains, ['A', 'B']);
     assert.equal(submissions[0]?.frustratometer_settings.singleresidue_scan, true);
 
@@ -515,6 +532,7 @@ test('mounted launcher preserves an exact source binding across a same-source in
         registered_snapshot_id: snapshot.source_id, ordered_seeds: [101], samples_per_seed: 1,
     });
 
+    await toggleFrustratometer(mounted.renderer, true);
     await clickButton(mounted.renderer, /^Chain A$/);
     await act(async () => {
         void mounted.client.invalidateQueries({
@@ -533,6 +551,7 @@ test('mounted launcher preserves an exact source binding across a same-source in
     assert.equal(launch.props.disabled, false);
     await clickButton(mounted.renderer, /Launch conformational mapping/i);
     assert.equal(submissions.length, 1);
+    assert.ok(submissions[0]?.frustratometer_settings);
     assert.deepEqual(submissions[0]?.frustratometer_settings.chains, ['A']);
     assert.equal(submissions[0]?.frustratometer_settings.electrostatics, false);
     assert.equal(submissions[0]?.frustratometer_settings.singleresidue_scan, true);
@@ -1138,6 +1157,299 @@ test('typed RCSB search rejects missing, reduced, and internally inconsistent se
     }
 });
 
+
+test('mounted launcher defaults Run PyTorch Frustratometer OFF, ignores unavailable integration config, disables state comparison, and submits disabled', async () => {
+    const submissions: CmSubmitRequest[] = [];
+    const mounted = await mountLauncher({
+        listSources: async () => [snapshot],
+        loadFrustratometerIntegration: async () => { throw new Error('frustratometer integration down'); },
+        inspectFrustratometerSource: async () => { throw new Error('inspection must not run when disabled'); },
+        submitRequest: async (payload: CmSubmitRequest) => {
+            submissions.push(payload);
+            return {
+                request_id: 'request-disabled-frustra', job_id: 'request-disabled-frustra', status: 'queued',
+                backend: payload.backend, request_sha256: sha('a'), coordinate_plan_sha256: sha('b'), expected_cardinality: 2,
+            };
+        },
+    }, {
+        name: 'Ensemble only', backend: 'protenix_v2_ensemble',
+        registered_snapshot_id: snapshot.source_id, ordered_seeds: [101], samples_per_seed: 2,
+    });
+
+    const toggle = mounted.renderer.root.findByProps({ 'aria-label': 'Run PyTorch Frustratometer' });
+    assert.equal(toggle.props.checked, false);
+    assert.equal(mounted.renderer.root.findAllByProps({ 'data-frustratometer-settings-panel': true }).length, 0);
+    const comparisonSelect = mounted.renderer.root.findByProps({ 'aria-label': 'State-landscape comparison mode' });
+    assert.equal(comparisonSelect.props.disabled, true);
+    assert.match(text(mounted.renderer.root), /State-landscape comparison requires PyTorch Frustratometer/i);
+    assert.match(text(mounted.renderer.root), /Ready for typed admission/);
+
+    await clickButton(mounted.renderer, /Launch conformational mapping/i);
+    assert.equal(submissions.length, 1);
+    assert.equal(submissions[0].frustratometer_requiredness, 'disabled');
+    assert.equal('frustratometer_settings' in submissions[0], false);
+    assert.equal('frustratometer_selection' in submissions[0], false);
+    assert.equal('state_landscape_comparison' in submissions[0], false);
+
+    await act(async () => mounted.renderer.unmount());
+    mounted.client.clear();
+});
+
+test('mounted launcher toggling PyTorch Frustratometer ON supports uncapped required and capped optional selection modes', async () => {
+    const submissions: CmSubmitRequest[] = [];
+    const mounted = await mountLauncher({
+        listSources: async () => [snapshot],
+        submitRequest: async (payload: CmSubmitRequest) => {
+            submissions.push(payload);
+            return {
+                request_id: `request-cap-${submissions.length}`, job_id: `request-cap-${submissions.length}`, status: 'queued',
+                backend: payload.backend, request_sha256: sha('c'), coordinate_plan_sha256: sha('d'), expected_cardinality: 6,
+            };
+        },
+    }, {
+        name: 'Capped Frustratometer', backend: 'protenix_v2_ensemble',
+        registered_snapshot_id: snapshot.source_id, ordered_seeds: [101, 202], samples_per_seed: 3,
+    });
+
+    await toggleFrustratometer(mounted.renderer, true);
+    assert.equal(mounted.renderer.root.findAllByProps({ 'data-frustratometer-settings-panel': true }).length, 1);
+    assert.equal(mounted.renderer.root.findAllByProps({ 'aria-label': 'Selection mode' }).length, 0);
+    assert.equal(mounted.renderer.root.findByProps({ 'aria-label': 'State-landscape comparison mode' }).props.disabled, false);
+
+    // Uncapped submits required + settings without frustratometer_selection
+    await clickButton(mounted.renderer, /Launch conformational mapping/i);
+    assert.equal(submissions.length, 1);
+    assert.equal(submissions[0].frustratometer_requiredness, 'required');
+    assert.equal('frustratometer_selection' in submissions[0], false);
+    assert.ok(submissions[0].frustratometer_settings);
+    assert.equal(submissions[0].frustratometer_settings.singleresidue_scan, true);
+
+    // Invalid cap blocks submission
+    const capInput = mounted.renderer.root.findByProps({ 'aria-label': 'Max candidates to score' });
+    await act(async () => capInput.props.onChange({ target: { value: '0' } }));
+    await flush();
+    const blockedLaunch = mounted.renderer.root.findAllByType('button').find((n) => /Launch conformational mapping/i.test(text(n)))!;
+    assert.equal(blockedLaunch.props.disabled, true);
+    assert.match(text(mounted.renderer.root), /Max candidates to score must be a positive integer/i);
+
+    // Positive cap enables Selection mode (default evenly_spaced, switchable to first_n) and submits optional + selection
+    await act(async () => capInput.props.onChange({ target: { value: '3' } }));
+    await flush();
+    const modeSelect = mounted.renderer.root.findByProps({ 'aria-label': 'Selection mode' });
+    assert.equal(modeSelect.props.value, 'evenly_spaced');
+    await act(async () => modeSelect.props.onChange({ target: { value: 'first_n' } }));
+    await flush();
+
+    await clickButton(mounted.renderer, /Launch conformational mapping/i);
+    assert.equal(submissions.length, 2);
+    assert.equal(submissions[1].frustratometer_requiredness, 'optional');
+    assert.deepEqual(submissions[1].frustratometer_selection, {
+        max_candidates: 3,
+        selection_mode: 'first_n',
+        exclude_physicality_rejected: false,
+    });
+    assert.ok(submissions[1].frustratometer_settings);
+
+    // Turning OFF clears state comparison and submits disabled without settings/selection
+    await act(async () => mounted.renderer.root.findByProps({ 'aria-label': 'State-landscape comparison mode' }).props.onChange({ target: { value: 'pairwise' } }));
+    await flush();
+    await toggleFrustratometer(mounted.renderer, false);
+    await clickButton(mounted.renderer, /Launch conformational mapping/i);
+    assert.equal(submissions.length, 3);
+    assert.equal(submissions[2].frustratometer_requiredness, 'disabled');
+    assert.equal('frustratometer_settings' in submissions[2], false);
+    assert.equal('frustratometer_selection' in submissions[2], false);
+    assert.equal('state_landscape_comparison' in submissions[2], false);
+
+    await act(async () => mounted.renderer.unmount());
+    mounted.client.clear();
+});
+
+test('mounted launcher hydrates disabled, capped optional, and uncapped required saved payloads cleanly', async () => {
+    // Disabled saved payload
+    const disabledMount = await mountLauncher({ listSources: async () => [snapshot] }, {
+        name: 'Saved disabled', backend: 'protenix_v2_ensemble', registered_snapshot_id: snapshot.source_id,
+        frustratometer_requiredness: 'disabled',
+    });
+    assert.equal(disabledMount.renderer.root.findByProps({ 'aria-label': 'Run PyTorch Frustratometer' }).props.checked, false);
+    assert.equal(disabledMount.renderer.root.findAllByProps({ 'data-frustratometer-settings-panel': true }).length, 0);
+    await act(async () => disabledMount.renderer.unmount());
+    disabledMount.client.clear();
+
+    // Capped optional saved payload
+    const cappedMount = await mountLauncher({ listSources: async () => [snapshot] }, {
+        name: 'Saved capped', backend: 'protenix_v2_ensemble', registered_snapshot_id: snapshot.source_id,
+        frustratometer_requiredness: 'optional',
+        frustratometer_selection: { max_candidates: 4, selection_mode: 'first_n', exclude_physicality_rejected: false },
+        frustratometer_settings: { modes: ['singleresidue'], singleresidue_scan: true },
+    });
+    assert.equal(cappedMount.renderer.root.findByProps({ 'aria-label': 'Run PyTorch Frustratometer' }).props.checked, true);
+    assert.equal(cappedMount.renderer.root.findByProps({ 'aria-label': 'Max candidates to score' }).props.value, 4);
+    assert.equal(cappedMount.renderer.root.findByProps({ 'aria-label': 'Selection mode' }).props.value, 'first_n');
+    await act(async () => cappedMount.renderer.unmount());
+    cappedMount.client.clear();
+
+    // Uncapped required saved payload
+    const requiredMount = await mountLauncher({ listSources: async () => [snapshot] }, {
+        name: 'Saved required', backend: 'protenix_v2_ensemble', registered_snapshot_id: snapshot.source_id,
+        frustratometer_requiredness: 'required',
+        frustratometer_settings: { modes: ['singleresidue', 'mutational'], singleresidue_scan: true },
+    });
+    assert.equal(requiredMount.renderer.root.findByProps({ 'aria-label': 'Run PyTorch Frustratometer' }).props.checked, true);
+    assert.equal(requiredMount.renderer.root.findByProps({ 'aria-label': 'Max candidates to score' }).props.value, "");
+    assert.equal(requiredMount.renderer.root.findAllByProps({ 'aria-label': 'Selection mode' }).length, 0);
+    await act(async () => requiredMount.renderer.unmount());
+    requiredMount.client.clear();
+});
+
+
+
+test('mounted launcher supports BioEmu2 backend controls, contact conditioning editor, opt-in physicality exclusion, and draft hydration', async () => {
+    const submissions: CmSubmitRequest[] = [];
+    const mounted = await mountLauncher({
+        listSources: async () => [snapshot],
+        submitRequest: async (payload: CmSubmitRequest) => {
+            submissions.push(payload);
+            return {
+                request_id: `req-bioemu2-${submissions.length}`,
+                job_id: `req-bioemu2-${submissions.length}`,
+                status: 'queued',
+                backend: payload.backend,
+                request_sha256: sha('a'),
+                coordinate_plan_sha256: sha('b'),
+                expected_cardinality: 16,
+            };
+        },
+    }, {
+        name: 'BioEmu2 mounted run',
+        backend: 'protenix_v2_ensemble',
+        registered_snapshot_id: snapshot.source_id,
+    });
+
+    // Opt-in exclude checkbox is absent on Protenix even when Frustratometer is ON
+    await toggleFrustratometer(mounted.renderer, true);
+    assert.equal(mounted.renderer.root.findAllByProps({ 'aria-label': 'Exclude physicality-rejected frames from Frustratometer' }).length, 0);
+    await toggleFrustratometer(mounted.renderer, false);
+
+    // Switch to BioEmu2 (All-Atom Ensemble)
+    await clickButton(mounted.renderer, /BioEmu2 \(All-Atom Ensemble\)/);
+    assert.equal(mounted.renderer.root.findByProps({ 'aria-label': 'Ordered seeds' }).props.value, '42');
+    assert.equal(mounted.renderer.root.findByProps({ 'aria-label': 'Samples per seed' }).props.value, 16);
+    assert.equal(mounted.renderer.root.findByProps({ 'aria-label': 'BioEmu2 mode' }).props.value, 'equilibrium');
+    assert.equal(mounted.renderer.root.findByProps({ 'aria-label': 'BioEmu2 sampler preset' }).props.value, 'default');
+    assert.equal(mounted.renderer.root.findByProps({ 'aria-label': 'BioEmu2 denoising steps' }).props.value, 200);
+    assert.equal(mounted.renderer.root.findByProps({ 'aria-label': 'BioEmu2 batch size' }).props.value, 4);
+    assert.equal(mounted.renderer.root.findByProps({ 'aria-label': 'BioEmu2 precision' }).props.value, 'bf16-mixed');
+    assert.equal(mounted.renderer.root.findByProps({ 'aria-label': 'BioEmu2 physicality check mode' }).props.value, 'high_quality');
+    assert.equal(mounted.renderer.root.findByProps({ 'aria-label': 'Compute pairwise CA-RMSD' }).props.checked, true);
+
+    // Edit BioEmu2-native controls + add/remove contacts
+    await act(async () => {
+        mounted.renderer.root.findByProps({ 'aria-label': 'BioEmu2 mode' }).props.onChange({ target: { value: 'structure' } });
+        mounted.renderer.root.findByProps({ 'aria-label': 'BioEmu2 sampler preset' }).props.onChange({ target: { value: 'physicality' } });
+        mounted.renderer.root.findByProps({ 'aria-label': 'BioEmu2 denoising steps' }).props.onChange({ target: { value: '120' } });
+        mounted.renderer.root.findByProps({ 'aria-label': 'BioEmu2 batch size' }).props.onChange({ target: { value: '8' } });
+        mounted.renderer.root.findByProps({ 'aria-label': 'BioEmu2 precision' }).props.onChange({ target: { value: '32-true' } });
+        mounted.renderer.root.findByProps({ 'aria-label': 'BioEmu2 physicality check mode' }).props.onChange({ target: { value: 'no_violations' } });
+        mounted.renderer.root.findByProps({ 'aria-label': 'Compute pairwise CA-RMSD' }).props.onChange({ target: { checked: false } });
+    });
+    await flush();
+
+    await clickButton(mounted.renderer, /^Add contact$/);
+    await clickButton(mounted.renderer, /^Add contact$/);
+    assert.equal(mounted.renderer.root.findAllByProps({ 'aria-label': 'Remove contact 2' }).length, 1);
+    await act(async () => {
+        mounted.renderer.root.findByProps({ 'aria-label': 'Contact 1 chain A' }).props.onChange({ target: { value: 'A' } });
+        mounted.renderer.root.findByProps({ 'aria-label': 'Contact 1 residue A' }).props.onChange({ target: { value: '10' } });
+        mounted.renderer.root.findByProps({ 'aria-label': 'Contact 1 chain B' }).props.onChange({ target: { value: 'B' } });
+        mounted.renderer.root.findByProps({ 'aria-label': 'Contact 1 residue B' }).props.onChange({ target: { value: '25' } });
+        mounted.renderer.root.findByProps({ 'aria-label': 'Contact 1 max distance (Å)' }).props.onChange({ target: { value: '9.5' } });
+        mounted.renderer.root.findByProps({ 'aria-label': 'Contact 1 min distance (Å)' }).props.onChange({ target: { value: '3.0' } });
+    });
+    await flush();
+    // Remove second contact
+    await act(async () => mounted.renderer.root.findByProps({ 'aria-label': 'Remove contact 2' }).props.onClick());
+    await flush();
+    assert.equal(mounted.renderer.root.findAllByProps({ 'aria-label': 'Remove contact 2' }).length, 0);
+
+    // Enable Frustratometer -> opt-in exclude physicality-rejected checkbox appears (default false)
+    await toggleFrustratometer(mounted.renderer, true);
+    const excludeBox = mounted.renderer.root.findByProps({ 'aria-label': 'Exclude physicality-rejected frames from Frustratometer' });
+    assert.equal(excludeBox.props.checked, false);
+    await act(async () => excludeBox.props.onChange({ target: { checked: true } }));
+    await flush();
+
+    await clickButton(mounted.renderer, /Launch conformational mapping/i);
+    assert.equal(submissions.length, 1);
+    assert.equal(submissions[0].backend, 'bioemu2_ensemble');
+    assert.equal(submissions[0].frustratometer_requiredness, 'optional');
+    assert.deepEqual(submissions[0].frustratometer_selection, {
+        max_candidates: null,
+        selection_mode: 'all',
+        exclude_physicality_rejected: true,
+    });
+    assert.deepEqual(submissions[0].bioemu2, {
+        mode: 'structure',
+        sampler_preset: 'physicality',
+        num_steps: 120,
+        batch_size: 8,
+        precision: '32-true',
+        matmul_precision: 'high',
+        physicality_filter_mode: 'no_violations',
+        contacts: [{ chain_a: 'A', residue_a: 10, chain_b: 'B', residue_b: 25, max_distance_angstrom: 9.5, min_distance_angstrom: 3 }],
+        compute_pairwise_rmsd: false,
+    });
+
+    // Switch back to Protenix -> omits bioemu2 completely
+    await clickButton(mounted.renderer, /Complete-complex ensemble/);
+    await clickButton(mounted.renderer, /Launch conformational mapping/i);
+    assert.equal(submissions.length, 2);
+    assert.equal(submissions[1].backend, 'protenix_v2_ensemble');
+    assert.equal('bioemu2' in submissions[1], false);
+    assert.equal('frustratometer_selection' in submissions[1], false);
+
+    await act(async () => mounted.renderer.unmount());
+    mounted.client.clear();
+
+    // Hydrate saved/cloned BioEmu2 draft cleanly
+    const hydrated = await mountLauncher({ listSources: async () => [snapshot] }, {
+        name: 'Cloned BioEmu2 draft',
+        backend: 'bioemu2_ensemble',
+        registered_snapshot_id: snapshot.source_id,
+        ordered_seeds: [7, 13],
+        samples_per_seed: 24,
+        bioemu2: {
+            mode: 'structure',
+            sampler_preset: 'physicality',
+            num_steps: 150,
+            batch_size: 6,
+            precision: '32-true',
+            matmul_precision: 'highest',
+            physicality_filter_mode: 'high_quality_per_residue',
+            contacts: [{ chain_a: 'A', residue_a: 5, chain_b: 'B', residue_b: 19, max_distance_angstrom: 8.5 }],
+            compute_pairwise_rmsd: false,
+        },
+        frustratometer_requiredness: 'optional',
+        frustratometer_selection: { max_candidates: 4, selection_mode: 'first_n', exclude_physicality_rejected: true },
+        frustratometer_settings: { modes: ['singleresidue'], singleresidue_scan: true },
+    });
+    assert.equal(hydrated.renderer.root.findByProps({ 'aria-label': 'Ordered seeds' }).props.value, '7,13');
+    assert.equal(hydrated.renderer.root.findByProps({ 'aria-label': 'Samples per seed' }).props.value, 24);
+    assert.equal(hydrated.renderer.root.findByProps({ 'aria-label': 'BioEmu2 mode' }).props.value, 'structure');
+    assert.equal(hydrated.renderer.root.findByProps({ 'aria-label': 'BioEmu2 sampler preset' }).props.value, 'physicality');
+    assert.equal(hydrated.renderer.root.findByProps({ 'aria-label': 'BioEmu2 denoising steps' }).props.value, 150);
+    assert.equal(hydrated.renderer.root.findByProps({ 'aria-label': 'BioEmu2 batch size' }).props.value, 6);
+    assert.equal(hydrated.renderer.root.findByProps({ 'aria-label': 'BioEmu2 precision' }).props.value, '32-true');
+    assert.equal(hydrated.renderer.root.findByProps({ 'aria-label': 'BioEmu2 physicality check mode' }).props.value, 'high_quality_per_residue');
+    assert.equal(hydrated.renderer.root.findByProps({ 'aria-label': 'Compute pairwise CA-RMSD' }).props.checked, false);
+    assert.equal(hydrated.renderer.root.findByProps({ 'aria-label': 'Contact 1 residue A' }).props.value, '5');
+    assert.equal(hydrated.renderer.root.findByProps({ 'aria-label': 'Contact 1 residue B' }).props.value, '19');
+    assert.equal(hydrated.renderer.root.findByProps({ 'aria-label': 'Contact 1 max distance (Å)' }).props.value, '8.5');
+    assert.equal(hydrated.renderer.root.findByProps({ 'aria-label': 'Exclude physicality-rejected frames from Frustratometer' }).props.checked, true);
+    assert.equal(hydrated.renderer.root.findByProps({ 'aria-label': 'Max candidates to score' }).props.value, 4);
+    await act(async () => hydrated.renderer.unmount());
+    hydrated.client.clear();
+});
 
 test('PLR context composes the existing Design workbench instead of a second model viewer', async () => {
     const originalAdapter = api.defaults.adapter;

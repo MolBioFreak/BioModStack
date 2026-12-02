@@ -3304,6 +3304,7 @@ async def _ingest_job_results(
         backend_directory = {
             "protenix_v2_ensemble": "canonical_protenix",
             "opendde_v2_ensemble": "canonical_opendde",
+            "bioemu2_ensemble": "canonical_bioemu2",
             "confornets": "canonical_confornets",
             "external_import": "canonical_import",
         }.get(cm_request.backend)
@@ -3348,7 +3349,7 @@ async def _ingest_job_results(
                     "records", "analysis", "lineage", "support", "missingness", "resampling",
                     "structure_maps", "landscapes",
                 }
-                allowed_index_fields = required_index_fields | {"state_landscape_analyses"}
+                allowed_index_fields = required_index_fields | {"state_landscape_analyses", "frustratometer_summary"}
                 if (
                     not required_index_fields.issubset(derived)
                     or set(derived) - allowed_index_fields
@@ -3392,6 +3393,14 @@ async def _ingest_job_results(
                 bundle["cm_support"] = derived.get("support")
                 bundle["cm_missingness"] = derived.get("missingness")
                 bundle["cm_resampling_v1"] = derived.get("resampling")
+                if derived.get("frustratometer_summary") is not None:
+                    bundle["cm_frustratometer_summary_v1"] = derived["frustratometer_summary"]
+                if bundle.get("cm_analysis_v1") is None:
+                    bundle.pop("cm_analysis_v1", None)
+                if bundle.get("cm_support") is None:
+                    bundle.pop("cm_support", None)
+                if bundle.get("cm_missingness") is None:
+                    bundle.pop("cm_missingness", None)
                 bundle["cm_derived_files"] = records
             except (OSError, KeyError, TypeError, json.JSONDecodeError) as exc:
                 raise ConformationalPersistenceError(
@@ -3443,6 +3452,24 @@ async def _ingest_job_results(
             await ingest_confornets_mds_for_job(
                 session,
                 current_job,
+                result_root=result_root,
+                output_path=output_path,
+            )
+        if cm_request.backend == "bioemu2_ensemble":
+            from .conformational_mapping.bioemu2_mds import ingest_bioemu2_mds_for_job
+            from .conformational_mapping.bioemu2_convergence import ingest_bioemu2_convergence_for_job
+
+            await ingest_bioemu2_mds_for_job(
+                session,
+                current_job,
+                request_id=str(cm_request.request_id),
+                result_root=result_root,
+                output_path=output_path,
+            )
+            await ingest_bioemu2_convergence_for_job(
+                session,
+                current_job,
+                request_id=str(cm_request.request_id),
                 result_root=result_root,
                 output_path=output_path,
             )

@@ -236,6 +236,17 @@ _RESULT_CONTRACT_DEFINITIONS: List[ResultContractDefinition] = [
         notes="Complete-complex OpenDDE v2 conformational hypotheses with seed/sample authority.",
     ),
     ResultContractDefinition(
+        contract_id="conformational_mapping_bioemu2_v1",
+        model_ids=["conformational_mapping"],
+        artifact_classes=["monomer_conformation"],
+        result_sets=["cm_bioemu2_ensemble"],
+        supported_analyzers=list(_CM_ANALYZERS),
+        viewer_capabilities=list(_CM_VIEWER_CAPABILITIES),
+        required_fields=["artifact_class", "candidate_id", "backend_coordinates", "manifest_sha256"],
+        required_artifacts=["structure", "native_manifest", "ensemble_manifest"],
+        notes="Complete-complex BioEmu2 all-atom conformational ensembles with physicality metadata and Stats Toolkit MDS.",
+    ),
+    ResultContractDefinition(
         contract_id="conformational_mapping_confornets_v1",
         model_ids=["conformational_mapping"],
         artifact_classes=["monomer_conformation"],

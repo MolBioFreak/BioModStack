@@ -1,8 +1,31 @@
 import { useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { api } from '../../lib/api';
-import { cmArtifactUrl, type CmArtifact } from './conformationalMappingApi';
-import type { CmCandidate } from './conformationalMappingSemantics';
+import { cmArtifactUrl, type CmArtifact, type CmCandidatePhysicality } from './conformationalMappingApi';
+import { formatCandidatePhysicalityLabel, type CmCandidate } from './conformationalMappingSemantics';
+
+export function CandidatePhysicalityBadge({
+    physicality,
+    className = '',
+}: {
+    physicality?: CmCandidatePhysicality | null;
+    className?: string;
+}) {
+    const status = physicality?.status ?? 'not_checked';
+    const tone = status === 'passed'
+        ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-200'
+        : status === 'rejected'
+            ? 'border-amber-500/40 bg-amber-500/15 text-amber-200'
+            : 'border-slate-700 bg-slate-800/70 text-slate-300';
+    return (
+        <span
+            data-cm-candidate-physicality={status}
+            className={`inline-block rounded border px-1.5 py-0.5 text-[10px] font-medium ${tone} ${className}`.trim()}
+        >
+            {formatCandidatePhysicalityLabel(physicality)}
+        </span>
+    );
+}
 
 const object = (value: unknown): Record<string, unknown> | null =>
     value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : null;
@@ -49,6 +72,7 @@ export function CandidateNativeConfidence({ requestId, backend, candidate, artif
         && candidate.sidecar_paths.includes(artifact.relative_path));
     const summaries = candidateArtifacts.filter(artifact => artifact.role === 'confidence_json');
     const summary = summaries.length === 1 ? summaries[0] : null;
+    const isBioEmu2 = backend === 'bioemu2_ensemble';
     const supported = backend === 'protenix_v2_ensemble' || backend === 'opendde_v2_ensemble' || backend === 'confornets';
     const confidence = useQuery({
         queryKey: ['cm-candidate-native-confidence', requestId, candidate.candidate_id, candidate.authoritative_structure_sha256, summary?.artifact_id],
@@ -58,14 +82,26 @@ export function CandidateNativeConfidence({ requestId, backend, candidate, artif
         staleTime: Infinity,
     });
     return <details className="rounded-xl border border-slate-800 bg-slate-900/70 p-4" onToggle={event => setOpen(event.currentTarget.open)}>
-        <summary className="cursor-pointer text-sm font-medium text-white">Selected candidate · {backend === 'protenix_v2_ensemble' ? 'Protenix' : backend === 'opendde_v2_ensemble' ? 'OpenDDE v2' : backend === 'confornets' ? 'ConforNets' : 'Imported structure'} native confidence</summary>
+        <summary className="flex cursor-pointer flex-wrap items-center gap-2 text-sm font-medium text-white">
+            <span>Selected candidate · {backend === 'protenix_v2_ensemble' ? 'Protenix native confidence' : backend === 'opendde_v2_ensemble' ? 'OpenDDE v2 native confidence' : isBioEmu2 ? 'BioEmu2 physicality and native artifacts' : backend === 'confornets' ? 'ConforNets native confidence' : 'Imported structure native confidence'}</span>
+            {(isBioEmu2 || candidate.physicality) && <CandidatePhysicalityBadge physicality={candidate.physicality} />}
+        </summary>
         {open && <div className="mt-3 space-y-3 text-xs text-slate-400">
             <p>Independent saved hypothesis. Sample/run indices and saved optimization steps are not physical time, kinetics, occupancy or population weights.</p>
             <p className="break-all font-mono">{candidate.candidate_id} · coordinates SHA-256 {candidate.authoritative_structure_sha256}</p>
             {backend === 'confornets' && <p>ConforNets reports scalar gPDE and optional saved PDE tensors, not PAE. Its full_data_json role can contain evaluation evidence, not a confidence matrix.</p>}
             {backend === 'protenix_v2_ensemble' && <p>Protenix gPDE is distinct from token-pair PAE. Native full-data and chain fields retain their producer axes and units; no molecular identities are inferred here.</p>}
             {backend === 'opendde_v2_ensemble' && <p>OpenDDE v2 gPDE is distinct from token-pair PAE. Native summary and full-data fields retain their unaltered producer axes, units, and ranking scores; no molecular identities are inferred here.</p>}
-            {!supported && <p>Imported coordinates do not establish predictor confidence.</p>}
+            {isBioEmu2 && <>
+                <p>BioEmu2 all-atom ensemble candidates report upstream physicality checks rather than predictor pLDDT or PAE confidence. Rejected candidates remain retained for inspection.</p>
+                <dl className="grid gap-3 sm:grid-cols-4" data-cm-bioemu2-physicality-detail="true">
+                    <div className="rounded-lg border border-slate-800 p-3"><dt>Physicality status</dt><dd className="mt-1 text-white"><CandidatePhysicalityBadge physicality={candidate.physicality} /></dd></div>
+                    <div className="rounded-lg border border-slate-800 p-3"><dt>Check mode</dt><dd className="mt-1 font-mono text-white">{candidate.physicality?.mode ?? 'not_recorded'}</dd></div>
+                    <div className="rounded-lg border border-slate-800 p-3"><dt>Checked</dt><dd className="mt-1 font-mono text-white">{candidate.physicality ? (candidate.physicality.checked ? 'true' : 'false') : 'false'}</dd></div>
+                    <div className="rounded-lg border border-slate-800 p-3"><dt>Reason</dt><dd className="mt-1 break-words font-mono text-white">{candidate.physicality?.reason ?? 'none'}</dd></div>
+                </dl>
+            </>}
+            {!supported && !isBioEmu2 && <p>Imported coordinates do not establish predictor confidence.</p>}
             {supported && !summary && <p>Candidate-bound native confidence summary unavailable{summaries.length > 1 ? ' (ambiguous artifact identity)' : ''}. Coordinate review remains available.</p>}
             {confidence.isLoading && <p>Loading selected candidate confidence…</p>}
             {confidence.isError && <p role="status">Native confidence unavailable: {confidence.error instanceof Error ? confidence.error.message : 'artifact read failed'}. Coordinate review remains available.</p>}
@@ -77,8 +113,8 @@ export function CandidateNativeConfidence({ requestId, backend, candidate, artif
                 })}</dl>
                 <details><summary className="cursor-pointer">Native summary fields (unaltered units and producer indices)</summary><pre className="mt-2 max-h-64 overflow-auto whitespace-pre-wrap break-words">{JSON.stringify(confidence.data.metrics, null, 2)}</pre></details>
             </>}
-            <div className="space-y-2">{candidateArtifacts.filter(artifact => ['confidence_json', 'full_data_json'].includes(artifact.role)).map(artifact => <a key={artifact.artifact_id} href={artifactUrl(requestId, artifact.artifact_id)} className="block break-all text-orange-300">
-                {artifact.role === 'confidence_json' ? 'Native confidence summary' : backend === 'confornets' ? 'Native evaluation sidecar (not PAE)' : 'Native full-data sidecar (producer axes)'} · {artifact.relative_path}
+            <div className="space-y-2">{candidateArtifacts.filter(artifact => isBioEmu2 || ['confidence_json', 'full_data_json'].includes(artifact.role)).map(artifact => <a key={artifact.artifact_id} href={artifactUrl(requestId, artifact.artifact_id)} className="block break-all text-orange-300">
+                {artifact.role === 'confidence_json' ? 'Native confidence summary' : artifact.role === 'full_data_json' ? (backend === 'confornets' ? 'Native evaluation sidecar (not PAE)' : 'Native full-data sidecar (producer axes)') : `Native ${artifact.role} sidecar`} · {artifact.relative_path}
                 <span className="block text-[10px] text-slate-500">SHA-256 {artifact.sha256} · {artifact.bytes} bytes</span>
             </a>)}</div>
         </div>}

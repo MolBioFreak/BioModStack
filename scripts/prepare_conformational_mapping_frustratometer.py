@@ -18,8 +18,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "platform" / "api")
 
 from services.conformational_mapping.contracts import canonical_json_bytes, canonical_sha256  # noqa: E402
 from services.conformational_mapping.frustratometer_adapter import (  # noqa: E402
+    normalize_cm_frustratometer_requiredness,
     normalize_cm_frustratometer_settings,
     prepare_cm_candidate,
+    select_cm_frustratometer_candidates,
 )
 
 
@@ -76,14 +78,12 @@ def prepare_ensemble_candidates(
         raise ValueError("CM canonical ensemble has no candidates")
     if expected_cardinality != len(candidates):
         raise ValueError("CM canonical ensemble candidate cardinality is incomplete")
-    if request.get("frustratometer_requiredness") != "required":
-        raise ValueError("CM PyTorch Frustratometer candidates must be required")
-    backend = request.get("backend")
-    if ensemble.get("backend") not in {None, backend}:
-        raise ValueError("CM ensemble backend does not match parent request")
-    normalized_settings = normalize_cm_frustratometer_settings(
-        request.get("frustratometer_settings")
+    requiredness = normalize_cm_frustratometer_requiredness(
+        request.get('frustratometer_requiredness')
     )
+    backend = request.get('backend')
+    if ensemble.get('backend') not in {None, backend}:
+        raise ValueError('CM ensemble backend does not match parent request')
     candidate_ids: list[str] = []
     for candidate in candidates:
         candidate_id = candidate.get("candidate_id") if isinstance(candidate, Mapping) else None
@@ -104,8 +104,18 @@ def prepare_ensemble_candidates(
     temporary_manifest = manifest_path.with_name(f".{manifest_path.name}.{os.getpid()}.tmp")
     published = False
     try:
+        selected_candidates, skipped_candidates, effective_selection = select_cm_frustratometer_candidates(
+            candidates,
+            requiredness=requiredness,
+            selection=request.get('frustratometer_selection'),
+        )
+        normalized_settings = (
+            normalize_cm_frustratometer_settings(request.get('frustratometer_settings'))
+            if requiredness != 'disabled' and selected_candidates
+            else None
+        )
         records: list[dict[str, Any]] = []
-        for candidate in candidates:
+        for candidate in selected_candidates:
             candidate_id = str(candidate["candidate_id"])
             coordinates = candidate["backend_coordinates"]
             target_id = str(coordinates["target_id"])
@@ -138,17 +148,31 @@ def prepare_ensemble_candidates(
                 "structure_map_relative_path": prepared["structure_map_relative_path"],
                 "snapshot_relative_path": prepared["snapshot_relative_path"],
             })
+        selected_ids = [str(candidate['candidate_id']) for candidate in selected_candidates]
+        skipped_ids = [str(candidate['candidate_id']) for candidate in skipped_candidates]
+        if not records:
+            prep_status = 'skipped'
+        elif len(records) == expected_cardinality:
+            prep_status = 'complete'
+        else:
+            prep_status = 'partial'
         manifest = {
-            "schema_name": "cm_frustratometer_preparation_manifest",
-            "schema_version": 1,
-            "parent_job_id": parent_job_id,
-            "parent_workflow_id": "conformational_mapping",
-            "backend": backend,
-            "requiredness": "required",
-            "expected_cardinality": expected_cardinality,
-            "settings": normalized_settings,
-            "settings_sha256": canonical_sha256(normalized_settings),
-            "candidates": records,
+            'schema_name': 'cm_frustratometer_preparation_manifest',
+            'schema_version': 1,
+            'parent_job_id': parent_job_id,
+            'parent_workflow_id': 'conformational_mapping',
+            'backend': backend,
+            'requiredness': requiredness,
+            'status': prep_status,
+            'expected_cardinality': expected_cardinality,
+            'total_candidates': expected_cardinality,
+            'selected_cardinality': len(records),
+            'selected_candidate_ids': selected_ids,
+            'skipped_candidate_ids': skipped_ids,
+            'selection': effective_selection,
+            'settings': normalized_settings,
+            'settings_sha256': canonical_sha256(normalized_settings) if normalized_settings is not None else None,
+            'candidates': records,
         }
         temporary_manifest.write_bytes(canonical_json_bytes(manifest))
         os.replace(staging, output_dir)

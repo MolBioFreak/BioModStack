@@ -39,6 +39,7 @@ from services.scientific_artifacts import (
     resolve_json_value,
 )
 
+from .bioemu2_contract import BIOEMU2_BACKEND
 from .contracts import (
     ContractValidationError,
     canonical_json_bytes,
@@ -60,9 +61,33 @@ from .state_landscape_analysis import (
 RESULT_CONTRACT_BY_BACKEND = {
     "protenix_v2_ensemble": "conformational_mapping_protenix_v1",
     "opendde_v2_ensemble": "conformational_mapping_opendde_v1",
+    BIOEMU2_BACKEND: "conformational_mapping_bioemu2_v1",
     "confornets": "conformational_mapping_confornets_v1",
     "external_import": "conformational_mapping_import_v1",
 }
+
+
+def _ensure_bioemu2_result_contract_registered() -> None:
+    from services import result_contracts as _rc
+
+    if any(item.contract_id == "conformational_mapping_bioemu2_v1" for item in _rc._RESULT_CONTRACT_DEFINITIONS):
+        return
+    _rc._RESULT_CONTRACT_DEFINITIONS.append(
+        _rc.ResultContractDefinition(
+            contract_id="conformational_mapping_bioemu2_v1",
+            model_ids=["conformational_mapping"],
+            artifact_classes=["monomer_conformation"],
+            result_sets=["cm_bioemu2_ensemble"],
+            supported_analyzers=list(_rc._CM_ANALYZERS),
+            viewer_capabilities=list(_rc._CM_VIEWER_CAPABILITIES),
+            required_fields=["artifact_class", "candidate_id", "backend_coordinates", "manifest_sha256"],
+            required_artifacts=["structure", "native_manifest", "ensemble_manifest"],
+            notes="Complete-complex BioEmu2 all-atom conformational hypotheses with physicality metadata.",
+        )
+    )
+
+
+_ensure_bioemu2_result_contract_registered()
 TERMINAL_STATES = frozenset({"completed", "failed", "cancelled"})
 RETRYABLE_STATES = frozenset({"failed", "cancelled"})
 # A state-analysis artifact cannot materialize more rows than this derivation cap.
@@ -71,9 +96,9 @@ RETRYABLE_STATES = frozenset({"failed", "cancelled"})
 MAX_STATE_LANDSCAPE_ANALYSIS_PAGE_OFFSET = MAX_STATE_LANDSCAPE_COMPARISON_ROWS
 _RECORD_TYPES = frozenset(
     {
-        "ensemble", "native_manifest", "structure_map", "landscape", "analysis",
+        "ensemble", "native_manifest", "structure_map", "landscape", "frustratometer_summary", "analysis",
         "state_landscape_analysis", "handoff", "resampling", "lineage", "support", "missingness",
-        "failure_receipt",
+        "failure_receipt", "bioemu2_mds", "bioemu2_convergence",
     }
 )
 _CM_LANDSCAPE_PARQUET_SCHEMA = pa.schema([
@@ -465,6 +490,7 @@ async def persist_derived_record(
     schema_by_type = {
         "structure_map": "cm_structure_map_v1",
         "landscape": "cm_frustration_landscape_v1",
+        "frustratometer_summary": "cm_frustratometer_summary_v1",
         "analysis": "cm_analysis_v1",
         "handoff": "cm_mutagenesis_handoff_v1",
     }
@@ -475,6 +501,118 @@ async def persist_derived_record(
         except (ContractValidationError, KeyError, TypeError) as exc:
             raise ConformationalPersistenceError(str(exc)) from exc
     await _replace_record(session, request_id, record_type, record_key, payload)
+
+
+async def persist_bioemu2_mds_record(
+    session: AsyncSession,
+    request_id: str,
+    payload: Mapping[str, Any],
+    *,
+    record_key: str = "cm_bioemu2_mds_v1",
+) -> None:
+    """Persist or upgrade a controller-computed BioEmu2 Stats Toolkit MDS record."""
+
+    digest = canonical_sha256(payload)
+    existing = (
+        await session.execute(
+            select(ConformationalMappingRecord).where(
+                ConformationalMappingRecord.request_id == request_id,
+                ConformationalMappingRecord.record_type == "bioemu2_mds",
+                ConformationalMappingRecord.record_key == record_key,
+            )
+        )
+    ).scalar_one_or_none()
+    if existing is not None:
+        if existing.content_sha256 == digest:
+            return
+        existing_payload = resolve_json_value(existing.payload_json)
+        if isinstance(existing_payload, Mapping) and existing_payload.get("status") == "unavailable":
+            await session.execute(
+                delete(ConformationalMappingRecord).where(
+                    ConformationalMappingRecord.id == existing.id,
+                )
+            )
+            await session.flush()
+            artifact_ref = await publish_json_payload(
+                session,
+                owner_kind="conformational_mapping_record",
+                owner_id=f"{request_id}:bioemu2_mds:{record_key}:{digest[:16]}",
+                role="payload",
+                schema_id="bms.cm.bioemu2_mds.v1",
+                payload=payload,
+                source_sha256=digest,
+            )
+            session.add(
+                ConformationalMappingRecord(
+                    id=str(uuid.uuid4()),
+                    request_id=request_id,
+                    record_type="bioemu2_mds",
+                    record_key=record_key,
+                    content_sha256=digest,
+                    payload_json=artifact_ref,
+                )
+            )
+            await session.flush()
+            return
+        raise ConformationalPersistenceError("bioemu2_mds record conflicts with previously ingested bytes")
+    await _replace_record(session, request_id, "bioemu2_mds", record_key, payload)
+    await session.flush()
+
+
+async def persist_bioemu2_convergence_record(
+    session: AsyncSession,
+    request_id: str,
+    payload: Mapping[str, Any],
+    *,
+    record_key: str = "cm_bioemu2_convergence_v1",
+) -> None:
+    """Persist or upgrade a controller-computed BioEmu2 Stats Toolkit convergence record."""
+
+    digest = canonical_sha256(payload)
+    existing = (
+        await session.execute(
+            select(ConformationalMappingRecord).where(
+                ConformationalMappingRecord.request_id == request_id,
+                ConformationalMappingRecord.record_type == "bioemu2_convergence",
+                ConformationalMappingRecord.record_key == record_key,
+            )
+        )
+    ).scalar_one_or_none()
+    if existing is not None:
+        if existing.content_sha256 == digest:
+            return
+        existing_payload = resolve_json_value(existing.payload_json)
+        if isinstance(existing_payload, Mapping) and existing_payload.get("status") in {"unavailable", "failed"}:
+            await session.execute(
+                delete(ConformationalMappingRecord).where(
+                    ConformationalMappingRecord.id == existing.id,
+                )
+            )
+            await session.flush()
+            artifact_ref = await publish_json_payload(
+                session,
+                owner_kind="conformational_mapping_record",
+                owner_id=f"{request_id}:bioemu2_convergence:{record_key}:{digest[:16]}",
+                role="payload",
+                schema_id="bms.cm.bioemu2_convergence.v1",
+                payload=payload,
+                source_sha256=digest,
+            )
+            session.add(
+                ConformationalMappingRecord(
+                    id=str(uuid.uuid4()),
+                    request_id=request_id,
+                    record_type="bioemu2_convergence",
+                    record_key=record_key,
+                    content_sha256=digest,
+                    payload_json=artifact_ref,
+                )
+            )
+            await session.flush()
+            return
+        raise ConformationalPersistenceError("bioemu2_convergence record conflicts with previously ingested bytes")
+    await _replace_record(session, request_id, "bioemu2_convergence", record_key, payload)
+    await session.flush()
 
 
 async def supersede_cm_analysis_bundle(
@@ -735,22 +873,27 @@ async def ingest_result_bundle(
     """Validate every manifest/hash/cardinality relation before DB visibility."""
 
     try:
+        core_bundle_keys = {
+            'cm_request_v1', 'cm_complex_snapshot_v1', 'cm_native_artifacts_v1',
+            'cm_ensemble_v1', 'cm_structure_map_v1',
+            'cm_frustration_landscape_v1', 'cm_frustratometer_summary_v1',
+            'cm_analysis_v1', 'cm_mutagenesis_handoff_v1',
+            'cm_runtime_image_receipt_v1', 'cm_protenix_execution_snapshot_v1',
+            'cm_protenix_runtime_attestation_v1', 'cm_bioemu2_execution_snapshot_v1',
+            'cm_bioemu2_runtime_attestation_v1',
+            'cm_opendde_execution_snapshot_v1', 'cm_opendde_runtime_attestation_v1',
+        }
         core_bundle = {
             key: value for key, value in bundle.items()
-            if key in {"cm_request_v1", "cm_complex_snapshot_v1", "cm_native_artifacts_v1",
-                       "cm_ensemble_v1", "cm_structure_map_v1",
-                       "cm_frustration_landscape_v1", "cm_analysis_v1",
-                       "cm_mutagenesis_handoff_v1", "cm_runtime_image_receipt_v1",
-                       "cm_protenix_execution_snapshot_v1", "cm_protenix_runtime_attestation_v1",
-                       "cm_opendde_execution_snapshot_v1", "cm_opendde_runtime_attestation_v1"}
+            if key in core_bundle_keys and value is not None
         }
         allowed_extensions = {
-            "cm_structure_maps", "cm_frustration_landscapes", "cm_mutagenesis_handoffs",
-            "cm_resampling_v1", "cm_lineage", "cm_support", "cm_missingness",
-            "cm_state_landscape_analyses", "cm_derived_files",
-            "cm_complex_snapshots",
+            'cm_structure_maps', 'cm_frustration_landscapes', 'cm_mutagenesis_handoffs',
+            'cm_resampling_v1', 'cm_lineage', 'cm_support', 'cm_missingness',
+            'cm_state_landscape_analyses', 'cm_derived_files',
+            'cm_complex_snapshots',
         }
-        unknown = set(bundle) - set(core_bundle) - allowed_extensions
+        unknown = set(bundle) - core_bundle_keys - allowed_extensions
         if unknown:
             raise ConformationalPersistenceError(
                 f"unknown canonical result bundle members: {sorted(unknown)}"
@@ -784,13 +927,14 @@ async def ingest_result_bundle(
         raise ConformationalPersistenceError("result coordinates do not equal stored request authority")
     if ensemble["native_manifest_path"] != "cm_native_artifacts_v1.json":
         raise ConformationalPersistenceError("native manifest path is not canonical")
-    if record.backend in {"protenix_v2_ensemble", "opendde_v2_ensemble"}:
+    if record.backend in {"protenix_v2_ensemble", "opendde_v2_ensemble", BIOEMU2_BACKEND}:
         runtime_attestations = [
             item for item in native["files"]
             if item.get("candidate_id") is None and item.get("semantic_role") == "runtime_attestation"
         ]
         if len(runtime_attestations) != 1 or ensemble.get("runtime_attestation_sha256") != runtime_attestations[0]["sha256"]:
-            raise ConformationalPersistenceError("ensemble runtime attestation is not bound to the ensemble")
+            label = "Protenix" if record.backend == "protenix_v2_ensemble" else ("OpenDDE v2" if record.backend == "opendde_v2_ensemble" else "BioEmu2")
+            raise ConformationalPersistenceError(f"{label} runtime attestation is not bound to the ensemble")
     descriptor = ensemble.get("resume_descriptor")
     if ensemble.get("resumable") is True and ensemble.get("resume_key") == "0" * 64:
         raise ConformationalPersistenceError("resumable canonical result has no immutable resume identity")
@@ -837,36 +981,94 @@ async def ingest_result_bundle(
         verified_artifacts.append((item, path))
 
     optional_records = {
-        "cm_structure_maps": "structure_map", "cm_frustration_landscapes": "landscape",
-        "cm_analysis_v1": "analysis", "cm_state_landscape_analyses": "state_landscape_analysis",
-        "cm_mutagenesis_handoffs": "handoff", "cm_resampling_v1": "resampling", "cm_lineage": "lineage",
-        "cm_support": "support", "cm_missingness": "missingness",
+        'cm_structure_maps': 'structure_map', 'cm_frustration_landscapes': 'landscape',
+        'cm_frustratometer_summary_v1': 'frustratometer_summary',
+        'cm_analysis_v1': 'analysis', 'cm_state_landscape_analyses': 'state_landscape_analysis',
+        'cm_mutagenesis_handoffs': 'handoff', 'cm_resampling_v1': 'resampling', 'cm_lineage': 'lineage',
+        'cm_support': 'support', 'cm_missingness': 'missingness',
     }
     optional_schema = {
-        "structure_map": "cm_structure_map_v1",
-        "landscape": "cm_frustration_landscape_v1",
-        "analysis": "cm_analysis_v1",
-        "state_landscape_analysis": "cm_state_landscape_analysis_v1",
-        "handoff": "cm_mutagenesis_handoff_v1",
+        'structure_map': 'cm_structure_map_v1',
+        'landscape': 'cm_frustration_landscape_v1',
+        'frustratometer_summary': 'cm_frustratometer_summary_v1',
+        'analysis': 'cm_analysis_v1',
+        'state_landscape_analysis': 'cm_state_landscape_analysis_v1',
+        'handoff': 'cm_mutagenesis_handoff_v1',
     }
-    ensemble_candidate_ids = {item["candidate_id"] for item in ensemble["candidates"]}
-    structure_maps = bundle.get("cm_structure_maps") or []
-    landscapes = bundle.get("cm_frustration_landscapes") or []
+    ensemble_candidate_ids = {item['candidate_id'] for item in ensemble['candidates']}
+    structure_maps = bundle.get('cm_structure_maps') or []
+    landscapes = bundle.get('cm_frustration_landscapes') or []
     cm_structure_maps_for_persistence = structure_maps
     structure_map_ids = {
-        str(value.get("candidate_id")) for value in structure_maps
+        str(value.get('candidate_id')) for value in structure_maps
         if isinstance(value, Mapping)
     }
     landscape_ids = {
-        str(value.get("candidate_id")) for value in landscapes
+        str(value.get('candidate_id')) for value in landscapes
         if isinstance(value, Mapping)
     }
-    if structure_map_ids != ensemble_candidate_ids or landscape_ids != ensemble_candidate_ids:
+    request_requiredness = str(
+        (record.request_json or {}).get('frustratometer_requiredness') or 'required'
+    )
+    raw_summary = bundle.get('cm_frustratometer_summary_v1')
+    frustra_summary: Mapping[str, Any] | None = None
+    if raw_summary is not None:
+        if not isinstance(raw_summary, Mapping):
+            raise ConformationalPersistenceError('cm_frustratometer_summary_v1 must be an object')
+        try:
+            validate_schema('cm_frustratometer_summary_v1', raw_summary)
+        except (ContractValidationError, KeyError, TypeError) as exc:
+            raise ConformationalPersistenceError(str(exc)) from exc
+        if raw_summary['requiredness'] != request_requiredness:
+            raise ConformationalPersistenceError(
+                'frustratometer_summary requiredness does not match stored request'
+            )
+        if raw_summary['total_candidates'] != len(ensemble_candidate_ids):
+            raise ConformationalPersistenceError(
+                'frustratometer_summary total_candidates does not match ensemble'
+            )
+        partition = set(raw_summary['scored_candidate_ids']) | set(raw_summary['skipped_candidate_ids'])
+        if partition != ensemble_candidate_ids:
+            raise ConformationalPersistenceError(
+                'frustratometer_summary candidate partition does not match ensemble'
+            )
+        frustra_summary = raw_summary
+    elif request_requiredness == 'disabled':
         raise ConformationalPersistenceError(
-            "derived structure-map and landscape candidate sets must exactly equal the ensemble"
+            'disabled Frustratometer result bundle requires cm_frustratometer_summary_v1'
         )
-    if not isinstance(bundle.get("cm_analysis_v1"), Mapping):
-        raise ConformationalPersistenceError("canonical analysis authority is missing")
+    if frustra_summary is not None and frustra_summary['status'] == 'skipped':
+        if landscapes:
+            raise ConformationalPersistenceError(
+                'skipped Frustratometer run must not include frustration landscapes'
+            )
+        if bundle.get('cm_analysis_v1') is not None:
+            raise ConformationalPersistenceError(
+                'skipped Frustratometer run must not include canonical analysis'
+            )
+        if structure_map_ids and structure_map_ids != ensemble_candidate_ids:
+            raise ConformationalPersistenceError(
+                'derived structure-map candidate set must match the ensemble when materialized'
+            )
+    elif frustra_summary is not None and frustra_summary['status'] == 'partial':
+        expected_scored_ids = set(frustra_summary['scored_candidate_ids'])
+        if landscape_ids != expected_scored_ids:
+            raise ConformationalPersistenceError(
+                'partial Frustratometer landscape candidate set must exactly equal scored_candidate_ids'
+            )
+        if not expected_scored_ids.issubset(structure_map_ids) or not structure_map_ids.issubset(ensemble_candidate_ids):
+            raise ConformationalPersistenceError(
+                'partial Frustratometer structure maps must cover every scored ensemble candidate'
+            )
+        if not isinstance(bundle.get('cm_analysis_v1'), Mapping):
+            raise ConformationalPersistenceError('canonical analysis authority is missing')
+    else:
+        if structure_map_ids != ensemble_candidate_ids or landscape_ids != ensemble_candidate_ids:
+            raise ConformationalPersistenceError(
+                'derived structure-map and landscape candidate sets must exactly equal the ensemble'
+            )
+        if not isinstance(bundle.get('cm_analysis_v1'), Mapping):
+            raise ConformationalPersistenceError('canonical analysis authority is missing')
     state_analysis_value = bundle.get("cm_state_landscape_analyses")
     proposed_state_analysis: Mapping[str, Any] | None = None
     state_analysis_requested = "state_landscape_comparison" in record.request_json
@@ -945,9 +1147,14 @@ async def ingest_result_bundle(
                 raise ConformationalPersistenceError(
                     f"{record_type} candidate is not authorized by the ensemble"
                 )
+            record_key = (
+                'cm_frustratometer_summary_v1'
+                if record_type == 'frustratometer_summary'
+                else str(payload.get('candidate_id') or payload.get('analysis_id') or index)
+            )
             validated_optional_records.append((
                 record_type,
-                str(payload.get("candidate_id") or payload.get("analysis_id") or index),
+                record_key,
                 payload,
             ))
 
@@ -1354,6 +1561,8 @@ async def load_cm_landscapes_from_job_artifacts(
 ) -> dict[str, dict[str, Any]]:
     """Load canonical CM frustration landscapes via persisted neutral records or services.frustratometer.reader."""
 
+    if (request_record.request_json or {}).get('frustratometer_requiredness') == 'disabled':
+        return {}
     landscapes: dict[str, dict[str, Any]] = {}
     if include_persisted_records:
         stmt = select(ConformationalMappingRecord).where(

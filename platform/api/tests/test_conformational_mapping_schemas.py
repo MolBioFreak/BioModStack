@@ -399,6 +399,7 @@ def test_cm012_unknown_fields_fail_closed() -> None:
     assert set(fixtures) == set(SCHEMA_FILENAMES) - {
         "cm_coordinate_plan_v1",
         "cm_state_landscape_analysis_v1",
+        "cm_frustratometer_summary_v1",
     }
     for schema_key, instance in fixtures.items():
         schema = load_schema(schema_key)

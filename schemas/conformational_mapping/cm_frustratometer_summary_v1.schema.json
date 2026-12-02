@@ -1,0 +1,87 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://biomodstack.org/schemas/conformational_mapping/cm_frustratometer_summary_v1.schema.json",
+  "title": "BioModStack conformational mapping Frustratometer summary v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_name",
+    "schema_version",
+    "requiredness",
+    "status",
+    "total_candidates",
+    "selected_candidate_ids",
+    "scored_candidate_ids",
+    "skipped_candidate_ids",
+    "max_candidates",
+    "selection_mode",
+    "exclude_physicality_rejected"
+  ],
+  "properties": {
+    "schema_name": {
+      "const": "cm_frustratometer_summary"
+    },
+    "schema_version": {
+      "const": 1
+    },
+    "requiredness": {
+      "enum": [
+        "required",
+        "optional",
+        "disabled"
+      ]
+    },
+    "status": {
+      "enum": [
+        "complete",
+        "partial",
+        "skipped"
+      ]
+    },
+    "total_candidates": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "selected_candidate_ids": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "scored_candidate_ids": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "skipped_candidate_ids": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "max_candidates": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "minimum": 1
+    },
+    "selection_mode": {
+      "enum": [
+        "all",
+        "evenly_spaced",
+        "first_n"
+      ]
+    },
+    "exclude_physicality_rejected": {
+      "type": "boolean"
+    }
+  }
+}

@@ -4248,7 +4248,7 @@ def _native_plan_metadata_settings(model_id, params):
     if not isinstance(document, dict):
         raise ValueError('Selected native configuration must be an object')
     settings[key] = document
-    if key == 'cm_request' and document.get('backend') in {'protenix_v2_ensemble', 'opendde_v2_ensemble'}:
+    if key == 'cm_request' and document.get('backend') in {'protenix_v2_ensemble', 'opendde_v2_ensemble', 'bioemu2_ensemble'}:
         registry_path = path.parent / 'cm_runtime_registry_v1.json'
         if registry_path.is_file():
             from scripts.lib.portable_inputs import _contained
@@ -5223,6 +5223,7 @@ def _compile_conformational_mapping_invocation(
     unknown = sorted(set(params) - {
         "cm_request_path", "gpu_id", "resume_work_dir", "run_frustratometer",
         "pytorch_frustratometer_container_path",
+        "bioemu2_container_path", "bioemu2_weights",
         *msa_params,
     })
     if unknown:
@@ -5284,14 +5285,24 @@ def _compile_conformational_mapping_invocation(
     for key, value in msa_params.items():
         command.extend(['--' + key, str(value).lower() if isinstance(value, bool) else str(value)])
     native_parameters.update(out_dir=str(output_dir), cm_request_path=request_path)
-    if "run_frustratometer" in params:
-        run_fm = bool(params.get("run_frustratometer"))
-        command.extend(["--run_frustratometer", str(run_fm).lower()])
-        native_parameters["run_frustratometer"] = run_fm
-    fm_sif = str(params.get("pytorch_frustratometer_container_path") or os.environ.get("BMS_RUNTIME_IMAGE_PYTORCH_FRUSTRATOMETER_SIF", "")).strip()
-    if fm_sif:
-        command.extend(["--pytorch_frustratometer_container_path", fm_sif])
-        native_parameters["pytorch_frustratometer_container_path"] = fm_sif
+    req_disabled = cm_request.get('frustratometer_requiredness') == 'disabled'
+    if 'run_frustratometer' in params:
+        run_fm = bool(params.get('run_frustratometer'))
+        if req_disabled and run_fm:
+            raise ValueError('run_frustratometer=True conflicts with frustratometer_requiredness=disabled')
+        command.extend(['--run_frustratometer', str(run_fm).lower()])
+        native_parameters['run_frustratometer'] = run_fm
+    elif req_disabled:
+        run_fm = False
+        command.extend(['--run_frustratometer', 'false'])
+        native_parameters['run_frustratometer'] = False
+    else:
+        run_fm = True
+    if run_fm:
+        fm_sif = str(params.get('pytorch_frustratometer_container_path') or os.environ.get('BMS_RUNTIME_IMAGE_PYTORCH_FRUSTRATOMETER_SIF', '')).strip()
+        if fm_sif:
+            command.extend(['--pytorch_frustratometer_container_path', fm_sif])
+            native_parameters['pytorch_frustratometer_container_path'] = fm_sif
     if not _preview_only:
         command.extend(["--gpu_id", str(normalized_gpu_id)])
         native_parameters.update(gpu_id=normalized_gpu_id)
@@ -5304,10 +5315,33 @@ def _compile_conformational_mapping_invocation(
             native_parameters['protenix_weights'] = str(weights.resolve(strict=True))
             command.extend(['--protenix_weights', native_parameters['protenix_weights']])
     elif cm_request.get('backend') == 'opendde_v2_ensemble':
+        opendde_sif = str(
+            params.get('opendde_container_path')
+            or os.environ.get('BMS_OPENDDE_CONTAINER_PATH', '')
+        ).strip()
+        if opendde_sif:
+            native_parameters['opendde_container_path'] = opendde_sif
+            command.extend(['--opendde_container_path', opendde_sif])
         weights = Path(os.environ.get('BMS_OPENDDE_WEIGHTS') or get_weights_root() / 'opendde')
         if weights.is_dir():
             native_parameters['opendde_weights'] = str(weights.resolve(strict=True))
             command.extend(['--opendde_weights', native_parameters['opendde_weights']])
+    elif cm_request.get('backend') == 'bioemu2_ensemble':
+        bioemu2_sif = str(
+            params.get('bioemu2_container_path')
+            or os.environ.get('BMS_BIOEMU2_CONTAINER_PATH', '')
+        ).strip()
+        if bioemu2_sif:
+            native_parameters['bioemu2_container_path'] = bioemu2_sif
+            command.extend(['--bioemu2_container_path', bioemu2_sif])
+        bioemu2_weights_raw = str(
+            params.get('bioemu2_weights')
+            or os.environ.get('BMS_BIOEMU2_WEIGHTS', '')
+        ).strip()
+        weights = Path(bioemu2_weights_raw) if bioemu2_weights_raw else (get_weights_root() / 'bioemu2')
+        if weights.is_dir():
+            native_parameters['bioemu2_weights'] = str(weights.resolve(strict=True))
+            command.extend(['--bioemu2_weights', native_parameters['bioemu2_weights']])
     envelope = cm_portable_bindings(params)
     if envelope is not None:
         binding_path = Path(output_dir) / '.cm-portable-input-bindings.json'

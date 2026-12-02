@@ -688,6 +688,12 @@ class ConformationalMappingConfornetsAdapter(_ConformationalMappingAdapter):
     backend = "confornets"
 
 
+class ConformationalMappingBioEmu2Adapter(_ConformationalMappingAdapter):
+    adapter_id = "bms.cm.bioemu2.adapter.v1"
+    display_name = "Conformational Mapping — BioEmu2"
+    backend = "bioemu2_ensemble"
+
+
 class MolecularDynamicsResultAdapter:
     adapter_id = "bms.md.result-reference.adapter.v1"
     adapter_version = 1
@@ -3074,6 +3080,7 @@ for _adapter in (
     CoreProteinResultAdapter(),
     ConformationalMappingProtenixAdapter(),
     ConformationalMappingOpenDDEAdapter(),
+    ConformationalMappingBioEmu2Adapter(),
     ConformationalMappingConfornetsAdapter(),
     MolecularDynamicsResultAdapter(),
     MolBioRevisionAdapter(),

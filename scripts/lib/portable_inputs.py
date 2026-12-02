@@ -286,6 +286,12 @@ def native_reference_fields(document, format):
         for i, item in enumerate(settings.get("references", [])):
             yield from field(item, "staged_path", ("confornets", "references", i), "reference")
         yield from field(settings.get("transfer_source"), "staged_path", ("confornets", "transfer_source"), "transfer-source")
+        bioemu2 = document.get("bioemu2")
+        propagation = bioemu2.get("propagation") if isinstance(bioemu2, dict) else None
+        x0_sources = propagation.get("x0_sources") if isinstance(propagation, dict) else None
+        if isinstance(x0_sources, list):
+            for i, item in enumerate(x0_sources):
+                yield from field(item, "staged_path", ("bioemu2", "propagation", "x0_sources", i), "reference")
 
 
 def bind_native_document(document, format, *, owner=None):
@@ -509,7 +515,7 @@ def discover_native_input_references(model_id, mode, params, generated_inputs, *
             visit(path.parent / "cm_runtime_registry_v1.json", path, ("runtime_registry",), "runtime-config", (*lineage, logical_id))
             visit(path.parent / "cm_coordinate_plan_v1.json", path, ("coordinate_plan",), "coordinate-plan", (*lineage, logical_id))
             snapshots_path = path.parent / "cm_complex_snapshots_v1.json"
-            if document.get("backend") in {"protenix_v2_ensemble", "opendde_v2_ensemble"} or snapshots_path.is_file():
+            if document.get("backend") in {"protenix_v2_ensemble", "opendde_v2_ensemble", "bioemu2_ensemble"} or snapshots_path.is_file():
                 visit(snapshots_path, path, ("complex_snapshots",), "complex-snapshots", (*lineage, logical_id))
     keys = {"complex_json_path", "sequence_batch_json_path", "msa_path", "bcp_input_path", "input_path", "cm_request_path", "cm_coordinate_plan_path", "md_job_config", "laproteina_motif_pdb", "disco_input_json_path", "disco_ligand_sdf", "protein_cad_request", "boltz_launch_authority_path", "boltz_prepared_msa_dir", "opendde_prepared_msa_dir", "opendde_complex_components_file", "opendde_distance_constraint_file", "opendde_tfg_constraint_file"}
     # The CAD compiler consumes the public names and emits pcad_* slots.

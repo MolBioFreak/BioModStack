@@ -1,0 +1,79 @@
+{
+  "schema": "bms.tool-recipe.v1",
+  "id": "bioemu2",
+  "name": "BioEmu2 (conformational mapping)",
+  "label": "builds-from-clean",
+  "modules": [
+    "structure_prediction"
+  ],
+  "upstream": {
+    "homepage": "https://github.com/microsoft/bioemu2"
+  },
+  "license": {
+    "id": "MIT",
+    "url": "https://github.com/microsoft/bioemu2/blob/0d58383376d717fa0192ac02629256f8aeda095a/LICENSE"
+  },
+  "notes": "Built from CUDA 12.9.1 devel Ubuntu 24.04 with pinned uv, Python 3.12 + dev headers, torch==2.13.0+cu129 (sm_75..sm_120), cuEquivariance 0.11.1 (cu12), and microsoft/bioemu2 v0.1.0rc0 without dev/viz extras. Offline by default (HF_HUB_OFFLINE=1); bioemu2-preview weights are staged separately and bind-mounted read-only at runtime. Sampling requires an NVIDIA GPU.",
+  "images": [
+    {
+      "filename": "bioemu2.sif",
+      "def": "apptainer/bioemu2.def",
+      "approx_size_gb": 10,
+      "run_definition_test": true,
+      "sources": [
+        "docker://nvidia/cuda:12.9.1-cudnn-devel-ubuntu24.04",
+        "https://github.com/microsoft/bioemu2 @ 0d58383376d717fa0192ac02629256f8aeda095a (v0.1.0rc0)",
+        "https://download.pytorch.org/whl/cu129 (torch 2.13.0+cu129)",
+        "https://pypi.org/project/cuequivariance/0.11.1/ (cu12 ops)"
+      ],
+      "smoke": [
+        {
+          "name": "bioemu2-help",
+          "argv": [
+            "bioemu2",
+            "--help"
+          ]
+        },
+        {
+          "name": "torch-cuda-cueq",
+          "gpu": true,
+          "argv": [
+            "python3",
+            "-c",
+            "import torch, cuequivariance_torch; assert torch.cuda.is_available()"
+          ]
+        }
+      ]
+    }
+  ],
+  "weights": [
+    {
+      "id": "bioemu2-preview",
+      "required": true,
+      "approx_size_gb": 2.0,
+      "license": {
+        "id": "MIT",
+        "url": "https://huggingface.co/microsoft/bioemu2"
+      },
+      "present_if": [
+        "bioemu2/bioemu2-preview/checkpoint.ckpt",
+        "bioemu2/bioemu2-preview/config.yaml"
+      ],
+      "fetch": {
+        "type": "url",
+        "files": [
+          {
+            "url": "https://huggingface.co/microsoft/bioemu2/resolve/dd4b0c1b69984b68edcb6200a544213be4d75242/checkpoints/bioemu2-preview/checkpoint.ckpt",
+            "dest": "bioemu2/bioemu2-preview/checkpoint.ckpt",
+            "sha256": "3b4ba9236b7b458f47b40b694847b6bb4110c744becd6d2c53de7b1d04c07a81"
+          },
+          {
+            "url": "https://huggingface.co/microsoft/bioemu2/resolve/dd4b0c1b69984b68edcb6200a544213be4d75242/checkpoints/bioemu2-preview/config.yaml",
+            "dest": "bioemu2/bioemu2-preview/config.yaml",
+            "sha256": "90326e3b77e524420f5aad68a777355ecbbbe07bc006ddf88f7ee921b0f772e3"
+          }
+        ]
+      }
+    }
+  ]
+}

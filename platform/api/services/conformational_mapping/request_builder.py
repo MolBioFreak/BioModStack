@@ -18,6 +18,12 @@ from .contracts import (
     validate_schema,
     validate_seed_sources,
 )
+from .bioemu2_contract import (
+    BIOEMU2_BACKEND,
+    BioEmu2ContractError,
+    build_bioemu2_coordinates,
+    normalize_cm_bioemu2_settings,
+)
 from .clash import CLASH_DETECTOR_ID, CLASH_DETECTOR_VERSION
 from .state_landscape_analysis import (
     MAX_STATE_LANDSCAPE_COMPARISON_ROWS,
@@ -27,11 +33,13 @@ from .state_landscape_analysis import (
 from .frustratometer_adapter import (
     FrustratometerAdapterError,
     default_cm_frustratometer_settings,
+    normalize_cm_frustratometer_requiredness,
+    normalize_cm_frustratometer_selection,
     normalize_cm_frustratometer_settings,
 )
 
 
-BACKENDS = frozenset({"protenix_v2_ensemble", "opendde_v2_ensemble", "confornets", "external_import"})
+BACKENDS = frozenset({"protenix_v2_ensemble", "opendde_v2_ensemble", BIOEMU2_BACKEND, "confornets", "external_import"})
 
 
 def canonical_msa_params(request: Mapping[str, Any]) -> dict[str, Any]:
@@ -43,7 +51,21 @@ def canonical_msa_params(request: Mapping[str, Any]) -> dict[str, Any]:
         # ConforNets owns skip_msa and native feature flags. Only project the
         # shared provider settings here; do not invent Protenix science flags.
         return protenix_msa_settings(policy.get("msa_settings", {}), enabled=not request.get("confornets", {}).get("skip_msa", False))
-    if backend not in {"protenix_v2_ensemble", "opendde_v2_ensemble"}:
+    if request.get("backend") == BIOEMU2_BACKEND:
+        policy = validate_feature_policy(request.get("feature_policy", {}))
+        protein_msa_enabled = policy.get("protein_msa_enabled")
+        if protein_msa_enabled is None:
+            protein_msa_enabled = policy.get("mode") != "features_disabled_control_v1"
+        elif type(protein_msa_enabled) is not bool:
+            raise ValueError("CM BioEmu2 protein_msa_enabled must be a boolean")
+        if policy.get("mode") == "features_disabled_control_v1" and protein_msa_enabled:
+            raise ValueError("feature-disabled control cannot enable features")
+        if policy.get("rna_msa_enabled") is True:
+            raise ValueError("CM RNA-MSA is unsupported by the hosted protein-MSA artifact contract")
+        if protein_msa_enabled or "msa_settings" in policy:
+            return protenix_msa_settings(policy.get("msa_settings", {}), enabled=protein_msa_enabled)
+        return {}
+    if request.get("backend") not in {"protenix_v2_ensemble", "opendde_v2_ensemble"}:
         if request.get("feature_policy", {}).get("msa_settings") is not None:
             raise ValueError("CM hosted MSA settings require a prediction backend")
         return {}
@@ -64,10 +86,30 @@ def canonical_msa_params(request: Mapping[str, Any]) -> dict[str, Any]:
     return effective
 
 
-def canonical_launch_params(request_path: Path | str) -> dict[str, Any]:
-    """Project the native request with its mandatory PyTorch Frustratometer selection."""
-
-    return {"cm_request_path": str(request_path), "run_frustratometer": True}
+def canonical_launch_params(
+    request_path: Path | str,
+    *,
+    request: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    req = request
+    if req is None:
+        path = Path(request_path)
+        if path.is_file():
+            try:
+                loaded = json.loads(path.read_text(encoding='utf-8'))
+                if isinstance(loaded, Mapping):
+                    req = loaded
+            except (OSError, ValueError, TypeError):
+                req = None
+    requiredness = (
+        str(req.get('frustratometer_requiredness') or 'required')
+        if isinstance(req, Mapping)
+        else 'required'
+    )
+    return {
+        'cm_request_path': str(request_path),
+        'run_frustratometer': requiredness != 'disabled',
+    }
 
 
 _TOP_LEVEL_FIELDS = frozenset(
@@ -84,12 +126,15 @@ _TOP_LEVEL_FIELDS = frozenset(
         "state_landscape_comparison",
         "confornets",
         "opendde",
+        "bioemu2",
         "protenix_snapshot_id",
         "opendde_snapshot_id",
         "import_receipt_id",
         "resolved_import_entries",
         "run_record",
         "frustratometer_settings",
+        "frustratometer_requiredness",
+        "frustratometer_selection",
     }
 )
 _CONFORNETS_FIELDS = frozenset(
@@ -827,18 +872,43 @@ def _validate_request_params(
         "runtime_policy": values["runtime_policy"],
         "analysis_policy": values["analysis_policy"],
     }
-    if "frustratometer_settings" not in values:
-        frustratometer_settings = default_cm_frustratometer_settings()
-    else:
-        frustratometer_settings = _normalize_frustratometer_settings(
-            values["frustratometer_settings"]
+    try:
+        frustratometer_requiredness = normalize_cm_frustratometer_requiredness(
+            values.get('frustratometer_requiredness')
         )
-    request_fields["frustratometer_settings"] = frustratometer_settings
-    request_fields["frustratometer_requiredness"] = "required"
-    if "run_record" in values:
-        request_fields["run_record"] = _normalize_run_record(values["run_record"])
-    if "state_landscape_comparison" in values:
-        request_fields["state_landscape_comparison"] = values["state_landscape_comparison"]
+    except FrustratometerAdapterError as exc:
+        raise ConformationalMappingRequestError(str(exc)) from exc
+    if values.get('frustratometer_selection') is not None:
+        try:
+            frustratometer_selection = normalize_cm_frustratometer_selection(
+                values['frustratometer_selection']
+            )
+        except FrustratometerAdapterError as exc:
+            raise ConformationalMappingRequestError(str(exc)) from exc
+        if frustratometer_selection is not None:
+            request_fields['frustratometer_selection'] = frustratometer_selection
+    if frustratometer_requiredness == 'disabled':
+        if values.get('frustratometer_settings') is not None:
+            request_fields['frustratometer_settings'] = _normalize_frustratometer_settings(
+                values['frustratometer_settings']
+            )
+    else:
+        if 'frustratometer_settings' not in values:
+            frustratometer_settings = default_cm_frustratometer_settings()
+        else:
+            frustratometer_settings = _normalize_frustratometer_settings(
+                values['frustratometer_settings']
+            )
+        request_fields['frustratometer_settings'] = frustratometer_settings
+    request_fields['frustratometer_requiredness'] = frustratometer_requiredness
+    if 'run_record' in values:
+        request_fields['run_record'] = _normalize_run_record(values['run_record'])
+    if 'state_landscape_comparison' in values:
+        if frustratometer_requiredness == 'disabled':
+            raise ConformationalMappingRequestError(
+                'state_landscape_comparison requires PyTorch Frustratometer'
+            )
+        request_fields['state_landscape_comparison'] = values['state_landscape_comparison']
     analysis_policy = values["analysis_policy"]
     if (
         not isinstance(analysis_policy, Mapping)
@@ -889,19 +959,39 @@ def _validate_request_params(
             "confornets controls are invalid for the selected backend"
         )
 
+    if backend == BIOEMU2_BACKEND:
+        if "bioemu2" not in values or values["bioemu2"] is None:
+            raise ConformationalMappingRequestError("bioemu2 settings are required")
+        try:
+            bioemu2_settings = normalize_cm_bioemu2_settings(values["bioemu2"])
+        except BioEmu2ContractError as exc:
+            raise ConformationalMappingRequestError(str(exc)) from exc
+        request_fields["bioemu2"] = bioemu2_settings
+    elif values.get("bioemu2") is not None:
+        raise ConformationalMappingRequestError(
+            "bioemu2 controls are invalid for the selected backend"
+        )
+
     from .contracts import validate_feature_policy, protenix_msa_settings
     try:
         feature = validate_feature_policy(request_fields["feature_policy"])
-        if backend in {"protenix_v2_ensemble", "opendde_v2_ensemble", "confornets"} and "msa_settings" in feature:
-            enabled = (
-                feature.get("protein_msa_enabled") is not False
-                if backend in {"protenix_v2_ensemble", "opendde_v2_ensemble"}
-                else not request_fields["confornets"]["skip_msa"]
-            )
+        if backend == BIOEMU2_BACKEND and feature.get("rna_msa_enabled") is True:
+            raise ValueError("CM RNA-MSA is unsupported by the hosted protein-MSA artifact contract")
+        if backend in {"protenix_v2_ensemble", "opendde_v2_ensemble", BIOEMU2_BACKEND, "confornets"} and "msa_settings" in feature:
+            if backend in {"protenix_v2_ensemble", "opendde_v2_ensemble"}:
+                enabled = feature.get("protein_msa_enabled") is not False
+            elif backend == BIOEMU2_BACKEND:
+                enabled = (
+                    feature["protein_msa_enabled"]
+                    if "protein_msa_enabled" in feature
+                    else feature.get("mode") != "features_disabled_control_v1"
+                )
+            else:
+                enabled = not request_fields["confornets"]["skip_msa"]
             protenix_msa_settings(feature["msa_settings"], enabled=enabled)
     except ValueError as exc:
         raise ConformationalMappingRequestError(str(exc)) from exc
-    if backend not in {"protenix_v2_ensemble", "opendde_v2_ensemble", "confornets"} and "msa_settings" in request_fields["feature_policy"]:
+    if backend not in {"protenix_v2_ensemble", "opendde_v2_ensemble", BIOEMU2_BACKEND, "confornets"} and "msa_settings" in request_fields["feature_policy"]:
         raise ConformationalMappingRequestError("CM hosted MSA settings require a prediction backend")
 
     if backend != "protenix_v2_ensemble" and values.get("protenix_snapshot_id") not in (None, ""):
@@ -999,6 +1089,22 @@ def _validate_request_params(
                     )
     elif backend == "opendde_v2_ensemble":
         raise ConformationalMappingRequestError("a registered complete-complex snapshot is required")
+    if backend == BIOEMU2_BACKEND:
+        if not targets:
+            raise ConformationalMappingRequestError("BioEmu2 requires at least one target")
+        for target in targets:
+            if (
+                not isinstance(target, Mapping)
+                or not isinstance(target.get("target_id"), str)
+                or not target.get("target_id")
+                or type(target.get("target_order")) is not int
+                or target["target_order"] < 0
+            ):
+                raise ConformationalMappingRequestError("BioEmu2 target identity is invalid")
+        try:
+            coordinate_plan = build_bioemu2_coordinates(targets, ordered_seeds, samples_per_seed, bioemu2_settings=bioemu2_settings)
+        except BioEmu2ContractError as exc:
+            raise ConformationalMappingRequestError(str(exc)) from exc
     if backend == "external_import" and values.get("import_receipt_id") not in (None, ""):
         request_fields["import_receipt_id"] = _strict_nonempty_string(
             values["import_receipt_id"], field="import_receipt_id"
@@ -1067,8 +1173,9 @@ def validate_materialized_coordinate_plan(
     recoverable_fields = {
         "backend", "targets", "ordered_seeds", "samples_per_seed",
         "feature_policy", "runtime_policy", "analysis_policy", "run_record",
-        "state_landscape_comparison", "confornets", "opendde", "protenix_snapshot_id", "opendde_snapshot_id",
+        "state_landscape_comparison", "confornets", "opendde", "bioemu2", "protenix_snapshot_id", "opendde_snapshot_id",
         "import_receipt_id", "resolved_import_entries",
+        "frustratometer_requiredness", "frustratometer_selection", "frustratometer_settings",
     }
     request_params = {
         key: request_json[key]
@@ -1283,7 +1390,7 @@ def materialize_trusted_internal_request(
     return MaterializedRequest(
         request_path=request_path,
         coordinate_plan_path=coordinate_plan_path,
-        launch_params=canonical_launch_params(request_path),
+        launch_params=canonical_launch_params(request_path, request=request),
         request_sha256=request["request_sha256"],
         coordinate_plan_sha256=plan["coordinate_plan_sha256"],
     )

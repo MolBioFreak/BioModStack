@@ -4,12 +4,12 @@ icon: route
 color: "#F97316"
 experimental: false
 description: >
-  Complete-complex Protenix v2 ensembles, ConforNets/imports, and
-  Frustratometer landscapes.
+  Complete-complex Protenix v2 and BioEmu2 all-atom ensembles, ConforNets/imports,
+  and optional PyTorch Frustratometer landscapes.
 goal: Generate or import independent structural hypotheses, preserve their exact coordinates, and compare mapped energetic landscapes without treating hypotheses as physical populations.
 status: Dedicated typed launcher; the generic jobs endpoint remains intentionally disabled.
 stages:
-  - {name: Generate, tool: Protenix v2, description: Produce complete-complex ensembles over every authenticated target × ordered seed × sample coordinate.}
+  - {name: Generate, tool: Protenix v2 / BioEmu2, description: Produce complete-complex ensembles over every authenticated target × ordered seed × sample coordinate.}
   - {name: Alternatives, tool: ConforNets / secure import, description: Run canonical single-chain ConforNets tasks or admit immutable registered structure hypotheses.}
   - {name: Normalize, tool: Residue mapping, description: Normalize chain and residue identities while preserving native artifacts and exact backend coordinates.}
   - {name: Analyze, tool: PyTorch Frustratometer landscapes, description: Retain mapped exact-20 energetic landscapes for every admitted hypothesis.}
@@ -19,16 +19,16 @@ preset_params:
   template_mode_id: map
   workflow_model_topic: conformational_mapping
 user_params:
-  - {name: backend, label: Backend, type: select, required: true, default: protenix_v2_ensemble, options: [protenix_v2_ensemble, opendde_v2_ensemble, confornets, external_import]}
+  - {name: backend, label: Backend, type: select, required: true, default: protenix_v2_ensemble, options: [protenix_v2_ensemble, opendde_v2_ensemble, bioemu2_ensemble, confornets, external_import]}
   - name: ordered_seeds
     label: Ordered seeds
     type: text
     required: true
     default: "101,202,303,404,505"
-    description: Complete-complex ensemble sampling axis (Protenix v2 / OpenDDE v2). The dedicated launcher emits the fixed sentinel for other backends.
+    description: Ensemble sampling seed axis for Protenix v2, OpenDDE v2, and BioEmu2. The dedicated launcher emits the fixed sentinel for ConforNets and external import.
     condition:
       param: backend
-      values: [protenix_v2_ensemble, opendde_v2_ensemble]
+      values: [protenix_v2_ensemble, opendde_v2_ensemble, bioemu2_ensemble]
   - name: samples_per_seed
     label: Samples per seed
     type: number
@@ -36,10 +36,10 @@ user_params:
     default: 5
     min: 1
     max: 100
-    description: Complete-complex ensemble sampling axis (Protenix v2 / OpenDDE v2). ConforNets uses its typed samples control and external import has one admitted structure.
+    description: Samples per seed for Protenix v2, OpenDDE v2, and BioEmu2. ConforNets uses its typed samples control and external import has one admitted structure.
     condition:
       param: backend
-      values: [protenix_v2_ensemble, opendde_v2_ensemble]
+      values: [protenix_v2_ensemble, opendde_v2_ensemble, bioemu2_ensemble]
   - {name: registered_snapshot_id, label: Registered complex snapshot ID, type: string, required: false, description: Server registry ID only; host paths are not accepted.}
   - {name: registered_artifact_ids, label: Registered import IDs, type: text, required: false, description: JSON array containing exactly one explicitly registered immutable mmCIF artifact for external import.}
   - {name: registered_sequence_id, label: Registered sequence ID, type: string, required: false, description: ConforNets protein-sequence registry ID.}
@@ -51,10 +51,10 @@ user_params:
     label: Feature policy
     type: text
     required: true
-    description: Versioned JSON object with explicit protein-MSA, template and RNA-MSA booleans for Protenix v2 and OpenDDE v2 (OpenDDE enforces templates_enabled=false and rna_msa_enabled=false).
+    description: Versioned JSON object with MSA and feature controls for Protenix v2, OpenDDE v2 (templates_enabled=false and rna_msa_enabled=false), and BioEmu2.
     condition:
       param: backend
-      values: [protenix_v2_ensemble, opendde_v2_ensemble]
+      values: [protenix_v2_ensemble, opendde_v2_ensemble, bioemu2_ensemble]
   - name: runtime_policy
     label: Runtime policy
     type: text
@@ -72,3 +72,19 @@ user_params:
       param: backend
       values: [opendde_v2_ensemble]
   - {name: confornets, label: ConforNets controls, type: text, required: false, description: JSON object containing task, run, saved-step, network, sample, diffusion, optimization, confidence and evaluation controls; chain, test case, benchmark, source paths and runtime identity are server-owned.}
+  - name: bioemu2
+    label: BioEmu2 controls
+    type: text
+    required: false
+    description: JSON object containing BioEmu2 mode, sampler preset, num_steps, batch_size, precision, matmul_precision, physicality_filter_mode, contacts, compute_pairwise_rmsd, and optional sampling_kind/propagation controls.
+    condition:
+      param: backend
+      values: [bioemu2_ensemble]
+  - name: registered_x0_artifact_ids
+    label: Registered BioEmu2 x0 starting structures
+    type: text
+    required: false
+    description: JSON array of registered mmCIF artifact IDs (1..64) used exclusively as starting structures x0 for BioEmu2 time-lagged propagation runs.
+    condition:
+      param: backend
+      values: [bioemu2_ensemble]

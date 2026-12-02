@@ -86,16 +86,20 @@ test('launcher exposes state-conditioned PyTorch Frustratometer comparison as an
     assert.match(api, /state_landscape_comparison\?:/);
 });
 
-test('launcher uses the shared global PyTorch Frustratometer settings plane and fails closed on configuration', () => {
+test('launcher uses the shared global PyTorch Frustratometer settings plane with opt-in default and fail-closed enabled config', () => {
     const launcher = source('conformationalMapping/ConformationalMappingLauncher.tsx');
     const api = source('conformationalMapping/conformationalMappingApi.ts');
     assert.match(launcher, /FrustratometerSettingsPanel/);
     assert.match(launcher, /useModelIntegrationConfig\(/);
     assert.match(launcher, /workflows\?\.conformational_mapping/);
     assert.match(launcher, /frustratometerConfigurationReady/);
-    assert.match(launcher, /frustratometer_settings: enforceCmFrustratometerSettings/);
+    assert.match(launcher, /Run PyTorch Frustratometer/);
+    assert.match(launcher, /frustratometerEnabled: false/);
+    assert.match(launcher, /payload\.frustratometer_settings = enforceCmFrustratometerSettings/);
     assert.match(launcher, /hydrateFrustratometerSettings/);
-    assert.match(api, /frustratometer_settings: FrustratometerSettings/);
+    assert.match(api, /frustratometer_requiredness\?: CmFrustratometerRequiredness/);
+    assert.match(api, /frustratometer_selection\?: CmFrustratometerSelection/);
+    assert.match(api, /frustratometer_settings\?: FrustratometerSettings/);
 });
 
 test('launcher can register a pasted canonical protein sequence into the existing immutable source registry', () => {
@@ -140,10 +144,12 @@ test('template makes Protenix-only controls conditional on the selected backend'
         return template.slice(start, next === -1 ? undefined : next);
     };
 
-    for (const name of ['ordered_seeds', 'samples_per_seed', 'feature_policy', 'runtime_policy']) {
+    for (const name of ['ordered_seeds', 'samples_per_seed', 'feature_policy']) {
         const block = paramBlock(name);
-        assert.match(block, /condition:\s*\n\s+param: backend\s*\n\s+values: \[protenix_v2_ensemble\]/);
+        assert.match(block, /condition:\s*\n\s+param: backend\s*\n\s+values: \[protenix_v2_ensemble, bioemu2_ensemble\]/);
     }
+    assert.match(paramBlock('runtime_policy'), /condition:\s*\n\s+param: backend\s*\n\s+values: \[protenix_v2_ensemble\]/);
+    assert.match(paramBlock('bioemu2'), /condition:\s*\n\s+param: backend\s*\n\s+values: \[bioemu2_ensemble\]/);
 });
 
 test('server-owned policy and singular external artifact contracts stay out of editable launcher state', () => {
@@ -219,4 +225,22 @@ test('ConforNets starts with one explicit seed and server-derived chain authorit
     assert.match(launcher, /if \(form\.task === 'transfer' && !selectedTransfer\) errors\.push/);
     assert.match(launcher, /form\.task === 'diversity' \|\| form\.task === 'mse'/);
     assert.doesNotMatch(launcher, />Chain ID<input/);
+});
+
+
+test('launcher and template state expose BioEmu2 all-atom ensemble backend, controls, and opt-in physicality filter', () => {
+    const launcher = source('conformationalMapping/ConformationalMappingLauncher.tsx');
+    const api = source('conformationalMapping/conformationalMappingApi.ts');
+    const state = source('jobSubmissionTemplateState.ts');
+    assert.match(launcher, /bioemu2_ensemble/);
+    assert.match(launcher, /BioEmu2 \(All-Atom Ensemble\)/);
+    assert.match(launcher, /Exclude physicality-rejected frames from Frustratometer/);
+    assert.match(launcher, /Contact conditioning/);
+    assert.match(launcher, /Compute pairwise CA-RMSD/);
+    assert.match(api, /export interface CmBioEmu2Settings/);
+    assert.match(api, /export interface CmCandidatePhysicality/);
+    assert.match(api, /export interface CmBioEmu2MdsSummary/);
+    assert.match(api, /bioemu2\?: CmBioEmu2Settings/);
+    assert.match(state, /normalizeBioEmu2TemplateDraft/);
+    assert.match(state, /serializeConformationalMappingTemplateDraft/);
 });

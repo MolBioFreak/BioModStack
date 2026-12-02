@@ -3,8 +3,8 @@
 
 Supports both:
 1. Standalone CLI attestation against a host SIF image and weights root:
-     python3 scripts/attest_opendde_runtime.py --image /mnt/BioModStack/apptainer/opendde.sif \
-       --weights-dir /mnt/BioModStack/weights/opendde --json
+     python3 scripts/attest_opendde_runtime.py --image <container_dir>/opendde.sif \
+       --weights-dir <weights_root>/opendde --json
 2. Canonical Conformational Mapping runtime attestation (`build_runtime_attestation`)
    against immutable `/opt/opendde/BUILD_PROVENANCE.json` (zero `.git` dependency),
    the sealed checkpoint SHA-256, the host image receipt, and the executed wrapper.
@@ -57,8 +57,13 @@ REQUIRED_COMMON_FILES: tuple[str, ...] = (
     "common/release_date_cache.json",
 )
 
-DEFAULT_IMAGE_PATH = Path("/mnt/BioModStack/apptainer/opendde.sif")
-DEFAULT_WEIGHTS_DIR = Path("/mnt/BioModStack/weights/opendde")
+def _default_data_root() -> Path:
+    raw = os.environ.get("BMS_DATA", "").strip()
+    return Path(raw) if raw else (Path.home() / ".biomodstack")
+
+
+DEFAULT_IMAGE_PATH = Path(os.environ.get("BMS_CONTAINER_DIR", "").strip() or (_default_data_root() / "apptainer")) / "opendde.sif"
+DEFAULT_WEIGHTS_DIR = Path(os.environ.get("BMS_WEIGHTS", "").strip() or (_default_data_root() / "weights")) / "opendde"
 
 
 class OpenDDERuntimeAttestationError(RuntimeError):
