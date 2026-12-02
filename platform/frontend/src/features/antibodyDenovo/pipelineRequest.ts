@@ -17,6 +17,10 @@ import type { hydrateBinderRound } from '../../lib/binderRound';
 import {
     DEFAULT_RFA_LOOP_LENGTH_RANGES,
     buildManualCdrPositionsByLoop,
+    normalizeOpenDDELayerNormType,
+    normalizeOpenDDETfgRigid,
+    sanitizeOpenDDEDistanceConstraint,
+    sanitizeOpenDDETfgConstraint,
 } from './helpers';
 import type {
     DesignMode,
@@ -139,6 +143,9 @@ export const buildPipelineWorkflowRequest = (
     const antibodyPipelineMode = input.isRefinementMode
         ? ANTIBODY_REFINEMENT_PIPELINE_MODE
         : ANTIBODY_DENOVO_PIPELINE_MODE;
+    const openddeDistanceConstraint = sanitizeOpenDDEDistanceConstraint(input.qualitySettings.opendde_distance_constraint);
+    const openddeTfgConstraint = sanitizeOpenDDETfgConstraint(input.qualitySettings.opendde_tfg_constraint);
+    const openddeTfgRigid = normalizeOpenDDETfgRigid(input.qualitySettings.opendde_tfg_rigid);
 
     return {
         name: input.jobName,
@@ -243,7 +250,19 @@ export const buildPipelineWorkflowRequest = (
             opendde_enable_fusion: input.qualitySettings.opendde_enable_fusion,
             opendde_enable_tf32: input.qualitySettings.opendde_enable_tf32,
             opendde_deterministic: input.qualitySettings.opendde_deterministic,
+            opendde_layernorm_type: normalizeOpenDDELayerNormType(input.qualitySettings.opendde_layernorm_type),
+            opendde_enable_epitope_constraint: Boolean(input.qualitySettings.opendde_enable_epitope_constraint),
+            opendde_epitope_max_distance: input.qualitySettings.opendde_epitope_max_distance,
             opendde_use_tfg_guidance: input.qualitySettings.opendde_use_tfg_guidance,
+            opendde_tfg_rigid: openddeTfgRigid.length > 0 ? openddeTfgRigid : undefined,
+            ...(openddeDistanceConstraint ? {
+                opendde_distance_constraint: openddeDistanceConstraint,
+                distance_constraint: openddeDistanceConstraint,
+            } : {}),
+            ...(openddeTfgConstraint ? {
+                opendde_tfg_constraint: openddeTfgConstraint,
+                constraint: openddeTfgConstraint,
+            } : {}),
             opendde_need_atom_confidence: input.qualitySettings.opendde_need_atom_confidence,
             opendde_cp_size: input.qualitySettings.opendde_cp_size,
             colabfold_api_host: input.qualitySettings.colabfold_api_host.trim() || undefined,

@@ -11,7 +11,14 @@ import type { CDRDefinition } from '../../components/CDRRangeSelector';
 import type { QualitySettings, PPIFlowStageMode, PPIFlowRegionMode } from '../../components/QualitySettingsPanel';
 import type { RfScreeningScope } from '../../lib/api';
 import type { hydrateBinderRound } from '../../lib/binderRound';
-import { DEFAULT_RFA_LOOP_LENGTH_RANGES, serializeSabdabFramework } from './helpers';
+import {
+    DEFAULT_RFA_LOOP_LENGTH_RANGES,
+    normalizeOpenDDELayerNormType,
+    normalizeOpenDDETfgRigid,
+    sanitizeOpenDDEDistanceConstraint,
+    sanitizeOpenDDETfgConstraint,
+    serializeSabdabFramework,
+} from './helpers';
 import type {
     BoltzgenCheckpointMode,
     BoltzgenScaffoldSource,
@@ -125,7 +132,11 @@ export interface AuthoringDraftInput {
     manualCDRDefinitions: CDRDefinition[];
 }
 
-export const buildAuthoringDraft = (input: AuthoringDraftInput): Record<string, UntypedApiValue> => ({
+export const buildAuthoringDraft = (input: AuthoringDraftInput): Record<string, UntypedApiValue> => {
+    const openddeDistanceConstraint = sanitizeOpenDDEDistanceConstraint(input.qualitySettings.opendde_distance_constraint);
+    const openddeTfgConstraint = sanitizeOpenDDETfgConstraint(input.qualitySettings.opendde_tfg_constraint);
+    const openddeTfgRigid = normalizeOpenDDETfgRigid(input.qualitySettings.opendde_tfg_rigid);
+    return ({
     ...input.retainedDraft,
     ...(!input.isRefinementMode ? input.roundDraft : {}),
     bindcraft2_settings: input.requestedBc2Settings,
@@ -202,7 +213,19 @@ export const buildAuthoringDraft = (input: AuthoringDraftInput): Record<string, 
     opendde_enable_fusion: input.qualitySettings.opendde_enable_fusion,
     opendde_enable_tf32: input.qualitySettings.opendde_enable_tf32,
     opendde_deterministic: input.qualitySettings.opendde_deterministic,
+    opendde_layernorm_type: normalizeOpenDDELayerNormType(input.qualitySettings.opendde_layernorm_type),
+    opendde_enable_epitope_constraint: Boolean(input.qualitySettings.opendde_enable_epitope_constraint),
+    opendde_epitope_max_distance: input.qualitySettings.opendde_epitope_max_distance,
     opendde_use_tfg_guidance: input.qualitySettings.opendde_use_tfg_guidance,
+    opendde_tfg_rigid: openddeTfgRigid.length > 0 ? openddeTfgRigid : undefined,
+    ...(openddeDistanceConstraint ? {
+        opendde_distance_constraint: openddeDistanceConstraint,
+        distance_constraint: openddeDistanceConstraint,
+    } : {}),
+    ...(openddeTfgConstraint ? {
+        opendde_tfg_constraint: openddeTfgConstraint,
+        constraint: openddeTfgConstraint,
+    } : {}),
     opendde_need_atom_confidence: input.qualitySettings.opendde_need_atom_confidence,
     opendde_cp_size: input.qualitySettings.opendde_cp_size,
     colabfold_api_host: input.qualitySettings.colabfold_api_host.trim() || undefined,
@@ -338,7 +361,8 @@ export const buildAuthoringDraft = (input: AuthoringDraftInput): Record<string, 
         ...d,
         residues: Array.from(d.residues),
     })),
-});
+    });
+};
 
 export const buildWorkspaceSections = (deNovoGenerator: DeNovoGenerator | null) => (
     deNovoGenerator === 'boltzgen'

@@ -6,12 +6,16 @@ interface StructureValidationSettingsSectionProps {
     settings: QualitySettings;
     structureValidator: 'boltz2' | 'protenix' | 'esmfold2' | 'opendde';
     updateSetting: UpdateQualitySetting;
+    onSettingsChange?: (settings: QualitySettings) => void;
+    selectedHotspots?: string[];
 }
 
 export const StructureValidationSettingsSection: React.FC<StructureValidationSettingsSectionProps> = ({
     settings,
     structureValidator,
     updateSetting,
+    onSettingsChange,
+    selectedHotspots,
 }) => (
     <div className="space-y-3 pt-3 border-t border-slate-700/50">
         {structureValidator === 'protenix' ? (
@@ -230,7 +234,12 @@ export const StructureValidationSettingsSection: React.FC<StructureValidationSet
                 )}
             </>
         ) : structureValidator === 'opendde' ? (
-            <OpenDDEValidationSettingsSection settings={settings} updateSetting={updateSetting} />
+            <OpenDDEValidationSettingsSection
+                settings={settings}
+                updateSetting={updateSetting}
+                onSettingsChange={onSettingsChange}
+                selectedHotspots={selectedHotspots}
+            />
         ) : (
             <>
                 <div className="flex items-center gap-2 text-sm font-medium text-accent">

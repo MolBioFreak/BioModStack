@@ -1,4 +1,9 @@
 import type { ColabfoldMsaSettings } from '../../lib/msaPolicy';
+import type {
+    OpenDDEDistanceConstraint,
+    OpenDDELayerNormType,
+    OpenDDETfgConstraint,
+} from '../opendde/chemistryModel/types';
 
 export type PPIFlowStageMode = 'off' | 'post_rfantibody' | 'post_ppiflow' | 'post_fampnn' | 'both';
 export type PPIFlowRegionMode = 'selected_cdrs' | 'all_cdrs' | 'framework_only' | 'all_antibody';
@@ -71,7 +76,13 @@ export interface QualitySettings extends Partial<ColabfoldMsaSettings> {
     opendde_enable_fusion: boolean;
     opendde_enable_tf32: boolean;
     opendde_deterministic: boolean;
+    opendde_layernorm_type: OpenDDELayerNormType;
+    opendde_enable_epitope_constraint: boolean;
+    opendde_epitope_max_distance: number;
     opendde_use_tfg_guidance: boolean;
+    opendde_tfg_rigid: string[];
+    opendde_distance_constraint?: OpenDDEDistanceConstraint;
+    opendde_tfg_constraint?: OpenDDETfgConstraint;
     opendde_need_atom_confidence: boolean;
     opendde_cp_size: number;
     colabfold_api_host: string;
@@ -171,6 +182,7 @@ export interface QualitySettingsPanelProps {
     showCalibySettings?: boolean;
     showPreValidationFiltering?: boolean;
     showPostValidationFiltering?: boolean;
+    selectedHotspots?: string[];
 }
 
 export interface PPIFlowSettingsFieldsProps {

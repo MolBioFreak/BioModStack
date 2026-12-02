@@ -138,7 +138,13 @@ const DEFAULT_OPENDDE_RUNTIME_SETTINGS: Pick<
     | 'opendde_enable_fusion'
     | 'opendde_enable_tf32'
     | 'opendde_deterministic'
+    | 'opendde_layernorm_type'
+    | 'opendde_enable_epitope_constraint'
+    | 'opendde_epitope_max_distance'
     | 'opendde_use_tfg_guidance'
+    | 'opendde_tfg_rigid'
+    | 'opendde_distance_constraint'
+    | 'opendde_tfg_constraint'
     | 'opendde_need_atom_confidence'
     | 'opendde_cp_size'
 > = {
@@ -155,7 +161,13 @@ const DEFAULT_OPENDDE_RUNTIME_SETTINGS: Pick<
     opendde_enable_fusion: true,
     opendde_enable_tf32: true,
     opendde_deterministic: false,
+    opendde_layernorm_type: 'torch',
+    opendde_enable_epitope_constraint: false,
+    opendde_epitope_max_distance: 8.0,
     opendde_use_tfg_guidance: false,
+    opendde_tfg_rigid: [],
+    opendde_distance_constraint: undefined,
+    opendde_tfg_constraint: undefined,
     opendde_need_atom_confidence: true,
     opendde_cp_size: 1,
 };

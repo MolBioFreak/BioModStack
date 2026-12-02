@@ -19,6 +19,7 @@ export const OperationsSettingsPanel = ({ controller }: OperationsSettingsPanelP
         showCalibyQualitySettings,
     } = controller;
     const { isRefinementMode, refinementSourceIsPpiFlow } = controller.refinement;
+    const { selectedResidues } = controller.target;
     return (
         <div hidden={sectionHidden('operations')} className="space-y-5">
         {!isRefinementMode && showOnlyCoreGeneratorStep && (
@@ -214,6 +215,7 @@ export const OperationsSettingsPanel = ({ controller }: OperationsSettingsPanelP
             showCalibySettings={showCalibyQualitySettings}
             showPreValidationFiltering={effectiveSeqDesigner === 'fampnn' && effectiveRunStructureValidation}
             showPostValidationFiltering={effectiveRunStructureValidation && structureValidator !== 'esmfold2'}
+            selectedHotspots={Array.from(selectedResidues).sort()}
         />
         )}
 

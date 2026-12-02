@@ -10,6 +10,12 @@ import type {
     PPIFlowObjectiveMode,
 } from '../../components/QualitySettingsPanel';
 import { PRESETS, normalizePpiFlowTuningProfile } from '../../components/qualitySettingsLogic';
+import {
+    OPENDDE_MAX_DISTANCE_CONSTRAINT_ANGSTROM,
+    type OpenDDEDistanceConstraint,
+    type OpenDDELayerNormType,
+    type OpenDDETfgConstraint,
+} from '../opendde/chemistryModel/types';
 import { hydrateInitialStageSelection } from '../../components/deNovoGeneratorSelection';
 import type { LoopLengthRange } from './types';
 
@@ -142,6 +148,46 @@ export const normalizeProtenixModel = (model?: string): string => {
     return 'protenix-v2';
 };
 
+export const normalizeOpenDDELayerNormType = (raw: unknown): OpenDDELayerNormType =>
+    raw === 'fast_layernorm' ? 'fast_layernorm' : 'torch';
+
+export const normalizeOpenDDETfgRigid = (raw: unknown): string[] => {
+    if (!Array.isArray(raw)) return [];
+    return raw.map((token) => String(token || '').trim()).filter(Boolean);
+};
+
+export const sanitizeOpenDDEDistanceConstraint = (raw: unknown): OpenDDEDistanceConstraint | undefined => {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+    const obj = raw as OpenDDEDistanceConstraint;
+    const site = Array.isArray(obj.site) && obj.site.length > 0 ? structuredClone(obj.site) : undefined;
+    const pair = Array.isArray(obj.pair) && obj.pair.length > 0 ? structuredClone(obj.pair) : undefined;
+    if (!site && !pair) return undefined;
+    return {
+        ...(site ? { site } : {}),
+        ...(pair ? { pair } : {}),
+    };
+};
+
+export const sanitizeOpenDDETfgConstraint = (raw: unknown): OpenDDETfgConstraint | undefined => {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+    const obj = raw as OpenDDETfgConstraint;
+    const movable_chains = Array.isArray(obj.movable_chains) && obj.movable_chains.length > 0
+        ? structuredClone(obj.movable_chains)
+        : undefined;
+    const contact = Array.isArray(obj.contact) && obj.contact.length > 0
+        ? structuredClone(obj.contact)
+        : undefined;
+    const epitope = obj.epitope && typeof obj.epitope === 'object' && Array.isArray(obj.epitope.residues) && obj.epitope.residues.length > 0
+        ? structuredClone(obj.epitope)
+        : undefined;
+    if (!movable_chains && !contact && !epitope) return undefined;
+    return {
+        ...(movable_chains ? { movable_chains } : {}),
+        ...(contact ? { contact } : {}),
+        ...(epitope ? { epitope } : {}),
+    };
+};
+
 export const mergeQualitySettingsFromParams = (params?: Record<string, UntypedApiValue>): QualitySettings => {
     const legacyPresetKey = typeof params?.quality_preset === 'string' && params.quality_preset in PRESETS
         ? (params.quality_preset as keyof typeof PRESETS)
@@ -197,6 +243,36 @@ export const mergeQualitySettingsFromParams = (params?: Record<string, UntypedAp
     if (merged.ppiflow_tuning_profile === 'stage_optimized' && merged.ppiflow_stage_mode === 'both') {
         merged.ppiflow_tuning_profile = 'manual';
     }
+
+    merged.opendde_layernorm_type = normalizeOpenDDELayerNormType(
+        params.opendde_layernorm_type ?? merged.opendde_layernorm_type,
+    );
+    merged.opendde_enable_epitope_constraint = Boolean(
+        params.opendde_enable_epitope_constraint ?? merged.opendde_enable_epitope_constraint,
+    );
+    const rawEpitopeMaxDist = Number(
+        params.opendde_epitope_max_distance ?? merged.opendde_epitope_max_distance,
+    );
+    merged.opendde_epitope_max_distance = Number.isFinite(rawEpitopeMaxDist) && rawEpitopeMaxDist >= 1
+        ? Math.min(OPENDDE_MAX_DISTANCE_CONSTRAINT_ANGSTROM, rawEpitopeMaxDist)
+        : 8.0;
+    merged.opendde_tfg_rigid = normalizeOpenDDETfgRigid(
+        params.opendde_tfg_rigid ?? merged.opendde_tfg_rigid,
+    );
+    merged.opendde_distance_constraint = sanitizeOpenDDEDistanceConstraint(
+        params.opendde_distance_constraint
+        ?? params.distance_constraint
+        ?? params.quality_settings?.opendde_distance_constraint
+        ?? params.qualitySettings?.opendde_distance_constraint
+        ?? merged.opendde_distance_constraint,
+    );
+    merged.opendde_tfg_constraint = sanitizeOpenDDETfgConstraint(
+        params.opendde_tfg_constraint
+        ?? params.constraint
+        ?? params.quality_settings?.opendde_tfg_constraint
+        ?? params.qualitySettings?.opendde_tfg_constraint
+        ?? merged.opendde_tfg_constraint,
+    );
 
     return merged;
 };
