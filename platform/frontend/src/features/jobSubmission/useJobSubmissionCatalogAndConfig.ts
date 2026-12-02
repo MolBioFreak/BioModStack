@@ -96,11 +96,20 @@ export function useJobSubmissionCatalogAndConfig(input: UseJobSubmissionCatalogA
     const templateDetail = selectedTemplateData?.data?.data ?? selectedTemplateData?.data;
 
     const models = (modelsData?.data ?? []).filter((model: UntypedApiValue) => !HIDDEN_MANUAL_MODEL_IDS.includes(model.id));
-    const isNativeBinderGeneration = wizardMode === 'manual' && ['ppiflow', 'boltzgen'].includes(selectedModelId ?? '') && !!selectedModeId;
-    const hasProteinBinderRound = isNativeBinderGeneration
-        && ['protein_binder', 'peptide_binder', 'antibody_binder', 'nanobody_binder'].includes(selectedModeId ?? '');
-    const hasNativeGenerationInventory = isNativeBinderGeneration
-        && (selectedModelId === 'boltzgen' || ['protein_binder', 'peptide_binder', 'antibody_binder', 'nanobody_binder'].includes(selectedModeId ?? ''));
+    const isOpenDDEBackboneDesign = selectedModelId === 'opendde' && selectedModeId === 'design_backbone';
+    const isNativeBinderGeneration = wizardMode === 'manual' && (
+        (['ppiflow', 'boltzgen'].includes(selectedModelId ?? '') && !!selectedModeId)
+        || isOpenDDEBackboneDesign
+    );
+    const hasProteinBinderRound = isNativeBinderGeneration && (
+        ['protein_binder', 'peptide_binder', 'antibody_binder', 'nanobody_binder'].includes(selectedModeId ?? '')
+        || isOpenDDEBackboneDesign
+    );
+    const hasNativeGenerationInventory = isNativeBinderGeneration && (
+        selectedModelId === 'boltzgen'
+        || ['protein_binder', 'peptide_binder', 'antibody_binder', 'nanobody_binder'].includes(selectedModeId ?? '')
+        || isOpenDDEBackboneDesign
+    );
 
     const selectedNativeModelQuery = useQuery({
         queryKey: ['model', selectedModelId],
@@ -220,7 +229,7 @@ export function useJobSubmissionCatalogAndConfig(input: UseJobSubmissionCatalogA
     const activeFampnnOverrides = fampnnLaunchParams.fampnn_analysis_overrides;
     const fampnnError = computeFampnnError(usesFampnn, unsupportedFampnnParent, activeFampnnOverrides);
 
-    const nativeBinderModeMissing = wizardMode === 'manual' && ['boltzgen', 'ppiflow'].includes(selectedModelId ?? '') && !selectedMode;
+    const nativeBinderModeMissing = wizardMode === 'manual' && (['boltzgen', 'ppiflow'].includes(selectedModelId ?? '') || isOpenDDEBackboneDesign) && !selectedMode;
     const isReady = !nativeBinderModeMissing && !fampnnError && frustratometerConfigurationReady && Boolean(
         (isTemplateMode && selectedTemplateId && templateLaunchName && templateDetail && missingRequiredTemplateParams.length === 0) ||
         (wizardMode === 'manual' && jobName && selectedModelId && selectedModeId),

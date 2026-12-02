@@ -1,5 +1,8 @@
 import { lazy } from 'react';
 import { nativeBinderDraft, type NativeBinderModel } from '../../lib/nativeBinderAuthoring';
+import type { BinderNativeRoute, BinderSourceHandoff } from '../../components/BinderGeneratorChooser';
+import type { ExistingDeNovoGenerator } from '../../components/deNovoGeneratorSelection';
+import { buildBinderNativeRouteDestination } from './jobSubmissionRouting';
 import { FampnnAnalysisControls } from '../../components/FampnnAnalysisControls';
 import { foldCpConfidenceCaveat, foldCpTopologyMeaning } from '../../components/FoldCpTopologyControl';
 import { LigandSelector } from '../../components/LigandSelector';
@@ -42,6 +45,7 @@ export function ManualModelConfigSection({ state }: ManualModelConfigSectionProp
         setClonedValues,
         setWizardMode,
         setSelectedTemplateId,
+        setSelectedModelId,
         setSelectedModeId,
         setEngineChooserOpen,
         isSequenceContinuation,
@@ -107,7 +111,7 @@ export function ManualModelConfigSection({ state }: ManualModelConfigSectionProp
                             />
                         </label>
                     )}
-                    {['boltzgen', 'ppiflow'].includes(selectedModelId ?? '') && (
+                    {isNativeBinderGeneration && (
                         <label className="block text-sm text-[var(--text-secondary)]">
                             Job name
                             <input
@@ -136,7 +140,7 @@ export function ManualModelConfigSection({ state }: ManualModelConfigSectionProp
                                     switchSequenceModel(selectedModelId, mode);
                                     return;
                                 }
-                                if (['boltzgen', 'ppiflow'].includes(selectedModelId ?? '')) {
+                                if (isNativeBinderGeneration) {
                                     saveBinderNativeDraft(`${selectedModelId}:${selectedModeId}`, nativeBinderDraft(params, jobName));
                                     const sourceContext = Object.fromEntries(Object.entries(params).filter(([key]) => [
                                         'target_pdb', 'target_source', 'target_model_number', 'selected_chain', 'selected_residues', 'binder_source_handoff', 'framework_pdb',
@@ -166,53 +170,113 @@ export function ManualModelConfigSection({ state }: ManualModelConfigSectionProp
                         )}
                     </div>
 
-                    {isNativeBinderGeneration && selectedMode && (
-                        <>
-                            <button
-                                type="button"
-                                onClick={() => {
-                                    saveBinderNativeDraft(`${selectedModelId}:${selectedModeId}`, nativeBinderDraft(params, jobName));
-                                    const saved = binderDraftRef.current ?? params.binder_workflow_draft;
-                                    const source = params.target_source;
-                                    const inherited = {
-                                        target_pdb: params.target_pdb ?? params.boltzgen_target_pdb_path,
-                                        target_source: source,
-                                        selected_chain: params.target_chain ?? params.antigen_chain ?? params.target_chains,
-                                        selected_residues: params.selected_residues,
-                                        target_model_number: params.target_model_number,
-                                    };
-                                    setBinderInitialDraft({ ...inherited, ...saved });
-                                    setClonedValues(undefined);
-                                    setWizardMode('templates');
-                                    setSelectedTemplateId('binder_design');
-                                    setEngineChooserOpen(true);
-                                }}
-                            >
-                                Change generation engine
-                            </button>
-                            {nativeGenerationQuery.error && (
-                                <p role="status" className="text-sm text-amber-500">
-                                    {nativeGenerationQuery.error.message} Catalog controls remain available; the native inventory may contain additional settings.
-                                </p>
-                            )}
-                            <NativeBinderGeneration
-                                key={`${selectedModelId}:${selectedModeId}`}
-                                model={selectedModelId as NativeBinderModel}
-                                mode={selectedModeId!}
-                                generationSlot={hasProteinBinderRound ? <BinderRoundSettings values={params} onChange={(draft) => setParams((previous) => ({ ...previous, ...draft }))} /> : undefined}
-                                parameters={visibleParams}
-                                values={params}
-                                profile={nativeGenerationInventory ? { profile: nativeGenerationInventory.profile, assets: nativeGenerationInventory.assets } : undefined}
-                                nativeBehavior={nativeGenerationInventory?.native_behavior}
-                                onBrowse={setShowFileBrowser}
-                                onPatch={(patch) => setParams((previous) => {
-                                    const next = { ...previous, ...patch };
-                                    saveBinderNativeDraft(`${selectedModelId}:${selectedModeId}`, nativeBinderDraft(next, jobName));
-                                    return next;
-                                })}
-                            />
-                        </>
-                    )}
+                    {isNativeBinderGeneration && selectedMode && (() => {
+                        const currentSources = (): BinderSourceHandoff => {
+                            const targetPath = typeof params.target_pdb === 'string' && params.target_pdb
+                                ? params.target_pdb
+                                : typeof params.boltzgen_target_pdb_path === 'string' && params.boltzgen_target_pdb_path
+                                    ? params.boltzgen_target_pdb_path
+                                    : typeof params.opendde_target_structure_path === 'string' && params.opendde_target_structure_path
+                                        ? params.opendde_target_structure_path
+                                        : '';
+                            const frameworkPath = typeof params.framework_pdb === 'string' && params.framework_pdb
+                                ? params.framework_pdb
+                                : typeof params.scaffold_path === 'string' && params.scaffold_path
+                                    ? params.scaffold_path
+                                    : '';
+                            const targetChain = typeof params.target_chain === 'string' && params.target_chain
+                                ? params.target_chain
+                                : typeof params.antigen_chain === 'string' && params.antigen_chain
+                                    ? params.antigen_chain
+                                    : typeof params.target_chains === 'string' && params.target_chains
+                                        ? params.target_chains
+                                        : typeof params.opendde_target_chains === 'string' && params.opendde_target_chains
+                                            ? params.opendde_target_chains
+                                            : undefined;
+                            const targetRef = params.target_source ?? params.target_pdb_source_reference ?? params.opendde_target_structure_path_source_reference;
+                            return {
+                                ...(targetPath ? {
+                                    target: {
+                                        ...(targetRef ? { reference: targetRef } : {}),
+                                        path: targetPath,
+                                        name: targetRef?.name,
+                                        modelNumber: params.target_model_number ?? targetRef?.modelNumber,
+                                        ...(targetChain ? { chain: targetChain } : {}),
+                                        ...(Array.isArray(params.selected_residues) ? { residues: params.selected_residues } : {}),
+                                    },
+                                } : {}),
+                                ...(frameworkPath ? { framework: { path: frameworkPath, name: params.framework_pdb_source_reference?.name ?? params.scaffold_path_source_reference?.name } } : {}),
+                            };
+                        };
+                        const handleOpenNativeRoute = (route: BinderNativeRoute) => {
+                            saveBinderNativeDraft(`${selectedModelId}:${selectedModeId}`, nativeBinderDraft(params, jobName));
+                            const handoffRoute: BinderNativeRoute = { ...route, sources: route.sources ?? currentSources() };
+                            const destination = buildBinderNativeRouteDestination(handoffRoute, binderDraftRef.current ?? params, binderNativeDrafts.current);
+                            setClonedValues(destination);
+                            setParams(destination);
+                            if (typeof destination.job_name === 'string') setJobName(destination.job_name);
+                            if ('templateId' in route) {
+                                setWizardMode('experimental');
+                                setSelectedTemplateId(route.templateId);
+                            } else {
+                                setWizardMode('manual');
+                                setSelectedTemplateId(null);
+                                setSelectedModelId(route.modelId);
+                                setSelectedModeId(route.mode);
+                            }
+                        };
+                        const handleSelectGenerator = (engine: ExistingDeNovoGenerator) => {
+                            if (engine === 'opendde_co') {
+                                handleOpenNativeRoute({ modelId: 'opendde', mode: 'design_backbone' });
+                                return;
+                            }
+                            saveBinderNativeDraft(`${selectedModelId}:${selectedModeId}`, nativeBinderDraft(params, jobName));
+                            const saved = binderDraftRef.current ?? params.binder_workflow_draft;
+                            const inherited = {
+                                target_pdb: params.target_pdb ?? params.boltzgen_target_pdb_path ?? params.opendde_target_structure_path,
+                                target_source: params.target_source,
+                                selected_chain: params.target_chain ?? params.antigen_chain ?? params.target_chains ?? params.opendde_target_chains,
+                                selected_residues: params.selected_residues,
+                                target_model_number: params.target_model_number,
+                                denovo_generator: engine,
+                            };
+                            setBinderInitialDraft({ ...inherited, ...saved, denovo_generator: engine });
+                            setClonedValues({ ...inherited, ...saved, denovo_generator: engine });
+                            setWizardMode('templates');
+                            setSelectedTemplateId('binder_design');
+                            setEngineChooserOpen(false);
+                        };
+                        return (
+                            <>
+                                {nativeGenerationQuery.error && (
+                                    <p role="status" className="text-sm text-amber-500">
+                                        {nativeGenerationQuery.error.message} Catalog controls remain available; the native inventory may contain additional settings.
+                                    </p>
+                                )}
+                                <NativeBinderGeneration
+                                    key={`${selectedModelId}:${selectedModeId}`}
+                                    model={selectedModelId as NativeBinderModel}
+                                    mode={selectedModeId!}
+                                    onSelectGenerator={handleSelectGenerator}
+                                    onOpenNativeRoute={handleOpenNativeRoute}
+                                    generationSlot={hasProteinBinderRound ? <BinderRoundSettings values={params} onChange={(draft) => setParams((previous) => ({ ...previous, ...draft }))} /> : undefined}
+                                    parameters={visibleParams}
+                                    values={params}
+                                    profile={nativeGenerationInventory ? { profile: nativeGenerationInventory.profile, assets: nativeGenerationInventory.assets } : undefined}
+                                    nativeBehavior={nativeGenerationInventory?.native_behavior}
+                                    onBrowse={setShowFileBrowser}
+                                    onPatch={(patch) => setParams((previous) => {
+                                        const next = { ...previous, ...patch };
+                                        for (const [k, v] of Object.entries(patch)) {
+                                            if (v === undefined) delete next[k];
+                                        }
+                                        saveBinderNativeDraft(`${selectedModelId}:${selectedModeId}`, nativeBinderDraft(next, jobName));
+                                        return next;
+                                    })}
+                                />
+                            </>
+                        );
+                    })()}
                     {isCalibyNative && <CalibyNativeForm mode={selectedModeId!} parameters={visibleParams} values={params} onChange={updateParam} renderScalar={renderSequenceScalar} />}
                     {selectedModelId === 'protonpottsmpnn' && <ProtonPottsSettings parameters={visibleParams} values={params} onChange={updateParam} renderScalar={renderSequenceScalar} />}
                     {isLigandNative && <LigandMPNNDesignForm parameters={visibleParams} values={params} onChange={updateParam} renderScalar={renderSequenceScalar} />}
