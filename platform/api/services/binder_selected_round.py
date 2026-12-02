@@ -510,8 +510,14 @@ async def resolve_ref(session, root, ref, *, snapshot=True, output_format="pdb")
 async def output_refs(session, child):
     refs = [{'kind': 'design', 'job_id': child.id, 'design_id': d.id}
             for d in await session.scalars(select(Design).where(Design.job_id == child.id).order_by(Design.id))]
+    opendde_co_native = False
     if (child.provenance or {}).get('native_generation_publication'):
-        from services.rfd4_proteina_results import read_published_generation_page
+        from services.rfd4_proteina_results import publication_model, read_published_generation_page
+        pub = (child.provenance or {}).get('native_generation_publication') or {}
+        opendde_co_native = (
+            publication_model(child) == 'opendde_co'
+            or pub.get('contract') == 'opendde_co_native_v1'
+        )
         offset = 0
         while True:
             page = await read_published_generation_page(child, session, offset=offset, limit=1000)
@@ -552,12 +558,15 @@ async def output_refs(session, child):
             refs.extend(wire(record['candidate_ref']) for record in records
                         if not (record.get('selected') and record['native_output_id'] in projected))
     # Registered molecular outputs not projected as Designs remain reusable.
+    # OpenDDE v2-CO native publications already enumerate every canonical sample
+    # via read_published_generation_page; avoid duplicating archived original/ UNK CIFs.
     design_paths = {d.pdb_path for d in await session.scalars(select(Design).where(Design.job_id == child.id))}
-    for artifact in await session.scalars(select(JobArtifact).where(JobArtifact.owner_job_id == child.id,
-            JobArtifact.attempt == (child.retry_count or 0)).order_by(JobArtifact.logical_path)):
-        doc = (artifact.provenance or {}).get('native_document')
-        if doc and artifact.storage_path not in design_paths and artifact.media_type in {'chemical/x-pdb', 'chemical/x-mmcif'}:
-            refs.append({'kind': 'native_document', 'job_id': child.id, 'artifact_id': artifact.id})
+    if not opendde_co_native:
+        for artifact in await session.scalars(select(JobArtifact).where(JobArtifact.owner_job_id == child.id,
+                JobArtifact.attempt == (child.retry_count or 0)).order_by(JobArtifact.logical_path)):
+            doc = (artifact.provenance or {}).get('native_document')
+            if doc and artifact.storage_path not in design_paths and artifact.media_type in {'chemical/x-pdb', 'chemical/x-mmcif'}:
+                refs.append({'kind': 'native_document', 'job_id': child.id, 'artifact_id': artifact.id})
     # One registered coordinate projection and its Design are the same source;
     # sequence rows sharing that backbone remain distinct native candidates.
     unique = {}

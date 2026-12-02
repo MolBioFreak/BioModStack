@@ -89,17 +89,40 @@ def candidate_roles(owner, design, request):
     return binder, target
 
 
+def _is_opendde_co_owner(owner) -> bool:
+    from services.rfd4_proteina_results import publication_model
+    if publication_model(owner) == 'opendde_co':
+        return True
+    params = getattr(owner, 'params', None) or {}
+    if (
+        getattr(owner, 'model_id', None) == 'protein_modification_experimental'
+        and getattr(owner, 'mode', None) == 'de_novo_design'
+        and str(
+            params.get('generator_model_id')
+            or params.get('generator')
+            or params.get('pcad_backend')
+            or ''
+        ).strip().lower() == 'opendde_co'
+    ):
+        return True
+    return False
+
+
 def requires_design(owner, design):
     if (owner.provenance or {}).get('binder_round_step', {}).get('stage') == 'sequence_design':
         return False
     # Explicit producer artifact semantics, never composition/name inference.
-    artifact = design.artifact_class or (design.provenance or {}).get('artifact_class')
+    artifact = getattr(design, 'artifact_class', None) or (getattr(design, 'provenance', None) or {}).get('artifact_class')
     if artifact in {'binder_backbone', 'backbone_complex', 'antibody_backbone', 'backbone', 'generated_backbone'}:
         return True
     if artifact in {'binder_complex', 'binder_sequence', 'designed_sequence', 'designed_structure',
                     'antibody_complex', 'sequence_design', 'sequence_designed_complex',
                     'validated_complex', 'post_validation_refined_complex'}:
         return False
+    # OpenDDE v2-CO emits backbone-only UNK-to-GLY outputs needing inverse folding
+    # before structure prediction.
+    if _is_opendde_co_owner(owner):
+        return True
     # These publication owners explicitly emit designed sequence-bearing candidates.
     if owner.model_id in {'bindcraft2', 'boltzgen'}:
         return False
