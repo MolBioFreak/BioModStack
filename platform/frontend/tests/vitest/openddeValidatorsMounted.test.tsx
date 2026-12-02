@@ -81,6 +81,44 @@ describe('OpenDDE v2 validator frontend contracts (Slice 3)', () => {
             const details = renderer!.root.findAllByType('details');
             expect(details.length).toBeGreaterThanOrEqual(1);
             expect(details.every((d) => !d.props.open)).toBe(true);
+
+            const atomConfidenceInput = renderer!.root.findByProps({ 'aria-label': 'OpenDDE atom confidence' });
+            expect(atomConfidenceInput.props.type).toBe('checkbox');
+            expect(atomConfidenceInput.props.checked).toBe(true);
+            expect(atomConfidenceInput.props.disabled).toBe(true);
+            const atomConfidenceLabel = atomConfidenceInput.parent;
+            expect(atomConfidenceLabel?.children.join('')).toContain('required for ipSAE');
+        } finally {
+            await act(async () => renderer?.unmount());
+        }
+    });
+
+    it('locks OpenDDE atom confidence checked and disabled even if settings carry false', async () => {
+        let settings = { ...PRESETS.balanced, opendde_need_atom_confidence: false };
+        let renderer: ReactTestRenderer | undefined;
+        try {
+            await act(async () => {
+                renderer = create(
+                    <QualitySettingsPanel
+                        settings={settings}
+                        onSettingsChange={(next) => { settings = next; }}
+                        structureValidator="opendde"
+                        showStructureValidationSettings={true}
+                        showRfantibodySettings={false}
+                        showFampnnSettings={false}
+                        showCalibySettings={false}
+                        showPreValidationFiltering={false}
+                        showPostValidationFiltering={false}
+                    />,
+                );
+            });
+            const toggleBtn = renderer!.root.findAllByType('button')[0];
+            await act(async () => {
+                toggleBtn.props.onClick();
+            });
+            const atomConfidenceInput = renderer!.root.findByProps({ 'aria-label': 'OpenDDE atom confidence' });
+            expect(atomConfidenceInput.props.checked).toBe(true);
+            expect(atomConfidenceInput.props.disabled).toBe(true);
         } finally {
             await act(async () => renderer?.unmount());
         }

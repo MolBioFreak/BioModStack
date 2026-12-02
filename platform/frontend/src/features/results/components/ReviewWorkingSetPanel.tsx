@@ -337,6 +337,7 @@ export function ReviewWorkingSetPanel() {
                             {([
                                 ['validate_boltz2', 'Boltz-2'],
                                 ['validate_protenix', 'Protenix'],
+                                ['validate_opendde', 'OpenDDE v2'],
                                 ['ppiflow_backbone_refine', 'PPIFlow Backbone'],
                                 ['ppiflow_maturation', 'PPIFlow Maturation'],
                                 ['fampnn_redesign', 'FAMPNN'],

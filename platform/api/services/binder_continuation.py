@@ -464,6 +464,7 @@ PPI_FLOW_STAGE_FLAG_KEYS = {
 ANTIBODY_ITERATION_ACTION_LABELS = {
     "validate_boltz2": "Boltz-2 validation",
     "validate_protenix": "Protenix validation",
+    "validate_opendde": "OpenDDE v2 validation",
     "ppiflow_backbone_refine": "PPIFlow backbone refinement",
     "ppiflow_maturation": "PPIFlow maturation",
     "fampnn_redesign": "FAMPNN redesign",
@@ -543,7 +544,7 @@ def _derive_iteration_stage_metadata(action: str, params: Dict[str, Any]) -> tup
         return "fampnn", "redesign"
     if action_normalized == "caliby_redesign":
         return "caliby", "redesign"
-    if action_normalized in {"validate_boltz2", "validate_protenix"}:
+    if action_normalized in {"validate_boltz2", "validate_protenix", "validate_opendde"}:
         return "validation", action_normalized.replace("validate_", "")
     if action_normalized == "pytorch_frustratometer":
         return "pytorch_frustratometer", "screening"
@@ -771,7 +772,7 @@ def _derive_job_stage_tags(model_id: str, mode: str, params: Dict[str, Any], chi
         return "caliby", caliby_mode or "sequence_design"
     if "fampnn" in model_normalized:
         return "fampnn", mode_normalized or "sequence_design"
-    if model_normalized in {"protenix", "boltz2"} and mode_normalized in {"predict", "complex"}:
+    if model_normalized in {"protenix", "boltz2", "opendde"} and mode_normalized in {"predict", "complex"}:
         return "validation", model_normalized
     if "antibody" in mode_normalized or "antibody" in model_normalized:
         return "antibody", mode_normalized or model_normalized
@@ -1743,7 +1744,7 @@ def _build_antibody_iteration_job(
             status_code=422,
             detail=(
                 f"Unsupported antibody iteration action '{action}'. "
-                "Allowed: validate_boltz2, validate_protenix, ppiflow_backbone_refine, ppiflow_maturation, fampnn_redesign, pytorch_frustratometer, cdr_indel_round, mutation_seeded_refinement, ui_refinement."
+                "Allowed: validate_boltz2, validate_protenix, validate_opendde, ppiflow_backbone_refine, ppiflow_maturation, fampnn_redesign, pytorch_frustratometer, cdr_indel_round, mutation_seeded_refinement, ui_refinement."
             ),
         )
 

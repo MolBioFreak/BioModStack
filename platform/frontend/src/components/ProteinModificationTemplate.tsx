@@ -4,6 +4,11 @@ import { materializeLaProteinaStudioCapture } from '../lib/laProteinaStudioCaptu
 import { LaProteinaEvaluation } from './LaProteinaEvaluation';
 import { DeNovoNativeGenerationSettings } from './DeNovoNativeGenerationSettings';
 import { OtherDeNovoSettings } from './OtherDeNovoSettings';
+import {
+    buildOpenDDEBackboneDesignPayload,
+    hydrateOpenDDEBackboneDesignDraft,
+    validateOpenDDEBackboneDesignDraft,
+} from './OpenDDEBackboneDesignControls';
 import { DiscoJobsInput } from './DiscoJobsInput';
 import { ResequencePanel } from './ResequencePanel';
 import { ExecutionTargetPicker } from './ExecutionTargetPicker';
@@ -48,7 +53,7 @@ interface ProteinModificationTemplateProps {
     }) => void;
 }
 
-type DeNovoBackend = 'disco' | 'laproteina';
+type DeNovoBackend = 'disco' | 'laproteina' | 'opendde_co';
 
 const DE_NOVO_TASK_OPTIONS: Record<DeNovoBackend, Array<{ value: string; label: string }>> = {
     disco: [
@@ -61,6 +66,11 @@ const DE_NOVO_TASK_OPTIONS: Record<DeNovoBackend, Array<{ value: string; label: 
     laproteina: [
         { value: 'unconditional', label: 'Unconditional' },
         { value: 'motif_scaffolding', label: 'Motif scaffolding' },
+    ],
+    opendde_co: [
+        { value: 'unconditional', label: 'Unconditional' },
+        { value: 'motif_scaffolding', label: 'Motif scaffolding' },
+        { value: 'binder_design', label: 'Target-conditioned' },
     ],
 };
 
@@ -203,7 +213,7 @@ export function ProteinModificationTemplate({
         if (!Object.hasOwn(drafts.current, nextKey)) {
             const current = drafts.current[activeKey] ?? {};
             drafts.current[nextKey] = Object.fromEntries(
-                (['disco', 'laproteina'].includes(next.generator ?? '') && ['disco', 'laproteina'].includes(navigation.generator ?? '') ? ['job_name', 'num_designs'] : ['job_name']).filter(key => Object.hasOwn(current, key)).map(key => [key, current[key]]),
+                (['disco', 'laproteina', 'opendde_co'].includes(next.generator ?? '') && ['disco', 'laproteina', 'opendde_co'].includes(navigation.generator ?? '') ? ['job_name', 'num_designs'] : ['job_name']).filter(key => Object.hasOwn(current, key)).map(key => [key, current[key]]),
             );
         }
         if (next.modification_mode === 'de_novo_design' && next.generator) lastTaskByEngine.current[next.generator] = next.design_task ?? 'unconditional';
@@ -275,17 +285,18 @@ export function ProteinModificationTemplate({
                             changeNavigation({ ...navigation, design_task });
                         }}>
                             <option value="unconditional">Explore new folds</option>
-                            {generator !== 'laproteina' && <><option value="dna_conditioned">Design around DNA</option>
+                            {generator !== 'laproteina' && generator !== 'opendde_co' && <><option value="dna_conditioned">Design around DNA</option>
                             <option value="rna_conditioned">Design around RNA</option>
                             <option value="ligand_conditioned">Design around a small molecule</option></>}
-                            {generator === 'laproteina' && <option value="motif_scaffolding">Scaffold a motif</option>}
+                            {(generator === 'laproteina' || generator === 'opendde_co') && <option value="motif_scaffolding">Scaffold a motif</option>}
+                            {generator === 'opendde_co' && <option value="binder_design">Design a binder to a target</option>}
                             {generator === 'disco' && <option value="custom_json">Use a native input document</option>}
-                            {!['unconditional', ...(generator !== 'laproteina' ? ['dna_conditioned', 'rna_conditioned', 'ligand_conditioned'] : []), ...(generator === 'laproteina' ? ['motif_scaffolding'] : []), ...(generator === 'disco' ? ['custom_json'] : [])].includes(task) && <option value={task}>Saved goal ({task})</option>}
+                            {!['unconditional', ...(generator !== 'laproteina' && generator !== 'opendde_co' ? ['dna_conditioned', 'rna_conditioned', 'ligand_conditioned'] : []), ...(generator === 'laproteina' || generator === 'opendde_co' ? ['motif_scaffolding'] : []), ...(generator === 'opendde_co' ? ['binder_design'] : []), ...(generator === 'disco' ? ['custom_json'] : [])].includes(task) && <option value={task}>Saved goal ({task})</option>}
                         </select>
                     </label>}
                     <label className={labelClass}>Engine
                         <select className={fieldClass} value={generator} onChange={event => changeNavigation({ modification_mode: mode, generator: event.target.value, design_task: lastTaskByEngine.current[event.target.value] ?? 'unconditional', native_mode: lastModeByEngine.current[event.target.value] })}>
-                            {['rfd4_proteina', 'disco', 'laproteina', 'complexa'].map(engine => <option key={engine} value={engine}>{engine === 'disco' ? 'DISCO' : engine === 'laproteina' ? 'La-Proteina' : engine === 'rfd4_proteina' ? 'RFD4-Proteina' : engine === 'complexa' ? 'Complexa' : engine}</option>)}
+                            {['rfd4_proteina', 'disco', 'laproteina', 'complexa', 'opendde_co'].map(engine => <option key={engine} value={engine}>{engine === 'disco' ? 'DISCO' : engine === 'laproteina' ? 'La-Proteina' : engine === 'rfd4_proteina' ? 'RFD4-Proteina' : engine === 'complexa' ? 'Complexa' : engine === 'opendde_co' ? 'OpenDDE v2-CO' : engine}</option>)}
                         </select>
                     </label>
                     {nativeModeControl}
@@ -295,7 +306,7 @@ export function ProteinModificationTemplate({
                     : generator === 'rfd4_proteina' || generator === 'complexa' ? <DeNovoNativeGenerationSettings key={activeKey} model={generator}
                     entryVisit={entryVisit} constructionTools={<MolecularConstructionWorkbench initialDraft={construction} onDraftChange={changeConstruction} />} mode={navigation.native_mode ?? 'generate'}
                     initialValues={childValues.current.values} runDetails={runDetails} onDraftChange={reportDraft} suiteView={suiteView} onSuiteViewChange={setSuiteView} />
-                    : ['disco', 'laproteina'].includes(generator) ? <GenerationEditor key={activeKey} initialValues={childValues.current.values} generator={generator as DeNovoBackend}
+                    : ['disco', 'laproteina', 'opendde_co'].includes(generator) ? <GenerationEditor key={activeKey} initialValues={childValues.current.values} generator={generator as DeNovoBackend}
                     designTask={task} runDetails={runDetails} onDraftChange={reportDraft} suiteView={suiteView} onSuiteViewChange={setSuiteView} /> : <p role="alert">No native editor registered for {generator}. Retained settings have not been translated to another engine.</p>}
             </> : mode === 'resequence' ? <ResequencePanel key={activeKey} initialValues={childValues.current.values} onDraftChange={reportDraft} runDetails={runDetails} />
             : <><div className="grid grid-cols-2 gap-3">{nativeModeControl}</div><DeNovoNativeGenerationSettings entryWorkspace={false} key={activeKey} model="rfd4_proteina" mode={navigation.native_mode ?? 'generate'} initialValues={childValues.current.values} runDetails={runDetails} onDraftChange={reportDraft} suiteView={suiteView} onSuiteViewChange={setSuiteView} /></>}
@@ -365,8 +376,25 @@ function GenerationEditor({ initialValues, generator, designTask, onDraftChange,
     const [ligandSdf, setLigandSdf] = useState(initialString(initialValues, 'disco_ligand_sdf', ''));
     const [ligandName, setLigandName] = useState(initialString(initialValues, 'disco_ligand_name', ''));
     const [nucleicSequence, setNucleicSequence] = useState(initialString(initialValues, 'disco_na_sequence', ''));
-    const [nativeControls, setNativeControls] = useState<Record<string, unknown>>(() => Object.fromEntries(
-        ['laproteina_settings', 'disco_settings', 'pcad_laproteina_settings_json', 'pcad_disco_settings_json', 'pcad_disco_jobs_json', 'pcad_disco_jobs_source_path'].filter(key => Object.hasOwn(initialValues, key)).map(key => { let value = initialValues[key]; if (key.endsWith('_json') && typeof value === 'string') { try { value = JSON.parse(value); } catch { /* Retain invalid saved input for explicit repair. */ } } return [key, value]; })));
+    const [nativeControls, setNativeControls] = useState<Record<string, unknown>>(() => {
+        const base = Object.fromEntries(
+            ['laproteina_settings', 'disco_settings', 'opendde_co_settings', 'pcad_laproteina_settings_json', 'pcad_disco_settings_json', 'pcad_opendde_co_settings_json', 'pcad_disco_jobs_json', 'pcad_disco_jobs_source_path']
+                .filter(key => Object.hasOwn(initialValues, key))
+                .map(key => { let value = initialValues[key]; if (key.endsWith('_json') && typeof value === 'string') { try { value = JSON.parse(value); } catch { /* Retain invalid saved input for explicit repair. */ } } return [key, value]; }),
+        );
+        if (backend !== 'opendde_co') return base;
+        const openddeOverlay = {
+            ...settingsObject(base.opendde_co_settings),
+            ...settingsObject(base.pcad_opendde_co_settings_json),
+            ...Object.fromEntries(Object.entries(initialValues).filter(([key]) =>
+                key.startsWith('opendde_') || key === 'distance_constraint' || key === 'constraint')),
+        };
+        return {
+            ...base,
+            ...openddeOverlay,
+            ...(openddeOverlay.opendde_design_task === undefined ? { opendde_design_task: designTask } : {}),
+        };
+    });
     const nativeOverrideKey = `pcad_${backend}_settings_json`;
     const historicalOverrideKey = `${backend}_settings`;
     const newestOverrides = settingsObject(nativeControls[nativeOverrideKey]);
@@ -410,7 +438,15 @@ function GenerationEditor({ initialValues, generator, designTask, onDraftChange,
     const hasEffectiveLaMotif = Boolean(effectiveLaMotif.motif_task_name || (effectiveLaMotif.motif_pdb && (effectiveLaMotif.contig_string || effectiveLaMotif.motif_atom_spec != null)));
     const authorLaMotif = (key: string, value: unknown) => setNativeControls(current => ({ ...current, pcad_laproteina_settings_json: { ...(current.pcad_laproteina_settings_json && typeof current.pcad_laproteina_settings_json === 'object' && !Array.isArray(current.pcad_laproteina_settings_json) ? current.pcad_laproteina_settings_json as Record<string, unknown> : {}), [key]: value } }));
     const retainedAlternativeParams = Object.fromEntries(Object.entries(initialValues).filter(([key]) =>
-        (key.startsWith(`${backend}_`) || key.startsWith(`pcad_${backend}_`)) && !['laproteina_settings', 'disco_settings', 'pcad_laproteina_settings_json', 'pcad_disco_settings_json', 'pcad_disco_jobs_json', 'pcad_disco_jobs_source_path'].includes(key) && key !== 'laproteina_motif_inspection'));
+        (key.startsWith(`${backend}_`) || key.startsWith(`pcad_${backend}_`)) && !['laproteina_settings', 'disco_settings', 'opendde_co_settings', 'pcad_laproteina_settings_json', 'pcad_disco_settings_json', 'pcad_opendde_co_settings_json', 'pcad_disco_jobs_json', 'pcad_disco_jobs_source_path'].includes(key) && key !== 'laproteina_motif_inspection'));
+    const openddeDraft = backend === 'opendde_co'
+        ? hydrateOpenDDEBackboneDesignDraft({
+            ...nativeControls,
+            opendde_design_task: nativeControls.opendde_design_task ?? designTask,
+            ...(targetLengths.trim() && !Object.hasOwn(nativeControls, 'opendde_target_lengths') ? { opendde_target_lengths: targetLengths.trim() } : {}),
+        })
+        : null;
+    const openddeErrors = openddeDraft ? validateOpenDDEBackboneDesignDraft(openddeDraft) : [];
     const [error, setError] = useState<string | null>(null);
     const [sequenceDesign, setSequenceDesign] = useState(() => hydrateGeneralSequenceDesign(initialValues));
     const [sequenceOmitted, setSequenceOmitted] = useState(() => initialValues.sequence_design_omitted === true);
@@ -455,7 +491,7 @@ function GenerationEditor({ initialValues, generator, designTask, onDraftChange,
     };
     // Retain unrecognized editor imports, without reintroducing cleared fields
     // owned by this child or placing extras in the native request.
-    const clearable = new Set<string>(['native_job_request', 'de_novo_drafts', 'generator', 'backend', 'design_task', 'modification_mode', 'native_mode', 'suite_view', 'suite_last_tasks', 'suite_last_modes', 'laproteina_settings', 'disco_settings', 'sequence_design_null', 'sequence_design_omitted', 'pcad_laproteina_settings_json', 'pcad_disco_settings_json', 'pcad_disco_jobs_json', 'pcad_disco_jobs_source_path']);
+    const clearable = new Set<string>(['native_job_request', 'de_novo_drafts', 'generator', 'backend', 'design_task', 'modification_mode', 'native_mode', 'suite_view', 'suite_last_tasks', 'suite_last_modes', 'laproteina_settings', 'disco_settings', 'opendde_co_settings', 'sequence_design_null', 'sequence_design_omitted', 'pcad_laproteina_settings_json', 'pcad_disco_settings_json', 'pcad_opendde_co_settings_json', 'pcad_disco_jobs_json', 'pcad_disco_jobs_source_path']);
     const extras = Object.fromEntries(Object.entries(initialValues).filter(([key]) => !Object.hasOwn(draftValues, key) && !clearable.has(key)));
     const draftJson = JSON.stringify({ ...extras, ...draftValues });
     const submitMutation = useMutation({
@@ -468,6 +504,34 @@ function GenerationEditor({ initialValues, generator, designTask, onDraftChange,
     });
 
     const buildAlternativeWorkflowRequest = () => {
+        if (backend === 'opendde_co') {
+            const payload = buildOpenDDEBackboneDesignPayload(openddeDraft!);
+            const settingsJson = {
+                ...settingsObject(nativeControls.pcad_opendde_co_settings_json),
+                ...payload,
+            };
+            const effectiveTask = String(payload.opendde_design_task ?? designTask);
+            return {
+                ...(sequenceOmitted ? {} : generalSequenceRequest(sequenceDesign)),
+                ...(sequenceNull ? { sequence_design: null } : {}),
+                name: jobName.trim(),
+                model_id: 'protein_modification_experimental',
+                mode: 'de_novo_design',
+                params: {
+                    ...retainedAlternativeParams,
+                    ...payload,
+                    modification_mode: 'de_novo_design',
+                    generator: 'opendde_co',
+                    backend: 'opendde_co',
+                    pcad_backend: 'opendde_co',
+                    design_task: effectiveTask,
+                    pcad_task: effectiveTask,
+                    num_designs: openddeDraft!.opendde_n_sample,
+                    target_lengths: String(payload.opendde_target_lengths ?? targetLengths),
+                    pcad_opendde_co_settings_json: settingsJson,
+                },
+            };
+        }
         const request = {
             ...(sequenceOmitted ? {} : generalSequenceRequest(sequenceDesign)),
             ...(sequenceNull ? { sequence_design: null } : {}),
@@ -527,6 +591,20 @@ function GenerationEditor({ initialValues, generator, designTask, onDraftChange,
             setError('Job name is required.');
             return;
         }
+        if (backend === 'opendde_co') {
+            const effectiveTask = String(openddeDraft?.opendde_design_task ?? designTask);
+            if (!DE_NOVO_TASK_OPTIONS.opendde_co.some((option) => option.value === effectiveTask)) {
+                setError('The OpenDDE v2-CO backend does not support the selected design task.');
+                return;
+            }
+            if (openddeErrors.length > 0) {
+                setError(openddeErrors[0]);
+                return;
+            }
+            try { await submitMutation.mutateAsync(); }
+            catch (cause) { setError(cause instanceof Error ? cause.message : String(cause)); }
+            return;
+        }
         if (Number(numDesigns) < 1 || (!(backend === 'disco' && hasNativeJobs) && !targetLengths.trim())) {
             setError('Provide at least one design and one target length.');
             return;
@@ -556,13 +634,19 @@ function GenerationEditor({ initialValues, generator, designTask, onDraftChange,
         catch (cause) { setError(cause instanceof Error ? cause.message : String(cause)); }
     };
 
-    const workflowRequest = jobName.trim() && Number(numDesigns) >= 1 && (backend === 'disco' && hasNativeJobs || targetLengths.trim()) && DE_NOVO_TASK_OPTIONS[backend].some(option => option.value === designTask) && (backend !== 'laproteina' || designTask !== 'motif_scaffolding' || hasEffectiveLaMotif) && (backend !== 'disco' || hasNativeJobs || (designTask !== 'custom_json' || discoInputJson.trim()) && (designTask !== 'ligand_conditioned' || ligandSdf.trim()) && (!['dna_conditioned', 'rna_conditioned'].includes(designTask) || nucleicSequence.trim())) ? buildAlternativeWorkflowRequest() : null;
+    const openddeValid = backend === 'opendde_co'
+        && Boolean(jobName.trim())
+        && DE_NOVO_TASK_OPTIONS.opendde_co.some(option => option.value === String(openddeDraft?.opendde_design_task ?? designTask))
+        && openddeErrors.length === 0;
+    const workflowRequest = backend === 'opendde_co'
+        ? (openddeValid ? buildAlternativeWorkflowRequest() : null)
+        : (jobName.trim() && Number(numDesigns) >= 1 && (backend === 'disco' && hasNativeJobs || targetLengths.trim()) && DE_NOVO_TASK_OPTIONS[backend].some(option => option.value === designTask) && (backend !== 'laproteina' || designTask !== 'motif_scaffolding' || hasEffectiveLaMotif) && (backend !== 'disco' || hasNativeJobs || (designTask !== 'custom_json' || discoInputJson.trim()) && (designTask !== 'ligand_conditioned' || ligandSdf.trim()) && (!['dna_conditioned', 'rna_conditioned'].includes(designTask) || nucleicSequence.trim())) ? buildAlternativeWorkflowRequest() : null);
     const workflowRequestJson = JSON.stringify(workflowRequest);
     useEffect(() => {
         const values = JSON.parse(draftJson) as Record<string, unknown>;
         // Migrate historical flat drafts without multiplying inactive engine defaults.
         for (const key of Object.keys(values)) {
-            if ((key.startsWith('laproteina_') && generator !== 'laproteina') || (key.startsWith('disco_') && generator !== 'disco')) delete values[key];
+            if ((key.startsWith('laproteina_') && generator !== 'laproteina') || (key.startsWith('disco_') && generator !== 'disco') || (key.startsWith('opendde_') && generator !== 'opendde_co')) delete values[key];
         }
         onDraftChange({ ...values, native_job_request: JSON.parse(workflowRequestJson) });
     }, [draftJson, workflowRequestJson, generator, onDraftChange]);
@@ -602,7 +686,7 @@ function GenerationEditor({ initialValues, generator, designTask, onDraftChange,
             setMolecularDocuments(exact.molecular_documents);
         }
         for (const key of Object.keys(exact)) {
-            if ((key.startsWith('laproteina_') && generator !== 'laproteina') || (key.startsWith('disco_') && generator !== 'disco')) delete exact[key];
+            if ((key.startsWith('laproteina_') && generator !== 'laproteina') || (key.startsWith('disco_') && generator !== 'disco') || (key.startsWith('opendde_') && generator !== 'opendde_co')) delete exact[key];
         }
         snapshot.onDraftChange({ ...exact, native_job_request: request });
         return request as Partial<Job>;
@@ -625,7 +709,7 @@ function GenerationEditor({ initialValues, generator, designTask, onDraftChange,
     const isMotif = backend === 'laproteina' && designTask === 'motif_scaffolding';
     const contextTask = ['ligand_conditioned', 'dna_conditioned', 'rna_conditioned', 'custom_json'].includes(designTask)
         ? designTask as 'ligand_conditioned' | 'dna_conditioned' | 'rna_conditioned' | 'custom_json' : null;
-    const engineName = backend === 'laproteina' ? 'La-Proteina' : 'DISCO';
+    const engineName = backend === 'laproteina' ? 'La-Proteina' : backend === 'opendde_co' ? 'OpenDDE v2-CO' : 'DISCO';
     const updateContext = (patch: { ligandPath?: string; ligandName?: string; nativeJsonPath?: string; sequence?: string }) => {
         if (patch.ligandPath !== undefined) setLigandSdf(patch.ligandPath);
         if (patch.ligandName !== undefined) setLigandName(patch.ligandName);
@@ -670,6 +754,26 @@ function GenerationEditor({ initialValues, generator, designTask, onDraftChange,
             <DeNovoEditorLayout><div className="min-w-0 space-y-5">
             <ProteinDesignSections label="Generation sections" sections={[inputSection, 'Sampling', 'Sequence Design']} active={section} onChange={next => { setSection(next); const view = next === 'Sampling' ? 'advanced' : 'simple'; manualSection.current = suiteView !== view; onSuiteViewChange(view); }} />
             {/* Section navigation is presentation only. Source tools and viewers stay mounted. */}
+            {backend === 'opendde_co' ? (
+                <div hidden={section === 'Sequence Design'} className="space-y-5">
+                    <ProteinDesignPanel title="OpenDDE v2-CO backbone design">
+                        <OtherDeNovoSettings
+                            model={backend}
+                            task={designTask}
+                            requestParams={JSON.parse(JSON.stringify(buildAlternativeWorkflowRequest().params))}
+                            value={{
+                                ...nativeControls,
+                                ...(openddeDraft ? {
+                                    opendde_design_task: openddeDraft.opendde_design_task,
+                                    opendde_target_lengths: openddeDraft.opendde_target_lengths,
+                                } : {}),
+                            }}
+                            onChange={setNativeControls}
+                        />
+                    </ProteinDesignPanel>
+                    <ModelDocumentationLinks topics={['opendde']} compact />
+                </div>
+            ) : <>
             <div hidden={section !== inputSection} className="space-y-5">
             {generator === 'disco' && <p className="text-xs">Use Native jobs for DISCO entities, sequences, modifications and bonds. Studio scaffold coordinates and RFD4 conditions are not DISCO inputs.</p>}
                 {designTask === 'unconditional' ? <ProteinDesignPanel title="Generation" description="Generate new protein candidates.">
@@ -782,13 +886,14 @@ function GenerationEditor({ initialValues, generator, designTask, onDraftChange,
                 </ProteinDesignPanel>
                 <ModelDocumentationLinks topics={backend === 'laproteina' ? ['laproteina'] : ['disco']} compact />
             </div>
+            </>}
             <div hidden={section !== 'Sequence Design'}>
                 <GeneralSequenceDesignSettings value={sequenceDesign} onChange={next => { if (next.invocation_draft?.enabled || next.sequence_design.enabled) { setSequenceOmitted(false); setSequenceNull(false); } setSequenceDesign(next); }} />
             </div>
             </div><DeNovoDocumentEditorPanels /></DeNovoEditorLayout>
             <ProteinDesignRun stickyAction jobName={jobName} onJobNameChange={setJobName} pending={submitMutation.isPending}
                 onSubmit={() => { void submitAlternative(); }} submitLabel="Generate candidates">
-                <DeNovoRunScope task={`${engineName} · ${designTask.replaceAll('_', ' ')}`} documents={backend === 'laproteina' ? (isMotif ? [effectiveMotifPath].filter((path): path is string => typeof path === 'string' && !!path) : []) : ['Native entities / sequence inputs (see task inputs)']} operations={sequenceOmitted || sequenceNull && !sequenceDesign.invocation_draft && !sequenceDesign.sequence_design.enabled ? undefined : generalSequenceRequest(sequenceDesign).sequence_design} />
+                <DeNovoRunScope task={`${engineName} · ${(backend === 'opendde_co' ? String(openddeDraft?.opendde_design_task ?? designTask) : designTask).replaceAll('_', ' ')}`} documents={backend === 'laproteina' ? (isMotif ? [effectiveMotifPath].filter((path): path is string => typeof path === 'string' && !!path) : []) : backend === 'opendde_co' ? [openddeDraft?.opendde_motif_structure_path, openddeDraft?.opendde_target_structure_path, openddeDraft?.opendde_target_ligand_sdf].filter((path): path is string => typeof path === 'string' && Boolean(path.trim())) : ['Native entities / sequence inputs (see task inputs)']} operations={sequenceOmitted || sequenceNull && !sequenceDesign.invocation_draft && !sequenceDesign.sequence_design.enabled ? undefined : generalSequenceRequest(sequenceDesign).sequence_design} />
                 {runDetails}
                 <ExecutionTargetPicker workflowRequest={stableWorkflowRequest} preloadSelection={DE_NOVO_PRELOAD_SELECTION} />
                 {error && <div role="alert" className="text-sm text-[var(--text-primary)]">{error}</div>}

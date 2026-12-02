@@ -9,11 +9,12 @@ import sys
 from schemas import BinderRoundRequest, JobCreate
 
 MODES = {'proteinmpnn': 'design', 'fampnn': 'binder_design', 'caliby_binder': 'design',
-         'protenix': 'complex', 'boltz2': 'complex', 'esmfold2': 'predict'}
+         'protenix': 'complex', 'boltz2': 'complex', 'esmfold2': 'predict', 'opendde': 'complex'}
 
 
 BLIND_FIXED_PARAMETERS = {'protenix_use_template', 'colabfold_use_templates',
-    'protenix_anchor_target', 'protenix_anchor_strict', 'boltz_anchor_target', 'boltz_anchor_strict'}
+    'protenix_anchor_target', 'protenix_anchor_strict', 'boltz_anchor_target', 'boltz_anchor_strict',
+    'opendde_use_tfg_guidance'}
 BOUND_INPUTS = {'input_pdb', 'pdb_paths', 'selected_input_dir', 'selected_input_manifest',
     'source_identity_json', 'binder_chains', 'target_chains', 'design_chain', 'target_chain', 'sequence', 'sequence_name',
     'chain_id', 'pdb_sequence_path', 'pdb_chain_ids', 'dna_sequence', 'dna_chain_id',
@@ -37,7 +38,10 @@ def normalize_request(request, registry=None):
             raise ValueError(f'Unknown {stage.model_id} settings: {sorted(unknown)}')
         if any(stage.params.get(key) for key in BOUND_INPUTS):
             raise ValueError('Round source inputs are bound from the selected candidate and independent target')
-        if stage in result.prediction_stages and any(stage.params.get(key) for key in BLIND_FIXED_PARAMETERS):
+        if stage in result.prediction_stages and (
+            any(stage.params.get(key) for key in BLIND_FIXED_PARAMETERS)
+            or (stage.model_id == 'opendde' and any(stage.params.get(key) for key in ('distance_constraint', 'constraint', 'opendde_tfg_rigid')))
+        ):
             raise ValueError('Blind prediction does not accept pose conditioning')
         defaults = {field.name: deepcopy(field.default) for field in definition.params
                     if field.default is not None and field.name not in BOUND_INPUTS}

@@ -17,6 +17,7 @@ for _p in (str(API_ROOT), str(SCRIPTS_DIR), str(REPO_ROOT)):
 import opendde_backbone_design as engine
 from services import opendde_design_service as svc
 from model_registry import ModelRegistry
+from _remote_fixtures import store
 
 
 SAMPLE_UNK_CIF = '''data_co_test
@@ -200,3 +201,119 @@ def test_denovo_generation_workflow_wires_opendde_co():
     assert 'OpenDDEDesignBackbone' in wf_text
     assert "label 'OpenDDE'" in mod_text
     assert 'opendde_v2_co' in mod_text
+
+
+def test_protein_modification_yaml_generator_enum_includes_opendde_co():
+    reg = ModelRegistry()
+    model = reg.get_model('protein_modification_experimental')
+    assert model is not None
+    gen_param = next(p for p in model.params if p.name == 'generator')
+    assert gen_param.enum is not None
+    assert 'opendde_co' in gen_param.enum
+    for existing in ('rfd4_proteina', 'disco', 'laproteina', 'complexa'):
+        assert existing in gen_param.enum
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('model_id', 'mode', 'job_params'),
+    [
+        ('opendde', 'design_backbone', {'opendde_design_task': 'binder_design'}),
+        ('protein_modification_experimental', 'de_novo_design', {'generator': 'opendde_co', 'design_task': 'binder_design'}),
+    ],
+)
+async def test_opendde_co_native_generation_publication_registration_and_readback(
+    store,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    model_id: str,
+    mode: str,
+    job_params: dict,
+):
+    from sqlalchemy import select
+    from database import Job, JobArtifact
+    from services import rfd4_proteina_results as native_results
+
+    monkeypatch.setenv('BMS_DATA', str(tmp_path))
+    monkeypatch.setenv('BMS_RESULTS_DIR', str(tmp_path))
+
+    output = tmp_path / 'job_out'
+    native_dir = output / 'collected' / 'protein_cad_native'
+    native_dir.mkdir(parents=True)
+
+    pred_root = tmp_path / 'predictions' / 'co_pub' / 'seed_101' / 'predictions'
+    pred_root.mkdir(parents=True)
+    (pred_root / 'co_pub_sample_0.cif').write_text(SAMPLE_UNK_CIF, encoding='utf-8')
+    (pred_root / 'co_pub_summary_confidence_sample_0.json').write_text(
+        json.dumps({'plddt': 88.5, 'ptm': 0.77, 'iptm': 0.61, 'gpde': 0.48, 'ranking_score': 0.64, 'has_clash': False}),
+        encoding='utf-8',
+    )
+    input_json = native_dir / 'input.json'
+    input_json.write_text(
+        json.dumps([{'name': 'co_pub', 'sequences': [{'proteinChain': {'sequence': 'M', 'count': 1}}, {'proteinChain': {'sequence': 'XX', 'count': 1}}]}]),
+        encoding='utf-8',
+    )
+    run_manifest = native_dir / 'opendde_run_manifest.json'
+    run_manifest.write_text(
+        json.dumps({'v2_only': True, 'checkpoint_name': 'opendde_v2_co', 'model_version': 'opendde_v2'}),
+        encoding='utf-8',
+    )
+
+    async with store() as session:
+        job = await session.get(Job, 'job')
+        job.model_id = model_id
+        job.mode = mode
+        job.params = dict(job_params)
+        job.status = 'completed'
+        job.output_dir = str(output)
+        job.provenance = {}
+        await session.commit()
+
+        assert native_results.publication_model(job) == 'opendde_co'
+        assert native_results.has_native_publication(job, output) is False
+
+        engine.publish_backbone_designs(
+            output_dir=native_dir,
+            predictions_dir=tmp_path / 'predictions',
+            request={
+                'job_id': job.id,
+                'job_name': 'co_pub',
+                'backend': 'opendde_co',
+                'task': 'binder_design',
+                'opendde_co': {'opendde_emit_poly_gly_pdb': True},
+            },
+            input_json_path=input_json,
+            run_manifest_path=run_manifest,
+            native_returncode=0,
+            dry_run=False,
+        )
+
+        assert native_results.has_native_publication(job, output) is True
+        receipt = await native_results.publish_native_generation(session, job, output)
+        assert receipt['contract'] == 'opendde_co_native_v1'
+        assert receipt['model_id'] == model_id
+        assert 'design_manifest.json' in receipt['files']
+        assert 'opendde_co_publication.json' in receipt['files']
+        assert await native_results.publish_native_generation(session, job, output) == receipt
+        await session.commit()
+
+    async with store() as session:
+        job = await session.get(Job, 'job')
+        assert native_results.has_native_publication(job) is True
+        artifacts = list((await session.scalars(select(JobArtifact).where(JobArtifact.owner_job_id == job.id))).all())
+        logical_paths = {a.logical_path for a in artifacts}
+        assert 'collected/protein_cad_native/design_manifest.json' in logical_paths
+        assert 'collected/protein_cad_native/opendde_co_publication.json' in logical_paths
+        assert any(p.startswith('collected/protein_cad_native/raw/pdbs/') and p.endswith('.pdb') for p in logical_paths)
+        assert any(p.startswith('collected/protein_cad_native/original/') and p.endswith('.cif') for p in logical_paths)
+
+        page = await native_results.read_published_generation_page(job, session)
+        assert page['model_id'] == 'opendde_co'
+        assert page['owner_model_id'] == model_id
+        assert page['total'] == 1
+        rec = page['records'][0]
+        assert rec['record_kind'] == 'document'
+        assert rec['metrics']['plddt'] == pytest.approx(88.5)
+        assert len(rec['structures']) == 1
+        assert rec['structures'][0]['primary'] is True
+        assert rec['structures'][0]['logical_path'].startswith('collected/protein_cad_native/raw/pdbs/')

@@ -21,7 +21,7 @@ KEY = 'selected_rounds'
 TERMINAL = {'completed', 'failed', 'cancelled'}
 MODES = {'proteinmpnn': 'design', 'fampnn': 'binder_design', 'caliby_binder': 'design',
          'protonpottsmpnn': 'redesign', 'binder_refinement': 'refine',
-         'protenix': 'complex', 'boltz2': 'complex', 'esmfold2': 'predict',
+         'protenix': 'complex', 'boltz2': 'complex', 'esmfold2': 'predict', 'opendde': 'complex',
          'boltz_cp_experimental': 'design', 'molecular_dynamics': 'simulate'}
 
 
@@ -106,6 +106,22 @@ def normalize(request):
                 chemistry = {'covalent_bonds', 'constraint'}
                 for key in chemistry & invocation.params.keys():
                     TypeAdapter(ProtenixChemistry.model_fields[key].annotation).validate_python(invocation.params[key])
+                errors = registry.validate_job_params(model, mode,
+                    {key: value for key, value in invocation.params.items() if key not in chemistry})
+            elif model == 'opendde' and stage.kind == 'prediction':
+                # Validate native OpenDDE v2 chemistry/checkpoint shapes now;
+                # entity/atom references bind once complex_components is built.
+                from pydantic import TypeAdapter
+                from scripts.opendde_chemistry import OpenDDEChemistry, validate_checkpoint_name
+                if invocation.params.get('opendde_checkpoint') is not None:
+                    validate_checkpoint_name(invocation.params['opendde_checkpoint'])
+                chemistry = {'covalent_bonds', 'distance_constraint', 'constraint', 'opendde_tfg_rigid'}
+                for key in chemistry & invocation.params.keys():
+                    if invocation.params[key] is not None:
+                        TypeAdapter(OpenDDEChemistry.model_fields[key].annotation).validate_python(invocation.params[key])
+                for token in invocation.params.get('opendde_tfg_rigid') or []:
+                    if '=' not in token or not token.split('=', 1)[0].strip() or not token.split('=', 1)[1].strip():
+                        raise ValueError(f'Invalid opendde_tfg_rigid entry {token!r}; expected non-empty KEY=VALUE')
                 errors = registry.validate_job_params(model, mode,
                     {key: value for key, value in invocation.params.items() if key not in chemistry})
             else:
@@ -736,7 +752,7 @@ def prediction_request(root, row, target, model, params, placement, *, scope='bi
     for key in BLIND_FIXED_PARAMETERS:
         if key in params:
             params[key] = False
-    for key in ('constraint', 'templates', 'template_path', 'initial_guess', 'pocket', 'contact', 'distogram_conditioning', 'esmf_distogram_conditioning'):
+    for key in ('constraint', 'distance_constraint', 'opendde_tfg_rigid', 'templates', 'template_path', 'initial_guess', 'pocket', 'contact', 'distogram_conditioning', 'esmf_distogram_conditioning'):
         params.pop(key, None)
     if model == 'boltz2' and isinstance(params.get('constraints'), list):
         # Bond chemistry is not pose conditioning. Pocket/contact restraints are.

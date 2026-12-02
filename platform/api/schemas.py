@@ -140,7 +140,7 @@ class BinderRoundDesign(BaseModel):
 
 class BinderRoundPrediction(BaseModel):
     model_config = ConfigDict(extra='forbid')
-    model_id: Literal['protenix', 'boltz2', 'esmfold2']
+    model_id: Literal['protenix', 'boltz2', 'esmfold2', 'opendde']
     params: dict[str, Any] = Field(default_factory=dict)
 
 
@@ -287,7 +287,7 @@ class SelectedRoundStage(BaseModel):
                 raise ValueError('Maturation uses binder_refinement/refine')
         else:
             allowed = ({'proteinmpnn', 'fampnn', 'caliby_binder', 'protonpottsmpnn', 'caliby_experimental', 'ligandmpnn'}
-                       if self.kind == 'sequence_design' else ({'molecular_dynamics'} if self.kind == 'md' else {'protenix', 'boltz2', 'esmfold2', 'boltz_cp_experimental'}))
+                       if self.kind == 'sequence_design' else ({'molecular_dynamics'} if self.kind == 'md' else {'protenix', 'boltz2', 'esmfold2', 'boltz_cp_experimental', 'opendde'}))
             if not self.models or self.model_id or self.mode or self.params:
                 raise ValueError('Design/prediction stages use models')
             if any(m.model_id not in allowed for m in self.models):

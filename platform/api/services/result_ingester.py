@@ -2613,16 +2613,7 @@ _OPENDDE_V2_CHECKPOINTS = frozenset({"opendde_v2", "opendde_v2_co"})
 _OPENDDE_WEIGHTS_LICENSE = "OpenDDE-v2 Community License"
 
 
-def _load_opendde_run_manifest(output_root: Path) -> tuple[Optional[dict[str, Any]], Optional[Path]]:
-    candidates = [
-        output_root / "run" / "opendde" / "opendde_run_manifest.json",
-        output_root / "run" / "opendde_complex" / "opendde_run_manifest.json",
-        output_root / "run" / "opendde" / "original" / "opendde_run_manifest.json",
-        output_root / "run" / "opendde_complex" / "original" / "opendde_run_manifest.json",
-    ]
-    manifest_path = next((p for p in candidates if p.is_file()), None)
-    if manifest_path is None:
-        return None, None
+def _validate_opendde_run_manifest(manifest_path: Path) -> dict[str, Any]:
     raw = json.loads(manifest_path.read_text(encoding="utf-8"))
     if not isinstance(raw, dict):
         raise RuntimeError("OpenDDE run manifest is not a JSON object")
@@ -2637,7 +2628,7 @@ def _load_opendde_run_manifest(output_root: Path) -> tuple[Optional[dict[str, An
         raise RuntimeError("OpenDDE run manifest weights_license mismatch")
     if raw.get("use_template") is not False or raw.get("use_rna_msa") is not False:
         raise RuntimeError("OpenDDE run manifest violates --use_template false / --use_rna_msa false policy")
-    provenance = {
+    return {
         "model_version": "opendde_v2",
         "v2_only": True,
         "checkpoint_name": checkpoint,
@@ -2654,7 +2645,126 @@ def _load_opendde_run_manifest(output_root: Path) -> tuple[Optional[dict[str, An
         "low_memory": raw.get("low_memory"),
         "numeric_mode": raw.get("numeric_mode"),
     }
-    return provenance, manifest_path
+
+
+def _discover_opendde_run_manifests(output_root: Path) -> dict[str, Any]:
+    producer_paths = sorted(
+        p for p in (output_root / "run" / "opendde" / "producer").glob("*/opendde_run_manifest.json")
+        if p.is_file()
+    )
+    task_paths = sorted(
+        p for p in (output_root / "run" / "opendde" / "tasks").glob("*/opendde_run_manifest.json")
+        if p.is_file()
+    ) + sorted(
+        p for p in (output_root / "run" / "opendde_complex" / "tasks").glob("*/opendde_run_manifest.json")
+        if p.is_file()
+    )
+    co_paths = [
+        p for p in (
+            output_root / "collected" / "protein_cad_native" / "opendde_run_manifest.json",
+            output_root / "collected" / "protein_cad_native" / "original" / "opendde_run_manifest.json",
+        )
+        if p.is_file()
+    ]
+    legacy_paths = [
+        p for p in (
+            output_root / "run" / "opendde" / "opendde_run_manifest.json",
+            output_root / "run" / "opendde_complex" / "opendde_run_manifest.json",
+            output_root / "run" / "opendde" / "original" / "opendde_run_manifest.json",
+            output_root / "run" / "opendde_complex" / "original" / "opendde_run_manifest.json",
+        )
+        if p.is_file()
+    ]
+
+    # Validate every discovered OpenDDE run manifest so no v1 or invalid manifest can slip through.
+    validated: dict[Path, tuple[dict[str, Any], Path]] = {}
+    for path in (*producer_paths, *task_paths, *co_paths, *legacy_paths):
+        resolved = path.resolve()
+        if resolved not in validated:
+            validated[resolved] = (_validate_opendde_run_manifest(path), path)
+
+    by_digest: dict[str, tuple[dict[str, Any], Path]] = {
+        p.parent.name: validated[p.resolve()] for p in producer_paths
+    }
+    by_task: dict[str, tuple[dict[str, Any], Path]] = {}
+    for p in task_paths:
+        by_task.setdefault(p.parent.name, validated[p.resolve()])
+
+    if producer_paths:
+        primary_records = [validated[p.resolve()] for p in producer_paths]
+    elif task_paths:
+        primary_records = [validated[p.resolve()] for p in task_paths]
+    elif co_paths:
+        primary_records = [validated[co_paths[0].resolve()]]
+    elif legacy_paths:
+        primary_records = [validated[legacy_paths[0].resolve()]]
+    else:
+        primary_records = []
+
+    return {
+        "by_digest": by_digest,
+        "by_task": by_task,
+        "primary_records": primary_records,
+    }
+
+
+def _load_opendde_run_manifest(output_root: Path) -> tuple[Optional[dict[str, Any]], Optional[Path]]:
+    discovered = _discover_opendde_run_manifests(output_root)
+    records = discovered["primary_records"]
+    if not records:
+        return None, None
+    return records[0]
+
+
+def _match_opendde_task_manifest(
+    publication_path: Path,
+    candidate: dict[str, Any],
+    design: Design,
+    discovered: dict[str, Any],
+) -> Optional[tuple[dict[str, Any], Path]]:
+    import re
+
+    by_digest: dict[str, tuple[dict[str, Any], Path]] = discovered["by_digest"]
+    pub_digest = publication_path.parent.name
+    if pub_digest in by_digest:
+        return by_digest[pub_digest]
+
+    by_task: dict[str, tuple[dict[str, Any], Path]] = discovered["by_task"]
+    if by_task:
+        raw_tokens: list[str] = []
+        for field in ("producer_sample", "producer_artifact_key", "producer_submission_name"):
+            val = candidate.get(field)
+            if isinstance(val, str) and val.strip():
+                raw_tokens.append(val.strip())
+        out_key = candidate.get("producer_output_key")
+        if isinstance(out_key, str) and "/" in out_key:
+            first_seg = out_key.split("/", 1)[0].strip()
+            if first_seg:
+                raw_tokens.append(first_seg)
+        if design.name:
+            raw_tokens.append(design.name)
+            if design.name.startswith("opendde_"):
+                raw_tokens.append(design.name[len("opendde_"):])
+
+        norm_tokens: list[str] = []
+        for tok in raw_tokens:
+            norm = re.sub(r"[^A-Za-z0-9._-]+", "_", tok)
+            for variant in (tok, norm):
+                if variant in by_task:
+                    return by_task[variant]
+            if norm not in norm_tokens:
+                norm_tokens.append(norm)
+
+        # Longest-prefix match avoids collisions between e.g. task_1 and task_10.
+        for task_id in sorted(by_task, key=len, reverse=True):
+            for tok in norm_tokens:
+                if tok == task_id or tok.startswith(task_id + "_") or tok.startswith(task_id + "/"):
+                    return by_task[task_id]
+
+    primary_records: list[tuple[dict[str, Any], Path]] = discovered["primary_records"]
+    if len(primary_records) == 1:
+        return primary_records[0]
+    return None
 
 
 async def _ingest_opendde_primary_publications(
@@ -2667,10 +2777,18 @@ async def _ingest_opendde_primary_publications(
     def artifact(raw: str) -> tuple[dict[str, Any], bytes]:
         return _artifact(output_root, os.fspath(_stage_path(raw, output_root)))
 
-    v2_provenance, manifest_path = _load_opendde_run_manifest(output_root)
-    exec_receipts = None
-    if manifest_path is not None:
-        exec_receipts = [prepare_receipt(job, output_root, manifest_path)]
+    discovered = _discover_opendde_run_manifests(output_root)
+    primary_records: list[tuple[dict[str, Any], Path]] = list(discovered["primary_records"])
+    receipt_cache: dict[Path, dict[str, Any]] = {}
+
+    def receipt_for(manifest_path: Path) -> dict[str, Any]:
+        resolved = manifest_path.resolve()
+        if resolved not in receipt_cache:
+            receipt_cache[resolved] = prepare_receipt(job, output_root, manifest_path)
+        return receipt_cache[resolved]
+
+    v2_provenance = primary_records[0][0] if primary_records else None
+    exec_receipts = [receipt_for(p) for _, p in primary_records] if primary_records else None
 
     publications = sorted((output_root / "run/opendde/producer").glob("*/publication.json"))
     if not publications:
@@ -2688,7 +2806,7 @@ async def _ingest_opendde_primary_publications(
         if row.pdb_path:
             path = Path(row.pdb_path)
             rows_by_path.setdefault((path if path.is_absolute() else output_root / path).resolve(), []).append(row)
-    prepared: dict[str, tuple[Design, dict[str, Any], dict[str, Any]]] = {}
+    prepared: dict[str, tuple[Design, dict[str, Any], dict[str, Any], Optional[tuple[dict[str, Any], Path]]]] = {}
     inventory = []
     seen_keys: set[str] = set()
     for publication_path in publications:
@@ -2738,7 +2856,8 @@ async def _ingest_opendde_primary_publications(
             prior_artifacts = confidence.get("core_protein_candidate_artifacts")
             if prior_artifacts is not None and not _strict_canonical_json_equal(prior_artifacts, artifacts):
                 raise RuntimeError("OpenDDE immutable native artifact replay conflicts")
-            prepared[design.name] = (design, candidate, artifacts)
+            task_record = _match_opendde_task_manifest(publication_path, candidate, design, discovered)
+            prepared[design.name] = (design, candidate, artifacts, task_record)
     summary = validate_candidate_accounting(
         stage_id="opendde", requested_count=None, generated_ids=list(prepared),
         dispositions=[{"candidate_id": name, "disposition": "selected"} for name in prepared],
@@ -2747,16 +2866,31 @@ async def _ingest_opendde_primary_publications(
     prior_inventory = (job.provenance or {}).get("opendde_primary_publication")
     if prior_inventory is not None and not _strict_canonical_json_equal(prior_inventory, inventory):
         raise RuntimeError("OpenDDE native publication inventory replay conflicts")
-    for design, candidate, artifacts in prepared.values():
+    job_manifest_paths: list[Path] = []
+    seen_manifest_paths: set[Path] = set()
+    for _, mpath in primary_records:
+        resolved = mpath.resolve()
+        if resolved not in seen_manifest_paths:
+            seen_manifest_paths.add(resolved)
+            job_manifest_paths.append(mpath)
+    for design, candidate, artifacts, task_record in prepared.values():
         design.producer_model_id = candidate["producer_method"]
         design_prov = {**(design.provenance or {}), "native_producer": candidate}
-        if v2_provenance is not None:
-            design_prov["opendde_v2_provenance"] = v2_provenance
+        design_v2_prov = task_record[0] if task_record is not None else v2_provenance
+        if design_v2_prov is not None:
+            design_prov["opendde_v2_provenance"] = design_v2_prov
         design.provenance = design_prov
         design_conf = {**(design.confidence_metrics or {}), "core_protein_candidate_artifacts": artifacts}
-        if exec_receipts is not None:
+        if task_record is not None:
+            resolved_task_path = task_record[1].resolve()
+            if resolved_task_path not in seen_manifest_paths:
+                seen_manifest_paths.add(resolved_task_path)
+                job_manifest_paths.append(task_record[1])
+            design_conf[EXEC_SETTINGS_KEY] = [receipt_for(task_record[1])]
+        elif exec_receipts is not None:
             design_conf[EXEC_SETTINGS_KEY] = exec_receipts
         design.confidence_metrics = design_conf
+    all_job_receipts = [receipt_for(p) for p in job_manifest_paths] if job_manifest_paths else None
     job_prov = {
         **(job.provenance or {}),
         "opendde_primary_publication": inventory,
@@ -2768,8 +2902,8 @@ async def _ingest_opendde_primary_publications(
     }
     if v2_provenance is not None:
         job_prov["opendde_v2_provenance"] = v2_provenance
-    if exec_receipts is not None:
-        job_prov[EXEC_SETTINGS_KEY] = exec_receipts
+    if all_job_receipts is not None:
+        job_prov[EXEC_SETTINGS_KEY] = all_job_receipts
     job.provenance = job_prov
 
 
@@ -3147,7 +3281,13 @@ async def _publish_primary_results(
         output_path = (resolve_runtime_data_path(output_path) if output_path.is_absolute()
                        else get_data_root() / output_dir)
         await _ingest_protenix_primary_publications(job, output_path, session)
-    if model_id == "opendde" and job is not None:
+    job_params = job.params if (job is not None and isinstance(job.params, dict)) else {}
+    is_opendde_job = (
+        model_id == "opendde"
+        or str(job_params.get("generator") or "").strip().lower() == "opendde_co"
+        or str(job_params.get("pcad_backend") or "").strip().lower() == "opendde_co"
+    )
+    if is_opendde_job and job is not None:
         output_path = Path(output_dir)
         output_path = (resolve_runtime_data_path(output_path) if output_path.is_absolute()
                        else get_data_root() / output_dir)
@@ -5539,6 +5679,8 @@ async def ingest_loose_files(
                                 _is_opendde = (
                                     str(getattr(current_job, "model_id", "") or "").strip().lower() == "opendde"
                                     or str(job_params.get("pred_method", "")).strip().lower() == "opendde"
+                                    or str(job_params.get("generator", "")).strip().lower() == "opendde_co"
+                                    or str(job_params.get("pcad_backend", "")).strip().lower() == "opendde_co"
                                 )
                                 design_name = f"{'opendde' if _is_opendde else 'protenix'}_{label}_{digest}"
 
@@ -5676,6 +5818,8 @@ async def ingest_loose_files(
                     producer_model_id=("opendde" if (
                         str(getattr(current_job, "model_id", "") or "").strip().lower() == "opendde"
                         or str(job_params.get("pred_method", "")).strip().lower() == "opendde"
+                        or str(job_params.get("generator", "")).strip().lower() == "opendde_co"
+                        or str(job_params.get("pcad_backend", "")).strip().lower() == "opendde_co"
                     ) else "protenix"),
                     **_geometry_design_fields(geometry_fields),
 

@@ -22,6 +22,7 @@ from services.job_requests import _normalize_antibody_job_params
 from services.job_submission import _validate_plr_validator_availability
 from services.nextflow import (
     PLR_STRUCTURE_VALIDATORS,
+    compile_nextflow_invocation,
     normalize_plr_structure_validators,
     resolve_nextflow_entrypoint,
 )
@@ -106,3 +107,88 @@ def test_binder_continuation_and_job_requests_and_plr_availability_for_opendde()
     assert plr_norm['structure_validators'] == ['protenix_v2', 'opendde_v2', 'boltz2', 'esmfold2']
     reg = ModelRegistry()
     _validate_plr_validator_availability(reg, {'structure_validators': ['opendde_v2', 'protenix_v2']})
+
+
+def test_opendde_design_backbone_with_complex_components_routes_to_denovo_generation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    import paths as bms_paths
+
+    monkeypatch.setenv('BMS_DATA', str(tmp_path))
+    monkeypatch.setattr(bms_paths, 'get_inputs_dir', lambda: tmp_path / 'inputs')
+    inputs_dir = tmp_path / 'inputs'
+    inputs_dir.mkdir(parents=True, exist_ok=True)
+    sdf = inputs_dir / 'cofactor.sdf'
+    sdf.write_text('cofactor\n  OpenDDE\n\n  0  0  0  0  0  0            999 V2000\nM  END\n$$$$\n', encoding='utf-8')
+
+    components = [
+        {'id': 'target_a', 'type': 'protein', 'sequence': 'NLYIQWLKDGGPSSGRPPPS', 'count': 1},
+        {'id': 'lig_a', 'type': 'ligand', 'ligand_file': 'inputs/cofactor.sdf', 'count': 1},
+    ]
+    params_with_components = {
+        'opendde_design_task': 'binder_design',
+        'opendde_target_lengths': '60',
+        'complex_components': components,
+        'distance_constraint': {
+            'site': [{'source': [{'entity': 3}], 'site': [{'entity': 1, 'positions': [1, 2]}], 'max_distance': 10.0}],
+        },
+        'constraint': {'movable_chains': ['C']},
+        'pcad_opendde_co_settings_json': {'opendde_n_step': 50},
+    }
+
+    assert resolve_nextflow_entrypoint(
+        effective_profile='opendde',
+        model_id='opendde',
+        mode='design_backbone',
+        params=params_with_components,
+    ) == 'workflows/denovo_generation.nf'
+    assert resolve_nextflow_entrypoint(
+        effective_profile='opendde',
+        model_id='opendde',
+        mode='design_backbone',
+        params={'opendde_complex_components_file': str(tmp_path / 'c.json')},
+    ) == 'workflows/denovo_generation.nf'
+    assert resolve_nextflow_entrypoint(
+        effective_profile='opendde',
+        model_id='opendde',
+        mode='complex',
+        params={'complex_components': components},
+    ) == 'workflows/complex_prediction.nf'
+
+    out_dir = tmp_path / 'out_design'
+    out_dir.mkdir()
+    inv = compile_nextflow_invocation(
+        model_id='opendde',
+        mode='design_backbone',
+        params=params_with_components,
+        output_dir=str(out_dir),
+        job_id='job-co-complex',
+    )
+    assert inv.entrypoint == 'workflows/denovo_generation.nf'
+    assert inv.native_parameters['pcad_backend'] == 'opendde_co'
+    assert inv.native_parameters['opendde_checkpoint'] == 'opendde_v2_co'
+    assert '--complex_components' in inv.command
+    assert '--complex_json_path' not in inv.command
+    assert '--pcad_opendde_co_settings_json' in inv.command
+    staged = inv.native_parameters['complex_components']
+    assert staged[1]['ligand_file'].endswith('opendde_ligands/2.sdf')
+
+    out_denovo = tmp_path / 'out_denovo_co'
+    out_denovo.mkdir()
+    inv_denovo = compile_nextflow_invocation(
+        model_id='protein_modification_experimental',
+        mode='de_novo_design',
+        params={
+            'generator': 'opendde_co',
+            'design_task': 'unconditional',
+            'num_designs': 3,
+            'target_lengths': '80',
+            'pcad_opendde_co_settings_json': {'opendde_n_step': 25},
+        },
+        output_dir=str(out_denovo),
+        job_id='job-denovo-co',
+    )
+    assert inv_denovo.entrypoint == 'workflows/denovo_generation.nf'
+    assert inv_denovo.native_parameters['pcad_backend'] == 'opendde_co'
+    assert inv_denovo.native_parameters['opendde_checkpoint'] == 'opendde_v2_co'
+    assert inv_denovo.native_parameters['pcad_task'] == 'unconditional'
+    assert inv_denovo.native_parameters['pcad_target_lengths'] == '80'
+    assert '--pcad_opendde_co_settings_json' in inv_denovo.command

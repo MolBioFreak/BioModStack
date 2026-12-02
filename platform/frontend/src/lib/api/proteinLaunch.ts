@@ -114,6 +114,7 @@ export const previewBoltzGenDesignSpec = (payload: {
 export type AntibodyIterationAction =
     | 'validate_boltz2'
     | 'validate_protenix'
+    | 'validate_opendde'
     | 'ppiflow_backbone_refine'
     | 'ppiflow_maturation'
     | 'fampnn_redesign'

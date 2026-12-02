@@ -57,9 +57,11 @@ process OpenDDEPredict {
     label 'gpu'
     publishDir "${params.out_dir}/run/opendde", mode: 'copy', pattern: "*.log"
     publishDir "${params.out_dir}/run/opendde", mode: 'copy', pattern: "opendde_run_manifest.json"
+    publishDir "${params.out_dir}/run/opendde/tasks/${sequence_name.toString().replaceAll(/[^A-Za-z0-9._-]+/, '_')}", mode: 'copy', pattern: "opendde_run_manifest.json"
     publishDir "${params.out_dir}/run/opendde/original", mode: 'copy', pattern: "original/**", saveAs: { filename -> filename.substring('original/'.length()) }
     publishDir "${params.out_dir}/run/opendde/producer", mode: 'copy', pattern: "producer_publication/**/*.json", saveAs: { filename -> filename.substring('producer_publication/'.length()) }
     publishDir "${params.out_dir}/msa", mode: 'copy', pattern: "msa_prepared/msa_report.json", saveAs: { ignoredFilename -> "opendde_msa_report.json" }
+    publishDir "${params.out_dir}/msa/opendde_tasks", mode: 'copy', pattern: "msa_prepared/msa_report.json", saveAs: { ignoredFilename -> "${sequence_name.toString().replaceAll(/[^A-Za-z0-9._-]+/, '_')}_msa_report.json" }
     publishDir "${params.out_dir}/pdb_files/predictions", mode: 'copy', pattern: "structure_publication/**", saveAs: { filename -> filename.substring('structure_publication/'.length()) }
 
     input:
@@ -211,6 +213,7 @@ PY
         --sequence-metadata-base64 '${producerMetadataBase64}' \\
         --publication-dir producer_publication \\
         --published-structure-root pdb_files/predictions \\
+        --run-manifest opendde_run_manifest.json \\
         --output producer_candidates.json
     find predictions/ -type f \\( -name "*.cif" -o -name "*confidence*.json" \\) | head -20 || true
     """
@@ -266,12 +269,15 @@ process PrepOpenDDEComplex {
 process OpenDDEFromComplex {
     label 'OpenDDE'
     label 'gpu'
+    errorStrategy { params.containsKey('plr_validator_suite_active') && params.plr_validator_suite_active == true ? 'ignore' : 'terminate' }
     publishDir "${params.out_dir}/run/opendde_complex", mode: 'copy', pattern: "*.log"
     publishDir "${params.out_dir}/run/opendde_complex", mode: 'copy', pattern: "opendde_run_manifest.json"
+    publishDir "${params.out_dir}/run/opendde_complex/tasks/${(input_sample instanceof Map ? input_sample.candidate_id : input_sample).toString().replaceAll(/[^A-Za-z0-9._-]+/, '_')}", mode: 'copy', pattern: "opendde_run_manifest.json"
     publishDir "${params.out_dir}/run/opendde_complex/original", mode: 'copy', pattern: "original/**", saveAs: { filename -> filename.substring('original/'.length()) }
     publishDir "${params.out_dir}/run/opendde/producer", mode: 'copy', pattern: "producer_publication/**/*.json", saveAs: { filename -> filename.substring('producer_publication/'.length()) }
-    publishDir "${params.out_dir}/msa", mode: 'copy', pattern: "msa_prepared/msa_report.json", saveAs: { ignoredFilename -> "opendde_complex_msa_report.json" }
-    publishDir "${params.out_dir}/pdb_files/predictions", mode: 'copy', pattern: "structure_publication/**", saveAs: { filename -> filename.substring('structure_publication/'.length()) }
+    publishDir "${params.out_dir}/${params.containsKey('plr_validator_suite_active') && params.plr_validator_suite_active == true ? 'validation/opendde_v2/' + input_sample.candidate_id : 'msa'}", mode: 'copy', pattern: "msa_prepared/msa_report.json", saveAs: { ignoredFilename -> params.containsKey('plr_validator_suite_active') && params.plr_validator_suite_active == true ? 'msa_report.json' : 'opendde_complex_msa_report.json' }
+    publishDir "${params.out_dir}/msa/opendde_complex_tasks", mode: 'copy', pattern: "msa_prepared/msa_report.json", saveAs: { ignoredFilename -> "${(input_sample instanceof Map ? input_sample.candidate_id : input_sample).toString().replaceAll(/[^A-Za-z0-9._-]+/, '_')}_msa_report.json" }, enabled: !(params.containsKey('plr_validator_suite_active') && params.plr_validator_suite_active == true)
+    publishDir "${params.out_dir}/${params.containsKey('plr_validator_suite_active') && params.plr_validator_suite_active == true ? 'validation/opendde_v2/' + input_sample.candidate_id : 'pdb_files/predictions'}", mode: 'copy', pattern: "structure_publication/**", saveAs: { filename -> filename.substring('structure_publication/'.length()) }
 
     input:
     tuple val(input_sample), path(complex_json), path(prepared_msa)
@@ -341,6 +347,7 @@ process OpenDDEFromComplex {
             mkdir -p "\$OPENDDE_MSA_CACHE_DIR"
         fi
         python3 "${params.code_root}/scripts/prepare_opendde_msa.py" \\
+            ${!prepared_msa && params.containsKey('plr_validator_suite_active') && (params.plr_validator_suite_active == true || params.plr_validator_suite_active == 'true') ? '--generated-service opendde:generated_msa' : ''} \\
             ${prepared_msa ? '--prepared-inputs ' + '"' + prepared_msa + '" --prepared-sha256 "' + preparedSha + '"' : ''} \\
             --input_json "\$OPENDDE_INPUT_JSON" \\
             --output_json prepared_input.json \\
@@ -410,7 +417,8 @@ process OpenDDEFromComplex {
         --predictions-root predictions \\
         --producer-sample-base64 '${producerSampleBase64}' \\
         --publication-dir producer_publication \\
-        --published-structure-root pdb_files/predictions \\
+        --published-structure-root '${params.containsKey('plr_validator_suite_active') && params.plr_validator_suite_active == true ? 'validation/opendde_v2/' + input_sample.candidate_id : 'pdb_files/predictions'}' \\
+        --run-manifest opendde_run_manifest.json \\
         --output producer_candidates.json
     find predictions/ -type f \\( -name "*.cif" -o -name "*confidence*.json" \\) | head -20 || true
     """

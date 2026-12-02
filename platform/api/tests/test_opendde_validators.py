@@ -261,3 +261,232 @@ def test_all_five_workflows_wire_opendde_v2_and_reject_v1():
         text = (REPO_ROOT / rel).read_text(encoding='utf-8')
         assert needle in text, f'{rel} missing {needle}'
         assert 'opendde_v1' in text, f'{rel} missing v1 rejection guard'
+
+
+def test_opendde_binder_round_and_selected_round_contracts(tmp_path: Path):
+    from types import SimpleNamespace
+    from schemas import BinderRoundPrediction, SelectedRoundRequest, SelectedRoundStage
+    from services import binder_round_inputs, binder_selected_round
+
+    pred = BinderRoundPrediction(model_id='opendde', params={'opendde_use_msa': False})
+    assert pred.model_id == 'opendde'
+
+    stage = SelectedRoundStage.model_validate({
+        'id': 'blind',
+        'input': {'selected': True},
+        'kind': 'prediction',
+        'models': [{'model_id': 'opendde', 'params': {'opendde_use_msa': False}}],
+    })
+    assert stage.models[0].model_id == 'opendde'
+
+    assert binder_round_inputs.MODES['opendde'] == 'complex'
+    round_req = {
+        'schema_version': 1,
+        'enabled': True,
+        'sequence_design': {'model_id': 'proteinmpnn', 'params': {'seqs_per_design': 2, 'mpnn_relax_max_cycles': 0}},
+        'prediction': {'model_id': 'opendde', 'params': {'opendde_use_msa': False, 'opendde_n_sample': 2}},
+        'binder_chains': ['H'],
+        'target_chains': ['T'],
+    }
+    normalized_round = binder_round_inputs.normalize_request(round_req)
+    pred_params = normalized_round.prediction_stages[0].params
+    assert pred_params['opendde_checkpoint'] == 'opendde_v2'
+    assert pred_params['opendde_use_msa'] is False
+    assert pred_params['opendde_n_sample'] == 2
+    assert pred_params['opendde_use_tfg_guidance'] is False
+
+    # Rejects TFG/distance pose conditioning and v1 checkpoint in blind binder rounds
+    for bad_params in (
+        {'opendde_use_msa': False, 'opendde_use_tfg_guidance': True},
+        {'opendde_use_msa': False, 'distance_constraint': {'site': [{'source': [{'entity': 1}], 'site': [{'entity': 2}], 'max_distance': 10.0}]}},
+        {'opendde_use_msa': False, 'opendde_checkpoint': 'opendde_v1'},
+    ):
+        bad_req = {**round_req, 'prediction': {'model_id': 'opendde', 'params': bad_params}}
+        with pytest.raises(ValueError):
+            binder_round_inputs.normalize_request(bad_req)
+
+    assert binder_selected_round.MODES['opendde'] == 'complex'
+    v1_payload = SelectedRoundRequest.model_validate({
+        'operation': 'round',
+        'source_job_id': 'root',
+        'idempotency_key': 'opendde-v1-plan',
+        'selection': {'candidate_refs': [{'kind': 'design', 'job_id': 'root', 'design_id': 'd0'}]},
+        'round_plan': {
+            'schema_version': 1,
+            'stages': [{
+                'id': 'blind',
+                'input': {'selected': True},
+                'kind': 'prediction',
+                'models': [{'model_id': 'opendde', 'params': {'opendde_use_msa': False, 'opendde_n_sample': 3}}],
+            }],
+        },
+    })
+    norm_v1 = binder_selected_round.normalize(v1_payload)
+    v1_params = norm_v1.round_plan.stages[0].models[0].params
+    assert v1_params['opendde_checkpoint'] == 'opendde_v2'
+    assert v1_params['opendde_use_tfg_guidance'] is False
+    assert v1_params['opendde_n_sample'] == 3
+
+    v2_payload = SelectedRoundRequest.model_validate({
+        'operation': 'round',
+        'source_job_id': 'root',
+        'idempotency_key': 'opendde-v2-plan',
+        'selection': {'candidate_refs': [{'kind': 'design', 'job_id': 'root', 'design_id': 'd0'}]},
+        'round_plan': {
+            'schema_version': 2,
+            'stages': [{
+                'id': 'blind',
+                'input': {'selected': True},
+                'kind': 'prediction',
+                'models': [{
+                    'invocation_id': 'opendde-complex',
+                    'model_id': 'opendde',
+                    'mode': 'complex',
+                    'params': {
+                        'opendde_use_msa': False,
+                        'covalent_bonds': [{'left_entity': 1, 'right_entity': 2, 'left_position': 1, 'right_position': 1, 'left_atom': 'CA', 'right_atom': 'CA'}],
+                    },
+                }],
+            }],
+        },
+    })
+    norm_v2 = binder_selected_round.normalize(v2_payload)
+    assert norm_v2.round_plan.stages[0].models[0].params['opendde_use_tfg_guidance'] is False
+
+    for bad_sel_params in (
+        {'opendde_use_msa': False, 'opendde_use_tfg_guidance': True},
+        {'opendde_use_msa': False, 'opendde_checkpoint': 'opendde_v1'},
+    ):
+        bad_sel = SelectedRoundRequest.model_validate({
+            'operation': 'round',
+            'source_job_id': 'root',
+            'idempotency_key': 'opendde-bad',
+            'selection': {'candidate_refs': [{'kind': 'design', 'job_id': 'root', 'design_id': 'd0'}]},
+            'round_plan': {
+                'schema_version': 1,
+                'stages': [{
+                    'id': 'blind',
+                    'input': {'selected': True},
+                    'kind': 'prediction',
+                    'models': [{'model_id': 'opendde', 'params': bad_sel_params}],
+                }],
+            },
+        })
+        with pytest.raises(ValueError):
+            binder_selected_round.normalize(bad_sel)
+
+    pdb_path = tmp_path / 'cand.pdb'
+    pdb_path.write_text(SAMPLE_BINDER_PDB, encoding='utf-8')
+    root = SimpleNamespace(id='root-1')
+    row = {
+        'path': str(pdb_path),
+        'binder_chains': ['H'],
+        'owner_job_id': 'owner-1',
+        'ref': {'kind': 'design', 'job_id': 'owner-1', 'design_id': 'd0'},
+    }
+    target = {'components': [{'id': 'T', 'type': 'protein', 'sequence': 'MVIT', 'modifications': []}]}
+    bonds = [{'left_entity': 1, 'right_entity': 2, 'left_position': 1, 'right_position': 1, 'left_atom': 'CA', 'right_atom': 'CA'}]
+    child, binding = binder_selected_round.prediction_request(
+        root, row, target, 'opendde',
+        {
+            'opendde_use_msa': False,
+            'opendde_use_tfg_guidance': True,
+            'distance_constraint': {'site': [{'source': [{'entity': 1}], 'site': [{'entity': 2}], 'max_distance': 10.0}]},
+            'constraint': {'movable_chains': ['A']},
+            'opendde_tfg_rigid': ['contact=off'],
+            'covalent_bonds': bonds,
+        },
+        None,
+    )
+    assert child.model_id == 'opendde'
+    assert child.mode == 'complex'
+    assert child.params['sequence'] == 'AGSL:MVIT'
+    assert [c['sequence'] for c in child.params['complex_components']] == ['AGSL', 'MVIT']
+    assert child.params['opendde_use_tfg_guidance'] is False
+    assert 'distance_constraint' not in child.params
+    assert 'constraint' not in child.params
+    assert 'opendde_tfg_rigid' not in child.params
+    assert child.params['covalent_bonds'] == bonds
+    assert binding['binder_chains'] == ['A']
+    assert binding['target_chains'] == ['B']
+
+
+def test_binder_continuation_validate_opendde_labels_and_stage_resolution(tmp_path: Path):
+    from types import SimpleNamespace
+    from fastapi import HTTPException
+    from services.binder_continuation import (
+        ANTIBODY_ITERATION_ACTION_LABELS,
+        _build_antibody_iteration_job,
+        _derive_iteration_stage_metadata,
+        _derive_job_stage_tags,
+    )
+
+    assert ANTIBODY_ITERATION_ACTION_LABELS['validate_opendde'] == 'OpenDDE v2 validation'
+    assert _derive_iteration_stage_metadata('validate_opendde', {}) == ('validation', 'opendde')
+    assert _derive_job_stage_tags('opendde', 'complex', {}, None) == ('validation', 'opendde')
+    assert _derive_job_stage_tags('opendde', 'predict', {}, None) == ('validation', 'opendde')
+
+    root_job = SimpleNamespace(id='root-ab', name='AbRoot', model_id='antibody_denovo', mode='antibody_denovo_pipeline', params={'target_pdb': 'target.pdb'}, execution_target_id=None)
+    source_job = SimpleNamespace(id='src-ab', name='AbSrc', model_id='antibody_denovo', mode='antibody_denovo_pipeline', params={}, child_stage=None, execution_target_id=None)
+
+    with pytest.raises(HTTPException) as exc_info:
+        _build_antibody_iteration_job(root_job, source_job, 'invalid_action', tmp_path, ['d0'], None, {})
+    assert exc_info.value.status_code == 422
+    assert 'validate_opendde' in str(exc_info.value.detail)
+
+    built = _build_antibody_iteration_job(root_job, source_job, 'validate_opendde', tmp_path, ['d0'], None, {})
+    assert built.params['structure_validator'] == 'opendde'
+    assert built.params['stage_family'] == 'validation'
+    assert built.params['stage_mode'] == 'opendde'
+
+
+def test_spawn_antibody_children_labels_opendde_validator(tmp_path: Path, monkeypatch):
+    import spawn_antibody_children
+
+    for idx in (1, 2):
+        (tmp_path / f'cand_0{idx}.pdb').write_text(SAMPLE_BINDER_PDB, encoding='utf-8')
+
+    monkeypatch.setattr(spawn_antibody_children, 'component_runtime_enabled', lambda: False)
+    monkeypatch.setattr(spawn_antibody_children, 'check_existing_children', lambda *args, **kwargs: (False, [], {}))
+
+    for raw_validator in ('opendde', 'OpenDDE'):
+        posted = []
+
+        class _FakeResp:
+            ok = True
+            status_code = 200
+            text = ''
+            def __init__(self, idx):
+                self._idx = idx
+            def json(self):
+                return {'id': f'child-{self._idx}'}
+
+        def _fake_post(url, json=None, timeout=None):
+            posted.append(json)
+            return _FakeResp(len(posted))
+
+        monkeypatch.setattr(spawn_antibody_children.requests, 'post', _fake_post)
+        result = spawn_antibody_children.spawn_children(
+            parent_job_id='parent-ab',
+            pdb_dir=str(tmp_path),
+            batch_name='ab-batch',
+            display_prefix='AbRun',
+            params_json=json.dumps({'structure_validator': raw_validator, 'opendde_checkpoint': 'opendde_v2'}),
+            seqs_per_validation_job=10,
+            api_url='http://127.0.0.1:8000',
+        )
+        assert result['spawned_jobs'] == 1
+        assert len(posted) == 1
+        assert posted[0]['name'] == 'AbRun · OpenDDE'
+        assert 'Boltz' not in posted[0]['name']
+        assert posted[0]['params']['structure_validator'] == 'opendde'
+
+
+def test_batch_opendde_validation_enforces_atom_confidence_true():
+    nf_text = (REPO_ROOT / 'modules/antibody_batch.nf').read_text(encoding='utf-8')
+    start = nf_text.index('process BatchOpenDDEValidation {')
+    end = nf_text.index('process BatchImmunogenicity {', start)
+    block = nf_text[start:end]
+    assert '--need-atom-confidence true' in block
+    assert '--need-atom-confidence ${need_atom_conf}' not in block
+    assert 'opendde_need_atom_confidence=false overridden to true' in block

@@ -552,7 +552,10 @@ process BatchOpenDDEValidation {
     def numeric_mode = (params.get('opendde_numeric_mode', 'default') ?: 'default').toString()
     def triatt_kernel = (params.get('opendde_triatt_kernel', 'auto') ?: 'auto').toString()
     def trimul_kernel = (params.get('opendde_trimul_kernel', 'auto') ?: 'auto').toString()
-    def need_atom_conf = parseBoolParam('opendde_need_atom_confidence', true)
+    def requested_need_atom_conf = parseBoolParam('opendde_need_atom_confidence', true)
+    def need_atom_conf_override_msg = requested_need_atom_conf ? '' : 'echo "[BatchOpenDDEValidation] WARNING: opendde_need_atom_confidence=false overridden to true; strict ipSAE requires full_data token_pair_pae" | tee -a opendde_batch.log'
+    // BatchOpenDDEValidation and scripts/align_opendde.py strictly require *_full_data*.json (token_pair_pae) for ipSAE.
+    def need_atom_conf = true
     def use_tfg = parseBoolParam('opendde_use_tfg_guidance', false)
     def cp_size = params.get('opendde_cp_size', 1) ?: 1
     def rawTfgRigid = params.get('opendde_tfg_rigid', null)
@@ -610,6 +613,7 @@ process BatchOpenDDEValidation {
 
     echo "[BatchOpenDDEValidation] Checkpoint: ${checkpoint} (v2-only) | Seeds: ${seeds} | Samples: ${n_sample} | Steps: ${n_step} | Cycles: ${n_cycle}" | tee opendde_batch.log
     echo "[BatchOpenDDEValidation] Dtype: ${dtype} | MSA: ${use_msa} (${msa_backend}) | Kernel: ${kernel_mode} | LowMem: ${low_memory} | CP: ${cp_size}" | tee -a opendde_batch.log
+    ${need_atom_conf_override_msg}
 
     python3 ${params.code_root}/scripts/prep_opendde_batch.py \\
         --pdb_files ${pdbs} \\
@@ -698,7 +702,7 @@ PY
         --enable-fusion ${enable_fusion} \\
         --enable-tf32 ${enable_tf32} \\
         --deterministic ${deterministic} \\
-        --need-atom-confidence ${need_atom_conf} \\
+        --need-atom-confidence true \\
         --use-tfg-guidance ${use_tfg} \\
         ${tfg_rigid_flags} \\
         --kernel-mode "${kernel_mode}" \\

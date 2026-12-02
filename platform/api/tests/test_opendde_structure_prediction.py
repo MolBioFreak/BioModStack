@@ -794,3 +794,286 @@ def test_remote_bundle_opendde_vast_and_colab_guards(tmp_path: Path, monkeypatch
             job=fake_job, target=fake_target, command=list(inv.command),
             native_invocation=inv, attempt_id='33333333-3333-4333-8333-333333333333',
         )
+
+
+# 9. Typed single-sequence publication preserves non-null producer_rank across multi-sample output
+def test_opendde_typed_single_sequence_publication_preserves_producer_rank(tmp_path: Path):
+    import base64
+
+    raw_preds = tmp_path / 'task_work' / 'predictions'
+    pred_dir = raw_preds / 'seq_alpha' / 'seed_101' / 'predictions'
+    pred_dir.mkdir(parents=True)
+    cif_bytes, full_bytes, summary_bytes = _mixed_all_atom_outputs()
+    for rank in (0, 1):
+        cif_path = pred_dir / f'seq_alpha_sample_{rank}.cif'
+        cif_path.write_bytes(cif_bytes + f'\n# rank {rank}\n'.encode('utf-8'))
+        names = prepare_opendde_msa.opendde_confidence_names(cif_path.name)
+        cif_path.with_name(names['metrics']).write_bytes(summary_bytes)
+        cif_path.with_name(names['pae']).write_bytes(full_bytes)
+
+    run_manifest = tmp_path / 'task_work' / 'opendde_run_manifest.json'
+    run_manifest.write_text(json.dumps(_valid_v2_manifest('opendde_v2'), indent=2), encoding='utf-8')
+
+    seq_meta = {
+        'producer_artifact_id': 'seq_alpha',
+        'producer_artifact_key': 'seq_alpha',
+        'producer_sample': 'seq_alpha',
+        'producer_sequence': 'MKTAYIAKQRQ',
+        'producer_fold': 0,
+        'producer_rank': None,
+        'producer_submission_id': 'sub-1',
+        'producer_submission_name': 'seq_alpha',
+        'original_submission_identity': 'seq_alpha',
+    }
+    seq_meta_b64 = base64.b64encode(json.dumps(seq_meta).encode('utf-8')).decode('ascii')
+    pub_dir = tmp_path / 'out' / 'run' / 'opendde' / 'producer'
+    struct_dir = tmp_path / 'out' / 'pdb_files' / 'predictions'
+    out_manifest = tmp_path / 'task_work' / 'producer_candidates.json'
+
+    rc = prepare_opendde_msa.main([
+        '--write-publication',
+        '--predictions-root', str(raw_preds),
+        '--sequence-metadata-base64', seq_meta_b64,
+        '--publication-dir', str(pub_dir),
+        '--published-structure-root', 'pdb_files/predictions',
+        '--structure-publication-dir', str(struct_dir),
+        '--run-manifest', str(run_manifest),
+        '--output', str(out_manifest),
+    ])
+    assert rc == 0
+    written = json.loads(out_manifest.read_text(encoding='utf-8'))
+    assert written['schema_name'] == 'sequence_structure_producer_candidates'
+    ranks = [item['producer_rank'] for item in written['candidates']]
+    assert ranks == [0, 1]
+    pub_dirs = list(pub_dir.iterdir())
+    assert len(pub_dirs) == 1
+    copied_manifest = pub_dirs[0] / 'opendde_run_manifest.json'
+    assert copied_manifest.is_file()
+    assert copied_manifest.read_bytes() == run_manifest.read_bytes()
+
+
+# 10. Multi-task batch ingestion preserves distinct per-task execution receipts
+@pytest.mark.parametrize('layout', ['producer_digest', 'tasks_dir'])
+def test_opendde_multi_task_batch_ingestion_preserves_distinct_receipts(
+    tmp_path: Path, monkeypatch, layout: str
+):
+    import base64
+
+    async def _run():
+        monkeypatch.setenv('BMS_DATA', str(tmp_path))
+        job_dir = tmp_path / f'job_batch_{layout}'
+        cif_bytes, full_bytes, summary_bytes = _mixed_all_atom_outputs()
+        pub_dir = job_dir / 'run' / 'opendde' / 'producer'
+        struct_dir = job_dir / 'pdb_files' / 'predictions'
+
+        task_specs = [('seq_alpha', '101'), ('seq_beta', '202')]
+        for task_name, seed in task_specs:
+            task_work = tmp_path / f'work_{layout}_{task_name}'
+            pred_dir = task_work / 'predictions' / task_name / f'seed_{seed}' / 'predictions'
+            pred_dir.mkdir(parents=True)
+            cif_path = pred_dir / f'{task_name}_sample_0.cif'
+            cif_path.write_bytes(cif_bytes + f'\n# {task_name}\n'.encode('utf-8'))
+            names = prepare_opendde_msa.opendde_confidence_names(cif_path.name)
+            cif_path.with_name(names['metrics']).write_bytes(summary_bytes)
+            cif_path.with_name(names['pae']).write_bytes(full_bytes)
+
+            manifest_payload = _valid_v2_manifest('opendde_v2')
+            manifest_payload['cmd'] = [
+                'opendde', 'pred', '-i', f'{task_name}.json', '-o', 'predictions',
+                '-n', 'opendde_v2', '--use_msa', 'true', '--use_template', 'false',
+                '--use_rna_msa', 'false', '--sample', '1', '--step', '200', '--cycle', '10',
+                '-s', seed, '--dtype', 'bf16', '--need_atom_confidence', 'true',
+            ]
+            task_manifest = task_work / 'opendde_run_manifest.json'
+            task_manifest.write_text(json.dumps(manifest_payload, indent=2), encoding='utf-8')
+
+            seq_meta = {
+                'producer_artifact_id': task_name,
+                'producer_artifact_key': task_name,
+                'producer_sample': task_name,
+                'producer_sequence': 'MKTAYIAKQRQ',
+                'producer_fold': 0,
+                'producer_rank': None,
+                'producer_submission_id': f'sub-{task_name}',
+                'producer_submission_name': task_name,
+                'original_submission_identity': task_name,
+            }
+            cli = [
+                '--write-publication',
+                '--predictions-root', str(task_work / 'predictions'),
+                '--sequence-metadata-base64', base64.b64encode(json.dumps(seq_meta).encode('utf-8')).decode('ascii'),
+                '--publication-dir', str(pub_dir),
+                '--published-structure-root', 'pdb_files/predictions',
+                '--structure-publication-dir', str(struct_dir),
+                '--output', str(task_work / 'producer_candidates.json'),
+            ]
+            if layout == 'producer_digest':
+                cli.extend(['--run-manifest', str(task_manifest)])
+            assert prepare_opendde_msa.main(cli) == 0
+
+            # Also populate tasks/<task_name>/opendde_run_manifest.json and overwritten legacy top-level manifest
+            task_dest = job_dir / 'run' / 'opendde' / 'tasks' / task_name / 'opendde_run_manifest.json'
+            task_dest.parent.mkdir(parents=True, exist_ok=True)
+            task_dest.write_bytes(task_manifest.read_bytes())
+            legacy_dest = job_dir / 'run' / 'opendde' / 'opendde_run_manifest.json'
+            legacy_dest.parent.mkdir(parents=True, exist_ok=True)
+            legacy_dest.write_bytes(task_manifest.read_bytes())
+
+        engine = create_async_engine('sqlite+aiosqlite:///:memory:')
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+        Session = async_sessionmaker(engine, expire_on_commit=False)
+
+        async with Session() as session:
+            job = Job(
+                id=f'22222222-3333-4444-5555-66666666666{0 if layout == "producer_digest" else 1}',
+                name=f'opendde_batch_{layout}',
+                model_id='opendde',
+                mode='predict',
+                status='completed',
+                params={'pred_method': 'opendde', 'opendde_checkpoint': 'opendde_v2'},
+                output_dir=str(job_dir),
+                provenance={'core_protein_requested_params': {'opendde_checkpoint': 'opendde_v2'}},
+            )
+            session.add(job)
+            await session.commit()
+
+            count = await result_ingester.ingest_job_results(job.id, str(job_dir), session)
+            assert count == 2
+
+            refreshed_job = await session.scalar(select(Job).where(Job.id == job.id))
+            designs = list((await session.execute(select(Design).where(Design.job_id == job.id))).scalars())
+            assert len(designs) == 2
+
+            job_receipts = refreshed_job.provenance[exec_settings.KEY]
+            assert len(job_receipts) == 2
+            job_shas = {r['artifact']['sha256'] for r in job_receipts}
+            assert len(job_shas) == 2
+            verified = exec_settings.verify_receipts(refreshed_job)
+            assert verified.status == 'ok' and len(verified.receipts) == 2
+
+            by_sample = {d.provenance['native_producer']['producer_sample']: d for d in designs}
+            assert set(by_sample) == {'seq_alpha', 'seq_beta'}
+            for task_name, expected_seed in task_specs:
+                design = by_sample[task_name]
+                assert design.provenance['native_producer']['producer_rank'] == 0
+                d_receipts = design.confidence_metrics[exec_settings.KEY]
+                assert len(d_receipts) == 1
+                settings_map = {s['key']: s['effective'] for s in d_receipts[0]['receipt']['settings']}
+                assert settings_map['seeds'] == expected_seed
+            assert (
+                by_sample['seq_alpha'].confidence_metrics[exec_settings.KEY][0]['artifact']['sha256']
+                != by_sample['seq_beta'].confidence_metrics[exec_settings.KEY][0]['artifact']['sha256']
+            )
+        await engine.dispose()
+
+    asyncio.run(_run())
+
+
+def test_opendde_co_job_retains_manifest_provenance_and_producer_model_id(tmp_path: Path, monkeypatch):
+    async def _run():
+        monkeypatch.setenv('BMS_DATA', str(tmp_path))
+        job_dir = tmp_path / 'job_co'
+        co_manifest = job_dir / 'collected' / 'protein_cad_native' / 'opendde_run_manifest.json'
+        co_manifest.parent.mkdir(parents=True)
+        co_manifest.write_text(json.dumps(_valid_v2_manifest('opendde_v2_co'), indent=2), encoding='utf-8')
+
+        # Exercise generic loose-file fallback with summary+cif under pdb_files/predictions
+        pred_dir = job_dir / 'pdb_files' / 'predictions' / 'co_design_0'
+        pred_dir.mkdir(parents=True)
+        cif_bytes, _full_bytes, summary_bytes = _mixed_all_atom_outputs()
+        (pred_dir / 'co_design_0_sample_0.cif').write_bytes(cif_bytes)
+        (pred_dir / 'co_design_0_summary_confidence_sample_0.json').write_bytes(summary_bytes)
+
+        engine = create_async_engine('sqlite+aiosqlite:///:memory:')
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+        Session = async_sessionmaker(engine, expire_on_commit=False)
+
+        async with Session() as session:
+            job = Job(
+                id='33333333-4444-5555-6666-777777777777',
+                name='opendde_co_test',
+                model_id='protein_modification_experimental',
+                mode='de_novo_design',
+                status='completed',
+                params={'generator': 'opendde_co', 'opendde_checkpoint': 'opendde_v2_co'},
+                output_dir=str(job_dir),
+                provenance={'core_protein_requested_params': {'opendde_checkpoint': 'opendde_v2_co'}},
+            )
+            session.add(job)
+            await session.commit()
+
+            count = await result_ingester.ingest_job_results(job.id, str(job_dir), session)
+            assert count == 1
+            refreshed_job = await session.scalar(select(Job).where(Job.id == job.id))
+            designs = list((await session.execute(select(Design).where(Design.job_id == job.id))).scalars())
+            assert len(designs) == 1
+            assert designs[0].producer_model_id == 'opendde'
+            assert designs[0].name.startswith('opendde_')
+            assert refreshed_job.provenance['opendde_v2_provenance']['checkpoint_name'] == 'opendde_v2_co'
+            assert refreshed_job.provenance['opendde_v2_provenance']['v2_only'] is True
+            verified = exec_settings.verify_receipts(refreshed_job)
+            assert verified.status == 'ok' and len(verified.receipts) == 1
+        await engine.dispose()
+
+    asyncio.run(_run())
+
+
+# 11. Project Hub capability exposes protein.structure_prediction.opendde_v2
+def test_protein_project_capabilities_exposes_opendde_v2():
+    from services import protein_project_capabilities as ppc
+
+    full_inventory = ppc.protein_capability_inventory(project_ready_only=False)
+    ready_inventory = ppc.protein_capability_inventory(project_ready_only=True)
+    assert any(c['capability_id'] == 'protein.structure_prediction.opendde_v2' for c in full_inventory['capabilities'])
+    ready_entry = next(
+        c for c in ready_inventory['capabilities']
+        if c['capability_id'] == 'protein.structure_prediction.opendde_v2'
+    )
+    assert ready_entry['state'] == 'ready'
+    assert ready_entry['adapter_id'] == 'bms.core-job.opendde.adapter.v1'
+    assert ready_entry['setup_destination'] == '/submit?template=structure_prediction&pred_method=opendde'
+
+    record = ppc.protein_capability_record('protein.structure_prediction.opendde_v2')
+    assert record['project_setup_state'] == 'ready'
+    assert record['workflow_adapter_id'] == 'bms.core-job.opendde.adapter.v1'
+    assert record['allowed_model_modes'] == [{'model_id': 'opendde', 'mode': 'predict'}]
+
+    schema = ppc.protein_parameter_schema('protein.structure_prediction.opendde_v2')
+    props = schema['properties']
+    for field in (
+        'opendde_checkpoint', 'opendde_use_msa', 'opendde_msa_backend',
+        'opendde_seeds', 'opendde_n_sample', 'opendde_n_step', 'opendde_n_cycle', 'opendde_dtype',
+    ):
+        assert field in props
+    assert props['opendde_checkpoint']['enum'] == ['opendde_v2', 'opendde_v2_co']
+    assert props['opendde_msa_backend']['enum'] == ['auto', 'neurosnap_api', 'colabfold_api', 'none']
+    assert 'local' not in props['opendde_msa_backend']['enum']
+    assert props['opendde_dtype']['enum'] == ['bf16', 'fp32']
+
+    setup_schema = ppc.protein_setup_parameter_schema('protein.structure_prediction.opendde_v2')
+    assert setup_schema.get('x-bms-native-editor-draft') is True
+    assert setup_schema['properties']['editor_state']['default']['pred_method'] == 'opendde'
+
+
+# 12. OpenDDEFromComplex Resequence plr_validator_suite_active isolation contract
+def test_opendde_from_complex_plr_validator_suite_isolation_contract():
+    expected_error_strategy = (
+        "errorStrategy { params.containsKey('plr_validator_suite_active') && params.plr_validator_suite_active == true ? 'ignore' : 'terminate' }"
+    )
+    contract = native_components.PROCESS_CONTRACTS['modules/opendde.nf:OpenDDEFromComplex']
+    assert expected_error_strategy in contract[4]
+
+    nf_text = (REPO_ROOT / 'modules' / 'opendde.nf').read_text(encoding='utf-8')
+    complex_body = nf_text.split('process OpenDDEFromComplex {', 1)[1]
+    assert expected_error_strategy in complex_body
+    assert "'validation/opendde_v2/' + input_sample.candidate_id" in complex_body
+    assert '--generated-service opendde:generated_msa' in complex_body
+    assert '--run-manifest opendde_run_manifest.json' in complex_body
+    assert 'run/opendde_complex/tasks/' in complex_body
+
+    predict_body = nf_text.split('process OpenDDEPredict {', 1)[1].split('process PrepOpenDDEComplex {', 1)[0]
+    assert 'run/opendde/tasks/' in predict_body
+    assert 'msa/opendde_tasks' in predict_body
+    assert '--run-manifest opendde_run_manifest.json' in predict_body

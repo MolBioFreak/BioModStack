@@ -227,6 +227,10 @@ def _normalize_opendde_settings(value: object) -> dict[str, Any]:
     cp_size = _strict_positive_int(merged["cp_size"], field="opendde.cp_size")
     if cp_size > 8:
         raise ConformationalMappingRequestError("opendde.cp_size must be between 1 and 8")
+    if cp_size > 1 and kernel_mode == "0":
+        raise ConformationalMappingRequestError(
+            "Multi-GPU context parallelism (opendde.cp_size > 1) requires opendde.kernel_mode != 0"
+        )
     return {
         "checkpoint": "opendde_v2",
         "dtype": dtype,

@@ -490,6 +490,7 @@ class TestOpenDDEBundleAttestationAndFinalization:
             'code_license': OPENDDE_CODE_LICENSE,
             'container_digest': f'sha256:{sif_sha}',
             'checkpoint_sha256': ckpt_sha,
+            'expected_checkpoint_sha256': ckpt_sha,
             'checkpoint_relative_path': OPENDDE_V2_CHECKPOINT_REL,
         }
         reg_path = tmp_path / 'cm_runtime_registry_v1.json'
@@ -639,3 +640,159 @@ def test_emit_coordinate_ledger_allows_opendde_preprocessed_metadata(tmp_path: P
     (pred_dir / 'target_1_sample_99.cif').write_text('data_stray\n#\n', encoding='utf-8')
     with pytest.raises(OpenDDEMappingError, match='unexpected extra files'):
         emit_opendde_coordinate_ledger(request, ctx, native_root, tmp_path / 'ledger2.jsonl')
+
+
+def test_cm_opendde_rejects_multigpu_cp_with_kernel_mode_zero() -> None:
+    from services.conformational_mapping.request_builder import _normalize_opendde_settings
+
+    with pytest.raises(
+        ConformationalMappingRequestError,
+        match=r'Multi-GPU context parallelism \(opendde\.cp_size > 1\) requires opendde\.kernel_mode != 0',
+    ):
+        _normalize_opendde_settings({'cp_size': 2, 'kernel_mode': '0'})
+
+    with pytest.raises(
+        ConformationalMappingRequestError,
+        match=r'Multi-GPU context parallelism \(opendde\.cp_size > 1\) requires opendde\.kernel_mode != 0',
+    ):
+        validate_request_controls(_opendde_request_params(opendde={'cp_size': 2, 'kernel_mode': '0'}))
+
+    # Allowed combinations
+    ok_auto = validate_request_controls(_opendde_request_params(opendde={'cp_size': 2, 'kernel_mode': 'auto'}))
+    assert ok_auto.request_fields['opendde']['cp_size'] == 2
+    assert ok_auto.request_fields['opendde']['kernel_mode'] == 'auto'
+
+    ok_one = validate_request_controls(_opendde_request_params(opendde={'cp_size': 2, 'kernel_mode': '1'}))
+    assert ok_one.request_fields['opendde']['cp_size'] == 2
+    assert ok_one.request_fields['opendde']['kernel_mode'] == '1'
+
+    ok_single_zero = validate_request_controls(_opendde_request_params(opendde={'cp_size': 1, 'kernel_mode': '0'}))
+    assert ok_single_zero.request_fields['opendde']['cp_size'] == 1
+    assert ok_single_zero.request_fields['opendde']['kernel_mode'] == '0'
+
+
+def test_build_runtime_attestation_fails_closed_against_pinned_or_expected_checkpoint(tmp_path: Path) -> None:
+    attest_mod = _load_script('attest_opendde_runtime.py')
+    snap_mod = _load_script('prepare_opendde_execution_snapshot.py')
+
+    weights_root = tmp_path / 'weights'
+    ckpt = weights_root / 'checkpoint' / 'opendde_v2.pt'
+    ckpt.parent.mkdir(parents=True)
+    ckpt.write_bytes(b'FORGED-OPENDDE-V2-BYTES' * 16)
+    forged_sha = hashlib.sha256(ckpt.read_bytes()).hexdigest()
+
+    sif = tmp_path / 'opendde.sif'
+    sif.write_bytes(b'FAKE-SIF-IMAGE-PAYLOAD')
+    sif_sha = hashlib.sha256(sif.read_bytes()).hexdigest()
+    sif_size = sif.stat().st_size
+
+    wrapper_src = tmp_path / 'run_opendde_inference.py'
+    wrapper_src.write_text('#!/usr/bin/env python3\nprint(1)\n', encoding='utf-8')
+
+    forged_registry = {
+        'schema_name': 'cm_runtime_registry',
+        'schema_version': 1,
+        'backend_version': '2.0.0',
+        'backend_commit': OPENDDE_UPSTREAM_COMMIT,
+        'runtime_identity': 'installed-opendde-v2',
+        'model_id': 'opendde_v2',
+        'weights_license': OPENDDE_WEIGHTS_LICENSE,
+        'code_license': OPENDDE_CODE_LICENSE,
+        'container_digest': f'sha256:{sif_sha}',
+        'checkpoint_sha256': forged_sha,
+        'checkpoint_relative_path': OPENDDE_V2_CHECKPOINT_REL,
+    }
+    reg_path = tmp_path / 'cm_runtime_registry_v1.json'
+    reg_path.write_text(json.dumps(forged_registry), encoding='utf-8')
+
+    exec_root = tmp_path / 'execution-snapshot'
+    exec_receipt = tmp_path / 'execution-snapshot-receipt.json'
+    snap_mod.prepare_execution_snapshot(
+        registry_path=reg_path,
+        weights_root=weights_root,
+        wrapper=wrapper_src,
+        runtime_root=exec_root,
+        receipt_path=exec_receipt,
+    )
+    wrapper_snap = exec_root / 'bms-wrapper' / 'run_opendde_inference.py'
+
+    image_receipt = tmp_path / 'runtime-image-receipt.json'
+    image_receipt.write_text(json.dumps({
+        'schema_name': 'cm_runtime_image_receipt',
+        'schema_version': 1,
+        'status': 'verified_immutable_snapshot',
+        'measurement_method': 'sha256',
+        'expected_sha256': sif_sha,
+        'observed_source': {'sha256': sif_sha, 'bytes': sif_size},
+        'verified_snapshot': {'sha256': sif_sha, 'bytes': sif_size},
+    }), encoding='utf-8')
+
+    # Forged checkpoint_sha256 matching disk bytes must fail closed against PINNED_CHECKPOINTS
+    with pytest.raises(attest_mod.OpenDDERuntimeAttestationError, match='pinned'):
+        attest_mod.build_runtime_attestation(
+            registry=forged_registry,
+            image_receipt_path=image_receipt,
+            runtime_image=sif,
+            checkpoint=ckpt,
+            build_provenance=_build_provenance(),
+            wrapper=wrapper_snap,
+            execution_receipt_path=exec_receipt,
+        )
+
+    # Mismatched expected_checkpoint_sha256 must also fail closed
+    with pytest.raises(attest_mod.OpenDDERuntimeAttestationError, match='pinned'):
+        attest_mod.build_runtime_attestation(
+            registry={**forged_registry, 'expected_checkpoint_sha256': '0' * 64},
+            image_receipt_path=image_receipt,
+            runtime_image=sif,
+            checkpoint=ckpt,
+            build_provenance=_build_provenance(),
+            wrapper=wrapper_snap,
+            execution_receipt_path=exec_receipt,
+        )
+
+    # Mismatched registry checkpoint_sha256 must still fail closed even if expected_checkpoint_sha256 matches
+    with pytest.raises(attest_mod.OpenDDERuntimeAttestationError, match='differs from registry'):
+        attest_mod.build_runtime_attestation(
+            registry={
+                **forged_registry,
+                'checkpoint_sha256': 'f' * 64,
+                'expected_checkpoint_sha256': forged_sha,
+            },
+            image_receipt_path=image_receipt,
+            runtime_image=sif,
+            checkpoint=ckpt,
+            build_provenance=_build_provenance(),
+            wrapper=wrapper_snap,
+            execution_receipt_path=exec_receipt,
+        )
+
+
+def test_runtime_registry_opendde_v2_rejects_unpinned_checkpoint_bytes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from fastapi import HTTPException
+    from services.conformational_mapping import submission as cm_submission
+
+    weights_root = tmp_path / 'weights'
+    ckpt = weights_root / 'opendde' / 'checkpoint' / 'opendde_v2.pt'
+    ckpt.parent.mkdir(parents=True)
+    wrong_bytes = b'WRONG-OPENDDE-V2-CHECKPOINT-BYTES'
+    ckpt.write_bytes(wrong_bytes)
+    wrong_sha = hashlib.sha256(wrong_bytes).hexdigest()
+
+    fake_img_digest = 'a' * 64
+    monkeypatch.setattr(cm_submission, '_registered_image_digest', lambda selector: fake_img_digest)
+    monkeypatch.setattr(cm_submission, 'get_weights_root', lambda: weights_root)
+
+    with pytest.raises(HTTPException) as exc_info:
+        cm_submission.runtime_registry('opendde_v2_ensemble', run_frustratometer=False)
+    assert exc_info.value.status_code == 503
+    assert exc_info.value.detail == 'registered OpenDDE v2 checkpoint digest does not match pinned opendde_v2.pt'
+
+    # Matching pinned digest succeeds and emits expected_checkpoint_sha256
+    monkeypatch.setattr(cm_submission, 'PINNED_OPENDDE_V2_SHA256', wrong_sha)
+    reg = cm_submission.runtime_registry('opendde_v2_ensemble', run_frustratometer=False)
+    assert reg['checkpoint_sha256'] == wrong_sha
+    assert reg['expected_checkpoint_sha256'] == wrong_sha
+    assert reg['container_digest'] == f'sha256:{fake_img_digest}'

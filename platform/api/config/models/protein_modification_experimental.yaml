@@ -93,7 +93,7 @@ params:
     description: General-generation engine (RFD4-Proteina is default)
     required: false
     default: rfd4_proteina
-    enum: [rfd4_proteina, disco, laproteina, complexa]
+    enum: [rfd4_proteina, disco, laproteina, complexa, opendde_co]
     ui_group: De Novo Design
     ui_order: 1
   - name: generation_mode

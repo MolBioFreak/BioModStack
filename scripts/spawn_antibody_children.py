@@ -215,7 +215,7 @@ def spawn_children(
     # Calculate number of jobs based on ratio
     total_seqs = len(pdbs)
     structure_validator = str(extra_params.get("structure_validator", "boltz2")).strip().lower()
-    if structure_validator not in {"boltz2", "protenix"}:
+    if structure_validator not in {"boltz2", "protenix", "opendde"}:
         structure_validator = "boltz2"
     effective_batch_size, batch_override_message = _effective_validation_batch_size(
         seqs_per_validation_job,
@@ -227,7 +227,7 @@ def spawn_children(
     num_jobs = max(1, ceil(total_seqs / effective_batch_size))
     chunk_size = ceil(total_seqs / num_jobs)
     child_stage = "structure_validation"
-    validator_label = "Protenix" if structure_validator == "protenix" else "Boltz"
+    validator_label = "OpenDDE" if structure_validator == "opendde" else ("Protenix" if structure_validator == "protenix" else "Boltz")
     
     # =========================================================================
     # RESUME CHECK: See if children already exist and completed
@@ -309,9 +309,9 @@ def spawn_children(
                     "batch_index": job_idx,
                     "design_count": len(chunk_pdbs),
                     "rfd_mode": "antibody_child",
-                    "structure_validator": structure_validator,
                     # Merge all quality settings from parent
-                    **extra_params
+                    **extra_params,
+                    "structure_validator": structure_validator,
                 },
                 "batch_id": parent_job_id,
                 "batch_name": batch_name,

@@ -154,3 +154,38 @@ def test_attest_opendde_runtime_rejects_v1_and_bad_provenance(tmp_path: Path):
     bad_prov = dict(good_prov, upstream_commit="0" * 40)
     with pytest.raises(attest_opendde_runtime.OpenDDERuntimeAttestationError, match="upstream_commit"):
         attest_opendde_runtime.validate_build_provenance(bad_prov)
+
+
+def test_job_submission_rejects_opendde_multigpu_cp_with_kernel_mode_zero(tmp_path: Path):
+    from fastapi import HTTPException
+    from services import job_submission
+
+    weights = tmp_path / "opendde_weights"
+    (weights / "checkpoint").mkdir(parents=True)
+    (weights / "checkpoint" / "opendde_v2.pt").write_bytes(b"v2-stub")
+    base = {"opendde_weights": str(weights), "opendde_checkpoint": "opendde_v2"}
+
+    # Default / missing cp_size and kernel_mode stay unaffected
+    job_submission._validate_opendde_checkpoint_requirements("opendde", dict(base))
+    # cp_size=2 with auto or 1 is allowed
+    job_submission._validate_opendde_checkpoint_requirements(
+        "opendde", {**base, "opendde_cp_size": 2, "opendde_kernel_mode": "auto"}
+    )
+    job_submission._validate_opendde_checkpoint_requirements(
+        "opendde", {**base, "opendde_cp_size": 2, "opendde_kernel_mode": "1"}
+    )
+    # cp_size=1 with kernel_mode='0' is allowed
+    job_submission._validate_opendde_checkpoint_requirements(
+        "opendde", {**base, "opendde_cp_size": 1, "opendde_kernel_mode": "0"}
+    )
+
+    expected_msg = "Multi-GPU context parallelism (opendde_cp_size > 1) requires opendde_kernel_mode != 0"
+    for bad_params in (
+        {**base, "opendde_cp_size": 2, "opendde_kernel_mode": "0"},
+        {**base, "cp_size": 2, "kernel_mode": "0"},
+        {**base, "opendde_cp_size": 4, "kernel_mode": "0"},
+    ):
+        with pytest.raises(HTTPException) as exc_info:
+            job_submission._validate_opendde_checkpoint_requirements("opendde", bad_params)
+        assert exc_info.value.status_code == 422
+        assert exc_info.value.detail == {"validation_errors": [expected_msg]}

@@ -10,7 +10,9 @@ PUBLICATIONS = {
     'complexa': ('collected/complexa', 'complexa-results.json', 'complexa_v1'),
     'laproteina': ('collected/protein_cad_native', 'design_manifest.json', 'laproteina_native_v1'),
     'disco': ('collected/protein_cad_native', 'design_manifest.json', 'disco_native_v1'),
+    'opendde_co': ('collected/protein_cad_native', 'design_manifest.json', 'opendde_co_native_v1'),
 }
+_CAD_NATIVE_MODELS = frozenset({'laproteina', 'disco', 'opendde_co'})
 PUBLICATION_KEY = 'native_generation_publication'
 RESULT_CONTRACT='rfd4_proteina_v1'
 MANIFEST_RELATIVE_PATH='collected/rfd4_proteina/manifest.json'
@@ -56,6 +58,8 @@ def _relative(value):
 def publication_model(job):
     """Resolve producer identity independently of the parent workflow identity."""
     params = job.params or {}
+    if job.model_id == 'opendde' and job.mode == 'design_backbone':
+        return 'opendde_co'
     if job.model_id == 'protein_modification_experimental' and job.mode == 'de_novo_design':
         return params.get('generator_model_id') or params.get('generator') or job.model_id
     if job.model_id == 'protein_cad_experimental':
@@ -75,7 +79,7 @@ def has_native_publication(job, output_path=None):
         return False
     if model == 'laproteina' and job.mode == 'evaluate':
         return True
-    if model in {'laproteina', 'disco'}:
+    if model in _CAD_NATIVE_MODELS:
         # Old Jobs retain their historical PDB/Design receiving path. Presence
         # of the canonical producer index, not a version guess, selects migration.
         return bool((job.provenance or {}).get(PUBLICATION_KEY)) or (
@@ -92,14 +96,28 @@ def _cad_manifest(native, raw, model):
     status = json.loads(status_raw)
     if status.get('schema') != PUBLICATIONS[model][2]:
         raise ValueError('Native CAD publication producer disagrees')
+    if model == 'opendde_co' and (
+        status.get('v2_only') is False
+        or status.get('checkpoint_name') not in (None, 'opendde_v2_co')
+    ):
+        raise ValueError('Native CAD publication producer disagrees')
     records = []
     for row in rows:
         metadata = {}
         if row.get('metadata_path'):
             _, metadata_raw = _regular(native, _relative(row['metadata_path']).as_posix())
             metadata = json.loads(metadata_raw)
+        document_path = row.get('structure_path')
+        if (
+            model == 'opendde_co'
+            and document_path
+            and not (native / _relative(document_path)).is_file()
+            and row.get('original_cif_path')
+            and (native / _relative(row['original_cif_path'])).is_file()
+        ):
+            document_path = row['original_cif_path']
         records.append({**{k: copy.deepcopy(v) for k, v in row.items() if k != 'design_id'},
-            'native_output_id': row.get('design_id'), 'document': row.get('structure_path'),
+            'native_output_id': row.get('design_id'), 'document': document_path,
             'population': 'sample', 'native_record': metadata,
             'metrics': metadata.get('native_summary_confidence') or {},
             'sequence': row.get('sequence') or metadata.get('designed_sequence')})
@@ -107,17 +125,22 @@ def _cad_manifest(native, raw, model):
     # trajectories and partial/unpaired documents; never scan the historical PDB projection.
     artifacts = [{'path': p.relative_to(native).as_posix()} for p in sorted(native.rglob('*'))
                  if (p.is_file() or p.is_symlink()) and p != native / 'design_manifest.json']
+    observation_errors = (
+        [*status.get('diagnostics', []), *status.get('errors', [])]
+        if model == 'opendde_co'
+        else status.get('diagnostics', [])
+    )
     return {'contract': PUBLICATIONS[model][2], 'model_id': model, 'records': records,
             'artifacts': artifacts, 'receipt': status,
             'execution_status': 'failed' if status.get('execution_failed') else 'completed',
             'population_completeness': 'partial' if status.get('execution_failed') else None,
-            'observation_errors': status.get('diagnostics', []),
+            'observation_errors': observation_errors,
             'emitted_sample_count': status.get('emitted_sample_count')}
 
 
 def _records(manifest, model):
     """Iterate immutable snapshot rows; copy only at the returned-page boundary."""
-    if model in {'laproteina', 'disco'}:
+    if model in _CAD_NATIVE_MODELS:
         yield from manifest['records']
     elif model == 'rfd4_proteina':
         yield from manifest['records']
@@ -150,7 +173,7 @@ async def publish_native_generation(session, job, output_path):
     root = publication_root(job, output_path)
     native = root / prefix
     _, raw = _regular(native, name)
-    manifest = (_cad_manifest(native, raw, model) if model in {'laproteina', 'disco'}
+    manifest = (_cad_manifest(native, raw, model) if model in _CAD_NATIVE_MODELS
                 and contract != 'laproteina_evaluation_v1' else json.loads(raw))
     if manifest.get('contract') != contract or manifest.get('model_id') != model:
         raise ValueError('Native publication producer disagrees')

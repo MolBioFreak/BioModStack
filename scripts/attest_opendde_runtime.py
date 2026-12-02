@@ -257,9 +257,19 @@ def build_runtime_attestation(
     runtime_image_identity = _validate_image_receipt(registry, image_receipt_path, runtime_image)
     _safe_regular(checkpoint, "OpenDDE v2 checkpoint")
     checkpoint_sha256, checkpoint_bytes = _sha256_file(checkpoint, immutable=True)
-    expected_checkpoint = str(registry.get("checkpoint_sha256") or PINNED_CHECKPOINTS[validated_ckpt]["sha256"])
-    if checkpoint_sha256 != expected_checkpoint or not SHA256_RE.fullmatch(checkpoint_sha256):
-        raise OpenDDERuntimeAttestationError("observed OpenDDE v2 checkpoint digest differs from registry")
+    if not SHA256_RE.fullmatch(checkpoint_sha256):
+        raise OpenDDERuntimeAttestationError("observed OpenDDE v2 checkpoint digest is invalid")
+    registry_checkpoint = registry.get("checkpoint_sha256")
+    if registry_checkpoint is not None and str(registry_checkpoint).strip():
+        if checkpoint_sha256 != str(registry_checkpoint).strip().lower():
+            raise OpenDDERuntimeAttestationError("observed OpenDDE v2 checkpoint digest differs from registry")
+    expected_pin = str(
+        registry.get("expected_checkpoint_sha256") or PINNED_CHECKPOINTS[validated_ckpt]["sha256"]
+    ).strip().lower()
+    if not SHA256_RE.fullmatch(expected_pin) or checkpoint_sha256 != expected_pin:
+        raise OpenDDERuntimeAttestationError(
+            f"observed OpenDDE v2 checkpoint digest differs from pinned {validated_ckpt} checkpoint"
+        )
     expected_commit = str(registry.get("backend_commit") or PINNED_UPSTREAM_COMMIT).lower()
     if str(prov["upstream_commit"]).lower() != expected_commit:
         raise OpenDDERuntimeAttestationError("observed OpenDDE source commit differs from registry")

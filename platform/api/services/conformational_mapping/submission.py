@@ -41,8 +41,11 @@ from services.conformational_mapping.frustratometer_adapter import (
 from dataclasses import dataclass, field
 from datetime import datetime
 from paths import get_container_dir, get_data_root, get_weights_root
+from scripts.attest_opendde_runtime import PINNED_CHECKPOINTS as _OPENDDE_PINNED_CHECKPOINTS
 from scripts.lib.runtime_image_lifecycle import load_state, object_path
 from scripts.lib.shared_runtime_images import verify_image
+
+PINNED_OPENDDE_V2_SHA256 = _OPENDDE_PINNED_CHECKPOINTS["opendde_v2"]["sha256"]
 
 
 _PERSONAL_WORKFLOW_PRINCIPAL = "local-personal-workflow"
@@ -1249,6 +1252,12 @@ def runtime_registry(backend: str, *, run_frustratometer: bool = True) -> dict[s
         checkpoint = get_weights_root() / "opendde" / "checkpoint" / "opendde_v2.pt"
         if not checkpoint.is_file() or checkpoint.is_symlink():
             raise HTTPException(status_code=503, detail="registered OpenDDE v2 runtime is unavailable")
+        checkpoint_sha256 = _sha256_path(checkpoint)
+        if checkpoint_sha256 != PINNED_OPENDDE_V2_SHA256:
+            raise HTTPException(
+                status_code=503,
+                detail="registered OpenDDE v2 checkpoint digest does not match pinned opendde_v2.pt",
+            )
         return {
             "schema_name": "cm_runtime_registry", "schema_version": 1,
             "backend_version": "2.0.0", "backend_commit": "19bd569566c62e19879f1fd7cf77b55490336b69",
@@ -1256,7 +1265,8 @@ def runtime_registry(backend: str, *, run_frustratometer: bool = True) -> dict[s
             "weights_license": "OpenDDE-v2 Community License",
             "code_license": "Apache-2.0",
             "container_digest": f"sha256:{digest}",
-            "checkpoint_sha256": _sha256_path(checkpoint),
+            "checkpoint_sha256": checkpoint_sha256,
+            "expected_checkpoint_sha256": PINNED_OPENDDE_V2_SHA256,
             "checkpoint_relative_path": "checkpoint/opendde_v2.pt",
             "analysis_runtime": analysis_runtime,
         }

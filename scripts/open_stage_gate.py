@@ -161,6 +161,7 @@ def open_component_gate(runtime, *, job_id: str, stage: str, payload: dict,
     raw = directories.get("raw")
     if stage == "post_structure_validation" and payload.get("framework_type") == "protein_local_redesign" and raw is not None:
         for pattern in ("boltz2/*_boltzpred.json", "protenix_v2/**/*_summary_confidence_sample_*.json",
+                        "opendde_v2/**/*_summary_confidence_sample_*.json",
                         "esmfold2/**/*.metrics.json"):
             for path in sorted(raw.glob(pattern)):
                 if path.is_file():

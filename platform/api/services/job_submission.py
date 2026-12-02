@@ -751,6 +751,29 @@ def _validate_opendde_checkpoint_requirements(model_id: str, params: dict) -> No
             status_code=422,
             detail={"validation_errors": ["OpenDDE v2 RNA MSA search is disabled (--use_rna_msa false is mandatory)."]},
         )
+    raw_cp = params.get("opendde_cp_size")
+    if raw_cp is None or raw_cp == "":
+        raw_cp = params.get("cp_size")
+    if raw_cp is None or raw_cp == "" or isinstance(raw_cp, bool):
+        cp_size = 1
+    else:
+        try:
+            cp_size = int(raw_cp)
+        except (TypeError, ValueError):
+            cp_size = 1
+    raw_kernel_mode = params.get("opendde_kernel_mode")
+    if raw_kernel_mode is None or raw_kernel_mode == "":
+        raw_kernel_mode = params.get("kernel_mode")
+    kernel_mode = str(raw_kernel_mode if raw_kernel_mode not in (None, "") else "auto").strip().lower()
+    if cp_size > 1 and kernel_mode == "0":
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "validation_errors": [
+                    "Multi-GPU context parallelism (opendde_cp_size > 1) requires opendde_kernel_mode != 0"
+                ]
+            },
+        )
     try:
         validate_chemistry(params)
         validate_component_files(params)

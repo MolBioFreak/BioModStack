@@ -1,12 +1,21 @@
-import React from 'react';
+import React, { act as domAct } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+import { MemoryRouter } from 'react-router-dom';
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { act, create, type ReactTestRenderer } from 'react-test-renderer';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
     OpenDDEBackboneDesignControls,
     buildOpenDDEBackboneDesignPayload,
     hydrateOpenDDEBackboneDesignDraft,
     validateOpenDDEBackboneDesignDraft,
 } from '../../src/components/OpenDDEBackboneDesignControls';
+import { ProteinModificationTemplate } from '../../src/components/ProteinModificationTemplate';
+import { api } from '../../src/lib/api';
+
+vi.mock('../../src/components/CanonicalMeshPreview', () => ({ default: () => <div /> }));
+vi.mock('../../src/components/EpitopeMolstarViewer', () => ({ default: () => <div /> }));
+vi.mock('../../src/components/MolstarViewer', () => ({ default: () => <div /> }));
 
 describe('OpenDDEBackboneDesignControls (v2-CO)', () => {
     it('pins opendde_v2_co checkpoint and rejects v1 hydration', () => {
@@ -51,6 +60,127 @@ describe('OpenDDEBackboneDesignControls (v2-CO)', () => {
             expect(latest.opendde_checkpoint).toBe('opendde_v2_co');
         } finally {
             await act(async () => renderer?.unmount());
+        }
+    });
+
+    it('selects OpenDDE v2-CO in ProteinModificationTemplate, mounts controls via GenerationEditor -> OtherDeNovoSettings, and emits valid request', async () => {
+        const previousAdapter = api.defaults.adapter;
+        const ok = (data: unknown, config: any = {}) => ({ data, status: 200, statusText: 'OK', headers: {}, config });
+        api.defaults.adapter = async (config: any) => {
+            const url = String(config.url ?? '');
+            if (url === '/api/models/protein_modification_experimental') return ok({ engine_references: {} }, config);
+            if (url === '/api/execution-targets') return ok([], config);
+            if (url === '/api/shape-blueprint/settings') return ok({}, config);
+            if (url.endsWith('/geometries')) return ok({ geometries: [] }, config);
+            if (url.includes('/sequence-settings/')) return ok({ engine: 'proteinmpnn', initial_values: {}, contextual_defaults: {}, params: [] }, config);
+            if (url.includes('/system')) return ok({ gpus: [], gpu_error: null }, config);
+            return ok({}, config);
+        };
+        const container = document.createElement('div');
+        document.body.appendChild(container);
+        const root: Root = createRoot(container);
+        const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+        const drafts: Array<Record<string, unknown>> = [];
+        const settle = async () => {
+            await Promise.resolve();
+            await Promise.resolve();
+        };
+        try {
+            await domAct(async () => {
+                root.render(
+                    <QueryClientProvider client={queryClient}>
+                        <MemoryRouter>
+                            <ProteinModificationTemplate
+                                onBack={() => {}}
+                                initialValues={{ generator: 'disco', job_name: 'co_ui_test', target_lengths: '100' }}
+                                onDraftChange={(draft) => { drafts.push(draft); }}
+                            />
+                        </MemoryRouter>
+                    </QueryClientProvider>,
+                );
+                await settle();
+            });
+
+            const engineLabel = [...container.querySelectorAll('label')].find((el) => el.textContent?.trim().startsWith('Engine'));
+            expect(engineLabel).toBeTruthy();
+            const engineSelect = engineLabel!.querySelector('select') as HTMLSelectElement;
+            const engineOptions = [...engineSelect.options].map((opt) => ({ value: opt.value, text: opt.text }));
+            expect(engineOptions).toContainEqual({ value: 'opendde_co', text: 'OpenDDE v2-CO' });
+
+            await domAct(async () => {
+                Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value')!.set!.call(engineSelect, 'opendde_co');
+                engineSelect.dispatchEvent(new Event('change', { bubbles: true }));
+                await settle();
+            });
+
+            expect(container.textContent).not.toContain('No native editor registered');
+            expect(container.textContent).not.toContain('DISCO experiment');
+            expect(container.querySelector('[data-testid="opendde-backbone-design-controls"]')).not.toBeNull();
+
+            const goalLabel = [...container.querySelectorAll('label')].find((el) => el.textContent?.trim().startsWith('Goal'));
+            expect(goalLabel).toBeTruthy();
+            const goalValues = [...goalLabel!.querySelector('select')!.options].map((opt) => opt.value);
+            expect(goalValues).toEqual(['unconditional', 'motif_scaffolding', 'binder_design']);
+
+            const latestInitial = drafts.at(-1) as Record<string, any>;
+            expect(latestInitial?.native_job_request).toMatchObject({
+                model_id: 'protein_modification_experimental',
+                mode: 'de_novo_design',
+                params: {
+                    generator: 'opendde_co',
+                    pcad_backend: 'opendde_co',
+                    opendde_checkpoint: 'opendde_v2_co',
+                    opendde_design_task: 'unconditional',
+                },
+            });
+            expect(latestInitial.native_job_request.params.pcad_opendde_co_settings_json).toMatchObject({
+                pcad_backend: 'opendde_co',
+                opendde_checkpoint: 'opendde_v2_co',
+            });
+            expect(latestInitial.native_job_request.params).not.toHaveProperty('disco_experiment');
+            expect(latestInitial.native_job_request.params).not.toHaveProperty('laproteina_preset');
+
+            const taskSelect = container.querySelector('select[aria-label="OpenDDE design task"]') as HTMLSelectElement;
+            expect(taskSelect).not.toBeNull();
+            await domAct(async () => {
+                Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value')!.set!.call(taskSelect, 'binder_design');
+                taskSelect.dispatchEvent(new Event('change', { bubbles: true }));
+                await settle();
+            });
+            expect((drafts.at(-1) as Record<string, any>)?.native_job_request).toBeNull();
+
+            const targetSeqInput = container.querySelector('input[aria-label="Target protein sequence"]') as HTMLInputElement;
+            expect(targetSeqInput).not.toBeNull();
+            await domAct(async () => {
+                Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(targetSeqInput, 'NLYIQWLKDGGPSSGRPPPS');
+                targetSeqInput.dispatchEvent(new Event('input', { bubbles: true }));
+                await settle();
+            });
+
+            const latestBinder = drafts.at(-1) as Record<string, any>;
+            expect(latestBinder?.native_job_request).toMatchObject({
+                model_id: 'protein_modification_experimental',
+                mode: 'de_novo_design',
+                params: {
+                    generator: 'opendde_co',
+                    pcad_backend: 'opendde_co',
+                    pcad_task: 'binder_design',
+                    opendde_design_task: 'binder_design',
+                    opendde_target_sequence: 'NLYIQWLKDGGPSSGRPPPS',
+                    opendde_checkpoint: 'opendde_v2_co',
+                },
+            });
+            expect(latestBinder.native_job_request.params.pcad_opendde_co_settings_json).toMatchObject({
+                opendde_design_task: 'binder_design',
+                opendde_target_sequence: 'NLYIQWLKDGGPSSGRPPPS',
+            });
+        } finally {
+            await domAct(async () => {
+                root.unmount();
+            });
+            queryClient.clear();
+            container.remove();
+            api.defaults.adapter = previousAdapter;
         }
     });
 });

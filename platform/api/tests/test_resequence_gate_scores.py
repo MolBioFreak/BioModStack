@@ -144,3 +144,67 @@ async def test_other_stages_and_other_models_are_unchanged(tmp_path, store, monk
         await session.commit()
         await stage_review.ensure_stage_review_rows(session, other, force=True)
         assert all(r.ptm is None for r in (await _rows(session)).values())
+
+
+def test_open_stage_gate_retains_opendde_v2_validator_scores_for_plr_reader(tmp_path: Path, monkeypatch):
+    from component_runtime import ComponentRuntime
+    from services import plr_validator_scores
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[3]))
+    from scripts.open_stage_gate import open_component_gate
+
+    root = tmp_path / "results"
+    root.mkdir()
+    candidates = tmp_path / "candidates"
+    candidates.mkdir()
+    (candidates / f"{NAME}.pdb").write_text(PDB)
+
+    raw = tmp_path / "validation"
+    base = raw / "opendde_v2" / NAME / "digest123" / NAME / "seed_101" / "predictions"
+    _write(
+        base / f"{NAME}_summary_confidence_sample_0.json",
+        {"plddt": 91.5, "ptm": 0.87, "iptm": 0.72, "ranking_score": 0.79, "gpde": 0.41, "num_recycles": 10, "has_clash": 0, "disorder": 0.02},
+    )
+    _write(
+        base / f"{NAME}_summary_confidence_sample_1.json",
+        {"plddt": 93.2, "ptm": 0.91, "iptm": 0.78, "ranking_score": 0.86, "gpde": 0.34, "num_recycles": 10, "has_clash": 0, "disorder": 0.01},
+    )
+    # Heavy refold/full-data files must not be retained into validator-scores.
+    (base / f"{NAME}_sample_1.cif").write_text("data_stub\n")
+    _write(base / f"{NAME}_full_data_sample_1.json", {"token_pair_pae": [[0.1]]})
+
+    runtime = ComponentRuntime(
+        tmp_path / "ledger.sqlite",
+        artifact_root=root,
+        attempt_id="attempt",
+        root_job_id="gate-job",
+        target_id="worker",
+        lease_id="lease",
+        source_identity={"revision": "a" * 40, "tree": "b" * 40},
+    )
+    checkpoint = open_component_gate(
+        runtime,
+        job_id="gate-job",
+        stage=STAGE,
+        payload={"framework_type": "protein_local_redesign", "structure_validator": "opendde_v2"},
+        directories={"candidate": candidates, "raw": raw},
+    )
+    retained_scores = [
+        ref["relative_path"]
+        for ref in checkpoint["checkpoint"]["artifacts"]
+        if ref["schema"] == "bms.stage-review.validator-scores.v1"
+    ]
+    assert len(retained_scores) == 2
+    assert all("opendde_v2/" in rel and "_summary_confidence_sample_" in rel for rel in retained_scores)
+
+    first_rel = Path(retained_scores[0])
+    projection_root = root / first_rel.parts[0] / first_rel.parts[1]
+    columns, whole = plr_validator_scores.validator_scores(projection_root, NAME, ["opendde_v2"])
+    assert columns["ptm"] == pytest.approx(0.91)
+    assert columns["iptm"] == pytest.approx(0.78)
+    assert columns["plddt_overall"] == pytest.approx(93.2)
+    assert columns["conf_score"] == pytest.approx(0.86)
+    assert columns["complex_ipde"] == pytest.approx(0.34)
+    assert columns["num_recycles"] == 10
+    assert columns["has_clash"] is False
+    assert whole["opendde_v2"]["samples"] == 2

@@ -628,7 +628,11 @@ def resolve_nextflow_entrypoint(
             return "workflows/denovo_generation.nf"
         raise ValueError(f"Unsupported de_novo_design generator: '{gen}'")
 
-    if normalized_model_id in {"boltz2", "protenix", "opendde"} and _params_request_complex_prediction(params):
+    if (
+        normalized_model_id in {"boltz2", "protenix", "opendde"}
+        and normalized_mode != "design_backbone"
+        and _params_request_complex_prediction(params)
+    ):
         return COMPLEX_PREDICTION_ENTRYPOINT
 
     model_mode_entrypoint = MODEL_MODE_WORKFLOW_ENTRYPOINTS.get((normalized_model_id, normalized_mode))
@@ -1353,6 +1357,11 @@ def _is_opendde_job(model_id: str, params: Dict[str, Any]) -> bool:
     if structure_validator in {"opendde", "opendde_v2", "opendde_v2_co"}:
         return True
     if str(params.get("pcad_backend", "")).strip().lower() == "opendde_co":
+        return True
+    if (
+        (model_id or "").lower() == "protein_modification_experimental"
+        and str(params.get("generator", "")).strip().lower() == "opendde_co"
+    ):
         return True
     raw_validators = params.get("structure_validators") or params.get("plr_structure_validators")
     if isinstance(raw_validators, list):
@@ -5828,6 +5837,17 @@ def _apply_model_specific_nextflow_params(
     ):
         params.setdefault('pcad_backend', 'opendde_co')
         params.setdefault('opendde_checkpoint', 'opendde_v2_co')
+        for src_key, dest_key in (
+            ('design_task', 'pcad_task'),
+            ('num_designs', 'pcad_num_designs'),
+            ('target_lengths', 'pcad_target_lengths'),
+        ):
+            if src_key in params:
+                if dest_key not in params:
+                    params[dest_key] = params[src_key]
+                params.pop(src_key, None)
+        params.pop('backend', None)
+        params['modification_mode'] = 'de_novo_design'
     elif (
         model_id == 'protein_modification_experimental'
         and mode == 'de_novo_design'
@@ -6209,7 +6229,19 @@ def _append_nextflow_cli_parameters(
                 cmd.extend(['--md_source_provenance_json',
                     json.dumps(value, allow_nan=False, separators=(',', ':'))])
             continue
-        if key in {'pcad_laproteina_settings_json', 'pcad_disco_settings_json', 'pcad_disco_jobs_json'}:
+        if key in {'pcad_laproteina_settings_json', 'pcad_disco_settings_json', 'pcad_disco_jobs_json', 'pcad_opendde_co_settings_json'}:
+            wire = value if isinstance(value, str) else json.dumps(value, allow_nan=False, separators=(',', ':'))
+            cmd.extend([f'--{key}', wire])
+            native_parameters[key] = deepcopy(value)
+            continue
+        if (
+            (
+                (model_id == 'opendde' and mode == 'design_backbone')
+                or str(params.get('pcad_backend') or '').strip().lower() == 'opendde_co'
+            )
+            and key in {'complex_components', 'covalent_bonds', 'distance_constraint', 'constraint', 'opendde_motif_ranges'}
+            and value is not None
+        ):
             wire = value if isinstance(value, str) else json.dumps(value, allow_nan=False, separators=(',', ':'))
             cmd.extend([f'--{key}', wire])
             native_parameters[key] = deepcopy(value)
@@ -6693,20 +6725,31 @@ def compile_nextflow_invocation(
         elif params.get('pred_method') != 'boltz_protenix':
             params['pred_method'] = 'protenix'
 
+    is_opendde_co_generator = (
+        model_id == 'protein_modification_experimental'
+        and mode == 'de_novo_design'
+        and str(params.get('generator') or '').strip().lower() == 'opendde_co'
+    )
     uses_opendde = (
         model_id == 'opendde'
         or effective_profile == 'opendde'
         or str(params.get('pred_method') or '').strip().lower() in {'opendde', 'opendde_v2', 'opendde_v2_co'}
         or str(params.get('structure_validator') or '').strip().lower() in {'opendde', 'opendde_v2', 'opendde_v2_co'}
         or str(params.get('pcad_backend') or '').strip().lower() == 'opendde_co'
+        or is_opendde_co_generator
         or 'opendde_v2' in (params.get('structure_validators') or [])
+    )
+    is_opendde_backbone_design = (
+        (model_id == 'opendde' and mode == 'design_backbone')
+        or is_opendde_co_generator
+        or str(params.get('pcad_backend') or '').strip().lower() == 'opendde_co'
     )
     if uses_opendde:
         from scripts.opendde_chemistry import validate_checkpoint_name
-        default_ckpt = 'opendde_v2_co' if (mode == 'design_backbone' or str(params.get('pcad_backend') or '').strip().lower() == 'opendde_co') else 'opendde_v2'
+        default_ckpt = 'opendde_v2_co' if is_opendde_backbone_design else 'opendde_v2'
         selected_opendde_ckpt = validate_checkpoint_name(params.get('opendde_checkpoint') or default_ckpt)
         params['opendde_checkpoint'] = selected_opendde_ckpt
-        if mode == 'design_backbone' and model_id == 'opendde':
+        if is_opendde_backbone_design:
             params.setdefault('pcad_backend', 'opendde_co')
         if _coerce_bool(params.get('opendde_use_template', False), default=False):
             raise ValueError('OpenDDE v2 template search is disabled (--use_template false is mandatory)')
@@ -7192,8 +7235,16 @@ def compile_nextflow_invocation(
             stage_component_files as stage_opendde_component_files,
             validate_chemistry as validate_opendde_chemistry,
         )
-        validate_opendde_chemistry(params)
-        params = stage_opendde_component_files(params, output_dir=output_dir, write_input=plan_input)
+        if is_opendde_backbone_design:
+            if params.get('complex_components') is not None:
+                validate_opendde_chemistry({
+                    'complex_components': params['complex_components'],
+                    'opendde_checkpoint': params.get('opendde_checkpoint'),
+                })
+            params = stage_opendde_component_files(params, output_dir=output_dir, write_input=plan_input)
+        else:
+            validate_opendde_chemistry(params)
+            params = stage_opendde_component_files(params, output_dir=output_dir, write_input=plan_input)
     task_chemistry = {}
     if model_id == 'esmfold2' and isinstance(params.get('complex_components'), dict):
         document = params['complex_components']
@@ -7201,7 +7252,7 @@ def compile_nextflow_invocation(
         for key in ('covalent_bonds', 'distogram_conditioning'):
             if key in document:
                 params.setdefault(key, document[key])
-    if uses_opendde:
+    if uses_opendde and not is_opendde_backbone_design:
         task_chemistry = {key: params.pop(key) for key in ('covalent_bonds', 'distance_constraint', 'constraint') if key in params}
         if task_chemistry.get('distance_constraint') is not None:
             dist_path = Path(output_dir) / 'opendde_distance_constraint.json'
@@ -7211,7 +7262,7 @@ def compile_nextflow_invocation(
             tfg_path = Path(output_dir) / 'opendde_tfg_constraint.json'
             plan_input(tfg_path, json.dumps(task_chemistry['constraint'], indent=2).encode('utf-8'))
             params['opendde_tfg_constraint_file'] = str(tfg_path)
-    elif model_id == 'protenix' or params.get('complex_components'):
+    elif not is_opendde_backbone_design and (model_id == 'protenix' or params.get('complex_components')):
         task_chemistry = {key: params.pop(key) for key in ('covalent_bonds', 'constraint', 'constraints') if key in params}
     if model_id == 'boltz2' or params.get('pred_method') in {'boltz', 'boltz_protenix'}:
         task_chemistry.update({key: params.pop(key) for key in ('constraints', 'templates', 'properties') if key in params})
@@ -7221,7 +7272,7 @@ def compile_nextflow_invocation(
             if key in params or 'esmf_' + key in params:
                 task_chemistry[key] = params.pop(key, params.pop('esmf_' + key, None))
     # Handle complex_components specially - write JSON file for BoltzFromComplex process
-    complex_components = params.pop('complex_components', None)
+    complex_components = None if is_opendde_backbone_design else params.pop('complex_components', None)
     sequence_batch_json_path, complex_batch_dir, complex_components = _write_sequence_batch_payloads(
         output_dir=output_dir,
         params=params,

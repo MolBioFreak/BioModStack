@@ -569,6 +569,7 @@ def write_opendde_producer_publication(
     producer_sample: str | None = None,
     sequence_metadata: dict[str, Any] | None = None,
     structure_publication_dir: Path | None = None,
+    run_manifest: Path | None = None,
 ) -> dict[str, Any]:
     '''Build producer_candidates.json + producer_publication + structure_publication for OpenDDE v2.'''
     root = predictions_root.resolve(strict=True)
@@ -617,6 +618,7 @@ def write_opendde_producer_publication(
                 dict(
                     sequence_metadata,
                     producer_method=row['producer_method'],
+                    producer_rank=row['producer_rank'],
                     producer_output_key=prefix + '/' + row['producer_output_key'],
                     producer_artifact_sha256=row['producer_artifact_sha256'],
                     source_format=row['source_format'],
@@ -705,6 +707,11 @@ def write_opendde_producer_publication(
         json.dumps(descriptor, sort_keys=True, separators=(',', ':')) + '\n',
         encoding='utf-8',
     )
+    if run_manifest is not None:
+        manifest_src = run_manifest.resolve(strict=True)
+        if run_manifest.is_symlink() or not manifest_src.is_file():
+            raise ValueError('run_manifest must be a regular file')
+        shutil.copyfile(manifest_src, dest_dir / 'opendde_run_manifest.json')
     output_manifest.parent.mkdir(parents=True, exist_ok=True)
     output_manifest.write_bytes(manifest_bytes)
     return descriptor
@@ -720,6 +727,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument('--publication-dir', type=Path, default=None)
     parser.add_argument('--published-structure-root', default=None)
     parser.add_argument('--structure-publication-dir', type=Path, default=None)
+    parser.add_argument('--run-manifest', type=Path, default=None)
     parser.add_argument('--output', type=Path, default=None)
 
     parser.add_argument('--generated-service', default='', choices=['', 'opendde:generated_msa'])
@@ -756,6 +764,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             structure_publication_dir=args.structure_publication_dir,
             producer_sample=sample,
             sequence_metadata=seq_meta,
+            run_manifest=args.run_manifest,
         )
         return 0
 

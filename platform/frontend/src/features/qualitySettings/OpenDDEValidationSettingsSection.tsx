@@ -142,7 +142,19 @@ export const OpenDDEValidationSettingsSection: React.FC<OpenDDEValidationSetting
                 <label className="flex items-center gap-2"><input type="checkbox" checked={settings.opendde_enable_tf32} onChange={(e) => updateSetting('opendde_enable_tf32', e.target.checked)} />TF32</label>
                 <label className="flex items-center gap-2"><input type="checkbox" checked={settings.opendde_deterministic} onChange={(e) => updateSetting('opendde_deterministic', e.target.checked)} />Deterministic</label>
                 <label className="flex items-center gap-2"><input type="checkbox" checked={settings.opendde_use_tfg_guidance} onChange={(e) => updateSetting('opendde_use_tfg_guidance', e.target.checked)} />TFG guidance</label>
-                <label className="flex items-center gap-2"><input type="checkbox" checked={settings.opendde_need_atom_confidence} onChange={(e) => updateSetting('opendde_need_atom_confidence', e.target.checked)} />Atom confidence</label>
+                <label
+                    className="flex items-center gap-2 text-slate-400 cursor-not-allowed"
+                    title="Atom confidence and full PAE outputs are required for ipSAE scoring in batch validation"
+                >
+                    <input
+                        aria-label="OpenDDE atom confidence"
+                        type="checkbox"
+                        checked={true}
+                        disabled={true}
+                        readOnly
+                    />
+                    Atom confidence (required for ipSAE)
+                </label>
             </div>
         </details>
     </>
