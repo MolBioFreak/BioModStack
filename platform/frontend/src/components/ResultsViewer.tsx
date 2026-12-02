@@ -1,10 +1,10 @@
 import { SelectedStructureAnalysis } from './frustratometer/SelectedStructureAnalysis';
 import { resolveApiResourceUrl } from '../runtime/tailnetEnvironment';
-import type { NativeResults, NativeScalarQuery } from '../lib/scientificAnalytics';
+import type { NativeScalarQuery } from '../lib/scientificAnalytics';
 import { MSA_POLICY } from '../lib/msaPolicy';
 import { predictionDisplayLabel, predictionJobLabel } from '../lib/designFriendlyLabel';
 import { canonicalScalars, scalarCell, scalarEvidence, NativeScalarControls, usePredictionScalars } from './predictionScalarEvidence';
-import { Fragment, lazy, Suspense, useState, useEffect, useMemo, useRef, useCallback } from 'react';
+import { Fragment, Suspense, useState, useEffect, useMemo, useRef, useCallback } from 'react';
 import { MaturationEvidence } from './MaturationEvidence';
 import { parseScientificPae } from '../lib/scientificViewerIdentity';
 import { hashKey, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
@@ -16,7 +16,7 @@ import { RemoteDiagnosticsPrompt } from './RemoteDiagnosticsPrompt';
 import { buildFileDownloadUrl, buildFileStreamUrl, fetchJobs, fetchJobById, fetchDesignById, fetchDesigns, exportNativeResults, fetchDesignAnalysis, triggerDesignAnalysis, fetchBackboneSummary, launchAntibodyIteration, launchManualMutagenesis, saveReviewFilterSet, deleteReviewFilterSet, continueProteinLocalReview, analyzeLoopCandidates, fetchChainPairIptm } from '../lib/api';
 import { ExecutionTargetPicker } from './ExecutionTargetPicker';
 import { isNgsJob, ngsResultHref } from '../lib/ngsResultRouting';
-import { jobCategory, isCategoryVisible } from '../lib/jobCategories';
+import { isCategoryVisible, jobCategory } from '../lib/jobCategories';
 import { useJobCategoryVisibility } from '../lib/useJobCategoryVisibility';
 import { JobCategoryFilter } from './dashboard/JobCategoryFilter';
 import type {
@@ -31,29 +31,22 @@ import type {
     DesignFilters,
     DesignSortField,
     Job,
-    PersistedAnalysisRun,
     ManualMutagenesisConfig,
-    RfLoopMetric,
-    RfLoopMetrics,
-    RfScopeHeadlineMetrics,
+    PersistedAnalysisRun,
     RfScreeningScope,
-    SavedReviewFilterSet as ApiSavedReviewFilterSet,
     StructureAnalysis,
 } from '../lib/api';
+import { isAntibodyRefinementMode } from '../lib/antibodyRefinementMode';
 import {
     getOutputSourceBadgeClass,
     getOutputSourceLabel,
     inferDesignResultSet,
     inferDesignOutputSource,
-    inferJobOutputSource,
-    inferPreferredAnalysisLens,
     type AnalysisLens,
     type OutputSourceFilter,
     type ResultSetFilter,
 } from './designOutputSource';
-import { isAntibodyRefinementMode } from '../lib/antibodyRefinementMode';
 import {
-    applyAuthoritativeDesignSummary,
     getClientDerivedResultsPolicy,
     shouldFetchBackboneSummary,
 } from '../lib/clientDerivedResultsPolicy';
@@ -76,7 +69,6 @@ import NativeSequenceResults, { nativeSequenceResultKind } from './NativeSequenc
 import { fetchNativeBinderGeneration, isNativeBinderGeneration, nativeCandidateRoute } from '../lib/nativeBinderResults';
 import { readBinderSelection, writeBinderSelection, readBinderCandidateDocuments, writeBinderCandidateDocuments, readBinderNativeSources, writeBinderNativeSources, type NativeCandidateSource } from '../lib/binderContinuation';
 import { BinderResultFamily } from './BinderResultFamily';
-const BinderResultComparison = lazy(() => import('./BinderResultComparison').then(module => ({ default: module.BinderResultComparison })));
 import {
     hasFrustratometerResultSurface,
     parseWorkflowResultViewState,
@@ -96,1567 +88,129 @@ import {
     saveAntibodyRefinementLaunchState,
     type AntibodyRefinementLaunchState,
 } from '../lib/refinementLaunchState';
-
-// Load useful visualization and operation owners only when their view is demanded.
-const MolstarViewer = lazy(() => import('./MolstarViewer'));
-const StabilityHeatmap = lazy(() => import('./MetricCharts').then(module => ({ default: module.StabilityHeatmap })));
-const BatchComparePane = lazy(() => import('./BatchComparePane').then(module => ({ default: module.BatchComparePane })));
-const DesignComparePane = lazy(() => import('./DesignComparePane').then(module => ({ default: module.DesignComparePane })));
-const DataViewerLanding = lazy(() => import('./DataViewerLanding').then(module => ({ default: module.DataViewerLanding })));
-const AnalyticsDashboard = lazy(() => import('./AnalyticsDashboard').then(module => ({ default: module.AnalyticsDashboard })));
-const StructureViewerPane = lazy(() => import('./StructureViewerPane'));
-const StructurePredictionWorkspace = lazy(() => import('./StructurePredictionWorkspace').then(module => ({ default: module.StructurePredictionWorkspace })));
-const StructurePredictionResults = lazy(() => import('./StructurePredictionResults').then(module => ({ default: module.StructurePredictionResults })));
-const MDResultsPane = lazy(() => import('./MDResultsPane'));
-const BindCraft2JobResults = lazy(() => import('./BindCraft2JobResults').then(module => ({ default: module.BindCraft2JobResults })));
-const NativeBinderGenerationResults = lazy(() => import('./NativeBinderGenerationResults').then(module => ({ default: module.NativeBinderGenerationResults })));
-const ConformationalMappingViewer = lazy(() => import('./conformationalMapping/ConformationalMappingViewer').then(module => ({ default: module.ConformationalMappingViewer })));
-const BlindPoseSelectedControls = lazy(() => import('./BlindPoseSelectedControls'));
-const BinderSelectedControls = lazy(() => import('./BinderSelectedControls'));
-const FrustratometerResultsViewer = lazy(() => import('./frustratometer/FrustratometerResultsViewer'));
-const FrustratometerSettingsPanel = lazy(() => import('./frustratometer/FrustratometerSettingsPanel'));
-
-
-// Presentation metadata only; applicability comes from the authoritative review profile.
-const REVIEW_TAB_DEFINITIONS = [
-    { id: 'overview', label: 'Overview', icon: 'View' },
-    { id: 'charts', label: 'Charts', icon: 'Chart' },
-    { id: 'structure', label: 'Structure', icon: '3D' },
-    { id: 'antibody', label: 'Binder Info', icon: 'Immune' },
-    { id: 'table', label: 'Data Table', icon: 'List' },
-    { id: 'compare_designs', label: 'Compare Designs', icon: 'Chart' },
-    { id: 'compare', label: 'Compare Jobs', icon: 'Vs' },
-] as const;
-
-type TabId = typeof REVIEW_TAB_DEFINITIONS[number]['id'];
-const STRUCTURE_PREDICTION_MODELS = new Set(['protenix', 'boltz2', 'boltz_cp_experimental', 'esmfold2']);
-const MAX_BULK_SELECTION_DESIGNS = 500;
-const SERVER_SORT_FIELDS = new Set<DesignSortField>([
-    'name',
-    'plddt',
-    'plddt_overall',
-    'plddt_binder',
-    'plddt_target',
-    'iptm',
-    'ptm',
-    'pae',
-    'pae_overall',
-    'pae_interaction',
-    'conf_score',
-    'ligand_iptm',
-    'rmsd_binder',
-    'rmsd_overall',
-    'rmsd_target',
-    'has_clash',
-    'rog',
-    'rfd_rog',
-    'backbone',
-    'backbone_id',
-    'binder_length',
-    'cdr_h1_length',
-    'cdr_h2_length',
-    'cdr_h3_length',
-    'epitope_contact_count',
-    'target_contact_count',
-    'epitope_min_distance',
-    'target_min_distance',
-    'epitope_min_atom_distance',
-    'target_min_atom_distance',
-    'epitope_centroid_distance',
-    'target_centroid_distance',
-    'rfa_hotspot_covered_count',
-    'rfa_hotspot_min_distance',
-    'rfa_hotspot_avg_min_distance',
-    'rfa_runtime_seconds',
-    'rfa_plddt_final',
-    'rfa_plddt_selected',
-    'rfa_plddt_delta',
-    'affinity_score',
-    'binder_probability',
-    'fampnn_psce',
-    'ipsae',
-    'frustration_high_count',
-    'frustration_pct_high',
-    'maturation_delta_interface',
-    'maturation_interface_score',
-    'maturation_rmsd',
-    'maturation_selected_delta_interface',
-    'maturation_selected_interface_score',
-    'maturation_selected_rmsd',
-    'maturation_nonselected_rmsd',
-    'ppiflow_objective_score',
-    'ppiflow_primary_loop_rmsd',
-    'ppiflow_primary_loop_target_contact_delta',
-    'ppiflow_primary_loop_target_distance_delta',
-    'ppiflow_primary_loop_epitope_contact_delta',
-    'ppiflow_primary_loop_epitope_distance_delta',
-    'fr2_contacts',
-    'binding_tier',
-    'is_favorite',
-]);
-const CLIENT_RENDER_SORT_FIELDS = new Set<string>([
-    'maturation_delta_interface',
-    'maturation_interface_score',
-    'maturation_rmsd',
-    'maturation_selected_delta_interface',
-    'maturation_selected_interface_score',
-    'maturation_selected_rmsd',
-    'maturation_nonselected_rmsd',
-    'ppiflow_objective_score',
-    'ppiflow_primary_loop',
-    'ppiflow_primary_loop_rmsd',
-    'ppiflow_primary_loop_target_contact_delta',
-    'ppiflow_primary_loop_target_distance_delta',
-    'ppiflow_primary_loop_epitope_contact_delta',
-    'ppiflow_primary_loop_epitope_distance_delta',
-]);
-
-const SORT_OPTIONS: Array<{ value: string; label: string }> = [
-    { value: 'name', label: 'Name' },
-    { value: 'backbone', label: 'Backbone' },
-    { value: 'binding_tier', label: 'Binding Tier' },
-    { value: 'plddt_overall', label: 'pLDDT' },
-    { value: 'binder_length', label: 'Binder Size' },
-    { value: 'cdr_h1_length', label: 'CDR-H1' },
-    { value: 'cdr_h2_length', label: 'CDR-H2' },
-    { value: 'cdr_h3_length', label: 'CDR-H3' },
-    { value: 'epitope_contact_count', label: 'Epitope Contacts' },
-    { value: 'target_contact_count', label: 'Any-Target Contacts' },
-    { value: 'epitope_min_distance', label: 'Epitope Dist' },
-    { value: 'target_min_distance', label: 'Any-Target Dist' },
-    { value: 'epitope_centroid_distance', label: 'Epi Centroid' },
-    { value: 'target_centroid_distance', label: 'Tgt Centroid' },
-    { value: 'rfa_hotspot_covered_count', label: 'Hotspot Coverage' },
-    { value: 'rfa_hotspot_min_distance', label: 'Hotspot Min Dist' },
-    { value: 'rfa_hotspot_avg_min_distance', label: 'Hotspot Avg Dist' },
-    { value: 'rfa_runtime_seconds', label: 'RF Runtime' },
-    { value: 'rfa_plddt_final', label: 'RF pLDDT Global' },
-    { value: 'rfa_plddt_selected', label: 'RF pLDDT Selected' },
-    { value: 'rfa_plddt_delta', label: 'RF pLDDT Δ' },
-    { value: 'affinity_score', label: 'Affinity' },
-    { value: 'binder_probability', label: 'Binder %' },
-    { value: 'fampnn_psce', label: 'FA-MPNN avg pSCE' },
-    { value: 'ipsae', label: 'ipSAE' },
-    { value: 'iptm', label: 'iPTM' },
-    { value: 'ptm', label: 'pTM' },
-    { value: 'pae_overall', label: 'PAE' },
-    { value: 'ligand_iptm', label: 'Ligand iPTM' },
-    { value: 'rmsd_binder', label: 'Val RMSD Binder' },
-    { value: 'rmsd_overall', label: 'Val RMSD Overall' },
-    { value: 'rmsd_target', label: 'Val RMSD Target' },
-    { value: 'has_clash', label: 'Clash' },
-    { value: 'rog', label: 'RoG' },
-    { value: 'rfd_rog', label: 'RFD RoG' },
-    { value: 'frustration_high_count', label: 'Frust High' },
-    { value: 'frustration_pct_high', label: 'High Frust %' },
-    { value: 'maturation_delta_interface', label: 'ΔIface Global' },
-    { value: 'maturation_selected_delta_interface', label: 'ΔIface Selected' },
-    { value: 'maturation_interface_score', label: 'Iface Global' },
-    { value: 'maturation_selected_interface_score', label: 'Iface Selected' },
-    { value: 'maturation_rmsd', label: 'RMSD Global' },
-    { value: 'maturation_selected_rmsd', label: 'RMSD Selected' },
-    { value: 'maturation_nonselected_rmsd', label: 'RMSD Rest' },
-    { value: 'ppiflow_objective_score', label: 'BMS local PPIFlow objective' },
-    { value: 'ppiflow_primary_loop', label: 'Primary Loop' },
-    { value: 'ppiflow_primary_loop_rmsd', label: 'Primary Loop RMSD' },
-    { value: 'ppiflow_primary_loop_target_contact_delta', label: 'Loop ΔTarget Cts' },
-    { value: 'ppiflow_primary_loop_target_distance_delta', label: 'Loop ΔTarget Dist' },
-    { value: 'ppiflow_primary_loop_epitope_contact_delta', label: 'Loop ΔEpitope Cts' },
-    { value: 'ppiflow_primary_loop_epitope_distance_delta', label: 'Loop ΔEpitope Dist' },
-    { value: 'is_favorite', label: 'Favorite' },
-];
-
-const ASCENDING_DEFAULT_SORT_FIELDS = new Set<string>([
-    'name',
-    'backbone',
-    'backbone_id',
-    'binder_length',
-    'cdr_h1_length',
-    'cdr_h2_length',
-    'cdr_h3_length',
-    'epitope_min_distance',
-    'target_min_distance',
-    'epitope_min_atom_distance',
-    'target_min_atom_distance',
-    'epitope_centroid_distance',
-    'target_centroid_distance',
-    'fampnn_psce',
-    'rmsd_binder',
-    'rmsd_overall',
-    'rmsd_target',
-    'rfa_hotspot_min_distance',
-    'rfa_hotspot_avg_min_distance',
-    'rfa_runtime_seconds',
-    'maturation_delta_interface',
-    'pae',
-    'pae_overall',
-    'pae_interaction',
-    'rog',
-    'rfd_rog',
-    'maturation_interface_score',
-    'maturation_selected_interface_score',
-    'maturation_rmsd',
-    'maturation_selected_rmsd',
-    'maturation_nonselected_rmsd',
-    'ppiflow_objective_score',
-    'ppiflow_primary_loop',
-    'ppiflow_primary_loop_rmsd',
-    'ppiflow_primary_loop_target_distance_delta',
-    'ppiflow_primary_loop_epitope_distance_delta',
-    'has_clash',
-]);
-
-// Formatting helpers
-const formatMetric = (val: number | null | undefined, decimals = 2): string =>
-    val != null ? val.toFixed(decimals) : '—';
-
-const formatMetricRange = (
-    avg: number | null | undefined,
-    min: number | null | undefined,
-    max: number | null | undefined,
-    decimals = 1,
-    suffix = '',
-): string => {
-    if (avg == null && min == null && max == null) return '—';
-    const averageLabel = avg != null ? `${avg.toFixed(decimals)}${suffix}` : '—';
-    if (min == null && max == null) return averageLabel;
-    const minLabel = min != null ? min.toFixed(decimals) : '—';
-    const maxLabel = max != null ? max.toFixed(decimals) : '—';
-    return `${averageLabel} (${minLabel}-${maxLabel}${suffix})`;
-};
-
-// Overview cards consume persisted counts, not residue/document payloads. Historical
-// summaries lacking those fields retain the full reader rather than inventing values.
-const useOverviewAnalysis = <T,>(
-    designId: string | null,
-    analysisType: string,
-    enabled: boolean,
-    overview: boolean,
-    summaryFields: string[],
-    params?: Record<string, unknown>,
-    summaryKeys: string[] = [],
-) => {
-    const summary = useQuery({
-        queryKey: ['design-analysis', analysisType, designId, 'summary'],
-        queryFn: () => fetchDesignAnalysis<T>(designId!, analysisType, { ...params, include_result: false }).then(response => response.data),
-        enabled: enabled && overview,
-        staleTime: analysisType === 'structure_summary' ? 0 : 60000,
-        refetchInterval: (query) => {
-            const status = query.state.data?.status;
-            return status === 'queued' || status === 'running' ? jobPollingInterval(1500, query) : false;
-        },
-    });
-    const needsHistoricalDetail = summary.data?.status === 'completed'
-        && (summaryFields.some(field => typeof summary.data?.summary?.[field] !== 'number')
-            || summaryKeys.some(field => !Object.prototype.hasOwnProperty.call(summary.data?.summary, field)));
-    const full = useQuery({
-        queryKey: ['design-analysis', analysisType, designId],
-        queryFn: () => fetchDesignAnalysis<T>(designId!, analysisType, params).then(response => response.data),
-        enabled: enabled && (!overview || needsHistoricalDetail),
-        staleTime: analysisType === 'structure_summary' ? 0 : 60000,
-        refetchInterval: (query) => {
-            const status = query.state.data?.status;
-            return status === 'queued' || status === 'running' ? jobPollingInterval(1500, query) : false;
-        },
-    });
-    return overview
-        ? needsHistoricalDetail ? { ...full, data: full.data ?? summary.data } : summary
-        : full;
-};
-
-const formatPersistedAnalysisStatus = (status: PersistedAnalysisRun['status'] | 'missing'): string => {
-    if (status === 'completed') return 'Cached';
-    if (status === 'running') return 'Running';
-    if (status === 'queued') return 'Queued';
-    if (status === 'failed') return 'Failed';
-    if (status === 'stale') return 'Stale';
-    if (status === 'cancelled') return 'Cancelled';
-    return 'Not computed';
-};
-
-const formatApiErrorMessage = (error: unknown, fallback = 'Analysis request failed'): string => {
-    if (!error) return fallback;
-    const detail = (error as UntypedApiValue)?.response?.data?.detail;
-    if (typeof detail === 'string' && detail.trim()) return detail;
-    if (Array.isArray(detail)) return detail.join(', ');
-    if (detail && typeof detail === 'object') return JSON.stringify(detail);
-    const message = (error as UntypedApiValue)?.message;
-    if (typeof message === 'string' && message.trim()) return message;
-    if (error instanceof Error && error.message.trim()) return error.message;
-    return fallback;
-};
-
-const getPersistedAnalysisStatusClass = (status: PersistedAnalysisRun['status'] | 'missing'): string => {
-    if (status === 'completed') return 'border-emerald-500/30 bg-emerald-500/10 text-emerald-200';
-    if (status === 'running') return 'border-cyan-500/30 bg-cyan-500/10 text-cyan-200';
-    if (status === 'queued') return 'border-blue-500/30 bg-blue-500/10 text-blue-200';
-    if (status === 'failed' || status === 'cancelled') return 'border-rose-500/30 bg-rose-500/10 text-rose-200';
-    if (status === 'stale') return 'border-amber-500/30 bg-amber-500/10 text-amber-200';
-    return 'border-slate-700 bg-slate-900/70 text-slate-400';
-};
-
-const getMetricColor = (metric: string, value: number | null): string => {
-    if (value == null) return 'text-slate-500';
-    if (metric === 'plddt_overall' || metric === 'plddt_binder' || metric === 'plddt_target') {
-        if (value >= 90) return 'text-blue-400';
-        if (value >= 70) return 'text-cyan-400';
-        if (value >= 50) return 'text-yellow-400';
-        return 'text-orange-400';
-    }
-    if (metric === 'pae_overall' || metric === 'pae_interaction') {
-        return value <= 5 ? 'text-emerald-400' : value <= 10 ? 'text-amber-400' : 'text-red-400';
-    }
-    if (metric === 'ptm' || metric === 'conf_score') {
-        return value >= 0.7 ? 'text-emerald-400' : value >= 0.5 ? 'text-amber-400' : 'text-red-400';
-    }
-    if (metric === 'fampnn_psce') {
-        return value <= 0.9 ? 'text-emerald-400' : value <= 1.2 ? 'text-cyan-400' : value <= 1.6 ? 'text-amber-400' : 'text-rose-400';
-    }
-    if (metric === 'fampnn_max_residue_psce') {
-        return value <= 1.6 ? 'text-emerald-400' : value <= 2.4 ? 'text-cyan-400' : value <= 3.0 ? 'text-amber-400' : 'text-rose-400';
-    }
-    if (metric === 'ipsae') {
-        return value >= 0.75 ? 'text-emerald-400' : value >= 0.55 ? 'text-amber-400' : 'text-red-400';
-    }
-    return 'text-slate-300';
-};
-
-type BindingMetricKey = 'ipsae' | 'iptm';
-
-type BindingMetricSummary = {
-    key: BindingMetricKey;
-    label: 'ipSAE' | 'iPTM';
-    rawValue: number | null;
-    scoreValue: number | null;
-    contactBonus: number;
-};
-
-type BindingTierInfo = {
-    tier: string;
-    color: string;
-    bgColor: string;
-    label: string;
-    metric: BindingMetricSummary;
-};
-
-const getBindingMetricSummary = (
-    design: Pick<Design, 'ipsae' | 'iptm' | 'epitope_contact_count'>,
-): BindingMetricSummary => {
-    if (typeof design.ipsae === 'number' && Number.isFinite(design.ipsae)) {
-        return {
-            key: 'ipsae',
-            label: 'ipSAE',
-            rawValue: design.ipsae,
-            scoreValue: design.ipsae,
-            contactBonus: 0,
-        };
-    }
-
-    const iptm = typeof design.iptm === 'number' && Number.isFinite(design.iptm) ? design.iptm : null;
-    const contactBonus = iptm != null && (design.epitope_contact_count ?? 0) >= 5 ? 0.05 : 0;
-    return {
-        key: 'iptm',
-        label: 'iPTM',
-        rawValue: iptm,
-        scoreValue: iptm != null ? iptm + contactBonus : null,
-        contactBonus,
-    };
-};
-
-const summarizeBindingMetricUsage = (
-    designs: Array<Pick<Design, 'ipsae' | 'iptm' | 'epitope_contact_count'>>,
-): { label: string; detail: string; thresholds: string } => {
-    const metrics = designs.map((design) => getBindingMetricSummary(design));
-    const usableCount = metrics.filter((metric) => metric.scoreValue != null).length;
-    const ipsaeCount = metrics.filter((metric) => metric.key === 'ipsae' && metric.scoreValue != null).length;
-    const iptmCount = metrics.filter((metric) => metric.key === 'iptm' && metric.scoreValue != null).length;
-
-    if (usableCount === 0) {
-        return {
-            label: 'interface metric',
-            detail: 'No interface-confidence metric was available for the current page.',
-            thresholds: 'Thresholds: A ≥ 0.75, B ≥ 0.55, C ≥ 0.40, D < 0.40',
-        };
-    }
-
-    if (ipsaeCount === usableCount) {
-        return {
-            label: 'ipSAE',
-            detail: 'Thresholds: A ≥ 0.75, B ≥ 0.55, C ≥ 0.40, D < 0.40',
-            thresholds: 'ipSAE tiers use the raw interface score with no epitope-contact bonus.',
-        };
-    }
-
-    if (iptmCount === usableCount) {
-        return {
-            label: 'iPTM',
-            detail: 'Thresholds: A ≥ 0.75, B ≥ 0.55, C ≥ 0.40, D < 0.40',
-            thresholds: 'iPTM receives a +0.05 bonus for designs with ≥5 epitope contacts.',
-        };
-    }
-
-    return {
-        label: 'interface metric',
-        detail: 'Thresholds: A ≥ 0.75, B ≥ 0.55, C ≥ 0.40, D < 0.40',
-        thresholds: 'Uses ipSAE when available, otherwise falls back to iPTM (+0.05 for ≥5 epitope contacts).',
-    };
-};
-
-// Binding quality tier based on the best persisted interface-confidence metric.
-const getBindingTier = (
-    design: Pick<Design, 'ipsae' | 'iptm' | 'epitope_contact_count'>,
-): BindingTierInfo => {
-    const metric = getBindingMetricSummary(design);
-    if (metric.scoreValue == null) {
-        return {
-            tier: '—',
-            color: 'text-slate-500',
-            bgColor: 'bg-slate-700/50',
-            label: 'No data',
-            metric,
-        };
-    }
-
-    if (metric.scoreValue >= 0.75) {
-        return { tier: 'A', color: 'text-emerald-300', bgColor: 'bg-emerald-500/30 border-emerald-500/50', label: 'Excellent', metric };
-    }
-    if (metric.scoreValue >= 0.55) {
-        return { tier: 'B', color: 'text-blue-300', bgColor: 'bg-blue-500/30 border-blue-500/50', label: 'Good', metric };
-    }
-    if (metric.scoreValue >= 0.40) {
-        return { tier: 'C', color: 'text-amber-300', bgColor: 'bg-amber-500/30 border-amber-500/50', label: 'Moderate', metric };
-    }
-    return { tier: 'D', color: 'text-red-300', bgColor: 'bg-red-500/30 border-red-500/50', label: 'Low', metric };
-};
-
-const getRfScreenStatus = (design: Pick<Design, 'passed_screen' | 'screening_reason'>): { label: string; color: string; bgColor: string; tooltip: string } => {
-    if (design.passed_screen === true) {
-        return {
-            label: 'Pass',
-            color: 'text-emerald-200',
-            bgColor: 'bg-emerald-500/20 border-emerald-500/40',
-            tooltip: design.screening_reason || 'Passed workflow screen',
-        };
-    }
-    if (design.passed_screen === false) {
-        return {
-            label: 'Filtered',
-            color: 'text-amber-200',
-            bgColor: 'bg-amber-500/20 border-amber-500/40',
-            tooltip: design.screening_reason || 'Filtered by workflow screen',
-        };
-    }
-    return {
-        label: '—',
-        color: 'text-slate-400',
-        bgColor: 'bg-slate-700/40 border-slate-600/50',
-        tooltip: design.screening_reason || 'No persisted workflow screen result',
-    };
-};
-
-const compareRfEngagement = (
-    a: Pick<Design, 'target_contact_count' | 'epitope_contact_count' | 'epitope_min_distance' | 'rfa_hotspot_covered_count' | 'plddt_overall'>,
-    b: Pick<Design, 'target_contact_count' | 'epitope_contact_count' | 'epitope_min_distance' | 'rfa_hotspot_covered_count' | 'plddt_overall'>,
-): number => (
-    ((b.target_contact_count ?? 0) - (a.target_contact_count ?? 0)) ||
-    ((b.epitope_contact_count ?? 0) - (a.epitope_contact_count ?? 0)) ||
-    ((a.epitope_min_distance ?? Number.POSITIVE_INFINITY) - (b.epitope_min_distance ?? Number.POSITIVE_INFINITY)) ||
-    ((b.rfa_hotspot_covered_count ?? 0) - (a.rfa_hotspot_covered_count ?? 0)) ||
-    ((b.plddt_overall ?? 0) - (a.plddt_overall ?? 0))
-);
-
-const inferPreferredOutputSource = (job: Job | null | undefined): OutputSourceFilter => inferJobOutputSource(job);
-
-const OUTPUT_SOURCE_FILTER_ORDER: OutputSourceFilter[] = ['all', 'rfantibody', 'boltzgen', 'fampnn', 'caliby', 'ppiflow', 'confornets', 'esmfold2', 'imported', 'validation'];
-const SCOPED_OUTPUT_SOURCE_FILTERS = OUTPUT_SOURCE_FILTER_ORDER.filter(
-    (source): source is Exclude<OutputSourceFilter, 'all'> => source !== 'all',
-);
-const OUTPUT_SOURCE_BUTTON_LABELS: Array<[OutputSourceFilter, string]> = [
-    ['all', 'All'],
-    ['rfantibody', 'RFantibody'],
-    ['boltzgen', 'BoltzGen'],
-    ['fampnn', 'FA-MPNN'],
-    ['caliby', 'Caliby'],
-    ['ppiflow', 'PPIFlow'],
-    ['confornets', 'ConforNets'],
-    ['esmfold2', 'ESMFold2'],
-    ['imported', 'Imported'],
-    ['validation', 'Validation'],
-];
-const RESULT_SET_BUTTON_LABELS: Array<[ResultSetFilter, string]> = [
-    ['all', 'All result sets'],
-    ['rfantibody_backbones', 'RFA/backbone'],
-    ['sequence_designs', 'Sequence designs'],
-    ['ppiflow_candidates', 'PPIFlow candidates'],
-    ['ppiflow_passed', 'PPIFlow passed'],
-    ['ppiflow_rejected', 'PPIFlow rejected'],
-];
-type OutputSourceAnalysisLens = Extract<AnalysisLens, OutputSourceFilter>;
-
-const isScopedOutputSourceFilter = (value: string): value is Exclude<OutputSourceFilter, 'all'> => (
-    SCOPED_OUTPUT_SOURCE_FILTERS.includes(value as Exclude<OutputSourceFilter, 'all'>)
-);
-
-const isAnalysisLensOutputSource = (value: OutputSourceFilter): value is OutputSourceAnalysisLens => (
-    value !== 'all' && value !== 'imported' && value !== 'confornets' && value !== 'esmfold2'
-);
-
-const hasExplicitBinderTargetRoles = (job: Job | null | undefined): boolean => {
-    if (!job) return false;
-    const params = job.params && typeof job.params === 'object' ? job.params as Record<string, unknown> : {};
-    const modelId = String(job.model_id || '').toLowerCase();
-    const mode = String(job.mode || '').toLowerCase();
-    const rfdMode = String(params.rfd_mode || '').toLowerCase();
-
-    return (
-        isAntibodyRefinementMode(rfdMode) ||
-        modelId.includes('antibody') ||
-        mode.includes('antibody') ||
-        Boolean(params.antibody_chains)
-    );
-};
-
-const titleCaseWords = (value: string): string => value.replace(/\b([a-z])/g, (match) => match.toUpperCase());
-
-const getValidationSourceDisplayName = (
-    design: { name: string; source_design_name?: string | null; source_pdb_path?: string | null }
-): string | null => {
-    const direct = typeof design.source_design_name === 'string' ? design.source_design_name.trim() : '';
-    if (direct) return direct;
-
-    const sourceStem = typeof design.source_pdb_path === 'string' && design.source_pdb_path.trim()
-        ? design.source_pdb_path.split('/').pop()?.replace(/\.(pdb|cif|mmcif|json)$/i, '').trim()
-        : '';
-    if (sourceStem) return sourceStem;
-
-    const duplicateVariantMatch = design.name.match(/^(variant_\d+)_\1_model_(\d+)$/i);
-    if (duplicateVariantMatch) {
-        return duplicateVariantMatch[1];
-    }
-    return null;
-};
-
-const formatValidationBaseLabel = (rawName: string): string => {
-    const text = rawName.trim();
-    if (!text) return 'Validation Output';
-
-    const variantMatch = text.match(/^variant_(\d+)$/i);
-    if (variantMatch) return `Variant ${variantMatch[1]}`;
-
-    const snakeReadable = text
-        .replace(/^rbx1[_-]/i, 'RBX1 ')
-        .replace(/[_-]+/g, ' ')
-        .replace(/\bseq\b/gi, 'Seq');
-
-    return titleCaseWords(snakeReadable);
-};
-
-const formatValidationDesignLabel = (
-    design: { name: string; source_design_name?: string | null; source_pdb_path?: string | null }
-): string => {
-    const sourceLabel = formatValidationBaseLabel(getValidationSourceDisplayName(design) || design.name);
-    const modelMatch = design.name.match(/_model_(\d+)$/i);
-    if (modelMatch) return `${sourceLabel} • Model ${modelMatch[1]}`;
-    const sampleMatch = design.name.match(/(?:_sample_(\d+)|_sample(\d+))$/i);
-    if (sampleMatch) {
-        const sampleIndex = sampleMatch[1] ?? sampleMatch[2];
-        return `${sourceLabel} • Sample ${sampleIndex}`;
-    }
-    return sourceLabel;
-};
-
-const getFriendlyDesignName = (design: { name: string; pdb_path?: string | null; confidence_metrics?: Record<string, UntypedApiValue> | null }): string => {
-    const source = inferDesignOutputSource(design);
-    const sampleMatch = design.name.match(/(?:_sample_(\d+)|_ppiflow_sample(\d+))$/i);
-    const sampleIndex = sampleMatch?.[1] ?? sampleMatch?.[2] ?? null;
-    const seqMatch = design.name.match(/_seq_(\d+)/);
-    if (source === 'validation' && sampleMatch) {
-        return seqMatch
-            ? `Seq ${seqMatch[1]} • ${getOutputSourceLabel(design)} Sample ${sampleIndex}`
-            : `${getOutputSourceLabel(design)} Sample ${sampleIndex}`;
-    }
-    if (source === 'validation') return formatValidationDesignLabel(design as UntypedApiValue);
-    if (source === 'boltzgen') {
-        const inputMatch = design.name.match(/boltzgen_input_(\d+)/i);
-        const variantMatch = design.name.match(/variant_(\d+)/i);
-        if (inputMatch) return `BoltzGen Candidate ${inputMatch[1]}`;
-        if (variantMatch) return `BoltzGen Variant ${variantMatch[1]}`;
-        return 'BoltzGen Candidate';
-    }
-    if (source === 'fampnn') return seqMatch ? `FAMPNN Seq ${seqMatch[1]}` : 'FAMPNN Candidate';
-    if (source === 'esmfold2') return sampleIndex !== null ? `ESMFold2 Sample ${sampleIndex}` : 'ESMFold2 Prediction';
-    if (source === 'ppiflow') {
-        const ppiflowRecord = (
-            design && typeof design === 'object' && 'provenance' in design && design.provenance && typeof design.provenance === 'object'
-                ? ((design.provenance as Record<string, UntypedApiValue>).ppiflow as Record<string, UntypedApiValue> | undefined)
-                : undefined
-        );
-        const sourceName = typeof ppiflowRecord?.source_design_name === 'string' ? ppiflowRecord.source_design_name.trim() : '';
-        const backboneMatch = sourceName.match(/^(\d+)_/);
-        const backboneLabel = backboneMatch ? `BB ${backboneMatch[1]}` : (sourceName || 'PPIFlow');
-        if (sampleIndex !== null) return `${backboneLabel} • Sample ${sampleIndex}`;
-        return backboneLabel;
-    }
-    if (source === 'rfantibody') {
-        const jobMatch = design.name.match(/job[_-]?(\d+)/i);
-        return jobMatch ? `RFantibody Backbone ${jobMatch[1]}` : 'RFantibody Backbone';
-    }
-    return design.name;
-};
-
-const getDesignSelectorMetricLabel = (design: Design): string | null => {
-    const source = inferDesignOutputSource(design);
-    if (source === 'rfantibody' && typeof design.plddt_overall === 'number') {
-        return `RF pLDDT ${design.plddt_overall.toFixed(0)}`;
-    }
-    if (source === 'boltzgen') {
-        if (typeof design.affinity_score === 'number') {
-            return `Affinity ${design.affinity_score.toFixed(2)}`;
-        }
-        if (typeof design.conf_score === 'number') {
-            return `Conf ${design.conf_score.toFixed(2)}`;
-        }
-        if (typeof design.plddt_overall === 'number') {
-            return `pLDDT ${design.plddt_overall.toFixed(0)}`;
-        }
-    }
-    if (source === 'validation' && typeof design.plddt_overall === 'number') {
-        return `pLDDT ${design.plddt_overall.toFixed(0)}`;
-    }
-    if (source === 'esmfold2' && typeof design.plddt_overall === 'number') {
-        return `pLDDT ${design.plddt_overall.toFixed(0)}`;
-    }
-    if (source === 'fampnn' && typeof design.fampnn_psce === 'number') {
-        return `pSCE ${design.fampnn_psce.toFixed(2)}`;
-    }
-    if (source === 'ppiflow') {
-        const deltaIface = design.maturation_selected_delta_interface ?? design.maturation_delta_interface;
-        if (typeof deltaIface === 'number') {
-            return `ΔIface ${deltaIface.toFixed(2)}`;
-        }
-    }
-    return null;
-};
-
-const asRecord = (value: unknown): Record<string, UntypedApiValue> | null => (
-    value && typeof value === 'object' && !Array.isArray(value)
-        ? value as Record<string, UntypedApiValue>
-        : null
-);
-
-const getPpiflowRecord = (design: { provenance?: unknown } | null | undefined): Record<string, UntypedApiValue> | null => (
-    asRecord(asRecord(design?.provenance)?.ppiflow)
-);
-
-const getPpiflowScoreRecord = (design: { provenance?: unknown } | null | undefined): Record<string, UntypedApiValue> | null => {
-    const record = getPpiflowRecord(design);
-    return (
-        asRecord(record?.maturation_score)
-        ?? asRecord(record?.partial_flow_score)
-        ?? asRecord(asRecord(record?.maturation_filter)?.score_data)
-    );
-};
-
-const getPpiflowAnchorRecord = (design: { provenance?: unknown } | null | undefined): Record<string, UntypedApiValue> | null => (
-    asRecord(getPpiflowRecord(design)?.anchors)
-);
-
-const getPpiflowLoopMetricsRecord = (design: { provenance?: unknown; ppiflow_loop_metrics?: unknown } | null | undefined): Record<string, Record<string, UntypedApiValue>> | null => {
-    const direct = asRecord(design && 'ppiflow_loop_metrics' in design ? design.ppiflow_loop_metrics : null);
-    if (direct) {
-        return Object.fromEntries(
-            Object.entries(direct).filter(([, value]) => value && typeof value === 'object' && !Array.isArray(value))
-        ) as Record<string, Record<string, UntypedApiValue>>;
-    }
-    const fallback = asRecord(getPpiflowScoreRecord(design)?.loop_metrics);
-    if (!fallback) return null;
-    return Object.fromEntries(
-        Object.entries(fallback).filter(([, value]) => value && typeof value === 'object' && !Array.isArray(value))
-    ) as Record<string, Record<string, UntypedApiValue>>;
-};
-
-const getPpiflowLoopEntries = (
-    design: { provenance?: unknown; ppiflow_loop_metrics?: unknown } | null | undefined,
-): Array<{ loopId: string; metrics: Record<string, UntypedApiValue> }> => {
-    const metrics = getPpiflowLoopMetricsRecord(design);
-    if (!metrics) return [];
-    return Object.entries(metrics)
-        .filter(([loopId]) => loopId !== 'SELECTED')
-        .map(([loopId, metric]) => ({ loopId, metrics: metric }))
-        .sort((a, b) => a.loopId.localeCompare(b.loopId));
-};
-
-const getFampnnRecord = (design: { provenance?: unknown; confidence_metrics?: unknown } | null | undefined): Record<string, UntypedApiValue> | null => (
-    asRecord(asRecord(design?.provenance)?.fampnn)
-    ?? asRecord(asRecord(getPpiflowRecord(design))?.fampnn)
-    ?? asRecord(asRecord(design?.confidence_metrics)?.fampnn)
-);
-
-const getFampnnScalar = (
-    design: { provenance?: unknown; confidence_metrics?: unknown } | null | undefined,
-    ...keys: string[]
-): number | null => {
-    const directRecord = asRecord(design as unknown);
-    const record = getFampnnRecord(design);
-    for (const key of keys) {
-        const directValue = directRecord?.[key];
-        if (typeof directValue === 'number' && Number.isFinite(directValue)) return directValue;
-        const value = record?.[key];
-        if (typeof value === 'number' && Number.isFinite(value)) return value;
-    }
-    return null;
-};
-
-const getFampnnMaxResiduePsce = (design: { provenance?: unknown; confidence_metrics?: unknown } | null | undefined): number | null => (
-    getFampnnScalar(design, 'fampnn_max_residue_psce', 'max_residue_psce')
-);
-
-const getCalibyRecord = (design: { provenance?: unknown; confidence_metrics?: unknown } | null | undefined): Record<string, UntypedApiValue> | null => (
-    asRecord(asRecord(design?.provenance)?.caliby)
-    ?? asRecord(design?.confidence_metrics)
-);
-
-const getCalibyScalar = (
-    design: { provenance?: unknown; confidence_metrics?: unknown } | null | undefined,
-    ...keys: string[]
-): number | null => {
-    const directRecord = asRecord(design as unknown);
-    const record = getCalibyRecord(design);
-    const nestedSelfConsistency = asRecord(record?.self_consistency);
-    for (const key of keys) {
-        const directValue = directRecord?.[key];
-        if (typeof directValue === 'number' && Number.isFinite(directValue)) return directValue;
-        const value = record?.[key];
-        if (typeof value === 'number' && Number.isFinite(value)) return value;
-        const nestedValue = nestedSelfConsistency?.[key];
-        if (typeof nestedValue === 'number' && Number.isFinite(nestedValue)) return nestedValue;
-    }
-    return null;
-};
-
-const getPpiflowSourceName = (design: { name?: string; provenance?: unknown; source_design_name?: string | null } | null | undefined): string | null => {
-    if (typeof design?.source_design_name === 'string' && design.source_design_name.trim()) {
-        return design.source_design_name.trim();
-    }
-    const record = getPpiflowRecord(design);
-    const sourceName = record?.source_design_name;
-    if (typeof sourceName === 'string' && sourceName.trim()) {
-        return sourceName.trim();
-    }
-    if (typeof design?.name === 'string') {
-        return design.name.replace(/_ppiflow_sample\d+$/i, '');
-    }
-    return null;
-};
-
-const getPpiflowSampleIndex = (design: { name?: string; provenance?: unknown } | null | undefined): number | null => {
-    const record = getPpiflowRecord(design);
-    const direct = record?.sample_index;
-    if (typeof direct === 'number' && Number.isFinite(direct)) {
-        return direct;
-    }
-    const match = typeof design?.name === 'string' ? design.name.match(/_ppiflow_sample(\d+)$/i) : null;
-    if (!match) return null;
-    const parsed = Number(match[1]);
-    return Number.isFinite(parsed) ? parsed : null;
-};
-
-const getPpiflowSourceKey = (design: { id?: string; name?: string; provenance?: unknown } | null | undefined): string => (
-    getPpiflowSourceName(design) ?? design?.id ?? design?.name ?? ''
-);
-
-const getPpiflowSourceOrdinal = (design: { name?: string; provenance?: unknown } | null | undefined): number | null => {
-    const sourceName = getPpiflowSourceName(design);
-    const match = typeof sourceName === 'string' ? sourceName.match(/^(\d+)_/) : null;
-    if (!match) return null;
-    const parsed = Number(match[1]);
-    return Number.isFinite(parsed) ? parsed : null;
-};
-
-const formatStageDescriptor = (family: unknown, mode: unknown): string | null => {
-    const familyText = typeof family === 'string' ? family.trim() : '';
-    const modeText = typeof mode === 'string' ? mode.trim() : '';
-    if (!familyText && !modeText) return null;
-    if (familyText && modeText) return `${familyText} • ${modeText}`;
-    return familyText || modeText || null;
-};
-
-const formatSourceSummary = (job: Job | null | undefined): string | null => {
-    if (!job) return null;
-    const stageLabel = formatStageDescriptor(job.source_stage_family, job.source_stage_mode);
-    const count = typeof job.source_selection_count === 'number' ? job.source_selection_count : null;
-    const dataset = typeof job.selection_dataset_name === 'string' && job.selection_dataset_name.trim() ? job.selection_dataset_name.trim() : null;
-    const parts = [stageLabel, count != null ? `${count} selected inputs` : null, dataset ? `dataset ${dataset}` : null].filter(Boolean);
-    return parts.length > 0 ? parts.join(' • ') : null;
-};
-
-const formatLineagePathSummary = (
-    producedFamily: unknown,
-    producedMode: unknown,
-    sourceFamily: unknown,
-    sourceMode: unknown,
-): string | null => {
-    const produced = formatStageDescriptor(producedFamily, producedMode);
-    const source = formatStageDescriptor(sourceFamily, sourceMode);
-    if (source && produced) return `${source} → ${produced}`;
-    return produced || source || null;
-};
-
-type StageSequenceEntry = {
-    chain: string;
-    sequence: string;
-    length: number;
-    psce: number | null;
-};
-
-const formatSequenceViewerText = (entries: StageSequenceEntry[]): string => {
-    if (entries.length === 0) return '';
-    const groupsPerLine = 5;
-    const residuesPerGroup = 10;
-    const residuesPerLine = groupsPerLine * residuesPerGroup;
-    const totalLengthWidth = String(Math.max(...entries.map((entry) => entry.length))).length;
-
-    return entries.map((entry) => {
-        const chainHeader = /^chain\s+/i.test(entry.chain) ? entry.chain : `Chain ${entry.chain}`;
-        const lines: string[] = [chainHeader];
-        for (let start = 0; start < entry.sequence.length; start += residuesPerLine) {
-            const chunk = entry.sequence.slice(start, start + residuesPerLine);
-            const grouped = chunk.match(new RegExp(`.{1,${residuesPerGroup}}`, 'g'))?.join(' ') ?? chunk;
-            const lineStart = String(start + 1).padStart(totalLengthWidth, ' ');
-            const lineEnd = String(Math.min(start + residuesPerLine, entry.sequence.length)).padStart(totalLengthWidth, ' ');
-            lines.push(`${lineStart}-${lineEnd}  ${grouped}`);
-        }
-        return lines.join('\n');
-    }).join('\n\n');
-};
-
-const parseChainIdList = (value: unknown): string[] => {
-    if (typeof value !== 'string') return [];
-    return value
-        .split(/[|,]/)
-        .map((token) => token.trim())
-        .filter(Boolean);
-};
-
-const filterStageSequenceToBinderChains = (
-    sequenceValue: string,
-    chainAvgValue: unknown,
-    binderChainHint: unknown,
-): string => {
-    const binderChains = new Set(parseChainIdList(binderChainHint));
-    if (!sequenceValue || binderChains.size === 0) return '';
-    const filtered = parseStageSequenceEntries(sequenceValue, chainAvgValue)
-        .filter((entry) => binderChains.has(entry.chain));
-    if (!filtered.length) return '';
-    return filtered.map((entry) => `${entry.chain}:${entry.sequence}`).join('|');
-};
-
-const parseStageSequenceEntries = (
-    sequenceValue: unknown,
-    chainAvgValue: unknown,
-    chainLabelsValue?: unknown,
-): StageSequenceEntry[] => {
-    if (typeof sequenceValue !== 'string' || !sequenceValue.trim()) return [];
-    const chainAvg = asRecord(chainAvgValue);
-    const chainLabels = typeof chainLabelsValue === 'string'
-        ? chainLabelsValue
-            .split(/[|,]/)
-            .map((token) => token.trim())
-            .filter(Boolean)
-        : [];
-    return sequenceValue
-        .split('|')
-        .map((token) => token.trim())
-        .filter(Boolean)
-        .map((token, index) => {
-            const [chainLabel, rawSequence] = token.includes(':')
-                ? token.split(':', 2)
-                : [chainLabels[index] || (chainLabels.length === 1 ? chainLabels[0] : `Chain ${index + 1}`), token];
-            const chain = String(chainLabel || '?').trim() || '?';
-            const sequence = String(rawSequence || '').trim();
-            const psceRaw = chainAvg?.[chain];
-            return {
-                chain,
-                sequence,
-                length: sequence.length,
-                psce: typeof psceRaw === 'number' ? psceRaw : (typeof psceRaw === 'string' ? Number(psceRaw) : null),
-            };
-        })
-        .filter((entry) => entry.sequence.length > 0);
-};
-
-const getAvailableCdrLoopIds = (job: Job | null | undefined): string[] => {
-    const selectedLoops = job?.params?.selected_cdr_loops;
-    if (Array.isArray(selectedLoops) && selectedLoops.length > 0) {
-        return selectedLoops.map((loopId) => String(loopId).trim().toUpperCase()).filter(Boolean);
-    }
-    const rawLoops = job?.params?.antibody_design_loops;
-    if (typeof rawLoops === 'string' && rawLoops.trim()) {
-        return rawLoops.split(',').map((loopId) => loopId.trim().toUpperCase()).filter(Boolean);
-    }
-    return ['H1', 'H2', 'H3'];
-};
-
-type AntibodyLoopRow = {
-    chain: 'H' | 'L';
-    region: 'H1' | 'H2' | 'H3' | 'L1' | 'L2' | 'L3';
-    sequence: string | null;
-    length: number | null;
-};
-
-type GateBackboneSummary = {
-    mode?: string | null;
-    total?: number | null;
-    assigned_total?: number | null;
-    unassigned_total?: number | null;
-    backbones?: Record<string, {
-        count?: number | null;
-        representative_file?: string | null;
-        preview?: string[] | null;
-        sample_names?: string[] | null;
-    }> | null;
-};
-
-type ReviewRepresentative = {
-    name?: string | null;
-    plddt_overall?: number | null;
-    epitope_contact_count?: number | null;
-    epitope_min_distance?: number | null;
-    target_contact_count?: number | null;
-    target_min_distance?: number | null;
-    rfa_hotspot_covered_count?: number | null;
-};
-
-type RfReviewSet = 'filtered' | 'raw';
-type ReviewSourceSelectorValue = '' | 'live:filtered' | 'live:raw' | `saved:${string}`;
-type SavedReviewFilterState = {
-    native?: NativeScalarQuery | null;
-    native_snapshot?: Pick<NativeResults, 'count_exact' | 'unread_ids' | 'unresolved_ids' | 'read_identity' | 'population_count' | 'evaluated_count' | 'matching_count' | 'scope'> & {partial: boolean; transport_error?: string; retry_filters: DesignFilters};
-    rf_review_set?: RfReviewSet | null;
-    output_source_filter?: OutputSourceFilter;
-    sort_field?: string;
-    sort_dir?: 'asc' | 'desc';
-    filter_text?: string;
-    selected_backbone_id?: number | null;
-    plddt_min?: number;
-    iptm_min?: number;
-    ipsae_min?: number;
-    contacts_min?: number;
-    target_contacts_min?: number;
-    binder_size_min?: string;
-    binder_size_max?: string;
-    cdr_h1_min?: string;
-    cdr_h1_max?: string;
-    cdr_h2_min?: string;
-    cdr_h2_max?: string;
-    cdr_h3_min?: string;
-    cdr_h3_max?: string;
-    rog_min?: string;
-    rog_max?: string;
-    rfd_rog_min?: string;
-    rfd_rog_max?: string;
-    epitope_max_dist?: string;
-    target_max_dist?: string;
-};
-
-type SavedReviewFilterSet = Omit<ApiSavedReviewFilterSet, 'filter_state'> & {
-    design_ids?: string[];
-    filter_state: SavedReviewFilterState;
-};
-
-type FilterDraftState = {
-    sortField: string;
-    sortDir: 'asc' | 'desc';
-    plddtMin: number;
-    iptmMin: number;
-    ipsaeMin: number;
-    contactsMin: number;
-    targetContactsMin: number;
-    binderSizeMin: string;
-    binderSizeMax: string;
-    cdrH1Min: string;
-    cdrH1Max: string;
-    cdrH2Min: string;
-    cdrH2Max: string;
-    cdrH3Min: string;
-    cdrH3Max: string;
-    rogMin: string;
-    rogMax: string;
-    rfdRogMin: string;
-    rfdRogMax: string;
-    epitopeMaxDist: string;
-    targetMaxDist: string;
-};
-
-type BoltzgenClusterMode = 'exact_sequence' | 'identity_95' | 'identity_90' | 'cdr_h3_exact';
-
-type BoltzgenCluster = {
-    key: string;
-    representative: Design;
-    members: Design[];
-    sequence: string | null;
-    cdrH3: string | null;
-};
-
-type BoltzgenClusterSummary = {
-    clusters: BoltzgenCluster[];
-    totalCount: number;
-    uniqueCount: number;
-    duplicateCount: number;
-    largestClusterSize: number;
-    uniqueSequenceCount: number;
-    uniqueCdrH3Count: number;
-    medianConfidence: number | null;
-    medianAffinity: number | null;
-    medianBinderProbability: number | null;
-    medianBinderLength: number | null;
-};
-
-type JobSelectorOption = {
-    key: string;
-    value: string;
-    group: 'jobs' | 'lineage';
-    groupKey?: string;
-    title: string;
-    detail: string;
-    searchText: string;
-    createdAt: number;
-};
-
-const isFiniteNumber = (value: unknown): value is number => typeof value === 'number' && Number.isFinite(value);
-const getRfReviewSetLabel = (value: RfReviewSet | null | undefined) => value === 'raw' ? 'Raw' : value === 'filtered' ? 'Screened' : 'No Set';
-const isStageReviewJob = (job: Job | null | undefined): boolean =>
-    ['post_rfantibody', 'post_boltzgen', 'post_ppiflow_generator', 'post_fampnn', 'post_caliby', 'post_structure_validation']
-        .includes(String(job?.awaiting_stage || job?.current_stage || '').toLowerCase());
-const isPostRfantibodyStage = (job: Job | null | undefined): boolean =>
-    String(job?.awaiting_stage || job?.current_stage || '').toLowerCase() === 'post_rfantibody';
-const ANALYSIS_LENS_LABELS: Record<AnalysisLens, string> = {
-    validation: 'Validation',
-    rfantibody: 'RFantibody',
-    boltzgen: 'BoltzGen',
-    fampnn: 'FA-MPNN',
-    caliby: 'Caliby',
-    ppiflow: 'PPIFlow',
-    pytorch_frustratometer: 'PyTorch Frustratometer',
-    protenix: 'Protenix',
-};
-const normalizeLoopScopeLabel = (value: unknown): string | null => {
-    if (Array.isArray(value)) {
-        const loops = value.map((item) => String(item).trim().toUpperCase()).filter(Boolean);
-        return loops.length > 0 ? loops.join(', ') : null;
-    }
-    if (value && typeof value === 'object') {
-        const scopeRecord = value as Record<string, unknown>;
-        const regionMode = String(
-            scopeRecord.region_mode
-            ?? scopeRecord.ppiflow_region_mode
-            ?? scopeRecord.ppiflow_backbone_region_mode
-            ?? scopeRecord.ppiflow_maturation_region_mode
-            ?? ''
-        ).trim().toLowerCase();
-        const selectedLoops = scopeRecord.selected_loops ?? scopeRecord.ppiflow_selected_loops;
-        const selectedLoopLabel = normalizeLoopScopeLabel(selectedLoops);
-        if (regionMode === 'all_cdrs') return 'All CDRs';
-        if (regionMode === 'framework_only') return 'Framework Only';
-        if (regionMode === 'all_antibody') return 'Whole Antibody';
-        if (regionMode === 'selected_cdrs') return selectedLoopLabel ? `Selected CDRs: ${selectedLoopLabel}` : 'Selected CDRs';
-        return selectedLoopLabel;
-    }
-    if (typeof value === 'string') {
-        const loops = value
-            .split('[').join('').split(']').join('')
-            .split(/[\s,;|]+/)
-            .map((item) => item.trim().toUpperCase())
-            .filter(Boolean);
-        return loops.length > 0 ? loops.join(', ') : null;
-    }
-    return null;
-};
-const getLineageFamily = (job: Job): string => {
-    const outputSource = inferJobOutputSource(job);
-    if (outputSource === 'imported') return 'imported';
-
-    const stageFamily = String(job.stage_family || '').trim().toLowerCase();
-    if (stageFamily) {
-        if (stageFamily.includes('boltzgen')) return 'boltzgen';
-        if (stageFamily.includes('validation') || stageFamily.includes('protenix') || stageFamily.includes('boltz2')) return 'validation';
-        if (stageFamily.includes('ppiflow') || stageFamily.includes('maturation')) return 'ppiflow';
-        if (stageFamily.includes('fampnn')) return 'fampnn';
-        if (stageFamily.includes('caliby')) return 'caliby';
-        if (stageFamily.includes('frustratometer')) return 'pytorch_frustratometer';
-        if (stageFamily.includes('rfantibody')) return 'rfantibody';
-    }
-    const lens = inferPreferredAnalysisLens(job, []);
-    return lens ?? 'child';
-};
-
-const getAuthoritativeDesignLens = (design: Design | null | undefined): AnalysisLens | null => {
-    const profileId = String(design?.analysis_contract_id || design?.review_profile_id || '').trim().toLowerCase();
-    if (profileId === 'antibody_backbone_v1') return 'rfantibody';
-    if (profileId === 'ppiflow_maturation_v1') return 'ppiflow';
-    if (profileId === 'de_novo_generation_v1') return 'boltzgen';
-    if (profileId === 'sequence_design_v1') return 'fampnn';
-    if (profileId === 'protein_local_redesign_validation_v1') return 'validation';
-    if (profileId === 'structure_prediction_v1') return 'validation';
-    return null;
-};
-
-const sanitizeDesignForReview = (design: Design): Design => {
-    const sanitized = { ...design } as Design & Record<string, unknown>;
-    const capabilities = new Set(design.viewer_capabilities ?? []);
-    const clear = (prefixes: string[], names: string[] = []) => {
-        Object.keys(sanitized).forEach((key) => {
-            if (names.includes(key) || prefixes.some((prefix) => key.startsWith(prefix))) {
-                sanitized[key] = null;
-            }
-        });
-    };
-    if (!capabilities.has('complex_interface_metrics')) {
-        clear(['binder_', 'epitope_', 'target_', 'ipsae'], [
-            'plddt_binder', 'plddt_target', 'pae_interaction', 'rmsd_binder', 'rmsd_target',
-            'iptm', 'protein_iptm', 'ligand_iptm', 'pair_chains_iptm', 'affinity_score',
-            'binder_probability', 'detected_target_chain',
-        ]);
-    }
-    if (!capabilities.has('antibody_backbone_metrics')) {
-        clear(['antibody_', 'cdr_', 'rfa_'], ['detected_antibody_chains']);
-    }
-    if (!capabilities.has('ppiflow_maturation_metrics')) {
-        clear(['maturation_', 'ppiflow_', 'rosetta_interface_']);
-    }
-    if (!capabilities.has('sequence_design_metrics')) {
-        clear(['fampnn_'], ['mpnn_score']);
-    }
-    if (sanitized.provenance && typeof sanitized.provenance === 'object') {
-        const provenance = { ...(sanitized.provenance as Record<string, unknown>) };
-        if (!capabilities.has('ppiflow_maturation_metrics')) delete provenance.ppiflow;
-        if (!capabilities.has('antibody_backbone_metrics')) delete provenance.rfantibody;
-        sanitized.provenance = provenance;
-    }
-    return sanitized;
-};
-
-const getLineageGroupLabel = (job: Job): string => {
-    const family = getLineageFamily(job);
-    if (family === 'imported') return 'Imported';
-    if (family === 'validation') {
-        const validator = String(job.params?.structure_validator || '').toLowerCase();
-        if (validator === 'protenix') return 'Validation';
-    }
-    if (family === 'child') return 'Child Outputs';
-    return ANALYSIS_LENS_LABELS[family as AnalysisLens] ?? 'Child Outputs';
-};
-const normalizeRfScreeningScope = (value: unknown): RfScreeningScope | null =>
-    value === 'whole_antibody' ? 'whole_antibody' : (value === 'cdr_loops' ? 'cdr_loops' : null);
-const RF_SCOPE_LABELS: Record<RfScreeningScope, { short: string; target: string; epitope: string; distance: string }> = {
-    cdr_loops: {
-        short: 'CDR Loops',
-        target: 'CDR-Target Contacts',
-        epitope: 'CDR-Epitope Contacts',
-        distance: 'CDR-Target Dist',
-    },
-    whole_antibody: {
-        short: 'Whole Antibody',
-        target: 'Whole-Ab Target Contacts',
-        epitope: 'Whole-Ab Epitope Contacts',
-        distance: 'Whole-Ab Target Dist',
-    },
-};
-
-const coerceRfLoopMetrics = (value: unknown): RfLoopMetrics | null => {
-    if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
-    return value as RfLoopMetrics;
-};
-
-const getRfLoopSummary = (design: Design | ReviewRepresentative | null | undefined): Record<string, unknown> | null => {
-    if (!design || !('rfa_loop_metrics' in design)) return null;
-    const metrics = coerceRfLoopMetrics((design as Design).rfa_loop_metrics);
-    const summary = metrics?._screening;
-    return summary && typeof summary === 'object' && !Array.isArray(summary) ? summary as Record<string, unknown> : null;
-};
-
-const getRfHeadlineMetrics = (
-    design: Design | ReviewRepresentative | null | undefined,
-    scope: RfScreeningScope,
-): RfScopeHeadlineMetrics | null => {
-    const summary = getRfLoopSummary(design);
-    const headlineMetrics = summary?.headline_metrics_by_scope;
-    if (!headlineMetrics || typeof headlineMetrics !== 'object' || Array.isArray(headlineMetrics)) return null;
-    const scopedMetrics = (headlineMetrics as Record<string, unknown>)[scope];
-    if (!scopedMetrics || typeof scopedMetrics !== 'object' || Array.isArray(scopedMetrics)) return null;
-    return scopedMetrics as RfScopeHeadlineMetrics;
-};
-
-const getRfHeadlineMetricValue = (
-    design: Design | ReviewRepresentative | null | undefined,
-    scope: RfScreeningScope,
-    key: keyof RfScopeHeadlineMetrics,
-): number | null => {
-    const scopedMetrics = getRfHeadlineMetrics(design, scope);
-    const scopedValue = scopedMetrics?.[key];
-    if (isFiniteNumber(scopedValue)) return scopedValue;
-    if (design && key in design) {
-        const fallback = (design as Record<string, unknown>)[key];
-        return isFiniteNumber(fallback) ? fallback : null;
-    }
-    return null;
-};
-
-const getRfLoopEntries = (design: Design | null | undefined): Array<{ loopId: string; metrics: RfLoopMetric }> => {
-    const metrics = coerceRfLoopMetrics(design?.rfa_loop_metrics);
-    if (!metrics) return [];
-    return Object.entries(metrics)
-        .filter(([loopId, value]) => /^[HL][123]$/.test(loopId) && value && typeof value === 'object' && !Array.isArray(value))
-        .map(([loopId, value]) => ({ loopId, metrics: value as RfLoopMetric }))
-        .sort((a, b) => a.loopId.localeCompare(b.loopId));
-};
-
-const getPreferredRfMetricScope = (
-    job: Job | null | undefined,
-    design: Design | null | undefined,
-): RfScreeningScope => {
-    const fromJob = normalizeRfScreeningScope(job?.params?.rfantibody_screen_reference_scope);
-    if (fromJob) return fromJob;
-    const summary = getRfLoopSummary(design);
-    const fromSummary = normalizeRfScreeningScope(summary?.effective_scope ?? summary?.requested_scope);
-    return fromSummary ?? 'cdr_loops';
-};
-
-const coerceGateBackboneSummary = (value: unknown): GateBackboneSummary | null => {
-    if (!value || typeof value !== 'object') return null;
-    const typed = value as Record<string, unknown>;
-    if (!typed.backbones || typeof typed.backbones !== 'object') return null;
-    return typed as GateBackboneSummary;
-};
-
-const getDefaultSortDirection = (field: string): 'asc' | 'desc' =>
-    ASCENDING_DEFAULT_SORT_FIELDS.has(field) ? 'asc' : 'desc';
-
-const isTableColumnSortable = (field: string, sortable?: boolean): boolean =>
-    sortable !== false && field !== 'selected';
-
-const getDirectNumberField = (design: Design, field: string): number | null => {
-    const value = (design as unknown as Record<string, unknown>)[field];
-    return typeof value === 'number' && Number.isFinite(value) ? value : null;
-};
-
-const getDirectStringField = (design: Design, field: string): string | null => {
-    const value = (design as unknown as Record<string, unknown>)[field];
-    return typeof value === 'string' && value.trim().length > 0 ? value : null;
-};
-
-const getDesignSortValue = (design: Design, field: string): string | number | boolean | null => {
-    switch (field) {
-        case 'plddt':
-            return design.plddt_overall ?? null;
-        case 'pae':
-            return design.pae_overall ?? null;
-        case 'confidence':
-            return design.conf_score ?? null;
-        case 'backbone':
-            return design.backbone_id ?? null;
-        case 'binding_tier':
-            return getBindingMetricSummary(design).scoreValue ?? null;
-        case 'maturation_delta_interface':
-            return getDirectNumberField(design, field) ?? getPpiflowScoreRecord(design)?.delta_interface_score ?? null;
-        case 'maturation_interface_score':
-            return getDirectNumberField(design, field) ?? getPpiflowScoreRecord(design)?.interface_score_matured ?? null;
-        case 'maturation_rmsd':
-            return getDirectNumberField(design, field) ?? getPpiflowScoreRecord(design)?.rmsd_backbone ?? null;
-        case 'maturation_selected_delta_interface':
-            return getDirectNumberField(design, field) ?? getPpiflowScoreRecord(design)?.selected_delta_interface_score ?? null;
-        case 'maturation_selected_interface_score':
-            return getDirectNumberField(design, field) ?? getPpiflowScoreRecord(design)?.selected_interface_score_matured ?? null;
-        case 'maturation_selected_rmsd':
-            return getDirectNumberField(design, field) ?? getPpiflowScoreRecord(design)?.selected_rmsd_backbone ?? null;
-        case 'maturation_nonselected_rmsd':
-            return getDirectNumberField(design, field) ?? getPpiflowScoreRecord(design)?.nonselected_rmsd_backbone ?? null;
-        case 'ppiflow_source_name':
-            return getPpiflowSourceName(design) ?? null;
-        case 'ppiflow_sample_index':
-            return getPpiflowSampleIndex(design);
-        case 'ppiflow_objective_score':
-            return getDirectNumberField(design, field) ?? getPpiflowScoreRecord(design)?.objective_score ?? null;
-        case 'ppiflow_primary_loop':
-            return getDirectStringField(design, field) ?? getPpiflowScoreRecord(design)?.primary_loop ?? null;
-        case 'ppiflow_primary_loop_rmsd':
-            return getDirectNumberField(design, field) ?? getPpiflowScoreRecord(design)?.primary_loop_rmsd ?? null;
-        case 'ppiflow_primary_loop_target_contact_delta':
-            return getDirectNumberField(design, field) ?? getPpiflowScoreRecord(design)?.primary_loop_target_contact_delta ?? null;
-        case 'ppiflow_primary_loop_target_distance_delta':
-            return getDirectNumberField(design, field) ?? getPpiflowScoreRecord(design)?.primary_loop_target_distance_delta ?? null;
-        case 'ppiflow_primary_loop_epitope_contact_delta':
-            return getDirectNumberField(design, field) ?? getPpiflowScoreRecord(design)?.primary_loop_epitope_contact_delta ?? null;
-        case 'ppiflow_primary_loop_epitope_distance_delta':
-            return getDirectNumberField(design, field) ?? getPpiflowScoreRecord(design)?.primary_loop_epitope_distance_delta ?? null;
-        case 'ppiflow_seq_identity': {
-            const direct = (design as unknown as Record<string, unknown>).ppiflow_seq_identity;
-            if (typeof direct === 'number' && Number.isFinite(direct)) return direct;
-            const fallback = getPpiflowScoreRecord(design)?.sequence_identity;
-            return typeof fallback === 'number' && Number.isFinite(fallback) ? fallback : null;
-        }
-        case 'ppiflow_anchor_count': {
-            const direct = (design as unknown as Record<string, unknown>).ppiflow_anchor_count;
-            if (typeof direct === 'number' && Number.isFinite(direct)) return direct;
-            const fallback = getPpiflowAnchorRecord(design)?.anchor_count;
-            return typeof fallback === 'number' && Number.isFinite(fallback) ? fallback : null;
-        }
-        case 'ppiflow_clash_count': {
-            const direct = (design as unknown as Record<string, unknown>).ppiflow_clash_count;
-            if (typeof direct === 'number' && Number.isFinite(direct)) return direct;
-            const fallback = getPpiflowScoreRecord(design)?.clash_count_ca;
-            return typeof fallback === 'number' && Number.isFinite(fallback) ? fallback : null;
-        }
-        default: {
-            const value = (design as unknown as Record<string, unknown>)[field];
-            if (typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean') {
-                return value;
-            }
-            return null;
-        }
-    }
-};
-
-const compareDesignSortValues = (
-    left: string | number | boolean | null,
-    right: string | number | boolean | null,
-    direction: 'asc' | 'desc',
-): number => {
-    const normalize = (value: string | number | boolean | null): string | number | null => {
-        if (value == null) return null;
-        if (typeof value === 'boolean') return value ? 1 : 0;
-        if (typeof value === 'string') {
-            const trimmed = value.trim();
-            return trimmed.length > 0 ? trimmed.toLocaleLowerCase() : null;
-        }
-        return Number.isFinite(value) ? value : null;
-    };
-
-    const leftValue = normalize(left);
-    const rightValue = normalize(right);
-
-    if (leftValue == null && rightValue == null) return 0;
-    if (leftValue == null) return 1;
-    if (rightValue == null) return -1;
-
-    let result = 0;
-    if (typeof leftValue === 'string' || typeof rightValue === 'string') {
-        result = String(leftValue).localeCompare(String(rightValue), undefined, { numeric: true, sensitivity: 'base' });
-    } else {
-        result = leftValue - rightValue;
-    }
-
-    return direction === 'asc' ? result : -result;
-};
-
-const compareDesignsByField = (
-    left: Design,
-    right: Design,
-    field: string,
-    direction: 'asc' | 'desc',
-): number => {
-    const valueCompare = compareDesignSortValues(
-        getDesignSortValue(left, field),
-        getDesignSortValue(right, field),
-        direction,
-    );
-    if (valueCompare !== 0) return valueCompare;
-
-    const nameCompare = left.name.localeCompare(right.name, undefined, { numeric: true, sensitivity: 'base' });
-    if (nameCompare !== 0) return nameCompare;
-    return left.id.localeCompare(right.id);
-};
-
-const coerceSavedReviewFilterSets = (value: unknown): SavedReviewFilterSet[] => {
-    if (!Array.isArray(value)) return [];
-    return value
-        .map((entry): SavedReviewFilterSet | null => {
-            if (!entry || typeof entry !== 'object') return null;
-            const typed = entry as Record<string, unknown>;
-            const filterState = typed.filter_state && typeof typed.filter_state === 'object'
-                ? typed.filter_state as SavedReviewFilterState
-                : {};
-            const designIds = Array.isArray(typed.design_ids)
-                ? typed.design_ids.filter((value): value is string => typeof value === 'string' && value.trim().length > 0)
-                : [];
-            const id = String(typed.id || '').trim();
-            const name = String(typed.name || '').trim();
-            if (!id || !name) return null;
-            return {
-                id,
-                name,
-                created_at: String(typed.created_at || ''),
-                visible_count: typeof typed.visible_count === 'number' ? typed.visible_count : (designIds.length > 0 ? designIds.length : null),
-                source_total_count: typeof typed.source_total_count === 'number' ? typed.source_total_count : (designIds.length > 0 ? designIds.length : null),
-                design_ids: designIds,
-                filter_state: filterState,
-            } satisfies SavedReviewFilterSet;
-        })
-        .filter((entry): entry is SavedReviewFilterSet => entry != null);
-};
-
-const normalizeSavedReviewFilterState = (state: SavedReviewFilterState): SavedReviewFilterState => ({
-    native: state.native ?? null,
-    rf_review_set: state.rf_review_set === 'raw' ? 'raw' : state.rf_review_set === 'filtered' ? 'filtered' : undefined,
-    output_source_filter: state.output_source_filter === 'rfantibody'
-        || state.output_source_filter === 'boltzgen'
-        || state.output_source_filter === 'fampnn'
-        || state.output_source_filter === 'caliby'
-        || state.output_source_filter === 'ppiflow'
-        || state.output_source_filter === 'validation'
-        || state.output_source_filter === 'all'
-        ? state.output_source_filter
-        : 'all',
-    sort_field: typeof state.sort_field === 'string' && state.sort_field.trim() ? state.sort_field : 'name',
-    sort_dir: state.sort_dir === 'desc' ? 'desc' : 'asc',
-    filter_text: typeof state.filter_text === 'string' ? state.filter_text : '',
-    selected_backbone_id: typeof state.selected_backbone_id === 'number' && Number.isFinite(state.selected_backbone_id)
-        ? state.selected_backbone_id
-        : null,
-    plddt_min: typeof state.plddt_min === 'number' ? state.plddt_min : 0,
-    iptm_min: typeof state.iptm_min === 'number' ? state.iptm_min : 0,
-    ipsae_min: typeof state.ipsae_min === 'number' ? state.ipsae_min : 0,
-    contacts_min: typeof state.contacts_min === 'number' ? state.contacts_min : 0,
-    target_contacts_min: typeof state.target_contacts_min === 'number' ? state.target_contacts_min : 0,
-    binder_size_min: typeof state.binder_size_min === 'string' ? state.binder_size_min : '',
-    binder_size_max: typeof state.binder_size_max === 'string' ? state.binder_size_max : '',
-    cdr_h1_min: typeof state.cdr_h1_min === 'string' ? state.cdr_h1_min : '',
-    cdr_h1_max: typeof state.cdr_h1_max === 'string' ? state.cdr_h1_max : '',
-    cdr_h2_min: typeof state.cdr_h2_min === 'string' ? state.cdr_h2_min : '',
-    cdr_h2_max: typeof state.cdr_h2_max === 'string' ? state.cdr_h2_max : '',
-    cdr_h3_min: typeof state.cdr_h3_min === 'string' ? state.cdr_h3_min : '',
-    cdr_h3_max: typeof state.cdr_h3_max === 'string' ? state.cdr_h3_max : '',
-    rog_min: typeof state.rog_min === 'string' ? state.rog_min : '',
-    rog_max: typeof state.rog_max === 'string' ? state.rog_max : '',
-    rfd_rog_min: typeof state.rfd_rog_min === 'string' ? state.rfd_rog_min : '',
-    rfd_rog_max: typeof state.rfd_rog_max === 'string' ? state.rfd_rog_max : '',
-    epitope_max_dist: typeof state.epitope_max_dist === 'string' ? state.epitope_max_dist : '',
-    target_max_dist: typeof state.target_max_dist === 'string' ? state.target_max_dist : '',
-});
-
-const savedReviewStatesEqual = (a: SavedReviewFilterState, b: SavedReviewFilterState): boolean =>
-    JSON.stringify(normalizeSavedReviewFilterState(a)) === JSON.stringify(normalizeSavedReviewFilterState(b));
-
-const normalizeBoltzgenSequence = (value: unknown): string | null => {
-    if (typeof value !== 'string') return null;
-    const normalized = value.trim().toUpperCase().replace(/[^A-Z|]/g, '');
-    return normalized || null;
-};
-
-const collapseBoltzgenBinderSequence = (value: unknown): string | null => {
-    const normalized = normalizeBoltzgenSequence(value);
-    if (!normalized) return null;
-    return normalized.replace(/\|/g, '');
-};
-
-const sameLengthSequenceIdentity = (left: string, right: string): number => {
-    if (!left || !right || left.length !== right.length) return 0;
-    let matches = 0;
-    for (let index = 0; index < left.length; index += 1) {
-        if (left[index] === right[index]) matches += 1;
-    }
-    return matches / left.length;
-};
-
-const medianMetric = (values: Array<number | null | undefined>): number | null => {
-    const filtered = values.filter((value): value is number => typeof value === 'number' && Number.isFinite(value));
-    if (filtered.length === 0) return null;
-    const sorted = [...filtered].sort((a, b) => a - b);
-    const middle = Math.floor(sorted.length / 2);
-    if (sorted.length % 2 === 1) return sorted[middle];
-    return (sorted[middle - 1] + sorted[middle]) / 2;
-};
-
-const buildBoltzgenClusters = (designs: Design[], mode: BoltzgenClusterMode): BoltzgenClusterSummary => {
-    const clusters: BoltzgenCluster[] = [];
-    const exactSequenceKeys = new Set<string>();
-    const cdrH3Keys = new Set<string>();
-    const exactClusters = new Map<string, BoltzgenCluster>();
-    const cdrH3Clusters = new Map<string, BoltzgenCluster>();
-    const lengthBuckets = new Map<number, BoltzgenCluster[]>();
-
-    for (const design of designs) {
-        const binderSequence = collapseBoltzgenBinderSequence(design.binder_sequence);
-        const cdrH3 = normalizeBoltzgenSequence(design.cdr_h3);
-
-        if (binderSequence) exactSequenceKeys.add(binderSequence);
-        if (cdrH3) cdrH3Keys.add(cdrH3);
-
-        if (mode === 'exact_sequence') {
-            const key = binderSequence ? `seq:${binderSequence}` : `missing:${design.id}`;
-            const existing = exactClusters.get(key);
-            if (existing) {
-                existing.members.push(design);
-                continue;
-            }
-            const cluster = { key, representative: design, members: [design], sequence: binderSequence, cdrH3 };
-            exactClusters.set(key, cluster);
-            clusters.push(cluster);
-            continue;
-        }
-
-        if (mode === 'cdr_h3_exact') {
-            const key = cdrH3 ? `cdrh3:${cdrH3}` : `missing:${design.id}`;
-            const existing = cdrH3Clusters.get(key);
-            if (existing) {
-                existing.members.push(design);
-                continue;
-            }
-            const cluster = { key, representative: design, members: [design], sequence: binderSequence, cdrH3 };
-            cdrH3Clusters.set(key, cluster);
-            clusters.push(cluster);
-            continue;
-        }
-
-        const threshold = mode === 'identity_95' ? 0.95 : 0.90;
-        if (!binderSequence) {
-            clusters.push({
-                key: `missing:${design.id}`,
-                representative: design,
-                members: [design],
-                sequence: null,
-                cdrH3,
-            });
-            continue;
-        }
-
-        const candidates = lengthBuckets.get(binderSequence.length) || [];
-        const matchingCluster = candidates.find((cluster) =>
-            cluster.sequence
-            && cluster.sequence.length === binderSequence.length
-            && sameLengthSequenceIdentity(cluster.sequence, binderSequence) >= threshold
-        );
-        if (matchingCluster) {
-            matchingCluster.members.push(design);
-            continue;
-        }
-        clusters.push({
-            key: `${mode}:${clusters.length}:${design.id}`,
-            representative: design,
-            members: [design],
-            sequence: binderSequence,
-            cdrH3,
-        });
-        const bucket = lengthBuckets.get(binderSequence.length) || [];
-        bucket.push(clusters[clusters.length - 1]);
-        lengthBuckets.set(binderSequence.length, bucket);
-    }
-
-    const largestClusterSize = clusters.reduce((maxSize, cluster) => Math.max(maxSize, cluster.members.length), 0);
-    return {
-        clusters,
-        totalCount: designs.length,
-        uniqueCount: clusters.length,
-        duplicateCount: Math.max(0, designs.length - clusters.length),
-        largestClusterSize,
-        uniqueSequenceCount: exactSequenceKeys.size,
-        uniqueCdrH3Count: cdrH3Keys.size,
-        medianConfidence: medianMetric(designs.map((design) => design.conf_score ?? design.plddt_overall)),
-        medianAffinity: medianMetric(designs.map((design) => design.affinity_score)),
-        medianBinderProbability: medianMetric(designs.map((design) => design.binder_probability)),
-        medianBinderLength: medianMetric(designs.map((design) => design.binder_length)),
-    };
-};
+import {
+    AnalyticsDashboard,
+    BatchComparePane,
+    BindCraft2JobResults,
+    BinderResultComparison,
+    BinderSelectedControls,
+    BlindPoseSelectedControls,
+    ConformationalMappingViewer,
+    DataViewerLanding,
+    DesignComparePane,
+    FrustratometerResultsViewer,
+    FrustratometerSettingsPanel,
+    MDResultsPane,
+    MolstarViewer,
+    NativeBinderGenerationResults,
+    StabilityHeatmap,
+    StructurePredictionResults,
+    StructurePredictionWorkspace,
+    StructureViewerPane,
+} from '../features/results/lazyComponents';
+import {
+    CLIENT_RENDER_SORT_FIELDS,
+    MAX_BULK_SELECTION_DESIGNS,
+    OUTPUT_SOURCE_BUTTON_LABELS,
+    OUTPUT_SOURCE_FILTER_ORDER,
+    PAGE_SIZE_OPTIONS,
+    RESULT_SET_BUTTON_LABELS,
+    REVIEW_TAB_DEFINITIONS,
+    RF_SCOPE_LABELS,
+    SCOPED_OUTPUT_SOURCE_FILTERS,
+    SERVER_SORT_FIELDS,
+    SORT_OPTIONS,
+    STRUCTURE_PREDICTION_MODELS,
+} from '../features/results/constants';
+import type {
+    AntibodyLoopRow,
+    BoltzgenClusterMode,
+    FilterDraftState,
+    ReviewSourceSelectorValue,
+    RfReviewSet,
+    SavedReviewFilterSet,
+    SavedReviewFilterState,
+    TabId,
+} from '../features/results/types';
+import {
+    compareRfEngagement,
+    formatApiErrorMessage,
+    formatMetric,
+    formatMetricRange,
+    formatPersistedAnalysisStatus,
+    getBindingTier,
+    getDesignSelectorMetricLabel,
+    getFriendlyDesignName,
+    getMetricColor,
+    getPersistedAnalysisStatusClass,
+    getRfScreenStatus,
+    hasExplicitBinderTargetRoles,
+    inferPreferredOutputSource,
+    isAnalysisLensOutputSource,
+    isScopedOutputSourceFilter,
+} from '../features/results/metricHelpers';
+import {
+    asRecord,
+    formatLineagePathSummary,
+    formatSequenceViewerText,
+    formatSourceSummary,
+    getAvailableCdrLoopIds,
+    getCalibyScalar,
+    getFampnnMaxResiduePsce,
+    getFampnnRecord,
+    getPpiflowAnchorRecord,
+    getPpiflowRecord,
+    getPpiflowSampleIndex,
+    getPpiflowScoreRecord,
+    getPpiflowSourceKey,
+    getPpiflowSourceName,
+    getPpiflowSourceOrdinal,
+    parseStageSequenceEntries,
+} from '../features/results/modelRecordHelpers';
+import {
+    coerceGateBackboneSummary,
+    coerceSavedReviewFilterSets,
+    compareDesignsByField,
+    getAuthoritativeDesignLens,
+    getDefaultSortDirection,
+    getLineageFamily,
+    getPreferredRfMetricScope,
+    getRfLoopEntries,
+    getRfLoopSummary,
+    getRfReviewSetLabel,
+    isFiniteNumber,
+    isPostRfantibodyStage,
+    isStageReviewJob,
+    isTableColumnSortable,
+    normalizeLoopScopeLabel,
+    sanitizeDesignForReview,
+    savedReviewStatesEqual,
+} from '../features/results/reviewSortFilterHelpers';
+import { buildBoltzgenClusters } from '../features/results/boltzgenClusterHelpers';
+import {
+    buildJobSelectorOptions,
+    filterJobSelectorOptions,
+    groupJobSelectorOptions,
+} from '../features/results/jobSelectorHelpers';
+import {
+    buildSelectedDesignLineageRows,
+    buildSelectedDesignPpiflowLoopRows,
+    buildSelectedDesignPpiflowSummaryRows,
+    buildSelectedDesignSequenceSource,
+    buildSelectedDesignStageSettings,
+    buildSelectedDesignStageSettingsRows,
+} from '../features/results/designDetailBuilders';
+import { buildSelectedDesignMetricCards } from '../features/results/designMetricCardBuilders';
+import {
+    buildOverviewStats,
+    buildReviewBackboneRows,
+    buildRfReviewFallbackStats,
+} from '../features/results/overviewStatsBuilders';
+import {
+    buildOverviewAnalysisItems,
+    buildStructureViewerAnalyses,
+} from '../features/results/analysisSummaryBuilders';
+import { useOverviewAnalysis } from '../features/results/hooks/useOverviewAnalysis';
 
 export function ResultsViewer() {
     return <Suspense fallback={<p role="status">Loading Results view…</p>}><ResultsViewerContent /></Suspense>;
@@ -1837,7 +391,6 @@ function ResultsViewerContent() {
     const [appliedSavedFilterSetId, setAppliedSavedFilterSetId] = useState<string | null>(null);
     const [savedReviewFilterSetsOverride, setSavedReviewFilterSetsOverride] = useState<SavedReviewFilterSet[] | null>(null);
     const [sequenceCopyFeedback, setSequenceCopyFeedback] = useState<'full' | 'fasta' | 'error' | null>(null);
-    const PAGE_SIZE_OPTIONS = [50, 100, 250, 500]; // Bounded browser-side table windows
     const [filterDraft, setFilterDraft] = useState<FilterDraftState>({
         sortField: 'name',
         sortDir: 'asc',
@@ -1984,157 +537,18 @@ function ResultsViewerContent() {
         if (!activeJob?.parent_job_id || !selectableLineageChildJobIds.has(activeJob.id)) return null;
         return `${activeJob.parent_job_id}:${getLineageFamily(activeJob)}`;
     }, [activeJob, selectableLineageChildJobIds]);
-    const jobSelectorOptions = useMemo<JobSelectorOption[]>(() => {
-        const sortedJobs = [...selectorJobs].sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime());
-        const batchMap = new Map<string, { msaJob: Job | null; children: Job[]; totalDesigns: number }>();
-        const childJobIds = new Set<string>();
-        const lineageGroups = new Map<string, {
-            representative: Job;
-            parentJob: Job | undefined;
-            totalDesigns: number;
-            jobCount: number;
-        }>();
-
-        sortedJobs.forEach((job) => {
-            // NGS and alignment outputs are routed to their own result surfaces;
-            // do not collapse their jobs into protein design lineage groups.
-            if (jobCategory(job) !== 'other') return;
-            if (job.parent_job_id) {
-                childJobIds.add(job.id);
-            }
-            if (!job.batch_id) return;
-            const isMsaJob = job.mode === 'msa_generation' || job.name.endsWith('_msa');
-            const existing = batchMap.get(job.batch_id);
-            if (existing) {
-                if (isMsaJob) {
-                    existing.msaJob = job;
-                    existing.totalDesigns += job.design_count || 0;
-                } else {
-                    existing.children.push(job);
-                    existing.totalDesigns += job.design_count || 0;
-                    childJobIds.add(job.id);
-                }
-                return;
-            }
-            if (isMsaJob) {
-                batchMap.set(job.batch_id, {
-                    msaJob: job,
-                    children: [],
-                    totalDesigns: job.design_count || 0,
-                });
-                return;
-            }
-            batchMap.set(job.batch_id, {
-                msaJob: null,
-                children: [job],
-                totalDesigns: job.design_count || 0,
-            });
-            childJobIds.add(job.id);
-        });
-
-        const regularOptions: JobSelectorOption[] = [];
-        sortedJobs.forEach((job) => {
-            const isSelectableLineageChild = selectableLineageChildJobIds.has(job.id);
-            if (isSelectableLineageChild) {
-                const groupKey = `${job.parent_job_id}:${getLineageFamily(job)}`;
-                const existing = lineageGroups.get(groupKey);
-                if (existing) {
-                    existing.totalDesigns += job.design_count || 0;
-                    existing.jobCount += 1;
-                } else {
-                    lineageGroups.set(groupKey, {
-                        representative: job,
-                        parentJob: job.parent_job_id ? jobsById.get(job.parent_job_id) : undefined,
-                        totalDesigns: job.design_count || 0,
-                        jobCount: 1,
-                    });
-                }
-                return;
-            }
-
-            if (childJobIds.has(job.id)) return;
-
-            const date = new Date(job.created_at);
-            const dateStr = date.toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
-            const timeStr = date.toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' });
-            const batchData = job.batch_id ? batchMap.get(job.batch_id) : null;
-            const hasChildren = Boolean(batchData && batchData.children.length > 0);
-            const displayDesigns = (() => {
-                if (jobCategory(job) === 'alignments') return 'Family alignment';
-                if (jobCategory(job) === 'ngs') return 'NGS results';
-                if (isPostRfantibodyStage(job)) {
-                    const rawCount = Number(job.awaiting_payload?.raw_candidate_count || 0);
-                    const screenedCount = Number(job.awaiting_payload?.filtered_candidate_count || 0);
-                    if (screenedCount > 0) return `Raw ${rawCount.toLocaleString()} / Screened ${screenedCount.toLocaleString()}`;
-                    if (rawCount > 0) return `Raw ${rawCount.toLocaleString()}`;
-                }
-                if (!hasChildren && !job.design_count && isNativeBinderGeneration(job)) return 'Native results';
-                const total = hasChildren ? (batchData?.totalDesigns || 0) : (job.design_count || 0);
-                return `${total.toLocaleString()} designs`;
-            })();
-            const childIndicator = hasChildren ? ` • ${batchData?.children.length || 0} variants` : '';
-            const sourceSummary = formatSourceSummary(job);
-            const detailParts = [
-                `${dateStr} ${timeStr}`,
-                job.model_id || job.mode,
-                childIndicator ? childIndicator.slice(3) : null,
-                displayDesigns,
-                sourceSummary ? `from ${sourceSummary}` : null,
-            ].filter(Boolean);
-            regularOptions.push({
-                key: job.id,
-                value: job.id,
-                group: 'jobs',
-                title: job.name,
-                detail: detailParts.join(' • '),
-                searchText: `${job.name} ${job.model_id || ''} ${job.mode || ''} ${displayDesigns} ${sourceSummary || ''}`.toLowerCase(),
-                createdAt: date.getTime(),
-            });
-        });
-
-        const lineageOptions = Array.from(lineageGroups.entries()).map(([groupKey, group]) => {
-            const date = new Date(group.representative.created_at);
-            const dateStr = date.toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
-            const timeStr = date.toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' });
-            const groupLabel = getLineageGroupLabel(group.representative);
-            const parentName = group.parentJob?.name || 'Paused review root';
-            const sourceSummary = formatSourceSummary(group.representative);
-            return {
-                key: groupKey,
-                value: group.representative.id,
-                group: 'lineage' as const,
-                groupKey,
-                title: `${parentName} • ${groupLabel}`,
-                detail: [
-                    `${dateStr} ${timeStr}`,
-                    `${group.jobCount} job${group.jobCount === 1 ? '' : 's'}`,
-                    `${group.totalDesigns.toLocaleString()} outputs`,
-                    sourceSummary ? `from ${sourceSummary}` : null,
-                ].filter(Boolean).join(' • '),
-                searchText: `${parentName} ${groupLabel} ${group.representative.name} ${group.totalDesigns} ${sourceSummary || ''}`.toLowerCase(),
-                createdAt: date.getTime(),
-            };
-        });
-
-        return [...regularOptions, ...lineageOptions].sort((a, b) => b.createdAt - a.createdAt);
-    }, [jobsById, selectorJobs, selectableLineageChildJobIds]);
-    const filteredJobSelectorOptions = useMemo(() => {
-        const query = jobSelectorSearch.trim().toLowerCase();
-        if (!query) return jobSelectorOptions;
-        return jobSelectorOptions.filter((option) => option.searchText.includes(query));
-    }, [jobSelectorOptions, jobSelectorSearch]);
-    const groupedJobSelectorOptions = useMemo(() => ([
-        {
-            key: 'jobs',
-            label: 'Jobs',
-            options: filteredJobSelectorOptions.filter((option) => option.group === 'jobs'),
-        },
-        {
-            key: 'lineage',
-            label: 'Lineage Outputs',
-            options: filteredJobSelectorOptions.filter((option) => option.group === 'lineage'),
-        },
-    ]).filter((group) => group.options.length > 0), [filteredJobSelectorOptions]);
+    const jobSelectorOptions = useMemo(
+        () => buildJobSelectorOptions(selectorJobs, jobsById, selectableLineageChildJobIds),
+        [jobsById, selectorJobs, selectableLineageChildJobIds],
+    );
+    const filteredJobSelectorOptions = useMemo(
+        () => filterJobSelectorOptions(jobSelectorOptions, jobSelectorSearch),
+        [jobSelectorOptions, jobSelectorSearch],
+    );
+    const groupedJobSelectorOptions = useMemo(
+        () => groupJobSelectorOptions(filteredJobSelectorOptions),
+        [filteredJobSelectorOptions],
+    );
     const isAntibodyContext = useMemo(() => {
         if (!activeJob) return false;
         const modelId = (activeJob.model_id || '').toLowerCase();
@@ -2606,55 +1020,17 @@ function ResultsViewerContent() {
         backboneSummary,
         reviewSelectionRequired,
     ]);
-    const reviewBackboneRows = useMemo(() => {
-        if (reviewSelectionRequired) return [];
-        const ids = new Set<number>();
-        const apiBackbones = (backboneSummary?.backbones || {}) as Record<string, UntypedApiValue>;
-        const currentEntries = (currentGateBackboneSummary?.backbones || {}) as Record<string, UntypedApiValue>;
-        for (const key of Object.keys(currentEntries)) {
-            const parsed = Number(key);
-            if (Number.isFinite(parsed)) ids.add(parsed);
-        }
-        if (!ids.size) {
-            for (const key of Object.keys(apiBackbones)) {
-                const parsed = Number(key);
-                if (Number.isFinite(parsed)) ids.add(parsed);
-            }
-        }
-
-        return Array.from(ids)
-            .sort((a, b) => a - b)
-            .map((backboneId) => {
-                const idKey = String(backboneId);
-                const apiEntry = apiBackbones[idKey];
-                const currentEntry = currentEntries[idKey];
-                const summaryEntry = apiEntry ?? currentEntry;
-                const candidateEntry = gateCandidateBackboneSummary?.backbones?.[idKey];
-                const rawEntry = gateRawBackboneSummary?.backbones?.[idKey];
-                const filteredEntry = gateFilteredBackboneSummary?.backbones?.[idKey];
-                return {
-                    id: backboneId,
-                    count: currentEntry?.count ?? apiEntry?.count ?? 0,
-                    avgPlddt: summaryEntry?.avg_plddt ?? null,
-                    avgIptm: summaryEntry?.avg_iptm ?? null,
-                    avgH3: summaryEntry?.avg_cdr_h3_length ?? null,
-                    avgTargetContacts: summaryEntry?.avg_target_contacts ?? null,
-                    minTargetContacts: summaryEntry?.min_target_contacts ?? null,
-                    maxTargetContacts: summaryEntry?.max_target_contacts ?? null,
-                    avgEpitopeContacts: summaryEntry?.avg_epitope_contacts ?? null,
-                    minEpitopeContacts: summaryEntry?.min_epitope_contacts ?? null,
-                    maxEpitopeContacts: summaryEntry?.max_epitope_contacts ?? null,
-                    avgEpitopeDistance: summaryEntry?.avg_epitope_distance ?? null,
-                    minEpitopeDistance: summaryEntry?.min_epitope_distance ?? null,
-                    maxEpitopeDistance: summaryEntry?.max_epitope_distance ?? null,
-                    representative: summaryEntry?.representative ?? null,
-                    candidateCount: candidateEntry?.count ?? null,
-                    rawCount: rawEntry?.count ?? null,
-                    filteredCount: filteredEntry?.count ?? null,
-                    previewName: candidateEntry?.sample_names?.[0] || null,
-                };
-            });
-    }, [backboneSummary, currentGateBackboneSummary, gateCandidateBackboneSummary, gateRawBackboneSummary, gateFilteredBackboneSummary, reviewSelectionRequired]);
+    const reviewBackboneRows = useMemo(
+        () => buildReviewBackboneRows({
+            reviewSelectionRequired,
+            backboneSummary,
+            currentGateBackboneSummary,
+            gateCandidateBackboneSummary,
+            gateRawBackboneSummary,
+            gateFilteredBackboneSummary,
+        }),
+        [backboneSummary, currentGateBackboneSummary, gateCandidateBackboneSummary, gateRawBackboneSummary, gateFilteredBackboneSummary, reviewSelectionRequired],
+    );
     const availableReviewBackboneFamilyCount = useMemo(() => {
         if (reviewBackboneRows.length > 0) return reviewBackboneRows.length;
         const fallbackBackbones =
@@ -2948,68 +1324,57 @@ function ResultsViewerContent() {
         runStructureAnalysis.mutate();
     }, [runStructureAnalysis, selectedDesignId, structureAnalysisBusy]);
 
-    const structureViewerAnalyses = useMemo(() => ({
-        structureAnalysisRun: structureAnalysisRun ?? null,
-        structureAnalysis: structureAnalysis ?? null,
-        onRunStructureAnalysis: selectedDesignId && selectedDesignCanRunStructureSummary ? onRunStructureSummaryAnalysis : undefined,
-        structureAnalysisBusy,
-        chainMetricsRun: chainMetricsAnalysisRun ?? null,
-        chainMetrics: chainMetricsAnalysis ?? null,
-        onRunChainMetrics: selectedDesignId && selectedDesignCanRunChainMetrics ? onRunChainMetricsAnalysis : undefined,
-        chainMetricsBusy: chainMetricsAnalysisBusy,
-        fampnnPsceProfileRun: fampnnPsceProfileAnalysisRun ?? null,
-        fampnnPsceProfile: fampnnPsceProfileAnalysis ?? null,
-        onRunFampnnPsceProfile: selectedDesignId && selectedDesignCanRunSequenceAnalysis ? onRunFampnnPsceProfileAnalysis : undefined,
-        fampnnPsceBusy: fampnnPsceProfileAnalysisBusy,
-        paeMatrixRun: paeMatrixAnalysisRun ?? null,
-        paeMatrixData: paeMatrixAnalysis ?? null,
-        onRunPaeMatrix: selectedDesignId && selectedDesignCanRunPaeMatrix ? onRunPaeMatrixAnalysis : undefined,
-        paeMatrixBusy: paeMatrixAnalysisBusy,
-        ipsaeInterfaceRun: ipsaeAnalysisRun ?? null,
-        ipsaeInterface: ipsaeAnalysis ?? null,
-        onRunIpsaeInterface: selectedDesignId && selectedDesignCanRunIpsae ? onRunIpsaeAnalysis : undefined,
-        ipsaeInterfaceBusy: ipsaeAnalysisBusy,
-        contactMapRun: contactMapAnalysisRun ?? null,
-        contactMap: contactMapAnalysis ?? null,
-        onRunContactMap: selectedDesignId && selectedDesignCanRunContactMap ? onRunContactMapAnalysis : undefined,
-        contactMapBusy: contactMapAnalysisBusy,
-        chainPairIptm: chainPairIptmData ?? null,
-        chainPairIptmLoading,
-    }), [
-        chainMetricsAnalysis,
-        chainMetricsAnalysisBusy,
-        chainMetricsAnalysisRun,
-        chainPairIptmData,
-        chainPairIptmLoading,
-        contactMapAnalysis,
-        contactMapAnalysisBusy,
-        contactMapAnalysisRun,
-        fampnnPsceProfileAnalysis,
-        fampnnPsceProfileAnalysisBusy,
-        fampnnPsceProfileAnalysisRun,
-        ipsaeAnalysis,
-        ipsaeAnalysisBusy,
-        ipsaeAnalysisRun,
-        onRunChainMetricsAnalysis,
-        onRunContactMapAnalysis,
-        onRunFampnnPsceProfileAnalysis,
-        onRunIpsaeAnalysis,
-        onRunPaeMatrixAnalysis,
-        onRunStructureSummaryAnalysis,
-        paeMatrixAnalysis,
-        paeMatrixAnalysisBusy,
-        paeMatrixAnalysisRun,
-        selectedDesignId,
-        selectedDesignCanRunChainMetrics,
-        selectedDesignCanRunContactMap,
-        selectedDesignCanRunIpsae,
-        selectedDesignCanRunPaeMatrix,
-        selectedDesignCanRunSequenceAnalysis,
-        selectedDesignCanRunStructureSummary,
-        structureAnalysis,
-        structureAnalysisBusy,
-        structureAnalysisRun,
-    ]);
+    const structureViewerAnalyses = useMemo(
+        () => buildStructureViewerAnalyses({
+            selectedDesignId,
+            structureAnalysisRun,
+            structureAnalysis,
+            selectedDesignCanRunStructureSummary,
+            onRunStructureSummaryAnalysis,
+            structureAnalysisBusy,
+            chainMetricsAnalysisRun,
+            chainMetricsAnalysis,
+            selectedDesignCanRunChainMetrics,
+            onRunChainMetricsAnalysis,
+            chainMetricsAnalysisBusy,
+            fampnnPsceProfileAnalysisRun,
+            fampnnPsceProfileAnalysis,
+            selectedDesignCanRunSequenceAnalysis,
+            onRunFampnnPsceProfileAnalysis,
+            fampnnPsceProfileAnalysisBusy,
+            paeMatrixAnalysisRun,
+            paeMatrixAnalysis,
+            selectedDesignCanRunPaeMatrix,
+            onRunPaeMatrixAnalysis,
+            paeMatrixAnalysisBusy,
+            ipsaeAnalysisRun,
+            ipsaeAnalysis,
+            selectedDesignCanRunIpsae,
+            onRunIpsaeAnalysis,
+            ipsaeAnalysisBusy,
+            contactMapAnalysisRun,
+            contactMapAnalysis,
+            selectedDesignCanRunContactMap,
+            onRunContactMapAnalysis,
+            contactMapAnalysisBusy,
+            chainPairIptmData,
+            chainPairIptmLoading,
+        }),
+        [
+            chainMetricsAnalysis, chainMetricsAnalysisBusy, chainMetricsAnalysisRun,
+            chainPairIptmData, chainPairIptmLoading,
+            contactMapAnalysis, contactMapAnalysisBusy, contactMapAnalysisRun,
+            fampnnPsceProfileAnalysis, fampnnPsceProfileAnalysisBusy, fampnnPsceProfileAnalysisRun,
+            ipsaeAnalysis, ipsaeAnalysisBusy, ipsaeAnalysisRun,
+            onRunChainMetricsAnalysis, onRunContactMapAnalysis, onRunFampnnPsceProfileAnalysis,
+            onRunIpsaeAnalysis, onRunPaeMatrixAnalysis, onRunStructureSummaryAnalysis,
+            paeMatrixAnalysis, paeMatrixAnalysisBusy, paeMatrixAnalysisRun,
+            selectedDesignId, selectedDesignCanRunChainMetrics, selectedDesignCanRunContactMap,
+            selectedDesignCanRunIpsae, selectedDesignCanRunPaeMatrix,
+            selectedDesignCanRunSequenceAnalysis, selectedDesignCanRunStructureSummary,
+            structureAnalysis, structureAnalysisBusy, structureAnalysisRun,
+        ],
+    );
 
     // Antibody selections for Molstar are sourced from backend-issued chain/range overlays.
     // Do not synthesize them from parent workflow hints.
@@ -3473,40 +1838,10 @@ function ResultsViewerContent() {
         getPpiflowRecord(selectedDesign)
     ), [selectedDesign]);
     const selectedDesignHasPpiflowLens = selectedDesignLens === 'ppiflow' || Boolean(selectedDesignPpiflowRecord);
-    const selectedDesignSequenceSource = useMemo(() => {
-        const stageSequence = typeof selectedDesignFampnnPayload?.sequence === 'string' ? selectedDesignFampnnPayload.sequence.trim() : '';
-        const binderSequence = [
-            selectedDesign?.binder_sequence,
-            selectedDesignFampnnPayload?.binder_sequence,
-        ].find((value) => typeof value === 'string' && value.trim());
-        const binderChainHint = [
-            selectedDesign?.detected_antibody_chains,
-            selectedDesignFampnnPayload?.detected_antibody_chains,
-            (activeJob?.params as Record<string, unknown> | undefined)?.antibody_chains,
-            (activeJob?.params as Record<string, unknown> | undefined)?.binder_chains,
-        ].find((value) => typeof value === 'string' && value.trim());
-
-        if (hasExplicitBinderTargetRoles(activeJob)) {
-            if (typeof binderSequence === 'string' && binderSequence.trim()) {
-                return { sequence: binderSequence.trim(), kind: 'binder' as const };
-            }
-            const binderFilteredStageSequence = filterStageSequenceToBinderChains(
-                stageSequence,
-                selectedDesignFampnnPayload?.chain_avg_psce,
-                binderChainHint,
-            );
-            if (binderFilteredStageSequence) {
-                return { sequence: binderFilteredStageSequence, kind: 'stage' as const };
-            }
-        }
-        if (stageSequence) {
-            return { sequence: stageSequence, kind: 'stage' as const };
-        }
-        return {
-            sequence: typeof binderSequence === 'string' ? binderSequence.trim() : '',
-            kind: 'binder' as const,
-        };
-    }, [activeJob, selectedDesign?.binder_sequence, selectedDesign?.detected_antibody_chains, selectedDesignFampnnPayload]);
+    const selectedDesignSequenceSource = useMemo(
+        () => buildSelectedDesignSequenceSource(activeJob, selectedDesign, selectedDesignFampnnPayload),
+        [activeJob, selectedDesign, selectedDesignFampnnPayload],
+    );
     const selectedDesignSequenceEntries = useMemo(
         () => parseStageSequenceEntries(
             selectedDesignSequenceSource.sequence,
@@ -3537,519 +1872,113 @@ function ResultsViewerContent() {
         () => formatSequenceViewerText(selectedDesignSequenceEntries),
         [selectedDesignSequenceEntries],
     );
-    const selectedDesignStageSettings = useMemo(() => {
-        const provenanceSettings = asRecord(selectedDesignProvenance?.stage_settings)
-            ?? asRecord(selectedDesignPpiflowRecord?.stage_settings);
-        if (provenanceSettings) return provenanceSettings;
-        const params = activeJob?.params || {};
-        if (selectedDesignSource === 'fampnn') {
-            return {
-                fampnn_checkpoint: params.fampnn_checkpoint ?? params.fampnn_checkpoint_path,
-                fampnn_temperature: params.fampnn_temperature,
-                fampnn_num_steps: params.fampnn_num_steps,
-                fampnn_psce_threshold: params.fampnn_psce_threshold,
-                fampnn_constraint_mode: params.fampnn_constraint_mode,
-                seqs_per_design: params.seqs_per_design,
-            };
-        }
-        if (selectedDesignSource === 'caliby') {
-            return {
-                caliby_model_name: params.caliby_model_name,
-                caliby_temperature: params.caliby_temperature,
-                caliby_batch_size: params.caliby_batch_size,
-                caliby_num_workers: params.caliby_num_workers,
-                caliby_clean_num_workers: params.caliby_clean_num_workers,
-                caliby_omit_aas: params.caliby_omit_aas,
-                caliby_run_self_consistency_eval: params.caliby_run_self_consistency_eval,
-                caliby_self_consistency_num_models: params.caliby_self_consistency_num_models,
-                caliby_self_consistency_num_recycles: params.caliby_self_consistency_num_recycles,
-                caliby_self_consistency_use_multimer: params.caliby_self_consistency_use_multimer,
-                enable_caliby_filter: params.enable_caliby_filter,
-                caliby_max_potts_energy: params.caliby_max_potts_energy,
-                caliby_min_sc_plddt: params.caliby_min_sc_plddt,
-                caliby_max_sc_rmsd: params.caliby_max_sc_rmsd,
-                caliby_fixed_pos_override_seq: params.caliby_fixed_pos_override_seq,
-                caliby_pos_restrict_aatype: params.caliby_pos_restrict_aatype,
-                caliby_symmetry_pos: params.caliby_symmetry_pos,
-                caliby_sampling_overrides_json: params.caliby_sampling_overrides_json,
-                seqs_per_design: params.seqs_per_design,
-            };
-        }
-        if (!selectedDesignHasPpiflowLens) return null;
-        return {
-            ppiflow_mode: params.ppiflow_mode ?? params.ppiflow_stage_mode ?? activeJob?.stage_mode,
-            ppiflow_start_t: params.ppiflow_start_t,
-            ppiflow_samples_per_target: params.ppiflow_samples_per_target,
-            ppiflow_checkpoint: params.ppiflow_checkpoint ?? params.ppiflow_checkpoint_path,
-            ppiflow_objective_mode: params.ppiflow_objective_mode,
-            ppiflow_objective_threshold: params.ppiflow_objective_threshold,
-            ppiflow_rotamer_enrichment_enabled: params.ppiflow_rotamer_enrichment_enabled,
-            ppiflow_require_anchors: params.ppiflow_require_anchors,
-            ppiflow_rotamer_shell_cutoff: params.ppiflow_rotamer_shell_cutoff,
-            ppiflow_selected_loops: params.ppiflow_selected_loops,
-            maturation_design_mode: params.maturation_design_mode,
-            maturation_redesign_enabled: params.maturation_redesign_enabled,
-            maturation_redesign_temp: params.maturation_redesign_temp,
-            maturation_redesign_steps: params.maturation_redesign_steps,
-            maturation_anchor_threshold: params.maturation_anchor_threshold,
-            maturation_anchor_distance_cutoff: params.maturation_anchor_distance_cutoff,
-            maturation_min_improvement: params.maturation_min_improvement,
-            maturation_filter_percentile: params.maturation_filter_percentile,
-        };
-    }, [activeJob?.params, activeJob?.stage_mode, selectedDesignHasPpiflowLens, selectedDesignPpiflowRecord, selectedDesignProvenance, selectedDesignSource]);
+    const selectedDesignStageSettings = useMemo(
+        () => buildSelectedDesignStageSettings(
+            activeJob,
+            selectedDesignHasPpiflowLens,
+            selectedDesignPpiflowRecord,
+            selectedDesignProvenance,
+            selectedDesignSource,
+        ),
+        [activeJob, selectedDesignHasPpiflowLens, selectedDesignPpiflowRecord, selectedDesignProvenance, selectedDesignSource],
+    );
     const activeJobSelectedLoops = useMemo(
         () => normalizeLoopScopeLabel(activeJob?.selected_loop_scope) || '',
         [activeJob?.selected_loop_scope]
     );
-    const selectedDesignStageSettingsRows = useMemo(() => {
-        const settings = selectedDesignStageSettings || {};
-        const baseRows = selectedDesignSource === 'fampnn'
-            ? [
-                ['Checkpoint', settings.fampnn_checkpoint],
-                ['Temperature', settings.fampnn_temperature],
-                ['Steps', settings.fampnn_num_steps],
-                ['pSCE Gate', settings.fampnn_psce_threshold],
-                ['Constraint Mode', settings.fampnn_constraint_mode],
-                ['Seqs/Backbone', settings.seqs_per_design],
-            ]
-            : selectedDesignSource === 'caliby'
-                ? [
-                    ['Model', settings.caliby_model_name],
-                    ['Temperature', settings.caliby_temperature],
-                    ['Batch Size', settings.caliby_batch_size],
-                    ['Workers', settings.caliby_num_workers],
-                    ['Clean Workers', settings.caliby_clean_num_workers],
-                    ['AF2 Self-Consistency', settings.caliby_run_self_consistency_eval],
-                    ['SC Models', settings.caliby_self_consistency_num_models],
-                    ['SC Recycles', settings.caliby_self_consistency_num_recycles],
-                    ['SC Multimer', settings.caliby_self_consistency_use_multimer],
-                    ['Filter Enabled', settings.enable_caliby_filter],
-                    ['Max Potts Energy', settings.caliby_max_potts_energy],
-                    ['Min SC pLDDT', settings.caliby_min_sc_plddt],
-                    ['Max SC RMSD', settings.caliby_max_sc_rmsd],
-                    ['Omit AAs', settings.caliby_omit_aas],
-                    ['Override Seq', settings.caliby_fixed_pos_override_seq],
-                    ['Restrict AAs', settings.caliby_pos_restrict_aatype],
-                    ['Symmetry', settings.caliby_symmetry_pos],
-                    ['Seqs/Backbone', settings.seqs_per_design],
-                    ['Overrides', settings.caliby_sampling_overrides_json],
-                ]
-            : [
-                ['Mode', settings.ppiflow_mode],
-                ['Region', normalizeLoopScopeLabel(settings.ppiflow_selected_loops) ?? selectedDesignPpiflowRecord?.selected_loop_scope ?? activeJobSelectedLoops],
-                ['Start t', settings.ppiflow_start_t],
-                ['Samples/Target', settings.ppiflow_samples_per_target],
-                ['Checkpoint', settings.ppiflow_checkpoint],
-                ['Objective', settings.ppiflow_objective_mode],
-                ['Objective ≤', settings.ppiflow_objective_threshold],
-                ['Rotamer Enrichment', settings.ppiflow_rotamer_enrichment_enabled],
-                ['Require Anchors', settings.ppiflow_require_anchors],
-                ['Rotamer Shell', settings.ppiflow_rotamer_shell_cutoff],
-                ['Design Mode', settings.maturation_design_mode],
-                ['Redesign', settings.maturation_redesign_enabled],
-                ['Redesign Temp', settings.maturation_redesign_temp],
-                ['Redesign Steps', settings.maturation_redesign_steps],
-                ['Pair Cutoff', settings.maturation_anchor_distance_cutoff],
-                ['ΔIface Gate', settings.maturation_min_improvement],
-                ['Percentile', settings.maturation_filter_percentile],
-            ];
-        return baseRows
-            .filter(([, value]) => value !== undefined && value !== null && value !== '')
-            .map(([label, value]) => [label, Array.isArray(value) ? value.join(', ') : String(value)] as const);
-    }, [activeJobSelectedLoops, selectedDesignPpiflowRecord, selectedDesignSource, selectedDesignStageSettings]);
-    const selectedDesignPpiflowSummaryRows = useMemo(() => {
-        if (!selectedDesignHasPpiflowLens || !selectedDesign) return [];
-        return [
-            ['Source Design', selectedDesign.source_design_name ?? selectedDesignPpiflowRecord?.source_design_name],
-            ['Source PDB', selectedDesign.source_pdb_path ?? selectedDesignPpiflowRecord?.source_pdb_path],
-            ['Movable Span', selectedDesignPpiflowRecord?.ppiflow_positions ?? selectedDesignPpiflowRecord?.movable_region_positions],
-            ['Anchor Count', selectedDesignPpiflowRecord?.anchors?.anchor_count],
-            ['Anchor Candidates', selectedDesignPpiflowRecord?.anchors?.anchor_candidate_count],
-            ['Movable Anchors', selectedDesignPpiflowRecord?.anchors?.movable_anchor_candidate_count],
-            ['Iface Residues', selectedDesignPpiflowRecord?.interface_score?.interface_residue_count ?? selectedDesignPpiflowRecord?.maturation_score?.interface_residue_count_matured],
-            ['Enriched Complex', selectedDesignPpiflowRecord?.enriched_complex_pdb],
-            ['ΔIface Selected', selectedDesign.maturation_selected_delta_interface ?? selectedDesignPpiflowRecord?.maturation_score?.selected_delta_interface_score],
-            ['ΔIface Global', selectedDesign.maturation_delta_interface],
-            ['Iface Selected', selectedDesign.maturation_selected_interface_score ?? selectedDesignPpiflowRecord?.maturation_score?.selected_interface_score_matured],
-            ['Iface Global', selectedDesign.maturation_interface_score],
-            ['Backbone RMSD Selected', selectedDesign.maturation_selected_rmsd ?? selectedDesignPpiflowRecord?.maturation_score?.selected_rmsd_backbone],
-            ['Backbone RMSD Global', selectedDesign.maturation_rmsd ?? selectedDesignPpiflowRecord?.maturation_score?.rmsd_backbone],
-            ['Backbone RMSD Rest', selectedDesign.maturation_nonselected_rmsd ?? selectedDesignPpiflowRecord?.maturation_score?.nonselected_rmsd_backbone],
-            ['Primary Loop', selectedDesign.ppiflow_primary_loop],
-            ['Primary Loop RMSD', selectedDesign.ppiflow_primary_loop_rmsd],
-            ['Objective Mode', selectedDesign.ppiflow_objective_mode ?? selectedDesignPpiflowRecord?.maturation_score?.objective_mode],
-            ['Objective Score', selectedDesign.ppiflow_objective_score ?? selectedDesignPpiflowRecord?.maturation_score?.objective_score],
-            ['Primary Loop ΔTgt Cts', selectedDesign.ppiflow_primary_loop_target_contact_delta],
-            ['Primary Loop ΔTgt Dist', selectedDesign.ppiflow_primary_loop_target_distance_delta],
-            ['Primary Loop ΔEpi Cts', selectedDesign.ppiflow_primary_loop_epitope_contact_delta],
-            ['Primary Loop ΔEpi Dist', selectedDesign.ppiflow_primary_loop_epitope_distance_delta],
-            ['Seq Identity', selectedDesignPpiflowRecord?.maturation_score?.sequence_identity],
-            ['CA Clashes', selectedDesignPpiflowRecord?.maturation_score?.clash_count_ca],
-            ['Filter Pass', selectedDesign.ppiflow_filter_passed ?? selectedDesignPpiflowRecord?.maturation_filter?.passed],
-            ['Filter Reason', selectedDesign.ppiflow_filter_reason ?? selectedDesignPpiflowRecord?.maturation_filter?.filter_reason],
-        ]
-            .filter(([, value]) => value !== undefined && value !== null && value !== '')
-            .map(([label, value]) => {
-                if (typeof value === 'boolean') return [label, value ? 'true' : 'false'] as const;
-                if (typeof value === 'number') return [label, Number.isInteger(value) ? String(value) : value.toFixed(2)] as const;
-                return [label, String(value)] as const;
-            });
-    }, [selectedDesign, selectedDesignHasPpiflowLens, selectedDesignPpiflowRecord]);
-    const selectedDesignLineageRows = useMemo(() => {
-        if (!selectedDesign) return [] as readonly (readonly [string, string])[];
-        const sourceStageLabel = formatStageDescriptor(selectedDesign.source_stage_family ?? activeJob?.source_stage_family, selectedDesign.source_stage_mode ?? activeJob?.source_stage_mode);
-        const producedStageLabel = formatStageDescriptor(selectedDesign.stage_family, selectedDesign.stage_mode);
-        const stagePathLabel = formatLineagePathSummary(
-            selectedDesign.stage_family,
-            selectedDesign.stage_mode,
-            selectedDesign.source_stage_family ?? activeJob?.source_stage_family,
-            selectedDesign.source_stage_mode ?? activeJob?.source_stage_mode,
-        );
-        return [
-            ['Stage Path', stagePathLabel],
-            ['Produced By', producedStageLabel],
-            ['Source Stage', sourceStageLabel],
-            ['Source Stage Job', selectedDesign.source_stage_job_id ?? activeJob?.source_stage_job_id ?? null],
-            ['Selection Dataset', activeJob?.selection_dataset_name ?? null],
-            ['Selection Set Size', activeJob?.source_selection_count != null ? String(activeJob.source_selection_count) : null],
-            ['Selection Manifest', activeJob?.source_selection_manifest_path ?? null],
-            ['Lineage Root Job', selectedDesign.lineage_root_job_id ?? activeJob?.lineage_root_job_id ?? null],
-            ['Immediate Parent Design', selectedDesign.parent_design_id],
-            ['Origin Design', selectedDesign.origin_design_id],
-            ['Origin Backbone', selectedDesign.origin_backbone_design_id],
-            ['Source Design', selectedDesign.source_design_name ?? getPpiflowSourceName(selectedDesign as UntypedApiValue)],
-            ['Source PDB', selectedDesign.source_pdb_path ?? null],
-        ]
-            .filter(([, value]) => value !== undefined && value !== null && value !== '')
-            .map(([label, value]) => [label, String(value)] as const);
-    }, [activeJob?.lineage_root_job_id, activeJob?.selection_dataset_name, activeJob?.source_selection_count, activeJob?.source_selection_manifest_path, activeJob?.source_stage_family, activeJob?.source_stage_job_id, activeJob?.source_stage_mode, selectedDesign]);
-    const selectedDesignPpiflowLoopRows = useMemo(() => {
-        if (!selectedDesignSupportsPpiFlowAnalysis || !selectedDesign) return [] as Array<{
-            loopId: string;
-            selected: boolean;
-            objectiveScore: number | null;
-            deltaInterface: number | null;
-            rmsd: number | null;
-            targetContactDelta: number | null;
-            targetDistanceDelta: number | null;
-            epitopeContactDelta: number | null;
-            epitopeDistanceDelta: number | null;
-        }>;
-        return getPpiflowLoopEntries(selectedDesign).map(({ loopId, metrics }) => ({
-            loopId,
-            selected: Boolean(metrics.selected),
-            objectiveScore: typeof metrics.objective_score === 'number' ? metrics.objective_score : null,
-            deltaInterface: typeof metrics.delta_interface_score === 'number' ? metrics.delta_interface_score : null,
-            rmsd: typeof metrics.rmsd_backbone === 'number' ? metrics.rmsd_backbone : null,
-            targetContactDelta: typeof metrics.target_contact_delta === 'number' ? metrics.target_contact_delta : null,
-            targetDistanceDelta: typeof metrics.target_distance_delta === 'number' ? metrics.target_distance_delta : null,
-            epitopeContactDelta: typeof metrics.epitope_contact_delta === 'number' ? metrics.epitope_contact_delta : null,
-            epitopeDistanceDelta: typeof metrics.epitope_distance_delta === 'number' ? metrics.epitope_distance_delta : null,
-        }));
-    }, [selectedDesign, selectedDesignSupportsPpiFlowAnalysis]);
+    const selectedDesignStageSettingsRows = useMemo(
+        () => buildSelectedDesignStageSettingsRows(
+            selectedDesignStageSettings,
+            selectedDesignSource,
+            selectedDesignPpiflowRecord,
+            activeJobSelectedLoops,
+        ),
+        [activeJobSelectedLoops, selectedDesignPpiflowRecord, selectedDesignSource, selectedDesignStageSettings],
+    );
+    const selectedDesignPpiflowSummaryRows = useMemo(
+        () => buildSelectedDesignPpiflowSummaryRows(
+            selectedDesign,
+            selectedDesignHasPpiflowLens,
+            selectedDesignPpiflowRecord,
+        ),
+        [selectedDesign, selectedDesignHasPpiflowLens, selectedDesignPpiflowRecord],
+    );
+    const selectedDesignLineageRows = useMemo(
+        () => buildSelectedDesignLineageRows(activeJob, selectedDesign),
+        [activeJob, selectedDesign],
+    );
+    const selectedDesignPpiflowLoopRows = useMemo(
+        () => buildSelectedDesignPpiflowLoopRows(selectedDesign, selectedDesignSupportsPpiFlowAnalysis),
+        [selectedDesign, selectedDesignSupportsPpiFlowAnalysis],
+    );
 
-    const selectedDesignMetricCards = useMemo(() => {
-        if (!selectedDesign) return [];
-        if (selectedDesignSupportsPpiFlowAnalysis) {
-            const ppiflowScore = selectedDesignPpiflowRecord?.maturation_score
-                ?? selectedDesignPpiflowRecord?.partial_flow_score
-                ?? selectedDesignPpiflowRecord?.maturation_filter?.score_data
-                ?? null;
-            const deltaIface = selectedDesign.maturation_delta_interface;
-            const clashCount = typeof ppiflowScore?.clash_count_ca === 'number' ? ppiflowScore.clash_count_ca : null;
-            const seqIdentity = typeof ppiflowScore?.sequence_identity === 'number' ? ppiflowScore.sequence_identity : null;
-            const anchorCount = typeof selectedDesignPpiflowRecord?.anchors?.anchor_count === 'number'
-                ? selectedDesignPpiflowRecord.anchors.anchor_count
-                : null;
-            const selectedDeltaIface = selectedDesign.maturation_selected_delta_interface ?? (typeof ppiflowScore?.selected_delta_interface_score === 'number' ? ppiflowScore.selected_delta_interface_score : null);
-            const selectedIfaceScore = selectedDesign.maturation_selected_interface_score ?? (typeof ppiflowScore?.selected_interface_score_matured === 'number' ? ppiflowScore.selected_interface_score_matured : null);
-            const selectedRmsd = selectedDesign.maturation_selected_rmsd ?? (typeof ppiflowScore?.selected_rmsd_backbone === 'number' ? ppiflowScore.selected_rmsd_backbone : null);
-            const nonselectedRmsd = selectedDesign.maturation_nonselected_rmsd ?? (typeof ppiflowScore?.nonselected_rmsd_backbone === 'number' ? ppiflowScore.nonselected_rmsd_backbone : null);
-            const sampleIndex = getPpiflowSampleIndex(selectedDesign as UntypedApiValue);
-            const loopScope = normalizeLoopScopeLabel(selectedDesignPpiflowRecord?.selected_loop_scope ?? selectedDesignProvenance?.selected_loop_scope);
-            const movableSpan = selectedDesignPpiflowRecord?.ppiflow_positions ?? selectedDesignPpiflowRecord?.movable_region_positions ?? null;
-            const objectiveScore = selectedDesign.ppiflow_objective_score ?? (typeof ppiflowScore?.objective_score === 'number' ? ppiflowScore.objective_score : null);
-            const primaryLoop = selectedDesign.ppiflow_primary_loop ?? (typeof ppiflowScore?.primary_loop === 'string' ? ppiflowScore.primary_loop : null);
-            const primaryLoopRmsd = selectedDesign.ppiflow_primary_loop_rmsd ?? (typeof ppiflowScore?.primary_loop_rmsd === 'number' ? ppiflowScore.primary_loop_rmsd : null);
-            const primaryLoopTargetDelta = selectedDesign.ppiflow_primary_loop_target_contact_delta ?? (typeof ppiflowScore?.primary_loop_target_contact_delta === 'number' ? ppiflowScore.primary_loop_target_contact_delta : null);
-            const primaryLoopEpitopeDelta = selectedDesign.ppiflow_primary_loop_epitope_contact_delta ?? (typeof ppiflowScore?.primary_loop_epitope_contact_delta === 'number' ? ppiflowScore.primary_loop_epitope_contact_delta : null);
-            return [
-                { label: 'Output', value: getOutputSourceLabel(selectedDesign), tone: 'text-cyan-300' },
-                { label: 'Source Backbone', value: getPpiflowSourceName(selectedDesign as UntypedApiValue) ?? '—', tone: 'text-slate-200' },
-                { label: 'Sample', value: sampleIndex != null ? String(sampleIndex) : '—', tone: 'text-slate-200' },
-                { label: 'Region', value: loopScope ?? '—', tone: 'text-slate-200' },
-                { label: 'Movable Span', value: movableSpan ?? '—', tone: 'text-slate-200' },
-                {
-                    label: 'ΔIface Sel',
-                    value: selectedDeltaIface != null ? selectedDeltaIface.toFixed(2) : '—',
-                    tone: selectedDeltaIface != null ? (selectedDeltaIface < 0 ? 'text-emerald-300' : selectedDeltaIface > 0 ? 'text-rose-300' : 'text-slate-200') : 'text-slate-500',
-                },
-                {
-                    label: 'ΔIface Glob',
-                    value: deltaIface != null ? deltaIface.toFixed(2) : '—',
-                    tone: deltaIface != null ? (deltaIface < 0 ? 'text-emerald-300' : deltaIface > 0 ? 'text-rose-300' : 'text-slate-200') : 'text-slate-500',
-                },
-                { label: 'Iface Sel', value: selectedIfaceScore != null ? selectedIfaceScore.toFixed(2) : '—', tone: 'text-fuchsia-300' },
-                { label: 'Iface Glob', value: selectedDesign.maturation_interface_score != null ? selectedDesign.maturation_interface_score.toFixed(2) : '—', tone: 'text-violet-300' },
-                {
-                    label: 'Objective',
-                    value: objectiveScore != null ? objectiveScore.toFixed(2) : '—',
-                    tone: objectiveScore != null ? (objectiveScore <= 0 ? 'text-emerald-300' : 'text-rose-300') : 'text-slate-500',
-                },
-                { label: 'Primary Loop', value: primaryLoop ?? '—', tone: 'text-slate-200' },
-                { label: 'Loop RMSD', value: primaryLoopRmsd != null ? `${primaryLoopRmsd.toFixed(2)} Å` : '—', tone: 'text-teal-300' },
-                {
-                    label: 'Loop ΔTgt Cts',
-                    value: primaryLoopTargetDelta != null ? (primaryLoopTargetDelta > 0 ? `+${primaryLoopTargetDelta}` : String(primaryLoopTargetDelta)) : '—',
-                    tone: primaryLoopTargetDelta != null ? (primaryLoopTargetDelta > 0 ? 'text-emerald-300' : primaryLoopTargetDelta < 0 ? 'text-rose-300' : 'text-slate-200') : 'text-slate-500',
-                },
-                {
-                    label: 'Loop ΔEpi Cts',
-                    value: primaryLoopEpitopeDelta != null ? (primaryLoopEpitopeDelta > 0 ? `+${primaryLoopEpitopeDelta}` : String(primaryLoopEpitopeDelta)) : '—',
-                    tone: primaryLoopEpitopeDelta != null ? (primaryLoopEpitopeDelta > 0 ? 'text-emerald-300' : primaryLoopEpitopeDelta < 0 ? 'text-rose-300' : 'text-slate-200') : 'text-slate-500',
-                },
-                { label: 'RMSD Sel', value: selectedRmsd != null ? `${selectedRmsd.toFixed(2)} Å` : '—', tone: 'text-cyan-300' },
-                { label: 'RMSD Glob', value: selectedDesign.maturation_rmsd != null ? `${selectedDesign.maturation_rmsd.toFixed(2)} Å` : '—', tone: 'text-sky-300' },
-                { label: 'RMSD Rest', value: nonselectedRmsd != null ? `${nonselectedRmsd.toFixed(2)} Å` : '—', tone: 'text-amber-300' },
-                { label: 'Seq Identity', value: seqIdentity != null ? seqIdentity.toFixed(2) : '—', tone: 'text-slate-200' },
-                { label: 'Anchors', value: anchorCount != null ? String(anchorCount) : '—', tone: 'text-slate-200' },
-                {
-                    label: 'CA Clash',
-                    value: clashCount != null ? String(clashCount) : '—',
-                    tone: clashCount != null ? (clashCount > 0 ? 'text-rose-300' : 'text-emerald-300') : 'text-slate-500',
-                },
-            ];
-        }
-        return [
-            {
-                label: 'Output',
-                value: getOutputSourceLabel(selectedDesign),
-                tone: selectedDesignSource === 'rfantibody'
-                    ? 'text-violet-300'
-                    : selectedDesignSource === 'boltzgen'
-                        ? 'text-amber-300'
-                        : selectedDesignSource === 'imported'
-                            ? 'text-sky-300'
-                            : selectedDesignSource === 'fampnn'
-                                ? 'text-emerald-300'
-                                : 'text-cyan-300',
-            },
-            ...(selectedDesignSupportsAntibodyAnalysis ? [
-                { label: 'Binder Type', value: (selectedDesign.antibody_type ?? antibodyData?.antibody_type)?.toUpperCase() || '—', tone: 'text-slate-200' },
-            ] : []),
-            ...(selectedDesignSupportsSequenceAnalysis && selectedDesignSource === 'fampnn'
-                ? [
-                    {
-                        label: 'Avg PSCE',
-                        value: formatMetric(selectedDesign.fampnn_psce, 2),
-                        tone: getMetricColor('fampnn_psce', selectedDesign.fampnn_psce),
-                    },
-                    {
-                        label: 'Worst Residue PSCE',
-                        value: formatMetric(selectedDesignFampnnMaxResiduePsce, 2),
-                        tone: getMetricColor('fampnn_max_residue_psce', selectedDesignFampnnMaxResiduePsce),
-                    },
-                ]
-                : selectedDesignSupportsSequenceAnalysis && selectedDesignSource === 'caliby'
-                    ? [
-                        {
-                            label: 'Potts Energy',
-                            value: formatMetric(selectedDesignCalibyPottsEnergy, 2),
-                            tone: selectedDesignCalibyPottsEnergy != null
-                                ? (selectedDesignCalibyPottsEnergy <= 0 ? 'text-emerald-300' : 'text-amber-300')
-                                : 'text-slate-500',
-                        },
-                        {
-                            label: 'SC pLDDT',
-                            value: formatMetric(selectedDesignCalibyScPlddt, 1),
-                            tone: getMetricColor('plddt_overall', selectedDesignCalibyScPlddt),
-                        },
-                    ]
-                : [{
-                    label: selectedDesignSource === 'rfantibody' ? 'RF pLDDT Global' : 'pLDDT',
-                    value: formatMetric(selectedDesign.plddt_overall, 1),
-                    tone: getMetricColor('plddt_overall', selectedDesign.plddt_overall),
-                }]),
-            ...(selectedDesignSupportsSequenceAnalysis && selectedDesignSource === 'caliby'
-                ? [{
-                    label: 'SC RMSD',
-                    value: selectedDesignCalibyScRmsd != null ? `${selectedDesignCalibyScRmsd.toFixed(2)} Å` : '—',
-                    tone: selectedDesignCalibyScRmsd != null ? 'text-cyan-300' : 'text-slate-500',
-                } as const]
-                : []),
-            ...(selectedDesignSupportsAntibodyAnalysis && selectedDesignSource === 'rfantibody'
-                ? [{
-                    label: 'RF pLDDT Selected',
-                    value: selectedDesign.rfa_plddt_selected != null ? selectedDesign.rfa_plddt_selected.toFixed(1) : '—',
-                    tone: getMetricColor('plddt_overall', selectedDesign.rfa_plddt_selected ?? null),
-                } as const]
-                : []),
-            ...(selectedDesignReviewCapabilities.interface ? [
-                { label: 'iPTM', value: formatMetric(selectedDesign.iptm, 2), tone: getMetricColor('ptm', selectedDesign.iptm ?? null) },
-            ] : []),
-            ...(selectedDesignSupportsAntibodyAnalysis ? [
-                {
-                    label: selectedDesignSource === 'rfantibody' ? rfMetricLabels.epitope : 'Epitope Contacts',
-                    value: selectedDesignSource === 'rfantibody'
-                        ? (getRfHeadlineMetricValue(selectedDesign, rfMetricScope, 'epitope_contact_count') ?? '—')
-                        : (selectedDesign.epitope_contact_count ?? '—'),
-                    tone: 'text-slate-200',
-                },
-                {
-                    label: selectedDesignSource === 'rfantibody' ? `${rfMetricLabels.short} Epitope Dist` : 'Epitope Dist',
-                    value: (() => {
-                        const metricValue = selectedDesignSource === 'rfantibody'
-                            ? getRfHeadlineMetricValue(selectedDesign, rfMetricScope, 'epitope_min_distance')
-                            : selectedDesign.epitope_min_distance;
-                        return metricValue != null ? `${metricValue.toFixed(2)} Å` : '—';
-                    })(),
-                    tone: 'text-slate-200',
-                },
-                {
-                    label: selectedDesignSource === 'rfantibody' ? rfMetricLabels.distance : 'Any-Target Dist',
-                    value: (() => {
-                        const metricValue = selectedDesignSource === 'rfantibody'
-                            ? getRfHeadlineMetricValue(selectedDesign, rfMetricScope, 'target_min_distance')
-                            : selectedDesign.target_min_distance;
-                        return metricValue != null ? `${metricValue.toFixed(2)} Å` : '—';
-                    })(),
-                    tone: 'text-slate-200',
-                },
-                {
-                    label: selectedDesignSource === 'rfantibody' ? `${rfMetricLabels.short} Epi Atom Dist` : 'Epitope Atom Dist',
-                    value: (() => {
-                        const metricValue = selectedDesignSource === 'rfantibody'
-                            ? getRfHeadlineMetricValue(selectedDesign, rfMetricScope, 'epitope_min_atom_distance')
-                            : selectedDesign.epitope_min_atom_distance;
-                        return metricValue != null ? `${metricValue.toFixed(2)} Å` : '—';
-                    })(),
-                    tone: 'text-slate-200',
-                },
-                {
-                    label: selectedDesignSource === 'rfantibody' ? `${rfMetricLabels.short} Target Atom Dist` : 'Target Atom Dist',
-                    value: (() => {
-                        const metricValue = selectedDesignSource === 'rfantibody'
-                            ? getRfHeadlineMetricValue(selectedDesign, rfMetricScope, 'target_min_atom_distance')
-                            : selectedDesign.target_min_atom_distance;
-                        return metricValue != null ? `${metricValue.toFixed(2)} Å` : '—';
-                    })(),
-                    tone: 'text-slate-200',
-                },
-                { label: 'Val RMSD Bd', value: selectedDesign.rmsd_binder != null ? `${selectedDesign.rmsd_binder.toFixed(2)} Å` : '—', tone: 'text-slate-200' },
-                { label: 'Humanness', value: antibodyData?.humanness_score != null ? `${(antibodyData.humanness_score * 100).toFixed(0)}%` : '—', tone: antibodyData?.humanness_score != null ? ((antibodyData.humanness_score > 0.8) ? 'text-emerald-300' : (antibodyData.humanness_score > 0.6 ? 'text-amber-300' : 'text-red-300')) : 'text-slate-500' },
-            ] : []),
-            { label: 'Val RMSD All', value: selectedDesign.rmsd_overall != null ? `${selectedDesign.rmsd_overall.toFixed(2)} Å` : '—', tone: 'text-slate-200' },
-            { label: 'High Frust %', value: selectedDesign.frustration_pct_high != null ? `${selectedDesign.frustration_pct_high.toFixed(1)}%` : '—', tone: 'text-amber-300' },
-            { label: 'High Frust Count', value: selectedDesign.frustration_high_count ?? '—', tone: 'text-amber-300' },
-            ...(selectedDesignSupportsPpiFlowAnalysis ? [
-                { label: 'Maturation ΔIface', value: (selectedDesign.maturation_selected_delta_interface ?? selectedDesign.maturation_delta_interface) != null ? (selectedDesign.maturation_selected_delta_interface ?? selectedDesign.maturation_delta_interface)!.toFixed(2) : '—', tone: 'text-fuchsia-300' },
-            ] : []),
-        ];
-    }, [antibodyData?.antibody_type, antibodyData?.humanness_score, rfMetricLabels.distance, rfMetricLabels.epitope, rfMetricLabels.short, rfMetricScope, selectedDesign, selectedDesignCalibyPottsEnergy, selectedDesignCalibyScPlddt, selectedDesignCalibyScRmsd, selectedDesignFampnnMaxResiduePsce, selectedDesignPpiflowRecord, selectedDesignProvenance?.selected_loop_scope, selectedDesignReviewCapabilities.interface, selectedDesignSource, selectedDesignSupportsAntibodyAnalysis, selectedDesignSupportsPpiFlowAnalysis, selectedDesignSupportsSequenceAnalysis]);
-    const overviewAnalysisItems = useMemo(() => ([
-        {
-            key: 'structure_summary',
-            supported: selectedDesignSupportsStructureSummary,
-            label: 'Structure Summary',
-            scope: 'selected output',
-            status: structureAnalysisRun?.status ?? 'missing',
-            busy: structureAnalysisBusy,
-            error: structureAnalysisRun?.error_message ?? formatApiErrorMessage(structureAnalysisQueryError, ''),
-            unavailableReason: !selectedDesignCanRunStructureSummary
-                ? 'Required structure artifact is unavailable.'
-                : formatApiErrorMessage(structureAnalysisQueryError, ''),
-            summary: structureAnalysisRun?.status === 'completed' && typeof structureAnalysisRun.summary?.residue_count === 'number' && typeof structureAnalysisRun.summary?.chain_count === 'number'
-                ? `${structureAnalysisRun.summary.residue_count} residues • ${structureAnalysisRun.summary.chain_count} chains`
-                : structureAnalysis
-                ? `${structureAnalysis.residue_count} residues • ${structureAnalysis.chain_ids?.length ?? 0} chains`
-                : null,
-            run: () => runStructureAnalysis.mutateAsync(),
-        },
-        {
-            key: 'antibody_annotation_pack',
-            supported: selectedDesignSupportsAntibodyAnalyzer,
-            label: 'ANARCII / Annotation Pack',
-            scope: 'selected output',
-            status: antibodyAnalysisRun?.status ?? 'missing',
-            busy: antibodyAnalysisBusy,
-            error: antibodyAnalysisRun?.error_message ?? formatApiErrorMessage(antibodyAnalysisQueryError, ''),
-            unavailableReason: !selectedDesignCanRunAntibodyAnalysis
-                ? 'Required structure artifact is unavailable.'
-                : formatApiErrorMessage(antibodyAnalysisQueryError, ''),
-            summary: antibodyData
-                ? `${Object.values(antibodyData.cdr_lengths || {}).filter((value) => typeof value === 'number').length} annotated loops`
-                : null,
-            run: () => runAntibodyAnalysis.mutateAsync(),
-        },
-        {
-            key: 'chain_metrics',
-            supported: selectedDesignSupportsChainMetrics,
-            label: 'Chain Metrics',
-            scope: 'selected output',
-            status: chainMetricsAnalysisRun?.status ?? 'missing',
-            busy: chainMetricsAnalysisBusy,
-            error: chainMetricsAnalysisRun?.error_message ?? formatApiErrorMessage(chainMetricsAnalysisQueryError, ''),
-            unavailableReason: !selectedDesignCanRunChainMetrics
-                ? 'Required structure artifact is unavailable.'
-                : formatApiErrorMessage(chainMetricsAnalysisQueryError, ''),
-            summary: chainMetricsAnalysisRun?.status === 'completed' && typeof chainMetricsAnalysisRun.summary?.chain_count === 'number'
-                ? `${chainMetricsAnalysisRun.summary.chain_count} chains cached`
-                : chainMetricsAnalysis
-                ? `${Object.keys(chainMetricsAnalysis).length} chains cached`
-                : null,
-            run: () => runChainMetricsAnalysis.mutateAsync(),
-        },
-        {
-            key: 'ipsae_interface',
-            supported: selectedDesignSupportsIpsae,
-            label: 'ipSAE Interface',
-            scope: 'selected output',
-            status: ipsaeAnalysisRun?.status ?? 'missing',
-            busy: ipsaeAnalysisBusy,
-            error: ipsaeAnalysisRun?.error_message ?? formatApiErrorMessage(ipsaeAnalysisQueryError, ''),
-            unavailableReason: !selectedDesignCanRunIpsae
-                ? 'Required structure and aligned-error artifacts are unavailable.'
-                : formatApiErrorMessage(ipsaeAnalysisQueryError, ''),
-            summary: ipsaeAnalysisRun?.status === 'completed' && typeof ipsaeAnalysisRun.summary?.ipsae === 'number' && Object.prototype.hasOwnProperty.call(ipsaeAnalysisRun.summary, 'ipsae_chain_pair')
-                ? `${formatMetric(ipsaeAnalysisRun.summary.ipsae, 2)} ${ipsaeAnalysisRun.summary.ipsae_chain_pair ? `• ${ipsaeAnalysisRun.summary.ipsae_chain_pair}` : ''}`
-                : ipsaeAnalysis
-                ? `${formatMetric(ipsaeAnalysis.ipsae, 2)} ${ipsaeAnalysis.ipsae_chain_pair ? `• ${ipsaeAnalysis.ipsae_chain_pair}` : ''}`
-                : null,
-            run: () => runIpsaeAnalysis.mutateAsync(),
-        },
-        {
-            key: 'pae_matrix',
-            supported: selectedDesignSupportsPaeMatrix,
-            label: 'PAE Matrix',
-            scope: 'selected output',
-            status: paeMatrixAnalysisRun?.status ?? 'missing',
-            busy: paeMatrixAnalysisBusy,
-            error: paeMatrixAnalysisRun?.error_message ?? formatApiErrorMessage(paeMatrixAnalysisQueryError, ''),
-            unavailableReason: !selectedDesignCanRunPaeMatrix
-                ? 'Required aligned-error artifact is unavailable.'
-                : formatApiErrorMessage(paeMatrixAnalysisQueryError, ''),
-            summary: paeMatrixSummary,
-            run: () => runPaeMatrixAnalysis.mutateAsync(),
-        },
-        {
-            key: 'contact_map',
-            supported: selectedDesignSupportsContactMap,
-            label: 'Contact Map',
-            scope: 'selected output',
-            status: contactMapAnalysisRun?.status ?? 'missing',
-            busy: contactMapAnalysisBusy,
-            error: contactMapAnalysisRun?.error_message ?? formatApiErrorMessage(contactMapAnalysisQueryError, ''),
-            unavailableReason: !selectedDesignCanRunContactMap
-                ? 'Required structure artifact is unavailable.'
-                : formatApiErrorMessage(contactMapAnalysisQueryError, ''),
-            summary: contactMapAnalysisRun?.status === 'completed' && typeof contactMapAnalysisRun.summary?.size === 'number'
-                ? `${contactMapAnalysisRun.summary.size} × ${contactMapAnalysisRun.summary.size} matrix`
-                : contactMapAnalysis
-                ? `${contactMapAnalysis.size} × ${contactMapAnalysis.size} matrix`
-                : null,
-            run: () => runContactMapAnalysis.mutateAsync(),
-        },
-    ].filter((item) => item.supported)), [structureAnalysisRun?.summary, structureAnalysisRun?.status, structureAnalysisRun?.error_message, structureAnalysisQueryError, structureAnalysisBusy, structureAnalysis, antibodyAnalysisRun?.status, antibodyAnalysisRun?.error_message, antibodyAnalysisQueryError, antibodyAnalysisBusy, antibodyData, chainMetricsAnalysisRun?.summary, chainMetricsAnalysisRun?.status, chainMetricsAnalysisRun?.error_message, chainMetricsAnalysisQueryError, chainMetricsAnalysisBusy, chainMetricsAnalysis, ipsaeAnalysisRun?.summary, ipsaeAnalysisRun?.status, ipsaeAnalysisRun?.error_message, ipsaeAnalysisQueryError, ipsaeAnalysisBusy, ipsaeAnalysis, paeMatrixAnalysisRun?.status, paeMatrixAnalysisRun?.error_message, paeMatrixAnalysisQueryError, paeMatrixAnalysisBusy, paeMatrixAnalysis, paeMatrixSummary, contactMapAnalysisRun?.summary, contactMapAnalysisRun?.status, contactMapAnalysisRun?.error_message, contactMapAnalysisQueryError, contactMapAnalysisBusy, contactMapAnalysis, selectedDesignCanRunAntibodyAnalysis, selectedDesignCanRunChainMetrics, selectedDesignCanRunContactMap, selectedDesignCanRunIpsae, selectedDesignCanRunPaeMatrix, selectedDesignCanRunStructureSummary, selectedDesignSupportsAntibodyAnalyzer, selectedDesignSupportsChainMetrics, selectedDesignSupportsContactMap, selectedDesignSupportsIpsae, selectedDesignSupportsPaeMatrix, selectedDesignSupportsStructureSummary, runStructureAnalysis, runAntibodyAnalysis, runChainMetricsAnalysis, runIpsaeAnalysis, runPaeMatrixAnalysis, runContactMapAnalysis]);
+    const selectedDesignMetricCards = useMemo(
+        () => buildSelectedDesignMetricCards({
+            selectedDesign,
+            selectedDesignSupportsPpiFlowAnalysis,
+            selectedDesignSupportsAntibodyAnalysis,
+            selectedDesignSupportsSequenceAnalysis,
+            selectedDesignReviewCapabilities,
+            selectedDesignSource,
+            selectedDesignPpiflowRecord,
+            selectedDesignProvenance,
+            selectedDesignFampnnMaxResiduePsce,
+            selectedDesignCalibyPottsEnergy,
+            selectedDesignCalibyScPlddt,
+            selectedDesignCalibyScRmsd,
+            antibodyData,
+            rfMetricScope,
+            rfMetricLabels,
+        }),
+        [antibodyData, rfMetricLabels, rfMetricScope, selectedDesign, selectedDesignCalibyPottsEnergy, selectedDesignCalibyScPlddt, selectedDesignCalibyScRmsd, selectedDesignFampnnMaxResiduePsce, selectedDesignPpiflowRecord, selectedDesignProvenance, selectedDesignReviewCapabilities, selectedDesignSource, selectedDesignSupportsAntibodyAnalysis, selectedDesignSupportsPpiFlowAnalysis, selectedDesignSupportsSequenceAnalysis],
+    );
+    const overviewAnalysisItems = useMemo(
+        () => buildOverviewAnalysisItems({
+            selectedDesignSupportsStructureSummary,
+            selectedDesignCanRunStructureSummary,
+            structureAnalysisRun,
+            structureAnalysisQueryError,
+            structureAnalysisBusy,
+            structureAnalysis,
+            runStructureAnalysis: () => runStructureAnalysis.mutateAsync(),
+            selectedDesignSupportsAntibodyAnalyzer,
+            selectedDesignCanRunAntibodyAnalysis,
+            antibodyAnalysisRun,
+            antibodyAnalysisQueryError,
+            antibodyAnalysisBusy,
+            antibodyData,
+            runAntibodyAnalysis: () => runAntibodyAnalysis.mutateAsync(),
+            selectedDesignSupportsChainMetrics,
+            selectedDesignCanRunChainMetrics,
+            chainMetricsAnalysisRun,
+            chainMetricsAnalysisQueryError,
+            chainMetricsAnalysisBusy,
+            chainMetricsAnalysis,
+            runChainMetricsAnalysis: () => runChainMetricsAnalysis.mutateAsync(),
+            selectedDesignSupportsIpsae,
+            selectedDesignCanRunIpsae,
+            ipsaeAnalysisRun,
+            ipsaeAnalysisQueryError,
+            ipsaeAnalysisBusy,
+            ipsaeAnalysis,
+            runIpsaeAnalysis: () => runIpsaeAnalysis.mutateAsync(),
+            selectedDesignSupportsPaeMatrix,
+            selectedDesignCanRunPaeMatrix,
+            paeMatrixAnalysisRun,
+            paeMatrixAnalysisQueryError,
+            paeMatrixAnalysisBusy,
+            paeMatrixSummary,
+            runPaeMatrixAnalysis: () => runPaeMatrixAnalysis.mutateAsync(),
+            selectedDesignSupportsContactMap,
+            selectedDesignCanRunContactMap,
+            contactMapAnalysisRun,
+            contactMapAnalysisQueryError,
+            contactMapAnalysisBusy,
+            contactMapAnalysis,
+            runContactMapAnalysis: () => runContactMapAnalysis.mutateAsync(),
+        }),
+        [structureAnalysisRun, structureAnalysisQueryError, structureAnalysisBusy, structureAnalysis, antibodyAnalysisRun, antibodyAnalysisQueryError, antibodyAnalysisBusy, antibodyData, chainMetricsAnalysisRun, chainMetricsAnalysisQueryError, chainMetricsAnalysisBusy, chainMetricsAnalysis, ipsaeAnalysisRun, ipsaeAnalysisQueryError, ipsaeAnalysisBusy, ipsaeAnalysis, paeMatrixAnalysisRun, paeMatrixAnalysisQueryError, paeMatrixAnalysisBusy, paeMatrixSummary, contactMapAnalysisRun, contactMapAnalysisQueryError, contactMapAnalysisBusy, contactMapAnalysis, selectedDesignCanRunAntibodyAnalysis, selectedDesignCanRunChainMetrics, selectedDesignCanRunContactMap, selectedDesignCanRunIpsae, selectedDesignCanRunPaeMatrix, selectedDesignCanRunStructureSummary, selectedDesignSupportsAntibodyAnalyzer, selectedDesignSupportsChainMetrics, selectedDesignSupportsContactMap, selectedDesignSupportsIpsae, selectedDesignSupportsPaeMatrix, selectedDesignSupportsStructureSummary, runStructureAnalysis, runAntibodyAnalysis, runChainMetricsAnalysis, runIpsaeAnalysis, runPaeMatrixAnalysis, runContactMapAnalysis],
+    );
     const overviewAnalysisCounts = useMemo(() => {
         if (!selectedDesignId) {
             return { cached: 0, running: 0, missing: 0, attention: 0 };
@@ -4146,201 +2075,27 @@ function ResultsViewerContent() {
 
     // Quick stats for overview
     const statsDesigns = useClientSourcePagination ? sourceScopedDesigns : designs;
-    const stats = useMemo(() => {
-        const designs = nativeResults ? [] : statsDesigns;
-        if (designs.length === 0) return null;
-        const plddts = designs.map(d => d.plddt_overall).filter((v): v is number => v != null);
-        const paes = designs.map(d => d.pae_overall).filter((v): v is number => v != null);
-        const ptms = designs.map(d => d.ptm).filter((v): v is number => v != null);
-        const iptms = designs.map(d => d.iptm).filter((v): v is number => v != null);
-        const ipsaes = designs.map(d => d.ipsae).filter((v): v is number => v != null);
-        const affinities = designs.map(d => d.affinity_score).filter((v): v is number => v != null);
-        const binderProbs = designs.map(d => d.binder_probability).filter((v): v is number => v != null);
-        const epitopeContacts = designs.map(d => d.epitope_contact_count).filter((v): v is number => v != null);
-        const targetContacts = designs.map(d => d.target_contact_count).filter((v): v is number => v != null);
-        const epitopeDistances = designs.map(d => d.epitope_min_distance).filter((v): v is number => v != null);
-        const targetDistances = designs.map(d => d.target_min_distance).filter((v): v is number => v != null);
-        const hotspotCoverage = designs.map(d => d.rfa_hotspot_covered_count).filter((v): v is number => v != null);
-        const psces = designs.map(d => d.fampnn_psce).filter((v): v is number => v != null);
-        const maxResiduePsces = designs.map(d => getFampnnMaxResiduePsce(d)).filter((v): v is number => v != null);
-        const ppiflowDeltas = designs.map(d => d.maturation_selected_delta_interface ?? d.maturation_delta_interface).filter((v): v is number => v != null);
-        const ppiflowInterfaceScores = designs.map(d => d.maturation_selected_interface_score ?? d.maturation_interface_score).filter((v): v is number => v != null);
-        const ppiflowRmsd = designs.map(d => d.maturation_selected_rmsd ?? d.maturation_rmsd).filter((v): v is number => v != null);
-        const ppiflowSeqIdentity = designs
-            .map(d => {
-                const score = getPpiflowScoreRecord(d as UntypedApiValue);
-                return typeof score?.sequence_identity === 'number' ? score.sequence_identity : null;
-            })
-            .filter((v): v is number => v != null);
-        const ppiflowAnchorCounts = designs
-            .map(d => {
-                const anchors = getPpiflowAnchorRecord(d as UntypedApiValue);
-                return typeof anchors?.anchor_count === 'number' ? anchors.anchor_count : null;
-            })
-            .filter((v): v is number => v != null);
-        const ppiflowClashCounts = designs
-            .map(d => {
-                const score = getPpiflowScoreRecord(d as UntypedApiValue);
-                return typeof score?.clash_count_ca === 'number' ? score.clash_count_ca : null;
-            })
-            .filter((v): v is number => v != null);
-        const ppiflowDesigns = designs.filter((d) => inferDesignOutputSource(d as UntypedApiValue) === 'ppiflow');
-        const ppiflowUniqueSources = new Set(ppiflowDesigns.map((d) => getPpiflowSourceKey(d as UntypedApiValue)).filter(Boolean));
-        const frustrationHigh = designs.map(d => d.frustration_high_count).filter((v): v is number => v != null);
-        const frustrationPct = designs.map(d => d.frustration_pct_high).filter((v): v is number => v != null);
-        const screenPassed = designs.filter((d) => d.passed_screen === true).length;
-        const screenFailed = designs.filter((d) => d.passed_screen === false).length;
-        const screeningReasons = new Map<string, number>();
-        const bindingMetricUsage = summarizeBindingMetricUsage(designs);
-
-        const tierCounts = { A: 0, B: 0, C: 0, D: 0, none: 0 };
-        designs.forEach(d => {
-            const tier = getBindingTier(d);
-            if (tier.tier === 'A') tierCounts.A++;
-            else if (tier.tier === 'B') tierCounts.B++;
-            else if (tier.tier === 'C') tierCounts.C++;
-            else if (tier.tier === 'D') tierCounts.D++;
-            else tierCounts.none++;
-            const reason = String(d.screening_reason || '').trim();
-            if (reason) {
-                screeningReasons.set(reason, (screeningReasons.get(reason) || 0) + 1);
-            }
-        });
-
-        const sampleStats = {
-            total: totalDesigns, // Use API total, not current page length
-            pageSize: designs.length, // Current page count
-            favorites: designs.filter(d => d.is_favorite).length,
-            avgPlddt: plddts.length ? plddts.reduce((a, b) => a + b, 0) / plddts.length : null,
-            avgPae: paes.length ? paes.reduce((a, b) => a + b, 0) / paes.length : null,
-            avgPtm: ptms.length ? ptms.reduce((a, b) => a + b, 0) / ptms.length : null,
-            avgIptm: iptms.length ? iptms.reduce((a, b) => a + b, 0) / iptms.length : null,
-            avgIpsae: ipsaes.length ? ipsaes.reduce((a, b) => a + b, 0) / ipsaes.length : null,
-            avgAffinity: affinities.length ? affinities.reduce((a, b) => a + b, 0) / affinities.length : null,
-            avgBinderProb: binderProbs.length ? binderProbs.reduce((a, b) => a + b, 0) / binderProbs.length : null,
-            avgEpitopeContacts: epitopeContacts.length ? epitopeContacts.reduce((a, b) => a + b, 0) / epitopeContacts.length : null,
-            avgTargetContacts: targetContacts.length ? targetContacts.reduce((a, b) => a + b, 0) / targetContacts.length : null,
-            avgEpitopeDistance: epitopeDistances.length ? epitopeDistances.reduce((a, b) => a + b, 0) / epitopeDistances.length : null,
-            avgTargetDistance: targetDistances.length ? targetDistances.reduce((a, b) => a + b, 0) / targetDistances.length : null,
-            avgHotspotCoverage: hotspotCoverage.length ? hotspotCoverage.reduce((a, b) => a + b, 0) / hotspotCoverage.length : null,
-            avgPsce: psces.length ? psces.reduce((a, b) => a + b, 0) / psces.length : null,
-            avgMaxResiduePsce: maxResiduePsces.length ? maxResiduePsces.reduce((a, b) => a + b, 0) / maxResiduePsces.length : null,
-            avgPpiflowDeltaInterface: ppiflowDeltas.length ? ppiflowDeltas.reduce((a, b) => a + b, 0) / ppiflowDeltas.length : null,
-            avgPpiflowInterfaceScore: ppiflowInterfaceScores.length ? ppiflowInterfaceScores.reduce((a, b) => a + b, 0) / ppiflowInterfaceScores.length : null,
-            avgPpiflowRmsd: ppiflowRmsd.length ? ppiflowRmsd.reduce((a, b) => a + b, 0) / ppiflowRmsd.length : null,
-            avgPpiflowSeqIdentity: ppiflowSeqIdentity.length ? ppiflowSeqIdentity.reduce((a, b) => a + b, 0) / ppiflowSeqIdentity.length : null,
-            avgPpiflowAnchors: ppiflowAnchorCounts.length ? ppiflowAnchorCounts.reduce((a, b) => a + b, 0) / ppiflowAnchorCounts.length : null,
-            ppiflowUniqueSources: ppiflowUniqueSources.size,
-            ppiflowImproved: ppiflowDeltas.filter((value) => value < 0).length,
-            ppiflowStable: ppiflowDeltas.filter((value) => value >= 0 && value <= 25).length,
-            ppiflowDegraded: ppiflowDeltas.filter((value) => value > 25).length,
-            ppiflowZeroClash: ppiflowClashCounts.filter((value) => value === 0).length,
-            ppiflowClashy: ppiflowClashCounts.filter((value) => value > 0).length,
-            ppiflowLowDrift: ppiflowRmsd.filter((value) => value <= 1.0).length,
-            avgFrustrationHigh: frustrationHigh.length ? frustrationHigh.reduce((a, b) => a + b, 0) / frustrationHigh.length : null,
-            avgFrustrationPctHigh: frustrationPct.length ? frustrationPct.reduce((a, b) => a + b, 0) / frustrationPct.length : null,
-            annotatedWithFrustration: frustrationHigh.length,
-            highConfidence: plddts.filter(v => v >= 80).length,
-            lowError: paes.filter(v => v <= 5).length,
-            highContacts: epitopeContacts.filter(v => v >= 5).length,
-            tierA: tierCounts.A,
-            tierB: tierCounts.B,
-            tierC: tierCounts.C,
-            tierD: tierCounts.D,
-            bindingMetricLabel: bindingMetricUsage.label,
-            bindingMetricThresholds: bindingMetricUsage.detail,
-            bindingMetricDetail: bindingMetricUsage.thresholds,
-            psceExcellent: psces.filter((value) => value <= 0.9).length,
-            psceGood: psces.filter((value) => value > 0.9 && value <= 1.2).length,
-            psceModerate: psces.filter((value) => value > 1.2 && value <= 1.6).length,
-            psceReview: psces.filter((value) => value > 1.6).length,
-            worstPsceClean: maxResiduePsces.filter((value) => value <= 1.6).length,
-            worstPsceWatch: maxResiduePsces.filter((value) => value > 1.6 && value <= 2.4).length,
-            worstPsceOutlier: maxResiduePsces.filter((value) => value > 2.4 && value <= 3.0).length,
-            worstPsceSevere: maxResiduePsces.filter((value) => value > 3.0).length,
-            screenPassed,
-            screenFailed,
-            topScreeningReasons: Array.from(screeningReasons.entries())
-                .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
-                .slice(0, 4),
-        };
-        const serverSummary = designsData?.data.summary;
-        if (!serverSummary || useClientSourcePagination) return sampleStats;
-        return applyAuthoritativeDesignSummary(sampleStats, serverSummary, designs.length);
-    }, [nativeResults, statsDesigns, designsData?.data.summary, totalDesigns, useClientSourcePagination]);
-    const rfReviewFallbackStats = useMemo(() => {
-        if (!isPostRFantibodyReview || reviewSelectionRequired || reviewBackboneRows.length === 0) return null;
-
-        const representatives = reviewBackboneRows
-            .map((row) => row.representative as ReviewRepresentative | null)
-            .filter((representative): representative is ReviewRepresentative => representative != null);
-        const average = (values: Array<number | null | undefined>) => {
-            const numeric = values.filter(isFiniteNumber);
-            return numeric.length ? numeric.reduce((sum, value) => sum + value, 0) / numeric.length : null;
-        };
-        const total = reviewBackboneTotal || reviewBackboneRows.reduce((sum, row) => sum + (row.count ?? 0), 0);
-        const screenPassed = rfReviewSet === 'filtered'
-            ? total
-            : Math.min(rfFilteredCount, total);
-        const screenFailed = Math.max(total - screenPassed, 0);
-
-        return {
-            total,
-            pageSize: representatives.length,
-            favorites: 0,
-            avgPlddt: average(representatives.map((representative) => representative.plddt_overall)),
-            avgPae: null,
-            avgPtm: null,
-            avgIptm: null,
-            avgIpsae: null,
-            avgAffinity: null,
-            avgBinderProb: null,
-            avgEpitopeContacts: average(representatives.map((representative) => representative.epitope_contact_count)),
-            avgTargetContacts: average(representatives.map((representative) => representative.target_contact_count)),
-            avgEpitopeDistance: average(representatives.map((representative) => representative.epitope_min_distance)),
-            avgTargetDistance: average(representatives.map((representative) => representative.target_min_distance)),
-            avgHotspotCoverage: average(representatives.map((representative) => representative.rfa_hotspot_covered_count)),
-            avgPsce: null,
-            avgMaxResiduePsce: null,
-            avgPpiflowDeltaInterface: null,
-            avgPpiflowInterfaceScore: null,
-            avgPpiflowRmsd: null,
-            avgPpiflowSeqIdentity: null,
-            avgPpiflowAnchors: null,
-            ppiflowUniqueSources: 0,
-            ppiflowImproved: 0,
-            ppiflowStable: 0,
-            ppiflowDegraded: 0,
-            ppiflowZeroClash: 0,
-            ppiflowClashy: 0,
-            ppiflowLowDrift: 0,
-            avgFrustrationHigh: null,
-            avgFrustrationPctHigh: null,
-            annotatedWithFrustration: 0,
-            highConfidence: representatives.filter((representative) => (representative.plddt_overall ?? 0) >= 80).length,
-            lowError: 0,
-            highContacts: representatives.filter((representative) => (representative.epitope_contact_count ?? 0) >= 5).length,
-            tierA: 0,
-            tierB: 0,
-            tierC: 0,
-            tierD: 0,
-            bindingMetricLabel: 'binding quality',
-            bindingMetricThresholds: 'Tier A-D thresholds are unavailable for this review-only aggregate.',
-            bindingMetricDetail: 'Open a full design set to recover the normal binding metric distribution summary.',
-            psceExcellent: 0,
-            psceGood: 0,
-            psceModerate: 0,
-            psceReview: 0,
-            worstPsceClean: 0,
-            worstPsceWatch: 0,
-            worstPsceOutlier: 0,
-            worstPsceSevere: 0,
-            screenPassed,
-            screenFailed,
-            topScreeningReasons: [],
-            representativeFallback: true,
-        };
-    }, [isPostRFantibodyReview, reviewBackboneRows, reviewBackboneTotal, reviewSelectionRequired, rfFilteredCount, rfReviewSet]);
+    const stats = useMemo(
+        () => buildOverviewStats({
+            nativeResults,
+            statsDesigns,
+            serverSummary: designsData?.data.summary,
+            totalDesigns,
+            useClientSourcePagination,
+        }),
+        [nativeResults, statsDesigns, designsData?.data.summary, totalDesigns, useClientSourcePagination],
+    );
+    const rfReviewFallbackStats = useMemo(
+        () => buildRfReviewFallbackStats({
+            isPostRFantibodyReview,
+            reviewSelectionRequired,
+            reviewBackboneRows,
+            reviewBackboneTotal,
+            rfReviewSet,
+            rfFilteredCount,
+        }),
+        [isPostRFantibodyReview, reviewBackboneRows, reviewBackboneTotal, reviewSelectionRequired, rfFilteredCount, rfReviewSet],
+    );
     const overviewStats = reviewSelectionRequired ? null : (stats ?? rfReviewFallbackStats);
     const usingReviewRepresentativeFallback = !stats && !!rfReviewFallbackStats;
 
