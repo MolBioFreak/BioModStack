@@ -1,0 +1,418 @@
+import type { Dispatch, MutableRefObject, SetStateAction } from 'react';
+import { EXECUTION_TARGET_STORAGE_KEY } from '../../lib/api';
+import { isAntibodyPipelineMode } from '../../lib/antibodyModes';
+import { hydrateBinderRound } from '../../lib/binderRound';
+import type { BC2ShellSourceHandoff } from '../../lib/binderShell';
+import { deNovoEditorState } from '../../lib/deNovoAuthoring';
+import { type initialExecutionPolicy, normalizeResultPolicy } from '../../lib/executionPolicy';
+import { fampnnUserParams } from '../../components/FampnnAnalysisControls';
+import {
+    DE_NOVO_TEMPLATE,
+    deNovoNavigation,
+    deNovoSavedValues,
+    isDeNovoModel,
+    type DeNovoNavigationState,
+} from '../../components/deNovoWorkflowRoute';
+import {
+    canonicalLauncherTemplateId,
+    getDedicatedTemplateInitialValues,
+    isDedicatedLauncherTemplate,
+} from '../../components/jobSubmissionTemplateState.js';
+import { DEDICATED_TEMPLATE_BY_MODEL_ID } from './jobSubmissionHelpers';
+
+export type WizardMode = 'templates' | 'experimental' | 'manual';
+
+export interface JobSubmissionRoutingSetters {
+    setWizardMode: Dispatch<SetStateAction<WizardMode>>;
+    setSelectedTemplateId: (id: string | null) => void;
+    setSelectedTemplateIdInternal: Dispatch<SetStateAction<string | null>>;
+    pendingTemplateRoute: MutableRefObject<string | null | undefined>;
+    setSelectedModelId: Dispatch<SetStateAction<string | null>>;
+    setSelectedModeId: Dispatch<SetStateAction<string | null>>;
+    setJobName: Dispatch<SetStateAction<string>>;
+    setClonedValues: Dispatch<SetStateAction<Record<string, UntypedApiValue> | undefined>>;
+    setParams: Dispatch<SetStateAction<Record<string, UntypedApiValue>>>;
+    setDedicatedTemplateVersion: Dispatch<SetStateAction<number>>;
+    setInitialReturnPolicy: Dispatch<SetStateAction<ReturnType<typeof initialExecutionPolicy>>>;
+    navigateDeNovo: (state: DeNovoNavigationState, replace?: boolean) => void;
+    setBinderInitialDraft: Dispatch<SetStateAction<Record<string, UntypedApiValue> | undefined>>;
+    binderDraftRef: MutableRefObject<Record<string, UntypedApiValue> | undefined>;
+    binderNativeDrafts: MutableRefObject<Record<string, Record<string, UntypedApiValue>>>;
+}
+
+export const applyClonedJobDataAction = (
+    rawData: UntypedApiValue,
+    setters: JobSubmissionRoutingSetters,
+): void => {
+    const {
+        setWizardMode,
+        setSelectedTemplateId,
+        setSelectedTemplateIdInternal,
+        pendingTemplateRoute,
+        setSelectedModelId,
+        setSelectedModeId,
+        setJobName,
+        setClonedValues,
+        setParams,
+        setDedicatedTemplateVersion,
+        setInitialReturnPolicy,
+        navigateDeNovo,
+    } = setters;
+
+    const data = { ...rawData };
+    // A saved Local choice must clear any unrelated launcher target.
+    if (data.execution_target_id) {
+        sessionStorage.setItem(EXECUTION_TARGET_STORAGE_KEY, data.execution_target_id);
+    } else {
+        sessionStorage.removeItem(EXECUTION_TARGET_STORAGE_KEY);
+    }
+    window.dispatchEvent(new Event('bms:execution-target-change'));
+    data.params = fampnnUserParams(data.params || {});
+    if (['bindcraft2', 'boltzgen', 'ppiflow', 'antibody_denovo', 'template_antibody_denovo'].includes(data.model_id)) {
+        data.params.binder_round = data.binder_round ?? null;
+    } else if (data.binder_round) {
+        data.params.binder_round = data.binder_round;
+    }
+    if (data.sequence_design) data.params.sequence_design = data.sequence_design;
+    if (data.source_structure) data.params.source_structure = data.source_structure;
+    delete data.params.remote_result_policy;
+    console.log('Loading cloned job data:', data);
+
+    if (data.name) setJobName(data.name);
+
+    if (data.model_id === 'bindcraft2') {
+        setWizardMode('templates');
+        setSelectedTemplateId('binder_design');
+        setClonedValues({ ...data.params, name: data.name, job_name: data.name, model_id: data.model_id, denovo_generator: 'bindcraft2', mode: data.mode });
+    } else if (
+        data.model_id === 'antibody_denovo'
+        || data.model_id === 'template_antibody_denovo'
+        || data.mode === 'antibody_denovo'
+        || isAntibodyPipelineMode(data.mode)
+        || data.params?.antibody_pipeline_steps
+    ) {
+        setWizardMode('templates');
+        setSelectedTemplateId('binder_design');
+        setClonedValues({ ...data.params, name: data.name, ...(data.mode !== undefined ? { mode: data.mode } : {}) });
+    } else if (
+        (data.params?.mutagenesis_variants || data.params?.mutation_variant)
+        && ['boltz2', 'esmfold2', 'protenix', 'boltz_cp_experimental'].includes(data.model_id)
+    ) {
+        setWizardMode('templates');
+        setSelectedTemplateId('structure_prediction');
+        // Expanded child Jobs retain only their own sequence and components, not the library.
+        const variants = data.params.mutation_variant && data.params.sequence
+            ? [{
+                ...data.params.mutation_variant,
+                name: data.params.sequence_name || data.params.mutation_variant.name,
+                sequence: data.params.sequence,
+                mutations: [],
+                complex_components: data.params.complex_components,
+            }]
+            : data.params.mutagenesis_variants;
+        const predMethod = data.model_id === 'esmfold2'
+            ? 'esmfold2'
+            : data.model_id === 'protenix'
+                ? 'protenix'
+                : data.model_id === 'boltz_cp_experimental'
+                    ? 'fold_cp'
+                    : 'boltz';
+        setClonedValues({
+            ...data.params,
+            name: data.name,
+            model_id: data.model_id,
+            pred_method: predMethod,
+            mutagenesis_variants: variants,
+            open_mutagenesis_panel: true,
+        });
+        setDedicatedTemplateVersion((version) => version + 1);
+    } else if (data.model_id === 'boltz_cp_experimental') {
+        // 3. Fold-CP reopens as a predictor inside Structure Prediction.
+        setWizardMode('templates');
+        setSelectedTemplateId('structure_prediction');
+        setClonedValues({
+            ...data.params,
+            name: data.name,
+            pred_method: 'fold_cp',
+            execution_target_id: data.execution_target_id ?? null,
+        });
+    } else if (data.model_id === 'esmfold2') {
+        // 4. ESMFold2 compatibility IDs reopen the parent Structure Prediction workflow.
+        setWizardMode('templates');
+        setSelectedTemplateId('structure_prediction');
+        setClonedValues({
+            ...data.params,
+            name: data.name,
+            pred_method: 'esmfold2',
+        });
+    } else if (data.model_id === 'molecular_dynamics') {
+        setWizardMode('templates');
+        setSelectedTemplateId('molecular_dynamics');
+        setClonedValues({
+            ...data.params,
+            name: data.name,
+            job_name: data.name,
+            source_job_id: data.source_job_id,
+            execution_target_id: data.execution_target_id ?? null,
+            execution_policy: data.execution_policy ?? { remote_result_policy: 'manual' },
+        });
+    } else if (data.model_id === 'boltzgen' && data.mode === 'nanobody_binder' && !data.params?.native_generation_authoring) {
+        setWizardMode('templates');
+        setSelectedTemplateId('binder_design');
+        setClonedValues({ ...data.params, name: data.name, denovo_generator: 'boltzgen' });
+    } else if (data.model_id === 'conformational_mapping') {
+        // 6. Canonical conformational-mapping jobs reopen the one published canonical launcher.
+        sessionStorage.removeItem('bms.conformational-mapping.launcher.v1');
+        setWizardMode('templates');
+        setSelectedTemplateId('conformational_mapping');
+        setClonedValues({
+            ...(getDedicatedTemplateInitialValues('conformational_mapping') || {}),
+            ...data.params,
+            name: data.name || data.params?.name || 'Conformational mapping',
+        });
+        setJobName(data.name || 'Conformational mapping');
+    } else if (isDeNovoModel(data.model_id) || isDeNovoModel(data.params?.template_model_id)) {
+        const draft = deNovoSavedValues(data.model_id, data.mode, {
+            ...data.params,
+            pinned_gpu: data.pinned_gpu,
+            ...(Object.hasOwn(data, 'sequence_design') ? { sequence_design: data.sequence_design } : {}),
+            ...(!Object.hasOwn(data, 'sequence_design') && !Object.hasOwn(data.params, 'sequence_design') ? { sequence_design_omitted: true } : {}),
+            ...(Object.hasOwn(data, 'native_sources') ? { native_sources: data.native_sources } : {}),
+            ...(Object.hasOwn(data, 'source_structure') ? { source_structure: data.source_structure } : {}),
+            ...(Object.hasOwn(data, 'execution_policy') ? { execution_policy: data.execution_policy } : {}),
+            execution_target_id: data.execution_target_id ?? null,
+            name: data.name,
+            job_name: data.name,
+        });
+        setWizardMode('templates');
+        pendingTemplateRoute.current = DE_NOVO_TEMPLATE;
+        setSelectedTemplateIdInternal(DE_NOVO_TEMPLATE);
+        setSelectedModelId(null);
+        setSelectedModeId(null);
+        if (data.execution_policy) {
+            setInitialReturnPolicy({ remote_result_policy: normalizeResultPolicy(data.execution_policy.remote_result_policy) });
+        }
+        setClonedValues(draft);
+        setDedicatedTemplateVersion((version) => version + 1);
+        navigateDeNovo(deNovoNavigation(draft), true);
+    } else if (['boltz2', 'protenix'].includes(data.model_id) && (data.source_structure || ['predict', 'complex'].includes(data.mode))) {
+        setWizardMode('templates');
+        setSelectedTemplateId('structure_prediction');
+        setClonedValues({
+            ...data.params,
+            name: data.name,
+            pred_method: data.params.pred_method ?? (data.model_id === 'boltz2' ? 'boltz' : 'protenix'),
+        });
+    } else {
+        // 7. Manual Mode
+        setWizardMode('manual');
+        setSelectedTemplateId(null);
+        setSelectedModelId(data.model_id);
+        setSelectedModeId(data.mode);
+        setClonedValues(data.params);
+        setParams(data.params);
+    }
+};
+
+export const routeUserTemplateAction = (
+    rawTemplate: UntypedApiValue,
+    visibleApiTemplates: UntypedApiValue[],
+    setters: JobSubmissionRoutingSetters,
+): void => {
+    const {
+        setWizardMode,
+        setSelectedTemplateId,
+        setSelectedTemplateIdInternal,
+        pendingTemplateRoute,
+        setSelectedModelId,
+        setSelectedModeId,
+        setJobName,
+        setClonedValues,
+        setParams,
+        setDedicatedTemplateVersion,
+        setInitialReturnPolicy,
+        navigateDeNovo,
+        setBinderInitialDraft,
+        binderDraftRef,
+        binderNativeDrafts,
+    } = setters;
+
+    let template = rawTemplate;
+    if (isDeNovoModel(template.model_id) || isDeNovoModel(template.base_template_id)) {
+        template = { ...template, params: deNovoEditorState(template.params ?? {}) };
+    }
+    const loadedJobName = Object.hasOwn(template.params ?? {}, 'job_name') ? String(template.params.job_name ?? '')
+        : Object.hasOwn(template.params ?? {}, 'name') ? String(template.params.name ?? '') : String(template.name ?? '');
+    // Explicit Load replaces the whole authoring envelope. Cross-engine drafts
+    // are navigation history, never an override of an explicitly loaded file.
+    setBinderInitialDraft(undefined);
+    binderDraftRef.current = template.params?.binder_workflow_draft;
+    binderNativeDrafts.current = { ...template.params?.binder_native_drafts };
+    if (Object.hasOwn(template.params ?? {}, 'execution_target_id')) {
+        if (template.params.execution_target_id) sessionStorage.setItem(EXECUTION_TARGET_STORAGE_KEY, template.params.execution_target_id);
+        else sessionStorage.removeItem(EXECUTION_TARGET_STORAGE_KEY);
+        window.dispatchEvent(new Event('bms:execution-target-change'));
+    }
+    if (template.model_id === 'bindcraft2' && template.mode && template.mode !== 'campaign') {
+        setWizardMode('templates');
+        setSelectedTemplateId('binder_design');
+        setClonedValues({ ...template.params, model_id: 'bindcraft2', mode: template.mode });
+        setDedicatedTemplateVersion((version) => version + 1);
+        return;
+    }
+    if (isDeNovoModel(template.model_id) || isDeNovoModel(template.base_template_id)) {
+        if (template.params?.execution_policy) {
+            setInitialReturnPolicy({ remote_result_policy: normalizeResultPolicy(template.params.execution_policy.remote_result_policy) });
+        }
+        const draft = deNovoSavedValues(template.model_id ?? template.base_template_id, template.mode, {
+            ...template.params,
+            job_name: loadedJobName,
+        });
+        setWizardMode('templates');
+        pendingTemplateRoute.current = DE_NOVO_TEMPLATE;
+        setSelectedTemplateIdInternal(DE_NOVO_TEMPLATE);
+        setSelectedModelId(null);
+        setSelectedModeId(null);
+        setClonedValues(draft);
+        setDedicatedTemplateVersion((version) => version + 1);
+        navigateDeNovo(deNovoNavigation(draft), true);
+        return;
+    }
+    // Historical generic BoltzGen templates can carry the old antibody card
+    // identity. The explicit native model/mode remains the scientific owner.
+    if (template.model_id === 'boltzgen' && template.mode && template.mode !== 'nanobody_binder') {
+        setWizardMode('manual');
+        setSelectedTemplateId(null);
+        setSelectedModelId(template.model_id);
+        setSelectedModeId(template.mode);
+        setClonedValues(template.params || {});
+        setParams(template.params || {});
+        setJobName(loadedJobName);
+        return;
+    }
+    const rawApiTemplateId = typeof template.base_template_id === 'string' ? template.base_template_id : null;
+    const apiTemplateId = rawApiTemplateId === 'boltz_cp_experimental'
+        ? 'structure_prediction'
+        : canonicalLauncherTemplateId(rawApiTemplateId);
+    const matchedApiTemplate = apiTemplateId
+        ? visibleApiTemplates.find((candidate: UntypedApiValue) => candidate.id === apiTemplateId)
+        : null;
+    if (matchedApiTemplate) {
+        if (apiTemplateId === 'conformational_mapping') {
+            sessionStorage.removeItem('bms.conformational-mapping.launcher.v1');
+        }
+        setWizardMode(matchedApiTemplate.experimental ? 'experimental' : 'templates');
+        setSelectedTemplateId(apiTemplateId);
+        setClonedValues({
+            ...(matchedApiTemplate.preset_params || {}),
+            ...(template.params || {}),
+            job_name: loadedJobName,
+            name: loadedJobName,
+        });
+        setParams({ ...(matchedApiTemplate.preset_params || {}), ...(template.params || {}) });
+        setJobName(loadedJobName);
+        setSelectedModelId(null);
+        setSelectedModeId(null);
+        return;
+    }
+
+    const dedicatedTemplateId =
+        (isDedicatedLauncherTemplate(apiTemplateId) && apiTemplateId) ||
+        (template.model_id === 'boltzgen' && template.mode === 'nanobody_binder' && !template.params?.native_generation_authoring
+            ? 'binder_design'
+            : template.model_id
+                ? DEDICATED_TEMPLATE_BY_MODEL_ID[template.model_id]
+                : null);
+
+    if (dedicatedTemplateId) {
+        const templateModelId = template.model_id || template.params?.template_model_id;
+        const isLegacyEsmfold2 = templateModelId === 'esmfold2';
+        const isLegacyFoldCp = templateModelId === 'boltz_cp_experimental' || rawApiTemplateId === 'boltz_cp_experimental';
+        const isLegacyBoltzGen = templateModelId === 'boltzgen';
+        if (dedicatedTemplateId === 'conformational_mapping') {
+            sessionStorage.removeItem('bms.conformational-mapping.launcher.v1');
+        }
+        setWizardMode('templates');
+        setSelectedTemplateId(dedicatedTemplateId);
+        setDedicatedTemplateVersion((prev) => prev + 1);
+        setClonedValues({
+            ...template.params,
+            name: loadedJobName,
+            job_name: loadedJobName,
+            template_model_id: isLegacyEsmfold2 || isLegacyFoldCp || isLegacyBoltzGen ? undefined : templateModelId,
+            modification_mode: templateModelId === 'protein_local_redesign'
+                ? 'redesign_structure'
+                : template.params?.modification_mode,
+            ...(isLegacyEsmfold2 ? { pred_method: 'esmfold2' } : {}),
+            ...(isLegacyFoldCp ? { pred_method: 'fold_cp' } : {}),
+            ...(isLegacyBoltzGen ? { denovo_generator: 'boltzgen' } : {}),
+            ...(templateModelId === 'bindcraft2' ? { denovo_generator: 'bindcraft2', model_id: 'bindcraft2', mode: template.mode ?? template.params?.mode ?? 'campaign' } : {}),
+            structure_launch_variant: template.params?.structure_launch_variant,
+        });
+        setJobName(loadedJobName);
+        setSelectedModelId(null);
+        setSelectedModeId(null);
+        setParams({});
+        return;
+    }
+
+    setWizardMode('manual');
+    setSelectedTemplateId(null);
+    setClonedValues(fampnnUserParams(template.params || {}));
+    setParams(fampnnUserParams(template.params || {}));
+    if (template.model_id) setSelectedModelId(template.model_id);
+    if (template.mode) setSelectedModeId(template.mode);
+    setJobName(loadedJobName);
+};
+
+export const buildBinderNativeRouteDestination = (
+    route: UntypedApiValue,
+    binderDraft: Record<string, UntypedApiValue> | undefined,
+    binderNativeDrafts: Record<string, Record<string, UntypedApiValue>>,
+): Record<string, UntypedApiValue> => {
+    const destinationKey = 'templateId' in route ? route.templateId : `${route.modelId}:${route.mode}`;
+    const inherited: Record<string, UntypedApiValue> = binderDraft ? hydrateBinderRound(binderDraft) : {};
+    const sources = route.sources as BC2ShellSourceHandoff | undefined;
+    if (sources?.bc2) inherited.binder_source_handoff = sources;
+    // Only native fields shared by these contracts inherit sources.
+    // Never turn context into a seed complex or infer binder chain roles.
+    if (
+        'modelId' in route
+        && ['boltzgen', 'ppiflow'].includes(route.modelId)
+        && ['protein_binder', 'antibody_binder', 'nanobody_binder', 'peptide', 'peptide_binder'].includes(route.mode)
+    ) {
+        const target = route.sources?.target;
+        if (target) {
+            if (target.reference) inherited.target_source = target.reference;
+            if ('modelNumber' in target) inherited.target_model_number = target.modelNumber;
+            if ('chain' in target) inherited.selected_chain = target.chain;
+            if (target.chain && route.modelId === 'boltzgen') inherited.target_chains = target.chain;
+            if (target.chain && route.modelId === 'ppiflow' && route.mode === 'protein_binder') inherited.target_chain = target.chain;
+            if ('residues' in target) inherited.selected_residues = target.residues;
+            inherited.target_pdb = target.path;
+            inherited.target_pdb_source_reference = {
+                name: target.name || target.path,
+                ...target.reference,
+                path: target.path,
+                ...(target.modelNumber == null ? {} : { modelNumber: target.modelNumber }),
+            };
+        }
+        if (route.modelId === 'ppiflow' && ['antibody_binder', 'nanobody_binder'].includes(route.mode)) {
+            if (route.sources?.framework) {
+                inherited.framework_pdb = route.sources.framework.path;
+                const reference = sources?.bc2?.references.scaffold;
+                inherited.framework_pdb_source_reference = reference && reference.path === inherited.framework_pdb
+                    ? { ...reference.source, path: reference.path }
+                    : { name: route.sources.framework.name || 'BC2 scaffold', path: inherited.framework_pdb };
+            }
+            if (route.sources?.target?.chain) inherited.antigen_chain = route.sources.target.chain;
+        }
+    }
+    const destination = { ...inherited, ...(binderNativeDrafts[destinationKey] ?? {}), ...route.initialDraft };
+    for (const field of ['target_pdb', 'framework_pdb', 'scaffold_path']) {
+        const reference = destination[`${field}_source_reference`];
+        if (reference?.path !== destination[field]) delete destination[`${field}_source_reference`];
+    }
+    if (destination.target_source?.path !== destination.target_pdb) delete destination.target_source;
+    return destination;
+};
