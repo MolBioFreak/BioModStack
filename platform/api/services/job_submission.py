@@ -704,19 +704,52 @@ def _resolve_opendde_weights_dir(params: dict) -> Path:
     )
 
 
-def _validate_opendde_checkpoint_requirements(model_id: str, params: dict) -> None:
+def _validate_opendde_checkpoint_requirements(
+    model_id: str,
+    params: dict,
+    mode: str | None = None,
+) -> None:
+    params = params if isinstance(params, dict) else {}
     model_normalized = (model_id or "").strip().lower()
+    mode_normalized = str(mode if mode is not None else params.get("mode") or "").strip().lower()
     pred_method = str(params.get("pred_method", "")).strip().lower()
     structure_validator = str(params.get("structure_validator", "")).strip().lower()
     predictor = str(params.get("predictor", "")).strip().lower()
+    generator = str(params.get("generator", "")).strip().lower()
+    pcad_backend = str(params.get("pcad_backend", "")).strip().lower()
+    is_co_design = (
+        (model_normalized == "opendde" and mode_normalized == "design_backbone")
+        or (
+            model_normalized == "protein_modification_experimental"
+            and (generator == "opendde_co" or pcad_backend == "opendde_co")
+        )
+        or pcad_backend == "opendde_co"
+    )
     uses_opendde = (
         model_normalized == "opendde"
         or pred_method == "opendde"
         or structure_validator == "opendde"
         or predictor == "opendde"
+        or is_co_design
     )
     if not uses_opendde:
         return
+
+    effective_params = dict(params)
+    if is_co_design:
+        raw_nested = effective_params.get("pcad_opendde_co_settings_json") or effective_params.get("opendde_co_settings")
+        if isinstance(raw_nested, str) and raw_nested.strip():
+            try:
+                raw_nested = json.loads(raw_nested)
+            except ValueError as exc:
+                raise HTTPException(
+                    status_code=422,
+                    detail={"validation_errors": [f"Invalid pcad_opendde_co_settings_json: {exc}"]},
+                ) from exc
+        if isinstance(raw_nested, dict):
+            for k, v in raw_nested.items():
+                if v is not None:
+                    effective_params[k] = v
 
     from scripts.opendde_chemistry import (
         validate_checkpoint_name,
@@ -724,14 +757,24 @@ def _validate_opendde_checkpoint_requirements(model_id: str, params: dict) -> No
         validate_component_files,
     )
     try:
-        selected_checkpoint = validate_checkpoint_name(params.get("opendde_checkpoint") or "opendde_v2")
+        if is_co_design:
+            from scripts.opendde_backbone_design import validate_design_checkpoint
+            if params.get("opendde_checkpoint") is not None and str(params.get("opendde_checkpoint")).strip():
+                validate_design_checkpoint(params.get("opendde_checkpoint"))
+            selected_checkpoint = validate_design_checkpoint(
+                effective_params.get("opendde_checkpoint") or "opendde_v2_co"
+            )
+        else:
+            selected_checkpoint = validate_checkpoint_name(
+                effective_params.get("opendde_checkpoint") or "opendde_v2"
+            )
     except ValueError as exc:
         raise HTTPException(
             status_code=422,
             detail={"validation_errors": [str(exc)]},
         ) from exc
 
-    raw_backend = str(params.get("opendde_msa_backend") or "").strip().lower()
+    raw_backend = str(effective_params.get("opendde_msa_backend") or "").strip().lower()
     if raw_backend == "local":
         raise HTTPException(
             status_code=422,
@@ -741,22 +784,29 @@ def _validate_opendde_checkpoint_requirements(model_id: str, params: dict) -> No
                 ]
             },
         )
-    raw_layernorm = str(params.get("opendde_layernorm_type") or "torch").strip().lower()
+    if params.get("opendde_layernorm_type") is not None:
+        top_layernorm = str(params.get("opendde_layernorm_type") or "torch").strip().lower()
+        if top_layernorm not in {"torch", "fast_layernorm"}:
+            raise HTTPException(
+                status_code=422,
+                detail={"validation_errors": [f"Unsupported opendde_layernorm_type {top_layernorm!r}; expected torch or fast_layernorm."]},
+            )
+    raw_layernorm = str(effective_params.get("opendde_layernorm_type") or "torch").strip().lower()
     if raw_layernorm not in {"torch", "fast_layernorm"}:
         raise HTTPException(
             status_code=422,
             detail={"validation_errors": [f"Unsupported opendde_layernorm_type {raw_layernorm!r}; expected torch or fast_layernorm."]},
         )
-    use_msa_default = False if (model_normalized == "opendde" and str(params.get("mode") or "").strip().lower() == "design_backbone") else True
-    use_msa_effective = _to_bool(params.get("opendde_use_msa", use_msa_default)) and raw_backend != "none"
-    if _to_bool(params.get("opendde_use_rna_msa", False)) and not use_msa_effective:
+    use_msa_default = False if is_co_design else True
+    use_msa_effective = _to_bool(effective_params.get("opendde_use_msa", use_msa_default)) and raw_backend != "none"
+    if _to_bool(effective_params.get("opendde_use_rna_msa", False)) and not use_msa_effective:
         raise HTTPException(
             status_code=422,
             detail={"validation_errors": ["OpenDDE v2 RNA MSA (opendde_use_rna_msa=true) requires opendde_use_msa=true and opendde_msa_backend != none."]},
         )
-    raw_cp = params.get("opendde_cp_size")
+    raw_cp = effective_params.get("opendde_cp_size")
     if raw_cp is None or raw_cp == "":
-        raw_cp = params.get("cp_size")
+        raw_cp = effective_params.get("cp_size")
     if raw_cp is None or raw_cp == "" or isinstance(raw_cp, bool):
         cp_size = 1
     else:
@@ -764,9 +814,9 @@ def _validate_opendde_checkpoint_requirements(model_id: str, params: dict) -> No
             cp_size = int(raw_cp)
         except (TypeError, ValueError):
             cp_size = 1
-    raw_kernel_mode = params.get("opendde_kernel_mode")
+    raw_kernel_mode = effective_params.get("opendde_kernel_mode")
     if raw_kernel_mode is None or raw_kernel_mode == "":
-        raw_kernel_mode = params.get("kernel_mode")
+        raw_kernel_mode = effective_params.get("kernel_mode")
     kernel_mode = str(raw_kernel_mode if raw_kernel_mode not in (None, "") else "auto").strip().lower()
     if cp_size > 1 and kernel_mode == "0":
         raise HTTPException(
@@ -777,17 +827,38 @@ def _validate_opendde_checkpoint_requirements(model_id: str, params: dict) -> No
                 ]
             },
         )
-    try:
-        validate_chemistry(params)
-        validate_component_files(params)
-    except Exception as exc:
-        raise HTTPException(
-            status_code=422,
-            detail={"validation_errors": [str(exc)]},
-        ) from exc
+    if is_co_design:
+        from services import opendde_design_service
+        design_errors = opendde_design_service.validate_backbone_design_params(params)
+        if design_errors:
+            raise HTTPException(
+                status_code=422,
+                detail={"validation_errors": design_errors},
+            )
+        try:
+            if effective_params.get("complex_components") is not None:
+                validate_chemistry({
+                    "complex_components": effective_params["complex_components"],
+                    "opendde_checkpoint": selected_checkpoint,
+                })
+            validate_component_files(effective_params)
+        except Exception as exc:
+            raise HTTPException(
+                status_code=422,
+                detail={"validation_errors": [str(exc)]},
+            ) from exc
+    else:
+        try:
+            validate_chemistry(effective_params)
+            validate_component_files(effective_params)
+        except Exception as exc:
+            raise HTTPException(
+                status_code=422,
+                detail={"validation_errors": [str(exc)]},
+            ) from exc
 
     checkpoint_filename = _OPENDDE_CHECKPOINT_FILES[selected_checkpoint]
-    weights_dir = _resolve_opendde_weights_dir(params)
+    weights_dir = _resolve_opendde_weights_dir(effective_params)
     checkpoint_path = weights_dir / "checkpoint" / checkpoint_filename
     if checkpoint_path.exists():
         return
@@ -1686,7 +1757,7 @@ async def _create_job(
 
     _validate_protenix_template_requirements(job_data.model_id, job_data.params)
     _validate_protenix_checkpoint_requirements(job_data.model_id, job_data.params)
-    _validate_opendde_checkpoint_requirements(job_data.model_id, job_data.params)
+    _validate_opendde_checkpoint_requirements(job_data.model_id, job_data.params, mode=job_data.mode)
     _validate_fampnn_checkpoint_requirements(job_data.model_id, job_data.params)
     _validate_antibody_runtime_paths(job_data.model_id, job_data.params)
     md_parent_attempt = None
@@ -1823,7 +1894,7 @@ async def _create_job(
                 raise HTTPException(status_code=422, detail={"validation_errors": errors})
             _validate_protenix_template_requirements(job_data.model_id, generated_params)
             _validate_protenix_checkpoint_requirements(job_data.model_id, generated_params)
-            _validate_opendde_checkpoint_requirements(job_data.model_id, generated_params)
+            _validate_opendde_checkpoint_requirements(job_data.model_id, generated_params, mode=job_data.mode)
             _validate_fampnn_checkpoint_requirements(job_data.model_id, generated_params)
             _validate_antibody_runtime_paths(job_data.model_id, generated_params)
 
@@ -3206,7 +3277,7 @@ async def create_resubmitted_job(
 
     _validate_protenix_template_requirements(original_job.model_id, resubmit_params)
     _validate_protenix_checkpoint_requirements(original_job.model_id, resubmit_params)
-    _validate_opendde_checkpoint_requirements(original_job.model_id, resubmit_params)
+    _validate_opendde_checkpoint_requirements(original_job.model_id, resubmit_params, mode=original_job.mode)
     _validate_fampnn_checkpoint_requirements(original_job.model_id, resubmit_params)
     _validate_antibody_runtime_paths(original_job.model_id, resubmit_params)
 
