@@ -361,3 +361,12 @@ export const getDesignSelectorMetricLabel = (design: Design): string | null => {
     }
     return null;
 };
+
+export const getErrorMessage = (error: unknown): string => {
+    const detail = (error as UntypedApiValue)?.response?.data?.detail;
+    if (typeof detail === 'string') return detail;
+    if (Array.isArray(detail)) return detail.join(', ');
+    if (detail && typeof detail === 'object') return JSON.stringify(detail);
+    if (error instanceof Error) return error.message;
+    return 'Launch failed';
+};
