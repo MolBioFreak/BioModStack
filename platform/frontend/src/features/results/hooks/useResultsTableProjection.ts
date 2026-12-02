@@ -246,7 +246,7 @@ export function useResultsTableProjection(core: ResultsCoreState, jobsState: Res
         if (designs.length > 0 && !selectedDesignId) {
             setSelectedDesignId(designs[0].id);
         }
-    }, [designs, reviewSelectionRequired, selectedDesignId]);
+    }, [designs, reviewSelectionRequired, selectedDesignId, setSelectedDesignId]);
 
     useEffect(() => {
         if (reviewSelectionRequired) return;
@@ -255,7 +255,7 @@ export function useResultsTableProjection(core: ResultsCoreState, jobsState: Res
         if (!selectedDesignId || !tableDesigns.some((design) => design.id === selectedDesignId)) {
             setSelectedDesignId(tableDesigns[0].id);
         }
-    }, [activeTab, reviewSelectionRequired, tableDesigns, selectedDesignId]);
+    }, [activeTab, reviewSelectionRequired, tableDesigns, selectedDesignId, setSelectedDesignId]);
 
     useEffect(() => {
         if (!visibleSelectionRef.current) return;
@@ -290,6 +290,7 @@ export function useResultsTableProjection(core: ResultsCoreState, jobsState: Res
         sortField,
         sortDir,
         outputSourceFilter,
+        setCurrentPage,
     ]);
 
     useEffect(() => {
@@ -306,18 +307,18 @@ export function useResultsTableProjection(core: ResultsCoreState, jobsState: Res
         outputSourceSelectionJobRef.current = selectedJobId || null;
         setOutputSourceFilter(nextSource);
         setAntibodySourceFilter(nextSource);
-    }, [selectedJobId, activeJob?.awaiting_stage, activeJob?.current_stage, activeJob?.awaiting_payload?.candidate_dir, designs, activeJob, displayedDesignsData, serverTotalDesigns]);
+    }, [selectedJobId, activeJob?.awaiting_stage, activeJob?.current_stage, activeJob?.awaiting_payload?.candidate_dir, designs, activeJob, displayedDesignsData, serverTotalDesigns, manualOutputSourceSelectionRef, outputSourceSelectionJobRef, setAntibodySourceFilter, setOutputSourceFilter]);
 
     useEffect(() => {
         setRfReviewSet(null);
         setSelectedBackboneId(null);
         setSelectedDesignId('');
-    }, [selectedJobId, isPostRFantibodyReview]);
+    }, [selectedJobId, isPostRFantibodyReview, setRfReviewSet, setSelectedBackboneId, setSelectedDesignId]);
 
     useEffect(() => {
         if (!isPostRFantibodyReview) return;
         setSortField((current) => (current === 'name' ? 'backbone' : current));
-    }, [selectedJobId, isPostRFantibodyReview]);
+    }, [selectedJobId, isPostRFantibodyReview, setSortField]);
 
     return { priorNativeRead, nativeReadChanged, setNativeReadChanged, preferredAnalysisLens, selectedDesignSet, resultSetCounts, sourceScopedDesigns, boltzgenScopedDesigns, boltzgenClusterSummary, showBoltzgenClusterPanel, totalDesigns, totalPages, tableDesigns, predictionModelId, predictionDataTable, tableHasNativeConfidence, legacyTableScalars, inspectionDesigns, nativeEnvelope, nativeReadIdentity, nativeMatchingIds, nativePoints, displayedSortField, displayedSortDir, nativeTableScalars, predictionColumns, visibleDesignIds, visibleSelectionRef, tableScrollViewportRef, tablePanStateRef, tableSuppressClickUntilRef, visibleSelectedCount, allVisibleSelected, someVisibleSelected, parsedTopSelectionCount, activeReviewSetLabel, loadedSavedReviewFilterSet, loadedSavedDatasetDesignCount, activeLaunchReviewFilterSetId, activeLaunchDesignCount, canLaunchWorkingSet, activeCurrentSetLabel, activeResultSetLabel, publishedNativeJob, publishedNativeTotalQuery, publishedNativeTotal, activeBadgeLabel, paginationSubject, beginTablePan, moveTablePan, endTablePan, shouldSuppressTableClick };
 }

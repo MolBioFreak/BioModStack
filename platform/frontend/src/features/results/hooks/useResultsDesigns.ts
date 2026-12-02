@@ -75,9 +75,11 @@ export function useResultsDesigns(core: ResultsCoreState, jobsState: ResultsJobs
     const hasExplicitReviewSelection = !isPostRFantibodyReview || rfReviewSet !== null;
     const reviewSelectionRequired = isPostRFantibodyReview && !hasExplicitReviewSelection;
     const activeRfArtifactGroup = isPostRFantibodyReview && rfReviewSet ? rfReviewSet : undefined;
-    const activeSavedSubsetDesignIds = hasExplicitReviewSelection && appliedSavedReviewFilterSet?.design_ids?.length
-        ? appliedSavedReviewFilterSet.design_ids
-        : appliedSavedReviewFilterSet?.filter_state.native_snapshot ? [] : undefined;
+    const activeSavedSubsetDesignIds = useMemo(() => (
+        hasExplicitReviewSelection && appliedSavedReviewFilterSet?.design_ids?.length
+            ? appliedSavedReviewFilterSet.design_ids
+            : appliedSavedReviewFilterSet?.filter_state.native_snapshot ? [] : undefined
+    ), [appliedSavedReviewFilterSet, hasExplicitReviewSelection]);
     const activeReviewSourceSelection = useMemo<ReviewSourceSelectorValue>(() => {
         if (!isPostRFantibodyReview) return '';
         if (appliedSavedReviewFilterSet?.id) {
@@ -151,7 +153,7 @@ export function useResultsDesigns(core: ResultsCoreState, jobsState: ResultsJobs
             include_children: nativeRetryFilters.include_children, design_ids: nativeRetryFilters.design_ids} : {}),
         ...(exactJobScope ? { include_children: false } : {}),
     }), [exactJobScope, nativeRetryFilters, nativeResults, nativeQuery, scopedModelId, selectedJobId, isReviewStageJob, filterText, pageSize, currentPage, apiSortField, sortDir, selectedBackboneId, plddtMin, iptmMin, ipsaeMin, contactsMin, targetContactsMin, epitopeMaxDistValue, targetMaxDistValue, binderSizeMinValue, binderSizeMaxValue, cdrH1MinValue, cdrH1MaxValue, cdrH2MinValue, cdrH2MaxValue, cdrH3MinValue, cdrH3MaxValue, rogMinValue, rogMaxValue, rfdRogMinValue, rfdRogMaxValue, activeRfArtifactGroup, activeSavedSubsetDesignIds, backboneFilterApplies, forceBulkLoadForSorting]);
-    useEffect(() => { setSelectedDesignId(''); setCurrentPage(1); setNativeQuery({}); setNativeRetryFilters(null); }, [selectedJobId, resultSurface]);
+    useEffect(() => { setSelectedDesignId(''); setCurrentPage(1); setNativeQuery({}); setNativeRetryFilters(null); }, [selectedJobId, resultSurface, setCurrentPage, setNativeQuery, setNativeRetryFilters, setSelectedDesignId]);
     const bulkSelectionFilters = useMemo<DesignFilters>(() => ({
         ...designQueryFilters,
         limit: MAX_BULK_SELECTION_DESIGNS,
@@ -215,7 +217,7 @@ export function useResultsDesigns(core: ResultsCoreState, jobsState: ResultsJobs
         if (model !== resultSurface) params.delete('design_id');
         params.delete('artifact_id'); params.delete('target_state');
         navigate(`${location.pathname}${updateWorkflowResultViewSearch(params.toString(), { model })}`, { replace: true });
-    }, [location.pathname, location.search, navigate, resultSurface]);
+    }, [location.pathname, location.search, navigate, resultSurface, setCurrentPage]);
     const showPpiflowColumns = orderedDesigns.some((design) =>
         supportsViewerCapability(design, 'ppiflow_maturation_metrics')
     );
@@ -297,7 +299,7 @@ export function useResultsDesigns(core: ResultsCoreState, jobsState: ResultsJobs
         if (selectedDesign && !visibleReviewTabs.some((tab) => tab.id === activeTab)) {
             setActiveTab('overview');
         }
-    }, [activeTab, visibleReviewTabs, selectedDesign]);
+    }, [activeTab, selectedDesign, setActiveTab, visibleReviewTabs]);
     const selectedDesignLens = useMemo<AnalysisLens | null>(
         () => getAuthoritativeDesignLens(selectedDesign),
         [selectedDesign],
@@ -379,7 +381,7 @@ export function useResultsDesigns(core: ResultsCoreState, jobsState: ResultsJobs
         if (!backboneFilterApplies || !reviewBackboneRows.some((row) => row.id === selectedBackboneId)) {
             setSelectedBackboneId(null);
         }
-    }, [backboneFilterApplies, selectedBackboneId, reviewBackboneRows]);
+    }, [backboneFilterApplies, reviewBackboneRows, selectedBackboneId, setSelectedBackboneId]);
 
     return { rogMinValue, rogMaxValue, rfdRogMinValue, rfdRogMaxValue, binderSizeMinValue, binderSizeMaxValue, cdrH1MinValue, cdrH1MaxValue, cdrH2MinValue, cdrH2MaxValue, cdrH3MinValue, cdrH3MaxValue, epitopeMaxDistValue, targetMaxDistValue, useClientRenderedValueSort, apiSortField, isPostRFantibodyReview, hasExplicitReviewSelection, reviewSelectionRequired, activeRfArtifactGroup, activeSavedSubsetDesignIds, activeReviewSourceSelection, backboneFilterApplies, scopedModelId, nativeResultsAvailable, nativeResults, useClientSourcePagination, requiresClientOnlySort, forceBulkLoadForSorting, selectedResultsReader, usesGenericDesignWorkbench, isReviewStageJob, designQueryFilters, bulkSelectionFilters, nativeReadScope, designsError, retainedNativePage, displayedDesignsData, rawDesigns, serverTotalDesigns, clientDerivedResultsPolicy, clientDerivedResultsBlocked, canClientSortLoadedDesigns, designs, orderedDesigns, resultModelHierarchy, setResultSurface, showPpiflowColumns, selectedDesign, selectedDesignUnsupported, selectedDesignUnsupportedReason, selectedDesignSupportsStructureViewer, selectedDesignSupportsAntibodyAnalysis, selectedDesignSupportsPpiFlowAnalysis, selectedDesignSupportsSequenceAnalysis, selectedDesignReviewCapabilities, selectedDesignSupportsStructureSummary, selectedDesignSupportsAntibodyAnalyzer, selectedDesignSupportsChainMetrics, selectedDesignSupportsIpsae, hasNativeSpatialDocument, selectedDesignSupportsPaeMatrix, selectedDesignSupportsContactMap, selectedDesignCanRunStructureSummary, selectedDesignCanRunAntibodyAnalysis, selectedDesignCanRunChainMetrics, selectedDesignCanRunSequenceAnalysis, selectedDesignCanRunIpsae, selectedDesignCanRunPaeMatrix, selectedDesignCanRunContactMap, visibleReviewTabs, tableReviewCapabilities, availableSortOptions, selectedDesignLens, backboneSummary, gateCandidateBackboneSummary, gateRawBackboneSummary, gateFilteredBackboneSummary, currentGateBackboneSummary, reviewBackboneRows, availableReviewBackboneFamilyCount, reviewBackboneTotal, selectedReviewBackbone, designsData, showingPreviousPage, designsLoading, designsQueryFailed, designsPaused, designsFailureReason, designsQueryError, refetchDesigns, selectedDesignDetailData, selectedDesignError, selectedDesignLoading, backboneSummaryData };
 }

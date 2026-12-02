@@ -63,7 +63,7 @@ export function useSelectedDesignDetails(core: ResultsCoreState, jobsState: Resu
     useEffect(() => {
         if (!isPostRFantibodyReview) return;
         setRfMetricScope(preferredRfMetricScope);
-    }, [isPostRFantibodyReview, preferredRfMetricScope, selectedJobId]);
+    }, [isPostRFantibodyReview, preferredRfMetricScope, selectedJobId, setRfMetricScope]);
     const hasCdrAnnotation = Boolean(
         selectedDesign && (
             selectedDesign.cdr_h1_length ||
@@ -99,7 +99,7 @@ export function useSelectedDesignDetails(core: ResultsCoreState, jobsState: Resu
             return;
         }
         setColorMode('default');
-    }, [hasCdrAnnotation, hasCdrOverlay, selectedDesignLens, selectedJobId]);
+    }, [hasCdrAnnotation, hasCdrOverlay, selectedDesignLens, selectedJobId, setColorMode]);
     const antibodyDesignGroups = useMemo(() => {
         const grouped: Record<OutputSourceFilter, typeof designs> = { all: [], rfantibody: [], boltzgen: [], fampnn: [], caliby: [], ppiflow: [], confornets: [], esmfold2: [], imported: [], validation: [] };
         for (const design of orderedDesigns) {
@@ -250,7 +250,7 @@ export function useSelectedDesignDetails(core: ResultsCoreState, jobsState: Resu
         if (selectedDesignId && antibodyTabDesigns.length > 0 && !antibodyTabDesigns.some((d) => d.id === selectedDesignId)) {
             setSelectedDesignId(antibodyTabDesigns[0].id);
         }
-    }, [activeTab, antibodyTabDesigns, reviewSelectionRequired, selectedDesignId]);
+    }, [activeTab, antibodyTabDesigns, reviewSelectionRequired, selectedDesignId, setSelectedDesignId]);
     const antibodyLoopRows = useMemo<AntibodyLoopRow[]>(() => {
         if (!selectedDesign) return [];
         const rows: AntibodyLoopRow[] = [

@@ -210,6 +210,8 @@ export function useResultsJobs(core: ResultsCoreState) {
         selectedJobId,
         requestedDesignId,
         location.search,
+        setCurrentPage,
+        setSelectedDesignId,
     ]);
 
     useEffect(() => {
@@ -233,6 +235,8 @@ export function useResultsJobs(core: ResultsCoreState) {
         selectedJobId,
         requestedDesignId,
         location.search,
+        setCurrentPage,
+        setSelectedDesignId,
     ]);
 
     const handleSelectJob = useCallback((newId: string, replace = false) => {
@@ -256,7 +260,7 @@ export function useResultsJobs(core: ResultsCoreState) {
         } else {
             navigate('/designs', replace ? { replace: true } : undefined);
         }
-    }, [navigate, location.search, selectedJobId, jobs]);
+    }, [navigate, location.search, selectedJobId, jobs, setCurrentPage, setSelectedDesignId]);
     useEffect(() => {
         if (!showJobSelectorMenu) return;
         const handlePointerDown = (event: MouseEvent) => {
@@ -268,7 +272,7 @@ export function useResultsJobs(core: ResultsCoreState) {
         };
         document.addEventListener('mousedown', handlePointerDown);
         return () => document.removeEventListener('mousedown', handlePointerDown);
-    }, [showJobSelectorMenu]);
+    }, [jobSelectorRef, showJobSelectorMenu]);
 
     return { frustratometerIntegrationQuery, categoryVisibility, setCategoryVisibility, showJobSelectorMenu, setShowJobSelectorMenu, jobSelectorSearch, setJobSelectorSearch, debouncedJobSelectorSearch, setDebouncedJobSelectorSearch, routedJob, jobs, selectorJobs, nonNgsJobs, jobsById, activeJob, primaryResultModelId, frustratometerSurfaceAvailable, activeParentJob, activeChildJobs, activeJobHasDesignBearingChildren, selectableLineageChildJobs, selectableLineageChildJobIds, selectedLineageGroupKey, jobSelectorOptions, filteredJobSelectorOptions, groupedJobSelectorOptions, isAntibodyContext, isResequenceReviewContext, showReviewWorkingSetPanel, showBinderTargetConfidence, rfRawCount, rfFilteredCount, persistedSavedReviewFilterSets, savedReviewFilterSets, appliedSavedReviewFilterSet, availableCdrLoopIds, handleSelectJob, jobsData, jobsLoading, jobsError, jobsQueryError, refetchJobs, routedJobData, routedJobLoading, routedJobError, routedJobQueryError, refetchRoutedJob, resultSurface };
 }

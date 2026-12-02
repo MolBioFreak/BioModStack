@@ -108,7 +108,7 @@ export function useResultsFilterActions(core: ResultsCoreState, jobsState: Resul
         if (!savedReviewStatesEqual(appliedSavedReviewFilterSet.filter_state, currentSavedFilterState)) {
             setAppliedSavedFilterSetId(null);
         }
-    }, [appliedSavedReviewFilterSet, currentSavedFilterState]);
+    }, [appliedSavedReviewFilterSet, currentSavedFilterState, setAppliedSavedFilterSetId]);
 
     const applySavedReviewFilterSet = (filterSet: SavedReviewFilterSet) => {
         setNativeRetryFilters(null);

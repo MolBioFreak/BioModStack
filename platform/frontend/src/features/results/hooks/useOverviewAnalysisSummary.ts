@@ -145,7 +145,7 @@ export function useOverviewAnalysisSummary(core: ResultsCoreState, designsState:
             else acc.missing += 1;
             return acc;
         }, { cached: 0, running: 0, missing: 0, attention: 0 });
-    }, [selectedDesignId]);
+    }, [overviewAnalysisItems, selectedDesignId]);
     const runMissingOverviewAnalyses = useCallback(async () => {
         if (!selectedDesignId) return;
         const pendingItems = overviewAnalysisItems.filter((item) => (
@@ -176,7 +176,7 @@ export function useOverviewAnalysisSummary(core: ResultsCoreState, designsState:
             });
             return next;
         });
-    }, [selectedDesignId]);
+    }, [overviewAnalysisItems, selectedDesignId, setOverviewAnalysisActionErrors]);
     const runOverviewAnalysisItem = useCallback(async (item: typeof overviewAnalysisItems[number]) => {
         if (!selectedDesignId || item.busy || item.unavailableReason) return;
         setOverviewAnalysisActionErrors((current) => {
@@ -192,7 +192,7 @@ export function useOverviewAnalysisSummary(core: ResultsCoreState, designsState:
                 [item.key]: formatApiErrorMessage(error),
             }));
         }
-    }, [selectedDesignId]);
+    }, [selectedDesignId, setOverviewAnalysisActionErrors]);
     return { structureViewerAnalyses, antibodySelections, overviewAnalysisItems, overviewAnalysisCounts, runMissingOverviewAnalyses, runOverviewAnalysisItem };
 }
 
