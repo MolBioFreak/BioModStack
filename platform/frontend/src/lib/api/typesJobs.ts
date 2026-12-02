@@ -40,7 +40,7 @@ export interface Job {
     fampnn_analysis_overrides?: import('../../components/FampnnAnalysisControls').FampnnAnalysisOverrides;
     id: string;
     name: string;
-    status: 'queued' | 'running' | 'completed' | 'awaiting_input' | 'failed' | 'cancelled';
+    status: 'queued' | 'running' | 'paused' | 'completed' | 'awaiting_input' | 'failed' | 'cancelled';
     model_id: string;
     mode: string;
     params: Record<string, UntypedApiValue>;

@@ -1148,3 +1148,57 @@ describe('Defect 13: Contact editor bounds, no silent draft drop, and prior/RCSB
         expect(x0UseBtn.props.disabled).toBe(false);
     });
 });
+
+
+describe('Live browser follow-up: state-landscape-analysis gating', () => {
+    it('skips state-landscape-analysis fetch when results omit state_landscape_analysis even with Frustratometer partial', async () => {
+        const getStateAnalysis = vi.fn().mockRejectedValue(new Error('404 state landscape analysis is absent'));
+        const rolloutResults = makeBaseBioEmu2Results({ propagationMode: 'rollout', lagTimeNs: 10 });
+        const fRec = rolloutResults.records.find((r) => r.type === 'frustratometer_summary');
+        if (fRec && fRec.payload && typeof fRec.payload === 'object') {
+            (fRec.payload as Record<string, unknown>).status = 'partial';
+            (fRec.payload as Record<string, unknown>).requiredness = 'optional';
+        }
+        const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+        let renderer: ReturnType<typeof create> | null = null;
+        try {
+            await act(async () => {
+                renderer = create(
+                    <MemoryRouter initialEntries={['/designs/req-bioemu2-1']}>
+                        <QueryClientProvider client={qc}>
+                            <ConformationalMappingViewer
+                                requestId="req-bioemu2-1"
+                                services={{
+                                    getStatus: async () => ({
+                                        request_id: 'req-bioemu2-1',
+                                        job_id: 'req-bioemu2-1',
+                                        backend: 'bioemu2_ensemble',
+                                        status: 'completed',
+                                        job_status: 'completed',
+                                        progress: {},
+                                        failure_receipt: null,
+                                        retry_eligible: false,
+                                        result_contract_id: 'conformational_mapping_bioemu2_v1',
+                                        run_record: null,
+                                    }),
+                                    getProgress: async () => ({ request_id: 'req-bioemu2-1', status: 'completed', progress: {}, job_stage: null, job_progress: null }),
+                                    getLogs: async () => '',
+                                    getFailureReceipts: async () => [],
+                                    getResults: async () => rolloutResults,
+                                    getStateAnalysis,
+                                }}
+                            />
+                        </QueryClientProvider>
+                    </MemoryRouter>,
+                );
+            });
+            await flush(25);
+            expect(getStateAnalysis).not.toHaveBeenCalled();
+            const fullText = textOf(renderer!.root);
+            expect(fullText).not.toMatch(/State analysis is unavailable/i);
+        } finally {
+            await act(async () => { renderer?.unmount(); });
+            qc.clear();
+        }
+    });
+});

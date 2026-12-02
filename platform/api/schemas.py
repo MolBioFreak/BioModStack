@@ -83,6 +83,7 @@ class JobStatus(str, Enum):
     """Job status enum."""
     QUEUED = "queued"
     RUNNING = "running"
+    PAUSED = "paused"
     COMPLETED = "completed"
     AWAITING_INPUT = "awaiting_input"
     FAILED = "failed"

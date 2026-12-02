@@ -753,3 +753,85 @@ async def test_submit_request_offloads_runtime_hashing_off_event_loop_with_heart
             assert exc_info.value.status_code == 503
     finally:
         await core_engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_request_status_returns_admitted_bioemu2_propagation_request(tmp_path: Path) -> None:
+    import routers.conformational_mapping as cm_router
+    from database import Base
+    from models import ConformationalMappingRequest, Job
+    from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+
+    db_path = tmp_path / 'cm_status_clone.db'
+    engine = create_async_engine(f'sqlite+aiosqlite:///{db_path}')
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    factory = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+
+    req_id = '11111111-2222-3333-4444-555555555555'
+    admitted = {
+        'schema_name': 'cm_request',
+        'schema_version': 1,
+        'request_id': req_id,
+        'backend': BIOEMU2_BACKEND,
+        'ordered_seeds': [42],
+        'samples_per_seed': 2,
+        'frustratometer_requiredness': 'optional',
+        'frustratometer_selection': {'max_candidates': 4, 'selection_mode': 'evenly_spaced'},
+        'bioemu2': {
+            'mode': 'equilibrium',
+            'sampling_kind': 'propagation',
+            'num_steps': 20,
+            'propagation': {
+                'propagation_mode': 'rollout',
+                'lag_time_ns': 10.0,
+                'rollout_steps': 2,
+                'x0_sources': [{'source_id': 'cm_src_x0_test', 'x0_index': 0}],
+            },
+        },
+        'run_record': {'name': 'BioEmu2 rollout', 'notes': 'clone check'},
+    }
+    try:
+        async with factory() as session:
+            session.add(Job(
+                id=req_id, name='BioEmu2 rollout', model_id='conformational_mapping',
+                mode='map', status='completed', params={'cm_request_path': '/tmp/r.json'},
+            ))
+            session.add(ConformationalMappingRequest(
+                request_id=req_id, job_id=req_id, backend=BIOEMU2_BACKEND,
+                status='completed', result_contract_id='conformational_mapping_bioemu2_v1',
+                owner_principal_id='local-personal-workflow',
+                request_sha256='a' * 64, resume_key='b' * 64,
+                request_json=admitted, coordinate_plan_json={}, progress_json={},
+            ))
+            await session.commit()
+
+        fake_req = types.SimpleNamespace(headers={}, state=types.SimpleNamespace())
+        async with factory() as session:
+            payload = await cm_router.request_status(req_id, fake_req, session=session)
+        assert payload['request'] == admitted
+        assert payload['request']['bioemu2']['sampling_kind'] == 'propagation'
+        assert payload['request']['bioemu2']['propagation']['propagation_mode'] == 'rollout'
+        assert payload['request']['bioemu2']['propagation']['rollout_steps'] == 2
+        assert payload['request']['bioemu2']['num_steps'] == 20
+        assert payload['request']['samples_per_seed'] == 2
+        assert payload['request']['frustratometer_selection']['max_candidates'] == 4
+    finally:
+        await engine.dispose()
+
+
+def test_job_response_accepts_paused_status_for_md_child_jobs() -> None:
+    from datetime import datetime, timezone
+    from schemas import JobResponse, JobStatus
+
+    assert JobStatus.PAUSED.value == 'paused'
+    resp = JobResponse(
+        id='component:paused-md-child',
+        name='MD child paused',
+        model_id='molecular_dynamics',
+        mode='replica',
+        status='paused',
+        created_at=datetime.now(timezone.utc),
+        params={},
+    )
+    assert resp.status == JobStatus.PAUSED

@@ -1795,6 +1795,8 @@ async def request_status(
     record = await _authorized_record(request_id, request, session)
     job = await session.get(Job, record.job_id)
     status, progress, failure_receipt = _project_request_state(record, job)
+    raw_request_json = getattr(record, "request_json", None)
+    admitted_request = dict(raw_request_json) if isinstance(raw_request_json, dict) and raw_request_json else None
     return {
         "request_id": record.request_id, "job_id": record.job_id, "backend": record.backend,
         "status": status, "job_status": job.status if job else None,
@@ -1802,7 +1804,8 @@ async def request_status(
         "progress": progress, "failure_receipt": failure_receipt,
         "retry_eligible": status in {"failed", "cancelled"},
         "result_contract_id": record.result_contract_id,
-        "run_record": (getattr(record, "request_json", {}) or {}).get("run_record"),
+        "run_record": (admitted_request or {}).get("run_record"),
+        "request": admitted_request,
     }
 
 

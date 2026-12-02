@@ -466,13 +466,21 @@ export function ConformationalMappingViewer({
         try { return { data: canonicalStateLandscapeAnalysis(parsed.data.value), error: null as string | null }; }
         catch (value) { return { data: null, error: value instanceof Error ? value.message : 'Canonical state-analysis authority is malformed.' }; }
     }, [parsed.data]);
+    const hasStateLandscapeRecord = Boolean(
+        parsed.data?.value.records.some((record) => record.type === 'state_landscape_analysis'),
+    );
     const stateAnalysisSummary = useQuery({
         queryKey: ['cm-state-landscape-analysis', requestId],
         queryFn: () => (services?.getStateAnalysis || getCmStateLandscapeAnalysis)(requestId),
-        enabled: status.data?.status === 'completed' && APPROVED_CM_CONTRACTS.has(status.data.result_contract_id),
+        enabled: status.data?.status === 'completed'
+            && APPROVED_CM_CONTRACTS.has(status.data.result_contract_id)
+            && hasStateLandscapeRecord,
         retry: false,
     });
     const stateAnalysisSummaryParsed = useMemo(() => {
+        if (!hasStateLandscapeRecord) {
+            return { data: null, error: null as string | null };
+        }
         if (stateAnalysisSummary.isError) {
             return { data: null, error: cmApiError(stateAnalysisSummary.error, 'State-analysis summary is unavailable.') };
         }
@@ -483,11 +491,8 @@ export function ConformationalMappingViewer({
             return { data: summary, error: null as string | null };
         }
         catch (value) { return { data: null, error: value instanceof Error ? value.message : 'State-analysis projection is malformed.' }; }
-    }, [stateAnalysisSummary.data, stateAnalysisSummary.error, stateAnalysisSummary.isError, stateLandscapeAuthority.data, stateLandscapeAuthority.error]);
-    const hasStateLandscapeRecord = Boolean(
-        parsed.data?.value.records.some((record) => record.type === 'state_landscape_analysis'),
-    );
-    const stateAnalysisSummaryError = frustratometerSkipped && !hasStateLandscapeRecord
+    }, [hasStateLandscapeRecord, requestId, stateAnalysisSummary.data, stateAnalysisSummary.error, stateAnalysisSummary.isError, stateLandscapeAuthority.data, stateLandscapeAuthority.error]);
+    const stateAnalysisSummaryError = !hasStateLandscapeRecord
         ? null
         : (stateAnalysisSummaryParsed.error
             || (stateAnalysisSummary.isError ? cmApiError(stateAnalysisSummary.error, 'State-analysis summary is unavailable.') : null));
