@@ -1,6 +1,5 @@
 import { lazy, Suspense } from 'react';
 import { Navigate, Routes, Route, useLocation, useParams } from 'react-router-dom';
-import { HotkeysProvider } from '@blueprintjs/core';
 import { Layout } from './components/Layout';
 import { ExecutionPlacementProvider } from './contexts/ExecutionPlacementContext';
 import { GlobalExperimentProvider } from './components/experiments/GlobalExperimentContext';
@@ -78,7 +77,6 @@ function App() {
   const { features: bmsFeatures, resolved: bmsFeaturesResolved, known: bmsFeaturesKnown } = useResolvedBmsFeatures();
 
   return (
-    <HotkeysProvider>
       <ExecutionPlacementProvider>
         <GlobalExperimentProvider>
           <Layout>
@@ -174,7 +172,6 @@ function App() {
           </Layout>
         </GlobalExperimentProvider>
       </ExecutionPlacementProvider>
-    </HotkeysProvider>
   );
 }
 

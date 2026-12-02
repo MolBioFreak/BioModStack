@@ -38,10 +38,6 @@ function manualChunks(id: string): string | undefined {
   // imports vendor-react/Plotly, producing a production-only circular init crash.
   if (id.includes('\0commonjsHelpers.js') || normalized.includes('commonjsHelpers.js')) return 'vendor-react'
 
-  // Keep large generated MolBio demo data out of the route/app chunk so the
-  // sequence editor can request it only when that workspace is opened.
-  if (normalized.includes('demoConstructs.generated')) return 'molbio-demo-data'
-
   if (!normalized.includes('/node_modules/')) return undefined
 
   if (
@@ -51,13 +47,6 @@ function manualChunks(id: string): string | undefined {
     normalized.includes('/node_modules/@tanstack/react-query/')
   ) {
     return 'vendor-react'
-  }
-
-  if (
-    normalized.includes('/node_modules/@blueprintjs/') ||
-    normalized.includes('/node_modules/@popperjs/')
-  ) {
-    return 'vendor-blueprint'
   }
 
   if (
