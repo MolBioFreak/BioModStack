@@ -1,0 +1,45 @@
+import type { ProtenixComponent } from '../../components/protenixChemistry';
+import type { Residue } from '../../utils/pdbUtils';
+
+export interface StructurePredictionTemplateProps {
+    onBack: () => void;
+    initialValues?: Record<string, UntypedApiValue>;
+    onDraftChange?: (draft: Record<string, UntypedApiValue>) => void;
+    onOpenTemplateManager?: (context: {
+        currentParams?: Record<string, UntypedApiValue>;
+        currentModelId?: string;
+        currentMode?: string;
+        baseTemplateId?: string;
+    }) => void;
+    sourceSequenceId?: string | null;
+    mdDraftId?: string | null;
+    returnTemplate?: 'molecular_dynamics' | null;
+}
+
+export type TargetGeometryMode = 'flexible' | 'conditioned' | 'frozen';
+
+export interface ContinuationChainItem {
+    model_number: number;
+    id: string;
+    auth_asym_id?: string;
+    sequence: string;
+    component?: ProtenixComponent;
+}
+
+export interface FocusedResidueState {
+    seqIndex: number;
+    aa: string;
+    residue?: Residue;
+}
+
+export interface MsaCacheResult {
+    key: string;
+    state: string;
+    error: string | null;
+}
+
+export interface ProteinBatchTarget {
+    id: string;
+    name: string;
+    role: string;
+}
