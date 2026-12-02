@@ -173,38 +173,113 @@ def _plan_uses_opendde(plan: SelectedExecutionPlan | None) -> bool:
     return False
 
 
+def _plan_has_opendde_backbone_design(plan: SelectedExecutionPlan | None) -> bool:
+    if plan is None:
+        return False
+    metadata = getattr(plan, 'metadata', None)
+    for component in (*getattr(metadata, 'static_components', ()), *getattr(metadata, 'dynamic_templates', ())):
+        comp_key = str(getattr(component, 'component_key', '') or '')
+        authority = str(getattr(component, 'authority', '') or '')
+        if comp_key == 'OpenDDEDesignBackbone' or 'OpenDDEDesignBackbone' in authority:
+            return True
+    return False
+
+
+def _opendde_co_nested_settings(params: dict[str, Any] | None) -> dict[str, Any]:
+    if not isinstance(params, dict):
+        return {}
+    raw = params.get('pcad_opendde_co_settings_json') or params.get('opendde_co_settings')
+    if isinstance(raw, str) and raw.strip():
+        try:
+            raw = json.loads(raw)
+        except ValueError:
+            return {}
+    return dict(raw) if isinstance(raw, dict) else {}
+
+
+def _opendde_bool_flag(value: Any, default: bool) -> bool:
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    text = str(value).strip().lower()
+    if text in {'true', '1', 'yes', 'on'}:
+        return True
+    if text in {'false', '0', 'no', 'off'}:
+        return False
+    return default
+
+
 def _validate_remote_opendde_contract(job: Any, effective_params: dict[str, Any], plan: SelectedExecutionPlan | None) -> None:
-    model_id = str(getattr(job, 'model_id', '') or '').lower()
+    model_id = str(getattr(job, 'model_id', '') or '').strip().lower()
+    mode = str(getattr(job, 'mode', '') or '').strip().lower()
     is_opendde_model = model_id == 'opendde'
     is_cm_model = model_id == 'conformational_mapping'
+    is_co_design = (
+        (is_opendde_model and mode == 'design_backbone')
+        or str(effective_params.get('pcad_backend') or '').strip().lower() == 'opendde_co'
+        or str(effective_params.get('generator') or '').strip().lower() == 'opendde_co'
+        or _plan_has_opendde_backbone_design(plan)
+    )
     uses_opendde = (
         is_opendde_model
+        or is_co_design
         or str(effective_params.get('pred_method') or '').strip().lower() == 'opendde'
         or _plan_uses_opendde(plan)
     )
     if not uses_opendde:
         return
-    if is_opendde_model and effective_params.get('pred_method', 'opendde') != 'opendde':
+    if is_opendde_model and not is_co_design and effective_params.get('pred_method', 'opendde') != 'opendde':
         raise RemoteBundleError('A mixed model invocation requires separate model-native MSA preparation')
-    if is_opendde_model or effective_params.get('opendde_checkpoint') is not None:
-        raw_ckpt = str(effective_params.get('opendde_checkpoint') or 'opendde_v2').strip().lower()
+    merged_params = dict(effective_params)
+    if is_co_design:
+        nested_co = _opendde_co_nested_settings(effective_params)
+        for key in (
+            'opendde_use_msa',
+            'opendde_msa_backend',
+            'opendde_checkpoint',
+            'opendde_layernorm_type',
+            'opendde_use_rna_msa',
+            'opendde_cp_size',
+            'opendde_kernel_mode',
+        ):
+            if key in nested_co and nested_co[key] is not None:
+                merged_params[key] = nested_co[key]
+    if is_co_design:
+        for candidate in (effective_params.get('opendde_checkpoint'), merged_params.get('opendde_checkpoint') or 'opendde_v2_co'):
+            if candidate is None or (isinstance(candidate, str) and not candidate.strip()):
+                continue
+            raw_ckpt = str(candidate).strip().lower()
+            if 'v1' in raw_ckpt or raw_ckpt != 'opendde_v2_co':
+                raise RemoteBundleError(
+                    f'OpenDDE masked backbone design requires opendde_v2_co before remote bundling; rejected: {raw_ckpt}'
+                )
+    elif is_opendde_model or merged_params.get('opendde_checkpoint') is not None:
+        raw_ckpt = str(merged_params.get('opendde_checkpoint') or 'opendde_v2').strip().lower()
         if 'v1' in raw_ckpt or raw_ckpt not in {'opendde_v2', 'opendde_v2_co'}:
             raise RemoteBundleError(f'OpenDDE v1 or unsupported checkpoint rejected before remote bundling: {raw_ckpt}')
     for dependency in getattr(plan, 'dependencies', ()) or ():
         rel = str(getattr(dependency, 'relative_path', '') or '')
         if rel.lower().startswith('opendde/') and 'v1' in Path(rel).name.lower():
             raise RemoteBundleError(f'OpenDDE v1 checkpoint dependency rejected before remote bundling: {rel}')
-    raw_backend = str(effective_params.get('opendde_msa_backend') or 'auto').strip().lower()
+        if is_co_design and rel.lower() == 'opendde/checkpoint/opendde_v2.pt':
+            raise RemoteBundleError(f'OpenDDE CO design requires opendde_v2_co.pt, not {rel}')
+    raw_backend = str(merged_params.get('opendde_msa_backend') or ('' if is_co_design else 'auto')).strip().lower()
     if raw_backend == 'local':
         raise RemoteBundleError('OpenDDE local MSA search is forbidden for remote execution')
-    raw_ln = str(effective_params.get('opendde_layernorm_type') or 'torch').strip().lower()
+    if effective_params.get('opendde_layernorm_type') is not None:
+        top_ln = str(effective_params.get('opendde_layernorm_type') or 'torch').strip().lower()
+        if top_ln not in {'torch', 'fast_layernorm'}:
+            raise RemoteBundleError(f'Unsupported opendde_layernorm_type before remote bundling: {top_ln!r}')
+    raw_ln = str(merged_params.get('opendde_layernorm_type') or 'torch').strip().lower()
     if raw_ln not in {'torch', 'fast_layernorm'}:
         raise RemoteBundleError(f'Unsupported opendde_layernorm_type before remote bundling: {raw_ln!r}')
-    use_msa_flag = str(effective_params.get('opendde_use_msa', True)).lower() != 'false' and raw_backend != 'none'
-    if str(effective_params.get('opendde_use_rna_msa', False)).lower() == 'true' and not use_msa_flag:
+    default_use_msa = not is_co_design
+    use_msa_flag = _opendde_bool_flag(merged_params.get('opendde_use_msa'), default=default_use_msa) and raw_backend != 'none'
+    if _opendde_bool_flag(merged_params.get('opendde_use_rna_msa'), default=False) and not use_msa_flag:
         raise RemoteBundleError('OpenDDE v2 RNA MSA (opendde_use_rna_msa=true) requires opendde_use_msa=true')
-    if effective_params.get('opendde_cp_size') is not None:
-        raw_cp = effective_params.get('opendde_cp_size')
+    if merged_params.get('opendde_cp_size') is not None:
+        raw_cp = merged_params.get('opendde_cp_size')
         if isinstance(raw_cp, bool):
             raise RemoteBundleError(f'Invalid opendde_cp_size before remote bundling: {raw_cp!r}')
         if isinstance(raw_cp, str) and raw_cp.strip().isdigit():
@@ -215,7 +290,7 @@ def _validate_remote_opendde_contract(job: Any, effective_params: dict[str, Any]
             raise RemoteBundleError(f'Invalid opendde_cp_size before remote bundling: {raw_cp!r}')
         if not 1 <= cp_size <= 8:
             raise RemoteBundleError(f'opendde_cp_size must be between 1 and 8, got {cp_size}')
-        if cp_size > 1 and str(effective_params.get('opendde_kernel_mode') or 'auto').strip().lower() == '0':
+        if cp_size > 1 and str(merged_params.get('opendde_kernel_mode') or 'auto').strip().lower() == '0':
             raise RemoteBundleError('Multi-GPU OpenDDE context parallelism (opendde_cp_size > 1) requires OPENDDE_KERNEL != 0')
     if is_cm_model and effective_params.get('cm_request_path'):
         cm_path = Path(str(effective_params['cm_request_path']))
@@ -254,7 +329,7 @@ def _validate_remote_opendde_contract(job: Any, effective_params: dict[str, Any]
         raise RemoteBundleError('OpenDDE local MSA search is forbidden for remote execution')
     if is_cm_model:
         return
-    search = str(effective_params.get('opendde_use_msa', True)).lower() != 'false' and raw_backend != 'none'
+    search = use_msa_flag
     if all_generated_services:
         if active_generated_services and any(
             str(getattr(svc, 'provider', '') or '').strip().lower() == 'local'
@@ -321,7 +396,7 @@ def resolve_job_result_contract(job: Any) -> dict[str, Any]:
     """Resolve the exact local ingestion contract bound into a remote attempt."""
     from .workflow_contract import get_workflow_adapter
 
-    return get_workflow_adapter(getattr(job, "model_id", None), getattr(job, "mode", None)).resolve_result_contract(job)
+    return get_workflow_adapter(getattr(job, "model_id", None), getattr(job, "mode", None), getattr(job, "params", None)).resolve_result_contract(job)
 
 
 def _source_archive_members(archive_path: Path) -> tuple[RemoteFileRecord, ...]:
@@ -963,7 +1038,7 @@ def _input_assets(
     from .workflow_contract import get_workflow_adapter
 
     destinations.update(
-        get_workflow_adapter(native_invocation.model_id, native_invocation.mode).extra_destination_keys(
+        get_workflow_adapter(native_invocation.model_id, native_invocation.mode, params).extra_destination_keys(
             native_invocation.model_id, native_invocation.mode, params
         )
     )
@@ -1091,7 +1166,9 @@ def _input_assets(
         path = Path(reference["source_path"])
         digest = hashlib.sha256(str(path).encode("utf-8")).hexdigest()[:16]
         selected.setdefault(path, f"{digest}/{path.name}")
-    if native_invocation.model_id == 'opendde' or _plan_uses_opendde(native_invocation.execution_plan):
+    if (native_invocation.model_id == 'opendde'
+            or _plan_uses_opendde(native_invocation.execution_plan)
+            or str(params.get('pcad_backend') or params.get('generator') or '').strip().lower() == 'opendde_co'):
         from scripts.lib.portable_inputs import _contained, native_reference_fields
         prepared_msa = params.get('opendde_prepared_msa_dir')
         if prepared_msa:
@@ -1126,6 +1203,37 @@ def _input_assets(
                 raise RemoteBundleError(f'Declared OpenDDE input is not a regular file: {file_key}')
             f_digest = hashlib.sha256(str(target_path).encode('utf-8')).hexdigest()[:16]
             selected.setdefault(target_path, f'{f_digest}/{target_path.name}')
+        nested_co = _opendde_co_nested_settings(params)
+        for nested_file_key in (
+            'opendde_motif_structure_path',
+            'opendde_target_structure_path',
+            'opendde_target_ligand_sdf',
+            'motif_structure_path',
+            'target_structure_path',
+            'target_ligand_sdf',
+        ):
+            raw_nested_file = nested_co.get(nested_file_key)
+            if not raw_nested_file:
+                continue
+            nested_path = _contained(raw_nested_file, input_roots)
+            if not nested_path.is_file():
+                raise RemoteBundleError(f'Declared nested OpenDDE CO input is not a regular file: {nested_file_key}')
+            nf_digest = hashlib.sha256(str(nested_path).encode('utf-8')).hexdigest()[:16]
+            selected.setdefault(nested_path, f'{nf_digest}/{nested_path.name}')
+        for inline_components in (nested_co.get('complex_components'), params.get('complex_components')):
+            if not isinstance(inline_components, list):
+                continue
+            for comp in inline_components:
+                if not isinstance(comp, dict):
+                    continue
+                for ref_key in ('ligand_file', 'templatesPath', 'unpairedMsaPath', 'pairedMsaPath'):
+                    raw_comp_file = comp.get(ref_key)
+                    if not isinstance(raw_comp_file, str) or not raw_comp_file.strip():
+                        continue
+                    comp_path = _contained(raw_comp_file, input_roots)
+                    if comp_path.is_file():
+                        cf_digest = hashlib.sha256(str(comp_path).encode('utf-8')).hexdigest()[:16]
+                        selected.setdefault(comp_path, f'{cf_digest}/{comp_path.name}')
         # Discover nested ligand_file / MSA paths inside OpenDDE complex JSONs
         complex_docs = []
         for doc_key in ('complex_json_path', 'opendde_complex_components_file'):
@@ -1336,6 +1444,49 @@ def _rewrite_md_source_provenance(value: str, path_map: dict[str, str]) -> str:
         snapshot = document.get(section)
         if isinstance(snapshot, dict) and isinstance(snapshot.get(field), str):
             snapshot[field] = _rewrite(snapshot[field], path_map)
+    return json.dumps(document, separators=(',', ':'))
+
+
+def _rewrite_opendde_co_settings_json(value: str, path_map: dict[str, str]) -> str:
+    """Relocate controller-side file paths nested inside --pcad_opendde_co_settings_json."""
+    document = json.loads(value)
+    if not isinstance(document, dict):
+        return value
+    for field in (
+        'opendde_motif_structure_path',
+        'opendde_target_structure_path',
+        'opendde_target_ligand_sdf',
+        'motif_structure_path',
+        'target_structure_path',
+        'target_ligand_sdf',
+    ):
+        raw = document.get(field)
+        if isinstance(raw, str) and raw:
+            document[field] = _rewrite(raw, path_map)
+    components = document.get('complex_components')
+    if isinstance(components, list):
+        for comp in components:
+            if not isinstance(comp, dict):
+                continue
+            for field in ('ligand_file', 'templatesPath', 'unpairedMsaPath', 'pairedMsaPath'):
+                raw = comp.get(field)
+                if isinstance(raw, str) and raw:
+                    comp[field] = _rewrite(raw, path_map)
+    return json.dumps(document, separators=(',', ':'))
+
+
+def _rewrite_opendde_complex_components_json(value: str, path_map: dict[str, str]) -> str:
+    """Relocate controller-side file paths inside inline --complex_components JSON."""
+    document = json.loads(value)
+    if not isinstance(document, list):
+        return value
+    for comp in document:
+        if not isinstance(comp, dict):
+            continue
+        for field in ('ligand_file', 'templatesPath', 'unpairedMsaPath', 'pairedMsaPath'):
+            raw = comp.get(field)
+            if isinstance(raw, str) and raw:
+                comp[field] = _rewrite(raw, path_map)
     return json.dumps(document, separators=(',', ':'))
 
 
@@ -2386,7 +2537,7 @@ def prepare_remote_bundle(
 
     from .workflow_contract import get_workflow_adapter
 
-    workflow_adapter = get_workflow_adapter(str(job.model_id), str(job.mode))
+    workflow_adapter = get_workflow_adapter(str(job.model_id), str(job.mode), effective_params)
     workflow_adapter.verify_bundle_inputs(job)
     native_references: list[dict[str, Any]] = []
     input_discovery_params = workflow_adapter.prepare_input_discovery_params(job, effective_params)
@@ -2469,6 +2620,10 @@ def prepare_remote_bundle(
     translated_command = workflow_adapter.rewrite_remote_command(
         job, list(command), translated_command, path_map
     )
+    if workflow_adapter.name != 'opendde' and '--pcad_opendde_co_settings_json' in command:
+        position = command.index('--pcad_opendde_co_settings_json') + 1
+        if position < len(translated_command):
+            translated_command[position] = _rewrite_opendde_co_settings_json(str(command[position]), path_map)
     if job.mode == 'blind_pose' and job.model_id == 'esmfold2' and '--blind_pose_candidate_pdbs' in command:
         position = command.index('--blind_pose_candidate_pdbs') + 1
         translated_command[position] = _rewrite_maturation_pdb_paths(str(command[position]), path_map)

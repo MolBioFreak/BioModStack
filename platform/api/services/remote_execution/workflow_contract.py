@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from datetime import datetime
 import json
 from pathlib import Path
+from collections.abc import Mapping
 from typing import Any, Literal
 
 
@@ -72,7 +73,7 @@ class WorkflowLifecycleAdapter:
     staged_inputs: tuple[StagedInputDecl, ...] = ()
     derived_bindings: tuple[DerivedBinding, ...] = ()
 
-    def matches(self, model_id: str, mode: str) -> bool:
+    def matches(self, model_id: str, mode: str, params: Mapping[str, Any] | None = None) -> bool:
         return True
 
     def resolve_result_contract(self, job: Any) -> dict[str, Any]:
@@ -569,6 +570,15 @@ class ResequenceWorkflowAdapter(WorkflowLifecycleAdapter):
             job.params = {**dict(job.params or {}), "plr_final_candidate_dir": str(final_candidates)}
 
 
+def _is_opendde_co_params(params: Mapping[str, Any] | None) -> bool:
+    if not isinstance(params, Mapping):
+        return False
+    return (
+        str(params.get("generator") or "").strip().lower() == "opendde_co"
+        or str(params.get("pcad_backend") or "").strip().lower() == "opendde_co"
+    )
+
+
 class Rfd4WorkflowAdapter(WorkflowLifecycleAdapter):
     name = "rfd4_proteina"
     derived_bindings = (
@@ -576,10 +586,12 @@ class Rfd4WorkflowAdapter(WorkflowLifecycleAdapter):
         DerivedBinding("env", "BMS_RFD4_ORACLE_RUNTIME"),
     )
 
-    def matches(self, model_id: str, mode: str) -> bool:
-        return model_id == "rfd4_proteina" or (
-            model_id == "protein_modification_experimental" and mode == "de_novo_design"
-        )
+    def matches(self, model_id: str, mode: str, params: Mapping[str, Any] | None = None) -> bool:
+        if model_id == "rfd4_proteina":
+            return True
+        if model_id == "protein_modification_experimental" and mode == "de_novo_design":
+            return not _is_opendde_co_params(params)
+        return False
 
     def prepare_remote_environment(
         self,
@@ -625,8 +637,35 @@ class OpenDDEWorkflowAdapter(WorkflowLifecycleAdapter):
         DerivedBinding("env", "BMS_OPENDDE_GPU_IDS"),
     )
 
-    def matches(self, model_id: str, mode: str) -> bool:
-        return model_id == "opendde"
+    def matches(self, model_id: str, mode: str, params: Mapping[str, Any] | None = None) -> bool:
+        return model_id == "opendde" or (
+            model_id == "protein_modification_experimental"
+            and mode == "de_novo_design"
+            and _is_opendde_co_params(params)
+        )
+
+    def rewrite_remote_command(
+        self,
+        job: Any,
+        command: list[str],
+        translated_command: list[str],
+        path_map: dict[str, str],
+    ) -> list[str]:
+        from .bundle import (
+            _rewrite_opendde_co_settings_json,
+            _rewrite_opendde_complex_components_json,
+        )
+
+        updated = list(translated_command)
+        if "--pcad_opendde_co_settings_json" in command:
+            position = command.index("--pcad_opendde_co_settings_json") + 1
+            if position < len(updated):
+                updated[position] = _rewrite_opendde_co_settings_json(str(command[position]), path_map)
+        if "--complex_components" in command:
+            position = command.index("--complex_components") + 1
+            if position < len(updated):
+                updated[position] = _rewrite_opendde_complex_components_json(str(command[position]), path_map)
+        return updated
 
 
 _DEFAULT_ADAPTER = GenericNextflowAdapter()
@@ -655,11 +694,19 @@ def list_workflow_adapters() -> tuple[WorkflowLifecycleAdapter, ...]:
     return tuple(_WORKFLOW_ADAPTERS) + (_DEFAULT_ADAPTER,)
 
 
-def get_workflow_adapter(model_id: str | None, mode: str | None = None) -> WorkflowLifecycleAdapter:
+def get_workflow_adapter(
+    model_id: str | None,
+    mode: str | None = None,
+    params: Mapping[str, Any] | None = None,
+) -> WorkflowLifecycleAdapter:
     normalized_model = str(model_id or "").strip().lower()
     normalized_mode = str(mode or "").strip().lower()
     for adapter in _WORKFLOW_ADAPTERS:
-        if adapter.matches(normalized_model, normalized_mode):
+        try:
+            matched = adapter.matches(normalized_model, normalized_mode, params)
+        except TypeError:
+            matched = adapter.matches(normalized_model, normalized_mode)
+        if matched:
             return adapter
     return _DEFAULT_ADAPTER
 
@@ -671,8 +718,12 @@ def build_workflow_execution_plan(
     params: dict[str, Any] | None = None,
 ) -> WorkflowExecutionPlan:
     """Project a job + optional compiled SelectedExecutionPlan into a typed plan."""
-    adapter = get_workflow_adapter(getattr(job, "model_id", None), getattr(job, "mode", None))
     effective_params = dict(params if params is not None else (getattr(job, "params", None) or {}))
+    adapter = get_workflow_adapter(
+        getattr(job, "model_id", None),
+        getattr(job, "mode", None),
+        effective_params,
+    )
     runtime_assets: list[RuntimeAssetDecl] = []
     if execution_plan is not None:
         metadata = getattr(execution_plan, "metadata", None)
