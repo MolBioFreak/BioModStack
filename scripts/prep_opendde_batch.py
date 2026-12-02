@@ -19,6 +19,7 @@ OpenDDE v2 trunk distance_constraint.site bounds (<= 32 A).
 from __future__ import annotations
 
 import argparse
+import copy
 import difflib
 import json
 import re
@@ -38,6 +39,7 @@ from opendde_chemistry import (
     MODEL_VERSION,
     WEIGHTS_LICENSE,
     validate_checkpoint_name,
+    validate_chemistry,
 )
 
 AA_CODES = {
@@ -425,6 +427,44 @@ def parse_seeds(raw: str | None) -> list[int]:
     return seeds or [101]
 
 
+def _load_optional_constraint(raw_json: str | None, raw_file: str | None, label: str) -> dict[str, object] | None:
+    text = (raw_json or '').strip()
+    if text and text.lower() not in {'null', 'none'}:
+        payload = json.loads(text)
+    elif (raw_file or '').strip():
+        payload = json.loads(Path(str(raw_file).strip()).read_text(encoding='utf-8'))
+    else:
+        return None
+    if not isinstance(payload, dict) or not payload:
+        raise ValueError(f'OpenDDE {label} must be a non-empty JSON object')
+    return payload
+
+
+def _canonicalize_copy(item: dict[str, object], *, default_copy: int | None = None, label: str = 'selector') -> dict[str, object]:
+    out = copy.deepcopy(item)
+    if 'copy_index' in out:
+        ci = out.pop('copy_index')
+        if ci is not None:
+            if 'copy' in out and out['copy'] is not None and out['copy'] != ci:
+                raise ValueError(f'Conflicting copy and copy_index in {label}')
+            out['copy'] = ci
+    if default_copy is not None and out.get('copy') is None:
+        out['copy'] = default_copy
+    return out
+
+
+def _positional_chain_letter(index_zero_based: int) -> str:
+    alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ'
+    n = index_zero_based
+    chars: list[str] = []
+    while True:
+        chars.append(alphabet[n % 26])
+        n = n // 26 - 1
+        if n < 0:
+            break
+    return ''.join(reversed(chars))
+
+
 def build_entry(
     name: str,
     chain_sequences: list[tuple[str, str]],
@@ -436,6 +476,10 @@ def build_entry(
     epitope_residues: list[tuple[str, int]] | None = None,
     enable_epitope_constraint: bool = False,
     epitope_max_distance: float = 8.0,
+    distance_constraint: dict[str, object] | None = None,
+    tfg_constraint: dict[str, object] | None = None,
+    use_tfg_guidance: bool = False,
+    target_alias_map: dict[str, str] | None = None,
 ) -> dict[str, object]:
     if not chain_sequences:
         raise ValueError(f'No amino-acid chain sequences found for {name}')
@@ -450,8 +494,13 @@ def build_entry(
         }
         for chain_id, sequence in chain_sequences
     ]
+    bms_components: list[dict[str, object]] = [
+        {'type': 'protein', 'sequence': sequence, 'count': 1, 'copy_ids': [chain_id]}
+        for chain_id, sequence in chain_sequences
+    ]
     for ion_code, count in (target_ion_counts or {}).items():
         sequences.append({'ion': {'ion': ion_code, 'count': int(count)}})
+        bms_components.append({'type': 'ion', 'ion': ion_code, 'count': int(count)})
 
     entry: dict[str, object] = {
         'name': name,
@@ -459,18 +508,115 @@ def build_entry(
         'sequences': sequences,
     }
 
-    if enable_epitope_constraint and binder_chain_ids and target_chain_ids and epitope_residues:
+    entity_by_chain = {cid: idx for idx, (cid, _seq) in enumerate(chain_sequences, start=1)}
+    alias_map = dict(target_alias_map or {})
+    binder_ordered = [cid for cid in (binder_chain_ids or []) if cid in entity_by_chain]
+    target_ordered = [cid for cid, _seq in chain_sequences if cid in (target_chain_ids or set())]
+    binder_entities = [entity_by_chain[cid] for cid in binder_ordered]
+    target_entities = [entity_by_chain[cid] for cid in target_ordered]
+    positional_to_chain = {
+        _positional_chain_letter(idx): cid
+        for idx, (cid, _seq) in enumerate(chain_sequences)
+    }
+
+    def _resolve_chain_id(token: str) -> list[str]:
+        if token == 'binder':
+            if not binder_ordered:
+                raise ValueError(f'No binder chains resolved for {name}')
+            return list(binder_ordered)
+        if token == 'target':
+            if not target_ordered:
+                raise ValueError(f'No target chains resolved for {name}')
+            return list(target_ordered)
+        if token in entity_by_chain:
+            return [token]
+        if token in alias_map and alias_map[token] in entity_by_chain:
+            return [alias_map[token]]
+        if token in positional_to_chain:
+            return [positional_to_chain[token]]
+        raise ValueError(f'Constraint references unknown chain {token!r} for {name}')
+
+    def _resolve_selector(sel: object, *, allow_multi: bool, label: str) -> list[dict[str, object]]:
+        if not isinstance(sel, dict):
+            raise ValueError(f'{label} must be an object')
+        item = _canonicalize_copy(sel, label=label)
+        role = item.pop('role', None)
+        chain_tok = item.pop('chain', None)
+        explicit_entity = item.get('entity')
+        if role is not None:
+            if role not in {'binder', 'target'}:
+                raise ValueError(f'Invalid {label} role={role!r}; expected binder or target')
+            role_entities = binder_entities if role == 'binder' else target_entities
+            if not role_entities:
+                raise ValueError(f'No {role} entities available for {name}')
+        else:
+            role_entities = list(range(1, len(bms_components) + 1))
+        if chain_tok is not None:
+            mapped = [entity_by_chain[c] for c in _resolve_chain_id(str(chain_tok))]
+            if role is not None:
+                mapped = [e for e in mapped if e in role_entities]
+            if len(mapped) != 1:
+                raise ValueError(f'{label} chain={chain_tok!r} does not resolve uniquely')
+            if explicit_entity is not None and explicit_entity != mapped[0]:
+                raise ValueError(f'{label} entity={explicit_entity} conflicts with chain={chain_tok!r}')
+            return [dict(item, entity=mapped[0])]
+        if explicit_entity is not None:
+            if role is not None and explicit_entity not in role_entities:
+                raise ValueError(f'{label} entity={explicit_entity} does not match role={role!r}')
+            return [item]
+        if role is not None:
+            if (not allow_multi or item.get('positions') is not None) and len(role_entities) != 1:
+                raise ValueError(f'Ambiguous role={role!r} in {label}; specify chain or entity')
+            return [dict(item, entity=e) for e in role_entities]
+        raise ValueError(f'{label} must specify entity, chain, or role')
+
+    effective_dist: dict[str, object] = {}
+    if distance_constraint is not None:
+        if not isinstance(distance_constraint, dict):
+            raise ValueError('distance_constraint must be an object')
+        raw_dist = copy.deepcopy(distance_constraint)
+        if raw_dist.get('site'):
+            remapped_sites = []
+            for idx, site_item in enumerate(raw_dist['site']):
+                if not isinstance(site_item, dict):
+                    raise ValueError(f'distance_constraint.site[{idx}] must be an object')
+                out_site = copy.deepcopy(site_item)
+                sources: list[dict[str, object]] = []
+                for s in out_site.get('source') or []:
+                    sources.extend(_resolve_selector(s, allow_multi=True, label=f'distance_constraint.site[{idx}].source'))
+                sites: list[dict[str, object]] = []
+                for s in out_site.get('site') or []:
+                    sites.extend(_resolve_selector(s, allow_multi=True, label=f'distance_constraint.site[{idx}].site'))
+                out_site['source'] = sources
+                out_site['site'] = sites
+                remapped_sites.append(out_site)
+            effective_dist['site'] = remapped_sites
+        if raw_dist.get('pair'):
+            remapped_pairs = []
+            for idx, pair_item in enumerate(raw_dist['pair']):
+                if not isinstance(pair_item, dict):
+                    raise ValueError(f'distance_constraint.pair[{idx}] must be an object')
+                out_pair = copy.deepcopy(pair_item)
+                lefts: list[dict[str, object]] = []
+                for s in out_pair.get('left') or []:
+                    lefts.extend(_resolve_selector(s, allow_multi=True, label=f'distance_constraint.pair[{idx}].left'))
+                rights: list[dict[str, object]] = []
+                for s in out_pair.get('right') or []:
+                    rights.extend(_resolve_selector(s, allow_multi=True, label=f'distance_constraint.pair[{idx}].right'))
+                out_pair['left'] = lefts
+                out_pair['right'] = rights
+                remapped_pairs.append(out_pair)
+            effective_dist['pair'] = remapped_pairs
+        if not effective_dist:
+            raise ValueError('distance_constraint must provide at least one pair or site entry')
+
+    if enable_epitope_constraint and binder_ordered and target_chain_ids and epitope_residues and not effective_dist.get('site'):
         max_dist = float(epitope_max_distance)
         if max_dist <= 0.0 or max_dist > MAX_DISTANCE_CONSTRAINT_ANGSTROM:
             raise ValueError(
                 f'OpenDDE v2 distance_constraint.site max_distance must be in (0, {MAX_DISTANCE_CONSTRAINT_ANGSTROM}]; got {max_dist}'
             )
-        entity_by_chain = {cid: idx for idx, (cid, _seq) in enumerate(chain_sequences, start=1)}
-        source_selectors = [
-            {'entity': entity_by_chain[cid], 'copy': 1}
-            for cid in binder_chain_ids
-            if cid in entity_by_chain
-        ]
+        source_selectors = [{'entity': entity_by_chain[cid], 'copy': 1} for cid in binder_ordered]
         positions_by_entity: OrderedDict[int, list[int]] = OrderedDict()
         for chain_id, position in epitope_residues:
             if chain_id in target_chain_ids and chain_id in entity_by_chain and position > 0:
@@ -484,15 +630,94 @@ def build_entry(
             if positions
         ]
         if source_selectors and site_selectors:
-            entry['distance_constraint'] = {
-                'site': [
-                    {
-                        'source': source_selectors,
-                        'site': site_selectors,
-                        'max_distance': max_dist,
-                    }
-                ]
-            }
+            effective_dist['site'] = [{
+                'source': source_selectors,
+                'site': site_selectors,
+                'max_distance': max_dist,
+            }]
+
+    if effective_dist:
+        entry['distance_constraint'] = effective_dist
+
+    effective_tfg: dict[str, object] | None = None
+    if tfg_constraint is not None:
+        if not isinstance(tfg_constraint, dict) or not tfg_constraint:
+            raise ValueError('OpenDDE TFG constraint must be a non-empty object')
+        effective_tfg = copy.deepcopy(tfg_constraint)
+        if 'movable_chains' in effective_tfg and effective_tfg['movable_chains'] is not None:
+            if not isinstance(effective_tfg['movable_chains'], list):
+                raise ValueError('constraint.movable_chains must be a list of chain IDs')
+            expanded_chains: list[str] = []
+            for tok in effective_tfg['movable_chains']:
+                for cid in _resolve_chain_id(str(tok)):
+                    if cid not in expanded_chains:
+                        expanded_chains.append(cid)
+            effective_tfg['movable_chains'] = expanded_chains
+        if effective_tfg.get('contact'):
+            remapped_contacts = []
+            for idx, contact in enumerate(effective_tfg['contact']):
+                if not isinstance(contact, dict):
+                    raise ValueError(f'constraint.contact[{idx}] must be an object')
+                c = copy.deepcopy(contact)
+                for side, num in (('left', '1'), ('right', '2')):
+                    ek = f'{side}_entity' if f'{side}_entity' in c else f'entity{num}'
+                    cpk = f'{side}_copy' if f'{side}_copy' in c else f'copy{num}'
+                    role = c.pop(f'{side}_role', c.pop(f'role{num}', None))
+                    chain_tok = c.pop(f'{side}_chain', c.pop(f'chain{num}', None))
+                    if role is not None or chain_tok is not None:
+                        sel: dict[str, object] = {'role': role, 'chain': chain_tok}
+                        if c.get(ek) is not None:
+                            sel['entity'] = c[ek]
+                        if c.get(cpk) is not None:
+                            sel['copy'] = c[cpk]
+                        resolved = _resolve_selector(sel, allow_multi=False, label=f'constraint.contact[{idx}].{side}')[0]
+                        c[ek] = resolved['entity']
+                        if resolved.get('copy') is not None:
+                            c[cpk] = resolved['copy']
+                remapped_contacts.append(c)
+            effective_tfg['contact'] = remapped_contacts
+        if effective_tfg.get('epitope'):
+            epi = copy.deepcopy(effective_tfg['epitope'])
+            if not isinstance(epi, dict) or not isinstance(epi.get('residues'), list):
+                raise ValueError('constraint.epitope must provide a residues list')
+            remapped_res = []
+            for idx, res in enumerate(epi['residues']):
+                item = _canonicalize_copy(res, default_copy=1, label=f'constraint.epitope.residues[{idx}]')
+                resolved = _resolve_selector(item, allow_multi=False, label=f'constraint.epitope.residues[{idx}]')[0]
+                if resolved.get('copy') is None:
+                    resolved['copy'] = 1
+                remapped_res.append(resolved)
+            epi['residues'] = remapped_res
+            if 'movable_chains' not in effective_tfg or effective_tfg['movable_chains'] is None:
+                if not binder_ordered:
+                    raise ValueError('constraint.epitope requires constraint.movable_chains')
+                effective_tfg['movable_chains'] = list(binder_ordered)
+            paratope = epi.get('paratope')
+            if isinstance(paratope, dict) and isinstance(paratope.get('windows'), dict):
+                remapped_windows: dict[str, object] = {}
+                for chain_key, ranges in paratope['windows'].items():
+                    for cid in _resolve_chain_id(str(chain_key)):
+                        remapped_windows[cid] = copy.deepcopy(ranges)
+                epi['paratope'] = {'windows': remapped_windows}
+            effective_tfg['epitope'] = epi
+        entry['constraint'] = effective_tfg
+
+    if use_tfg_guidance and 'constraint' not in entry:
+        raise ValueError(
+            'OpenDDE v2 --use-tfg-guidance=true requires a valid TFG constraint payload (--tfg-constraint-json or --tfg-constraint-file)'
+        )
+
+    if 'distance_constraint' in entry or 'constraint' in entry or use_tfg_guidance:
+        val_payload: dict[str, object] = {
+            'complex_components': bms_components,
+            'opendde_use_tfg_guidance': bool(use_tfg_guidance),
+        }
+        if 'distance_constraint' in entry:
+            val_payload['distance_constraint'] = entry['distance_constraint']
+        if 'constraint' in entry:
+            val_payload['constraint'] = entry['constraint']
+        validate_chemistry(val_payload)
+
     return entry
 
 
@@ -512,6 +737,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument('--epitope_residues', default='', help='Optional source author residues (e.g. T42,T45A) or CHAIN:pos selectors')
     parser.add_argument('--enable_epitope_constraint', action='store_true', help='Opt-in native OpenDDE v2 distance_constraint.site conditioning (off by default for blind refolding)')
     parser.add_argument('--epitope_max_distance', type=float, default=8.0, help='Max distance in angstroms for distance_constraint.site (<= 32.0 A)')
+    parser.add_argument('--distance-constraint-json', '--distance_constraint_json', dest='distance_constraint_json', default='', help='Optional JSON object for OpenDDE v2 distance_constraint (site and/or pair, <= 32 A)')
+    parser.add_argument('--distance-constraint-file', '--distance_constraint_file', dest='distance_constraint_file', default='', help='Optional JSON file path for OpenDDE v2 distance_constraint')
+    parser.add_argument('--tfg-constraint-json', '--tfg_constraint_json', dest='tfg_constraint_json', default='', help='Optional JSON object for OpenDDE v2 TFG constraint (movable_chains, epitope, contact)')
+    parser.add_argument('--tfg-constraint-file', '--tfg_constraint_file', dest='tfg_constraint_file', default='', help='Optional JSON file path for OpenDDE v2 TFG constraint')
+    parser.add_argument('--use-tfg-guidance', '--use_tfg_guidance', dest='use_tfg_guidance', default='false', help='Whether OpenDDE v2 TFG guidance is enabled (requires constraint when true)')
     parser.add_argument('--use_template', default='false', help='Must remain false (local template DB search is disabled in BMS)')
     parser.add_argument('--use_rna_msa', default='false', help='Must remain false (local RNA MSA search is disabled in BMS)')
     parser.add_argument('--anchor_target', action='store_true', help='Forbidden for OpenDDE v2 validation (no local template anchoring)')
@@ -528,6 +758,18 @@ def main(argv: list[str] | None = None) -> int:
         raise ValueError('OpenDDE v2 RNA MSA search (--use_rna_msa true) is disabled in BioModStack')
     if args.anchor_target:
         raise ValueError('Target template anchoring (--anchor_target) is not supported for OpenDDE v2 validation')
+
+    use_tfg_guidance = parse_bool(args.use_tfg_guidance)
+    distance_constraint = _load_optional_constraint(
+        args.distance_constraint_json, args.distance_constraint_file, 'distance_constraint'
+    )
+    tfg_constraint = _load_optional_constraint(
+        args.tfg_constraint_json, args.tfg_constraint_file, 'constraint'
+    )
+    if use_tfg_guidance and tfg_constraint is None:
+        raise ValueError(
+            'OpenDDE v2 --use-tfg-guidance=true requires a valid TFG constraint payload (--tfg-constraint-json or --tfg-constraint-file)'
+        )
 
     pdb_files = [Path(p).expanduser().resolve() for p in args.pdb_files]
     seeds = parse_seeds(args.seeds)
@@ -610,6 +852,7 @@ def main(argv: list[str] | None = None) -> int:
                     target_model_number=args.target_model_number,
                 )
         else:
+            target_alias_map = {}
             entry_sequences = source_sequences
             binder_chain_ids_for_entry, target_chain_ids_for_entry = infer_internal_chain_roles(
                 entry_sequences,
@@ -636,6 +879,10 @@ def main(argv: list[str] | None = None) -> int:
                 epitope_residues=mapped_epitope_residues,
                 enable_epitope_constraint=bool(args.enable_epitope_constraint),
                 epitope_max_distance=args.epitope_max_distance,
+                distance_constraint=distance_constraint,
+                tfg_constraint=tfg_constraint,
+                use_tfg_guidance=use_tfg_guidance,
+                target_alias_map=target_alias_map,
             )
         )
         chain_role_entries.append(
@@ -665,6 +912,11 @@ def main(argv: list[str] | None = None) -> int:
             'entries': chain_role_entries,
             'all_binder_chain_ids': _ordered_unique(all_binder_chain_ids),
             'all_target_chain_ids': _ordered_unique(all_target_chain_ids),
+            'validation_conditioning': (
+                'epitope_guided'
+                if (use_tfg_guidance or any(('distance_constraint' in e or 'constraint' in e) for e in entries))
+                else 'blind'
+            ),
         }
         chain_roles_path.write_text(json.dumps(chain_roles_payload, indent=2) + '\n', encoding='utf-8')
 
