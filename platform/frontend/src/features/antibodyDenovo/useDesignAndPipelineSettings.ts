@@ -222,7 +222,7 @@ export const useDesignAndPipelineSettings = ({
     return {
         jobName, setJobName, pinnedGpus, setPinnedGpus, lockGpus, setLockGpus, numDesigns, setNumDesigns,
         seqDesigner, setSeqDesigner, fampnnOverrides, setFampnnOverrides, fampnnError, fampnnConstraintMode, setFampnnConstraintMode,
-        useAntiberty, setUseAntiberty, runFrustratometer, updateRunFrustratometer, frustratometerSettings, setFrustratometerSettings,
+        useAntiberty, setUseAntiberty, frustratometerIntegrationQuery, runFrustratometer, updateRunFrustratometer, frustratometerSettings, setFrustratometerSettings,
         runStructureValidation, setRunStructureValidation, runAnarciiPost, setRunAnarciiPost, anarciiIncludeChildren, setAnarciiIncludeChildren,
         interactiveWorkflow, setInteractiveWorkflow, interactiveGateStage, setInteractiveGateStage,
         interactiveWorkflowTouchedRef, interactiveGateStageTouchedRef, structureValidator, setStructureValidator,
