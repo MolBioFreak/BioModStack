@@ -1,6 +1,7 @@
 """Typed global-workspace adapter for preallocated CM scheduler attempts."""
 from __future__ import annotations
 
+import asyncio
 import json
 import copy
 import shutil
@@ -21,10 +22,23 @@ from services.conformational_mapping.submission import (
     runtime_registry as _runtime_registry,
     validate_cm_submission_target_capacity as _validate_cm_submission_target_capacity,
 )
-from services.conformational_mapping.submission import _PERSONAL_WORKFLOW_PRINCIPAL, _bind_analysis_policy, _bind_confornets_submission_policy, _bind_runtime_policy, _managed_checkpoint_for_submission, _server_confornets_identity
+from services.conformational_mapping.import_snapshot import MAX_IMPORT_MMCIF_BYTES
+from services.conformational_mapping.frustratometer_adapter import FrustratometerAdapterError, normalize_cm_frustratometer_settings
+from services.conformational_mapping.submission import (
+    FrustratometerSelectionRequest,
+    _PERSONAL_WORKFLOW_PRINCIPAL,
+    _bind_analysis_policy,
+    _bind_confornets_submission_policy,
+    _bind_runtime_policy,
+    _managed_checkpoint_for_submission,
+    _server_confornets_identity,
+    build_bioemu2_x0_source_entry,
+    seal_cm_submission_runtime_and_retry_authority,
+)
 from services.conformational_mapping.bioemu2_contract import (
     BIOEMU2_BACKEND,
     BioEmu2ContractError,
+    is_bioemu2_propagation_settings,
     normalize_cm_bioemu2_settings,
 )
 from services.conformational_mapping.contracts import (
@@ -327,22 +341,36 @@ async def _materialize_preallocated_cm_job(
         "analysis_policy": analysis_policy,
     }
     for field in (
-        "frustratometer_settings",
         "frustratometer_requiredness",
-        "frustratometer_selection",
         "state_landscape_comparison",
     ):
-        if field in submission:
+        if field in submission and submission[field] is not None:
             request_params[field] = copy.deepcopy(submission[field])
+    if submission.get("frustratometer_selection") is not None:
+        try:
+            request_params["frustratometer_selection"] = FrustratometerSelectionRequest.model_validate(
+                submission["frustratometer_selection"]
+            ).model_dump(mode="json")
+        except ValueError as exc:
+            raise DispatchFailure(str(exc)) from exc
+    if submission.get("frustratometer_settings") is not None:
+        try:
+            request_params["frustratometer_settings"] = normalize_cm_frustratometer_settings(
+                submission["frustratometer_settings"]
+            )
+        except FrustratometerAdapterError as exc:
+            raise DispatchFailure(str(exc)) from exc
     analysis_targets: list[dict[str, Any]]
     if backend in {"protenix_v2_ensemble", "opendde_v2_ensemble", BIOEMU2_BACKEND}:
         snapshot_source = await _source(core_session, str(submission["registered_snapshot_id"]), "complex_snapshot")
-        staged = stage_registered_assets(
-            [_registered(snapshot_source)],
+        snapshot_artifact = _registered(snapshot_source)
+        staged = (await asyncio.to_thread(
+            stage_registered_assets,
+            [snapshot_artifact],
             principal_id=_PERSONAL_WORKFLOW_PRINCIPAL,
             destination_root=output_root / "registered_snapshot",
-        )[snapshot_source.source_id]
-        snapshots = json.loads(staged.read_text(encoding="utf-8"))
+        ))[snapshot_artifact.artifact_id]
+        snapshots = json.loads(await asyncio.to_thread(staged.read_text, encoding="utf-8"))
         if isinstance(snapshots, dict):
             snapshots = [snapshots]
         if not isinstance(snapshots, list) or not snapshots:
@@ -361,10 +389,62 @@ async def _materialize_preallocated_cm_job(
             if isinstance(submission.get("opendde"), Mapping):
                 request_params["opendde"] = copy.deepcopy(dict(submission["opendde"]))
         else:
+            raw_bioemu2 = submission.get("bioemu2")
+            raw_prop = raw_bioemu2.get("propagation") if isinstance(raw_bioemu2, Mapping) else None
+            if isinstance(raw_prop, Mapping) and "x0_sources" in raw_prop:
+                raw_x0 = raw_prop.get("x0_sources")
+                if raw_x0 is not None and raw_x0 != []:
+                    raise DispatchFailure(
+                        "bioemu2.propagation.x0_sources is server-owned; supply registered_x0_artifact_ids instead"
+                    )
             try:
-                request_params["bioemu2"] = normalize_cm_bioemu2_settings(submission.get("bioemu2"))
+                bioemu2_settings = normalize_cm_bioemu2_settings(raw_bioemu2, require_x0_sources=False)
             except BioEmu2ContractError as exc:
                 raise DispatchFailure(str(exc)) from exc
+            raw_x0_ids = submission.get("registered_x0_artifact_ids") or []
+            if is_bioemu2_propagation_settings(bioemu2_settings):
+                if len(snapshots) != 1:
+                    raise DispatchFailure("bioemu2 propagation currently requires exactly one target complex")
+                if not isinstance(raw_x0_ids, list) or not raw_x0_ids:
+                    raise DispatchFailure("registered_x0_artifact_ids is required for BioEmu2 propagation")
+                if any(not isinstance(sid, str) or not sid.strip() for sid in raw_x0_ids):
+                    raise DispatchFailure("registered_x0_artifact_ids entries must be non-empty strings")
+                if len(set(raw_x0_ids)) != len(raw_x0_ids):
+                    raise DispatchFailure("registered_x0_artifact_ids must not contain duplicates")
+                x0_sources = []
+                for sid in raw_x0_ids:
+                    x0_src = await _source(
+                        core_session,
+                        str(sid),
+                        frozenset({"structure_upload", "structure_artifact"}),
+                    )
+                    suffix = Path(x0_src.relative_path).suffix.lower()
+                    if suffix not in {".cif", ".mmcif"}:
+                        raise DispatchFailure("BioEmu2 propagation x0 sources must be mmCIF (.cif or .mmcif)")
+                    x0_sources.append(x0_src)
+                x0_artifacts = [_registered(source) for source in x0_sources]
+                staged_x0 = await asyncio.to_thread(
+                    stage_registered_assets,
+                    x0_artifacts,
+                    principal_id=_PERSONAL_WORKFLOW_PRINCIPAL,
+                    destination_root=output_root / "registered",
+                    maximum_bytes=MAX_IMPORT_MMCIF_BYTES,
+                )
+                bioemu2_settings["propagation"]["x0_sources"] = [
+                    build_bioemu2_x0_source_entry(
+                        source,
+                        x0_index=idx,
+                        staged_path=staged_x0[source.source_id].relative_to(output_root).as_posix(),
+                    )
+                    for idx, source in enumerate(x0_sources)
+                ]
+                try:
+                    bioemu2_settings = normalize_cm_bioemu2_settings(bioemu2_settings, require_x0_sources=True)
+                except BioEmu2ContractError as exc:
+                    raise DispatchFailure(str(exc)) from exc
+            elif raw_x0_ids:
+                raise DispatchFailure("registered_x0_artifact_ids is only valid for BioEmu2 propagation")
+            request_params["bioemu2"] = bioemu2_settings
         (output_root / "cm_complex_snapshots_v1.json").write_text(
             json.dumps(snapshots, sort_keys=True, separators=(",", ":")),
             encoding="utf-8",
@@ -399,8 +479,10 @@ async def _materialize_preallocated_cm_job(
             confor_sources.append(config_source)
         if transfer_source is not None:
             confor_sources.append(transfer_source)
-        staged_assets = stage_registered_assets(
-            [_registered(source) for source in confor_sources],
+        confor_artifacts = [_registered(source) for source in confor_sources]
+        staged_assets = await asyncio.to_thread(
+            stage_registered_assets,
+            confor_artifacts,
             principal_id=_PERSONAL_WORKFLOW_PRINCIPAL,
             destination_root=output_root / "registered",
         )
@@ -477,17 +559,13 @@ async def _materialize_preallocated_cm_job(
     request_payload = json.loads(materialized.request_path.read_text(encoding="utf-8"))
     coordinate_plan = json.loads(materialized.coordinate_plan_path.read_text(encoding="utf-8"))
     run_frustratometer = request_payload.get("frustratometer_requiredness", "required") != "disabled"
-    if run_frustratometer:
-        registry_payload = _runtime_registry(backend)
-    else:
-        import inspect
-        if "run_frustratometer" in inspect.signature(_runtime_registry).parameters:
-            registry_payload = _runtime_registry(backend, run_frustratometer=False)
-        else:
-            registry_payload = _runtime_registry(backend)
-    (output_root / "cm_runtime_registry_v1.json").write_text(
-        json.dumps(registry_payload, sort_keys=True, separators=(",", ":")),
-        encoding="utf-8",
+    _, retry_authority = await asyncio.to_thread(
+        seal_cm_submission_runtime_and_retry_authority,
+        root=output_root,
+        backend=backend,
+        run_frustratometer=run_frustratometer,
+        runtime_registry_fn=_runtime_registry,
+        build_retry_authority_fn=_build_retry_authority,
     )
     token, token_digest = issue_request_capability()
     admission_request = {**request_payload, "targets": analysis_targets}
@@ -520,7 +598,7 @@ async def _materialize_preallocated_cm_job(
             "cm_request_sha256": request_payload["request_sha256"],
             "cm_coordinate_plan_sha256": coordinate_plan["coordinate_plan_sha256"],
             "cm_principal_id": _PERSONAL_WORKFLOW_PRINCIPAL,
-            "cm_retry_authority_v1": _build_retry_authority(output_root),
+            "cm_retry_authority_v1": retry_authority,
             "cm_workflow_adapter": adapter_id,
             "cm_scheduler_sha256": scheduler_sha256,
             "cm_submission_sha256": submission_sha256,

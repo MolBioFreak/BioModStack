@@ -29,6 +29,7 @@ import {
     parseBc2DirectInitialValues,
     type TemplateManagerContext,
 } from './jobSubmissionHelpers';
+import { resolveConformationalMappingCloneData } from './cmCloneHydration';
 import {
     applyClonedJobDataAction,
     routeUserTemplateAction,
@@ -115,6 +116,7 @@ export function useJobSubmissionState() {
     const [dedicatedTemplateVersion, setDedicatedTemplateVersion] = useState(0);
     const [templateManagerContext, setTemplateManagerContext] = useState<TemplateManagerContext>({});
     const [cloningJobId, setCloningJobId] = useState<string | null>(null);
+    const [pendingCmClone, setPendingCmClone] = useState(false);
     const [sequencePreparationError, setSequencePreparationError] = useState<string | null>(null);
 
     const catalog = useJobSubmissionCatalogAndConfig({
@@ -193,6 +195,7 @@ export function useJobSubmissionState() {
         binderNativeDrafts,
         hydratedProjectSetup,
         setSequencePreparationError,
+        setPendingCmClone,
         applyClonedJobData,
         isSequenceContinuation,
     });
@@ -222,10 +225,13 @@ export function useJobSubmissionState() {
                 sequence_design: detailedJob.sequence_design,
                 pinned_gpu: detailedJob.pinned_gpu ?? null,
             };
+            const hydratedClone = cloneData.model_id === 'conformational_mapping'
+                ? await resolveConformationalMappingCloneData(cloneData as unknown as Record<string, unknown>)
+                : cloneData;
             if (cloneData.execution_policy) {
                 setInitialReturnPolicy({ remote_result_policy: normalizeResultPolicy(cloneData.execution_policy.remote_result_policy) });
             }
-            applyClonedJobData(cloneData);
+            applyClonedJobData(hydratedClone);
         } finally {
             setCloningJobId(null);
         }
@@ -438,6 +444,7 @@ export function useJobSubmissionState() {
         templateManagerContext,
         setTemplateManagerContext,
         cloningJobId,
+        pendingCmClone,
         isSequenceContinuation,
         sequencePreparationError,
         deNovoInitialValues,

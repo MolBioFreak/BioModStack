@@ -6,7 +6,7 @@ from datetime import datetime, timezone
 import hashlib
 import json
 import math
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 from typing import Any, Mapping, Sequence
 import uuid
@@ -22,10 +22,11 @@ from services.stats_toolkit_client import (
     get_stats_toolkit_client,
 )
 from .bioemu2_contract import (
-    BIOEMU2_BACKEND_DIR,
+    BIOEMU2_BACKEND,
     BIOEMU2_CONVERGENCE_MIN_FRAMES,
     BIOEMU2_ROLLOUT_RMSD_FILENAME,
 )
+from .contracts import canonical_sha256
 from .persistence import persist_bioemu2_convergence_record
 
 BIOEMU2_CONVERGENCE_SCHEMA_NAME = "cm_bioemu2_convergence"
@@ -39,6 +40,76 @@ BIOEMU2_CONVERGENCE_ARTIFACT_FILENAME = "cm_bioemu2_convergence_v1.json"
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _MAX_CONVERGENCE_ACF_LAGS = 64
 _MAX_CONVERGENCE_BLOCK_CURVE = 64
+
+
+def _is_safe_relative_posix_path(rel: str) -> bool:
+    if not isinstance(rel, str) or not rel or "\\" in rel:
+        return False
+    posix = PurePosixPath(rel)
+    return (
+        not posix.is_absolute()
+        and posix.as_posix() == rel
+        and not any(part in {"", ".", ".."} for part in posix.parts)
+    )
+
+
+def _resolve_contained_regular_file(result_root: Path, relative_path: str) -> Path:
+    if not _is_safe_relative_posix_path(relative_path):
+        raise ValueError(f"manifest relative_path is unsafe: {relative_path!r}")
+    root_resolved = result_root.resolve(strict=True)
+    current = result_root
+    for part in PurePosixPath(relative_path).parts:
+        current = current / part
+        if current.is_symlink():
+            raise ValueError(f"manifest path contains symlink: {relative_path!r}")
+    resolved = current.resolve(strict=True)
+    if not resolved.is_relative_to(root_resolved) or not resolved.is_file():
+        raise ValueError(f"manifest file is missing or escapes result_root: {relative_path!r}")
+    return resolved
+
+
+def _is_rollout_propagation_config(container: Mapping[str, Any] | None) -> bool:
+    if not isinstance(container, Mapping):
+        return False
+    prop = container.get("propagation")
+    return (
+        container.get("sampling_kind") == "propagation"
+        and isinstance(prop, Mapping)
+        and prop.get("propagation_mode") == "rollout"
+    )
+
+
+def _load_verified_rollout_manifest_and_ensemble(
+    result_root: Path,
+) -> tuple[dict[str, Any], dict[str, Any]] | None:
+    if not result_root.exists() or result_root.is_symlink() or not result_root.is_dir():
+        return None
+    manifest_path = result_root / "cm_native_artifacts_v1.json"
+    ensemble_path = result_root / "cm_ensemble_v1.json"
+    if not manifest_path.exists() or not ensemble_path.exists():
+        return None
+    if manifest_path.is_symlink() or not manifest_path.is_file():
+        raise ValueError("cm_native_artifacts_v1.json is not a regular file")
+    if ensemble_path.is_symlink() or not ensemble_path.is_file():
+        raise ValueError("cm_ensemble_v1.json is not a regular file")
+    native = json.loads(manifest_path.read_text(encoding="utf-8"))
+    ensemble = json.loads(ensemble_path.read_text(encoding="utf-8"))
+    if not isinstance(native, dict) or not isinstance(ensemble, dict):
+        raise ValueError("cm_native_artifacts_v1.json and cm_ensemble_v1.json must be JSON objects")
+    if native.get("schema_name") != "cm_native_artifacts" or native.get("schema_version") != 1:
+        raise ValueError("cm_native_artifacts_v1.json schema header is unsupported")
+    if ensemble.get("schema_name") != "cm_ensemble" or ensemble.get("schema_version") != 1:
+        raise ValueError("cm_ensemble_v1.json schema header is unsupported")
+    if native.get("backend") != BIOEMU2_BACKEND or ensemble.get("backend") != BIOEMU2_BACKEND:
+        return None
+    if native.get("request_id") != ensemble.get("request_id"):
+        raise ValueError("cm_native_artifacts_v1.json request_id disagrees with cm_ensemble_v1.json")
+    expected_manifest_sha = ensemble.get("native_manifest_sha256")
+    if expected_manifest_sha is not None and expected_manifest_sha != canonical_sha256(native):
+        raise ValueError("cm_native_artifacts_v1.json digest disagrees with cm_ensemble_v1.json")
+    if not _is_rollout_propagation_config(ensemble):
+        return None
+    return native, ensemble
 
 
 def _finite_float(value: Any) -> float | None:
@@ -171,6 +242,20 @@ def load_bioemu2_rollout_rmsd_json(
             raise ValueError(
                 f"bioemu2_rollout_rmsd_v1.json rollouts[{idx}] requires matching time_ns and rmsd_to_x0_angstrom lists"
             )
+        raw_cids = entry.get("candidate_ids")
+        rollout_cids: list[str] | None = None
+        if raw_cids is not None:
+            if (
+                not isinstance(raw_cids, list)
+                or len(raw_cids) != len(raw_times)
+                or any(not isinstance(cid, str) or not cid.strip() for cid in raw_cids)
+            ):
+                raise ValueError(
+                    f"bioemu2_rollout_rmsd_v1.json rollouts[{idx}].candidate_ids must match frame count with non-empty strings"
+                )
+            rollout_cids = [cid.strip() for cid in raw_cids]
+            if len(set(rollout_cids)) != len(rollout_cids):
+                raise ValueError(f"bioemu2_rollout_rmsd_v1.json rollouts[{idx}].candidate_ids must be unique")
         times: list[float] = []
         rmsd: list[float] = []
         prev_t: float | None = None
@@ -192,7 +277,7 @@ def load_bioemu2_rollout_rmsd_json(
             times.append(t_val)
             rmsd.append(r_val)
             prev_t = t_val
-        rollouts.append({
+        rollout_record: dict[str, Any] = {
             "rollout_id": rollout_id,
             "target_id": target_id.strip(),
             "x0_index": x0_index,
@@ -202,7 +287,10 @@ def load_bioemu2_rollout_rmsd_json(
             "sample_index": sample_index,
             "time_ns": times,
             "rmsd_to_x0_angstrom": rmsd,
-        })
+        }
+        if rollout_cids is not None:
+            rollout_record["candidate_ids"] = rollout_cids
+        rollouts.append(rollout_record)
     metadata = {
         "lag_time_ns": lag_time_ns,
         "atom_selection": str(payload.get("atom_selection") or "CA"),
@@ -369,12 +457,14 @@ def compute_bioemu2_convergence_via_toolkit(
         stats_runs.append(dict(run_ref))
         formatted_rollouts.append(_format_available_rollout(rollout, n_frames, diag, run_ref))
 
-    if not stats_runs:
+    if errors or not stats_runs:
         return {
             **base,
             "status": "failed",
             "reason": "convergence_computation_failed",
             "stats_method_version": tool_version,
+            "stats_run": None,
+            "stats_runs": stats_runs,
             "rollouts": formatted_rollouts,
             "errors": errors,
         }
@@ -395,41 +485,41 @@ def find_bioemu2_rollout_rmsd_json(
     *,
     output_path: Path | None = None,
 ) -> Path | None:
-    candidates: list[Path] = [
-        result_root / "native" / BIOEMU2_ROLLOUT_RMSD_FILENAME,
-        result_root / BIOEMU2_ROLLOUT_RMSD_FILENAME,
+    """Resolve bioemu2_rollout_rmsd_v1.json strictly via verified rollout cm_native_artifacts_v1.json."""
+    del output_path
+    loaded = _load_verified_rollout_manifest_and_ensemble(result_root)
+    if loaded is None:
+        return None
+    native, _ensemble = loaded
+    raw_files = native.get("files")
+    if not isinstance(raw_files, list):
+        raise ValueError("cm_native_artifacts_v1.json files must be a list")
+    matches = [
+        item
+        for item in raw_files
+        if isinstance(item, Mapping)
+        and isinstance(item.get("relative_path"), str)
+        and PurePosixPath(item["relative_path"]).name == BIOEMU2_ROLLOUT_RMSD_FILENAME
     ]
-    native_manifest = result_root / "cm_native_artifacts_v1.json"
-    if native_manifest.is_file() and not native_manifest.is_symlink():
-        try:
-            payload = json.loads(native_manifest.read_text(encoding="utf-8"))
-            resolved_root = result_root.resolve(strict=False)
-            for item in payload.get("files") or []:
-                rel = str((item or {}).get("relative_path") or "")
-                if rel.endswith(BIOEMU2_ROLLOUT_RMSD_FILENAME):
-                    candidate = (result_root / rel).resolve(strict=False)
-                    if candidate.is_relative_to(resolved_root):
-                        candidates.insert(0, result_root / rel)
-        except (OSError, json.JSONDecodeError, TypeError, ValueError):
-            pass
-    candidates.extend([
-        result_root / "final" / "conformational_mapping" / BIOEMU2_BACKEND_DIR / "canonical_result" / "native" / BIOEMU2_ROLLOUT_RMSD_FILENAME,
-        result_root / "final" / "conformational_mapping" / BIOEMU2_BACKEND_DIR / "native" / BIOEMU2_ROLLOUT_RMSD_FILENAME,
-        result_root / BIOEMU2_BACKEND_DIR / "canonical_result" / "native" / BIOEMU2_ROLLOUT_RMSD_FILENAME,
-        result_root / BIOEMU2_BACKEND_DIR / "native" / BIOEMU2_ROLLOUT_RMSD_FILENAME,
-    ])
-    if output_path is not None:
-        candidates.extend([
-            output_path / "native" / BIOEMU2_ROLLOUT_RMSD_FILENAME,
-            output_path / "final" / "conformational_mapping" / BIOEMU2_BACKEND_DIR / "canonical_result" / "native" / BIOEMU2_ROLLOUT_RMSD_FILENAME,
-            output_path / "final" / "conformational_mapping" / BIOEMU2_BACKEND_DIR / "native" / BIOEMU2_ROLLOUT_RMSD_FILENAME,
-            output_path / BIOEMU2_BACKEND_DIR / "canonical_result" / "native" / BIOEMU2_ROLLOUT_RMSD_FILENAME,
-            output_path / BIOEMU2_BACKEND_DIR / "native" / BIOEMU2_ROLLOUT_RMSD_FILENAME,
-        ])
-    for path in candidates:
-        if path.is_file() and not path.is_symlink():
-            return path
-    return None
+    if not matches:
+        return None
+    if len(matches) != 1:
+        raise ValueError("cm_native_artifacts_v1.json contains multiple bioemu2_rollout_rmsd entries")
+    entry = matches[0]
+    rel = str(entry["relative_path"])
+    expected_sha = entry.get("sha256")
+    if not isinstance(expected_sha, str) or not _SHA256_RE.fullmatch(expected_sha):
+        raise ValueError("cm_native_artifacts_v1.json rollout RMSD entry has invalid sha256")
+    resolved = _resolve_contained_regular_file(result_root, rel)
+    raw_bytes = resolved.read_bytes()
+    actual_sha = hashlib.sha256(raw_bytes).hexdigest()
+    if actual_sha != expected_sha:
+        raise ValueError("bioemu2_rollout_rmsd_v1.json SHA-256 does not match cm_native_artifacts_v1.json")
+    expected_bytes = entry.get("bytes")
+    if expected_bytes is not None:
+        if isinstance(expected_bytes, bool) or not isinstance(expected_bytes, int) or len(raw_bytes) != expected_bytes:
+            raise ValueError("bioemu2_rollout_rmsd_v1.json size does not match cm_native_artifacts_v1.json")
+    return resolved
 
 
 def ingest_bioemu2_convergence_for_result_root(
@@ -438,12 +528,29 @@ def ingest_bioemu2_convergence_for_result_root(
     job_id: str | None = None,
     output_path: Path | None = None,
 ) -> dict[str, Any] | None:
-    """Compute controller-side BioEmu2 rollout convergence from native/bioemu2_rollout_rmsd_v1.json."""
+    """Compute controller-side BioEmu2 rollout convergence from verified manifest rollout RMSD JSON."""
     json_path = find_bioemu2_rollout_rmsd_json(result_root, output_path=output_path)
     if json_path is None:
         return None
+    ensemble = json.loads((result_root / "cm_ensemble_v1.json").read_text(encoding="utf-8"))
+    ensemble_candidate_ids = {
+        str(item["candidate_id"])
+        for item in (ensemble.get("candidates") or [])
+        if isinstance(item, Mapping) and item.get("candidate_id")
+    }
     rmsd_sha256 = hashlib.sha256(json_path.read_bytes()).hexdigest()
     rollouts, metadata = load_bioemu2_rollout_rmsd_json(json_path)
+    for rollout in rollouts:
+        r_cids = rollout.get("candidate_ids")
+        if not isinstance(r_cids, list) or not r_cids:
+            raise ValueError(
+                f"bioemu2_rollout_rmsd_v1.json rollout {rollout['rollout_id']!r} is missing candidate_ids"
+            )
+        foreign = [cid for cid in r_cids if cid not in ensemble_candidate_ids]
+        if foreign:
+            raise ValueError(
+                f"bioemu2_rollout_rmsd_v1.json rollout {rollout['rollout_id']!r} candidate_ids do not belong to cm_ensemble_v1.json: {foreign[:5]}"
+            )
     idem_prefix = f"bms:bioemu2-conv:{job_id or 'root'}:{rmsd_sha256[:16]}"
     conv_payload = compute_bioemu2_convergence_via_toolkit(
         rollouts,
@@ -455,7 +562,7 @@ def ingest_bioemu2_convergence_for_result_root(
     conv_payload["units"] = metadata["units"]
     conv_payload["time_units"] = metadata["time_units"]
     try:
-        conv_payload["source_rollout_rmsd_path"] = json_path.relative_to(result_root).as_posix()
+        conv_payload["source_rollout_rmsd_path"] = json_path.relative_to(result_root.resolve(strict=True)).as_posix()
     except ValueError:
         conv_payload["source_rollout_rmsd_path"] = json_path.name
     try:
@@ -476,6 +583,28 @@ async def ingest_bioemu2_convergence_for_job(
     output_path: Path | None = None,
 ) -> dict[str, Any] | None:
     """Controller ingestion hook: run Stats Toolkit convergence diagnostics and persist AnalysisRun + CM record."""
+    cm_req: ConformationalMappingRequest | None = None
+    if request_id:
+        cm_req = (
+            await session.execute(
+                select(ConformationalMappingRequest).where(
+                    ConformationalMappingRequest.request_id == str(request_id),
+                )
+            )
+        ).scalar_one_or_none()
+    if cm_req is None:
+        cm_req = (
+            await session.execute(
+                select(ConformationalMappingRequest).where(
+                    ConformationalMappingRequest.job_id == str(job.id),
+                )
+            )
+        ).scalar_one_or_none()
+    if cm_req is not None:
+        req_bioemu2 = (cm_req.request_json or {}).get("bioemu2")
+        if isinstance(req_bioemu2, Mapping) and not _is_rollout_propagation_config(req_bioemu2):
+            return None
+
     conv_payload = ingest_bioemu2_convergence_for_result_root(
         result_root,
         job_id=str(job.id),
@@ -572,7 +701,10 @@ async def ingest_bioemu2_convergence_for_job(
                 .limit(1)
             )
         ).scalar_one_or_none()
-        if existing_any is None or (existing_any.status != "completed" and existing_any.input_signature != sig):
+        if existing_any is None or (
+            existing_any.status != "completed"
+            and (existing_any.input_signature != sig or existing_any.error_message != reason)
+        ):
             now = datetime.now(timezone.utc)
             _cache_key = hashlib.sha256(
                 f"{BIOEMU2_CONVERGENCE_ANALYSIS_TYPE}:{job.id}:{sig}:{_params_hash}:{reason}".encode("utf-8")
@@ -597,7 +729,7 @@ async def ingest_bioemu2_convergence_for_job(
                     "stats_backend": "stats_toolkit",
                     "stats_tool_id": BIOEMU2_CONVERGENCE_TOOL_ID,
                     "stats_run": None,
-                    "stats_runs": [],
+                    "stats_runs": list(conv_payload.get("stats_runs") or []),
                     "rollouts": list(conv_payload.get("rollouts") or []),
                     "lag_time_ns": conv_payload.get("lag_time_ns"),
                     "minimum_frames": BIOEMU2_CONVERGENCE_MIN_FRAMES,
@@ -615,17 +747,7 @@ async def ingest_bioemu2_convergence_for_job(
         else:
             conv_payload["analysis_run_id"] = existing_any.id
 
-    resolved_request_id = request_id
-    if not resolved_request_id:
-        cm_req = (
-            await session.execute(
-                select(ConformationalMappingRequest).where(
-                    ConformationalMappingRequest.job_id == str(job.id),
-                )
-            )
-        ).scalar_one_or_none()
-        if cm_req is not None:
-            resolved_request_id = str(cm_req.request_id)
+    resolved_request_id = request_id or (str(cm_req.request_id) if cm_req is not None else None)
     if conv_payload.get("analysis_run_id") is not None:
         try:
             artifact_path = result_root / BIOEMU2_CONVERGENCE_ARTIFACT_FILENAME

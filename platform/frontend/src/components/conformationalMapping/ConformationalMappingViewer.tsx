@@ -44,10 +44,13 @@ import {
     canonicalRequestFrustratometerRequiredness,
     CM_SCIENTIFIC_LIMIT,
     formatCoordinate,
+    formatPropagationTimeNs,
     groupLegacyExact20Landscape,
+    isBioEmu2PropagationCoordinate,
     isBioEmu2PropagationEnsemble,
     isFrustratometerSkipped,
     optionalCanonicalAnalysis,
+    resolveBioEmu2MdsClusterDisplay,
     type CmAnalysisResult,
     type CmStructureMapRow,
     validateCanonicalAnalysisRows,
@@ -387,6 +390,23 @@ export function ConformationalMappingViewer({
         }
     }, [results.data, requestId]);
     const isBioEmu2Propagation = Boolean(parsed.data && isBioEmu2PropagationEnsemble(parsed.data.ensemble));
+    const firstPropagationCoord = useMemo(() => {
+        if (!isBioEmu2Propagation || !parsed.data) return null;
+        for (const candidate of parsed.data.candidates) {
+            if (isBioEmu2PropagationCoordinate(candidate.backend_coordinates)) {
+                return candidate.backend_coordinates;
+            }
+        }
+        return null;
+    }, [isBioEmu2Propagation, parsed.data]);
+    const bioemu2PropagationMode = isBioEmu2Propagation
+        ? (parsed.data?.ensemble.propagation?.propagation_mode ?? firstPropagationCoord?.propagation_mode ?? 'endpoints')
+        : null;
+    const bioemu2LagTimeNs = isBioEmu2Propagation
+        ? (parsed.data?.ensemble.propagation?.lag_time_ns ?? firstPropagationCoord?.lag_time_ns ?? null)
+        : null;
+    const isBioEmu2Rollout = isBioEmu2Propagation && bioemu2PropagationMode === 'rollout';
+    const isBioEmu2Endpoints = isBioEmu2Propagation && bioemu2PropagationMode === 'endpoints';
     const frustratometerSummary = parsed.data?.frustratometerSummary ?? null;
     const frustratometerSkipped = Boolean(parsed.data?.frustratometerSkipped);
     const isPartialFrustratometer = frustratometerSummary?.status === 'partial';
@@ -691,8 +711,14 @@ export function ConformationalMappingViewer({
                         <div className="flex flex-wrap items-center gap-2"><button type="button" onClick={() => navigate('/designs')} className="rounded-lg border border-slate-700 px-3 py-2 text-xs hover:border-slate-500">All results</button><button type="button" onClick={() => setAddToProjectOpen(true)} className="rounded-lg border border-orange-500/40 px-3 py-2 text-xs text-orange-200 hover:border-orange-400">Add to Project / Experiment</button><button type="button" onClick={() => navigate('/submit')} className="rounded-lg border border-slate-700 px-3 py-2 text-xs hover:border-slate-500">New request</button><span className={`rounded-full border px-3 py-1.5 text-xs font-medium ${statusLabel === 'completed' ? 'border-emerald-500/40 text-emerald-200' : statusLabel === 'failed' ? 'border-red-500/40 text-red-200' : 'border-slate-700 text-slate-300'}`}>{statusLabel}</span>{['prepared', 'queued', 'running'].includes(statusLabel) && <button type="button" aria-label="Cancel request" disabled={lifecycle.isPending} onClick={() => { if (window.confirm('Cancel this conformational-mapping request?')) lifecycle.mutate('cancel'); }} className="rounded-lg border border-red-500/40 px-3 py-2 text-xs text-red-200 disabled:opacity-40">Cancel request</button>}{status.data?.retry_eligible && <button type="button" aria-label="Retry request" disabled={lifecycle.isPending} onClick={() => lifecycle.mutate('retry')} className="rounded-lg border border-blue-500/40 px-3 py-2 text-xs text-blue-200 disabled:opacity-40">Retry request</button>}</div>
                     </div>
                     {isBioEmu2Propagation ? (
-                        <p data-cm-propagation-banner="true" className="mt-4 rounded-lg border border-indigo-400/30 bg-indigo-500/10 p-3 text-xs leading-5 text-indigo-100">
-                            Time-lagged BioEmu2 propagation conformations conditioned on verified starting structures (x0) at fixed lag time Δt. Candidates represent ordered propagation / sequential rollout conformations rather than unordered equilibrium hypotheses; rollout convergence diagnostics are computed server-side by BioModStack Stats Toolkit.
+                        <p
+                            data-cm-propagation-banner="true"
+                            data-cm-propagation-mode={bioemu2PropagationMode ?? undefined}
+                            className="mt-4 rounded-lg border border-indigo-400/30 bg-indigo-500/10 p-3 text-xs leading-5 text-indigo-100"
+                        >
+                            {isBioEmu2Endpoints
+                                ? `Independent time-lagged BioEmu2 endpoints conditioned on verified starting structures (x0) at ${bioemu2LagTimeNs !== null ? `Δt = ${formatPropagationTimeNs(bioemu2LagTimeNs)} ns` : 'fixed lag time Δt'}. Each candidate is an independent single-lag endpoint sample rather than an ordered sequential rollout step.`
+                                : `Ordered sequential BioEmu2 rollout steps conditioned on verified starting structures (x0) at ${bioemu2LagTimeNs !== null ? `Δt = ${formatPropagationTimeNs(bioemu2LagTimeNs)} ns` : 'fixed lag time Δt'} per step. Rollout lanes preserve sequential step order independently; convergence diagnostics are reported from BioModStack Stats Toolkit when available.`}
                         </p>
                     ) : (
                         <p className="mt-4 rounded-lg border border-sky-500/20 bg-sky-500/5 p-3 text-xs leading-5 text-sky-100">{CM_SCIENTIFIC_LIMIT}</p>
@@ -813,7 +839,7 @@ export function ConformationalMappingViewer({
                 {!statusContractError && parsed.data && selected && selectedArtifact && <>
                     {effectiveModelDataView === 'producer' && <>
                     <section className="grid gap-4 xl:grid-cols-[360px_minmax(0,1fr)]">
-                        <aside className="max-h-[760px] overflow-auto rounded-2xl border border-slate-800 bg-slate-900/70 p-3" aria-label={isBioEmu2Propagation ? 'Canonical propagation conformations in API order' : 'Canonical structural hypotheses in API order'}><div className="sticky top-0 z-10 mb-2 bg-slate-900 pb-2"><h2 className="text-sm font-semibold text-white">{isBioEmu2Propagation ? 'Propagation conformations in API order' : 'Structural hypotheses in API order'}</h2><p className="mt-1 text-[11px] text-slate-500">{isBioEmu2Propagation ? 'Choose the primary time-lagged propagation or sequential rollout conformation, then compare immutable alternative conformations as overlays.' : 'Choose the primary coordinate set, then compare immutable alternative candidate coordinates as overlays. These are predicted hypotheses, not time-resolved sampling or state populations.'}</p></div>{parsed.data.candidates.map((candidate, index) => <div key={candidate.candidate_id} className={`mb-2 rounded-lg border p-2 ${candidate.candidate_id === selected.candidate_id ? 'border-orange-400/60 bg-orange-500/10' : 'border-slate-800'}`}><button type="button" onClick={() => selectCandidateForStateAnalysis(candidate.candidate_id)} className="w-full text-left"><div className="text-xs font-medium text-white">{candidate.candidate_id === selected.candidate_id ? (isBioEmu2Propagation ? `Primary conformation · Candidate ${index + 1}` : `Primary hypothesis · Candidate ${index + 1}`) : `Candidate ${index + 1}`}</div><div className="mt-1 text-[11px] leading-4 text-slate-400">{candidateLabel(candidate)}</div><div className="mt-1 truncate font-mono text-[10px] text-slate-600">{candidate.candidate_id}</div><div className="mt-1 flex flex-wrap gap-1">{(parsed.data.ensemble.backend === 'bioemu2_ensemble' || candidate.physicality) && <CandidatePhysicalityBadge physicality={candidate.physicality} />}{isPartialFrustratometer && (scoredCandidateIdSet.has(candidate.candidate_id) ? <span data-cm-candidate-frustra="scored" className="inline-block rounded border border-emerald-500/30 bg-emerald-500/10 px-1.5 py-0.5 text-[10px] text-emerald-200">Frustratometer scored</span> : <span data-cm-candidate-frustra="unscored" className="inline-block rounded border border-slate-700 bg-slate-800/70 px-1.5 py-0.5 text-[10px] text-slate-400">Unscored (Frustratometer skipped)</span>)}</div></button><label className="mt-2 flex items-center gap-2 text-[11px] text-slate-400"><input type="checkbox" checked={overlayIds.includes(candidate.candidate_id)} disabled={candidate.candidate_id === selected.candidate_id || (!overlayIds.includes(candidate.candidate_id) && overlayIds.length >= 5)} onChange={(event) => setOverlayIds((current) => event.target.checked ? [...current, candidate.candidate_id] : current.filter((id) => id !== candidate.candidate_id))} />Compare as structural overlay</label></div>)}</aside>
+                        <aside className="max-h-[760px] overflow-auto rounded-2xl border border-slate-800 bg-slate-900/70 p-3" aria-label={isBioEmu2Rollout ? 'Canonical sequential rollout conformations in API order' : isBioEmu2Endpoints ? 'Canonical time-lagged endpoints in API order' : 'Canonical structural hypotheses in API order'}><div className="sticky top-0 z-10 mb-2 bg-slate-900 pb-2"><h2 className="text-sm font-semibold text-white">{isBioEmu2Rollout ? 'Sequential rollout conformations in API order' : isBioEmu2Endpoints ? 'Time-lagged endpoints in API order' : 'Structural hypotheses in API order'}</h2><p className="mt-1 text-[11px] text-slate-500">{isBioEmu2Rollout ? 'Choose the primary ordered sequential rollout step conformation, then compare immutable alternative conformations as overlays.' : isBioEmu2Endpoints ? 'Choose the primary independent time-lagged endpoint conformation, then compare immutable alternative endpoint conformations as overlays.' : 'Choose the primary coordinate set, then compare immutable alternative candidate coordinates as overlays. These are predicted hypotheses, not time-resolved sampling or state populations.'}</p></div>{parsed.data.candidates.map((candidate, index) => <div key={candidate.candidate_id} className={`mb-2 rounded-lg border p-2 ${candidate.candidate_id === selected.candidate_id ? 'border-orange-400/60 bg-orange-500/10' : 'border-slate-800'}`}><button type="button" onClick={() => selectCandidateForStateAnalysis(candidate.candidate_id)} className="w-full text-left"><div className="text-xs font-medium text-white">{candidate.candidate_id === selected.candidate_id ? (isBioEmu2Rollout ? `Primary rollout step · Candidate ${index + 1}` : isBioEmu2Endpoints ? `Primary endpoint · Candidate ${index + 1}` : `Primary hypothesis · Candidate ${index + 1}`) : `Candidate ${index + 1}`}</div><div className="mt-1 text-[11px] leading-4 text-slate-400">{candidateLabel(candidate)}</div><div className="mt-1 truncate font-mono text-[10px] text-slate-600">{candidate.candidate_id}</div><div className="mt-1 flex flex-wrap gap-1">{(parsed.data.ensemble.backend === 'bioemu2_ensemble' || candidate.physicality) && <CandidatePhysicalityBadge physicality={candidate.physicality} />}{isPartialFrustratometer && (scoredCandidateIdSet.has(candidate.candidate_id) ? <span data-cm-candidate-frustra="scored" className="inline-block rounded border border-emerald-500/30 bg-emerald-500/10 px-1.5 py-0.5 text-[10px] text-emerald-200">Frustratometer scored</span> : <span data-cm-candidate-frustra="unscored" className="inline-block rounded border border-slate-700 bg-slate-800/70 px-1.5 py-0.5 text-[10px] text-slate-400">Unscored (Frustratometer skipped)</span>)}</div></button><label className="mt-2 flex items-center gap-2 text-[11px] text-slate-400"><input type="checkbox" checked={overlayIds.includes(candidate.candidate_id)} disabled={candidate.candidate_id === selected.candidate_id || (!overlayIds.includes(candidate.candidate_id) && overlayIds.length >= 5)} onChange={(event) => setOverlayIds((current) => event.target.checked ? [...current, candidate.candidate_id] : current.filter((id) => id !== candidate.candidate_id))} />Compare as structural overlay</label></div>)}</aside>
                         <div className="space-y-3">
                             <section
                                 ref={viewerShellRef}
@@ -822,9 +848,9 @@ export function ConformationalMappingViewer({
                             >
                                 <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 p-3">
                                     <div>
-                                        <span className="text-sm font-medium text-white">{isBioEmu2Propagation ? 'Primary propagation conformation' : 'Primary structural hypothesis'}</span>
+                                        <span className="text-sm font-medium text-white">{isBioEmu2Rollout ? 'Primary sequential rollout step' : isBioEmu2Endpoints ? 'Primary time-lagged endpoint' : 'Primary structural hypothesis'}</span>
                                         <span className="ml-2 text-xs text-slate-500">{overlays.length ? `${overlays.length} immutable alternative coordinate overlay${overlays.length === 1 ? '' : 's'}` : 'no alternative selected'}</span>
-                                        <p className="mt-1 text-[11px] text-slate-500">{isBioEmu2Propagation ? 'Overlay visibility compares registered time-lagged propagation conformations in 3D only.' : 'Overlay visibility compares registered candidate coordinates only; it does not estimate conformer populations, kinetics, thermodynamics, or trajectories.'}</p>
+                                        <p className="mt-1 text-[11px] text-slate-500">{isBioEmu2Rollout ? 'Overlay visibility compares registered sequential rollout conformations in 3D only.' : isBioEmu2Endpoints ? 'Overlay visibility compares registered independent time-lagged endpoints in 3D only.' : 'Overlay visibility compares registered candidate coordinates only; it does not estimate conformer populations, kinetics, thermodynamics, or trajectories.'}</p>
                                     </div>
                                     <div className="flex items-center gap-2">
                                         <button type="button" onClick={() => void toggleViewerFullscreen()} className="rounded border border-slate-700 px-3 py-1.5 text-xs text-slate-200 hover:border-orange-400" title={isViewerFullscreen ? 'Exit fullscreen' : 'Open fullscreen'}>{isViewerFullscreen ? 'Exit fullscreen' : 'Fullscreen'}</button>
@@ -916,43 +942,68 @@ export function ConformationalMappingViewer({
                     )}
                     {detailTab === 'ensemble' && parsed.data.bioemu2Mds && (() => {
                         const mds = parsed.data.bioemu2Mds;
-                        const clusterSummary = mds.cluster_summary;
-                        const clusterCount = clusterSummary?.cluster_count ?? clusterSummary?.n_clusters;
-                        const silhouetteValue = clusterSummary?.silhouette ?? clusterSummary?.silhouette_score;
-                        const medoids = clusterSummary?.medoid_candidate_ids ?? clusterSummary?.medoids;
-                        const clusterSizesEntries = clusterSummary?.cluster_sizes
-                            ? Array.isArray(clusterSummary.cluster_sizes)
-                                ? clusterSummary.cluster_sizes.map((count, idx) => [String(idx), count] as const)
-                                : Object.entries(clusterSummary.cluster_sizes)
-                            : [];
+                        const hasToolkitRun = Boolean(mds.stats_run?.run_id);
+                        const clusterDisplay = resolveBioEmu2MdsClusterDisplay(mds);
+                        const clusterCount = clusterDisplay.clusterCount;
+                        const silhouetteValue = clusterDisplay.silhouette;
+                        const medoids = clusterDisplay.medoids;
+                        const clusterSizesEntries = clusterDisplay.clusterSizes;
+                        const unavailableMessage = mds.reason === 'insufficient_candidates'
+                            ? `2D MDS and clustering require at least ${mds.minimum_candidates ?? 3} candidates (${mds.candidate_ids.length} published). Raw pairwise CA-RMSD artifacts and candidate structures remain available.`
+                            : mds.reason === 'exceeds_toolkit_limit'
+                                ? `2D MDS and clustering support at most ${mds.maximum_candidates ?? 1000} candidates (${mds.candidate_ids.length} published). Raw pairwise CA-RMSD artifacts and candidate structures remain available.`
+                                : mds.reason === 'stats_toolkit_unavailable'
+                                    ? 'Stats service was unreachable for this BioEmu2 MDS request (stats_toolkit_unavailable). Raw pairwise CA-RMSD artifacts and candidate structures remain available.'
+                                    : `BioEmu2 MDS is unavailable${mds.reason ? ` (${mds.reason})` : ''}. Raw pairwise CA-RMSD artifacts and candidate structures remain available.`;
                         return (
                             <section
                                 className="rounded-2xl border border-slate-800 bg-slate-900/70 p-4"
-                                aria-label="BioEmu2 Stats Toolkit MDS and clustering"
+                                aria-label="BioEmu2 pairwise CA-RMSD MDS and clustering"
                                 data-cm-bioemu2-mds={mds.status}
+                                data-cm-bioemu2-mds-reason={mds.reason ?? undefined}
                             >
                                 <div className="flex flex-wrap items-center justify-between gap-2">
                                     <div>
                                         <h2 className="font-semibold text-white">BioEmu2 pairwise CA-RMSD MDS and clustering</h2>
-                                        <p className="mt-1 text-xs text-slate-400">Controller-computed 2D MDS and hierarchical clustering via BioModStack Stats Toolkit.</p>
+                                        <p className="mt-1 text-xs text-slate-400">
+                                            {hasToolkitRun
+                                                ? 'Controller-computed 2D MDS and hierarchical clustering via BioModStack Stats Toolkit.'
+                                                : 'Pairwise CA-RMSD 2D MDS and clustering summary.'}
+                                        </p>
                                     </div>
                                     <div className="flex flex-wrap items-center gap-2 text-xs has-[[data-inline-stats-panel=true]]:w-full">
                                         {mds.stale && <span data-stats-stale="true" className="rounded border border-amber-500/40 bg-amber-500/15 px-1.5 py-0.5 font-medium text-amber-300">Stale</span>}
                                         {mds.status === 'available' && <span data-cm-bioemu2-mds-status="available" className="rounded border border-emerald-500/40 bg-emerald-500/15 px-1.5 py-0.5 font-medium text-emerald-200">Status: available</span>}
-                                        {mds.status === 'unavailable' && <span role="status" data-stats-unavailable="true" data-cm-bioemu2-mds-status="unavailable" className="rounded border border-rose-500/40 bg-rose-500/15 px-1.5 py-0.5 font-medium text-rose-300">Stats unavailable</span>}
+                                        {mds.status === 'unavailable' && (
+                                            <span
+                                                role="status"
+                                                data-stats-unavailable={mds.reason === 'stats_toolkit_unavailable' ? 'true' : undefined}
+                                                data-cm-bioemu2-mds-status="unavailable"
+                                                className="rounded border border-rose-500/40 bg-rose-500/15 px-1.5 py-0.5 font-medium text-rose-300"
+                                            >
+                                                {mds.reason === 'insufficient_candidates'
+                                                    ? 'Insufficient candidates'
+                                                    : mds.reason === 'exceeds_toolkit_limit'
+                                                        ? 'Exceeds candidate limit'
+                                                        : mds.reason === 'stats_toolkit_unavailable'
+                                                            ? 'Stats unavailable'
+                                                            : 'MDS unavailable'}
+                                            </span>
+                                        )}
+                                        {mds.status === 'failed' && <span role="status" data-cm-bioemu2-mds-status="failed" className="rounded border border-rose-500/40 bg-rose-500/15 px-1.5 py-0.5 font-medium text-rose-300">MDS failed</span>}
                                         {mds.status === 'not_computed' && <span role="status" data-stats-not-computed="true" data-cm-bioemu2-mds-status="not_computed" className="rounded border border-slate-500/40 bg-slate-500/15 px-1.5 py-0.5 font-medium text-slate-300">Not computed</span>}
-                                        {mds.stats_run?.run_id && (
+                                        {hasToolkitRun && (
                                             <a
-                                                href={`${mountedApplicationBase()}stats?run_id=${encodeURIComponent(mds.stats_run.run_id)}`}
+                                                href={`${mountedApplicationBase()}stats?run_id=${encodeURIComponent(mds.stats_run!.run_id)}`}
                                                 data-open-in-stats="true"
                                                 className="rounded border border-sky-400/40 bg-sky-500/10 px-2 py-1 text-xs text-sky-200 underline hover:bg-sky-500/20"
                                             >
                                                 Open in Stats
                                             </a>
                                         )}
-                                        {mds.stats_run?.run_id && (
+                                        {hasToolkitRun && (
                                             <InlineStatsToolkitEmbed
-                                                runId={mds.stats_run.run_id}
+                                                runId={mds.stats_run!.run_id}
                                                 title="BioEmu2 ensemble MDS in Stats Toolkit"
                                             />
                                         )}
@@ -960,7 +1011,11 @@ export function ConformationalMappingViewer({
                                 </div>
                                 {mds.status === 'unavailable' ? (
                                     <div role="status" data-cm-bioemu2-mds-unavailable="true" className="mt-3 rounded-lg border border-amber-500/30 bg-amber-500/10 p-3 text-xs text-amber-100">
-                                        BioModStack Stats Toolkit is unavailable for this BioEmu2 MDS record{mds.reason ? ` (${mds.reason})` : ''}. Raw pairwise CA-RMSD artifacts and candidate structures remain available.
+                                        {unavailableMessage}
+                                    </div>
+                                ) : mds.status === 'failed' ? (
+                                    <div role="status" data-cm-bioemu2-mds-failed="true" className="mt-3 rounded-lg border border-rose-500/30 bg-rose-500/10 p-3 text-xs text-rose-100">
+                                        BioEmu2 MDS computation failed{mds.reason ? ` (${mds.reason})` : ''}{mds.error ? `: ${mds.error}` : ''}. Raw pairwise CA-RMSD artifacts and candidate structures remain available.
                                     </div>
                                 ) : mds.status === 'not_computed' ? (
                                     <p role="status" className="mt-3 text-xs text-slate-400">
@@ -968,6 +1023,11 @@ export function ConformationalMappingViewer({
                                     </p>
                                 ) : (
                                     <div className="mt-3 space-y-3">
+                                        {!hasToolkitRun && (
+                                            <p role="status" data-cm-bioemu2-mds-no-toolkit-run="true" className="text-xs text-amber-200">
+                                                No Stats Toolkit run provenance was recorded for this MDS summary.
+                                            </p>
+                                        )}
                                         <div className="grid gap-2 text-xs sm:grid-cols-2 lg:grid-cols-4" data-cm-bioemu2-mds-summary="true">
                                             <div className="rounded-lg border border-slate-800 bg-slate-950/40 p-2.5">
                                                 <span className="text-slate-500">Embedded coordinates</span>
@@ -985,10 +1045,10 @@ export function ConformationalMappingViewer({
                                                     <div className="mt-0.5 font-mono text-white">{scalar(silhouetteValue)}</div>
                                                 </div>
                                             )}
-                                            {medoids && medoids.length > 0 && (
+                                            {medoids.length > 0 && (
                                                 <div className="rounded-lg border border-slate-800 bg-slate-950/40 p-2.5">
                                                     <span className="text-slate-500">Medoids</span>
-                                                    <div className="mt-0.5 break-all font-mono text-white">{medoids.map(String).join(', ')}</div>
+                                                    <div className="mt-0.5 break-all font-mono text-white">{medoids.join(', ')}</div>
                                                 </div>
                                             )}
                                         </div>

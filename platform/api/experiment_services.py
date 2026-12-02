@@ -305,6 +305,14 @@ def workflow_plan_capability_contract(capability_id: str) -> dict[str, Any]:
     return json.loads(canonical_json(contract))
 
 
+_CM_STAGE_BY_ADAPTER = {
+    "bms.cm.protenix_v2.adapter.v1": ("protenix_v2_sampling", "protenix_v2_ensemble"),
+    "bms.cm.opendde_v2.adapter.v1": ("opendde_v2_sampling", "opendde_v2_ensemble"),
+    "bms.cm.bioemu2.adapter.v1": ("bioemu2_sampling", "bioemu2_ensemble"),
+    "bms.cm.confornets.adapter.v1": ("confornets_sampling", "confornets"),
+}
+
+
 def initial_workflow_plan_payload(
     *,
     plan_name: str,
@@ -313,8 +321,9 @@ def initial_workflow_plan_payload(
 ) -> dict[str, Any]:
     """Build one editable server-owned draft from pinned capability authority."""
     capability = capability_contract["capability"]
-    if capability.get("workflow_family") != "typed_core_job":
-        raise ValidationFailure("server-owned initial Plan drafts require typed core Job authority")
+    workflow_family = capability.get("workflow_family")
+    if workflow_family not in {"typed_core_job", "conformational_mapping"}:
+        raise ValidationFailure("server-owned initial Plan drafts require typed core Job or conformational mapping authority")
     parameter_schema = capability_contract["parameter_schema"]
     properties = parameter_schema.get("properties")
     if not isinstance(properties, dict):
@@ -352,6 +361,33 @@ def initial_workflow_plan_payload(
         raise ValidationFailure("initial Plan requires one exact model/mode authority")
     model_mode = allowed[0]
     adapter_id = str(capability["workflow_adapter_id"])
+    if workflow_family == "conformational_mapping":
+        if adapter_id not in _CM_STAGE_BY_ADAPTER:
+            raise ValidationFailure(f"CM workflow adapter has no executable materializer: {adapter_id}")
+        expected_stage, expected_backend = _CM_STAGE_BY_ADAPTER[adapter_id]
+        return {
+            "schema": "bms.workflow.conformational_mapping.v1",
+            "workflow_family": "conformational_mapping",
+            "contract_version": "1",
+            "adapter_id": adapter_id,
+            "stage": expected_stage,
+            "backend": expected_backend,
+            "nodes": [{"id": "generate", "kind": "generator", "adapter_id": adapter_id}],
+            "edges": [],
+            "parameters": parameters,
+            "scheduler": {
+                "name": plan_name,
+                "model_id": model_mode["model_id"],
+                "mode": model_mode["mode"],
+                "params": {
+                    "workflow_adapter": adapter_id,
+                    "cm_submission": {},
+                    "cm_source_receipt_ids": list(source_receipt_ids),
+                },
+            },
+            "source_receipt_ids": list(source_receipt_ids),
+            "expected_cardinality": 1,
+        }
     return {
         "schema": "bms.workflow.typed_core_job.v1",
         "workflow_family": "typed_core_job",
@@ -574,7 +610,21 @@ def validate_workflow_payload_for_plan(
     model_mode = {"model_id": scheduler.get("model_id"), "mode": scheduler.get("mode")}
     if model_mode not in capability_contract["allowed_model_modes"]:
         raise ValidationFailure("workflow scheduler model/mode is not permitted by the pinned capability")
-    expected_scheduler_params = {**parameters, "workflow_adapter": adapter_id}
+    if family == "conformational_mapping":
+        cm_request = parameters.get("request")
+        if not isinstance(cm_request, dict):
+            raise ValidationFailure("conformational mapping Plan requires a typed submission request")
+        expected_scheduler_params = {
+            "workflow_adapter": adapter_id,
+            "cm_submission": cm_request,
+            "cm_source_receipt_ids": list(payload.get("source_receipt_ids") or []),
+        }
+        if "execution_target_id" in cm_request and scheduler.get("execution_target_id") != cm_request.get("execution_target_id"):
+            raise ValidationFailure("CM workflow scheduler execution_target_id disagrees with pinned request")
+        if "execution_policy" in cm_request and scheduler.get("execution_policy") != cm_request.get("execution_policy"):
+            raise ValidationFailure("CM workflow scheduler execution_policy disagrees with pinned request")
+    else:
+        expected_scheduler_params = {**parameters, "workflow_adapter": adapter_id}
     if canonical_json(expected_scheduler_params) != canonical_json(scheduler_params):
         raise ValidationFailure(
             "workflow scheduler params must carry the exact pinned settings and adapter identity"
@@ -649,9 +699,24 @@ def scheduler_job_identity(attempt_id: str, scheduler: Mapping[str, Any]) -> str
 
 
 def _cm_submission_source_ids(submission: dict[str, Any]) -> list[str]:
+    from services.conformational_mapping.bioemu2_contract import is_bioemu2_propagation_settings
+
     backend = submission.get("backend")
     if backend in {"protenix_v2_ensemble", "opendde_v2_ensemble", "bioemu2_ensemble"}:
-        values = [submission.get("registered_snapshot_id")]
+        values: list[Any] = [submission.get("registered_snapshot_id")]
+        if backend == "bioemu2_ensemble":
+            raw_bioemu2 = submission.get("bioemu2")
+            raw_x0_ids = submission.get("registered_x0_artifact_ids")
+            is_propagation = (
+                isinstance(raw_bioemu2, Mapping)
+                and is_bioemu2_propagation_settings(raw_bioemu2)
+            )
+            if is_propagation:
+                if not isinstance(raw_x0_ids, list) or not raw_x0_ids:
+                    raise ValidationFailure("registered_x0_artifact_ids is required for BioEmu2 propagation")
+                values.extend(raw_x0_ids)
+            elif raw_x0_ids:
+                raise ValidationFailure("registered_x0_artifact_ids is only valid for BioEmu2 propagation")
     elif backend == "confornets":
         values = [
             submission.get("registered_sequence_id"),
@@ -760,6 +825,8 @@ def _validate_workflow_payload(
             raise ValidationFailure("CM nested submission backend disagrees with its authoritative outer backend")
         if receipt_ids != _cm_submission_source_ids(submission):
             raise ValidationFailure("CM workflow source receipt IDs do not bind its submitted sources")
+        if "cm_source_receipt_ids" in params and params.get("cm_source_receipt_ids") != receipt_ids:
+            raise ValidationFailure("CM scheduler source receipt IDs do not match workflow source receipts")
         cardinality = payload.get("expected_cardinality")
         if isinstance(cardinality, bool) or not isinstance(cardinality, int) or cardinality < 1:
             raise ValidationFailure("CM workflow expected_cardinality must be a positive integer")
@@ -2414,17 +2481,20 @@ async def prepare_workflow(
         build_preparation_input_authority,
     )
 
+    is_cm_workflow = payload.get("workflow_family") == "conformational_mapping"
     try:
         input_authority = await build_preparation_input_authority(
             session,
             core_session,
             workflow_revision_id=workflow_revision_id,
             dataset_revision_ids=dataset_revision_ids,
-            source_receipt_ids=source_receipt_ids,
+            source_receipt_ids=[] if is_cm_workflow else source_receipt_ids,
             receipt_contracts=receipt_contracts,
         )
     except PreparationInputAuthorityError as exc:
         raise ValidationFailure(str(exc)) from exc
+    if is_cm_workflow:
+        input_authority = {**input_authority, "cm_source_receipt_ids": list(source_receipt_ids)}
     _validate_input_receipt_contract_authority(input_authority, receipt_contracts)
     if not isinstance(scheduler_payload, dict):
         scheduler_payload = {}
@@ -2641,17 +2711,20 @@ async def validate_preparation_authority(
         build_preparation_input_authority,
     )
 
+    is_cm_workflow = normalized_workflow.get("workflow_family") == "conformational_mapping"
     try:
         fresh_input_authority = await build_preparation_input_authority(
             session,
             core_session,
             workflow_revision_id=preparation.workflow_revision_id,
             dataset_revision_ids=dataset_revision_ids,
-            source_receipt_ids=source_receipt_ids,
+            source_receipt_ids=[] if is_cm_workflow else source_receipt_ids,
             receipt_contracts=receipt_contracts,
         )
     except PreparationInputAuthorityError as exc:
         raise ValidationFailure(str(exc)) from exc
+    if is_cm_workflow:
+        fresh_input_authority = {**fresh_input_authority, "cm_source_receipt_ids": list(source_receipt_ids)}
     _validate_input_receipt_contract_authority(fresh_input_authority, receipt_contracts)
     input_authority_sha256 = sha256_text(canonical_json(fresh_input_authority))
     if (

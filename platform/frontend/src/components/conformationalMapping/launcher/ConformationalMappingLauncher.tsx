@@ -10,10 +10,11 @@ import { useConformationalMappingController } from './useConformationalMappingCo
 export function ConformationalMappingLauncher({
     onBack,
     initialValues,
+    initialValuesSource,
     onDraftChange,
     services,
 }: ConformationalMappingLauncherProps) {
-    const controller = useConformationalMappingController({ initialValues, onDraftChange, services });
+    const controller = useConformationalMappingController({ initialValues, initialValuesSource, onDraftChange, services });
 
     return (
         <div className="w-full space-y-5 text-slate-200" data-bms-cm-launcher="canonical">

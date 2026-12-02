@@ -18,6 +18,9 @@ from typing import Any, Mapping, Sequence
 
 from .bioemu2_contract import (
     BIOEMU2_BACKEND,
+    BIOEMU2_NONFINITE_OMISSION_PREFIX,
+    bioemu2_protein_msa_enabled,
+    bioemu2_target_storage_slug,
     BIOEMU2_CHECKPOINT_BYTES,
     BIOEMU2_CHECKPOINT_RELPATH,
     BIOEMU2_CHECKPOINT_SHA256,
@@ -819,6 +822,7 @@ def snapshot_to_bioemu2_system(
     translation = {
         "target_id": snapshot["target_id"],
         "target_slug": _target_slug(snapshot["target_id"]),
+        "target_storage_slug": bioemu2_target_storage_slug(snapshot["target_id"]),
         "source_to_asym": source_to_asym,
         "asym_to_source": asym_to_source,
         "chain_output_map": chain_output_map,
@@ -865,6 +869,7 @@ def build_bioemu2_runtime_bundle(
             {
                 "target_id": target_id,
                 "target_slug": translation["target_slug"],
+                "target_storage_slug": translation["target_storage_slug"],
                 "system": system_doc,
                 "translation": translation,
             }
@@ -940,16 +945,185 @@ def _read_a3m_path(path: Path) -> str:
         raise BioEmu2MappingError(f"A3M file is not valid UTF-8: {path}") from exc
 
 
+def _resolve_portable_msa_manifest(
+    manifest_root: Path,
+    protein_chains: Sequence[Mapping[str, Any]],
+) -> dict[str, dict[str, tuple[Path, str]]] | None:
+    """Resolve role-scoped A3Ms from a BMS bms.msa-inputs.v1 portable manifest."""
+    manifest_path = manifest_root / "msa-inputs.json"
+    if not manifest_path.is_file():
+        return None
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise BioEmu2MappingError(f"invalid BMS MSA manifest at {manifest_path}: {exc}") from exc
+    if not isinstance(manifest, Mapping) or manifest.get("schema") != "bms.msa-inputs.v1":
+        raise BioEmu2MappingError(f"unsupported BMS MSA manifest schema at {manifest_path}")
+    artifacts = manifest.get("artifacts")
+    if not isinstance(artifacts, list):
+        raise BioEmu2MappingError(f"BMS MSA manifest artifacts missing at {manifest_path}")
+    root_resolved = manifest_root.resolve()
+    by_chain_role: dict[tuple[str, str], tuple[Path, str, str]] = {}
+    by_seq_role: dict[tuple[str, str], tuple[Path, str, str]] = {}
+    for item in artifacts:
+        if not isinstance(item, Mapping) or item.get("kind") != "msa_a3m":
+            continue
+        role = str(item.get("role") or "")
+        if role not in {"unpaired", "paired"}:
+            raise BioEmu2MappingError(f"unsupported MSA role in {manifest_path}: {role!r}")
+        rel = PurePosixPath(str(item.get("path") or ""))
+        if rel.is_absolute() or ".." in rel.parts or chr(92) in str(rel) or not str(rel):
+            raise BioEmu2MappingError(f"unsafe portable MSA path in {manifest_path}: {rel}")
+        full = (root_resolved / Path(*rel.parts)).resolve()
+        if not full.is_relative_to(root_resolved) or not full.is_file():
+            raise BioEmu2MappingError(f"portable MSA artifact missing or escapes root: {rel}")
+        raw_bytes = full.read_bytes()
+        expected_sha = str(item.get("sha256") or "")
+        if expected_sha and hashlib.sha256(raw_bytes).hexdigest() != expected_sha:
+            raise BioEmu2MappingError(f"portable MSA artifact SHA256 mismatch: {rel}")
+        cid = str(item.get("chain_id") or "")
+        seq_sha = str(item.get("sequence_sha256") or "")
+        if cid:
+            by_chain_role[(cid, role)] = (full, seq_sha, "bms_portable_msa_inputs")
+        if seq_sha and (seq_sha, role) not in by_seq_role:
+            by_seq_role[(seq_sha, role)] = (full, seq_sha, "bms_portable_msa_inputs")
+
+    resolved: dict[str, dict[str, tuple[Path, str]]] = {}
+    for chain in protein_chains:
+        asym_id = str(chain["asym_id"])
+        source_instance_id = str(chain["source_instance_id"])
+        seq = str(chain["sequence"])
+        seq_sha = hashlib.sha256(seq.encode("utf-8")).hexdigest()
+        role_map: dict[str, tuple[Path, str]] = {}
+        for role in ("unpaired", "paired"):
+            found = None
+            for key in (asym_id, source_instance_id):
+                cand = by_chain_role.get((key, role))
+                if cand is not None:
+                    if cand[1] and cand[1] != seq_sha:
+                        raise BioEmu2MappingError(
+                            f"portable MSA sequence_sha256 mismatch for chain {asym_id!r} ({role})"
+                        )
+                    found = (cand[0], cand[2])
+                    break
+            if found is None:
+                cand = by_seq_role.get((seq_sha, role))
+                if cand is not None:
+                    found = (cand[0], cand[2])
+            if found is not None:
+                role_map[role] = found
+        if role_map:
+            resolved[asym_id] = role_map
+    return resolved
+
+
+def _resolve_shared_msa_cache_for_target(
+    msa_cache_dir: Path,
+    protein_chains: Sequence[Mapping[str, Any]],
+) -> dict[str, dict[str, tuple[Path, str]]]:
+    """Resolve verified A3Ms from biomodstack_msa_api.py cache manifests (provider/digest/manifest.json)."""
+    if not msa_cache_dir.is_dir():
+        return {}
+    ordered_seqs = [str(chain["sequence"]).strip().upper() for chain in protein_chains]
+    exact_match: dict[str, dict[str, tuple[Path, str]]] | None = None
+    per_seq_unpaired: dict[str, tuple[Path, str]] = {}
+    manifest_paths: list[Path] = []
+    for provider_dir in sorted(msa_cache_dir.iterdir()):
+        if not provider_dir.is_dir():
+            continue
+        direct = provider_dir / "manifest.json"
+        if direct.is_file():
+            manifest_paths.append(direct)
+            continue
+        for entry_dir in sorted(provider_dir.iterdir()):
+            if entry_dir.is_dir() and (entry_dir / "manifest.json").is_file():
+                manifest_paths.append(entry_dir / "manifest.json")
+    for mpath in manifest_paths:
+        try:
+            doc = json.loads(mpath.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if not isinstance(doc, Mapping):
+            continue
+        identity = doc.get("identity")
+        artifacts = doc.get("artifacts")
+        if not isinstance(identity, Mapping) or not isinstance(artifacts, list):
+            continue
+        seqs = identity.get("sequences")
+        if not isinstance(seqs, list) or not all(isinstance(s, str) for s in seqs):
+            continue
+        norm_seqs = [s.strip().upper() for s in seqs]
+        provider = str(identity.get("provider") or "bms_shared_msa_cache")
+        origin = f"bms_shared_msa_cache:{provider}"
+        entry_dir = mpath.parent
+        if norm_seqs == ordered_seqs:
+            candidate_map: dict[str, dict[str, tuple[Path, str]]] = {}
+            valid_entry = True
+            for item in artifacts:
+                if not isinstance(item, Mapping):
+                    continue
+                cidx = item.get("chain_index")
+                role = str(item.get("role") or "")
+                name = str(item.get("name") or "")
+                expected_sha = str(item.get("sha256") or "")
+                if type(cidx) is not int or cidx < 0 or cidx >= len(protein_chains) or role not in {"unpaired", "paired"}:
+                    continue
+                fpath = entry_dir / name
+                if not fpath.is_file():
+                    valid_entry = False
+                    break
+                if expected_sha and hashlib.sha256(fpath.read_bytes()).hexdigest() != expected_sha:
+                    valid_entry = False
+                    break
+                asym_id = str(protein_chains[cidx]["asym_id"])
+                candidate_map.setdefault(asym_id, {})[role] = (fpath, origin)
+            if valid_entry and all("unpaired" in candidate_map.get(str(c["asym_id"]), {}) for c in protein_chains):
+                has_paired = all("paired" in candidate_map.get(str(c["asym_id"]), {}) for c in protein_chains)
+                if exact_match is None or has_paired:
+                    exact_match = candidate_map
+                    if has_paired:
+                        break
+        for item in artifacts:
+            if not isinstance(item, Mapping) or str(item.get("role") or "") != "unpaired":
+                continue
+            cidx = item.get("chain_index")
+            name = str(item.get("name") or "")
+            expected_sha = str(item.get("sha256") or "")
+            if type(cidx) is not int or cidx < 0 or cidx >= len(norm_seqs):
+                continue
+            seq_val = norm_seqs[cidx]
+            if seq_val in per_seq_unpaired:
+                continue
+            fpath = entry_dir / name
+            if not fpath.is_file():
+                continue
+            if expected_sha and hashlib.sha256(fpath.read_bytes()).hexdigest() != expected_sha:
+                continue
+            per_seq_unpaired[seq_val] = (fpath, origin)
+
+    if exact_match is not None:
+        return exact_match
+    fallback: dict[str, dict[str, tuple[Path, str]]] = {}
+    for chain in protein_chains:
+        asym_id = str(chain["asym_id"])
+        seq = str(chain["sequence"]).strip().upper()
+        if seq in per_seq_unpaired:
+            fallback[asym_id] = {"unpaired": per_seq_unpaired[seq]}
+    return fallback
+
+
 def _resolve_chain_a3m_source(
     *,
     target_id: str,
     target_slug: str,
+    target_storage_slug: str | None = None,
     asym_id: str,
     source_instance_id: str,
     sequence: str,
     msa_map: Mapping[str, Any] | None,
     msa_dir: Path | None,
     msa_cache_dir: Path | None,
+    role: str = "unpaired",
 ) -> tuple[Path | None, str | None]:
     if msa_map:
         target_entry = msa_map.get(target_id) if isinstance(msa_map.get(target_id), Mapping) else None
@@ -958,21 +1132,36 @@ def _resolve_chain_a3m_source(
                 continue
             for key in (asym_id, source_instance_id):
                 val = container.get(key)
-                if isinstance(val, str) and val.strip():
+                if isinstance(val, Mapping):
+                    role_val = val.get(role)
+                    if isinstance(role_val, str) and role_val.strip():
+                        candidate = Path(role_val.strip())
+                        if not candidate.is_file():
+                            raise BioEmu2MappingError(f"explicit {role} A3M path not found for chain {asym_id}: {candidate}")
+                        return candidate, "explicit_msa_map"
+                elif role == "unpaired" and isinstance(val, str) and val.strip():
                     candidate = Path(val.strip())
                     if not candidate.is_file():
                         raise BioEmu2MappingError(f"explicit A3M path not found for chain {asym_id}: {candidate}")
                     return candidate, "explicit_msa_map"
     if msa_dir is not None and msa_dir.is_dir():
+        subdirs = [msa_dir / target_id]
+        if target_storage_slug:
+            subdirs.append(msa_dir / target_storage_slug)
+        subdirs.extend([msa_dir / target_slug, msa_dir])
         candidates: list[Path] = []
-        for subdir in (msa_dir / target_id, msa_dir / target_slug, msa_dir):
+        for subdir in subdirs:
             for name in (asym_id, source_instance_id):
-                candidates.append(subdir / f"{name}.a3m")
-                candidates.append(subdir / f"{name}.a3m.gz")
+                if role == "paired":
+                    candidates.append(subdir / f"{name}.paired.a3m")
+                    candidates.append(subdir / f"{name}.paired.a3m.gz")
+                else:
+                    candidates.append(subdir / f"{name}.a3m")
+                    candidates.append(subdir / f"{name}.a3m.gz")
         for candidate in candidates:
             if candidate.is_file():
                 return candidate, "bms_msa_dir"
-    if msa_cache_dir is not None and msa_cache_dir.is_dir():
+    if role == "unpaired" and msa_cache_dir is not None and msa_cache_dir.is_dir():
         seq_hash = hashlib.sha256(sequence.encode("utf-8")).hexdigest()
         for suffix in (".a3m.gz", ".a3m"):
             candidate = msa_cache_dir / seq_hash[:2] / f"{seq_hash}{suffix}"
@@ -990,25 +1179,44 @@ def stage_bioemu2_msas(
     msa_map: Mapping[str, Any] | None = None,
     msa_cache_dir: Path | None = None,
 ) -> dict[str, Any]:
-    """Bind precomputed BMS chain-scoped A3Ms or emit explicit MSA-free config (never calls ColabFold)."""
+    """Bind precomputed BMS chain-scoped A3Ms (unpaired + paired) or emit explicit MSA-free config (never calls ColabFold)."""
     feature_policy = request.get("feature_policy")
     if not isinstance(feature_policy, Mapping):
         raise BioEmu2MappingError("request.feature_policy is required")
     policy_mode = str(feature_policy.get("mode") or "")
     if not policy_mode:
         raise BioEmu2MappingError("request.feature_policy.mode is required")
-    protein_msa_enabled = (
-        policy_mode != "features_disabled_control_v1"
-        and bool(feature_policy.get("protein_msa_enabled", False))
-    )
+    try:
+        protein_msa_enabled = bioemu2_protein_msa_enabled(feature_policy)
+    except BioEmu2ContractError as exc:
+        raise BioEmu2MappingError(str(exc)) from exc
     targets_plan: dict[str, dict[str, Any]] = {}
     staged_count = 0
+    paired_staged_count = 0
 
     for target in bundle["targets"]:
         target_id = str(target["target_id"])
         target_slug = str(target["target_slug"])
+        target_storage_slug = str(target.get("target_storage_slug") or target["translation"].get("target_storage_slug") or bioemu2_target_storage_slug(target_id))
+        protein_chains = list(target["translation"]["protein_chains"])
+        portable_by_chain: dict[str, dict[str, tuple[Path, str]]] = {}
+        cache_by_chain: dict[str, dict[str, tuple[Path, str]]] = {}
+        if protein_msa_enabled and protein_chains:
+            for base_dir in (msa_dir, msa_cache_dir):
+                if base_dir is None or not base_dir.is_dir():
+                    continue
+                for cand_root in (base_dir / target_id, base_dir / target_storage_slug, base_dir / target_slug, base_dir):
+                    if cand_root.is_dir() and (cand_root / "msa-inputs.json").is_file():
+                        found_portable = _resolve_portable_msa_manifest(cand_root, protein_chains)
+                        if found_portable:
+                            portable_by_chain = found_portable
+                            break
+                if portable_by_chain:
+                    break
+            if msa_cache_dir is not None and msa_cache_dir.is_dir():
+                cache_by_chain = _resolve_shared_msa_cache_for_target(msa_cache_dir, protein_chains)
         chains_plan: dict[str, Any] = {}
-        for chain in target["translation"]["protein_chains"]:
+        for chain in protein_chains:
             asym_id = str(chain["asym_id"])
             source_instance_id = str(chain["source_instance_id"])
             sequence = str(chain["sequence"])
@@ -1027,13 +1235,32 @@ def stage_bioemu2_msas(
             src_path, origin = _resolve_chain_a3m_source(
                 target_id=target_id,
                 target_slug=target_slug,
+                target_storage_slug=target_storage_slug,
                 asym_id=asym_id,
                 source_instance_id=source_instance_id,
                 sequence=sequence,
                 msa_map=msa_map,
                 msa_dir=msa_dir,
-                msa_cache_dir=msa_cache_dir,
+                msa_cache_dir=None,
+                role="unpaired",
             )
+            if src_path is None and "unpaired" in portable_by_chain.get(asym_id, {}):
+                src_path, origin = portable_by_chain[asym_id]["unpaired"]
+            if src_path is None and "unpaired" in cache_by_chain.get(asym_id, {}):
+                src_path, origin = cache_by_chain[asym_id]["unpaired"]
+            if src_path is None:
+                src_path, origin = _resolve_chain_a3m_source(
+                    target_id=target_id,
+                    target_slug=target_slug,
+                    target_storage_slug=target_storage_slug,
+                    asym_id=asym_id,
+                    source_instance_id=source_instance_id,
+                    sequence=sequence,
+                    msa_map=None,
+                    msa_dir=None,
+                    msa_cache_dir=msa_cache_dir,
+                    role="unpaired",
+                )
             if src_path is None:
                 raise BioEmu2MappingError(
                     f"Precomputed BMS A3M missing for target {target_id!r} chain {asym_id!r} "
@@ -1041,13 +1268,13 @@ def stage_bioemu2_msas(
                 )
             a3m_text = _read_a3m_path(src_path)
             validated_text, depth = validate_a3m_text(a3m_text, sequence)
-            rel_path = f"msa/{target_slug}/{asym_id}.a3m"
+            rel_path = f"msa/{target_storage_slug}/{asym_id}.a3m"
             dest_path = out_dir / Path(*PurePosixPath(rel_path).parts)
             dest_path.parent.mkdir(parents=True, exist_ok=True)
             payload_bytes = validated_text.encode("utf-8")
             dest_path.write_bytes(payload_bytes)
             staged_count += 1
-            chains_plan[asym_id] = {
+            chain_entry: dict[str, Any] = {
                 "mode": "precomputed_bms_a3m",
                 "source": origin,
                 "source_instance_id": source_instance_id,
@@ -1057,8 +1284,42 @@ def stage_bioemu2_msas(
                 "bytes": len(payload_bytes),
                 "sequence_count": depth,
             }
+            paired_src, paired_origin = _resolve_chain_a3m_source(
+                target_id=target_id,
+                target_slug=target_slug,
+                target_storage_slug=target_storage_slug,
+                asym_id=asym_id,
+                source_instance_id=source_instance_id,
+                sequence=sequence,
+                msa_map=msa_map,
+                msa_dir=msa_dir,
+                msa_cache_dir=None,
+                role="paired",
+            )
+            if paired_src is None and "paired" in portable_by_chain.get(asym_id, {}):
+                paired_src, paired_origin = portable_by_chain[asym_id]["paired"]
+            if paired_src is None and "paired" in cache_by_chain.get(asym_id, {}):
+                paired_src, paired_origin = cache_by_chain[asym_id]["paired"]
+            if paired_src is not None:
+                paired_text = _read_a3m_path(paired_src)
+                validated_paired, paired_depth = validate_a3m_text(paired_text, sequence)
+                paired_rel = f"msa/{target_storage_slug}/{asym_id}.paired.a3m"
+                paired_dest = out_dir / Path(*PurePosixPath(paired_rel).parts)
+                paired_dest.parent.mkdir(parents=True, exist_ok=True)
+                paired_bytes = validated_paired.encode("utf-8")
+                paired_dest.write_bytes(paired_bytes)
+                paired_staged_count += 1
+                chain_entry.update({
+                    "paired_source": paired_origin,
+                    "paired_a3m_relative_path": paired_rel,
+                    "paired_a3m_sha256": hashlib.sha256(paired_bytes).hexdigest(),
+                    "paired_bytes": len(paired_bytes),
+                    "paired_sequence_count": paired_depth,
+                })
+            chains_plan[asym_id] = chain_entry
         targets_plan[target_id] = {
             "target_slug": target_slug,
+            "target_storage_slug": target_storage_slug,
             "chains": chains_plan,
         }
 
@@ -1070,6 +1331,7 @@ def stage_bioemu2_msas(
         "protein_msa_enabled": protein_msa_enabled,
         "colabfold_disabled": True,
         "staged_count": staged_count,
+        "paired_staged_count": paired_staged_count,
         "targets": targets_plan,
     }
     return plan
@@ -1770,27 +2032,15 @@ def finalize_bioemu2_ensemble(
     files: list[dict[str, Any]] = []
     referenced: set[str] = set()
     expected_run_dirs: set[str] = set()
+    finite_run_dirs: set[str] = set()
+    omissions: list[str] = []
+    warnings: list[str] = []
 
     for coords in expected:
         row = by_coordinate[canonical_json_bytes(coords)]
         stable_id = bioemu2_candidate_id(coords)
         if row.get("candidate_id") and row.get("candidate_id") != stable_id:
             raise BioEmu2MappingError("ledger candidate_id disagrees with deterministic coordinate identity")
-        artifacts = row.get("artifacts")
-        if not isinstance(artifacts, list) or not artifacts:
-            raise BioEmu2MappingError(f"coordinate ledger row has no artifacts for {stable_id}")
-        cif_entries = [item for item in artifacts if isinstance(item, Mapping) and item.get("semantic_role") == "authoritative_cif"]
-        if len(cif_entries) != 1:
-            raise BioEmu2MappingError(f"expected exactly one authoritative_cif for {stable_id}")
-        cif_item = cif_entries[0]
-        cif_rel = _relative(cif_item.get("relative_path"))
-        if cif_rel in referenced:
-            raise BioEmu2MappingError(f"candidate artifact shared by multiple coordinates: {cif_rel}")
-        referenced.add(cif_rel)
-        cif_path = _native_file(root, cif_rel)
-        cif_sha, cif_bytes, _ = measure_pinned_file(cif_path)
-        if cif_sha != cif_item.get("sha256") or cif_bytes != cif_item.get("bytes"):
-            raise BioEmu2MappingError(f"ledger authoritative_cif byte identity mismatch for {stable_id}")
 
         try:
             physicality = normalize_candidate_physicality(row.get("physicality"))
@@ -1819,6 +2069,40 @@ def finalize_bioemu2_ensemble(
                 f"candidate physicality.checked disagrees with status {physicality['status']!r} for {stable_id}"
             )
 
+        artifacts = row.get("artifacts")
+        if row.get("nonfinite_omitted") is True:
+            if physicality["status"] != "rejected" or not physicality["reason"]:
+                raise BioEmu2MappingError(
+                    f"nonfinite_omitted frame {stable_id} must carry physicality.status='rejected' with a non-empty reason"
+                )
+            if artifacts not in ([], None):
+                raise BioEmu2MappingError(
+                    f"nonfinite_omitted frame {stable_id} must not fabricate structure artifacts"
+                )
+            omissions.append(
+                f"{BIOEMU2_NONFINITE_OMISSION_PREFIX}{stable_id}:frame={frame_idx}:reason={physicality['reason']}"
+            )
+            warnings.append(
+                f"Candidate {stable_id} (frame {frame_idx}) contained non-finite coordinates ({physicality['reason']}); preserved rejection metadata without fabricating coordinates."
+            )
+            continue
+
+        finite_run_dirs.add(run_dir_rel)
+        if not isinstance(artifacts, list) or not artifacts:
+            raise BioEmu2MappingError(f"coordinate ledger row has no artifacts for {stable_id}")
+        cif_entries = [item for item in artifacts if isinstance(item, Mapping) and item.get("semantic_role") == "authoritative_cif"]
+        if len(cif_entries) != 1:
+            raise BioEmu2MappingError(f"expected exactly one authoritative_cif for {stable_id}")
+        cif_item = cif_entries[0]
+        cif_rel = _relative(cif_item.get("relative_path"))
+        if cif_rel in referenced:
+            raise BioEmu2MappingError(f"candidate artifact shared by multiple coordinates: {cif_rel}")
+        referenced.add(cif_rel)
+        cif_path = _native_file(root, cif_rel)
+        cif_sha, cif_bytes, _ = measure_pinned_file(cif_path)
+        if cif_sha != cif_item.get("sha256") or cif_bytes != cif_item.get("bytes"):
+            raise BioEmu2MappingError(f"ledger authoritative_cif byte identity mismatch for {stable_id}")
+
         files.append(
             {
                 "relative_path": cif_rel,
@@ -1843,10 +2127,14 @@ def finalize_bioemu2_ensemble(
             }
         )
 
+    if not candidates:
+        raise BioEmu2MappingError("BioEmu2 produced zero finite candidate structures; cannot publish an empty ensemble")
+
     # Verify every raw per-run upstream artifact exists
     xtc_filename = "rollout.xtc" if propagation_mode == "rollout" else "samples.xtc"
     for run_dir_rel in sorted(expected_run_dirs):
-        for req_name in ("topology.cif", xtc_filename, "physicality.json", "system.yaml"):
+        req_names = ("topology.cif", xtc_filename, "physicality.json", "system.yaml") if run_dir_rel in finite_run_dirs else ("physicality.json", "system.yaml")
+        for req_name in req_names:
             rel = f"{run_dir_rel}/{req_name}"
             target_file = _native_file(root, rel)
             if not target_file.is_file():
@@ -1871,6 +2159,22 @@ def finalize_bioemu2_ensemble(
             for ent in (snap.get("entities") or [])
             if isinstance(ent, Mapping)
         )
+        expected_rollout_cids_all: dict[tuple[str, int, int, int, str, str | None], list[str]] = {}
+        for cand in candidates:
+            cc = cand["backend_coordinates"]
+            rkey = (
+                str(cc["target_id"]),
+                int(cc["x0_index"]),
+                int(cc["ordered_seed"]),
+                int(cc["sample_index"]),
+                str(cc["x0_source_sha256"]),
+                cc.get("x0_candidate_id"),
+            )
+            expected_rollout_cids_all.setdefault(rkey, []).append(str(cand["candidate_id"]))
+        full_len = int(propagation_cfg["rollout_steps"]) + 1
+        expected_rollout_cids = {
+            rkey: cids for rkey, cids in expected_rollout_cids_all.items() if len(cids) == full_len
+        }
         if rollout_rmsd_path.is_file():
             try:
                 rollout_rmsd_payload = json.loads(_read_stable_bytes(rollout_rmsd_path).decode("utf-8"))
@@ -1882,18 +2186,6 @@ def finalize_bioemu2_ensemble(
                 expected_lag_time_ns=float(propagation_cfg["lag_time_ns"]),
                 expected_rollout_steps=int(propagation_cfg["rollout_steps"]),
             )
-            expected_rollout_cids: dict[tuple[str, int, int, int, str, str | None], list[str]] = {}
-            for cand in candidates:
-                cc = cand["backend_coordinates"]
-                rkey = (
-                    str(cc["target_id"]),
-                    int(cc["x0_index"]),
-                    int(cc["ordered_seed"]),
-                    int(cc["sample_index"]),
-                    str(cc["x0_source_sha256"]),
-                    cc.get("x0_candidate_id"),
-                )
-                expected_rollout_cids.setdefault(rkey, []).append(str(cand["candidate_id"]))
             observed_rollout_cids: dict[tuple[str, int, int, int, str, str | None], list[str]] = {}
             for r_entry in rollout_rmsd_payload["rollouts"]:
                 rkey = (
@@ -1909,7 +2201,7 @@ def finalize_bioemu2_ensemble(
                 raise BioEmu2MappingError(
                     f"{BIOEMU2_ROLLOUT_RMSD_FILENAME} rollout candidate sequences disagree with expected coordinates"
                 )
-        elif has_protein:
+        elif has_protein and expected_rollout_cids:
             raise BioEmu2MappingError(
                 f"missing required {BIOEMU2_ROLLOUT_RMSD_FILENAME} for protein rollout propagation run"
             )
@@ -2057,8 +2349,8 @@ def finalize_bioemu2_ensemble(
         "candidates": candidates,
         "native_manifest_path": "cm_native_artifacts_v1.json",
         "native_manifest_sha256": native_hash,
-        "warnings": [],
-        "omissions": [],
+        "warnings": warnings,
+        "omissions": omissions,
         "terminal_status": "complete",
         "started_at": str(runtime_attestation.get("started_at") or now),
         "completed_at": str(runtime_attestation.get("completed_at") or now),

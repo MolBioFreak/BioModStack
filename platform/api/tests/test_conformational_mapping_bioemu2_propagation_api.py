@@ -1214,36 +1214,6 @@ async def test_bioemu2_convergence_insufficient_frames_never_pads_or_pools(
 
     monkeypatch.setattr(bioemu2_convergence, "get_stats_toolkit_client", lambda: _mock_toolkit_client(handler))
 
-    short_root = tmp_path / "two_short"
-    _write_rollout_rmsd_json(
-        short_root,
-        lag_time_ns=5.0,
-        rollouts=[
-            {
-                "rollout_id": "x0_s42_r0",
-                "target_id": "target-be2",
-                "x0_index": 0,
-                "x0_source_sha256": "1" * 64,
-                "x0_candidate_id": None,
-                "ordered_seed": 42,
-                "sample_index": 0,
-                "time_ns": [float(i * 5) for i in range(8)],
-                "rmsd_to_x0_angstrom": [0.0, 0.5, 0.8, 0.9, 1.0, 0.95, 1.05, 1.0],
-            },
-            {
-                "rollout_id": "x0_s42_r1",
-                "target_id": "target-be2",
-                "x0_index": 0,
-                "x0_source_sha256": "1" * 64,
-                "x0_candidate_id": None,
-                "ordered_seed": 42,
-                "sample_index": 1,
-                "time_ns": [float(i * 5) for i in range(8)],
-                "rmsd_to_x0_angstrom": [0.0, 0.6, 0.7, 0.85, 0.95, 1.0, 0.9, 1.02],
-            },
-        ],
-    )
-
     req_id = str(uuid.uuid4())
     mat = materialize_trusted_internal_request(
         _propagation_request_params(propagation_mode="rollout", lag_time_ns=5.0, rollout_steps=7, samples_per_seed=2),
@@ -1252,6 +1222,43 @@ async def test_bioemu2_convergence_insufficient_frames_never_pads_or_pools(
     )
     req_doc = json.loads(mat.request_path.read_text(encoding="utf-8"))
     plan_doc = json.loads(mat.coordinate_plan_path.read_text(encoding="utf-8"))
+    cids = [candidate_id(c) for c in plan_doc["coordinates"]]
+    x0_src = req_doc["bioemu2"]["propagation"]["x0_sources"][0]
+
+    short_root = tmp_path / "two_short"
+    _build_propagation_result_tree(
+        short_root,
+        request_doc=req_doc,
+        plan_doc=plan_doc,
+        rollout_rmsd_rollouts=[
+            {
+                "rollout_id": "x0_s42_r0",
+                "target_id": "target-be2",
+                "x0_index": 0,
+                "x0_source_sha256": x0_src["content_sha256"],
+                "x0_candidate_id": x0_src["x0_candidate_id"],
+                "ordered_seed": 42,
+                "sample_index": 0,
+                "candidate_ids": cids[:8],
+                "step_indices": list(range(8)),
+                "time_ns": [float(i * 5) for i in range(8)],
+                "rmsd_to_x0_angstrom": [0.0, 0.5, 0.8, 0.9, 1.0, 0.95, 1.05, 1.0],
+            },
+            {
+                "rollout_id": "x0_s42_r1",
+                "target_id": "target-be2",
+                "x0_index": 0,
+                "x0_source_sha256": x0_src["content_sha256"],
+                "x0_candidate_id": x0_src["x0_candidate_id"],
+                "ordered_seed": 42,
+                "sample_index": 1,
+                "candidate_ids": cids[8:16],
+                "step_indices": list(range(8)),
+                "time_ns": [float(i * 5) for i in range(8)],
+                "rmsd_to_x0_angstrom": [0.0, 0.6, 0.7, 0.85, 0.95, 1.0, 0.9, 1.02],
+            },
+        ],
+    )
 
     db_path = tmp_path / "short.db"
     engine = create_async_engine(f"sqlite+aiosqlite:///{db_path}")
@@ -1366,19 +1373,24 @@ async def test_bioemu2_convergence_unavailable_zero_fallback_partial_errors_and_
     )
     req_doc = json.loads(mat.request_path.read_text(encoding="utf-8"))
     plan_doc = json.loads(mat.coordinate_plan_path.read_text(encoding="utf-8"))
+    cids = [candidate_id(c) for c in plan_doc["coordinates"]]
+    x0_src = req_doc["bioemu2"]["propagation"]["x0_sources"][0]
     result_root = tmp_path / "canonical_off"
-    _write_rollout_rmsd_json(
+    _build_propagation_result_tree(
         result_root,
-        lag_time_ns=10.0,
-        rollouts=[
+        request_doc=req_doc,
+        plan_doc=plan_doc,
+        rollout_rmsd_rollouts=[
             {
                 "rollout_id": "x0_s42_r0",
                 "target_id": "target-be2",
                 "x0_index": 0,
-                "x0_source_sha256": "1" * 64,
-                "x0_candidate_id": None,
+                "x0_source_sha256": x0_src["content_sha256"],
+                "x0_candidate_id": x0_src["x0_candidate_id"],
                 "ordered_seed": 42,
                 "sample_index": 0,
+                "candidate_ids": cids,
+                "step_indices": list(range(15)),
                 "time_ns": [float(i * 10) for i in range(15)],
                 "rmsd_to_x0_angstrom": [0.0, 1.0, 1.2, 1.1, 1.3, 1.25, 1.2, 1.28, 1.22, 1.24, 1.26, 1.21, 1.23, 1.25, 1.24],
             }
@@ -1495,7 +1507,10 @@ async def test_bioemu2_convergence_unavailable_zero_fallback_partial_errors_and_
         ],
         lag_time_ns=1.0,
     )
-    assert partial["status"] == "available"
+    assert partial["status"] == "failed"
+    assert partial["reason"] == "convergence_computation_failed"
+    assert partial["stats_run"] is None
+    assert len(partial["stats_runs"]) == 1
     assert partial["rollouts"][0]["status"] == "available"
     assert partial["rollouts"][1]["status"] == "failed"
     assert len(partial["errors"]) == 1
@@ -1531,10 +1546,11 @@ async def test_live_bioemu2_convergence_stats_toolkit_bigboy(
     times_15 = [float(i * 10) for i in range(15)]
 
     result_root = tmp_path / "live_result"
-    _write_rollout_rmsd_json(
+    _build_propagation_result_tree(
         result_root,
-        lag_time_ns=10.0,
-        rollouts=[
+        request_doc=req_doc,
+        plan_doc=plan_doc,
+        rollout_rmsd_rollouts=[
             {
                 "rollout_id": "x0_s42_r0",
                 "target_id": "target-be2",

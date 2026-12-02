@@ -172,15 +172,26 @@ export function DedicatedTemplateSection({ state }: DedicatedTemplateSectionProp
     }
 
     if (selectedTemplateId === 'conformational_mapping') {
+        const isProjectCmDraft = projectSetup.active && Boolean(clonedValues && Object.keys(clonedValues).length > 0);
+        const isCloneCmDraft = Boolean(clonedValues?._cmAuthoritative);
+        const cmInitialValues = isProjectCmDraft || isCloneCmDraft
+            ? (clonedValues as Record<string, unknown>)
+            : {
+                ...(getDedicatedTemplateInitialValues('conformational_mapping') || {}),
+                ...(templateDetail?.preset_params || {}),
+                ...(clonedValues || {}),
+            };
+        const cmInitialSource = isProjectCmDraft
+            ? 'project'
+            : isCloneCmDraft
+                ? 'clone'
+                : 'defaults';
         return (
             <ConformationalMappingLauncher
                 key={`conformational_mapping:${dedicatedTemplateVersion}`}
                 onBack={handleDedicatedTemplateBack}
-                initialValues={{
-                    ...(getDedicatedTemplateInitialValues('conformational_mapping') || {}),
-                    ...(templateDetail?.preset_params || {}),
-                    ...(clonedValues || {}),
-                }}
+                initialValues={cmInitialValues}
+                initialValuesSource={cmInitialSource}
                 onDraftChange={projectSetup.active ? setProjectDraftValues : undefined}
             />
         );

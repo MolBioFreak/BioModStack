@@ -1,14 +1,16 @@
 """Normalize authorized conformational-mapping submissions before staging."""
 from __future__ import annotations
 
+import asyncio
 import copy
 import hashlib
+import inspect
 import json
 import os
 import re
 import secrets
 import stat
-from typing import Annotated, Any, Literal, Mapping, Sequence
+from typing import Annotated, Any, Callable, Literal, Mapping, Sequence
 from sqlalchemy.ext.asyncio import AsyncSession
 from pydantic import BaseModel, ConfigDict, Field, WithJsonSchema, field_validator, model_validator
 from schemas import ExecutionPolicy
@@ -478,6 +480,10 @@ def _sha256_path(path: Path) -> str:
     return digest.hexdigest()
 
 
+def _hash_regular_file_with_size(path: Path) -> tuple[str, int]:
+    return _sha256_path(path), path.stat().st_size
+
+
 def _registered_image_digest(selector: str) -> str:
     """Select approved release bytes, never promote an arbitrary path hash.
 
@@ -573,10 +579,9 @@ async def _read_managed_confornets_checkpoint(
             _confornets_discovery_digest = None
         return None
     if reuse_discovery_checksum:
-        digest, size = _confornets_discovery_checksum(checkpoint)
+        digest, size = await asyncio.to_thread(_confornets_discovery_checksum, checkpoint)
     else:
-        digest = _sha256_path(checkpoint)
-        size = checkpoint.stat().st_size
+        digest, size = await asyncio.to_thread(_hash_regular_file_with_size, checkpoint)
     source_id = f"cm_src_server_confornets_checkpoint_{digest[:32]}"
     existing = await session.get(ConformationalMappingSource, source_id)
     if existing is not None:
@@ -713,10 +718,10 @@ def _external_import_target_ids(
     return target_ids
 
 
-def _read_registered_json(source: ConformationalMappingSource) -> Any:
+def _read_registered_json_artifact(artifact: RegisteredArtifact) -> Any:
     try:
         payload = read_registered_artifact(
-            _registered(source), principal_id=source.principal_id,
+            artifact, principal_id=artifact.principal_id,
             maximum_bytes=_SOURCE_MAX_BYTES["complex_snapshot"],
         )
     except ImportStagingError as exc:
@@ -725,6 +730,10 @@ def _read_registered_json(source: ConformationalMappingSource) -> Any:
         return json.loads(payload)
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise HTTPException(status_code=422, detail="registered source is not valid JSON") from exc
+
+
+def _read_registered_json(source: ConformationalMappingSource) -> Any:
+    return _read_registered_json_artifact(_registered(source))
 
 
 def build_bioemu2_x0_source_entry(
@@ -842,7 +851,7 @@ async def _normalize_cm_submission(
             session, body.registered_snapshot_id, principal_id,
             {"complex_snapshot"},
         )
-        snapshots = _read_registered_json(snapshot_source)
+        snapshots = await asyncio.to_thread(_read_registered_json_artifact, _registered(snapshot_source))
         if isinstance(snapshots, dict):
             snapshots = [snapshots]
         if not isinstance(snapshots, list) or not snapshots:
@@ -1382,3 +1391,31 @@ def build_retry_authority(root: Path) -> dict[str, Any]:
         "files": files,
     }
     return {**unsigned, "authority_sha256": canonical_sha256(unsigned)}
+
+
+def seal_cm_submission_runtime_and_retry_authority(
+    *,
+    root: Path,
+    backend: str,
+    run_frustratometer: bool,
+    runtime_registry_fn: Callable[..., dict[str, Any]] | None = None,
+    build_retry_authority_fn: Callable[[Path], dict[str, Any]] | None = None,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Pure sync worker helper for SIF/checkpoint hashing and retry sealing.
+
+    Takes only resolved paths, plain scalar values, and optional pure sync
+    callables (never SQLAlchemy sessions or ORM objects).
+    """
+    reg_fn = runtime_registry_fn or runtime_registry
+    retry_fn = build_retry_authority_fn or build_retry_authority
+    if run_frustratometer:
+        registry_payload = reg_fn(backend)
+    elif "run_frustratometer" in inspect.signature(reg_fn).parameters:
+        registry_payload = reg_fn(backend, run_frustratometer=False)
+    else:
+        registry_payload = reg_fn(backend)
+    (root / "cm_runtime_registry_v1.json").write_bytes(
+        json.dumps(registry_payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    )
+    retry_authority = retry_fn(root)
+    return registry_payload, retry_authority

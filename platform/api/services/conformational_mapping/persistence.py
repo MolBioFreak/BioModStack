@@ -39,7 +39,7 @@ from services.scientific_artifacts import (
     resolve_json_value,
 )
 
-from .bioemu2_contract import BIOEMU2_BACKEND
+from .bioemu2_contract import BIOEMU2_BACKEND, BioEmu2ContractError, parse_bioemu2_nonfinite_omitted_candidate_ids
 from .contracts import (
     ContractValidationError,
     canonical_json_bytes,
@@ -96,11 +96,12 @@ RETRYABLE_STATES = frozenset({"failed", "cancelled"})
 MAX_STATE_LANDSCAPE_ANALYSIS_PAGE_OFFSET = MAX_STATE_LANDSCAPE_COMPARISON_ROWS
 _RECORD_TYPES = frozenset(
     {
-        "ensemble", "native_manifest", "structure_map", "landscape", "frustratometer_summary", "analysis",
-        "state_landscape_analysis", "handoff", "resampling", "lineage", "support", "missingness",
-        "failure_receipt", "bioemu2_mds", "bioemu2_convergence",
+        "request", "ensemble", "native_manifest", "structure_map", "landscape", "frustratometer_summary",
+        "analysis", "state_landscape_analysis", "handoff", "resampling", "lineage", "support",
+        "missingness", "failure_receipt", "bioemu2_mds", "bioemu2_convergence",
     }
 )
+_REPLACEABLE_BIOEMU2_ANALYTICS_STATUSES = frozenset({"unavailable", "failed", "not_computed"})
 _CM_LANDSCAPE_PARQUET_SCHEMA = pa.schema([
     pa.field("id", pa.string(), nullable=False),
     pa.field("candidate_id", pa.string(), nullable=False),
@@ -526,7 +527,10 @@ async def persist_bioemu2_mds_record(
         if existing.content_sha256 == digest:
             return
         existing_payload = resolve_json_value(existing.payload_json)
-        if isinstance(existing_payload, Mapping) and existing_payload.get("status") == "unavailable":
+        if (
+            isinstance(existing_payload, Mapping)
+            and existing_payload.get("status") in _REPLACEABLE_BIOEMU2_ANALYTICS_STATUSES
+        ):
             await session.execute(
                 delete(ConformationalMappingRecord).where(
                     ConformationalMappingRecord.id == existing.id,
@@ -582,7 +586,10 @@ async def persist_bioemu2_convergence_record(
         if existing.content_sha256 == digest:
             return
         existing_payload = resolve_json_value(existing.payload_json)
-        if isinstance(existing_payload, Mapping) and existing_payload.get("status") in {"unavailable", "failed"}:
+        if (
+            isinstance(existing_payload, Mapping)
+            and existing_payload.get("status") in _REPLACEABLE_BIOEMU2_ANALYTICS_STATUSES
+        ):
             await session.execute(
                 delete(ConformationalMappingRecord).where(
                     ConformationalMappingRecord.id == existing.id,
@@ -900,7 +907,16 @@ async def ingest_result_bundle(
             )
         requested_state_analysis = "state_landscape_comparison" in record.request_json
         state_analysis_value = bundle.get("cm_state_landscape_analyses")
-        if requested_state_analysis and (
+        request_requiredness_precheck = str(
+            (record.request_json or {}).get("frustratometer_requiredness") or "required"
+        )
+        raw_summary_precheck = bundle.get("cm_frustratometer_summary_v1")
+        optional_frustratometer_skipped = (
+            request_requiredness_precheck == "optional"
+            and isinstance(raw_summary_precheck, Mapping)
+            and raw_summary_precheck.get("status") == "skipped"
+        )
+        if requested_state_analysis and not optional_frustratometer_skipped and (
             state_analysis_value is None
             or (isinstance(state_analysis_value, list) and not state_analysis_value)
         ):
@@ -919,10 +935,17 @@ async def ingest_result_bundle(
     if ensemble["terminal_status"] != "complete":
         raise ConformationalPersistenceError("only complete canonical ensembles may be ingested")
     plan = record.coordinate_plan_json
+    omitted_nonfinite_count = 0
+    if record.backend == BIOEMU2_BACKEND:
+        try:
+            omitted_nonfinite_count = len(parse_bioemu2_nonfinite_omitted_candidate_ids(ensemble.get("omissions") or []))
+        except BioEmu2ContractError as exc:
+            raise ConformationalPersistenceError(str(exc)) from exc
     if (
         ensemble["expected_cardinality"] != plan["expected_cardinality"]
         or ensemble["expected_coordinates"] != plan["coordinates"]
-        or len(ensemble["candidates"]) != plan["expected_cardinality"]
+        or not ensemble["candidates"]
+        or (len(ensemble["candidates"]) + omitted_nonfinite_count) != plan["expected_cardinality"]
     ):
         raise ConformationalPersistenceError("result coordinates do not equal stored request authority")
     if ensemble["native_manifest_path"] != "cm_native_artifacts_v1.json":
@@ -1046,6 +1069,13 @@ async def ingest_result_bundle(
             raise ConformationalPersistenceError(
                 'skipped Frustratometer run must not include canonical analysis'
             )
+        raw_state_for_skipped = bundle.get('cm_state_landscape_analyses')
+        if raw_state_for_skipped is not None and (
+            not isinstance(raw_state_for_skipped, list) or raw_state_for_skipped
+        ):
+            raise ConformationalPersistenceError(
+                'skipped Frustratometer run must not include state landscape analysis'
+            )
         if structure_map_ids and structure_map_ids != ensemble_candidate_ids:
             raise ConformationalPersistenceError(
                 'derived structure-map candidate set must match the ensemble when materialized'
@@ -1082,7 +1112,12 @@ async def ingest_result_bundle(
     elif state_analysis_value is None or (
         isinstance(state_analysis_value, list) and not state_analysis_value
     ):
-        raise ConformationalPersistenceError("requested state landscape analysis is missing")
+        if not (
+            request_requiredness == "optional"
+            and frustra_summary is not None
+            and frustra_summary["status"] == "skipped"
+        ):
+            raise ConformationalPersistenceError("requested state landscape analysis is missing")
     else:
         state_analyses = state_analysis_value if isinstance(state_analysis_value, list) else [state_analysis_value]
         if len(state_analyses) != 1:
@@ -1158,7 +1193,15 @@ async def ingest_result_bundle(
                 payload,
             ))
 
+    request_record_payload = (
+        dict(record.request_json)
+        if isinstance(record.request_json, Mapping) and record.request_json
+        else None
+    )
     record_writes = [
+        *((
+            ("request", "primary", request_record_payload),
+        ) if request_record_payload is not None else ()),
         ("ensemble", "primary", ensemble),
         ("native_manifest", "primary", native),
         *validated_optional_records,
@@ -1218,6 +1261,8 @@ async def ingest_result_bundle(
     )
     if resume_key_to_persist is not None:
         record.resume_key = resume_key_to_persist
+    if request_record_payload is not None:
+        await _replace_record(session, record.request_id, "request", "primary", request_record_payload)
     await _replace_record(session, record.request_id, "ensemble", "primary", ensemble)
     await _replace_record(session, record.request_id, "native_manifest", "primary", native)
     for record_type, record_key, payload in validated_optional_records:

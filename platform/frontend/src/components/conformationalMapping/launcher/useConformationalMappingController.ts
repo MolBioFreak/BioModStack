@@ -9,11 +9,18 @@ import {
     type CmBackend,
     type CmTask,
 } from '../conformationalMappingApi';
-import { completeCurrentLaunchContext } from '../../../lib/api';
+import { completeCurrentLaunchContext, EXECUTION_TARGET_STORAGE_KEY } from '../../../lib/api';
+import {
+    normalizeResultPolicy,
+    setDraftExecutionPolicy,
+    submissionExecutionPolicy,
+    type ExecutionPolicy,
+} from '../../../lib/executionPolicy';
 import { useModelIntegrationConfig } from '../../ModelIntegrationControl';
 import type { FrustratometerSettings } from '../../../lib/frustratometerApi';
 import { serializeConformationalMappingTemplateDraft } from '../../jobSubmissionTemplateState';
 import {
+    asObject,
     backendDisplayLabel,
     cmCoordinateCardinality,
     enforceCmFrustratometerSettings,
@@ -37,13 +44,63 @@ import {
 } from './types';
 import { useCmSourceBrowser } from './useCmSourceBrowser';
 
+interface CmPlacementState {
+    execution_target_id: string | null;
+    execution_policy: ExecutionPolicy;
+}
+
+const extractInitialCmPlacement = (initialValues?: Record<string, unknown>): {
+    hasTarget: boolean;
+    execution_target_id: string | null;
+    hasPolicy: boolean;
+    execution_policy: ExecutionPolicy;
+} => {
+    const requestObj = asObject(initialValues?.request);
+    const rootObj = asObject(initialValues);
+    const targetSource = requestObj && Object.prototype.hasOwnProperty.call(requestObj, 'execution_target_id')
+        ? requestObj
+        : rootObj && Object.prototype.hasOwnProperty.call(rootObj, 'execution_target_id')
+            ? rootObj
+            : null;
+    const policySource = requestObj && asObject(requestObj.execution_policy)
+        ? asObject(requestObj.execution_policy)
+        : rootObj && asObject(rootObj.execution_policy)
+            ? asObject(rootObj.execution_policy)
+            : null;
+    const rawTarget = targetSource?.execution_target_id;
+    return {
+        hasTarget: targetSource !== null,
+        execution_target_id: typeof rawTarget === 'string' && rawTarget.trim() ? rawTarget.trim() : null,
+        hasPolicy: policySource !== null,
+        execution_policy: {
+            remote_result_policy: normalizeResultPolicy(policySource?.remote_result_policy),
+        },
+    };
+};
+
+const readSessionExecutionTarget = (): string | null => {
+    if (typeof window === 'undefined') return null;
+    const raw = window.sessionStorage.getItem(EXECUTION_TARGET_STORAGE_KEY);
+    return raw && raw.trim() ? raw.trim() : null;
+};
+
 export function useConformationalMappingController({
     initialValues,
+    initialValuesSource,
     onDraftChange,
     services,
 }: ConformationalMappingLauncherProps) {
     const navigate = useNavigate();
-    const [form, setForm] = useState<LauncherState>(() => hydrateState(initialValues));
+    const [form, setForm] = useState<LauncherState>(() => hydrateState(initialValues, initialValuesSource));
+    const [initialPlacement] = useState(() => extractInitialCmPlacement(initialValues));
+    const [placement, setPlacement] = useState<CmPlacementState>(() => ({
+        execution_target_id: initialPlacement.hasTarget
+            ? initialPlacement.execution_target_id
+            : readSessionExecutionTarget(),
+        execution_policy: initialPlacement.hasPolicy
+            ? initialPlacement.execution_policy
+            : submissionExecutionPolicy(),
+    }));
     const [frustratometerSelectionSourceId, setFrustratometerSelectionSourceId] = useState('');
     const frustratometerIntegrationQuery = useModelIntegrationConfig(
         'pytorch_frustratometer', services?.loadFrustratometerIntegration,
@@ -56,11 +113,48 @@ export function useConformationalMappingController({
         && configuredFrustratometerWorkflow,
     );
     const [idempotencyKey, setIdempotencyKey] = useState(() => crypto.randomUUID());
-    const [error, setError] = useState<string | null>(null);
+    const [error, setError] = useState<string | null>(
+        typeof initialValues?.cm_clone_error === 'string' && initialValues.cm_clone_error.trim()
+            ? initialValues.cm_clone_error
+            : null,
+    );
 
     const update = <K extends keyof LauncherState>(key: K, value: LauncherState[K]) =>
         setForm((current) => ({ ...current, [key]: value }));
-    useEffect(() => { sessionStorage.setItem(STATE_KEY, JSON.stringify(form)); }, [form]);
+    useEffect(() => {
+        if (onDraftChange) return;
+        sessionStorage.setItem(STATE_KEY, JSON.stringify(form));
+    }, [form, onDraftChange]);
+    useEffect(() => {
+        if (initialPlacement.hasTarget && typeof window !== 'undefined') {
+            if (initialPlacement.execution_target_id) {
+                window.sessionStorage.setItem(EXECUTION_TARGET_STORAGE_KEY, initialPlacement.execution_target_id);
+            } else {
+                window.sessionStorage.removeItem(EXECUTION_TARGET_STORAGE_KEY);
+            }
+            window.dispatchEvent(new Event('bms:execution-target-change'));
+        }
+        if (initialPlacement.hasPolicy) {
+            setDraftExecutionPolicy(initialPlacement.execution_policy);
+        }
+    }, [initialPlacement]);
+    useEffect(() => {
+        if (typeof window === 'undefined') return;
+        const onTargetChange = () => setPlacement((current) => ({
+            ...current,
+            execution_target_id: readSessionExecutionTarget(),
+        }));
+        const onPolicyChange = () => setPlacement((current) => ({
+            ...current,
+            execution_policy: submissionExecutionPolicy(),
+        }));
+        window.addEventListener('bms:execution-target-change', onTargetChange);
+        window.addEventListener('bms:execution-policy-change', onPolicyChange);
+        return () => {
+            window.removeEventListener('bms:execution-target-change', onTargetChange);
+            window.removeEventListener('bms:execution-policy-change', onPolicyChange);
+        };
+    }, []);
 
     const sourceBrowser = useCmSourceBrowser({ form, setForm, update, setError, services });
     const { exactSources, sourceRegistry, structureSources, localPreviewUrl, setSourceKind } = sourceBrowser;
@@ -177,9 +271,13 @@ export function useConformationalMappingController({
         frustratometerRequestedSourceId, frustratometerSelectionSourceId, parsedBioEmu2Contacts.errors, referenceSources.length, seedValues,
         selectedCheckpoint, selectedConfig, selectedSnapshot, selectedSource, selectedTransfer, snapshotTargetIds, stepValues, structureSources]);
 
-    const buildPayload = (requireValid = true) => buildCmSubmitPayload({
-        form, idempotencyKey, validationErrors, seedValues, stepValues,
-        parsedBioEmu2Contacts: parsedBioEmu2Contacts.contacts, candidatePoolCount, requireValid,
+    const buildPayload = (requireValid = true) => ({
+        ...buildCmSubmitPayload({
+            form, idempotencyKey, validationErrors, seedValues, stepValues,
+            parsedBioEmu2Contacts: parsedBioEmu2Contacts.contacts, candidatePoolCount, requireValid,
+        }),
+        execution_target_id: placement.execution_target_id,
+        execution_policy: placement.execution_policy,
     });
     const effectivePayload = validationErrors.length === 0 ? buildPayload() : null;
     const projectDraftJson = JSON.stringify({
@@ -261,6 +359,7 @@ export function useConformationalMappingController({
         candidatePoolCount, expectedCount, estimatedStorageGiB, validationErrors, effectivePayload,
         scientificSummary, expectedOutputsSummary, submit, taskChanged, backendChanged,
         addBioEmu2Contact, updateBioEmu2Contact, removeBioEmu2Contact, planningWarning,
-        sourcePreviewUrl, backendLabel, selectedInputContext, hasSelectedInputContext,
+        bioemu2ContactErrors: parsedBioEmu2Contacts.errors, bioemu2ContactRowErrors: parsedBioEmu2Contacts.rowErrors,
+        placement, sourcePreviewUrl, backendLabel, selectedInputContext, hasSelectedInputContext,
     };
 }

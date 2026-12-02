@@ -14,6 +14,8 @@ import {
 } from '../../../lib/frustratometerApi';
 import {
     BIOEMU2_CHAIN_ID_RE,
+    BIOEMU2_CONTACT_MAX_MAX_DISTANCE,
+    BIOEMU2_CONTACT_MIN_MAX_DISTANCE,
     type BioEmu2ContactDraft,
     type CmSourceIdentityContext,
 } from './types';
@@ -50,56 +52,89 @@ export const toBioEmu2ContactDrafts = (raw: unknown): BioEmu2ContactDraft[] => {
     });
 };
 
-export const parseBioEmu2Contacts = (drafts: BioEmu2ContactDraft[]): { contacts: CmBioEmu2Contact[]; errors: string[] } => {
+export const parseBioEmu2Contacts = (drafts: BioEmu2ContactDraft[]): {
+    contacts: CmBioEmu2Contact[];
+    errors: string[];
+    rowErrors: Record<string, string[]>;
+} => {
     const contacts: CmBioEmu2Contact[] = [];
     const errors: string[] = [];
+    const rowErrors: Record<string, string[]> = {};
     if (drafts.length > 512) {
         errors.push('BioEmu2 contact conditioning cannot exceed 512 constraints.');
     }
     drafts.forEach((row, idx) => {
         const label = `Contact ${idx + 1}`;
+        const currentRowErrors: string[] = [];
         const chainA = row.chain_a.trim();
         const chainB = row.chain_b.trim();
         if (!BIOEMU2_CHAIN_ID_RE.test(chainA) || !BIOEMU2_CHAIN_ID_RE.test(chainB)) {
-            errors.push(`${label} requires valid chain_a and chain_b identifiers.`);
-            return;
+            currentRowErrors.push(`${label} requires valid chain_a and chain_b identifiers.`);
         }
         const resAStr = row.residue_a.trim();
         const resBStr = row.residue_b.trim();
         const resA = /^[0-9]+$/.test(resAStr) ? Number(resAStr) : Number.NaN;
         const resB = /^[0-9]+$/.test(resBStr) ? Number(resBStr) : Number.NaN;
         if (!Number.isInteger(resA) || resA < 1 || !Number.isInteger(resB) || resB < 1) {
-            errors.push(`${label} requires positive integer residue_a and residue_b.`);
-            return;
+            currentRowErrors.push(`${label} requires positive integer residue_a and residue_b.`);
         }
         const maxStr = row.max_distance_angstrom.trim();
         const maxD = maxStr === '' ? Number.NaN : Number(maxStr);
-        if (!Number.isFinite(maxD) || maxD <= 0 || maxD > 200) {
-            errors.push(`${label} max distance must be a number in (0, 200] Å.`);
-            return;
+        if (!Number.isFinite(maxD) || maxD < BIOEMU2_CONTACT_MIN_MAX_DISTANCE || maxD > BIOEMU2_CONTACT_MAX_MAX_DISTANCE) {
+            currentRowErrors.push(`${label} max distance must be between ${BIOEMU2_CONTACT_MIN_MAX_DISTANCE.toFixed(1)} and ${BIOEMU2_CONTACT_MAX_MAX_DISTANCE.toFixed(1)} Å.`);
         }
         const minStr = row.min_distance_angstrom.trim();
-        const entry: CmBioEmu2Contact = {
+        if (minStr !== '') {
+            const minD = Number(minStr);
+            if (!Number.isFinite(minD) || minD < 0) {
+                currentRowErrors.push(`${label} min distance is not supported by BioEmu2; omit it or set 0.`);
+            } else if (minD > 0) {
+                currentRowErrors.push(`${label} positive min distance is not supported by BioEmu2 Contact; omit min_distance_angstrom or set 0.`);
+            }
+        }
+        if (currentRowErrors.length > 0) {
+            rowErrors[row.id] = currentRowErrors;
+            errors.push(...currentRowErrors);
+            return;
+        }
+        contacts.push({
             chain_a: chainA,
             residue_a: resA,
             chain_b: chainB,
             residue_b: resB,
             max_distance_angstrom: maxD,
+        });
+    });
+    return { contacts, errors, rowErrors };
+};
+
+export const serializeBioEmu2ContactDrafts = (drafts: BioEmu2ContactDraft[]): Array<Record<string, unknown>> =>
+    drafts.map((row) => {
+        const resAStr = row.residue_a.trim();
+        const resBStr = row.residue_b.trim();
+        const maxStr = row.max_distance_angstrom.trim();
+        const minStr = row.min_distance_angstrom.trim();
+        const resA = /^[0-9]+$/.test(resAStr) ? Number(resAStr) : resAStr;
+        const resB = /^[0-9]+$/.test(resBStr) ? Number(resBStr) : resBStr;
+        const maxNum = maxStr === '' ? Number.NaN : Number(maxStr);
+        const maxValue = Number.isFinite(maxNum) ? maxNum : maxStr;
+        const entry: Record<string, unknown> = {
+            chain_a: row.chain_a.trim(),
+            residue_a: resA,
+            chain_b: row.chain_b.trim(),
+            residue_b: resB,
+            max_distance_angstrom: maxValue,
         };
-        if (minStr !== '') {
-            const minD = Number(minStr);
-            if (!Number.isFinite(minD) || minD < 0 || minD >= maxD) {
-                errors.push(`${label} min distance must be in [0, max distance).`);
-                return;
-            }
-            if (minD > 0) {
-                entry.min_distance_angstrom = minD;
+        if (minStr !== '' && minStr !== '0') {
+            const minNum = Number(minStr);
+            if (Number.isFinite(minNum)) {
+                if (minNum !== 0) entry.min_distance_angstrom = minNum;
+            } else {
+                entry.min_distance_angstrom = minStr;
             }
         }
-        contacts.push(entry);
+        return entry;
     });
-    return { contacts, errors };
-};
 
 export const asObject = (value: unknown): Record<string, unknown> | null =>
     value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : null;

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import math
 import re
 from typing import Any, Mapping, Sequence
@@ -33,6 +34,9 @@ BIOEMU2_PRECISIONS = ('bf16-mixed', '32-true')
 BIOEMU2_MATMUL_PRECISIONS = ('high', 'highest', 'medium')
 BIOEMU2_PHYSICALITY_MODES = ('high_quality', 'high_quality_per_residue', 'no_violations', 'no_filter')
 BIOEMU2_PHYSICALITY_STATUSES = ('passed', 'rejected', 'not_checked')
+BIOEMU2_CONTACT_MIN_DISTANCE = 4.0
+BIOEMU2_CONTACT_MAX_DISTANCE = 20.0
+BIOEMU2_NONFINITE_OMISSION_PREFIX = 'nonfinite_coordinates:'
 
 _CHAIN_ID_RE = re.compile(r'^[A-Za-z0-9_.-]{1,16}$')
 _SHA256_RE = re.compile(r'^[0-9a-f]{64}$')
@@ -82,10 +86,23 @@ def normalize_bioemu2_contacts(value: Any) -> list[dict[str, Any]]:
             raise BioEmu2ContractError(f'bioemu2.contacts[{idx}] requires positive integer residue_a and residue_b')
         max_d = item.get('max_distance_angstrom', 8.0)
         min_d = item.get('min_distance_angstrom', 0.0)
-        if isinstance(max_d, bool) or not isinstance(max_d, (int, float)) or float(max_d) <= 0.0 or float(max_d) > 200.0:
-            raise BioEmu2ContractError(f'bioemu2.contacts[{idx}].max_distance_angstrom must be in (0, 200]')
-        if isinstance(min_d, bool) or not isinstance(min_d, (int, float)) or float(min_d) < 0.0 or float(min_d) >= float(max_d):
-            raise BioEmu2ContractError(f'bioemu2.contacts[{idx}].min_distance_angstrom must be in [0, max_distance_angstrom)')
+        if (
+            isinstance(max_d, bool)
+            or not isinstance(max_d, (int, float))
+            or not math.isfinite(float(max_d))
+            or float(max_d) < BIOEMU2_CONTACT_MIN_DISTANCE
+            or float(max_d) > BIOEMU2_CONTACT_MAX_DISTANCE
+        ):
+            raise BioEmu2ContractError(
+                f'bioemu2.contacts[{idx}].max_distance_angstrom is outside BioEmu2 supported range [{BIOEMU2_CONTACT_MIN_DISTANCE}, {BIOEMU2_CONTACT_MAX_DISTANCE}]'
+            )
+        if min_d is not None:
+            if isinstance(min_d, bool) or not isinstance(min_d, (int, float)) or not math.isfinite(float(min_d)) or float(min_d) < 0.0:
+                raise BioEmu2ContractError(f'bioemu2.contacts[{idx}].min_distance_angstrom must be 0 or omitted')
+            if float(min_d) > 0.0:
+                raise BioEmu2ContractError(
+                    f'bioemu2.contacts[{idx}].min_distance_angstrom is unsupported by BioEmu2 v0.1.0rc0 (only max_distance_angstrom in [{BIOEMU2_CONTACT_MIN_DISTANCE}, {BIOEMU2_CONTACT_MAX_DISTANCE}])'
+                )
         entry: dict[str, Any] = {
             'chain_a': chain_a,
             'residue_a': res_a,
@@ -93,10 +110,54 @@ def normalize_bioemu2_contacts(value: Any) -> list[dict[str, Any]]:
             'residue_b': res_b,
             'max_distance_angstrom': float(max_d),
         }
-        if float(min_d) > 0.0:
-            entry['min_distance_angstrom'] = float(min_d)
         normalized.append(entry)
     return normalized
+
+
+def bioemu2_protein_msa_enabled(feature_policy: Mapping[str, Any]) -> bool:
+    """Single canonical protein MSA enablement policy shared by controller and worker."""
+    if not isinstance(feature_policy, Mapping):
+        raise BioEmu2ContractError('request.feature_policy is required')
+    mode = str(feature_policy.get('mode') or '').strip()
+    if not mode:
+        raise BioEmu2ContractError('request.feature_policy.mode is required')
+    raw = feature_policy.get('protein_msa_enabled')
+    if raw is None:
+        enabled = mode != 'features_disabled_control_v1'
+    elif type(raw) is not bool:
+        raise BioEmu2ContractError('CM BioEmu2 protein_msa_enabled must be a boolean')
+    else:
+        enabled = raw
+    if mode == 'features_disabled_control_v1' and enabled:
+        raise BioEmu2ContractError('CM BioEmu2 feature-disabled control cannot enable protein MSA')
+    return enabled
+
+
+def bioemu2_target_storage_slug(target_id: str) -> str:
+    """Collision-free portable directory name for a target_id (preserves distinct case-A vs case_A)."""
+    slug = re.sub(r'[^a-z0-9]+', '-', str(target_id).lower()).strip('-')
+    if not slug:
+        raise BioEmu2ContractError('target identity cannot produce an empty slug')
+    suffix = hashlib.sha256(str(target_id).encode('utf-8')).hexdigest()[:12]
+    return f'{slug}-{suffix}'
+
+
+def parse_bioemu2_nonfinite_omitted_candidate_ids(omissions: Sequence[Any]) -> list[str]:
+    """Extract unique candidate_ids omitted due to non-finite coordinates."""
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in omissions:
+        if not isinstance(raw, str) or not raw.startswith(BIOEMU2_NONFINITE_OMISSION_PREFIX):
+            continue
+        rest = raw[len(BIOEMU2_NONFINITE_OMISSION_PREFIX):]
+        cid = rest.split(':', 1)[0].strip()
+        if not cid:
+            raise BioEmu2ContractError(f'malformed nonfinite omission entry: {raw!r}')
+        if cid in seen:
+            raise BioEmu2ContractError(f'duplicate nonfinite omission for candidate_id: {cid!r}')
+        seen.add(cid)
+        out.append(cid)
+    return out
 
 
 def normalize_bioemu2_x0_sources(value: Any, *, require_nonempty: bool = True) -> list[dict[str, Any]]:

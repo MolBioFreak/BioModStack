@@ -26,6 +26,7 @@ from .bioemu2_contract import (
     is_bioemu2_propagation_settings,
     normalize_candidate_physicality,
     normalize_cm_bioemu2_settings,
+    parse_bioemu2_nonfinite_omitted_candidate_ids,
 )
 
 
@@ -1053,13 +1054,36 @@ def validate_ensemble(instance: Mapping[str, Any]) -> None:
     candidates = instance["candidates"]
     if instance["expected_cardinality"] != len(expected):
         raise ContractValidationError("expected coordinate cardinality mismatch")
-    if instance["expected_cardinality"] != len(candidates):
-        raise ContractValidationError("candidate cardinality mismatch")
     ensure_candidate_id_uniqueness(candidates)
     expected_bytes = [canonical_json_bytes(coordinate) for coordinate in expected]
     actual_bytes = [canonical_json_bytes(candidate["backend_coordinates"]) for candidate in candidates]
-    if Counter(expected_bytes) != Counter(actual_bytes):
-        raise ContractValidationError("candidate coordinate multiset does not equal expected coordinates")
+    omitted_nonfinite_cids: list[str] = []
+    if instance["backend"] == BIOEMU2_BACKEND:
+        try:
+            omitted_nonfinite_cids = parse_bioemu2_nonfinite_omitted_candidate_ids(instance.get("omissions") or [])
+        except BioEmu2ContractError as exc:
+            raise ContractValidationError(str(exc)) from exc
+    if omitted_nonfinite_cids:
+        if not candidates:
+            raise ContractValidationError("candidate cardinality mismatch")
+        expected_by_cid = {candidate_id(coordinate): canonical_json_bytes(coordinate) for coordinate in expected}
+        actual_cid_set = {candidate["candidate_id"] for candidate in candidates}
+        omitted_bytes: list[bytes] = []
+        for omitted_cid in omitted_nonfinite_cids:
+            if omitted_cid not in expected_by_cid:
+                raise ContractValidationError(f"nonfinite omission references unknown coordinate: {omitted_cid}")
+            if omitted_cid in actual_cid_set:
+                raise ContractValidationError(f"candidate cannot be both published and nonfinite-omitted: {omitted_cid}")
+            omitted_bytes.append(expected_by_cid[omitted_cid])
+        if len(candidates) + len(omitted_bytes) != instance["expected_cardinality"]:
+            raise ContractValidationError("candidate cardinality mismatch")
+        if Counter(expected_bytes) != Counter(actual_bytes + omitted_bytes):
+            raise ContractValidationError("candidate coordinate multiset does not equal expected coordinates")
+    else:
+        if instance["expected_cardinality"] != len(candidates):
+            raise ContractValidationError("candidate cardinality mismatch")
+        if Counter(expected_bytes) != Counter(actual_bytes):
+            raise ContractValidationError("candidate coordinate multiset does not equal expected coordinates")
     sampling_kind = instance.get("sampling_kind")
     propagation = instance.get("propagation")
     if instance["backend"] != BIOEMU2_BACKEND and (sampling_kind is not None or propagation is not None):

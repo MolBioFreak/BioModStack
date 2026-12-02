@@ -12,7 +12,14 @@ import type {
 import { HostedMsaControls } from '../../HostedMsaControls';
 import { x0SourceOptionLabel } from './helpers';
 import { StateComparisonControls } from './StateComparisonControls';
-import { checkClass, inputClass, type BioEmu2ContactDraft, type LauncherState } from './types';
+import {
+    BIOEMU2_CONTACT_MAX_MAX_DISTANCE,
+    BIOEMU2_CONTACT_MIN_MAX_DISTANCE,
+    checkClass,
+    inputClass,
+    type BioEmu2ContactDraft,
+    type LauncherState,
+} from './types';
 
 interface BioEmu2ControlsPanelProps {
     form: LauncherState;
@@ -22,6 +29,8 @@ interface BioEmu2ControlsPanelProps {
     addBioEmu2Contact: () => void;
     updateBioEmu2Contact: (id: string, field: keyof Omit<BioEmu2ContactDraft, 'id'>, value: string) => void;
     removeBioEmu2Contact: (id: string) => void;
+    contactErrors?: string[];
+    contactRowErrors?: Record<string, string[]>;
 }
 
 export function BioEmu2ControlsPanel({
@@ -32,6 +41,8 @@ export function BioEmu2ControlsPanel({
     addBioEmu2Contact,
     updateBioEmu2Contact,
     removeBioEmu2Contact,
+    contactErrors = [],
+    contactRowErrors = {},
 }: BioEmu2ControlsPanelProps) {
     return (
         <div className="mt-4 space-y-4" data-bioemu2-controls="true">
@@ -184,27 +195,48 @@ export function BioEmu2ControlsPanel({
                 <div className="flex flex-wrap items-center justify-between gap-2">
                     <div>
                         <h4 className="text-sm font-medium text-white">Contact conditioning</h4>
-                        <p className="text-xs text-slate-500">Optional declarative inter-residue distance constraints (Å).</p>
+                        <p className="text-xs text-slate-500">Optional inter-residue upper-bound distance constraints ({BIOEMU2_CONTACT_MIN_MAX_DISTANCE.toFixed(1)}–{BIOEMU2_CONTACT_MAX_MAX_DISTANCE.toFixed(1)} Å; BioEmu2 Contact supports max distance only).</p>
                     </div>
                     <button type="button" onClick={addBioEmu2Contact} className="rounded-lg border border-orange-400/40 px-3 py-1.5 text-xs font-medium text-orange-200 hover:border-orange-400">Add contact</button>
                 </div>
+                {form.bioemu2Contacts.length > 512 && contactErrors.length > 0 && (
+                    <p role="alert" className="rounded-lg border border-red-500/30 bg-red-500/10 px-2.5 py-1.5 text-xs text-red-200">BioEmu2 contact conditioning cannot exceed 512 constraints.</p>
+                )}
                 {form.bioemu2Contacts.length === 0 ? (
                     <p className="text-xs text-slate-500">No contact constraints configured.</p>
                 ) : (
                     <div className="space-y-2">
-                        {form.bioemu2Contacts.map((row, idx) => (
-                            <div key={row.id} data-bioemu2-contact-row={idx} className="grid gap-2 rounded-lg border border-slate-800 bg-slate-900/60 p-2.5 sm:grid-cols-6">
-                                <label className="space-y-1 text-[11px] text-slate-400">Chain A<input aria-label={`Contact ${idx + 1} chain A`} value={row.chain_a} onChange={(event) => updateBioEmu2Contact(row.id, 'chain_a', event.target.value)} className={inputClass} /></label>
-                                <label className="space-y-1 text-[11px] text-slate-400">Residue A<input aria-label={`Contact ${idx + 1} residue A`} type="number" min={1} step={1} value={row.residue_a} onChange={(event) => updateBioEmu2Contact(row.id, 'residue_a', event.target.value)} className={inputClass} /></label>
-                                <label className="space-y-1 text-[11px] text-slate-400">Chain B<input aria-label={`Contact ${idx + 1} chain B`} value={row.chain_b} onChange={(event) => updateBioEmu2Contact(row.id, 'chain_b', event.target.value)} className={inputClass} /></label>
-                                <label className="space-y-1 text-[11px] text-slate-400">Residue B<input aria-label={`Contact ${idx + 1} residue B`} type="number" min={1} step={1} value={row.residue_b} onChange={(event) => updateBioEmu2Contact(row.id, 'residue_b', event.target.value)} className={inputClass} /></label>
-                                <label className="space-y-1 text-[11px] text-slate-400">Max dist (Å)<input aria-label={`Contact ${idx + 1} max distance (Å)`} type="number" min={0.1} max={200} step={0.5} value={row.max_distance_angstrom} onChange={(event) => updateBioEmu2Contact(row.id, 'max_distance_angstrom', event.target.value)} className={inputClass} /></label>
-                                <div className="flex items-end gap-1.5">
-                                    <label className="min-w-0 flex-1 space-y-1 text-[11px] text-slate-400">Min dist (Å)<input aria-label={`Contact ${idx + 1} min distance (Å)`} type="number" min={0} max={200} step={0.5} placeholder="Opt" value={row.min_distance_angstrom} onChange={(event) => updateBioEmu2Contact(row.id, 'min_distance_angstrom', event.target.value)} className={inputClass} /></label>
-                                    <button type="button" aria-label={`Remove contact ${idx + 1}`} onClick={() => removeBioEmu2Contact(row.id)} className="rounded-lg border border-red-500/40 px-2.5 py-2 text-xs text-red-200 hover:border-red-400">Remove</button>
+                        {form.bioemu2Contacts.map((row, idx) => {
+                            const rowErrs = contactRowErrors[row.id] || [];
+                            const hasUnsupportedMin = row.min_distance_angstrom.trim() !== '';
+                            return (
+                                <div
+                                    key={row.id}
+                                    data-bioemu2-contact-row={idx}
+                                    className={`space-y-2 rounded-lg border bg-slate-900/60 p-2.5 ${rowErrs.length ? 'border-red-500/50' : 'border-slate-800'}`}
+                                >
+                                    <div className="grid gap-2 sm:grid-cols-6">
+                                        <label className="space-y-1 text-[11px] text-slate-400">Chain A<input aria-label={`Contact ${idx + 1} chain A`} value={row.chain_a} onChange={(event) => updateBioEmu2Contact(row.id, 'chain_a', event.target.value)} className={inputClass} /></label>
+                                        <label className="space-y-1 text-[11px] text-slate-400">Residue A<input aria-label={`Contact ${idx + 1} residue A`} type="number" min={1} step={1} value={row.residue_a} onChange={(event) => updateBioEmu2Contact(row.id, 'residue_a', event.target.value)} className={inputClass} /></label>
+                                        <label className="space-y-1 text-[11px] text-slate-400">Chain B<input aria-label={`Contact ${idx + 1} chain B`} value={row.chain_b} onChange={(event) => updateBioEmu2Contact(row.id, 'chain_b', event.target.value)} className={inputClass} /></label>
+                                        <label className="space-y-1 text-[11px] text-slate-400">Residue B<input aria-label={`Contact ${idx + 1} residue B`} type="number" min={1} step={1} value={row.residue_b} onChange={(event) => updateBioEmu2Contact(row.id, 'residue_b', event.target.value)} className={inputClass} /></label>
+                                        <label className="space-y-1 text-[11px] text-slate-400">Max dist (Å)<input aria-label={`Contact ${idx + 1} max distance (Å)`} type="number" min={BIOEMU2_CONTACT_MIN_MAX_DISTANCE} max={BIOEMU2_CONTACT_MAX_MAX_DISTANCE} step={0.5} value={row.max_distance_angstrom} onChange={(event) => updateBioEmu2Contact(row.id, 'max_distance_angstrom', event.target.value)} className={inputClass} /></label>
+                                        <div className="flex items-end justify-end gap-1.5">
+                                            <button type="button" aria-label={`Remove contact ${idx + 1}`} onClick={() => removeBioEmu2Contact(row.id)} className="rounded-lg border border-red-500/40 px-2.5 py-2 text-xs text-red-200 hover:border-red-400">Remove</button>
+                                        </div>
+                                    </div>
+                                    {hasUnsupportedMin && (
+                                        <div className="flex flex-wrap items-center justify-between gap-2 rounded border border-amber-500/30 bg-amber-500/10 px-2.5 py-1.5 text-xs text-amber-100">
+                                            <span>Unsupported min_distance_angstrom: <code className="font-mono">{row.min_distance_angstrom}</code> (BioEmu2 Contact supports max distance only).</span>
+                                            <button type="button" aria-label={`Clear contact ${idx + 1} min distance`} onClick={() => updateBioEmu2Contact(row.id, 'min_distance_angstrom', '')} className="rounded border border-amber-400/40 px-2 py-0.5 text-[11px] text-amber-100 hover:border-amber-300">Clear min distance</button>
+                                        </div>
+                                    )}
+                                    {rowErrs.length > 0 && (
+                                        <p role="alert" data-bioemu2-contact-error={row.id} className="text-xs text-red-300">{rowErrs.join(' ')}</p>
+                                    )}
                                 </div>
-                            </div>
-                        ))}
+                            );
+                        })}
                     </div>
                 )}
             </div>

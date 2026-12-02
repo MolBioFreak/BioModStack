@@ -4,7 +4,8 @@ import { isAntibodyPipelineMode } from '../../lib/antibodyModes';
 import { hydrateBinderRound } from '../../lib/binderRound';
 import type { BC2ShellSourceHandoff } from '../../lib/binderShell';
 import { deNovoEditorState } from '../../lib/deNovoAuthoring';
-import { type initialExecutionPolicy, normalizeResultPolicy } from '../../lib/executionPolicy';
+import { type initialExecutionPolicy, normalizeResultPolicy, setDraftExecutionPolicy } from '../../lib/executionPolicy';
+import { buildConformationalMappingCloneInitialValues } from './cmCloneHydration';
 import { fampnnUserParams } from '../../components/FampnnAnalysisControls';
 import {
     DE_NOVO_TEMPLATE,
@@ -15,7 +16,6 @@ import {
 } from '../../components/deNovoWorkflowRoute';
 import {
     canonicalLauncherTemplateId,
-    getDedicatedTemplateInitialValues,
     isDedicatedLauncherTemplate,
 } from '../../components/jobSubmissionTemplateState.js';
 import { DEDICATED_TEMPLATE_BY_MODEL_ID } from './jobSubmissionHelpers';
@@ -163,16 +163,26 @@ export const applyClonedJobDataAction = (
         setSelectedTemplateId('binder_design');
         setClonedValues({ ...data.params, name: data.name, denovo_generator: 'boltzgen' });
     } else if (data.model_id === 'conformational_mapping') {
-        // 6. Canonical conformational-mapping jobs reopen the one published canonical launcher.
+        // 6. Canonical conformational-mapping jobs reopen from admitted CM request authority.
         sessionStorage.removeItem('bms.conformational-mapping.launcher.v1');
+        const cmInitialValues = buildConformationalMappingCloneInitialValues(data);
+        if (cmInitialValues.execution_target_id && typeof cmInitialValues.execution_target_id === 'string') {
+            sessionStorage.setItem(EXECUTION_TARGET_STORAGE_KEY, cmInitialValues.execution_target_id);
+        } else {
+            sessionStorage.removeItem(EXECUTION_TARGET_STORAGE_KEY);
+        }
+        window.dispatchEvent(new Event('bms:execution-target-change'));
+        const cmPolicy = cmInitialValues.execution_policy as { remote_result_policy?: unknown } | undefined;
+        if (cmPolicy) {
+            const normalizedPolicy = { remote_result_policy: normalizeResultPolicy(cmPolicy.remote_result_policy) };
+            setInitialReturnPolicy(normalizedPolicy);
+            setDraftExecutionPolicy(normalizedPolicy);
+        }
         setWizardMode('templates');
         setSelectedTemplateId('conformational_mapping');
-        setClonedValues({
-            ...(getDedicatedTemplateInitialValues('conformational_mapping') || {}),
-            ...data.params,
-            name: data.name || data.params?.name || 'Conformational mapping',
-        });
-        setJobName(data.name || 'Conformational mapping');
+        setClonedValues(cmInitialValues as Record<string, UntypedApiValue>);
+        setDedicatedTemplateVersion((version) => version + 1);
+        setJobName(String(cmInitialValues.name || data.name || 'Conformational mapping'));
     } else if (isDeNovoModel(data.model_id) || isDeNovoModel(data.params?.template_model_id)) {
         const draft = deNovoSavedValues(data.model_id, data.mode, {
             ...data.params,

@@ -3,7 +3,8 @@ import { EXECUTION_TARGET_STORAGE_KEY, materializeExactStructure } from '../../l
 import { binderAuthoringKey, writeBinderAuthoringSession } from '../../lib/binderAuthoringSession';
 import type { BC2ShellSourceHandoff } from '../../lib/binderShell';
 import { nativeSequenceInput } from '../../lib/deNovoContinuation';
-import { type initialExecutionPolicy, normalizeResultPolicy } from '../../lib/executionPolicy';
+import { type initialExecutionPolicy, normalizeResultPolicy, setDraftExecutionPolicy } from '../../lib/executionPolicy';
+import { hasEmbeddedCmRequestAuthority, resolveConformationalMappingCloneData } from './cmCloneHydration';
 import { hydrateFrustratometerSettings, type FrustratometerSettings } from '../../lib/frustratometerApi';
 import { nativeBinderDraft, nativeBinderField } from '../../lib/nativeBinderAuthoring';
 import { isDedicatedLauncherTemplate } from '../../components/jobSubmissionTemplateState.js';
@@ -41,6 +42,7 @@ interface UseJobSubmissionSyncEffectsInput {
     binderNativeDrafts: MutableRefObject<Record<string, Record<string, UntypedApiValue>>>;
     hydratedProjectSetup: MutableRefObject<string | null>;
     setSequencePreparationError: Dispatch<SetStateAction<string | null>>;
+    setPendingCmClone: Dispatch<SetStateAction<boolean>>;
     applyClonedJobData: (rawData: UntypedApiValue) => void;
     isSequenceContinuation: boolean;
 }
@@ -75,6 +77,7 @@ export function useJobSubmissionSyncEffects(input: UseJobSubmissionSyncEffectsIn
         binderNativeDrafts: binderNativeDraftsRef,
         hydratedProjectSetup: hydratedProjectSetupRef,
         setSequencePreparationError,
+        setPendingCmClone,
         applyClonedJobData,
         isSequenceContinuation,
     } = input;
@@ -163,6 +166,22 @@ export function useJobSubmissionSyncEffects(input: UseJobSubmissionSyncEffectsIn
         if ((draft.modification_mode || draft.generator) && draft.execution_policy) {
             setInitialReturnPolicy({ remote_result_policy: normalizeResultPolicy(draft.execution_policy.remote_result_policy) });
         }
+        const cmDraftRequest = draft.request && typeof draft.request === 'object' && !Array.isArray(draft.request)
+            ? draft.request as Record<string, UntypedApiValue>
+            : null;
+        const cmPlacement = cmDraftRequest && (Object.hasOwn(cmDraftRequest, 'execution_target_id') || Object.hasOwn(cmDraftRequest, 'execution_policy'))
+            ? cmDraftRequest
+            : (typeof draft.backend === 'string' && (Object.hasOwn(draft, 'execution_target_id') || Object.hasOwn(draft, 'execution_policy')) ? draft : null);
+        if (cmPlacement?.execution_policy) {
+            const policy = { remote_result_policy: normalizeResultPolicy(cmPlacement.execution_policy.remote_result_policy) };
+            setInitialReturnPolicy(policy);
+            setDraftExecutionPolicy(policy);
+        }
+        if (cmPlacement && Object.hasOwn(cmPlacement, 'execution_target_id')) {
+            if (cmPlacement.execution_target_id) sessionStorage.setItem(EXECUTION_TARGET_STORAGE_KEY, String(cmPlacement.execution_target_id));
+            else sessionStorage.removeItem(EXECUTION_TARGET_STORAGE_KEY);
+            window.dispatchEvent(new Event('bms:execution-target-change'));
+        }
         if ((draft.model_id === 'protonpottsmpnn' || draft.modification_mode || draft.generator) && Object.hasOwn(draft, 'execution_target_id')) {
             if (draft.execution_target_id) sessionStorage.setItem(EXECUTION_TARGET_STORAGE_KEY, draft.execution_target_id);
             else sessionStorage.removeItem(EXECUTION_TARGET_STORAGE_KEY);
@@ -225,15 +244,22 @@ export function useJobSubmissionSyncEffects(input: UseJobSubmissionSyncEffectsIn
     useEffect(() => {
         if (continuationSource) return;
         const stored = localStorage.getItem('clonedJobData');
-        if (stored) {
-            try {
-                applyClonedJobData(JSON.parse(stored));
-                localStorage.removeItem('clonedJobData');
-            } catch (e) {
-                console.error('Failed to parse cloned job data', e);
+        if (!stored) return;
+        try {
+            const parsed = JSON.parse(stored) as Record<string, unknown>;
+            localStorage.removeItem('clonedJobData');
+            if (parsed?.model_id === 'conformational_mapping' && !hasEmbeddedCmRequestAuthority(parsed)) {
+                setPendingCmClone(true);
+                void resolveConformationalMappingCloneData(parsed)
+                    .then((resolved) => { applyClonedJobData(resolved); })
+                    .finally(() => { setPendingCmClone(false); });
+                return;
             }
+            applyClonedJobData(parsed);
+        } catch (e) {
+            console.error('Failed to parse cloned job data', e);
         }
-    }, [applyClonedJobData, continuationSource]);
+    }, [applyClonedJobData, continuationSource, setPendingCmClone]);
 
     useEffect(() => {
         setExplicitRunFrustratometer(typeof params.run_frustratometer === 'boolean' ? params.run_frustratometer : undefined);

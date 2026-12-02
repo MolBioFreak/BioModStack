@@ -169,6 +169,7 @@ def prepare_ensemble_candidates(
             'selected_cardinality': len(records),
             'selected_candidate_ids': selected_ids,
             'skipped_candidate_ids': skipped_ids,
+            'excluded_candidate_ids': skipped_ids,
             'selection': effective_selection,
             'settings': normalized_settings,
             'settings_sha256': canonical_sha256(normalized_settings) if normalized_settings is not None else None,

@@ -240,24 +240,36 @@ export interface CmBioEmu2MdsClusterSummary {
     n_clusters?: number;
     silhouette?: number | null;
     silhouette_score?: number | null;
+    silhouette_mean?: number | null;
     medoids?: Array<string | number>;
+    medoid_indices?: number[];
     medoid_candidate_ids?: string[];
     cluster_sizes?: Record<string, number> | number[];
+    method?: string | null;
+    linkage?: string | null;
+    noise_count?: number | null;
+    clusters?: Array<Record<string, unknown>>;
     [key: string]: unknown;
 }
 
-export type CmBioEmu2MdsStatus = 'available' | 'unavailable' | 'not_computed';
+export type CmBioEmu2MdsStatus = 'available' | 'unavailable' | 'not_computed' | 'failed';
 
 export interface CmBioEmu2MdsSummary {
     schema_name?: string;
     schema_version?: number;
     status: CmBioEmu2MdsStatus;
     reason?: string | null;
+    error?: string | null;
+    minimum_candidates?: number | null;
+    maximum_candidates?: number | null;
     stats_backend?: string | null;
     stats_tool_id?: string | null;
     stats_run?: CmBioEmu2MdsStatsRunRef | null;
     candidate_ids: string[];
     coordinates: CmBioEmu2MdsCoordinate[];
+    medoid_indices?: number[];
+    medoid_candidate_ids?: string[];
+    silhouette_score?: number | null;
     cluster_summary?: CmBioEmu2MdsClusterSummary | null;
     analysis_run_id?: string | null;
     method?: string | null;
@@ -482,6 +494,9 @@ export interface CmStatus extends ExecutionPlacement {
     retry_eligible: boolean;
     result_contract_id: string;
     run_record: CmRunRecord | null;
+    request?: Record<string, unknown> | null;
+    submitted_request?: Record<string, unknown> | null;
+    request_json?: Record<string, unknown> | null;
 }
 
 export interface CmProgress {

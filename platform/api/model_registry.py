@@ -126,12 +126,13 @@ INDEPENDENT_RUNTIME_MODELS = frozenset({
     # Fold-CP uses its own image with the native BoltzCP shared Boltz tree.
     "boltz_cp_experimental", "rfd4_proteina", "complexa", "laproteina",
     "family_msa_protein", "family_msa_nucleic", "pytorch_frustratometer",
+    "conformational_mapping",
 })
 
 
 # Image-only selection does not promise the model's selected weights/stages.
 # These public launcher entries already bind the named image in native plans.
-INDEPENDENT_RUNTIME_IMAGES = INDEPENDENT_RUNTIME_MODELS | frozenset({
+INDEPENDENT_RUNTIME_IMAGES = (INDEPENDENT_RUNTIME_MODELS - {"conformational_mapping"}) | frozenset({
     'boltzgen', 'molecular_dynamics',
 })
 
@@ -158,6 +159,8 @@ def model_runtime_dependencies(model_id: str, *, internal: bool = False) -> tupl
         raise ValueError("Independent runtime closure is not available for this model")
     if model_id == 'protein_modification_experimental':
         return _denovo_runtime_dependencies()
+    if model_id == 'conformational_mapping':
+        return workflow_pack_dependencies('conformational_mapping')
     refs = [RuntimeDependencyRef(kind="image", relative_path=model.container)]
     if model_id == 'rfd4_proteina':
         refs.append(RuntimeDependencyRef(kind='weights', relative_path='rfd4-proteina'))
@@ -300,6 +303,7 @@ def workflow_pack_weight_groups(workflow_id: str) -> dict[str, tuple[str, ...]]:
             'openfold3': ('openfold3/of3-p2-155k.pt',),
             'protenix': tuple(dep.relative_path for dep in native_checkpoint_dependencies('ProtenixPredict', {})[0]),
             'opendde': tuple(dep.relative_path for dep in native_checkpoint_dependencies('OpenDDEPredict', {})[0]),
+            'bioemu2': tuple(dep.relative_path for dep in native_checkpoint_dependencies('CanonicalBioEmu2Ensemble', {})[0]),
         }
     if workflow_id == 'molecular_dynamics':
         return {}
@@ -493,6 +497,7 @@ def workflow_pack_dependencies(workflow_id: str, component_ids=None):
             RuntimeDependencyRef(kind='image', relative_path=LABEL_ASSETS['ConforNetsCanonical'][0]),
             RuntimeDependencyRef(kind='image', relative_path=LABEL_ASSETS['Protenix'][0]),
             RuntimeDependencyRef(kind='image', relative_path=LABEL_ASSETS['OpenDDE'][0]),
+            RuntimeDependencyRef(kind='image', relative_path=LABEL_ASSETS['BioEmu2'][0]),
             *(ref for ref in model_runtime_dependencies('pytorch_frustratometer', internal=True) if ref.kind == 'image'),
         ]
         refs.extend(RuntimeDependencyRef(kind='weights', relative_path=member)
@@ -698,6 +703,19 @@ def native_checkpoint_dependencies(process: str, params: dict):
         for member in members:
             dependencies.append(SelectedDependency('weights:opendde:' + member, 'weights',
                 'opendde/' + member, owner, selector='opendde_weights', selector_subpath=member))
+    elif process in {'CanonicalBioEmu2Ensemble', 'PrepareBioEmu2Execution'}:
+        from services.conformational_mapping.bioemu2_contract import BIOEMU2_MODEL_ID
+        owner = 'modules/conformational_mapping_bioemu2.nf:CanonicalBioEmu2Ensemble'
+        cm_registry = params.get('cm_runtime_registry') or {}
+        checkpoint_member = cm_registry.get('checkpoint_relative_path', f'{BIOEMU2_MODEL_ID}/checkpoint.ckpt')
+        config_member = cm_registry.get('config_relative_path', f'{BIOEMU2_MODEL_ID}/config.yaml')
+        for label, member in (('checkpoint', checkpoint_member), ('config', config_member)):
+            if (not isinstance(member, str) or Path(member).is_absolute()
+                    or any(part in {'', '.', '..'} for part in member.split('/'))):
+                raise ValueError(f'CM BioEmu2 registry {label} member is invalid')
+        for member in (checkpoint_member, config_member):
+            dependencies.append(SelectedDependency('weights:bioemu2:' + member, 'weights',
+                'bioemu2/' + member, owner, selector='bioemu2_weights', selector_subpath=member))
     elif process == 'RunBoltz':
         owner = 'boltz/main.py:download_boltz2'
         # RunBoltz accepts opaque native CLI overrides (including --model).

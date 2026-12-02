@@ -25,6 +25,7 @@ export function ScientificControlsSection({ controller }: ScientificControlsSect
         checkpointSources, frustratometerConfigurationReady, updateFrustratometerSettings, inspectedChains,
         frustratometerSourceInspection, frustratometerInspectionSourceId,
         addBioEmu2Contact, updateBioEmu2Contact, removeBioEmu2Contact,
+        bioemu2ContactErrors, bioemu2ContactRowErrors,
     } = controller;
 
     return (
@@ -89,6 +90,8 @@ export function ScientificControlsSection({ controller }: ScientificControlsSect
                     addBioEmu2Contact={addBioEmu2Contact}
                     updateBioEmu2Contact={updateBioEmu2Contact}
                     removeBioEmu2Contact={removeBioEmu2Contact}
+                    contactErrors={bioemu2ContactErrors}
+                    contactRowErrors={bioemu2ContactRowErrors}
                 />
             )}
             {form.backend === 'confornets' && (

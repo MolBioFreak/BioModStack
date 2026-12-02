@@ -37,9 +37,12 @@ import {
     BIOEMU2_CM_DEFAULT_SETTINGS,
 } from '../../jobSubmissionTemplateState';
 
+export type CmInitialValuesSource = 'defaults' | 'project' | 'clone' | 'explicit';
+
 export interface ConformationalMappingLauncherProps {
     onBack?: () => void;
     initialValues?: Record<string, unknown>;
+    initialValuesSource?: CmInitialValuesSource;
     onDraftChange?: (draft: Record<string, unknown>) => void;
     services?: {
         listSources?: typeof listCmSources;
@@ -165,6 +168,8 @@ export const CM_BACKENDS: readonly CmBackend[] = ['protenix_v2_ensemble', 'opend
 export const DEFAULT_BIOEMU2_SEEDS = BIOEMU2_CM_DEFAULT_ORDERED_SEEDS.join(',');
 export const DEFAULT_BIOEMU2_SAMPLES = BIOEMU2_CM_DEFAULT_SAMPLES_PER_SEED;
 export const BIOEMU2_CHAIN_ID_RE = /^[A-Za-z0-9_.-]{1,16}$/;
+export const BIOEMU2_CONTACT_MIN_MAX_DISTANCE = 4.0;
+export const BIOEMU2_CONTACT_MAX_MAX_DISTANCE = 20.0;
 export const BIOEMU2_MODES: readonly CmBioEmu2Mode[] = ['equilibrium', 'structure'];
 export const BIOEMU2_SAMPLING_KINDS: readonly CmBioEmu2SamplingKind[] = ['equilibrium', 'propagation'];
 export const BIOEMU2_PROPAGATION_MODES: readonly CmBioEmu2PropagationMode[] = ['endpoints', 'rollout'];

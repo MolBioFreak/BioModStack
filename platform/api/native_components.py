@@ -1016,18 +1016,9 @@ def append_native_workflow_metadata(model_id, mode, params, entrypoint, componen
                     a.p.update(canonical_msa_params(cfg))
                     a.msa('protenix', ('PrepCanonicalConforNetsRequest',), consumer='modules/conformational_mapping_confornets.nf:RunCanonicalConforNets')
             elif backend == 'bioemu2_ensemble':
-                from services.conformational_mapping.bioemu2_contract import (
-                    BIOEMU2_CHECKPOINT_RELPATH,
-                    BIOEMU2_CONFIG_RELPATH,
-                )
                 from services.conformational_mapping.request_builder import canonical_msa_params
                 a.p.update(canonical_msa_params(cfg))
-                extra_weights = (
-                    a.asset('weights', BIOEMU2_CHECKPOINT_RELPATH, 'modules/conformational_mapping_bioemu2.nf:CanonicalBioEmu2Ensemble'),
-                    a.asset('weights', BIOEMU2_CONFIG_RELPATH, 'modules/conformational_mapping_bioemu2.nf:CanonicalBioEmu2Ensemble'),
-                )
-                after = a.chain(['PrepareBioEmu2Execution'], after)
-                after = a.chain(['CanonicalBioEmu2Ensemble'], after, extra=extra_weights)
+                after = a.chain(['PrepareBioEmu2Execution', 'CanonicalBioEmu2Ensemble'], after)
                 a.msa('protenix', after, consumer='modules/conformational_mapping_bioemu2.nf:CanonicalBioEmu2Ensemble')
             elif backend == 'external_import':
                 after = a.chain(['CanonicalConformationalImport'])

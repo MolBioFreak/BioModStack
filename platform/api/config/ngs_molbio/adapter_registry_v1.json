@@ -7,7 +7,7 @@
     "binding_receipt_schema_id": "bms.ngs-molbio.global-binding-receipt.v1",
     "implementation_owner": null
   },
-  "content_sha256": "80034b054b9553068cbc225b35b93121baf5b0e1413ea8687ca29043963e5234",
+  "content_sha256": "688150524ef03e5d76fa1e80b37f7ef7d1501998447e68346900e0e7766413ba",
   "entries": [
     {
       "adapter_id": "bms.cm.confornets.adapter.v1",
@@ -143,6 +143,56 @@
         ]
       },
       "implementation_owner": "services.global_experiments.adapters.ConformationalMappingOpenDDEAdapter",
+      "reopen_contract": {
+        "head_resolution_forbidden": true,
+        "parameter_fields": [
+          "request_id"
+        ],
+        "path": "/designs/{request_id}"
+      },
+      "source_contracts": [
+        {
+          "artifact_schema_version": null,
+          "normalized_schema_id": null,
+          "schema_presence": "absent",
+          "source_schema": "conformational_mapping_request"
+        }
+      ]
+    },
+    {
+      "adapter_id": "bms.cm.bioemu2.adapter.v1",
+      "adapter_version": 1,
+      "allowed_dataset_roles": [
+        "protein_cm_ensemble"
+      ],
+      "allowed_local_roles": [
+        "protein_cm_ensemble"
+      ],
+      "baseline_state": "present",
+      "contract_class": "direct_native_adapter",
+      "digest_contract": {
+        "algorithm": "sha256",
+        "scope": "exact BioEmu2 request, coordinate plan, bounded ensemble records, and artifact digest set",
+        "serialization": "rfc8785_canonical_json",
+        "source_fields": [
+          "request_sha256",
+          "coordinate_plan_sha256",
+          "digest_set_sha256"
+        ]
+      },
+      "entity_kind": "conformational_mapping_request",
+      "identity_contract": {
+        "binding_fields": [],
+        "fixed_revision_marker": null,
+        "generation_fields": [],
+        "key_fields": [
+          "request_id"
+        ],
+        "revision_fields": [
+          "request_sha256"
+        ]
+      },
+      "implementation_owner": "services.global_experiments.adapters.ConformationalMappingBioEmu2Adapter",
       "reopen_contract": {
         "head_resolution_forbidden": true,
         "parameter_fields": [

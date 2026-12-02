@@ -57,8 +57,13 @@ export function useCmSourceBrowser({ form, setForm, update, setError, services }
     const [sourceSearch, setSourceSearch] = useState('');
     const [sourceFilter, setSourceFilter] = useState<CmSourceKind | ''>('');
     const [sourceCursors, setSourceCursors] = useState<string[]>([]);
+    const [sourceNotice, setSourceNotice] = useState<string | null>(null);
 
     const isBioEmu2Propagation = form.backend === 'bioemu2_ensemble' && form.bioemu2SamplingKind === 'propagation';
+    const requiresComplexSnapshotOnly = form.backend === 'protenix_v2_ensemble'
+        || form.backend === 'opendde_v2_ensemble'
+        || (form.backend === 'bioemu2_ensemble' && form.bioemu2SamplingKind !== 'propagation');
+    useEffect(() => { setSourceNotice(null); }, [form.backend, form.bioemu2SamplingKind, activeSourceTab]);
 
     useEffect(() => {
         if (form.backend !== 'external_import' || !sourceFile || sourceKind !== 'structure_upload') {
@@ -166,8 +171,19 @@ export function useCmSourceBrowser({ form, setForm, update, setError, services }
             }));
         }
     };
+    const isSourceSelected = (source: CmSource): boolean => {
+        if (source.source_kind === 'complex_snapshot') return form.snapshotId === source.source_id;
+        if (source.source_kind === 'protein_sequence') return form.sequenceId === source.source_id;
+        if (isBioEmu2Propagation && ['structure_upload', 'structure_artifact'].includes(source.source_kind)) {
+            return form.bioemu2X0Ids.includes(source.source_id);
+        }
+        if (form.backend === 'external_import') return form.importIds.includes(source.source_id);
+        if (form.backend === 'confornets' && form.task === 'mse') return form.referenceIds.includes(source.source_id);
+        return false;
+    };
     const selectSource = (source: CmSource) => {
         setSourceFile(null);
+        setSourceNotice(null);
         setForm((current) => {
             const isMmcifStructure = ['structure_upload', 'structure_artifact'].includes(source.source_kind) && source.format === 'mmcif';
             const shouldAddX0 = current.backend === 'bioemu2_ensemble' && current.bioemu2SamplingKind === 'propagation' && isMmcifStructure;
@@ -175,7 +191,9 @@ export function useCmSourceBrowser({ form, setForm, update, setError, services }
                 ...current,
                 snapshotId: source.source_kind === 'complex_snapshot' ? source.source_id : current.snapshotId,
                 sequenceId: source.source_kind === 'protein_sequence' ? source.source_id : current.sequenceId,
-                importIds: ['structure_upload', 'structure_artifact'].includes(source.source_kind) ? [source.source_id] : current.importIds,
+                importIds: current.backend === 'external_import' && ['structure_upload', 'structure_artifact'].includes(source.source_kind)
+                    ? [source.source_id]
+                    : current.importIds,
                 bioemu2X0Ids: shouldAddX0 && !current.bioemu2X0Ids.includes(source.source_id)
                     ? [...current.bioemu2X0Ids, source.source_id].slice(0, 64) : current.bioemu2X0Ids,
             };
@@ -210,6 +228,11 @@ export function useCmSourceBrowser({ form, setForm, update, setError, services }
             if (form.backend === 'external_import') update('importIds', [source.source_id]);
             if (form.backend === 'confornets' && form.task === 'mse') update('referenceIds', [source.source_id]);
             appendBioEmu2X0IfNeeded(source);
+            if (requiresComplexSnapshotOnly) {
+                setSourceNotice(`Registered mmCIF ${source.source_id}, but this equilibrium/complex workflow requires a complete-complex snapshot JSON; the mmCIF was not selected as the complex snapshot.`);
+            } else {
+                setSourceNotice(null);
+            }
             await queryClient.invalidateQueries({ queryKey: ['cm-sources'] });
         },
         onError: (value) => setError(cmApiError(value, 'Run artifact registration failed.')),
@@ -241,6 +264,11 @@ export function useCmSourceBrowser({ form, setForm, update, setError, services }
             if (form.backend === 'external_import') update('importIds', [source.source_id]);
             if (form.backend === 'confornets' && form.task === 'mse') update('referenceIds', [source.source_id]);
             appendBioEmu2X0IfNeeded(source);
+            if (requiresComplexSnapshotOnly) {
+                setSourceNotice(`Registered RCSB mmCIF ${source.source_id} in the inventory, but equilibrium/complex runs require a complete-complex snapshot JSON; this mmCIF was not selected as the complex snapshot.`);
+            } else {
+                setSourceNotice(null);
+            }
             await queryClient.invalidateQueries({ queryKey: ['cm-sources'] });
         },
         onError: (value) => setError(cmApiError(value, 'RCSB mmCIF registration failed.')),
@@ -309,6 +337,7 @@ export function useCmSourceBrowser({ form, setForm, update, setError, services }
         exactSources, inspectedSource, tabSources, selectSource, register, registerRunArtifactMutation,
         searchRcsbMutation, registerRcsbSelectionMutation, selectRcsbEntry, registerSnapshotEditor,
         registerPastedSequence, uploadSourceKinds, checkpointSources, sourceAccept, selectSourceTab,
+        isBioEmu2Propagation, requiresComplexSnapshotOnly, sourceNotice, isSourceSelected,
         handleSourceTabKeyDown, rcsbSelectionReady, rcsbSelectionSummary,
     };
 }

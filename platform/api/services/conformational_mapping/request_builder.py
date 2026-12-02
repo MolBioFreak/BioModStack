@@ -21,6 +21,7 @@ from .contracts import (
 from .bioemu2_contract import (
     BIOEMU2_BACKEND,
     BioEmu2ContractError,
+    bioemu2_protein_msa_enabled,
     build_bioemu2_coordinates,
     normalize_cm_bioemu2_settings,
 )
@@ -53,15 +54,14 @@ def canonical_msa_params(request: Mapping[str, Any]) -> dict[str, Any]:
         return protenix_msa_settings(policy.get("msa_settings", {}), enabled=not request.get("confornets", {}).get("skip_msa", False))
     if request.get("backend") == BIOEMU2_BACKEND:
         policy = validate_feature_policy(request.get("feature_policy", {}))
-        protein_msa_enabled = policy.get("protein_msa_enabled")
-        if protein_msa_enabled is None:
-            protein_msa_enabled = policy.get("mode") != "features_disabled_control_v1"
-        elif type(protein_msa_enabled) is not bool:
-            raise ValueError("CM BioEmu2 protein_msa_enabled must be a boolean")
-        if policy.get("mode") == "features_disabled_control_v1" and protein_msa_enabled:
-            raise ValueError("feature-disabled control cannot enable features")
+        if policy.get("templates_enabled") is True:
+            raise ValueError("CM BioEmu2 enforces templates_enabled=false")
         if policy.get("rna_msa_enabled") is True:
             raise ValueError("CM RNA-MSA is unsupported by the hosted protein-MSA artifact contract")
+        try:
+            protein_msa_enabled = bioemu2_protein_msa_enabled(policy)
+        except BioEmu2ContractError as exc:
+            raise ValueError(str(exc)) from exc
         if protein_msa_enabled or "msa_settings" in policy:
             return protenix_msa_settings(policy.get("msa_settings", {}), enabled=protein_msa_enabled)
         return {}
@@ -979,17 +979,24 @@ def _validate_request_params(
     from .contracts import validate_feature_policy, protenix_msa_settings
     try:
         feature = validate_feature_policy(request_fields["feature_policy"])
-        if backend == BIOEMU2_BACKEND and feature.get("rna_msa_enabled") is True:
-            raise ValueError("CM RNA-MSA is unsupported by the hosted protein-MSA artifact contract")
+        if backend == BIOEMU2_BACKEND:
+            if feature.get("templates_enabled") is True:
+                raise ValueError("CM BioEmu2 enforces templates_enabled=false")
+            if feature.get("rna_msa_enabled") is True:
+                raise ValueError("CM RNA-MSA is unsupported by the hosted protein-MSA artifact contract")
+            try:
+                bioemu2_msa_enabled = bioemu2_protein_msa_enabled(feature)
+            except BioEmu2ContractError as exc:
+                raise ValueError(str(exc)) from exc
+            if "protein_msa_enabled" not in feature or feature.get("protein_msa_enabled") is None:
+                feature = dict(feature)
+                feature["protein_msa_enabled"] = bioemu2_msa_enabled
+                request_fields["feature_policy"] = feature
         if backend in {"protenix_v2_ensemble", "opendde_v2_ensemble", BIOEMU2_BACKEND, "confornets"} and "msa_settings" in feature:
             if backend in {"protenix_v2_ensemble", "opendde_v2_ensemble"}:
                 enabled = feature.get("protein_msa_enabled") is not False
             elif backend == BIOEMU2_BACKEND:
-                enabled = (
-                    feature["protein_msa_enabled"]
-                    if "protein_msa_enabled" in feature
-                    else feature.get("mode") != "features_disabled_control_v1"
-                )
+                enabled = bioemu2_protein_msa_enabled(feature)
             else:
                 enabled = not request_fields["confornets"]["skip_msa"]
             protenix_msa_settings(feature["msa_settings"], enabled=enabled)

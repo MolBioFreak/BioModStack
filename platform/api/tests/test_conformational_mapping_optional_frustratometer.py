@@ -740,6 +740,7 @@ async def test_disabled_finalize_persist_results_and_analysis_rejection(
             select(ConformationalMappingRecord).where(ConformationalMappingRecord.request_id == request_id)
         )).scalars().all())
         types = {r.record_type for r in rows}
+        assert 'request' in types
         assert 'ensemble' in types
         assert 'structure_map' in types
         assert 'frustratometer_summary' in types
@@ -756,6 +757,8 @@ async def test_disabled_finalize_persist_results_and_analysis_rejection(
             request_id=request_id, request=_make_fake_request(), session=session
         )
         by_type = {rec['type']: rec for rec in results_payload['records']}
+        assert 'request' in by_type
+        assert by_type['request']['payload']['frustratometer_requiredness'] == 'disabled'
         assert 'frustratometer_summary' in by_type
         assert by_type['frustratometer_summary']['key'] == 'cm_frustratometer_summary_v1'
         assert by_type['frustratometer_summary']['payload']['status'] == 'skipped'
@@ -943,6 +946,7 @@ async def test_capped_optional_prepare_postprocess_persist_and_fail_closed(
     assert prep_manifest['selected_cardinality'] == 2
     assert prep_manifest['selected_candidate_ids'] == [cids[0], cids[3]]
     assert prep_manifest['skipped_candidate_ids'] == [cids[1], cids[2]]
+    assert prep_manifest['excluded_candidate_ids'] == [cids[1], cids[2]]
     assert [c['candidate_id'] for c in prep_manifest['candidates']] == [cids[0], cids[3]]
 
     # 2. Write Frustratometer outputs ONLY for the 2 selected candidates

@@ -47,10 +47,10 @@ process CanonicalBioEmu2Ensemble {
     tag "cm-bioemu2:${request_id}"
     label 'BioEmu2'
     label 'gpu'
-    stageInMode 'copy'
+    stageInMode 'symlink'
 
     input:
-    tuple val(request_id), path(preflight)
+    tuple val(request_id), path(preflight), path(partial_anchor, stageAs: 'bioemu2_partial_anchor')
 
     output:
     tuple val(request_id), path('canonical_bioemu2'), emit: canonical
@@ -94,11 +94,14 @@ process CanonicalBioEmu2Ensemble {
       IMG_ARGS+=(--runtime-image "\$EXECUTING_IMAGE")
     fi
 
+    PARTIAL_DIR="\$(dirname "\$(readlink -f bioemu2_partial_anchor)")"
+    mkdir -p "\$PARTIAL_DIR"
+
     python3 "\$WRAPPER" \
       --preflight "\$PREFLIGHT" \
       --weights-root /weights/bioemu2 \
       --out native_bioemu2 \
-      --partial-dir bioemu2_partial \
+      --partial-dir "\$PARTIAL_DIR" \
       \${IMG_ARGS[@]+"\${IMG_ARGS[@]}"} 2>&1 | tee native_bioemu2/runtime/process.log
 
     FINALIZE_SCRIPT="\$PREFLIGHT/execution-snapshot/bms-wrapper/finalize_bioemu2_conformational_mapping.py"
@@ -120,7 +123,16 @@ workflow CONFORMATIONAL_MAPPING_BIOEMU2 {
 
     main:
     PrepareBioEmu2Execution(request_tuples)
-    CanonicalBioEmu2Ensemble(PrepareBioEmu2Execution.out.prepared)
+    def prepared_with_partial = PrepareBioEmu2Execution.out.prepared.map { request_id, preflight ->
+        def partial_dir = file("${workflow.workDir}/bioemu2_partial/${request_id}")
+        partial_dir.mkdirs()
+        def anchor = file("${partial_dir}/.partial_anchor")
+        if (!anchor.exists()) {
+            anchor.text = "${request_id}\n"
+        }
+        tuple(request_id, preflight, anchor)
+    }
+    CanonicalBioEmu2Ensemble(prepared_with_partial)
 
     emit:
     canonical = CanonicalBioEmu2Ensemble.out.canonical

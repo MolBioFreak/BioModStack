@@ -7,6 +7,7 @@ from services.conformational_mapping import submission as cm_submission
 
 from services.scientific_artifacts.query import artifact_query
 
+import asyncio
 import hashlib
 import httpx
 import json
@@ -1537,10 +1538,12 @@ async def submit_request(
     staged_import = None
     try:
         if snapshot_source is not None:
-            staged_snapshot = stage_registered_assets(
-                [cm_submission._registered(snapshot_source)], principal_id=principal_id,
+            snapshot_artifact = cm_submission._registered(snapshot_source)
+            staged_snapshot = (await asyncio.to_thread(
+                stage_registered_assets,
+                [snapshot_artifact], principal_id=principal_id,
                 destination_root=root / "registered_snapshot",
-            )[snapshot_source.source_id]
+            ))[snapshot_artifact.artifact_id]
             snapshot_payload = snapshots if isinstance(snapshots, list) else [snapshots]
             (root / "cm_complex_snapshots_v1.json").write_text(
                 json.dumps(snapshot_payload, sort_keys=True, separators=(",", ":")),
@@ -1548,8 +1551,13 @@ async def submit_request(
             )
         if confor_sources:
             assert checkpoint_source is not None
-            staged_assets = stage_registered_assets(
-                [cm_submission._registered(source) for source in confor_sources if source is not checkpoint_source],
+            confor_artifacts = [
+                cm_submission._registered(source)
+                for source in confor_sources if source is not checkpoint_source
+            ]
+            staged_assets = await asyncio.to_thread(
+                stage_registered_assets,
+                confor_artifacts,
                 principal_id=principal_id, destination_root=root / "registered",
             )
             settings = params["confornets"]
@@ -1561,8 +1569,10 @@ async def submit_request(
             if transfer_source is not None:
                 settings["transfer_source"]["staged_path"] = staged_assets[transfer_source.source_id].relative_to(root).as_posix()
         if x0_sources:
-            staged_x0 = stage_registered_assets(
-                [cm_submission._registered(source) for source in x0_sources],
+            x0_artifacts = [cm_submission._registered(source) for source in x0_sources]
+            staged_x0 = await asyncio.to_thread(
+                stage_registered_assets,
+                x0_artifacts,
                 principal_id=principal_id,
                 destination_root=root / "registered",
                 maximum_bytes=MAX_IMPORT_MMCIF_BYTES,
@@ -1576,8 +1586,10 @@ async def submit_request(
                 for idx, source in enumerate(x0_sources)
             ]
         if import_sources:
-            staged_import = stage_registered_artifacts(
-                [cm_submission._registered(source) for source in import_sources], principal_id=principal_id,
+            import_artifacts = [cm_submission._registered(source) for source in import_sources]
+            staged_import = await asyncio.to_thread(
+                stage_registered_artifacts,
+                import_artifacts, principal_id=principal_id,
                 request_id=request_id, destination_root=root / "registered_import",
                 maximum_bytes=MAX_IMPORT_MMCIF_BYTES,
             )
@@ -1647,18 +1659,14 @@ async def submit_request(
                 encoding="utf-8",
             )
         run_frustratometer = request_payload.get('frustratometer_requiredness', 'required') != 'disabled'
-        if run_frustratometer:
-            registry_payload = _runtime_registry(body.backend)
-        else:
-            import inspect
-            if 'run_frustratometer' in inspect.signature(_runtime_registry).parameters:
-                registry_payload = _runtime_registry(body.backend, run_frustratometer=False)
-            else:
-                registry_payload = _runtime_registry(body.backend)
-        (root / 'cm_runtime_registry_v1.json').write_bytes(
-            json.dumps(registry_payload, sort_keys=True, separators=(',', ':')).encode('utf-8')
+        _, retry_authority = await asyncio.to_thread(
+            cm_submission.seal_cm_submission_runtime_and_retry_authority,
+            root=root,
+            backend=body.backend,
+            run_frustratometer=run_frustratometer,
+            runtime_registry_fn=_runtime_registry,
+            build_retry_authority_fn=_build_retry_authority,
         )
-        retry_authority = _build_retry_authority(root)
         # The producer binds installed runtime/container/checkpoint bytes into the
         # full descriptor. Persistence locks that descriptor atomically at first
         # successful ingestion; no partial output is resumable before then.
@@ -2061,11 +2069,14 @@ async def launch_resampling(
         (root / "cm_resampling_pair_request_v1.json").write_text(
             json.dumps(pair, sort_keys=True, separators=(",", ":")), encoding="utf-8"
         )
-        (root / "cm_runtime_registry_v1.json").write_text(
-            json.dumps(_runtime_registry(resampling_backend), sort_keys=True, separators=(",", ":")),
-            encoding="utf-8",
+        _, retry_authority = await asyncio.to_thread(
+            cm_submission.seal_cm_submission_runtime_and_retry_authority,
+            root=root,
+            backend=resampling_backend,
+            run_frustratometer=True,
+            runtime_registry_fn=_runtime_registry,
+            build_retry_authority_fn=_build_retry_authority,
         )
-        retry_authority = _build_retry_authority(root)
         request_payload = json.loads(materialized.request_path.read_text(encoding="utf-8"))
         plan = json.loads(materialized.coordinate_plan_path.read_text(encoding="utf-8"))
         token, token_digest = issue_request_capability()
@@ -2424,7 +2435,8 @@ async def retry_request(
     attempt_root_created = False
     try:
         source_root = _resolve_artifact_runtime_alias(str(job.output_dir))
-        _copy_clean_retry_authority(
+        await asyncio.to_thread(
+            _copy_clean_retry_authority,
             source_root=source_root,
             attempt_root=attempt_root,
             request_payload=request_payload,

@@ -26,6 +26,8 @@ export const BIOEMU2_CM_DEFAULT_ORDERED_SEEDS = [42] as const;
 export const BIOEMU2_CM_DEFAULT_SAMPLES_PER_SEED = 16;
 export const BIOEMU2_CM_DEFAULT_LAG_TIME_NS = 10;
 export const BIOEMU2_CM_DEFAULT_ROLLOUT_STEPS = 12;
+export const BIOEMU2_CONTACT_MIN_MAX_DISTANCE = 4.0;
+export const BIOEMU2_CONTACT_MAX_MAX_DISTANCE = 20.0;
 export const BIOEMU2_CM_DEFAULT_SETTINGS: CmBioEmu2Settings = {
     mode: 'equilibrium',
     sampler_preset: 'default',
@@ -51,7 +53,54 @@ const BIOEMU2_PHYSICALITY_MODES: readonly CmBioEmu2PhysicalityMode[] = [
     'no_filter',
 ];
 
-export const normalizeBioEmu2TemplateDraft = (raw: unknown): CmBioEmu2Settings => {
+export interface NormalizeBioEmu2DraftOptions {
+    preserveInvalidContacts?: boolean;
+}
+
+const normalizeContactRow = (entry: unknown, preserveInvalid: boolean): CmBioEmu2Contact | Record<string, unknown> | null => {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return null;
+    const item = entry as Record<string, unknown>;
+    const chain_a = typeof item.chain_a === 'string' ? item.chain_a.trim() : '';
+    const chain_b = typeof item.chain_b === 'string' ? item.chain_b.trim() : '';
+    const residue_a = typeof item.residue_a === 'number' && Number.isInteger(item.residue_a) && item.residue_a >= 1
+        ? item.residue_a
+        : null;
+    const residue_b = typeof item.residue_b === 'number' && Number.isInteger(item.residue_b) && item.residue_b >= 1
+        ? item.residue_b
+        : null;
+    const maxRaw = item.max_distance_angstrom;
+    const maxValid = typeof maxRaw === 'number'
+        && Number.isFinite(maxRaw)
+        && maxRaw >= BIOEMU2_CONTACT_MIN_MAX_DISTANCE
+        && maxRaw <= BIOEMU2_CONTACT_MAX_MAX_DISTANCE;
+    const minRaw = item.min_distance_angstrom;
+    const minMissingOrZero = minRaw === undefined || minRaw === null || minRaw === '' || minRaw === 0 || minRaw === '0';
+    if (chain_a && chain_b && residue_a !== null && residue_b !== null && maxValid && minMissingOrZero) {
+        return {
+            chain_a,
+            residue_a,
+            chain_b,
+            residue_b,
+            max_distance_angstrom: maxRaw as number,
+        };
+    }
+    if (!preserveInvalid) {
+        return null;
+    }
+    const preserved: Record<string, unknown> = {
+        chain_a: item.chain_a == null ? '' : item.chain_a,
+        residue_a: item.residue_a == null ? '' : item.residue_a,
+        chain_b: item.chain_b == null ? '' : item.chain_b,
+        residue_b: item.residue_b == null ? '' : item.residue_b,
+        max_distance_angstrom: item.max_distance_angstrom == null ? '' : item.max_distance_angstrom,
+    };
+    if (!minMissingOrZero) {
+        preserved.min_distance_angstrom = minRaw;
+    }
+    return preserved;
+};
+
+export const normalizeBioEmu2TemplateDraft = (raw: unknown, options?: NormalizeBioEmu2DraftOptions): CmBioEmu2Settings => {
     const source = raw && typeof raw === 'object' && !Array.isArray(raw)
         ? raw as Record<string, unknown>
         : {};
@@ -79,34 +128,11 @@ export const normalizeBioEmu2TemplateDraft = (raw: unknown): CmBioEmu2Settings =
     const compute_pairwise_rmsd = typeof source.compute_pairwise_rmsd === 'boolean'
         ? source.compute_pairwise_rmsd
         : BIOEMU2_CM_DEFAULT_SETTINGS.compute_pairwise_rmsd;
+    const preserveInvalid = Boolean(options?.preserveInvalidContacts);
     const contacts: CmBioEmu2Contact[] = Array.isArray(source.contacts)
         ? source.contacts.flatMap((entry) => {
-            if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return [];
-            const item = entry as Record<string, unknown>;
-            const chain_a = typeof item.chain_a === 'string' ? item.chain_a.trim() : '';
-            const chain_b = typeof item.chain_b === 'string' ? item.chain_b.trim() : '';
-            const residue_a = typeof item.residue_a === 'number' && Number.isInteger(item.residue_a) && item.residue_a >= 1
-                ? item.residue_a
-                : null;
-            const residue_b = typeof item.residue_b === 'number' && Number.isInteger(item.residue_b) && item.residue_b >= 1
-                ? item.residue_b
-                : null;
-            const max_distance_angstrom = typeof item.max_distance_angstrom === 'number' && Number.isFinite(item.max_distance_angstrom) && item.max_distance_angstrom > 0
-                ? item.max_distance_angstrom
-                : null;
-            if (!chain_a || !chain_b || residue_a === null || residue_b === null || max_distance_angstrom === null) {
-                return [];
-            }
-            const minRaw = item.min_distance_angstrom;
-            const minValid = typeof minRaw === 'number' && Number.isFinite(minRaw) && minRaw > 0 && minRaw < max_distance_angstrom;
-            return [{
-                chain_a,
-                residue_a,
-                chain_b,
-                residue_b,
-                max_distance_angstrom,
-                ...(minValid ? { min_distance_angstrom: minRaw } : {}),
-            }];
+            const row = normalizeContactRow(entry, preserveInvalid);
+            return row ? [row as CmBioEmu2Contact] : [];
         })
         : [];
     const samplingKind = BIOEMU2_SAMPLING_KINDS.includes(source.sampling_kind as CmBioEmu2SamplingKind)
@@ -163,8 +189,22 @@ export const serializeConformationalMappingTemplateDraft = (
     payload: Record<string, unknown>,
 ): Record<string, unknown> => {
     const copy = { ...payload };
+    if (Object.prototype.hasOwnProperty.call(copy, 'execution_target_id')) {
+        const rawTarget = copy.execution_target_id;
+        copy.execution_target_id = typeof rawTarget === 'string' && rawTarget.trim()
+            ? rawTarget.trim()
+            : null;
+    }
+    if (Object.prototype.hasOwnProperty.call(copy, 'execution_policy')) {
+        const rawPolicy = copy.execution_policy && typeof copy.execution_policy === 'object' && !Array.isArray(copy.execution_policy)
+            ? copy.execution_policy as Record<string, unknown>
+            : {};
+        copy.execution_policy = {
+            remote_result_policy: rawPolicy.remote_result_policy === 'automatic' ? 'automatic' : 'manual',
+        };
+    }
     if (backend === 'bioemu2_ensemble') {
-        const normalizedBioemu2 = normalizeBioEmu2TemplateDraft(copy.bioemu2);
+        const normalizedBioemu2 = normalizeBioEmu2TemplateDraft(copy.bioemu2, { preserveInvalidContacts: true });
         copy.bioemu2 = normalizedBioemu2;
         if (normalizedBioemu2.sampling_kind === 'propagation') {
             const rawX0 = Array.isArray(copy.registered_x0_artifact_ids)

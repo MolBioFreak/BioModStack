@@ -20,7 +20,8 @@ export function SourceBrowserSection({ controller }: SourceBrowserSectionProps) 
         sourceCursors, setSourceCursors, sources, reusableRuns, inspectedSource, tabSources,
         selectSource, register, registerRunArtifactMutation, searchRcsbMutation, registerRcsbSelectionMutation,
         selectRcsbEntry, registerSnapshotEditor, registerPastedSequence, uploadSourceKinds, sourceAccept,
-        selectSourceTab, handleSourceTabKeyDown, rcsbSelectionReady, rcsbSelectionSummary, selectedSourceId,
+        selectSourceTab, handleSourceTabKeyDown, rcsbSelectionReady, rcsbSelectionSummary,
+        isBioEmu2Propagation, requiresComplexSnapshotOnly, sourceNotice, isSourceSelected,
     } = controller;
 
     return (
@@ -132,6 +133,11 @@ export function SourceBrowserSection({ controller }: SourceBrowserSectionProps) 
                         <div className="rounded-xl border border-sky-500/20 bg-sky-500/5 p-3 text-xs leading-5 text-sky-100">
                             Completed artifacts remain discoverable here, but they become CM input authority only after you explicitly register one artifact.
                         </div>
+                        {requiresComplexSnapshotOnly && (
+                            <div role="status" data-cm-source-compatibility-notice="true" className="rounded-xl border border-amber-500/30 bg-amber-500/10 p-3 text-xs leading-5 text-amber-100">
+                                Complex-snapshot ensemble runs (including BioEmu2 equilibrium) require a registered complete-complex snapshot JSON from Upload or Cached. Prior run mmCIF artifacts cannot be selected as a complex snapshot; switch BioEmu2 to Time-lagged propagation to use a prior mmCIF as starting conformation (x0), or use Immutable import.
+                            </div>
+                        )}
                         <label className="block max-w-sm space-y-1 text-xs text-slate-400">
                             Upload source type
                             <select aria-label="CM upload source type" value={sourceKind} onChange={(event) => setSourceKind(event.target.value as CmSourceKind)} className={inputClass}>
@@ -163,11 +169,16 @@ export function SourceBrowserSection({ controller }: SourceBrowserSectionProps) 
                                             </div>
                                             <button
                                                 type="button"
-                                                disabled={registerRunArtifactMutation.isPending || artifact.available === false}
+                                                disabled={requiresComplexSnapshotOnly || registerRunArtifactMutation.isPending || artifact.available === false}
+                                                title={requiresComplexSnapshotOnly ? 'Complex-snapshot runs require a complete-complex snapshot JSON rather than an mmCIF artifact.' : undefined}
                                                 onClick={() => registerRunArtifactMutation.mutate({ run, artifact })}
                                                 className="shrink-0 rounded-lg border border-sky-400/40 px-3 py-2 text-xs text-sky-100 disabled:opacity-40"
                                             >
-                                                Use {artifactLabel(artifact)}
+                                                {requiresComplexSnapshotOnly
+                                                    ? 'Requires complex snapshot'
+                                                    : isBioEmu2Propagation
+                                                        ? `Use as x0: ${artifactLabel(artifact)}`
+                                                        : `Use ${artifactLabel(artifact)}`}
                                             </button>
                                         </div>
                                     ))}
@@ -180,6 +191,11 @@ export function SourceBrowserSection({ controller }: SourceBrowserSectionProps) 
                     <div id="cm-source-panel-rcsb" role="tabpanel" aria-labelledby="cm-source-tab-rcsb" className="mt-4 rounded-xl border border-violet-500/25 bg-violet-500/5 p-3">
                         <h4 className="text-sm font-medium text-violet-100">RCSB PDB tie-in</h4>
                         <p className="mt-1 text-xs text-slate-400">Search the RCSB catalogue, inspect entry metadata, select the exact model/sample/chain/entity context, then register the immutable mmCIF.</p>
+                        {requiresComplexSnapshotOnly && (
+                            <p role="status" data-cm-source-compatibility-notice="true" className="mt-2 rounded-lg border border-amber-500/30 bg-amber-500/10 p-2.5 text-xs leading-5 text-amber-100">
+                                Registering an RCSB mmCIF adds a structure source for BioEmu2 propagation (x0), ConforNets MSE reference, or Immutable import — it does not select a complete-complex snapshot for equilibrium runs.
+                            </p>
+                        )}
                         <div className="mt-3 flex max-w-xl gap-2">
                             <input
                                 aria-label="RCSB accession or keyword"
@@ -235,7 +251,7 @@ export function SourceBrowserSection({ controller }: SourceBrowserSectionProps) 
                         )}
                         <div className="mt-4 space-y-2">
                             {tabSources.length ? tabSources.map((source) => (
-                                <button key={source.source_id} type="button" onClick={() => selectSource(source)} aria-pressed={selectedSourceId === source.source_id} className={`w-full rounded-xl border p-3 text-left ${selectedSourceId === source.source_id ? 'border-orange-400/60 bg-orange-500/10' : 'border-slate-800 bg-slate-950/30'}`}>
+                                <button key={source.source_id} type="button" onClick={() => selectSource(source)} aria-pressed={isSourceSelected(source)} className={`w-full rounded-xl border p-3 text-left ${isSourceSelected(source) ? 'border-orange-400/60 bg-orange-500/10' : 'border-slate-800 bg-slate-950/30'}`}>
                                     <span className="block text-sm font-medium text-white">{source.source_id}</span>
                                     <span className="mt-1 block text-[11px] text-slate-400">{sourceCardAuthority(source)}</span>
                                 </button>
@@ -246,11 +262,16 @@ export function SourceBrowserSection({ controller }: SourceBrowserSectionProps) 
                 {activeSourceTab === 'cached' && (
                     <div id="cm-source-panel-cached" role="tabpanel" aria-labelledby="cm-source-tab-cached" className="mt-4 space-y-2">
                         {tabSources.length ? tabSources.map((source) => (
-                            <button key={source.source_id} type="button" onClick={() => selectSource(source)} aria-pressed={selectedSourceId === source.source_id} className={`w-full rounded-xl border p-3 text-left ${selectedSourceId === source.source_id ? 'border-orange-400/60 bg-orange-500/10' : 'border-slate-800 bg-slate-950/30'}`}>
+                            <button key={source.source_id} type="button" onClick={() => selectSource(source)} aria-pressed={isSourceSelected(source)} className={`w-full rounded-xl border p-3 text-left ${isSourceSelected(source) ? 'border-orange-400/60 bg-orange-500/10' : 'border-slate-800 bg-slate-950/30'}`}>
                                 <span className="block text-sm font-medium text-white">{source.source_id}</span>
                                 <span className="mt-1 block text-[11px] text-slate-400">{sourceCardAuthority(source)}</span>
                             </button>
                         )) : <div className="rounded-xl border border-dashed border-slate-800 p-6 text-center text-sm text-slate-500">No compatible sources are available in this view.</div>}
+                    </div>
+                )}
+                {sourceNotice && (
+                    <div role="status" data-cm-source-notice="true" className="mt-4 rounded-xl border border-amber-500/30 bg-amber-500/10 p-3 text-xs text-amber-100">
+                        {sourceNotice}
                     </div>
                 )}
                 {sources.isError && (

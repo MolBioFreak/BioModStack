@@ -974,7 +974,7 @@ def test_live_offline_bigboy_gpu_propagation_endpoints_and_rollout(tmp_path: Pat
         [
             "apptainer", "exec", "-B", f"{tmp_path}:{tmp_path}:ro", str(BIOEMU2_SIF),
             "python3", "-c",
-            f"import mdtraj; t = mdtraj.load('{ro_canon}/native/runs/ubq-prop/x0_0/seed_42/rollout_0/rollout.xtc', top='{ro_canon}/native/runs/ubq-prop/x0_0/seed_42/rollout_0/topology.cif'); assert t.n_frames == 3; assert list(t.time) == [0.0, 10000.0, 20000.0], list(t.time); print('XTC_OK', list(t.time))",
+            f"import glob, mdtraj; xtcs = glob.glob('{ro_canon}/native/runs/ubq-prop*/x0_0/seed_42/rollout_0/rollout.xtc'); tops = glob.glob('{ro_canon}/native/runs/ubq-prop*/x0_0/seed_42/rollout_0/topology.cif'); assert len(xtcs) == 1 and len(tops) == 1; t = mdtraj.load(xtcs[0], top=tops[0]); assert t.n_frames == 3; assert list(t.time) == [0.0, 10000.0, 20000.0], list(t.time); print('XTC_OK', list(t.time))",
         ],
         capture_output=True, text=True, timeout=60, check=False,
     )

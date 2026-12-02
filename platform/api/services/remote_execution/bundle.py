@@ -942,7 +942,14 @@ def _input_assets(
         params = {key: value for key, value in params.items()
                   if key not in NGS_OPTIONAL_INPUTS or key in active}
     input_roots = (get_data_root().resolve(), get_inputs_dir().resolve(), get_results_dir().resolve())
-    runtime_roots = [path for path in runtime_paths if path.is_dir()]
+    selected_runtime_paths = set(runtime_paths)
+    if native_invocation.execution_plan is not None:
+        for dependency in native_invocation.execution_plan.metadata.dependencies:
+            if dependency.kind == 'weights' and dependency.selector and dependency.selector_subpath:
+                selected_val = params.get(dependency.selector)
+                if selected_val:
+                    selected_runtime_paths.add(Path(str(selected_val)).expanduser().resolve())
+    runtime_roots = [path for path in selected_runtime_paths if path.is_dir()]
     system_roots = {get_weights_root().resolve(), get_container_dir().resolve()}
     # Store destinations are worker-owned output locations, not input assets.
     if params.get("runtime_image_store"):
@@ -991,7 +998,7 @@ def _input_assets(
             continue
         candidate = Path(raw).expanduser()
         path = candidate.resolve()
-        if path in system_roots or path in runtime_paths or any(_under(path, root) for root in runtime_roots):
+        if path in system_roots or path in selected_runtime_paths or any(_under(path, root) for root in runtime_roots):
             continue
         if any(part.is_symlink() for part in (candidate, *candidate.parents)):
             raise RemoteBundleError(f"Input path traverses a symlink: {candidate}")

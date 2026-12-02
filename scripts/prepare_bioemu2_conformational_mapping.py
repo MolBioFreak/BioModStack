@@ -83,6 +83,8 @@ def prepare_bioemu2_preflight(
             if candidate.is_dir():
                 resolved_msa_dir = candidate
                 break
+        if resolved_msa_dir is None and (request_path.parent / "msa-inputs.json").is_file():
+            resolved_msa_dir = request_path.parent
     msa_map: dict[str, Any] | None = None
     resolved_msa_map = msa_map_path
     if resolved_msa_map is None and (request_path.parent / "msa_map.json").is_file():
@@ -110,7 +112,7 @@ def prepare_bioemu2_preflight(
             shutil.copy2(resolved_registry, req_copy_dir / "cm_runtime_registry_v1.json")
 
         for target in bundle["targets"]:
-            target_dir = out_dir / "targets" / target["target_slug"]
+            target_dir = out_dir / "targets" / target["target_storage_slug"]
             target_dir.mkdir(parents=True, exist_ok=True)
             (target_dir / "system.yaml").write_text(
                 yaml.safe_dump(target["system"], sort_keys=False),

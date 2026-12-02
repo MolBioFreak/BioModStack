@@ -511,7 +511,6 @@ def test_bioemu2_schemas_positive_and_negative(tmp_path: Path) -> None:
                     'residue_a': 5,
                     'chain_b': 'B',
                     'residue_b': 12,
-                    'min_distance_angstrom': 3.5,
                     'max_distance_angstrom': 8.0,
                 }
             ],
@@ -954,9 +953,21 @@ async def test_bioemu2_persistence_physicality_results_readback_and_controller_m
             assert mds_rec['stats_backend'] == 'stats_toolkit'
             assert mds_rec['stats_tool_id'] == 'multivariate.distance_clustering'
             assert mds_rec['stats_run']['run_id'] == 'run-be2-mds-sentinel'
+            assert by_type[('request', 'primary')]['request_id'] == req_id
+            assert by_type[('request', 'primary')]['frustratometer_requiredness'] == 'disabled'
             assert mds_rec['cluster_labels'] == [1, 1, 2]
             assert mds_rec['medoid_indices'] == [0, 2]
+            expected_medoid_cids = [ens_payload['candidates'][0]['candidate_id'], ens_payload['candidates'][2]['candidate_id']]
+            assert mds_rec['medoid_candidate_ids'] == expected_medoid_cids
             assert mds_rec['silhouette_score'] == pytest.approx(0.73)
+            cs = mds_rec['cluster_summary']
+            assert cs['n_clusters'] == 2
+            assert cs['cluster_count'] == 2
+            assert cs['silhouette_score'] == pytest.approx(0.73)
+            assert cs['silhouette_mean'] == pytest.approx(0.73)
+            assert cs['medoid_indices'] == [0, 2]
+            assert cs['medoid_candidate_ids'] == expected_medoid_cids
+            assert cs['cluster_sizes'] == {'1': 2, '2': 1}
             coords_out = mds_rec['coordinates']
             assert len(coords_out) == 3
             for idx, (got, exp) in enumerate(zip(coords_out, expected_canonical, strict=True)):

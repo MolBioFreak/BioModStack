@@ -7,7 +7,7 @@ import {
     type CmSource,
     type CmSubmitRequest,
 } from '../conformationalMappingApi';
-import { enforceCmFrustratometerSettings } from './helpers';
+import { enforceCmFrustratometerSettings, serializeBioEmu2ContactDrafts } from './helpers';
 import { BIOEMU2_PROPAGATION_MODES, type LauncherState } from './types';
 
 export interface ValidateLauncherInput {
@@ -247,10 +247,13 @@ export function buildCmSubmitPayload({
     }
     if (form.backend === 'bioemu2_ensemble') {
         payload.registered_snapshot_id = form.snapshotId;
+        const effectiveContacts = requireValid
+            ? parsedBioEmu2Contacts
+            : (serializeBioEmu2ContactDrafts(form.bioemu2Contacts) as unknown as CmBioEmu2Contact[]);
         const baseBioemu2 = {
             sampler_preset: form.bioemu2SamplerPreset, num_steps: form.bioemu2NumSteps, batch_size: form.bioemu2BatchSize,
             precision: form.bioemu2Precision, matmul_precision: form.bioemu2MatmulPrecision,
-            physicality_filter_mode: form.bioemu2PhysicalityFilterMode, contacts: parsedBioEmu2Contacts,
+            physicality_filter_mode: form.bioemu2PhysicalityFilterMode, contacts: effectiveContacts,
             compute_pairwise_rmsd: form.bioemu2ComputePairwiseRmsd,
         };
         if (form.bioemu2SamplingKind === 'propagation') {

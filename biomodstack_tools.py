@@ -359,8 +359,110 @@ _STORE_SELECTORS = {
     "protenix.sif": "BMS_PROTENIX_CONTAINER_PATH",
     "opendde.sif": "BMS_OPENDDE_CONTAINER_PATH",
     "confornets-canonical.sif": "BMS_CM_CONFORNETS_CONTAINER_PATH",
+    "bioemu2.sif": "BMS_BIOEMU2_CONTAINER_PATH",
+    "pytorch_frustratometer.sif": "BMS_RUNTIME_IMAGE_PYTORCH_FRUSTRATOMETER_SIF",
+    "msa_engines.sif": "BMS_RUNTIME_IMAGE_MSA_ENGINES_SIF",
     "dorado.sif": "BMS_NGS_RUNTIME_SIF",
 }
+
+
+_INVALID_STORE_CHARS = frozenset({chr(10), chr(13), chr(0), chr(34), chr(92), "$", "`"})
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def _managed_image_store_root(container_dir: Path) -> Path:
+    explicit = os.environ.get("BMS_RUNTIME_IMAGE_STORE", "").strip()
+    if explicit:
+        return Path(os.path.abspath(explicit))
+    selectors = _host_selectors()
+    configured_store = str(selectors.get("BMS_RUNTIME_IMAGE_STORE", "")).strip()
+    configured_container = str(selectors.get("BMS_CONTAINER_DIR", "")).strip()
+    if (
+        configured_store
+        and configured_container
+        and Path(os.path.abspath(configured_container)) == Path(os.path.abspath(str(container_dir)))
+    ):
+        return Path(os.path.abspath(configured_store))
+    return Path(os.path.abspath(str(container_dir / ".image-store")))
+
+
+def _managed_image_lane() -> str:
+    lane = (
+        os.environ.get("BMS_RUNTIME_IMAGE_LANE")
+        or os.environ.get("BMS_WORKFLOW_ADAPTER_LANE")
+        or "production"
+    )
+    return lane if lane in ("development", "production") else "production"
+
+
+def _activate_managed_image(run: _Run, image: dict, source: Path | None) -> Path | None:
+    """Activate a verified SIF in the existing managed runtime image store.
+
+    Uses the existing scripts/lib/runtime_image_lifecycle transaction +
+    commit_release and preserves all other active selectors in the lane.
+    Only applies to images BMS consumes through the managed store.
+    """
+    if not image.get("sif") or source is None:
+        return None
+    filename = str(image.get("filename") or "")
+    selector = _STORE_SELECTORS.get(filename)
+    if not selector:
+        return None
+    scripts_dir = None
+    for base in (run.project_root, PROJECT_ROOT):
+        candidate = base / "scripts"
+        if (candidate / "lib" / "runtime_image_lifecycle.py").is_file():
+            scripts_dir = candidate
+            break
+    if scripts_dir is None:
+        return None
+    if str(scripts_dir) not in sys.path:
+        sys.path.insert(0, str(scripts_dir))
+    from lib.runtime_image_lifecycle import commit_release, load_state, object_path, transaction
+    from lib.shared_runtime_images import _publish_image_locked
+
+    store_root = _managed_image_store_root(run.where["container_dir"])
+    if any(c in _INVALID_STORE_CHARS or c.isspace() for c in str(store_root)):
+        raise ToolError(
+            "managed_image_activation_failed",
+            f"Managed runtime image store path is invalid: {store_root}",
+        )
+    lane = _managed_image_lane()
+    resolved = source.expanduser().resolve()
+    if not resolved.is_file():
+        raise ToolError("image_missing", f"{source} is not a file")
+    try:
+        digest = _sha256_file(resolved)
+        with transaction(store_root) as root:
+            state = load_state(root)
+            current_id = state["current"].get(lane)
+            existing = dict(state["releases"].get(current_id, {}).get("images", {})) if current_id else {}
+            expected_path = object_path(root, digest)
+            published = _publish_image_locked(resolved, root, digest)
+            current_entry = existing.get(selector)
+            if (
+                current_entry == {"sha256": published.parent.name, "path": str(published)}
+                and published == expected_path
+                and (root / "references" / f"{lane}.env").is_file()
+            ):
+                run.log(f"managed image already active: {selector} -> {published} (lane={lane})")
+                return published
+            manifest = {**existing, selector: {"sha256": published.parent.name, "path": str(published)}}
+            commit_release(root, lane, manifest)
+        run.log(f"activated managed image {selector} -> {published} (lane={lane})")
+        return published
+    except Exception as exc:
+        raise ToolError(
+            "managed_image_activation_failed",
+            f"Could not activate {filename} in managed image store {store_root}: {exc}",
+        ) from exc
 
 
 def _store_image(name: str, container_dir: Path) -> Path | None:
@@ -821,6 +923,7 @@ def build_tool(recipe, where, project_root=PROJECT_ROOT, *, replace=False, weigh
             if present and not replace:
                 run.log(f"keeping existing {_image_where(image, where, project_root)} (use --replace to rebuild it)")
                 smoke.extend(_smoke(run, image, found or target))
+                _activate_managed_image(run, image, found or target)
                 continue
             for base in image.get("needs", []):
                 if not (where["container_dir"] / base).exists():
@@ -874,6 +977,7 @@ def build_tool(recipe, where, project_root=PROJECT_ROOT, *, replace=False, weigh
             # Checked before it is installed: a failing image never replaces a working one.
             smoke.extend(_smoke(run, {**image, "smoke": [c for c in image.get("smoke", [])]}, candidate))
             os.replace(candidate, target)
+            _activate_managed_image(run, image, target)
             owned = dict(run.state.get("owned") or {})
             identity = _file_identity(target)
             if identity is not None:
@@ -910,6 +1014,7 @@ def _verify_locked(run: _Run) -> None:
             raise ToolError("image_missing",
                             f"{_image_where(image, where, project_root)} is not present. Build it or adopt an existing image.")
         smoke.extend(_smoke(run, image, path))
+        _activate_managed_image(run, image, path)
     missing = [w["id"] for w in recipe.get("weights", [])
                if w.get("required") and not _weight_present(w, where["weights_root"])]
     if missing:

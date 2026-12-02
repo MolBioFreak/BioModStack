@@ -3563,6 +3563,12 @@ async def _ingest_job_results(
                     if isinstance(item, dict) and item.get("candidate_id")
                 }
                 cm_policy = (cm_request.request_json or {}).get("analysis_policy") or existing_cm_analysis.get("ranking_policy")
+                frustra_summary = bundle.get("cm_frustratometer_summary_v1")
+                scored_ids: list[str] | None = None
+                if isinstance(frustra_summary, Mapping) and frustra_summary.get("status") == "partial":
+                    raw_scored = frustra_summary.get("scored_candidate_ids")
+                    if isinstance(raw_scored, list) and raw_scored:
+                        scored_ids = [str(cid) for cid in raw_scored]
                 if landscapes_map and isinstance(cm_policy, dict):
                     refreshed_analysis, refreshed_support, refreshed_missingness = await run_in_threadpool(
                         lambda: refresh_cm_analysis_on_controller(
@@ -3571,6 +3577,7 @@ async def _ingest_job_results(
                             landscapes_by_candidate=landscapes_map,
                             policy=cm_policy,
                             existing_analysis=existing_cm_analysis,
+                            scored_candidate_ids=scored_ids,
                         )
                     )
                     if refreshed_analysis.get("stats_status") == "available":
@@ -3599,20 +3606,39 @@ async def _ingest_job_results(
             from .conformational_mapping.bioemu2_mds import ingest_bioemu2_mds_for_job
             from .conformational_mapping.bioemu2_convergence import ingest_bioemu2_convergence_for_job
 
-            await ingest_bioemu2_mds_for_job(
-                session,
-                current_job,
-                request_id=str(cm_request.request_id),
-                result_root=result_root,
-                output_path=output_path,
+            try:
+                async with session.begin_nested():
+                    await ingest_bioemu2_mds_for_job(
+                        session,
+                        current_job,
+                        request_id=str(cm_request.request_id),
+                        result_root=result_root,
+                    )
+            except Exception as exc:
+                print(
+                    f"[Ingester] BioEmu2 optional MDS ingestion failed for job {current_job.id}: {exc}"
+                )
+            req_bioemu2 = (cm_request.request_json or {}).get("bioemu2")
+            req_prop = req_bioemu2.get("propagation") if isinstance(req_bioemu2, Mapping) else None
+            is_bioemu2_rollout = (
+                isinstance(req_bioemu2, Mapping)
+                and req_bioemu2.get("sampling_kind") == "propagation"
+                and isinstance(req_prop, Mapping)
+                and req_prop.get("propagation_mode") == "rollout"
             )
-            await ingest_bioemu2_convergence_for_job(
-                session,
-                current_job,
-                request_id=str(cm_request.request_id),
-                result_root=result_root,
-                output_path=output_path,
-            )
+            if is_bioemu2_rollout:
+                try:
+                    async with session.begin_nested():
+                        await ingest_bioemu2_convergence_for_job(
+                            session,
+                            current_job,
+                            request_id=str(cm_request.request_id),
+                            result_root=result_root,
+                        )
+                except Exception as exc:
+                    print(
+                        f"[Ingester] BioEmu2 optional rollout convergence ingestion failed for job {current_job.id}: {exc}"
+                    )
         return len(ensemble["candidates"])
     # These newly connected public callers have one native, byte-bound
     # sequence-only collection. Do not treat preparation files, retained raw

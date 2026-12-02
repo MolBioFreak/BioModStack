@@ -85,6 +85,7 @@ export function JobSubmission() {
         hydratedProjectSetup,
         templateManagerContext,
         setTemplateManagerContext,
+        pendingCmClone,
         isSequenceContinuation,
         sequencePreparationError,
         openTemplateManager,
@@ -123,6 +124,9 @@ export function JobSubmission() {
     }
     if (durableMdDetour.error) {
         return <p role="alert">{String(durableMdDetour.error)}</p>;
+    }
+    if (pendingCmClone) {
+        return <div role="status" className="min-h-screen bg-slate-950 p-6 text-slate-100">Loading cloned conformational-mapping request…</div>;
     }
     if (projectSetup.active && (projectSetup.isLoading || (projectSetup.setup && hydratedProjectSetup.current !== `${projectSetup.setup.project_id}:${projectSetup.setup.setup_context_id}`))) {
         return <div className="min-h-screen bg-slate-950 p-6 text-slate-100">Loading Project workflow setup…</div>;

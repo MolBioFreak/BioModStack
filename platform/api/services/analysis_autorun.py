@@ -4,8 +4,9 @@ import asyncio
 from contextlib import asynccontextmanager
 import logging
 import os
+from pathlib import Path
 import time
-from typing import Iterable, Sequence
+from typing import Iterable, Mapping, Sequence
 import weakref
 
 from sqlalchemy import select
@@ -153,6 +154,168 @@ _JOB_STATS_ANALYSIS_TYPES = (
 )
 
 
+def _resolve_bioemu2_result_root(job: Job) -> Path | None:
+    raw_output_dir = str(job.output_dir or "").strip()
+    if not raw_output_dir:
+        return None
+    output_path = Path(raw_output_dir)
+    if not output_path.exists() or not output_path.is_dir():
+        return None
+    from services.conformational_mapping.bioemu2_contract import BIOEMU2_BACKEND_DIR
+
+    exact_roots = (
+        output_path / "final" / "conformational_mapping" / BIOEMU2_BACKEND_DIR / "canonical_result",
+        output_path / "final" / "conformational_mapping" / BIOEMU2_BACKEND_DIR,
+        output_path / BIOEMU2_BACKEND_DIR / "canonical_result",
+        output_path / BIOEMU2_BACKEND_DIR,
+        output_path,
+    )
+    for candidate in exact_roots:
+        if (
+            candidate.is_dir()
+            and not candidate.is_symlink()
+            and (candidate / "cm_native_artifacts_v1.json").is_file()
+            and (candidate / "cm_ensemble_v1.json").is_file()
+        ):
+            return candidate
+    return None
+
+
+async def _ensure_bioemu2_job_analytics(session, job: Job) -> tuple[int, int, int]:
+    queued = reused = skipped = 0
+    from database import ConformationalMappingRecord, ConformationalMappingRequest
+    from services.conformational_mapping.bioemu2_contract import BIOEMU2_BACKEND
+    from services.conformational_mapping.bioemu2_convergence import (
+        BIOEMU2_CONVERGENCE_RECORD_KEY,
+        ingest_bioemu2_convergence_for_job,
+    )
+    from services.conformational_mapping.bioemu2_mds import (
+        BIOEMU2_MDS_RECORD_KEY,
+        ingest_bioemu2_mds_for_job,
+    )
+    from services.scientific_artifacts import resolve_json_value
+
+    cm_req = (
+        await session.execute(
+            select(ConformationalMappingRequest).where(
+                ConformationalMappingRequest.job_id == str(job.id),
+            )
+        )
+    ).scalar_one_or_none()
+    if cm_req is None or cm_req.backend != BIOEMU2_BACKEND:
+        return queued, reused, skipped
+
+    result_root = _resolve_bioemu2_result_root(job)
+    if result_root is None:
+        return queued, reused, skipped
+
+    rec_rows = list(
+        (
+            await session.execute(
+                select(ConformationalMappingRecord).where(
+                    ConformationalMappingRecord.request_id == str(cm_req.request_id),
+                    ConformationalMappingRecord.record_type.in_(("bioemu2_mds", "bioemu2_convergence")),
+                )
+            )
+        ).scalars().all()
+    )
+    existing_by_key = {
+        (row.record_type, row.record_key): resolve_json_value(row.payload_json)
+        for row in rec_rows
+    }
+    dirty = False
+
+    existing_mds = existing_by_key.get(("bioemu2_mds", BIOEMU2_MDS_RECORD_KEY))
+    mds_settled = (
+        isinstance(existing_mds, Mapping)
+        and (
+            existing_mds.get("status") == "available"
+            or (
+                existing_mds.get("status") == "unavailable"
+                and existing_mds.get("reason") in {"insufficient_candidates", "exceeds_toolkit_limit"}
+            )
+            or (
+                existing_mds.get("status") == "not_computed"
+                and existing_mds.get("reason") == "empty_distance_matrix"
+            )
+        )
+    )
+    if mds_settled:
+        reused += 1
+    else:
+        try:
+            async with session.begin_nested():
+                mds_res = await ingest_bioemu2_mds_for_job(
+                    session,
+                    job,
+                    request_id=str(cm_req.request_id),
+                    result_root=result_root,
+                )
+            if mds_res is None:
+                skipped += 1
+            else:
+                dirty = True
+                if mds_res.get("status") == "available":
+                    queued += 1
+                else:
+                    skipped += 1
+        except Exception as exc:
+            skipped += 1
+            logger.warning("[ANALYSIS AUTO] BioEmu2 MDS recovery failed for %s (%s): %s", job.name, job.id, exc)
+
+    req_bioemu2 = (cm_req.request_json or {}).get("bioemu2")
+    req_prop = req_bioemu2.get("propagation") if isinstance(req_bioemu2, Mapping) else None
+    is_rollout = (
+        isinstance(req_bioemu2, Mapping)
+        and req_bioemu2.get("sampling_kind") == "propagation"
+        and isinstance(req_prop, Mapping)
+        and req_prop.get("propagation_mode") == "rollout"
+    )
+    if is_rollout:
+        existing_conv = existing_by_key.get(("bioemu2_convergence", BIOEMU2_CONVERGENCE_RECORD_KEY))
+        conv_settled = (
+            isinstance(existing_conv, Mapping)
+            and (
+                existing_conv.get("status") == "available"
+                or (
+                    existing_conv.get("status") == "unavailable"
+                    and existing_conv.get("reason") == "insufficient_frames"
+                )
+            )
+        )
+        if conv_settled:
+            reused += 1
+        else:
+            try:
+                async with session.begin_nested():
+                    conv_res = await ingest_bioemu2_convergence_for_job(
+                        session,
+                        job,
+                        request_id=str(cm_req.request_id),
+                        result_root=result_root,
+                    )
+                if conv_res is None:
+                    skipped += 1
+                else:
+                    dirty = True
+                    if conv_res.get("status") == "available":
+                        queued += 1
+                    else:
+                        skipped += 1
+            except Exception as exc:
+                skipped += 1
+                logger.warning(
+                    "[ANALYSIS AUTO] BioEmu2 rollout convergence recovery failed for %s (%s): %s",
+                    job.name,
+                    job.id,
+                    exc,
+                )
+
+    if dirty:
+        await session.commit()
+    return queued, reused, skipped
+
+
 async def _ensure_job_stats_analyses(session, job: Job) -> dict[str, int]:
     queued = reused = skipped = 0
     if str(job.model_id or "").strip().lower() == "pytorch_frustratometer":
@@ -162,6 +325,15 @@ async def _ensure_job_stats_analyses(session, job: Job) -> dict[str, int]:
         except ValueError:
             skipped += 1
         return {"queued": queued, "reused": reused, "skipped": skipped}
+    if str(job.model_id or "").strip().lower() == "conformational_mapping":
+        try:
+            bq, br, bs = await _ensure_bioemu2_job_analytics(session, job)
+            queued += bq
+            reused += br
+            skipped += bs
+        except Exception as exc:
+            skipped += 1
+            logger.warning("[ANALYSIS AUTO] BioEmu2 analytics recovery failed for %s (%s): %s", job.name, job.id, exc)
     for analysis_type in _JOB_STATS_ANALYSIS_TYPES:
         try:
             _r, wr = await request_job_analysis(session, job, analysis_type, requested_by="system:auto")
