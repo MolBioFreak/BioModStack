@@ -73,9 +73,11 @@ export const WorkflowPipelineSummary = ({ controller }: WorkflowPipelineSummaryP
                                     ? 'After PPIFlow'
                                 : interactiveGateStage === 'post_structure_validation'
                                 ? 'After validation'
-                                : interactiveGateStage === 'post_fampnn'
-                                    ? 'After FAMPNN'
-                                    : 'After RFantibody'}
+                                : interactiveGateStage === 'post_caliby'
+                                    ? 'After Caliby'
+                                    : interactiveGateStage === 'post_fampnn'
+                                        ? 'After FAMPNN'
+                                        : 'After backbone generation'}
                         </span>
                     )}
                 </div>
@@ -88,7 +90,7 @@ export const WorkflowPipelineSummary = ({ controller }: WorkflowPipelineSummaryP
                             : initialInvocationSteps(deNovoGenerator, initialInvocationDraft))
                         : [
                         {
-                            title: isRefinementMode ? 'Selected Inputs' : (deNovoGenerator === 'boltzgen' ? 'BoltzGen' : deNovoGenerator === 'ppiflow' ? 'PPIFlow Seeded' : 'RFantibody'),
+                            title: isRefinementMode ? 'Selected Inputs' : (deNovoGenerator === 'boltzgen' ? 'BoltzGen' : deNovoGenerator === 'ppiflow' ? 'PPIFlow Seeded' : 'Backbone Generator'),
                             detail: isRefinementMode
                                 ? 'Reuse selected backbones or re-screen inputs'
                                 : deNovoGenerator === 'boltzgen'
@@ -112,7 +114,7 @@ export const WorkflowPipelineSummary = ({ controller }: WorkflowPipelineSummaryP
                                 : runPpiFlowBackboneRefine && runPpiFlowMaturation
                                     ? 'Backbone refinement + post-FA-MPNN maturation'
                                     : runPpiFlowBackboneRefine
-                                        ? (effectivePpiFlowStageMode === 'post_ppiflow' ? 'Backbone reattempt from PPIFlow outputs' : 'Backbone refinement after RFantibody')
+                                        ? (effectivePpiFlowStageMode === 'post_ppiflow' ? 'Backbone reattempt from PPIFlow outputs' : 'Pre-sequence backbone refinement')
                                         : 'Maturation after FA-MPNN',
                             accent: anyPpiFlowStageEnabled ? 'var(--accent-secondary)' : undefined,
                             muted: !anyPpiFlowStageEnabled,

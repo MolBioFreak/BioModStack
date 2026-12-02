@@ -267,7 +267,7 @@ export const GenerationAndBatchPanel = ({ controller }: GenerationAndBatchPanelP
                                 <div>
                                     <div className="text-sm font-medium text-teal-200">PPIFlow Child-Job Chunking</div>
                                     <p className="mt-1 text-xs text-slate-400">
-                                        Both PPIFlow backbone refinement and PPIFlow maturation run through orchestrated child jobs, independent of the RFantibody/FAMPNN parallel mode above.
+                                        Both PPIFlow backbone refinement and PPIFlow maturation run through orchestrated child jobs, independent of the sequence-design parallel mode above.
                                         This setting controls how many input PDBs each PPIFlow child processes serially on its assigned GPU.
                                     </p>
                                 </div>

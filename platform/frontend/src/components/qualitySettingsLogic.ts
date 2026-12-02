@@ -93,34 +93,10 @@ const DEFAULT_PROTENIX_RUNTIME_SETTINGS: Pick<
     | 'protenix_auto_oom_retry'
     | 'protenix_oom_retry_attempts'
     | 'colabfold_api_host'
-    | 'msa_use_gpu'
-    | 'msa_local_db'
-    | 'msa_cache_dir'
-    | 'msa_threads'
-    | 'msa_gpu_mode'
-    | 'msa_gpu_threshold'
-    | 'msa_preferred_gpus'
-    | 'msa_excluded_gpus'
-    | 'msa_gpu_server_mode'
-    | 'msa_gpu_server_wait_timeout'
-    | 'msa_gpu_server_db_load_mode'
-    | 'msa_gpu_server_startup_wait'
 > = {
     protenix_auto_oom_retry: false,
     protenix_oom_retry_attempts: 2,
     colabfold_api_host: 'https://api.colabfold.com',
-    msa_use_gpu: true,
-    msa_local_db: '',
-    msa_cache_dir: '',
-    msa_threads: null,
-    msa_gpu_mode: 'auto',
-    msa_gpu_threshold: 80,
-    msa_preferred_gpus: '',
-    msa_excluded_gpus: '',
-    msa_gpu_server_mode: 'persistent',
-    msa_gpu_server_wait_timeout: 120,
-    msa_gpu_server_db_load_mode: 0,
-    msa_gpu_server_startup_wait: 1.0,
 };
 
 const DEFAULT_OPENDDE_RUNTIME_SETTINGS: Pick<
@@ -201,7 +177,6 @@ export const PRESETS: Record<'speed' | 'balanced' | 'quality' | 'maximum', Quali
         protenix_n_cycle: 4,
         protenix_use_msa: false,
         protenix_msa_backend: 'auto',
-        protenix_use_template: false,
         protenix_anchor_target: false,
         protenix_anchor_strict: false,
         protenix_enable_cache: true,
@@ -307,7 +282,6 @@ export const PRESETS: Record<'speed' | 'balanced' | 'quality' | 'maximum', Quali
         protenix_n_cycle: 8,
         protenix_use_msa: true,
         protenix_msa_backend: 'auto',
-        protenix_use_template: false,
         protenix_anchor_target: false,
         protenix_anchor_strict: false,
         protenix_enable_cache: true,
@@ -413,7 +387,6 @@ export const PRESETS: Record<'speed' | 'balanced' | 'quality' | 'maximum', Quali
         protenix_n_cycle: 10,
         protenix_use_msa: true,
         protenix_msa_backend: 'auto',
-        protenix_use_template: false,
         protenix_anchor_target: false,
         protenix_anchor_strict: false,
         protenix_enable_cache: true,
@@ -519,7 +492,6 @@ export const PRESETS: Record<'speed' | 'balanced' | 'quality' | 'maximum', Quali
         protenix_n_cycle: 12,
         protenix_use_msa: true,
         protenix_msa_backend: 'colabfold_api',
-        protenix_use_template: false,
         protenix_anchor_target: false,
         protenix_anchor_strict: false,
         protenix_enable_cache: true,

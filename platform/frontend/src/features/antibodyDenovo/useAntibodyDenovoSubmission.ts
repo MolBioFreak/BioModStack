@@ -141,9 +141,6 @@ export const useAntibodyDenovoSubmission = (params: SubmissionHookParams) => {
             selectedResidues,
             isRefinementMode,
             deNovoGenerator,
-            skipRFantibody,
-            rfantibodyInputPdbs,
-            fampnnCollectedPdbs,
             useManualMutagenesis,
         } = params.validateInput;
 
@@ -155,18 +152,12 @@ export const useAntibodyDenovoSubmission = (params: SubmissionHookParams) => {
             alert(error instanceof Error ? error.message : 'Invalid antibody draft');
             return;
         }
-        const { skippingEarlySteps, hasResolvedTarget } = draft;
+        const { hasResolvedTarget } = draft;
 
         try {
             const epitopeString = Array.from(selectedResidues).sort().join(',');
-            const allowSkipFallback = skippingEarlySteps || isRefinementMode;
-            const skipFallbackPath = isRefinementMode
-                ? 'refinement_mode'
-                : skipRFantibody
-                    ? rfantibodyInputPdbs
-                    : fampnnCollectedPdbs;
-            const pdbPath = hasResolvedTarget || allowSkipFallback
-                ? await params.resolveTargetPdbPathForLaunch(allowSkipFallback, skipFallbackPath)
+            const pdbPath = hasResolvedTarget || isRefinementMode
+                ? await params.resolveTargetPdbPathForLaunch(isRefinementMode, isRefinementMode ? 'refinement_mode' : undefined)
                 : undefined;
 
             if (!isRefinementMode && deNovoGenerator === 'boltzgen') {

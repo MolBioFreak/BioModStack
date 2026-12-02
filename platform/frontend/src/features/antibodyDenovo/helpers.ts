@@ -154,6 +154,27 @@ export const normalizeProtenixModel = (model?: string): string => {
     return 'protenix-v2';
 };
 
+export const normalizeProtenixMsaBackend = (raw: unknown): QualitySettings['protenix_msa_backend'] => {
+    if (raw === 'colabfold_api' || raw === 'neurosnap_api') return raw;
+    return 'auto';
+};
+
+const DEPRECATED_LOCAL_MSA_AND_TEMPLATE_KEYS = [
+    'protenix_use_template',
+    'msa_use_gpu',
+    'msa_local_db',
+    'msa_cache_dir',
+    'msa_threads',
+    'msa_gpu_mode',
+    'msa_gpu_threshold',
+    'msa_preferred_gpus',
+    'msa_excluded_gpus',
+    'msa_gpu_server_mode',
+    'msa_gpu_server_wait_timeout',
+    'msa_gpu_server_db_load_mode',
+    'msa_gpu_server_startup_wait',
+] as const;
+
 export const normalizeOpenDDELayerNormType = (raw: unknown): OpenDDELayerNormType =>
     raw === 'fast_layernorm' ? 'fast_layernorm' : 'torch';
 
@@ -250,6 +271,12 @@ export const mergeQualitySettingsFromParams = (params?: Record<string, UntypedAp
         merged.ppiflow_tuning_profile = 'manual';
     }
 
+    merged.protenix_msa_backend = normalizeProtenixMsaBackend(
+        params.protenix_msa_backend ?? merged.protenix_msa_backend,
+    );
+    for (const deprecatedKey of DEPRECATED_LOCAL_MSA_AND_TEMPLATE_KEYS) {
+        delete (merged as unknown as Record<string, unknown>)[deprecatedKey];
+    }
     merged.opendde_layernorm_type = normalizeOpenDDELayerNormType(
         params.opendde_layernorm_type ?? merged.opendde_layernorm_type,
     );

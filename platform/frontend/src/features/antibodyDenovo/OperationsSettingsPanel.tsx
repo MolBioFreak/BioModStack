@@ -98,7 +98,7 @@ export const OperationsSettingsPanel = ({ controller }: OperationsSettingsPanelP
                             className="rounded-lg border px-3 py-2 text-sm transition-colors"
                             style={interactiveGateStage === 'post_rfantibody' ? themedSelectedStyle('var(--success)') : themedMutedInsetStyle}
                         >
-                            RFantibody Review
+                            Backbone Review
                         </button>
                         <button
                             type="button"
@@ -136,7 +136,7 @@ export const OperationsSettingsPanel = ({ controller }: OperationsSettingsPanelP
                     </div>
                     <p className="text-xs text-[var(--text-secondary)]">
                         {interactiveGateStage === 'post_rfantibody'
-                            ? 'Pause after RFantibody before sequence design and validation.'
+                            ? 'Pause after backbone generation/refinement before sequence design and validation.'
                             : interactiveGateStage === 'post_fampnn'
                                 ? 'Pause after FAMPNN filtering before structure validation.'
                                 : interactiveGateStage === 'post_caliby'
@@ -153,7 +153,7 @@ export const OperationsSettingsPanel = ({ controller }: OperationsSettingsPanelP
             <div>
                 <h3 className="text-sm font-semibold text-[var(--text-primary)]">Structure Validator</h3>
                 <p className="mt-1 text-xs text-[var(--text-secondary)]">
-                    Select the structural validation backend for post-FAMPNN candidate evaluation.
+                    Select the structural validation backend for candidate evaluation.
                 </p>
             </div>
 
@@ -195,7 +195,7 @@ export const OperationsSettingsPanel = ({ controller }: OperationsSettingsPanelP
                 {structureValidator === 'protenix'
                     ? 'Protenix runtime controls live in Quality Settings; flexible co-fold is default.'
                     : structureValidator === 'opendde'
-                        ? 'OpenDDE v2 (v2-only) runtime, kernel, and context-parallel controls live in Quality Settings; controller-prepared API MSAs only, no templates or local MSA search.'
+                        ? 'OpenDDE v2 (v2-only) runtime, kernel, opt-in epitope/TFG conditioning, and context-parallel controls live in Quality Settings; blind refolding is default, controller-prepared API MSAs only.'
                         : structureValidator === 'esmfold2'
                             ? 'ESMFold2 performs fast MSA-free sequence/complex co-folding. It does not provide ipSAE, and iPTM is not used as a substitute.'
                             : 'Boltz-2 runtime controls and filters live in Quality Settings.'}

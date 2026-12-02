@@ -158,10 +158,6 @@ export const useDesignAndPipelineSettings = ({
     const [targetDnaSeq, setTargetDnaSeq] = useState<string>('');
     const [showDnaInput, setShowDnaInput] = useState(false);
     const [showDebugSettings, setShowDebugSettings] = useState(false);
-    const [skipRFantibody, setSkipRFantibody] = useState(initialValues?.skip_rfantibody === true);
-    const [rfantibodyInputPdbs, setRfantibodyInputPdbs] = useState<string>(typeof initialValues?.rfantibody_input_pdbs === 'string' ? initialValues.rfantibody_input_pdbs : '');
-    const [skipFampnn, setSkipFampnn] = useState(initialValues?.skip_fampnn === true);
-    const [fampnnCollectedPdbs, setFampnnCollectedPdbs] = useState<string>(typeof initialValues?.fampnn_collected_pdbs === 'string' ? initialValues.fampnn_collected_pdbs : '');
     const [customOutputDir, setCustomOutputDir] = useState<string>(initialValues?.out_dir || '');
 
     const resolvedFampnnCheckpoint = qualitySettings.fampnn_checkpoint.trim() || PRESETS.balanced.fampnn_checkpoint;
@@ -217,10 +213,6 @@ export const useDesignAndPipelineSettings = ({
         });
     }, [ppiflowStageMode, refinementBlocksImmediatePpiFlowBackbone, refinementSourceIsPpiFlow]);
 
-    useEffect(() => {
-        if (isRefinementMode) setSkipRFantibody(true);
-    }, [isRefinementMode]);
-
     return {
         jobName, setJobName, pinnedGpus, setPinnedGpus, lockGpus, setLockGpus, numDesigns, setNumDesigns,
         seqDesigner, setSeqDesigner, fampnnOverrides, setFampnnOverrides, fampnnError, fampnnConstraintMode, setFampnnConstraintMode,
@@ -240,8 +232,7 @@ export const useDesignAndPipelineSettings = ({
         rfantibodyTargetContactDistanceThreshold, setRfantibodyTargetContactDistanceThreshold, rfantibodyScopeLabel,
         manualCDRDefinitions, setManualCDRDefinitions, showCDREditor, setShowCDREditor,
         qualitySettings, setQualitySettings, targetDnaSeq, setTargetDnaSeq, showDnaInput, setShowDnaInput,
-        showDebugSettings, setShowDebugSettings, skipRFantibody, setSkipRFantibody, rfantibodyInputPdbs, setRfantibodyInputPdbs,
-        skipFampnn, setSkipFampnn, fampnnCollectedPdbs, setFampnnCollectedPdbs, customOutputDir, setCustomOutputDir,
+        showDebugSettings, setShowDebugSettings, customOutputDir, setCustomOutputDir,
         resolvedFampnnCheckpoint, resolvedPpiFlowCheckpoint, selectedLoopList, ppiflowStageMode,
         hasEnabledDeNovoDownstreamStages, showOnlyCoreGeneratorStep, boltzgenGeneratorSelected, ppiflowGeneratorSelected,
         deNovoDownstreamLocked, effectiveSeqDesigner, effectivePpiFlowStageMode, runPpiFlowBackboneRefine, runPpiFlowMaturation,

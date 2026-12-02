@@ -49,7 +49,7 @@ export const PPIFlowSettingsFields: React.FC<PPIFlowSettingsFieldsProps> = ({
     const managedByStageProfile = tuningProfile === 'stage_optimized' && stageOptimizedAvailable;
     const stageModeLabel: Record<PPIFlowStageMode, string> = {
         off: 'Off',
-        post_rfantibody: 'Post RF backbone refine',
+        post_rfantibody: 'Pre-sequence backbone refine',
         post_ppiflow: 'Post-PPIFlow backbone reattempt',
         post_fampnn: 'Post FA-MPNN maturation',
         both: 'Both stages',
@@ -82,7 +82,7 @@ export const PPIFlowSettingsFields: React.FC<PPIFlowSettingsFieldsProps> = ({
             <div className={`grid grid-cols-2 gap-2 ${allowPostPpiFlowRetry ? 'md:grid-cols-5' : 'md:grid-cols-4'}`}>
                 {([
                     ['off', 'Off'],
-                    ['post_rfantibody', 'Post RF'],
+                    ['post_rfantibody', 'Pre-sequence'],
                     ...(allowPostPpiFlowRetry ? [['post_ppiflow', 'Post PPIFlow']] as Array<[PPIFlowStageMode, string]> : []),
                     ['post_fampnn', 'Post FA-MPNN'],
                     ['both', 'Both'],

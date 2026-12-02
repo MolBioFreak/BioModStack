@@ -7,7 +7,7 @@ interface SubmitActionBarProps {
 export const SubmitActionBar = ({ controller }: SubmitActionBarProps) => {
     const {
         setWorkspaceSection, deNovoGenerator, launchReasons, fampnnError, setShowTemplateManager,
-        setShowDebugSettings, showOnlyCoreGeneratorStep, effectiveSeqDesigner, anyPpiFlowStageEnabled, effectiveRunStructureValidation,
+        setShowDebugSettings, effectiveSeqDesigner, anyPpiFlowStageEnabled, effectiveRunStructureValidation,
         effectiveRunFrustratometer,
     } = controller;
     const {
@@ -41,7 +41,7 @@ export const SubmitActionBar = ({ controller }: SubmitActionBarProps) => {
                     launchMutagenesisMutation.isPending ||
                     isUploading ||
                     (isRefinementMode && !refinementHasLaunchSource) ||
-                    // Refinement mode and skip modes don't require target PDB or hotspots
+                    // Refinement and PPIFlow seeded modes do not require a new target PDB + hotspots
                     (!(isRefinementMode || deNovoGenerator === 'ppiflow') && (!(targetPdb || targetSource?.path || uploadedPath) || selectedResidues.size === 0)) ||
                     (!isRefinementMode && deNovoGenerator === 'ppiflow' && !hasPpiFlowSeedLaunchInput) ||
                     (isRefinementMode && !useManualMutagenesis && effectiveSeqDesigner === 'none' && !anyPpiFlowStageEnabled && !effectiveRunStructureValidation && !effectiveRunFrustratometer)
@@ -69,10 +69,6 @@ export const SubmitActionBar = ({ controller }: SubmitActionBarProps) => {
                 ) : deNovoGenerator === 'ppiflow' ? (
                     <>
                         Launch PPIFlow Seeded Batch
-                    </>
-                ) : showOnlyCoreGeneratorStep ? (
-                    <>
-                        Launch RFantibody Batch ({selectedResidues.size} hotspots)
                     </>
                 ) : (
                     <>

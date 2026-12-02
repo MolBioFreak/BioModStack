@@ -13,7 +13,7 @@ export type PPIFlowTuningProfile = 'stage_optimized' | 'manual';
 export interface QualitySettings extends Partial<ColabfoldMsaSettings> {
     // Additional Caliby fields are supplied by its model-owned schema.
     [key: `caliby_${string}`]: UntypedApiValue;
-    // Local MSA search quality (used by MSA-consuming validators)
+    // Hosted MSA search quality (used by MSA-consuming validators)
     msa_preset: 'maximum' | 'balanced' | 'fast';
 
     // RFantibody settings (backbone diffusion)
@@ -44,13 +44,12 @@ export interface QualitySettings extends Partial<ColabfoldMsaSettings> {
     protenix_n_step: number;
     protenix_n_cycle: number;
     protenix_use_msa: boolean;
-    protenix_msa_backend: 'auto' | 'local' | 'colabfold_api' | 'neurosnap_api';
+    protenix_msa_backend: 'auto' | 'colabfold_api' | 'neurosnap_api';
     msa_neurosnap_coverage_percent?: number;
     msa_neurosnap_identity_percent?: number;
     msa_neurosnap_max_sequences?: number;
     msa_neurosnap_force_uppercase?: boolean;
     msa_neurosnap_pad_sequences?: boolean;
-    protenix_use_template: boolean;
     protenix_anchor_target: boolean;
     protenix_anchor_strict: boolean;
     protenix_enable_cache: boolean;
@@ -86,18 +85,6 @@ export interface QualitySettings extends Partial<ColabfoldMsaSettings> {
     opendde_need_atom_confidence: boolean;
     opendde_cp_size: number;
     colabfold_api_host: string;
-    msa_use_gpu: boolean;
-    msa_local_db: string;
-    msa_cache_dir: string;
-    msa_threads: number | null;
-    msa_gpu_mode: string;
-    msa_gpu_threshold: number;
-    msa_preferred_gpus: string;
-    msa_excluded_gpus: string;
-    msa_gpu_server_mode: string;
-    msa_gpu_server_wait_timeout: number;
-    msa_gpu_server_db_load_mode: number;
-    msa_gpu_server_startup_wait: number;
 
     // FAMPNN settings (sequence design)
     fampnn_checkpoint: string;

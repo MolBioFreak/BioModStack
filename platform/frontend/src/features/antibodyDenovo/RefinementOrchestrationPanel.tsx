@@ -103,7 +103,7 @@ export const RefinementOrchestrationPanel = ({ controller }: RefinementOrchestra
                     >
                         <option value="off">Off</option>
                         <option value="post_rfantibody" disabled={refinementBlocksImmediatePpiFlowBackbone}>
-                            Backbone refine after RFantibody
+                            Pre-sequence backbone refinement
                         </option>
                         {refinementSourceIsPpiFlow && (
                             <option value="post_ppiflow">
@@ -126,7 +126,7 @@ export const RefinementOrchestrationPanel = ({ controller }: RefinementOrchestra
                     )}
                     {refinementBlocksImmediatePpiFlowBackbone && (
                         <div className="mt-2 text-[11px] text-amber-300">
-                            This relaunch starts from downstream outputs, so immediate post-RFantibody PPIFlow backbone refinement is disabled here.
+                            This relaunch starts from downstream outputs, so immediate pre-sequence PPIFlow backbone refinement is disabled here.
                             Use sequence design first, then optionally run post-FA-MPNN PPIFlow maturation.
                         </div>
                     )}
