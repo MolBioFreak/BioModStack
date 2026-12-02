@@ -610,3 +610,32 @@ class TestOpenDDEBundleAttestationAndFinalization:
         bad_attest['weights_license'] = 'MIT'
         with pytest.raises(OpenDDEMappingError):
             validate_opendde_runtime_attestation(bad_attest)
+
+
+def test_emit_coordinate_ledger_allows_opendde_preprocessed_metadata(tmp_path: Path) -> None:
+    params = _opendde_request_params(ordered_seeds=[101], samples_per_seed=1)
+    materialize_trusted_internal_request(
+        params,
+        output_dir=tmp_path / 'req',
+        request_id='33333333-3333-4333-8333-333333333333',
+    )
+    request = json.loads((tmp_path / 'req' / 'cm_request_v1.json').read_text(encoding='utf-8'))
+    native_root = tmp_path / 'native_opendde'
+    pred_dir = native_root / 'predictions' / 'target_1' / 'seed_101' / 'predictions'
+    pred_dir.mkdir(parents=True)
+    (pred_dir / 'target_1_sample_0.cif').write_text('data_target_1\n#\n', encoding='utf-8')
+    (pred_dir / 'target_1_summary_confidence_sample_0.json').write_text(json.dumps({'plddt': 90.0}), encoding='utf-8')
+    (pred_dir / 'target_1_full_data_sample_0.json').write_text(json.dumps({'token_pair_pae': [[0.0]]}), encoding='utf-8')
+    prep_dir = native_root / 'predictions' / '.opendde_preprocessed'
+    prep_dir.mkdir(parents=True)
+    (prep_dir / 'jobs_rank0.json').write_text(json.dumps([{'name': 'target_1'}]), encoding='utf-8')
+
+    ctx = {'schema_name': 'cm_opendde_coordinate_context', 'schema_version': 1, 'target_by_pdb_id': {'target_1': 'target_1'}}
+    ledger = tmp_path / 'ledger.jsonl'
+    records = emit_opendde_coordinate_ledger(request, ctx, native_root, ledger)
+    assert len(records) == 1
+    assert ledger.is_file()
+
+    (pred_dir / 'target_1_sample_99.cif').write_text('data_stray\n#\n', encoding='utf-8')
+    with pytest.raises(OpenDDEMappingError, match='unexpected extra files'):
+        emit_opendde_coordinate_ledger(request, ctx, native_root, tmp_path / 'ledger2.jsonl')

@@ -1,0 +1,119 @@
+{
+  "schema": "bms.tool-recipe.v1",
+  "id": "opendde",
+  "name": "OpenDDE v2 (all-atom structure, conformational mapping & backbone design)",
+  "label": "builds-from-clean",
+  "modules": [
+    "structure_prediction"
+  ],
+  "upstream": {
+    "homepage": "https://github.com/aurekaresearch/OpenDDE"
+  },
+  "license": {
+    "id": "Apache-2.0",
+    "url": "https://github.com/aurekaresearch/OpenDDE/blob/19bd569566c62e19879f1fd7cf77b55490336b69/LICENSE"
+  },
+  "notes": "OpenDDE v2.0.0 with OpenDDE-Kernel 1.0.0 on CUDA 13.0 / PyTorch 2.12 / Python 3.13 (v2-only). Code and kernels are Apache-2.0; opendde_v2.pt and opendde_v2_co.pt are under the OpenDDE-v2 Community License (free for internal R&D and commercial drug discovery; external public model services require agreement with Aureka). Weights and common/ assets are staged separately and bind-mounted read-only at runtime. Requires an NVIDIA GPU.",
+  "images": [
+    {
+      "filename": "opendde.sif",
+      "def": "apptainer/opendde.def",
+      "approx_size_gb": 4,
+      "run_definition_test": true,
+      "sources": [
+        "docker://nvidia/cuda:13.0.1-base-ubuntu24.04",
+        "https://github.com/aurekaresearch/OpenDDE @ 19bd569566c62e19879f1fd7cf77b55490336b69 (v2.0.0)",
+        "https://pypi.org/project/opendde-kernel/1.0.0/",
+        "https://pypi.org/project/cuequivariance-ops-cu13/"
+      ],
+      "smoke": [
+        {
+          "name": "opendde-version",
+          "argv": [
+            "opendde",
+            "--version"
+          ]
+        },
+        {
+          "name": "torch-cuda-opendde-kernel",
+          "gpu": true,
+          "argv": [
+            "python3",
+            "-c",
+            "import torch, opendde, opendde_kernel; assert torch.cuda.is_available()"
+          ]
+        }
+      ]
+    }
+  ],
+  "weights": [
+    {
+      "id": "common-data",
+      "required": true,
+      "approx_size_gb": 0.65,
+      "license": {
+        "id": "Apache-2.0",
+        "url": "https://github.com/aurekaresearch/OpenDDE/blob/19bd569566c62e19879f1fd7cf77b55490336b69/LICENSE"
+      },
+      "present_if": [
+        "opendde/common/components.cif",
+        "opendde/common/components.cif.rdkit_mol.pkl",
+        "opendde/common/obsolete_to_successor.json",
+        "opendde/common/release_date_cache.json"
+      ],
+      "fetch": {
+        "type": "url",
+        "files": [
+          {
+            "url": "https://huggingface.co/aurekaresearch/OpenDDE/resolve/e37b53cd1a703bb96a51daa48981126721768369/common/components.cif",
+            "dest": "opendde/common/components.cif",
+            "sha256": "bb31ae5cf6c8bc669924313077cb4231ee5ffefd3a20118cd14f3ec89f8bb6a5"
+          },
+          {
+            "url": "https://huggingface.co/aurekaresearch/OpenDDE/resolve/e37b53cd1a703bb96a51daa48981126721768369/common/components.cif.rdkit_mol.pkl",
+            "dest": "opendde/common/components.cif.rdkit_mol.pkl",
+            "sha256": "d1cfb71f5993a3ebea7c47877022d7f597bbfbaf86e28a4770e957da6c50cd35"
+          },
+          {
+            "url": "https://huggingface.co/aurekaresearch/OpenDDE/resolve/e37b53cd1a703bb96a51daa48981126721768369/common/obsolete_to_successor.json",
+            "dest": "opendde/common/obsolete_to_successor.json",
+            "sha256": "2bc08348d0efba438c109bb27be6fa25b611d371c60b8a8da3de387a4a0698ad"
+          },
+          {
+            "url": "https://huggingface.co/aurekaresearch/OpenDDE/resolve/e37b53cd1a703bb96a51daa48981126721768369/common/release_date_cache.json",
+            "dest": "opendde/common/release_date_cache.json",
+            "sha256": "8b1ef12ddc01a0d5eb2d388c77ded91aa906eebce7440726c57b6f8d1a3ec142"
+          }
+        ]
+      }
+    },
+    {
+      "id": "opendde-v2-checkpoints",
+      "required": true,
+      "approx_size_gb": 4.1,
+      "license": {
+        "id": "OpenDDE-v2-Community-License",
+        "url": "https://github.com/aurekaresearch/OpenDDE/blob/19bd569566c62e19879f1fd7cf77b55490336b69/LICENSE-OpenDDE-v2.md"
+      },
+      "present_if": [
+        "opendde/checkpoint/opendde_v2.pt",
+        "opendde/checkpoint/opendde_v2_co.pt"
+      ],
+      "fetch": {
+        "type": "url",
+        "files": [
+          {
+            "url": "https://huggingface.co/aurekaresearch/OpenDDE/resolve/e37b53cd1a703bb96a51daa48981126721768369/checkpoints/v2/opendde_v2.pt",
+            "dest": "opendde/checkpoint/opendde_v2.pt",
+            "sha256": "7befb64c6007abc3c76bad105e9bb9ab44130eab937e82b85d4f65d4662fe492"
+          },
+          {
+            "url": "https://huggingface.co/aurekaresearch/OpenDDE/resolve/e37b53cd1a703bb96a51daa48981126721768369/checkpoints/v2/opendde_v2_co.pt",
+            "dest": "opendde/checkpoint/opendde_v2_co.pt",
+            "sha256": "230f9e30e3075ab31d8ccc8fabc27042b78f82d4c58202d435ddd5681c82c27d"
+          }
+        ]
+      }
+    }
+  ]
+}

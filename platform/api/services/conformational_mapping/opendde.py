@@ -428,8 +428,13 @@ def emit_opendde_coordinate_ledger(
                 )
 
     # Reject unexpected extra candidate prediction outputs under predictions/.
+    # Upstream `opendde pred` writes internal shard metadata under predictions/.opendde_preprocessed/
+    # (sealed as preprocess artifacts by finalize_opendde).
     observed_prediction_files = {
-        rel for rel in _observed_native_files(root) if rel.startswith("predictions/")
+        rel
+        for rel in _observed_native_files(root)
+        if rel.startswith("predictions/")
+        and not rel.startswith("predictions/.opendde_preprocessed/")
     }
     extra_predictions = sorted(observed_prediction_files - expected_prediction_relpaths)
     if extra_predictions:
