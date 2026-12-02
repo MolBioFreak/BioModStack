@@ -140,7 +140,7 @@ export function useCmSourceBrowser({ form, setForm, update, setError, services }
             return source.source_kind === 'complex_snapshot'
                 || (['structure_upload', 'structure_artifact'].includes(source.source_kind) && source.format === 'mmcif');
         }
-        if (form.backend === 'protenix_v2_ensemble' || form.backend === 'bioemu2_ensemble') return source.source_kind === 'complex_snapshot';
+        if (form.backend === 'protenix_v2_ensemble' || form.backend === 'opendde_v2_ensemble' || form.backend === 'bioemu2_ensemble') return source.source_kind === 'complex_snapshot';
         if (form.backend === 'confornets') return source.source_kind === 'protein_sequence';
         return ['structure_upload', 'structure_artifact'].includes(source.source_kind) && source.format === 'mmcif';
     }), [form.backend, isBioEmu2Propagation, sourceRegistry]);
@@ -266,7 +266,7 @@ export function useCmSourceBrowser({ form, setForm, update, setError, services }
     };
     const uploadSourceKinds = useMemo(() => SOURCE_KINDS.filter((item) => {
         if (isBioEmu2Propagation) return item.value === 'complex_snapshot' || item.value === 'structure_upload';
-        if (form.backend === 'protenix_v2_ensemble' || form.backend === 'bioemu2_ensemble') return item.value === 'complex_snapshot';
+        if (form.backend === 'protenix_v2_ensemble' || form.backend === 'opendde_v2_ensemble' || form.backend === 'bioemu2_ensemble') return item.value === 'complex_snapshot';
         if (form.backend === 'external_import') return item.value === 'structure_upload';
         return item.value === 'protein_sequence' || (form.task === 'mse' && item.value === 'structure_upload') || (form.task === 'transfer' && item.value === 'confornets_state');
     }), [form.backend, form.task, isBioEmu2Propagation]);

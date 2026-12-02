@@ -8,6 +8,7 @@ include { RunMPNN ; FilterMPNN } from '../modules/proteinmpnn.nf'
 include { PrepBoltz ; RunBoltz } from '../modules/boltz.nf'
 include { ESMFold2FromPdb } from '../modules/esmfold2.nf'
 include { ProtenixFromComplex } from '../modules/protenix.nf'
+include { OpenDDEFromComplex } from '../modules/opendde.nf'
 
 def shellQuote(value) {
     return "'" + value.toString().replace("'", "'\"'\"'") + "'"
@@ -17,9 +18,13 @@ def parseProteinLocalValidators(raw) {
     def values = raw == null
         ? ['protenix_v2']
         : raw.toString().split(',').collect { it.trim() }.findAll { it }
-    def supported = ['boltz2', 'esmfold2', 'protenix_v2']
-    if (values.size() < 1 || values.size() > 3 || values.toSet().size() != values.size()) {
-        throw new IllegalArgumentException('plr_structure_validators must contain one to three unique validators')
+    def baseSupported = ['boltz2', 'esmfold2', 'protenix_v2']
+    def supported = baseSupported + ['opendde_v2']
+    if (values.any { v -> def low = v.toLowerCase(); low in ['opendde_v1', 'opendde_abag'] || (low.contains('opendde') && low.contains('v1')) }) {
+        throw new IllegalArgumentException('OpenDDE v1 is forbidden in BioModStack (v2-only); use opendde_v2')
+    }
+    if (values.size() < 1 || values.size() > 4 || values.toSet().size() != values.size()) {
+        throw new IllegalArgumentException('plr_structure_validators must contain one to four unique validators')
     }
     def unknown = values.findAll { !supported.contains(it) }
     if (unknown) {
@@ -82,7 +87,7 @@ process PrepareProteinLocalValidatorInput {
     tuple val(producer_meta), path(source_pdb)
 
     output:
-    tuple val(producer_meta), path(source_pdb), path('*.validator_contract.json'), path('*.protenix.json'), emit: prepared
+    tuple val(producer_meta), path(source_pdb), path('*.validator_contract.json'), path('*.protenix.json'), path('*.opendde.json'), emit: prepared
 
     script:
     def candidateId = producer_meta.candidate_id
@@ -92,7 +97,9 @@ process PrepareProteinLocalValidatorInput {
         --input-pdb ${shellQuote(source_pdb)} \
         --contract-out ${candidateId}.validator_contract.json \
         --protenix-out ${candidateId}.protenix.json \
-        --model-seeds ${shellQuote(params.protenix_seeds ?: '42')}
+        --opendde-out ${candidateId}.opendde.json \
+        --model-seeds ${shellQuote(params.protenix_seeds ?: '42')} \
+        --opendde-seeds ${shellQuote(params.opendde_seeds ?: '101')}
     """
 }
 
@@ -116,6 +123,7 @@ process FinalizeProteinLocalValidatorSuite {
         boltz2: 'validation/boltz2',
         esmfold2: 'validation/esmfold2',
         protenix_v2: 'validation/protenix_v2',
+        opendde_v2: 'validation/opendde_v2',
     ]
     def enrichedSummaries = requested_validators.collect { validator ->
         def completedCount = normalized.get(validator, 0) as Integer
@@ -190,6 +198,7 @@ process StageProteinLocalValidatedCandidates {
     path boltz_scores, stageAs: 'score_inputs/boltz2/*'
     path esm_scores, stageAs: 'score_inputs/esmfold2/*'
     path protenix_scores, stageAs: 'score_inputs/protenix_v2??/*'
+    path opendde_scores, stageAs: 'score_inputs/opendde_v2??/*'
 
     output:
     path 'review_candidates/*.pdb', emit: candidates
@@ -214,7 +223,7 @@ process StageProteinLocalValidatedCandidates {
     mkdir -p review_candidates
     publish_closed_structure ${candidate_pdbs} review_candidates/
     # Optional scores are received from closed producer channels, never publishDir.
-    mkdir -p review_scores/boltz2 review_scores/esmfold2 review_scores/protenix_v2
+    mkdir -p review_scores/boltz2 review_scores/esmfold2 review_scores/protenix_v2 review_scores/opendde_v2
     cp -L ${suite_receipt} review_scores/validator_suite_receipt.json
     cp -L score_inputs/boltz2/*_boltzpred.json review_scores/boltz2/ 2>/dev/null || true
     cp -L score_inputs/esmfold2/*.metrics.json review_scores/esmfold2/ 2>/dev/null || true
@@ -222,6 +231,11 @@ process StageProteinLocalValidatedCandidates {
         [ -d "\$source" ] || continue
         mkdir -p "review_scores/protenix_v2/\$(basename "\$source")"
         cp -L "\$source"/*_summary_confidence_sample_*.json "review_scores/protenix_v2/\$(basename "\$source")/" 2>/dev/null || true
+    done
+    for source in score_inputs/opendde_v2*; do
+        [ -d "\$source" ] || continue
+        mkdir -p "review_scores/opendde_v2/\$(basename "\$source")"
+        cp -L "\$source"/*_summary_confidence_sample_*.json "review_scores/opendde_v2/\$(basename "\$source")/" 2>/dev/null || true
     done
     """
 }
@@ -418,6 +432,75 @@ process ExportProteinLocalBoltzPredictions {
 
 // Sequence designers beyond ProteinMPNN/FAMPNN. One native run per input design; position
 // selection is explicit (plr_fixed_positions / plr_designable_positions); outputs are one PDB per design.
+process ExportProteinLocalOpenDDEPredictions {
+    tag "${producer_meta.candidate_id}"
+    label 'process_low'
+    errorStrategy 'ignore'
+
+    publishDir "${params.out_dir}/validation/opendde_v2/${producer_meta.candidate_id}", mode: 'copy', pattern: 'published/**', saveAs: { fn -> fn.substring('published/'.length()) }
+
+    input:
+    tuple val(producer_meta), path(producer_candidates), path(cifs, stageAs: 'cifs??/*')
+    path all_confidence, stageAs: 'all_conf??/*'
+    path all_full_confidence, stageAs: 'all_full??/*'
+
+    output:
+    tuple val(producer_meta), path('published/**/*.cif'), emit: cifs
+    path 'published/**/*_summary_confidence_sample_*.json', emit: confidence, optional: true
+    path 'published/**/*_full_data_sample_*.json', emit: full_confidence, optional: true
+    path 'published/producer_candidates.json', emit: manifest
+
+    script:
+    def candidateId = producer_meta.candidate_id
+    """
+    set -euo pipefail
+    python3 - <<'PY'
+import shutil
+from pathlib import Path
+
+candidate_id = '${candidateId}'
+pub_root = Path('published')
+pub_root.mkdir(parents=True, exist_ok=True)
+shutil.copy2('${producer_candidates}', pub_root / 'producer_candidates.json')
+
+def stage_group(glob_pattern, suffix_match, require_prefix):
+    slot_idx = 0
+    for slot_dir in sorted(Path('.').glob(glob_pattern)):
+        if not slot_dir.is_dir():
+            continue
+        for item in sorted(slot_dir.iterdir()):
+            if not item.is_file():
+                continue
+            if not item.name.endswith(suffix_match):
+                continue
+            if require_prefix and not item.name.startswith(candidate_id + '_'):
+                continue
+            dest_dir = pub_root / 'predictions' / f's{slot_idx}'
+            dest_dir.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(item, dest_dir / item.name)
+            slot_idx += 1
+
+stage_group('cifs*', '.cif', False)
+for slot_dir in sorted(Path('.').glob('all_conf*')):
+    if not slot_dir.is_dir():
+        continue
+    for idx, item in enumerate(sorted(slot_dir.glob('*_summary_confidence_sample_*.json'))):
+        if item.name.startswith(candidate_id + '_'):
+            dest_dir = pub_root / 'predictions' / f'conf_{slot_dir.name}_{idx}'
+            dest_dir.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(item, dest_dir / item.name)
+for slot_dir in sorted(Path('.').glob('all_full*')):
+    if not slot_dir.is_dir():
+        continue
+    for idx, item in enumerate(sorted(slot_dir.glob('*_full_data_sample_*.json'))):
+        if item.name.startswith(candidate_id + '_'):
+            dest_dir = pub_root / 'predictions' / f'full_{slot_dir.name}_{idx}'
+            dest_dir.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(item, dest_dir / item.name)
+PY
+    """
+}
+
 process RunLigandMPNNResequence {
     publishDir "${params.out_dir}/run/ligandmpnn", mode: 'copy', pattern: 'native_results'
     publishDir "${params.out_dir}/run/ligandmpnn", mode: 'copy', pattern: 'designs/*.pdb', saveAs: { fn -> fn.replace('designs/', '') }
@@ -687,7 +770,7 @@ workflow PROTEIN_LOCAL_REDESIGN {
                 .ifEmpty { [validator: 'boltz2', completed_candidates: 0] }
         }
 
-        def needsTypedInputs = selectedValidators.any { it in ['esmfold2', 'protenix_v2'] }
+        def needsTypedInputs = selectedValidators.any { it in ['esmfold2', 'protenix_v2', 'opendde_v2'] }
         if (needsTypedInputs) {
             finalDesignPdbs
                 .flatten()
@@ -701,7 +784,7 @@ workflow PROTEIN_LOCAL_REDESIGN {
 
         if (selectedValidators.contains('esmfold2')) {
             PrepareProteinLocalValidatorInput.out.prepared
-                .map { producerMeta, sourcePdb, contract, protenixJson ->
+                .map { producerMeta, sourcePdb, contract, protenixJson, openddeJson ->
                     [producerMeta, sourcePdb, producerMeta.candidate_id]
                 }
                 .set { esmfold2ValidatorInputs }
@@ -715,7 +798,7 @@ workflow PROTEIN_LOCAL_REDESIGN {
 
         if (selectedValidators.contains('protenix_v2')) {
             PrepareProteinLocalValidatorInput.out.prepared
-                .map { producerMeta, sourcePdb, contract, protenixJson ->
+                .map { producerMeta, sourcePdb, contract, protenixJson, openddeJson ->
                     tuple(producerMeta, protenixJson, params.protenix_prepared_msa_dir ? file(params.protenix_prepared_msa_dir, checkIfExists: true) : [])
                 }
                 .set { protenixValidatorInputs }
@@ -727,12 +810,28 @@ workflow PROTEIN_LOCAL_REDESIGN {
                 .ifEmpty { [validator: 'protenix_v2', completed_candidates: 0] }
         }
 
-        def mergedValidatorSummaries = validatorSummaryChannels[0]
-        if (validatorSummaryChannels.size() > 1) {
-            mergedValidatorSummaries = mergedValidatorSummaries.mix(validatorSummaryChannels[1])
+        if (selectedValidators.contains('opendde_v2')) {
+            PrepareProteinLocalValidatorInput.out.prepared
+                .map { producerMeta, sourcePdb, contract, protenixJson, openddeJson ->
+                    tuple(producerMeta, openddeJson, params.opendde_prepared_msa_dir ? file(params.opendde_prepared_msa_dir, checkIfExists: true) : [])
+                }
+                .set { openddeValidatorInputs }
+            OpenDDEFromComplex(openddeValidatorInputs)
+            ExportProteinLocalOpenDDEPredictions(
+                OpenDDEFromComplex.out.canonical_structures,
+                OpenDDEFromComplex.out.confidence.flatten().collect().ifEmpty { [] },
+                OpenDDEFromComplex.out.full_confidence.flatten().collect().ifEmpty { [] }
+            )
+            validatorSummaryChannels << ExportProteinLocalOpenDDEPredictions.out.cifs
+                .map { producerMeta, cifs -> producerMeta.candidate_id }
+                .collect()
+                .map { candidates -> [validator: 'opendde_v2', completed_candidates: candidates.size()] }
+                .ifEmpty { [validator: 'opendde_v2', completed_candidates: 0] }
         }
-        if (validatorSummaryChannels.size() > 2) {
-            mergedValidatorSummaries = mergedValidatorSummaries.mix(validatorSummaryChannels[2])
+
+        def mergedValidatorSummaries = validatorSummaryChannels[0]
+        for (int idx = 1; idx < validatorSummaryChannels.size(); idx++) {
+            mergedValidatorSummaries = mergedValidatorSummaries.mix(validatorSummaryChannels[idx])
         }
         FinalizeProteinLocalValidatorSuite(
             Channel.value(selectedValidators),
@@ -748,7 +847,8 @@ workflow PROTEIN_LOCAL_REDESIGN {
             EnforceProteinLocalValidatorSuite.out.complete,
             selectedValidators.contains('boltz2') ? ExportProteinLocalBoltzPredictions.out.jsons.collect().ifEmpty { [] } : Channel.value([]),
             selectedValidators.contains('esmfold2') ? ESMFold2FromPdb.out.typed_results.map { meta, validator, cifs, metrics -> metrics }.flatten().collect().ifEmpty { [] } : Channel.value([]),
-            selectedValidators.contains('protenix_v2') ? ProtenixFromComplex.out.confidence.flatten().collect().ifEmpty { [] } : Channel.value([])
+            selectedValidators.contains('protenix_v2') ? ProtenixFromComplex.out.confidence.flatten().collect().ifEmpty { [] } : Channel.value([]),
+            selectedValidators.contains('opendde_v2') ? ExportProteinLocalOpenDDEPredictions.out.confidence.flatten().collect().ifEmpty { [] } : Channel.value([])
         )
 
         def shouldPauseAfterValidation = interactiveGateEnabled &&

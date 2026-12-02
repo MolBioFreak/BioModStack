@@ -226,7 +226,7 @@ export const cmCoordinateCardinality = (input: {
             : 1;
         return x0Count * input.seedCount * input.samples * stepsMultiplier;
     }
-    if (input.backend === 'protenix_v2_ensemble' || input.backend === 'bioemu2_ensemble') {
+    if (input.backend === 'protenix_v2_ensemble' || input.backend === 'opendde_v2_ensemble' || input.backend === 'bioemu2_ensemble') {
         return input.targetCount * input.seedCount * input.samples;
     }
     if (input.backend === 'external_import') {
@@ -247,7 +247,9 @@ export const artifactLabel = (artifact: CmReusableRun['artifacts'][number]): str
 export const backendDisplayLabel = (backend: CmBackend): string =>
     backend === 'protenix_v2_ensemble'
         ? 'Protenix v2 ensemble'
-        : backend === 'bioemu2_ensemble'
+        : backend === 'opendde_v2_ensemble'
+            ? 'OpenDDE v2 ensemble'
+            : backend === 'bioemu2_ensemble'
             ? 'BioEmu2 (All-Atom Ensemble)'
             : backend === 'confornets'
                 ? 'ConforNets'

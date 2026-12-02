@@ -82,6 +82,7 @@ export const buildWorkflowRequestPayload = (input: BuildWorkflowRequestInput): P
                 fold_cp: { model_id: 'boltz_cp_experimental', mode: 'design' },
                 boltz_api: { model_id: 'boltz_api', mode: 'predict' },
                 protenix: { model_id: 'protenix', mode: 'predict' },
+                opendde: { model_id: 'opendde', mode: 'predict' },
                 esmfold2: { model_id: 'esmfold2', mode: 'predict' },
                 boltz_protenix: { model_id: 'boltz2', mode: 'complex' },
             };

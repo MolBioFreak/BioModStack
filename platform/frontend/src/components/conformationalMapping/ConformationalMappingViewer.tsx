@@ -201,6 +201,8 @@ export function ConformationalMappingViewer({
     const frustratometerCandidateId = params.get('frustratometer_candidate') || '';
     const producerModelId = status.data?.backend === 'protenix_v2_ensemble'
         ? 'protenix_v2'
+        : status.data?.backend === 'opendde_v2_ensemble'
+            ? 'opendde_v2'
         : status.data?.backend === 'bioemu2_ensemble'
             ? 'bioemu2'
             : status.data?.backend === 'external_import'
@@ -404,6 +406,8 @@ export function ConformationalMappingViewer({
         ? 'ConforNets'
         : parsed.data?.ensemble.backend === 'protenix_v2_ensemble'
             ? 'Protenix V2'
+            : parsed.data?.ensemble.backend === 'opendde_v2_ensemble'
+                ? 'OpenDDE v2'
             : parsed.data?.ensemble.backend === 'bioemu2_ensemble'
                 ? 'BioEmu2'
                 : parsed.data?.ensemble.backend === 'external_import'
@@ -656,6 +660,8 @@ export function ConformationalMappingViewer({
     const filteredMapRows = structureMap?.rows.filter((row) => mappingFilter === 'all' || (mappingFilter === 'mapped' ? row.status === 'mapped' : row.status !== 'mapped')) || [];
     const projectAdapterId = status.data?.backend === 'confornets'
         ? 'bms.cm.confornets.adapter.v1'
+        : status.data?.backend === 'opendde_v2_ensemble'
+            ? 'bms.cm.opendde_v2.adapter.v1'
         : status.data?.backend === 'bioemu2_ensemble'
             ? 'bms.cm.bioemu2.adapter.v1'
             : 'bms.cm.protenix_v2.adapter.v1';

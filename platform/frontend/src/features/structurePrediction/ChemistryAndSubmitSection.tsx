@@ -3,6 +3,7 @@ import { Esmfold2ChemistryControls } from '../../components/Esmfold2ChemistryCon
 import { FrustratometerSettingsPanel } from '../../components/frustratometer/FrustratometerSettingsPanel';
 import { LigandSelector } from '../../components/LigandSelector';
 import { ModelIntegrationControl } from '../../components/ModelIntegrationControl';
+import { OpenDDEChemistryControls } from '../../components/OpenDDEChemistryControls';
 import { ProtenixChemistryControls } from '../../components/ProtenixChemistryControls';
 import { protenixEntityKey, updateProtenixComponent } from '../../components/protenixChemistry';
 import type { useStructurePredictionController } from './useStructurePredictionController';
@@ -55,6 +56,22 @@ export function ChemistryAndSubmitSection({ ctrl }: ChemistryAndSubmitSectionPro
                     onBondsChange={ctrl.setProtenixBonds}
                     constraint={ctrl.protenixConstraint}
                     onConstraintChange={ctrl.setProtenixConstraint}
+                />
+            )}
+            {ctrl.usesOpendde && (
+                <OpenDDEChemistryControls
+                    settings={ctrl.openddeSettings}
+                    onSettingsChange={ctrl.handleOpenddeSettingsChange}
+                    components={ctrl.chemistryComponents}
+                    onComponentChange={ctrl.changeChemistryComponent}
+                    bonds={ctrl.protenixBonds}
+                    onBondsChange={ctrl.setProtenixBonds}
+                    distanceConstraint={ctrl.openddeDistanceConstraint}
+                    onDistanceConstraintChange={ctrl.setOpenddeDistanceConstraint}
+                    tfgConstraint={ctrl.openddeTfgConstraint}
+                    onTfgConstraintChange={ctrl.setOpenddeTfgConstraint}
+                    hideRuntimeControls
+                    hideValidationAlerts
                 />
             )}
             {ctrl.chemistryComponents.some((c) => ctrl.sequenceAnnotationOrigins[protenixEntityKey(c)] !== undefined && ctrl.sequenceAnnotationOrigins[protenixEntityKey(c)] !== c.sequence) && (

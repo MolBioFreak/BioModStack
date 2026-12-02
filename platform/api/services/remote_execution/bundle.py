@@ -157,6 +157,113 @@ def cache_transfer_artifacts(bundle: PreparedRemoteBundle) -> tuple[CacheTransfe
     return tuple(result) + tuple(getattr(bundle, "runtime_images", ()))
 
 
+def _plan_uses_opendde(plan: SelectedExecutionPlan | None) -> bool:
+    if plan is None:
+        return False
+    metadata = getattr(plan, 'metadata', None)
+    for component in (*getattr(metadata, 'static_components', ()), *getattr(metadata, 'dynamic_templates', ())):
+        authority = str(getattr(component, 'authority', '') or '').lower()
+        comp_key = str(getattr(component, 'component_key', '') or '').lower()
+        if 'opendde' in authority or 'opendde' in comp_key:
+            return True
+    for dependency in getattr(plan, 'dependencies', ()) or ():
+        rel = str(getattr(dependency, 'relative_path', '') or '').lower()
+        if rel == 'opendde.sif' or rel.startswith('opendde/'):
+            return True
+    return False
+
+
+def _validate_remote_opendde_contract(job: Any, effective_params: dict[str, Any], plan: SelectedExecutionPlan | None) -> None:
+    model_id = str(getattr(job, 'model_id', '') or '').lower()
+    is_opendde_model = model_id == 'opendde'
+    is_cm_model = model_id == 'conformational_mapping'
+    uses_opendde = (
+        is_opendde_model
+        or str(effective_params.get('pred_method') or '').strip().lower() == 'opendde'
+        or _plan_uses_opendde(plan)
+    )
+    if not uses_opendde:
+        return
+    if is_opendde_model and effective_params.get('pred_method', 'opendde') != 'opendde':
+        raise RemoteBundleError('A mixed model invocation requires separate model-native MSA preparation')
+    if is_opendde_model or effective_params.get('opendde_checkpoint') is not None:
+        raw_ckpt = str(effective_params.get('opendde_checkpoint') or 'opendde_v2').strip().lower()
+        if 'v1' in raw_ckpt or raw_ckpt not in {'opendde_v2', 'opendde_v2_co'}:
+            raise RemoteBundleError(f'OpenDDE v1 or unsupported checkpoint rejected before remote bundling: {raw_ckpt}')
+    for dependency in getattr(plan, 'dependencies', ()) or ():
+        rel = str(getattr(dependency, 'relative_path', '') or '')
+        if rel.lower().startswith('opendde/') and 'v1' in Path(rel).name.lower():
+            raise RemoteBundleError(f'OpenDDE v1 checkpoint dependency rejected before remote bundling: {rel}')
+    if str(effective_params.get('opendde_use_template', False)).lower() == 'true':
+        raise RemoteBundleError('OpenDDE v2 template search is forbidden for remote execution')
+    if str(effective_params.get('opendde_use_rna_msa', False)).lower() == 'true':
+        raise RemoteBundleError('OpenDDE v2 RNA MSA search is forbidden for remote execution')
+    raw_backend = str(effective_params.get('opendde_msa_backend') or 'auto').strip().lower()
+    if raw_backend == 'local':
+        raise RemoteBundleError('OpenDDE local MSA search is forbidden for remote execution')
+    if effective_params.get('opendde_cp_size') is not None:
+        raw_cp = effective_params.get('opendde_cp_size')
+        if isinstance(raw_cp, bool):
+            raise RemoteBundleError(f'Invalid opendde_cp_size before remote bundling: {raw_cp!r}')
+        if isinstance(raw_cp, str) and raw_cp.strip().isdigit():
+            cp_size = int(raw_cp.strip())
+        elif isinstance(raw_cp, int):
+            cp_size = raw_cp
+        else:
+            raise RemoteBundleError(f'Invalid opendde_cp_size before remote bundling: {raw_cp!r}')
+        if not 1 <= cp_size <= 8:
+            raise RemoteBundleError(f'opendde_cp_size must be between 1 and 8, got {cp_size}')
+        if cp_size > 1 and str(effective_params.get('opendde_kernel_mode') or 'auto').strip().lower() == '0':
+            raise RemoteBundleError('Multi-GPU OpenDDE context parallelism (opendde_cp_size > 1) requires OPENDDE_KERNEL != 0')
+    if is_cm_model and effective_params.get('cm_request_path'):
+        cm_path = Path(str(effective_params['cm_request_path']))
+        if not cm_path.is_symlink() and cm_path.is_file():
+            try:
+                cm_req = json.loads(cm_path.read_bytes())
+            except Exception as exc:
+                raise RemoteBundleError(f'Invalid CM request JSON before remote bundling: {exc}') from exc
+            if isinstance(cm_req, dict) and cm_req.get('backend') == 'opendde_v2_ensemble':
+                od_cfg = cm_req.get('opendde') or {}
+                cm_ckpt = str(od_cfg.get('checkpoint') or 'opendde_v2').strip().lower()
+                if 'v1' in cm_ckpt or cm_ckpt != 'opendde_v2':
+                    raise RemoteBundleError(f'OpenDDE v1 or unsupported CM checkpoint rejected before remote bundling: {cm_ckpt}')
+                fp = cm_req.get('feature_policy') or {}
+                if fp.get('templates_enabled'):
+                    raise RemoteBundleError('OpenDDE v2 template search is forbidden for remote execution')
+                if fp.get('rna_msa_enabled'):
+                    raise RemoteBundleError('OpenDDE v2 RNA MSA search is forbidden for remote execution')
+                if str(fp.get('msa_provider') or '').strip().lower() == 'local':
+                    raise RemoteBundleError('OpenDDE local MSA search is forbidden for remote execution')
+                cm_cp = od_cfg.get('cp_size', 1)
+                if isinstance(cm_cp, bool) or not isinstance(cm_cp, int) or not 1 <= cm_cp <= 8:
+                    raise RemoteBundleError(f'CM opendde.cp_size must be between 1 and 8, got {cm_cp!r}')
+                if cm_cp > 1 and str(od_cfg.get('kernel_mode') or 'auto').strip().lower() == '0':
+                    raise RemoteBundleError('Multi-GPU OpenDDE context parallelism (opendde_cp_size > 1) requires OPENDDE_KERNEL != 0')
+    all_generated_services = [
+        svc for svc in getattr(getattr(plan, 'metadata', None), 'external_services', ())
+        if getattr(svc, 'logical_id', None) in {'opendde:generated_msa', 'protenix:generated_msa'}
+    ]
+    active_generated_services = [
+        svc for svc in all_generated_services
+        if getattr(svc, 'state', None) == 'planned_from_generated_candidates'
+    ]
+    raw_provider = str(effective_params.get('msa_provider') or '').strip().lower()
+    if raw_provider == 'local':
+        raise RemoteBundleError('OpenDDE local MSA search is forbidden for remote execution')
+    if is_cm_model:
+        return
+    search = str(effective_params.get('opendde_use_msa', True)).lower() != 'false' and raw_backend != 'none'
+    if all_generated_services:
+        if active_generated_services and any(
+            str(getattr(svc, 'provider', '') or '').strip().lower() == 'local'
+            for svc in active_generated_services
+        ):
+            raise RemoteBundleError('OpenDDE local MSA search is forbidden for remote execution')
+    elif search:
+        if not effective_params.get('opendde_prepared_msa_dir'):
+            raise RemoteBundleError('Controller-prepared OpenDDE MSA inputs are required before remote bundling')
+
+
 def _canonical_bytes(value: Any) -> bytes:
     return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
 
@@ -634,7 +741,16 @@ def _runtime_records(source: Path, prefix: str, *, publication=None, resolved=No
                     resolved[('runtime-source', name)] = concrete
             return records
     rows = _published_runtime_records(source, prefix, publication=publication, resolved=resolved)
-    return rows if rows is not None else _records_for_source(source, prefix, 'runtime', runtime_sources=resolved)
+    records = rows if rows is not None else _records_for_source(source, prefix, 'runtime', runtime_sources=resolved)
+    if prefix.startswith(('runtime/weights/opendde', 'weights/opendde')) or model_id == 'opendde':
+        records = [
+            row for row in records
+            if not (
+                '/opendde/' in f'/{row.relative_path}'
+                and 'v1' in Path(row.relative_path).name.lower()
+            )
+        ]
+    return records
 
 
 def _runtime_assets(model_id: str, mode: str, params: dict[str, Any], *,
@@ -966,6 +1082,103 @@ def _input_assets(
         path = Path(reference["source_path"])
         digest = hashlib.sha256(str(path).encode("utf-8")).hexdigest()[:16]
         selected.setdefault(path, f"{digest}/{path.name}")
+    if native_invocation.model_id == 'opendde' or _plan_uses_opendde(native_invocation.execution_plan):
+        from scripts.lib.portable_inputs import _contained, native_reference_fields
+        prepared_msa = params.get('opendde_prepared_msa_dir')
+        if prepared_msa:
+            prepared_dir = Path(str(prepared_msa)).expanduser()
+            if (not prepared_dir.is_absolute()
+                    or any(part.is_symlink() for part in (prepared_dir, *prepared_dir.parents))):
+                raise RemoteBundleError('Prepared OpenDDE MSA directory must be an absolute symlink-free path')
+            resolved_msa = prepared_dir.resolve()
+            if not resolved_msa.is_dir() or not any(_under(resolved_msa, root) for root in input_roots):
+                raise RemoteBundleError('Prepared OpenDDE MSA directory is unavailable or outside managed inputs')
+            manifest_file = resolved_msa / 'msa-inputs.json'
+            if manifest_file.is_symlink() or not manifest_file.is_file():
+                raise RemoteBundleError('Prepared OpenDDE MSA directory lacks a regular msa-inputs.json')
+            expected_sha = params.get('opendde_prepared_msa_sha256')
+            if expected_sha and _sha256_file(manifest_file) != str(expected_sha):
+                raise RemoteBundleError('Prepared OpenDDE MSA manifest digest mismatch')
+            msa_digest = hashlib.sha256(str(resolved_msa).encode('utf-8')).hexdigest()[:16]
+            selected.setdefault(resolved_msa, f'{msa_digest}/{resolved_msa.name}')
+        for file_key in ('opendde_distance_constraint_file', 'opendde_tfg_constraint_file', 'opendde_complex_components_file'):
+            raw_file = params.get(file_key)
+            if not raw_file:
+                continue
+            target_path = _contained(raw_file, input_roots)
+            if not target_path.is_file():
+                raise RemoteBundleError(f'Declared OpenDDE input is not a regular file: {file_key}')
+            f_digest = hashlib.sha256(str(target_path).encode('utf-8')).hexdigest()[:16]
+            selected.setdefault(target_path, f'{f_digest}/{target_path.name}')
+        # Discover nested ligand_file / MSA paths inside OpenDDE complex JSONs
+        complex_docs = []
+        for doc_key in ('complex_json_path', 'opendde_complex_components_file'):
+            if params.get(doc_key):
+                complex_docs.append(_contained(params[doc_key], input_roots))
+        if params.get('complex_batch_dir'):
+            batch_root = _contained(params['complex_batch_dir'], input_roots)
+            if batch_root.is_dir():
+                complex_docs.extend(sorted(item for item in batch_root.glob('*.json') if item.is_file()))
+        existing_ref_paths = {ref['source_path'] for ref in (references or [])}
+        for doc_path in complex_docs:
+            if not doc_path.is_file():
+                continue
+            try:
+                doc = json.loads(doc_path.read_bytes())
+            except Exception as exc:
+                raise RemoteBundleError(f'Invalid OpenDDE complex JSON {doc_path}: {exc}') from exc
+            nested_refs = []
+            if isinstance(doc, dict):
+                nested_refs.extend(native_reference_fields(doc, 'protenix-complex'))
+            elif isinstance(doc, list):
+                for item_idx, item in enumerate(doc):
+                    if not isinstance(item, dict):
+                        continue
+                    if 'type' in item:
+                        nested_refs.extend(
+                            ((item_idx, *sel), raw_ref, role)
+                            for sel, raw_ref, role in native_reference_fields({'components': [item]}, 'protenix-complex')
+                        )
+                    for seq_key, seq_list in (('sequences', item.get('sequences')), ('root', [item])):
+                        if not isinstance(seq_list, list):
+                            continue
+                        for s_idx, entry in enumerate(seq_list):
+                            if not isinstance(entry, dict):
+                                continue
+                            lig = entry.get('ligand')
+                            if isinstance(lig, dict) and lig.get('ligand_file'):
+                                nested_refs.append(((item_idx, seq_key, s_idx, 'ligand', 'ligand_file'), lig['ligand_file'], 'ligand'))
+                            pc = entry.get('proteinChain')
+                            if isinstance(pc, dict):
+                                for msa_k in ('unpairedMsaPath', 'pairedMsaPath'):
+                                    if pc.get(msa_k):
+                                        nested_refs.append(((item_idx, seq_key, s_idx, 'proteinChain', msa_k), pc[msa_k], 'msa'))
+            for child_selector, child_raw, child_role in nested_refs:
+                child_path = Path(str(child_raw))
+                if not child_path.is_absolute():
+                    child_path = doc_path.parent / child_path
+                resolved_child = _contained(child_path, input_roots)
+                c_digest = hashlib.sha256(str(resolved_child).encode('utf-8')).hexdigest()[:16]
+                selected.setdefault(resolved_child, f'{c_digest}/{resolved_child.name}')
+                if references is not None and str(resolved_child) not in existing_ref_paths and resolved_child.is_file():
+                    file_sha = _sha256_file(resolved_child)
+                    file_size = resolved_child.stat().st_size
+                    identity_blob = json.dumps(['opendde', native_invocation.mode, str(doc_path), list(child_selector), file_sha], separators=(',', ':'))
+                    ref_record = {
+                        'logical_id': 'native-input:' + hashlib.sha256(identity_blob.encode('utf-8')).hexdigest(),
+                        'role': child_role,
+                        'format': resolved_child.suffix.lstrip('.') or 'binary',
+                        'source_path': str(resolved_child),
+                        'sha256': file_sha,
+                        'size_bytes': file_size,
+                        'owner': str(doc_path),
+                        'lineage': [],
+                        'selector': list(child_selector),
+                    }
+                    if os.path.abspath(str(child_path)) != str(resolved_child):
+                        ref_record['reference_path'] = os.path.abspath(str(child_path))
+                    references.append(ref_record)
+                    existing_ref_paths.add(str(resolved_child))
     if native_invocation.model_id == 'nanopore':
         # Both native reference readers resolve declared FASTAs beside their
         # manifest. Preserve that layout, not unrelated retained revisions.
@@ -1981,6 +2194,7 @@ def prepare_remote_bundle(
                   and effective_params.get('protenix_msa_backend') not in {'none', 'esm'})
         if search and not effective_params.get('protenix_prepared_msa_dir'):
             raise RemoteBundleError('Controller-prepared Protenix MSA inputs are required before remote bundling')
+    _validate_remote_opendde_contract(job, effective_params, native_invocation.execution_plan)
     binding = (getattr(target, "capabilities", None) or {}).get("critical_runtime_binding")
     if binding and binding.get('environment', {}).get('BMS_CONTAINER_BACKEND') == 'udocker':
         bound_paths, bound_environment = binding.get('paths', {}), binding.get('environment', {})
@@ -2321,6 +2535,13 @@ def prepare_remote_bundle(
     if is_nextflow_command:
         if "-c" not in translated_command or resource_destination not in translated_command:
             translated_command = [*translated_command, '-c', resource_destination]
+    opendde_gpu_csv = (
+        ",".join(str(value) for value in assigned_gpu_indices)
+        if _plan_uses_opendde(native_invocation.execution_plan) and len(assigned_gpu_indices) > 1
+        else None
+    )
+    if opendde_gpu_csv and is_nextflow_command:
+        translated_command = _set_nextflow_cli_flag(translated_command, "--opendde_gpu_ids", opendde_gpu_csv)
     effective_environment = {
         "BMS_TARGET_RESOURCES": json.dumps(resources, sort_keys=True),
         "BMS_REMOTE_ROOT": remote_root,
@@ -2347,6 +2568,7 @@ def prepare_remote_bundle(
         "NXF_APPTAINER_CACHEDIR": f"{remote_attempt}/apptainer-cache",
         "NXF_ANSI_LOG": "false",
         "CUDA_VISIBLE_DEVICES": ",".join(str(value) for value in assigned_gpu_indices),
+        **({"BMS_OPENDDE_GPU_IDS": opendde_gpu_csv} if opendde_gpu_csv else {}),
     }
 
     if binding:

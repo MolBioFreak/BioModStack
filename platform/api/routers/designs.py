@@ -1981,7 +1981,7 @@ def _design_to_response(
 
     capabilities = set(contract.viewer_capabilities)
     if job is not None and job.model_id in ('boltz', 'boltz2', 'boltz_cp_experimental',
-                                            'protenix', 'esmfold2', 'biohub_esmfold2'):
+                                            'protenix', 'opendde', 'esmfold2', 'biohub_esmfold2'):
         # A prediction is not a FAMPNN coordinate product. Preserve persisted
         # upstream sequence/mutation evidence; a missing sidecar says nothing
         # about its validity. Filename matches cannot establish producer identity.
@@ -3617,16 +3617,18 @@ async def get_confidence_artifacts(design_id: str, session: AsyncSession = Depen
             # for PAE and never inferred from a launch/save flag.
             structure_key = Path(keys['structure'])
             keys['pde'] = (structure_key.parent / f'pde_{structure_key.stem}.npz').as_posix()
-        elif job and revision_for_job(job) == 1 and job.model_id in ('protenix', 'esmfold2'):
+        elif job and revision_for_job(job) == 1 and job.model_id in ('protenix', 'opendde', 'esmfold2'):
             if job.model_id == 'protenix':
                 from services.protenix_scientific_consumer import verified_native_design
+            elif job.model_id == 'opendde':
+                from services.opendde_scientific_consumer import verified_native_design
             else:
                 from services.esmfold2_scientific_consumer import verified_native_design
             selected = await verified_native_design(design, session)
             native_snapshots = {role: (artifact, selected['snapshots'][role])
                                 for role, artifact in selected['artifacts'].items()
                                 if role in selected['snapshots']}
-            producer = 'protenix' if job.model_id == 'protenix' else 'esmfold2'
+            producer = job.model_id
             root = selected['publication_root']
             keys = {role: Path(artifact['path']).relative_to(root).as_posix()
                     for role, (artifact, _) in native_snapshots.items()}
@@ -3671,6 +3673,8 @@ async def download_confidence_artifact(design_id: str, role: str, session: Async
         raise HTTPException(status_code=404, detail='Native artifact not found')
     if job.model_id == 'protenix':
         from services.protenix_scientific_consumer import verified_native_design
+    elif job.model_id == 'opendde':
+        from services.opendde_scientific_consumer import verified_native_design
     elif job.model_id == 'esmfold2':
         from services.esmfold2_scientific_consumer import verified_native_design
     else:

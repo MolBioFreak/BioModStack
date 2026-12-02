@@ -12,7 +12,7 @@ import { candidateKey, type CandidateRef, type SelectedRoundModel, type Selected
 const control = 'rounded-lg border border-slate-700/80 px-3 py-1.5 text-xs font-medium text-slate-100 bg-[#151d2e] hover:border-slate-500 max-w-full transition-colors focus-visible:outline-2 focus-visible:outline-sky-500';
 const selectControl = 'mt-1 block w-full rounded-lg border border-slate-700/80 bg-[#0d1321] px-2.5 py-2 text-xs text-slate-100 max-w-full focus:border-blue-500 focus:outline-none';
 const kinds = { sequence_design: 'Sequence design', prediction: 'Blind prediction', maturation: 'Maturation', md: 'Molecular dynamics' };
-const models = { sequence_design: ['proteinmpnn', 'fampnn', 'caliby_binder', 'caliby_experimental', 'ligandmpnn', 'protonpottsmpnn'], prediction: ['protenix', 'boltz2', 'esmfold2', 'boltz_cp_experimental'], md: ['molecular_dynamics'] };
+const models = { sequence_design: ['proteinmpnn', 'fampnn', 'caliby_binder', 'caliby_experimental', 'ligandmpnn', 'protonpottsmpnn'], prediction: ['protenix', 'opendde', 'boltz2', 'esmfold2', 'boltz_cp_experimental'], md: ['molecular_dynamics'] };
 
 /** One intent editor for initial and selected operations. No lifecycle lives here. */
 export function BinderInvocationPlan({ stages: original, onChange, candidates, candidateLabels, showAdd = true, renderSettings }: {

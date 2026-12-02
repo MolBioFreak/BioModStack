@@ -93,7 +93,7 @@ export function useResultsDesigns(core: ResultsCoreState, jobsState: ResultsJobs
     const backboneFilterApplies = outputSourceFilter === 'all' || outputSourceFilter === 'rfantibody' || outputSourceFilter === 'boltzgen';
     const scopedModelId = resultSurface !== 'workflow' && resultSurface !== 'pytorch_frustratometer' && resultSurface !== primaryResultModelId
         ? resultSurface : undefined;
-    const nativeResultsAvailable = ['boltz', 'boltz2', 'protenix', 'boltz_cp_experimental', 'esmfold2'].includes(scopedModelId ?? primaryResultModelId);
+    const nativeResultsAvailable = ['boltz', 'boltz2', 'protenix', 'opendde', 'boltz_cp_experimental', 'esmfold2'].includes(scopedModelId ?? primaryResultModelId);
     const nativeResults = nativeResultsAvailable && nativeQuery !== null;
     const useClientSourcePagination = !nativeResults && (outputSourceFilter !== 'all' || resultSetFilter !== 'all');
     const requiresClientOnlySort = useClientRenderedValueSort

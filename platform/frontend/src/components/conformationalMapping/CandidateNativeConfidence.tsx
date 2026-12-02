@@ -46,8 +46,8 @@ export function candidateConfidenceSummary(backend: string, candidate: CmCandida
         return { metrics: body.status === 'computed' ? body.metrics as Record<string, unknown> : {}, status: body.status,
             reason: typeof body.reason === 'string' ? body.reason : null };
     }
-    if (backend !== 'protenix_v2_ensemble' || 'schema_name' in body || !['plddt', 'gpde', 'ptm', 'iptm', 'ranking_score'].some(key => typeof body[key] === 'number')) {
-        throw new Error('Native Protenix summary confidence is unavailable in this payload.');
+    if ((backend !== 'protenix_v2_ensemble' && backend !== 'opendde_v2_ensemble') || 'schema_name' in body || !['plddt', 'gpde', 'ptm', 'iptm', 'ranking_score'].some(key => typeof body[key] === 'number')) {
+        throw new Error(`Native ${backend === 'opendde_v2_ensemble' ? 'OpenDDE v2' : 'Protenix'} summary confidence is unavailable in this payload.`);
     }
     return { metrics: body, status: 'retained native summary', reason: null };
 }
@@ -73,7 +73,7 @@ export function CandidateNativeConfidence({ requestId, backend, candidate, artif
     const summaries = candidateArtifacts.filter(artifact => artifact.role === 'confidence_json');
     const summary = summaries.length === 1 ? summaries[0] : null;
     const isBioEmu2 = backend === 'bioemu2_ensemble';
-    const supported = backend === 'protenix_v2_ensemble' || backend === 'confornets';
+    const supported = backend === 'protenix_v2_ensemble' || backend === 'opendde_v2_ensemble' || backend === 'confornets';
     const confidence = useQuery({
         queryKey: ['cm-candidate-native-confidence', requestId, candidate.candidate_id, candidate.authoritative_structure_sha256, summary?.artifact_id],
         queryFn: async () => candidateConfidenceSummary(backend, candidate, (await api.get(artifactUrl(requestId, summary!.artifact_id))).data),
@@ -83,7 +83,7 @@ export function CandidateNativeConfidence({ requestId, backend, candidate, artif
     });
     return <details className="rounded-xl border border-slate-800 bg-slate-900/70 p-4" onToggle={event => setOpen(event.currentTarget.open)}>
         <summary className="flex cursor-pointer flex-wrap items-center gap-2 text-sm font-medium text-white">
-            <span>Selected candidate · {backend === 'protenix_v2_ensemble' ? 'Protenix native confidence' : isBioEmu2 ? 'BioEmu2 physicality and native artifacts' : backend === 'confornets' ? 'ConforNets native confidence' : 'Imported structure native confidence'}</span>
+            <span>Selected candidate · {backend === 'protenix_v2_ensemble' ? 'Protenix native confidence' : backend === 'opendde_v2_ensemble' ? 'OpenDDE v2 native confidence' : isBioEmu2 ? 'BioEmu2 physicality and native artifacts' : backend === 'confornets' ? 'ConforNets native confidence' : 'Imported structure native confidence'}</span>
             {(isBioEmu2 || candidate.physicality) && <CandidatePhysicalityBadge physicality={candidate.physicality} />}
         </summary>
         {open && <div className="mt-3 space-y-3 text-xs text-slate-400">
@@ -91,6 +91,7 @@ export function CandidateNativeConfidence({ requestId, backend, candidate, artif
             <p className="break-all font-mono">{candidate.candidate_id} · coordinates SHA-256 {candidate.authoritative_structure_sha256}</p>
             {backend === 'confornets' && <p>ConforNets reports scalar gPDE and optional saved PDE tensors, not PAE. Its full_data_json role can contain evaluation evidence, not a confidence matrix.</p>}
             {backend === 'protenix_v2_ensemble' && <p>Protenix gPDE is distinct from token-pair PAE. Native full-data and chain fields retain their producer axes and units; no molecular identities are inferred here.</p>}
+            {backend === 'opendde_v2_ensemble' && <p>OpenDDE v2 gPDE is distinct from token-pair PAE. Native summary and full-data fields retain their unaltered producer axes, units, and ranking scores; no molecular identities are inferred here.</p>}
             {isBioEmu2 && <>
                 <p>BioEmu2 all-atom ensemble candidates report upstream physicality checks rather than predictor pLDDT or PAE confidence. Rejected candidates remain retained for inspection.</p>
                 <dl className="grid gap-3 sm:grid-cols-4" data-cm-bioemu2-physicality-detail="true">

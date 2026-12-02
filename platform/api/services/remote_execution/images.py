@@ -23,6 +23,7 @@ IMAGE_SELECTORS = {
     'protonpottsmpnn.sif': ('protonpottsmpnn_container_path', 'BMS_PROTONPOTTSMPNN_CONTAINER_PATH'),
     'fold-cp.sif': ('bcp_container_path', 'BMS_FOLD_CP_CONTAINER_PATH'),
     'protenix.sif': ('protenix_container_path', 'BMS_PROTENIX_CONTAINER_PATH'),
+    'opendde.sif': ('opendde_container_path', 'BMS_OPENDDE_CONTAINER_PATH'),
     'confornets-canonical.sif': ('cm_confornets_container_path', 'BMS_CM_CONFORNETS_CONTAINER_PATH'),
     'pytorch_frustratometer.sif': ('pytorch_frustratometer_container_path', 'BMS_RUNTIME_IMAGE_PYTORCH_FRUSTRATOMETER_SIF'),
     'bioemu2.sif': ('bioemu2_container_path', 'BMS_BIOEMU2_CONTAINER_PATH'),

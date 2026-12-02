@@ -193,7 +193,7 @@ export function useJobSubmissionSyncEffects(input: UseJobSubmissionSyncEffectsIn
             !context?.launch_context_id
             || hydratedLaunchContextRef.current === context.launch_context_id
             || !scheduler
-            || !['esmfold2', 'boltz2', 'protenix', 'molecular_dynamics'].includes(String(scheduler.model_id))
+            || !['esmfold2', 'boltz2', 'protenix', 'opendde', 'molecular_dynamics'].includes(String(scheduler.model_id))
             || !schedulerParams
             || typeof schedulerParams !== 'object'
             || Array.isArray(schedulerParams)

@@ -8,6 +8,7 @@ import type {
     CmBioEmu2SamplerPreset,
     CmBioEmu2SamplingKind,
     CmFeaturePolicy,
+    CmOpenDDEControls,
     CmSourceKind,
     CmTask,
     getCmSource,
@@ -86,6 +87,17 @@ export interface LauncherState {
     defaultRuntime: boolean;
     nCycle: number;
     nStep: number;
+    openddeDtype: CmOpenDDEControls['dtype'];
+    openddeKernelMode: CmOpenDDEControls['kernel_mode'];
+    openddeLowMemory: boolean;
+    openddeNumericMode: CmOpenDDEControls['numeric_mode'];
+    openddeEnableTf32: boolean;
+    openddeEnableCache: boolean;
+    openddeEnableFusion: boolean;
+    openddeDeterministic: boolean;
+    openddeTriattKernel: CmOpenDDEControls['triatt_kernel'];
+    openddeTrimulKernel: CmOpenDDEControls['trimul_kernel'];
+    openddeCpSize: number;
     task: CmTask;
     runs: number;
     networks: number;
@@ -149,7 +161,7 @@ export type CmSourceIdentityContext = {
 
 export const DEFAULT_OUTPUT_COUNT = 5;
 export const STATE_KEY = 'bms.conformational-mapping.launcher.v1';
-export const CM_BACKENDS: readonly CmBackend[] = ['protenix_v2_ensemble', 'bioemu2_ensemble', 'confornets', 'external_import'];
+export const CM_BACKENDS: readonly CmBackend[] = ['protenix_v2_ensemble', 'opendde_v2_ensemble', 'bioemu2_ensemble', 'confornets', 'external_import'];
 export const DEFAULT_BIOEMU2_SEEDS = BIOEMU2_CM_DEFAULT_ORDERED_SEEDS.join(',');
 export const DEFAULT_BIOEMU2_SAMPLES = BIOEMU2_CM_DEFAULT_SAMPLES_PER_SEED;
 export const BIOEMU2_CHAIN_ID_RE = /^[A-Za-z0-9_.-]{1,16}$/;
@@ -189,6 +201,9 @@ export const DEFAULT_STATE: LauncherState = {
     featureMode: 'regenerate_mutated_protein_v1', proteinMsa: true, templates: false, rnaMsa: false,
     msaSettings: hydrateHostedMsaSettings(),
     defaultRuntime: true, nCycle: 10, nStep: 200,
+    openddeDtype: 'bf16', openddeKernelMode: 'auto', openddeLowMemory: false, openddeNumericMode: 'default',
+    openddeEnableTf32: true, openddeEnableCache: true, openddeEnableFusion: true, openddeDeterministic: false,
+    openddeTriattKernel: 'auto', openddeTrimulKernel: 'auto', openddeCpSize: 1,
     task: 'diversity',
     runs: 2, networks: 2, outputCount: DEFAULT_OUTPUT_COUNT, savedSteps: '5,10,15,20', maxSteps: 20,
     numRecycles: 0, numDiffusionSteps: 200, learningRate: 0.001, gradientClip: 10,

@@ -174,7 +174,7 @@ export const TemplateLibraryModal = ({ controller }: TemplateLibraryModalProps) 
                         setInteractiveGateStage(p.interactive_gate_stage);
                         loaded.push('interactive_gate_stage');
                     }
-                    if (p.structure_validator === 'protenix' || p.structure_validator === 'boltz2' || p.structure_validator === 'esmfold2') { setStructureValidator(p.structure_validator); loaded.push('structure_validator'); }
+                    if (p.structure_validator === 'protenix' || p.structure_validator === 'boltz2' || p.structure_validator === 'esmfold2' || p.structure_validator === 'opendde') { setStructureValidator(p.structure_validator); loaded.push('structure_validator'); } else if (p.structure_validator === 'opendde_v2') { setStructureValidator('opendde'); loaded.push('structure_validator'); }
                     if (p.parallel_mode) { setParallelMode(p.parallel_mode); loaded.push('parallel_mode'); } else { skipped.push('parallel_mode'); }
                     if (p.designs_per_job) { setDesignsPerJob(p.designs_per_job); loaded.push('designs_per_job'); }
                     if (p.pdbs_per_job) { setPdBsPerJob(p.pdbs_per_job); loaded.push('pdbs_per_job'); }

@@ -1,4 +1,5 @@
 import { hydrateEsmfold2Settings, buildEsmfold2Params, esmfold2SettingsError, type Esmfold2Settings } from '../esmfold2Settings';
+import { buildOpenDDEParams, hydrateOpenDDESettings, openddeSettingsErrors, type OpenDDESettings } from '../openddeChemistry';
 import { hydrateColabfoldMsaSettings, type ColabfoldMsaSettings, hydrateMsaProvider, hydrateNeurosnapMsaSettings, type NeurosnapMsaSettings, type SavedMsaProvider } from '../../lib/msaPolicy';
 import type { Job } from '../../lib/api.js';
 import {
@@ -26,7 +27,7 @@ type StructureRetryJob = Pick<Job, 'model_id' | 'mode' | 'params'>;
 // Placement is narrower than legacy predictor-hint retry controls.
 export const canChangeStructureExecutionTarget = (job: Job): boolean => (
     ['failed', 'cancelled'].includes(job.status)
-    && ((['boltz2', 'protenix', 'esmfold2'].includes(job.model_id) && ['predict', 'complex'].includes(job.mode))
+    && ((['boltz2', 'protenix', 'opendde', 'esmfold2'].includes(job.model_id) && ['predict', 'complex'].includes(job.mode))
         || (job.model_id === 'boltz_cp_experimental' && job.mode === 'design'))
     && !job.parent_job_id && !job.child_stage && !job.awaiting_input
     && !isLegacyEnsembleStructureJob(job)
@@ -71,6 +72,7 @@ export interface StructureReorchestrateSettings {
         nStep: number;
         nCycle: number;
     };
+    opendde: OpenDDESettings;
 }
 
 const DEFAULTS: StructureReorchestrateSettings = {
@@ -111,9 +113,10 @@ const DEFAULTS: StructureReorchestrateSettings = {
         nStep: 200,
         nCycle: 10,
     },
+    opendde: hydrateOpenDDESettings(),
 };
 
-const PREDICTOR_ORDER: StructurePredictor[] = ['boltz', 'fold_cp', 'protenix', 'esmfold2'];
+const PREDICTOR_ORDER: StructurePredictor[] = ['boltz', 'fold_cp', 'protenix', 'opendde', 'esmfold2'];
 
 const toBoolean = (value: unknown, fallback: boolean): boolean => {
     if (typeof value === 'boolean') return value;
@@ -168,6 +171,19 @@ const hasPredictorHints = (params: Record<string, unknown>, predictor: Structure
             'boltz_num_samples',
             'boltz_max_parallel_samples',
             'boltz_use_potentials',
+        ].some((key) => key in params);
+    }
+    if (predictor === 'opendde') {
+        return [
+            'opendde_checkpoint',
+            'opendde_use_msa',
+            'opendde_seeds',
+            'opendde_n_sample',
+            'opendde_n_step',
+            'opendde_n_cycle',
+            'opendde_dtype',
+            'opendde_kernel_mode',
+            'opendde_cp_size',
         ].some((key) => key in params);
     }
     return [
@@ -232,6 +248,9 @@ const resolvePredictors = (job: StructureRetryJob): StructurePredictor[] => {
     if (validator.includes('protenix') || modelId.includes('protenix') || hasPredictorHints(params, 'protenix')) {
         hinted.add('protenix');
     }
+    if (validator.includes('opendde') || modelId.includes('opendde') || hasPredictorHints(params, 'opendde')) {
+        hinted.add('opendde');
+    }
     if (isBoltzCpLaunch(job)) {
         hinted.add('fold_cp');
     }
@@ -260,7 +279,7 @@ export const deriveStructureReorchestrateSettings = (job: StructureRetryJob): St
 
     const settings: StructureReorchestrateSettings = {
         predictors: predictors.length > 0 ? predictors : DEFAULTS.predictors,
-        msaProvider: normalizeMsaProvider(params.msa_provider ?? (['none', 'esm'].includes(String(params.protenix_msa_backend)) ? undefined : params.protenix_msa_backend)),
+        msaProvider: normalizeMsaProvider(params.msa_provider ?? (['none', 'esm'].includes(String(params.protenix_msa_backend)) ? undefined : params.protenix_msa_backend) ?? (String(params.opendde_msa_backend) === 'none' ? undefined : params.opendde_msa_backend)),
         neurosnapMsa: hydrateNeurosnapMsaSettings(params),
         colabfoldMsa: hydrateColabfoldMsaSettings(params),
         msaPreset: normalizeMsaPreset(params.msa_preset),
@@ -297,11 +316,13 @@ export const deriveStructureReorchestrateSettings = (job: StructureRetryJob): St
             nStep: toInteger(params.protenix_n_step, DEFAULTS.protenix.nStep),
             nCycle: toInteger(params.protenix_n_cycle, DEFAULTS.protenix.nCycle),
         },
+        opendde: hydrateOpenDDESettings(params),
     };
 
     const activeUseMsa = settings.predictors.map((predictor) => {
         if (predictor === 'boltz' || predictor === 'fold_cp') return settings.boltz.useMsa;
         if (predictor === 'protenix') return settings.protenix.useMsa;
+        if (predictor === 'opendde') return settings.opendde.opendde_use_msa;
         if (predictor === 'esmfold2') return settings.esmfold2.use_msa;
         return false;
     });
@@ -429,6 +450,27 @@ export const buildStructureReorchestrateOverrides = (
         maybeSet('protenix_n_sample', next.protenix.nSample, previous.protenix.nSample);
         maybeSet('protenix_n_step', next.protenix.nStep, previous.protenix.nStep);
         maybeSet('protenix_n_cycle', next.protenix.nCycle, previous.protenix.nCycle);
+    }
+
+    if (next.predictors.includes('opendde')) {
+        const effectiveOpendde: OpenDDESettings = {
+            ...next.opendde,
+            opendde_use_msa: next.skipMsa ? false : previous.skipMsa ? true : next.opendde.opendde_use_msa,
+        };
+        const errors = openddeSettingsErrors(effectiveOpendde);
+        if (errors.length > 0) throw new Error(errors[0]);
+        const priorParams = buildOpenDDEParams(previous.opendde);
+        const nextParams = buildOpenDDEParams(effectiveOpendde);
+        const allKeys = new Set([...Object.keys(priorParams), ...Object.keys(nextParams)]);
+        for (const key of allKeys) {
+            maybeSet(key, nextParams[key] ?? null, priorParams[key] ?? null);
+        }
+        if (next.msaProvider !== previous.msaProvider && effectiveOpendde.opendde_msa_backend !== 'none' && next.msaProvider !== 'local') {
+            overrides.opendde_msa_backend = next.msaProvider;
+        }
+        if (!next.skipMsa && previous.skipMsa && String(job.params?.opendde_msa_backend) === 'none' && next.msaProvider !== 'local') {
+            overrides.opendde_msa_backend = next.msaProvider;
+        }
     }
 
     return overrides;

@@ -63,7 +63,7 @@ export const WorkflowPipelineSummary = ({ controller }: WorkflowPipelineSummaryP
                 </div>
                 <div className="flex flex-wrap justify-end gap-2 text-[11px]">
                     {isRefinementMode && <span className="rounded-full border px-2.5 py-1" style={themedMutedInsetStyle}>
-                        Validator: <span className="font-medium text-[var(--accent-primary)]">{structureValidator === 'protenix' ? 'Protenix' : structureValidator === 'esmfold2' ? 'ESMFold2' : 'Boltz2'}</span>
+                        Validator: <span className="font-medium text-[var(--accent-primary)]">{structureValidator === 'protenix' ? 'Protenix' : structureValidator === 'opendde' ? 'OpenDDE v2' : structureValidator === 'esmfold2' ? 'ESMFold2' : 'Boltz2'}</span>
                     </span>}
                     {interactiveWorkflow && (
                         <span className="rounded-full border px-2.5 py-1" style={themedTagStyle('var(--warning)')}>
@@ -115,7 +115,7 @@ export const WorkflowPipelineSummary = ({ controller }: WorkflowPipelineSummaryP
                             optional: true,
                         },
                         {
-                            title: structureValidator === 'protenix' ? 'Protenix' : structureValidator === 'esmfold2' ? 'ESMFold2' : 'Boltz2',
+                            title: structureValidator === 'protenix' ? 'Protenix' : structureValidator === 'opendde' ? 'OpenDDE v2' : structureValidator === 'esmfold2' ? 'ESMFold2' : 'Boltz2',
                             detail: effectiveRunStructureValidation ? 'Structure validation' : 'Hidden until enabled',
                             accent: effectiveRunStructureValidation ? 'var(--accent-primary)' : undefined,
                             muted: !effectiveRunStructureValidation,

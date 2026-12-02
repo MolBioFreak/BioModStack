@@ -55,6 +55,8 @@ SCHEMA_FILENAMES = {
     "cm_runtime_image_receipt_v1": "cm_runtime_image_receipt_v1.schema.json",
     "cm_protenix_execution_snapshot_v1": "cm_protenix_execution_snapshot_v1.schema.json",
     "cm_protenix_runtime_attestation_v1": "cm_protenix_runtime_attestation_v1.schema.json",
+    "cm_opendde_execution_snapshot_v1": "cm_opendde_execution_snapshot_v1.schema.json",
+    "cm_opendde_runtime_attestation_v1": "cm_opendde_runtime_attestation_v1.schema.json",
 }
 _OPTIONAL_SCHEMA_FILENAMES = {
     "cm_bioemu2_execution_snapshot_v1": "cm_bioemu2_execution_snapshot_v1.schema.json",
@@ -109,12 +111,19 @@ _PROTEIN_ATOMS = {
 }
 _CANDIDATE_ROLES = {
     "protenix_v2_ensemble": ("authoritative_cif", "confidence_json", "full_data_json"),
+    "opendde_v2_ensemble": ("authoritative_cif", "confidence_json", "full_data_json"),
     BIOEMU2_BACKEND: ("authoritative_cif",),
     "confornets": ("authoritative_cif", "confidence_json", "full_data_json"),
     "external_import": ("authoritative_cif",),
 }
 _GLOBAL_ROLES = {
     "protenix_v2_ensemble": {
+        "runtime_input", "feature_policy", "log", "runtime_config", "composition_audit",
+        "coordinate_ledger", "coordinate_context", "preprocessing_record", "msa_record",
+        "template_record", "runtime_attestation", "runtime_image_receipt",
+        "execution_snapshot_receipt", "preprocess", "optional_analytics", "native_state",
+    },
+    "opendde_v2_ensemble": {
         "runtime_input", "feature_policy", "log", "runtime_config", "composition_audit",
         "coordinate_ledger", "coordinate_context", "preprocessing_record", "msa_record",
         "template_record", "runtime_attestation", "runtime_image_receipt",
@@ -135,6 +144,12 @@ _GLOBAL_ROLES = {
 }
 _REQUIRED_GLOBAL_ROLES = {
     "protenix_v2_ensemble": {
+        "runtime_input", "feature_policy", "log", "runtime_config", "composition_audit",
+        "coordinate_ledger", "coordinate_context", "preprocessing_record", "msa_record",
+        "template_record", "runtime_attestation", "runtime_image_receipt",
+        "execution_snapshot_receipt",
+    },
+    "opendde_v2_ensemble": {
         "runtime_input", "feature_policy", "log", "runtime_config", "composition_audit",
         "coordinate_ledger", "coordinate_context", "preprocessing_record", "msa_record",
         "template_record", "runtime_attestation", "runtime_image_receipt",
@@ -664,6 +679,13 @@ class ProtenixCoordinates(_StrictModel):
     sample_index: int = Field(ge=0)
 
 
+class OpenDDECoordinates(_StrictModel):
+    backend: Literal["opendde_v2_ensemble"]
+    target_id: str = Field(min_length=1)
+    ordered_seed: int = Field(ge=-(2**31), le=2**31 - 1)
+    sample_index: int = Field(ge=0)
+
+
 class BioEmu2Coordinates(_StrictModel):
     backend: Literal["bioemu2_ensemble"]
     target_id: str = Field(min_length=1)
@@ -737,6 +759,7 @@ def _backend_coordinate_discriminator(value: Any) -> str | None:
 
 BackendCoordinates = Annotated[
     Annotated[ProtenixCoordinates, Tag("protenix_v2_ensemble")]
+    | Annotated[OpenDDECoordinates, Tag("opendde_v2_ensemble")]
     | Annotated[BioEmu2Coordinates, Tag("bioemu2_ensemble")]
     | Annotated[BioEmu2PropagationCoordinates, Tag("bioemu2_propagation")]
     | Annotated[ConforNetsCoordinates, Tag("confornets")]
@@ -750,6 +773,7 @@ def parse_backend_coordinates(
     value: Any,
 ) -> (
     ProtenixCoordinates
+    | OpenDDECoordinates
     | BioEmu2Coordinates
     | BioEmu2PropagationCoordinates
     | ConforNetsCoordinates
@@ -771,6 +795,8 @@ def candidate_id(coordinates: Mapping[str, Any] | BackendCoordinates) -> str:
     slug = _target_slug(parsed.target_id)
     if isinstance(parsed, ProtenixCoordinates):
         return f"cm_ptx_{slug}_{canonical_sha256(value)[:20]}"
+    if isinstance(parsed, OpenDDECoordinates):
+        return f"cm_ode_{slug}_{canonical_sha256(value)[:20]}"
     if isinstance(parsed, (BioEmu2Coordinates, BioEmu2PropagationCoordinates)):
         return f"cm_be2_{slug}_{canonical_sha256(value)[:20]}"
     if isinstance(parsed, ConforNetsCoordinates):
@@ -832,7 +858,7 @@ class ResumeDescriptor(_StrictModel):
     request_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
     source_snapshot_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
     complex_snapshot_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
-    backend: Literal["protenix_v2_ensemble", "bioemu2_ensemble", "confornets", "external_import"]
+    backend: Literal["protenix_v2_ensemble", "opendde_v2_ensemble", "bioemu2_ensemble", "confornets", "external_import"]
     backend_version: str = Field(min_length=1)
     backend_commit: str = Field(min_length=1)
     runtime_identity: str = Field(min_length=1)
@@ -877,7 +903,7 @@ class ResumeDescriptor(_StrictModel):
             raise ValueError("coordinate plan contains duplicates")
         if self.expected_candidate_cardinality != len(self.coordinate_plan):
             raise ValueError("expected candidate cardinality does not match coordinate plan")
-        if self.backend in {"protenix_v2_ensemble", BIOEMU2_BACKEND}:
+        if self.backend in {"protenix_v2_ensemble", "opendde_v2_ensemble", BIOEMU2_BACKEND}:
             if self.backend == BIOEMU2_BACKEND:
                 has_eq = any(isinstance(c, BioEmu2Coordinates) for c in parsed)
                 has_prop = any(isinstance(c, BioEmu2PropagationCoordinates) for c in parsed)
@@ -886,7 +912,7 @@ class ResumeDescriptor(_StrictModel):
             seeds = [
                 coordinate.ordered_seed
                 for coordinate in parsed
-                if isinstance(coordinate, (ProtenixCoordinates, BioEmu2Coordinates, BioEmu2PropagationCoordinates))
+                if isinstance(coordinate, (ProtenixCoordinates, OpenDDECoordinates, BioEmu2Coordinates, BioEmu2PropagationCoordinates))
             ]
             if set(seeds) != set(self.ordered_seeds):
                 raise ValueError("coordinate plan seed set does not match ordered seeds")
@@ -898,7 +924,7 @@ class ResumeDescriptor(_StrictModel):
             actual_pairs = {
                 (coordinate.ordered_seed, coordinate.sample_index)
                 for coordinate in parsed
-                if isinstance(coordinate, (ProtenixCoordinates, BioEmu2Coordinates, BioEmu2PropagationCoordinates))
+                if isinstance(coordinate, (ProtenixCoordinates, OpenDDECoordinates, BioEmu2Coordinates, BioEmu2PropagationCoordinates))
             }
             if actual_pairs != expected_pairs:
                 raise ValueError("coordinate plan does not equal ordered seed/sample product")
@@ -1453,13 +1479,13 @@ def validate_contract_bundle(bundle: Mapping[str, Any], *, resume_descriptor: Ma
         ]
         if Counter(candidate_native_paths) != Counter(required_native_paths):
             raise ContractValidationError("native candidate artifacts are missing, extra, or duplicated")
-        if ensemble["backend"] in {"protenix_v2_ensemble", BIOEMU2_BACKEND}:
+        if ensemble["backend"] in {"protenix_v2_ensemble", "opendde_v2_ensemble", BIOEMU2_BACKEND}:
             attestation_records = [
                 record for record in native["files"]
                 if record["candidate_id"] is None and record["semantic_role"] == "runtime_attestation"
             ]
             if len(attestation_records) != 1:
-                label = "Protenix" if ensemble["backend"] == "protenix_v2_ensemble" else "BioEmu2"
+                label = "Protenix" if ensemble["backend"] == "protenix_v2_ensemble" else ("OpenDDE v2" if ensemble["backend"] == "opendde_v2_ensemble" else "BioEmu2")
                 raise ContractValidationError(f"{label} native manifest must contain one runtime attestation")
             if ensemble.get("runtime_attestation_sha256") != attestation_records[0]["sha256"]:
                 raise ContractValidationError("ensemble runtime attestation hash mismatch")

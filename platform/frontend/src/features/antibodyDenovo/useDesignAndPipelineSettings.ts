@@ -100,9 +100,11 @@ export const useDesignAndPipelineSettings = ({
     const [structureValidator, setStructureValidator] = useState<StructureValidator>(
         initialValues?.structure_validator === 'protenix'
             ? 'protenix'
-            : initialValues?.structure_validator === 'esmfold2'
-                ? 'esmfold2'
-                : 'boltz2'
+            : initialValues?.structure_validator === 'opendde' || initialValues?.structure_validator === 'opendde_v2'
+                ? 'opendde'
+                : initialValues?.structure_validator === 'esmfold2'
+                    ? 'esmfold2'
+                    : 'boltz2'
     );
     const [seqsPerDesign, setSeqsPerDesign] = useState(8);
     const [parallelMode, setParallelMode] = useState<ParallelMode>('standard');

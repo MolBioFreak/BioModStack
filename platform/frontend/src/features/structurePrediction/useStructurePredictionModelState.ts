@@ -2,6 +2,12 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import type { BoltzConstraint, BoltzProperty } from '../../components/BoltzChemistryControls';
 import { hydrateEsmfold2Settings } from '../../components/esmfold2Settings';
+import {
+    hydrateOpenDDESettings,
+    type OpenDDEDistanceConstraint,
+    type OpenDDESettings,
+    type OpenDDETfgConstraint,
+} from '../../components/openddeChemistry';
 import { hydrateColabfoldMsaSettings, hydrateMsaProvider, hydrateNeurosnapMsaSettings, type SavedMsaProvider } from '../../lib/msaPolicy';
 import { api, fetchModelById } from '../../lib/api';
 import { normalizeMsaHubProviders } from '../../components/msaHubTypes';
@@ -111,6 +117,10 @@ export function useStructurePredictionModelState(initialValues?: Record<string, 
     const [bcpWriteFullPae, setBcpWriteFullPae] = useState(Boolean(initialValues?.write_full_pae ?? initialValues?.bcp_write_full_pae ?? false));
     const [bcpSeed, setBcpSeed] = useState(initialBoltzCpSeed != null ? String(initialBoltzCpSeed) : '');
     const [esmfold2Settings, setEsmfold2Settings] = useState(() => hydrateEsmfold2Settings(initialValues?.esmfold2_editor_settings ?? initialValues));
+    const initialIsOpendde = String(initialValues?.pred_method ?? initialValues?.model_id ?? '').trim().toLowerCase() === 'opendde';
+    const [openddeSettings, setOpenddeSettings] = useState<OpenDDESettings>(() => hydrateOpenDDESettings(initialValues?.opendde_editor_settings ?? initialValues));
+    const [openddeDistanceConstraint, setOpenddeDistanceConstraint] = useState<OpenDDEDistanceConstraint | undefined>(() => structuredClone(initialValues?.opendde_distance_constraint ?? initialValues?.distance_constraint));
+    const [openddeTfgConstraint, setOpenddeTfgConstraint] = useState<OpenDDETfgConstraint | undefined>(() => structuredClone(initialValues?.opendde_tfg_constraint ?? (initialIsOpendde ? initialValues?.constraint : undefined)));
     const [allowRetries, setAllowRetries] = useState(initialValues?.allow_retries ?? false);
 
     const [showMsaOptions, setShowMsaOptions] = useState(false);
@@ -119,7 +129,7 @@ export function useStructurePredictionModelState(initialValues?: Record<string, 
     const [msaCacheOnly, setMsaCacheOnly] = useState(initialValues?.msa_cache_only ?? false);
     const [msaAllowEmptyFallback, setMsaAllowEmptyFallback] = useState(initialValues?.msa_allow_empty_fallback ?? false);
     const [msaProvider, setMsaProvider] = useState<SavedMsaProvider>(
-        hydrateMsaProvider(initialValues?.msa_provider ?? (['none', 'esm'].includes(initialValues?.protenix_msa_backend) ? undefined : initialValues?.protenix_msa_backend) ?? DEFAULT_STRUCTURE_MSA_PROVIDER),
+        hydrateMsaProvider(initialValues?.msa_provider ?? (['none', 'esm'].includes(initialValues?.protenix_msa_backend) ? undefined : initialValues?.protenix_msa_backend) ?? (initialValues?.opendde_msa_backend === 'none' ? undefined : initialValues?.opendde_msa_backend) ?? DEFAULT_STRUCTURE_MSA_PROVIDER),
     );
     const [msaBackend, setMsaBackend] = useState<string>(initialValues?.protenix_msa_backend ?? msaProvider);
     const [colabfoldMsa, setColabfoldMsa] = useState(() => hydrateColabfoldMsaSettings(initialValues ?? {}));
@@ -159,6 +169,9 @@ export function useStructurePredictionModelState(initialValues?: Record<string, 
         numParallelJobs, setNumParallelJobs, bcpCpTopology, setBcpCpTopology, bcpRequestedSizeCp, setBcpRequestedSizeCp,
         bcpOutputFormat, setBcpOutputFormat, bcpWriteFullPae, setBcpWriteFullPae, bcpSeed, setBcpSeed,
         esmfold2Settings, setEsmfold2Settings, allowRetries, setAllowRetries,
+        initialIsOpendde, openddeSettings, setOpenddeSettings,
+        openddeDistanceConstraint, setOpenddeDistanceConstraint,
+        openddeTfgConstraint, setOpenddeTfgConstraint,
         showMsaOptions, setShowMsaOptions, msaPreset, msaForceRefresh, setMsaForceRefresh,
         msaCacheOnly, setMsaCacheOnly, msaAllowEmptyFallback, setMsaAllowEmptyFallback,
         msaProvider, setMsaProvider, msaBackend, setMsaBackend, colabfoldMsa, setColabfoldMsa, neurosnapMsa, setNeurosnapMsa,

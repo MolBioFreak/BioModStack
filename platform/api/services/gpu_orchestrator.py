@@ -3306,6 +3306,7 @@ class GPUOrchestrator:
                     job_params = _normalize_job_params(job.params)
                     requested_remote_gpus = _normalize_pinned_gpus(
                         job_params.get("pinned_gpus") or job_params.get("bcp_gpu_ids")
+                        or (job_params.get("opendde_gpu_ids") if job.model_id == "opendde" else None)
                         or (job_params.get("gpu_ids") if job.model_id == "boltz_cp_experimental" else None)
                     )
                     if gpu_consuming and not requested_remote_gpus and isinstance(job.pinned_gpu, int):

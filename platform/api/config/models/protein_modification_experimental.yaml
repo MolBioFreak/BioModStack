@@ -285,10 +285,10 @@ params:
     ui_order: 37
   - name: structure_validators
     type: string_list
-    description: One to three peer structure validators for every redesigned candidate
+    description: One to four peer structure validators for every redesigned candidate
     required: false
     default: [protenix_v2]
-    enum: [boltz2, esmfold2, protenix_v2]
+    enum: [boltz2, esmfold2, protenix_v2, opendde_v2]
     ui_group: Region Redesign
     ui_order: 38
   - name: backbone_input_pdbs

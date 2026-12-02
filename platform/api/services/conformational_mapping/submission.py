@@ -90,10 +90,10 @@ def _bind_confornets_submission_policy(settings: Mapping[str, Any]) -> dict[str,
 
 def _bind_runtime_policy(backend: str, policy: Mapping[str, Any]) -> dict[str, Any]:
     values = dict(policy)
-    if backend != "protenix_v2_ensemble" and values != {"use_default_params": True}:
+    if backend not in {"protenix_v2_ensemble", "opendde_v2_ensemble"} and values != {"use_default_params": True}:
         raise HTTPException(
             status_code=422,
-            detail="runtime cycle/step overrides are supported only by Protenix",
+            detail="runtime cycle/step overrides are supported only by Protenix or OpenDDE",
         )
     return values
 
@@ -162,7 +162,7 @@ class SubmitRequest(BaseModel):
     execution_policy: ExecutionPolicy = Field(default_factory=ExecutionPolicy)
     notes: str = Field(default="", max_length=4000)
     idempotency_key: str | None = Field(default=None, min_length=1, max_length=128)
-    backend: Literal["protenix_v2_ensemble", "bioemu2_ensemble", "confornets", "external_import"]
+    backend: Literal["protenix_v2_ensemble", "opendde_v2_ensemble", "bioemu2_ensemble", "confornets", "external_import"]
     ordered_seeds: list[int] = Field(min_length=1)
     samples_per_seed: int = Field(ge=1, le=100)
     feature_policy: Annotated[dict[str, Any], WithJsonSchema(FeaturePolicy.model_json_schema())]
@@ -177,6 +177,7 @@ class SubmitRequest(BaseModel):
     registered_config_id: str | None = None
     registered_transfer_id: str | None = None
     confornets: dict[str, Any] | None = None
+    opendde: dict[str, Any] | None = None
     bioemu2: dict[str, Any] | None = None
     state_landscape_comparison: dict[str, Any] | None = None
     frustratometer_requiredness: Literal['required', 'optional', 'disabled'] = 'required'
@@ -825,12 +826,13 @@ async def _normalize_cm_submission(
     sequence_source: ConformationalMappingSource | None = None
     snapshots: list[Any] = []
     settings: dict[str, Any] = {}
-    if body.backend in {"protenix_v2_ensemble", BIOEMU2_BACKEND}:
+    if body.backend in {"protenix_v2_ensemble", "opendde_v2_ensemble", BIOEMU2_BACKEND}:
         if (
             body.registered_artifact_ids or body.registered_sequence_id or body.confornets
             or body.registered_reference_ids or body.registered_checkpoint_id
             or body.registered_config_id or body.registered_transfer_id
-            or (body.backend == "protenix_v2_ensemble" and (body.bioemu2 is not None or bool(body.registered_x0_artifact_ids)))
+            or (body.backend != "opendde_v2_ensemble" and body.opendde is not None)
+            or (body.backend != BIOEMU2_BACKEND and (body.bioemu2 is not None or bool(body.registered_x0_artifact_ids)))
         ):
             raise HTTPException(status_code=422, detail="inactive backend fields are forbidden")
         snapshot_source = await _source(
@@ -853,6 +855,10 @@ async def _normalize_cm_submission(
         ]
         if body.backend == "protenix_v2_ensemble":
             params["protenix_snapshot_id"] = snapshot_source.source_id
+        elif body.backend == "opendde_v2_ensemble":
+            params["opendde_snapshot_id"] = snapshot_source.source_id
+            if body.opendde is not None:
+                params["opendde"] = body.opendde
         else:
             raw_prop = body.bioemu2.get("propagation") if isinstance(body.bioemu2, Mapping) else None
             if isinstance(raw_prop, Mapping) and "x0_sources" in raw_prop:
@@ -914,7 +920,8 @@ async def _normalize_cm_submission(
             params["bioemu2"] = bioemu2_settings
     elif body.backend == "external_import":
         if (
-            body.registered_sequence_id or body.confornets or body.registered_reference_ids
+            body.registered_sequence_id or body.confornets or body.opendde is not None
+            or body.registered_reference_ids
             or body.registered_checkpoint_id or body.registered_config_id
             or body.registered_transfer_id or body.registered_x0_artifact_ids
         ):
@@ -938,7 +945,7 @@ async def _normalize_cm_submission(
         params["ordered_seeds"] = [0]
         params["samples_per_seed"] = 1
     else:
-        if body.registered_snapshot_id or body.registered_artifact_ids or body.registered_x0_artifact_ids:
+        if body.registered_snapshot_id or body.registered_artifact_ids or body.opendde is not None or body.bioemu2 is not None or body.registered_x0_artifact_ids:
             raise HTTPException(status_code=422, detail="inactive backend fields are forbidden")
         sequence_source = await _source(session, body.registered_sequence_id, principal_id, {"protein_sequence"})
         checkpoint_source = await _managed_checkpoint_for_submission(
@@ -993,7 +1000,7 @@ async def _normalize_cm_submission(
         ]
         params["confornets"] = settings
 
-    if body.backend in {"protenix_v2_ensemble", BIOEMU2_BACKEND}:
+    if body.backend in {"protenix_v2_ensemble", "opendde_v2_ensemble", BIOEMU2_BACKEND}:
         if snapshot_source is None:
             raise HTTPException(status_code=422, detail="registered snapshot authority is unavailable")
         selected_source = snapshot_source
@@ -1065,6 +1072,7 @@ CM_VRAM_ESTIMATE_MB = {
     # packable under default 0.90 fill + 2,048 MiB safety margin), while still
     # rejecting 15,360 MiB T4 targets and keeping one job per 23-24 GB card.
     "protenix_v2_ensemble": 16_000,
+    "opendde_v2_ensemble": 16_000,
     BIOEMU2_BACKEND: 10_000,
 }
 
@@ -1234,6 +1242,22 @@ def runtime_registry(backend: str, *, run_frustratometer: bool = True) -> dict[s
             "container_digest": f"sha256:{digest}",
             "checkpoint_sha256": _sha256_path(checkpoint),
             "checkpoint_relative_path": "checkpoint/protenix-v2.pt",
+            "analysis_runtime": analysis_runtime,
+        }
+    if backend == "opendde_v2_ensemble":
+        digest = _registered_image_digest("BMS_OPENDDE_CONTAINER_PATH")
+        checkpoint = get_weights_root() / "opendde" / "checkpoint" / "opendde_v2.pt"
+        if not checkpoint.is_file() or checkpoint.is_symlink():
+            raise HTTPException(status_code=503, detail="registered OpenDDE v2 runtime is unavailable")
+        return {
+            "schema_name": "cm_runtime_registry", "schema_version": 1,
+            "backend_version": "2.0.0", "backend_commit": "19bd569566c62e19879f1fd7cf77b55490336b69",
+            "runtime_identity": "installed-opendde-v2", "model_id": "opendde_v2",
+            "weights_license": "OpenDDE-v2 Community License",
+            "code_license": "Apache-2.0",
+            "container_digest": f"sha256:{digest}",
+            "checkpoint_sha256": _sha256_path(checkpoint),
+            "checkpoint_relative_path": "checkpoint/opendde_v2.pt",
             "analysis_runtime": analysis_runtime,
         }
     if backend == BIOEMU2_BACKEND:

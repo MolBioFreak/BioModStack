@@ -60,6 +60,7 @@ from .state_landscape_analysis import (
 
 RESULT_CONTRACT_BY_BACKEND = {
     "protenix_v2_ensemble": "conformational_mapping_protenix_v1",
+    "opendde_v2_ensemble": "conformational_mapping_opendde_v1",
     BIOEMU2_BACKEND: "conformational_mapping_bioemu2_v1",
     "confornets": "conformational_mapping_confornets_v1",
     "external_import": "conformational_mapping_import_v1",
@@ -880,6 +881,7 @@ async def ingest_result_bundle(
             'cm_runtime_image_receipt_v1', 'cm_protenix_execution_snapshot_v1',
             'cm_protenix_runtime_attestation_v1', 'cm_bioemu2_execution_snapshot_v1',
             'cm_bioemu2_runtime_attestation_v1',
+            'cm_opendde_execution_snapshot_v1', 'cm_opendde_runtime_attestation_v1',
         }
         core_bundle = {
             key: value for key, value in bundle.items()
@@ -925,13 +927,13 @@ async def ingest_result_bundle(
         raise ConformationalPersistenceError("result coordinates do not equal stored request authority")
     if ensemble["native_manifest_path"] != "cm_native_artifacts_v1.json":
         raise ConformationalPersistenceError("native manifest path is not canonical")
-    if record.backend in {"protenix_v2_ensemble", BIOEMU2_BACKEND}:
+    if record.backend in {"protenix_v2_ensemble", "opendde_v2_ensemble", BIOEMU2_BACKEND}:
         runtime_attestations = [
             item for item in native["files"]
             if item.get("candidate_id") is None and item.get("semantic_role") == "runtime_attestation"
         ]
         if len(runtime_attestations) != 1 or ensemble.get("runtime_attestation_sha256") != runtime_attestations[0]["sha256"]:
-            label = "Protenix" if record.backend == "protenix_v2_ensemble" else "BioEmu2"
+            label = "Protenix" if record.backend == "protenix_v2_ensemble" else ("OpenDDE v2" if record.backend == "opendde_v2_ensemble" else "BioEmu2")
             raise ConformationalPersistenceError(f"{label} runtime attestation is not bound to the ensemble")
     descriptor = ensemble.get("resume_descriptor")
     if ensemble.get("resumable") is True and ensemble.get("resume_key") == "0" * 64:

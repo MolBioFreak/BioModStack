@@ -19,7 +19,7 @@ import math
 from pathlib import Path
 from typing import Any, Iterable, Mapping
 
-DEFAULT_ORDER = ("protenix_v2", "boltz2", "esmfold2")
+DEFAULT_ORDER = ("protenix_v2", "opendde_v2", "boltz2", "esmfold2")
 
 
 def _number(value: Any) -> float | None:
@@ -123,7 +123,41 @@ def _esmfold2(root: Path, name: str) -> tuple[dict[str, Any], dict[str, Any]] | 
     return None
 
 
-_READERS = {"boltz2": _boltz2, "protenix_v2": _protenix_v2, "esmfold2": _esmfold2}
+def _opendde_v2(root: Path, name: str) -> tuple[dict[str, Any], dict[str, Any]] | None:
+    folder = (root / "validator-scores" if (root / "validator-scores").is_dir() else root / "validation") / "opendde_v2" / name
+    if not folder.is_dir():
+        return None
+    samples = []
+    for path in sorted(folder.rglob("*_summary_confidence_sample_*.json")):
+        payload = _read(path)
+        if payload is not None:
+            samples.append((path, payload))
+    if not samples:
+        return None
+
+    def rank(item: tuple[Path, dict[str, Any]]) -> float:
+        ranking = _number(item[1].get("ranking_score"))
+        return ranking if ranking is not None else float("-inf")
+
+    path, payload = max(samples, key=rank)
+    clash = payload.get("full_has_clash") if payload.get("full_has_clash") is not None else payload.get("has_clash")
+    columns = _drop_none({
+        "plddt_overall": _number(payload.get("plddt")),
+        "conf_score": _number(payload.get("ranking_score")),
+        "ptm": _number(payload.get("ptm")),
+        "iptm": _number(payload.get("iptm")),
+        "complex_ipde": _number(payload.get("gpde")),
+        "disorder": _number(payload.get("disorder")),
+        "has_clash": bool(clash) if isinstance(clash, (bool, int, float)) else None,
+    })
+    recycles = payload.get("num_recycles")
+    if isinstance(recycles, (int, float)) and not isinstance(recycles, bool):
+        columns["num_recycles"] = int(recycles)
+    return columns, {"source": path.relative_to(root).as_posix(), "samples": len(samples), **{
+        key: value for key, value in payload.items() if _number(value) is not None}}
+
+
+_READERS = {"boltz2": _boltz2, "protenix_v2": _protenix_v2, "opendde_v2": _opendde_v2, "esmfold2": _esmfold2}
 
 
 def validator_scores(root: Path, name: str, order: Iterable[str] = ()) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:

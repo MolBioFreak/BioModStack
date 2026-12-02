@@ -41,13 +41,13 @@ export function OverviewTab({ mdHandoffAvailable, mdHandoffButton }: OverviewTab
                     />
                 </div>
             )}
-            {!['protenix', 'boltz2', 'boltz_cp_experimental', 'esmfold2'].includes(predictionModelId) && overviewStats && (
+            {!['protenix', 'opendde', 'boltz2', 'boltz_cp_experimental', 'esmfold2'].includes(predictionModelId) && overviewStats && (
                 <div className="p-6 space-y-6">
                     <OverviewStatsSection overviewStats={overviewStats} />
                     <OverviewBottomSection />
                 </div>
             )}
-            {!['protenix', 'boltz2', 'boltz_cp_experimental', 'esmfold2'].includes(predictionModelId) && !overviewStats && (
+            {!['protenix', 'opendde', 'boltz2', 'boltz_cp_experimental', 'esmfold2'].includes(predictionModelId) && !overviewStats && (
                 <div className="flex min-h-[360px] items-center justify-center px-6 py-12">
                     <div className="max-w-xl rounded-xl border border-slate-700/60 bg-slate-900/60 p-6 text-center">
                         <div className="text-sm font-semibold text-slate-100">No overview data loaded</div>

@@ -16,12 +16,14 @@ export const WORKFLOW_MODEL_INVENTORY: WorkflowModelInventoryEntry[] = [
     {
         workflowId: 'structure_prediction',
         label: 'Structure Prediction',
-        modelTopics: ['boltz2', 'fold_cp', 'protenix', 'esmfold2', 'pytorch_frustratometer'],
+        modelTopics: ['boltz2', 'fold_cp', 'protenix', 'opendde', 'esmfold2', 'pytorch_frustratometer'],
         sourceFiles: [
             'platform/api/config/templates/structure_prediction.yaml',
             'platform/api/config/models/boltz_cp_experimental.yaml',
+            'platform/api/config/models/opendde.yaml',
             'platform/frontend/src/components/JobSubmission.tsx',
             'platform/frontend/src/components/StructurePredictionTemplate.tsx',
+            'platform/frontend/src/components/OpenDDEChemistryControls.tsx',
             'workflows/boltz_cp_experimental.nf',
             'main.nf',
             'nextflow.config',
@@ -101,7 +103,7 @@ export const UNIQUE_WORKFLOW_MODEL_TOPICS = Array.from(
 
 export const getWorkflowModelTopics = (workflowId: string | null | undefined): ModelDocumentationTopic[] => {
     if (!workflowId) return [];
-    const canonicalWorkflowId = workflowId === 'esmfold2' || workflowId === 'mutagenesis'
+    const canonicalWorkflowId = workflowId === 'esmfold2' || workflowId === 'opendde' || workflowId === 'mutagenesis'
         ? 'structure_prediction'
         : workflowId === 'antibody_denovo'
             ? 'binder_design'

@@ -163,7 +163,11 @@ def _normalize_antibody_job_params(params: Optional[Dict[str, Any]]) -> Dict[str
     ).strip().lower()
     if structure_validator == "boltz":
         structure_validator = "boltz2"
-    if structure_validator not in {"boltz2", "protenix", "esmfold2"}:
+    if structure_validator in {"opendde_v1", "opendde_abag"} or ("opendde" in structure_validator and "v1" in structure_validator):
+        raise HTTPException(status_code=422, detail=f"OpenDDE v1 ({structure_validator}) is forbidden (v2-only); use opendde")
+    if structure_validator in {"opendde_v2", "opendde_v2_co"}:
+        structure_validator = "opendde"
+    if structure_validator not in {"boltz2", "protenix", "esmfold2", "opendde"}:
         raise HTTPException(status_code=422, detail=f"Unsupported structure validator: {structure_validator}")
     normalized["structure_validator"] = structure_validator
 

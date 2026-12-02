@@ -676,6 +676,12 @@ class ConformationalMappingProtenixAdapter(_ConformationalMappingAdapter):
     backend = "protenix_v2_ensemble"
 
 
+class ConformationalMappingOpenDDEAdapter(_ConformationalMappingAdapter):
+    adapter_id = "bms.cm.opendde_v2.adapter.v1"
+    display_name = "Conformational Mapping — OpenDDE v2"
+    backend = "opendde_v2_ensemble"
+
+
 class ConformationalMappingConfornetsAdapter(_ConformationalMappingAdapter):
     adapter_id = "bms.cm.confornets.adapter.v1"
     display_name = "Conformational Mapping — ConforNets"
@@ -3073,6 +3079,7 @@ _TYPED_CORE_RESULT_MODELS = {
 for _adapter in (
     CoreProteinResultAdapter(),
     ConformationalMappingProtenixAdapter(),
+    ConformationalMappingOpenDDEAdapter(),
     ConformationalMappingBioEmu2Adapter(),
     ConformationalMappingConfornetsAdapter(),
     MolecularDynamicsResultAdapter(),

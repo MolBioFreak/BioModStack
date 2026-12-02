@@ -184,7 +184,7 @@ export function useJobSubmissionLaunchEffects() {
     }, [projectSetup.active]);
 
     const preparedStructureModelId = launchContextQuery.data?.pinned_scheduler?.model_id;
-    const isPreparedStructureFamily = ['boltz2', 'protenix'].includes(String(preparedStructureModelId));
+    const isPreparedStructureFamily = ['boltz2', 'protenix', 'opendde'].includes(String(preparedStructureModelId));
     const preparedStructureScheduler = resolvePreparedStructureScheduler(launchContextQuery.data);
     const preparedStructureRequest = buildPreparedStructureRequest(preparedStructureScheduler);
     const submitPreparedStructure = useMutation({

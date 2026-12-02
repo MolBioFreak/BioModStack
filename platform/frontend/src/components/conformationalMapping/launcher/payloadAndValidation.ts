@@ -65,13 +65,18 @@ export function validateLauncherState(input: ValidateLauncherInput): string[] {
         if (!seedValues?.length || new Set(seedValues).size !== seedValues.length) errors.push('Ordered seeds must be unique integers.');
         if (seedValues?.some((seed) => seed < -2147483648 || seed > 2147483647)) errors.push('Seeds must be signed 32-bit integers.');
     }
-    if (form.backend === 'protenix_v2_ensemble') {
+    if (form.backend === 'protenix_v2_ensemble' || form.backend === 'opendde_v2_ensemble') {
         if (!selectedSnapshot) errors.push('Select a registered complete-complex snapshot.');
-        if (form.featureMode === 'features_disabled_control_v1' && (form.proteinMsa || form.templates || form.rnaMsa)) {
+        const effectiveTemplates = form.backend === 'opendde_v2_ensemble' ? false : form.templates;
+        const effectiveRnaMsa = form.backend === 'opendde_v2_ensemble' ? false : form.rnaMsa;
+        if (form.featureMode === 'features_disabled_control_v1' && (form.proteinMsa || effectiveTemplates || effectiveRnaMsa)) {
             errors.push('The feature-disabled control cannot enable MSA or templates.');
         }
         if (!form.defaultRuntime && (![form.nCycle, form.nStep].every((value) => Number.isInteger(value) && value > 0))) {
-            errors.push('Exact Protenix cycle and step controls must be positive integers.');
+            errors.push('Exact cycle and step controls must be positive integers.');
+        }
+        if (form.backend === 'opendde_v2_ensemble' && (!Number.isInteger(form.openddeCpSize) || form.openddeCpSize < 1 || form.openddeCpSize > 8)) {
+            errors.push('OpenDDE v2 context-parallel GPU count must be an integer from 1 to 8.');
         }
     }
     if (form.backend === 'bioemu2_ensemble') {
@@ -154,7 +159,7 @@ export function validateLauncherState(input: ValidateLauncherInput): string[] {
             errors.push('State-landscape comparison target is required.');
         } else if (form.stateComparisonMode === 'reference') {
             if (form.referenceBackend !== form.backend) errors.push('Reference coordinates must use the selected backend.');
-            if ((form.backend === 'protenix_v2_ensemble' || form.backend === 'bioemu2_ensemble') && (!Number.isInteger(form.referenceOrderedSeed) || !Number.isInteger(form.referenceSampleIndex))) {
+            if ((form.backend === 'protenix_v2_ensemble' || form.backend === 'opendde_v2_ensemble' || form.backend === 'bioemu2_ensemble') && (!Number.isInteger(form.referenceOrderedSeed) || !Number.isInteger(form.referenceSampleIndex))) {
                 errors.push('Reference seed and sample must be integers.');
             }
             if (form.backend === 'confornets' && (![form.referenceRunIndex, form.referenceSavedStep, form.referenceConfornetIndex, form.referenceSampleIndex].every(Number.isInteger) || (form.referenceTask === 'mse' && !form.referenceId))) {
@@ -183,7 +188,7 @@ export function buildCmSubmitPayload({
     if (requireValid && validationErrors.length) throw new Error(validationErrors.join(' '));
     const featurePolicy: CmFeaturePolicy = form.backend === 'protenix_v2_ensemble'
         ? { mode: form.featureMode, protein_msa_enabled: form.proteinMsa, templates_enabled: form.templates, rna_msa_enabled: form.rnaMsa, msa_settings: form.msaSettings }
-        : form.backend === 'bioemu2_ensemble'
+        : form.backend === 'opendde_v2_ensemble' || form.backend === 'bioemu2_ensemble'
             ? { mode: form.featureMode, protein_msa_enabled: form.proteinMsa, templates_enabled: false, rna_msa_enabled: false, msa_settings: form.msaSettings }
             : { mode: form.featureMode, ...(form.backend === 'confornets' ? { msa_settings: form.msaSettings } : {}) };
     const excludePhysicalityRejected = form.backend === 'bioemu2_ensemble' && form.frustratometerExcludePhysicalityRejected;
@@ -207,13 +212,29 @@ export function buildCmSubmitPayload({
             };
         }
     }
-    if (form.backend === 'protenix_v2_ensemble') {
+    if (form.backend === 'protenix_v2_ensemble' || form.backend === 'opendde_v2_ensemble') {
         payload.registered_snapshot_id = form.snapshotId;
+        if (form.backend === 'opendde_v2_ensemble') {
+            payload.opendde = {
+                checkpoint: 'opendde_v2',
+                dtype: form.openddeDtype,
+                kernel_mode: form.openddeKernelMode,
+                low_memory: form.openddeLowMemory,
+                numeric_mode: form.openddeNumericMode,
+                enable_tf32: form.openddeEnableTf32,
+                enable_cache: form.openddeEnableCache,
+                enable_fusion: form.openddeEnableFusion,
+                deterministic: form.openddeDeterministic,
+                triatt_kernel: form.openddeTriattKernel,
+                trimul_kernel: form.openddeTrimulKernel,
+                cp_size: form.openddeCpSize,
+            };
+        }
         if (form.frustratometerEnabled && form.stateComparisonMode !== 'off' && form.stateComparisonTargetId.trim()) {
             const targetId = form.stateComparisonTargetId.trim();
             if (form.stateComparisonMode === 'reference') {
                 const referenceCoordinates: CmBackendCoordinates = {
-                    backend: 'protenix_v2_ensemble', target_id: targetId,
+                    backend: form.backend, target_id: targetId,
                     ordered_seed: form.referenceOrderedSeed, sample_index: form.referenceSampleIndex,
                 };
                 payload.state_landscape_comparison = {
@@ -314,7 +335,7 @@ export function buildLauncherSummaries({
         ? `analysis ${effectivePayload.analysis_policy.clash_detector_id}/${effectivePayload.analysis_policy.clash_detector_version} · zero ε ${effectivePayload.analysis_policy.sign_zero_epsilon} · support ${effectivePayload.analysis_policy.outer_support_minimum}/${effectivePayload.analysis_policy.inner_support_minimum} · sign ${effectivePayload.analysis_policy.sign_consistency_minimum} · clash-free ${effectivePayload.analysis_policy.clash_free_minimum} · rank ${effectivePayload.analysis_policy.rank_stability_minimum} · common universe ${effectivePayload.analysis_policy.minimum_common_ranked_universe_size}`
         : 'analysis unresolved';
     const scientificSummary = effectivePayload ? (() => {
-        if (effectivePayload.backend === 'protenix_v2_ensemble') {
+        if (effectivePayload.backend === 'protenix_v2_ensemble' || effectivePayload.backend === 'opendde_v2_ensemble') {
             const feature = effectivePayload.feature_policy;
             const featureSummary = feature.mode === 'features_disabled_control_v1'
                 ? feature.mode

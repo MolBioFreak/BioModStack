@@ -5,7 +5,7 @@ export const launcherWorkflowTemplates = [
             description: 'Predict proteins, nucleic acids, and complexes.',
             icon: 'microscope',
             color: '#F59E0B',
-            stages: [{ tool: 'Boltz-2 / Fold-CP / Boltz API / Protenix / ESMFold2' }],
+            stages: [{ tool: 'Boltz-2 / Fold-CP / Boltz API / Protenix / OpenDDE v2 / ESMFold2' }],
         },
 
         {

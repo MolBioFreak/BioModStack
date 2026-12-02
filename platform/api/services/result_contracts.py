@@ -189,8 +189,8 @@ _RESULT_CONTRACT_DEFINITIONS: List[ResultContractDefinition] = [
     ),
     ResultContractDefinition(
         contract_id="structure_prediction_v1",
-        model_ids=["boltz2", "boltz_cp_experimental", "protenix", "esmfold2"],
-        stage_families=["validation", "boltz2", "protenix", "esmfold2"],
+        model_ids=["boltz2", "boltz_cp_experimental", "protenix", "opendde", "esmfold2"],
+        stage_families=["validation", "boltz2", "protenix", "opendde", "esmfold2"],
         artifact_classes=["validated_complex", "imported_structure"],
         result_sets=["validated"],
         supported_analyzers=[*_STRUCTURE_ANALYZERS, *_CONFIDENCE_ANALYZERS, "binder_pose_comparison"],
@@ -223,6 +223,17 @@ _RESULT_CONTRACT_DEFINITIONS: List[ResultContractDefinition] = [
         required_fields=["artifact_class", "candidate_id", "backend_coordinates", "manifest_sha256"],
         required_artifacts=["structure", "confidence", "full_data", "native_manifest", "ensemble_manifest"],
         notes="Complete-complex Protenix conformational hypotheses with seed/sample authority.",
+    ),
+    ResultContractDefinition(
+        contract_id="conformational_mapping_opendde_v1",
+        model_ids=["conformational_mapping"],
+        artifact_classes=["monomer_conformation"],
+        result_sets=["cm_opendde_ensemble"],
+        supported_analyzers=list(_CM_ANALYZERS),
+        viewer_capabilities=list(_CM_VIEWER_CAPABILITIES),
+        required_fields=["artifact_class", "candidate_id", "backend_coordinates", "manifest_sha256"],
+        required_artifacts=["structure", "confidence", "full_data", "native_manifest", "ensemble_manifest"],
+        notes="Complete-complex OpenDDE v2 conformational hypotheses with seed/sample authority.",
     ),
     ResultContractDefinition(
         contract_id="conformational_mapping_bioemu2_v1",

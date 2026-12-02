@@ -16,7 +16,7 @@ import { ConfidenceProfile, type ConfidenceChainMetric } from './ConfidenceProfi
 export type ConfidenceStructure = ReactNode | ((selection: readonly AtomRef[], onSelection: (selection: MetricSelection) => void, companion: ReactNode) => ReactNode);
 
 export const isStandaloneStructurePrediction = (modelId?: string | null) =>
-    ['protenix', 'boltz2', 'boltz_cp_experimental', 'esmfold2'].includes(modelId ?? '');
+    ['protenix', 'opendde', 'boltz2', 'boltz_cp_experimental', 'esmfold2'].includes(modelId ?? '');
 const asRecord = (value: unknown): Record<string, unknown> | null => value != null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : null;
 const chainId = (ref: AtomRef) => ref.authAsymId ?? ref.labelAsymId ?? '';
 const axisLabel = (ref: AtomRef) => `${chainId(ref)}:${ref.authSeqId ?? ref.labelSeqId}${ref.insertionCode ?? ''} ${ref.componentId ?? ''}${ref.labelAtomId ? ` / ${ref.labelAtomId}` : ''}`;
@@ -209,7 +209,7 @@ export function StructurePredictionResults({ designs, selectedDesignId, onSelect
     if (!enabled) return <>{typeof structure === 'function' ? structure([], () => {}, null) : structure}</>;
     if (!design) return <p>No saved predictions loaded.</p>;
     const select = onSelectDesign ?? setLocalId;
-    const labels: Record<string, string> = { protenix: 'Protenix', boltz2: 'Boltz-2', boltz_cp_experimental: 'Boltz-2 via Fold-CP', esmfold2: 'Biohub ESMFold2' };
+    const labels: Record<string, string> = { protenix: 'Protenix', opendde: 'OpenDDE v2', boltz2: 'Boltz-2', boltz_cp_experimental: 'Boltz-2 via Fold-CP', esmfold2: 'Biohub ESMFold2' };
     const external = asRecord(design.provenance?.external_import);
     const modelLabel = external?.provider === 'boltz_api' ? 'Boltz API' : labels[modelId ?? String(design.provenance?.producer_model_id ?? design.provenance?.model_id ?? '')] ?? 'Structure prediction';
     return <section aria-label="Structure prediction confidence" className="prediction-results space-y-4 text-[var(--text-primary)]">
@@ -220,6 +220,7 @@ export function StructurePredictionResults({ designs, selectedDesignId, onSelect
         {external?.provider === 'boltz_api' && <p className="prediction-caption">Imported provider result · {String(external.sample_id ?? 'saved sample')}. Provider confidence is retained under its own definition.</p>}
         {design.native_sample && <p className="prediction-caption">Native sample {String(design.native_sample.producer_sample ?? design.name)}{design.native_sample.producer_rank == null ? '' : ` · producer rank ${design.native_sample.producer_rank}`}{design.native_sample.producer_partition ? ` · ${design.native_sample.producer_partition}` : ''}</p>}
         {modelId === 'protenix' && <p className="prediction-caption">Producer sample rank is not generation order. The producer disorder field is a placeholder, not a measured disorder result.</p>}
+        {modelId === 'opendde' && <p className="prediction-caption">OpenDDE v2 (OpenDDE-v2 Community License). Producer sample rank is not generation order.</p>}
         <p className="prediction-caption">pLDDT uses the native 0–100 confidence scale, not a probability of correctness. iPTM is an interface-placement score, not a binding grade; monomer values do not establish binding.</p>
         <p className="prediction-caption break-all" title={design.id}>{design.name}</p>
         {summaryOnly || structure ? <dl aria-label="Native confidence summary" className="prediction-summary">{scalarsFor(design).entries.map(entry => <div key={entry.key}><dt>{entry.label}</dt><dd title={entry.title}>{entry.display}</dd></div>)}{scalarsFor(design).reason && <p role="status">{scalarsFor(design).reason}</p>}</dl> : <PredictionEvidence key={design.id} design={design} structure={structure} fullPaeRequested={fullPaeRequested} scalars={scalarsFor(design)} />}

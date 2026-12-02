@@ -360,6 +360,7 @@ MODEL_OPERATIONS = {
     'protonpottsmpnn': ('protonpottsmpnn', 'redesign'),
     'predict_boltz2': ('boltz2', 'complex'),
     'predict_protenix': ('protenix', 'complex'),
+    'predict_opendde': ('opendde', 'complex'),
 }
 
 
@@ -1603,6 +1604,27 @@ def _build_antibody_iteration_job(
                 "seq_design_proteinmpnn": False,
                 "run_structure_validation": True,
                 "structure_validator": "protenix",
+                "run_post_validation_maturation": False,
+                "run_post_boltz_maturation": False,
+                "run_maturation": False,
+                "run_frustratometer": False,
+                "run_immunogenicity_scoring": False,
+                "interactive_swa": True,
+                "interactive_gating": True,
+                "interactive_gate_stage": "post_structure_validation",
+            },
+        },
+        "validate_opendde": {
+            "suffix": "validate_opendde",
+            "params": {
+                "skip_rfantibody": True,
+                "fampnn_collected_pdbs": str(selection_dir),
+                "rfantibody_input_pdbs": None,
+                "seq_design_fampnn": True,
+                "seq_design_antifold": False,
+                "seq_design_proteinmpnn": False,
+                "run_structure_validation": True,
+                "structure_validator": "opendde",
                 "run_post_validation_maturation": False,
                 "run_post_boltz_maturation": False,
                 "run_maturation": False,

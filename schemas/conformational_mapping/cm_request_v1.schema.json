@@ -36,6 +36,7 @@
     "backend": {
       "enum": [
         "protenix_v2_ensemble",
+        "opendde_v2_ensemble",
         "bioemu2_ensemble",
         "confornets",
         "external_import"
@@ -165,6 +166,13 @@
     },
     "bioemu2": {
       "$ref": "#/$defs/bioemu2"
+    },
+    "opendde": {
+      "$ref": "#/$defs/opendde"
+    },
+    "opendde_snapshot_id": {
+      "type": "string",
+      "minLength": 1
     }
   },
   "$defs": {
@@ -828,6 +836,9 @@
           "$ref": "#/$defs/protenix_coordinates"
         },
         {
+          "$ref": "#/$defs/opendde_coordinates"
+        },
+        {
           "$ref": "#/$defs/bioemu2_coordinates"
         },
         {
@@ -1283,6 +1294,110 @@
           }
         }
       ]
+    },
+    "opendde": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "checkpoint",
+        "dtype",
+        "kernel_mode",
+        "low_memory",
+        "numeric_mode",
+        "enable_tf32",
+        "enable_cache",
+        "enable_fusion",
+        "deterministic",
+        "triatt_kernel",
+        "trimul_kernel",
+        "cp_size"
+      ],
+      "properties": {
+        "checkpoint": {
+          "const": "opendde_v2"
+        },
+        "dtype": {
+          "enum": [
+            "bf16",
+            "fp32"
+          ]
+        },
+        "kernel_mode": {
+          "enum": [
+            "auto",
+            "1",
+            "0"
+          ]
+        },
+        "low_memory": {
+          "type": "boolean"
+        },
+        "numeric_mode": {
+          "enum": [
+            "default",
+            "compat"
+          ]
+        },
+        "enable_tf32": {
+          "type": "boolean"
+        },
+        "enable_cache": {
+          "type": "boolean"
+        },
+        "enable_fusion": {
+          "type": "boolean"
+        },
+        "deterministic": {
+          "type": "boolean"
+        },
+        "triatt_kernel": {
+          "enum": [
+            "auto",
+            "cuequivariance",
+            "torch"
+          ]
+        },
+        "trimul_kernel": {
+          "enum": [
+            "auto",
+            "cuequivariance",
+            "torch"
+          ]
+        },
+        "cp_size": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 8
+        }
+      }
+    },
+    "opendde_coordinates": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "backend",
+        "target_id",
+        "ordered_seed",
+        "sample_index"
+      ],
+      "properties": {
+        "backend": {
+          "const": "opendde_v2_ensemble"
+        },
+        "target_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "ordered_seed": {
+          "type": "integer",
+          "minimum": -2147483648,
+          "maximum": 2147483647
+        },
+        "sample_index": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
     }
   },
   "allOf": [

@@ -163,7 +163,7 @@ export function HeaderAndPredictorSection({
             <div>
                 <label className="block text-sm font-medium text-slate-400 mb-3">Structure Predictor</label>
                 {launchConfig.allowPredictorSelection ? (
-                    <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
+                    <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-7 gap-3">
                         {predictorOptions.map((pred) => {
                             const isSelected = selectedPredictorId === pred.id || predictor === pred.id;
                             const selectedClass = pred.color === 'blue'
@@ -172,9 +172,11 @@ export function HeaderAndPredictorSection({
                                     ? 'bg-green-600/20 border-green-500 text-green-300'
                                     : pred.color === 'violet'
                                         ? 'bg-violet-600/20 border-violet-500 text-violet-300'
-                                        : pred.color === 'amber'
-                                            ? 'bg-amber-600/20 border-amber-500 text-amber-300'
-                                            : 'bg-accent/20 border-accent text-accent';
+                                        : pred.color === 'indigo'
+                                            ? 'bg-indigo-600/20 border-indigo-500 text-indigo-300'
+                                            : pred.color === 'amber'
+                                                ? 'bg-amber-600/20 border-amber-500 text-amber-300'
+                                                : 'bg-accent/20 border-accent text-accent';
                             return (
                                 <button
                                     key={pred.id}

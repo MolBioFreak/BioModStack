@@ -24,6 +24,7 @@ export const DEDICATED_TEMPLATE_BY_MODEL_ID: Record<string, string> = {
     boltz_cp_experimental: 'structure_prediction',
     conformational_mapping: 'conformational_mapping',
     esmfold2: 'structure_prediction',
+    opendde: 'structure_prediction',
 };
 
 export const HIDDEN_MANUAL_MODEL_IDS = [
@@ -45,7 +46,7 @@ export const PREFERRED_WORKFLOW_ORDER = [
 
 const MODEL_DOCUMENTATION_TOPIC_KEYS = new Set<ModelDocumentationTopic>([
     'alphafold2', 'boltz2', 'boltzgen', 'caliby', 'chai1', 'confornets', 'disco', 'esmfold2',
-    'fampnn', 'fold_cp', 'laproteina', 'ligandmpnn', 'ppiflow', 'proteinmpnn', 'protenix',
+    'fampnn', 'fold_cp', 'laproteina', 'ligandmpnn', 'opendde', 'ppiflow', 'proteinmpnn', 'protenix',
     'rfantibody',
 ]);
 
@@ -85,6 +86,7 @@ export const getTemplateDocumentationTopics = (
     if (identity.includes('boltz_cp_experimental') || identity.includes('fold-cp')) return ['fold_cp', 'boltz2'];
     if (identity.includes('confornets')) return ['confornets'];
     if (identity.includes('esmfold2')) return ['esmfold2'];
+    if (identity.includes('opendde')) return ['opendde'];
     if (identity.includes('protein_modification_experimental') || identity.includes('protein_local_redesign') || identity.includes('local redesign')) return ['rfd4_proteina', 'disco', 'laproteina', 'complexa', 'proteinmpnn', 'fampnn', 'ligandmpnn', 'caliby', 'protonpottsmpnn', 'protenix', 'boltz2', 'esmfold2'];
     if (identity.includes('binder_design') || identity.includes('antibody_denovo') || identity.includes('nanobody') || identity.includes('rfantibody')) return ['boltzgen', 'ppiflow', 'bindcraft2', 'fampnn', 'caliby', 'proteinmpnn', 'protonpottsmpnn', 'protenix', 'boltz2', 'esmfold2'];
     if (identity.includes('structure_prediction') || identity.includes('structure prediction')) return ['boltz2', 'fold_cp', 'protenix', 'esmfold2'];
@@ -102,6 +104,7 @@ export const getModelDocumentationTopics = (model: UntypedApiValue | null | unde
     if (identity.includes('confornets')) return ['confornets'];
     if (identity.includes('esmfold2')) return ['esmfold2'];
     if (identity.includes('protenix')) return ['protenix'];
+    if (identity.includes('opendde')) return ['opendde'];
     if (identity.includes('rfd4_proteina') || identity.includes('rfd4-proteina')) return ['rfd4_proteina'];
     if (identity.includes('complexa')) return ['complexa'];
     if (identity.includes('bindcraft2')) return ['bindcraft2'];
@@ -275,7 +278,7 @@ export const resolvePreparedStructureScheduler = (
     if (
         !context?.launch_context_id
         || context.state !== 'reserved'
-        || !['boltz2', 'protenix'].includes(String(modelId))
+        || !['boltz2', 'protenix', 'opendde'].includes(String(modelId))
         || mode !== 'predict'
         || typeof name !== 'string'
         || !name.trim()

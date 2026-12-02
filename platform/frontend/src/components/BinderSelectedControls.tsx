@@ -26,8 +26,8 @@ import { ExecutionTargetPicker } from './ExecutionTargetPicker';
 import { FrustratometerSettingsPanel } from './frustratometer/FrustratometerSettingsPanel';
 import { hydrateFrustratometerSettings } from '../lib/frustratometerApi';
 
-const models = { refine: 'binder_refinement', caliby: 'caliby_binder', fampnn: 'fampnn', proteinmpnn: 'proteinmpnn', protonpottsmpnn: 'protonpottsmpnn', predict_boltz2: 'boltz2', predict_protenix: 'protenix', predict_esmfold2: 'esmfold2' } as const;
-const modes = { refine: 'refine', caliby: 'design', fampnn: 'binder_design', proteinmpnn: 'design', protonpottsmpnn: 'redesign', predict_boltz2: 'complex', predict_protenix: 'complex', predict_esmfold2: 'predict' } as const;
+const models = { refine: 'binder_refinement', caliby: 'caliby_binder', fampnn: 'fampnn', proteinmpnn: 'proteinmpnn', protonpottsmpnn: 'protonpottsmpnn', predict_boltz2: 'boltz2', predict_protenix: 'protenix', predict_opendde: 'opendde', predict_esmfold2: 'esmfold2' } as const;
+const modes = { refine: 'refine', caliby: 'design', fampnn: 'binder_design', proteinmpnn: 'design', protonpottsmpnn: 'redesign', predict_boltz2: 'complex', predict_protenix: 'complex', predict_opendde: 'complex', predict_esmfold2: 'predict' } as const;
 const roleFields = new Set(['binder_chains', 'design_chain', 'target_chains', 'target_chain']);
 const systemInputs = new Set(['pdb_paths', 'source_identity_json', 'selected_input_dir', 'selected_input_manifest', 'input_pdb', 'sequence', 'sequence_name']);
 const modelFields = (model: UntypedApiValue, operation: Exclude<BinderOperation, 'pytorch_frustratometer'>, mode?: string) => {
@@ -261,6 +261,7 @@ export function BinderOperationEditor({ sourceJobId, selectedDesignIds, selected
             <option value="caliby">Caliby</option>
             <option value="predict_boltz2">Boltz-2 protein complex prediction</option>
             <option value="predict_protenix">Protenix protein complex prediction</option>
+            <option value="predict_opendde">OpenDDE v2 protein complex prediction</option>
             <option value="pytorch_frustratometer">PyTorch Frustratometer</option>
         </select></label><p>Choose one model-owned action. Repack, anchors, flow and redesign switches remain independently editable in Settings.</p></div>
         <div hidden={section !== 'settings'}>{editor && operation.startsWith('predict_') && <p>Blind prediction retains native bond chemistry and supported affinity requests. Templates, Protenix pose constraints, Boltz pocket/contact restraints and ESMFold2 distogram conditioning are excluded by the existing source-binding receiver; historical drafts are retained, not applied to the child.</p>}{operation === 'pytorch_frustratometer' ? <>

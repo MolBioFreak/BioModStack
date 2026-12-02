@@ -49,7 +49,11 @@ export const QualitySettingsPanel: React.FC<QualitySettingsPanelProps> = ({
         onSettingsChange({ ...settings, [key]: value });
     };
 
-    const msaEnabled = structureValidator === 'protenix' ? settings.protenix_use_msa : settings.boltz_use_msa;
+    const msaEnabled = structureValidator === 'protenix'
+        ? settings.protenix_use_msa
+        : structureValidator === 'opendde'
+            ? settings.opendde_use_msa
+            : settings.boltz_use_msa;
 
     return (
         <div className="bg-slate-900/50 border border-slate-700/50 rounded-lg overflow-hidden">

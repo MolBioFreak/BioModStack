@@ -220,7 +220,7 @@ export function ResultsActiveJobBody({ showDataHubLanding, showResultFamily, sel
                         </div>
                     )}
 
-                    {['protenix', 'boltz2', 'boltz_cp_experimental', 'esmfold2'].includes(predictionModelId) && !exactArtifactId
+                    {['protenix', 'opendde', 'boltz2', 'boltz_cp_experimental', 'esmfold2'].includes(predictionModelId) && !exactArtifactId
                         ? <SelectedCandidateOperations key={`prediction-operations-${activeJob.id}`} count={selectedDesignIds.length + selectedNativeSources.length}>{selectedCandidateControls}</SelectedCandidateOperations>
                         : selectedCandidateControls}
 

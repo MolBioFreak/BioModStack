@@ -52,6 +52,28 @@ export interface QualitySettings extends Partial<ColabfoldMsaSettings> {
     protenix_enable_fusion: boolean;
     protenix_auto_oom_retry: boolean;
     protenix_oom_retry_attempts: number;
+
+    // OpenDDE v2 settings (structure validation, v2-only)
+    opendde_checkpoint: 'opendde_v2' | 'opendde_v2_co';
+    opendde_seeds: string;
+    opendde_n_sample: number;
+    opendde_n_step: number;
+    opendde_n_cycle: number;
+    opendde_use_msa: boolean;
+    opendde_msa_backend: 'auto' | 'neurosnap_api' | 'colabfold_api' | 'none';
+    opendde_dtype: 'bf16' | 'fp32';
+    opendde_kernel_mode: 'auto' | '1' | '0';
+    opendde_low_memory: boolean;
+    opendde_numeric_mode: 'default' | 'compat';
+    opendde_triatt_kernel: 'auto' | 'cuequivariance' | 'torch';
+    opendde_trimul_kernel: 'auto' | 'cuequivariance' | 'torch';
+    opendde_enable_cache: boolean;
+    opendde_enable_fusion: boolean;
+    opendde_enable_tf32: boolean;
+    opendde_deterministic: boolean;
+    opendde_use_tfg_guidance: boolean;
+    opendde_need_atom_confidence: boolean;
+    opendde_cp_size: number;
     colabfold_api_host: string;
     msa_use_gpu: boolean;
     msa_local_db: string;
@@ -141,7 +163,7 @@ export interface QualitySettings extends Partial<ColabfoldMsaSettings> {
 export interface QualitySettingsPanelProps {
     settings: QualitySettings;
     onSettingsChange: (settings: QualitySettings) => void;
-    structureValidator?: 'boltz2' | 'protenix' | 'esmfold2';
+    structureValidator?: 'boltz2' | 'protenix' | 'esmfold2' | 'opendde';
     allowPostPpiFlowRetry?: boolean;
     showRfantibodySettings?: boolean;
     showStructureValidationSettings?: boolean;

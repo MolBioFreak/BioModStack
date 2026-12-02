@@ -1,9 +1,10 @@
 import React from 'react';
+import { OpenDDEValidationSettingsSection } from './OpenDDEValidationSettingsSection';
 import { normalizeProtenixModel, type QualitySettings, type UpdateQualitySetting } from './types';
 
 interface StructureValidationSettingsSectionProps {
     settings: QualitySettings;
-    structureValidator: 'boltz2' | 'protenix' | 'esmfold2';
+    structureValidator: 'boltz2' | 'protenix' | 'esmfold2' | 'opendde';
     updateSetting: UpdateQualitySetting;
 }
 
@@ -228,6 +229,8 @@ export const StructureValidationSettingsSection: React.FC<StructureValidationSet
                     </div>
                 )}
             </>
+        ) : structureValidator === 'opendde' ? (
+            <OpenDDEValidationSettingsSection settings={settings} updateSetting={updateSetting} />
         ) : (
             <>
                 <div className="flex items-center gap-2 text-sm font-medium text-accent">

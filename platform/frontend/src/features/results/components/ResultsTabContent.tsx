@@ -81,13 +81,13 @@ export function ResultsTabContent({ mdHandoffAvailable, mdHandoffButton }: Resul
                         <div className="p-4 space-y-3">
                             <StructurePredictionResults
                                 modelId={predictionModelId}
-                                fullPaeRequested={typeof activeJob?.params?.write_full_pae === 'boolean' ? activeJob.params.write_full_pae : undefined}
-                                enabled={['protenix', 'boltz2', 'boltz_cp_experimental', 'esmfold2'].includes(predictionModelId)}
+                                fullPaeRequested={typeof activeJob?.params?.write_full_pae === 'boolean' ? activeJob.params.write_full_pae : typeof activeJob?.params?.opendde_need_atom_confidence === 'boolean' ? activeJob.params.opendde_need_atom_confidence : undefined}
+                                enabled={['protenix', 'opendde', 'boltz2', 'boltz_cp_experimental', 'esmfold2'].includes(predictionModelId)}
                                 designs={inspectionDesigns} selectedDesignId={selectedDesignId} onSelectDesign={selectDesign}
                                 structure={(selection, onSelection, companion) => <StructureViewerPane
                                 confidenceCharts={companion}
                                 confidenceSelection={selection} onConfidenceSelection={onSelection}
-                                confidenceCompanion={['protenix', 'boltz2', 'boltz_cp_experimental', 'esmfold2'].includes(predictionModelId)}
+                                confidenceCompanion={['protenix', 'opendde', 'boltz2', 'boltz_cp_experimental', 'esmfold2'].includes(predictionModelId)}
                                 selectedDesignId={selectedDesignId}
                                 setSelectedDesignId={selectDesign}
                                 designs={inspectionDesigns}
@@ -116,7 +116,7 @@ export function ResultsTabContent({ mdHandoffAvailable, mdHandoffButton }: Resul
                             )}
                             {activeTab === 'table' && <ResultsTableTab />}
                     {activeTab === 'compare' && (
-                        <BatchComparePane initialJobId={selectedJobId} nativeMetrics={['protenix', 'boltz2', 'boltz_cp_experimental', 'esmfold2'].includes(predictionModelId)} />
+                        <BatchComparePane initialJobId={selectedJobId} nativeMetrics={['protenix', 'opendde', 'boltz2', 'boltz_cp_experimental', 'esmfold2'].includes(predictionModelId)} />
                     )}
 
                     {/* Compare Designs Pane */}
@@ -132,7 +132,7 @@ export function ResultsTabContent({ mdHandoffAvailable, mdHandoffButton }: Resul
                     {activeTab === 'charts' && (
                         <AnalyticsDashboard
                             designs={nativeResults ? inspectionDesigns : selectedDesign && !designs.some(design => design.id === selectedDesign.id) ? [selectedDesign, ...designs] : designs}
-                            fullPaeRequested={typeof activeJob?.params?.write_full_pae === 'boolean' ? activeJob.params.write_full_pae : undefined}
+                            fullPaeRequested={typeof activeJob?.params?.write_full_pae === 'boolean' ? activeJob.params.write_full_pae : typeof activeJob?.params?.opendde_need_atom_confidence === 'boolean' ? activeJob.params.opendde_need_atom_confidence : undefined}
                             modelId={predictionModelId}
                             selectedDesignId={selectedDesignId}
                             onSelectDesign={selectDesign}

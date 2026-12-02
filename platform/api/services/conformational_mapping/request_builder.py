@@ -39,13 +39,14 @@ from .frustratometer_adapter import (
 )
 
 
-BACKENDS = frozenset({"protenix_v2_ensemble", BIOEMU2_BACKEND, "confornets", "external_import"})
+BACKENDS = frozenset({"protenix_v2_ensemble", "opendde_v2_ensemble", BIOEMU2_BACKEND, "confornets", "external_import"})
 
 
 def canonical_msa_params(request: Mapping[str, Any]) -> dict[str, Any]:
-    """Project immutable CM feature authority into the shared Protenix policy."""
+    """Project immutable CM feature authority into the shared hosted MSA policy."""
     from .contracts import validate_feature_policy, protenix_msa_settings
-    if request.get("backend") == "confornets":
+    backend = request.get("backend")
+    if backend == "confornets":
         policy = validate_feature_policy(request.get("feature_policy", {}))
         # ConforNets owns skip_msa and native feature flags. Only project the
         # shared provider settings here; do not invent Protenix science flags.
@@ -64,21 +65,23 @@ def canonical_msa_params(request: Mapping[str, Any]) -> dict[str, Any]:
         if protein_msa_enabled or "msa_settings" in policy:
             return protenix_msa_settings(policy.get("msa_settings", {}), enabled=protein_msa_enabled)
         return {}
-    if request.get("backend") != "protenix_v2_ensemble":
+    if request.get("backend") not in {"protenix_v2_ensemble", "opendde_v2_ensemble"}:
         if request.get("feature_policy", {}).get("msa_settings") is not None:
             raise ValueError("CM hosted MSA settings require a prediction backend")
         return {}
     if not isinstance(request.get("feature_policy"), Mapping):
-        raise ValueError("CM Protenix requires an explicit feature_policy")
+        raise ValueError(f"CM {backend} requires an explicit feature_policy")
     policy = validate_feature_policy(request["feature_policy"])
     controls = ("protein_msa_enabled", "templates_enabled", "rna_msa_enabled")
     if any(type(request["feature_policy"].get(key)) is not bool for key in controls):
-        raise ValueError("CM Protenix requires explicit protein-MSA, template, and RNA-MSA controls")
+        raise ValueError("CM ensemble backend requires explicit protein-MSA, template, and RNA-MSA controls")
+    if backend == "opendde_v2_ensemble" and policy["templates_enabled"] is True:
+        raise ValueError("CM OpenDDE v2 enforces templates_enabled=false")
     if policy["rna_msa_enabled"] is True:
         raise ValueError("CM RNA-MSA is unsupported by the hosted protein-MSA artifact contract")
     effective = protenix_msa_settings(policy.get("msa_settings", {}), enabled=policy["protein_msa_enabled"]) if policy["protein_msa_enabled"] or "msa_settings" in policy else {}
     effective.update(protenix_use_msa=policy["protein_msa_enabled"],
-        protenix_use_template=policy["templates_enabled"],
+        protenix_use_template=False if backend == "opendde_v2_ensemble" else policy["templates_enabled"],
         protenix_use_rna_msa=policy["rna_msa_enabled"])
     return effective
 
@@ -122,8 +125,10 @@ _TOP_LEVEL_FIELDS = frozenset(
         "analysis_policy",
         "state_landscape_comparison",
         "confornets",
+        "opendde",
         "bioemu2",
         "protenix_snapshot_id",
+        "opendde_snapshot_id",
         "import_receipt_id",
         "resolved_import_entries",
         "run_record",
@@ -160,7 +165,82 @@ _CONFORNETS_FIELDS = frozenset(
         "backend_identity",
     }
 )
+_OPENDDE_FIELDS = frozenset(
+    {
+        "checkpoint",
+        "dtype",
+        "kernel_mode",
+        "low_memory",
+        "numeric_mode",
+        "enable_tf32",
+        "enable_cache",
+        "enable_fusion",
+        "deterministic",
+        "triatt_kernel",
+        "trimul_kernel",
+        "cp_size",
+    }
+)
 _PROTEIN_ALPHABET = frozenset("ACDEFGHIKLMNPQRSTVWYX")
+
+
+def default_cm_opendde_settings() -> dict[str, Any]:
+    return {
+        "checkpoint": "opendde_v2",
+        "dtype": "bf16",
+        "kernel_mode": "auto",
+        "low_memory": False,
+        "numeric_mode": "default",
+        "enable_tf32": True,
+        "enable_cache": True,
+        "enable_fusion": True,
+        "deterministic": False,
+        "triatt_kernel": "auto",
+        "trimul_kernel": "auto",
+        "cp_size": 1,
+    }
+
+
+def _normalize_opendde_settings(value: object) -> dict[str, Any]:
+    raw = _strict_object(value, field="opendde", allowed_fields=_OPENDDE_FIELDS)
+    merged = {**default_cm_opendde_settings(), **raw}
+    checkpoint = _strict_nonempty_string(merged["checkpoint"], field="opendde.checkpoint").lower()
+    if "v1" in checkpoint or checkpoint != "opendde_v2":
+        raise ConformationalMappingRequestError(
+            f"OpenDDE v2-only policy rejected checkpoint {merged['checkpoint']!r}"
+        )
+    dtype = _strict_nonempty_string(merged["dtype"], field="opendde.dtype")
+    if dtype not in {"bf16", "fp32"}:
+        raise ConformationalMappingRequestError("opendde.dtype must be bf16 or fp32")
+    kernel_mode = _strict_nonempty_string(merged["kernel_mode"], field="opendde.kernel_mode")
+    if kernel_mode not in {"auto", "1", "0"}:
+        raise ConformationalMappingRequestError("opendde.kernel_mode must be auto, 1, or 0")
+    numeric_mode = _strict_nonempty_string(merged["numeric_mode"], field="opendde.numeric_mode")
+    if numeric_mode not in {"default", "compat"}:
+        raise ConformationalMappingRequestError("opendde.numeric_mode must be default or compat")
+    triatt_kernel = _strict_nonempty_string(merged["triatt_kernel"], field="opendde.triatt_kernel")
+    if triatt_kernel not in {"auto", "cuequivariance", "torch"}:
+        raise ConformationalMappingRequestError("opendde.triatt_kernel is invalid")
+    trimul_kernel = _strict_nonempty_string(merged["trimul_kernel"], field="opendde.trimul_kernel")
+    if trimul_kernel not in {"auto", "cuequivariance", "torch"}:
+        raise ConformationalMappingRequestError("opendde.trimul_kernel is invalid")
+    cp_size = _strict_positive_int(merged["cp_size"], field="opendde.cp_size")
+    if cp_size > 8:
+        raise ConformationalMappingRequestError("opendde.cp_size must be between 1 and 8")
+    return {
+        "checkpoint": "opendde_v2",
+        "dtype": dtype,
+        "kernel_mode": kernel_mode,
+        "low_memory": _strict_bool(merged["low_memory"], field="opendde.low_memory"),
+        "numeric_mode": numeric_mode,
+        "enable_tf32": _strict_bool(merged["enable_tf32"], field="opendde.enable_tf32"),
+        "enable_cache": _strict_bool(merged["enable_cache"], field="opendde.enable_cache"),
+        "enable_fusion": _strict_bool(merged["enable_fusion"], field="opendde.enable_fusion"),
+        "deterministic": _strict_bool(merged["deterministic"], field="opendde.deterministic"),
+        "triatt_kernel": triatt_kernel,
+        "trimul_kernel": trimul_kernel,
+        "cp_size": cp_size,
+    }
 
 
 class ConformationalMappingRequestError(ValueError):
@@ -897,8 +977,8 @@ def _validate_request_params(
         feature = validate_feature_policy(request_fields["feature_policy"])
         if backend == BIOEMU2_BACKEND and feature.get("rna_msa_enabled") is True:
             raise ValueError("CM RNA-MSA is unsupported by the hosted protein-MSA artifact contract")
-        if backend in {"protenix_v2_ensemble", BIOEMU2_BACKEND, "confornets"} and "msa_settings" in feature:
-            if backend == "protenix_v2_ensemble":
+        if backend in {"protenix_v2_ensemble", "opendde_v2_ensemble", BIOEMU2_BACKEND, "confornets"} and "msa_settings" in feature:
+            if backend in {"protenix_v2_ensemble", "opendde_v2_ensemble"}:
                 enabled = feature.get("protein_msa_enabled") is not False
             elif backend == BIOEMU2_BACKEND:
                 enabled = (
@@ -911,12 +991,20 @@ def _validate_request_params(
             protenix_msa_settings(feature["msa_settings"], enabled=enabled)
     except ValueError as exc:
         raise ConformationalMappingRequestError(str(exc)) from exc
-    if backend not in {"protenix_v2_ensemble", BIOEMU2_BACKEND, "confornets"} and "msa_settings" in request_fields["feature_policy"]:
+    if backend not in {"protenix_v2_ensemble", "opendde_v2_ensemble", BIOEMU2_BACKEND, "confornets"} and "msa_settings" in request_fields["feature_policy"]:
         raise ConformationalMappingRequestError("CM hosted MSA settings require a prediction backend")
 
     if backend != "protenix_v2_ensemble" and values.get("protenix_snapshot_id") not in (None, ""):
         raise ConformationalMappingRequestError(
             "protenix_snapshot_id is invalid for the selected backend"
+        )
+    if backend != "opendde_v2_ensemble" and values.get("opendde_snapshot_id") not in (None, ""):
+        raise ConformationalMappingRequestError(
+            "opendde_snapshot_id is invalid for the selected backend"
+        )
+    if backend != "opendde_v2_ensemble" and "opendde" in values:
+        raise ConformationalMappingRequestError(
+            "opendde controls are invalid for the selected backend"
         )
     if backend != "external_import" and values.get("import_receipt_id") not in (None, ""):
         raise ConformationalMappingRequestError(
@@ -958,6 +1046,48 @@ def _validate_request_params(
                         }
                     )
     elif backend == "protenix_v2_ensemble":
+        raise ConformationalMappingRequestError("a registered complete-complex snapshot is required")
+    if backend == "opendde_v2_ensemble" and values.get("opendde_snapshot_id") not in (None, ""):
+        feature_policy = values["feature_policy"]
+        if not isinstance(feature_policy, Mapping) or any(
+            key not in feature_policy
+            for key in ("protein_msa_enabled", "templates_enabled", "rna_msa_enabled")
+        ):
+            raise ConformationalMappingRequestError(
+                "OpenDDE v2 requires explicit protein-MSA, template, and RNA-MSA controls"
+            )
+        if any(not isinstance(feature_policy[key], bool) for key in (
+            "protein_msa_enabled", "templates_enabled", "rna_msa_enabled"
+        )):
+            raise ConformationalMappingRequestError("OpenDDE v2 feature controls must be booleans")
+        if feature_policy.get("templates_enabled") is True:
+            raise ConformationalMappingRequestError("OpenDDE v2 enforces templates_enabled=false")
+        if feature_policy.get("rna_msa_enabled") is True:
+            raise ConformationalMappingRequestError("OpenDDE v2 enforces rna_msa_enabled=false")
+        if feature_policy.get("mode") == "features_disabled_control_v1" and any(
+            feature_policy[key] for key in ("protein_msa_enabled", "templates_enabled", "rna_msa_enabled")
+        ):
+            raise ConformationalMappingRequestError("feature-disabled control cannot enable features")
+        request_fields["opendde"] = _normalize_opendde_settings(values.get("opendde", {}))
+        request_fields["opendde_snapshot_id"] = _strict_nonempty_string(
+            values["opendde_snapshot_id"], field="opendde_snapshot_id"
+        )
+        if not targets:
+            raise ConformationalMappingRequestError("OpenDDE v2 requires at least one target")
+        for target in targets:
+            if not isinstance(target, Mapping) or not isinstance(target.get("target_id"), str):
+                raise ConformationalMappingRequestError("OpenDDE v2 target identity is invalid")
+            for seed in ordered_seeds:
+                for sample_index in range(samples_per_seed):
+                    coordinate_plan.append(
+                        {
+                            "backend": "opendde_v2_ensemble",
+                            "target_id": target["target_id"],
+                            "ordered_seed": seed,
+                            "sample_index": sample_index,
+                        }
+                    )
+    elif backend == "opendde_v2_ensemble":
         raise ConformationalMappingRequestError("a registered complete-complex snapshot is required")
     if backend == BIOEMU2_BACKEND:
         if not targets:
@@ -1043,7 +1173,7 @@ def validate_materialized_coordinate_plan(
     recoverable_fields = {
         "backend", "targets", "ordered_seeds", "samples_per_seed",
         "feature_policy", "runtime_policy", "analysis_policy", "run_record",
-        "state_landscape_comparison", "confornets", "bioemu2", "protenix_snapshot_id",
+        "state_landscape_comparison", "confornets", "opendde", "bioemu2", "protenix_snapshot_id", "opendde_snapshot_id",
         "import_receipt_id", "resolved_import_entries",
         "frustratometer_requiredness", "frustratometer_selection", "frustratometer_settings",
     }

@@ -2,6 +2,7 @@ import {
     cmApiError,
     type CmBioEmu2MatmulPrecision,
     type CmFeaturePolicy,
+    type CmOpenDDEControls,
     type CmTask,
 } from '../conformationalMappingApi';
 import { FrustratometerSettingsPanel } from '../../frustratometer/FrustratometerSettingsPanel';
@@ -34,6 +35,7 @@ export function ScientificControlsSection({ controller }: ScientificControlsSect
             <div className="mt-4 grid gap-2 sm:grid-cols-2">
                 {([
                     ['protenix_v2_ensemble', 'Complete-complex ensemble', 'Target × seed × sample'],
+                    ['opendde_v2_ensemble', 'OpenDDE v2 ensemble', 'Unbiased v2 Target × seed × sample'],
                     ['bioemu2_ensemble', 'BioEmu2 (All-Atom Ensemble)', 'All-atom sampling + physicality'],
                     ['confornets', 'Canonical ConforNets', 'One explicit seed and chain'],
                     ['external_import', 'Immutable import', 'One registered protein mmCIF'],
@@ -50,22 +52,31 @@ export function ScientificControlsSection({ controller }: ScientificControlsSect
                     </button>
                 ))}
             </div>
-            {form.backend === 'protenix_v2_ensemble' && (
+            {(form.backend === 'protenix_v2_ensemble' || form.backend === 'opendde_v2_ensemble') && (
                 <div className="mt-4 space-y-4">
                     <div className="grid gap-4 md:grid-cols-2">
                         <label className="space-y-1 text-sm">Ordered seeds<input value={form.seeds} onChange={(event) => update('seeds', event.target.value)} className={inputClass} inputMode="numeric" /></label>
                         <label className="space-y-1 text-sm">Samples per seed<span className="flex items-center gap-3"><input type="range" min={1} max={100} value={form.samples} onChange={(event) => update('samples', Number(event.target.value))} className="w-full accent-orange-500" /><output className="w-10 text-right text-white">{form.samples}</output></span></label>
                         <label className="space-y-1 text-sm md:col-span-2">Feature policy<select value={form.featureMode} onChange={(event) => update('featureMode', event.target.value as CmFeaturePolicy['mode'])} className={inputClass}><option value="regenerate_mutated_protein_v1">Regenerate changed protein</option><option value="paired_regenerate_changed_protein_v1">Regenerate matched WT and mutant</option><option value="features_disabled_control_v1">Feature-disabled control</option></select></label>
                     </div>
-                    <div className="grid gap-2 sm:grid-cols-3">
-                        {([['proteinMsa', 'Protein MSA'], ['templates', 'Templates'], ['rnaMsa', 'RNA MSA']] as const).map(([key, label]) => (
-                            <label key={key} className="flex items-center gap-2 rounded-lg border border-slate-800 p-3 text-sm">
-                                <input type="checkbox" checked={form[key]} onChange={(event) => update(key, event.target.checked)} className={checkClass} />{label}
+                    {form.backend === 'protenix_v2_ensemble' ? (
+                        <div className="grid gap-2 sm:grid-cols-3">
+                            {([['proteinMsa', 'Protein MSA'], ['templates', 'Templates'], ['rnaMsa', 'RNA MSA']] as const).map(([key, label]) => (
+                                <label key={key} className="flex items-center gap-2 rounded-lg border border-slate-800 p-3 text-sm">
+                                    <input type="checkbox" checked={form[key]} onChange={(event) => update(key, event.target.checked)} className={checkClass} />{label}
+                                </label>
+                            ))}
+                        </div>
+                    ) : (
+                        <div className="space-y-2">
+                            <label className="flex items-center gap-2 rounded-lg border border-slate-800 p-3 text-sm">
+                                <input type="checkbox" checked={form.proteinMsa} onChange={(event) => update('proteinMsa', event.target.checked)} className={checkClass} />Protein MSA (controller-prepared Neurosnap / ColabFold)
                             </label>
-                        ))}
-                    </div>
+                            <p className="text-xs text-slate-500">OpenDDE v2 CM runs unbiased with templates and RNA MSA disabled (--use_template false --use_rna_msa false).</p>
+                        </div>
+                    )}
                     <HostedMsaControls value={form.msaSettings} onChange={(value) => update('msaSettings', value)} />
-                    {form.rnaMsa && <p role="alert">RNA MSA is selected and preserved, but is not supported by the hosted protein-MSA consumer. Execution will reject this selection; it is never silently disabled.</p>}
+                    {form.backend === 'protenix_v2_ensemble' && form.rnaMsa && <p role="alert">RNA MSA is selected and preserved, but is not supported by the hosted protein-MSA consumer. Execution will reject this selection; it is never silently disabled.</p>}
                     <StateComparisonControls form={form} update={update} />
                 </div>
             )}
@@ -191,11 +202,21 @@ export function ScientificControlsSection({ controller }: ScientificControlsSect
             {form.backend !== 'external_import' && (
                 <details className="mt-4 rounded-xl border border-slate-800 p-3">
                     <summary className="cursor-pointer text-sm font-medium text-slate-300">Advanced settings</summary>
-                    {form.backend === 'protenix_v2_ensemble' && <label className="mt-3 flex items-center gap-2 text-xs"><input type="checkbox" checked={form.defaultRuntime} onChange={(event) => update('defaultRuntime', event.target.checked)} className={checkClass} />Use installed runtime defaults</label>}
-                    {!form.defaultRuntime && form.backend === 'protenix_v2_ensemble' && (
+                    {(form.backend === 'protenix_v2_ensemble' || form.backend === 'opendde_v2_ensemble') && <label className="mt-3 flex items-center gap-2 text-xs"><input type="checkbox" checked={form.defaultRuntime} onChange={(event) => update('defaultRuntime', event.target.checked)} className={checkClass} />Use installed runtime defaults</label>}
+                    {!form.defaultRuntime && (form.backend === 'protenix_v2_ensemble' || form.backend === 'opendde_v2_ensemble') && (
                         <div className="mt-3 grid gap-3 sm:grid-cols-2">
                             <label className="space-y-1 text-xs text-slate-400">Recycling cycles<input type="number" min={1} value={form.nCycle} onChange={(event) => update('nCycle', Number(event.target.value))} className={inputClass} /></label>
                             <label className="space-y-1 text-xs text-slate-400">Sampling steps<input type="number" min={1} value={form.nStep} onChange={(event) => update('nStep', Number(event.target.value))} className={inputClass} /></label>
+                        </div>
+                    )}
+                    {form.backend === 'opendde_v2_ensemble' && (
+                        <div className="mt-3 grid gap-3 sm:grid-cols-2">
+                            <label className="space-y-1 text-xs text-slate-400">OpenDDE dtype<select aria-label="OpenDDE dtype" value={form.openddeDtype} onChange={(event) => update('openddeDtype', event.target.value as CmOpenDDEControls['dtype'])} className={inputClass}><option value="bf16">bf16</option><option value="fp32">fp32</option></select></label>
+                            <label className="space-y-1 text-xs text-slate-400">Kernel mode<select aria-label="OpenDDE kernel mode" value={form.openddeKernelMode} onChange={(event) => update('openddeKernelMode', event.target.value as CmOpenDDEControls['kernel_mode'])} className={inputClass}><option value="auto">auto</option><option value="1">1 (OpenDDE-Kernel)</option><option value="0">0 (PyTorch fallback)</option></select></label>
+                            <label className="space-y-1 text-xs text-slate-400">Numeric mode<select aria-label="OpenDDE numeric mode" value={form.openddeNumericMode} onChange={(event) => update('openddeNumericMode', event.target.value as CmOpenDDEControls['numeric_mode'])} className={inputClass}><option value="default">default</option><option value="compat">compat</option></select></label>
+                            <label className="space-y-1 text-xs text-slate-400">Context-parallel GPUs<input aria-label="OpenDDE context-parallel GPUs" type="number" min={1} max={8} value={form.openddeCpSize} onChange={(event) => update('openddeCpSize', Number(event.target.value))} className={inputClass} /></label>
+                            <label className="flex items-center gap-2 text-xs"><input type="checkbox" checked={form.openddeLowMemory} onChange={(event) => update('openddeLowMemory', event.target.checked)} className={checkClass} />Low-memory kernel mode</label>
+                            <label className="flex items-center gap-2 text-xs"><input type="checkbox" checked={form.openddeDeterministic} onChange={(event) => update('openddeDeterministic', event.target.checked)} className={checkClass} />Deterministic kernels</label>
                         </div>
                     )}
                     {form.backend === 'bioemu2_ensemble' && (

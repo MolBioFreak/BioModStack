@@ -16,7 +16,7 @@ export const REVIEW_TAB_DEFINITIONS = [
     { id: 'compare', label: 'Compare Jobs', icon: 'Vs' },
 ] as const;
 
-export const STRUCTURE_PREDICTION_MODELS = new Set(['protenix', 'boltz2', 'boltz_cp_experimental', 'esmfold2']);
+export const STRUCTURE_PREDICTION_MODELS = new Set(['protenix', 'opendde', 'boltz2', 'boltz_cp_experimental', 'esmfold2']);
 export const MAX_BULK_SELECTION_DESIGNS = 500;
 export const SERVER_SORT_FIELDS = new Set<DesignSortField>([
     'name',

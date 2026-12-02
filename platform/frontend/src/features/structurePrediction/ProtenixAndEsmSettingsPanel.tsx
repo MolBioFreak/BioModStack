@@ -1,5 +1,7 @@
 import { Esmfold2SettingsControls } from '../../components/Esmfold2SettingsControls';
 import type { Esmfold2Settings } from '../../components/esmfold2Settings';
+import { OpenDDERuntimeControls } from '../../components/OpenDDEChemistryControls';
+import type { OpenDDESettings } from '../../components/openddeChemistry';
 import { ModelDocumentationLinks, type ModelDocumentationTopic } from '../../components/ModelDocumentationLinks';
 import type { TargetGeometryMode } from './types';
 
@@ -161,6 +163,38 @@ export function ProtenixSettingsPanel({
                     />
                 </div>
             </div>
+        </div>
+    );
+}
+
+interface OpenDDESettingsPanelProps {
+    structureDocumentationTopics: ModelDocumentationTopic[];
+    openddeSettings: OpenDDESettings;
+    onOpenddeSettingsChange: (next: OpenDDESettings) => void;
+}
+
+export function OpenDDESettingsPanel({
+    structureDocumentationTopics,
+    openddeSettings,
+    onOpenddeSettingsChange,
+}: OpenDDESettingsPanelProps) {
+    return (
+        <div className="border border-indigo-500/30 bg-indigo-500/5 rounded-lg p-4 space-y-4" data-bms-opendde-structure-variant="true">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+                <h3 className="text-sm font-semibold text-indigo-300">OpenDDE v2 Settings</h3>
+                <span className="rounded-full border border-indigo-400/25 bg-indigo-500/10 px-2.5 py-1 text-[11px] font-medium text-indigo-200">
+                    1B all-atom · OpenDDE-v2 Community License
+                </span>
+            </div>
+            <ModelDocumentationLinks
+                topics={structureDocumentationTopics}
+                summary="OpenDDE v2 (opendde_v2 / opendde_v2_co). Internal R&amp;D only; excluded from public guest surfaces."
+                compact
+            />
+            <OpenDDERuntimeControls
+                settings={openddeSettings}
+                onSettingsChange={onOpenddeSettingsChange}
+            />
         </div>
     );
 }

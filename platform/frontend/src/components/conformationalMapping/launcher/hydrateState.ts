@@ -8,6 +8,7 @@ import type {
     CmBioEmu2SamplerPreset,
     CmBioEmu2SamplingKind,
     CmFeaturePolicy,
+    CmOpenDDEControls,
     CmTask,
 } from '../conformationalMappingApi';
 import type { FrustratometerSettings } from '../../../lib/frustratometerApi';
@@ -53,9 +54,11 @@ export const hydrateState = (values?: Record<string, unknown>): LauncherState =>
             && key !== 'frustratometer_requiredness'
             && key !== 'frustratometer_selection'
             && key !== 'frustratometer_settings'
-            && key !== 'bioemu2'),
+            && key !== 'bioemu2'
+            && key !== 'opendde'),
     );
     const confornets = asObject(merged.confornets) || {};
+    const opendde = asObject(merged.opendde) || {};
     const rawBioemu2 = asObject(merged.bioemu2);
     const bioemu2 = normalizeBioEmu2TemplateDraft(rawBioemu2);
     const feature = asObject(merged.feature_policy) || {};
@@ -233,6 +236,17 @@ export const hydrateState = (values?: Record<string, unknown>): LauncherState =>
         defaultRuntime: typeof runtime.use_default_params === 'boolean' ? runtime.use_default_params : Boolean(merged.defaultRuntime ?? true),
         nCycle: finite(runtime.n_cycle ?? merged.nCycle, DEFAULT_STATE.nCycle),
         nStep: finite(runtime.n_step ?? merged.nStep, DEFAULT_STATE.nStep),
+        openddeDtype: (opendde.dtype === 'fp32' || merged.openddeDtype === 'fp32') ? 'fp32' : 'bf16',
+        openddeKernelMode: (['auto', '1', '0'].includes(String(opendde.kernel_mode ?? merged.openddeKernelMode)) ? String(opendde.kernel_mode ?? merged.openddeKernelMode) : 'auto') as CmOpenDDEControls['kernel_mode'],
+        openddeLowMemory: Boolean(opendde.low_memory ?? merged.openddeLowMemory ?? false),
+        openddeNumericMode: (opendde.numeric_mode === 'compat' || merged.openddeNumericMode === 'compat') ? 'compat' : 'default',
+        openddeEnableTf32: Boolean(opendde.enable_tf32 ?? merged.openddeEnableTf32 ?? true),
+        openddeEnableCache: Boolean(opendde.enable_cache ?? merged.openddeEnableCache ?? true),
+        openddeEnableFusion: Boolean(opendde.enable_fusion ?? merged.openddeEnableFusion ?? true),
+        openddeDeterministic: Boolean(opendde.deterministic ?? merged.openddeDeterministic ?? false),
+        openddeTriattKernel: (['auto', 'cuequivariance', 'torch'].includes(String(opendde.triatt_kernel ?? merged.openddeTriattKernel)) ? String(opendde.triatt_kernel ?? merged.openddeTriattKernel) : 'auto') as CmOpenDDEControls['triatt_kernel'],
+        openddeTrimulKernel: (['auto', 'cuequivariance', 'torch'].includes(String(opendde.trimul_kernel ?? merged.openddeTrimulKernel)) ? String(opendde.trimul_kernel ?? merged.openddeTrimulKernel) : 'auto') as CmOpenDDEControls['trimul_kernel'],
+        openddeCpSize: finite(opendde.cp_size ?? merged.openddeCpSize, 1),
         task: (confornets.task || merged.task || DEFAULT_STATE.task) as CmTask,
         runs: finite(confornets.runs ?? merged.runs, DEFAULT_STATE.runs),
         networks: finite(confornets.confornet_count ?? merged.networks, DEFAULT_STATE.networks),

@@ -116,9 +116,13 @@
                 "pred_method": {
                     "type": "string",
                     "default": "boltz",
-                    "description": "Structure prediction method. Choose from 'boltz' (Boltz-2) or 'protenix'.",
+                    "description": "Structure prediction method. Choose from boltz (Boltz-2), protenix, opendde (OpenDDE v2), esmfold2, or boltz_protenix.",
                     "enum": [
-                        "boltz"
+                        "boltz",
+                        "protenix",
+                        "opendde",
+                        "esmfold2",
+                        "boltz_protenix"
                     ]
                 },
                 "zip_pdbs": {
@@ -734,6 +738,206 @@
                 }
             }
         },
+        "opendde_parameters": {
+            "title": "OpenDDE v2 Parameters",
+            "type": "object",
+            "description": "OpenDDE v2 all-atom co-folding, trunk distance constraint, Training-Free Guidance (TFG), and controller MSA handoff parameters. Strictly v2-only (opendde_v1 rejected).",
+            "default": "",
+            "properties": {
+                "opendde_container_path": {
+                    "type": "string",
+                    "default": null,
+                    "description": "Reviewed OpenDDE v2 container image used for remote execution.",
+                    "hidden": true
+                },
+                "opendde_weights": {
+                    "type": "string",
+                    "default": null,
+                    "description": "Read-only directory holding OpenDDE v2 checkpoints and CCD cache.",
+                    "hidden": true
+                },
+                "opendde_checkpoint": {
+                    "type": "string",
+                    "default": "opendde_v2",
+                    "enum": [
+                        "opendde_v2",
+                        "opendde_v2_co"
+                    ],
+                    "description": "OpenDDE v2 checkpoint variant (strictly v2-only)."
+                },
+                "opendde_seeds": {
+                    "type": "string",
+                    "default": "101",
+                    "description": "Comma-separated random seeds for OpenDDE v2 diffusion sampling."
+                },
+                "opendde_n_sample": {
+                    "type": "integer",
+                    "default": 5,
+                    "minimum": 1,
+                    "description": "Number of diffusion samples per seed."
+                },
+                "opendde_n_step": {
+                    "type": "integer",
+                    "default": 200,
+                    "minimum": 1,
+                    "description": "Number of diffusion denoising steps."
+                },
+                "opendde_n_cycle": {
+                    "type": "integer",
+                    "default": 10,
+                    "minimum": 1,
+                    "description": "Number of Pairformer recycling cycles."
+                },
+                "opendde_dtype": {
+                    "type": "string",
+                    "default": "bf16",
+                    "enum": [
+                        "bf16",
+                        "fp32"
+                    ],
+                    "description": "Numeric precision for OpenDDE v2 inference."
+                },
+                "opendde_enable_cache": {
+                    "type": "boolean",
+                    "default": true,
+                    "description": "Enable OpenDDE v2 pair/feature caching."
+                },
+                "opendde_enable_fusion": {
+                    "type": "boolean",
+                    "default": true,
+                    "description": "Enable OpenDDE v2 fused kernels."
+                },
+                "opendde_enable_tf32": {
+                    "type": "boolean",
+                    "default": true,
+                    "description": "Enable TF32 matrix math where supported."
+                },
+                "opendde_deterministic": {
+                    "type": "boolean",
+                    "default": false,
+                    "description": "Enable deterministic execution mode."
+                },
+                "opendde_kernel_mode": {
+                    "type": "string",
+                    "default": "auto",
+                    "enum": [
+                        "auto",
+                        "torch",
+                        "triton",
+                        "cuEquivariance",
+                        "layernorm",
+                        "all"
+                    ],
+                    "description": "OPENDDE_KERNEL backend selection."
+                },
+                "opendde_low_memory": {
+                    "type": "boolean",
+                    "default": false,
+                    "description": "Enable OPENDDE_KERNEL_MEMORY_MODE=low_memory."
+                },
+                "opendde_numeric_mode": {
+                    "type": "string",
+                    "default": "default",
+                    "enum": [
+                        "default",
+                        "compat"
+                    ],
+                    "description": "Kernel numeric mode (default or compat)."
+                },
+                "opendde_triatt_kernel": {
+                    "type": "string",
+                    "default": "auto",
+                    "enum": [
+                        "auto",
+                        "torch",
+                        "triattention",
+                        "cuequivariance",
+                        "deepspeed"
+                    ],
+                    "description": "Triangle attention kernel implementation."
+                },
+                "opendde_trimul_kernel": {
+                    "type": "string",
+                    "default": "auto",
+                    "enum": [
+                        "auto",
+                        "torch",
+                        "cuequivariance"
+                    ],
+                    "description": "Triangle multiplication kernel implementation."
+                },
+                "opendde_use_msa": {
+                    "type": "boolean",
+                    "default": true,
+                    "description": "Whether OpenDDE v2 consumes controller-prepared protein MSAs."
+                },
+                "opendde_msa_backend": {
+                    "type": "string",
+                    "default": "auto",
+                    "enum": [
+                        "auto",
+                        "colabfold_api",
+                        "neurosnap_api",
+                        "neurosnap",
+                        "none"
+                    ],
+                    "description": "Controller MSA provider for OpenDDE v2 (local search disabled)."
+                },
+                "opendde_use_tfg_guidance": {
+                    "type": "boolean",
+                    "default": false,
+                    "description": "Enable Training-Free Guidance (TFG) for contact or epitope steering."
+                },
+                "opendde_tfg_rigid": {
+                    "type": "string",
+                    "default": null,
+                    "description": "Comma-separated KEY=VALUE overrides forwarded as repeated --tfg_rigid flags.",
+                    "hidden": true
+                },
+                "opendde_need_atom_confidence": {
+                    "type": "boolean",
+                    "default": true,
+                    "description": "Write per-atom confidence and full_data JSON outputs."
+                },
+                "opendde_cp_size": {
+                    "type": "integer",
+                    "default": 1,
+                    "minimum": 1,
+                    "maximum": 8,
+                    "description": "Context-parallel GPU count (cp_size > 1 invokes torchrun)."
+                },
+                "opendde_prepared_msa_dir": {
+                    "type": "string",
+                    "default": null,
+                    "description": "Controller-prepared MSA directory supplied for OpenDDE v2 execution.",
+                    "hidden": true
+                },
+                "opendde_prepared_msa_sha256": {
+                    "type": "string",
+                    "default": null,
+                    "description": "SHA-256 digest of controller-prepared OpenDDE msa-inputs.json.",
+                    "hidden": true
+                },
+                "opendde_complex_components_file": {
+                    "type": "string",
+                    "default": null,
+                    "description": "Staged OpenDDE v2 all-atom complex components JSON.",
+                    "hidden": true
+                },
+                "opendde_distance_constraint_file": {
+                    "type": "string",
+                    "default": null,
+                    "description": "Staged native trunk distance_constraint JSON (max 32 A).",
+                    "hidden": true
+                },
+                "opendde_tfg_constraint_file": {
+                    "type": "string",
+                    "default": null,
+                    "description": "Staged Training-Free Guidance (TFG) constraint JSON.",
+                    "hidden": true
+                }
+            }
+        },
         "bindcraft2_campaign_parameters": {
             "title": "BindCraft2 Native Campaign Handoff",
             "type": "object",
@@ -941,6 +1145,9 @@
         },
         {
             "$ref": "#/definitions/protenix_parameters"
+        },
+        {
+            "$ref": "#/definitions/opendde_parameters"
         },
         {
             "$ref": "#/definitions/bindcraft2_campaign_parameters"

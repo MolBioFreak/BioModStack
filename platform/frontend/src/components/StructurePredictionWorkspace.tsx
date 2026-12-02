@@ -12,10 +12,10 @@ import { usePredictionScalars, type ScalarEvidence } from './predictionScalarEvi
 import { useThemeColors } from './useThemeColors';
 import './StructurePredictionWorkspace.css';
 
-const MODEL_LABELS: Record<string, string> = { protenix: 'Protenix', boltz2: 'Boltz-2', boltz_cp_experimental: 'Boltz-2 via Fold-CP', esmfold2: 'Biohub ESMFold2' };
+const MODEL_LABELS: Record<string, string> = { protenix: 'Protenix', opendde: 'OpenDDE v2', boltz2: 'Boltz-2', boltz_cp_experimental: 'Boltz-2 via Fold-CP', esmfold2: 'Biohub ESMFold2' };
 const PLDDT_KEYS = ['complex_plddt', 'plddt', 'plddt_mean', 'plddt_overall'];
 const PDE_KEYS = ['gpde', 'complex_pde'];
-const RANK_KEYS = ['ranking_score', 'confidence_score'];
+const RANK_KEYS = ['ranking_score', 'pb_ranking_score_vdw_penalized', 'pb_ranking_score', 'confidence_score'];
 const PRIMARY_KEYS = new Set([...PLDDT_KEYS, 'ptm', 'iptm', ...PDE_KEYS, ...RANK_KEYS]);
 type Entry = ScalarEvidence['entries'][number];
 const asRecord = (value: unknown): Record<string, unknown> | null => value != null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : null;
@@ -74,7 +74,8 @@ export function StructurePredictionWorkspace(props: StructurePredictionWorkspace
     const scalarsFor = usePredictionScalars(designs);
     const modelId = String(designs[0]?.provenance?.producer_model_id ?? job.model_id);
     const molecule = composition(job);
-    const seeds = job.params?.protenix_seeds ?? job.params?.seed ?? job.params?.seeds;
+    const seeds = job.params?.opendde_seeds ?? job.params?.protenix_seeds ?? job.params?.seed ?? job.params?.seeds;
+    const openddeCheckpoint = modelId === 'opendde' ? (String(job.params?.opendde_checkpoint || 'opendde_v2') === 'opendde_v2_co' ? 'opendde_v2_co' : 'opendde_v2') : null;
     const ranked = useMemo(() => {
         const rows = designs.map((design, index) => ({ design, index, scalars: scalarsFor(design) }));
         const score = (row: typeof rows[number]) => shown(pick(row.scalars, RANK_KEYS));
@@ -92,6 +93,7 @@ export function StructurePredictionWorkspace(props: StructurePredictionWorkspace
                 <h2 className="spw-title" title={job.name}>{predictionJobLabel(job)}</h2>
                 <div className="spw-chips">
                     <span className="spw-chip">{modelLabel}</span>
+                    {openddeCheckpoint && <span className="spw-chip">{openddeCheckpoint}</span>}
                     {seeds != null && seeds !== '' && <span className="spw-chip">seed {Array.isArray(seeds) ? seeds.join(', ') : String(seeds)}</span>}
                     <span className="spw-chip">{totalDesigns} {totalDesigns === 1 ? 'sample' : 'samples'}</span>
                     {molecule && <span className="spw-chip">{molecule.chains} {molecule.chains === 1 ? 'chain' : 'chains'}{molecule.protein ? ` · ${molecule.residues} aa` : ''}</span>}

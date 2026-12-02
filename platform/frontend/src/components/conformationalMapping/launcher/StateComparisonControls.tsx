@@ -1,4 +1,5 @@
 import type { CmTask } from '../conformationalMappingApi';
+import { backendDisplayLabel } from './helpers';
 import { inputClass, type LauncherState } from './types';
 
 interface StateComparisonControlsProps {
@@ -46,7 +47,7 @@ export function StateComparisonControls({ form, update }: StateComparisonControl
                             className={inputClass}
                         />
                     </label>
-                    {form.stateComparisonMode === 'reference' && (form.backend === 'protenix_v2_ensemble' || form.backend === 'bioemu2_ensemble') && (
+                    {form.stateComparisonMode === 'reference' && (form.backend === 'protenix_v2_ensemble' || form.backend === 'opendde_v2_ensemble' || form.backend === 'bioemu2_ensemble') && (
                         <div className="grid gap-3 sm:grid-cols-2">
                             <label className="space-y-1 text-sm">
                                 Reference ordered seed
@@ -57,7 +58,7 @@ export function StateComparisonControls({ form, update }: StateComparisonControl
                                 <input aria-label="Reference sample index" type="number" min={0} value={form.referenceSampleIndex} onChange={(event) => update('referenceSampleIndex', Number(event.target.value))} className={inputClass} />
                             </label>
                             <p className="sm:col-span-2 text-xs text-slate-500">
-                                Reference backend: {form.backend === 'bioemu2_ensemble' ? 'BioEmu2 (All-Atom Ensemble)' : 'Protenix v2 ensemble'}. The server resolves the registered snapshot and candidate authority.
+                                Reference backend: {backendDisplayLabel(form.backend)}. The server resolves the registered snapshot and candidate authority.
                             </p>
                         </div>
                     )}

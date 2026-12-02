@@ -44,7 +44,7 @@ export interface CmFrustratometerSourceInspection {
     mapped_residues: CmFrustratometerInspectableResidue[];
 }
 
-export type CmBackend = 'protenix_v2_ensemble' | 'bioemu2_ensemble' | 'confornets' | 'external_import';
+export type CmBackend = 'protenix_v2_ensemble' | 'opendde_v2_ensemble' | 'bioemu2_ensemble' | 'confornets' | 'external_import';
 export type CmSourceKind =
     | 'complex_snapshot'
     | 'structure_upload'
@@ -101,7 +101,7 @@ export const compileCmRuntimePolicy = (
     useDefaults: boolean,
     nCycle: number,
     nStep: number,
-): CmRuntimePolicy => backend !== 'protenix_v2_ensemble' || useDefaults
+): CmRuntimePolicy => (backend !== 'protenix_v2_ensemble' && backend !== 'opendde_v2_ensemble') || useDefaults
     ? { use_default_params: true }
     : { use_default_params: false, n_cycle: nCycle, n_step: nStep };
 
@@ -133,6 +133,21 @@ export interface CmConfornetsControls {
     compute_confidence: boolean;
     save_full_confidence: boolean;
     compute_evaluation: boolean;
+}
+
+export interface CmOpenDDEControls {
+    checkpoint: 'opendde_v2';
+    dtype: 'bf16' | 'fp32';
+    kernel_mode: 'auto' | '1' | '0';
+    low_memory: boolean;
+    numeric_mode: 'default' | 'compat';
+    enable_tf32: boolean;
+    enable_cache: boolean;
+    enable_fusion: boolean;
+    deterministic: boolean;
+    triatt_kernel: 'auto' | 'cuequivariance' | 'torch';
+    trimul_kernel: 'auto' | 'cuequivariance' | 'torch';
+    cp_size: number;
 }
 
 export type CmBioEmu2Mode = 'equilibrium' | 'structure';
@@ -314,6 +329,7 @@ export interface CmBioEmu2PropagationCoordinates {
 
 export type CmBackendCoordinates =
     | { backend: 'protenix_v2_ensemble'; target_id: string; ordered_seed: number; sample_index: number }
+    | { backend: 'opendde_v2_ensemble'; target_id: string; ordered_seed: number; sample_index: number }
     | {
         backend: 'bioemu2_ensemble';
         target_id: string;
@@ -386,6 +402,7 @@ export interface CmSubmitRequest extends ExecutionPlacement {
     registered_config_id?: string;
     registered_transfer_id?: string;
     confornets?: CmConfornetsControls;
+    opendde?: CmOpenDDEControls;
     bioemu2?: CmBioEmu2Settings;
 }
 

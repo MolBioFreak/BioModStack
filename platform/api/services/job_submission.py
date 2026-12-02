@@ -487,7 +487,7 @@ def _supports_colabfold_api_single_job(model_id: str, mode: str) -> bool:
     if normalized_model == "boltz_cp_experimental":
         return normalized_mode == "design"
 
-    return normalized_model in {"boltz2", "protenix"} and normalized_mode in {"predict", "complex"}
+    return normalized_model in {"boltz2", "protenix", "opendde"} and normalized_mode in {"predict", "complex"}
 
 
 def _default_msa_provider_for_job(model_id: str, mode: str) -> str:
@@ -681,6 +681,104 @@ def _validate_protenix_checkpoint_requirements(model_id: str, params: dict) -> N
     )
 
 
+_OPENDDE_CHECKPOINT_FILES = {
+    "opendde_v2": "opendde_v2.pt",
+    "opendde_v2_co": "opendde_v2_co.pt",
+}
+
+
+def _resolve_opendde_weights_dir(params: dict) -> Path:
+    opendde_weights_raw = (
+        params.get("opendde_weights")
+        or os.getenv("BMS_OPENDDE_WEIGHTS")
+        or (
+            Path(os.getenv("BMS_WEIGHTS", "")).expanduser() / "opendde"
+            if os.getenv("BMS_WEIGHTS")
+            else None
+        )
+    )
+    return (
+        Path(opendde_weights_raw).expanduser()
+        if opendde_weights_raw
+        else get_data_root() / "weights" / "opendde"
+    )
+
+
+def _validate_opendde_checkpoint_requirements(model_id: str, params: dict) -> None:
+    model_normalized = (model_id or "").strip().lower()
+    pred_method = str(params.get("pred_method", "")).strip().lower()
+    structure_validator = str(params.get("structure_validator", "")).strip().lower()
+    predictor = str(params.get("predictor", "")).strip().lower()
+    uses_opendde = (
+        model_normalized == "opendde"
+        or pred_method == "opendde"
+        or structure_validator == "opendde"
+        or predictor == "opendde"
+    )
+    if not uses_opendde:
+        return
+
+    from scripts.opendde_chemistry import (
+        validate_checkpoint_name,
+        validate_chemistry,
+        validate_component_files,
+    )
+    try:
+        selected_checkpoint = validate_checkpoint_name(params.get("opendde_checkpoint") or "opendde_v2")
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=422,
+            detail={"validation_errors": [str(exc)]},
+        ) from exc
+
+    raw_backend = str(params.get("opendde_msa_backend") or "").strip().lower()
+    if raw_backend == "local":
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "validation_errors": [
+                    "OpenDDE local MSA search is disabled; use Neurosnap (neurosnap_api) or ColabFold API (colabfold_api) controller preparation."
+                ]
+            },
+        )
+    if _to_bool(params.get("opendde_use_template", False)):
+        raise HTTPException(
+            status_code=422,
+            detail={"validation_errors": ["OpenDDE v2 template search is disabled (--use_template false is mandatory)."]},
+        )
+    if _to_bool(params.get("opendde_use_rna_msa", False)):
+        raise HTTPException(
+            status_code=422,
+            detail={"validation_errors": ["OpenDDE v2 RNA MSA search is disabled (--use_rna_msa false is mandatory)."]},
+        )
+    try:
+        validate_chemistry(params)
+        validate_component_files(params)
+    except Exception as exc:
+        raise HTTPException(
+            status_code=422,
+            detail={"validation_errors": [str(exc)]},
+        ) from exc
+
+    checkpoint_filename = _OPENDDE_CHECKPOINT_FILES[selected_checkpoint]
+    weights_dir = _resolve_opendde_weights_dir(params)
+    checkpoint_path = weights_dir / "checkpoint" / checkpoint_filename
+    if checkpoint_path.exists():
+        return
+
+    raise HTTPException(
+        status_code=422,
+        detail={
+            "validation_errors": [
+                (
+                    f"OpenDDE v2 checkpoint {selected_checkpoint!r} is required, but was not found at "
+                    f"{checkpoint_path}. Stage {checkpoint_filename} in the shared OpenDDE v2 weights directory before submitting."
+                )
+            ]
+        },
+    )
+
+
 def _validate_plr_validator_availability(registry, params: dict) -> None:
     selected = params.get("structure_validators")
     if not isinstance(selected, list):
@@ -689,6 +787,7 @@ def _validate_plr_validator_availability(registry, params: dict) -> None:
         "boltz2": "boltz2",
         "esmfold2": "esmfold2",
         "protenix_v2": "protenix",
+        "opendde_v2": "opendde",
     }
     unavailable = [
         validator
@@ -1561,6 +1660,7 @@ async def _create_job(
 
     _validate_protenix_template_requirements(job_data.model_id, job_data.params)
     _validate_protenix_checkpoint_requirements(job_data.model_id, job_data.params)
+    _validate_opendde_checkpoint_requirements(job_data.model_id, job_data.params)
     _validate_fampnn_checkpoint_requirements(job_data.model_id, job_data.params)
     _validate_antibody_runtime_paths(job_data.model_id, job_data.params)
     md_parent_attempt = None
@@ -1663,7 +1763,7 @@ async def _create_job(
                 status_code=422,
                 detail=(
                     "API MSA preparation is supported for "
-                    "structure launches (boltz2/protenix/esmfold2 predict|complex, "
+                    "structure launches (boltz2/protenix/opendde/esmfold2 predict|complex, "
                     "boltz_cp_experimental design)."
                 ),
             )
@@ -1697,6 +1797,7 @@ async def _create_job(
                 raise HTTPException(status_code=422, detail={"validation_errors": errors})
             _validate_protenix_template_requirements(job_data.model_id, generated_params)
             _validate_protenix_checkpoint_requirements(job_data.model_id, generated_params)
+            _validate_opendde_checkpoint_requirements(job_data.model_id, generated_params)
             _validate_fampnn_checkpoint_requirements(job_data.model_id, generated_params)
             _validate_antibody_runtime_paths(job_data.model_id, generated_params)
 
@@ -1743,7 +1844,7 @@ async def _create_job(
     estimate_model_id = job_data.model_id
     if job_data.mode == "maturation_child":
         estimate_model_id = "maturation_child"
-    if estimate_model_id == "protenix":
+    if estimate_model_id in {"protenix", "opendde"}:
         sequence_length = estimate_protenix_tokens(job_data.params, sequence_length)
     vram_estimate = estimate_vram(estimate_model_id, sequence_length, job_data.params)
     if (successor_source is not None and successor_source.awaiting_stage == "post_structure_validation"
@@ -1998,14 +2099,14 @@ async def _create_job(
             job_params['fampnn_analysis_declaration'] = deepcopy(fampnn_declaration)
             provenance_payload['fampnn_analysis_declaration'] = deepcopy(fampnn_declaration)
 
-        if any(key in job_params for key in ('msa_provider', 'protenix_msa_backend')):
+        if any(key in job_params for key in ('msa_provider', 'protenix_msa_backend', 'opendde_msa_backend')):
             from services.msa_policy import POLICY
             provenance_payload['msa_search_policy'] = {
                 'revision': POLICY['revision'],
                 'requested': {key: original_requested_params[key] for key in
-                              ('msa_provider', 'protenix_msa_backend') if key in original_requested_params},
+                              ('msa_provider', 'protenix_msa_backend', 'opendde_msa_backend') if key in original_requested_params},
                 'effective': {key: job_params[key] for key in
-                              ('msa_provider', 'protenix_msa_backend') if key in job_params},
+                              ('msa_provider', 'protenix_msa_backend', 'opendde_msa_backend') if key in job_params},
                 'disclosure': POLICY['disclosure'],
                 'provider_database_version': None,
             }
@@ -3079,12 +3180,13 @@ async def create_resubmitted_job(
 
     _validate_protenix_template_requirements(original_job.model_id, resubmit_params)
     _validate_protenix_checkpoint_requirements(original_job.model_id, resubmit_params)
+    _validate_opendde_checkpoint_requirements(original_job.model_id, resubmit_params)
     _validate_fampnn_checkpoint_requirements(original_job.model_id, resubmit_params)
     _validate_antibody_runtime_paths(original_job.model_id, resubmit_params)
 
     from services.gpu_orchestrator import estimate_vram, estimate_protenix_tokens
     resubmit_sequence_length = original_job.sequence_length or 300
-    if original_job.model_id == "protenix":
+    if original_job.model_id in {"protenix", "opendde"}:
         resubmit_sequence_length = estimate_protenix_tokens(
             resubmit_params,
             resubmit_sequence_length,

@@ -1,7 +1,7 @@
 import type { NativeBinderParameter } from './nativeBinderAuthoring';
 
 export const binderRoundDesigners = ['proteinmpnn', 'fampnn', 'caliby_binder'] as const;
-export const binderRoundPredictors = ['protenix', 'boltz2', 'esmfold2'] as const;
+export const binderRoundPredictors = ['protenix', 'opendde', 'boltz2', 'esmfold2'] as const;
 export type BinderRoundDesigner = typeof binderRoundDesigners[number];
 export type BinderRoundPredictor = typeof binderRoundPredictors[number];
 export interface BinderRoundStage { model_id: string; params: Record<string, UntypedApiValue> }

@@ -96,7 +96,7 @@ export const applyClonedJobDataAction = (
         setClonedValues({ ...data.params, name: data.name, ...(data.mode !== undefined ? { mode: data.mode } : {}) });
     } else if (
         (data.params?.mutagenesis_variants || data.params?.mutation_variant)
-        && ['boltz2', 'esmfold2', 'protenix', 'boltz_cp_experimental'].includes(data.model_id)
+        && ['boltz2', 'esmfold2', 'protenix', 'opendde', 'boltz_cp_experimental'].includes(data.model_id)
     ) {
         setWizardMode('templates');
         setSelectedTemplateId('structure_prediction');
@@ -114,9 +114,11 @@ export const applyClonedJobDataAction = (
             ? 'esmfold2'
             : data.model_id === 'protenix'
                 ? 'protenix'
-                : data.model_id === 'boltz_cp_experimental'
-                    ? 'fold_cp'
-                    : 'boltz';
+                : data.model_id === 'opendde'
+                    ? 'opendde'
+                    : data.model_id === 'boltz_cp_experimental'
+                        ? 'fold_cp'
+                        : 'boltz';
         setClonedValues({
             ...data.params,
             name: data.name,
@@ -195,13 +197,13 @@ export const applyClonedJobDataAction = (
         setClonedValues(draft);
         setDedicatedTemplateVersion((version) => version + 1);
         navigateDeNovo(deNovoNavigation(draft), true);
-    } else if (['boltz2', 'protenix'].includes(data.model_id) && (data.source_structure || ['predict', 'complex'].includes(data.mode))) {
+    } else if (['boltz2', 'protenix', 'opendde'].includes(data.model_id) && (data.source_structure || ['predict', 'complex'].includes(data.mode))) {
         setWizardMode('templates');
         setSelectedTemplateId('structure_prediction');
         setClonedValues({
             ...data.params,
             name: data.name,
-            pred_method: data.params.pred_method ?? (data.model_id === 'boltz2' ? 'boltz' : 'protenix'),
+            pred_method: data.params.pred_method ?? (data.model_id === 'boltz2' ? 'boltz' : data.model_id === 'opendde' ? 'opendde' : 'protenix'),
         });
     } else {
         // 7. Manual Mode
@@ -327,6 +329,7 @@ export const routeUserTemplateAction = (
     if (dedicatedTemplateId) {
         const templateModelId = template.model_id || template.params?.template_model_id;
         const isLegacyEsmfold2 = templateModelId === 'esmfold2';
+        const isLegacyOpendde = templateModelId === 'opendde';
         const isLegacyFoldCp = templateModelId === 'boltz_cp_experimental' || rawApiTemplateId === 'boltz_cp_experimental';
         const isLegacyBoltzGen = templateModelId === 'boltzgen';
         if (dedicatedTemplateId === 'conformational_mapping') {
@@ -339,11 +342,12 @@ export const routeUserTemplateAction = (
             ...template.params,
             name: loadedJobName,
             job_name: loadedJobName,
-            template_model_id: isLegacyEsmfold2 || isLegacyFoldCp || isLegacyBoltzGen ? undefined : templateModelId,
+            template_model_id: isLegacyEsmfold2 || isLegacyOpendde || isLegacyFoldCp || isLegacyBoltzGen ? undefined : templateModelId,
             modification_mode: templateModelId === 'protein_local_redesign'
                 ? 'redesign_structure'
                 : template.params?.modification_mode,
             ...(isLegacyEsmfold2 ? { pred_method: 'esmfold2' } : {}),
+            ...(isLegacyOpendde ? { pred_method: 'opendde' } : {}),
             ...(isLegacyFoldCp ? { pred_method: 'fold_cp' } : {}),
             ...(isLegacyBoltzGen ? { denovo_generator: 'boltzgen' } : {}),
             ...(templateModelId === 'bindcraft2' ? { denovo_generator: 'bindcraft2', model_id: 'bindcraft2', mode: template.mode ?? template.params?.mode ?? 'campaign' } : {}),

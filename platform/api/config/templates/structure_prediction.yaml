@@ -11,7 +11,7 @@ description: >
 
 stages:
   - name: Structure Prediction
-    tool: Boltz-2 / NVIDIA Fold-CP / Boltz API / Protenix V2 / ESMFold2
+    tool: Boltz-2 / NVIDIA Fold-CP / Boltz API / Protenix V2 / OpenDDE v2 / ESMFold2
     description: Run the selected predictor through the shared Structure launch surface.
   - name: Frustration Mapping
     tool: PyTorch Frustratometer
@@ -27,12 +27,13 @@ user_params:
   - name: pred_method
     label: Structure Predictor
     type: enum
-    enum: [boltz, fold_cp, boltz_api, protenix, esmfold2, boltz_protenix]
+    enum: [boltz, fold_cp, boltz_api, protenix, opendde, esmfold2, boltz_protenix]
     enum_labels:
       boltz: Boltz-2 (Fast, SOTA accuracy)
       fold_cp: NVIDIA Fold-CP (OEM context parallelism)
       boltz_api: Boltz API (Remote Boltz-2.1)
       protenix: Protenix V2
+      opendde: OpenDDE v2 (All-Atom Co-Folding & Constraints)
       esmfold2: ESMFold2
       boltz_protenix: Boltz-2 + Protenix V2 (Complex only)
     default: boltz
@@ -200,6 +201,211 @@ user_params:
       param: pred_method
       values: [boltz]
     
+  # === OpenDDE v2 Parameters (v2-only) ===
+  - name: opendde_checkpoint
+    label: '[OpenDDE v2] Checkpoint'
+    type: enum
+    enum: [opendde_v2, opendde_v2_co]
+    default: opendde_v2
+    description: OpenDDE v2 checkpoint variant (v2-only; opendde_v1 is excluded)
+    condition:
+      param: pred_method
+      values: [opendde]
+
+  - name: opendde_use_msa
+    label: '[OpenDDE v2] Use MSA'
+    type: boolean
+    default: true
+    description: Use controller-prepared Neurosnap/ColabFold protein MSA features
+    condition:
+      param: pred_method
+      values: [opendde]
+
+  - name: opendde_msa_backend
+    label: '[OpenDDE v2] MSA Backend'
+    type: enum
+    enum: [auto, colabfold_api, neurosnap_api, none]
+    default: auto
+    description: Controller-owned Neurosnap or ColabFold API MSA backend (local search disabled)
+    condition:
+      param: pred_method
+      values: [opendde]
+
+  - name: opendde_seeds
+    label: '[OpenDDE v2] Random Seeds'
+    type: string
+    default: '101'
+    description: Comma-separated integer seeds
+    condition:
+      param: pred_method
+      values: [opendde]
+
+  - name: opendde_n_sample
+    label: '[OpenDDE v2] Diffusion Samples per Seed'
+    type: integer
+    default: 5
+    minimum: 1
+    maximum: 32
+    description: Number of diffusion samples per seed
+    condition:
+      param: pred_method
+      values: [opendde]
+
+  - name: opendde_n_step
+    label: '[OpenDDE v2] Diffusion Steps'
+    type: integer
+    default: 200
+    minimum: 1
+    maximum: 1000
+    description: Number of diffusion denoising steps (200 recommended full quality)
+    condition:
+      param: pred_method
+      values: [opendde]
+
+  - name: opendde_n_cycle
+    label: '[OpenDDE v2] Recycling Cycles'
+    type: integer
+    default: 10
+    minimum: 1
+    maximum: 20
+    description: Number of Pairformer trunk recycling cycles
+    condition:
+      param: pred_method
+      values: [opendde]
+
+  - name: opendde_dtype
+    label: '[OpenDDE v2] Inference Precision'
+    type: enum
+    enum: [bf16, fp32]
+    default: bf16
+    description: Inference precision (bf16 default; fp32 full precision)
+    condition:
+      param: pred_method
+      values: [opendde]
+
+  - name: opendde_enable_cache
+    label: '[OpenDDE v2] Enable Diffusion Cache'
+    type: boolean
+    default: true
+    description: Cache shareable variables in the diffusion module
+    condition:
+      param: pred_method
+      values: [opendde]
+
+  - name: opendde_enable_fusion
+    label: '[OpenDDE v2] Enable Kernel Fusion'
+    type: boolean
+    default: true
+    description: Enable kernel fusion in the diffusion transformer
+    condition:
+      param: pred_method
+      values: [opendde]
+
+  - name: opendde_enable_tf32
+    label: '[OpenDDE v2] Enable TF32'
+    type: boolean
+    default: true
+    description: Enable TF32 for FP32 matmuls (disable when running tuned TFG guidance)
+    condition:
+      param: pred_method
+      values: [opendde]
+
+  - name: opendde_deterministic
+    label: '[OpenDDE v2] Deterministic Mode'
+    type: boolean
+    default: false
+    description: Enable deterministic PyTorch algorithms
+    condition:
+      param: pred_method
+      values: [opendde]
+
+  - name: opendde_kernel_mode
+    label: '[OpenDDE v2] OpenDDE-Kernel Mode'
+    type: enum
+    enum: [auto, '1', '0']
+    default: auto
+    description: OpenDDE-Kernel acceleration switch (OPENDDE_KERNEL=auto|1|0)
+    condition:
+      param: pred_method
+      values: [opendde]
+
+  - name: opendde_low_memory
+    label: '[OpenDDE v2] Low-Memory Kernel Mode'
+    type: boolean
+    default: false
+    description: Enable OPENDDE_KERNEL_MEMORY_MODE=low_memory for long complexes
+    condition:
+      param: pred_method
+      values: [opendde]
+
+  - name: opendde_numeric_mode
+    label: '[OpenDDE v2] Kernel Numeric Mode'
+    type: enum
+    enum: [default, compat]
+    default: default
+    description: OpenDDE-Kernel numeric parity mode
+    condition:
+      param: pred_method
+      values: [opendde]
+
+  - name: opendde_triatt_kernel
+    label: '[OpenDDE v2] Triangle Attention Kernel'
+    type: enum
+    enum: [auto, cuequivariance, torch]
+    default: auto
+    description: Triangle attention backend
+    condition:
+      param: pred_method
+      values: [opendde]
+
+  - name: opendde_trimul_kernel
+    label: '[OpenDDE v2] Triangle Multiplication Kernel'
+    type: enum
+    enum: [auto, cuequivariance, torch]
+    default: auto
+    description: Triangle multiplicative update backend
+    condition:
+      param: pred_method
+      values: [opendde]
+
+  - name: opendde_use_tfg_guidance
+    label: '[OpenDDE v2] Enable TFG Guidance'
+    type: boolean
+    default: false
+    description: Enable Training-Free Guidance (--use_tfg_guidance) for constraint.contact/epitope
+    condition:
+      param: pred_method
+      values: [opendde]
+
+  - name: opendde_tfg_rigid
+    label: '[OpenDDE v2] TFG Rigid Overrides'
+    type: string_list
+    required: false
+    description: Repeatable --tfg_rigid KEY=VALUE overrides
+    condition:
+      param: pred_method
+      values: [opendde]
+
+  - name: opendde_need_atom_confidence
+    label: '[OpenDDE v2] Emit Atom Confidence and PAE'
+    type: boolean
+    default: true
+    description: Compute full_data_sample_*.json (atom pLDDT, token-pair PAE/PDE, contact_probs)
+    condition:
+      param: pred_method
+      values: [opendde]
+
+  - name: opendde_cp_size
+    label: '[OpenDDE v2] Context-Parallel GPU Count'
+    type: integer
+    default: 1
+    minimum: 1
+    maximum: 8
+    description: Multi-GPU context parallelism degree via torchrun + OpenDDE-Kernel
+    condition:
+      param: pred_method
+      values: [opendde]
+
   # === Parallelization / Stress Test ===
   - name: num_parallel_jobs
     label: Parallel Jobs

@@ -34,6 +34,14 @@ import {
     type StructurePredictionMode,
 } from '../../components/structurePredictionUiState.js';
 import type { ModelDocumentationTopic } from '../../components/ModelDocumentationLinks';
+import {
+    openddeChemistryErrors,
+    openddeSettingsErrors,
+    remapOpenDDEEndpoints,
+    serializeOpenDDEDistanceConstraint,
+    serializeOpenDDETfgConstraint,
+    type OpenDDESettings,
+} from '../../components/openddeChemistry';
 import type { Chain } from '../../utils/pdbUtils';
 import {
     extractInitialMutagenesisVariants,
@@ -69,7 +77,9 @@ export function useStructurePredictionController({
         protenixModelWeights, protenixSeeds, protenixNSample, protenixNStep, protenixNCycle, savedProtenixUseTemplate,
         protenixUseMsa, protenixTargetGeometryMode, setProtenixTargetGeometryMode, numParallelJobs,
         bcpCpTopology, bcpRequestedSizeCp, bcpOutputFormat, bcpWriteFullPae, bcpSeed, esmfold2Settings,
-        msaPreset, msaForceRefresh, setMsaForceRefresh, msaCacheOnly, msaAllowEmptyFallback, msaProvider, msaBackend,
+        initialIsOpendde, openddeSettings, setOpenddeSettings, openddeDistanceConstraint, setOpenddeDistanceConstraint,
+        openddeTfgConstraint, setOpenddeTfgConstraint,
+        msaPreset, msaForceRefresh, setMsaForceRefresh, msaCacheOnly, msaAllowEmptyFallback, msaProvider, setMsaProvider, msaBackend, setMsaBackend,
         colabfoldMsa, neurosnapMsa, colabfoldApiHost, colabfoldApiMinInterval, colabfoldApiPollInterval,
         colabfoldEndpointConfigurable, boltzCpGpuSettings,
     } = modelState;
@@ -120,7 +130,7 @@ export function useStructurePredictionController({
         setPrimaryChemistry((previous) => previous.sequence === sequence.trim() ? previous : updateProtenixComponent(previous, { sequence: sequence.trim() }));
     }, [sequence]);
     const [protenixBonds, setProtenixBonds] = useState<ProtenixBond[] | undefined>(() => structuredClone(initialValues?.covalent_bonds));
-    const [protenixConstraint, setProtenixConstraint] = useState<ProtenixConstraint | undefined>(() => structuredClone(initialValues?.constraint));
+    const [protenixConstraint, setProtenixConstraint] = useState<ProtenixConstraint | undefined>(() => structuredClone(initialIsOpendde ? initialValues?.protenix_constraint : initialValues?.constraint));
     const [originalComponentIds, setOriginalComponentIds] = useState<string[]>(() => (initialValues?.complex_components ?? []).map((_: ProtenixComponent, index: number) => `saved:${index}`));
     const [nativeLigands, setNativeLigands] = useState<LigandEntry[]>(() => {
         const components = initialValues?.complex_components;
@@ -199,7 +209,10 @@ export function useStructurePredictionController({
         || (primaryChemistry as ProtenixComponent & { cyclic?: boolean }).cyclic || boltzConstraints?.length || boltzProperties?.length
         || primaryChemistry.msa !== undefined || primaryChemistry.pairedMsa !== undefined || primaryChemistry.unpairedMsa !== undefined
         || primaryChemistry.pairedMsaPath || primaryChemistry.unpairedMsaPath || primaryChemistry.templatesPath
-        || protenixBonds?.length || protenixConstraint || esmBonds?.length || esmDistograms?.length
+        || protenixBonds?.length || protenixConstraint
+        || Boolean(serializeOpenDDEDistanceConstraint(openddeDistanceConstraint))
+        || Boolean(serializeOpenDDETfgConstraint(openddeTfgConstraint))
+        || esmBonds?.length || esmDistograms?.length
         || Object.values(esmComponents).some((v) => v && (v.modifications?.length || v.msa !== undefined || v.msa_path)),
     );
     const complexMode = ligands.length > 0 || Boolean(initialPrimaryProteinComponent) || hasSingleChainChemistry;
@@ -233,6 +246,7 @@ export function useStructurePredictionController({
     const usesBoltz = predictorFamilies.includes('boltz');
     const usesFoldCp = predictorFamilies.includes('fold_cp');
     const usesProtenix = predictorFamilies.includes('protenix');
+    const usesOpendde = predictorFamilies.includes('opendde');
     const usesEsmFold2 = predictorFamilies.includes('esmfold2');
     const chemistryComponents = useMemo(() => buildComplexComponents(true).components as ProtenixComponent[], [buildComplexComponents]);
     const chemistryRoster = chemistryComponents.map(protenixEntityKey);
@@ -255,9 +269,12 @@ export function useStructurePredictionController({
     }, [chemistryComponents]);
     if (JSON.stringify(chemistryRoster) !== JSON.stringify(endpointRoster)) {
         const remapped = remapProtenixEndpoints(endpointRoster, chemistryRoster, protenixBonds, protenixConstraint);
+        const openddeRemapped = remapOpenDDEEndpoints(endpointRoster, chemistryRoster, undefined, openddeDistanceConstraint, openddeTfgConstraint);
         setEndpointRoster(chemistryRoster);
         setProtenixBonds(remapped.bonds);
         setProtenixConstraint(remapped.constraint);
+        setOpenddeDistanceConstraint(openddeRemapped.distanceConstraint);
+        setOpenddeTfgConstraint(openddeRemapped.tfgConstraint);
     }
     const changeChemistryComponent = (id: string, patch: Partial<ProtenixComponent>) => {
         if (patch.id !== undefined && chemistryComponents.find((c) => protenixEntityKey(c) === id)?.id === sequenceBatchComponentId) setSequenceBatchComponentId(patch.id);
@@ -268,8 +285,21 @@ export function useStructurePredictionController({
             if (patch.sequence !== undefined) setSequence(patch.sequence);
         } else setLigands((previous) => previous.map((component) => protenixEntityKey(component) === id ? { ...updateProtenixComponent(component, patch), name: patch.name ?? component.name } : component));
     };
-    const chemistryErrors = usesProtenix ? protenixEndpointErrors(chemistryComponents.map((c) => c.id), protenixBonds, protenixConstraint) : [];
-    const msaNeeded = (usesBoltz && !isBoltzApi && boltzUseMsa) || (usesFoldCp && boltzUseMsa) || (usesProtenix && protenixUseMsa) || (usesEsmFold2 && esmfold2Settings.use_msa);
+    const chemistryErrors = [
+        ...(usesProtenix ? protenixEndpointErrors(chemistryComponents.map((c) => c.id), protenixBonds, protenixConstraint) : []),
+        ...(usesOpendde ? [
+            ...openddeSettingsErrors(openddeSettings),
+            ...openddeChemistryErrors(chemistryComponents.map((c) => c.id), protenixBonds, openddeDistanceConstraint, openddeTfgConstraint),
+        ] : []),
+    ];
+    const handleOpenddeSettingsChange = (next: OpenDDESettings) => {
+        setOpenddeSettings(next);
+        if (next.opendde_msa_backend !== openddeSettings.opendde_msa_backend && next.opendde_msa_backend !== 'none') {
+            setMsaProvider(next.opendde_msa_backend);
+            setMsaBackend(next.opendde_msa_backend);
+        }
+    };
+    const msaNeeded = (usesBoltz && !isBoltzApi && boltzUseMsa) || (usesFoldCp && boltzUseMsa) || (usesProtenix && protenixUseMsa) || (usesOpendde && openddeSettings.opendde_use_msa && openddeSettings.opendde_msa_backend !== 'none') || (usesEsmFold2 && esmfold2Settings.use_msa);
 
     useEffect(() => {
         if (['both', 'all'].includes(String(predictor)) || predictor === resolvedPredictorSelection.canonicalSelection || !resolvedPredictorSelection.valid) return;
@@ -286,7 +316,7 @@ export function useStructurePredictionController({
         initialValues, jobName, primaryInput, primarySequenceError: primaryRecord.error, sequence, sequenceName, primaryChainId, executionTargetId,
         continuationSource, continuationCandidateSource, continuationRecipe, continuationChains, continuationChain,
         resolvedPredictorSelection, launchConfig, numParallelJobs, pinnedGpus, lockGpus, allowRetries, runFrustratometer, frustratometerSettings,
-        isBoltzCpLaunch, usesFoldCp, esmfold2Settings, chemistryComponents, esmComponents, esmBonds, esmDistograms, sequenceAnnotationOrigins,
+        isBoltzCpLaunch, usesFoldCp, usesOpendde, esmfold2Settings, openddeSettings, openddeDistanceConstraint, openddeTfgConstraint, chemistryComponents, esmComponents, esmBonds, esmDistograms, sequenceAnnotationOrigins,
         bcpRequestedSizeCp, bcpOutputFormat, bcpWriteFullPae, bcpSeed, bcpCpTopology, boltzCpGpuIds: boltzCpGpuSettings.gpuIds, boltzCpSizeCp: boltzCpGpuSettings.sizeCp,
         boltzSeed, boltzConstraints, boltzProperties, boltzUseMsa, boltzRecyclingSteps, boltzSamplingSteps, boltzNumSamples, boltzUsePotentials,
         boltzMaxParallelSamples, boltzTargetGeometryMode, boltzMethod, protenixBonds, protenixConstraint, protenixModelWeights, protenixSeeds,
@@ -371,7 +401,7 @@ export function useStructurePredictionController({
         setPrimaryChemistry(components.find((c) => c.id === chosen.id)!);
         setNativeLigands(components.filter((c) => c.id !== chosen.id).map((c) => ({ ...c, name: c.name ?? '' })));
         setSequence(chosen.sequence ?? ''); setPrimaryChainId(chosen.id);
-        setProtenixBonds(bonds); setProtenixConstraint(undefined);
+        setProtenixBonds(bonds); setProtenixConstraint(undefined); setOpenddeDistanceConstraint(undefined); setOpenddeTfgConstraint(undefined);
         setSequenceAnnotationOrigins(Object.fromEntries(components.filter((c) => c.sequence).map((c) => [protenixEntityKey(c), c.sequence!])));
         setContinuationChain(`${entry.model_number}:${chosen.id}`);
         setContinuationSource(continuationCandidateSource ? { ...continuationCandidateSource, model_number: entry.model_number } : undefined);
@@ -410,9 +440,10 @@ export function useStructurePredictionController({
         const topics: ModelDocumentationTopic[] = [];
         if (usesBoltz) topics.push('boltz2');
         if (usesProtenix) topics.push('protenix');
+        if (usesOpendde) topics.push('opendde');
         if (usesEsmFold2) topics.push('esmfold2');
         return topics.length > 0 ? topics : ['boltz2'];
-    }, [isBoltzCpLaunch, usesBoltz, usesProtenix, usesEsmFold2]);
+    }, [isBoltzCpLaunch, usesBoltz, usesProtenix, usesOpendde, usesEsmFold2]);
 
     return {
         ...modelState,
@@ -427,7 +458,7 @@ export function useStructurePredictionController({
         launchError, submitMutation, boltzApiSubmitMutation, batchEntriesPreview, hasBatchEntries, complexMode,
         proteinBatchTargets, resolvedSequenceBatchComponentId, replacementError, sequenceError, predictionMode,
         resolvedPredictorSelection, predictorOptions, selectedPredictorId, isBoltzApi, isBoltzCpLaunch, submitTarget,
-        usesBoltz, usesFoldCp, usesProtenix, usesEsmFold2, chemistryComponents, changeChemistryComponent, chemistryErrors,
+        usesBoltz, usesFoldCp, usesProtenix, usesOpendde, usesEsmFold2, handleOpenddeSettingsChange, chemistryComponents, changeChemistryComponent, chemistryErrors,
         boltzCpPlacementError, currentTemplateParams, workflowRequest,
         msaCacheLoading, msaCacheError, msaCacheReady, msaCacheSummary,
         activeBatchTargetChainId, activeBatchTargetSequence, activeBatchTargetChain, handleApplyVariantsToBatch,

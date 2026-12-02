@@ -66,7 +66,7 @@ export function useConformationalMappingController({
     const { exactSources, sourceRegistry, structureSources, localPreviewUrl, setSourceKind } = sourceBrowser;
 
     const selectedSnapshot = exactSources.find((source) => source.source_id === form.snapshotId && source.source_kind === 'complex_snapshot');
-    const isComplexSnapshotBackend = form.backend === 'protenix_v2_ensemble' || form.backend === 'bioemu2_ensemble';
+    const isComplexSnapshotBackend = form.backend === 'protenix_v2_ensemble' || form.backend === 'opendde_v2_ensemble' || form.backend === 'bioemu2_ensemble';
     const frustratometerRequestedSourceId = isComplexSnapshotBackend
         ? form.snapshotId
         : form.backend === 'confornets'
@@ -163,7 +163,7 @@ export function useConformationalMappingController({
     const selectedInputBytes = form.backend === 'external_import'
         ? form.importIds.reduce((total, id) => total + (sourceRegistry.find((source) => source.source_id === id)?.bytes || 0), 0)
         : selectedSnapshot?.bytes || 0;
-    const planningMiBPerCandidate = form.backend === 'protenix_v2_ensemble' ? 80 : form.backend === 'bioemu2_ensemble' ? 40 : form.backend === 'confornets' ? 45 : 24;
+    const planningMiBPerCandidate = (form.backend === 'protenix_v2_ensemble' || form.backend === 'opendde_v2_ensemble') ? 80 : form.backend === 'bioemu2_ensemble' ? 40 : form.backend === 'confornets' ? 45 : 24;
     const parsedBioEmu2Contacts = useMemo(() => parseBioEmu2Contacts(form.bioemu2Contacts), [form.bioemu2Contacts]);
     const estimatedStorageGiB = (selectedInputBytes + expectedCount * planningMiBPerCandidate * 1024 * 1024) / (1024 ** 3);
 
@@ -226,7 +226,7 @@ export function useConformationalMappingController({
                 referenceOrderedSeed: enteringBioEmu2 ? 42 : current.referenceOrderedSeed,
             };
         });
-        setSourceKind(backend === 'protenix_v2_ensemble' || backend === 'bioemu2_ensemble' ? 'complex_snapshot' : backend === 'confornets' ? 'protein_sequence' : 'structure_upload');
+        setSourceKind(backend === 'protenix_v2_ensemble' || backend === 'opendde_v2_ensemble' || backend === 'bioemu2_ensemble' ? 'complex_snapshot' : backend === 'confornets' ? 'protein_sequence' : 'structure_upload');
     };
     const addBioEmu2Contact = () => {
         const defaultChainA = availableChainIds[0] || 'A';

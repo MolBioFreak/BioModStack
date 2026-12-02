@@ -29,6 +29,7 @@ import type {
 
 export const APPROVED_CM_CONTRACTS = new Set([
     'conformational_mapping_protenix_v1',
+    'conformational_mapping_opendde_v1',
     'conformational_mapping_bioemu2_v1',
     'conformational_mapping_confornets_v1',
     'conformational_mapping_import_v1',
@@ -338,10 +339,11 @@ const parseEnsemblePropagation = (value: unknown): CmBioEmu2PropagationSettings 
 };
 const validateCoordinates = (value: Record<string, unknown>): void => {
     string(value.target_id, 'Candidate target coordinate is missing');
-    if (value.backend === 'protenix_v2_ensemble') {
-        const seedValue = integer(value.ordered_seed, 'Protenix seed coordinate is malformed');
-        if (seedValue < -2147483648 || seedValue > 2147483647) throw new Error('Protenix seed coordinate is outside signed 32-bit range');
-        integer(value.sample_index, 'Protenix sample coordinate is malformed', 0);
+    if (value.backend === 'protenix_v2_ensemble' || value.backend === 'opendde_v2_ensemble') {
+        const label = value.backend === 'opendde_v2_ensemble' ? 'OpenDDE v2' : 'Protenix';
+        const seedValue = integer(value.ordered_seed, `${label} seed coordinate is malformed`);
+        if (seedValue < -2147483648 || seedValue > 2147483647) throw new Error(`${label} seed coordinate is outside signed 32-bit range`);
+        integer(value.sample_index, `${label} sample coordinate is malformed`, 0);
         return;
     }
     if (value.backend === 'bioemu2_ensemble') {
@@ -619,7 +621,7 @@ export const candidateLabel = (candidate: CmCandidate): string => {
         }
         throw new Error('BioEmu2 propagation coordinate propagation_mode is invalid');
     }
-    if (backend === 'protenix_v2_ensemble' || backend === 'bioemu2_ensemble') {
+    if (backend === 'protenix_v2_ensemble' || backend === 'opendde_v2_ensemble' || backend === 'bioemu2_ensemble') {
         return `${target} · seed ${String(coordinate.ordered_seed)} · sample ${Number(coordinate.sample_index) + 1}`;
     }
     if (backend === 'confornets') {

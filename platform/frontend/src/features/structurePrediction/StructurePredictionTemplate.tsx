@@ -4,7 +4,8 @@ import { ChemistryAndSubmitSection } from './ChemistryAndSubmitSection';
 import { ContinuationVerificationSection } from './ContinuationVerificationSection';
 import { HeaderAndPredictorSection } from './HeaderAndPredictorSection';
 import { MsaOptionsPanel } from './MsaOptionsPanel';
-import { Esmfold2SettingsPanel, ProtenixSettingsPanel } from './ProtenixAndEsmSettingsPanel';
+import type { OpenDDEMsaBackend } from '../../components/openddeChemistry';
+import { Esmfold2SettingsPanel, OpenDDESettingsPanel, ProtenixSettingsPanel } from './ProtenixAndEsmSettingsPanel';
 import { SequenceAndBatchSection } from './SequenceAndBatchSection';
 import { TargetGeometrySection } from './TargetGeometrySection';
 import type { StructurePredictionTemplateProps } from './types';
@@ -16,6 +17,7 @@ export function StructurePredictionTemplate(props: StructurePredictionTemplatePr
     const ctrl = useStructurePredictionController(props);
     const showBoltzParams = (ctrl.usesBoltz || ctrl.usesFoldCp) && !ctrl.isBoltzApi;
     const showProtenixParams = ctrl.usesProtenix;
+    const showOpenddeParams = ctrl.usesOpendde;
     const showEsmFold2Params = ctrl.usesEsmFold2;
 
     return (
@@ -204,7 +206,15 @@ export function StructurePredictionTemplate(props: StructurePredictionTemplatePr
                     />
                 )}
 
-                {((showBoltzParams && ctrl.boltzUseMsa) || (showProtenixParams && ctrl.protenixUseMsa) || (showEsmFold2Params && ctrl.esmfold2Settings.use_msa)) && (
+                {showOpenddeParams && (
+                    <OpenDDESettingsPanel
+                        structureDocumentationTopics={ctrl.structureDocumentationTopics}
+                        openddeSettings={ctrl.openddeSettings}
+                        onOpenddeSettingsChange={ctrl.handleOpenddeSettingsChange}
+                    />
+                )}
+
+                {((showBoltzParams && ctrl.boltzUseMsa) || (showProtenixParams && ctrl.protenixUseMsa) || (showOpenddeParams && ctrl.openddeSettings.opendde_use_msa && ctrl.openddeSettings.opendde_msa_backend !== 'none') || (showEsmFold2Params && ctrl.esmfold2Settings.use_msa)) && (
                     <MsaOptionsPanel
                         showMsaOptions={ctrl.showMsaOptions}
                         setShowMsaOptions={ctrl.setShowMsaOptions}
@@ -213,7 +223,13 @@ export function StructurePredictionTemplate(props: StructurePredictionTemplatePr
                         msaCacheError={ctrl.msaCacheError}
                         msaCacheReady={ctrl.msaCacheReady}
                         msaProvider={ctrl.msaProvider}
-                        onSelectMsaProvider={(provider) => { ctrl.setMsaProvider(provider); ctrl.setMsaBackend(provider); }}
+                        onSelectMsaProvider={(next) => {
+                            ctrl.setMsaProvider(next);
+                            ctrl.setMsaBackend(next);
+                            if (next !== 'local') {
+                                ctrl.setOpenddeSettings((prev) => (prev.opendde_msa_backend === 'none' ? prev : { ...prev, opendde_msa_backend: next as OpenDDEMsaBackend }));
+                            }
+                        }}
                         colabfoldMsa={ctrl.colabfoldMsa}
                         setColabfoldMsa={ctrl.setColabfoldMsa}
                         neurosnapMsa={ctrl.neurosnapMsa}

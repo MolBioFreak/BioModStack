@@ -1,4 +1,4 @@
-export const PROTEIN_LOCAL_VALIDATORS = ['boltz2', 'esmfold2', 'protenix_v2'] as const;
+export const PROTEIN_LOCAL_VALIDATORS = ['boltz2', 'esmfold2', 'protenix_v2', 'opendde_v2'] as const;
 
 export type ProteinLocalValidator = (typeof PROTEIN_LOCAL_VALIDATORS)[number];
 
@@ -14,8 +14,8 @@ export function normalizeProteinLocalValidators(
     } else {
         selected = raw;
     }
-    if (!Array.isArray(selected) || selected.length < 1 || selected.length > 3) {
-        throw new Error('structure_validators must select between one and three validators');
+    if (!Array.isArray(selected) || selected.length < 1 || selected.length > 4) {
+        throw new Error('structure_validators must select between one and four validators');
     }
     if (selected.some((value) => typeof value !== 'string' || !validatorSet.has(value))) {
         throw new Error('structure_validators contains an unsupported validator');

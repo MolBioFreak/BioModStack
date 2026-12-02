@@ -541,6 +541,9 @@ MODEL_MODE_WORKFLOW_ENTRYPOINTS: Dict[Tuple[str, str], str] = {
     ("esmfold2", "blind_pose"): "workflows/binder_blind_pose.nf",
     ("boltz2", "complex"): COMPLEX_PREDICTION_ENTRYPOINT,
     ("protenix", "complex"): COMPLEX_PREDICTION_ENTRYPOINT,
+    ("opendde", "predict"): STRUCTURE_PREDICTION_ENTRYPOINT,
+    ("opendde", "complex"): COMPLEX_PREDICTION_ENTRYPOINT,
+    ("opendde", "design_backbone"): "workflows/denovo_generation.nf",
 
     # Internal generators selected through the supported antibody parent only.
     ("antibody_denovo", "nanobody_binder"): "workflows/protein_design.nf",
@@ -570,6 +573,7 @@ def _params_request_complex_prediction(params: Optional[Dict[str, Any]]) -> bool
             "complex_components",
             "complex_json_path",
             "complex_batch_dir",
+            "opendde_complex_components_file",
         )
     )
 
@@ -620,11 +624,11 @@ def resolve_nextflow_entrypoint(
         and normalized_mode == "de_novo_design"
     ):
         gen = str((params or {}).get("generator") or "rfd4_proteina").strip().lower()
-        if gen in {"disco", "laproteina"}:
+        if gen in {"disco", "laproteina", "opendde_co"}:
             return "workflows/denovo_generation.nf"
         raise ValueError(f"Unsupported de_novo_design generator: '{gen}'")
 
-    if normalized_model_id in {"boltz2", "protenix"} and _params_request_complex_prediction(params):
+    if normalized_model_id in {"boltz2", "protenix", "opendde"} and _params_request_complex_prediction(params):
         return COMPLEX_PREDICTION_ENTRYPOINT
 
     model_mode_entrypoint = MODEL_MODE_WORKFLOW_ENTRYPOINTS.get((normalized_model_id, normalized_mode))
@@ -1337,6 +1341,42 @@ def _normalize_protenix_msa_backend(value: object) -> str:
     if backend in {"auto", "local", "colabfold_api", "neurosnap_api", "none", "esm"}:
         return backend
     return ""
+
+
+def _is_opendde_job(model_id: str, params: Dict[str, Any]) -> bool:
+    if (model_id or "").lower() == "opendde":
+        return True
+    pred_method = str(params.get("pred_method", "")).strip().lower()
+    if pred_method in {"opendde", "opendde_v2", "opendde_v2_co"}:
+        return True
+    structure_validator = str(params.get("structure_validator", "")).strip().lower()
+    if structure_validator in {"opendde", "opendde_v2", "opendde_v2_co"}:
+        return True
+    if str(params.get("pcad_backend", "")).strip().lower() == "opendde_co":
+        return True
+    raw_validators = params.get("structure_validators") or params.get("plr_structure_validators")
+    if isinstance(raw_validators, list):
+        tokens = [str(v).strip().lower() for v in raw_validators]
+    elif isinstance(raw_validators, str):
+        tokens = [v.strip().lower() for v in raw_validators.split(",") if v.strip()]
+    else:
+        tokens = []
+    return any(tok in {"opendde", "opendde_v2", "opendde_v2_co"} for tok in tokens)
+
+
+def _normalize_opendde_msa_backend(value: object) -> str:
+    if value is None:
+        return ""
+    backend = str(value).strip().lower()
+    if not backend:
+        return ""
+    if backend == "local":
+        raise ValueError("OpenDDE local MSA search is forbidden; use Neurosnap or ColabFold API controller preparation")
+    if backend == "neurosnap":
+        return "neurosnap_api"
+    if backend in {"auto", "colabfold_api", "neurosnap_api", "none"}:
+        return backend
+    raise ValueError(f"Unsupported opendde_msa_backend: {value!r}; expected auto, colabfold_api, neurosnap_api, or none")
 
 
 def _dynamic_gpu_cpu_pool_threads() -> int:
@@ -2612,6 +2652,8 @@ def _map_nextflow_process_to_stage(raw_stage: str) -> str:
         stage = 'proteinmpnn'  # ProteinMPNN (vanilla)
     elif 'protenix' in stage_clean:
         stage = 'protenix'  # Protenix structure prediction
+    elif 'opendde' in stage_clean:
+        stage = 'opendde'  # OpenDDE v2 structure prediction
     elif 'doradobasecall' in stage_clean:
         stage = 'dorado_basecall'
     elif 'doradoalign' in stage_clean:
@@ -3119,6 +3161,13 @@ async def launch_nextflow_job(
                 if _normalize_msa_preset(launch_params.get("msa_preset", "fast")) == "maximum"
                 else "auto"
             )
+    if _is_opendde_job(model_id, launch_params):
+        use_opendde_msa = _coerce_bool(launch_params.get("opendde_use_msa", True), default=True)
+        normalized_opendde_backend = _normalize_opendde_msa_backend(launch_params.get("opendde_msa_backend"))
+        if normalized_opendde_backend:
+            launch_params["opendde_msa_backend"] = normalized_opendde_backend
+        elif use_opendde_msa:
+            launch_params["opendde_msa_backend"] = "auto"
 
     async with async_session() as session:
         # Update job to running
@@ -3146,6 +3195,7 @@ async def launch_nextflow_job(
                 launch_params, boltzgen_notes = await prepare_boltzgen_params_for_launch(launch_params)
             preflight_notes: List[str] = list(boltzgen_notes)
             is_protenix = _is_protenix_job(model_id, launch_params)
+            is_opendde = _is_opendde_job(model_id, launch_params)
             if is_protenix:
                 launch_params, preflight_notes = _apply_protenix_preflight(launch_params)
                 if preflight_notes:
@@ -3230,7 +3280,7 @@ async def launch_nextflow_job(
             # by a separate controller parser or compiled twice.
             prepared_invocation = None
             msa_params = launch_params
-            if not checkpoint_resume and model_id in {'protenix', 'boltz2', 'boltz_cp_experimental'}:
+            if not checkpoint_resume and model_id in {'protenix', 'opendde', 'boltz2', 'boltz_cp_experimental'}:
                 gpu_id = _resolve_launch_gpu_id(job, launch_params, model_id)
                 if gpu_id is not None:
                     launch_params['gpu_id'] = gpu_id
@@ -3258,6 +3308,7 @@ async def launch_nextflow_job(
             else:
                 launch_params = {**launch_params, **{key: prepared_params[key]
                     for key in ('protenix_prepared_msa_dir', 'protenix_prepared_msa_sha256',
+                                'opendde_prepared_msa_dir', 'opendde_prepared_msa_sha256',
                                 'boltz_prepared_msa_dir', 'boltz_prepared_msa_sha256', 'bcp_input_path')
                     if key in prepared_params}}
             if job.execution_target_id:
@@ -3274,7 +3325,7 @@ async def launch_nextflow_job(
                     **({'prepared_invocation': prepared_invocation} if prepared_invocation is not None else {}))
                 remote_command = list(remote_invocation.command)
                 remote_environment = {"NXF_ANSI_LOG": "false"}
-                if is_protenix:
+                if is_protenix or is_opendde:
                     remote_environment["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
                 stage_report_token, stage_report_digest = stage_reporting.issue_stage_report_token()
                 provenance = dict(job.provenance or {})
@@ -3411,7 +3462,7 @@ async def launch_nextflow_job(
             else:
                 env.pop("CUDA_VISIBLE_DEVICES", None)
                 logger.info(f"[GPU] Job {job_id} has no scheduler GPU assignment; CUDA visibility cleared")
-            if is_protenix:
+            if is_protenix or is_opendde:
                 # Reduces allocator fragmentation spikes on large pair/MSA tensors.
                 env.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
             
@@ -3934,7 +3985,7 @@ def resolve_nextflow_executable() -> str:
     )
 
 
-PLR_STRUCTURE_VALIDATORS = ("boltz2", "esmfold2", "protenix_v2")
+PLR_STRUCTURE_VALIDATORS = ("boltz2", "esmfold2", "protenix_v2", "opendde_v2")
 
 
 def normalize_plr_structure_validators(params: Dict[str, Any]) -> Dict[str, Any]:
@@ -3946,7 +3997,7 @@ def normalize_plr_structure_validators(params: Dict[str, Any]) -> Dict[str, Any]
         if legacy is True:
             selected = ["boltz2"]
         elif legacy is False:
-            raise ValueError("structure_validators must select between one and three validators")
+            raise ValueError("structure_validators must select between one and four validators")
         else:
             selected = ["protenix_v2"]
     else:
@@ -3955,7 +4006,7 @@ def normalize_plr_structure_validators(params: Dict[str, Any]) -> Dict[str, Any]
     if not isinstance(selected, list):
         raise ValueError("structure_validators must be a list")
     if not 1 <= len(selected) <= len(PLR_STRUCTURE_VALIDATORS):
-        raise ValueError("structure_validators must select between one and three validators")
+        raise ValueError("structure_validators must select between one and four validators")
     if any(not isinstance(value, str) or value not in PLR_STRUCTURE_VALIDATORS for value in selected):
         raise ValueError("structure_validators contains an unsupported validator")
     if len(set(selected)) != len(selected):
@@ -4000,6 +4051,12 @@ def compile_controller_protenix_input(params: Dict[str, Any]) -> list:
         sys.path.insert(0, str(ROOT / 'scripts'))
     from prepare_protenix_msa import load_native_protenix_input
     return load_native_protenix_input(params)
+
+
+def compile_controller_opendde_input(params: Dict[str, Any]) -> list:
+    """Use the same native adapter as OpenDDEPredict/PrepOpenDDEComplex."""
+    from scripts.prepare_opendde_msa import load_native_opendde_input
+    return load_native_opendde_input(params)
 
 
 def build_job_nextflow_command(job, params, output_dir, *, compiled_parameters=None,
@@ -4191,7 +4248,7 @@ def _native_plan_metadata_settings(model_id, params):
     if not isinstance(document, dict):
         raise ValueError('Selected native configuration must be an object')
     settings[key] = document
-    if key == 'cm_request' and document.get('backend') in {'protenix_v2_ensemble', 'bioemu2_ensemble'}:
+    if key == 'cm_request' and document.get('backend') in {'protenix_v2_ensemble', 'opendde_v2_ensemble', 'bioemu2_ensemble'}:
         registry_path = path.parent / 'cm_runtime_registry_v1.json'
         if registry_path.is_file():
             from scripts.lib.portable_inputs import _contained
@@ -4477,6 +4534,65 @@ def _bind_prepared_protenix_plan(invocation, supplied):
             row.component_or_dependency_id == 'protenix:msa' and row.field == 'external_service_roles'))))
 
 
+def _bind_prepared_opendde_plan(invocation, supplied):
+    """Resolve the selected OpenDDE v2 MSA role from the verified native task package."""
+    from dataclasses import replace
+    from biomodstack_msa_handoff import digest, hydrate_prepared_protenix_task
+    from services.model_msa_handoff import opendde_msa_settings
+    from scripts.prepare_opendde_msa import load_native_opendde_input
+
+    plan = invocation.execution_plan
+    if plan is None:
+        raise ValueError('Prepared OpenDDE MSA requires its selected execution plan')
+    native = invocation.native_parameters
+    source = Path(str(supplied['opendde_prepared_msa_dir']))
+    output = Path(str(native['out_dir']))
+    if (not source.is_absolute() or not output.is_absolute()
+            or any(path.is_symlink() for path in (source, *source.parents))
+            or not source.resolve().is_relative_to(output.resolve())):
+        raise ValueError('Prepared MSA transport unavailable outside compiled job output')
+    manifest_path = source / 'msa-inputs.json'
+    if manifest_path.is_symlink() or not manifest_path.is_file():
+        raise ValueError('Prepared MSA manifest must be a regular native input')
+    raw = manifest_path.read_bytes()
+    manifest_sha256 = supplied['opendde_prepared_msa_sha256']
+    if digest(raw) != manifest_sha256:
+        raise ValueError('Prepared OpenDDE MSA manifest digest mismatch')
+    manifest = json.loads(raw)
+    settings = opendde_msa_settings(native)
+    if manifest.get('settings') != settings:
+        raise ValueError('Prepared OpenDDE MSA manifest scientific settings mismatch')
+    tasks = load_native_opendde_input(native)
+    prepared = manifest.get('model_input')
+    if (not isinstance(prepared, list) or len(prepared) != len(tasks)
+            or any({k: v for k, v in a.items() if k != 'sequences'} !=
+                   {k: v for k, v in b.items() if k != 'sequences'}
+                   for a, b in zip(tasks, prepared))):
+        raise ValueError('Prepared OpenDDE MSA native task order/name/seed/constraint identity mismatch')
+    hydrate_prepared_protenix_task(tasks, source, manifest_sha256)
+    metadata = plan.metadata
+    services = tuple(row for row in metadata.external_services if row.logical_id == 'opendde:msa')
+    roles = tuple(row for row in metadata.artifact_roles if row.role_id == 'opendde:msa_artifacts')
+    if len(services) != 1 or len(roles) != 1 or services[0].state == 'disabled':
+        raise ValueError('Prepared OpenDDE MSA has no selected service/artifact role')
+    authority = 'biomodstack_msa_handoff.py:hydrate_prepared_protenix_task'
+    identity = 'sha256:' + manifest_sha256
+    if services[0].operation_identity not in (None, identity):
+        raise ValueError('Prepared OpenDDE MSA plan operation identity changed')
+    from component_runtime import canonical_bytes
+    return replace(plan,
+        native_parameters_json=canonical_bytes({**native, **supplied}),
+        metadata=replace(metadata,
+        external_services=tuple(replace(row, state='prepared', operation_identity=identity)
+            if row.logical_id == 'opendde:msa' else row for row in metadata.external_services),
+        artifact_roles=tuple(replace(row, identity_authority=authority,
+            format='bms.msa-inputs.v1', cardinality_authority=authority,
+            native_declaration='msa-inputs.json@' + identity)
+            if row.role_id == 'opendde:msa_artifacts' else row for row in metadata.artifact_roles),
+        blockers=tuple(row for row in metadata.blockers if not (
+            row.component_or_dependency_id == 'opendde:msa' and row.field == 'external_service_roles'))))
+
+
 def _bind_prepared_boltz_plan(invocation, supplied):
     """Discharge only direct Boltz MSA roles against the compiled task roster."""
     from dataclasses import replace
@@ -4565,6 +4681,8 @@ def _bind_protenix_msa_transport(invocation, params):
         keys = ('bcp_input_path', 'boltz_prepared_msa_sha256')
     elif invocation.model_id == 'boltz2':
         keys = ('boltz_prepared_msa_dir', 'boltz_prepared_msa_sha256')
+    elif invocation.model_id == 'opendde':
+        keys = ('opendde_prepared_msa_dir', 'opendde_prepared_msa_sha256')
     else:
         keys = ('protenix_prepared_msa_dir', 'protenix_prepared_msa_sha256')
     supplied = {key: params[key] for key in keys if params.get(key)}
@@ -4594,6 +4712,8 @@ def _bind_protenix_msa_transport(invocation, params):
             if invocation.model_id == 'boltz_cp_experimental' else
             _bind_prepared_protenix_plan(invocation, supplied)
             if invocation.model_id == 'protenix' else
+            _bind_prepared_opendde_plan(invocation, supplied)
+            if invocation.model_id == 'opendde' else
             _bind_prepared_boltz_plan(invocation, supplied)
             if invocation.model_id == 'boltz2' else invocation.execution_plan)
     return replace(invocation, command=tuple(command), native_parameters_json=canonical_bytes(native),
@@ -5194,7 +5314,19 @@ def _compile_conformational_mapping_invocation(
         if weights.is_dir():
             native_parameters['protenix_weights'] = str(weights.resolve(strict=True))
             command.extend(['--protenix_weights', native_parameters['protenix_weights']])
-    if cm_request.get('backend') == 'bioemu2_ensemble':
+    elif cm_request.get('backend') == 'opendde_v2_ensemble':
+        opendde_sif = str(
+            params.get('opendde_container_path')
+            or os.environ.get('BMS_OPENDDE_CONTAINER_PATH', '')
+        ).strip()
+        if opendde_sif:
+            native_parameters['opendde_container_path'] = opendde_sif
+            command.extend(['--opendde_container_path', opendde_sif])
+        weights = Path(os.environ.get('BMS_OPENDDE_WEIGHTS') or get_weights_root() / 'opendde')
+        if weights.is_dir():
+            native_parameters['opendde_weights'] = str(weights.resolve(strict=True))
+            command.extend(['--opendde_weights', native_parameters['opendde_weights']])
+    elif cm_request.get('backend') == 'bioemu2_ensemble':
         bioemu2_sif = str(
             params.get('bioemu2_container_path')
             or os.environ.get('BMS_BIOEMU2_CONTAINER_PATH', '')
@@ -5676,6 +5808,10 @@ def _apply_model_specific_nextflow_params(
                 requested_msa_provider = str(params.get('msa_provider', '')).strip().lower()
                 if requested_msa_provider in {'local', 'colabfold_api'}:
                     params['protenix_msa_backend'] = requested_msa_provider
+            if 'opendde_v2' in selected_validators and not params.get('opendde_msa_backend'):
+                requested_msa_provider = str(params.get('msa_provider', '')).strip().lower()
+                if requested_msa_provider in {'auto', 'colabfold_api', 'neurosnap_api'}:
+                    params['opendde_msa_backend'] = requested_msa_provider
 
         if 'plr_num_designs' in params and 'rfd_num_designs' not in params:
             params['rfd_num_designs'] = params['plr_num_designs']
@@ -5685,6 +5821,13 @@ def _apply_model_specific_nextflow_params(
             params['rfd_mode'] = 'protein_local_redesign'
         if model_id == 'protein_modification_experimental':
             params['modification_mode'] = 'region_redesign'
+    elif (
+        model_id == 'protein_modification_experimental'
+        and mode == 'de_novo_design'
+        and str(params.get('generator') or '').strip().lower() == 'opendde_co'
+    ):
+        params.setdefault('pcad_backend', 'opendde_co')
+        params.setdefault('opendde_checkpoint', 'opendde_v2_co')
     elif (
         model_id == 'protein_modification_experimental'
         and mode == 'de_novo_design'
@@ -6093,6 +6236,8 @@ def _append_nextflow_cli_parameters(
                 cmd.extend([f"--{nf_key}", str(value).lower()])
                 native_parameters[nf_key] = value
             elif isinstance(value, list):
+                if key == 'opendde_tfg_rigid' and not value:
+                    continue
                 # Convert list to comma-separated string for Nextflow
                 cmd.extend([f"--{nf_key}", ",".join(str(v) for v in value)])
                 native_parameters[nf_key] = list(value)
@@ -6259,6 +6404,8 @@ def compile_nextflow_invocation(
     # Only the persisted launch owner may add this transport after compilation.
     params.pop('protenix_prepared_msa_dir', None)
     params.pop('protenix_prepared_msa_sha256', None)
+    params.pop('opendde_prepared_msa_dir', None)
+    params.pop('opendde_prepared_msa_sha256', None)
     params.pop('boltz_launch_authority_base64', None)
     params.pop('boltz_launch_authority_path', None)
     params.pop('boltz_launch_authority_sha256', None)
@@ -6386,6 +6533,8 @@ def compile_nextflow_invocation(
         normalized = str(pred_method or 'boltz').strip().lower()
         if normalized == 'protenix':
             return 'protenix'
+        if normalized == 'opendde':
+            return 'opendde'
         if normalized == 'esmfold2':
             return 'esmfold2'
         return 'boltz'
@@ -6408,6 +6557,9 @@ def compile_nextflow_invocation(
         **{pair: 'protein_sequence_design' for pair in PUBLIC_SEQUENCE_MODES},
         ('boltz2', 'predict'): 'boltz',
         ('boltz2', 'complex'): 'boltz',
+        ('opendde', 'predict'): 'opendde',
+        ('opendde', 'complex'): 'opendde',
+        ('opendde', 'design_backbone'): 'opendde',
 
         # Mutagenesis batch workflow - routes to boltz for structure prediction
         ('mutagenesis', 'batch_predict'): 'boltz',
@@ -6490,6 +6642,8 @@ def compile_nextflow_invocation(
             return 'protenix'
         if validator == 'esmfold2':
             return 'esmfold2'
+        if validator in {'opendde', 'opendde_v2', 'opendde_v2_co'}:
+            return 'opendde'
         return 'boltz'
     
     # Determine profile based on model and mode
@@ -6504,7 +6658,7 @@ def compile_nextflow_invocation(
         model_id == 'protein_modification_experimental'
         and mode == 'de_novo_design'
         and str(params.get('generator') or 'rfd4_proteina').strip().lower()
-        in {'disco', 'laproteina'}
+        in {'disco', 'laproteina', 'opendde_co'}
     ):
         effective_profile = 'workstation_ryzen7960x'
 
@@ -6538,6 +6692,55 @@ def compile_nextflow_invocation(
             params.setdefault('pred_method', 'protenix')
         elif params.get('pred_method') != 'boltz_protenix':
             params['pred_method'] = 'protenix'
+
+    uses_opendde = (
+        model_id == 'opendde'
+        or effective_profile == 'opendde'
+        or str(params.get('pred_method') or '').strip().lower() in {'opendde', 'opendde_v2', 'opendde_v2_co'}
+        or str(params.get('structure_validator') or '').strip().lower() in {'opendde', 'opendde_v2', 'opendde_v2_co'}
+        or str(params.get('pcad_backend') or '').strip().lower() == 'opendde_co'
+        or 'opendde_v2' in (params.get('structure_validators') or [])
+    )
+    if uses_opendde:
+        from scripts.opendde_chemistry import validate_checkpoint_name
+        default_ckpt = 'opendde_v2_co' if (mode == 'design_backbone' or str(params.get('pcad_backend') or '').strip().lower() == 'opendde_co') else 'opendde_v2'
+        selected_opendde_ckpt = validate_checkpoint_name(params.get('opendde_checkpoint') or default_ckpt)
+        params['opendde_checkpoint'] = selected_opendde_ckpt
+        if mode == 'design_backbone' and model_id == 'opendde':
+            params.setdefault('pcad_backend', 'opendde_co')
+        if _coerce_bool(params.get('opendde_use_template', False), default=False):
+            raise ValueError('OpenDDE v2 template search is disabled (--use_template false is mandatory)')
+        if _coerce_bool(params.get('opendde_use_rna_msa', False), default=False):
+            raise ValueError('OpenDDE v2 RNA MSA search is disabled (--use_rna_msa false is mandatory)')
+        if params.get('opendde_msa_backend') is not None:
+            params['opendde_msa_backend'] = _normalize_opendde_msa_backend(params.get('opendde_msa_backend')) or 'auto'
+        opendde_dtype = str(params.get('opendde_dtype') or 'bf16').strip().lower()
+        if opendde_dtype not in {'bf16', 'fp32'}:
+            raise ValueError(f'Unsupported opendde_dtype: {opendde_dtype!r}; expected bf16 or fp32')
+        opendde_kernel_mode = str(params.get('opendde_kernel_mode') or 'auto').strip()
+        if opendde_kernel_mode not in {'auto', '1', '0', 'torch', 'triton', 'cuEquivariance', 'layernorm', 'all'}:
+            raise ValueError(f'Unsupported opendde_kernel_mode: {opendde_kernel_mode!r}')
+        opendde_numeric_mode = str(params.get('opendde_numeric_mode') or 'default').strip().lower()
+        if opendde_numeric_mode not in {'default', 'compat'}:
+            raise ValueError(f'Unsupported opendde_numeric_mode: {opendde_numeric_mode!r}')
+        opendde_triatt = str(params.get('opendde_triatt_kernel') or 'auto').strip().lower()
+        if opendde_triatt not in {'auto', 'torch', 'triattention', 'cuequivariance', 'deepspeed'}:
+            raise ValueError(f'Unsupported opendde_triatt_kernel: {opendde_triatt!r}')
+        opendde_trimul = str(params.get('opendde_trimul_kernel') or 'auto').strip().lower()
+        if opendde_trimul not in {'auto', 'torch', 'cuequivariance'}:
+            raise ValueError(f'Unsupported opendde_trimul_kernel: {opendde_trimul!r}')
+        raw_cp = params.get('opendde_cp_size', 1)
+        if isinstance(raw_cp, bool) or not isinstance(raw_cp, int) or not 1 <= raw_cp <= 8:
+            raise ValueError(f'opendde_cp_size must be an integer between 1 and 8, got {raw_cp!r}')
+        raw_rigid = params.get('opendde_tfg_rigid')
+        if raw_rigid is not None:
+            items = raw_rigid if isinstance(raw_rigid, list) else str(raw_rigid).split(',')
+            for entry in items:
+                tok = str(entry).strip()
+                if tok and '=' not in tok:
+                    raise ValueError(f'Invalid opendde_tfg_rigid entry {tok!r}; expected KEY=VALUE')
+        if (model_id == 'opendde' and mode in {'predict', 'complex'}) or str(params.get('pred_method') or '').strip().lower() in {'opendde', 'opendde_v2', 'opendde_v2_co'}:
+            params['pred_method'] = 'opendde'
 
     if model_id == 'nanopore' or str(effective_profile).startswith('ont_') or effective_profile == 'nanopore_methylation':
         effective_profile = resolve_ont_workflow_alias(effective_profile)
@@ -6876,6 +7079,57 @@ def compile_nextflow_invocation(
         'protenix_enable_fusion': 'protenix_enable_fusion',
         'protenix_auto_oom_retry': 'protenix_auto_oom_retry',
         'protenix_oom_retry_attempts': 'protenix_oom_retry_attempts',
+        # OpenDDE v2 structure prediction params (strictly v2-only)
+        'opendde_checkpoint': 'opendde_checkpoint',
+        'opendde_seeds': 'opendde_seeds',
+        'opendde_n_sample': 'opendde_n_sample',
+        'opendde_n_step': 'opendde_n_step',
+        'opendde_n_cycle': 'opendde_n_cycle',
+        'opendde_dtype': 'opendde_dtype',
+        'opendde_enable_cache': 'opendde_enable_cache',
+        'opendde_enable_fusion': 'opendde_enable_fusion',
+        'opendde_enable_tf32': 'opendde_enable_tf32',
+        'opendde_deterministic': 'opendde_deterministic',
+        'opendde_kernel_mode': 'opendde_kernel_mode',
+        'opendde_low_memory': 'opendde_low_memory',
+        'opendde_numeric_mode': 'opendde_numeric_mode',
+        'opendde_triatt_kernel': 'opendde_triatt_kernel',
+        'opendde_trimul_kernel': 'opendde_trimul_kernel',
+        'opendde_use_msa': 'opendde_use_msa',
+        'opendde_msa_backend': 'opendde_msa_backend',
+        'opendde_use_tfg_guidance': 'opendde_use_tfg_guidance',
+        'opendde_tfg_rigid': 'opendde_tfg_rigid',
+        'opendde_need_atom_confidence': 'opendde_need_atom_confidence',
+        'opendde_cp_size': 'opendde_cp_size',
+        'opendde_weights': 'opendde_weights',
+        'opendde_container_path': 'opendde_container_path',
+        'opendde_complex_components_file': 'opendde_complex_components_file',
+        'opendde_distance_constraint_file': 'opendde_distance_constraint_file',
+        'opendde_tfg_constraint_file': 'opendde_tfg_constraint_file',
+        'opendde_gpu_ids': 'opendde_gpu_ids',
+        'opendde_enable_epitope_constraint': 'opendde_enable_epitope_constraint',
+        'opendde_epitope_max_distance': 'opendde_epitope_max_distance',
+        'opendde_binder_source_chains': 'opendde_binder_source_chains',
+        'opendde_design_task': 'opendde_design_task',
+        'opendde_target_lengths': 'opendde_target_lengths',
+        'opendde_masked_sequence': 'opendde_masked_sequence',
+        'opendde_binder_polymer_type': 'opendde_binder_polymer_type',
+        'opendde_binder_count': 'opendde_binder_count',
+        'opendde_motif_structure_path': 'opendde_motif_structure_path',
+        'opendde_motif_contig': 'opendde_motif_contig',
+        'opendde_motif_ranges': 'opendde_motif_ranges',
+        'opendde_target_structure_path': 'opendde_target_structure_path',
+        'opendde_target_chains': 'opendde_target_chains',
+        'opendde_target_sequence': 'opendde_target_sequence',
+        'opendde_target_dna_sequence': 'opendde_target_dna_sequence',
+        'opendde_target_rna_sequence': 'opendde_target_rna_sequence',
+        'opendde_target_ligand_smiles': 'opendde_target_ligand_smiles',
+        'opendde_target_ligand_ccd': 'opendde_target_ligand_ccd',
+        'opendde_target_ligand_sdf': 'opendde_target_ligand_sdf',
+        'opendde_target_ion': 'opendde_target_ion',
+        'opendde_emit_poly_gly_pdb': 'opendde_emit_poly_gly_pdb',
+        'opendde_preserve_original_unk_cif': 'opendde_preserve_original_unk_cif',
+        'pcad_opendde_co_settings_json': 'pcad_opendde_co_settings_json',
         # Sequence input
         'sequence': 'sequence_input',
         'sequence_name': 'sequence_name',
@@ -6927,6 +7181,19 @@ def compile_nextflow_invocation(
     if model_id == 'protenix' or params.get('pred_method') == 'boltz_protenix':
         from services.protenix_chemistry import stage_component_files
         params = stage_component_files(params, output_dir=output_dir, write_input=plan_input)
+    if uses_opendde:
+        if isinstance(params.get('complex_components'), dict):
+            doc = params['complex_components']
+            params['complex_components'] = doc.get('components', doc.get('sequences', []))
+            for key in ('covalent_bonds', 'distance_constraint', 'constraint'):
+                if key in doc:
+                    params.setdefault(key, doc[key])
+        from scripts.opendde_chemistry import (
+            stage_component_files as stage_opendde_component_files,
+            validate_chemistry as validate_opendde_chemistry,
+        )
+        validate_opendde_chemistry(params)
+        params = stage_opendde_component_files(params, output_dir=output_dir, write_input=plan_input)
     task_chemistry = {}
     if model_id == 'esmfold2' and isinstance(params.get('complex_components'), dict):
         document = params['complex_components']
@@ -6934,7 +7201,17 @@ def compile_nextflow_invocation(
         for key in ('covalent_bonds', 'distogram_conditioning'):
             if key in document:
                 params.setdefault(key, document[key])
-    if model_id == 'protenix' or params.get('complex_components'):
+    if uses_opendde:
+        task_chemistry = {key: params.pop(key) for key in ('covalent_bonds', 'distance_constraint', 'constraint') if key in params}
+        if task_chemistry.get('distance_constraint') is not None:
+            dist_path = Path(output_dir) / 'opendde_distance_constraint.json'
+            plan_input(dist_path, json.dumps(task_chemistry['distance_constraint'], indent=2).encode('utf-8'))
+            params['opendde_distance_constraint_file'] = str(dist_path)
+        if task_chemistry.get('constraint') is not None:
+            tfg_path = Path(output_dir) / 'opendde_tfg_constraint.json'
+            plan_input(tfg_path, json.dumps(task_chemistry['constraint'], indent=2).encode('utf-8'))
+            params['opendde_tfg_constraint_file'] = str(tfg_path)
+    elif model_id == 'protenix' or params.get('complex_components'):
         task_chemistry = {key: params.pop(key) for key in ('covalent_bonds', 'constraint', 'constraints') if key in params}
     if model_id == 'boltz2' or params.get('pred_method') in {'boltz', 'boltz_protenix'}:
         task_chemistry.update({key: params.pop(key) for key in ('constraints', 'templates', 'properties') if key in params})

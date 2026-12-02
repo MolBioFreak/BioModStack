@@ -90,7 +90,7 @@ export function useResultsTableProjection(core: ResultsCoreState, jobsState: Res
     // A validator's producer owns its result semantics, not the enclosing workflow.
     const predictionModelId = String(selectedDesign?.provenance?.producer_model_id ?? activeJob?.model_id ?? '');
     const predictionDataTable = STRUCTURE_PREDICTION_MODELS.has(predictionModelId);
-    const tableHasNativeConfidence = ['protenix', 'boltz2', 'boltz_cp_experimental', 'esmfold2'].includes(predictionModelId) || tableDesigns.some(canonicalScalars);
+    const tableHasNativeConfidence = ['protenix', 'opendde', 'boltz2', 'boltz_cp_experimental', 'esmfold2'].includes(predictionModelId) || tableDesigns.some(canonicalScalars);
     const legacyTableScalars = usePredictionScalars(tableDesigns, activeTab === 'table' && !nativeResults);
     // Inspection uses the selected detail document; table cells stay page-bound.
     const inspectionDesigns = useMemo(() => {

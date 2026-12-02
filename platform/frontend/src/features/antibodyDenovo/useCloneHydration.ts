@@ -203,8 +203,10 @@ const applyCloneInitialValues = (
         t.setTargetDnaSeq(initialValues.target_dna_seq);
         t.setShowDnaInput(true);
     }
-    if (['protenix', 'boltz2', 'esmfold2'].includes(initialValues.structure_validator)) {
+    if (['protenix', 'boltz2', 'esmfold2', 'opendde'].includes(initialValues.structure_validator)) {
         t.setStructureValidator(initialValues.structure_validator);
+    } else if (initialValues.structure_validator === 'opendde_v2') {
+        t.setStructureValidator('opendde');
     }
     if (initialValues.seq_design_fampnn) t.setSeqDesigner('fampnn');
     else if (initialValues.seq_design_caliby) t.setSeqDesigner('caliby');

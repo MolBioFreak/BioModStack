@@ -155,7 +155,7 @@ export const OperationsSettingsPanel = ({ controller }: OperationsSettingsPanelP
                 </p>
             </div>
 
-            <div className="grid grid-cols-3 gap-3">
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
                 <button
                     type="button"
                     onClick={() => setStructureValidator('boltz2')}
@@ -174,6 +174,14 @@ export const OperationsSettingsPanel = ({ controller }: OperationsSettingsPanelP
                 </button>
                 <button
                     type="button"
+                    onClick={() => setStructureValidator('opendde')}
+                    className="rounded-lg border px-3 py-2 text-sm transition-colors"
+                    style={structureValidator === 'opendde' ? themedSelectedStyle('var(--accent-secondary)') : themedInsetStyle}
+                >
+                    OpenDDE v2
+                </button>
+                <button
+                    type="button"
                     onClick={() => setStructureValidator('esmfold2')}
                     className="rounded-lg border px-3 py-2 text-sm transition-colors"
                     style={structureValidator === 'esmfold2' ? themedSelectedStyle('var(--success)') : themedInsetStyle}
@@ -184,9 +192,11 @@ export const OperationsSettingsPanel = ({ controller }: OperationsSettingsPanelP
             <p className="text-xs text-[var(--text-secondary)]">
                 {structureValidator === 'protenix'
                     ? 'Protenix runtime controls live in Quality Settings; flexible co-fold is default.'
-                    : structureValidator === 'esmfold2'
-                        ? 'ESMFold2 performs fast MSA-free sequence/complex co-folding. It does not provide ipSAE, and iPTM is not used as a substitute.'
-                        : 'Boltz-2 runtime controls and filters live in Quality Settings.'}
+                    : structureValidator === 'opendde'
+                        ? 'OpenDDE v2 (v2-only) runtime, kernel, and context-parallel controls live in Quality Settings; controller-prepared API MSAs only, no templates or local MSA search.'
+                        : structureValidator === 'esmfold2'
+                            ? 'ESMFold2 performs fast MSA-free sequence/complex co-folding. It does not provide ipSAE, and iPTM is not used as a substitute.'
+                            : 'Boltz-2 runtime controls and filters live in Quality Settings.'}
             </p>
         </div>
         )}

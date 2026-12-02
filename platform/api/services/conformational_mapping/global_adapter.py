@@ -55,6 +55,7 @@ from experiment_services import (
 
 _GENERATOR_ADAPTERS = {
     "bms.cm.protenix_v2.adapter.v1": "protenix_v2_ensemble",
+    "bms.cm.opendde_v2.adapter.v1": "opendde_v2_ensemble",
     "bms.cm.bioemu2.adapter.v1": BIOEMU2_BACKEND,
     "bms.cm.confornets.adapter.v1": "confornets",
 }
@@ -334,7 +335,7 @@ async def _materialize_preallocated_cm_job(
         if field in submission:
             request_params[field] = copy.deepcopy(submission[field])
     analysis_targets: list[dict[str, Any]]
-    if backend in {"protenix_v2_ensemble", BIOEMU2_BACKEND}:
+    if backend in {"protenix_v2_ensemble", "opendde_v2_ensemble", BIOEMU2_BACKEND}:
         snapshot_source = await _source(core_session, str(submission["registered_snapshot_id"]), "complex_snapshot")
         staged = stage_registered_assets(
             [_registered(snapshot_source)],
@@ -345,7 +346,7 @@ async def _materialize_preallocated_cm_job(
         if isinstance(snapshots, dict):
             snapshots = [snapshots]
         if not isinstance(snapshots, list) or not snapshots:
-            label = "Protenix" if backend == "protenix_v2_ensemble" else "BioEmu2"
+            label = "Protenix" if backend == "protenix_v2_ensemble" else ("OpenDDE v2" if backend == "opendde_v2_ensemble" else "BioEmu2")
             raise DispatchFailure(f"CM {label} snapshot bundle is empty")
         for snapshot in snapshots:
             validate_schema("cm_complex_snapshot_v1", snapshot)
@@ -355,6 +356,10 @@ async def _materialize_preallocated_cm_job(
         ]
         if backend == "protenix_v2_ensemble":
             request_params["protenix_snapshot_id"] = snapshot_source.source_id
+        elif backend == "opendde_v2_ensemble":
+            request_params["opendde_snapshot_id"] = snapshot_source.source_id
+            if isinstance(submission.get("opendde"), Mapping):
+                request_params["opendde"] = copy.deepcopy(dict(submission["opendde"]))
         else:
             try:
                 request_params["bioemu2"] = normalize_cm_bioemu2_settings(submission.get("bioemu2"))
@@ -521,6 +526,10 @@ async def _materialize_preallocated_cm_job(
             "cm_submission_sha256": submission_sha256,
             "global_run_group_id": run_group_id,
             "global_attempt_id": attempt_id,
+            **({
+                "model_version": "opendde_v2",
+                "weights_license": "OpenDDE-v2 Community License",
+            } if backend == "opendde_v2_ensemble" else {}),
         },
     )
     record = await register_prepared_request(

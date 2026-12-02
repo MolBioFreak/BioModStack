@@ -272,7 +272,7 @@ export const PreValidationFilteringSection: React.FC<PreValidationFilteringSecti
 interface PostValidationFilteringSectionProps {
     settings: QualitySettings;
     onSettingsChange: (settings: QualitySettings) => void;
-    structureValidator: 'boltz2' | 'protenix' | 'esmfold2';
+    structureValidator: 'boltz2' | 'protenix' | 'esmfold2' | 'opendde';
     updateSetting: UpdateQualitySetting;
 }
 

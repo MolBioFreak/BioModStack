@@ -35,7 +35,7 @@ export const RefinementOrchestrationPanel = ({ controller }: RefinementOrchestra
                     {([
                         ['full_loop', 'Full Loop'],
                         ['fampnn_only', 'FAMPNN Only'],
-                        ['validation_only', structureValidator === 'protenix' ? 'Protenix Only' : 'Boltz2 Only'],
+                        ['validation_only', structureValidator === 'protenix' ? 'Protenix Only' : structureValidator === 'opendde' ? 'OpenDDE v2 Only' : structureValidator === 'esmfold2' ? 'ESMFold2 Only' : 'Boltz2 Only'],
                         ['ppiflow_only', 'PPIFlow Only'],
                         ['manual_mutagenesis', 'Manual Mutagenesis'],
                     ] as Array<[RefinementPreset, string]>).map(([preset, label]) => (
@@ -155,13 +155,14 @@ export const RefinementOrchestrationPanel = ({ controller }: RefinementOrchestra
                         value={structureValidator}
                         onChange={(e) => {
                             setRefinementPreset('custom');
-                            setStructureValidator(e.target.value as 'boltz2' | 'protenix' | 'esmfold2');
+                            setStructureValidator(e.target.value as 'boltz2' | 'protenix' | 'esmfold2' | 'opendde');
                         }}
                         className="mt-2 w-full rounded border border-slate-700 bg-slate-950 px-2 py-1 text-xs text-slate-200 disabled:opacity-50"
                         disabled={!runStructureValidation}
                     >
                         <option value="boltz2">Boltz-2</option>
                         <option value="protenix">Protenix</option>
+                        <option value="opendde">OpenDDE v2</option>
                         <option value="esmfold2">ESMFold2</option>
                     </select>
                 </label>

@@ -30,7 +30,7 @@ export function InvocationNativeSettings({ call, fields, prediction, onChange, s
         </div>;
     };
     return <div className="min-w-0 space-y-3">
-        {prediction && showAdditional && <p>Blind prediction excludes templates, Protenix pose constraints, Boltz pocket/contact restraints and ESMFold2 distogram conditioning. Native bond chemistry remains model-owned.</p>}
+        {prediction && showAdditional && <p>Blind prediction excludes templates, Protenix pose constraints, OpenDDE v2 distance/TFG constraints, Boltz pocket/contact restraints and ESMFold2 distogram conditioning. Native bond chemistry remains model-owned.</p>}
         <div className="grid min-w-0 gap-4 md:grid-cols-2">{groups.primary.map(render)}</div>
         {[...groups.groups].map(([name, parameters]) => <details key={name}><summary>{name}</summary><div className="grid min-w-0 gap-4 md:grid-cols-2">{parameters.map(render)}</div></details>)}
         {showAdditional && !!Object.keys(call.params).filter(key => !fields.some(f => f.name === key)).length && <details><summary>Additional retained native fields</summary><p>These values remain in the request; source-bound inputs are supplied by the existing adapter.</p><ul>{Object.keys(call.params).filter(key => !fields.some(f => f.name === key)).map(key => <li key={key}><BioXpJsonInput label={key} value={call.params[key]} onChange={value => onChange({ ...call.params, [key]: value })} /></li>)}</ul></details>}

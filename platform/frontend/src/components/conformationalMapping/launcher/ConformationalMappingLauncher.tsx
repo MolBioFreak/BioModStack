@@ -33,7 +33,7 @@ export function ConformationalMappingLauncher({
                 </div>
                 <div className="mt-4 grid gap-2 sm:grid-cols-2 xl:grid-cols-4" aria-label="Conformational Mapping workflow stages">
                     {[
-                        ['1', 'Complete-complex Protenix v2 ensembles'],
+                        ['1', 'Complete-complex Protenix v2 / OpenDDE v2 ensembles'],
                         ['2', 'Residue mapping'],
                         ['3', 'PyTorch Frustratometer landscapes'],
                         ['4', 'Support + ranking'],

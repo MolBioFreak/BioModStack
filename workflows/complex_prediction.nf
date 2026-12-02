@@ -58,6 +58,10 @@ workflow COMPLEX_PREDICTION {
             error("complex_prediction requires --complex_json_path or --sequence_batch_json_path with --complex_batch_dir")
         }
 
+        def predMethod = (params.pred_method ?: 'boltz').toString().trim().toLowerCase()
+        if (predMethod in ['opendde_v1', 'opendde_abag'] || (predMethod.contains('opendde') && predMethod.contains('v1'))) {
+            error("OpenDDE v1 ('${params.pred_method}') is forbidden in BioModStack (v2-only); use opendde")
+        }
         def numParallelJobs = params.num_parallel_jobs ?: 1
         def complex_name = params.sequence_name ?: 'complex_pred'
         def msa_file = params.msa_path ? file(params.msa_path) : file("${params.code_root}/NO_MSA")
@@ -74,8 +78,9 @@ workflow COMPLEX_PREDICTION {
         if (params.sequence_batch_json_path && params.complex_batch_dir) {
             def batchEntries = parseJsonFile(params.sequence_batch_json_path) as List
             println("* Batch variants: ${batchEntries.size()}")
-            if ((params.pred_method ?: 'boltz') == 'protenix') {
-                println("* Protenix complex batch mode: one model bootstrap for ${batchEntries.size()} variants")
+            if (predMethod in ['protenix', 'opendde']) {
+                def batchLabel = predMethod == 'opendde' ? 'OpenDDE v2' : 'Protenix'
+                println("* ${batchLabel} complex batch mode: one model bootstrap for ${batchEntries.size()} variants")
                 complex_ch = Channel.of(
                     tuple(
                         "${complex_name}_batch",

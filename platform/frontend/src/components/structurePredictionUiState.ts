@@ -3,7 +3,7 @@ import { buildFrustratometerLaunchParams } from './frustratometer/frustratometer
 import type { FrustratometerSettings } from '../lib/frustratometerApi';
 
 export type StructurePredictionMode = 'predict' | 'complex';
-export type StructurePredictorFamily = 'boltz' | 'fold_cp' | 'protenix' | 'esmfold2';
+export type StructurePredictorFamily = 'boltz' | 'fold_cp' | 'protenix' | 'opendde' | 'esmfold2';
 export type LegacyStructurePredictorSelection = 'both' | 'all';
 export type StructurePredictorSelection = StructurePredictorFamily | 'boltz_api' | 'boltz_protenix';
 export type StructurePredictorRequest = StructurePredictorSelection | LegacyStructurePredictorSelection;
@@ -20,7 +20,7 @@ export interface StructurePredictorOption {
     id: StructurePredictorSelection;
     name: string;
     desc: string;
-    color: 'blue' | 'green' | 'violet' | 'purple' | 'amber';
+    color: 'blue' | 'green' | 'violet' | 'purple' | 'amber' | 'indigo';
     disabled?: boolean;
     disabledReason?: string;
 }
@@ -85,7 +85,7 @@ export interface BoltzCpGpuLaunchInput {
 }
 
 export interface StructureSubmitTarget {
-    modelId: 'boltz2' | 'boltz_api' | 'protenix' | 'esmfold2' | 'boltz_cp_experimental';
+    modelId: 'boltz2' | 'boltz_api' | 'protenix' | 'opendde' | 'esmfold2' | 'boltz_cp_experimental';
     mode: 'predict' | 'complex' | 'design';
 }
 
@@ -317,9 +317,11 @@ export const resolveStructureSubmitTarget = ({
                 ? 'boltz_cp_experimental'
                 : resolvedSelection.canonicalSelection === 'protenix'
                     ? 'protenix'
-                    : resolvedSelection.canonicalSelection === 'esmfold2'
-                        ? 'esmfold2'
-                        : 'boltz2',
+                    : resolvedSelection.canonicalSelection === 'opendde'
+                        ? 'opendde'
+                        : resolvedSelection.canonicalSelection === 'esmfold2'
+                            ? 'esmfold2'
+                            : 'boltz2',
         mode: resolvedSelection.canonicalSelection === 'fold_cp'
             ? 'design'
             : resolvedSelection.canonicalSelection === 'esmfold2' ? 'predict' : predictionMode,
@@ -399,6 +401,7 @@ const PREDICT_MODE_OPTIONS: StructurePredictorOption[] = [
     { id: 'fold_cp', name: 'NVIDIA Fold-CP', desc: 'Multi-GPU Boltz (2D / 1D)', color: 'amber' },
     { id: 'boltz_api', name: 'Boltz API', desc: 'Remote Boltz-2.1 queue', color: 'blue' },
     { id: 'protenix', name: 'Protenix', desc: 'AF3-level, multi-modal', color: 'violet' },
+    { id: 'opendde', name: 'OpenDDE v2', desc: '1B all-atom co-folding & constraints', color: 'indigo' },
     { id: 'esmfold2', name: 'ESMFold2', desc: 'Fast local all-atom folding', color: 'blue' },
     { id: 'boltz_protenix', name: 'Boltz + Protenix', desc: 'Run Boltz-2 and Protenix together', color: 'amber' },
 ];
@@ -408,6 +411,7 @@ const COMPLEX_MODE_OPTIONS: StructurePredictorOption[] = [
     { id: 'fold_cp', name: 'NVIDIA Fold-CP', desc: 'Multi-GPU complex (2D / 1D)', color: 'amber' },
     { id: 'boltz_api', name: 'Boltz API', desc: 'Remote Boltz-2.1 queue', color: 'blue' },
     { id: 'protenix', name: 'Protenix', desc: 'AF3-level multi-modal complex', color: 'violet' },
+    { id: 'opendde', name: 'OpenDDE v2', desc: '1B co-folding, distance & TFG constraints', color: 'indigo' },
     { id: 'esmfold2', name: 'ESMFold2', desc: 'All-atom co-folding, optional MSA', color: 'blue' },
     { id: 'boltz_protenix', name: 'Boltz + Protenix', desc: 'Run Boltz-2 and Protenix together', color: 'amber' },
 ];
@@ -424,7 +428,7 @@ const toPredictorSelection = (value: string | null | undefined): string => {
     if (isLegacyStructurePredictorSelection(normalized)) {
         return normalized;
     }
-    if (normalized === 'boltz_api' || normalized === 'fold_cp' || normalized === 'protenix' || normalized === 'esmfold2' || normalized === 'boltz_protenix') {
+    if (normalized === 'boltz_api' || normalized === 'fold_cp' || normalized === 'protenix' || normalized === 'opendde' || normalized === 'esmfold2' || normalized === 'boltz_protenix') {
         return normalized;
     }
     return normalized === 'boltz2' || !normalized ? 'boltz' : normalized;
@@ -440,7 +444,7 @@ export const resolveStructurePredictorSelection = (
 ): ResolvedStructurePredictorSelection => {
     const requestedSelection = toPredictorSelection(selection);
 
-    if (!['boltz', 'boltz_api', 'fold_cp', 'protenix', 'esmfold2', 'boltz_protenix', 'both', 'all'].includes(requestedSelection)) {
+    if (!['boltz', 'boltz_api', 'fold_cp', 'protenix', 'opendde', 'esmfold2', 'boltz_protenix', 'both', 'all'].includes(requestedSelection)) {
         return { requestedSelection, canonicalSelection: 'boltz', families: [], valid: false,
             error: `Unknown saved predictor ${requestedSelection}. Select a supported predictor explicitly.` };
     }
@@ -502,6 +506,14 @@ export const resolveStructurePredictorSelection = (
                 valid: true,
             };
         }
+        if (requestedSelection === 'opendde') {
+            return {
+                requestedSelection,
+                canonicalSelection: 'opendde',
+                families: ['opendde'],
+                valid: true,
+            };
+        }
         return {
             requestedSelection,
             canonicalSelection: 'boltz',
@@ -532,6 +544,15 @@ export const resolveStructurePredictorSelection = (
             requestedSelection,
             canonicalSelection: 'protenix',
             families: ['protenix'],
+            valid: true,
+        };
+    }
+
+    if (requestedSelection === 'opendde') {
+        return {
+            requestedSelection,
+            canonicalSelection: 'opendde',
+            families: ['opendde'],
             valid: true,
         };
     }

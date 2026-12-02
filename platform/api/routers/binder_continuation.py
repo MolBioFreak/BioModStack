@@ -121,7 +121,7 @@ class SelectedOperationRequest(BaseModel):
     source_job_id: str
     design_ids: list[str] = Field(default_factory=list)
     native_sources: list[NativeSource] = Field(default_factory=list)
-    operation: Literal['refine', 'caliby', 'pytorch_frustratometer', 'fampnn', 'proteinmpnn', 'protonpottsmpnn', 'predict_boltz2', 'predict_protenix']
+    operation: Literal['refine', 'caliby', 'pytorch_frustratometer', 'fampnn', 'proteinmpnn', 'protonpottsmpnn', 'predict_boltz2', 'predict_protenix', 'predict_opendde']
     params: dict[str, Any] = Field(default_factory=dict)
     frustratometer_settings: dict[str, Any] | None = None
     execution_target_id: str | None = None

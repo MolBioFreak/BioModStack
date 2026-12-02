@@ -28,6 +28,7 @@
     "backend": {
       "enum": [
         "protenix_v2_ensemble",
+        "opendde_v2_ensemble",
         "bioemu2_ensemble",
         "confornets",
         "external_import"
@@ -47,6 +48,9 @@
         "oneOf": [
           {
             "$ref": "#/$defs/protenix_coordinate"
+          },
+          {
+            "$ref": "#/$defs/opendde_coordinate"
           },
           {
             "$ref": "#/$defs/bioemu2_coordinates"
@@ -311,6 +315,32 @@
           }
         }
       ]
+    },
+    "opendde_coordinate": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "backend",
+        "target_id",
+        "ordered_seed",
+        "sample_index"
+      ],
+      "properties": {
+        "backend": {
+          "const": "opendde_v2_ensemble"
+        },
+        "target_id": {
+          "$ref": "#/$defs/nonempty"
+        },
+        "ordered_seed": {
+          "type": "integer",
+          "minimum": -2147483648,
+          "maximum": 2147483647
+        },
+        "sample_index": {
+          "$ref": "#/$defs/nonnegative"
+        }
+      }
     }
   }
 }
