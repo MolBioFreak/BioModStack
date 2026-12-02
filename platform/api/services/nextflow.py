@@ -6775,17 +6775,82 @@ def compile_nextflow_invocation(
     )
     if uses_opendde:
         from scripts.opendde_chemistry import validate_checkpoint_name
-        default_ckpt = 'opendde_v2_co' if is_opendde_backbone_design else 'opendde_v2'
-        selected_opendde_ckpt = validate_checkpoint_name(params.get('opendde_checkpoint') or default_ckpt)
-        params['opendde_checkpoint'] = selected_opendde_ckpt
+        _co_nested: dict[str, Any] = {}
         if is_opendde_backbone_design:
+            _raw_co_settings = params.get('pcad_opendde_co_settings_json')
+            if isinstance(_raw_co_settings, str) and _raw_co_settings.strip():
+                try:
+                    _parsed_co = json.loads(_raw_co_settings)
+                    if isinstance(_parsed_co, dict):
+                        _co_nested = _parsed_co
+                except ValueError as exc:
+                    raise ValueError(f'Invalid pcad_opendde_co_settings_json: {exc}') from exc
+            elif isinstance(_raw_co_settings, dict):
+                _co_nested = _raw_co_settings
+
+        if is_opendde_backbone_design:
+            from scripts.opendde_backbone_design import validate_design_checkpoint
+            if params.get('opendde_checkpoint') is not None and str(params.get('opendde_checkpoint')).strip():
+                validate_design_checkpoint(params.get('opendde_checkpoint'))
+            if _co_nested.get('opendde_checkpoint') is not None and str(_co_nested.get('opendde_checkpoint')).strip():
+                validate_design_checkpoint(_co_nested.get('opendde_checkpoint'))
+            selected_opendde_ckpt = 'opendde_v2_co'
+            params['opendde_checkpoint'] = selected_opendde_ckpt
             params.setdefault('pcad_backend', 'opendde_co')
-        if _coerce_bool(params.get('opendde_use_template', False), default=False):
-            raise ValueError('OpenDDE v2 template search is disabled (--use_template false is mandatory)')
-        if _coerce_bool(params.get('opendde_use_rna_msa', False), default=False):
-            raise ValueError('OpenDDE v2 RNA MSA search is disabled (--use_rna_msa false is mandatory)')
+        else:
+            selected_opendde_ckpt = validate_checkpoint_name(params.get('opendde_checkpoint') or 'opendde_v2')
+            params['opendde_checkpoint'] = selected_opendde_ckpt
+
         if params.get('opendde_msa_backend') is not None:
-            params['opendde_msa_backend'] = _normalize_opendde_msa_backend(params.get('opendde_msa_backend')) or 'auto'
+            params['opendde_msa_backend'] = _normalize_opendde_msa_backend(params.get('opendde_msa_backend')) or (
+                'none' if is_opendde_backbone_design else 'auto'
+            )
+        nested_msa_backend = _co_nested.get('opendde_msa_backend') if is_opendde_backbone_design else None
+        if nested_msa_backend is not None:
+            nested_msa_backend = _normalize_opendde_msa_backend(nested_msa_backend)
+        effective_msa_backend = (
+            nested_msa_backend
+            if nested_msa_backend
+            else (
+                str(params.get('opendde_msa_backend') or '').strip().lower()
+                or ('' if is_opendde_backbone_design else 'auto')
+            )
+        )
+        if params.get('opendde_layernorm_type') is not None:
+            top_layernorm = str(params.get('opendde_layernorm_type') or 'torch').strip().lower()
+            if top_layernorm not in {'torch', 'fast_layernorm'}:
+                raise ValueError(
+                    f'Unsupported opendde_layernorm_type: {top_layernorm!r}; expected torch or fast_layernorm'
+                )
+        raw_layernorm = (
+            _co_nested.get('opendde_layernorm_type')
+            if is_opendde_backbone_design and _co_nested.get('opendde_layernorm_type') is not None
+            else params.get('opendde_layernorm_type')
+        )
+        opendde_layernorm = str(raw_layernorm or 'torch').strip().lower()
+        if opendde_layernorm not in {'torch', 'fast_layernorm'}:
+            raise ValueError(
+                f'Unsupported opendde_layernorm_type: {opendde_layernorm!r}; expected torch or fast_layernorm'
+            )
+        if params.get('opendde_layernorm_type') is not None:
+            params['opendde_layernorm_type'] = opendde_layernorm
+
+        default_use_msa = not is_opendde_backbone_design
+        raw_use_msa = (
+            _co_nested['opendde_use_msa']
+            if is_opendde_backbone_design and _co_nested.get('opendde_use_msa') is not None
+            else params.get('opendde_use_msa', default_use_msa)
+        )
+        effective_use_msa = _coerce_bool(raw_use_msa, default=default_use_msa) and effective_msa_backend != 'none'
+        raw_use_rna_msa = (
+            _co_nested['opendde_use_rna_msa']
+            if is_opendde_backbone_design and _co_nested.get('opendde_use_rna_msa') is not None
+            else params.get('opendde_use_rna_msa', False)
+        )
+        if _coerce_bool(raw_use_rna_msa, default=False) and not effective_use_msa:
+            raise ValueError(
+                'OpenDDE v2 RNA MSA (opendde_use_rna_msa=true) requires opendde_use_msa=true and opendde_msa_backend != none'
+            )
         opendde_dtype = str(params.get('opendde_dtype') or 'bf16').strip().lower()
         if opendde_dtype not in {'bf16', 'fp32'}:
             raise ValueError(f'Unsupported opendde_dtype: {opendde_dtype!r}; expected bf16 or fp32')

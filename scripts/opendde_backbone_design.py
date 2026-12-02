@@ -1659,6 +1659,7 @@ def prepare_request_bundle(args: argparse.Namespace) -> dict[str, Any]:
         'opendde_design_task': 'design_task',
         'opendde_target_lengths': 'target_lengths',
         'opendde_masked_sequence': 'masked_sequence',
+        'opendde_masked_chains': 'masked_chains',
         'opendde_binder_polymer_type': 'binder_polymer_type',
         'opendde_binder_count': 'binder_count',
         'opendde_motif_structure_path': 'motif_structure_path',
@@ -1748,7 +1749,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument('--num-designs', type=int, default=5)
     parser.add_argument('--target-lengths', default='100')
     parser.add_argument('--masked-sequence', default='')
-    parser.add_argument('--masked-chains-json', default=None)
+    parser.add_argument('--masked-chains-json', type=json.loads, default=None)
     parser.add_argument('--binder-polymer-type', default='protein')
     parser.add_argument('--binder-count', type=int, default=1)
     parser.add_argument('--motif-structure-path', default='')
