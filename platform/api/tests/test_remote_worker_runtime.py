@@ -364,7 +364,7 @@ def test_bootstrap_qualifies_python_before_any_setup(tmp_path, version, mode):
     _write_executable(tools / "id", '#!/bin/sh\nprintf "0\\n"\n')
     _write_executable(tools / "uname", '#!/bin/sh\nprintf "x86_64\\n"\n')
     _write_executable(tools / "java", '#!/bin/sh\nprintf \'openjdk version "17.0.1"\\n\'\n')
-    (tools / "grep").symlink_to("/usr/bin/grep")
+    (tools / "grep").symlink_to(shutil.which("grep") or "/usr/bin/grep")
     for name in ("apt-get", "mkdir", "chown"):
         _write_executable(tools / name, '#!/bin/sh\nprintf "mutation\\n" >> "$ACTIONS"\nexit 99\n')
     _write_executable(

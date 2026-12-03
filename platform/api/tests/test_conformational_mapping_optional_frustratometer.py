@@ -272,7 +272,17 @@ def _make_fake_response():
 
 
 def _resolve_java17_bin() -> str | None:
-    for candidate in ('/usr/lib/jvm/java-17-openjdk/bin/java', '/usr/lib/jvm/java-21-openjdk/bin/java'):
+    candidates: list[str] = []
+    java_home = os.environ.get('JAVA_HOME', '').strip()
+    if java_home:
+        candidates.append(str(Path(java_home) / 'bin' / 'java'))
+    candidates.extend((
+        '/usr/lib/jvm/java-17-openjdk/bin/java',
+        '/usr/lib/jvm/java-17-openjdk-amd64/bin/java',
+        '/usr/lib/jvm/java-21-openjdk/bin/java',
+        '/usr/lib/jvm/java-21-openjdk-amd64/bin/java',
+    ))
+    for candidate in candidates:
         if Path(candidate).is_file():
             return candidate
     which_java = shutil.which('java')

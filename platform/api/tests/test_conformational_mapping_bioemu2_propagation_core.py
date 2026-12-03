@@ -44,11 +44,16 @@ from services.conformational_mapping.bioemu2_contract import (
     build_bioemu2_coordinates,
     default_cm_bioemu2_settings,
 )
+from paths import get_container_dir, get_weights_root
 from services.conformational_mapping import contracts as cm_contracts
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
-BIOEMU2_SIF = Path("/mnt/BioModStack/apptainer/bioemu2.sif")
-BIOEMU2_WEIGHTS = Path("/mnt/BioModStack/weights/bioemu2")
+BIOEMU2_SIF = Path(
+    os.environ.get("BMS_BIOEMU2_CONTAINER_PATH")
+    or os.environ.get("BMS_SELECTED_IMAGE_BIOEMU2_SIF")
+    or (get_container_dir() / "bioemu2.sif")
+)
+BIOEMU2_WEIGHTS = Path(os.environ.get("BMS_BIOEMU2_WEIGHTS") or (get_weights_root() / "bioemu2"))
 UBQ_SEQUENCE = "MQIFVKTLTGKTITLEVEPSDTIENVKAKIQDKEGIPPDQQRLIFAGKQLEDGRTLSDYNIQKESTLHLVLRLRGG"
 
 
@@ -688,10 +693,10 @@ def _run_bioemu2_in_container(
     return subprocess.run(cmd, capture_output=True, text=True, timeout=600, check=False)
 
 
-def test_live_offline_bigboy_gpu_propagation_endpoints_and_rollout(tmp_path: Path) -> None:
-    """Live BigBoy GPU bioemu2.sif proof of endpoints + rollout, x0 chaining, partial_dir resume, and rollout RMSD."""
+def test_live_offline_gpu_propagation_endpoints_and_rollout(tmp_path: Path) -> None:
+    """Live GPU bioemu2.sif proof of endpoints + rollout, x0 chaining, partial_dir resume, and rollout RMSD."""
     if not _can_run_live_bioemu2_gpu():
-        pytest.skip("Requires BigBoy bioemu2.sif + sealed weights + Apptainer --nv GPU access")
+        pytest.skip("Requires local bioemu2.sif + sealed weights + Apptainer --nv GPU access")
 
     real_ckpt_inode = (BIOEMU2_WEIGHTS / "bioemu2-preview" / "checkpoint.ckpt").stat().st_ino
     snap = _make_snapshot("ubq_prop", UBQ_SEQUENCE)
@@ -1122,9 +1127,13 @@ def test_worker_supports_propagation_guard_and_partial_fingerprint_mismatch(tmp_
 
 def test_live_offline_nextflow_module_bioemu2_propagation_rollout(tmp_path: Path) -> None:
     """Live offline Nextflow proof of modules/conformational_mapping_bioemu2.nf with staged registered/ x0 CIF."""
-    nf_bin = Path("/home/dalab/.local/bin/nextflow")
-    if not _can_run_live_bioemu2_gpu() or not nf_bin.is_file():
-        pytest.skip("Requires BigBoy bioemu2.sif + GPU + offline Nextflow")
+    nf_bin = Path(
+        os.environ.get("BMS_NEXTFLOW_BIN")
+        or shutil.which("nextflow")
+        or (Path.home() / ".local" / "bin" / "nextflow")
+    )
+    if not _can_run_live_bioemu2_gpu() or not (nf_bin.is_file() and os.access(nf_bin, os.X_OK)):
+        pytest.skip("Requires local bioemu2.sif + GPU + offline Nextflow")
 
     real_ckpt_inode = (BIOEMU2_WEIGHTS / "bioemu2-preview" / "checkpoint.ckpt").stat().st_ino
     snap = _make_snapshot("ubq_nf", UBQ_SEQUENCE)

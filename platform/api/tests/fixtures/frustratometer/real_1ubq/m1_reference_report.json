@@ -5,7 +5,7 @@
   "torch_cluster": "1.6.3 (source CUDA build, sm_80;8.6;8.9;9.0;10.0;12.0+PTX)",
   "def_sha256": "441ffea317e076dd5c9e0ef02f3ea40a71918bb86335cab01cd75f4b5214d6bd",
   "sif_sha256": "c282d7d5d12147ee195585719cd761ff836b80beb344e3451a295939db692218",
-  "published_development_sif": "/mnt/BioModStack/apptainer/.image-store/objects/sha256/c282d7d5d12147ee195585719cd761ff836b80beb344e3451a295939db692218/runtime.sif",
+  "published_development_sif": "/data/bms/apptainer/.image-store/objects/sha256/c282d7d5d12147ee195585719cd761ff836b80beb344e3451a295939db692218/runtime.sif",
   "release_key": "BMS_RUNTIME_IMAGE_PYTORCH_FRUSTRATOMETER_SIF",
   "host_gpu": "NVIDIA GeForce RTX 5060 Ti (16 GiB, sm_120, driver 620.70.06)",
   "cuda_metrics": [

@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import secrets
 import re
+import shutil
 import socket
 import subprocess
 import time
@@ -282,7 +283,8 @@ def test_real_browser_iframe_edit_undo_export_and_cache(sidecar, tmp_path):
             time.sleep(.1)
         else: pytest.fail("browser receiving harness did not become ready")
         with sync_playwright() as p:
-            browser = p.chromium.launch(executable_path=os.environ.get("BMS_STUDIO_CHROME", "/usr/bin/google-chrome"),
+            chrome = os.environ.get("BMS_STUDIO_CHROME") or shutil.which("google-chrome") or shutil.which("chromium") or "/usr/bin/google-chrome"
+            browser = p.chromium.launch(executable_path=chrome,
                 headless=True, args=["--no-sandbox", "--use-gl=angle", "--use-angle=swiftshader", "--enable-unsafe-swiftshader"])
             context = browser.new_context(extra_http_headers={"X-BMS-CM-Proxy-Secret": env["BMS_CM_TRUSTED_PROXY_SECRET"]})
             page = context.new_page()

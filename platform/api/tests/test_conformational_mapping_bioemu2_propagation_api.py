@@ -1522,7 +1522,7 @@ async def test_bioemu2_convergence_unavailable_zero_fallback_partial_errors_and_
     not _live_stats_toolkit_reachable(),
     reason="Live Stats Toolkit service not reachable in this test namespace",
 )
-async def test_live_bioemu2_convergence_stats_toolkit_bigboy(
+async def test_live_bioemu2_convergence_stats_toolkit(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1575,7 +1575,7 @@ async def test_live_bioemu2_convergence_stats_toolkit_bigboy(
             await conn.run_sync(Base.metadata.create_all)
         async with sessions() as session:
             job = Job(
-                id=req_id, name="Live BigBoy convergence", model_id="conformational_mapping", mode="map",
+                id=req_id, name="Live convergence", model_id="conformational_mapping", mode="map",
                 status="running", params=mat.launch_params, output_dir=str(result_root),
                 stage_family="conformational_mapping", stage_mode=BIOEMU2_BACKEND,
                 created_at=datetime.now(timezone.utc).replace(tzinfo=None),

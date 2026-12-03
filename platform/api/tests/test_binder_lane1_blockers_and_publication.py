@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import os
+import re
+import shutil
 import subprocess
 import sys
 import tomllib
@@ -21,8 +23,47 @@ for _p in (str(API_ROOT), str(SCRIPTS_DIR), str(REPO_ROOT)):
 
 import align_opendde
 
-JAVA_17_HOME = Path('/usr/lib/jvm/java-17-openjdk')
-NEXTFLOW_25_JAR = Path('/home/dalab/.nextflow/framework/25.10.1/nextflow-25.10.1-one.jar')
+
+def _resolve_java_17_plus() -> Path | None:
+    candidates: list[Path] = []
+    java_home = os.environ.get('JAVA_HOME', '').strip()
+    if java_home:
+        candidates.append(Path(java_home) / 'bin' / 'java')
+    which_java = shutil.which('java')
+    if which_java:
+        candidates.append(Path(which_java))
+    for jdk in (
+        '/usr/lib/jvm/java-17-openjdk',
+        '/usr/lib/jvm/java-17-openjdk-amd64',
+        '/usr/lib/jvm/java-21-openjdk',
+        '/usr/lib/jvm/java-21-openjdk-amd64',
+    ):
+        candidates.append(Path(jdk) / 'bin' / 'java')
+    seen: set[str] = set()
+    for cand in candidates:
+        key = str(cand)
+        if key in seen or not (cand.is_file() and os.access(cand, os.X_OK)):
+            continue
+        seen.add(key)
+        probe = subprocess.run([str(cand), '-version'], capture_output=True, text=True, check=False)
+        out = (probe.stdout or '') + (probe.stderr or '')
+        match = re.search(r'version "(\d+)', out)
+        if match and int(match.group(1)) >= 17:
+            return cand
+    return None
+
+
+def _resolve_nextflow_jar() -> Path | None:
+    configured = os.environ.get('BMS_TEST_NEXTFLOW_JAR', '').strip()
+    if configured:
+        jar = Path(configured)
+        assert jar.is_file(), f'BMS_TEST_NEXTFLOW_JAR missing: {jar}'
+        return jar
+    preferred = Path.home() / '.nextflow' / 'framework' / '25.10.1' / 'nextflow-25.10.1-one.jar'
+    if preferred.is_file():
+        return preferred
+    jars = sorted((Path.home() / '.nextflow' / 'framework').glob('*/*-one.jar'))
+    return jars[-1] if jars else None
 
 
 def _build_pdb(chain_coords: list[tuple[str, list[tuple[float, float, float]]]]) -> str:
@@ -142,14 +183,14 @@ def _write_opendde_prediction(
     ],
 )
 def test_nextflow_25_inspect_compiles_antibody_and_protein_workflows(tmp_path: Path, workflow_rel: str) -> None:
-    java_bin = JAVA_17_HOME / 'bin' / 'java'
-    jar_path = Path(os.environ.get('BMS_TEST_NEXTFLOW_JAR') or NEXTFLOW_25_JAR)
-    assert java_bin.is_file(), f'Java 17 missing: {java_bin}'
-    assert jar_path.is_file(), f'Nextflow 25.10.1 jar missing: {jar_path}'
+    java_bin = _resolve_java_17_plus()
+    jar_path = _resolve_nextflow_jar()
+    if java_bin is None or jar_path is None:
+        pytest.skip('Offline Nextflow jar and Java 17+ required; set BMS_TEST_NEXTFLOW_JAR and JAVA_HOME')
 
     env = dict(
         os.environ,
-        JAVA_HOME=str(JAVA_17_HOME),
+        JAVA_HOME=str(java_bin.resolve().parent.parent),
         NXF_HOME=str(tmp_path / 'nxf-home'),
         LANG='C.UTF-8',
         LC_ALL='C.UTF-8',

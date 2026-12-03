@@ -1523,7 +1523,7 @@ describe('SS7 scientific review fixes: inline MDS/RMSD plots, human labels, Prev
     it('builds focused Stats Toolkit run preview URLs with view=run without changing default workbench links', () => {
         expect(resolveStatsToolkitEntryUrl('/stats/embed/', '127.0.0.1', undefined, 'run_42', { view: 'run' }))
             .toBe('http://127.0.0.1:18180/stats/?run_id=run_42&view=run');
-        expect(resolveStatsToolkitEntryUrl('/stats/embed/', 'bigboy.taileb3a90.ts.net', undefined, 'run_42', { view: 'run' }))
+        expect(resolveStatsToolkitEntryUrl('/stats/embed/', 'node.example.ts.net', undefined, 'run_42', { view: 'run' }))
             .toBe('/stats/embed/?run_id=run_42&view=run');
         expect(resolveStatsToolkitEntryUrl('/stats/embed/', '127.0.0.1', undefined, 'run_42'))
             .toBe('http://127.0.0.1:18180/stats/?run_id=run_42');

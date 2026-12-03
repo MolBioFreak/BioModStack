@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import importlib.util
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -39,8 +40,14 @@ from services.conformational_mapping.request_builder import (
     validate_request_controls,
 )
 
+from paths import get_container_dir
+
 REPO_ROOT = Path(__file__).resolve().parents[3]
-BIOEMU2_SIF = Path("/mnt/BioModStack/apptainer/bioemu2.sif")
+BIOEMU2_SIF = Path(
+    os.environ.get("BMS_BIOEMU2_CONTAINER_PATH")
+    or os.environ.get("BMS_SELECTED_IMAGE_BIOEMU2_SIF")
+    or (get_container_dir() / "bioemu2.sif")
+)
 
 
 def _load_runner_module():

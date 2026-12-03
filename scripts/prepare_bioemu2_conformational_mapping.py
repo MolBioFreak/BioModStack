@@ -313,11 +313,19 @@ def prepare_bioemu2_preflight(
         raise
 
 
+def _default_weights_root() -> Path:
+    override = os.environ.get("BMS_BIOEMU2_WEIGHTS", "").strip()
+    if override:
+        return Path(override).expanduser()
+    from paths import get_weights_root
+    return get_weights_root() / "bioemu2"
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--request", type=Path, required=True)
     parser.add_argument("--snapshots", type=Path, required=True)
-    parser.add_argument("--weights-root", type=Path, default=Path("/mnt/BioModStack/weights/bioemu2"))
+    parser.add_argument("--weights-root", type=Path, default=_default_weights_root())
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--runner-script", type=Path, default=None)
     parser.add_argument("--registry", type=Path, default=None)

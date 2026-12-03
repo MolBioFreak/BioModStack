@@ -24,11 +24,30 @@ RG_COMMON=(
   --glob '!scripts/check_portability_paths.sh'
 )
 
+search_targets() {
+  local pattern="$1"
+  local existing=()
+  local target
+  for target in "${TARGETS[@]}"; do
+    if [[ -e "${target}" ]]; then
+      existing+=("${target}")
+    fi
+  done
+  if [[ ${#existing[@]} -eq 0 ]]; then
+    return 0
+  fi
+  if command -v rg >/dev/null 2>&1; then
+    rg "${RG_COMMON[@]}" "${pattern}" "${existing[@]}" || true
+  else
+    git grep -I -n -P "${pattern}" -- "${existing[@]}" ':!scripts/check_portability_paths.sh' || true
+  fi
+}
+
 check_fail_pattern() {
   local description="$1"
   local pattern="$2"
   local matches
-  matches="$(rg "${RG_COMMON[@]}" "${pattern}" "${TARGETS[@]}" || true)"
+  matches="$(search_targets "${pattern}")"
   if [[ -n "${matches}" ]]; then
     echo "FAIL: ${description}"
     echo "${matches}"
@@ -42,7 +61,7 @@ check_warn_pattern() {
   local description="$1"
   local pattern="$2"
   local matches
-  matches="$(rg "${RG_COMMON[@]}" "${pattern}" "${TARGETS[@]}" || true)"
+  matches="$(search_targets "${pattern}")"
   if [[ -n "${matches}" ]]; then
     echo "WARN: ${description}"
     echo "${matches}"
@@ -74,7 +93,10 @@ check_tracked_pattern() {
 
 if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
   check_tracked_pattern "Home directory of a real account (use \$HOME or /home/example)." \
-    '/home/(?!(example|ubuntu|user|runner|private|framework|fixture|secret|operator|biomodstack|reference|john|attacker)\b)[a-z_][a-z0-9_-]*/' || failed=1
+    '(?<!://)(?<![A-Za-z0-9._-])/home/(?!(?:example|ubuntu|user|runner|private|framework|fixture|secret|operator|biomodstack|reference|john|attacker)(?![a-z0-9_-]))[a-z_][a-z0-9_-]*+(?=/|[\x27"\s;:,)}\]]|$)' || failed=1
+  check_tracked_pattern "macOS home directory of a real account (use \$HOME or /Users/example)." \
+    '(?<!://)(?<![A-Za-z0-9._-])/Users/(?!(?:example|user|runner|shared)(?![A-Za-z0-9_.-]))[A-Za-z_][A-Za-z0-9_.-]*+/' \
+    ':!docs/oem/*' || failed=1
   check_tracked_pattern "Site mount point (use the install profile data root or /data/bms)." \
     '/mnt/(?!(seed|private)\b)[A-Za-z0-9_-]+' || failed=1
   check_tracked_pattern "Real tailnet name (use node.example.ts.net)." \

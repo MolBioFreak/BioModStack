@@ -436,7 +436,7 @@ def test_bam_prepare_runtime_handles_output_and_arbitrary_input_basenames(
     tmp_path: Path,
     input_basename: str,
 ) -> None:
-    nextflow = Path(os.environ.get("BMS_NEXTFLOW_BIN", "/usr/local/bin/nextflow"))
+    nextflow = Path(os.environ.get("BMS_NEXTFLOW_BIN") or shutil.which("nextflow") or "/usr/local/bin/nextflow")
     samtools = Path(os.environ.get("BMS_SAMTOOLS_BIN") or shutil.which("samtools") or "samtools")
     if not (nextflow.is_file() and os.access(nextflow, os.X_OK)):
         pytest.skip(f"real Nextflow launcher unavailable: {nextflow}")
@@ -536,7 +536,7 @@ def test_bam_prepare_runtime_handles_output_and_arbitrary_input_basenames(
 
 
 def test_nextflow_runtime_rejects_wrong_reference_and_untagged_modkit_bam(tmp_path: Path) -> None:
-    nextflow_bin = Path(os.environ.get("BMS_NEXTFLOW_BIN", "/usr/local/bin/nextflow"))
+    nextflow_bin = Path(os.environ.get("BMS_NEXTFLOW_BIN") or shutil.which("nextflow") or "/usr/local/bin/nextflow")
     samtools_bin = Path(os.environ.get("BMS_SAMTOOLS_BIN") or shutil.which("samtools") or "samtools")
     if not nextflow_bin.is_file() or not samtools_bin.is_file():
         pytest.skip("Nextflow runtime gate requires executable Nextflow and samtools")
@@ -708,7 +708,7 @@ def test_nextflow_runtime_rejects_wrong_reference_and_untagged_modkit_bam(tmp_pa
 
 
 def test_fastq_runtime_fails_closed_without_fake_consensus_or_manifest(tmp_path: Path) -> None:
-    nextflow = Path(os.environ.get("BMS_NEXTFLOW_BIN", "/usr/local/bin/nextflow"))
+    nextflow = Path(os.environ.get("BMS_NEXTFLOW_BIN") or shutil.which("nextflow") or "/usr/local/bin/nextflow")
     samtools = Path(os.environ.get("BMS_SAMTOOLS_BIN") or shutil.which("samtools") or "samtools")
     if not (nextflow.is_file() and os.access(nextflow, os.X_OK)):
         pytest.skip(f"real Nextflow launcher unavailable: {nextflow}")

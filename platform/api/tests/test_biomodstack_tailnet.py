@@ -3,6 +3,7 @@ import itertools
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 
 import pytest
@@ -854,8 +855,11 @@ def test_container_cgroup_identity_requires_the_complete_container_id() -> None:
 
 
 def test_trusted_node_executables_ignore_ambient_path(monkeypatch, tmp_path: Path) -> None:
+    node_path = Path(shutil.which("node") or "/usr/bin/node")
+    if not node_path.is_file():
+        pytest.skip("node executable not installed on host")
     attacker = tmp_path / "node"
-    attacker.write_bytes(Path("/usr/bin/node").read_bytes())
+    attacker.write_bytes(node_path.read_bytes())
     attacker.chmod(0o755)
     monkeypatch.setenv("PATH", f"{tmp_path}:{os.environ.get('PATH', '')}")
     assert attacker.resolve() not in tailnet._trusted_node_executables()

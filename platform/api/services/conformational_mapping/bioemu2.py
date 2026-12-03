@@ -1349,8 +1349,8 @@ def _resolve_weight_member(weights_root: Path, relative_value: str) -> tuple[Pat
     root_info = os.lstat(root)
     if stat.S_ISLNK(root_info.st_mode) or not stat.S_ISDIR(root_info.st_mode):
         raise BioEmu2MappingError(f"weights root is not a real directory: {weights_root}")
-    # Accept either weights_root=/mnt/BioModStack/weights/bioemu2 (containing bioemu2-preview/...)
-    # or weights_root=/mnt/BioModStack/weights (containing bioemu2/bioemu2-preview/...).
+    # Accept either weights_root=/data/bms/weights/bioemu2 (containing bioemu2-preview/...)
+    # or weights_root=/data/bms/weights (containing bioemu2/bioemu2-preview/...).
     candidates = [root.joinpath(*rel.parts)]
     if rel.parts and rel.parts[0] == "bioemu2" and len(rel.parts) > 1:
         candidates.insert(0, root.joinpath(*rel.parts[1:]))

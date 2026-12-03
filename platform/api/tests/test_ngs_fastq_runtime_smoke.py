@@ -83,7 +83,7 @@ def _detect_execution_mode() -> str:
 
 def test_ont_fastq_qc_runtime_emits_core_artifacts(tmp_path: Path):
     """Run tiny FASTQ+reference through Nextflow and assert advertised outputs."""
-    nextflow_bin = Path("/usr/local/bin/nextflow")
+    nextflow_bin = Path(os.environ.get("BMS_NEXTFLOW_BIN") or _which("nextflow") or "/usr/local/bin/nextflow")
     if not (nextflow_bin.is_file() and os.access(nextflow_bin, os.X_OK)):
         pytest.skip(f"direct Nextflow launcher is unavailable: {nextflow_bin}")
     configured_nextflow = str(nextflow_bin)

@@ -1,6 +1,8 @@
 """Pure CPU correspondence and actual filter CLI acceptance; no model outcomes."""
 import hashlib
 import json
+import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -170,8 +172,22 @@ def test_selected_interface_does_not_acquire_rmsd_gate():
     assert score.compute_overall_objective_score({}, 'selected_interface', -2, -3, None, 0, strict=True) == -2
 
 
+def _require_nextflow_jar() -> Path:
+    configured = os.environ.get('BMS_TEST_NEXTFLOW_JAR', '').strip()
+    if configured:
+        jar = Path(configured)
+        assert jar.is_file(), f'BMS_TEST_NEXTFLOW_JAR missing: {jar}'
+    else:
+        jar = Path.home() / '.nextflow/framework/25.10.1/nextflow-25.10.1-one.jar'
+        if not jar.is_file():
+            pytest.skip('offline Nextflow jar not installed; set BMS_TEST_NEXTFLOW_JAR')
+    if shutil.which('java') is None:
+        pytest.skip('java executable not installed on PATH')
+    return jar
+
+
 def test_native_child_ranking_never_replaces_missing_strict_score(tmp_path):
-    import os
+    jar = _require_nextflow_jar()
     source = (Path(__file__).resolve().parents[1]/'workflows/maturation_child_core.nf').read_text()
     marker = 'def resolveMaturationRankingScore('
     assert marker in source, 'child ranking needs strict unavailable-aware authority'
@@ -186,13 +202,13 @@ workflow {
     assert resolveMaturationRankingScore([objective_score:null, delta_interface_score:-9], false) == -9
 }
 ''')
-    run = subprocess.run(['java', '-jar', str(Path.home()/'.nextflow/framework/25.10.1/nextflow-25.10.1-one.jar'), 'run', str(harness)], cwd=tmp_path, env=dict(os.environ, NXF_OFFLINE='true', NXF_ANSI_LOG='false', NXF_HOME=str(tmp_path/'nxf')), capture_output=True, text=True, timeout=120)
+    run = subprocess.run(['java', '-jar', str(jar), 'run', str(harness)], cwd=tmp_path, env=dict(os.environ, NXF_OFFLINE='true', NXF_ANSI_LOG='false', NXF_HOME=str(tmp_path/'nxf')), capture_output=True, text=True, timeout=120)
     assert run.returncode == 0, run.stdout + run.stderr
 
 
 @pytest.mark.parametrize('process_name', ['ScorePartialFlowImprovement', 'ScoreMaturationImprovement'])
 def test_native_nextflow_scorer_filter_transport(tmp_path, process_name):
-    import os
+    jar = _require_nextflow_jar()
     root = Path(__file__).resolve().parents[1]
     (tmp_path/'source.pdb').write_text('CPU authority rejection fixture')
     (tmp_path/'candidate.pdb').write_text('CPU candidate fixture')
@@ -211,7 +227,7 @@ workflow {{
 }}
 ''')
     env = dict(os.environ, NXF_OFFLINE='true', NXF_ANSI_LOG='false', NXF_HOME=str(tmp_path/'nxf'))
-    run = subprocess.run(['java', '-jar', str(Path.home()/'.nextflow/framework/25.10.1/nextflow-25.10.1-one.jar'), '-log', str(tmp_path/'nextflow.log'), 'run', str(harness), '-work-dir', str(tmp_path/'work')], cwd=tmp_path, env=env, capture_output=True, text=True, timeout=120)
+    run = subprocess.run(['java', '-jar', str(jar), '-log', str(tmp_path/'nextflow.log'), 'run', str(harness), '-work-dir', str(tmp_path/'work')], cwd=tmp_path, env=env, capture_output=True, text=True, timeout=120)
     assert run.returncode == 0, run.stdout + run.stderr
     reports = list((tmp_path/'published').rglob('*_maturation_filter.json'))
     assert len(reports) == 1

@@ -1,4 +1,4 @@
-"""BigBoy: generate independent expectations, then exercise the deployed UI.
+"""Workstation: generate independent expectations, then exercise the deployed UI.
 
 D=$HOME/.cache/ont-gap-close/final-batch
 S=scripts/accept_barcode_squiggle.py

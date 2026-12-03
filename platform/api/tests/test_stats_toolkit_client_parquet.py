@@ -60,13 +60,13 @@ def test_translate_local_parquet_path_mapping_specificity_and_errors(
     # Semicolon-separated entries with whitespace, malformed entry, and overlapping prefix
     monkeypatch.setenv(
         BMS_STATS_PARQUET_ROOT_MAP_ENV,
-        f" ; malformed_entry ; {root_a}=/mnt/bms-readonly/bms_results ; "
-        f"{root_sub}=/mnt/bms-readonly/nested_override/ ; {root_b}=/mnt/archive",
+        f" ; malformed_entry ; {root_a}=/mnt/private/bms-readonly/bms_results ; "
+        f"{root_sub}=/mnt/private/bms-readonly/nested_override/ ; {root_b}=/mnt/private/archive",
     )
-    assert translate_local_parquet_path(file_a) == "/mnt/bms-readonly/bms_results/job1/md_analysis_replica_0.timeseries.parquet"
+    assert translate_local_parquet_path(file_a) == "/mnt/private/bms-readonly/bms_results/job1/md_analysis_replica_0.timeseries.parquet"
     # Longest prefix wins for nested root
-    assert translate_local_parquet_path(file_sub) == "/mnt/bms-readonly/nested_override/deep.parquet"
-    assert translate_local_parquet_path(file_b) == "/mnt/archive/cohort.parquet"
+    assert translate_local_parquet_path(file_sub) == "/mnt/private/bms-readonly/nested_override/deep.parquet"
+    assert translate_local_parquet_path(file_b) == "/mnt/private/archive/cohort.parquet"
     # Sibling prefix confusion rejected
     assert translate_local_parquet_path(file_sibling) is None
     # Root directory itself rejected
@@ -97,12 +97,12 @@ def test_translate_local_parquet_path_rejects_symlink_escapes(
     internal_link = allowed / "internal_alias.parquet"
     internal_link.symlink_to(inside_real)
 
-    monkeypatch.setenv(BMS_STATS_PARQUET_ROOT_MAP_ENV, f"{allowed}=/mnt/ro/allowed")
+    monkeypatch.setenv(BMS_STATS_PARQUET_ROOT_MAP_ENV, f"{allowed}=/mnt/private/ro/allowed")
 
     assert translate_local_parquet_path(escaping_file_link) is None
     assert translate_local_parquet_path(escaping_dir_link / "secret.parquet") is None
     # Symlink staying strictly inside allowed root resolves to realpath inside root
-    assert translate_local_parquet_path(internal_link) == "/mnt/ro/allowed/real.parquet"
+    assert translate_local_parquet_path(internal_link) == "/mnt/private/ro/allowed/real.parquet"
 
 
 def test_register_local_parquet_streams_sha256_and_posts_import(
@@ -118,7 +118,7 @@ def test_register_local_parquet_streams_sha256_and_posts_import(
 
     # Force multi-chunk streaming read with tiny chunk size
     monkeypatch.setattr(stc, "_SHA256_CHUNK_BYTES", 64)
-    monkeypatch.setenv(BMS_STATS_PARQUET_ROOT_MAP_ENV, f"{root}=/mnt/bms-ro")
+    monkeypatch.setenv(BMS_STATS_PARQUET_ROOT_MAP_ENV, f"{root}=/mnt/private/bms-ro")
 
     captured: list[dict[str, Any]] = []
 
@@ -149,7 +149,7 @@ def test_register_local_parquet_streams_sha256_and_posts_import(
         {
             "workspace_id": "ws-pq",
             "name": "MD Trace",
-            "local_path": "/mnt/bms-ro/large_trace.parquet",
+            "local_path": "/mnt/private/bms-ro/large_trace.parquet",
             "expected_sha256": expected_digest,
         }
     ]
@@ -253,7 +253,7 @@ def test_run_tool_on_local_parquet_binds_display_names_to_column_ids(
     root.mkdir()
     pq_file = root / "trace.parquet"
     pq_file.write_bytes(b"PAR1test-contentPAR1")
-    monkeypatch.setenv(BMS_STATS_PARQUET_ROOT_MAP_ENV, f"{root}=/mnt/bms-readonly")
+    monkeypatch.setenv(BMS_STATS_PARQUET_ROOT_MAP_ENV, f"{root}=/mnt/private/bms-readonly")
 
     calls: list[tuple[str, str, dict[str, Any] | None]] = []
 
@@ -302,7 +302,7 @@ def test_run_tool_on_local_parquet_binds_display_names_to_column_ids(
     import_calls = [c for c in calls if c[1] == "/api/v1/datasets/import"]
     run_calls = [c for c in calls if c[1] == "/api/v1/runs"]
     assert len(import_calls) == 1
-    assert import_calls[0][2]["local_path"] == "/mnt/bms-readonly/trace.parquet"
+    assert import_calls[0][2]["local_path"] == "/mnt/private/bms-readonly/trace.parquet"
     assert import_calls[0][2]["expected_sha256"] == _sha256_bytes(b"PAR1test-contentPAR1")
     assert len(run_calls) == 1
     assert run_calls[0][2] == {
@@ -336,7 +336,7 @@ def test_run_tool_on_local_parquet_automatic_inline_fallback(
     if scenario == "env_unset":
         monkeypatch.delenv(BMS_STATS_PARQUET_ROOT_MAP_ENV, raising=False)
     else:
-        monkeypatch.setenv(BMS_STATS_PARQUET_ROOT_MAP_ENV, f"{root}=/mnt/bms-readonly")
+        monkeypatch.setenv(BMS_STATS_PARQUET_ROOT_MAP_ENV, f"{root}=/mnt/private/bms-readonly")
 
     import_attempts = 0
     run_bodies: list[dict[str, Any]] = []
@@ -404,7 +404,7 @@ def test_run_tool_on_local_parquet_propagates_503_without_fallback(
     root.mkdir()
     pq_file = root / "trace.parquet"
     pq_file.write_bytes(b"PAR1payloadPAR1")
-    monkeypatch.setenv(BMS_STATS_PARQUET_ROOT_MAP_ENV, f"{root}=/mnt/bms-readonly")
+    monkeypatch.setenv(BMS_STATS_PARQUET_ROOT_MAP_ENV, f"{root}=/mnt/private/bms-readonly")
 
     def handler(request: httpx.Request) -> httpx.Response:
         if request.url.path == "/api/v1/workspaces":
@@ -435,7 +435,7 @@ async def test_md_convergence_uses_local_parquet_when_mapped_and_falls_back_when
     analysis_dir = tmp_path / "analysis"
 
     # 1. Mapped root -> get_md_analysis registers local Parquet and runs DatasetCreateRunRequest
-    monkeypatch.setenv(BMS_STATS_PARQUET_ROOT_MAP_ENV, f"{tmp_path}=/mnt/bms-readonly/md_job")
+    monkeypatch.setenv(BMS_STATS_PARQUET_ROOT_MAP_ENV, f"{tmp_path}=/mnt/private/bms-readonly/md_job")
     import_bodies: list[dict[str, Any]] = []
     run_bodies: list[dict[str, Any]] = []
 
@@ -516,7 +516,7 @@ async def test_md_convergence_uses_local_parquet_when_mapped_and_falls_back_when
         await engine.dispose()
 
     assert len(import_bodies) == 1
-    assert import_bodies[0]["local_path"] == "/mnt/bms-readonly/md_job/analysis/timeseries.parquet"
+    assert import_bodies[0]["local_path"] == "/mnt/private/bms-readonly/md_job/analysis/timeseries.parquet"
     assert len(run_bodies) == 1
     assert run_bodies[0]["dataset_version_id"] == "dsv_md_r0"
     assert run_bodies[0]["variables"] == {"values": ["col_md_rmsd"], "times": ["col_md_time"]}
@@ -649,7 +649,7 @@ def test_md_convergence_falls_back_to_inline_when_parquet_import_rejected(
             }
         },
     }
-    monkeypatch.setenv(BMS_STATS_PARQUET_ROOT_MAP_ENV, f"{tmp_path}=/mnt/bms-readonly/md_fb")
+    monkeypatch.setenv(BMS_STATS_PARQUET_ROOT_MAP_ENV, f"{tmp_path}=/mnt/private/bms-readonly/md_fb")
 
     seen_imports: list[dict[str, Any]] = []
     seen_runs: list[dict[str, Any]] = []
@@ -684,7 +684,7 @@ def test_md_convergence_falls_back_to_inline_when_parquet_import_rejected(
     assert conv["status"] == "available"
     assert conv["stats_run"]["run_id"] == f"run_md_fb_{reject_status}"
     assert len(seen_imports) == 1
-    assert seen_imports[0]["local_path"] == "/mnt/bms-readonly/md_fb/analysis/md_analysis_replica_0.timeseries.parquet"
+    assert seen_imports[0]["local_path"] == "/mnt/private/bms-readonly/md_fb/analysis/md_analysis_replica_0.timeseries.parquet"
     assert seen_imports[0]["expected_sha256"] == pq_sha
     assert len(seen_runs) == 1
     assert seen_runs[0]["inputs"]["values"] == [p["rmsd_angstrom"] for p in points]

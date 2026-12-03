@@ -49,13 +49,18 @@ from services.conformational_mapping.bioemu2_contract import (
     BIOEMU2_HF_REVISION,
     default_cm_bioemu2_settings,
 )
+from paths import get_container_dir, get_weights_root
 from services.conformational_mapping.confornets_mds import validate_distance_matrix
 from services.conformational_mapping.frustratometer_adapter import select_cm_frustratometer_candidates
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 FIXTURES = Path(__file__).parent / "fixtures" / "conformational_mapping"
-BIOEMU2_SIF = Path("/mnt/BioModStack/apptainer/bioemu2.sif")
-BIOEMU2_WEIGHTS = Path("/mnt/BioModStack/weights/bioemu2")
+BIOEMU2_SIF = Path(
+    os.environ.get("BMS_BIOEMU2_CONTAINER_PATH")
+    or os.environ.get("BMS_SELECTED_IMAGE_BIOEMU2_SIF")
+    or (get_container_dir() / "bioemu2.sif")
+)
+BIOEMU2_WEIGHTS = Path(os.environ.get("BMS_BIOEMU2_WEIGHTS") or (get_weights_root() / "bioemu2"))
 UBQ_SEQUENCE = "MQIFVKTLTGKTITLEVEPSDTIENVKAKIQDKEGIPPDQQRLIFAGKQLEDGRTLSDYNIQKESTLHLVLRLRGG"
 
 
@@ -892,10 +897,10 @@ def _can_run_live_bioemu2_gpu() -> bool:
     return probe.returncode == 0
 
 
-def test_live_offline_bigboy_gpu_1ubq_end_to_end(tmp_path: Path) -> None:
+def test_live_offline_gpu_1ubq_end_to_end(tmp_path: Path) -> None:
     """Live offline GPU proof: prepare -> bioemu2.sif --nv run -> finalize -> ensemble-only postprocess."""
     if not _can_run_live_bioemu2_gpu():
-        pytest.skip("Requires BigBoy bioemu2.sif + sealed weights + Apptainer --nv GPU access")
+        pytest.skip("Requires local bioemu2.sif + sealed weights + Apptainer --nv GPU access")
     req_root = tmp_path / "request_root"
     req_root.mkdir()
     snap = _make_snapshot(
