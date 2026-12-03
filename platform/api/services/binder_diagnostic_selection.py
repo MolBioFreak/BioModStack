@@ -222,7 +222,7 @@ def _opendde_co_targets(job, params: dict) -> list[dict]:
                 return val
         return None
 
-    target_struct = _get('opendde_target_structure_path', 'target_structure_path')
+    target_struct = _get('opendde_target_structure_path', 'target_structure_path', 'target_pdb')
     target_path_str: str | None = None
     target_sha256: str | None = None
     if target_struct:
