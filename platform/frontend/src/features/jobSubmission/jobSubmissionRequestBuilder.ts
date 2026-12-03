@@ -1,5 +1,6 @@
 import { EXECUTION_TARGET_STORAGE_KEY, type Job } from '../../lib/api';
 import { hydrateBinderRound } from '../../lib/binderRound';
+import { buildOpenDDEBackboneDesignPayload, hydrateOpenDDEBackboneDesignDraft } from '../opendde/backboneDesign/OpenDDEBackboneDesignModel';
 import type { FrustratometerSettings } from '../../lib/frustratometerApi';
 import { fampnnOverridePayload, fampnnUserParams } from '../../components/FampnnAnalysisControls';
 import { mergeFrustratometerLaunchParams } from '../../components/frustratometer/frustratometerLaunchParams';
@@ -134,16 +135,36 @@ export const buildWorkflowRequestPayload = (input: BuildWorkflowRequestInput): P
     } else if (selectedModelId && selectedModeId) {
         if (nativeBinderModeMissing) return null;
 
+        const isOpenDDEBackboneDesign = selectedModelId === 'opendde' && selectedModeId === 'design_backbone';
+        const sourceParams: Record<string, UntypedApiValue> = isOpenDDEBackboneDesign
+            ? { ...params, ...buildOpenDDEBackboneDesignPayload(hydrateOpenDDEBackboneDesignDraft(params)) }
+            : params;
         const filteredParams: Record<string, UntypedApiValue> = {};
         if (selectedMode && selectedMode.params) {
-            (nativeGenerationInventory?.parameters.flatMap((parameter) => [parameter.name, ...(parameter.aliases || [])]) || selectedMode.params).forEach((paramName: string) => {
+            const allowedParamNames = isOpenDDEBackboneDesign
+                ? [...new Set([...selectedMode.params, ...(nativeGenerationInventory?.parameters.flatMap((parameter) => [parameter.name, ...(parameter.aliases || [])]) || [])])]
+                : (nativeGenerationInventory?.parameters.flatMap((parameter) => [parameter.name, ...(parameter.aliases || [])]) || selectedMode.params);
+            allowedParamNames.forEach((paramName: string) => {
                 const preserveNativeEmpty = isCalibyNative || isLigandNative || ['protonpottsmpnn', 'fampnn', 'proteinmpnn', 'boltzgen', 'ppiflow'].includes(selectedModelId);
-                if (params[paramName] !== undefined && (params[paramName] !== '' || preserveNativeEmpty)) {
-                    filteredParams[paramName] = params[paramName];
+                if (sourceParams[paramName] !== undefined && (sourceParams[paramName] !== '' || preserveNativeEmpty)) {
+                    filteredParams[paramName] = sourceParams[paramName];
                 }
             });
         } else {
-            Object.assign(filteredParams, params);
+            Object.assign(filteredParams, sourceParams);
+        }
+        if (isOpenDDEBackboneDesign) {
+            filteredParams.opendde_checkpoint = 'opendde_v2_co';
+            filteredParams.opendde_preserve_original_unk_cif = true;
+            delete filteredParams.pcad_backend;
+            delete filteredParams.pcad_task;
+            delete filteredParams.binder_round;
+            delete filteredParams.binder_round_drafts;
+            delete filteredParams.binder_source_handoff;
+            delete filteredParams.target_source;
+            delete filteredParams.target_pdb_source_reference;
+            delete filteredParams.opendde_target_structure_path_source_reference;
+            delete filteredParams.opendde_motif_structure_path_source_reference;
         }
 
         delete filteredParams.binder_native_drafts;

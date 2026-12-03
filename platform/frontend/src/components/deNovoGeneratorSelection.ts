@@ -1,17 +1,19 @@
 // Route identity is scientific intent: an unknown saved selector must not silently fall back.
-export type ExistingDeNovoGenerator = 'boltzgen' | 'ppiflow' | 'bindcraft2';
+export type ExistingDeNovoGenerator = 'boltzgen' | 'ppiflow' | 'bindcraft2' | 'opendde_co';
 
 export function resolveExistingDeNovoGenerator(values: Record<string, unknown> = {}): ExistingDeNovoGenerator | null {
     const explicit = values.denovo_generator ?? values.generator;
     if (explicit !== undefined && explicit !== null && String(explicit).trim()) {
-        const selected = String(explicit).trim().toLowerCase();
-        if (selected !== 'boltzgen' && selected !== 'ppiflow' && selected !== 'bindcraft2') return null;
+        const rawSelected = String(explicit).trim().toLowerCase();
+        const selected = rawSelected === 'opendde' ? 'opendde_co' : rawSelected;
+        if (selected !== 'boltzgen' && selected !== 'ppiflow' && selected !== 'bindcraft2' && selected !== 'opendde_co') return null;
         // A saved selector cannot override a different model-owned execution mode.
         const mode = values.mode ?? (values.stage_family === 'ppiflow' ? values.stage_mode : undefined);
         if (mode !== undefined && mode !== null && String(mode).trim()) {
             const expected = mode === 'generator_backbone_refine' ? 'ppiflow'
                 : mode === 'nanobody_binder' ? 'boltzgen'
-                    : mode === 'campaign' ? 'bindcraft2' : null;
+                    : mode === 'campaign' ? 'bindcraft2'
+                        : mode === 'design_backbone' ? 'opendde_co' : null;
             if (expected !== selected) return null;
         }
         return selected;
@@ -19,6 +21,7 @@ export function resolveExistingDeNovoGenerator(values: Record<string, unknown> =
     const stage = values.stage_family === 'ppiflow' ? values.stage_mode : values.mode;
     if (stage === 'generator_backbone_refine') return 'ppiflow';
     if (stage === 'campaign' && (values.model_id === 'bindcraft2' || values.stage_family === 'bindcraft2')) return 'bindcraft2';
+    if (stage === 'design_backbone' && (values.model_id === 'opendde' || values.stage_family === 'opendde' || values.pcad_backend === 'opendde_co')) return 'opendde_co';
     if (values.boltzgen_mode === 'nanobody_binder' || values.mode === 'nanobody_binder') return 'boltzgen';
     if (typeof stage === 'string' && stage.trim() && ![
         'binder_design', 'antibody_denovo', 'antibody_denovo_pipeline', 'antibody_refinement_pipeline',

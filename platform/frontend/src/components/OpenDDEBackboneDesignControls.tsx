@@ -1,8 +1,14 @@
-import { useState } from 'react';
+import { useContext, useMemo, useState, type ReactNode } from 'react';
+import { QueryClient, QueryClientContext, QueryClientProvider } from '@tanstack/react-query';
+import type { StructureToOpenDDEJsonResponse } from '../lib/api';
+import { createBC2SourceSession, type BC2Document } from '../lib/bindcraft2StructureInputs';
 import { FileBrowser } from './FileBrowser';
+import { TargetAntigenSelector, type SelectedTarget } from './TargetAntigenSelector';
 import type { OpenDDELayerNormType, OpenDDEMsaBackend } from './openddeChemistry';
 import { OpenDDEDistanceConstraintsSection } from '../features/opendde/chemistry/OpenDDEDistanceConstraintsSection';
+import { OpenDDEStructureImportSection } from '../features/opendde/chemistry/OpenDDEStructureImportSection';
 import { OpenDDETfgGuidanceSection } from '../features/opendde/chemistry/OpenDDETfgGuidanceSection';
+import { OpenDDEStructureInspector } from '../features/opendde/backboneDesign/OpenDDEStructureInspector';
 import {
     applyOpenDDEBackboneDesignDraft,
     buildOpenDDEBackboneEntityLegend,
@@ -33,6 +39,7 @@ export {
 /* eslint-enable react-refresh/only-export-components */
 
 type BrowseField = 'opendde_motif_structure_path' | 'opendde_target_structure_path' | 'opendde_target_ligand_sdf';
+type PickerField = 'opendde_motif_structure_path' | 'opendde_target_structure_path';
 
 const BROWSE_CONFIG: Record<BrowseField, { title: string; accept: string }> = {
     opendde_motif_structure_path: { title: 'Select Motif Structure (PDB / mmCIF)', accept: '.pdb,.ent,.cif,.mmcif' },
@@ -40,8 +47,20 @@ const BROWSE_CONFIG: Record<BrowseField, { title: string; accept: string }> = {
     opendde_target_ligand_sdf: { title: 'Select Target Ligand File (SDF / MOL / MOL2 / PDB)', accept: '.sdf,.mol,.mol2,.pdb' },
 };
 
+function SafeQueryBoundary({ children }: { children: ReactNode }) {
+    const existing = useContext(QueryClientContext);
+    const fallback = useMemo(() => (existing ? null : new QueryClient({ defaultOptions: { queries: { retry: false } } })), [existing]);
+    if (existing) return <>{children}</>;
+    return <QueryClientProvider client={fallback!}>{children}</QueryClientProvider>;
+}
+
 export function OpenDDEBackboneDesignControls({ value, onChange }: { value: Record<string, unknown>; onChange: (next: Record<string, unknown>) => void }) {
     const [browsingField, setBrowsingField] = useState<BrowseField | null>(null);
+    const [pickingField, setPickingField] = useState<PickerField | null>(null);
+    const [pickerBusy, setPickerBusy] = useState(false);
+    const [pickerError, setPickerError] = useState<string | null>(null);
+    const [acquiredDocs, setAcquiredDocs] = useState<Partial<Record<PickerField, BC2Document>>>({});
+    const [sourceSession] = useState(createBC2SourceSession);
     const draft = hydrateOpenDDEBackboneDesignDraft(value);
     const errors = validateOpenDDEBackboneDesignDraft(draft);
     const entityLegend = buildOpenDDEBackboneEntityLegend(draft);
@@ -50,6 +69,67 @@ export function OpenDDEBackboneDesignControls({ value, onChange }: { value: Reco
     const patch = (updates: Partial<OpenDDEBackboneDesignDraft>) => {
         const nextDraft: OpenDDEBackboneDesignDraft = { ...draft, ...updates, opendde_checkpoint: 'opendde_v2_co', opendde_preserve_original_unk_cif: true };
         onChange(applyOpenDDEBackboneDesignDraft(value, nextDraft));
+    };
+
+    const handlePickedTarget = async (field: PickerField, selected: SelectedTarget | null) => {
+        setPickerError(null);
+        if (!selected) {
+            setAcquiredDocs((prev) => ({ ...prev, [field]: undefined }));
+            patch({ [field]: '' } as Partial<OpenDDEBackboneDesignDraft>);
+            return;
+        }
+        setPickerBusy(true);
+        try {
+            const acquired = await sourceSession.acquire(selected);
+            setAcquiredDocs((prev) => ({ ...prev, [field]: acquired.document }));
+            patch({ [field]: acquired.path } as Partial<OpenDDEBackboneDesignDraft>);
+            setPickingField(null);
+        } catch (err) {
+            setPickerError(err instanceof Error ? err.message : String(err));
+        } finally {
+            setPickerBusy(false);
+        }
+    };
+
+    const handleStructureImport = (result: StructureToOpenDDEJsonResponse) => {
+        patch({
+            ...(draft.opendde_design_task === 'unconditional' ? { opendde_design_task: 'binder_design' as const } : {}),
+            complex_components: result.complex_components,
+            covalent_bonds: result.covalent_bonds,
+        });
+    };
+
+    const mergeTargetChains = (existingCsv: string, addChains: string[]) => {
+        const existing = existingCsv.split(',').map((c) => c.trim()).filter(Boolean);
+        return [...new Set([...existing, ...addChains])].join(',');
+    };
+
+    const handleAddSiteConstraintFromInspector = (targetEntity: number, binderEntity: number, positions: number[], chainIds: string[]) => {
+        const existingSites = draft.distance_constraint?.site ?? [];
+        const existingPairs = draft.distance_constraint?.pair ?? [];
+        patch({
+            ...(chainIds.length > 0 ? { opendde_target_chains: mergeTargetChains(draft.opendde_target_chains, chainIds) } : {}),
+            distance_constraint: {
+                site: [...existingSites, { source: [{ entity: binderEntity }], site: [{ entity: targetEntity, positions }], max_distance: 8.0 }],
+                ...(existingPairs.length > 0 ? { pair: existingPairs } : {}),
+            },
+        });
+    };
+
+    const handleAddTfgEpitopeFromInspector = (targetEntity: number, positions: number[], chainIds: string[]) => {
+        const existing = draft.constraint ?? {};
+        patch({
+            ...(chainIds.length > 0 ? { opendde_target_chains: mergeTargetChains(draft.opendde_target_chains, chainIds) } : {}),
+            opendde_use_tfg_guidance: true,
+            constraint: {
+                ...existing,
+                epitope: {
+                    residues: positions.map((position) => ({ entity: targetEntity, copy: 1, position })),
+                    paratope: existing.epitope?.paratope ?? 'all',
+                    min_fraction: existing.epitope?.min_fraction ?? 0.3,
+                },
+            },
+        });
     };
 
     return (
@@ -101,23 +181,35 @@ export function OpenDDEBackboneDesignControls({ value, onChange }: { value: Reco
             />
 
             {draft.opendde_design_task === 'motif_scaffolding' && (
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
-                    <label className="block"><span>Motif structure path</span>
-                        <div className="mt-1 flex gap-1.5">
-                            <input aria-label="Motif structure path" type="text" className="w-full rounded border px-2 py-1" value={draft.opendde_motif_structure_path} onChange={(e) => patch({ opendde_motif_structure_path: e.target.value })} />
-                            <button type="button" aria-label="Browse motif structure" className="shrink-0 rounded border px-2 py-1" onClick={() => setBrowsingField('opendde_motif_structure_path')}>Browse</button>
+                <div className="space-y-3">
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
+                        <label className="block"><span>Motif structure path</span>
+                            <div className="mt-1 flex gap-1.5">
+                                <input aria-label="Motif structure path" type="text" className="w-full rounded border px-2 py-1" value={draft.opendde_motif_structure_path} onChange={(e) => patch({ opendde_motif_structure_path: e.target.value })} />
+                                <button type="button" aria-label="Browse motif structure" className="shrink-0 rounded border px-2 py-1" onClick={() => setBrowsingField('opendde_motif_structure_path')}>Browse</button>
+                                <button type="button" aria-label="Pick motif structure source" className="shrink-0 rounded border px-2 py-1" onClick={() => setPickingField((prev) => (prev === 'opendde_motif_structure_path' ? null : 'opendde_motif_structure_path'))}>Pick / RCSB</button>
+                            </div>
+                        </label>
+                        <label className="block"><span>Motif contig</span><input aria-label="Motif contig" type="text" className="mt-1 w-full rounded border px-2 py-1 font-mono" value={draft.opendde_motif_contig} onChange={(e) => patch({ opendde_motif_contig: e.target.value })} /></label>
+                    </div>
+                    {pickingField === 'opendde_motif_structure_path' && (
+                        <div className="rounded border border-slate-700 p-3 space-y-2" data-testid="opendde-motif-structure-picker">
+                            <SafeQueryBoundary><TargetAntigenSelector label="Motif structure" onSelect={(selected) => { void handlePickedTarget('opendde_motif_structure_path', selected); }} /></SafeQueryBoundary>
+                            {pickerBusy && <p role="status" className="text-xs opacity-75">Preparing managed motif structure...</p>}
+                            {pickerError && <p role="alert" className="text-xs text-red-300">{pickerError}</p>}
                         </div>
-                    </label>
-                    <label className="block"><span>Motif contig</span><input aria-label="Motif contig" type="text" className="mt-1 w-full rounded border px-2 py-1 font-mono" value={draft.opendde_motif_contig} onChange={(e) => patch({ opendde_motif_contig: e.target.value })} /></label>
+                    )}
+                    <OpenDDEStructureInspector role="motif" path={draft.opendde_motif_structure_path} initialDocument={acquiredDocs.opendde_motif_structure_path} entityLegend={entityLegend} onApplyMotifContig={(contig) => patch({ opendde_motif_contig: contig })} />
                 </div>
             )}
 
-            {draft.opendde_design_task === 'binder_design' && (
+            {draft.opendde_design_task === 'binder_design' && (<>
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-3 rounded border p-3 text-xs">
                     <label className="block"><span>Target structure path</span>
                         <div className="mt-1 flex gap-1.5">
                             <input aria-label="Target structure path" type="text" className="w-full rounded border px-2 py-1" value={draft.opendde_target_structure_path} onChange={(e) => patch({ opendde_target_structure_path: e.target.value })} />
                             <button type="button" aria-label="Browse target structure" className="shrink-0 rounded border px-2 py-1" onClick={() => setBrowsingField('opendde_target_structure_path')}>Browse</button>
+                            <button type="button" aria-label="Pick target structure source" className="shrink-0 rounded border px-2 py-1" onClick={() => setPickingField((prev) => (prev === 'opendde_target_structure_path' ? null : 'opendde_target_structure_path'))}>Pick / RCSB</button>
                         </div>
                     </label>
                     <label className="block"><span>Target chains</span><input aria-label="Target chains" type="text" className="mt-1 w-full rounded border px-2 py-1" value={draft.opendde_target_chains} onChange={(e) => patch({ opendde_target_chains: e.target.value })} /></label>
@@ -133,6 +225,22 @@ export function OpenDDEBackboneDesignControls({ value, onChange }: { value: Reco
                     <label className="block"><span>Target ion</span><input aria-label="Target ion" type="text" className="mt-1 w-full rounded border px-2 py-1" value={draft.opendde_target_ion} onChange={(e) => patch({ opendde_target_ion: e.target.value })} /></label>
                     <label className="block"><span>Target DNA</span><input aria-label="Target DNA sequence" type="text" className="mt-1 w-full rounded border px-2 py-1 font-mono" value={draft.opendde_target_dna_sequence} onChange={(e) => patch({ opendde_target_dna_sequence: e.target.value })} /></label>
                     <label className="block"><span>Target RNA</span><input aria-label="Target RNA sequence" type="text" className="mt-1 w-full rounded border px-2 py-1 font-mono" value={draft.opendde_target_rna_sequence} onChange={(e) => patch({ opendde_target_rna_sequence: e.target.value })} /></label>
+                </div>
+                {pickingField === 'opendde_target_structure_path' && (
+                    <div className="rounded border border-slate-700 p-3 space-y-2" data-testid="opendde-target-structure-picker">
+                        <SafeQueryBoundary><TargetAntigenSelector label="Target structure" onSelect={(selected) => { void handlePickedTarget('opendde_target_structure_path', selected); }} /></SafeQueryBoundary>
+                        {pickerBusy && <p role="status" className="text-xs opacity-75">Preparing managed target structure...</p>}
+                        {pickerError && <p role="alert" className="text-xs text-red-300">{pickerError}</p>}
+                    </div>
+                )}
+                <OpenDDEStructureInspector role="target" path={draft.opendde_target_structure_path} initialDocument={acquiredDocs.opendde_target_structure_path} entityLegend={entityLegend} currentTargetChains={draft.opendde_target_chains} onAddTargetChains={(chainsCsv) => patch({ opendde_target_chains: chainsCsv })} onAddDistanceSiteConstraint={handleAddSiteConstraintFromInspector} onAddTfgEpitopeConstraint={handleAddTfgEpitopeFromInspector} />
+            </>)}
+
+            <OpenDDEStructureImportSection onImportStructure={handleStructureImport} />
+            {draft.complex_components && draft.complex_components.length > 0 && (
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded border border-emerald-500/40 bg-emerald-950/25 px-3 py-2 text-xs text-emerald-200" data-testid="opendde-imported-entities-summary">
+                    <span>Imported target chemistry: {draft.complex_components.length} complex component(s) and {draft.covalent_bonds?.length ?? 0} covalent bond(s).</span>
+                    <button type="button" className="rounded border border-emerald-500/50 px-2 py-0.5 text-[11px] hover:bg-emerald-900/40" onClick={() => patch({ complex_components: undefined, covalent_bonds: undefined })}>Clear imported entities</button>
                 </div>
             )}
 
@@ -206,15 +314,17 @@ export function OpenDDEBackboneDesignControls({ value, onChange }: { value: Reco
             )}
 
             {browsingField && (
-                <FileBrowser
-                    title={BROWSE_CONFIG[browsingField].title}
-                    accept={BROWSE_CONFIG[browsingField].accept}
-                    onSelect={(selectedPath) => {
-                        patch({ [browsingField]: selectedPath } as Partial<OpenDDEBackboneDesignDraft>);
-                        setBrowsingField(null);
-                    }}
-                    onCancel={() => setBrowsingField(null)}
-                />
+                <SafeQueryBoundary>
+                    <FileBrowser
+                        title={BROWSE_CONFIG[browsingField].title}
+                        accept={BROWSE_CONFIG[browsingField].accept}
+                        onSelect={(selectedPath) => {
+                            patch({ [browsingField]: selectedPath } as Partial<OpenDDEBackboneDesignDraft>);
+                            setBrowsingField(null);
+                        }}
+                        onCancel={() => setBrowsingField(null)}
+                    />
+                </SafeQueryBoundary>
             )}
         </section>
     );

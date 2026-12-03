@@ -14,9 +14,18 @@ export function invocationSettingsFields(catalog: InvocationCatalog, modeId?: st
     const resolved = branch?.$ref?.startsWith('#/$defs/') ? root?.$defs?.[branch.$ref.slice(8)] : branch;
     const properties = resolved?.properties ?? {};
     // Only native chemistry supported by the blind round receiver is added.
-    const chemistry = catalog.id === 'boltz2' ? ['constraints', 'properties'] : catalog.id === 'esmfold2' ? ['covalent_bonds'] : [];
+    const chemistry = catalog.id === 'boltz2'
+        ? ['constraints', 'properties']
+        : catalog.id === 'esmfold2'
+            ? ['covalent_bonds']
+            : catalog.id === 'opendde'
+                ? ['distance_constraint', 'constraint', 'covalent_bonds']
+                : [];
     const names = [...new Set([...catalog.params.map(field => field.name), ...chemistry.filter(name => properties[name])])];
-    return names.filter(name => !invocationFieldIsBound(name) && !['schema_version', 'task', 'constraint', 'templates', 'distogram_conditioning'].includes(name)).map(name => {
+    const excluded = catalog.id === 'opendde'
+        ? ['schema_version', 'task', 'templates', 'distogram_conditioning']
+        : ['schema_version', 'task', 'constraint', 'templates', 'distogram_conditioning'];
+    return names.filter(name => !invocationFieldIsBound(name) && !excluded.includes(name)).map(name => {
         const original = catalog.params.find(field => field.name === name);
         const nativeSchema = properties[name];
         const schema = catalog.id === 'boltz2' && name === 'constraints' && nativeSchema?.items && !Array.isArray(nativeSchema.items)

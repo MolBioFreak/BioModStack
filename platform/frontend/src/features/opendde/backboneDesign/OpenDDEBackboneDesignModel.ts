@@ -5,6 +5,8 @@ import {
     openddeSettingsErrors,
     serializeOpenDDEDistanceConstraint,
     serializeOpenDDETfgConstraint,
+    type OpenDDEBond,
+    type OpenDDEComponent,
     type OpenDDEDistanceConstraint,
     type OpenDDESettings,
     type OpenDDETfgConstraint,
@@ -47,6 +49,8 @@ export interface OpenDDEBackboneDesignDraft extends OpenDDESettings {
     opendde_target_ion: string;
     opendde_emit_poly_gly_pdb: boolean;
     opendde_preserve_original_unk_cif: true;
+    complex_components?: OpenDDEComponent[];
+    covalent_bonds?: OpenDDEBond[];
     distance_constraint?: OpenDDEDistanceConstraint;
     constraint?: OpenDDETfgConstraint;
 }
@@ -80,6 +84,12 @@ export const DEFAULT_OPENDDE_BACKBONE_DESIGN_DRAFT: OpenDDEBackboneDesignDraft =
 const parsePoly = (raw: unknown, fallback: OpenDDEPolymerType = 'protein'): OpenDDEPolymerType => {
     const norm = String(raw ?? fallback).trim().toLowerCase();
     return norm === 'rna' || norm === 'dna' ? norm : 'protein';
+};
+
+const parseJsonArray = <T,>(raw: unknown): T[] => {
+    let parsed = raw;
+    if (typeof raw === 'string' && raw.trim()) { try { parsed = JSON.parse(raw); } catch { parsed = []; } }
+    return Array.isArray(parsed) ? (parsed as T[]) : [];
 };
 
 const hydrateMaskedChains = (raw: unknown, defaultPoly: OpenDDEPolymerType): OpenDDEMaskedChainDraft[] => {
@@ -140,6 +150,8 @@ export function hydrateOpenDDEBackboneDesignDraft(raw?: Record<string, unknown> 
         opendde_emit_poly_gly_pdb: src.opendde_emit_poly_gly_pdb !== false,
         opendde_preserve_original_unk_cif: true,
         opendde_tfg_rigid: Array.isArray(src.opendde_tfg_rigid) ? src.opendde_tfg_rigid.map((item) => String(item ?? String())) : base.opendde_tfg_rigid,
+        ...(parseJsonArray<OpenDDEComponent>(src.complex_components ?? src.target_components).length > 0 ? { complex_components: parseJsonArray<OpenDDEComponent>(src.complex_components ?? src.target_components) } : {}),
+        ...(parseJsonArray<OpenDDEBond>(src.covalent_bonds).length > 0 ? { covalent_bonds: parseJsonArray<OpenDDEBond>(src.covalent_bonds) } : {}),
         ...(src.distance_constraint && typeof src.distance_constraint === 'object' ? { distance_constraint: src.distance_constraint as OpenDDEDistanceConstraint } : {}),
         ...(src.constraint && typeof src.constraint === 'object' ? { constraint: src.constraint as OpenDDETfgConstraint } : {}),
     };
@@ -159,6 +171,9 @@ export function buildOpenDDEBackboneEntityLegend(draft: OpenDDEBackboneDesignDra
             } else {
                 push('Target structure chain(s)');
             }
+        }
+        if (draft.complex_components && draft.complex_components.length > 0) {
+            draft.complex_components.forEach((comp, idx) => push(`Imported ${comp.type} (${comp.id || comp.name || `entity ${idx + 1}`})`));
         }
         if (draft.opendde_target_sequence.trim()) push('Target protein');
         if (draft.opendde_target_dna_sequence.trim()) push('Target DNA');
@@ -222,14 +237,14 @@ export function validateOpenDDEBackboneDesignDraft(draft: OpenDDEBackboneDesignD
             draft.opendde_target_structure_path, draft.opendde_target_sequence, draft.opendde_target_dna_sequence,
             draft.opendde_target_rna_sequence, draft.opendde_target_ligand_smiles, draft.opendde_target_ligand_ccd,
             draft.opendde_target_ligand_sdf, draft.opendde_target_ion,
-        ].some((v) => v.trim().length > 0);
+        ].some((v) => v.trim().length > 0) || Boolean(draft.complex_components && draft.complex_components.length > 0);
         if (!hasTarget) errors.push('Specify at least one target structure, sequence, ligand, or ion.');
     }
     const legend = buildOpenDDEBackboneEntityLegend(draft);
     errors.push(
         ...openddeChemistryErrors(
             legend.map((entry) => entry.id),
-            undefined,
+            draft.covalent_bonds,
             draft.distance_constraint,
             draft.constraint,
         ),
@@ -296,6 +311,8 @@ export function buildOpenDDEBackboneDesignPayload(draft: OpenDDEBackboneDesignDr
         ...(cleanRigid.length > 0 ? { opendde_tfg_rigid: cleanRigid } : {}),
         opendde_need_atom_confidence: draft.opendde_need_atom_confidence,
         opendde_cp_size: draft.opendde_cp_size,
+        ...(draft.complex_components && draft.complex_components.length > 0 ? { complex_components: draft.complex_components } : {}),
+        ...(draft.covalent_bonds && draft.covalent_bonds.length > 0 ? { covalent_bonds: draft.covalent_bonds } : {}),
         ...(dist ? { distance_constraint: dist } : {}),
         ...(tfg ? { constraint: tfg } : {}),
     };
@@ -318,6 +335,8 @@ const CLEARABLE_BACKBONE_KEYS = [
     'opendde_target_ligand_sdf',
     'opendde_target_ion',
     'opendde_tfg_rigid',
+    'complex_components',
+    'covalent_bonds',
     'distance_constraint',
     'constraint',
 ] as const;
@@ -377,6 +396,8 @@ export function applyOpenDDEBackboneDesignDraft(
         ...(draft.opendde_tfg_rigid.length > 0 ? { opendde_tfg_rigid: draft.opendde_tfg_rigid } : {}),
         opendde_need_atom_confidence: draft.opendde_need_atom_confidence,
         opendde_cp_size: draft.opendde_cp_size,
+        ...(draft.complex_components && draft.complex_components.length > 0 ? { complex_components: draft.complex_components } : {}),
+        ...(draft.covalent_bonds && draft.covalent_bonds.length > 0 ? { covalent_bonds: draft.covalent_bonds } : {}),
         ...(draft.distance_constraint ? { distance_constraint: draft.distance_constraint } : {}),
         ...(draft.constraint ? { constraint: draft.constraint } : {}),
     };
