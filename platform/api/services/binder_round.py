@@ -208,17 +208,80 @@ async def bind_step(session, request, preallocated_id=None, *, project_bound=Fal
     return step['metadata'], preallocated_id if isinstance(preallocated_id, str) else reference.step_id, None
 
 
-async def _plan_invocations(session, root, progress, request):
+def _binder_round_to_selected_plan(root, request: BinderRoundRequest):
+    from types import SimpleNamespace
+    from schemas import SelectedRoundPlan
+    from services import binder_selected_round as selected
+    from services.binder_round_inputs import requires_design
+
+    try:
+        needs_design = requires_design(root, SimpleNamespace(artifact_class=None, provenance={}))
+    except ValueError:
+        needs_design = bool(request.design_stages)
+
+    def _design_stage_params(stage):
+        params = deepcopy(stage.params)
+        if request.binder_chains:
+            binder_csv = ','.join(request.binder_chains)
+            if stage.model_id in {'proteinmpnn', 'fampnn'}:
+                params.setdefault('design_chain', binder_csv)
+            elif stage.model_id == 'caliby_binder':
+                params.setdefault('binder_chains', binder_csv)
+        if request.target_chains:
+            target_csv = ','.join(request.target_chains)
+            if stage.model_id == 'fampnn':
+                params.setdefault('target_chain', target_csv)
+            elif stage.model_id == 'caliby_binder':
+                params.setdefault('target_chains', target_csv)
+        return params
+
+    stages = []
+    if needs_design:
+        stages.append({
+            'id': 'sequence_design',
+            'kind': 'sequence_design',
+            'input': {'selected': True},
+            'models': [
+                {
+                    'invocation_id': f'design-{idx}-{stage.model_id}',
+                    'model_id': stage.model_id,
+                    'mode': selected.MODES[stage.model_id],
+                    'params': _design_stage_params(stage),
+                }
+                for idx, stage in enumerate(request.design_stages)
+            ],
+        })
+    stages.append({
+        'id': 'prediction',
+        'kind': 'prediction',
+        'input': {'stage_id': 'sequence_design'} if needs_design else {'selected': True},
+        'models': [
+            {
+                'invocation_id': f'pred-{idx}-{stage.model_id}',
+                'model_id': stage.model_id,
+                'mode': selected.MODES[stage.model_id],
+                'params': deepcopy(stage.params),
+            }
+            for idx, stage in enumerate(request.prediction_stages)
+        ],
+    })
+    return SelectedRoundPlan.model_validate({'schema_version': 2, 'stages': stages})
+
+
+async def _plan_invocations(session, root, progress, request, *, round_plan=None, branch=None):
     """Initial outputs enter the same invocation compiler as selected outputs."""
     from schemas import SelectedRoundRequest, ExecutionPolicy
     from services import binder_selected_round as selected
+    plan_to_use = round_plan if round_plan is not None else request.round_plan
     if 'request' not in progress:
+        idem_key = f'initial:{branch}' if branch else 'initial'
+        round_id = f'initial:{root.id}:{branch}' if branch else ('initial:' + root.id)
         submitted = SelectedRoundRequest(operation='round', source_job_id=root.id,
-            idempotency_key='initial', round_plan=request.round_plan,
+            idempotency_key=idem_key, round_plan=plan_to_use,
             execution_target_id=root.execution_target_id,
             launch_context_id=(root.provenance or {}).get('launch_context_id'),
             execution_policy=ExecutionPolicy.from_params(root.params))
-        progress.update(round_id='initial:' + root.id, source_job_id=root.id, root_job_id=root.id,
+        progress.update(round_id=round_id, source_job_id=root.id, root_job_id=root.id,
             submitted_request=submitted.model_dump(mode='json'),
             request=selected.normalize(submitted).model_dump(mode='json'),
             selection={'candidate_refs': [], 'resolved': []}, resolved_outputs={})
@@ -243,7 +306,13 @@ async def _plan_invocations(session, root, progress, request):
         if any(row['ref'] == ref for row in rows):
             continue
         try:
-            rows.append(await selected.resolve_ref(session, root, ref, output_format='native'))
+            resolved = await selected.resolve_ref(session, root, ref, output_format='native')
+            if isinstance(request, BinderRoundRequest):
+                if request.binder_chains and not resolved.get('binder_chains'):
+                    resolved['binder_chains'] = list(request.binder_chains)
+                if request.target_chains and not resolved.get('target_chains'):
+                    resolved['target_chains'] = list(request.target_chains)
+            rows.append(resolved)
             progress['selection']['candidate_refs'].append(ref)
             progress['errors'].pop(key, None)
         except (ValueError, OSError, HTTPException) as exc:
@@ -293,8 +362,24 @@ async def _plan(session, root, progress, request, *, retry=False, branch=None):
     from services.binder_diagnostic_selection import declared_targets
     from services.binder_round_inputs import candidate_roles, requires_design, design_request, prediction_request
     from services.job_requests import normalize_job_request
-    sources = [(root, design, design.id, None) for design in await session.scalars(
-        select(Design).where(Design.job_id == root.id).order_by(Design.id))]
+    root_designs = list(await session.scalars(
+        select(Design).where(Design.job_id == root.id).order_by(Design.id)))
+    if isinstance(request, BinderRoundRequest) and not root_designs:
+        from services.rfd4_proteina_results import has_native_publication
+        if (
+            has_native_publication(root)
+            or bool((root.provenance or {}).get('native_generation_publication'))
+            or 'selection' in progress
+        ):
+            return await _plan_invocations(
+                session,
+                root,
+                progress,
+                request,
+                round_plan=_binder_round_to_selected_plan(root, request),
+                branch=branch,
+            )
+    sources = [(root, design, design.id, None) for design in root_designs]
     # Only the exact sequence-design owners in this round contribute descendants.
     for child in await session.scalars(select(Job).where(
             Job.provenance[STEP]['root_job_id'].as_string() == root.id,

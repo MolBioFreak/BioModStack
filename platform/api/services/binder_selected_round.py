@@ -109,19 +109,11 @@ def normalize(request):
                 errors = registry.validate_job_params(model, mode,
                     {key: value for key, value in invocation.params.items() if key not in chemistry})
             elif model == 'opendde' and stage.kind == 'prediction':
-                # Validate native OpenDDE v2 chemistry/checkpoint shapes now;
-                # entity/atom references bind once complex_components is built.
-                from pydantic import TypeAdapter
-                from scripts.opendde_chemistry import OpenDDEChemistry, validate_checkpoint_name
-                if invocation.params.get('opendde_checkpoint') is not None:
-                    validate_checkpoint_name(invocation.params['opendde_checkpoint'])
+                # Validate native OpenDDE v2 chemistry/checkpoint & opt-in constraint shapes now;
+                # entity/chain/role references bind once complex_components is built.
+                from services.binder_round_inputs import validate_opendde_round_conditioning_shape
+                validate_opendde_round_conditioning_shape(invocation.params)
                 chemistry = {'covalent_bonds', 'distance_constraint', 'constraint', 'opendde_tfg_rigid'}
-                for key in chemistry & invocation.params.keys():
-                    if invocation.params[key] is not None:
-                        TypeAdapter(OpenDDEChemistry.model_fields[key].annotation).validate_python(invocation.params[key])
-                for token in invocation.params.get('opendde_tfg_rigid') or []:
-                    if '=' not in token or not token.split('=', 1)[0].strip() or not token.split('=', 1)[1].strip():
-                        raise ValueError(f'Invalid opendde_tfg_rigid entry {token!r}; expected non-empty KEY=VALUE')
                 errors = registry.validate_job_params(model, mode,
                     {key: value for key, value in invocation.params.items() if key not in chemistry})
             else:
@@ -510,8 +502,14 @@ async def resolve_ref(session, root, ref, *, snapshot=True, output_format="pdb")
 async def output_refs(session, child):
     refs = [{'kind': 'design', 'job_id': child.id, 'design_id': d.id}
             for d in await session.scalars(select(Design).where(Design.job_id == child.id).order_by(Design.id))]
+    opendde_co_native = False
     if (child.provenance or {}).get('native_generation_publication'):
-        from services.rfd4_proteina_results import read_published_generation_page
+        from services.rfd4_proteina_results import publication_model, read_published_generation_page
+        pub = (child.provenance or {}).get('native_generation_publication') or {}
+        opendde_co_native = (
+            publication_model(child) == 'opendde_co'
+            or pub.get('contract') == 'opendde_co_native_v1'
+        )
         offset = 0
         while True:
             page = await read_published_generation_page(child, session, offset=offset, limit=1000)
@@ -552,12 +550,15 @@ async def output_refs(session, child):
             refs.extend(wire(record['candidate_ref']) for record in records
                         if not (record.get('selected') and record['native_output_id'] in projected))
     # Registered molecular outputs not projected as Designs remain reusable.
+    # OpenDDE v2-CO native publications already enumerate every canonical sample
+    # via read_published_generation_page; avoid duplicating archived original/ UNK CIFs.
     design_paths = {d.pdb_path for d in await session.scalars(select(Design).where(Design.job_id == child.id))}
-    for artifact in await session.scalars(select(JobArtifact).where(JobArtifact.owner_job_id == child.id,
-            JobArtifact.attempt == (child.retry_count or 0)).order_by(JobArtifact.logical_path)):
-        doc = (artifact.provenance or {}).get('native_document')
-        if doc and artifact.storage_path not in design_paths and artifact.media_type in {'chemical/x-pdb', 'chemical/x-mmcif'}:
-            refs.append({'kind': 'native_document', 'job_id': child.id, 'artifact_id': artifact.id})
+    if not opendde_co_native:
+        for artifact in await session.scalars(select(JobArtifact).where(JobArtifact.owner_job_id == child.id,
+                JobArtifact.attempt == (child.retry_count or 0)).order_by(JobArtifact.logical_path)):
+            doc = (artifact.provenance or {}).get('native_document')
+            if doc and artifact.storage_path not in design_paths and artifact.media_type in {'chemical/x-pdb', 'chemical/x-mmcif'}:
+                refs.append({'kind': 'native_document', 'job_id': child.id, 'artifact_id': artifact.id})
     # One registered coordinate projection and its Design are the same source;
     # sequence rows sharing that backbone remain distinct native candidates.
     unique = {}
@@ -751,22 +752,26 @@ def prediction_request(root, row, target, model, params, placement, *, scope='bi
                             'sequence': component.get('sequence')})
     ref = row['ref']
     params = deepcopy(params)
-    # Strip source-pose conditioning, not native chemistry or MSA controls.
-    from services.binder_round_inputs import BLIND_FIXED_PARAMETERS
-    for key in BLIND_FIXED_PARAMETERS:
-        if key in params:
-            params[key] = False
-    for key in ('constraint', 'distance_constraint', 'opendde_tfg_rigid', 'templates', 'template_path', 'initial_guess', 'pocket', 'contact', 'distogram_conditioning', 'esmf_distogram_conditioning'):
-        params.pop(key, None)
-    if model == 'boltz2' and isinstance(params.get('constraints'), list):
-        # Bond chemistry is not pose conditioning. Pocket/contact restraints are.
-        params['constraints'] = [entry for entry in params['constraints']
-                                 if not isinstance(entry, dict) or not ({'pocket', 'contact'} & entry.keys())]
-    for component in components:
-        for key in ('templatesPath', 'template', 'initial_guess', 'structure', 'coordinates'):
-            component.pop(key, None)
     if 'covalent_bonds' not in params and bonds:
         params['covalent_bonds'] = bonds
+    # Separate opt-in user OpenDDE constraints from generated-pose / structural-template leakage.
+    from services.binder_round_inputs import BLIND_FIXED_PARAMETERS, prepare_opendde_round_conditioning
+    if model == 'opendde':
+        params, validation_conditioning = prepare_opendde_round_conditioning(params, components, mapping)
+    else:
+        for key in BLIND_FIXED_PARAMETERS:
+            if key in params:
+                params[key] = False
+        for key in ('constraint', 'distance_constraint', 'opendde_tfg_rigid', 'templates', 'template_path', 'initial_guess', 'pocket', 'contact', 'distogram_conditioning', 'esmf_distogram_conditioning'):
+            params.pop(key, None)
+        if model == 'boltz2' and isinstance(params.get('constraints'), list):
+            # Bond chemistry is not pose conditioning. Pocket/contact restraints are.
+            params['constraints'] = [entry for entry in params['constraints']
+                                     if not isinstance(entry, dict) or not ({'pocket', 'contact'} & entry.keys())]
+        for component in components:
+            for key in ('templatesPath', 'template', 'initial_guess', 'structure', 'coordinates'):
+                component.pop(key, None)
+        validation_conditioning = 'blind'
     params.update(complex_components=components,
         sequence=('' if model == 'esmfold2' else ':').join(c.get('sequence', '') for c in components if c.get('type') == 'protein'),
         sequence_name=ref.get('design_id') or ref.get('native_output_id') or ref.get('native_record_id') or ref.get('artifact_id'),
@@ -783,6 +788,7 @@ def prediction_request(root, row, target, model, params, placement, *, scope='bi
                    'unresolved_chemistry': deepcopy(row.get('unresolved_chemistry', [])),
                    'binder_chains': [m['id'] for m in mapping if m['role'] == 'binder'],
                    'target_chains': [m['id'] for m in mapping if m['role'] == 'target'],
+                   'validation_conditioning': validation_conditioning,
                    **({'composition_notes': composition_notes} if composition_notes else {})}
 
 

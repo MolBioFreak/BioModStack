@@ -556,6 +556,10 @@ process BatchOpenDDEValidation {
     def need_atom_conf_override_msg = requested_need_atom_conf ? '' : 'echo "[BatchOpenDDEValidation] WARNING: opendde_need_atom_confidence=false overridden to true; strict ipSAE requires full_data token_pair_pae" | tee -a opendde_batch.log'
     // BatchOpenDDEValidation and scripts/align_opendde.py strictly require *_full_data*.json (token_pair_pae) for ipSAE.
     def need_atom_conf = true
+    def layernorm_type = (params.get('opendde_layernorm_type', 'torch') ?: 'torch').toString().trim().toLowerCase()
+    if (!(layernorm_type in ['torch', 'fast_layernorm'])) {
+        throw new IllegalArgumentException("Unsupported opendde_layernorm_type: ${params.opendde_layernorm_type}; expected torch or fast_layernorm")
+    }
     def use_tfg = parseBoolParam('opendde_use_tfg_guidance', false)
     def cp_size = params.get('opendde_cp_size', 1) ?: 1
     def rawTfgRigid = params.get('opendde_tfg_rigid', null)
@@ -576,6 +580,22 @@ process BatchOpenDDEValidation {
     def tfg_rigid_flags = tfgFlags.join(' ')
     def enableEpitopeConstraint = parseBoolParam('opendde_enable_epitope_constraint', false)
     def epitopeMaxDist = params.get('opendde_epitope_max_distance', 8.0) ?: 8.0
+    def sq = { String s -> "'" + s.replace("'", "'"'"'") + "'" }
+    def jsonArg = { value ->
+        if (value == null) return null
+        if (value instanceof Map && value.isEmpty()) return null
+        def text = (value instanceof String) ? value.trim() : groovy.json.JsonOutput.toJson(value)
+        if (!text || text == 'null') return null
+        return sq(text)
+    }
+    def rawDistConstraint = params.get('opendde_distance_constraint') != null ? params.get('opendde_distance_constraint') : params.get('distance_constraint')
+    def distConstraintFile = (params.get('opendde_distance_constraint_file') ?: '').toString().trim()
+    def rawTfgConstraint = params.get('opendde_tfg_constraint') != null ? params.get('opendde_tfg_constraint') : params.get('constraint')
+    def tfgConstraintFile = (params.get('opendde_tfg_constraint_file') ?: '').toString().trim()
+    def distConstraintJsonArg = jsonArg(rawDistConstraint)
+    def tfgConstraintJsonArg = jsonArg(rawTfgConstraint)
+    def distConstraintFlag = distConstraintJsonArg ? "--distance-constraint-json ${distConstraintJsonArg}" : (distConstraintFile ? "--distance-constraint-file ${sq(distConstraintFile)}" : '')
+    def tfgConstraintFlag = tfgConstraintJsonArg ? "--tfg-constraint-json ${tfgConstraintJsonArg}" : (tfgConstraintFile ? "--tfg-constraint-file ${sq(tfgConstraintFile)}" : '')
     def externalTargetAsTarget = (
         params.get('opendde_external_target_as_target') == true ||
         params.get('opendde_external_target_as_target') == 'true' ||
@@ -628,6 +648,9 @@ process BatchOpenDDEValidation {
         --target_chains "${targetChainsVal}" \\
         ${params.epitope_residues ? '--epitope_residues "' + params.epitope_residues + '"' : ''} \\
         ${enableEpitopeConstraint ? '--enable_epitope_constraint --epitope_max_distance ' + epitopeMaxDist : ''} \\
+        ${distConstraintFlag} \\
+        ${tfgConstraintFlag} \\
+        --use-tfg-guidance ${use_tfg} \\
         ${externalTargetAsTarget ? '--external-target-as-target' : ''} \\
         ${explicitBinderSourceChains ? '--binder_source_chains "' + explicitBinderSourceChains + '"' : ''} \\
         ${defaultBinderChains ? '--default_binder_chains "' + defaultBinderChains + '"' : ''} \\
@@ -696,6 +719,7 @@ PY
         --cycle ${n_cycle} \\
         --dtype "${dtype}" \\
         --use-msa ${use_msa} \\
+        --layernorm-type "${layernorm_type}" \\
         --trimul-kernel "${trimul_kernel}" \\
         --triatt-kernel "${triatt_kernel}" \\
         --enable-cache ${enable_cache} \\
