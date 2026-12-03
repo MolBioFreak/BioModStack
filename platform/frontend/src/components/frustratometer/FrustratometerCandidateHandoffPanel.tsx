@@ -9,6 +9,7 @@ import {
     type FrustratometerSourceInspection,
 } from '../../lib/frustratometerApi';
 import { ExecutionTargetPicker } from '../ExecutionTargetPicker';
+import { ModelDocumentationLinks } from '../ModelDocumentationLinks';
 import FrustratometerSettingsPanel from './FrustratometerSettingsPanel';
 
 export interface FrustratometerCandidateHandoffPanelProps {
@@ -57,6 +58,7 @@ export function FrustratometerCandidateHandoffPanel({
 
     return (
         <div className="space-y-3" data-frustratometer-candidate-handoff>
+            <ModelDocumentationLinks topics={['pytorch_frustratometer']} compact />
             {!designId && (
                 <div className="flex flex-wrap items-end gap-2">
                     <label className="flex-1 text-xs text-slate-300">

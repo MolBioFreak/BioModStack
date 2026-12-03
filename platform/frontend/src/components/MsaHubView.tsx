@@ -3,6 +3,7 @@ import {
     msaProviderKeyStatus,
     type MsaHubProvider,
 } from './msaHubTypes';
+import { getModelDocumentationLinks, type ModelDocumentationTopic } from './modelDocumentationRegistry.js';
 
 void React;
 
@@ -20,6 +21,13 @@ export interface MsaHubViewProps {
     onSetController: (providerId: string, enabled: boolean) => void;
 }
 
+const msaProviderDocTopic = (providerId: string): ModelDocumentationTopic | null => {
+    const normalized = providerId.toLowerCase();
+    if (normalized.includes('neurosnap')) return 'neurosnap';
+    if (normalized.includes('colabfold')) return 'colabfold';
+    return null;
+};
+
 function MsaProviderRow({ provider, busy, onSave, onClear, onSetController }: {
     provider: MsaHubProvider;
     busy: boolean;
@@ -28,10 +36,27 @@ function MsaProviderRow({ provider, busy, onSave, onClear, onSetController }: {
     onSetController: MsaHubViewProps['onSetController'];
 }) {
     const fromEnvironment = provider.source === 'environment';
+    const docTopic = msaProviderDocTopic(provider.id);
+    const docLinks = docTopic ? getModelDocumentationLinks([docTopic]) : [];
     return (
         <div className="space-y-2 border border-slate-700 rounded-lg p-2" data-msa-provider={provider.id}>
             <div className="flex items-center justify-between gap-2">
-                <span className="text-sm text-slate-300">{provider.label}</span>
+                <div className="flex items-center gap-2">
+                    <span className="text-sm text-slate-300">{provider.label}</span>
+                    {docLinks.map((link) => (
+                        <a
+                            key={link.href}
+                            href={link.href}
+                            target="_blank"
+                            rel="noreferrer"
+                            data-bms-model-doc-linkouts="true"
+                            data-doc-topics={docTopic ?? undefined}
+                            className="text-[11px] text-blue-300 underline decoration-blue-400/50 hover:text-blue-200"
+                        >
+                            {link.label}
+                        </a>
+                    ))}
+                </div>
                 <span className="text-xs text-slate-400">{msaProviderKeyStatus(provider)}</span>
             </div>
             <p className="text-xs text-slate-400">{provider.ready ? 'Ready' : provider.message || 'Not ready'}</p>

@@ -1,4 +1,5 @@
 import { ColabfoldMsaControls } from '../../components/ColabfoldMsaControls';
+import { ModelDocumentationLinks } from '../../components/ModelDocumentationLinks';
 import { MsaProviderReadiness } from '../../components/MsaProviderReadiness';
 import { NeurosnapMsaControls } from '../../components/NeurosnapMsaControls';
 import { MSA_POLICY, type ColabfoldMsaSettings, type NeurosnapMsaSettings, type SavedMsaProvider } from '../../lib/msaPolicy';
@@ -92,6 +93,11 @@ export function MsaOptionsPanel({
                         </div>
                     </div>
 
+                    <ModelDocumentationLinks
+                        topics={msaProvider === 'neurosnap_api' ? ['neurosnap'] : msaProvider === 'colabfold_api' ? ['colabfold'] : ['colabfold', 'neurosnap']}
+                        title="MSA provider docs"
+                        compact
+                    />
                     <MsaProviderReadiness provider={msaProvider} />
                     {(msaProvider === 'colabfold_api' || msaProvider === 'auto') && <ColabfoldMsaControls value={colabfoldMsa} onChange={setColabfoldMsa} />}
                     {msaProvider === 'neurosnap_api' && <NeurosnapMsaControls value={neurosnapMsa} onChange={setNeurosnapMsa} />}

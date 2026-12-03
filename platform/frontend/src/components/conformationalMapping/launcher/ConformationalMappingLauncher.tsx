@@ -45,8 +45,8 @@ export function ConformationalMappingLauncher({
                     ))}
                 </div>
                 <ModelDocumentationLinks
-                    topics={['protenix', 'confornets', 'pytorch_frustratometer']}
-                    summary="Primary Protenix v2 ensemble generation, canonical ConforNets, and PyTorch Frustratometer analysis references."
+                    topics={['protenix', 'opendde', 'bioemu2', 'confornets', 'pytorch_frustratometer']}
+                    summary="Protenix v2, OpenDDE v2, BioEmu2 ensemble generation, canonical ConforNets, and PyTorch Frustratometer analysis references."
                     compact
                     className="mt-4"
                 />

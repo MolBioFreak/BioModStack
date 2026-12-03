@@ -13,6 +13,7 @@ import {
 import { clampRecyclingSteps, clampSamplingSteps } from './helpers';
 
 interface BoltzApiPanelProps {
+    structureDocumentationTopics?: ModelDocumentationTopic[];
     boltzApiStatus: BoltzApiProviderStatus | null;
     boltzUseMsa: boolean;
     setBoltzUseMsa: (v: boolean) => void;
@@ -25,6 +26,7 @@ interface BoltzApiPanelProps {
 }
 
 export function BoltzApiPanel({
+    structureDocumentationTopics = ['boltz2'],
     boltzApiStatus,
     boltzUseMsa,
     setBoltzUseMsa,
@@ -54,6 +56,11 @@ export function BoltzApiPanel({
                     {boltzApiStatus.message}
                 </div>
             )}
+            <ModelDocumentationLinks
+                topics={structureDocumentationTopics}
+                summary="Remote Boltz-2.1 API execution; official Boltz docs and paper linked above."
+                compact
+            />
             <BoltzApiNativeSettingsPanel status={boltzApiStatus} />
             <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
                 <div>

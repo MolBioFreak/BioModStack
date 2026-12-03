@@ -274,7 +274,7 @@ export function ProteinModificationTemplate({
                 <div role="group" aria-label="Editor detail" className="flex gap-2">
                 {(['simple', 'advanced'] as const).map(view => <button type="button" key={view} aria-pressed={suiteView === view} onClick={() => setSuiteView(view)} className="rounded-lg bg-[var(--bg-tertiary)] px-3 py-1.5 text-sm">{view === 'simple' ? 'Simple' : 'Advanced'}</button>)}
             </div>
-                <div className="ml-auto"><ModelReferenceCard model={generator} /></div>
+                {mode !== 'resequence' && <div className="ml-auto"><ModelReferenceCard model={generator} /></div>}
             </div>
             {mode !== 'de_novo_design' && mode !== 'resequence' && constructionPanel(false)}
             {mode === 'de_novo_design' ? <>

@@ -145,7 +145,7 @@ export const AntibodyDenovoTemplate: React.FC<AntibodyDenovoTemplateProps> = (pr
                     )}
                     <DeNovoModalityNotice generator={deNovoGenerator} />
                     <ModelDocumentationLinks
-                        topics={['boltzgen', 'ppiflow', 'bindcraft2', 'fampnn', 'caliby', 'proteinmpnn', 'protonpottsmpnn', 'protenix', 'opendde', 'boltz2', 'esmfold2']}
+                        topics={['boltzgen', 'ppiflow', 'bindcraft2', 'opendde', 'fampnn', 'caliby', 'proteinmpnn', 'protonpottsmpnn', 'antifold', 'anarcii', 'pyrosetta', 'protenix', 'boltz2', 'esmfold2', 'pytorch_frustratometer']}
                         summary="Generator and validator background is linked out; this launcher keeps controls and review gates up front."
                         compact
                         className="mb-6"

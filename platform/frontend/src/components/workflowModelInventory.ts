@@ -16,7 +16,7 @@ export const WORKFLOW_MODEL_INVENTORY: WorkflowModelInventoryEntry[] = [
     {
         workflowId: 'structure_prediction',
         label: 'Structure Prediction',
-        modelTopics: ['boltz2', 'fold_cp', 'protenix', 'opendde', 'esmfold2', 'pytorch_frustratometer'],
+        modelTopics: ['boltz2', 'fold_cp', 'protenix', 'opendde', 'esmfold2', 'pytorch_frustratometer', 'colabfold', 'neurosnap'],
         sourceFiles: [
             'platform/api/config/templates/structure_prediction.yaml',
             'platform/api/config/models/boltz_cp_experimental.yaml',
@@ -32,21 +32,38 @@ export const WORKFLOW_MODEL_INVENTORY: WorkflowModelInventoryEntry[] = [
     {
         workflowId: 'binder_design',
         label: 'De Novo Binder Design',
-        modelTopics: ['boltzgen', 'ppiflow', 'bindcraft2', 'fampnn', 'caliby', 'proteinmpnn', 'protonpottsmpnn', 'protenix', 'boltz2', 'esmfold2'],
+        modelTopics: [
+            'boltzgen', 'ppiflow', 'bindcraft2', 'opendde', 'fampnn', 'caliby', 'proteinmpnn',
+            'protonpottsmpnn', 'antifold', 'anarcii', 'pyrosetta', 'protenix', 'boltz2',
+            'esmfold2', 'pytorch_frustratometer',
+        ],
         sourceFiles: [
             'platform/api/config/models/antibody_denovo.yaml',
             'platform/frontend/src/components/AntibodyDenovoTemplate.tsx',
             'platform/frontend/src/components/BinderWorkflowWorkspace.tsx',
             'platform/frontend/src/components/BinderGeneratorChooser.tsx',
+            'platform/frontend/src/components/BindCraft2Campaign.tsx',
             'workflows/antibody_denovo.nf',
             'nextflow.config',
         ],
     },
-
+    {
+        workflowId: 'binder_refinement',
+        label: 'Selected Binder Refinement',
+        modelTopics: ['pyrosetta', 'ppiflow', 'fampnn', 'antifold', 'anarcii'],
+        sourceFiles: [
+            'platform/api/config/models/binder_refinement.yaml',
+            'platform/frontend/src/features/antibodyDenovo/RefinementOrchestrationPanel.tsx',
+        ],
+    },
     {
         workflowId: 'protein_modification_experimental',
         label: 'De Novo Design',
-        modelTopics: ['rfd4_proteina', 'disco', 'laproteina', 'complexa', 'proteinmpnn', 'fampnn', 'ligandmpnn', 'caliby', 'protonpottsmpnn', 'protenix', 'boltz2', 'esmfold2'],
+        modelTopics: [
+            'rfd4_proteina', 'openfold3', 'alphafold2', 'disco', 'laproteina', 'complexa', 'opendde',
+            'proteinmpnn', 'fampnn', 'ligandmpnn', 'foundry', 'caliby', 'protonpottsmpnn',
+            'protenix', 'boltz2', 'esmfold2',
+        ],
         sourceFiles: [
             'platform/api/config/models/protein_modification_experimental.yaml',
             'platform/frontend/src/components/ProteinModificationTemplate.tsx',
@@ -57,27 +74,61 @@ export const WORKFLOW_MODEL_INVENTORY: WorkflowModelInventoryEntry[] = [
             'nextflow.config',
         ],
     },
-
     {
         workflowId: 'conformational_mapping',
         label: 'Conformational Mapping',
-        modelTopics: ['confornets', 'protenix'],
+        modelTopics: ['protenix', 'opendde', 'bioemu2', 'confornets', 'pytorch_frustratometer'],
         sourceFiles: [
             'platform/api/config/models/conformational_mapping.yaml',
             'platform/api/config/templates/conformational_mapping.yaml',
             'workflows/conformational_mapping.nf',
-            'platform/frontend/src/components/conformationalMapping/ConformationalMappingLauncher.tsx',
+            'platform/frontend/src/components/conformationalMapping/launcher/ConformationalMappingLauncher.tsx',
             'platform/frontend/src/components/conformationalMapping/ConformationalMappingViewer.tsx',
             'platform/frontend/src/components/ResultsViewer.tsx',
         ],
     },
-
-
-
+    {
+        workflowId: 'molecular_dynamics',
+        label: 'Molecular Dynamics',
+        modelTopics: ['gromacs', 'ambertools', 'parmed', 'mdanalysis'],
+        sourceFiles: [
+            'platform/api/config/models/molecular_dynamics.yaml',
+            'platform/api/config/templates/molecular_dynamics.yaml',
+            'platform/frontend/src/components/MolecularDynamicsTemplate.tsx',
+        ],
+    },
+    {
+        workflowId: 'family_msa_protein',
+        label: 'Protein Family Alignment',
+        modelTopics: ['mafft', 'muscle', 'famsa'],
+        sourceFiles: [
+            'platform/api/config/models/family_msa_protein.yaml',
+            'platform/frontend/src/components/alignments/AlignmentEditor.tsx',
+        ],
+    },
+    {
+        workflowId: 'family_msa_nucleic',
+        label: 'Nucleic Family Alignment',
+        modelTopics: ['mafft', 'muscle', 'twilight'],
+        sourceFiles: [
+            'platform/api/config/models/family_msa_nucleic.yaml',
+            'platform/frontend/src/components/alignments/AlignmentEditor.tsx',
+        ],
+    },
+    {
+        workflowId: 'nanopore',
+        label: 'Nanopore Sequencing (NGS Toolkit)',
+        modelTopics: ['dorado', 'modkit', 'wf_clone_validation', 'medaka', 'minimap2', 'samtools', 'plannotate', 'ont_signal_tools'],
+        sourceFiles: [
+            'platform/api/config/models/nanopore.yaml',
+            'platform/frontend/src/features/ngs/toolkit/NGSToolkit.tsx',
+            'platform/frontend/src/features/ngs/toolkit/types.ts',
+        ],
+    },
     {
         workflowId: 'dna_polymerase',
         label: 'DNA Polymerase Engineering',
-        modelTopics: ['ligandmpnn', 'boltz2'],
+        modelTopics: ['fampnn', 'ligandmpnn', 'boltz2'],
         sourceFiles: [
             'platform/api/config/templates/dna_polymerase.yaml',
             'main.nf',
@@ -94,7 +145,6 @@ export const WORKFLOW_MODEL_INVENTORY: WorkflowModelInventoryEntry[] = [
             'nextflow.config',
         ],
     },
-
 ];
 
 export const UNIQUE_WORKFLOW_MODEL_TOPICS = Array.from(

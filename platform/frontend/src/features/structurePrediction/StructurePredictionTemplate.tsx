@@ -132,6 +132,7 @@ export function StructurePredictionTemplate(props: StructurePredictionTemplatePr
 
                 {ctrl.isBoltzApi && (
                     <BoltzApiPanel
+                        structureDocumentationTopics={['boltz2']}
                         boltzApiStatus={ctrl.boltzApiStatus}
                         boltzUseMsa={ctrl.boltzUseMsa}
                         setBoltzUseMsa={ctrl.setBoltzUseMsa}
@@ -148,7 +149,7 @@ export function StructurePredictionTemplate(props: StructurePredictionTemplatePr
                     <BoltzSettingsPanel
                         isBoltzCpLaunch={ctrl.isBoltzCpLaunch}
                         showMsaControls={ctrl.launchConfig.showMsaControls}
-                        structureDocumentationTopics={ctrl.structureDocumentationTopics}
+                        structureDocumentationTopics={showProtenixParams ? ['boltz2'] : ctrl.structureDocumentationTopics}
                         boltzUsePotentials={ctrl.boltzUsePotentials}
                         setBoltzUsePotentials={ctrl.setBoltzUsePotentials}
                         boltzUseMsa={ctrl.boltzUseMsa}
@@ -189,6 +190,7 @@ export function StructurePredictionTemplate(props: StructurePredictionTemplatePr
 
                 {showProtenixParams && (
                     <ProtenixSettingsPanel
+                        structureDocumentationTopics={showBoltzParams ? ['protenix'] : ctrl.structureDocumentationTopics}
                         protenixModelWeights={ctrl.protenixModelWeights}
                         setProtenixModelWeights={ctrl.setProtenixModelWeights}
                         protenixUseMsa={ctrl.protenixUseMsa}

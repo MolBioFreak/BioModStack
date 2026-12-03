@@ -768,7 +768,7 @@ export function MolecularDynamicsTemplate({
                     <div className="flex items-center gap-3"><h1 className="text-2xl font-bold text-slate-100">Molecular Dynamics</h1></div>
                     <p className="mt-2 max-w-3xl text-sm text-slate-400">Select a starting structure and chemistry, then preview and launch.</p>
                 </div>
-                <ModelDocumentationLinks topics={['gromacs']} title="MD references" compact summary="Product scope, engine references, and chemistry limits remain visible before launch." />
+                <ModelDocumentationLinks topics={['gromacs', 'ambertools', 'parmed', 'mdanalysis']} title="MD references" compact summary="GROMACS 2026.2 simulation, AmberTools + ParmEd preparation, and MDAnalysis trajectory references." />
             </header>
             <Gen2StartingStructure returned={Boolean(returnedPredictionJobId && predictionPage)} />
 

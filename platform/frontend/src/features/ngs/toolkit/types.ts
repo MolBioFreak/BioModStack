@@ -11,11 +11,18 @@ export interface OwnedIgvNavigation {
 }
 
 export const NANOPORE_DOC_LINKS = [
-    { label: 'Dorado docs', href: 'https://dorado-docs.readthedocs.io/en/latest/' },
+    { label: 'Dorado docs', href: 'https://software-docs.nanoporetech.com/dorado/latest/' },
     { label: 'Dorado GitHub', href: 'https://github.com/nanoporetech/dorado' },
     { label: 'modkit GitHub', href: 'https://github.com/nanoporetech/modkit' },
     { label: 'wf-clone GitHub', href: 'https://github.com/epi2me-labs/wf-clone-validation' },
+    { label: 'medaka GitHub', href: 'https://github.com/nanoporetech/medaka' },
     { label: 'minimap2 GitHub', href: 'https://github.com/lh3/minimap2' },
+    { label: 'samtools GitHub', href: 'https://github.com/samtools/samtools' },
+    { label: 'pLannotate GitHub', href: 'https://github.com/mmcguffi/pLannotate' },
+    { label: 'slow5tools GitHub', href: 'https://github.com/hasindu2008/slow5tools' },
+    { label: 'blue-crab GitHub', href: 'https://github.com/Psy-Fer/blue-crab' },
+    { label: 'Squigualiser GitHub', href: 'https://github.com/hiruna72/squigualiser' },
+    { label: 'Squigulator GitHub', href: 'https://github.com/hasindu2008/squigulator' },
     { label: 'IGV.js docs', href: 'https://igv.org/doc/igvjs/' },
     { label: 'Nextflow docs', href: 'https://www.nextflow.io/docs/latest/index.html' },
 ] as const;

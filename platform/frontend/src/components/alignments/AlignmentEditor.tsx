@@ -5,6 +5,7 @@ import { fastaRoster, type Molecule } from '../../lib/fastaRoster';
 export { fastaRoster } from '../../lib/fastaRoster';
 import { api, submitJob } from '../../lib/api';
 import { ExecutionTargetPicker } from '../ExecutionTargetPicker';
+import { ModelDocumentationLinks } from '../ModelDocumentationLinks';
 import { getLaunchContext } from '../../lib/projectManager';
 import { errorText } from './alignmentText';
 import type { JsonObject } from '../../lib/projectManager';
@@ -288,6 +289,11 @@ export default function AlignmentEditor({ model, initialMolecule, onModelChange 
                 <li>Start run. The result opens in a viewer where you can scroll, inspect columns, and see percent identity.</li>
             </ul>
         </details>
+        <ModelDocumentationLinks
+            topics={molecule === 'protein' ? ['mafft', 'muscle', 'famsa'] : ['mafft', 'muscle', 'twilight']}
+            title="Alignment engine documentation"
+            compact
+        />
         {plasmidPresetOn && engine === 'mafft' && <div role="status" className="alignment-preset">
             <p><strong>Plasmid settings applied:</strong> MAFFT, Auto strategy (MAFFT picks the most accurate method your set size allows), output in the order you picked.</p>
             <p>Plasmids are circular, so make sure they all start at the same position and point the same way before aligning, or matching regions will appear split.</p>

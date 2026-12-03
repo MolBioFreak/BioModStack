@@ -1,7 +1,7 @@
 import { getModelDocumentationLinks } from './modelDocumentationRegistry.js';
 import type { ModelDocumentationTopic } from './modelDocumentationRegistry.js';
 
-export { getModelDocumentationLinks, MODEL_DOCUMENTATION_LINKS } from './modelDocumentationRegistry.js';
+export { getModelDocumentationLinks, isModelDocumentationTopic, MODEL_DOCUMENTATION_LINKS } from './modelDocumentationRegistry.js';
 export type { DocumentationLink, ModelDocumentationTopic } from './modelDocumentationRegistry.js';
 
 interface ModelDocumentationLinksProps {

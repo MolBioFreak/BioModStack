@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from 
 import { useQuery } from '@tanstack/react-query';
 import { useNavigate } from 'react-router-dom';
 import { ExecutionTargetPicker } from './ExecutionTargetPicker';
+import { ModelDocumentationLinks } from './ModelDocumentationLinks';
 import { nativeActionDefaults, type BC2ActionField, type BC2Actions } from '../lib/bindcraft2Lifecycle';
 import { submitNativeBinderRequest } from '../lib/nativeBinderAuthoring';
 import type { Job } from '../lib/api';
@@ -183,6 +184,12 @@ export function BindCraft2Campaign({
                     </div>
                     <button type="button" onClick={onOpenLibrary} className={buttonClass} style={inset}>Saved campaigns</button>
                 </div>
+                <ModelDocumentationLinks
+                    topics={['bindcraft2', 'alphafold2', 'proteinmpnn']}
+                    summary="BindCraft2 native campaign using AlphaFold2 structure feedback and ProteinMPNN sequence design."
+                    compact
+                    className="mt-4"
+                />
                 <details className="mt-4 rounded-xl border px-4 py-3" style={{ borderColor: 'var(--border-primary)', background: 'var(--bg-secondary)' }}>
                     <summary className="cursor-pointer text-sm font-medium">Change generation engine</summary>
                     <div className="mt-3">{generatorChooser}</div>

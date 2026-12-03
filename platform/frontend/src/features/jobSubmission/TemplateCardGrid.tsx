@@ -68,7 +68,7 @@ function WorkflowTemplateCard({ template, isSelected, onSelect }: WorkflowTempla
                             </span>
                             <div
                                 data-bms-workflow-doc-hover="true"
-                                className="pointer-events-none absolute right-0 top-full z-30 mt-1 hidden min-w-56 max-w-[min(28rem,80vw)] flex-wrap gap-1 rounded-lg border border-slate-700/80 bg-slate-950/95 p-2 shadow-2xl group-hover/docs:flex group-hover/docs:pointer-events-auto"
+                                className="pointer-events-none absolute right-0 top-full z-30 mt-1 hidden max-h-72 min-w-56 max-w-[min(28rem,80vw)] flex-wrap gap-1 overflow-y-auto rounded-lg border border-slate-700/80 bg-slate-950/95 p-2 shadow-2xl group-hover/docs:flex group-hover/docs:pointer-events-auto"
                             >
                                 {docLinks.map((link) => (
                                     <a

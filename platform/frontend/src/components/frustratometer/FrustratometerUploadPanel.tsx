@@ -12,6 +12,7 @@ import {
     type FrustratometerSourceInspection,
 } from '../../lib/frustratometerApi';
 import { ExecutionTargetPicker } from '../ExecutionTargetPicker';
+import { ModelDocumentationLinks } from '../ModelDocumentationLinks';
 import FrustratometerSettingsPanel from './FrustratometerSettingsPanel';
 
 export interface FrustratometerUploadPanelProps {
@@ -124,6 +125,7 @@ export function FrustratometerUploadPanel({ onOpenJob }: FrustratometerUploadPan
                     </button>
                 </div>
             </div>
+            <ModelDocumentationLinks topics={['pytorch_frustratometer']} compact />
 
             <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
                 {sourceKind === 'upload' ? (

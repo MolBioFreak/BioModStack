@@ -2,7 +2,7 @@ import type { Job } from '../../lib/api';
 import { nativeBinderDraft } from '../../lib/nativeBinderAuthoring';
 import type { getLaunchContext } from '../../lib/projectManager';
 import { hydrateFampnnOverrides } from '../../components/FampnnAnalysisControls';
-import type { ModelDocumentationTopic } from '../../components/ModelDocumentationLinks';
+import { isModelDocumentationTopic, type ModelDocumentationTopic } from '../../components/ModelDocumentationLinks';
 import { getWorkflowModelTopics } from '../../components/workflowModelInventory.js';
 
 type LaunchContextData = Awaited<ReturnType<typeof getLaunchContext>>;
@@ -44,11 +44,33 @@ export const PREFERRED_WORKFLOW_ORDER = [
     'molecular_dynamics',
 ];
 
-const MODEL_DOCUMENTATION_TOPIC_KEYS = new Set<ModelDocumentationTopic>([
-    'alphafold2', 'boltz2', 'boltzgen', 'caliby', 'chai1', 'confornets', 'disco', 'esmfold2',
-    'fampnn', 'fold_cp', 'laproteina', 'ligandmpnn', 'opendde', 'ppiflow', 'proteinmpnn', 'protenix',
-    'rfantibody',
-]);
+const DIRECT_MODEL_DOCUMENTATION_TOPICS: Record<string, ModelDocumentationTopic[]> = {
+    boltz2: ['boltz2'],
+    boltz_cp_experimental: ['fold_cp', 'boltz2'],
+    protenix: ['protenix'],
+    opendde: ['opendde'],
+    esmfold2: ['esmfold2'],
+    boltzgen: ['boltzgen'],
+    boltzgen_child: ['boltzgen'],
+    ppiflow: ['ppiflow'],
+    bindcraft2: ['bindcraft2', 'alphafold2', 'proteinmpnn'],
+    rfantibody: ['rfantibody'],
+    fampnn: ['fampnn'],
+    fampnn_child: ['fampnn'],
+    caliby: ['caliby'],
+    caliby_experimental: ['caliby'],
+    caliby_binder: ['caliby'],
+    proteinmpnn: ['proteinmpnn'],
+    ligandmpnn: ['ligandmpnn', 'foundry'],
+    protonpottsmpnn: ['protonpottsmpnn'],
+    rfd4_proteina: ['rfd4_proteina', 'openfold3', 'alphafold2'],
+    complexa: ['complexa'],
+    laproteina: ['laproteina'],
+    disco: ['disco'],
+    bioemu2: ['bioemu2'],
+    confornets: ['confornets'],
+    pytorch_frustratometer: ['pytorch_frustratometer'],
+};
 
 export interface TemplateManagerContext {
     currentParams?: Record<string, UntypedApiValue>;
@@ -77,39 +99,61 @@ export const getTemplateDocumentationTopics = (
         || template?.preset_params?.model_documentation_topic
         || ''
     ).trim() as ModelDocumentationTopic;
-    if (selectedTopic && MODEL_DOCUMENTATION_TOPIC_KEYS.has(selectedTopic)) return [selectedTopic];
+    if (isModelDocumentationTopic(selectedTopic)) return [selectedTopic];
 
     const workflowTopics = getWorkflowModelTopics(template?.id || template?.model_id);
     if (workflowTopics.length > 0) return workflowTopics;
 
     const identity = `${template?.id || ''} ${template?.model_id || ''} ${template?.name || ''}`.toLowerCase();
     if (identity.includes('boltz_cp_experimental') || identity.includes('fold-cp')) return ['fold_cp', 'boltz2'];
+    if (identity.includes('conformational_mapping')) return ['protenix', 'opendde', 'bioemu2', 'confornets', 'pytorch_frustratometer'];
+    if (identity.includes('bioemu2')) return ['bioemu2'];
     if (identity.includes('confornets')) return ['confornets'];
     if (identity.includes('esmfold2')) return ['esmfold2'];
     if (identity.includes('opendde')) return ['opendde'];
-    if (identity.includes('protein_modification_experimental') || identity.includes('protein_local_redesign') || identity.includes('local redesign')) return ['rfd4_proteina', 'disco', 'laproteina', 'complexa', 'proteinmpnn', 'fampnn', 'ligandmpnn', 'caliby', 'protonpottsmpnn', 'protenix', 'boltz2', 'esmfold2'];
-    if (identity.includes('binder_design') || identity.includes('antibody_denovo') || identity.includes('nanobody') || identity.includes('rfantibody')) return ['boltzgen', 'ppiflow', 'bindcraft2', 'fampnn', 'caliby', 'proteinmpnn', 'protonpottsmpnn', 'protenix', 'boltz2', 'esmfold2'];
-    if (identity.includes('structure_prediction') || identity.includes('structure prediction')) return ['boltz2', 'fold_cp', 'protenix', 'esmfold2'];
-    if (identity.includes('molecular_dynamics') || identity.includes('gromacs')) return ['gromacs'];
+    if (identity.includes('protein_modification_experimental') || identity.includes('protein_local_redesign') || identity.includes('local redesign')) return getWorkflowModelTopics('protein_modification_experimental');
+    if (identity.includes('binder_design') || identity.includes('antibody_denovo') || identity.includes('nanobody') || identity.includes('rfantibody')) return getWorkflowModelTopics('binder_design');
+    if (identity.includes('structure_prediction') || identity.includes('structure prediction')) return getWorkflowModelTopics('structure_prediction');
+    if (identity.includes('molecular_dynamics') || identity.includes('gromacs')) return getWorkflowModelTopics('molecular_dynamics');
+    if (identity.includes('nanopore') || identity.includes('dorado')) return getWorkflowModelTopics('nanopore');
     if (identity.includes('boltz')) return ['boltz2'];
     return [];
 };
 
 export const getModelDocumentationTopics = (model: UntypedApiValue | null | undefined): ModelDocumentationTopic[] => {
+    const modelId = String(model?.id || '').trim().toLowerCase();
+    if (modelId && DIRECT_MODEL_DOCUMENTATION_TOPICS[modelId]) {
+        return DIRECT_MODEL_DOCUMENTATION_TOPICS[modelId];
+    }
     const workflowTopics = getWorkflowModelTopics(model?.id);
     if (workflowTopics.length > 0) return workflowTopics;
 
     const identity = `${model?.id || ''} ${model?.name || ''} ${model?.category || ''}`.toLowerCase();
     if (identity.includes('boltz_cp_experimental') || identity.includes('fold-cp')) return ['fold_cp', 'boltz2'];
+    if (identity.includes('bioemu2')) return ['bioemu2'];
     if (identity.includes('confornets')) return ['confornets'];
     if (identity.includes('esmfold2')) return ['esmfold2'];
     if (identity.includes('protenix')) return ['protenix'];
     if (identity.includes('opendde')) return ['opendde'];
-    if (identity.includes('rfd4_proteina') || identity.includes('rfd4-proteina')) return ['rfd4_proteina'];
+    if (identity.includes('rfd4_proteina') || identity.includes('rfd4-proteina')) return ['rfd4_proteina', 'openfold3', 'alphafold2'];
     if (identity.includes('complexa')) return ['complexa'];
-    if (identity.includes('bindcraft2')) return ['bindcraft2'];
+    if (identity.includes('laproteina') || identity.includes('la-proteina')) return ['laproteina'];
+    if (identity.includes('disco')) return ['disco'];
+    if (identity.includes('bindcraft2')) return ['bindcraft2', 'alphafold2', 'proteinmpnn'];
+    if (identity.includes('ppiflow')) return ['ppiflow'];
     if (identity.includes('protonpottsmpnn')) return ['protonpottsmpnn'];
-    if (identity.includes('antibody') || identity.includes('rfantibody')) return ['boltzgen', 'ppiflow', 'bindcraft2', 'fampnn', 'caliby', 'proteinmpnn', 'protonpottsmpnn', 'protenix', 'boltz2', 'esmfold2'];
+    if (identity.includes('fampnn') || identity.includes('full-atom mpnn')) return ['fampnn'];
+    if (identity.includes('caliby')) return ['caliby'];
+    if (identity.includes('ligandmpnn')) return ['ligandmpnn', 'foundry'];
+    if (identity.includes('proteinmpnn')) return ['proteinmpnn'];
+    if (identity.includes('frustratometer')) return ['pytorch_frustratometer'];
+    if (identity.includes('binder_refinement')) return getWorkflowModelTopics('binder_refinement');
+    if (identity.includes('family_msa_protein')) return getWorkflowModelTopics('family_msa_protein');
+    if (identity.includes('family_msa_nucleic')) return getWorkflowModelTopics('family_msa_nucleic');
+    if (identity.includes('molecular_dynamics') || identity.includes('gromacs')) return getWorkflowModelTopics('molecular_dynamics');
+    if (identity.includes('nanopore') || identity.includes('dorado')) return getWorkflowModelTopics('nanopore');
+    if (identity.includes('rfantibody')) return ['rfantibody'];
+    if (identity.includes('antibody')) return getWorkflowModelTopics('binder_design');
     if (identity.includes('boltzgen')) return ['boltzgen'];
     if (identity.includes('boltz2') || identity.includes('boltz-2')) return ['boltz2'];
     return [];

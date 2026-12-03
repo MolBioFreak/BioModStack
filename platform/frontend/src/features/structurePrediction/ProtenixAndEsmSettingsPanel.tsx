@@ -40,6 +40,7 @@ export function Esmfold2SettingsPanel({
 }
 
 interface ProtenixSettingsPanelProps {
+    structureDocumentationTopics?: ModelDocumentationTopic[];
     protenixModelWeights: string;
     setProtenixModelWeights: (v: string) => void;
     protenixUseMsa: boolean;
@@ -57,6 +58,7 @@ interface ProtenixSettingsPanelProps {
 }
 
 export function ProtenixSettingsPanel({
+    structureDocumentationTopics = ['protenix'],
     protenixModelWeights,
     setProtenixModelWeights,
     protenixUseMsa,
@@ -75,6 +77,11 @@ export function ProtenixSettingsPanel({
     return (
         <div className="border border-slate-700/50 rounded-lg p-4 space-y-4">
             <h3 className="text-sm font-semibold text-violet-400">Protenix Settings</h3>
+            <ModelDocumentationLinks
+                topics={structureDocumentationTopics}
+                summary="Protenix v2 runtime settings below; upstream code and paper linked above."
+                compact
+            />
 
             <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
                 <div className="col-span-2">
