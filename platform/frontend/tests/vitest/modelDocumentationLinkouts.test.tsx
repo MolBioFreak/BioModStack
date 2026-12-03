@@ -118,6 +118,11 @@ describe('Model documentation registry and workflow inventory coverage', () => {
         ]);
         expect(MODEL_LICENSE_LINKS.ppiflow[0].label).toContain('CC BY-NC-SA 4.0');
         expect(MODEL_LICENSE_LINKS.bindcraft2[0].label).toContain('Source-Available');
+        expect(MODEL_LICENSE_LINKS.protenix.map((l) => l.href)).toEqual([
+            'https://github.com/bytedance/Protenix/blob/main/LICENSE',
+            'https://github.com/bytedance/Protenix#-latest-updates',
+        ]);
+        expect(MODEL_LICENSE_LINKS.protenix[1].label).toContain('Proprietary');
         expect(MODEL_LICENSE_LINKS.alphafold2.map((l) => l.href)).toContain('https://github.com/google-deepmind/alphafold#model-parameters-license');
         expect(MODEL_LICENSE_LINKS.complexa.map((l) => l.href)).toContain('https://github.com/NVIDIA-BioNeMo/Proteina-Complexa/blob/dev/licenses/license_weights.txt');
         expect(MODEL_LICENSE_LINKS.laproteina.map((l) => l.href)).toContain('https://github.com/NVIDIA-BioNeMo/la-proteina/blob/main/LICENSE/license_weights.txt');
@@ -436,6 +441,7 @@ describe('Mounted workflow surface documentation linkouts', () => {
         expect(cmLicHrefs).toContain('https://github.com/aurekaresearch/OpenDDE/blob/main/LICENSE-OpenDDE-v2.md');
         expect(cmLicHrefs).toContain('https://github.com/microsoft/bioemu2/blob/main/LICENSE');
         expect(cmLicHrefs).toContain('https://github.com/bytedance/Protenix/blob/main/LICENSE');
+        expect(cmLicHrefs).toContain('https://github.com/bytedance/Protenix#-latest-updates');
         expect(cmLicHrefs).toContain('https://github.com/aqlaboratory/confornets/blob/main/LICENSE');
 
         act(() => { activeRoot!.unmount(); });

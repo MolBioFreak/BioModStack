@@ -302,7 +302,8 @@ export const MODEL_LICENSE_LINKS: Record<ModelDocumentationTopic, readonly Docum
         { label: 'ProteinMPNN MIT', href: 'https://github.com/dauparas/ProteinMPNN/blob/main/LICENSE' },
     ],
     protenix: [
-        { label: 'Protenix Apache-2.0', href: 'https://github.com/bytedance/Protenix/blob/main/LICENSE' },
+        { label: 'Protenix Code Apache-2.0', href: 'https://github.com/bytedance/Protenix/blob/main/LICENSE' },
+        { label: 'Protenix-v2 Weights (Proprietary)', href: 'https://github.com/bytedance/Protenix#-latest-updates' },
     ],
     protonpottsmpnn: [
         { label: 'ProtonPottsMPNN MIT', href: 'https://github.com/christian-creator/ProtonPottsMPNN/blob/main/LICENSE' },
