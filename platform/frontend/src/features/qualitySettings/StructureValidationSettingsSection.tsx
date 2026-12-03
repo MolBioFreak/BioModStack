@@ -1,5 +1,6 @@
 import React from 'react';
 import { OpenDDEValidationSettingsSection } from './OpenDDEValidationSettingsSection';
+import type { ChainResidueIndexEntry } from '../opendde/chemistry/OpenDDEBinderConstraintEditor';
 import { normalizeProtenixModel, type QualitySettings, type UpdateQualitySetting } from './types';
 
 interface StructureValidationSettingsSectionProps {
@@ -8,6 +9,10 @@ interface StructureValidationSettingsSectionProps {
     updateSetting: UpdateQualitySetting;
     onSettingsChange?: (settings: QualitySettings) => void;
     selectedHotspots?: string[];
+    binderEntityIndices?: number[];
+    targetEntityIndex?: number;
+    targetChains?: string[];
+    targetChainResidues?: ChainResidueIndexEntry[];
 }
 
 export const StructureValidationSettingsSection: React.FC<StructureValidationSettingsSectionProps> = ({
@@ -16,6 +21,10 @@ export const StructureValidationSettingsSection: React.FC<StructureValidationSet
     updateSetting,
     onSettingsChange,
     selectedHotspots,
+    binderEntityIndices,
+    targetEntityIndex,
+    targetChains,
+    targetChainResidues,
 }) => (
     <div className="space-y-3 pt-3 border-t border-slate-700/50">
         {structureValidator === 'protenix' ? (
@@ -222,6 +231,10 @@ export const StructureValidationSettingsSection: React.FC<StructureValidationSet
                 updateSetting={updateSetting}
                 onSettingsChange={onSettingsChange}
                 selectedHotspots={selectedHotspots}
+                binderEntityIndices={binderEntityIndices}
+                targetEntityIndex={targetEntityIndex}
+                targetChains={targetChains}
+                targetChainResidues={targetChainResidues}
             />
         ) : (
             <>

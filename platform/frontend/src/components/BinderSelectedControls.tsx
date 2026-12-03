@@ -296,6 +296,7 @@ export function BinderOperationEditor({ sourceJobId, selectedDesignIds, selected
                         onChange={updateOpenDDEConstraints}
                         enableTf32={params.opendde_enable_tf32 !== false}
                         selectedHotspots={[...inspectionResidues]}
+                        targetChainResidues={inspectedModel?.chains}
                     />
                 </div>
             )}

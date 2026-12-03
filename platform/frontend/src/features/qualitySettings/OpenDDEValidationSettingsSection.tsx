@@ -1,6 +1,7 @@
 import React from 'react';
 import {
     OpenDDEBinderConstraintEditor,
+    type ChainResidueIndexEntry,
     type OpenDDEBinderConstraintValue,
 } from '../opendde/chemistry/OpenDDEBinderConstraintEditor';
 import type { OpenDDELayerNormType } from '../opendde/chemistryModel/types';
@@ -11,6 +12,10 @@ interface OpenDDEValidationSettingsSectionProps {
     updateSetting: UpdateQualitySetting;
     onSettingsChange?: (settings: QualitySettings) => void;
     selectedHotspots?: string[];
+    binderEntityIndices?: number[];
+    targetEntityIndex?: number;
+    targetChains?: string[];
+    targetChainResidues?: ChainResidueIndexEntry[];
 }
 
 export const OpenDDEValidationSettingsSection: React.FC<OpenDDEValidationSettingsSectionProps> = ({
@@ -18,6 +23,10 @@ export const OpenDDEValidationSettingsSection: React.FC<OpenDDEValidationSetting
     updateSetting,
     onSettingsChange,
     selectedHotspots = [],
+    binderEntityIndices,
+    targetEntityIndex,
+    targetChains,
+    targetChainResidues,
 }) => {
     const applyPatch = (patch: Partial<QualitySettings>) => {
         if (onSettingsChange) {
@@ -160,6 +169,10 @@ export const OpenDDEValidationSettingsSection: React.FC<OpenDDEValidationSetting
             showBatchEpitopeToggle={true}
             enableTf32={settings.opendde_enable_tf32}
             selectedHotspots={selectedHotspots}
+            binderEntityIndices={binderEntityIndices}
+            targetEntityIndex={targetEntityIndex}
+            targetChains={targetChains}
+            targetChainResidues={targetChainResidues}
         />
         <details className="rounded-lg border border-slate-800 bg-slate-950/40 p-3 text-xs text-slate-300">
             <summary className="cursor-pointer font-medium">OpenDDE-Kernel, runtime &amp; context parallelism</summary>

@@ -579,10 +579,12 @@ describe('R12: OpenDDEBackboneDesignControls target picker, multi-MODEL Mol* ins
             });
 
             expect(latestValue.opendde_target_chains).toBe('A');
-            const dist = latestValue.distance_constraint as { site?: Array<{ site?: Array<{ positions?: number[] }> }> };
-            expect(dist?.site?.[0]?.site?.[0]?.positions).toEqual([10]);
-            const tfg = latestValue.constraint as { epitope?: { residues?: Array<{ position?: number }> } };
-            expect(tfg?.epitope?.residues?.[0]?.position).toBe(10);
+            const dist = latestValue.distance_constraint as { site?: Array<{ source?: Array<{ entity?: number }>; site?: Array<{ entity?: number; positions?: number[] }> }> };
+            expect(dist?.site?.[0]?.source).toEqual([{ entity: 2 }]);
+            expect(dist?.site?.[0]?.site).toEqual([{ entity: 1, positions: [1] }]);
+            const tfg = latestValue.constraint as { movable_chains?: string[]; epitope?: { residues?: Array<{ entity?: number; copy?: number; position?: number }> } };
+            expect(tfg?.movable_chains).toEqual(['B']);
+            expect(tfg?.epitope?.residues).toEqual([{ entity: 1, copy: 1, position: 1 }]);
             expect(latestValue.opendde_use_tfg_guidance).toBe(true);
 
             // 3. Structure-to-JSON import populates complex_components and covalent_bonds and updates entity legend
@@ -1048,6 +1050,75 @@ describe('R16b/c + R17: OpenDDEBinderConstraintEditor in initial/selected rounds
             expect(latestParams.constraint).toBeUndefined();
         } finally {
             api.defaults.adapter = previousAdapter;
+        }
+    });
+
+    it('resolves multi-chain target entities, 1-based sequence positions, and movable_chains after merging target chains in OpenDDEStructureInspector', async () => {
+        const MULTI_CHAIN_PDB = [
+            'ATOM      1  CA  ALA A  10      11.104  13.207  10.000  1.00 20.00           C',
+            'ATOM      2  CA  GLY A  11      14.800  13.207  10.000  1.00 20.00           C',
+            'ATOM      3  CA  VAL B  25      21.104  23.207  12.000  1.00 20.00           C',
+            'ATOM      4  CA  SER B  26      24.800  23.207  12.000  1.00 20.00           C',
+            'END',
+        ].join(String.fromCharCode(10));
+        const previousFetch = globalThis.fetch;
+        globalThis.fetch = vi.fn(async () => new Response(MULTI_CHAIN_PDB, { status: 200 })) as unknown as typeof fetch;
+
+        let latestValue: Record<string, unknown> = {
+            opendde_design_task: 'binder_design',
+            opendde_target_structure_path: 'inputs/target_ab.pdb',
+            opendde_target_lengths: '70',
+        };
+        function MultiChainHarness() {
+            const [val, setVal] = useState<Record<string, unknown>>(latestValue);
+            return (
+                <QueryClientProvider client={makeQueryClient()}>
+                    <OpenDDEBackboneDesignControls
+                        value={val}
+                        onChange={(next) => {
+                            latestValue = next;
+                            setVal(next);
+                        }}
+                    />
+                </QueryClientProvider>
+            );
+        }
+        try {
+            const { container, render } = mountDom(<MultiChainHarness />);
+            await render();
+            await flush();
+
+            const clickA10 = Array.from(container.querySelectorAll('button')).find((b) => b.textContent === 'Mock click A:10')!;
+            const clickB25 = Array.from(container.querySelectorAll('button')).find((b) => b.textContent === 'Mock click B:25')!;
+            await domAct(async () => {
+                clickA10.click();
+                clickB25.click();
+            });
+
+            const addDistBtn = Array.from(container.querySelectorAll('button')).find((b) => b.textContent === 'Add selected residues to distance constraint')!;
+            const addTfgBtn = Array.from(container.querySelectorAll('button')).find((b) => b.textContent === 'Add selected residues to TFG epitope')!;
+            await domAct(async () => {
+                addDistBtn.click();
+            });
+            await domAct(async () => {
+                addTfgBtn.click();
+            });
+
+            expect(latestValue.opendde_target_chains).toBe('A,B');
+            const dist = latestValue.distance_constraint as { site?: Array<{ source?: Array<{ entity?: number }>; site?: Array<{ entity?: number; positions?: number[] }> }> };
+            expect(dist?.site?.[0]?.source).toEqual([{ entity: 3 }]);
+            expect(dist?.site?.[0]?.site).toEqual([
+                { entity: 1, positions: [1] },
+                { entity: 2, positions: [1] },
+            ]);
+            const tfg = latestValue.constraint as { movable_chains?: string[]; epitope?: { residues?: Array<{ entity?: number; copy?: number; position?: number }> } };
+            expect(tfg?.movable_chains).toEqual(['C']);
+            expect(tfg?.epitope?.residues).toEqual([
+                { entity: 1, copy: 1, position: 1 },
+                { entity: 2, copy: 1, position: 1 },
+            ]);
+        } finally {
+            globalThis.fetch = previousFetch;
         }
     });
 });

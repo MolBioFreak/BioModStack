@@ -8,7 +8,7 @@ import { ExecutionTargetPicker } from './ExecutionTargetPicker';
 import { invocationSettingsFields, type InvocationCatalog as BinderRoundCatalog } from '../lib/invocationSettingsFields';
 import { invocationNames, invocationCandidateLabel, changeInvocationMode, invocationLabel, invocationPlacementLabel, invocationDrafts, invocationModes, newInvocation, type InvocationDraftStage } from '../lib/binderInvocationPlan';
 import { candidateKey, type CandidateRef, type SelectedRoundModel, type SelectedRoundStage } from '../lib/binderSelectedRound';
-import { OpenDDEBinderConstraintEditor, type OpenDDEBinderConstraintValue } from '../features/opendde/chemistry/OpenDDEBinderConstraintEditor';
+import { OpenDDEBinderConstraintEditor, type ChainResidueIndexEntry, type OpenDDEBinderConstraintValue } from '../features/opendde/chemistry/OpenDDEBinderConstraintEditor';
 
 const OPENDDE_CONSTRAINT_KEYS = new Set(['distance_constraint', 'constraint', 'opendde_use_tfg_guidance', 'opendde_tfg_rigid']);
 
@@ -37,11 +37,15 @@ const kinds = { sequence_design: 'Sequence design', prediction: 'Blind predictio
 const models = { sequence_design: ['proteinmpnn', 'fampnn', 'caliby_binder', 'caliby_experimental', 'ligandmpnn', 'protonpottsmpnn'], prediction: ['protenix', 'opendde', 'boltz2', 'esmfold2', 'boltz_cp_experimental'], md: ['molecular_dynamics'] };
 
 /** One intent editor for initial and selected operations. No lifecycle lives here. */
-export function BinderInvocationPlan({ stages: original, onChange, candidates, candidateLabels, showAdd = true, renderSettings, selectedHotspots }: {
+export function BinderInvocationPlan({ stages: original, onChange, candidates, candidateLabels, showAdd = true, renderSettings, selectedHotspots, binderEntityIndices, targetEntityIndex, targetChains, targetChainResidues }: {
     stages: InvocationDraftStage[]; onChange: (value: InvocationDraftStage[]) => void; candidates?: CandidateRef[]; showAdd?: boolean;
     candidateLabels?: Record<string, string>;
     renderSettings?: (call: SelectedRoundModel, refs: CandidateRef[], change: (params: SelectedRoundModel['params']) => void) => ReactNode;
     selectedHotspots?: string[];
+    binderEntityIndices?: number[];
+    targetEntityIndex?: number;
+    targetChains?: string[];
+    targetChainResidues?: ChainResidueIndexEntry[];
 }) {
     const selectedBinding = candidates !== undefined;
     const exactCandidates = candidates ?? [];
@@ -188,6 +192,10 @@ export function BinderInvocationPlan({ stages: original, onChange, candidates, c
                                             onChange={constraintPatch => callPatch(index, id, { params: mergeOpenDDEConstraintPatch(call.params, constraintPatch) })}
                                             enableTf32={call.params.opendde_enable_tf32 !== false}
                                             selectedHotspots={selectedHotspots}
+                                            binderEntityIndices={binderEntityIndices}
+                                            targetEntityIndex={targetEntityIndex}
+                                            targetChains={targetChains}
+                                            targetChainResidues={targetChainResidues}
                                         />
                                         <InvocationNativeSettings
                                             call={{ ...call, params: nonConstraintParams }}

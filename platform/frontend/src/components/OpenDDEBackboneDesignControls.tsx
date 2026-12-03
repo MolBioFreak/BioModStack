@@ -14,6 +14,7 @@ import {
     buildOpenDDEBackboneEntityLegend,
     draftIncludesNucleicDesign,
     hydrateOpenDDEBackboneDesignDraft,
+    resolveOpenDDEBackboneDesignedChainIds,
     validateOpenDDEBackboneDesignDraft,
     type OpenDDEBackboneDesignDraft,
     type OpenDDEDesignTask,
@@ -104,27 +105,60 @@ export function OpenDDEBackboneDesignControls({ value, onChange }: { value: Reco
         return [...new Set([...existing, ...addChains])].join(',');
     };
 
-    const handleAddSiteConstraintFromInspector = (targetEntity: number, binderEntity: number, positions: number[], chainIds: string[]) => {
+    const resolvePostMergeInspectorEntities = (chainIds: string[]) => {
+        const nextTargetChains = chainIds.length > 0
+            ? mergeTargetChains(draft.opendde_target_chains, chainIds)
+            : draft.opendde_target_chains;
+        const nextDraft: OpenDDEBackboneDesignDraft = { ...draft, opendde_target_chains: nextTargetChains };
+        const nextLegend = buildOpenDDEBackboneEntityLegend(nextDraft);
+        const firstTarget = nextLegend.find((item) => item.label.startsWith('Target structure') || item.label.startsWith('Target '))?.entity ?? 1;
+        const designedEntities = nextLegend
+            .filter((item) => !item.label.startsWith('Target ') && !item.label.startsWith('Imported '))
+            .map((item) => item.entity);
+        const binderEntities = designedEntities.length > 0 ? designedEntities : [Math.max(2, nextLegend.length)];
+        const entityForChain = (chainId: string): number => {
+            const matched = nextLegend.find((item) => item.label === `Target structure chain ${chainId}`);
+            return matched?.entity ?? firstTarget;
+        };
+        return { nextDraft, nextTargetChains, binderEntities, entityForChain };
+    };
+
+    const handleAddSiteConstraintFromInspector = (byChainPositions: Record<string, number[]>, chainIds: string[]) => {
+        const { nextTargetChains, binderEntities, entityForChain } = resolvePostMergeInspectorEntities(chainIds);
+        const siteSelectors = Object.entries(byChainPositions)
+            .filter(([, positions]) => positions.length > 0)
+            .map(([chainId, positions]) => ({ entity: entityForChain(chainId), positions }));
+        if (siteSelectors.length === 0) return;
         const existingSites = draft.distance_constraint?.site ?? [];
         const existingPairs = draft.distance_constraint?.pair ?? [];
         patch({
-            ...(chainIds.length > 0 ? { opendde_target_chains: mergeTargetChains(draft.opendde_target_chains, chainIds) } : {}),
+            ...(chainIds.length > 0 ? { opendde_target_chains: nextTargetChains } : {}),
             distance_constraint: {
-                site: [...existingSites, { source: [{ entity: binderEntity }], site: [{ entity: targetEntity, positions }], max_distance: 8.0 }],
+                site: [...existingSites, { source: binderEntities.map((entity) => ({ entity })), site: siteSelectors, max_distance: 8.0 }],
                 ...(existingPairs.length > 0 ? { pair: existingPairs } : {}),
             },
         });
     };
 
-    const handleAddTfgEpitopeFromInspector = (targetEntity: number, positions: number[], chainIds: string[]) => {
+    const handleAddTfgEpitopeFromInspector = (byChainPositions: Record<string, number[]>, chainIds: string[]) => {
+        const { nextDraft, nextTargetChains, entityForChain } = resolvePostMergeInspectorEntities(chainIds);
+        const residues = Object.entries(byChainPositions).flatMap(([chainId, positions]) => {
+            const entity = entityForChain(chainId);
+            return positions.map((position) => ({ entity, copy: 1, position }));
+        });
+        if (residues.length === 0) return;
         const existing = draft.constraint ?? {};
+        const movableChains = existing.movable_chains && existing.movable_chains.length > 0
+            ? existing.movable_chains
+            : resolveOpenDDEBackboneDesignedChainIds(nextDraft);
         patch({
-            ...(chainIds.length > 0 ? { opendde_target_chains: mergeTargetChains(draft.opendde_target_chains, chainIds) } : {}),
+            ...(chainIds.length > 0 ? { opendde_target_chains: nextTargetChains } : {}),
             opendde_use_tfg_guidance: true,
             constraint: {
                 ...existing,
+                ...(movableChains.length > 0 ? { movable_chains: movableChains } : {}),
                 epitope: {
-                    residues: positions.map((position) => ({ entity: targetEntity, copy: 1, position })),
+                    residues,
                     paratope: existing.epitope?.paratope ?? 'all',
                     min_fraction: existing.epitope?.min_fraction ?? 0.3,
                 },

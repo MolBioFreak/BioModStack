@@ -8,7 +8,7 @@ import { binderRoundDesigners, binderRoundPredictors, blindFixedParameters, chan
     roundParameterIsBound, roundStages, toggleRoundStage, withRoundCatalogs, type BinderRoundCatalog, type BinderRoundDraft } from '../lib/binderRound';
 
 import { roundCatalogFields, roundControlGroups, roundControlLabel } from '../lib/binderRoundControls';
-import { OpenDDEBinderConstraintEditor, type OpenDDEBinderConstraintValue } from '../features/opendde/chemistry/OpenDDEBinderConstraintEditor';
+import { OpenDDEBinderConstraintEditor, type ChainResidueIndexEntry, type OpenDDEBinderConstraintValue } from '../features/opendde/chemistry/OpenDDEBinderConstraintEditor';
 
 const OPENDDE_CONSTRAINT_KEYS = new Set(['distance_constraint', 'constraint', 'opendde_use_tfg_guidance', 'opendde_tfg_rigid']);
 
@@ -26,9 +26,36 @@ function ChainRoles({ role, value, onChange }: { role: string; value: string[]; 
 }
 
 /** Shared round composition, not a second model settings contract or result gate. */
-export function BinderRoundSettings({ values, onChange }: {
+function collectHotspotTokens(raw: unknown): string[] {
+    if (Array.isArray(raw)) return raw.map((item) => String(item ?? '').trim()).filter(Boolean);
+    if (typeof raw === 'string' && raw.trim()) {
+        return raw.split(/[,; ]+/).map((item) => item.trim()).filter(Boolean);
+    }
+    return [];
+}
+
+function resolveRoundHotspots(explicit: string[] | undefined, values: Record<string, UntypedApiValue>): string[] | undefined {
+    if (explicit && explicit.length > 0) return explicit;
+    for (const candidate of [
+        values.selected_residues,
+        values.specified_hotspots,
+        values.target_binding_positions,
+        values.boltzgen_target_binding_positions,
+    ]) {
+        const tokens = collectHotspotTokens(candidate);
+        if (tokens.length > 0) return tokens;
+    }
+    return explicit;
+}
+
+export function BinderRoundSettings({ values, onChange, selectedHotspots, binderEntityIndices, targetEntityIndex, targetChains, targetChainResidues }: {
     values: Record<string, UntypedApiValue>;
     onChange: (draft: BinderRoundDraft) => void;
+    selectedHotspots?: string[];
+    binderEntityIndices?: number[];
+    targetEntityIndex?: number;
+    targetChains?: string[];
+    targetChainResidues?: ChainResidueIndexEntry[];
 }) {
     const original = hydrateBinderRound(values);
     const [editing, setEditing] = useState<Record<string, string>>({});
@@ -97,7 +124,11 @@ export function BinderRoundSettings({ values, onChange }: {
                         }}
                         onChange={(constraintPatch: Partial<OpenDDEBinderConstraintValue>) => patch(constraintPatch as Record<string, UntypedApiValue>)}
                         enableTf32={stage.params.opendde_enable_tf32 !== false}
-                        selectedHotspots={Array.isArray(values.selected_residues) ? values.selected_residues.map(String) : undefined}
+                        selectedHotspots={resolveRoundHotspots(selectedHotspots, values)}
+                        binderEntityIndices={binderEntityIndices}
+                        targetEntityIndex={targetEntityIndex}
+                        targetChains={targetChains ?? (request.target_chains.length > 0 ? request.target_chains : undefined)}
+                        targetChainResidues={targetChainResidues}
                     />
                 )}
                 {queries[models.indexOf(stage.model_id as typeof models[number])]?.error && <p role="status">{queries[models.indexOf(stage.model_id as typeof models[number])].error?.message} Saved settings remain intact.</p>}
@@ -121,10 +152,14 @@ export function BinderRoundSettings({ values, onChange }: {
 }
 
 /** New initial authoring emits one envelope; legacy saved rounds keep their editor. */
-export function InitialInvocationSettings({ draft, onChange, selectedHotspots }: {
+export function InitialInvocationSettings({ draft, onChange, selectedHotspots, binderEntityIndices, targetEntityIndex, targetChains, targetChainResidues }: {
     draft: InitialInvocationDraft;
     onChange: (draft: InitialInvocationDraft, envelope: ReturnType<typeof initialInvocationEnvelope>) => void;
     selectedHotspots?: string[];
+    binderEntityIndices?: number[];
+    targetEntityIndex?: number;
+    targetChains?: string[];
+    targetChainResidues?: ChainResidueIndexEntry[];
 }) {
     const change = (value: InitialInvocationDraft) => onChange(value, initialInvocationEnvelope(value));
     const stageSummary = (kind: 'sequence_design' | 'prediction' | 'md') => {
@@ -213,7 +248,7 @@ export function InitialInvocationSettings({ draft, onChange, selectedHotspots }:
             <details open={draft.enabled || undefined} className="rounded-xl border border-slate-800 bg-[#0d1321] p-4">
                 <summary className="cursor-pointer text-xs font-semibold uppercase tracking-wider text-slate-300">Retained operation settings</summary>
                 <div className="mt-4">
-                    <BinderInvocationPlan stages={draft.stages} onChange={stages => change({ ...draft, stages })} selectedHotspots={selectedHotspots} />
+                    <BinderInvocationPlan stages={draft.stages} onChange={stages => change({ ...draft, stages })} selectedHotspots={selectedHotspots} binderEntityIndices={binderEntityIndices} targetEntityIndex={targetEntityIndex} targetChains={targetChains} targetChainResidues={targetChainResidues} />
                 </div>
             </details>
         </section>

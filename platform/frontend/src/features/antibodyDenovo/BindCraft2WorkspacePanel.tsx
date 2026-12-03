@@ -43,6 +43,19 @@ export const BindCraft2WorkspacePanel = ({ controller }: BindCraft2WorkspacePane
     } = controller.bc2;
     const { submitMutation, bc2CampaignRequest } = controller.submission;
     if (isRefinementMode || deNovoGenerator !== 'bindcraft2') return null;
+    const bc2ActiveTargets = Array.isArray(bc2Settings.targets)
+        ? (bc2Settings.targets as Array<Record<string, unknown>>).filter((t) => t && t.objective !== 'detarget')
+        : [];
+    const bc2Hotspots = bc2ActiveTargets.flatMap((t) =>
+        typeof t.hotspots === 'string' && t.hotspots.trim()
+            ? t.hotspots.split(/[,; ]+/).map((tok) => tok.trim()).filter(Boolean)
+            : [],
+    );
+    const bc2TargetChains = [...new Set(bc2ActiveTargets.flatMap((t) =>
+        typeof t.chains === 'string' && t.chains.trim()
+            ? t.chains.split(/[,; ]+/).map((c) => c.trim()).filter(Boolean)
+            : [],
+    ))];
     return (
         <BindCraft2Campaign
             name={jobName} onNameChange={setJobName} onBack={onBack}
@@ -61,11 +74,18 @@ export const BindCraft2WorkspacePanel = ({ controller }: BindCraft2WorkspacePane
                         ))}
                     </ol>
                     {legacyBinderRoundMode ? (
-                        <BinderRoundSettings values={roundDraft} onChange={setRoundDraft} />
+                        <BinderRoundSettings
+                            values={roundDraft}
+                            onChange={setRoundDraft}
+                            selectedHotspots={bc2Hotspots}
+                            targetChains={bc2TargetChains.length > 0 ? bc2TargetChains : undefined}
+                        />
                     ) : (
                         <InitialInvocationSettings
                             draft={initialInvocationDraft}
                             onChange={(draft) => setInitialInvocationDraft(draft)}
+                            selectedHotspots={bc2Hotspots}
+                            targetChains={bc2TargetChains.length > 0 ? bc2TargetChains : undefined}
                         />
                     )}
                 </div>

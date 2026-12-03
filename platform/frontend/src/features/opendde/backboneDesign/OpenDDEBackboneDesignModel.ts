@@ -194,6 +194,88 @@ export function buildOpenDDEBackboneEntityLegend(draft: OpenDDEBackboneDesignDra
     return items;
 }
 
+function nextSequentialChainLabel(index: number): string {
+    const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ';
+    let n = index;
+    let out = '';
+    while (true) {
+        out = alphabet[n % 26] + out;
+        n = Math.floor(n / 26) - 1;
+        if (n < 0) break;
+    }
+    return out;
+}
+
+/** Resolve deterministic designed chain IDs matching scripts/opendde_chemistry.py:_resolve_chain_ids. */
+export function resolveOpenDDEBackboneDesignedChainIds(draft: OpenDDEBackboneDesignDraft): string[] {
+    type Slot = { count: number; explicit?: string[]; designed: boolean };
+    const slots: Slot[] = [];
+    if (draft.opendde_design_task === 'binder_design') {
+        if (draft.opendde_target_structure_path.trim()) {
+            const chains = draft.opendde_target_chains.split(',').map((c) => c.trim()).filter(Boolean);
+            if (chains.length > 0) {
+                chains.forEach((ch) => slots.push({ count: 1, explicit: [ch], designed: false }));
+            } else {
+                slots.push({ count: 1, designed: false });
+            }
+        }
+        if (draft.complex_components && draft.complex_components.length > 0) {
+            draft.complex_components.forEach((comp) => {
+                const rawCount = Number(comp.count ?? 1);
+                const count = Number.isInteger(rawCount) && rawCount >= 1 ? rawCount : 1;
+                const explicit = Array.isArray(comp.copy_ids) && comp.copy_ids.length > 0
+                    ? comp.copy_ids.map((id) => String(id).trim()).filter(Boolean)
+                    : undefined;
+                slots.push({ count, explicit, designed: false });
+            });
+        }
+        if (draft.opendde_target_sequence.trim()) slots.push({ count: 1, designed: false });
+        if (draft.opendde_target_dna_sequence.trim()) slots.push({ count: 1, designed: false });
+        if (draft.opendde_target_rna_sequence.trim()) slots.push({ count: 1, designed: false });
+        if (draft.opendde_target_ligand_smiles.trim() || draft.opendde_target_ligand_ccd.trim() || draft.opendde_target_ligand_sdf.trim()) {
+            slots.push({ count: 1, designed: false });
+        }
+        if (draft.opendde_target_ion.trim()) slots.push({ count: 1, designed: false });
+    }
+    if (draft.opendde_masked_chains.length > 0) {
+        draft.opendde_masked_chains.forEach((mc) => {
+            const count = Number.isInteger(mc.count) && mc.count >= 1 ? mc.count : 1;
+            const rawCopyIds = (mc as { copy_ids?: unknown }).copy_ids;
+            const explicit = Array.isArray(rawCopyIds) && rawCopyIds.length > 0
+                ? rawCopyIds.map((id) => String(id).trim()).filter(Boolean)
+                : undefined;
+            slots.push({ count, explicit, designed: true });
+        });
+    } else {
+        const count = Number.isInteger(draft.opendde_binder_count) && draft.opendde_binder_count >= 1 ? draft.opendde_binder_count : 1;
+        slots.push({ count, designed: true });
+    }
+
+    const explicitUsed = new Set<string>();
+    for (const slot of slots) {
+        if (slot.explicit) slot.explicit.forEach((id) => explicitUsed.add(id));
+    }
+    let nextIdx = 0;
+    const alloc = (): string => {
+        while (true) {
+            const candidate = nextSequentialChainLabel(nextIdx);
+            nextIdx += 1;
+            if (!explicitUsed.has(candidate)) return candidate;
+        }
+    };
+
+    const designedIds: string[] = [];
+    for (const slot of slots) {
+        const ids = slot.explicit && slot.explicit.length > 0
+            ? slot.explicit
+            : Array.from({ length: slot.count }, () => alloc());
+        if (slot.designed) {
+            designedIds.push(...ids);
+        }
+    }
+    return designedIds;
+}
+
 export function draftIncludesNucleicDesign(draft: OpenDDEBackboneDesignDraft): boolean {
     if (draft.opendde_masked_chains.length > 0) {
         return draft.opendde_masked_chains.some((mc) => mc.polymer_type === 'rna' || mc.polymer_type === 'dna');

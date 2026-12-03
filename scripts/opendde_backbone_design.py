@@ -1019,7 +1019,59 @@ def compile_backbone_design_tasks(spec: dict[str, Any]) -> tuple[list[dict[str, 
     tasks: list[dict[str, Any]] = []
     task_metas: list[dict[str, Any]] = []
 
+    def _normalize_tfg_constraint(
+        raw_tfg: Any,
+        bms_comps: list[dict[str, Any]],
+        extra_meta: dict[str, Any],
+    ) -> Any:
+        if not isinstance(raw_tfg, dict):
+            return copy.deepcopy(raw_tfg)
+        effective = copy.deepcopy(raw_tfg)
+        from opendde_chemistry import Component, _resolve_chain_ids
+        comp_models = [Component.model_validate(c) for c in bms_comps]
+        per_comp_chains, _all_chains = _resolve_chain_ids(comp_models)
+        target_count = int(extra_meta.get('target_component_count') or 0)
+        designed_chains = [
+            ch for group in per_comp_chains[target_count:] for ch in group
+        ]
+        epi = effective.get('epitope')
+        if isinstance(epi, dict):
+            raw_res = epi.get('residues')
+            if isinstance(raw_res, list):
+                norm_res = []
+                for item in raw_res:
+                    if isinstance(item, dict):
+                        r = copy.deepcopy(item)
+                        if 'copy_index' in r:
+                            ci = r.pop('copy_index')
+                            if r.get('copy') is None:
+                                r['copy'] = ci
+                        if r.get('copy') is None:
+                            r['copy'] = 1
+                        norm_res.append(r)
+                    else:
+                        norm_res.append(item)
+                epi['residues'] = norm_res
+            if ('movable_chains' not in effective or effective['movable_chains'] is None) and designed_chains:
+                effective['movable_chains'] = list(designed_chains)
+        if isinstance(effective.get('movable_chains'), list) and 'binder' in effective['movable_chains']:
+            expanded: list[str] = []
+            for tok in effective['movable_chains']:
+                if tok == 'binder':
+                    for ch in designed_chains:
+                        if ch not in expanded:
+                            expanded.append(ch)
+                elif tok not in expanded:
+                    expanded.append(tok)
+            effective['movable_chains'] = expanded
+        return effective
+
     def _attach_and_validate(name: str, bms_comps: list[dict[str, Any]], seq_entries: list[dict[str, Any]], extra_meta: dict[str, Any]) -> None:
+        effective_tfg = (
+            _normalize_tfg_constraint(tfg_constraint, bms_comps, extra_meta)
+            if tfg_constraint is not None
+            else None
+        )
         val_payload: dict[str, Any] = {
             'complex_components': bms_comps,
             'opendde_checkpoint': DESIGN_CHECKPOINT,
@@ -1028,8 +1080,8 @@ def compile_backbone_design_tasks(spec: dict[str, Any]) -> tuple[list[dict[str, 
             val_payload['covalent_bonds'] = covalent_bonds
         if distance_constraint is not None:
             val_payload['distance_constraint'] = distance_constraint
-        if tfg_constraint is not None:
-            val_payload['constraint'] = tfg_constraint
+        if effective_tfg is not None:
+            val_payload['constraint'] = effective_tfg
         if use_tfg is not None:
             val_payload['opendde_use_tfg_guidance'] = use_tfg
         if tfg_rigid:
@@ -1045,8 +1097,8 @@ def compile_backbone_design_tasks(spec: dict[str, Any]) -> tuple[list[dict[str, 
             entry['covalent_bonds'] = copy.deepcopy(covalent_bonds)
         if distance_constraint is not None:
             entry['distance_constraint'] = copy.deepcopy(distance_constraint)
-        if tfg_constraint is not None:
-            entry['constraint'] = copy.deepcopy(tfg_constraint)
+        if effective_tfg is not None:
+            entry['constraint'] = copy.deepcopy(effective_tfg)
         tasks.append(entry)
         task_metas.append({'input_index': len(tasks) - 1, 'input_name': entry['name'], **extra_meta})
 
@@ -1181,6 +1233,7 @@ def compile_backbone_design_tasks(spec: dict[str, Any]) -> tuple[list[dict[str, 
                 'masked_sequence': seq,
                 'motif_contig': motif_contig or None,
                 'motif_mapping': mapping,
+                'target_component_count': len(ctx_comps),
             },
         )
 

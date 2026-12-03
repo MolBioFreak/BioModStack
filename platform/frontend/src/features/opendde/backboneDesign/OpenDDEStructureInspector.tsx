@@ -11,19 +11,19 @@ export interface OpenDDEStructureInspectorProps {
     entityLegend: OpenDDEBackboneEntityLegendItem[];
     currentTargetChains?: string;
     onAddTargetChains?: (chainsCsv: string) => void;
-    onAddDistanceSiteConstraint?: (targetEntity: number, binderEntity: number, positions: number[], chainIds: string[]) => void;
-    onAddTfgEpitopeConstraint?: (targetEntity: number, positions: number[], chainIds: string[]) => void;
+    onAddDistanceSiteConstraint?: (byChainPositions: Record<string, number[]>, chainIds: string[]) => void;
+    onAddTfgEpitopeConstraint?: (byChainPositions: Record<string, number[]>, chainIds: string[]) => void;
     onApplyMotifContig?: (contig: string) => void;
 }
 
 const STRUCTURE_EXT = /\.(pdb|ent|cif|mmcif)$/i;
 
-function parseResidueKey(key: string): { chain: string; resNum: number } | null {
+function parseResidueKey(key: string): { chain: string; resNum: number; iCode: string } | null {
     const trimmed = key.trim();
-    const explicit = /^([^:]+):(\d+)[A-Za-z]?$/.exec(trimmed);
-    if (explicit) return { chain: explicit[1], resNum: Number(explicit[2]) };
-    const compact = /^([A-Za-z0-9_]+?)(\d+)[A-Za-z]?$/.exec(trimmed);
-    if (compact) return { chain: compact[1], resNum: Number(compact[2]) };
+    const explicit = /^([^:]+):([0-9]+)([A-Za-z]?)$/.exec(trimmed);
+    if (explicit) return { chain: explicit[1], resNum: Number(explicit[2]), iCode: explicit[3] || '' };
+    const compact = /^([A-Za-z0-9_]+?)([0-9]+)([A-Za-z]?)$/.exec(trimmed);
+    if (compact) return { chain: compact[1], resNum: Number(compact[2]), iCode: compact[3] || '' };
     return null;
 }
 
@@ -47,7 +47,7 @@ function formatContigSpans(byChain: Map<string, number[]>): string {
 }
 
 export function OpenDDEStructureInspector({
-    role, path, initialDocument, entityLegend, currentTargetChains = '',
+    role, path, initialDocument, entityLegend: _entityLegend, currentTargetChains = '',
     onAddTargetChains, onAddDistanceSiteConstraint, onAddTfgEpitopeConstraint, onApplyMotifContig,
 }: OpenDDEStructureInspectorProps) {
     const trimmedPath = path.trim();
@@ -88,18 +88,42 @@ export function OpenDDEStructureInspector({
     }, [document, selectedModelNumber]);
 
     const parsedSelection = useMemo(() => {
-        const byChain = new Map<string, number[]>();
+        const byChainAuthor = new Map<string, number[]>();
+        const byChainSeq = new Map<string, Set<number>>();
+        const chainIndexLookup = new Map<string, Map<string, number>>();
+        for (const chain of activeModel?.chains ?? []) {
+            const map = new Map<string, number>();
+            chain.residues.forEach((res, idx) => {
+                const iCode = res.iCode || '';
+                map.set(`${res.resNum}:${iCode}`, idx + 1);
+                if (!iCode && !map.has(`${res.resNum}:`)) map.set(`${res.resNum}:`, idx + 1);
+            });
+            chainIndexLookup.set(chain.id, map);
+        }
         const allPositions = new Set<number>();
         for (const key of selectedResidues) {
             const parsed = parseResidueKey(key);
             if (!parsed) continue;
-            const list = byChain.get(parsed.chain) ?? [];
-            list.push(parsed.resNum);
-            byChain.set(parsed.chain, list);
-            allPositions.add(parsed.resNum);
+            const authorList = byChainAuthor.get(parsed.chain) ?? [];
+            authorList.push(parsed.resNum);
+            byChainAuthor.set(parsed.chain, authorList);
+            const seqPos = chainIndexLookup.get(parsed.chain)?.get(`${parsed.resNum}:${parsed.iCode}`) ?? parsed.resNum;
+            const seqSet = byChainSeq.get(parsed.chain) ?? new Set<number>();
+            seqSet.add(seqPos);
+            byChainSeq.set(parsed.chain, seqSet);
+            allPositions.add(seqPos);
         }
-        return { chains: [...byChain.keys()], byChain, positions: [...allPositions].sort((a, b) => a - b) };
-    }, [selectedResidues]);
+        const byChainSeqRecord: Record<string, number[]> = {};
+        for (const [chain, set] of byChainSeq.entries()) {
+            byChainSeqRecord[chain] = [...set].filter((n) => Number.isInteger(n) && n >= 1).sort((a, b) => a - b);
+        }
+        return {
+            chains: [...byChainAuthor.keys()],
+            byChain: byChainAuthor,
+            byChainSeq: byChainSeqRecord,
+            positions: [...allPositions].sort((a, b) => a - b),
+        };
+    }, [selectedResidues, activeModel]);
 
     if (!trimmedPath || !STRUCTURE_EXT.test(trimmedPath)) return null;
 
@@ -111,15 +135,6 @@ export function OpenDDEStructureInspector({
         });
     };
 
-    const resolveEntities = (chainIds: string[]) => {
-        const primaryChain = chainIds[0];
-        const matchedTarget = primaryChain ? entityLegend.find((item) => item.label === `Target structure chain ${primaryChain}`) : undefined;
-        const firstTarget = entityLegend.find((item) => item.label.startsWith('Target structure') || item.label.startsWith('Target '));
-        const targetEntity = matchedTarget?.entity ?? firstTarget?.entity ?? 1;
-        const firstDesigned = entityLegend.find((item) => !item.label.startsWith('Target ') && !item.label.startsWith('Imported '));
-        const binderEntity = firstDesigned?.entity ?? Math.max(2, entityLegend.length);
-        return { targetEntity, binderEntity };
-    };
 
     const mergeChainsCsv = (addChains: string[]) => {
         const existing = currentTargetChains.split(',').map((c) => c.trim()).filter(Boolean);
@@ -165,8 +180,8 @@ export function OpenDDEStructureInspector({
                         <div className="flex flex-wrap items-center gap-2 pt-1">
                             <span className="opacity-80">Selected {parsedSelection.positions.length} residue(s) on chain(s) {parsedSelection.chains.join(', ')}:</span>
                             {role === 'target' && onAddTargetChains && <button type="button" className="rounded border border-indigo-500/50 bg-indigo-950/50 px-2 py-1 text-[11px] hover:bg-indigo-900/60" onClick={() => onAddTargetChains(mergeChainsCsv(parsedSelection.chains))}>Add selected chains to target chains</button>}
-                            {role === 'target' && onAddDistanceSiteConstraint && <button type="button" className="rounded border border-violet-500/50 bg-violet-950/50 px-2 py-1 text-[11px] hover:bg-violet-900/60" onClick={() => { const { targetEntity, binderEntity } = resolveEntities(parsedSelection.chains); onAddDistanceSiteConstraint(targetEntity, binderEntity, parsedSelection.positions, parsedSelection.chains); }}>Add selected residues to distance constraint</button>}
-                            {role === 'target' && onAddTfgEpitopeConstraint && <button type="button" className="rounded border border-violet-500/50 bg-violet-950/50 px-2 py-1 text-[11px] hover:bg-violet-900/60" onClick={() => { const { targetEntity } = resolveEntities(parsedSelection.chains); onAddTfgEpitopeConstraint(targetEntity, parsedSelection.positions, parsedSelection.chains); }}>Add selected residues to TFG epitope</button>}
+                            {role === 'target' && onAddDistanceSiteConstraint && <button type="button" className="rounded border border-violet-500/50 bg-violet-950/50 px-2 py-1 text-[11px] hover:bg-violet-900/60" onClick={() => onAddDistanceSiteConstraint(parsedSelection.byChainSeq, parsedSelection.chains)}>Add selected residues to distance constraint</button>}
+                            {role === 'target' && onAddTfgEpitopeConstraint && <button type="button" className="rounded border border-violet-500/50 bg-violet-950/50 px-2 py-1 text-[11px] hover:bg-violet-900/60" onClick={() => onAddTfgEpitopeConstraint(parsedSelection.byChainSeq, parsedSelection.chains)}>Add selected residues to TFG epitope</button>}
                             {role === 'motif' && onApplyMotifContig && <button type="button" className="rounded border border-emerald-500/50 bg-emerald-950/50 px-2 py-1 text-[11px] hover:bg-emerald-900/60" onClick={() => { const contig = formatContigSpans(parsedSelection.byChain); if (contig) onApplyMotifContig(contig); }}>Use selected residues in motif contig</button>}
                         </div>
                     )}

@@ -604,3 +604,106 @@ def test_r7_r10_project_capabilities_and_workflow_adapter_registry() -> None:
     assert war.is_project_native_destination_registered(
         'opendde:design_backbone', '/submit?model=opendde&mode=design_backbone'
     ) is True
+
+
+def test_epitope_tfg_constraint_auto_populates_movable_chains_and_multichain_targets(tmp_path) -> None:
+    from scripts import opendde_backbone_design as obd
+    pdb_path = tmp_path / 'target_ab.pdb'
+    pdb_lines = [
+        'ATOM      1  CA  ALA A 101       1.000   2.000   3.000  1.00 20.00           C',
+        'ATOM      2  CA  GLY A 102       2.000   2.000   3.000  1.00 20.00           C',
+        'ATOM      3  CA  SER A 103       3.000   2.000   3.000  1.00 20.00           C',
+        'ATOM      4  CA  VAL B 201       4.000   2.000   3.000  1.00 20.00           C',
+        'ATOM      5  CA  LEU B 202       5.000   2.000   3.000  1.00 20.00           C',
+        'END',
+    ]
+    pdb_path.write_text(chr(10).join(pdb_lines) + chr(10), encoding='utf-8')
+    tasks, metas = obd.compile_backbone_design_tasks(
+        {
+            'opendde_checkpoint': 'opendde_v2_co',
+            'design_task': 'binder_design',
+            'target_structure_path': str(pdb_path),
+            'target_chains': 'A,B',
+            'target_lengths': '60',
+            'opendde_use_tfg_guidance': True,
+            'distance_constraint': {
+                'site': [{
+                    'source': [{'entity': 3}],
+                    'site': [
+                        {'entity': 1, 'positions': [1, 3]},
+                        {'entity': 2, 'positions': [2]},
+                    ],
+                    'max_distance': 8.0,
+                }],
+            },
+            'constraint': {
+                'epitope': {
+                    'residues': [
+                        {'entity': 1, 'copy_index': 1, 'position': 1},
+                        {'entity': 2, 'copy': 1, 'position': 2},
+                    ],
+                    'paratope': 'all',
+                    'min_fraction': 0.3,
+                },
+            },
+        }
+    )
+    assert len(tasks) == 1
+    assert metas[0]['target_component_count'] == 2
+    assert tasks[0]['constraint']['movable_chains'] == ['C']
+    assert tasks[0]['constraint']['epitope']['residues'] == [
+        {'entity': 1, 'copy': 1, 'position': 1},
+        {'entity': 2, 'copy': 1, 'position': 2},
+    ]
+    assert len(tasks[0]['distance_constraint']['site'][0]['site']) == 2
+
+
+def test_epitope_tfg_constraint_expands_symbolic_binder_and_rejects_explicit_empty(tmp_path) -> None:
+    from scripts import opendde_backbone_design as obd
+    pdb_path = tmp_path / 'target_a.pdb'
+    pdb_lines = [
+        'ATOM      1  CA  ALA A   1       1.000   2.000   3.000  1.00 20.00           C',
+        'ATOM      2  CA  GLY A   2       2.000   2.000   3.000  1.00 20.00           C',
+        'END',
+    ]
+    pdb_path.write_text(chr(10).join(pdb_lines) + chr(10), encoding='utf-8')
+    tasks, _ = obd.compile_backbone_design_tasks(
+        {
+            'opendde_checkpoint': 'opendde_v2_co',
+            'design_task': 'binder_design',
+            'target_structure_path': str(pdb_path),
+            'target_chains': 'A',
+            'binder_count': 2,
+            'target_lengths': '40',
+            'opendde_use_tfg_guidance': True,
+            'constraint': {
+                'movable_chains': ['binder'],
+                'epitope': {
+                    'residues': [{'entity': 1, 'copy': 1, 'position': 1}],
+                    'paratope': 'all',
+                    'min_fraction': 0.5,
+                },
+            },
+        }
+    )
+    assert tasks[0]['constraint']['movable_chains'] == ['B', 'C']
+
+    with pytest.raises(ValueError, match='movable_chains'):
+        obd.compile_backbone_design_tasks(
+            {
+                'opendde_checkpoint': 'opendde_v2_co',
+                'design_task': 'binder_design',
+                'target_structure_path': str(pdb_path),
+                'target_chains': 'A',
+                'target_lengths': '40',
+                'opendde_use_tfg_guidance': True,
+                'constraint': {
+                    'movable_chains': [],
+                    'epitope': {
+                        'residues': [{'entity': 1, 'copy': 1, 'position': 1}],
+                        'paratope': 'all',
+                        'min_fraction': 0.5,
+                    },
+                },
+            }
+        )

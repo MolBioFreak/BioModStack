@@ -15,6 +15,8 @@ import { hydrateBinderRound } from '../../src/lib/binderRound';
 import {
     hydrateInitialInvocationDraft,
     mergeQualitySettingsFromParams,
+    resolveOpenDDEValidationEntityLayout,
+    sanitizeOpenDDETfgConstraint,
     residueKeyMatchesChain,
 } from '../../src/features/antibodyDenovo/helpers';
 import { buildLaunchReasons } from '../../src/features/antibodyDenovo/authoringDraft';
@@ -314,7 +316,7 @@ describe('R16a: OpenDDE v2 batch validation constraint editor, LayerNorm, and ro
                 site: [{ source: [{ entity: 1 }], site: [{ entity: 2, positions: [45, 48] }], max_distance: 12 }],
             },
             opendde_tfg_constraint: {
-                epitope: { residues: [{ entity: 2, copy_index: 1, position: 45 }, { entity: 2, copy_index: 1, position: 48 }], paratope: 'cdr', min_fraction: 0.5 },
+                epitope: { residues: [{ entity: 2, copy: 1, position: 45 }, { entity: 2, copy: 1, position: 48 }], paratope: 'cdr', min_fraction: 0.5 },
             },
         };
         const guidedReq = buildPipelineWorkflowRequest(
@@ -887,5 +889,74 @@ describe('R22: Manual Mutagenesis preserves OpenDDE v2 and ESMFold2 predictors',
         await flush();
         const indelSelectAfter = container.querySelector('select[aria-label="CDR indel predictor"]') as HTMLSelectElement | null;
         expect(indelSelectAfter?.value).toBe('esmfold2');
+    });
+
+    it('maps multi-chain offset PDB hotspots onto 2-chain Fv binder + multi-chain target entities with canonical copy: 1', async () => {
+        const layout = resolveOpenDDEValidationEntityLayout({
+            isRefinementMode: false,
+            deNovoGenerator: 'rfantibody',
+            frameworkType: 'standard-fv',
+            parsedFrameworkChains: [],
+            selectedChain: 'A',
+            parsedChains: [
+                { id: 'A', sequence: 'AGSVL', length: 5, residues: [{ resNum: 101, aa: 'A', resName: 'ALA' }, { resNum: 102, aa: 'G', resName: 'GLY' }, { resNum: 103, aa: 'S', resName: 'SER' }, { resNum: 104, aa: 'V', resName: 'VAL' }, { resNum: 105, aa: 'L', resName: 'LEU' }] },
+                { id: 'B', sequence: 'DEF', length: 3, residues: [{ resNum: 201, aa: 'D', resName: 'ASP' }, { resNum: 202, aa: 'E', resName: 'GLU' }, { resNum: 203, aa: 'F', resName: 'PHE' }] },
+            ],
+            selectedResidues: new Set(['A102', 'A105', 'B202']),
+        });
+        expect(layout.binderEntityIndices).toEqual([1, 2]);
+        expect(layout.targetEntityIndex).toBe(3);
+        expect(layout.targetChains).toEqual(['A', 'B']);
+
+        let latest: QualitySettings = { ...PRESETS.balanced };
+        const Harness = () => {
+            const [settings, setSettings] = useState<QualitySettings>(latest);
+            return (
+                <QualitySettingsPanel
+                    settings={settings}
+                    onSettingsChange={(next) => { latest = next; setSettings(next); }}
+                    structureValidator='opendde'
+                    selectedHotspots={['A102', 'A105', 'B202']}
+                    binderEntityIndices={layout.binderEntityIndices}
+                    targetEntityIndex={layout.targetEntityIndex}
+                    targetChains={layout.targetChains}
+                    targetChainResidues={[
+                        { id: 'A', residues: [{ resNum: 101 }, { resNum: 102 }, { resNum: 103 }, { resNum: 104 }, { resNum: 105 }] },
+                        { id: 'B', residues: [{ resNum: 201 }, { resNum: 202 }, { resNum: 203 }] },
+                    ]}
+                />
+            );
+        };
+        const { container } = await mountNode(<Harness />);
+        const expandBtn = findButton(container, 'Quality Settings');
+        if (expandBtn) {
+            await act(async () => { expandBtn.click(); });
+            await flush();
+        }
+
+        const siteBtn = findButton(container, 'Use hotspots for site constraint');
+        expect(siteBtn).toBeTruthy();
+        await act(async () => { siteBtn!.click(); });
+        await flush();
+        expect(latest.opendde_distance_constraint?.site?.[0]?.source).toEqual([{ entity: 1 }, { entity: 2 }]);
+        expect(latest.opendde_distance_constraint?.site?.[0]?.site).toEqual([
+            { entity: 3, positions: [2, 5] },
+            { entity: 4, positions: [2] },
+        ]);
+
+        const tfgBtn = findButton(container, 'Use hotspots for TFG epitope');
+        expect(tfgBtn).toBeTruthy();
+        await act(async () => { tfgBtn!.click(); });
+        await flush();
+        expect(latest.opendde_tfg_constraint?.epitope?.residues).toEqual([
+            { entity: 3, copy: 1, position: 2 },
+            { entity: 3, copy: 1, position: 5 },
+            { entity: 4, copy: 1, position: 2 },
+        ]);
+
+        const legacySanitized = sanitizeOpenDDETfgConstraint({
+            epitope: { residues: [{ entity: 3, copy_index: 1, position: 2 } as unknown as { entity: number; copy: number; position: number }], paratope: 'cdr', min_fraction: 0.3 },
+        });
+        expect(legacySanitized?.epitope?.residues).toEqual([{ entity: 3, copy: 1, position: 2 }]);
     });
 });

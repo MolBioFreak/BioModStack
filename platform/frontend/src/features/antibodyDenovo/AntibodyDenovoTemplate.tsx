@@ -20,6 +20,7 @@ import { GenerationAndBatchPanel } from './GenerationAndBatchPanel';
 import { ExpertDebugPanel } from './ExpertDebugPanel';
 import { SubmitActionBar } from './SubmitActionBar';
 import { TemplateLibraryModal } from './TemplateLibraryModal';
+import { resolveOpenDDEValidationEntityLayout } from './helpers';
 import type { AntibodyDenovoTemplateProps } from './types';
 
 export const AntibodyDenovoTemplate: React.FC<AntibodyDenovoTemplateProps> = (props) => {
@@ -32,7 +33,18 @@ export const AntibodyDenovoTemplate: React.FC<AntibodyDenovoTemplateProps> = (pr
         sectionHidden,
     } = controller;
     const { isRefinementMode } = controller.refinement;
-    const { retainedSourceError } = controller.target;
+    const { retainedSourceError, selectedResidues = new Set<string>(), selectedChain = null, parsedChains = [] } = controller.target ?? {};
+    const { frameworkType = 'standard-fv', parsedFrameworkChains = [] } = controller.framework ?? {};
+    const selectedHotspots = Array.from(selectedResidues).sort();
+    const openddeLayout = resolveOpenDDEValidationEntityLayout({
+        isRefinementMode,
+        deNovoGenerator,
+        frameworkType,
+        parsedFrameworkChains,
+        selectedChain,
+        parsedChains,
+        selectedResidues,
+    });
     const { workflowRequest, validationError, clearValidationError } = controller.submission;
 
     if (!isRefinementMode && deNovoGenerator === 'bindcraft2') {
@@ -109,11 +121,24 @@ export const AntibodyDenovoTemplate: React.FC<AntibodyDenovoTemplateProps> = (pr
                     {!isRefinementMode && (
                         <div hidden={sectionHidden('generation')}>
                             {legacyBinderRoundMode ? (
-                                <BinderRoundSettings values={roundDraft} onChange={setRoundDraft} />
+                                <BinderRoundSettings
+                                    values={roundDraft}
+                                    onChange={setRoundDraft}
+                                    selectedHotspots={selectedHotspots}
+                                    binderEntityIndices={openddeLayout.binderEntityIndices}
+                                    targetEntityIndex={openddeLayout.targetEntityIndex}
+                                    targetChains={openddeLayout.targetChains}
+                                    targetChainResidues={parsedChains}
+                                />
                             ) : (
                                 <InitialInvocationSettings
                                     draft={initialInvocationDraft}
                                     onChange={(draft) => setInitialInvocationDraft(draft)}
+                                    selectedHotspots={selectedHotspots}
+                                    binderEntityIndices={openddeLayout.binderEntityIndices}
+                                    targetEntityIndex={openddeLayout.targetEntityIndex}
+                                    targetChains={openddeLayout.targetChains}
+                                    targetChainResidues={parsedChains}
                                 />
                             )}
                         </div>

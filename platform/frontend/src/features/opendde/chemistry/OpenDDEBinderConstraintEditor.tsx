@@ -18,38 +18,92 @@ export interface OpenDDEBinderConstraintValue {
     opendde_epitope_max_distance?: number;
 }
 
+export interface ChainResidueIndexEntry {
+    id: string;
+    residues: Array<{ resNum: number; iCode?: string }>;
+}
+
 export interface OpenDDEBinderConstraintEditorProps {
     value: OpenDDEBinderConstraintValue;
     onChange: (patch: Partial<OpenDDEBinderConstraintValue>) => void;
     enableTf32?: boolean;
     selectedHotspots?: string[];
     binderEntityIndex?: number;
+    binderEntityIndices?: number[];
     targetEntityIndex?: number;
+    targetChains?: string[];
+    targetChainResidues?: ChainResidueIndexEntry[];
     componentCount?: number;
     showBatchEpitopeToggle?: boolean;
     disabled?: boolean;
 }
 
-/** Parse residue positions from hotspot tokens like 'A111', 'A:111', 'T45-50', or '111'. */
-export function parseHotspotResiduePositions(hotspots: string[]): number[] {
-    const out = new Set<number>();
+/** Parse hotspot tokens like 'A111', 'A:111', 'A45A', 'T45-50', or '111' grouped by chain, mapping author resNums to 1-based sequence positions when chainResidues is supplied. */
+export function parseHotspotResiduesByChain(
+    hotspots: string[],
+    chainResidues?: ChainResidueIndexEntry[],
+): Array<{ chain: string; positions: number[] }> {
+    const lookupByChain = new Map<string, Map<string, number>>();
+    for (const chain of chainResidues ?? []) {
+        const map = new Map<string, number>();
+        chain.residues.forEach((res, idx) => {
+            const iCode = (res.iCode || '').trim();
+            map.set(`${res.resNum}:${iCode}`, idx + 1);
+            if (!iCode && !map.has(`${res.resNum}:`)) map.set(`${res.resNum}:`, idx + 1);
+        });
+        lookupByChain.set(chain.id, map);
+    }
+    const mapPosition = (chain: string, resNum: number, iCode = ''): number => {
+        const chainMap = chain ? lookupByChain.get(chain) : (chainResidues?.length === 1 ? lookupByChain.get(chainResidues[0].id) : undefined);
+        return chainMap?.get(`${resNum}:${iCode}`) ?? resNum;
+    };
+    const grouped = new Map<string, Set<number>>();
+    const addPos = (chain: string, pos: number) => {
+        if (!Number.isInteger(pos) || pos < 1) return;
+        const bucket = grouped.get(chain) ?? new Set<number>();
+        bucket.add(pos);
+        grouped.set(chain, bucket);
+    };
     for (const raw of hotspots) {
         const token = String(raw || '').trim();
         if (!token) continue;
-        const rangeMatch = token.match(/(?:^[A-Za-z0-9_]+[: ]*)?([0-9]+)[ ]*-[ ]*([0-9]+)$/);
+        const rangeMatch = /^(?:([A-Za-z0-9_]+?)(?::|[ ]*)?)?([0-9]+)[ ]*-[ ]*([0-9]+)$/.exec(token);
         if (rangeMatch) {
-            const lo = Number(rangeMatch[1]);
-            const hi = Number(rangeMatch[2]);
+            const chain = (rangeMatch[1] || '').trim();
+            const lo = Number(rangeMatch[2]);
+            const hi = Number(rangeMatch[3]);
             if (Number.isInteger(lo) && Number.isInteger(hi) && lo >= 1 && hi >= lo && hi - lo <= 500) {
-                for (let pos = lo; pos <= hi; pos += 1) out.add(pos);
+                for (let resNum = lo; resNum <= hi; resNum += 1) {
+                    addPos(chain, mapPosition(chain, resNum));
+                }
             }
             continue;
         }
-        const singleMatch = token.match(/([0-9]+)$/);
-        if (singleMatch) {
-            const pos = Number(singleMatch[1]);
-            if (Number.isInteger(pos) && pos >= 1) out.add(pos);
+        const explicitMatch = /^([^:]+):([0-9]+)([A-Za-z]?)$/.exec(token);
+        if (explicitMatch) {
+            addPos(explicitMatch[1].trim(), mapPosition(explicitMatch[1].trim(), Number(explicitMatch[2]), explicitMatch[3] || ''));
+            continue;
         }
+        const compactMatch = /^([A-Za-z_][A-Za-z0-9_]*?)([0-9]+)([A-Za-z]?)$/.exec(token);
+        if (compactMatch) {
+            addPos(compactMatch[1].trim(), mapPosition(compactMatch[1].trim(), Number(compactMatch[2]), compactMatch[3] || ''));
+            continue;
+        }
+        const bareMatch = /^([0-9]+)$/.exec(token);
+        if (bareMatch) {
+            addPos('', mapPosition('', Number(bareMatch[1])));
+        }
+    }
+    return Array.from(grouped.entries())
+        .map(([chain, positions]) => ({ chain, positions: Array.from(positions).sort((a, b) => a - b) }))
+        .filter((entry) => entry.positions.length > 0);
+}
+
+/** Parse residue positions from hotspot tokens like 'A111', 'A:111', 'T45-50', or '111'. */
+export function parseHotspotResiduePositions(hotspots: string[]): number[] {
+    const out = new Set<number>();
+    for (const group of parseHotspotResiduesByChain(hotspots)) {
+        for (const pos of group.positions) out.add(pos);
     }
     return Array.from(out).sort((a, b) => a - b);
 }
@@ -78,13 +132,35 @@ export const OpenDDEBinderConstraintEditor: React.FC<OpenDDEBinderConstraintEdit
     enableTf32 = true,
     selectedHotspots = [],
     binderEntityIndex = 1,
-    targetEntityIndex = 2,
+    binderEntityIndices,
+    targetEntityIndex,
+    targetChains,
+    targetChainResidues,
     componentCount = 2,
     showBatchEpitopeToggle = false,
     disabled = false,
 }) => {
     const guided = isOpenDDEBinderGuided(value);
-    const hotspotPositions = parseHotspotResiduePositions(selectedHotspots);
+    const effectiveBinderEntities = (binderEntityIndices && binderEntityIndices.length > 0)
+        ? binderEntityIndices
+        : [binderEntityIndex];
+    const effectiveTargetStart = targetEntityIndex ?? (Math.max(...effectiveBinderEntities) + 1);
+    const hotspotGroups = parseHotspotResiduesByChain(selectedHotspots, targetChainResidues);
+    const totalHotspotCount = hotspotGroups.reduce((sum, group) => sum + group.positions.length, 0);
+    const orderedTargetChains = (() => {
+        const explicit = (targetChains ?? []).map((c) => c.trim()).filter(Boolean);
+        const observed = hotspotGroups.map((g) => g.chain).filter(Boolean);
+        return [...new Set([...explicit, ...observed])];
+    })();
+    const targetEntityForChain = (chain: string): number => {
+        if (!chain) return effectiveTargetStart;
+        const idx = orderedTargetChains.indexOf(chain);
+        return effectiveTargetStart + (idx >= 0 ? idx : 0);
+    };
+    const maxTargetEntity = orderedTargetChains.length > 0
+        ? effectiveTargetStart + orderedTargetChains.length - 1
+        : effectiveTargetStart;
+    const effectiveComponentCount = Math.max(2, componentCount, maxTargetEntity);
     const maxDist = Math.min(
         OPENDDE_MAX_DISTANCE_CONSTRAINT_ANGSTROM,
         Math.max(1, Number(value.opendde_epitope_max_distance ?? 8.0) || 8.0),
@@ -98,13 +174,17 @@ export const OpenDDEBinderConstraintEditor: React.FC<OpenDDEBinderConstraintEdit
     };
 
     const applyHotspotsToSiteConstraint = () => {
-        if (hotspotPositions.length === 0) return;
+        if (totalHotspotCount === 0) return;
         const existingPairs = value.distance_constraint?.pair ?? [];
+        const siteSelectors = hotspotGroups.map((group) => ({
+            entity: targetEntityForChain(group.chain),
+            positions: group.positions,
+        }));
         const nextDist: OpenDDEDistanceConstraint = {
             site: [
                 {
-                    source: [{ entity: binderEntityIndex }],
-                    site: [{ entity: targetEntityIndex, positions: hotspotPositions }],
+                    source: effectiveBinderEntities.map((entity) => ({ entity })),
+                    site: siteSelectors,
                     max_distance: maxDist,
                 },
             ],
@@ -114,16 +194,20 @@ export const OpenDDEBinderConstraintEditor: React.FC<OpenDDEBinderConstraintEdit
     };
 
     const applyHotspotsToTfgEpitope = () => {
-        if (hotspotPositions.length === 0) return;
+        if (totalHotspotCount === 0) return;
         const existing = value.constraint ?? {};
+        const residues = hotspotGroups.flatMap((group) => {
+            const entity = targetEntityForChain(group.chain);
+            return group.positions.map((position) => ({
+                entity,
+                copy: 1,
+                position,
+            }));
+        });
         const nextConstraint: OpenDDETfgConstraint = {
             ...existing,
             epitope: {
-                residues: hotspotPositions.map((position) => ({
-                    entity: targetEntityIndex,
-                    copy_index: 1,
-                    position,
-                })),
+                residues,
                 paratope: existing.epitope?.paratope ?? 'cdr',
                 min_fraction: existing.epitope?.min_fraction ?? 0.3,
             },
@@ -212,9 +296,9 @@ export const OpenDDEBinderConstraintEditor: React.FC<OpenDDEBinderConstraintEdit
                 </div>
             )}
 
-            {hotspotPositions.length > 0 && (
+            {totalHotspotCount > 0 && (
                 <div className="flex flex-wrap items-center gap-2 text-[11px] text-slate-300">
-                    <span>Selected hotspots ({hotspotPositions.length} residues):</span>
+                    <span>Selected hotspots ({totalHotspotCount} residues):</span>
                     <button
                         type="button"
                         disabled={disabled}
@@ -245,11 +329,11 @@ export const OpenDDEBinderConstraintEditor: React.FC<OpenDDEBinderConstraintEdit
             )}
 
             <p className="text-[11px] text-slate-500">
-                Validation complex entity order: binder = entity {binderEntityIndex}, target = entity {targetEntityIndex} (automatically remapped against assembled complex components on submission).
+                Validation complex entity order: binder = entity {effectiveBinderEntities.join(', ')}, target = entity {orderedTargetChains.length > 1 ? `${effectiveTargetStart}..${maxTargetEntity}` : effectiveTargetStart} (automatically remapped against assembled complex components on submission).
             </p>
 
             <OpenDDEDistanceConstraintsSection
-                componentCount={Math.max(2, componentCount)}
+                componentCount={effectiveComponentCount}
                 distanceConstraint={value.distance_constraint}
                 onDistanceConstraintChange={(next) => onChange({ distance_constraint: next })}
                 disabled={disabled}
@@ -263,7 +347,7 @@ export const OpenDDEBinderConstraintEditor: React.FC<OpenDDEBinderConstraintEdit
                         opendde_tfg_rigid: next.opendde_tfg_rigid,
                     })
                 }
-                componentCount={Math.max(2, componentCount)}
+                componentCount={effectiveComponentCount}
                 tfgConstraint={value.constraint}
                 onTfgConstraintChange={(next) => onChange({ constraint: next })}
                 disabled={disabled}

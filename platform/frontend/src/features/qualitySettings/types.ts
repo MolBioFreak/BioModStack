@@ -1,3 +1,4 @@
+import type { ChainResidueIndexEntry } from '../opendde/chemistry/OpenDDEBinderConstraintEditor';
 import type { ColabfoldMsaSettings } from '../../lib/msaPolicy';
 import type {
     OpenDDEDistanceConstraint,
@@ -170,6 +171,10 @@ export interface QualitySettingsPanelProps {
     showPreValidationFiltering?: boolean;
     showPostValidationFiltering?: boolean;
     selectedHotspots?: string[];
+    binderEntityIndices?: number[];
+    targetEntityIndex?: number;
+    targetChains?: string[];
+    targetChainResidues?: ChainResidueIndexEntry[];
 }
 
 export interface PPIFlowSettingsFieldsProps {

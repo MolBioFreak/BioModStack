@@ -2,7 +2,7 @@ import { FampnnAnalysisControls } from '../../components/FampnnAnalysisControls'
 import { QualitySettingsPanel } from '../../components/QualitySettingsPanel';
 import { ModelIntegrationControl } from '../../components/ModelIntegrationControl';
 import { FrustratometerSettingsPanel } from '../../components/frustratometer/FrustratometerSettingsPanel';
-import { themedInsetStyle, themedMutedInsetStyle, themedPanelStyle, themedSelectedStyle } from './helpers';
+import { resolveOpenDDEValidationEntityLayout, themedInsetStyle, themedMutedInsetStyle, themedPanelStyle, themedSelectedStyle } from './helpers';
 import type { AntibodyDenovoController } from './useAntibodyDenovoController';
 
 interface OperationsSettingsPanelProps {
@@ -20,7 +20,17 @@ export const OperationsSettingsPanel = ({ controller }: OperationsSettingsPanelP
         showCalibyQualitySettings, fampnnOverrides, setFampnnOverrides,
     } = controller;
     const { isRefinementMode, refinementSourceIsPpiFlow } = controller.refinement;
-    const { selectedResidues } = controller.target;
+    const { selectedResidues = new Set<string>(), selectedChain = null, parsedChains = [] } = controller.target ?? {};
+    const { frameworkType = 'standard-fv', parsedFrameworkChains = [] } = controller.framework ?? {};
+    const openddeLayout = resolveOpenDDEValidationEntityLayout({
+        isRefinementMode,
+        deNovoGenerator,
+        frameworkType,
+        parsedFrameworkChains,
+        selectedChain,
+        parsedChains,
+        selectedResidues,
+    });
     return (
         <div hidden={sectionHidden('operations')} className="space-y-5">
         {!isRefinementMode && showOnlyCoreGeneratorStep && (
@@ -217,6 +227,10 @@ export const OperationsSettingsPanel = ({ controller }: OperationsSettingsPanelP
             showPreValidationFiltering={effectiveSeqDesigner === 'fampnn' && effectiveRunStructureValidation}
             showPostValidationFiltering={effectiveRunStructureValidation && structureValidator !== 'esmfold2'}
             selectedHotspots={Array.from(selectedResidues).sort()}
+            binderEntityIndices={openddeLayout.binderEntityIndices}
+            targetEntityIndex={openddeLayout.targetEntityIndex}
+            targetChains={openddeLayout.targetChains}
+            targetChainResidues={parsedChains}
         />
         )}
 

@@ -205,7 +205,18 @@ export const sanitizeOpenDDETfgConstraint = (raw: unknown): OpenDDETfgConstraint
         ? structuredClone(obj.contact)
         : undefined;
     const epitope = obj.epitope && typeof obj.epitope === 'object' && Array.isArray(obj.epitope.residues) && obj.epitope.residues.length > 0
-        ? structuredClone(obj.epitope)
+        ? {
+            ...structuredClone(obj.epitope),
+            residues: structuredClone(obj.epitope.residues).map((row) => {
+                const rec = row as Record<string, unknown>;
+                if ('copy_index' in rec) {
+                    const ci = rec.copy_index;
+                    delete rec.copy_index;
+                    if (rec.copy === undefined && ci !== undefined) rec.copy = ci;
+                }
+                return row;
+            }),
+        }
         : undefined;
     if (!movable_chains && !contact && !epitope) return undefined;
     return {
@@ -584,3 +595,42 @@ export const collectResiduesFromDetectedRange = (
 
     return residues;
 };
+
+
+export function resolveOpenDDEValidationEntityLayout(input: {
+    isRefinementMode: boolean;
+    deNovoGenerator: string | null;
+    frameworkType: string;
+    parsedFrameworkChains: Chain[];
+    selectedChain: string | null;
+    parsedChains: Chain[];
+    selectedResidues: Set<string>;
+}): {
+    binderEntityIndices: number[];
+    targetEntityIndex: number;
+    targetChains: string[];
+} {
+    const singleChainGenerator = !input.isRefinementMode
+        && (input.deNovoGenerator === 'boltzgen' || input.deNovoGenerator === 'ppiflow' || input.deNovoGenerator === 'bindcraft2');
+    const twoChainBinder = !singleChainGenerator && (
+        input.frameworkType === 'standard-fv'
+        || (input.frameworkType !== 'nanobody' && input.parsedFrameworkChains.length >= 2)
+    );
+    const binderEntityIndices = twoChainBinder ? [1, 2] : [1];
+    const targetEntityIndex = binderEntityIndices.length + 1;
+    const parsedIds = input.parsedChains.map((c) => c.id);
+    const selectedChain = input.selectedChain?.trim() || '';
+    const hotspotChains = new Set<string>();
+    for (const key of input.selectedResidues) {
+        const trimmed = String(key || '').trim();
+        const explicit = /^([^:]+):[0-9]+[A-Za-z]?$/.exec(trimmed);
+        if (explicit) { hotspotChains.add(explicit[1].trim()); continue; }
+        const compact = /^([A-Za-z_][A-Za-z0-9_]*?)[0-9]+[A-Za-z]?$/.exec(trimmed);
+        if (compact) hotspotChains.add(compact[1].trim());
+    }
+    const spansMultiple = hotspotChains.size > 1 || (Boolean(selectedChain) && [...hotspotChains].some((ch) => ch !== selectedChain));
+    const targetChains = (!spansMultiple && selectedChain)
+        ? [selectedChain]
+        : (parsedIds.length > 0 ? parsedIds : (selectedChain ? [selectedChain] : [...hotspotChains]));
+    return { binderEntityIndices, targetEntityIndex, targetChains };
+}
