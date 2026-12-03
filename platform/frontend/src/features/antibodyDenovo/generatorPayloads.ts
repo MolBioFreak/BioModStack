@@ -2,6 +2,7 @@ import type { SelectedFramework } from '../../components/FrameworkBrowser';
 import type { QualitySettings, PPIFlowRegionMode } from '../../components/QualitySettingsPanel';
 import type { BC2Request } from '../../components/BindCraft2Settings';
 import type { hydrateBinderRound } from '../../lib/binderRound';
+import { initialInvocationEnvelope, type InitialInvocationDraft } from '../../lib/binderInvocationPlan';
 import { serializeSabdabFramework } from './helpers';
 import type { BoltzgenCheckpointMode, BoltzgenScaffoldSource, StructureValidator } from './types';
 
@@ -229,10 +230,19 @@ export const buildStandalonePpiFlowGeneratorParams = (
     };
 };
 
+export type InitialRoundAttachment =
+    | { legacyBinderRoundMode: true; binderRound: ReturnType<typeof hydrateBinderRound>['binder_round'] }
+    | { legacyBinderRoundMode: false; initialInvocationDraft: InitialInvocationDraft };
+
+const initialRoundRequestFields = (round: InitialRoundAttachment) =>
+    round.legacyBinderRoundMode
+        ? { binder_round: round.binderRound }
+        : { sequence_design: initialInvocationEnvelope(round.initialInvocationDraft) };
+
 export const buildBoltzgenWorkflowRequest = (
     jobName: string,
     pinnedGpus: number[],
-    binderRound: ReturnType<typeof hydrateBinderRound>['binder_round'],
+    round: InitialRoundAttachment,
     input: BoltzgenParamsInput,
     pdbPath: string,
     epitopeString: string,
@@ -241,14 +251,14 @@ export const buildBoltzgenWorkflowRequest = (
     model_id: 'antibody_denovo',
     mode: 'nanobody_binder',
     params: buildStandaloneBoltzgenParams(input, pdbPath, epitopeString),
-    binder_round: binderRound,
+    ...initialRoundRequestFields(round),
     pinned_gpu: pinnedGpus.length === 1 ? pinnedGpus[0] : null,
 });
 
 export const buildPpiFlowWorkflowRequest = (
     jobName: string,
     pinnedGpus: number[],
-    binderRound: ReturnType<typeof hydrateBinderRound>['binder_round'],
+    round: InitialRoundAttachment,
     input: PpiFlowGeneratorParamsInput,
     pdbPath: string | undefined,
     epitopeString: string,
@@ -258,18 +268,18 @@ export const buildPpiFlowWorkflowRequest = (
     model_id: 'antibody_denovo',
     mode: 'generator_backbone_refine',
     params: buildStandalonePpiFlowGeneratorParams(input, pdbPath, epitopeString, seedLaunch),
-    binder_round: binderRound,
+    ...initialRoundRequestFields(round),
     pinned_gpu: pinnedGpus.length === 1 ? pinnedGpus[0] : null,
 });
 
 export const buildBc2CampaignRequest = (
     jobName: string,
     requestedBc2Settings: BC2Request,
-    binderRound: ReturnType<typeof hydrateBinderRound>['binder_round'],
+    round: InitialRoundAttachment,
 ) => ({
     name: jobName,
     model_id: 'bindcraft2',
     mode: 'campaign',
     params: { bindcraft2_settings: requestedBc2Settings },
-    binder_round: binderRound,
+    ...initialRoundRequestFields(round),
 });

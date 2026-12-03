@@ -1,3 +1,4 @@
+import { useCallback, useState } from 'react';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
 import type { NavigateFunction } from 'react-router-dom';
 import {
@@ -12,6 +13,7 @@ import type { BC2Request } from '../../components/BindCraft2Settings';
 import type { SelectedFramework } from '../../components/FrameworkBrowser';
 import type { Chain } from '../../utils/pdbUtils';
 import type { hydrateBinderRound } from '../../lib/binderRound';
+import type { InitialInvocationDraft } from '../../lib/binderInvocationPlan';
 import { REFINEMENT_RF_OVERRIDE_KEYS } from './helpers';
 import {
     buildBc2CampaignRequest,
@@ -44,6 +46,8 @@ export interface SubmissionHookParams {
     authoringDraft: Record<string, UntypedApiValue>;
     requestedBc2Settings: BC2Request;
     roundDraft: ReturnType<typeof hydrateBinderRound>;
+    initialInvocationDraft: InitialInvocationDraft;
+    legacyBinderRoundMode: boolean;
     validateInput: ValidateWorkflowDraftInput;
     pipelineInput: PipelineWorkflowRequestInput;
     boltzgenInput: BoltzgenParamsInput;
@@ -73,6 +77,8 @@ export interface SubmissionHookParams {
 export const useAntibodyDenovoSubmission = (params: SubmissionHookParams) => {
     const queryClient = useQueryClient();
     const { navigate, onSubmitRequest, authoringDraft } = params;
+    const [validationError, setValidationError] = useState<string | null>(null);
+    const clearValidationError = useCallback(() => setValidationError(null), []);
 
     const submitMutation = useMutation({
         mutationFn: async (data: UntypedApiValue) => (
@@ -94,17 +100,22 @@ export const useAntibodyDenovoSubmission = (params: SubmissionHookParams) => {
         },
     });
 
+    const initialRoundAttachment = params.legacyBinderRoundMode
+        ? { legacyBinderRoundMode: true as const, binderRound: params.roundDraft.binder_round }
+        : { legacyBinderRoundMode: false as const, initialInvocationDraft: params.initialInvocationDraft };
+
     const bc2CampaignRequest = buildBc2CampaignRequest(
         params.pipelineInput.jobName,
         params.requestedBc2Settings,
-        params.roundDraft.binder_round,
+        initialRoundAttachment,
     );
 
     const handleBoltzgenPreview = async () => {
+        setValidationError(null);
         const { targetPdb, targetSource, uploadedPath, selectedResidues } = params.validateInput;
         const { boltzgenUseFrameworkTemplate, boltzgenScaffoldSource } = params.boltzgenInput;
         if (!targetPdb && !targetSource?.path && !uploadedPath) {
-            window.alert('Choose a target structure before previewing the BoltzGen design spec.');
+            setValidationError('Choose a target structure before previewing the BoltzGen design spec.');
             return;
         }
         if (
@@ -113,7 +124,7 @@ export const useAntibodyDenovoSubmission = (params: SubmissionHookParams) => {
             !params.sabdabFramework?.pdbCode &&
             !params.customFrameworkPath
         ) {
-            window.alert('Select a SAbDab framework or switch the scaffold source before previewing the BoltzGen design spec.');
+            setValidationError('Select a SAbDab framework or switch the scaffold source before previewing the BoltzGen design spec.');
             return;
         }
 
@@ -123,7 +134,9 @@ export const useAntibodyDenovoSubmission = (params: SubmissionHookParams) => {
             const previewParams = buildStandaloneBoltzgenParams(params.boltzgenInput, pdbPath, epitopeString);
             await params.triggerBoltzgenPreview({ params: previewParams, validate: true });
         } catch (error: UntypedApiValue) {
-            window.alert(`BoltzGen preview failed:\n${error?.message || error}`);
+            const detail = error?.response?.data?.detail;
+            const message = typeof detail === 'object' ? JSON.stringify(detail) : (detail || error?.message || String(error));
+            setValidationError(`BoltzGen preview failed: ${message}`);
         }
     };
 
@@ -134,32 +147,27 @@ export const useAntibodyDenovoSubmission = (params: SubmissionHookParams) => {
             selectedResidues,
             isRefinementMode,
             deNovoGenerator,
-            skipRFantibody,
-            rfantibodyInputPdbs,
-            fampnnCollectedPdbs,
             useManualMutagenesis,
         } = params.validateInput;
 
-        if (effectiveSeqDesigner === 'fampnn' && fampnnError) return;
+        setValidationError(null);
+        if (effectiveSeqDesigner === 'fampnn' && fampnnError) {
+            setValidationError(fampnnError);
+            return;
+        }
         let draft;
         try {
             draft = validateWorkflowDraft(params.validateInput);
         } catch (error) {
-            alert(error instanceof Error ? error.message : 'Invalid antibody draft');
+            setValidationError(error instanceof Error ? error.message : 'Invalid antibody draft');
             return;
         }
-        const { skippingEarlySteps, hasResolvedTarget } = draft;
+        const { hasResolvedTarget } = draft;
 
         try {
             const epitopeString = Array.from(selectedResidues).sort().join(',');
-            const allowSkipFallback = skippingEarlySteps || isRefinementMode;
-            const skipFallbackPath = isRefinementMode
-                ? 'refinement_mode'
-                : skipRFantibody
-                    ? rfantibodyInputPdbs
-                    : fampnnCollectedPdbs;
-            const pdbPath = hasResolvedTarget || allowSkipFallback
-                ? await params.resolveTargetPdbPathForLaunch(allowSkipFallback, skipFallbackPath)
+            const pdbPath = hasResolvedTarget || isRefinementMode
+                ? await params.resolveTargetPdbPathForLaunch(isRefinementMode, isRefinementMode ? 'refinement_mode' : undefined)
                 : undefined;
 
             if (!isRefinementMode && deNovoGenerator === 'boltzgen') {
@@ -169,7 +177,7 @@ export const useAntibodyDenovoSubmission = (params: SubmissionHookParams) => {
                     !params.sabdabFramework?.pdbCode &&
                     !params.customFrameworkPath
                 ) {
-                    alert('Select a SAbDab framework or switch the scaffold source before launching BoltzGen.');
+                    setValidationError('Select a SAbDab framework or switch the scaffold source before launching BoltzGen.');
                     return;
                 }
                 if (!pdbPath) {
@@ -178,7 +186,7 @@ export const useAntibodyDenovoSubmission = (params: SubmissionHookParams) => {
                 await submitMutation.mutateAsync(buildBoltzgenWorkflowRequest(
                     params.pipelineInput.jobName,
                     params.pipelineInput.pinnedGpus,
-                    params.pipelineInput.binderRound,
+                    initialRoundAttachment,
                     params.boltzgenInput,
                     pdbPath,
                     epitopeString,
@@ -191,7 +199,7 @@ export const useAntibodyDenovoSubmission = (params: SubmissionHookParams) => {
                 await submitMutation.mutateAsync(buildPpiFlowWorkflowRequest(
                     params.pipelineInput.jobName,
                     params.pipelineInput.pinnedGpus,
-                    params.pipelineInput.binderRound,
+                    initialRoundAttachment,
                     params.ppiflowInput,
                     pdbPath,
                     epitopeString,
@@ -230,7 +238,7 @@ export const useAntibodyDenovoSubmission = (params: SubmissionHookParams) => {
                     }
                 } catch (err) {
                     console.error('[ANTIBODY_DENOVO] Failed to process SAbDab framework:', err);
-                    alert(`Failed to prepare SAbDab framework ${params.sabdabFramework.pdbCode}. Please try a different one or use the Nanobody preset.`);
+                    setValidationError(`Failed to prepare SAbDab framework ${params.sabdabFramework.pdbCode}. Please try a different one or use the Nanobody preset.`);
                     return;
                 }
             }
@@ -266,11 +274,11 @@ export const useAntibodyDenovoSubmission = (params: SubmissionHookParams) => {
                 if (useManualMutagenesis) {
                     if (params.mutagenesisMethod === 'cdr_indels') {
                         if (params.cdrIndelConfig.loop_ids.length === 0) {
-                            alert('Select at least one CDR loop before launching a CDR indel round.');
+                            setValidationError('Select at least one CDR loop before launching a CDR indel round.');
                             return;
                         }
                         if (!params.cdrIndelConfig.allow_insertions && !params.cdrIndelConfig.allow_deletions) {
-                            alert('Enable insertions, deletions, or both before launching a CDR indel round.');
+                            setValidationError('Enable insertions, deletions, or both before launching a CDR indel round.');
                             return;
                         }
 
@@ -279,7 +287,7 @@ export const useAntibodyDenovoSubmission = (params: SubmissionHookParams) => {
                             action: params.mutagenesisLaunchMode === 'seeded_refinement' ? 'mutation_seeded_refinement' : 'cdr_indel_round',
                             design_ids: params.refinementDesignIds ?? [],
                             review_filter_set_id: params.refinementReviewFilterSetId,
-                            cdr_indel_config: params.cdrIndelConfig,
+                            cdr_indel_config: params.cdrIndelConfig as unknown as Parameters<typeof launchAntibodyIteration>[0]['cdr_indel_config'],
                             param_overrides: refinementOverrides,
                         });
                         clearAntibodyRefinementLaunchState();
@@ -293,7 +301,7 @@ export const useAntibodyDenovoSubmission = (params: SubmissionHookParams) => {
                         .map((entry) => entry.trim())
                         .filter(Boolean);
                     if (mutationSets.length === 0) {
-                        alert('Add at least one manual mutation set, one per line, before launching.');
+                        setValidationError('Add at least one manual mutation set, one per line, before launching.');
                         return;
                     }
 
@@ -306,7 +314,7 @@ export const useAntibodyDenovoSubmission = (params: SubmissionHookParams) => {
                             manual_mutagenesis_config: {
                                 chain_id: params.manualMutagenesisConfig.chain_id.trim() || undefined,
                                 mutation_sets: mutationSets,
-                                predictor: params.manualMutagenesisConfig.predictor,
+                                predictor: params.manualMutagenesisConfig.predictor as unknown as 'boltz2' | 'protenix',
                                 msa_provider: params.manualMutagenesisConfig.msa_provider,
                             },
                             param_overrides: refinementOverrides,
@@ -348,6 +356,14 @@ export const useAntibodyDenovoSubmission = (params: SubmissionHookParams) => {
             await submitMutation.mutateAsync(jobData);
         } catch (error) {
             console.error('[ANTIBODY_DENOVO] Submission failed', error);
+            const failed = error as { response?: { data?: { detail?: unknown } }; message?: string };
+            const detail = failed?.response?.data?.detail;
+            const message = typeof detail === 'string'
+                ? detail
+                : detail
+                    ? JSON.stringify(detail)
+                    : (failed?.message || 'Submission failed');
+            setValidationError(message);
         }
     };
 
@@ -371,5 +387,8 @@ export const useAntibodyDenovoSubmission = (params: SubmissionHookParams) => {
         handleBoltzgenPreview,
         handleSubmit,
         workflowRequest,
+        validationError,
+        setValidationError,
+        clearValidationError,
     };
 };

@@ -25,6 +25,7 @@ export const QualitySettingsPanel: React.FC<QualitySettingsPanelProps> = ({
     showCalibySettings = false,
     showPreValidationFiltering = true,
     showPostValidationFiltering = true,
+    selectedHotspots,
 }) => {
     const [isExpanded, setIsExpanded] = useState(false);
     const [calibyFields, setCalibyFields] = useState<UntypedApiValue[]>([]);
@@ -86,6 +87,8 @@ export const QualitySettingsPanel: React.FC<QualitySettingsPanelProps> = ({
                                 settings={settings}
                                 structureValidator={structureValidator}
                                 updateSetting={updateSetting}
+                                onSettingsChange={onSettingsChange}
+                                selectedHotspots={selectedHotspots}
                             />
                             {msaEnabled && (
                                 <MsaSettingsSection

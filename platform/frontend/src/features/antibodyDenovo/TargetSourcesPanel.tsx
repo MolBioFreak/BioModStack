@@ -1,7 +1,7 @@
 import { EpitopeSelector } from '../../components/EpitopeSelector';
 import EpitopeMolstarViewer from '../../components/EpitopeMolstarViewer';
 import { TargetAntigenSelector } from '../../components/TargetAntigenSelector';
-import { collectResiduesFromDetectedRange, resolveFrameworkChains, themedInsetStyle, themedMutedInsetStyle, themedSelectedStyle } from './helpers';
+import { collectResiduesFromDetectedRange, residueKeyMatchesChain, resolveFrameworkChains, themedInsetStyle, themedMutedInsetStyle, themedSelectedStyle } from './helpers';
 import type { AntibodyDenovoController } from './useAntibodyDenovoController';
 
 interface TargetSourcesPanelProps {
@@ -131,7 +131,6 @@ export const TargetSourcesPanel = ({ controller }: TargetSourcesPanelProps) => {
                                     key={chain.id}
                                     onClick={() => {
                                         setSelectedChain(chain.id);
-                                        setSelectedResidues(new Set());
                                     }}
                                     className="rounded-lg border px-4 py-2 font-medium transition-all"
                                     style={selectedChain === chain.id ? themedSelectedStyle('var(--link)') : themedInsetStyle}
@@ -231,7 +230,7 @@ export const TargetSourcesPanel = ({ controller }: TargetSourcesPanelProps) => {
                                 if (!activeTargetResidues.has(residueKey)) {
                                     return;
                                 }
-                                if (selectedChain && !residueKey.startsWith(selectedChain)) {
+                                if (selectedChain && !residueKeyMatchesChain(residueKey, selectedChain, parsedChains)) {
                                     return;
                                 }
                                 setSelectedResidues((prev) => {

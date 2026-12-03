@@ -32,7 +32,7 @@ export const BoltzgenConfigPanel = ({ controller }: BoltzgenConfigPanelProps) =>
                     <div>
                         <h3 className="text-sm font-semibold text-slate-200">Antibody Framework</h3>
                         <p className="text-xs text-slate-500 mt-1">
-                            Keep the same antibody shell as RFantibody, but drive the generator with native BoltzGen nanobody scaffold or sequence-template inputs.
+                            Drive the generator with native BoltzGen nanobody scaffold or sequence-template inputs.
                         </p>
                     </div>
                     <div className="flex items-center gap-2">

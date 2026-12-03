@@ -29,10 +29,6 @@ export interface ValidateWorkflowDraftInput {
     targetPdb: File | null;
     targetSource: Omit<SelectedTarget, 'file'> | null;
     uploadedPath: string | null;
-    skipRFantibody: boolean;
-    rfantibodyInputPdbs: string;
-    skipFampnn: boolean;
-    fampnnCollectedPdbs: string;
     qualitySettings: QualitySettings;
     resolvedFampnnCheckpoint: string;
     runPpiFlowMaturation: boolean;
@@ -44,7 +40,7 @@ export interface ValidateWorkflowDraftInput {
 
 export const validateWorkflowDraft = (
     input: ValidateWorkflowDraftInput,
-): { skippingEarlySteps: boolean; hasResolvedTarget: boolean } => {
+): { hasResolvedTarget: boolean } => {
     if (!input.isRefinementMode && !input.deNovoGenerator) {
         throw new Error('Saved generator is not available in this launcher. Choose a supported generator explicitly; no engine has been substituted.');
     }
@@ -63,12 +59,10 @@ export const validateWorkflowDraft = (
         }
     }
     if (input.effectiveSeqDesigner === 'fampnn' && input.fampnnError) throw new Error(input.fampnnError);
-    const skippingEarlySteps = false;
     const runSequenceDesign = input.effectiveSeqDesigner !== 'none';
     const requiresTargetAndEpitope =
         !input.isRefinementMode &&
-        input.deNovoGenerator !== 'ppiflow' &&
-        !skippingEarlySteps;
+        input.deNovoGenerator !== 'ppiflow';
     const hasResolvedTarget = Boolean(input.targetPdb || input.targetSource?.path || input.uploadedPath);
 
     if (requiresTargetAndEpitope && !hasResolvedTarget) {
@@ -76,15 +70,6 @@ export const validateWorkflowDraft = (
     }
     if (requiresTargetAndEpitope && input.selectedResidues.size === 0) {
         throw new Error('Please select at least one epitope residue');
-    }
-
-    if (!input.isRefinementMode) {
-        if (input.skipRFantibody && !input.rfantibodyInputPdbs.trim()) {
-            throw new Error('Please provide a path to backbone PDBs for Skip RFantibody');
-        }
-        if (input.skipFampnn && !input.fampnnCollectedPdbs.trim()) {
-            throw new Error('Please provide a path to sequenced PDBs for Skip FAMPNN');
-        }
     }
     const fampnnCheckpointSpecified = Boolean(
         input.qualitySettings.fampnn_checkpoint_path.trim() || input.resolvedFampnnCheckpoint.trim()
@@ -107,7 +92,7 @@ export const validateWorkflowDraft = (
         throw new Error('Enable at least one refinement stage before launching.');
     }
 
-    return { skippingEarlySteps, hasResolvedTarget };
+    return { hasResolvedTarget };
 };
 
 export interface WorkflowRequestPreviewInput {
@@ -126,22 +111,23 @@ export interface WorkflowRequestPreviewInput {
 export const buildWorkflowRequestPreview = (input: WorkflowRequestPreviewInput) => {
     if (input.validateInput.isRefinementMode) return null;
     try {
-        const { skippingEarlySteps, hasResolvedTarget } = validateWorkflowDraft(input.validateInput);
+        const { hasResolvedTarget } = validateWorkflowDraft(input.validateInput);
         const {
-            selectedChain, parsedTargetStructure, targetSource, uploadedPath,
-            skipRFantibody, rfantibodyInputPdbs, fampnnCollectedPdbs, selectedResidues, deNovoGenerator,
+            targetSource, uploadedPath,
+            selectedResidues, deNovoGenerator,
         } = input.validateInput;
-        if (selectedChain && (input.parsedChains.length > 1 || (parsedTargetStructure?.models.length ?? 0) > 1)) return null;
-        const pdbPath = targetSource?.path || uploadedPath || (skippingEarlySteps
-            ? (skipRFantibody ? rfantibodyInputPdbs : fampnnCollectedPdbs) : undefined);
+        const pdbPath = targetSource?.path || uploadedPath || undefined;
         if (hasResolvedTarget && !pdbPath) return null;
         const epitopeString = Array.from(selectedResidues).sort().join(',');
+        const roundAttachment = input.pipelineInput.legacyBinderRoundMode
+            ? { legacyBinderRoundMode: true as const, binderRound: input.pipelineInput.binderRound }
+            : { legacyBinderRoundMode: false as const, initialInvocationDraft: input.pipelineInput.initialInvocationDraft };
         if (deNovoGenerator === 'boltzgen') {
             if (!pdbPath || (input.boltzgenInput.boltzgenUseFrameworkTemplate && input.boltzgenInput.boltzgenScaffoldSource === 'selected_scaffold' && !input.sabdabFramework?.pdbCode && !input.customFrameworkPath)) return null;
             return buildBoltzgenWorkflowRequest(
                 input.pipelineInput.jobName,
                 input.pipelineInput.pinnedGpus,
-                input.pipelineInput.binderRound,
+                roundAttachment,
                 input.boltzgenInput,
                 pdbPath,
                 epitopeString,
@@ -154,7 +140,7 @@ export const buildWorkflowRequestPreview = (input: WorkflowRequestPreviewInput) 
             return buildPpiFlowWorkflowRequest(
                 input.pipelineInput.jobName,
                 input.pipelineInput.pinnedGpus,
-                input.pipelineInput.binderRound,
+                roundAttachment,
                 input.ppiflowInput,
                 pdbPath,
                 epitopeString,

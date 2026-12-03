@@ -11,7 +11,16 @@ import type { CDRDefinition } from '../../components/CDRRangeSelector';
 import type { QualitySettings, PPIFlowStageMode, PPIFlowRegionMode } from '../../components/QualitySettingsPanel';
 import type { RfScreeningScope } from '../../lib/api';
 import type { hydrateBinderRound } from '../../lib/binderRound';
-import { DEFAULT_RFA_LOOP_LENGTH_RANGES, serializeSabdabFramework } from './helpers';
+import { initialInvocationEnvelope, type InitialInvocationDraft } from '../../lib/binderInvocationPlan';
+import {
+    DEFAULT_RFA_LOOP_LENGTH_RANGES,
+    normalizeOpenDDELayerNormType,
+    normalizeProtenixMsaBackend,
+    normalizeOpenDDETfgRigid,
+    sanitizeOpenDDEDistanceConstraint,
+    sanitizeOpenDDETfgConstraint,
+    serializeSabdabFramework,
+} from './helpers';
 import type {
     BoltzgenCheckpointMode,
     BoltzgenScaffoldSource,
@@ -32,6 +41,8 @@ export interface AuthoringDraftInput {
     retainedDraft: Record<string, UntypedApiValue>;
     isRefinementMode: boolean;
     roundDraft: ReturnType<typeof hydrateBinderRound>;
+    initialInvocationDraft: InitialInvocationDraft;
+    legacyBinderRoundMode: boolean;
     requestedBc2Settings: BC2Request;
     deNovoGenerator: DeNovoGenerator | null;
     fampnnOverrides: unknown;
@@ -125,9 +136,20 @@ export interface AuthoringDraftInput {
     manualCDRDefinitions: CDRDefinition[];
 }
 
-export const buildAuthoringDraft = (input: AuthoringDraftInput): Record<string, UntypedApiValue> => ({
+export const buildAuthoringDraft = (input: AuthoringDraftInput): Record<string, UntypedApiValue> => {
+    const openddeDistanceConstraint = sanitizeOpenDDEDistanceConstraint(input.qualitySettings.opendde_distance_constraint);
+    const openddeTfgConstraint = sanitizeOpenDDETfgConstraint(input.qualitySettings.opendde_tfg_constraint);
+    const openddeTfgRigid = normalizeOpenDDETfgRigid(input.qualitySettings.opendde_tfg_rigid);
+    return ({
     ...input.retainedDraft,
-    ...(!input.isRefinementMode ? input.roundDraft : {}),
+    ...(!input.isRefinementMode
+        ? (input.legacyBinderRoundMode
+            ? input.roundDraft
+            : {
+                invocation_draft: input.initialInvocationDraft,
+                sequence_design: initialInvocationEnvelope(input.initialInvocationDraft),
+            })
+        : {}),
     bindcraft2_settings: input.requestedBc2Settings,
     model_id: input.deNovoGenerator === null
         ? input.retainedDraft.model_id
@@ -149,8 +171,24 @@ export const buildAuthoringDraft = (input: AuthoringDraftInput): Record<string, 
     job_name: input.jobName,
     denovo_generator: input.deNovoGenerator ?? input.retainedDraft.denovo_generator,
     generator: input.deNovoGenerator ?? input.retainedDraft.generator,
-    stage_family: input.deNovoGenerator === 'ppiflow' ? 'ppiflow' : 'boltzgen',
-    stage_mode: input.deNovoGenerator === 'ppiflow' ? 'generator_backbone_refine' : 'nanobody_binder',
+    stage_family: input.deNovoGenerator === null
+        ? input.retainedDraft.stage_family
+        : input.deNovoGenerator === 'bindcraft2'
+            ? 'bindcraft2'
+            : input.deNovoGenerator === 'ppiflow'
+                ? 'ppiflow'
+                : input.deNovoGenerator === 'boltzgen'
+                    ? 'boltzgen'
+                    : input.retainedDraft.stage_family,
+    stage_mode: input.deNovoGenerator === null
+        ? input.retainedDraft.stage_mode
+        : input.deNovoGenerator === 'bindcraft2'
+            ? 'campaign'
+            : input.deNovoGenerator === 'ppiflow'
+                ? 'generator_backbone_refine'
+                : input.deNovoGenerator === 'boltzgen'
+                    ? 'nanobody_binder'
+                    : input.retainedDraft.stage_mode,
     initial_orchestration_sequence_design: input.deNovoStageSelection.sequence_design,
     initial_orchestration_ppiflow: input.deNovoStageSelection.ppiflow,
     initial_orchestration_validation: input.deNovoStageSelection.validation,
@@ -172,10 +210,9 @@ export const buildAuthoringDraft = (input: AuthoringDraftInput): Record<string, 
     protenix_n_step: input.qualitySettings.protenix_n_step,
     protenix_n_cycle: input.qualitySettings.protenix_n_cycle,
     protenix_use_msa: input.qualitySettings.protenix_use_msa,
-    protenix_msa_backend: input.qualitySettings.protenix_msa_backend,
+    protenix_msa_backend: normalizeProtenixMsaBackend(input.qualitySettings.protenix_msa_backend),
     ...hydrateNeurosnapMsaSettings(input.qualitySettings),
     ...hydrateColabfoldMsaSettings(input.qualitySettings),
-    protenix_use_template: input.qualitySettings.protenix_use_template,
     protenix_anchor_target: input.qualitySettings.protenix_anchor_target,
     protenix_anchor_strict: input.qualitySettings.protenix_anchor_strict,
     protenix_enable_cache: input.qualitySettings.protenix_enable_cache,
@@ -202,22 +239,22 @@ export const buildAuthoringDraft = (input: AuthoringDraftInput): Record<string, 
     opendde_enable_fusion: input.qualitySettings.opendde_enable_fusion,
     opendde_enable_tf32: input.qualitySettings.opendde_enable_tf32,
     opendde_deterministic: input.qualitySettings.opendde_deterministic,
+    opendde_layernorm_type: normalizeOpenDDELayerNormType(input.qualitySettings.opendde_layernorm_type),
+    opendde_enable_epitope_constraint: Boolean(input.qualitySettings.opendde_enable_epitope_constraint),
+    opendde_epitope_max_distance: input.qualitySettings.opendde_epitope_max_distance,
     opendde_use_tfg_guidance: input.qualitySettings.opendde_use_tfg_guidance,
+    opendde_tfg_rigid: openddeTfgRigid.length > 0 ? openddeTfgRigid : undefined,
+    ...(openddeDistanceConstraint ? {
+        opendde_distance_constraint: openddeDistanceConstraint,
+        distance_constraint: openddeDistanceConstraint,
+    } : {}),
+    ...(openddeTfgConstraint ? {
+        opendde_tfg_constraint: openddeTfgConstraint,
+        constraint: openddeTfgConstraint,
+    } : {}),
     opendde_need_atom_confidence: input.qualitySettings.opendde_need_atom_confidence,
     opendde_cp_size: input.qualitySettings.opendde_cp_size,
     colabfold_api_host: input.qualitySettings.colabfold_api_host.trim() || undefined,
-    msa_use_gpu: input.qualitySettings.msa_use_gpu,
-    msa_local_db: input.qualitySettings.msa_local_db.trim() || undefined,
-    msa_cache_dir: input.qualitySettings.msa_cache_dir.trim() || undefined,
-    msa_threads: input.qualitySettings.msa_threads ?? undefined,
-    msa_gpu_mode: input.qualitySettings.msa_gpu_mode,
-    msa_gpu_threshold: input.qualitySettings.msa_gpu_threshold,
-    msa_preferred_gpus: input.qualitySettings.msa_preferred_gpus.trim() || undefined,
-    msa_excluded_gpus: input.qualitySettings.msa_excluded_gpus.trim() || undefined,
-    msa_gpu_server_mode: input.qualitySettings.msa_gpu_server_mode,
-    msa_gpu_server_wait_timeout: input.qualitySettings.msa_gpu_server_wait_timeout,
-    msa_gpu_server_db_load_mode: input.qualitySettings.msa_gpu_server_db_load_mode,
-    msa_gpu_server_startup_wait: input.qualitySettings.msa_gpu_server_startup_wait,
     fampnn_checkpoint: input.resolvedFampnnCheckpoint,
     fampnn_checkpoint_path: input.qualitySettings.fampnn_checkpoint_path,
     lock_target_chains: input.qualitySettings.lock_target_chains,
@@ -275,7 +312,7 @@ export const buildAuthoringDraft = (input: AuthoringDraftInput): Record<string, 
     rfantibody_target_contact_distance_threshold: input.rfantibodyTargetContactDistanceThreshold,
     protect_tetrad: input.protectTetrad,
     protect_vhh_tetrad: input.protectTetrad,
-    boltzgen_mode: 'nanobody_binder',
+    boltzgen_mode: input.deNovoGenerator === 'boltzgen' ? 'nanobody_binder' : input.retainedDraft.boltzgen_mode,
     boltzgen_use_framework_template: input.boltzgenUseFrameworkTemplate,
     boltzgen_scaffold_source: input.boltzgenScaffoldSource,
     boltzgen_view_reference_structure: input.boltzgenViewReferenceStructure,
@@ -338,7 +375,8 @@ export const buildAuthoringDraft = (input: AuthoringDraftInput): Record<string, 
         ...d,
         residues: Array.from(d.residues),
     })),
-});
+    });
+};
 
 export const buildWorkspaceSections = (deNovoGenerator: DeNovoGenerator | null) => (
     deNovoGenerator === 'boltzgen'
@@ -389,7 +427,7 @@ export const buildLaunchReasons = (input: LaunchReasonsInput): LaunchReason[] =>
     { missing: input.isRefinementMode && !input.refinementHasLaunchSource, label: 'Choose refinement source outputs', section: 'sources' },
     { missing: !(input.isRefinementMode || input.deNovoGenerator === 'ppiflow') && !input.hasTarget, label: 'Choose a target structure', section: 'sources' },
     { missing: !(input.isRefinementMode || input.deNovoGenerator === 'ppiflow') && input.selectedResiduesCount === 0, label: 'Select target hotspots', section: 'sources' },
-    { missing: !input.isRefinementMode && input.deNovoGenerator === 'ppiflow' && !input.hasPpiFlowSeedLaunchInput, label: 'Choose a PPIFlow seed', section: 'sources' },
+    { missing: !input.isRefinementMode && input.deNovoGenerator === 'ppiflow' && !input.hasPpiFlowSeedLaunchInput, label: 'Choose a PPIFlow seed', section: 'design' },
     {
         missing: input.isRefinementMode && !input.useManualMutagenesis && input.effectiveSeqDesigner === 'none' && !input.anyPpiFlowStageEnabled && !input.effectiveRunStructureValidation && !input.effectiveRunFrustratometer,
         label: 'Enable a refinement operation',

@@ -107,9 +107,7 @@ export const useBoltzgenAndPpiFlowState = ({
             setShowBoltzgenPreview(true);
         },
         onError: (error: UntypedApiValue) => {
-            const detail = error.response?.data?.detail;
-            const message = typeof detail === 'object' ? JSON.stringify(detail, null, 2) : (detail || error.message);
-            window.alert('BoltzGen preview failed:\n' + message);
+            console.error('[ANTIBODY_DENOVO] BoltzGen preview failed:', error);
         },
     });
 

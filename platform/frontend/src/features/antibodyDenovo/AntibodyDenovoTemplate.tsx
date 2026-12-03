@@ -1,9 +1,8 @@
 import type React from 'react';
 import { ExecutionTargetPicker } from '../../components/ExecutionTargetPicker';
-import { FampnnAnalysisControls } from '../../components/FampnnAnalysisControls';
 import { DeNovoModalityNotice } from '../../components/DeNovoModalityNotice';
 import { BinderWorkflowWorkspace } from '../../components/BinderWorkflowWorkspace';
-import { BinderRoundSettings } from '../../components/BinderRoundSettings';
+import { BinderRoundSettings, InitialInvocationSettings } from '../../components/BinderRoundSettings';
 import { BinderGeneratorChooser } from '../../components/BinderGeneratorChooser';
 import { ModelDocumentationLinks } from '../../components/ModelDocumentationLinks';
 import { useAntibodyDenovoController } from './useAntibodyDenovoController';
@@ -27,13 +26,14 @@ export const AntibodyDenovoTemplate: React.FC<AntibodyDenovoTemplateProps> = (pr
     const controller = useAntibodyDenovoController(props);
     const {
         onBack, initialValues, initialEngineChooserOpen, location, jobName,
-        roundDraft, setRoundDraft, workspaceSection, setWorkspaceSection,
+        roundDraft, setRoundDraft, initialInvocationDraft, setInitialInvocationDraft,
+        legacyBinderRoundMode, hasHistoricalValues, workspaceSection, setWorkspaceSection,
         deNovoGenerator, selectDeNovoGenerator, openNativeRoute, workspaceSections,
-        sectionHidden, effectiveSeqDesigner, fampnnOverrides, setFampnnOverrides,
+        sectionHidden,
     } = controller;
     const { isRefinementMode } = controller.refinement;
     const { retainedSourceError } = controller.target;
-    const { workflowRequest } = controller.submission;
+    const { workflowRequest, validationError, clearValidationError } = controller.submission;
 
     if (!isRefinementMode && deNovoGenerator === 'bindcraft2') {
         return <BindCraft2WorkspacePanel controller={controller} />;
@@ -78,14 +78,49 @@ export const AntibodyDenovoTemplate: React.FC<AntibodyDenovoTemplateProps> = (pr
                     {retainedSourceError && (
                         <p role="status">{retainedSourceError} Saved source identity and settings are retained.</p>
                     )}
+                    {validationError && (
+                        <div
+                            role="alert"
+                            data-antibody-validation-error="true"
+                            className="mb-4 flex items-start justify-between gap-3 rounded-lg border border-rose-500/50 bg-rose-950/50 px-3.5 py-2.5 text-xs text-rose-100"
+                        >
+                            <span className="whitespace-pre-line">{validationError}</span>
+                            <button
+                                type="button"
+                                onClick={clearValidationError}
+                                className="shrink-0 rounded border border-rose-400/50 px-2 py-0.5 text-[11px] text-rose-100 hover:bg-rose-900/60"
+                            >
+                                Dismiss
+                            </button>
+                        </div>
+                    )}
+                    {!isRefinementMode && deNovoGenerator === 'boltzgen' && openNativeRoute && hasHistoricalValues && (
+                        <div className="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-100">
+                            <span>Historical BoltzGen nanobody wrapper preserved for read/clone compatibility. Fresh launches use the native BoltzGen workspace.</span>
+                            <button
+                                type="button"
+                                onClick={() => openNativeRoute({ modelId: 'boltzgen', mode: 'nanobody_binder' })}
+                                className="rounded border border-amber-400/60 bg-amber-500/20 px-2.5 py-1 text-xs font-medium text-amber-100 hover:bg-amber-500/30"
+                            >
+                                Open in native BoltzGen workspace
+                            </button>
+                        </div>
+                    )}
                     {!isRefinementMode && (
                         <div hidden={sectionHidden('generation')}>
-                            <BinderRoundSettings values={roundDraft} onChange={setRoundDraft} />
+                            {legacyBinderRoundMode ? (
+                                <BinderRoundSettings values={roundDraft} onChange={setRoundDraft} />
+                            ) : (
+                                <InitialInvocationSettings
+                                    draft={initialInvocationDraft}
+                                    onChange={(draft) => setInitialInvocationDraft(draft)}
+                                />
+                            )}
                         </div>
                     )}
                     <DeNovoModalityNotice generator={deNovoGenerator} />
                     <ModelDocumentationLinks
-                        topics={['boltzgen', 'ppiflow', 'bindcraft2', 'fampnn', 'caliby', 'proteinmpnn', 'protonpottsmpnn', 'protenix', 'boltz2', 'esmfold2']}
+                        topics={['boltzgen', 'ppiflow', 'bindcraft2', 'fampnn', 'caliby', 'proteinmpnn', 'protonpottsmpnn', 'protenix', 'opendde', 'boltz2', 'esmfold2']}
                         summary="Generator and validator background is linked out; this launcher keeps controls and review gates up front."
                         compact
                         className="mb-6"
@@ -115,15 +150,6 @@ export const AntibodyDenovoTemplate: React.FC<AntibodyDenovoTemplateProps> = (pr
                             <ExpertDebugPanel controller={controller} />
                         </div>
                     </div>
-                    {effectiveSeqDesigner === 'fampnn' && (
-                        <FampnnAnalysisControls
-                            value={fampnnOverrides}
-                            onChange={setFampnnOverrides}
-                            allowSummaryOverride={false}
-                            summaryDefault="Sequence-designed antibody region, including already-authorized framework design"
-                            mutationDefault="Resolved CDR residues minus fixed/protected positions"
-                        />
-                    )}
                 </BinderWorkflowWorkspace>
             </div>
         </>
