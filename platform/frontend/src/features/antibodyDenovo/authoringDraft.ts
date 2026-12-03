@@ -140,8 +140,13 @@ export const buildAuthoringDraft = (input: AuthoringDraftInput): Record<string, 
     const openddeDistanceConstraint = sanitizeOpenDDEDistanceConstraint(input.qualitySettings.opendde_distance_constraint);
     const openddeTfgConstraint = sanitizeOpenDDETfgConstraint(input.qualitySettings.opendde_tfg_constraint);
     const openddeTfgRigid = normalizeOpenDDETfgRigid(input.qualitySettings.opendde_tfg_rigid);
+    const {
+        binder_round: _retainedBinderRound,
+        binder_round_drafts: _retainedBinderRoundDrafts,
+        ...retainedWithoutLegacyRound
+    } = input.retainedDraft;
     return ({
-    ...input.retainedDraft,
+    ...(!input.isRefinementMode && !input.legacyBinderRoundMode ? retainedWithoutLegacyRound : input.retainedDraft),
     ...(!input.isRefinementMode
         ? (input.legacyBinderRoundMode
             ? input.roundDraft

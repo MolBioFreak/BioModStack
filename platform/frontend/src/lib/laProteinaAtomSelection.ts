@@ -4,8 +4,12 @@ export function laMotifAtoms(pdb: string, residues: ReadonlySet<string>): LaMoti
     const result: LaMotifAtom[] = [];
     for (const line of pdb.split(/\r?\n/)) {
         if (!line.startsWith('ATOM  ')) continue;
-        const residue = `${line.slice(21, 22)}${Number(line.slice(22, 26))}${line.slice(26, 27).trim()}`;
-        if (residues.has(residue)) result.push({ residue, atom: line.slice(12, 16).trim(), altloc: line.slice(16, 17).trim() });
+        const chain = line.slice(21, 22);
+        const resNum = Number(line.slice(22, 26));
+        const iCode = line.slice(26, 27).trim();
+        const residue = `${chain}${resNum}${iCode}`;
+        const canonical = `${chain}:${resNum}${iCode}`;
+        if (residues.has(canonical) || residues.has(residue)) result.push({ residue, atom: line.slice(12, 16).trim(), altloc: line.slice(16, 17).trim() });
     }
     return result;
 }

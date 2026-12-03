@@ -136,6 +136,7 @@ export const buildWorkflowRequestPayload = (input: BuildWorkflowRequestInput): P
         if (nativeBinderModeMissing) return null;
 
         const isOpenDDEBackboneDesign = selectedModelId === 'opendde' && selectedModeId === 'design_backbone';
+        const isNativeBinderGeneration = ['boltzgen', 'ppiflow'].includes(selectedModelId) || isOpenDDEBackboneDesign;
         const sourceParams: Record<string, UntypedApiValue> = isOpenDDEBackboneDesign
             ? { ...params, ...buildOpenDDEBackboneDesignPayload(hydrateOpenDDEBackboneDesignDraft(params)) }
             : params;
@@ -152,6 +153,9 @@ export const buildWorkflowRequestPayload = (input: BuildWorkflowRequestInput): P
             });
         } else {
             Object.assign(filteredParams, sourceParams);
+        }
+        if (isNativeBinderGeneration) {
+            filteredParams.native_generation_authoring = true;
         }
         if (isOpenDDEBackboneDesign) {
             filteredParams.opendde_checkpoint = 'opendde_v2_co';

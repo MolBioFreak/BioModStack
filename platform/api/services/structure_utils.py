@@ -13,6 +13,7 @@ Usage:
 """
 
 import logging
+import re
 from functools import lru_cache
 from pathlib import Path
 
@@ -396,20 +397,73 @@ def get_per_chain_fampnn_psce(path: Union[str, Path], ignore_cbeta: bool = False
     return owner.compute_psce_profile(path, owner.psce_policy(chain_id, ignore_cbeta))["chains"]
 
 
-def _parse_residue_specs(epitope_residues: List[str]) -> List[Tuple[Optional[str], int]]:
-    specs: List[Tuple[Optional[str], int]] = []
+def _normalize_ins_code(raw: Any) -> str:
+    val = str(raw or '').strip()
+    return '' if val in {'', '.', '?'} else val
+
+
+def _atom_residue_keys(atoms) -> List[Tuple[str, int, str]]:
+    if len(atoms) == 0:
+        return []
+    has_ins = (
+        'ins_code' in atoms.get_annotation_categories()
+        if hasattr(atoms, 'get_annotation_categories')
+        else hasattr(atoms, 'ins_code')
+    )
+    ins_codes = atoms.ins_code.tolist() if has_ins else [''] * len(atoms)
+    return [
+        (str(cid), int(rid), _normalize_ins_code(ic))
+        for cid, rid, ic in zip(atoms.chain_id.tolist(), atoms.res_id.tolist(), ins_codes)
+    ]
+
+
+def _mask_by_residue_keys(atoms, selected_keys: set[Tuple[str, int, str]]) -> np.ndarray:
+    if len(atoms) == 0 or not selected_keys:
+        return np.zeros(len(atoms), dtype=bool)
+    return np.array([key in selected_keys for key in _atom_residue_keys(atoms)], dtype=bool)
+
+
+def _parse_residue_specs(epitope_residues: List[str]) -> List[Tuple[Optional[str], int, str]]:
+    specs: List[Tuple[Optional[str], int, str]] = []
     for res_spec in epitope_residues:
-        raw = str(res_spec or "").strip()
-        if not raw:
-            continue
-        chain_id = raw[0] if raw[0].isalpha() else None
-        num_str = "".join(char for char in raw if char.isdigit() or char == "-")
-        if not num_str:
-            continue
-        try:
-            specs.append((chain_id, int(num_str)))
-        except ValueError:
-            continue
+        for raw_token in str(res_spec or '').split(','):
+            raw = raw_token.strip()
+            if not raw:
+                continue
+            colon_range = re.fullmatch(r'([^:\s]+)\s*:\s*(-?\d+)\s*(?:-|\.\.)\s*(-?\d+)', raw)
+            if colon_range:
+                chain_id = colon_range.group(1)
+                start_num, end_num = int(colon_range.group(2)), int(colon_range.group(3))
+                lo, hi = (start_num, end_num) if start_num <= end_num else (end_num, start_num)
+                for num in range(lo, hi + 1):
+                    specs.append((chain_id, num, ''))
+                continue
+            colon_single = re.fullmatch(r'([^:\s]+)\s*:\s*(-?\d+)([A-Za-z]?)', raw)
+            if colon_single:
+                specs.append((colon_single.group(1), int(colon_single.group(2)), colon_single.group(3)))
+                continue
+            compact_range = re.fullmatch(r'([A-Za-z]+)(-?\d+)(?:-|\.\.)(-?\d+)', raw)
+            if compact_range:
+                chain_id = compact_range.group(1)
+                start_num, end_num = int(compact_range.group(2)), int(compact_range.group(3))
+                lo, hi = (start_num, end_num) if start_num <= end_num else (end_num, start_num)
+                for num in range(lo, hi + 1):
+                    specs.append((chain_id, num, ''))
+                continue
+            compact_single = re.fullmatch(r'([A-Za-z]+)(-?\d+)([A-Za-z]?)', raw)
+            if compact_single:
+                specs.append((compact_single.group(1), int(compact_single.group(2)), compact_single.group(3)))
+                continue
+            bare_range = re.fullmatch(r'(-?\d+)(?:-|\.\.)(-?\d+)', raw)
+            if bare_range:
+                start_num, end_num = int(bare_range.group(1)), int(bare_range.group(2))
+                lo, hi = (start_num, end_num) if start_num <= end_num else (end_num, start_num)
+                for num in range(lo, hi + 1):
+                    specs.append((None, num, ''))
+                continue
+            bare_single = re.fullmatch(r'(-?\d+)([A-Za-z]?)', raw)
+            if bare_single:
+                specs.append((None, int(bare_single.group(1)), bare_single.group(2)))
     return specs
 
 
@@ -422,29 +476,41 @@ def _unique_residue_ids(ca_atoms) -> List[int]:
     return seen
 
 
+def _unique_residue_keys(ca_atoms) -> List[Tuple[int, str]]:
+    seen: List[Tuple[int, str]] = []
+    seen_set: set[Tuple[int, str]] = set()
+    for _cid, res_id, ins_code in _atom_residue_keys(ca_atoms):
+        key = (res_id, ins_code)
+        if key not in seen_set:
+            seen_set.add(key)
+            seen.append(key)
+    return seen
+
+
 def _format_residue_label(atom) -> str:
-    chain_id = str(getattr(atom, "chain_id", "") or "")
-    res_id = int(getattr(atom, "res_id", 0))
-    res_name = str(getattr(atom, "res_name", "") or "").strip()
+    chain_id = str(getattr(atom, 'chain_id', '') or '')
+    res_id = int(getattr(atom, 'res_id', 0))
+    ins_code = _normalize_ins_code(getattr(atom, 'ins_code', ''))
+    res_name = str(getattr(atom, 'res_name', '') or '').strip()
     if res_name:
-        return f"{chain_id}{res_id}:{res_name}"
-    return f"{chain_id}{res_id}"
+        return f'{chain_id}{res_id}{ins_code}:{res_name}'
+    return f'{chain_id}{res_id}{ins_code}'
 
 
 def _format_atom_label(atom) -> str:
     residue_label = _format_residue_label(atom)
-    atom_name = str(getattr(atom, "atom_name", "") or "").strip()
-    return f"{residue_label}:{atom_name}" if atom_name else residue_label
+    atom_name = str(getattr(atom, 'atom_name', '') or '').strip()
+    return f'{residue_label}:{atom_name}' if atom_name else residue_label
 
 
 def _nearest_pair_details(query_atoms, target_atoms) -> Dict[str, Any]:
     if len(query_atoms) == 0 or len(target_atoms) == 0:
         return {
-            "distance": None,
-            "query_residue": None,
-            "target_residue": None,
-            "query_atom": None,
-            "target_atom": None,
+            'distance': None,
+            'query_residue': None,
+            'target_residue': None,
+            'query_atom': None,
+            'target_atom': None,
         }
 
     pairwise_distances = np.linalg.norm(
@@ -455,11 +521,11 @@ def _nearest_pair_details(query_atoms, target_atoms) -> Dict[str, Any]:
     query_atom = query_atoms[query_idx]
     target_atom = target_atoms[target_idx]
     return {
-        "distance": float(pairwise_distances[query_idx, target_idx]),
-        "query_residue": _format_residue_label(query_atom),
-        "target_residue": _format_residue_label(target_atom),
-        "query_atom": _format_atom_label(query_atom),
-        "target_atom": _format_atom_label(target_atom),
+        'distance': float(pairwise_distances[query_idx, target_idx]),
+        'query_residue': _format_residue_label(query_atom),
+        'target_residue': _format_residue_label(target_atom),
+        'query_atom': _format_atom_label(query_atom),
+        'target_atom': _format_atom_label(target_atom),
     }
 
 
@@ -475,7 +541,7 @@ def _parse_chain_hints(raw: Union[str, List[str], Tuple[str, ...], None]) -> Lis
     if isinstance(raw, (list, tuple, set)):
         values = [str(item).strip() for item in raw if str(item).strip()]
     else:
-        values = [token.strip() for token in str(raw).replace(";", ",").replace("|", ",").split(",") if token.strip()]
+        values = [token.strip() for token in re.split(r'[,;|\s]+', str(raw)) if token.strip()]
     seen: set[str] = set()
     ordered: List[str] = []
     for value in values:
@@ -486,18 +552,65 @@ def _parse_chain_hints(raw: Union[str, List[str], Tuple[str, ...], None]) -> Lis
     return ordered
 
 
-def _infer_antibody_chains(all_chains: List[str], antibody_chain_hint: Union[str, List[str], Tuple[str, ...], None]) -> List[str]:
+def _infer_antibody_chains(
+    all_chains: List[str],
+    antibody_chain_hint: Union[str, List[str], Tuple[str, ...], None],
+    target_chain_hint: Union[str, List[str], Tuple[str, ...], None] = None,
+) -> List[str]:
+    explicit_antibody_chains: List[str] = []
+    for chain_id in _parse_chain_hints(antibody_chain_hint):
+        if chain_id in all_chains and chain_id not in explicit_antibody_chains:
+            explicit_antibody_chains.append(chain_id)
+    if explicit_antibody_chains:
+        return explicit_antibody_chains
+
+    excluded_targets = set(_parse_chain_hints(target_chain_hint))
     antibody_chains: List[str] = []
-    for chain_id in ["H", "L"]:
+    for chain_id in ['H', 'L']:
+        if chain_id in all_chains and chain_id not in excluded_targets and chain_id not in antibody_chains:
+            antibody_chains.append(chain_id)
+    if antibody_chains:
+        return antibody_chains
+
+    if 'A' in all_chains and 'A' not in excluded_targets:
+        return ['A']
+
+    if excluded_targets & set(all_chains):
+        remaining = [chain_id for chain_id in all_chains if chain_id not in excluded_targets]
+        if remaining:
+            return [remaining[0]]
+
+    for chain_id in ['H', 'L', 'A']:
         if chain_id in all_chains and chain_id not in antibody_chains:
             antibody_chains.append(chain_id)
-
-    if not antibody_chains:
-        for chain_id in _parse_chain_hints(antibody_chain_hint) + ["A"]:
-            if chain_id in all_chains and chain_id not in antibody_chains:
-                antibody_chains.append(chain_id)
-
     return antibody_chains
+
+
+def _infer_target_chains(
+    all_chains: List[str],
+    antibody_chain_ids: List[str],
+    target_chain_hint: Union[str, List[str], Tuple[str, ...], None],
+    epitope_residues: List[str],
+) -> List[str]:
+    explicit_targets: List[str] = []
+    for hinted_chain in _parse_chain_hints(target_chain_hint):
+        if hinted_chain in all_chains and hinted_chain not in antibody_chain_ids and hinted_chain not in explicit_targets:
+            explicit_targets.append(hinted_chain)
+    if explicit_targets:
+        return explicit_targets
+
+    epitope_chains: List[str] = []
+    for chain_id, _resnum, _ins_code in _parse_residue_specs(epitope_residues):
+        if chain_id and chain_id in all_chains and chain_id not in antibody_chain_ids and chain_id not in epitope_chains:
+            epitope_chains.append(chain_id)
+    if epitope_chains:
+        return epitope_chains
+
+    non_antibody_chains = [chain_id for chain_id in all_chains if chain_id not in antibody_chain_ids]
+    for preferred_chain in ['B', 'T']:
+        if preferred_chain in non_antibody_chains:
+            return [preferred_chain]
+    return [non_antibody_chains[0]] if non_antibody_chains else []
 
 
 def _infer_target_chain(
@@ -506,88 +619,148 @@ def _infer_target_chain(
     target_chain_hint: Union[str, List[str], Tuple[str, ...], None],
     epitope_residues: List[str],
 ) -> Optional[str]:
-    for hinted_chain in _parse_chain_hints(target_chain_hint):
-        if hinted_chain in all_chains and hinted_chain not in antibody_chain_ids:
-            return hinted_chain
-
-    for chain_id, _resnum in _parse_residue_specs(epitope_residues):
-        if chain_id and chain_id in all_chains and chain_id not in antibody_chain_ids:
-            return chain_id
-
-    non_antibody_chains = [chain_id for chain_id in all_chains if chain_id not in antibody_chain_ids]
-    for preferred_chain in ["B", "T"]:
-        if preferred_chain in non_antibody_chains:
-            return preferred_chain
-    return non_antibody_chains[0] if non_antibody_chains else None
+    resolved = _infer_target_chains(all_chains, antibody_chain_ids, target_chain_hint, epitope_residues)
+    return resolved[0] if resolved else None
 
 
 def _map_epitope_residue_numbers(
     epitope_residues: List[str],
     design_target_ca,
-    target_chain_id: str,
+    target_chain_id: Union[str, List[str], Tuple[str, ...]],
     reference_target_pdb: Optional[Union[str, Path]],
-    reference_target_chain: Optional[str],
-) -> Tuple[set[int], str]:
-    direct_numbers = {
-        resnum
-        for chain_id, resnum in _parse_residue_specs(epitope_residues)
-        if chain_id in (None, target_chain_id)
-    }
-    if direct_numbers and np.isin(design_target_ca.res_id, list(direct_numbers)).any():
-        return direct_numbers, "direct"
+    reference_target_chain: Optional[Union[str, List[str], Tuple[str, ...]]],
+) -> Tuple[set[Tuple[str, int, str]], str]:
+    target_chain_ids = _parse_chain_hints(target_chain_id)
+    if not target_chain_ids and len(design_target_ca) > 0:
+        target_chain_ids = list(dict.fromkeys(str(cid) for cid in design_target_ca.chain_id.tolist()))
+
+    parsed_specs = _parse_residue_specs(epitope_residues)
+    if not parsed_specs:
+        return set(), 'missing_reference' if not reference_target_pdb else 'none'
+
+    design_target_keys = set(_atom_residue_keys(design_target_ca))
+    direct_hits_per_spec: List[List[Tuple[str, int, str]]] = []
+    direct_matched_keys: set[Tuple[str, int, str]] = set()
+    has_direct_miss = False
+
+    for spec_chain, resnum, ins_code in parsed_specs:
+        if spec_chain is not None:
+            hits = (
+                [(spec_chain, resnum, ins_code)]
+                if (spec_chain in target_chain_ids and (spec_chain, resnum, ins_code) in design_target_keys)
+                else []
+            )
+        else:
+            hits = [
+                (tc, resnum, ins_code)
+                for tc in target_chain_ids
+                if (tc, resnum, ins_code) in design_target_keys
+            ]
+        direct_hits_per_spec.append(hits)
+        if hits:
+            direct_matched_keys.update(hits)
+        else:
+            has_direct_miss = True
+
+    if not has_direct_miss and direct_matched_keys:
+        return direct_matched_keys, 'direct'
 
     if not reference_target_pdb:
-        return direct_numbers, "missing_reference"
+        return direct_matched_keys, ('direct' if direct_matched_keys else 'missing_reference')
 
     reference_target_path = Path(reference_target_pdb)
     if not reference_target_path.exists():
-        return direct_numbers, "missing_reference"
+        return direct_matched_keys, ('direct' if direct_matched_keys else 'missing_reference')
 
     reference_structure = load_structure(reference_target_path)
-    reference_chains = [str(chain_id) for chain_id in np.unique(reference_structure.chain_id)]
-    reference_specs = _parse_residue_specs(epitope_residues)
-    reference_chain = reference_target_chain if reference_target_chain in reference_chains else None
-    if reference_chain is None:
-        for chain_id, _resnum in reference_specs:
-            if chain_id and chain_id in reference_chains:
-                reference_chain = chain_id
-                break
-    if reference_chain is None and len(reference_chains) == 1:
-        reference_chain = reference_chains[0]
-    if reference_chain is None:
-        return direct_numbers, "reference_chain_unresolved"
+    reference_chains = list(dict.fromkeys(str(chain_id) for chain_id in reference_structure.chain_id.tolist()))
+    ref_hints = _parse_chain_hints(reference_target_chain)
 
-    reference_target_ca = reference_structure[
-        (reference_structure.chain_id == reference_chain) & (reference_structure.atom_name == "CA")
-    ]
-    if len(reference_target_ca) == 0:
-        return direct_numbers, "reference_target_missing"
+    chain_pairs: List[Tuple[str, str]] = []
+    paired_ref: set[str] = set()
+    paired_design: set[str] = set()
+    for d_chain in target_chain_ids:
+        if d_chain in reference_chains:
+            chain_pairs.append((d_chain, d_chain))
+            paired_ref.add(d_chain)
+            paired_design.add(d_chain)
 
-    reference_order = _unique_residue_ids(reference_target_ca)
-    design_order = _unique_residue_ids(design_target_ca)
-    if not reference_order or not design_order:
-        return direct_numbers, "reference_or_design_empty"
+    unpaired_design = [dc for dc in target_chain_ids if dc not in paired_design]
+    if unpaired_design:
+        candidate_refs = [rc for rc in ref_hints if rc in reference_chains and rc not in paired_ref]
+        if len(candidate_refs) < len(unpaired_design):
+            spec_refs = list(
+                dict.fromkeys(
+                    sc for sc, _r, _i in parsed_specs
+                    if sc and sc in reference_chains and sc not in paired_ref and sc not in candidate_refs
+                )
+            )
+            candidate_refs.extend(spec_refs)
+        if not candidate_refs and len(unpaired_design) == 1:
+            remaining_refs = [rc for rc in reference_chains if rc not in paired_ref]
+            if len(remaining_refs) == 1:
+                candidate_refs = remaining_refs
+        for rc, dc in zip(candidate_refs, unpaired_design):
+            chain_pairs.append((rc, dc))
+            paired_ref.add(rc)
+            paired_design.add(dc)
 
-    ordinal_map = {res_id: idx for idx, res_id in enumerate(reference_order)}
-    mapped_numbers: set[int] = set()
-    for chain_id, resnum in reference_specs:
-        if chain_id not in (None, reference_chain):
-            continue
-        idx = ordinal_map.get(resnum)
-        if idx is None or idx >= len(design_order):
-            continue
-        mapped_numbers.add(design_order[idx])
+    if not chain_pairs:
+        return direct_matched_keys, ('direct' if direct_matched_keys else 'reference_chain_unresolved')
 
-    if mapped_numbers:
-        return mapped_numbers, "reference_order"
-    return direct_numbers, "reference_mapping_failed"
+    ordinal_by_pair: Dict[Tuple[str, str], Tuple[Dict[Tuple[int, str], int], List[Tuple[int, str]]]] = {}
+    for ref_chain, design_chain in chain_pairs:
+        ref_ca = reference_structure[
+            (reference_structure.chain_id == ref_chain) & (reference_structure.atom_name == 'CA')
+        ]
+        des_ca = design_target_ca[design_target_ca.chain_id == design_chain]
+        ref_order = _unique_residue_keys(ref_ca)
+        des_order = _unique_residue_keys(des_ca)
+        if ref_order and des_order:
+            ordinal_by_pair[(ref_chain, design_chain)] = (
+                {key: idx for idx, key in enumerate(ref_order)},
+                des_order,
+            )
+
+    if not ordinal_by_pair:
+        return direct_matched_keys, ('direct' if direct_matched_keys else 'reference_target_missing')
+
+    mapped_keys: set[Tuple[str, int, str]] = set()
+    used_reference = False
+    for spec_idx, (spec_chain, resnum, ins_code) in enumerate(parsed_specs):
+        if spec_chain is None:
+            matching_pairs = list(ordinal_by_pair.keys())
+        else:
+            matching_pairs = [pair for pair in ordinal_by_pair if pair[0] == spec_chain]
+            if not matching_pairs:
+                matching_pairs = [pair for pair in ordinal_by_pair if pair[1] == spec_chain]
+
+        spec_ref_hits: List[Tuple[str, int, str]] = []
+        for pair in matching_pairs:
+            ref_ord_map, des_order = ordinal_by_pair[pair]
+            idx = ref_ord_map.get((resnum, ins_code))
+            if idx is not None and idx < len(des_order):
+                des_res_id, des_ins = des_order[idx]
+                spec_ref_hits.append((pair[1], des_res_id, des_ins))
+
+        if spec_ref_hits:
+            for hit in spec_ref_hits:
+                mapped_keys.add(hit)
+                if hit not in direct_hits_per_spec[spec_idx]:
+                    used_reference = True
+        elif direct_hits_per_spec[spec_idx]:
+            mapped_keys.update(direct_hits_per_spec[spec_idx])
+
+    if mapped_keys:
+        return mapped_keys, ('reference_order' if used_reference else 'direct')
+    return direct_matched_keys, ('direct' if direct_matched_keys else 'reference_mapping_failed')
 
 
 def compute_contact_geometry_metrics(
     pdb_path: Union[str, Path],
     epitope_residues: List[str],
-    antibody_chain: Union[str, List[str], Tuple[str, ...], None] = "H",
-    target_chain: Union[str, List[str], Tuple[str, ...], None] = "B",
+    antibody_chain: Union[str, List[str], Tuple[str, ...], None] = 'H',
+    target_chain: Union[str, List[str], Tuple[str, ...], None] = 'B',
     epitope_contact_distance_threshold: float = 8.0,
     target_contact_distance_threshold: float = 12.0,
     reference_target_pdb: Optional[Union[str, Path]] = None,
@@ -600,43 +773,42 @@ def compute_contact_geometry_metrics(
     residue/atom labels, detected chain assignments, and residue counts.
     """
     structure = load_structure(pdb_path)
-    all_chains = [str(chain_id) for chain_id in np.unique(structure.chain_id)]
+    all_chains = list(dict.fromkeys(str(chain_id) for chain_id in structure.chain_id.tolist()))
 
-    antibody_chain_ids = _infer_antibody_chains(all_chains, antibody_chain)
-    target_chain_id = _infer_target_chain(all_chains, antibody_chain_ids, target_chain, epitope_residues)
-    if target_chain_id in antibody_chain_ids:
-        antibody_chain_ids = [chain_id for chain_id in antibody_chain_ids if chain_id != target_chain_id]
+    antibody_chain_ids = _infer_antibody_chains(all_chains, antibody_chain, target_chain_hint=target_chain)
+    target_chain_ids = _infer_target_chains(all_chains, antibody_chain_ids, target_chain, epitope_residues)
+    antibody_chain_ids = [chain_id for chain_id in antibody_chain_ids if chain_id not in target_chain_ids]
 
     if not antibody_chain_ids:
-        raise ValueError(f"No antibody chains found in structure. Chains: {all_chains}")
-    if not target_chain_id:
-        raise ValueError(f"No target chain found in structure. Chains: {all_chains}")
+        raise ValueError(f'No antibody chains found in structure. Chains: {all_chains}')
+    if not target_chain_ids:
+        raise ValueError(f'No target chain found in structure. Chains: {all_chains}')
 
-    antibody_ca = structure[np.isin(structure.chain_id, antibody_chain_ids) & (structure.atom_name == "CA")]
-    target_ca = structure[(structure.chain_id == target_chain_id) & (structure.atom_name == "CA")]
+    antibody_ca = structure[np.isin(structure.chain_id, antibody_chain_ids) & (structure.atom_name == 'CA')]
+    target_ca = structure[np.isin(structure.chain_id, target_chain_ids) & (structure.atom_name == 'CA')]
     antibody_atoms = structure[np.isin(structure.chain_id, antibody_chain_ids)]
-    target_atoms = structure[structure.chain_id == target_chain_id]
+    target_atoms = structure[np.isin(structure.chain_id, target_chain_ids)]
 
     if len(antibody_ca) == 0:
-        raise ValueError(f"No antibody CA atoms found in chains {antibody_chain_ids}")
+        raise ValueError(f'No antibody CA atoms found in chains {antibody_chain_ids}')
     if len(target_ca) == 0:
-        raise ValueError(f"No target CA atoms found in chain {target_chain_id}")
+        raise ValueError(f'No target CA atoms found in chains {target_chain_ids}')
 
-    reference_target_chain = _parse_chain_hints(target_chain)
-    epitope_residue_numbers, epitope_mapping_mode = _map_epitope_residue_numbers(
+    reference_target_chains = _parse_chain_hints(target_chain)
+    epitope_residue_keys, epitope_mapping_mode = _map_epitope_residue_numbers(
         epitope_residues,
         design_target_ca=target_ca,
-        target_chain_id=target_chain_id,
+        target_chain_id=target_chain_ids,
         reference_target_pdb=reference_target_pdb,
-        reference_target_chain=reference_target_chain[0] if reference_target_chain else None,
+        reference_target_chain=reference_target_chains or None,
     )
 
     epitope_residue_count = 0
     epitope_ca = target_ca[:0]
     epitope_atoms = target_atoms[:0]
-    if epitope_residue_numbers:
-        epitope_ca = target_ca[np.isin(target_ca.res_id, list(epitope_residue_numbers))]
-        epitope_atoms = target_atoms[np.isin(target_atoms.res_id, list(epitope_residue_numbers))]
+    if epitope_residue_keys:
+        epitope_ca = target_ca[_mask_by_residue_keys(target_ca, epitope_residue_keys)]
+        epitope_atoms = target_atoms[_mask_by_residue_keys(target_atoms, epitope_residue_keys)]
         epitope_residue_count = int(len(epitope_ca))
 
     query_coords = antibody_ca.coord
@@ -651,18 +823,18 @@ def compute_contact_geometry_metrics(
     epitope_contact_count = 0
     epitope_min_distance: Optional[float] = None
     epitope_ca_nearest = {
-        "distance": None,
-        "query_residue": None,
-        "target_residue": None,
-        "query_atom": None,
-        "target_atom": None,
+        'distance': None,
+        'query_residue': None,
+        'target_residue': None,
+        'query_atom': None,
+        'target_atom': None,
     }
     epitope_atom_nearest = {
-        "distance": None,
-        "query_residue": None,
-        "target_residue": None,
-        "query_atom": None,
-        "target_atom": None,
+        'distance': None,
+        'query_residue': None,
+        'target_residue': None,
+        'query_atom': None,
+        'target_atom': None,
     }
     if len(epitope_ca) > 0:
         epitope_pairwise = np.linalg.norm(
@@ -676,30 +848,29 @@ def compute_contact_geometry_metrics(
         epitope_atom_nearest = _nearest_pair_details(antibody_atoms, epitope_atoms) if len(epitope_atoms) > 0 else epitope_atom_nearest
 
     return {
-        "detected_antibody_chains": ",".join(antibody_chain_ids),
-        "detected_target_chain": target_chain_id,
-        "antibody_residue_count": int(len(antibody_ca)),
-        "target_residue_count": int(len(target_ca)),
-        "epitope_residue_count": epitope_residue_count,
-        "epitope_mapping_mode": epitope_mapping_mode,
-        "epitope_contact_count": epitope_contact_count,
-        "epitope_min_distance": epitope_min_distance,
-        "epitope_min_atom_distance": epitope_atom_nearest["distance"],
-        "epitope_nearest_antibody_residue": epitope_ca_nearest["query_residue"],
-        "epitope_nearest_target_residue": epitope_ca_nearest["target_residue"],
-        "epitope_nearest_antibody_atom": epitope_atom_nearest["query_atom"],
-        "epitope_nearest_target_atom": epitope_atom_nearest["target_atom"],
-        "epitope_centroid_distance": _calculate_centroid_distance(antibody_ca, epitope_ca),
-        "target_contact_count": int(np.sum(min_target_distances < target_contact_distance_threshold)),
-        "target_min_distance": float(np.min(min_target_distances)),
-        "target_min_atom_distance": target_atom_nearest["distance"],
-        "target_nearest_antibody_residue": target_ca_nearest["query_residue"],
-        "target_nearest_target_residue": target_ca_nearest["target_residue"],
-        "target_nearest_antibody_atom": target_atom_nearest["query_atom"],
-        "target_nearest_target_atom": target_atom_nearest["target_atom"],
-        "target_centroid_distance": _calculate_centroid_distance(antibody_ca, target_ca),
+        'detected_antibody_chains': ','.join(antibody_chain_ids),
+        'detected_target_chain': ','.join(target_chain_ids),
+        'antibody_residue_count': int(len(antibody_ca)),
+        'target_residue_count': int(len(target_ca)),
+        'epitope_residue_count': epitope_residue_count,
+        'epitope_mapping_mode': epitope_mapping_mode,
+        'epitope_contact_count': epitope_contact_count,
+        'epitope_min_distance': epitope_min_distance,
+        'epitope_min_atom_distance': epitope_atom_nearest['distance'],
+        'epitope_nearest_antibody_residue': epitope_ca_nearest['query_residue'],
+        'epitope_nearest_target_residue': epitope_ca_nearest['target_residue'],
+        'epitope_nearest_antibody_atom': epitope_atom_nearest['query_atom'],
+        'epitope_nearest_target_atom': epitope_atom_nearest['target_atom'],
+        'epitope_centroid_distance': _calculate_centroid_distance(antibody_ca, epitope_ca),
+        'target_contact_count': int(np.sum(min_target_distances < target_contact_distance_threshold)),
+        'target_min_distance': float(np.min(min_target_distances)),
+        'target_min_atom_distance': target_atom_nearest['distance'],
+        'target_nearest_antibody_residue': target_ca_nearest['query_residue'],
+        'target_nearest_target_residue': target_ca_nearest['target_residue'],
+        'target_nearest_antibody_atom': target_atom_nearest['query_atom'],
+        'target_nearest_target_atom': target_atom_nearest['target_atom'],
+        'target_centroid_distance': _calculate_centroid_distance(antibody_ca, target_ca),
     }
-
 
 def calculate_epitope_contacts(
     pdb_path: Union[str, Path],

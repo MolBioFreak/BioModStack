@@ -72,18 +72,25 @@ export function OpenDDEBackboneDesignControls({ value, onChange }: { value: Reco
         onChange(applyOpenDDEBackboneDesignDraft(value, nextDraft));
     };
 
+    const modelNumberFieldFor = (field: PickerField) =>
+        field === 'opendde_target_structure_path' ? 'opendde_target_model_number' : 'opendde_motif_model_number';
+
     const handlePickedTarget = async (field: PickerField, selected: SelectedTarget | null) => {
         setPickerError(null);
+        const modelField = modelNumberFieldFor(field);
         if (!selected) {
             setAcquiredDocs((prev) => ({ ...prev, [field]: undefined }));
-            patch({ [field]: '' } as Partial<OpenDDEBackboneDesignDraft>);
+            patch({ [field]: '', [modelField]: undefined } as Partial<OpenDDEBackboneDesignDraft>);
             return;
         }
         setPickerBusy(true);
         try {
             const acquired = await sourceSession.acquire(selected);
             setAcquiredDocs((prev) => ({ ...prev, [field]: acquired.document }));
-            patch({ [field]: acquired.path } as Partial<OpenDDEBackboneDesignDraft>);
+            patch({
+                [field]: acquired.path,
+                [modelField]: acquired.document.source?.modelNumber,
+            } as Partial<OpenDDEBackboneDesignDraft>);
             setPickingField(null);
         } catch (err) {
             setPickerError(err instanceof Error ? err.message : String(err));
@@ -219,7 +226,7 @@ export function OpenDDEBackboneDesignControls({ value, onChange }: { value: Reco
                     <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
                         <label className="block"><span>Motif structure path</span>
                             <div className="mt-1 flex gap-1.5">
-                                <input aria-label="Motif structure path" type="text" className="w-full rounded border px-2 py-1" value={draft.opendde_motif_structure_path} onChange={(e) => patch({ opendde_motif_structure_path: e.target.value })} />
+                                <input aria-label="Motif structure path" type="text" className="w-full rounded border px-2 py-1" value={draft.opendde_motif_structure_path} onChange={(e) => patch({ opendde_motif_structure_path: e.target.value, opendde_motif_model_number: undefined })} />
                                 <button type="button" aria-label="Browse motif structure" className="shrink-0 rounded border px-2 py-1" onClick={() => setBrowsingField('opendde_motif_structure_path')}>Browse</button>
                                 <button type="button" aria-label="Pick motif structure source" className="shrink-0 rounded border px-2 py-1" onClick={() => setPickingField((prev) => (prev === 'opendde_motif_structure_path' ? null : 'opendde_motif_structure_path'))}>Pick / RCSB</button>
                             </div>
@@ -233,7 +240,7 @@ export function OpenDDEBackboneDesignControls({ value, onChange }: { value: Reco
                             {pickerError && <p role="alert" className="text-xs text-red-300">{pickerError}</p>}
                         </div>
                     )}
-                    <OpenDDEStructureInspector role="motif" path={draft.opendde_motif_structure_path} initialDocument={acquiredDocs.opendde_motif_structure_path} entityLegend={entityLegend} onApplyMotifContig={(contig) => patch({ opendde_motif_contig: contig })} />
+                    <OpenDDEStructureInspector role="motif" path={draft.opendde_motif_structure_path} initialDocument={acquiredDocs.opendde_motif_structure_path} modelNumber={draft.opendde_motif_model_number} onModelNumberChange={(nextModelNumber) => patch({ opendde_motif_model_number: nextModelNumber })} entityLegend={entityLegend} onApplyMotifContig={(contig) => patch({ opendde_motif_contig: contig })} />
                 </div>
             )}
 
@@ -241,7 +248,7 @@ export function OpenDDEBackboneDesignControls({ value, onChange }: { value: Reco
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-3 rounded border p-3 text-xs">
                     <label className="block"><span>Target structure path</span>
                         <div className="mt-1 flex gap-1.5">
-                            <input aria-label="Target structure path" type="text" className="w-full rounded border px-2 py-1" value={draft.opendde_target_structure_path} onChange={(e) => patch({ opendde_target_structure_path: e.target.value })} />
+                            <input aria-label="Target structure path" type="text" className="w-full rounded border px-2 py-1" value={draft.opendde_target_structure_path} onChange={(e) => patch({ opendde_target_structure_path: e.target.value, opendde_target_model_number: undefined })} />
                             <button type="button" aria-label="Browse target structure" className="shrink-0 rounded border px-2 py-1" onClick={() => setBrowsingField('opendde_target_structure_path')}>Browse</button>
                             <button type="button" aria-label="Pick target structure source" className="shrink-0 rounded border px-2 py-1" onClick={() => setPickingField((prev) => (prev === 'opendde_target_structure_path' ? null : 'opendde_target_structure_path'))}>Pick / RCSB</button>
                         </div>
@@ -267,7 +274,7 @@ export function OpenDDEBackboneDesignControls({ value, onChange }: { value: Reco
                         {pickerError && <p role="alert" className="text-xs text-red-300">{pickerError}</p>}
                     </div>
                 )}
-                <OpenDDEStructureInspector role="target" path={draft.opendde_target_structure_path} initialDocument={acquiredDocs.opendde_target_structure_path} entityLegend={entityLegend} currentTargetChains={draft.opendde_target_chains} onAddTargetChains={(chainsCsv) => patch({ opendde_target_chains: chainsCsv })} onAddDistanceSiteConstraint={handleAddSiteConstraintFromInspector} onAddTfgEpitopeConstraint={handleAddTfgEpitopeFromInspector} />
+                <OpenDDEStructureInspector role="target" path={draft.opendde_target_structure_path} initialDocument={acquiredDocs.opendde_target_structure_path} modelNumber={draft.opendde_target_model_number} onModelNumberChange={(nextModelNumber) => patch({ opendde_target_model_number: nextModelNumber })} entityLegend={entityLegend} currentTargetChains={draft.opendde_target_chains} onAddTargetChains={(chainsCsv) => patch({ opendde_target_chains: chainsCsv })} onAddDistanceSiteConstraint={handleAddSiteConstraintFromInspector} onAddTfgEpitopeConstraint={handleAddTfgEpitopeFromInspector} />
             </>)}
 
             <OpenDDEStructureImportSection onImportStructure={handleStructureImport} />
@@ -353,7 +360,12 @@ export function OpenDDEBackboneDesignControls({ value, onChange }: { value: Reco
                         title={BROWSE_CONFIG[browsingField].title}
                         accept={BROWSE_CONFIG[browsingField].accept}
                         onSelect={(selectedPath) => {
-                            patch({ [browsingField]: selectedPath } as Partial<OpenDDEBackboneDesignDraft>);
+                            const modelReset = browsingField === 'opendde_target_structure_path'
+                                ? { opendde_target_model_number: undefined }
+                                : browsingField === 'opendde_motif_structure_path'
+                                    ? { opendde_motif_model_number: undefined }
+                                    : {};
+                            patch({ [browsingField]: selectedPath, ...modelReset } as Partial<OpenDDEBackboneDesignDraft>);
                             setBrowsingField(null);
                         }}
                         onCancel={() => setBrowsingField(null)}

@@ -11,7 +11,14 @@ import { SequenceManager } from './SequenceManager';
 import { StructuralSourceFiles } from './StructuralSourceFiles';
 import EpitopeMolstarViewer from './EpitopeMolstarViewer';
 import { CDRRangeSelector, type CDRDefinition } from './CDRRangeSelector';
-import { EpitopeSelector } from './EpitopeSelector';
+import {
+    EpitopeSelector,
+    buildUnambiguousCompactKeySet,
+    canonicalResidueKey,
+    compactResidueKey,
+    isResidueSelected,
+} from './EpitopeSelector';
+import type { Chain } from '../utils/pdbUtils';
 import { parseBC2Document, type BC2Document } from '../lib/bindcraft2StructureInputs';
 import { BindCraft2SettingsReadback } from './BindCraft2NativeResults';
 import { blindFixedParameters, roundParameterIsBound } from '../lib/binderRound';
@@ -28,6 +35,75 @@ import { hydrateFrustratometerSettings } from '../lib/frustratometerApi';
 import { OpenDDEBinderConstraintEditor, type OpenDDEBinderConstraintValue } from '../features/opendde/chemistry/OpenDDEBinderConstraintEditor';
 
 const OPENDDE_CONSTRAINT_KEYS = new Set(['distance_constraint', 'constraint', 'opendde_use_tfg_guidance', 'opendde_tfg_rigid']);
+
+const parseSelectedRoleChains = (raw: unknown): string[] => {
+    if (Array.isArray(raw)) {
+        return [...new Set(raw.map(item => String(item ?? '').trim()).filter(Boolean))];
+    }
+    if (typeof raw === 'string' && raw.trim()) {
+        return [...new Set(raw.split(/[,; ]+/).map(item => item.trim()).filter(Boolean))];
+    }
+    return [];
+};
+
+const declaredChainsFromRoleDocuments = (
+    documents: ReadonlyArray<DeclaredDocumentRoles | undefined>,
+    role: 'binder_chains' | 'target_chains',
+): string[] => {
+    const present = documents
+        .map(doc => parseSelectedRoleChains(doc?.[role]))
+        .filter(list => list.length > 0);
+    if (present.length === 0) return [];
+    return present[0];
+};
+
+export function resolveSelectedOpenDDEEntityLayout(input: {
+    params: Record<string, UntypedApiValue>;
+    roleDocuments: ReadonlyArray<DeclaredDocumentRoles | undefined>;
+    inspectedChains?: readonly Chain[];
+}): {
+    binderChains: string[];
+    targetChains: string[];
+    binderEntityIndices: number[];
+    targetEntityIndex: number;
+    targetChainResidues?: Chain[];
+} {
+    const inspectedChains = input.inspectedChains ?? [];
+    const inspectedIds = inspectedChains.map(chain => chain.id);
+    let binderChains = parseSelectedRoleChains(input.params.binder_chains ?? input.params.design_chain);
+    if (binderChains.length === 0) {
+        binderChains = declaredChainsFromRoleDocuments(input.roleDocuments, 'binder_chains');
+    }
+    let targetChains = parseSelectedRoleChains(input.params.target_chains ?? input.params.target_chain);
+    if (targetChains.length === 0) {
+        targetChains = declaredChainsFromRoleDocuments(input.roleDocuments, 'target_chains');
+    }
+    if (binderChains.length > 0 && targetChains.length === 0 && inspectedIds.length > 0) {
+        const binderSet = new Set(binderChains);
+        targetChains = inspectedIds.filter(id => !binderSet.has(id));
+    } else if (targetChains.length > 0 && binderChains.length === 0 && inspectedIds.length > 0) {
+        const targetSet = new Set(targetChains);
+        binderChains = inspectedIds.filter(id => !targetSet.has(id));
+    }
+    const binderCount = Math.max(1, binderChains.length);
+    const binderEntityIndices = Array.from({ length: binderCount }, (_, idx) => idx + 1);
+    const targetEntityIndex = binderEntityIndices.length + 1;
+    const matchedTargetResidues = inspectedChains.length > 0 && targetChains.length > 0
+        ? targetChains
+            .map(id => inspectedChains.find(chain => chain.id === id))
+            .filter((chain): chain is Chain => Boolean(chain))
+        : [];
+    const targetChainResidues = matchedTargetResidues.length > 0
+        ? matchedTargetResidues
+        : (inspectedChains.length > 0 ? [...inspectedChains] : undefined);
+    return {
+        binderChains,
+        targetChains,
+        binderEntityIndices,
+        targetEntityIndex,
+        targetChainResidues,
+    };
+}
 
 const models = { refine: 'binder_refinement', caliby: 'caliby_binder', fampnn: 'fampnn', proteinmpnn: 'proteinmpnn', protonpottsmpnn: 'protonpottsmpnn', predict_boltz2: 'boltz2', predict_protenix: 'protenix', predict_opendde: 'opendde', predict_esmfold2: 'esmfold2' } as const;
 const modes = { refine: 'refine', caliby: 'design', fampnn: 'binder_design', proteinmpnn: 'design', protonpottsmpnn: 'redesign', predict_boltz2: 'complex', predict_protenix: 'complex', predict_opendde: 'complex', predict_esmfold2: 'predict' } as const;
@@ -211,6 +287,52 @@ export function BinderOperationEditor({ sourceJobId, selectedDesignIds, selected
     };
     const fields = operation === 'pytorch_frustratometer' ? [] : modelFields(model, operation, editor?.mode).filter((field: UntypedApiValue) => !(operation === 'predict_opendde' && OPENDDE_CONSTRAINT_KEYS.has(field.name)) && (editor || nativeParameterDisplay(field, params).applicable) && (!editor || !(roundParameterIsBound(field.name) || field.name === 'target_pdb') || ['binder_chains', 'target_chains', 'design_chain', 'target_chain'].includes(field.name)));
     const inspectedModel = inspectionDocument?.models.find(model => model.number === inspectionModel) ?? (inspectionDocument?.models.length === 1 ? inspectionDocument.models[0] : undefined);
+    const inspectedChains = inspectedModel?.chains ?? [];
+    const inspectedUnambiguousCompactKeys = buildUnambiguousCompactKeySet(inspectedChains);
+    const inspectedRoleDoc: DeclaredDocumentRoles | undefined = inspectedNative
+        ? (inspectedNative.document as DeclaredDocumentRoles | undefined)
+        : (() => {
+            const inv = inspectedRow?.documents ?? [];
+            const exact = inspectedDocument
+                ? inv.filter(doc => (!inspectedDocument.artifact_id || doc.artifact_id === inspectedDocument.artifact_id)
+                    && (inspectedDocument.target_state === undefined || doc.target_state === inspectedDocument.target_state))
+                : inv.filter(doc => doc.primary);
+            const doc = exact.length === 1 ? exact[0] : !inspectedDocument && inv.length === 1 ? inv[0] : undefined;
+            return doc as DeclaredDocumentRoles | undefined;
+        })();
+    const openddeEntityLayout = resolveSelectedOpenDDEEntityLayout({
+        params,
+        roleDocuments: inspectedRoleDoc ? [inspectedRoleDoc, ...roleDocuments] : roleDocuments,
+        inspectedChains,
+    });
+    const toggleInspectedResidue = (residueKey: string) => {
+        const matched = inspectedChains
+            .flatMap(chain => chain.residues.map(residue => ({ chainId: residue.chainId || chain.id, residue })))
+            .find(({ chainId, residue }) => {
+                const canon = canonicalResidueKey(residue, chainId);
+                const compact = compactResidueKey(residue, chainId);
+                return canon === residueKey || (inspectedUnambiguousCompactKeys.has(compact) && compact === residueKey);
+            });
+        setInspectionResidues(current => {
+            const next = new Set(current);
+            if (!matched) {
+                if (next.has(residueKey)) next.delete(residueKey);
+                else next.add(residueKey);
+                return next;
+            }
+            const canon = canonicalResidueKey(matched.residue, matched.chainId);
+            const compact = compactResidueKey(matched.residue, matched.chainId);
+            const hasLegacy = inspectedUnambiguousCompactKeys.has(compact) && next.has(compact);
+            if (next.has(canon) || hasLegacy) {
+                next.delete(canon);
+                if (inspectedUnambiguousCompactKeys.has(compact)) next.delete(compact);
+            } else {
+                if (inspectedUnambiguousCompactKeys.has(compact)) next.delete(compact);
+                next.add(canon);
+            }
+            return next;
+        });
+    };
     const run = async () => {
         setBusy(true); setError(null); setChildren([]);
         try {
@@ -255,11 +377,13 @@ export function BinderOperationEditor({ sourceJobId, selectedDesignIds, selected
         </details>
         {inspectionDocument && <section aria-label="Exact selected source inspection">
             <p>Inspecting {firstSelectedId} · {inspectedNative?.artifact_id ?? inspectedDocument?.artifact_id ?? 'Design primary document'}. Inspection does not change the selected document.</p>
-            {inspectionDocument.format !== 'fasta' && <EpitopeMolstarViewer pdbData={inspectedModel?.content ?? inspectionDocument.content} format={inspectionDocument.format} documentId={`${firstSelectedId}:${inspectedDocument?.artifact_id ?? 'primary'}:${inspectedModel?.number ?? 'all-models'}`} defaultFullView selectedResidues={inspectionResidues} onResidueClick={residue => setInspectionResidues(current => { const next = new Set(current); if (next.has(residue)) next.delete(residue); else next.add(residue); return next; })} />}
+            {inspectionDocument.format !== 'fasta' && <EpitopeMolstarViewer pdbData={inspectedModel?.content ?? inspectionDocument.content} format={inspectionDocument.format} documentId={`${firstSelectedId}:${inspectedDocument?.artifact_id ?? 'primary'}:${inspectedModel?.number ?? 'all-models'}`} defaultFullView selectedResidues={inspectionResidues} onResidueClick={toggleInspectedResidue} />}
             {inspectionDocument.models.length > 1 && <label>Inspected model<select aria-label="Inspected model" value={inspectionModel ?? ''} onChange={event => { setInspectionModel(Number(event.target.value)); setInspectionResidues(new Set()); }}><option value="" disabled>Choose a model for residue inspection</option>{inspectionDocument.models.map(model => <option key={model.number} value={model.number}>{model.number}</option>)}</select></label>}
-            <EpitopeSelector chains={inspectedModel?.chains ?? []} selectedResidues={inspectionResidues} onSelectionChange={setInspectionResidues} selectedLabel="Inspected author residues" />
+            <EpitopeSelector chains={inspectedChains} selectedResidues={inspectionResidues} onSelectionChange={setInspectionResidues} selectedLabel="Inspected author residues" />
             {fields.filter((field: UntypedApiValue) => ['fixed_positions', 'ppiflow_fixed_positions', 'epitope_residues'].includes(field.name)).map((field: UntypedApiValue) => <button key={field.name} type="button" onClick={() => {
-                const positions = (inspectedModel?.chains ?? []).flatMap(chain => chain.residues.filter(residue => inspectionResidues.has(`${chain.id}${residue.resNum}${residue.iCode || ''}`)).map(residue => `${chain.id}:${residue.resNum}${residue.iCode || ''}`));
+                const positions = inspectedChains.flatMap(chain => chain.residues
+                    .filter(residue => isResidueSelected(residue, inspectionResidues, inspectedUnambiguousCompactKeys, chain.id))
+                    .map(residue => canonicalResidueKey(residue, chain.id)));
                 updateParam(field.name, positions.join(','));
             }}>Use inspected author residues as {field.label || field.name.replaceAll('_', ' ')}</button>)}
             <p>Native masks remain explicit settings. No CDR, interface or chain-role inference is performed.</p>
@@ -296,7 +420,10 @@ export function BinderOperationEditor({ sourceJobId, selectedDesignIds, selected
                         onChange={updateOpenDDEConstraints}
                         enableTf32={params.opendde_enable_tf32 !== false}
                         selectedHotspots={[...inspectionResidues]}
-                        targetChainResidues={inspectedModel?.chains}
+                        binderEntityIndices={openddeEntityLayout.binderEntityIndices}
+                        targetEntityIndex={openddeEntityLayout.targetEntityIndex}
+                        targetChains={openddeEntityLayout.targetChains.length > 0 ? openddeEntityLayout.targetChains : undefined}
+                        targetChainResidues={openddeEntityLayout.targetChainResidues}
                     />
                 </div>
             )}

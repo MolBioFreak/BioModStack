@@ -37,8 +37,10 @@ export interface OpenDDEBackboneDesignDraft extends OpenDDESettings {
     opendde_binder_polymer_type: OpenDDEPolymerType;
     opendde_binder_count: number;
     opendde_motif_structure_path: string;
+    opendde_motif_model_number?: number;
     opendde_motif_contig: string;
     opendde_target_structure_path: string;
+    opendde_target_model_number?: number;
     opendde_target_chains: string;
     opendde_target_sequence: string;
     opendde_target_dna_sequence: string;
@@ -79,6 +81,12 @@ export const DEFAULT_OPENDDE_BACKBONE_DESIGN_DRAFT: OpenDDEBackboneDesignDraft =
     opendde_target_ion: '',
     opendde_emit_poly_gly_pdb: true,
     opendde_preserve_original_unk_cif: true,
+};
+
+const parseModelNumber = (raw: unknown): number | undefined => {
+    if (raw === null || raw === undefined || raw === '') return undefined;
+    const parsed = Number(raw);
+    return Number.isInteger(parsed) && parsed >= 1 ? parsed : undefined;
 };
 
 const parsePoly = (raw: unknown, fallback: OpenDDEPolymerType = 'protein'): OpenDDEPolymerType => {
@@ -127,6 +135,8 @@ export function hydrateOpenDDEBackboneDesignDraft(raw?: Record<string, unknown> 
     const task: OpenDDEDesignTask = rawTask === 'motif_scaffolding' || rawTask === 'binder_design' ? rawTask : 'unconditional';
     const poly = parsePoly(src.opendde_binder_polymer_type, 'protein');
     const rawCount = Number(src.opendde_binder_count ?? 1);
+    const motifModelNumber = parseModelNumber(src.opendde_motif_model_number);
+    const targetModelNumber = parseModelNumber(src.opendde_target_model_number);
     return {
         ...base,
         opendde_checkpoint: 'opendde_v2_co',
@@ -137,8 +147,10 @@ export function hydrateOpenDDEBackboneDesignDraft(raw?: Record<string, unknown> 
         opendde_binder_polymer_type: poly,
         opendde_binder_count: Number.isInteger(rawCount) && rawCount >= 1 && rawCount <= 8 ? rawCount : 1,
         opendde_motif_structure_path: String(src.opendde_motif_structure_path ?? ''),
+        ...(motifModelNumber !== undefined ? { opendde_motif_model_number: motifModelNumber } : {}),
         opendde_motif_contig: String(src.opendde_motif_contig ?? ''),
         opendde_target_structure_path: String(src.opendde_target_structure_path ?? ''),
+        ...(targetModelNumber !== undefined ? { opendde_target_model_number: targetModelNumber } : {}),
         opendde_target_chains: String(src.opendde_target_chains ?? ''),
         opendde_target_sequence: String(src.opendde_target_sequence ?? ''),
         opendde_target_dna_sequence: String(src.opendde_target_dna_sequence ?? ''),
@@ -358,8 +370,14 @@ export function buildOpenDDEBackboneDesignPayload(draft: OpenDDEBackboneDesignDr
         opendde_binder_polymer_type: draft.opendde_binder_polymer_type,
         opendde_binder_count: draft.opendde_binder_count,
         opendde_motif_structure_path: opt(draft.opendde_motif_structure_path),
+        ...(opt(draft.opendde_motif_structure_path) && draft.opendde_motif_model_number !== undefined
+            ? { opendde_motif_model_number: draft.opendde_motif_model_number }
+            : {}),
         opendde_motif_contig: opt(draft.opendde_motif_contig),
         opendde_target_structure_path: opt(draft.opendde_target_structure_path),
+        ...(opt(draft.opendde_target_structure_path) && draft.opendde_target_model_number !== undefined
+            ? { opendde_target_model_number: draft.opendde_target_model_number }
+            : {}),
         opendde_target_chains: opt(draft.opendde_target_chains),
         opendde_target_sequence: opt(draft.opendde_target_sequence),
         opendde_target_dna_sequence: opt(draft.opendde_target_dna_sequence),
@@ -406,8 +424,10 @@ const CLEARABLE_BACKBONE_KEYS = [
     'opendde_masked_chains',
     'masked_chains',
     'opendde_motif_structure_path',
+    'opendde_motif_model_number',
     'opendde_motif_contig',
     'opendde_target_structure_path',
+    'opendde_target_model_number',
     'opendde_target_chains',
     'opendde_target_sequence',
     'opendde_target_dna_sequence',
@@ -443,8 +463,14 @@ export function applyOpenDDEBackboneDesignDraft(
         opendde_binder_polymer_type: draft.opendde_binder_polymer_type,
         opendde_binder_count: draft.opendde_binder_count,
         opendde_motif_structure_path: rawOpt(draft.opendde_motif_structure_path),
+        ...(draft.opendde_motif_structure_path.trim() && draft.opendde_motif_model_number !== undefined
+            ? { opendde_motif_model_number: draft.opendde_motif_model_number }
+            : {}),
         opendde_motif_contig: rawOpt(draft.opendde_motif_contig),
         opendde_target_structure_path: rawOpt(draft.opendde_target_structure_path),
+        ...(draft.opendde_target_structure_path.trim() && draft.opendde_target_model_number !== undefined
+            ? { opendde_target_model_number: draft.opendde_target_model_number }
+            : {}),
         opendde_target_chains: rawOpt(draft.opendde_target_chains),
         opendde_target_sequence: rawOpt(draft.opendde_target_sequence),
         opendde_target_dna_sequence: rawOpt(draft.opendde_target_dna_sequence),

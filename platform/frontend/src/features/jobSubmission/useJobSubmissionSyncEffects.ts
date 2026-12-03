@@ -192,6 +192,7 @@ export function useJobSubmissionSyncEffects(input: UseJobSubmissionSyncEffectsIn
         if (draft.binder_workflow_draft) binderDraftRef.current = draft.binder_workflow_draft;
         if ((
             ['protonpottsmpnn', 'ppiflow', 'boltzgen', 'proteinmpnn', 'fampnn'].includes(String(draft.model_id))
+            || (draft.model_id === 'opendde' && draft.mode === 'design_backbone')
             || (draft.model_id === 'caliby_experimental' && ['ensemble_design', 'sidechain_pack'].includes(draft.mode))
             || (draft.model_id === 'ligandmpnn' && ['ligand_aware', 'ntp_aware', 'metal_aware', 'dna_aware'].includes(draft.mode))
         ) && typeof draft.mode === 'string') {
@@ -349,7 +350,7 @@ export function useJobSubmissionSyncEffects(input: UseJobSubmissionSyncEffectsIn
         ) {
             setProjectDraftValues({ ...params, job_name: jobName, model_id: selectedModelId, mode: selectedModeId });
         }
-        if (projectSetup.active && wizardMode === 'manual' && selectedModelId && ['boltzgen', 'ppiflow'].includes(selectedModelId)) {
+        if (projectSetup.active && wizardMode === 'manual' && selectedModelId && (['boltzgen', 'ppiflow'].includes(selectedModelId) || (selectedModelId === 'opendde' && selectedModeId === 'design_backbone'))) {
             setProjectDraftValues({
                 ...nativeBinderDraft(params, jobName),
                 model_id: selectedModelId,

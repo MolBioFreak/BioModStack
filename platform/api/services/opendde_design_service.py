@@ -120,6 +120,12 @@ class OpenDDEBackboneDesignSettings(BaseModel):
         title='Motif structure (PDB/mmCIF)',
         description='Managed PDB/mmCIF structure for motif_scaffolding contig extraction.',
     )
+    opendde_motif_model_number: int | None = Field(
+        default=None,
+        ge=1,
+        title='Motif structure model number',
+        description='Explicit 1-based MODEL number to extract from motif structure (defaults to MODEL 1).',
+    )
     opendde_motif_contig: str | None = Field(
         default=None,
         title='Motif contig',
@@ -134,6 +140,12 @@ class OpenDDEBackboneDesignSettings(BaseModel):
         default=None,
         title='Target structure (PDB/mmCIF)',
         description='Managed PDB/mmCIF target structure for target-conditioned binder_design.',
+    )
+    opendde_target_model_number: int | None = Field(
+        default=None,
+        ge=1,
+        title='Target structure model number',
+        description='Explicit 1-based MODEL number to extract from target structure (defaults to MODEL 1).',
     )
     opendde_target_chains: str | None = Field(
         default=None,
@@ -318,9 +330,11 @@ def _canonicalize_params(raw: dict[str, Any] | None) -> dict[str, Any]:
         'opendde_binder_polymer_type': 'binder_polymer_type',
         'opendde_binder_count': 'binder_count',
         'opendde_motif_structure_path': 'motif_structure_path',
+        'opendde_motif_model_number': 'motif_model_number',
         'opendde_motif_contig': 'motif_contig',
         'opendde_motif_ranges': 'motif_ranges',
         'opendde_target_structure_path': 'target_structure_path',
+        'opendde_target_model_number': 'target_model_number',
         'opendde_target_chains': 'target_chains',
         'opendde_target_sequence': 'target_sequence',
         'opendde_target_dna_sequence': 'target_dna_sequence',

@@ -117,7 +117,8 @@ def _cad_manifest(native, raw, model):
         ):
             document_path = row['original_cif_path']
         rec = {**{k: copy.deepcopy(v) for k, v in row.items() if k != 'design_id'},
-            'native_output_id': row.get('design_id'), 'document': document_path,
+            'native_output_id': row.get('design_id') or row.get('native_output_id') or metadata.get('design_id') or metadata.get('native_output_id'),
+            'document': document_path,
             'population': 'sample', 'native_record': metadata,
             'metrics': metadata.get('native_summary_confidence') or {},
             'sequence': row.get('sequence') or metadata.get('designed_sequence')}

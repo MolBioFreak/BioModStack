@@ -325,7 +325,10 @@ export function useJobSubmissionState() {
     };
 
     const submitMutation = useMutation({
-        mutationFn: (jobData: Partial<Job>) => ['ppiflow', 'boltzgen', 'bindcraft2'].includes(jobData.model_id ?? '')
+        mutationFn: (jobData: Partial<Job>) => (
+            ['ppiflow', 'boltzgen', 'bindcraft2'].includes(jobData.model_id ?? '')
+            || (jobData.model_id === 'opendde' && jobData.mode === 'design_backbone')
+        )
             ? submitBinderRequest(jobData)
             : submitJob(jobData),
         onSuccess: (response) => {

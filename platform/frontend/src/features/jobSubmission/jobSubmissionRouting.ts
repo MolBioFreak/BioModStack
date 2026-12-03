@@ -74,7 +74,7 @@ export const applyClonedJobDataAction = (
     } else if (data.binder_round) {
         data.params.binder_round = data.binder_round;
     }
-    if (data.sequence_design) data.params.sequence_design = data.sequence_design;
+    if (data.sequence_design !== undefined) data.params.sequence_design = data.sequence_design;
     if (data.source_structure) data.params.source_structure = data.source_structure;
     delete data.params.remote_result_policy;
     console.log('Loading cloned job data:', data);
@@ -431,25 +431,36 @@ export const buildBinderNativeRouteDestination = (
             inherited.opendde_preserve_original_unk_cif = true;
         }
         if (target) {
-            if (target.reference) inherited.target_source = target.reference;
-            if ('modelNumber' in target) inherited.target_model_number = target.modelNumber;
-            if ('chain' in target) inherited.selected_chain = target.chain;
-            if ('residues' in target) inherited.selected_residues = target.residues;
             const targetReference = {
                 name: target.name || target.path,
                 ...target.reference,
                 path: target.path,
                 ...(target.modelNumber == null ? {} : { modelNumber: target.modelNumber }),
             };
+            const alreadyMaterializedModel = Boolean(
+                target.reference?.derivedFrom && target.modelNumber != null && target.reference.modelNumber === target.modelNumber,
+            );
+            const deferNativeModelMaterialization = route.modelId === 'boltzgen' && target.modelNumber != null && !alreadyMaterializedModel;
+            if (target.reference || deferNativeModelMaterialization) {
+                inherited.target_source = target.reference
+                    ? { ...target.reference, path: target.reference.path || target.path, name: target.reference.name || target.name || target.path }
+                    : { name: target.name || target.path, path: target.path };
+            }
+            if ('modelNumber' in target) inherited.target_model_number = target.modelNumber;
+            if ('chain' in target) inherited.selected_chain = target.chain;
+            if ('residues' in target) inherited.selected_residues = target.residues;
             if (isOpenDDEHandoff) {
                 inherited.opendde_target_structure_path = target.path;
                 inherited.opendde_target_structure_path_source_reference = targetReference;
+                if (target.modelNumber != null) inherited.opendde_target_model_number = target.modelNumber;
                 if (target.chain) inherited.opendde_target_chains = target.chain;
             } else {
                 if (target.chain && route.modelId === 'boltzgen') inherited.target_chains = target.chain;
                 if (target.chain && route.modelId === 'ppiflow' && route.mode === 'protein_binder') inherited.target_chain = target.chain;
-                inherited.target_pdb = target.path;
-                inherited.target_pdb_source_reference = targetReference;
+                if (!deferNativeModelMaterialization) {
+                    inherited.target_pdb = target.path;
+                    inherited.target_pdb_source_reference = targetReference;
+                }
             }
         }
         if (route.sources?.framework) {
@@ -477,7 +488,11 @@ export const buildBinderNativeRouteDestination = (
         const reference = destination[`${field}_source_reference`];
         if (reference?.path !== destination[field]) delete destination[`${field}_source_reference`];
     }
-    const activeTargetPath = destination.target_pdb ?? destination.opendde_target_structure_path;
-    if (destination.target_source?.path !== activeTargetPath) delete destination.target_source;
+    const activeTargetPath = destination.target_pdb ?? destination.boltzgen_target_pdb_path ?? destination.opendde_target_structure_path;
+    if (activeTargetPath) {
+        if (destination.target_source?.path !== activeTargetPath) delete destination.target_source;
+    } else if (destination.target_model_number == null) {
+        delete destination.target_source;
+    }
     return destination;
 };

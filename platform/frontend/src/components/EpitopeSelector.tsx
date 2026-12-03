@@ -12,6 +12,55 @@
 import { useState, useCallback, useMemo } from 'react';
 import type { Chain, Residue } from '../utils/pdbUtils';
 
+export const canonicalResidueKey = (
+    r: Pick<Residue, 'resNum' | 'iCode'> & { chainId?: string },
+    fallbackChainId?: string,
+): string => `${r.chainId || fallbackChainId || ''}:${r.resNum}${r.iCode || ''}`;
+
+export const compactResidueKey = (
+    r: Pick<Residue, 'resNum' | 'iCode'> & { chainId?: string },
+    fallbackChainId?: string,
+): string => `${r.chainId || fallbackChainId || ''}${r.resNum}${r.iCode || ''}`;
+
+export function buildUnambiguousCompactKeySet(chains: readonly Chain[]): Set<string> {
+    const seenCanonical = new Set<string>();
+    const compactCounts = new Map<string, number>();
+    for (const chain of chains) {
+        for (const residue of chain.residues) {
+            const chainId = residue.chainId || chain.id;
+            const canonical = canonicalResidueKey(residue, chainId);
+            if (seenCanonical.has(canonical)) continue;
+            seenCanonical.add(canonical);
+            if (/^[0-9]/.test(chainId)) continue;
+            const compact = compactResidueKey(residue, chainId);
+            compactCounts.set(compact, (compactCounts.get(compact) ?? 0) + 1);
+        }
+    }
+    const unambiguous = new Set<string>();
+    for (const [compact, count] of compactCounts.entries()) {
+        if (count === 1) unambiguous.add(compact);
+    }
+    return unambiguous;
+}
+
+export function isResidueSelected(
+    residue: Pick<Residue, 'resNum' | 'iCode'> & { chainId?: string },
+    selectedResidues: ReadonlySet<string>,
+    unambiguousCompactKeys: ReadonlySet<string>,
+    fallbackChainId?: string,
+): boolean {
+    if (selectedResidues.has(canonicalResidueKey(residue, fallbackChainId))) return true;
+    const compact = compactResidueKey(residue, fallbackChainId);
+    return unambiguousCompactKeys.has(compact) && selectedResidues.has(compact);
+}
+
+const extractChainIdFromKey = (key: string): string => {
+    const trimmed = key.trim();
+    if (trimmed.includes(':')) return trimmed.split(':')[0].trim() || trimmed[0] || '';
+    const match = /^([A-Za-z_][A-Za-z0-9_]*?)-?[0-9]/.exec(trimmed);
+    return match ? match[1] : trimmed[0] || '';
+};
+
 // Chain colors for visual distinction
 const CHAIN_COLORS: Record<string, { bg: string; border: string; text: string }> = {
     'A': { bg: 'bg-blue-500/20', border: 'border-blue-500', text: 'text-blue-400' },
@@ -49,17 +98,28 @@ export function EpitopeSelector({
 
     // Get all residues flat list for range selection
     const allResidues = useMemo(() =>
-        displayChains.flatMap(chain => chain.residues),
+        displayChains.flatMap(chain => chain.residues.map(residue => (
+            residue.chainId ? residue : { ...residue, chainId: chain.id }
+        ))),
         [displayChains]
     );
 
-    // Create residue key
-    const getResKey = (r: Residue) => `${r.chainId}${r.resNum}${r.iCode || ''}`;
+    const unambiguousCompactKeys = useMemo(() => buildUnambiguousCompactKeySet(chains), [chains]);
+
+    // Create canonical residue key (chain:resNum[iCode])
+    const getResKey = (r: Residue, chainId?: string) => canonicalResidueKey(r, chainId);
 
     // Handle residue click
-    const handleResidueClick = useCallback((residue: Residue, event: React.MouseEvent) => {
-        const key = getResKey(residue);
+    const handleResidueClick = useCallback((residue: Residue, chainId: string, event: React.MouseEvent) => {
+        const key = getResKey(residue, chainId);
+        const compact = compactResidueKey(residue, chainId);
         const newSelection = new Set(selectedResidues);
+        const clearLegacyAlias = (r: Residue, fallbackChain?: string) => {
+            const legacy = compactResidueKey(r, fallbackChain);
+            if (unambiguousCompactKeys.has(legacy)) {
+                newSelection.delete(legacy);
+            }
+        };
 
         if (event.shiftKey && lastClickedResidue) {
             // Range selection: select all between last clicked and current
@@ -71,28 +131,33 @@ export function EpitopeSelector({
                 const end = Math.max(lastIdx, currIdx);
 
                 for (let i = start; i <= end; i++) {
+                    clearLegacyAlias(allResidues[i]);
                     newSelection.add(getResKey(allResidues[i]));
                 }
             }
         } else if (event.ctrlKey || event.metaKey) {
             // Toggle single residue (add or remove)
-            if (newSelection.has(key)) {
+            if (isResidueSelected(residue, newSelection, unambiguousCompactKeys, chainId)) {
                 newSelection.delete(key);
+                if (unambiguousCompactKeys.has(compact)) newSelection.delete(compact);
             } else {
+                if (unambiguousCompactKeys.has(compact)) newSelection.delete(compact);
                 newSelection.add(key);
             }
         } else {
             // Regular click: toggle single residue
-            if (newSelection.has(key)) {
+            if (isResidueSelected(residue, newSelection, unambiguousCompactKeys, chainId)) {
                 newSelection.delete(key);
+                if (unambiguousCompactKeys.has(compact)) newSelection.delete(compact);
             } else {
+                if (unambiguousCompactKeys.has(compact)) newSelection.delete(compact);
                 newSelection.add(key);
             }
         }
 
         setLastClickedResidue(key);
         onSelectionChange(newSelection);
-    }, [selectedResidues, lastClickedResidue, allResidues, onSelectionChange]);
+    }, [selectedResidues, lastClickedResidue, allResidues, unambiguousCompactKeys, onSelectionChange]);
 
     // Get chain color
     const getChainColors = (chainId: string) => CHAIN_COLORS[chainId] || DEFAULT_CHAIN_COLOR;
@@ -138,7 +203,7 @@ export function EpitopeSelector({
             <div className="flex flex-wrap gap-2">
                 {displayChains.map(chain => {
                     const colors = getChainColors(chain.id);
-                    const chainSelectedCount = chain.residues.filter(r => selectedResidues.has(getResKey(r))).length;
+                    const chainSelectedCount = chain.residues.filter(r => isResidueSelected(r, selectedResidues, unambiguousCompactKeys, chain.id)).length;
                     return (
                         <div
                             key={chain.id}
@@ -170,8 +235,8 @@ export function EpitopeSelector({
                         </div>
                         <div className="flex max-h-[52vh] flex-wrap gap-x-0.5 gap-y-4 overflow-auto rounded-lg border border-[var(--border-color)] bg-[var(--bg-primary)] px-3 pb-3 pt-5 pr-2 font-mono text-sm leading-none">
                             {chain.residues.map((residue) => {
-                                const key = getResKey(residue);
-                                const isSelected = selectedResidues.has(key);
+                                const key = getResKey(residue, chain.id);
+                                const isSelected = isResidueSelected(residue, selectedResidues, unambiguousCompactKeys, chain.id);
 
                                 return (
                                     <div key={key} className="relative group">
@@ -182,9 +247,10 @@ export function EpitopeSelector({
 
                                         <button
                                             type="button"
+                                            data-residue-key={key}
                                             aria-label={`${chain.id}${residue.resNum}${residue.iCode || ''} (${residue.resName})`}
                                             aria-pressed={isSelected}
-                                            onClick={(e) => handleResidueClick(residue, e)}
+                                            onClick={(e) => handleResidueClick(residue, chain.id, e)}
                                             className={`w-6 h-6 flex items-center justify-center rounded text-xs transition-colors border ${isSelected
                                                 ? 'bg-accent border-accent text-[var(--text-on-accent)] ring-1 ring-accent'
                                                 : 'bg-[var(--surface-control)] border-transparent text-[var(--text-primary)] hover:border-accent'
@@ -217,7 +283,7 @@ export function EpitopeSelector({
                     <div className="text-xs text-[var(--text-secondary)] mb-2">{selectedLabel}:</div>
                     <div className="flex flex-wrap gap-1">
                         {Array.from(selectedResidues).sort().map(key => {
-                            const chainId = key[0];
+                            const chainId = extractChainIdFromKey(key);
                             const colors = getChainColors(chainId);
                             return (
                                 <span

@@ -457,8 +457,24 @@ async def _observation_refs(job, session, page):
     artifact = await session.scalar(select(JobArtifact).where(
         JobArtifact.owner_job_id == job.id, JobArtifact.attempt == (job.retry_count or 0),
         JobArtifact.logical_path == 'boltzgen/native/filter_summary.json'))
-    if artifact is not None:
-        for record in page['records']:
+    for record in page['records']:
+        design_id = record.get('design_id')
+        structures = [item for item in (record.get('structures') or [])
+                      if isinstance(item, dict) and item.get('artifact_id')]
+        if design_id and structures:
+            primary = next((item for item in structures if item.get('primary')), structures[0])
+            document = {'artifact_id': primary['artifact_id']}
+            if primary.get('target_state') is not None:
+                document['target_state'] = primary['target_state']
+            if primary.get('model') is not None:
+                document['model'] = primary['model']
+            record['candidate_ref'] = {
+                'kind': 'design',
+                'job_id': job.id,
+                'design_id': design_id,
+                'document': document,
+            }
+        elif artifact is not None:
             record['candidate_ref'] = {'kind': 'native_observation', 'job_id': job.id,
                 'publication_ref': artifact.id, 'native_record_id': record['candidate_id']}
     return page

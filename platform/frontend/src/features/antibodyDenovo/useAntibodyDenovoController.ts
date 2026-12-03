@@ -366,16 +366,27 @@ export const useAntibodyDenovoController = (props: AntibodyDenovoTemplateProps) 
         }
         const path = target.targetSource?.path || target.uploadedPath;
         const frameworkPath = framework.sabdabFramework?.filePath || framework.customFrameworkPath;
+        const targetReference = path
+            ? {
+                ...(target.targetSource ?? { type: 'upload' as const, name: path.split('/').pop() || path }),
+                path,
+                name: target.targetSource?.name || path.split('/').pop() || path,
+            }
+            : undefined;
+        const handoffModelNumber = target.availableTargetModels.length === 1
+            && target.availableTargetModels[0]?.modelNumber === target.selectedTargetModel
+            ? undefined
+            : target.selectedTargetModel;
         onOpenNativeRoute({
             ...route,
             sources: route.sources ?? {
                 ...(path ? {
                     target: {
-                        reference: target.targetSource ?? undefined,
+                        reference: targetReference,
                         path,
-                        name: target.targetSource?.name,
+                        name: targetReference?.name,
                         source: target.targetSource?.type,
-                        modelNumber: target.selectedTargetModel,
+                        modelNumber: handoffModelNumber,
                         chain: target.selectedChain,
                         residues: Array.from(target.selectedResidues),
                     },

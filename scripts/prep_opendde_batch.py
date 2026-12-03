@@ -395,25 +395,64 @@ def resolve_epitope_residues(
     residue_positions: dict[tuple[str, int, str], int],
     aliases: dict[str, str],
 ) -> list[tuple[str, int]]:
+    reverse_aliases: dict[str, list[str]] = {}
+    for src_chain, dst_chain in (aliases or {}).items():
+        reverse_aliases.setdefault(dst_chain, []).append(src_chain)
+
+    max_pos_by_chain: dict[str, int] = {}
+    for (cid, _num, _ins), pos in residue_positions.items():
+        if pos > max_pos_by_chain.get(cid, 0):
+            max_pos_by_chain[cid] = pos
+
     result: list[tuple[str, int]] = []
     for token in (raw or '').split(','):
         token = token.strip()
         if not token:
             continue
-        positional = re.fullmatch(r'([^:\s]+)\s*:\s*(-?[0-9]+)', token)
-        if positional:
-            chain, position = positional.group(1), int(positional.group(2))
-        else:
-            matches = [
-                (chain, position)
-                for (chain, number, insertion), position in residue_positions.items()
-                if token == f'{chain}{number}{insertion}'
-            ]
-            if len(matches) != 1:
-                warnings.warn(f'Epitope {token!r} has no unique selected source residue')
+        colon = re.fullmatch(r'([^:\s]+)\s*:\s*(-?[0-9]+)([A-Za-z]?)', token)
+        if colon:
+            chain, number, insertion = colon.group(1), int(colon.group(2)), colon.group(3)
+            if (chain, number, insertion) in residue_positions:
+                result.append((aliases.get(chain, chain), residue_positions[(chain, number, insertion)]))
                 continue
-            chain, position = matches[0]
-        result.append((aliases.get(chain, chain), position))
+            rev_matches = [
+                (chain, residue_positions[(src_c, number, insertion)])
+                for src_c in reverse_aliases.get(chain, ())
+                if (src_c, number, insertion) in residue_positions
+            ]
+            if len(rev_matches) == 1:
+                result.append(rev_matches[0])
+                continue
+            if not insertion and number >= 1:
+                if chain in max_pos_by_chain:
+                    if number <= max_pos_by_chain[chain]:
+                        result.append((aliases.get(chain, chain), number))
+                        continue
+                elif chain in reverse_aliases:
+                    rev_max = max((max_pos_by_chain.get(src_c, 0) for src_c in reverse_aliases[chain]), default=0)
+                    if number <= rev_max:
+                        result.append((chain, number))
+                        continue
+                elif not residue_positions:
+                    result.append((aliases.get(chain, chain), number))
+                    continue
+            warnings.warn(f'Epitope {token!r} has no unique selected source residue')
+            continue
+        matches = [
+            (aliases.get(chain, chain), position)
+            for (chain, number, insertion), position in residue_positions.items()
+            if token == f'{chain}{number}{insertion}'
+        ]
+        if not matches:
+            matches = [
+                (aliases[chain], position)
+                for (chain, number, insertion), position in residue_positions.items()
+                if chain in aliases and token == f'{aliases[chain]}{number}{insertion}'
+            ]
+        if len(matches) != 1:
+            warnings.warn(f'Epitope {token!r} has no unique selected source residue')
+            continue
+        result.append(matches[0])
     return result
 
 
@@ -617,13 +656,20 @@ def build_entry(
                 f'OpenDDE v2 distance_constraint.site max_distance must be in (0, {MAX_DISTANCE_CONSTRAINT_ANGSTROM}]; got {max_dist}'
             )
         source_selectors = [{'entity': entity_by_chain[cid], 'copy': 1} for cid in binder_ordered]
+        seq_len_by_chain = {cid: len(seq) for cid, seq in chain_sequences}
         positions_by_entity: OrderedDict[int, list[int]] = OrderedDict()
         for chain_id, position in epitope_residues:
-            if chain_id in target_chain_ids and chain_id in entity_by_chain and position > 0:
+            pos = int(position)
+            if (
+                chain_id in target_chain_ids
+                and chain_id in entity_by_chain
+                and chain_id not in binder_ordered
+                and 1 <= pos <= seq_len_by_chain[chain_id]
+            ):
                 entity_idx = entity_by_chain[chain_id]
                 bucket = positions_by_entity.setdefault(entity_idx, [])
-                if position not in bucket:
-                    bucket.append(int(position))
+                if pos not in bucket:
+                    bucket.append(pos)
         site_selectors = [
             {'entity': entity_idx, 'copy': 1, 'positions': positions}
             for entity_idx, positions in positions_by_entity.items()

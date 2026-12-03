@@ -19,7 +19,50 @@ import {
     initialInvocationSteps,
     themedPanelStyle,
 } from './helpers';
+import type { ChainResidueIndexEntry } from '../../features/opendde/chemistry/OpenDDEBinderConstraintEditor';
 import type { AntibodyDenovoController } from './useAntibodyDenovoController';
+
+export function normalizeBc2HotspotTokens(
+    targets: ReadonlyArray<Record<string, unknown>>,
+    targetChainResidues?: readonly ChainResidueIndexEntry[],
+): string[] {
+    const chainIds = new Set((targetChainResidues ?? []).map((c) => c.id));
+    const unambiguousCompactToCanonical = new Map<string, string>();
+    const compactCounts = new Map<string, number>();
+    for (const chain of targetChainResidues ?? []) {
+        if (/^[0-9]/.test(chain.id)) continue;
+        for (const res of chain.residues) {
+            const iCode = (res.iCode || '').trim();
+            const compact = `${chain.id}${res.resNum}${iCode}`;
+            const canonical = `${chain.id}:${res.resNum}${iCode}`;
+            compactCounts.set(compact, (compactCounts.get(compact) ?? 0) + 1);
+            unambiguousCompactToCanonical.set(compact, canonical);
+        }
+    }
+    for (const [compact, count] of compactCounts.entries()) {
+        if (count > 1) unambiguousCompactToCanonical.delete(compact);
+    }
+    return targets.flatMap((t) => {
+        const explicitChains = typeof t.chains === 'string' && t.chains.trim()
+            ? t.chains.split(/[,; ]+/).map((c) => c.trim()).filter(Boolean)
+            : [];
+        const defaultChain = explicitChains[0] || '';
+        if (typeof t.hotspots !== 'string' || !t.hotspots.trim()) return [];
+        return t.hotspots.split(/[,; ]+/).map((tok) => tok.trim()).filter(Boolean).map((tok) => {
+            if (tok.includes(':')) return tok;
+            const mapped = unambiguousCompactToCanonical.get(tok);
+            if (mapped) return mapped;
+            if (defaultChain && /^-?[0-9]+[A-Za-z]?(?:[ ]*-[ ]*-?[0-9]+[A-Za-z]?)?$/.test(tok)) {
+                return `${defaultChain}:${tok}`;
+            }
+            const compactSingle = /^([A-Za-z_][A-Za-z0-9_]*?)(-?[0-9]+)([A-Za-z]?)$/.exec(tok);
+            if (compactSingle && (explicitChains.includes(compactSingle[1]) || chainIds.has(compactSingle[1]))) {
+                return `${compactSingle[1]}:${compactSingle[2]}${compactSingle[3] || ''}`;
+            }
+            return tok;
+        });
+    });
+}
 
 interface BindCraft2WorkspacePanelProps {
     controller: AntibodyDenovoController;
@@ -46,16 +89,18 @@ export const BindCraft2WorkspacePanel = ({ controller }: BindCraft2WorkspacePane
     const bc2ActiveTargets = Array.isArray(bc2Settings.targets)
         ? (bc2Settings.targets as Array<Record<string, unknown>>).filter((t) => t && t.objective !== 'detarget')
         : [];
-    const bc2Hotspots = bc2ActiveTargets.flatMap((t) =>
-        typeof t.hotspots === 'string' && t.hotspots.trim()
-            ? t.hotspots.split(/[,; ]+/).map((tok) => tok.trim()).filter(Boolean)
-            : [],
-    );
-    const bc2TargetChains = [...new Set(bc2ActiveTargets.flatMap((t) =>
+    const bc2TargetChainResidues = controller.target?.activeTargetModel?.chains?.length
+        ? controller.target.activeTargetModel.chains
+        : (controller.target?.parsedChains?.length ? controller.target.parsedChains : undefined);
+    const bc2Hotspots = normalizeBc2HotspotTokens(bc2ActiveTargets, bc2TargetChainResidues);
+    const bc2ExplicitTargetChains = [...new Set(bc2ActiveTargets.flatMap((t) =>
         typeof t.chains === 'string' && t.chains.trim()
             ? t.chains.split(/[,; ]+/).map((c) => c.trim()).filter(Boolean)
             : [],
     ))];
+    const bc2TargetChains = bc2ExplicitTargetChains.length > 0
+        ? bc2ExplicitTargetChains
+        : (bc2TargetChainResidues?.map((c) => c.id) ?? []);
     return (
         <BindCraft2Campaign
             name={jobName} onNameChange={setJobName} onBack={onBack}
@@ -79,6 +124,7 @@ export const BindCraft2WorkspacePanel = ({ controller }: BindCraft2WorkspacePane
                             onChange={setRoundDraft}
                             selectedHotspots={bc2Hotspots}
                             targetChains={bc2TargetChains.length > 0 ? bc2TargetChains : undefined}
+                            targetChainResidues={bc2TargetChainResidues}
                         />
                     ) : (
                         <InitialInvocationSettings
@@ -86,6 +132,7 @@ export const BindCraft2WorkspacePanel = ({ controller }: BindCraft2WorkspacePane
                             onChange={(draft) => setInitialInvocationDraft(draft)}
                             selectedHotspots={bc2Hotspots}
                             targetChains={bc2TargetChains.length > 0 ? bc2TargetChains : undefined}
+                            targetChainResidues={bc2TargetChainResidues}
                         />
                     )}
                 </div>

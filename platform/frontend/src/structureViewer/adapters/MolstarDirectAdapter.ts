@@ -169,7 +169,7 @@ const componentTypeForLocation = (location: StructureElement.Location): Structur
     }
 };
 
-const queryLoci = (params: readonly MolstarDirectQuery[], structure: Structure): StructureElement.Loci => {
+export const queryLoci = (params: readonly MolstarDirectQuery[], structure: Structure): StructureElement.Loci => {
     const queries = params.map((param) => {
         return Queries.generators.atoms({
             ...(param.entity_id ? {

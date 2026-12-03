@@ -290,11 +290,19 @@ process ProtenixFromComplex {
     if (model_name != 'protenix-v2') {
         throw new IllegalArgumentException("Protenix is pinned to V2 weights; received ${model_name}")
     }
+    def hasExplicitEpitope = !epitopeResiduesCsv.toString().trim().isEmpty()
     def fixedTargetSourcePath = params.fixed_target_source_path ?: ''
     def resolvedFixedTargetSourcePath = fixedTargetSourcePath
     if (fixedTargetSourcePath && !fixedTargetSourcePath.startsWith('/')) {
         resolvedFixedTargetSourcePath = "${params.code_root}/${fixedTargetSourcePath}".replaceAll('/+', '/')
     }
+    def constraintTargetSourcePath = fixedTargetSourcePath ?: (hasExplicitEpitope ? (params.target_pdb ?: '') : '')
+    def resolvedConstraintTargetSourcePath = constraintTargetSourcePath
+    if (constraintTargetSourcePath && !constraintTargetSourcePath.startsWith('/')) {
+        resolvedConstraintTargetSourcePath = "${params.code_root}/${constraintTargetSourcePath}".replaceAll('/+', '/')
+    }
+    def constraintSourceTargetChains = params.fixed_target_source_chains ?: (hasExplicitEpitope ? (params.antigen_chains ?: params.target_chains ?: '') : '')
+    def constraintTargetModelNumber = params.fixed_target_model_number != null ? params.fixed_target_model_number : (hasExplicitEpitope ? params.target_model_number : null)
     def effective_model = 'protenix-v2'
 
     """
@@ -381,18 +389,19 @@ process ProtenixFromComplex {
     PROTENIX_INPUT_JSON="${complex_json}"
     # The wrapper prepares per-chain template-search inputs and preserves
     # explicit native hit files; the mmCIF database is configured by PROTENIX_ROOT_DIR.
+    RESOLVED_CONSTRAINT_TARGET_SOURCE_PATH="${resolvedConstraintTargetSourcePath}"
     python3 ${params.code_root}/scripts/prepare_protenix_constraints.py \\
         --input_json "\$PROTENIX_INPUT_JSON" \\
         --output_json protenix_input_conditioned.json \\
         --binder_chains "${binderChainCsv}" \\
         --predicted_target_chains "${params.target_chains ?: ''}" \\
         --epitope_residues "${epitopeResiduesCsv}" \\
-        --target_pdb "\$RESOLVED_FIXED_TARGET_SOURCE_PATH" \\
-        --source_target_chains "${params.fixed_target_source_chains ?: ''}" \\
-        --auto-pocket-if-missing \\
+        --target_pdb "\$RESOLVED_CONSTRAINT_TARGET_SOURCE_PATH" \\
+        --source_target_chains "${constraintSourceTargetChains}" \\
+        ${hasExplicitEpitope ? '' : '--auto-pocket-if-missing'} \\
         --auto-pocket-max-residues ${params.protenix_auto_pocket_residue_count ?: 24} \\
         --pocket-max-distance ${params.protenix_pocket_max_distance ?: 8.0} \\
-        ${params.fixed_target_model_number ? '--target_model_number ' + params.fixed_target_model_number : ''} \\
+        ${constraintTargetModelNumber != null ? '--target_model_number ' + constraintTargetModelNumber : ''} \\
         2>&1 | tee -a protenix_msa_prep.log
     PROTENIX_INPUT_JSON="protenix_input_conditioned.json"
     if [ "${use_msa}" = "true" ]; then

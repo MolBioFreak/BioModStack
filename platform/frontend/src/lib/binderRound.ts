@@ -1,3 +1,4 @@
+import { activeInvocationPlan, type InvocationDraftStage } from './binderInvocationPlan';
 import type { NativeBinderParameter } from './nativeBinderAuthoring';
 
 export const binderRoundDesigners = ['proteinmpnn', 'fampnn', 'caliby_binder'] as const;
@@ -44,11 +45,36 @@ export function roundStageParams(model: string, values: Record<string, UntypedAp
         .map(([key, value]) => [key, prediction && blindFixedParameters.has(key) ? false : value]));
 }
 
+function isDisabledV2PostGenerationPlan(values?: Record<string, UntypedApiValue>): boolean {
+    if (!values) return false;
+    const rawInvocation = values.invocation_draft as { enabled?: unknown; stages?: unknown } | null | undefined;
+    if (rawInvocation && typeof rawInvocation === 'object' && !Array.isArray(rawInvocation)) {
+        if (rawInvocation.enabled === false) return true;
+        if (Array.isArray(rawInvocation.stages)) {
+            const stages = rawInvocation.stages.filter(
+                (item): item is InvocationDraftStage => Boolean(item && typeof item === 'object' && 'stage' in item),
+            );
+            return activeInvocationPlan(stages).stages.length === 0;
+        }
+    }
+    if (Object.hasOwn(values, 'sequence_design')) {
+        const seq = values.sequence_design as { schema_version?: unknown; enabled?: unknown; round_plan?: { stages?: unknown } } | null | undefined;
+        if (seq === null) return true;
+        if (seq && typeof seq === 'object' && !Array.isArray(seq) && seq.schema_version === 2) {
+            if (seq.enabled === false) return true;
+            if (Array.isArray(seq.round_plan?.stages) && seq.round_plan.stages.length === 0) return true;
+        }
+    }
+    return false;
+}
+
 export function hydrateBinderRound(values?: Record<string, UntypedApiValue>): BinderRoundDraft {
     const saved = values?.binder_round as BinderRoundRequest | undefined;
     const request: BinderRoundRequest = saved ? structuredClone(saved) : {
-        // An explicit null is a retained generation-only request, not a fresh default.
-        schema_version: 1, enabled: !Object.hasOwn(values ?? {}, 'binder_round'),
+        // An explicit null or disabled v2 post-generation plan is a retained
+        // generation-only request, not a fresh default.
+        schema_version: 1,
+        enabled: !Object.hasOwn(values ?? {}, 'binder_round') && !isDisabledV2PostGenerationPlan(values),
         sequence_design: { model_id: 'fampnn', params: {} },
         prediction: { model_id: 'protenix', params: {} }, binder_chains: [], target_chains: [],
     };

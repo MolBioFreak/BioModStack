@@ -29,6 +29,10 @@ process PrepOpenDDEDesignRequest {
     def taskName = (params.opendde_design_task ?: params.pcad_task ?: 'unconditional').toString().trim()
     def targetLengths = (params.opendde_target_lengths ?: params.pcad_target_lengths ?: '100').toString().trim()
     def numDesigns = params.pcad_num_designs ?: params.opendde_n_sample ?: 5
+    def motifModelVal = params.opendde_motif_model_number != null ? params.opendde_motif_model_number : params.motif_model_number
+    def motifModelFlag = (motifModelVal != null && motifModelVal.toString().trim()) ? '--motif-model-number ' + motifModelVal.toString().trim() : ''
+    def targetModelVal = params.opendde_target_model_number != null ? params.opendde_target_model_number : params.target_model_number
+    def targetModelFlag = (targetModelVal != null && targetModelVal.toString().trim()) ? '--target-model-number ' + targetModelVal.toString().trim() : ''
     """
     mkdir -p protein_cad_inputs
     python3 ${params.code_root}/scripts/opendde_backbone_design.py \
@@ -43,9 +47,11 @@ process PrepOpenDDEDesignRequest {
         --binder-polymer-type "${params.opendde_binder_polymer_type ?: 'protein'}" \
         --binder-count ${params.opendde_binder_count ?: 1} \
         --motif-structure-path "${params.opendde_motif_structure_path ?: ''}" \
+        ${motifModelFlag} \
         --motif-contig "${params.opendde_motif_contig ?: ''}" \
         --motif-ranges-json ${jsonArg(params.opendde_motif_ranges, 'null')} \
         --target-structure-path "${params.opendde_target_structure_path ?: ''}" \
+        ${targetModelFlag} \
         --target-chains "${params.opendde_target_chains ?: ''}" \
         --target-sequence "${params.opendde_target_sequence ?: ''}" \
         --target-dna-sequence "${params.opendde_target_dna_sequence ?: ''}" \

@@ -69,7 +69,9 @@ DNA_RES_MAP: dict[str, str] = {'DA': 'A', 'DC': 'C', 'DG': 'G', 'DT': 'T', 'DN':
 RNA_RES_MAP: dict[str, str] = {'A': 'A', 'C': 'C', 'G': 'G', 'U': 'U', 'N': 'N'}
 MASKED_RES_COMP_IDS = frozenset({'UNK', 'N', 'DN'})
 
-_CONTIG_MOTIF_RE = re.compile(r'^([A-Za-z])(\d+)(?:-(\d+))?$')
+_CONTIG_MOTIF_COLON_RE = re.compile(r'^([A-Za-z0-9_]+):(-?\d+)([A-Za-z]?)(?:-(-?\d+)([A-Za-z]?))?$')
+_CONTIG_MOTIF_COMPACT_RE = re.compile(r'^([A-Za-z])(-?\d+)([A-Za-z]?)(?:-(-?\d+)([A-Za-z]?))?$')
+_CONTIG_MOTIF_RE = _CONTIG_MOTIF_COMPACT_RE
 _CONTIG_SPAN_RE = re.compile(r'^(\d+)(?:-(\d+))?$')
 _SAMPLE_CIF_RE = re.compile(r'^(.+)_sample_(\d+)\.cif$', re.IGNORECASE)
 _SEED_DIR_RE = re.compile(r'^seed_(-?\d+)$')
@@ -297,15 +299,47 @@ def _tokenize_cif_line(line: str) -> list[str]:
     return tokens
 
 
+def _parse_optional_model_number(raw: Any, field_name: str = 'model_number') -> int | None:
+    if raw is None:
+        return None
+    if isinstance(raw, bool):
+        raise ValueError(f'{field_name} must be a positive integer, not boolean: {raw!r}')
+    if isinstance(raw, str):
+        stripped = raw.strip()
+        if not stripped or stripped.lower() == 'null':
+            return None
+        raw = stripped
+    try:
+        val = int(raw)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f'Invalid {field_name} {raw!r}; expected positive integer') from exc
+    if val <= 0:
+        raise ValueError(f'{field_name} must be >= 1, got {val}')
+    return val
+
+
+def _cif_field(row: dict[str, str], *names: str, default: str = '') -> str:
+    for name in names:
+        val = (row.get(name) or '').strip()
+        if val and val not in {'.', '?'}:
+            return val
+    return default
+
+
 def parse_mmcif_atom_sites(cif_path: Path) -> list[dict[str, str]]:
-    '''Extract all _atom_site loop records from an mmCIF file in pure Python.'''
+    '''Extract all _atom_site loop (or single-record key-value) records from an mmCIF file in pure Python.'''
     lines = Path(cif_path).read_text(encoding='utf-8').splitlines()
     records: list[dict[str, str]] = []
+    single_row: dict[str, str] = {}
     idx = 0
     total = len(lines)
     while idx < total:
         stripped = lines[idx].strip()
         if stripped != 'loop_':
+            if stripped.startswith('_atom_site.'):
+                toks = _tokenize_cif_line(lines[idx])
+                if len(toks) >= 2 and toks[0].startswith('_atom_site.'):
+                    single_row[toks[0].split('.', 1)[1]] = toks[1]
             idx += 1
             continue
         idx += 1
@@ -342,6 +376,8 @@ def parse_mmcif_atom_sites(cif_path: Path) -> list[dict[str, str]]:
                 pending = pending[ncols:]
                 records.append(dict(zip(short_cols, row_tokens)))
             idx += 1
+    if not records and single_row:
+        records.append(single_row)
     return records
 
 
@@ -367,11 +403,17 @@ def _residue_to_one_letter(comp_id: str, polymer_type: str) -> str:
     return THREE_TO_ONE_AA.get(code, 'X')
 
 
-def extract_chains_from_structure(structure_path: Path) -> dict[str, dict[str, Any]]:
+def extract_chains_from_structure(
+    structure_path: Path,
+    *,
+    model_number: int | None = None,
+) -> dict[str, dict[str, Any]]:
     '''Extract polymer chains and ordered residue tables from a PDB or mmCIF file.'''
     path = Path(structure_path)
     if not path.is_file():
         raise FileNotFoundError(f'Structure file not found: {path}')
+    requested_model = _parse_optional_model_number(model_number, 'model_number')
+    effective_model = requested_model if requested_model is not None else 1
     suffix = path.suffix.lower()
     raw_residues: dict[str, list[tuple[int, str, str]]] = {}
     seen_res: dict[str, set[tuple[int, str]]] = {}
@@ -380,43 +422,66 @@ def extract_chains_from_structure(structure_path: Path) -> dict[str, dict[str, A
         atom_sites = parse_mmcif_atom_sites(path)
         if not atom_sites:
             raise ValueError(f'No _atom_site records found in mmCIF: {path}')
+        available_models: set[int] = set()
         for row in atom_sites:
-            group = row.get('group_PDB', 'ATOM').upper()
+            group = _cif_field(row, 'group_PDB', default='ATOM').upper()
             if group != 'ATOM':
                 continue
-            model_num = row.get('pdbx_PDB_model_num', '1')
-            if model_num not in {'1', '.', '?'}:
+            model_raw = _cif_field(row, 'pdbx_PDB_model_num', default='1')
+            try:
+                row_model = int(model_raw)
+            except ValueError:
                 continue
-            alt_id = row.get('label_alt_id', '.')
-            if alt_id not in {'.', '?', '', 'A'}:
+            available_models.add(row_model)
+            if row_model != effective_model:
                 continue
-            chain = (row.get('auth_asym_id') or row.get('label_asym_id') or 'A').strip()
-            seq_str = row.get('auth_seq_id') or row.get('label_seq_id') or ''
-            if seq_str in {'.', '?', ''}:
+            alt_id = _cif_field(row, 'label_alt_id', default='')
+            if alt_id and alt_id != 'A':
+                continue
+            chain = _cif_field(row, 'auth_asym_id', 'label_asym_id', default='A')
+            seq_str = _cif_field(row, 'auth_seq_id', 'label_seq_id', default='')
+            if not seq_str:
                 continue
             try:
                 resseq = int(seq_str)
             except ValueError:
                 continue
-            icode = row.get('pdbx_PDB_ins_code', '')
-            if icode in {'.', '?'}:
-                icode = ''
-            comp_id = (row.get('auth_comp_id') or row.get('label_comp_id') or 'UNK').strip().upper()
+            icode = _cif_field(row, 'pdbx_PDB_ins_code', default='')
+            comp_id = _cif_field(row, 'auth_comp_id', 'label_comp_id', default='UNK').upper()
             key = (resseq, icode)
             bucket = seen_res.setdefault(chain, set())
             if key not in bucket:
                 bucket.add(key)
                 raw_residues.setdefault(chain, []).append((resseq, icode, comp_id))
+        if requested_model is not None and requested_model not in available_models:
+            raise ValueError(
+                f'Requested model {requested_model} not found in {path}; '
+                f'available models: {sorted(available_models)}'
+            )
     elif suffix in {'.pdb', '.ent'}:
-        in_model = 1
+        saw_model_records = False
+        selected_model_found = False
+        in_model: int | None = None
         for line in path.read_text(encoding='utf-8').splitlines():
             if line.startswith('MODEL'):
+                saw_model_records = True
                 parts = line.split()
-                if len(parts) > 1 and parts[1].isdigit():
-                    in_model = int(parts[1])
-            elif line.startswith('ENDMDL') and in_model == 1:
-                break
-            elif line.startswith('ATOM  ') and in_model == 1:
+                in_model = None
+                if len(parts) > 1:
+                    try:
+                        in_model = int(parts[1])
+                    except ValueError:
+                        in_model = None
+                if in_model == effective_model:
+                    selected_model_found = True
+            elif line.startswith('ENDMDL'):
+                if in_model == effective_model:
+                    break
+                in_model = None
+            elif line.startswith('ATOM  '):
+                active_model = in_model if saw_model_records else 1
+                if active_model != effective_model:
+                    continue
                 alt = line[16:17].strip()
                 if alt and alt != 'A':
                     continue
@@ -435,6 +500,11 @@ def extract_chains_from_structure(structure_path: Path) -> dict[str, dict[str, A
                 if key not in bucket:
                     bucket.add(key)
                     raw_residues.setdefault(chain, []).append((resseq, icode, comp_id))
+        if requested_model is not None:
+            if saw_model_records and not selected_model_found:
+                raise ValueError(f'Requested model {requested_model} not found in {path}')
+            if not saw_model_records and requested_model != 1:
+                raise ValueError(f'Requested model {requested_model} not found in {path}')
     else:
         raise ValueError(f'Unsupported structure file extension {suffix!r}; expected .pdb or .cif')
 
@@ -699,6 +769,98 @@ def inspect_raw_cif_chains(cif_path: Path) -> dict[str, Any]:
 # Masked Task Compiler (Unconditional / Motif Scaffolding / Target Binder)
 # ---------------------------------------------------------------------------
 
+def _parse_motif_contig_segment(seg: str) -> tuple[str, int, str, int, str] | None:
+    '''Parse motif contig token (A:-5, A-5, A:-5-10, A:7, A:7A, A:7A-10, A1-12).'''
+    match = _CONTIG_MOTIF_COLON_RE.match(seg) or _CONTIG_MOTIF_COMPACT_RE.match(seg)
+    if not match:
+        return None
+    chain_id = match.group(1)
+    start = int(match.group(2))
+    start_icode = (match.group(3) or '').strip()
+    if match.group(4) is not None:
+        end = int(match.group(4))
+        end_icode = (match.group(5) or '').strip()
+    else:
+        end = start
+        end_icode = start_icode
+    return chain_id, start, start_icode, end, end_icode
+
+
+def _resolve_chain_motif_residues(
+    chain_info: dict[str, Any],
+    *,
+    chain_id: str,
+    start: int,
+    start_icode: str,
+    end: int,
+    end_icode: str,
+    label: str,
+) -> list[dict[str, Any]]:
+    if end < start or (end == start and end_icode < start_icode):
+        raise ValueError(f'Invalid motif contig range {label!r}: start must be <= end')
+
+    ordered_residues = chain_info['residues']
+    res_by_key: dict[tuple[int, str], dict[str, Any]] = {}
+    idx_by_key: dict[tuple[int, str], int] = {}
+    for idx, entry in enumerate(ordered_residues):
+        key = (int(entry['resseq']), str(entry.get('icode') or '').strip())
+        if key not in res_by_key:
+            res_by_key[key] = entry
+            idx_by_key[key] = idx
+
+    start_key = (start, start_icode)
+    end_key = (end, end_icode)
+
+    if start_key == end_key:
+        entry = res_by_key.get(start_key)
+        if entry is None:
+            raise ValueError(
+                f'Motif contig {label!r} references missing residue {chain_id}:{start}{start_icode} on chain {chain_id!r}'
+            )
+        return [entry]
+
+    if start_key not in res_by_key:
+        raise ValueError(
+            f'Motif contig {label!r} references missing start residue {chain_id}:{start}{start_icode} on chain {chain_id!r}'
+        )
+    if end_key not in res_by_key:
+        raise ValueError(
+            f'Motif contig {label!r} references missing end residue {chain_id}:{end}{end_icode} on chain {chain_id!r}'
+        )
+
+    if start_icode or end_icode:
+        start_idx = idx_by_key[start_key]
+        end_idx = idx_by_key[end_key]
+        if end_idx < start_idx:
+            raise ValueError(
+                f'Invalid motif contig range {label!r}: end {chain_id}:{end}{end_icode} precedes start {chain_id}:{start}{start_icode}'
+            )
+        return ordered_residues[start_idx:end_idx + 1]
+
+    selected: list[dict[str, Any]] = []
+    missing_nums: list[int] = []
+    skip_zero = (
+        start < 0 < end
+        and (0, '') not in res_by_key
+        and (-1, '') in idx_by_key
+        and (1, '') in idx_by_key
+        and idx_by_key[(1, '')] == idx_by_key[(-1, '')] + 1
+    )
+    for pos in range(start, end + 1):
+        if pos == 0 and skip_zero:
+            continue
+        entry = res_by_key.get((pos, ''))
+        if entry is None:
+            missing_nums.append(pos)
+        else:
+            selected.append(entry)
+    if missing_nums:
+        raise ValueError(
+            f'Motif contig {label!r} references missing residue(s) {missing_nums[:5]} on chain {chain_id!r}'
+        )
+    return selected
+
+
 def _compile_contig_sequence(
     structure_chains: dict[str, dict[str, Any]],
     contig: str,
@@ -720,38 +882,32 @@ def _compile_contig_sequence(
     saw_scaffold = False
 
     for seg in segments:
-        m_motif = _CONTIG_MOTIF_RE.match(seg)
-        if m_motif:
-            chain_id = m_motif.group(1)
-            start = int(m_motif.group(2))
-            end = int(m_motif.group(3)) if m_motif.group(3) is not None else start
-            if start <= 0 or end < start:
-                raise ValueError(f'Invalid motif contig range {seg!r}: start must be >= 1 and <= end')
+        parsed_motif = _parse_motif_contig_segment(seg)
+        if parsed_motif is not None:
+            chain_id, start, start_icode, end, end_icode = parsed_motif
             chain_info = structure_chains.get(chain_id)
             if chain_info is None:
                 raise ValueError(
                     f'Motif contig references absent chain {chain_id!r}; available chains: {sorted(structure_chains)}'
                 )
-            res_by_num = {r['resseq']: r for r in chain_info['residues']}
-            extracted: list[str] = []
-            missing_nums: list[int] = []
-            for pos in range(start, end + 1):
-                entry = res_by_num.get(pos)
-                if entry is None:
-                    missing_nums.append(pos)
-                else:
-                    extracted.append(entry['one_letter'])
-            if missing_nums:
-                raise ValueError(
-                    f'Motif contig {seg!r} references missing residue(s) {missing_nums[:5]} on chain {chain_id!r}'
-                )
-            seq_part = ''.join(extracted)
+            resolved = _resolve_chain_motif_residues(
+                chain_info,
+                chain_id=chain_id,
+                start=start,
+                start_icode=start_icode,
+                end=end,
+                end_icode=end_icode,
+                label=seg,
+            )
+            seq_part = ''.join(r['one_letter'] for r in resolved)
             pieces.append(seq_part)
             mapping.append({
                 'kind': 'motif',
                 'source_chain': chain_id,
                 'source_start': start,
                 'source_end': end,
+                'source_start_icode': start_icode,
+                'source_end_icode': end_icode,
                 'designed_start': cursor,
                 'designed_end': cursor + len(seq_part) - 1,
                 'length': len(seq_part),
@@ -788,7 +944,7 @@ def _compile_contig_sequence(
 
         raise ValueError(
             f'Invalid motif contig segment {seg!r}; expected scaffold length (e.g. 10 or 8-15) '
-            'or chain range (e.g. A1-12).'
+            'or chain range (e.g. A1-12, A:-5-10, A:7A).'
         )
 
     if not saw_motif:
@@ -822,22 +978,34 @@ def _compile_motif_ranges(
         chain_id = str(item.get('chain') or '').strip()
         start = int(item['start'])
         end = int(item['end'])
+        default_icode = str(item.get('icode') or item.get('insertion_code') or '').strip()
+        start_icode = str(item.get('start_icode') if item.get('start_icode') is not None else default_icode).strip()
+        end_icode = str(
+            item.get('end_icode')
+            if item.get('end_icode') is not None
+            else (default_icode if start == end else '')
+        ).strip()
         chain_info = structure_chains.get(chain_id)
         if chain_info is None:
             raise ValueError(f'motif_ranges references absent chain {chain_id!r}')
-        res_by_num = {r['resseq']: r for r in chain_info['residues']}
-        extracted = []
-        for pos in range(start, end + 1):
-            if pos not in res_by_num:
-                raise ValueError(f'motif_ranges missing residue {chain_id}:{pos}')
-            extracted.append(res_by_num[pos]['one_letter'])
-        seq_part = ''.join(extracted)
+        resolved = _resolve_chain_motif_residues(
+            chain_info,
+            chain_id=chain_id,
+            start=start,
+            start_icode=start_icode,
+            end=end,
+            end_icode=end_icode,
+            label=f'{chain_id}:{start}{start_icode}-{end}{end_icode}',
+        )
+        seq_part = ''.join(r['one_letter'] for r in resolved)
         pieces.append(seq_part)
         mapping.append({
             'kind': 'motif',
             'source_chain': chain_id,
             'source_start': start,
             'source_end': end,
+            'source_start_icode': start_icode,
+            'source_end_icode': end_icode,
             'designed_start': cursor,
             'designed_end': cursor + len(seq_part) - 1,
             'length': len(seq_part),
@@ -915,7 +1083,13 @@ def _collect_target_components(spec: dict[str, Any]) -> tuple[list[dict[str, Any
 
     target_struct = str(spec.get('target_structure_path') or '').strip()
     if target_struct:
-        extracted = extract_chains_from_structure(Path(target_struct))
+        raw_target_model = (
+            spec.get('target_model_number')
+            if spec.get('target_model_number') is not None
+            else spec.get('opendde_target_model_number')
+        )
+        target_model_number = _parse_optional_model_number(raw_target_model, 'target_model_number')
+        extracted = extract_chains_from_structure(Path(target_struct), model_number=target_model_number)
         raw_chains = spec.get('target_chains')
         if isinstance(raw_chains, str) and raw_chains.strip():
             wanted = [c.strip() for c in raw_chains.split(',') if c.strip()]
@@ -1202,7 +1376,13 @@ def compile_backbone_design_tasks(spec: dict[str, Any]) -> tuple[list[dict[str, 
             if all(ch == wildcard for ch in seq):
                 raise ValueError('Motif scaffolding masked_sequence must contain at least one fixed motif residue')
         elif motif_struct and (motif_contig or motif_ranges):
-            extracted = extract_chains_from_structure(Path(motif_struct))
+            raw_motif_model = (
+                spec.get('motif_model_number')
+                if spec.get('motif_model_number') is not None
+                else spec.get('opendde_motif_model_number')
+            )
+            motif_model_number = _parse_optional_model_number(raw_motif_model, 'motif_model_number')
+            extracted = extract_chains_from_structure(Path(motif_struct), model_number=motif_model_number)
             if motif_contig:
                 seq, mapping = _compile_contig_sequence(
                     extracted, motif_contig, polymer_type=polymer_type, rng_seed=seeds[0]
@@ -1666,9 +1846,11 @@ def prepare_request_bundle(args: argparse.Namespace) -> dict[str, Any]:
         'binder_polymer_type': args.binder_polymer_type,
         'binder_count': args.binder_count,
         'motif_structure_path': args.motif_structure_path,
+        'motif_model_number': getattr(args, 'motif_model_number', None),
         'motif_contig': args.motif_contig,
         'motif_ranges': args.motif_ranges_json,
         'target_structure_path': args.target_structure_path,
+        'target_model_number': getattr(args, 'target_model_number', None),
         'target_chains': args.target_chains,
         'target_sequence': args.target_sequence,
         'target_dna_sequence': args.target_dna_sequence,
@@ -1716,9 +1898,11 @@ def prepare_request_bundle(args: argparse.Namespace) -> dict[str, Any]:
         'opendde_binder_polymer_type': 'binder_polymer_type',
         'opendde_binder_count': 'binder_count',
         'opendde_motif_structure_path': 'motif_structure_path',
+        'opendde_motif_model_number': 'motif_model_number',
         'opendde_motif_contig': 'motif_contig',
         'opendde_motif_ranges': 'motif_ranges',
         'opendde_target_structure_path': 'target_structure_path',
+        'opendde_target_model_number': 'target_model_number',
         'opendde_target_chains': 'target_chains',
         'opendde_target_sequence': 'target_sequence',
         'opendde_target_dna_sequence': 'target_dna_sequence',
@@ -1806,9 +1990,11 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument('--binder-polymer-type', default='protein')
     parser.add_argument('--binder-count', type=int, default=1)
     parser.add_argument('--motif-structure-path', default='')
+    parser.add_argument('--motif-model-number', type=int, default=None)
     parser.add_argument('--motif-contig', default='')
     parser.add_argument('--motif-ranges-json', type=json.loads, default=None)
     parser.add_argument('--target-structure-path', default='')
+    parser.add_argument('--target-model-number', type=int, default=None)
     parser.add_argument('--target-chains', default='')
     parser.add_argument('--target-sequence', default='')
     parser.add_argument('--target-dna-sequence', default='')

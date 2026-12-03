@@ -29,6 +29,31 @@ export function resolveExistingDeNovoGenerator(values: Record<string, unknown> =
     return 'boltzgen';
 }
 
+const GENERATOR_IDENTITY: Record<ExistingDeNovoGenerator, { model_id: string; mode: string; stage_family: string; stage_mode: string }> = {
+    bindcraft2: { model_id: 'bindcraft2', mode: 'campaign', stage_family: 'bindcraft2', stage_mode: 'campaign' },
+    ppiflow: { model_id: 'antibody_denovo', mode: 'generator_backbone_refine', stage_family: 'ppiflow', stage_mode: 'generator_backbone_refine' },
+    boltzgen: { model_id: 'boltzgen', mode: 'nanobody_binder', stage_family: 'boltzgen', stage_mode: 'nanobody_binder' },
+    opendde_co: { model_id: 'opendde', mode: 'design_backbone', stage_family: 'opendde', stage_mode: 'design_backbone' },
+};
+
+export function applyDeNovoGeneratorSelection(
+    draft: Record<string, UntypedApiValue>,
+    engine: ExistingDeNovoGenerator,
+): Record<string, UntypedApiValue> {
+    const next: Record<string, UntypedApiValue> = { ...draft };
+    delete next.mode;
+    delete next.model_id;
+    delete next.stage_family;
+    delete next.stage_mode;
+    delete next.generator;
+    return {
+        ...next,
+        denovo_generator: engine,
+        generator: engine,
+        ...GENERATOR_IDENTITY[engine],
+    };
+}
+
 export function hydrateInitialStageSelection(values: Record<string, unknown> = {}) {
     return {
         sequence_design: values.initial_orchestration_sequence_design !== undefined

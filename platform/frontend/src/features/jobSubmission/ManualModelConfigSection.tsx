@@ -1,7 +1,7 @@
 import { lazy } from 'react';
 import { nativeBinderDraft, type NativeBinderModel } from '../../lib/nativeBinderAuthoring';
 import type { BinderNativeRoute, BinderSourceHandoff } from '../../components/BinderGeneratorChooser';
-import type { ExistingDeNovoGenerator } from '../../components/deNovoGeneratorSelection';
+import { applyDeNovoGeneratorSelection, type ExistingDeNovoGenerator } from '../../components/deNovoGeneratorSelection';
 import { buildBinderNativeRouteDestination } from './jobSubmissionRouting';
 import { FampnnAnalysisControls } from '../../components/FampnnAnalysisControls';
 import { foldCpConfidenceCaveat, foldCpTopologyMeaning } from '../../components/FoldCpTopologyControl';
@@ -17,6 +17,58 @@ const ProtonPottsSettings = lazy(() => import('../../components/ProtonPottsSetti
 const LigandMPNNDesignForm = lazy(() => import('../../components/LigandMPNNDesignForm').then((m) => ({ default: m.LigandMPNNDesignForm })));
 const NativeBinderGeneration = lazy(() => import('../../components/NativeBinderGeneration').then((m) => ({ default: m.NativeBinderGeneration })));
 const BinderRoundSettings = lazy(() => import('../../components/BinderRoundSettings').then((m) => ({ default: m.BinderRoundSettings })));
+
+function collectParamTokens(raw: unknown): string[] {
+    if (Array.isArray(raw)) {
+        return raw.flatMap((item) => {
+            if (typeof item === 'string') return item.trim() ? [item.trim()] : [];
+            if (item && typeof item === 'object') {
+                const ref = item as { authAsymId?: unknown; authSeqId?: unknown; insertionCode?: unknown };
+                if (typeof ref.authAsymId === 'string' && ref.authAsymId.trim() && ref.authSeqId !== undefined && ref.authSeqId !== null) {
+                    return [`${ref.authAsymId.trim()}:${ref.authSeqId}${typeof ref.insertionCode === 'string' ? ref.insertionCode : ''}`];
+                }
+            }
+            return [];
+        });
+    }
+    if (typeof raw === 'string' && raw.trim()) {
+        return raw.split(/[,;\s]+/).map((token) => token.trim()).filter(Boolean);
+    }
+    return [];
+}
+
+function extractRoundHotspots(params: Record<string, UntypedApiValue>): string[] | undefined {
+    for (const candidate of [
+        params.selected_residues,
+        params.specified_hotspots,
+        params.target_binding_positions,
+        params.boltzgen_target_binding_positions,
+        params.binding_site_residues,
+        params.boltzgen_binding_site_residues,
+        params.target_pdb_inspection_residues,
+        params.boltzgen_target_pdb_path_inspection_residues,
+        params.opendde_target_structure_path_inspection_residues,
+    ]) {
+        const tokens = collectParamTokens(candidate);
+        if (tokens.length > 0) return Array.from(new Set(tokens));
+    }
+    return undefined;
+}
+
+function extractRoundTargetChains(params: Record<string, UntypedApiValue>): string[] | undefined {
+    for (const candidate of [
+        params.target_chain,
+        params.antigen_chain,
+        params.target_chains,
+        params.boltzgen_target_chains,
+        params.opendde_target_chains,
+        params.selected_chain,
+    ]) {
+        const tokens = collectParamTokens(candidate);
+        if (tokens.length > 0) return Array.from(new Set(tokens));
+    }
+    return undefined;
+}
 
 interface ManualModelConfigSectionProps {
     state: JobSubmissionState;
@@ -193,7 +245,13 @@ export function ManualModelConfigSection({ state }: ManualModelConfigSectionProp
                                         : typeof params.opendde_target_chains === 'string' && params.opendde_target_chains
                                             ? params.opendde_target_chains
                                             : undefined;
-                            const targetRef = params.target_source ?? params.target_pdb_source_reference ?? params.opendde_target_structure_path_source_reference;
+                            const targetRef = (typeof params.target_pdb === 'string' && params.target_pdb
+                                ? params.target_pdb_source_reference
+                                : typeof params.boltzgen_target_pdb_path === 'string' && params.boltzgen_target_pdb_path
+                                    ? params.boltzgen_target_pdb_path_source_reference
+                                    : typeof params.opendde_target_structure_path === 'string' && params.opendde_target_structure_path
+                                        ? params.opendde_target_structure_path_source_reference
+                                        : undefined) ?? params.target_source;
                             return {
                                 ...(targetPath ? {
                                     target: {
@@ -240,8 +298,12 @@ export function ManualModelConfigSection({ state }: ManualModelConfigSectionProp
                                 target_model_number: params.target_model_number,
                                 denovo_generator: engine,
                             };
-                            setBinderInitialDraft({ ...inherited, ...saved, denovo_generator: engine });
-                            setClonedValues({ ...inherited, ...saved, denovo_generator: engine });
+                            const nextDraft = applyDeNovoGeneratorSelection(
+                                { ...inherited, ...(saved && typeof saved === 'object' ? saved : {}) },
+                                engine,
+                            );
+                            setBinderInitialDraft(nextDraft);
+                            setClonedValues(nextDraft);
                             setWizardMode('templates');
                             setSelectedTemplateId('binder_design');
                             setEngineChooserOpen(false);
@@ -259,7 +321,14 @@ export function ManualModelConfigSection({ state }: ManualModelConfigSectionProp
                                     mode={selectedModeId!}
                                     onSelectGenerator={handleSelectGenerator}
                                     onOpenNativeRoute={handleOpenNativeRoute}
-                                    generationSlot={hasProteinBinderRound ? <BinderRoundSettings values={params} onChange={(draft) => setParams((previous) => ({ ...previous, ...draft }))} /> : undefined}
+                                    generationSlot={hasProteinBinderRound ? (
+                                        <BinderRoundSettings
+                                            values={params}
+                                            onChange={(draft) => setParams((previous) => ({ ...previous, ...draft }))}
+                                            selectedHotspots={extractRoundHotspots(params)}
+                                            targetChains={extractRoundTargetChains(params)}
+                                        />
+                                    ) : undefined}
                                     parameters={visibleParams}
                                     values={params}
                                     profile={nativeGenerationInventory ? { profile: nativeGenerationInventory.profile, assets: nativeGenerationInventory.assets } : undefined}

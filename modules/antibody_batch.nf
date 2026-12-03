@@ -31,7 +31,7 @@ process BatchBoltzValidation {
     def anchor_strict = (params.boltz_anchor_strict == true || params.boltz_anchor_strict == 'true')
     def anchor_target_rmsd = params.boltz_anchor_target_max_rmsd ?: 1.5
     def boltzStrictArgs = (anchor_target && anchor_strict) ? "--strict_target_rmsd ${anchor_target_rmsd}" : ""
-    def boltzAnchorArgs = anchor_target ? "--anchor_target --target_chains \"${resolvedTargetChains}\" --template_manifest target_templates/manifest.json" : ""
+    def boltzAnchorArgs = anchor_target ? "--anchor_target --template_manifest target_templates/manifest.json" : ""
     def boltzBatchCache = shellQuote(params.get('boltz_models', '') ?: '')
     def boltzBatchCacheFallback = shellQuote("${params.get('data_root', '') ?: params.get('code_root', '.')}/cache/boltz")
     def boltzHomeFallback = shellQuote("${params.get('data_root', '') ?: params.get('code_root', '.')}/cache/boltz/home")
@@ -55,6 +55,7 @@ process BatchBoltzValidation {
         --msa_path ${msa} \\
         --out_dir yamls \\
         --binder_chains "${resolvedBinderChains}" \\
+        --target_chains "${resolvedTargetChains}" \\
         --template_threshold ${params.target_template_threshold_angstrom ?: 2.0} \\
         ${params.epitope_residues ? '--epitope_residues "' + params.epitope_residues + '"' : ''} \\
         ${boltzAnchorArgs}
@@ -580,13 +581,12 @@ process BatchOpenDDEValidation {
     def tfg_rigid_flags = tfgFlags.join(' ')
     def enableEpitopeConstraint = parseBoolParam('opendde_enable_epitope_constraint', false)
     def epitopeMaxDist = params.get('opendde_epitope_max_distance', 8.0) ?: 8.0
-    def sq = { String s -> "'" + s.replace("'", "'"'"'") + "'" }
     def jsonArg = { value ->
         if (value == null) return null
         if (value instanceof Map && value.isEmpty()) return null
         def text = (value instanceof String) ? value.trim() : groovy.json.JsonOutput.toJson(value)
         if (!text || text == 'null') return null
-        return sq(text)
+        return shellQuote(text)
     }
     def rawDistConstraint = params.get('opendde_distance_constraint') != null ? params.get('opendde_distance_constraint') : params.get('distance_constraint')
     def distConstraintFile = (params.get('opendde_distance_constraint_file') ?: '').toString().trim()
@@ -594,8 +594,8 @@ process BatchOpenDDEValidation {
     def tfgConstraintFile = (params.get('opendde_tfg_constraint_file') ?: '').toString().trim()
     def distConstraintJsonArg = jsonArg(rawDistConstraint)
     def tfgConstraintJsonArg = jsonArg(rawTfgConstraint)
-    def distConstraintFlag = distConstraintJsonArg ? "--distance-constraint-json ${distConstraintJsonArg}" : (distConstraintFile ? "--distance-constraint-file ${sq(distConstraintFile)}" : '')
-    def tfgConstraintFlag = tfgConstraintJsonArg ? "--tfg-constraint-json ${tfgConstraintJsonArg}" : (tfgConstraintFile ? "--tfg-constraint-file ${sq(tfgConstraintFile)}" : '')
+    def distConstraintFlag = distConstraintJsonArg ? "--distance-constraint-json ${distConstraintJsonArg}" : (distConstraintFile ? "--distance-constraint-file ${shellQuote(distConstraintFile)}" : '')
+    def tfgConstraintFlag = tfgConstraintJsonArg ? "--tfg-constraint-json ${tfgConstraintJsonArg}" : (tfgConstraintFile ? "--tfg-constraint-file ${shellQuote(tfgConstraintFile)}" : '')
     def externalTargetAsTarget = (
         params.get('opendde_external_target_as_target') == true ||
         params.get('opendde_external_target_as_target') == 'true' ||

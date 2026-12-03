@@ -100,39 +100,46 @@ def parse_binding_site(binding_site_str):
     """Parse binding site residue specification.
     
     Supports multiple formats:
-    - Frontend format: 'A45,A46,B100' (chain letter directly before residue number)
-    - Backend format: 'A:45-52,A:78-85' (chain:residue or chain:start-end)
+    - Compact format: 'A45,AA45,H100A,A-5,A45-52'
+    - Colon format: 'A:45-52,A:-5,AA:102A,1:45,A:2..5'
     
     Returns: list of (chain, start, end) tuples
     """
     if not binding_site_str:
         return []
-    
+
+    import re
+
     sites = []
     for part in binding_site_str.split(','):
         part = part.strip()
         if not part:
             continue
-            
+
         if ':' in part:
-            # Backend format: A:45 or A:45-52
             chain, residues = part.split(':', 1)
-            if '-' in residues:
-                start, end = residues.split('-')
-                sites.append((chain.strip(), int(start), int(end)))
-            else:
-                res = int(residues)
-                sites.append((chain.strip(), res, res))
+            chain = chain.strip()
+            residues = residues.strip()
+            if not chain or not residues:
+                continue
+            range_match = re.fullmatch(r'(-?\d+)[A-Za-z]?\s*(?:-|\.\.)\s*(-?\d+)[A-Za-z]?', residues)
+            if range_match:
+                sites.append((chain, int(range_match.group(1)), int(range_match.group(2))))
+                continue
+            single_match = re.fullmatch(r'(-?\d+)[A-Za-z]?', residues)
+            if single_match:
+                res = int(single_match.group(1))
+                sites.append((chain, res, res))
         else:
-            # Frontend format: A45, B100 (letter followed by number)
-            import re
-            match = re.match(r'^([A-Za-z])(\d+)(?:-(\d+))?$', part)
-            if match:
-                chain = match.group(1)
-                start = int(match.group(2))
-                end = int(match.group(3)) if match.group(3) else start
-                sites.append((chain, start, end))
-    
+            range_match = re.fullmatch(r'([A-Za-z]+)(-?\d+)[A-Za-z]?(?:-|\.\.)(-?\d+)[A-Za-z]?', part)
+            if range_match:
+                sites.append((range_match.group(1), int(range_match.group(2)), int(range_match.group(3))))
+                continue
+            single_match = re.fullmatch(r'([A-Za-z]+)(-?\d+)[A-Za-z]?', part)
+            if single_match:
+                res = int(single_match.group(2))
+                sites.append((single_match.group(1), res, res))
+
     return sites
 
 

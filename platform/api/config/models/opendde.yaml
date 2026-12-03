@@ -140,9 +140,11 @@ modes:
       - opendde_binder_polymer_type
       - opendde_binder_count
       - opendde_motif_structure_path
+      - opendde_motif_model_number
       - opendde_motif_contig
       - opendde_motif_ranges
       - opendde_target_structure_path
+      - opendde_target_model_number
       - opendde_target_chains
       - opendde_target_sequence
       - opendde_target_dna_sequence
@@ -609,6 +611,14 @@ params:
     description: Managed PDB/mmCIF structure for motif_scaffolding contig extraction
     required: false
 
+  - name: opendde_motif_model_number
+    label: Motif structure model number
+    group: design
+    type: integer
+    description: Explicit 1-based MODEL number to extract from motif structure (defaults to MODEL 1)
+    required: false
+    minimum: 1
+
   - name: opendde_motif_contig
     label: Motif contig
     group: design
@@ -629,6 +639,14 @@ params:
     type: string
     description: Managed target PDB/mmCIF structure for binder_design
     required: false
+
+  - name: opendde_target_model_number
+    label: Target structure model number
+    group: design
+    type: integer
+    description: Explicit 1-based MODEL number to extract from target structure (defaults to MODEL 1)
+    required: false
+    minimum: 1
 
   - name: opendde_target_chains
     label: Target chains

@@ -41,6 +41,7 @@ function resolveRoundHotspots(explicit: string[] | undefined, values: Record<str
         values.specified_hotspots,
         values.target_binding_positions,
         values.boltzgen_target_binding_positions,
+        values.epitope_residues,
     ]) {
         const tokens = collectHotspotTokens(candidate);
         if (tokens.length > 0) return tokens;
@@ -125,9 +126,9 @@ export function BinderRoundSettings({ values, onChange, selectedHotspots, binder
                         onChange={(constraintPatch: Partial<OpenDDEBinderConstraintValue>) => patch(constraintPatch as Record<string, UntypedApiValue>)}
                         enableTf32={stage.params.opendde_enable_tf32 !== false}
                         selectedHotspots={resolveRoundHotspots(selectedHotspots, values)}
-                        binderEntityIndices={binderEntityIndices}
-                        targetEntityIndex={targetEntityIndex}
-                        targetChains={targetChains ?? (request.target_chains.length > 0 ? request.target_chains : undefined)}
+                        binderEntityIndices={request.binder_chains.length > 0 ? request.binder_chains.map((_, idx) => idx + 1) : binderEntityIndices}
+                        targetEntityIndex={request.binder_chains.length > 0 ? request.binder_chains.length + 1 : targetEntityIndex}
+                        targetChains={request.target_chains.length > 0 ? request.target_chains : targetChains}
                         targetChainResidues={targetChainResidues}
                     />
                 )}

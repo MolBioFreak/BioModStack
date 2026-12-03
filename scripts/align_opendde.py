@@ -15,8 +15,10 @@ import argparse
 import json
 import logging
 import math
+import re
 import shutil
 import sys
+from collections import Counter
 from multiprocessing import Pool
 from pathlib import Path
 from typing import Iterable
@@ -32,6 +34,7 @@ from scientific_alignment_identity import validate_scientific_revision, validate
 
 ALIGNED_ERROR_FORMAT = 'opendde_full_json'
 ALIGNED_ERROR_MATRIX_KEY = 'token_pair_pae'
+_SEED_DIR_RE = re.compile(r'^seed_([A-Za-z0-9._-]+)$')
 
 
 def setup_logging() -> logging.Logger:
@@ -93,6 +96,35 @@ def load_chain_roles(path: Path | None, *, strict: bool = False) -> dict[str, di
     return chain_roles
 
 
+def _normalize_conditioning(value: object) -> str | None:
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    return text or None
+
+
+def load_validation_conditioning(path: Path | None) -> tuple[str | None, dict[str, str]]:
+    if path is None:
+        return None, {}
+    payload = json.loads(path.read_text(encoding='utf-8'))
+    if not isinstance(payload, dict):
+        return None, {}
+    top_level = _normalize_conditioning(payload.get('validation_conditioning'))
+    per_entry: dict[str, str] = {}
+    entries = payload.get('entries', [])
+    if isinstance(entries, list):
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            name = str(entry.get('name') or '').strip()
+            if not name:
+                continue
+            entry_conditioning = _normalize_conditioning(entry.get('validation_conditioning'))
+            if entry_conditioning is not None:
+                per_entry[name] = entry_conditioning
+    return top_level, per_entry
+
+
 def get_chain_ids(structure) -> list[str]:
     chain_ids: list[str] = []
     seen: set[str] = set()
@@ -111,12 +143,21 @@ def remap_mobile_chain_ids_by_order(ref_structure, mobile_structure) -> bool:
     if len(ref_ids) != len(mobile_ids):
         return False
     for model in mobile_structure:
-        for chain in model:
+        chains = list(model)
+        if len(chains) != len(ref_ids):
+            return False
+        new_ids: list[str] = []
+        for chain in chains:
             try:
                 idx = mobile_ids.index(chain.id)
             except ValueError:
                 return False
-            chain.id = ref_ids[idx]
+            new_ids.append(ref_ids[idx])
+        for chain in chains:
+            model.detach_child(chain.id)
+        for chain, new_id in zip(chains, new_ids):
+            chain.id = new_id
+            model.add(chain)
     return True
 
 
@@ -237,6 +278,74 @@ def parse_design_name(json_file: Path) -> tuple[str, Path]:
     return design_name, cif_files[0]
 
 
+def _parse_int_or_str(value: str | None) -> int | str | None:
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text:
+        return None
+    if text.isdigit():
+        return int(text)
+    return text
+
+
+def parse_summary_identity(json_file: Path, raw_design_name: str) -> tuple[str, str | None, bool]:
+    stem = json_file.stem
+    if '_summary_confidence_sample_' in stem:
+        source_design_name, sample_rank_str = stem.rsplit('_summary_confidence_sample_', 1)
+        return source_design_name, sample_rank_str, True
+    if '_sample_' in raw_design_name:
+        source_design_name, sample_rank_str = raw_design_name.rsplit('_sample_', 1)
+        return source_design_name, sample_rank_str, False
+    return raw_design_name, None, False
+
+
+def extract_seed_token(
+    json_file: Path,
+    *,
+    opendde_dir: Path | None = None,
+    source_design_name: str | None = None,
+) -> str | None:
+    parts: tuple[str, ...]
+    if opendde_dir is not None:
+        try:
+            parts = json_file.relative_to(opendde_dir).parent.parts
+        except ValueError:
+            try:
+                parts = json_file.resolve().relative_to(opendde_dir.resolve()).parent.parts
+            except ValueError:
+                parts = ()
+    else:
+        parent = json_file.parent
+        if parent.name == 'predictions':
+            parts = (parent.parent.name, parent.name)
+        else:
+            parts = (parent.name,)
+    for part in reversed(parts):
+        if source_design_name and part == source_design_name:
+            continue
+        match = _SEED_DIR_RE.match(part)
+        if match:
+            return match.group(1)
+    return None
+
+
+def _fallback_disambiguator(json_file: Path, opendde_dir: Path | None, source_design_name: str) -> str:
+    parts: tuple[str, ...] = ()
+    if opendde_dir is not None:
+        try:
+            parts = json_file.relative_to(opendde_dir).parent.parts
+        except ValueError:
+            try:
+                parts = json_file.resolve().relative_to(opendde_dir.resolve()).parent.parts
+            except ValueError:
+                parts = ()
+    filtered = [p for p in parts if p not in (source_design_name, 'predictions')]
+    raw = '_'.join(filtered) if filtered else json_file.parent.name
+    sanitized = re.sub(r'[^A-Za-z0-9._-]+', '_', raw).strip('_')
+    return sanitized or 'run'
+
+
 def find_full_data_sidecar(summary_json: Path) -> Path | None:
     candidates: list[Path] = []
     if '_summary_confidence_sample_' in summary_json.name:
@@ -267,14 +376,20 @@ def _augment_and_write_outputs(
     design_name: str,
     rmsd_data: dict[str, float],
     checkpoint_name: str,
+    output_json_name: str | None = None,
+    output_full_data_name: str | None = None,
+    source_design_name: str | None = None,
+    seed: int | str | None = None,
+    sample_rank: int | str | None = None,
+    validation_conditioning: str | None = None,
 ) -> None:
     out_pdb = output_dir / f'{design_name}.pdb'
     out_cif = output_dir / f'{design_name}.cif'
-    out_json = output_dir / json_path.name
+    out_json = output_dir / (output_json_name or json_path.name)
     full_data_path = find_full_data_sidecar(json_path)
     if full_data_path is None:
         raise FileNotFoundError(f'OpenDDE v2 full-data confidence JSON not found for {json_path.name}')
-    out_full_data = output_dir / 'aligned_error' / full_data_path.name
+    out_full_data = output_dir / 'aligned_error' / (output_full_data_name or full_data_path.name)
 
     io = PDBIO()
     io.set_structure(mobile_structure)
@@ -296,18 +411,41 @@ def _augment_and_write_outputs(
     metrics['aligned_error_artifact'] = f'aligned_error/{out_full_data.name}'
     metrics['aligned_error_format'] = ALIGNED_ERROR_FORMAT
     metrics['aligned_error_matrix_key'] = ALIGNED_ERROR_MATRIX_KEY
+    if source_design_name is not None:
+        metrics['source_design_name'] = source_design_name
+    if seed is not None:
+        metrics['seed'] = seed
+    if sample_rank is not None:
+        metrics['sample_rank'] = sample_rank
+    if validation_conditioning is not None:
+        metrics['validation_conditioning'] = validation_conditioning
 
     out_json.write_text(json.dumps(metrics, indent=2) + '\n', encoding='utf-8')
 
 
 def align_structure(task_args):
     design_path, json_path, output_dir, design_type, binder_chains_arg, target_chains_arg, checkpoint_name = task_args[:7]
-    revision, chain_map = task_args[7:] if len(task_args) > 7 else (None, None)
+    revision = task_args[7] if len(task_args) > 7 else None
+    chain_map = task_args[8] if len(task_args) > 8 else None
+    task_meta = task_args[9] if len(task_args) > 9 else None
+    meta = task_meta if isinstance(task_meta, dict) else {}
 
     try:
         canonical_checkpoint = validate_checkpoint_name(checkpoint_name)
         validate_scientific_revision(revision)
-        design_name, cif_path = parse_design_name(json_path)
+        raw_design_name, cif_path = parse_design_name(json_path)
+        parsed_source_name, parsed_rank_str, _ = parse_summary_identity(json_path, raw_design_name)
+        design_name = meta.get('output_design_name') or raw_design_name
+        output_json_name = meta.get('output_json_name')
+        output_full_data_name = meta.get('output_full_data_name')
+        source_design_name = meta.get('source_design_name') or parsed_source_name
+        seed_val = (
+            meta['seed']
+            if 'seed' in meta
+            else _parse_int_or_str(extract_seed_token(json_path, source_design_name=source_design_name))
+        )
+        sample_rank_val = meta['sample_rank'] if 'sample_rank' in meta else _parse_int_or_str(parsed_rank_str)
+        validation_conditioning = _normalize_conditioning(meta.get('validation_conditioning'))
         if not design_path.exists():
             raise FileNotFoundError(f'Design PDB not found for {design_name}: {design_path}')
         if not cif_path.exists():
@@ -335,6 +473,7 @@ def align_structure(task_args):
             if not (expected <= ref_chain_ids and expected <= mobile_chain_ids):
                 if remap_mobile_chain_ids_by_order(ref_structure, mobile_structure):
                     mobile_chain_ids = set(get_chain_ids(mobile_structure))
+            if not (expected <= ref_chain_ids and expected <= mobile_chain_ids):
                 shared = sorted(ref_chain_ids & mobile_chain_ids)
                 if len(shared) >= 2:
                     binder_chains = [shared[0]]
@@ -359,6 +498,12 @@ def align_structure(task_args):
                         design_name=design_name,
                         rmsd_data={'rmsd_overall': rmsd_val, 'opendde_overall_rmsd': rmsd_val},
                         checkpoint_name=canonical_checkpoint,
+                        output_json_name=output_json_name,
+                        output_full_data_name=output_full_data_name,
+                        source_design_name=source_design_name,
+                        seed=seed_val,
+                        sample_rank=sample_rank_val,
+                        validation_conditioning=validation_conditioning,
                     )
                     return design_name, None
                 else:
@@ -416,6 +561,12 @@ def align_structure(task_args):
             design_name=design_name,
             rmsd_data=rmsd_data,
             checkpoint_name=canonical_checkpoint,
+            output_json_name=output_json_name,
+            output_full_data_name=output_full_data_name,
+            source_design_name=source_design_name,
+            seed=seed_val,
+            sample_rank=sample_rank_val,
+            validation_conditioning=validation_conditioning,
         )
         return design_name, None
     except Exception as exc:
@@ -456,30 +607,120 @@ def main(argv: list[str] | None = None) -> int:
         logger.error('No OpenDDE v2 confidence JSONs found in %s', args.opendde_dir)
         raise SystemExit(1)
 
+    resolved_chain_roles_path = args.chain_roles_json.expanduser().resolve() if args.chain_roles_json else None
     chain_roles = load_chain_roles(
-        args.chain_roles_json.expanduser().resolve() if args.chain_roles_json else None,
+        resolved_chain_roles_path,
         strict=args.core_protein_scientific_contract == 1,
     )
-    tasks = []
+    top_level_conditioning, per_entry_conditioning = load_validation_conditioning(resolved_chain_roles_path)
+
+    records = []
     for json_file in json_files:
         try:
-            design_name, _ = parse_design_name(json_file)
+            raw_design_name, _ = parse_design_name(json_file)
         except Exception as exc:
             logger.warning('Skipping %s: %s', json_file.name, exc)
             continue
-        base_name = design_name.rsplit('_sample_', 1)[0]
-        design_path = design_files.get(base_name)
+        source_design_name, sample_rank_str, is_summary_format = parse_summary_identity(json_file, raw_design_name)
+        design_path = design_files.get(source_design_name)
         if design_path is None:
-            logger.warning('No source design PDB found for %s', design_name)
+            logger.warning('No source design PDB found for %s', raw_design_name)
             continue
-        resolved_roles = chain_roles.get(base_name) or chain_roles.get(design_name) or {}
+        seed_token = extract_seed_token(
+            json_file,
+            opendde_dir=args.opendde_dir,
+            source_design_name=source_design_name,
+        )
+        records.append({
+            'design_path': design_path,
+            'json_file': json_file,
+            'raw_design_name': raw_design_name,
+            'source_design_name': source_design_name,
+            'sample_rank_str': sample_rank_str,
+            'is_summary_format': is_summary_format,
+            'seed_token': seed_token,
+        })
+
+    seeds_by_candidate: dict[str, set[str]] = {}
+    for rec in records:
+        if rec['seed_token'] is not None:
+            seeds_by_candidate.setdefault(rec['source_design_name'], set()).add(rec['seed_token'])
+    design_name_counts = Counter(rec['raw_design_name'] for rec in records)
+    json_name_counts = Counter(rec['json_file'].name for rec in records)
+    used_output_design_names: set[str] = set()
+    used_output_json_names: set[str] = set()
+
+    tasks = []
+    for rec in records:
+        design_path = rec['design_path']
+        json_file = rec['json_file']
+        raw_design_name = rec['raw_design_name']
+        source_design_name = rec['source_design_name']
+        sample_rank_str = rec['sample_rank_str']
+        is_summary_format = rec['is_summary_format']
+        seed_token = rec['seed_token']
+
+        multi_seed = len(seeds_by_candidate.get(source_design_name, set())) > 1
+        collides = design_name_counts[raw_design_name] > 1 or json_name_counts[json_file.name] > 1
+        needs_disambiguation = multi_seed or collides
+
+        if needs_disambiguation:
+            effective_seed = (
+                seed_token
+                if seed_token is not None
+                else _fallback_disambiguator(json_file, args.opendde_dir, source_design_name)
+            )
+            disambig_base = f'{source_design_name}_seed_{effective_seed}'
+            if is_summary_format and sample_rank_str is not None:
+                output_design_name = f'{disambig_base}_sample_{sample_rank_str}'
+                output_json_name = f'{disambig_base}_summary_confidence_sample_{sample_rank_str}.json'
+                output_full_data_name = f'{disambig_base}_full_data_sample_{sample_rank_str}.json'
+            else:
+                output_design_name = f'{raw_design_name}_seed_{effective_seed}'
+                output_json_name = f'{output_design_name}_confidence.json'
+                output_full_data_name = f'{output_design_name}_full_data.json'
+            dup_idx = 2
+            while output_design_name in used_output_design_names or output_json_name in used_output_json_names:
+                dedup_base = f'{disambig_base}_dup{dup_idx}'
+                if is_summary_format and sample_rank_str is not None:
+                    output_design_name = f'{dedup_base}_sample_{sample_rank_str}'
+                    output_json_name = f'{dedup_base}_summary_confidence_sample_{sample_rank_str}.json'
+                    output_full_data_name = f'{dedup_base}_full_data_sample_{sample_rank_str}.json'
+                else:
+                    output_design_name = f'{raw_design_name}_seed_{effective_seed}_dup{dup_idx}'
+                    output_json_name = f'{output_design_name}_confidence.json'
+                    output_full_data_name = f'{output_design_name}_full_data.json'
+                dup_idx += 1
+        else:
+            output_design_name = raw_design_name
+            output_json_name = json_file.name
+            output_full_data_name = None
+
+        used_output_design_names.add(output_design_name)
+        used_output_json_names.add(output_json_name)
+
+        resolved_roles = chain_roles.get(source_design_name) or chain_roles.get(raw_design_name) or {}
         if args.core_protein_scientific_contract == 1 and args.chain_roles_json is not None:
-            if base_name in chain_roles and design_name in chain_roles and chain_roles[base_name] != chain_roles[design_name]:
-                raise ValueError(f'Contradictory producer chain roles for {design_name}')
+            if source_design_name in chain_roles and raw_design_name in chain_roles and chain_roles[source_design_name] != chain_roles[raw_design_name]:
+                raise ValueError(f'Contradictory producer chain roles for {output_design_name}')
             if not resolved_roles:
-                raise ValueError(f'Missing producer chain roles for {design_name}; no batch role fallback')
+                raise ValueError(f'Missing producer chain roles for {output_design_name}; no batch role fallback')
         binder_chain_csv = ','.join(resolved_roles.get('binder_chain_ids') or []) or args.binder_chains
         target_chain_csv = ','.join(resolved_roles.get('target_chain_ids') or []) or args.target_chains
+        validation_conditioning = (
+            per_entry_conditioning.get(source_design_name)
+            or per_entry_conditioning.get(raw_design_name)
+            or top_level_conditioning
+        )
+        task_meta = {
+            'output_design_name': output_design_name,
+            'output_json_name': output_json_name,
+            'output_full_data_name': output_full_data_name,
+            'source_design_name': source_design_name,
+            'seed': _parse_int_or_str(seed_token),
+            'sample_rank': _parse_int_or_str(sample_rank_str),
+            'validation_conditioning': validation_conditioning,
+        }
         tasks.append((
             design_path,
             json_file,
@@ -490,6 +731,7 @@ def main(argv: list[str] | None = None) -> int:
             canonical_checkpoint,
             args.core_protein_scientific_contract,
             chain_map,
+            task_meta,
         ))
 
     if not tasks:

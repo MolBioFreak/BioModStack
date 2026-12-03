@@ -27,6 +27,7 @@ dependencies = [
     "duckdb>=1.4.0,<2",
     "biotite>=0.42.0",  # Structure analysis (PDB/CIF parsing, RMSD, SSE, etc.)
     "biopython>=1.87,<2",
+    "gemmi==0.7.5",
     "pydna==5.5.16",
     "dnaweaver==0.3.10",
     "dnachisel==3.2.16",  # Explicit domestication; core closure only
@@ -54,7 +55,6 @@ constraint-dependencies = [
 
 [dependency-groups]
 dev = [
-    "gemmi==0.7.5",
     "jsonschema>=4.26.0",
     "pytest>=8.0.0",
     "pytest-asyncio>=0.23.0",

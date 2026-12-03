@@ -1,8 +1,101 @@
-import { EpitopeSelector } from '../../components/EpitopeSelector';
+import {
+    EpitopeSelector,
+    buildUnambiguousCompactKeySet,
+    canonicalResidueKey,
+    compactResidueKey,
+} from '../../components/EpitopeSelector';
 import EpitopeMolstarViewer from '../../components/EpitopeMolstarViewer';
 import { TargetAntigenSelector } from '../../components/TargetAntigenSelector';
+import type { Chain } from '../../utils/pdbUtils';
 import { collectResiduesFromDetectedRange, residueKeyMatchesChain, resolveFrameworkChains, themedInsetStyle, themedMutedInsetStyle, themedSelectedStyle } from './helpers';
 import type { AntibodyDenovoController } from './useAntibodyDenovoController';
+
+export function resolveTargetPanelResidueClick(
+    residueKey: string,
+    parsedChains: readonly Chain[],
+    activeTargetResidues: ReadonlySet<string>,
+    selectedChain: string | null,
+    prevSelected: ReadonlySet<string>,
+): Set<string> | null {
+    const trimmed = residueKey.trim();
+    if (!trimmed) return null;
+    const unambiguousCompact = buildUnambiguousCompactKeySet(parsedChains);
+    let matched: { chainId: string; resNum: number; iCode?: string } | undefined;
+    for (const chain of parsedChains) {
+        for (const residue of chain.residues) {
+            const chainId = residue.chainId || chain.id;
+            const canon = canonicalResidueKey(residue, chainId);
+            const compact = compactResidueKey(residue, chainId);
+            if (canon === trimmed || (unambiguousCompact.has(compact) && compact === trimmed)) {
+                matched = { chainId, resNum: residue.resNum, iCode: residue.iCode };
+                break;
+            }
+        }
+        if (matched) break;
+    }
+    if (!matched) {
+        if (!activeTargetResidues.has(trimmed)) return null;
+        if (selectedChain && !residueKeyMatchesChain(trimmed, selectedChain, parsedChains as Chain[])) return null;
+        const next = new Set(prevSelected);
+        if (next.has(trimmed)) next.delete(trimmed);
+        else next.add(trimmed);
+        return next;
+    }
+    const canon = canonicalResidueKey(matched);
+    const compact = compactResidueKey(matched);
+    const isCompactUnambiguous = unambiguousCompact.has(compact);
+    const isActive = activeTargetResidues.has(canon) || activeTargetResidues.has(compact);
+    if (!isActive) return null;
+    if (selectedChain && matched.chainId !== selectedChain) return null;
+    const storedKey = activeTargetResidues.has(canon)
+        ? canon
+        : (isCompactUnambiguous && activeTargetResidues.has(compact) ? compact : canon);
+    const next = new Set(prevSelected);
+    const alreadySelected = next.has(canon) || (isCompactUnambiguous && next.has(compact));
+    if (alreadySelected) {
+        next.delete(canon);
+        if (isCompactUnambiguous) next.delete(compact);
+    } else {
+        next.delete(canon);
+        if (isCompactUnambiguous) next.delete(compact);
+        next.add(storedKey);
+    }
+    return next;
+}
+
+export function normalizeTargetPanelSelection(
+    selection: ReadonlySet<string>,
+    parsedChains: readonly Chain[],
+    activeTargetResidues: ReadonlySet<string>,
+): Set<string> {
+    const unambiguousCompact = buildUnambiguousCompactKeySet(parsedChains);
+    const byCanonical = new Map<string, { canon: string; compact: string; isCompactUnambiguous: boolean }>();
+    for (const chain of parsedChains) {
+        for (const residue of chain.residues) {
+            const chainId = residue.chainId || chain.id;
+            const canon = canonicalResidueKey(residue, chainId);
+            const compact = compactResidueKey(residue, chainId);
+            byCanonical.set(canon, {
+                canon,
+                compact,
+                isCompactUnambiguous: unambiguousCompact.has(compact),
+            });
+        }
+    }
+    const normalized = new Set<string>();
+    for (const key of selection) {
+        const entry = byCanonical.get(key);
+        if (entry) {
+            const storedKey = activeTargetResidues.has(entry.canon)
+                ? entry.canon
+                : (entry.isCompactUnambiguous && activeTargetResidues.has(entry.compact) ? entry.compact : entry.canon);
+            normalized.add(storedKey);
+        } else {
+            normalized.add(key);
+        }
+    }
+    return normalized;
+}
 
 interface TargetSourcesPanelProps {
     controller: AntibodyDenovoController;
@@ -227,20 +320,15 @@ export const TargetSourcesPanel = ({ controller }: TargetSourcesPanelProps) => {
                                 return cdrResidues;
                             })()}
                             onResidueClick={viewerMode === 'target' ? (residueKey) => {
-                                if (!activeTargetResidues.has(residueKey)) {
-                                    return;
-                                }
-                                if (selectedChain && !residueKeyMatchesChain(residueKey, selectedChain, parsedChains)) {
-                                    return;
-                                }
                                 setSelectedResidues((prev) => {
-                                    const next = new Set(prev);
-                                    if (next.has(residueKey)) {
-                                        next.delete(residueKey);
-                                    } else {
-                                        next.add(residueKey);
-                                    }
-                                    return next;
+                                    const next = resolveTargetPanelResidueClick(
+                                        residueKey,
+                                        parsedChains,
+                                        activeTargetResidues,
+                                        selectedChain,
+                                        prev,
+                                    );
+                                    return next ?? prev;
                                 });
                             } : undefined}
                         />
@@ -258,7 +346,7 @@ export const TargetSourcesPanel = ({ controller }: TargetSourcesPanelProps) => {
                     <EpitopeSelector
                         chains={parsedChains}
                         selectedResidues={selectedResidues}
-                        onSelectionChange={setSelectedResidues}
+                        onSelectionChange={(next) => setSelectedResidues(normalizeTargetPanelSelection(next, parsedChains, activeTargetResidues))}
                         activeChain={selectedChain || undefined}
                     />
                 </div>

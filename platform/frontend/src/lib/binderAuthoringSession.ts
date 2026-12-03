@@ -6,7 +6,7 @@ export function binderAuthoringKey(search: string): string | null {
     const query = new URLSearchParams(search);
     if (['launch_context_id', 'setup_context_id', 'source_structure', 'bc2_source_job_id'].some(key => query.has(key))) return null;
     const model = query.get('model');
-    if (model && ['boltzgen', 'ppiflow'].includes(model)) return `${prefix}${model}:${query.get('mode') ?? ''}`;
+    if (model && (['boltzgen', 'ppiflow'].includes(model) || (model === 'opendde' && query.get('mode') === 'design_backbone'))) return `${prefix}${model}:${query.get('mode') ?? ''}`;
     const template = query.get('template');
     if (template === 'binder_design' || template === 'antibody_denovo' || model === 'bindcraft2') return `${prefix}binder_design`;
     return null;

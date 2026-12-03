@@ -97,7 +97,17 @@ export function BinderInvocationPlan({ stages: original, onChange, candidates, c
                 <label className="block text-xs font-medium text-slate-300">Input source
                     <select aria-label={`Stage ${index + 1} input`} className={selectControl} value={'stage_id' in item.stage.input ? `${item.stage.input.stage_id}:${item.stage.input.invocation_id ?? ''}` : ''} onChange={event => {
                         const [stage_id, invocation_id] = event.target.value.split(':');
-                        patch(index, value => ({ ...value, stage: { ...value.stage, input: { ...('scope' in value.stage.input ? { scope: value.stage.input.scope, chains: value.stage.input.chains } : {}), ...(stage_id ? { stage_id, ...(invocation_id ? { invocation_id } : {}) } : { selected: true as const }) } } }));
+                        patch(index, value => ({
+                            ...value,
+                            stage: {
+                                ...value.stage,
+                                input: {
+                                    ...(value.stage.input.scope !== undefined ? { scope: value.stage.input.scope } : {}),
+                                    ...(value.stage.input.chains !== undefined ? { chains: value.stage.input.chains } : {}),
+                                    ...(stage_id ? { stage_id, ...(invocation_id ? { invocation_id } : {}) } : { selected: true as const }),
+                                },
+                            },
+                        }));
                     }}><option value="">{selectedBinding ? 'Selected results' : 'Original generated outputs'}</option>{stages.slice(0, index).flatMap((previous, pi) => [<option key={previous.stage.id} value={`${previous.stage.id}:`}>Stage {pi + 1} · {kinds[previous.stage.kind]} · all outputs{previous.enabled ? '' : ' (OFF)'}</option>, ...(previous.stage.kind === 'maturation' ? [] : previous.stage.models.map((call, ci) => <option key={`${previous.stage.id}:${call.invocation_id}`} value={`${previous.stage.id}:${call.invocation_id}`}>Stage {pi + 1} · {invocationLabel(call, ci)}</option>))])}</select>
                 </label>
                 {item.stage.kind === 'prediction' && (

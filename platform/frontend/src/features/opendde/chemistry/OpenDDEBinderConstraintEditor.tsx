@@ -54,8 +54,14 @@ export function parseHotspotResiduesByChain(
         lookupByChain.set(chain.id, map);
     }
     const mapPosition = (chain: string, resNum: number, iCode = ''): number => {
-        const chainMap = chain ? lookupByChain.get(chain) : (chainResidues?.length === 1 ? lookupByChain.get(chainResidues[0].id) : undefined);
-        return chainMap?.get(`${resNum}:${iCode}`) ?? resNum;
+        const chainMap = chain
+            ? lookupByChain.get(chain)
+            : (chainResidues?.length === 1 ? lookupByChain.get(chainResidues[0].id) : undefined);
+        if (chainMap) {
+            const mapped = chainMap.get(`${resNum}:${iCode}`);
+            return mapped !== undefined ? mapped : -1;
+        }
+        return resNum;
     };
     const grouped = new Map<string, Set<number>>();
     const addPos = (chain: string, pos: number) => {
@@ -67,31 +73,54 @@ export function parseHotspotResiduesByChain(
     for (const raw of hotspots) {
         const token = String(raw || '').trim();
         if (!token) continue;
-        const rangeMatch = /^(?:([A-Za-z0-9_]+?)(?::|[ ]*)?)?([0-9]+)[ ]*-[ ]*([0-9]+)$/.exec(token);
-        if (rangeMatch) {
-            const chain = (rangeMatch[1] || '').trim();
-            const lo = Number(rangeMatch[2]);
-            const hi = Number(rangeMatch[3]);
-            if (Number.isInteger(lo) && Number.isInteger(hi) && lo >= 1 && hi >= lo && hi - lo <= 500) {
+        const explicitSingle = /^([^:]+):(-?[0-9]+)([A-Za-z]?)$/.exec(token);
+        if (explicitSingle) {
+            const chain = explicitSingle[1].trim();
+            const resNum = Number(explicitSingle[2]);
+            if (chain && Number.isSafeInteger(resNum)) {
+                addPos(chain, mapPosition(chain, resNum, explicitSingle[3] || ''));
+            }
+            continue;
+        }
+        const explicitRange = /^([^:]+):(-?[0-9]+)[ ]*-[ ]*(-?[0-9]+)$/.exec(token);
+        if (explicitRange) {
+            const chain = explicitRange[1].trim();
+            const lo = Number(explicitRange[2]);
+            const hi = Number(explicitRange[3]);
+            if (chain && Number.isSafeInteger(lo) && Number.isSafeInteger(hi) && hi >= lo && hi - lo <= 500) {
                 for (let resNum = lo; resNum <= hi; resNum += 1) {
                     addPos(chain, mapPosition(chain, resNum));
                 }
             }
             continue;
         }
-        const explicitMatch = /^([^:]+):([0-9]+)([A-Za-z]?)$/.exec(token);
-        if (explicitMatch) {
-            addPos(explicitMatch[1].trim(), mapPosition(explicitMatch[1].trim(), Number(explicitMatch[2]), explicitMatch[3] || ''));
+        const compactRange = /^(?:([A-Za-z_][A-Za-z0-9_]*?)[ ]*)?(-?[0-9]+)[ ]*-[ ]*(-?[0-9]+)$/.exec(token);
+        if (compactRange) {
+            const chain = (compactRange[1] || '').trim();
+            const lo = Number(compactRange[2]);
+            const hi = Number(compactRange[3]);
+            if (Number.isSafeInteger(lo) && Number.isSafeInteger(hi) && hi >= lo && hi - lo <= 500) {
+                for (let resNum = lo; resNum <= hi; resNum += 1) {
+                    addPos(chain, mapPosition(chain, resNum));
+                }
+            }
             continue;
         }
-        const compactMatch = /^([A-Za-z_][A-Za-z0-9_]*?)([0-9]+)([A-Za-z]?)$/.exec(token);
-        if (compactMatch) {
-            addPos(compactMatch[1].trim(), mapPosition(compactMatch[1].trim(), Number(compactMatch[2]), compactMatch[3] || ''));
+        const compactSingle = /^([A-Za-z_][A-Za-z0-9_]*?)(-?[0-9]+)([A-Za-z]?)$/.exec(token);
+        if (compactSingle) {
+            const chain = compactSingle[1].trim();
+            const resNum = Number(compactSingle[2]);
+            if (chain && Number.isSafeInteger(resNum)) {
+                addPos(chain, mapPosition(chain, resNum, compactSingle[3] || ''));
+            }
             continue;
         }
-        const bareMatch = /^([0-9]+)$/.exec(token);
-        if (bareMatch) {
-            addPos('', mapPosition('', Number(bareMatch[1])));
+        const bareSingle = /^(-?[0-9]+)([A-Za-z]?)$/.exec(token);
+        if (bareSingle) {
+            const resNum = Number(bareSingle[1]);
+            if (Number.isSafeInteger(resNum)) {
+                addPos('', mapPosition('', resNum, bareSingle[2] || ''));
+            }
         }
     }
     return Array.from(grouped.entries())
@@ -149,8 +178,10 @@ export const OpenDDEBinderConstraintEditor: React.FC<OpenDDEBinderConstraintEdit
     const totalHotspotCount = hotspotGroups.reduce((sum, group) => sum + group.positions.length, 0);
     const orderedTargetChains = (() => {
         const explicit = (targetChains ?? []).map((c) => c.trim()).filter(Boolean);
+        const fromResidues = (targetChainResidues ?? []).map((c) => c.id.trim()).filter(Boolean);
+        const base = explicit.length > 0 ? explicit : fromResidues;
         const observed = hotspotGroups.map((g) => g.chain).filter(Boolean);
-        return [...new Set([...explicit, ...observed])];
+        return [...new Set([...base, ...observed])];
     })();
     const targetEntityForChain = (chain: string): number => {
         if (!chain) return effectiveTargetStart;
