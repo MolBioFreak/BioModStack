@@ -25,6 +25,26 @@
       "path": "platform/api/tests/fixtures/conformational_mapping/confornets/complete/native/raw/state.pt",
       "sha256": "670021ffaa253b900ea06256701520c4576b477cf5a0c598777aa3a6ff2a4164",
       "reason": "Tiny controlled ConforNETs test fixture, not model weights. Preserve with the complete conformational-mapping fixture and its manifests."
+    },
+    {
+      "path": "platform/api/tests/fixtures/frustratometer/gapped_multichain/cif/pytorch_frustratometer/gapped_multichain.done/FrustrationData/gapped_multichain.cif.repair.log",
+      "sha256": "e0a3e2030be2313aa27b0330cef07b6f6df12ffc147652af97dc49678815d473",
+      "reason": "Controlled Frustratometer repair-log test fixture parsed by reader._parse_repair_log and referenced by sibling run_receipt.json; not a local runtime log."
+    },
+    {
+      "path": "platform/api/tests/fixtures/frustratometer/gapped_multichain/pdb/pytorch_frustratometer/gapped_multichain.done/FrustrationData/gapped_multichain.pdb.repair.log",
+      "sha256": "647c37e7e0fd496c818177f848113f930368006c41beb84f31772f09043502ec",
+      "reason": "Controlled Frustratometer repair-log test fixture parsed by reader._parse_repair_log and referenced by sibling run_receipt.json; not a local runtime log."
+    },
+    {
+      "path": "platform/api/tests/fixtures/frustratometer/real_1ubq/cif/1UBQ.done/FrustrationData/1UBQ.cif.repair.log",
+      "sha256": "5816e7ae986c546f24dd5d2458e5d784f12a1cf54545566502df9962e4b13e6d",
+      "reason": "Controlled Frustratometer repair-log test fixture parsed by reader._parse_repair_log and referenced by m1_reference_report.json; not a local runtime log."
+    },
+    {
+      "path": "platform/api/tests/fixtures/frustratometer/real_1ubq/pdb/1UBQ.done/FrustrationData/1UBQ.pdb.repair.log",
+      "sha256": "1cff6a8e704251234397e7ed83af348c82ef91c942a916bcffb6414591c35713",
+      "reason": "Controlled Frustratometer repair-log test fixture parsed by reader._parse_repair_log and referenced by m1_reference_report.json; not a local runtime log."
     }
   ]
 }

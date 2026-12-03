@@ -1891,6 +1891,7 @@ async def finish_activation(session: AsyncSession, identifier: str) -> Execution
             await check_current(allow_refresh=allow_refresh)
         return await operation(*args, **kwargs)
 
+    from . import critical_runtime, managed_inventory, cache
     succeeded = False
     try:
         try:
@@ -1973,7 +1974,6 @@ async def finish_activation(session: AsyncSession, identifier: str) -> Execution
             await set_setup(session, target, "installing", "Installing missing worker tools (up to 30 minutes)", expected_started_at=started_at)
             await checked_io(run_remote, connection, ["bash", "-s", "--", "install", connection.remote_root], input_bytes=script, timeout=3600)
             probe = await checked_io(probe_readiness, connection)
-            from . import critical_runtime, managed_inventory, cache
             import tempfile
             async def fence():
                 async def noop():
