@@ -4,6 +4,7 @@ import { act, create, type ReactTestInstance, type ReactTestRenderer } from 'rea
 import { MemoryRouter } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { api, EXECUTION_TARGET_STORAGE_KEY } from '../../src/lib/api';
+import { resolveStatsToolkitEntryUrl } from '../../src/runtime/tailnetEnvironment';
 import { setDraftExecutionPolicy } from '../../src/lib/executionPolicy';
 import {
     normalizeBioEmu2TemplateDraft,
@@ -988,7 +989,10 @@ describe('Defect 12: Viewer BioEmu2 native artifacts, MDS contract, and endpoint
         expect(textOf(availSection)).toContain('via BioModStack Stats Toolkit');
         expect(textOf(availSection)).toContain('Clusters 2');
         expect(textOf(availSection)).toContain('0.678');
-        expect(textOf(availSection)).toContain('cand-1, cand-3');
+        expect(availSection.findAll((n) => n.props['data-cm-bioemu2-mds-medoid'] === 'cand-1')).toHaveLength(1);
+        expect(availSection.findAll((n) => n.props['data-cm-bioemu2-mds-medoid'] === 'cand-3')).toHaveLength(1);
+        expect(textOf(availSection)).toContain('Seed 42 · sample 1');
+        expect(textOf(availSection)).toContain('cand-3');
         expect(availSection.findAll((n) => n.props['data-open-in-stats'] === 'true')).toHaveLength(1);
         expect(availSection.findAll((n) => n.props['data-mock-stats-embed'] === 'stats-run-99')).toHaveLength(1);
     });
@@ -1200,5 +1204,328 @@ describe('Live browser follow-up: state-landscape-analysis gating', () => {
             await act(async () => { renderer?.unmount(); });
             qc.clear();
         }
+    });
+});
+
+describe('SS7 scientific review fixes: inline MDS/RMSD plots, human labels, Preview in Stats run view, collapsed provenance', () => {
+    let renderer: ReactTestRenderer | null = null;
+    let queryClient: QueryClient | null = null;
+    const origAdapter = api.defaults.adapter;
+
+    afterEach(() => {
+        if (renderer) {
+            act(() => { renderer?.unmount(); });
+            renderer = null;
+        }
+        queryClient?.clear();
+        queryClient = null;
+        api.defaults.adapter = origAdapter;
+    });
+
+    it('plots 2D MDS clusters and rollout CA-RMSD-vs-time inline, loads clicked conformers in Mol*, shows human rollout/seed/step labels, and collapses SHA-256 provenance by default', async () => {
+        const c0 = 'cm_be2_1ubq_b39b728e4484aa3e7901';
+        const c1 = 'cm_be2_1ubq_e069108ff9fb6783354b';
+        const c2 = 'cm_be2_1ubq_974f14d7420632d5c6f6';
+        const c3 = 'cm_be2_1ubq_e836d569d5d4aea590ad';
+        const c4 = 'cm_be2_1ubq_2b50a7e45d731f98f604';
+        const c5 = 'cm_be2_1ubq_17078055af477deaaf62';
+        const x0Cand = 'cm_be2_1ubq_a076ae2a50ebfb6c46d5';
+
+        const makeRolloutCand = (cid: string, sampleIdx: number, stepIdx: number) => ({
+            candidate_id: cid,
+            backend_coordinates: {
+                backend: 'bioemu2_ensemble',
+                target_id: '1UBQ',
+                ordered_seed: 42,
+                sample_index: sampleIdx,
+                sampling_kind: 'propagation',
+                propagation_mode: 'rollout',
+                x0_index: 0,
+                x0_source_sha256: SHA_2,
+                x0_candidate_id: x0Cand,
+                lag_time_ns: 10,
+                step_index: stepIdx,
+                time_ns: stepIdx * 10,
+            },
+            authoritative_structure_path: `native/conformers/${cid}.cif`,
+            authoritative_structure_sha256: SHA_1,
+            sidecar_paths: [],
+            physicality: { status: 'passed' as const, reason: null, mode: 'high_quality' as const, checked: true },
+        });
+
+        const candidates = [
+            makeRolloutCand(c0, 0, 0),
+            makeRolloutCand(c1, 0, 1),
+            makeRolloutCand(c2, 0, 2),
+            makeRolloutCand(c3, 1, 0),
+            makeRolloutCand(c4, 1, 1),
+            makeRolloutCand(c5, 1, 2),
+        ];
+        const artifacts: CmArtifact[] = [
+            ...candidates.map((cand, idx) => ({
+                artifact_id: `art-cif-${idx}`,
+                candidate_id: cand.candidate_id,
+                role: 'authoritative_cif',
+                relative_path: cand.authoritative_structure_path,
+                sha256: SHA_1,
+                bytes: 4096,
+                media_type: 'chemical/x-mmcif',
+                metadata: {},
+            })),
+            {
+                artifact_id: 'art-rollout-rmsd',
+                candidate_id: null,
+                role: 'optional_analytics',
+                relative_path: 'native/bioemu2_rollout_rmsd_v1.json',
+                sha256: SHA_4,
+                bytes: 1050,
+                media_type: 'application/json',
+                metadata: {},
+            },
+        ];
+        const rolloutRmsdPayload = {
+            schema_name: 'bioemu2_rollout_rmsd',
+            schema_version: 1,
+            atom_selection: 'CA',
+            lag_time_ns: 10.0,
+            units: 'angstrom',
+            time_units: 'ns',
+            rollouts: [
+                {
+                    rollout_id: 'x0_s42_r0',
+                    target_id: '1UBQ',
+                    x0_index: 0,
+                    x0_source_sha256: SHA_2,
+                    x0_candidate_id: x0Cand,
+                    ordered_seed: 42,
+                    sample_index: 0,
+                    step_indices: [0, 1, 2],
+                    time_ns: [0.0, 10.0, 20.0],
+                    rmsd_to_x0_angstrom: [0.0, 1.141, 1.632],
+                    candidate_ids: [c0, c1, c2],
+                },
+                {
+                    rollout_id: 'x0_s42_r1',
+                    target_id: '1UBQ',
+                    x0_index: 0,
+                    x0_source_sha256: SHA_2,
+                    x0_candidate_id: x0Cand,
+                    ordered_seed: 42,
+                    sample_index: 1,
+                    step_indices: [0, 1, 2],
+                    time_ns: [0.0, 10.0, 20.0],
+                    rmsd_to_x0_angstrom: [0.0, 1.321, 1.365],
+                    candidate_ids: [c3, c4, c5],
+                },
+            ],
+        };
+
+        api.defaults.adapter = async (config) => {
+            if (String(config.url || '').includes('art-rollout-rmsd')) {
+                return { data: rolloutRmsdPayload, status: 200, statusText: 'OK', headers: {}, config };
+            }
+            return { data: config.url === '/api/execution-targets' ? [] : {}, status: 200, statusText: 'OK', headers: {}, config };
+        };
+
+        const resultsPayload: CmResults = {
+            request_id: 'req-ss7-rollout',
+            result_contract_id: 'conformational_mapping_bioemu2_v1',
+            section_errors: [],
+            artifacts,
+            records: [
+                {
+                    type: 'ensemble',
+                    key: 'primary',
+                    sha256: SHA_6,
+                    payload: {
+                        schema_name: 'cm_ensemble',
+                        schema_version: 1,
+                        request_id: 'req-ss7-rollout',
+                        request_sha256: SHA_1,
+                        source_snapshot_sha256: SHA_2,
+                        backend: 'bioemu2_ensemble',
+                        runtime_identity: 'bioemu2:test',
+                        container_digest: SHA_3,
+                        checkpoint_sha256: SHA_4,
+                        feature_policy_sha256: SHA_5,
+                        expected_cardinality: 6,
+                        expected_coordinates: candidates.map((c) => c.backend_coordinates),
+                        candidates,
+                        native_manifest_path: 'cm_native_artifacts_v1.json',
+                        native_manifest_sha256: SHA_6,
+                        warnings: [],
+                        omissions: [],
+                        terminal_status: 'completed',
+                        started_at: '2026-12-03T00:00:00Z',
+                        completed_at: '2026-12-03T00:05:00Z',
+                        resumable: false,
+                        resume_key: 'rk-ss7',
+                        sampling_kind: 'propagation',
+                        propagation: {
+                            propagation_mode: 'rollout',
+                            lag_time_ns: 10,
+                            rollout_steps: 2,
+                            x0_sources: [{
+                                x0_index: 0,
+                                source_id: 'cm_src_b48711d42daa5141f96c654c3c304c261ef1f2889dc994a3',
+                                content_sha256: SHA_2,
+                                x0_candidate_id: x0Cand,
+                                x0_source_request_id: 'aab6aa01-829c-458a-be05-9df5fbbbbc35',
+                                label: `BioEmu2 L4 Remote Test 1B - MSA-off Equilibrium: ${x0Cand}`,
+                            }],
+                        },
+                    },
+                },
+                {
+                    type: 'bioemu2_mds',
+                    key: 'cm_bioemu2_mds_v1',
+                    sha256: SHA_5,
+                    payload: {
+                        schema_name: 'cm_bioemu2_mds',
+                        schema_version: 1,
+                        status: 'available',
+                        stats_backend: 'stats_toolkit',
+                        stats_tool_id: 'multivariate.distance_clustering',
+                        stats_run: { run_id: 'run_mds_ss7' },
+                        candidate_ids: [c0, c1, c2, c3, c4, c5],
+                        coordinates: [
+                            { candidate_id: c0, x: 0.81, y: 0.0, cluster_id: 1 },
+                            { candidate_id: c1, x: -0.19, y: 0.05, cluster_id: 2 },
+                            { candidate_id: c2, x: -0.64, y: 0.74, cluster_id: 3 },
+                            { candidate_id: c3, x: 0.81, y: 0.0, cluster_id: 1 },
+                            { candidate_id: c4, x: -0.34, y: -0.52, cluster_id: 2 },
+                            { candidate_id: c5, x: -0.45, y: -0.27, cluster_id: 2 },
+                        ],
+                        cluster_summary: {
+                            n_clusters: 3,
+                            silhouette_score: 0.453,
+                            medoid_candidate_ids: [c0, c4, c2],
+                            cluster_sizes: { '1': 2, '2': 3, '3': 1 },
+                        },
+                    },
+                },
+                {
+                    type: 'bioemu2_convergence',
+                    key: 'cm_bioemu2_convergence_v1',
+                    sha256: SHA_4,
+                    payload: {
+                        schema_name: 'cm_bioemu2_convergence',
+                        schema_version: 1,
+                        status: 'unavailable',
+                        reason: 'insufficient_frames',
+                        minimum_frames: 12,
+                        lag_time_ns: 10,
+                        source_rollout_rmsd_path: 'native/bioemu2_rollout_rmsd_v1.json',
+                        stats_backend: 'stats_toolkit',
+                        stats_tool_id: 'timeseries.convergence_diagnostics',
+                        stats_run: null,
+                        stats_runs: [],
+                        analysis_run_id: null,
+                        rollouts: [
+                            {
+                                rollout_id: 'x0_s42_r0', target_id: '1UBQ', x0_index: 0, x0_source_sha256: SHA_2,
+                                x0_candidate_id: x0Cand, ordered_seed: 42, sample_index: 0, n_frames: 3,
+                                status: 'insufficient_frames', reason: 'insufficient_frames', stats_run: null,
+                                autocorrelation_time: null, effective_sample_size: null, block_sem: null, converged: null, diagnostics: null,
+                            },
+                            {
+                                rollout_id: 'x0_s42_r1', target_id: '1UBQ', x0_index: 0, x0_source_sha256: SHA_2,
+                                x0_candidate_id: x0Cand, ordered_seed: 42, sample_index: 1, n_frames: 3,
+                                status: 'insufficient_frames', reason: 'insufficient_frames', stats_run: null,
+                                autocorrelation_time: null, effective_sample_size: null, block_sem: null, converged: null, diagnostics: null,
+                            },
+                        ],
+                        errors: [],
+                    },
+                },
+            ],
+        };
+
+        const FakeWorkbench = ((props: { structureUrl?: string; label?: string }) => (
+            <div data-mock-molstar-url={props.structureUrl} data-mock-molstar-label={props.label} />
+        )) as unknown as React.ComponentProps<typeof ConformationalMappingViewer>['Workbench'];
+
+        queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+        await act(async () => {
+            renderer = create(
+                <MemoryRouter initialEntries={['/designs/req-ss7-rollout']}>
+                    <QueryClientProvider client={queryClient!}>
+                        <ConformationalMappingViewer
+                            requestId="req-ss7-rollout"
+                            Workbench={FakeWorkbench}
+                            services={{
+                                getStatus: async () => ({
+                                    request_id: 'req-ss7-rollout',
+                                    job_id: 'req-ss7-rollout',
+                                    backend: 'bioemu2_ensemble',
+                                    status: 'completed',
+                                    job_status: 'completed',
+                                    progress: {},
+                                    failure_receipt: null,
+                                    retry_eligible: false,
+                                    result_contract_id: 'conformational_mapping_bioemu2_v1',
+                                    run_record: null,
+                                }),
+                                getProgress: async () => ({ request_id: 'req-ss7-rollout', status: 'completed', progress: {}, job_stage: null, job_progress: null }),
+                                getLogs: async () => '',
+                                getFailureReceipts: async () => [],
+                                getResults: async () => resultsPayload,
+                            }}
+                        />
+                    </QueryClientProvider>
+                </MemoryRouter>,
+            );
+        });
+        await flush(25);
+
+        // 1. Inline 2D MDS scatter plot renders and clicking a point loads that conformer in Mol*
+        const mdsPlot = renderer!.root.find((n) => n.props['data-cm-bioemu2-mds-plot'] === 'true');
+        const mdsPointC2 = mdsPlot.find((n) => n.props['data-cm-mds-plot-point'] === c2);
+        await act(async () => {
+            mdsPointC2.props.onClick();
+        });
+        await flush(10);
+        const molstarAfterMds = renderer!.root.find((n) => Boolean(n.props['data-mock-molstar-url']));
+        expect(molstarAfterMds.props['data-mock-molstar-url']).toContain('art-cif-2');
+        expect(molstarAfterMds.props['data-mock-molstar-label']).toContain('rollout 1 · step 2');
+
+        // 2. Inline rollout RMSD-vs-time plot renders and clicking a point loads that conformer in Mol*
+        const rmsdPlot = renderer!.root.find((n) => n.props['data-cm-bioemu2-rmsd-plot'] === 'true');
+        const rmsdPointC5 = rmsdPlot.find((n) => n.props['data-cm-rmsd-plot-point'] === c5);
+        await act(async () => {
+            rmsdPointC5.props.onClick();
+        });
+        await flush(10);
+        const molstarAfterRmsd = renderer!.root.find((n) => Boolean(n.props['data-mock-molstar-url']));
+        expect(molstarAfterRmsd.props['data-mock-molstar-url']).toContain('art-cif-5');
+        expect(molstarAfterRmsd.props['data-mock-molstar-label']).toContain('rollout 2 · step 2');
+
+        // 3. Raw candidate hashes replaced with human rollout/seed/step labels on cards
+        const sidebarCard0 = renderer!.root.find((n) => n.props['data-cm-candidate-card'] === c0);
+        expect(textOf(sidebarCard0)).toContain('Rollout 1 · Step 0 (0 ns)');
+        expect(textOf(sidebarCard0)).not.toContain(c0);
+        const mdsCard4 = renderer!.root.find((n) => n.props['data-cm-bioemu2-mds-point'] === c4);
+        expect(textOf(mdsCard4)).toContain('Rollout 2 · seed 42 · step 1 (10 ns)');
+        expect(textOf(mdsCard4)).not.toContain(c4);
+        const convRow0 = renderer!.root.find((n) => n.props['data-cm-bioemu2-convergence-rollout'] === 'x0_s42_r0');
+        expect(textOf(convRow0)).toContain('Rollout 1 · seed 42');
+        expect(textOf(convRow0)).not.toContain(x0Cand);
+
+        // 4. SHA-256 provenance block & x0 provenance are collapsed <details> by default
+        const provBlock = renderer!.root.find((n) => n.props['data-cm-provenance-block'] === 'true');
+        expect(provBlock.type).toBe('details');
+        expect(provBlock.props.open).toBeUndefined();
+        const x0Block = renderer!.root.find((n) => n.props['data-cm-propagation-x0-sources'] === 'true');
+        expect(x0Block.type).toBe('details');
+        expect(x0Block.props.open).toBeUndefined();
+    });
+
+    it('builds focused Stats Toolkit run preview URLs with view=run without changing default workbench links', () => {
+        expect(resolveStatsToolkitEntryUrl('/stats/embed/', '127.0.0.1', undefined, 'run_42', { view: 'run' }))
+            .toBe('http://127.0.0.1:18180/stats/?run_id=run_42&view=run');
+        expect(resolveStatsToolkitEntryUrl('/stats/embed/', 'bigboy.taileb3a90.ts.net', undefined, 'run_42', { view: 'run' }))
+            .toBe('/stats/embed/?run_id=run_42&view=run');
+        expect(resolveStatsToolkitEntryUrl('/stats/embed/', '127.0.0.1', undefined, 'run_42'))
+            .toBe('http://127.0.0.1:18180/stats/?run_id=run_42');
     });
 });

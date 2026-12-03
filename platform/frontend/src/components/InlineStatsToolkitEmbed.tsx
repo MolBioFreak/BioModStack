@@ -58,7 +58,7 @@ function InlineStatsToolkitEmbedPanel({
     const entryUrl = useMemo(
         () => (
             status?.available && status.entry_url
-                ? resolveStatsToolkitEntryUrl(status.entry_url, window.location.hostname, apiBaseUrl, runId)
+                ? resolveStatsToolkitEntryUrl(status.entry_url, window.location.hostname, apiBaseUrl, runId, { view: 'run' })
                 : null
         ),
         [status?.available, status?.entry_url, apiBaseUrl, runId],
@@ -154,7 +154,7 @@ export function InlineStatsToolkitEmbed({
     runId,
     title = 'BioModStack Stats Toolkit preview',
     buttonLabel = 'Preview in Stats',
-    height = 520,
+    height = 580,
 }: InlineStatsToolkitEmbedProps) {
     const [expanded, setExpanded] = useState(false);
 

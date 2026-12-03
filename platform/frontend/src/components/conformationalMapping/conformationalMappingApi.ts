@@ -320,6 +320,7 @@ export interface CmBioEmu2ConvergenceSummary {
     stats_run: CmBioEmu2MdsStatsRunRef | null;
     stats_runs: CmBioEmu2MdsStatsRunRef[];
     analysis_run_id: string | null;
+    source_rollout_rmsd_path?: string | null;
     rollouts: CmBioEmu2ConvergenceRollout[];
     errors: string[];
 }

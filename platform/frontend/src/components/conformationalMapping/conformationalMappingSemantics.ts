@@ -1291,6 +1291,9 @@ export const canonicalBioEmu2Convergence = (results: CmResults): CmBioEmu2Conver
         stats_run: statsRun,
         stats_runs: statsRuns,
         analysis_run_id: analysisRunId,
+        ...(payload.source_rollout_rmsd_path !== undefined
+            ? { source_rollout_rmsd_path: optionalNullableString(payload.source_rollout_rmsd_path, 'Canonical BioEmu2 convergence source_rollout_rmsd_path') }
+            : {}),
         rollouts,
         errors,
     };

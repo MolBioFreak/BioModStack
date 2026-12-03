@@ -1,11 +1,15 @@
 import { useMemo } from 'react';
+import { useQuery } from '@tanstack/react-query';
+import { api } from '../../lib/api';
 import { mountedApplicationBase } from '../../lib/sourceResultReturn';
 import { InlineStatsToolkitEmbed } from '../InlineStatsToolkitEmbed';
-import type {
-    CmBioEmu2ConvergenceRollout,
-    CmBioEmu2ConvergenceSummary,
-    CmBioEmu2PropagationCoordinates,
-    CmBioEmu2PropagationX0Source,
+import {
+    cmArtifactUrl,
+    type CmArtifact,
+    type CmBioEmu2ConvergenceRollout,
+    type CmBioEmu2ConvergenceSummary,
+    type CmBioEmu2PropagationCoordinates,
+    type CmBioEmu2PropagationX0Source,
 } from './conformationalMappingApi';
 import {
     formatPropagationTimeNs,
@@ -13,12 +17,24 @@ import {
     type CmCandidate,
     type CmEnsemble,
 } from './conformationalMappingSemantics';
+import { BioEmu2RolloutRmsdPlot } from './BioEmu2EnsembleCharts';
+import {
+    findBioEmu2RolloutRmsdArtifact,
+    formatRolloutLaneHumanLabel,
+    formatX0SourceLabel,
+    hasMultipleX0Sources,
+    parseBioEmu2RolloutRmsdArtifact,
+} from './bioemu2VisualHelpers';
 
 export interface BioEmu2PropagationPanelProps {
+    requestId?: string;
     ensemble: CmEnsemble;
     candidates: CmCandidate[];
+    artifacts?: CmArtifact[];
+    artifactUrl?: typeof cmArtifactUrl;
     selectedCandidateId: string;
     onSelectCandidate: (candidateId: string) => void;
+    onJumpToViewer?: () => void;
     convergence: CmBioEmu2ConvergenceSummary | null;
     convergenceError?: string | null;
 }
@@ -44,10 +60,14 @@ interface RolloutLaneGroup {
 }
 
 export function BioEmu2PropagationPanel({
+    requestId,
     ensemble,
     candidates,
+    artifacts = [],
+    artifactUrl = cmArtifactUrl,
     selectedCandidateId,
     onSelectCandidate,
+    onJumpToViewer,
     convergence,
     convergenceError,
 }: BioEmu2PropagationPanelProps) {
@@ -127,6 +147,22 @@ export function BioEmu2PropagationPanel({
     const activeStepPos = activeLane
         ? activeLane.entries.findIndex((entry) => entry.candidate.candidate_id === selectedCandidateId)
         : -1;
+    const multiX0 = useMemo(() => hasMultipleX0Sources(candidates), [candidates]);
+    const rolloutRmsdArtifact = useMemo(
+        () => (
+            propagationMode === 'rollout'
+                ? findBioEmu2RolloutRmsdArtifact(artifacts, convergence?.source_rollout_rmsd_path)
+                : null
+        ),
+        [artifacts, convergence?.source_rollout_rmsd_path, propagationMode],
+    );
+    const rolloutRmsdQuery = useQuery({
+        queryKey: ['cm-bioemu2-rollout-rmsd', requestId, rolloutRmsdArtifact?.artifact_id, rolloutRmsdArtifact?.sha256],
+        queryFn: async () => parseBioEmu2RolloutRmsdArtifact((await api.get(artifactUrl(requestId!, rolloutRmsdArtifact!.artifact_id))).data),
+        enabled: propagationMode === 'rollout' && Boolean(requestId) && Boolean(rolloutRmsdArtifact),
+        retry: false,
+        staleTime: Infinity,
+    });
 
     const convergenceEffectiveStatus = convergence
         ? (
@@ -259,11 +295,18 @@ export function BioEmu2PropagationPanel({
                     </div>
 
                     {x0Sources.length > 0 && (
-                        <div className="mt-3" data-cm-propagation-x0-sources="true">
-                            <div className="text-[11px] font-semibold uppercase tracking-[0.14em] text-slate-400">
-                                Starting conformations (x0) provenance
-                            </div>
-                            <div className="mt-2 grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
+                        <details
+                            className="mt-3 rounded-xl border border-slate-800 bg-slate-950/40 px-3 py-2 text-xs"
+                            data-cm-propagation-x0-sources="true"
+                        >
+                            <summary className="flex cursor-pointer flex-wrap items-center justify-between gap-2 text-slate-300">
+                                <span className="font-medium text-slate-200">
+                                    Starting conformations (x0) provenance · {x0Sources.length} {x0Sources.length === 1 ? 'source' : 'sources'}
+                                    {x0Sources.length === 1 && x0Sources[0].label ? ` (${formatX0SourceLabel(x0Sources[0])})` : ''}
+                                </span>
+                                <span className="text-[11px] text-slate-500">SHA-256 &amp; source IDs</span>
+                            </summary>
+                            <div className="mt-2.5 grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
                                 {x0Sources.map((source) => (
                                     <div
                                         key={`${source.x0_index}:${source.content_sha256}`}
@@ -271,11 +314,11 @@ export function BioEmu2PropagationPanel({
                                         className="rounded-xl border border-slate-800 bg-slate-950/50 p-2.5 text-xs"
                                     >
                                         <div className="flex flex-wrap items-center justify-between gap-1">
-                                            <span className="font-medium text-white">
-                                                x0 #{source.x0_index + 1}{source.label ? ` · ${source.label}` : ''}
+                                            <span className="font-medium text-white" title={source.label ?? undefined}>
+                                                x0 #{source.x0_index + 1}{source.label ? ` · ${formatX0SourceLabel(source)}` : ''}
                                             </span>
-                                            <span className="font-mono text-[10px] text-slate-500">
-                                                {source.source_id}
+                                            <span className="font-mono text-[10px] text-slate-500" title={source.source_id}>
+                                                {shortHash(source.source_id)}
                                             </span>
                                         </div>
                                         {source.x0_candidate_id && (
@@ -298,12 +341,28 @@ export function BioEmu2PropagationPanel({
                                     </div>
                                 ))}
                             </div>
+                        </details>
+                    )}
+
+                    {propagationMode === 'rollout' && rolloutRmsdQuery.data && (
+                        <BioEmu2RolloutRmsdPlot
+                            rolloutRmsd={rolloutRmsdQuery.data}
+                            candidates={candidates}
+                            selectedCandidateId={selectedCandidateId}
+                            onSelectCandidate={onSelectCandidate}
+                            onJumpToViewer={onJumpToViewer}
+                        />
+                    )}
+                    {propagationMode === 'rollout' && rolloutRmsdQuery.isError && (
+                        <div role="status" className="mt-3 rounded-lg border border-amber-500/30 bg-amber-500/10 p-2.5 text-xs text-amber-100">
+                            Rollout CA-RMSD series could not be loaded: {rolloutRmsdQuery.error instanceof Error ? rolloutRmsdQuery.error.message : 'artifact unavailable'}
                         </div>
                     )}
 
                     <div className="mt-4 space-y-3" data-cm-propagation-timeline="true">
                         {rolloutLanes.map((lane) => {
                             const x0 = x0ByIndex.get(lane.x0Index);
+                            const x0Display = x0?.label ? formatX0SourceLabel(x0) : null;
                             return (
                                 <div
                                     key={lane.laneKey}
@@ -311,11 +370,11 @@ export function BioEmu2PropagationPanel({
                                     className="rounded-xl border border-slate-800 bg-slate-950/40 p-3"
                                 >
                                     <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-                                        <div className="font-medium text-slate-200">
-                                            x0 #{lane.x0Index + 1}
-                                            {x0?.label ? ` (${x0.label})` : ''}
-                                            {' · '}seed {lane.orderedSeed}
-                                            {' · '}{propagationMode === 'rollout' ? `rollout ${lane.sampleIndex + 1}` : `sample ${lane.sampleIndex + 1}`}
+                                        <div className="font-medium text-slate-200" title={x0?.label ?? undefined}>
+                                            {formatRolloutLaneHumanLabel(lane.x0Index, lane.orderedSeed, lane.sampleIndex, propagationMode, { multiX0 })}
+                                            <span className="ml-2 text-[11px] font-normal text-slate-400">
+                                                x0 #{lane.x0Index + 1}{x0Display && x0Display !== `x0 #${lane.x0Index + 1}` ? ` · ${x0Display}` : ''}
+                                            </span>
                                         </div>
                                         <div className="font-mono text-[11px] text-slate-500">
                                             {lane.entries.length} {lane.entries.length === 1 ? 'conformation' : 'ordered conformations'}
@@ -515,15 +574,13 @@ export function BioEmu2PropagationPanel({
                                             className="border-t border-slate-800/80 align-top"
                                         >
                                             <td className="py-2 pr-3">
-                                                <div className="font-mono text-white">{rollout.rollout_id}</div>
-                                                <div className="mt-0.5 text-[11px] text-slate-400">
-                                                    x0 #{rollout.x0_index + 1} · seed {rollout.ordered_seed} · rollout {rollout.sample_index + 1}
+                                                <div className="font-medium text-white" title={rollout.rollout_id}>
+                                                    {`Rollout ${rollout.sample_index + 1} · seed ${rollout.ordered_seed}`}
                                                 </div>
-                                                {rollout.x0_candidate_id && (
-                                                    <div className="mt-0.5 font-mono text-[10px] text-sky-300">
-                                                        from {rollout.x0_candidate_id}
-                                                    </div>
-                                                )}
+                                                <div className="mt-0.5 text-[11px] text-slate-400" title={rollout.x0_candidate_id ?? undefined}>
+                                                    x0 #{rollout.x0_index + 1}
+                                                    {x0ByIndex.get(rollout.x0_index)?.label ? ` · ${formatX0SourceLabel(x0ByIndex.get(rollout.x0_index)!)}` : ''}
+                                                </div>
                                             </td>
                                             <td className="py-2 pr-3 font-mono text-slate-200">{rollout.n_frames}</td>
                                             <td className="py-2 pr-3 font-mono text-slate-200">{formatServerMetric(rollout.autocorrelation_time)}</td>
