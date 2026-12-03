@@ -221,20 +221,16 @@ export function BioEmu2MdsScatterPlot({
             });
         }
 
-        // Draw selected and hovered points last so they sit above overlapping neighbors
-        const ordered = [...spread].sort((a, b) => {
-            const score = (p: typeof a) => (p.candidate_id === hoveredId ? 2 : p.isSelected ? 1 : 0);
-            return score(a) - score(b);
-        });
-
+        // Keep plottedPoints in stable DOM order so hovering never moves SVG <g> nodes mid-click;
+        // selected/hovered rings render in a dedicated non-interactive overlay layer above all points.
         return {
             xExtent: xExt,
             yExtent: yExt,
-            plottedPoints: ordered,
+            plottedPoints: spread,
             trajectoryPolylines: polylines,
             overlapCenters: Array.from(centersMap.values()),
         };
-    }, [candidateById, clusterKeys, hoveredId, isRollout, mds.coordinates, medoidSet, multiX0, pad.left, pad.top, plotH, plotW, selectedCandidateId]);
+    }, [candidateById, clusterKeys, isRollout, mds.coordinates, medoidSet, multiX0, pad.left, pad.top, plotH, plotW, selectedCandidateId]);
 
     const xTicks = useMemo(() => buildTicks(xExtent[0], xExtent[1], 5), [xExtent]);
     const yTicks = useMemo(() => buildTicks(yExtent[0], yExtent[1], 5), [yExtent]);
@@ -436,16 +432,6 @@ export function BioEmu2MdsScatterPlot({
                                 <title>
                                     {`${pt.label}${pt.cluster_id != null ? ` · Cluster ${String(pt.cluster_id)}` : ''}${pt.isMedoid ? ' · Medoid' : ''} · MDS1 ${pt.x.toFixed(3)}, MDS2 ${pt.y.toFixed(3)}`}
                                 </title>
-                                {(pt.isSelected || isHovered) && (
-                                    <circle
-                                        cx={pt.px}
-                                        cy={pt.py}
-                                        r={radius + 4.5}
-                                        fill="none"
-                                        stroke={pt.isSelected ? SELECTED_HALO_COLOR : '#e2e8f0'}
-                                        strokeWidth={pt.isSelected ? 2.2 : 1.4}
-                                    />
-                                )}
                                 {pt.isMedoid ? (
                                     <polygon
                                         points={`${pt.px},${pt.py - radius - 1.5} ${pt.px + radius + 1.5},${pt.py} ${pt.px},${pt.py + radius + 1.5} ${pt.px - radius - 1.5},${pt.py}`}
@@ -468,6 +454,25 @@ export function BioEmu2MdsScatterPlot({
                             </g>
                         );
                     })}
+
+                    <g pointerEvents="none">
+                        {plottedPoints.map((pt) => {
+                            const isHovered = pt.candidate_id === hoveredId;
+                            if (!pt.isSelected && !isHovered) return null;
+                            const radius = pt.isSelected ? 7.5 : 7;
+                            return (
+                                <circle
+                                    key={`ring:${pt.candidate_id}`}
+                                    cx={pt.px}
+                                    cy={pt.py}
+                                    r={radius + 4.5}
+                                    fill="none"
+                                    stroke={pt.isSelected ? SELECTED_HALO_COLOR : '#e2e8f0'}
+                                    strokeWidth={pt.isSelected ? 2.2 : 1.4}
+                                />
+                            );
+                        })}
+                    </g>
 
                     <text
                         x={pad.left + plotW / 2}
@@ -573,8 +578,10 @@ export function BioEmu2RolloutRmsdPlot({
             ? uniqueTimes
             : buildTicks(minTime, maxTime, 5);
 
-        const toPx = (x: number) => pad.left + ((x - xExt[0]) / Math.max(xExt[1] - xExt[0], 1e-6)) * plotW;
-        const toPy = (y: number) => pad.top + plotH - ((y - yExt[0]) / Math.max(yExt[1] - yExt[0], 1e-6)) * plotH;
+        const innerPadX = 14;
+        const innerPadY = 10;
+        const toPx = (x: number) => pad.left + innerPadX + ((x - xExt[0]) / Math.max(xExt[1] - xExt[0], 1e-6)) * Math.max(plotW - innerPadX * 2, 1);
+        const toPy = (y: number) => pad.top + plotH - innerPadY - ((y - yExt[0]) / Math.max(yExt[1] - yExt[0], 1e-6)) * Math.max(plotH - innerPadY * 2, 1);
 
         const laneEntries: Array<{
             rolloutId: string;
@@ -642,10 +649,8 @@ export function BioEmu2RolloutRmsdPlot({
             });
         });
 
-        const spread = spreadOverlappingPixels(rawPoints, 6).sort((a, b) => {
-            const score = (p: typeof a) => (p.pointKey === hoveredKey ? 2 : p.isSelected ? 1 : 0);
-            return score(a) - score(b);
-        });
+        // Keep plottedPoints in stable DOM order so hovering never re-inserts SVG <g> nodes mid-click.
+        const spread = spreadOverlappingPixels(rawPoints, 6);
 
         return {
             xExtent: xExt,
@@ -654,11 +659,13 @@ export function BioEmu2RolloutRmsdPlot({
             lanes: laneEntries,
             plottedPoints: spread,
         };
-    }, [candidateById, candidates, hoveredKey, multiX0, pad.left, pad.top, plotH, plotW, rolloutRmsd.rollouts, selectedCandidateId]);
+    }, [candidateById, candidates, multiX0, pad.left, pad.top, plotH, plotW, rolloutRmsd.rollouts, selectedCandidateId]);
 
     const yTicks = useMemo(() => buildTicks(yExtent[0], yExtent[1], 5), [yExtent]);
-    const toPx = (x: number) => pad.left + ((x - xExtent[0]) / Math.max(xExtent[1] - xExtent[0], 1e-6)) * plotW;
-    const toPy = (y: number) => pad.top + plotH - ((y - yExtent[0]) / Math.max(yExtent[1] - yExtent[0], 1e-6)) * plotH;
+    const innerPadX = 14;
+    const innerPadY = 10;
+    const toPx = (x: number) => pad.left + innerPadX + ((x - xExtent[0]) / Math.max(xExtent[1] - xExtent[0], 1e-6)) * Math.max(plotW - innerPadX * 2, 1);
+    const toPy = (y: number) => pad.top + plotH - innerPadY - ((y - yExtent[0]) / Math.max(yExtent[1] - yExtent[0], 1e-6)) * Math.max(plotH - innerPadY * 2, 1);
 
     const selectedPoint = plottedPoints.find((pt) => pt.isSelected) ?? null;
     const activePoint = plottedPoints.find((pt) => pt.pointKey === hoveredKey)
@@ -835,16 +842,6 @@ export function BioEmu2RolloutRmsdPlot({
                                 <title>
                                     {`${pt.label} · t=${formatPropagationTimeNs(pt.timeNs)} ${rolloutRmsd.time_units} · ${rolloutRmsd.atom_selection}-RMSD ${pt.rmsd.toFixed(3)} Å`}
                                 </title>
-                                {(pt.isSelected || isHovered) && (
-                                    <circle
-                                        cx={pt.px}
-                                        cy={pt.py}
-                                        r={radius + 4}
-                                        fill="none"
-                                        stroke={pt.isSelected ? SELECTED_HALO_COLOR : '#e2e8f0'}
-                                        strokeWidth={pt.isSelected ? 2.2 : 1.4}
-                                    />
-                                )}
                                 <circle
                                     cx={pt.px}
                                     cy={pt.py}
@@ -858,6 +855,25 @@ export function BioEmu2RolloutRmsdPlot({
                             </g>
                         );
                     })}
+
+                    <g pointerEvents="none">
+                        {plottedPoints.map((pt) => {
+                            const isHovered = pt.pointKey === hoveredKey;
+                            if (!pt.isSelected && !isHovered) return null;
+                            const radius = pt.isSelected ? 6.5 : 6;
+                            return (
+                                <circle
+                                    key={`ring:${pt.pointKey}`}
+                                    cx={pt.px}
+                                    cy={pt.py}
+                                    r={radius + 4}
+                                    fill="none"
+                                    stroke={pt.isSelected ? SELECTED_HALO_COLOR : '#e2e8f0'}
+                                    strokeWidth={pt.isSelected ? 2.2 : 1.4}
+                                />
+                            );
+                        })}
+                    </g>
 
                     <text
                         x={pad.left + plotW / 2}

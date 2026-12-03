@@ -154,7 +154,7 @@ export function InlineStatsToolkitEmbed({
     runId,
     title = 'BioModStack Stats Toolkit preview',
     buttonLabel = 'Preview in Stats',
-    height = 580,
+    height = 720,
 }: InlineStatsToolkitEmbedProps) {
     const [expanded, setExpanded] = useState(false);
 
