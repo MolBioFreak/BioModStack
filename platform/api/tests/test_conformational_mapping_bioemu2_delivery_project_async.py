@@ -758,8 +758,7 @@ async def test_submit_request_offloads_runtime_hashing_off_event_loop_with_heart
 @pytest.mark.asyncio
 async def test_request_status_returns_admitted_bioemu2_propagation_request(tmp_path: Path) -> None:
     import routers.conformational_mapping as cm_router
-    from database import Base
-    from models import ConformationalMappingRequest, Job
+    from database import Base, ConformationalMappingRequest, Job
     from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
     db_path = tmp_path / 'cm_status_clone.db'
@@ -800,13 +799,13 @@ async def test_request_status_returns_admitted_bioemu2_propagation_request(tmp_p
             session.add(ConformationalMappingRequest(
                 request_id=req_id, job_id=req_id, backend=BIOEMU2_BACKEND,
                 status='completed', result_contract_id='conformational_mapping_bioemu2_v1',
-                owner_principal_id='local-personal-workflow',
-                request_sha256='a' * 64, resume_key='b' * 64,
+                principal_id='local-personal-workflow',
+                request_sha256='a' * 64, coordinate_plan_sha256='c' * 64, resume_key='b' * 64,
                 request_json=admitted, coordinate_plan_json={}, progress_json={},
             ))
             await session.commit()
 
-        fake_req = types.SimpleNamespace(headers={}, state=types.SimpleNamespace())
+        fake_req = SimpleNamespace(headers={}, cookies={}, state=SimpleNamespace(authenticated_principal='local-personal-workflow'))
         async with factory() as session:
             payload = await cm_router.request_status(req_id, fake_req, session=session)
         assert payload['request'] == admitted
