@@ -14,9 +14,15 @@ import {
 import { buildFrustratometerLaunchParams } from '../../components/frustratometer/frustratometerLaunchParams';
 import type { FrustratometerSettings } from '../../lib/frustratometerApi';
 import type { hydrateBinderRound } from '../../lib/binderRound';
+import { initialInvocationEnvelope, type InitialInvocationDraft } from '../../lib/binderInvocationPlan';
 import {
     DEFAULT_RFA_LOOP_LENGTH_RANGES,
     buildManualCdrPositionsByLoop,
+    normalizeOpenDDELayerNormType,
+    normalizeProtenixMsaBackend,
+    normalizeOpenDDETfgRigid,
+    sanitizeOpenDDEDistanceConstraint,
+    sanitizeOpenDDETfgConstraint,
 } from './helpers';
 import type {
     DesignMode,
@@ -33,6 +39,8 @@ export interface PipelineWorkflowRequestInput {
     jobName: string;
     isRefinementMode: boolean;
     binderRound: ReturnType<typeof hydrateBinderRound>['binder_round'];
+    initialInvocationDraft: InitialInvocationDraft;
+    legacyBinderRoundMode: boolean;
     pinnedGpus: number[];
     lockGpus: boolean;
     selectedTargetModel: number | null;
@@ -82,9 +90,6 @@ export interface PipelineWorkflowRequestInput {
     designsPerJob: number;
     pdBsPerJob: number;
     seqsPerBoltzJob: number;
-    skipRFantibody: boolean;
-    rfantibodyInputPdbs: string;
-    fampnnCollectedPdbs: string;
     customOutputDir: string;
 }
 
@@ -139,12 +144,19 @@ export const buildPipelineWorkflowRequest = (
     const antibodyPipelineMode = input.isRefinementMode
         ? ANTIBODY_REFINEMENT_PIPELINE_MODE
         : ANTIBODY_DENOVO_PIPELINE_MODE;
+    const openddeDistanceConstraint = sanitizeOpenDDEDistanceConstraint(input.qualitySettings.opendde_distance_constraint);
+    const openddeTfgConstraint = sanitizeOpenDDETfgConstraint(input.qualitySettings.opendde_tfg_constraint);
+    const openddeTfgRigid = normalizeOpenDDETfgRigid(input.qualitySettings.opendde_tfg_rigid);
 
     return {
         name: input.jobName,
         model_id: 'template_antibody_denovo',
         mode: antibodyPipelineMode,
-        ...(!input.isRefinementMode ? { binder_round: input.binderRound } : {}),
+        ...(!input.isRefinementMode
+            ? (input.legacyBinderRoundMode
+                ? { binder_round: input.binderRound }
+                : { sequence_design: initialInvocationEnvelope(input.initialInvocationDraft) })
+            : {}),
         pinned_gpu: input.pinnedGpus.length === 1 ? input.pinnedGpus[0] : null,
         params: {
             ...(input.effectiveSeqDesigner === 'fampnn' ? fampnnOverridePayload(input.fampnnOverrides, false) : {}),
@@ -215,10 +227,9 @@ export const buildPipelineWorkflowRequest = (
             protenix_n_step: input.qualitySettings.protenix_n_step,
             protenix_n_cycle: input.qualitySettings.protenix_n_cycle,
             protenix_use_msa: input.qualitySettings.protenix_use_msa,
-            protenix_msa_backend: input.qualitySettings.protenix_msa_backend,
+            protenix_msa_backend: normalizeProtenixMsaBackend(input.qualitySettings.protenix_msa_backend),
             ...hydrateNeurosnapMsaSettings(input.qualitySettings),
             ...hydrateColabfoldMsaSettings(input.qualitySettings),
-            protenix_use_template: input.qualitySettings.protenix_use_template,
             protenix_anchor_target: input.qualitySettings.protenix_anchor_target,
             protenix_anchor_strict: input.qualitySettings.protenix_anchor_strict,
             protenix_enable_cache: input.qualitySettings.protenix_enable_cache,
@@ -243,22 +254,22 @@ export const buildPipelineWorkflowRequest = (
             opendde_enable_fusion: input.qualitySettings.opendde_enable_fusion,
             opendde_enable_tf32: input.qualitySettings.opendde_enable_tf32,
             opendde_deterministic: input.qualitySettings.opendde_deterministic,
+            opendde_layernorm_type: normalizeOpenDDELayerNormType(input.qualitySettings.opendde_layernorm_type),
+            opendde_enable_epitope_constraint: Boolean(input.qualitySettings.opendde_enable_epitope_constraint),
+            opendde_epitope_max_distance: input.qualitySettings.opendde_epitope_max_distance,
             opendde_use_tfg_guidance: input.qualitySettings.opendde_use_tfg_guidance,
+            opendde_tfg_rigid: openddeTfgRigid.length > 0 ? openddeTfgRigid : undefined,
+            ...(openddeDistanceConstraint ? {
+                opendde_distance_constraint: openddeDistanceConstraint,
+                distance_constraint: openddeDistanceConstraint,
+            } : {}),
+            ...(openddeTfgConstraint ? {
+                opendde_tfg_constraint: openddeTfgConstraint,
+                constraint: openddeTfgConstraint,
+            } : {}),
             opendde_need_atom_confidence: input.qualitySettings.opendde_need_atom_confidence,
             opendde_cp_size: input.qualitySettings.opendde_cp_size,
             colabfold_api_host: input.qualitySettings.colabfold_api_host.trim() || undefined,
-            msa_use_gpu: input.qualitySettings.msa_use_gpu,
-            msa_local_db: input.qualitySettings.msa_local_db.trim() || undefined,
-            msa_cache_dir: input.qualitySettings.msa_cache_dir.trim() || undefined,
-            msa_threads: input.qualitySettings.msa_threads ?? undefined,
-            msa_gpu_mode: input.qualitySettings.msa_gpu_mode,
-            msa_gpu_threshold: input.qualitySettings.msa_gpu_threshold,
-            msa_preferred_gpus: input.qualitySettings.msa_preferred_gpus.trim() || undefined,
-            msa_excluded_gpus: input.qualitySettings.msa_excluded_gpus.trim() || undefined,
-            msa_gpu_server_mode: input.qualitySettings.msa_gpu_server_mode,
-            msa_gpu_server_wait_timeout: input.qualitySettings.msa_gpu_server_wait_timeout,
-            msa_gpu_server_db_load_mode: input.qualitySettings.msa_gpu_server_db_load_mode,
-            msa_gpu_server_startup_wait: input.qualitySettings.msa_gpu_server_startup_wait,
             fampnn_checkpoint: input.resolvedFampnnCheckpoint || undefined,
             fampnn_checkpoint_path: input.qualitySettings.fampnn_checkpoint_path.trim() || undefined,
             fampnn_temperature: input.qualitySettings.fampnn_temperature,
@@ -322,9 +333,6 @@ export const buildPipelineWorkflowRequest = (
             seqs_per_job: input.pdBsPerJob,
             seqs_per_boltz_job: input.seqsPerBoltzJob,
             seqs_per_validation_job: input.seqsPerBoltzJob,
-            skip_rfantibody: input.skipRFantibody || undefined,
-            rfantibody_input_pdbs: input.rfantibodyInputPdbs.trim() || undefined,
-            fampnn_collected_pdbs: input.fampnnCollectedPdbs.trim() || undefined,
             out_dir: input.customOutputDir.trim() || undefined,
         },
     };

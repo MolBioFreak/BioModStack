@@ -5,9 +5,15 @@ import { useLiveGpuCatalog } from '../../components/useLiveGpuCatalog';
 import { resolveExistingDeNovoGenerator } from '../../components/deNovoGeneratorSelection';
 import type { BC2Request } from '../../components/BindCraft2Settings';
 import { hydrateBinderRound } from '../../lib/binderRound';
+import type { InitialInvocationDraft } from '../../lib/binderInvocationPlan';
 import type { BinderNativeRoute } from '../../components/BinderGeneratorChooser';
 import { binderEngineSearch } from '../../lib/binderShell';
-import { hydrateDeNovoStageSelection } from './helpers';
+import {
+    hasLegacySavedBinderRound,
+    hydrateDeNovoStageSelection,
+    hydrateInitialInvocationDraft,
+    isHistoricalAntibodyBoltzgenValues,
+} from './helpers';
 import { buildAuthoringDraft, buildLaunchReasons, buildWorkspaceSections } from './authoringDraft';
 import { useRefinementState } from './useRefinementState';
 import { useTargetStructure } from './useTargetStructure';
@@ -21,6 +27,7 @@ import type {
     AntibodyDenovoTemplateProps,
     DeNovoGenerator,
     DeNovoOrchestrationStage,
+    MutagenesisPredictor,
     RefinementPreset,
 } from './types';
 
@@ -42,7 +49,17 @@ export const useAntibodyDenovoController = (props: AntibodyDenovoTemplateProps) 
     );
     const [retainedDraft, setRetainedDraft] = useState(initialValues ?? {});
     const [roundDraft, setRoundDraft] = useState(() => hydrateBinderRound(initialValues));
-    useEffect(() => { setRoundDraft(hydrateBinderRound(initialValues)); }, [initialValues]);
+    const [initialInvocationDraft, setInitialInvocationDraft] = useState<InitialInvocationDraft>(() =>
+        hydrateInitialInvocationDraft(initialValues)
+    );
+    const [legacyBinderRoundMode, setLegacyBinderRoundMode] = useState<boolean>(() =>
+        hasLegacySavedBinderRound(initialValues)
+    );
+    useEffect(() => {
+        setRoundDraft(hydrateBinderRound(initialValues));
+        setInitialInvocationDraft(hydrateInitialInvocationDraft(initialValues));
+        setLegacyBinderRoundMode(hasLegacySavedBinderRound(initialValues));
+    }, [initialValues]);
     const [workspaceSection, setWorkspaceSection] = useState('sources');
     useEffect(() => { setRetainedDraft(initialValues ?? {}); }, [initialValues]);
 
@@ -69,7 +86,34 @@ export const useAntibodyDenovoController = (props: AntibodyDenovoTemplateProps) 
     const [deNovoStageSelection, setDeNovoStageSelection] = useState<Record<DeNovoOrchestrationStage, boolean>>(
         () => hydrateDeNovoStageSelection(initialValues)
     );
+    const hasHistoricalValues = isHistoricalAntibodyBoltzgenValues(initialValues);
+    const redirectedFreshBoltzgenRef = useRef(false);
+    useEffect(() => {
+        if (
+            redirectedFreshBoltzgenRef.current
+            || refinement.isRefinementMode
+            || initialEngineChooserOpen
+            || hasHistoricalValues
+            || deNovoGenerator !== 'boltzgen'
+            || !onOpenNativeRoute
+        ) {
+            return;
+        }
+        redirectedFreshBoltzgenRef.current = true;
+        onOpenNativeRoute({ modelId: 'boltzgen', mode: 'nanobody_binder' });
+    }, [
+        refinement.isRefinementMode,
+        initialEngineChooserOpen,
+        hasHistoricalValues,
+        deNovoGenerator,
+        onOpenNativeRoute,
+    ]);
+
     const selectDeNovoGenerator = (generator: DeNovoGenerator) => {
+        if (generator === 'boltzgen' && onOpenNativeRoute) {
+            openNativeRoute?.({ modelId: 'boltzgen', mode: 'nanobody_binder' });
+            return;
+        }
         setDeNovoGenerator(generator);
         navigate(
             { pathname: location.pathname, search: binderEngineSearch(location.search, generator), hash: location.hash },
@@ -147,9 +191,20 @@ export const useAntibodyDenovoController = (props: AntibodyDenovoTemplateProps) 
         refinement.setRefinementPreset(preset);
         refinement.setUseManualMutagenesis(preset === 'manual_mutagenesis');
         if (preset === 'manual_mutagenesis') {
+            const nextPredictor: MutagenesisPredictor = settings.structureValidator === 'protenix'
+                ? 'protenix'
+                : settings.structureValidator === 'opendde'
+                    ? 'opendde'
+                    : settings.structureValidator === 'esmfold2'
+                        ? 'esmfold2'
+                        : 'boltz2';
             refinement.setManualMutagenesisConfig((current) => ({
                 ...current,
-                predictor: settings.structureValidator === 'protenix' ? 'protenix' : 'boltz2',
+                predictor: nextPredictor,
+            }));
+            refinement.setCdrIndelConfig((current) => ({
+                ...current,
+                predictor: nextPredictor,
             }));
             refinement.setMutagenesisLaunchMode('seeded_refinement');
             return;
@@ -206,6 +261,8 @@ export const useAntibodyDenovoController = (props: AntibodyDenovoTemplateProps) 
         retainedDraft,
         isRefinementMode: refinement.isRefinementMode,
         roundDraft,
+        initialInvocationDraft,
+        legacyBinderRoundMode,
         requestedBc2Settings: bc2.requestedBc2Settings,
         deNovoGenerator,
         deNovoStageSelection,
@@ -239,6 +296,8 @@ export const useAntibodyDenovoController = (props: AntibodyDenovoTemplateProps) 
         authoringDraft,
         requestedBc2Settings: bc2.requestedBc2Settings,
         roundDraft,
+        initialInvocationDraft,
+        legacyBinderRoundMode,
         validateInput: {
             ...settings,
             isRefinementMode: refinement.isRefinementMode,
@@ -256,6 +315,8 @@ export const useAntibodyDenovoController = (props: AntibodyDenovoTemplateProps) 
             ...settings,
             isRefinementMode: refinement.isRefinementMode,
             binderRound: roundDraft.binder_round,
+            initialInvocationDraft,
+            legacyBinderRoundMode,
             selectedTargetModel: target.selectedTargetModel,
             selectedChain: target.selectedChain,
             frameworkType: framework.frameworkType,
@@ -343,7 +404,9 @@ export const useAntibodyDenovoController = (props: AntibodyDenovoTemplateProps) 
     return {
         ...settings,
         onBack, onOpenNativeRoute, onLoadTemplate, initialValues, initialEngineChooserOpen, location, gpuOptions,
-        retainedDraft, setRetainedDraft, roundDraft, setRoundDraft, workspaceSection, setWorkspaceSection,
+        retainedDraft, setRetainedDraft, roundDraft, setRoundDraft,
+        initialInvocationDraft, setInitialInvocationDraft, legacyBinderRoundMode, setLegacyBinderRoundMode, hasHistoricalValues,
+        workspaceSection, setWorkspaceSection,
         deNovoGenerator, setDeNovoGenerator, selectDeNovoGenerator, deNovoStageSelection, setDeNovoStageSelection,
         applyRefinementPreset, authoringDraft, openNativeRoute, workspaceSections, sectionHidden, launchReasons,
         refinement, target, framework, generators, bc2, submission,

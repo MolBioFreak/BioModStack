@@ -295,15 +295,28 @@ def test_opendde_binder_round_and_selected_round_contracts(tmp_path: Path):
     assert pred_params['opendde_n_sample'] == 2
     assert pred_params['opendde_use_tfg_guidance'] is False
 
-    # Rejects TFG/distance pose conditioning and v1 checkpoint in blind binder rounds
+    # Rejects bare TFG without constraint, template leakage, invalid >32A constraints, and v1 checkpoint
     for bad_params in (
         {'opendde_use_msa': False, 'opendde_use_tfg_guidance': True},
-        {'opendde_use_msa': False, 'distance_constraint': {'site': [{'source': [{'entity': 1}], 'site': [{'entity': 2}], 'max_distance': 10.0}]}},
+        {'opendde_use_msa': False, 'opendde_use_template': True},
+        {'opendde_use_msa': False, 'distance_constraint': {'site': [{'source': [{'entity': 1}], 'site': [{'entity': 2}], 'max_distance': 40.0}]}},
         {'opendde_use_msa': False, 'opendde_checkpoint': 'opendde_v1'},
     ):
         bad_req = {**round_req, 'prediction': {'model_id': 'opendde', 'params': bad_params}}
         with pytest.raises(ValueError):
             binder_round_inputs.normalize_request(bad_req)
+    # Accepts opt-in user-authored OpenDDE v2 distance_constraint (<= 32 A)
+    guided_round = binder_round_inputs.normalize_request({
+        **round_req,
+        'prediction': {
+            'model_id': 'opendde',
+            'params': {
+                'opendde_use_msa': False,
+                'distance_constraint': {'site': [{'source': [{'entity': 1}], 'site': [{'entity': 2}], 'max_distance': 10.0}]},
+            },
+        },
+    })
+    assert guided_round.prediction_stages[0].params['distance_constraint']['site'][0]['max_distance'] == 10.0
 
     assert binder_selected_round.MODES['opendde'] == 'complex'
     v1_payload = SelectedRoundRequest.model_validate({
@@ -386,10 +399,37 @@ def test_opendde_binder_round_and_selected_round_contracts(tmp_path: Path):
     }
     target = {'components': [{'id': 'T', 'type': 'protein', 'sequence': 'MVIT', 'modifications': []}]}
     bonds = [{'left_entity': 1, 'right_entity': 2, 'left_position': 1, 'right_position': 1, 'left_atom': 'CA', 'right_atom': 'CA'}]
+    # Default blind OpenDDE strips templates/initial_guess and stamps validation_conditioning='blind'
+    blind_child, blind_binding = binder_selected_round.prediction_request(
+        root, row, target, 'opendde',
+        {
+            'opendde_use_msa': False,
+            'opendde_use_template': True,
+            'templates': [{'pdb': 'leak.pdb'}],
+            'initial_guess': 'leak.pdb',
+            'covalent_bonds': bonds,
+        },
+        None,
+    )
+    assert blind_child.model_id == 'opendde'
+    assert blind_child.mode == 'complex'
+    assert blind_child.params['sequence'] == 'AGSL:MVIT'
+    assert [c['sequence'] for c in blind_child.params['complex_components']] == ['AGSL', 'MVIT']
+    assert blind_child.params['opendde_use_template'] is False
+    assert 'templates' not in blind_child.params and 'initial_guess' not in blind_child.params
+    assert 'distance_constraint' not in blind_child.params and 'constraint' not in blind_child.params
+    assert blind_child.params['covalent_bonds'] == bonds
+    assert blind_binding['binder_chains'] == ['A']
+    assert blind_binding['target_chains'] == ['B']
+    assert blind_binding['validation_conditioning'] == 'blind'
+
+    # Opt-in epitope-guided OpenDDE preserves validated user constraints while still stripping templates
     child, binding = binder_selected_round.prediction_request(
         root, row, target, 'opendde',
         {
             'opendde_use_msa': False,
+            'opendde_use_template': True,
+            'templates': [{'pdb': 'leak.pdb'}],
             'opendde_use_tfg_guidance': True,
             'distance_constraint': {'site': [{'source': [{'entity': 1}], 'site': [{'entity': 2}], 'max_distance': 10.0}]},
             'constraint': {'movable_chains': ['A']},
@@ -402,13 +442,16 @@ def test_opendde_binder_round_and_selected_round_contracts(tmp_path: Path):
     assert child.mode == 'complex'
     assert child.params['sequence'] == 'AGSL:MVIT'
     assert [c['sequence'] for c in child.params['complex_components']] == ['AGSL', 'MVIT']
-    assert child.params['opendde_use_tfg_guidance'] is False
-    assert 'distance_constraint' not in child.params
-    assert 'constraint' not in child.params
-    assert 'opendde_tfg_rigid' not in child.params
+    assert child.params['opendde_use_template'] is False
+    assert 'templates' not in child.params
+    assert child.params['opendde_use_tfg_guidance'] is True
+    assert child.params['distance_constraint'] == {'site': [{'source': [{'entity': 1}], 'site': [{'entity': 2}], 'max_distance': 10.0}]}
+    assert child.params['constraint'] == {'movable_chains': ['A']}
+    assert child.params['opendde_tfg_rigid'] == ['contact=off']
     assert child.params['covalent_bonds'] == bonds
     assert binding['binder_chains'] == ['A']
     assert binding['target_chains'] == ['B']
+    assert binding['validation_conditioning'] == 'epitope_guided'
 
 
 def test_binder_continuation_validate_opendde_labels_and_stage_resolution(tmp_path: Path):

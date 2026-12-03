@@ -43,7 +43,7 @@ export type ViewerMode = 'target' | 'framework';
 export type StructureValidator = 'boltz2' | 'protenix' | 'esmfold2' | 'opendde';
 export type ParallelMode = 'standard' | 'full_orchestrator';
 export type MsaProviderOption = 'local' | 'colabfold_api' | 'neurosnap_api';
-export type MutagenesisPredictor = 'protenix' | 'boltz2';
+export type MutagenesisPredictor = 'protenix' | 'opendde' | 'boltz2' | 'esmfold2';
 
 export interface ManualMutagenesisConfig {
     chain_id: string;

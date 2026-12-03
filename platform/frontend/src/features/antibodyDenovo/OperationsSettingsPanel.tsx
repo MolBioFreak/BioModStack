@@ -1,7 +1,8 @@
+import { FampnnAnalysisControls } from '../../components/FampnnAnalysisControls';
 import { QualitySettingsPanel } from '../../components/QualitySettingsPanel';
 import { ModelIntegrationControl } from '../../components/ModelIntegrationControl';
 import { FrustratometerSettingsPanel } from '../../components/frustratometer/FrustratometerSettingsPanel';
-import { themedInsetStyle, themedMutedInsetStyle, themedPanelStyle, themedSelectedStyle } from './helpers';
+import { resolveOpenDDEValidationEntityLayout, themedInsetStyle, themedMutedInsetStyle, themedPanelStyle, themedSelectedStyle } from './helpers';
 import type { AntibodyDenovoController } from './useAntibodyDenovoController';
 
 interface OperationsSettingsPanelProps {
@@ -16,9 +17,20 @@ export const OperationsSettingsPanel = ({ controller }: OperationsSettingsPanelP
         interactiveGateStageTouchedRef, structureValidator, setStructureValidator, qualitySettings, setQualitySettings,
         showOnlyCoreGeneratorStep, effectiveSeqDesigner, effectiveRunStructureValidation, showExecutionModePanel, showStructureValidatorPanel,
         showQualitySettingsPanel, showQcPanels, showRfQualitySettings, showStructureValidationQualitySettings, showFampnnQualitySettings,
-        showCalibyQualitySettings,
+        showCalibyQualitySettings, fampnnOverrides, setFampnnOverrides,
     } = controller;
     const { isRefinementMode, refinementSourceIsPpiFlow } = controller.refinement;
+    const { selectedResidues = new Set<string>(), selectedChain = null, parsedChains = [] } = controller.target ?? {};
+    const { frameworkType = 'standard-fv', parsedFrameworkChains = [] } = controller.framework ?? {};
+    const openddeLayout = resolveOpenDDEValidationEntityLayout({
+        isRefinementMode,
+        deNovoGenerator,
+        frameworkType,
+        parsedFrameworkChains,
+        selectedChain,
+        parsedChains,
+        selectedResidues,
+    });
     return (
         <div hidden={sectionHidden('operations')} className="space-y-5">
         {!isRefinementMode && showOnlyCoreGeneratorStep && (
@@ -96,7 +108,7 @@ export const OperationsSettingsPanel = ({ controller }: OperationsSettingsPanelP
                             className="rounded-lg border px-3 py-2 text-sm transition-colors"
                             style={interactiveGateStage === 'post_rfantibody' ? themedSelectedStyle('var(--success)') : themedMutedInsetStyle}
                         >
-                            RFantibody Review
+                            Backbone Review
                         </button>
                         <button
                             type="button"
@@ -134,7 +146,7 @@ export const OperationsSettingsPanel = ({ controller }: OperationsSettingsPanelP
                     </div>
                     <p className="text-xs text-[var(--text-secondary)]">
                         {interactiveGateStage === 'post_rfantibody'
-                            ? 'Pause after RFantibody before sequence design and validation.'
+                            ? 'Pause after backbone generation/refinement before sequence design and validation.'
                             : interactiveGateStage === 'post_fampnn'
                                 ? 'Pause after FAMPNN filtering before structure validation.'
                                 : interactiveGateStage === 'post_caliby'
@@ -151,7 +163,7 @@ export const OperationsSettingsPanel = ({ controller }: OperationsSettingsPanelP
             <div>
                 <h3 className="text-sm font-semibold text-[var(--text-primary)]">Structure Validator</h3>
                 <p className="mt-1 text-xs text-[var(--text-secondary)]">
-                    Select the structural validation backend for post-FAMPNN candidate evaluation.
+                    Select the structural validation backend for candidate evaluation.
                 </p>
             </div>
 
@@ -193,7 +205,7 @@ export const OperationsSettingsPanel = ({ controller }: OperationsSettingsPanelP
                 {structureValidator === 'protenix'
                     ? 'Protenix runtime controls live in Quality Settings; flexible co-fold is default.'
                     : structureValidator === 'opendde'
-                        ? 'OpenDDE v2 (v2-only) runtime, kernel, and context-parallel controls live in Quality Settings; controller-prepared API MSAs only, no templates or local MSA search.'
+                        ? 'OpenDDE v2 (v2-only) runtime, kernel, opt-in epitope/TFG conditioning, and context-parallel controls live in Quality Settings; blind refolding is default, controller-prepared API MSAs only.'
                         : structureValidator === 'esmfold2'
                             ? 'ESMFold2 performs fast MSA-free sequence/complex co-folding. It does not provide ipSAE, and iPTM is not used as a substitute.'
                             : 'Boltz-2 runtime controls and filters live in Quality Settings.'}
@@ -214,6 +226,11 @@ export const OperationsSettingsPanel = ({ controller }: OperationsSettingsPanelP
             showCalibySettings={showCalibyQualitySettings}
             showPreValidationFiltering={effectiveSeqDesigner === 'fampnn' && effectiveRunStructureValidation}
             showPostValidationFiltering={effectiveRunStructureValidation && structureValidator !== 'esmfold2'}
+            selectedHotspots={Array.from(selectedResidues).sort()}
+            binderEntityIndices={openddeLayout.binderEntityIndices}
+            targetEntityIndex={openddeLayout.targetEntityIndex}
+            targetChains={openddeLayout.targetChains}
+            targetChainResidues={parsedChains}
         />
         )}
 
@@ -266,6 +283,16 @@ export const OperationsSettingsPanel = ({ controller }: OperationsSettingsPanelP
                 settingsControl=<FrustratometerSettingsPanel value={frustratometerSettings} onChange={setFrustratometerSettings} />
             />
         </div>
+        )}
+
+        {effectiveSeqDesigner === 'fampnn' && (
+            <FampnnAnalysisControls
+                value={fampnnOverrides}
+                onChange={setFampnnOverrides}
+                allowSummaryOverride={false}
+                summaryDefault="Sequence-designed antibody region, including already-authorized framework design"
+                mutationDefault="Resolved CDR residues minus fixed/protected positions"
+            />
         )}
 
         </div>

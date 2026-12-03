@@ -395,15 +395,26 @@ def test_nextflow_compilation_and_native_task_generation(tmp_path: Path, monkeyp
     assert 'distance_constraint' in task and 'site' in task['distance_constraint'] and 'pair' in task['distance_constraint']
     assert 'constraint' in task and 'epitope' in task['constraint']
 
-    # Reject v1, local MSA, template, rna_msa at compile time
+    # Reject v1, local MSA, invalid layernorm, and RNA MSA without MSA at compile time;
+    # allow user-supplied templates and RNA MSA when MSA is active.
     with pytest.raises(ValueError):
         nextflow.compile_nextflow_invocation('opendde', 'predict', {'sequence': 'MKT', 'opendde_checkpoint': 'opendde_v1'}, str(out_dir))
     with pytest.raises(ValueError):
         nextflow.compile_nextflow_invocation('opendde', 'predict', {'sequence': 'MKT', 'opendde_msa_backend': 'local'}, str(out_dir))
     with pytest.raises(ValueError):
-        nextflow.compile_nextflow_invocation('opendde', 'predict', {'sequence': 'MKT', 'opendde_use_template': True}, str(out_dir))
+        nextflow.compile_nextflow_invocation('opendde', 'predict', {'sequence': 'MKT', 'opendde_layernorm_type': 'bogus'}, str(out_dir))
     with pytest.raises(ValueError):
-        nextflow.compile_nextflow_invocation('opendde', 'predict', {'sequence': 'MKT', 'opendde_use_rna_msa': True}, str(out_dir))
+        nextflow.compile_nextflow_invocation('opendde', 'predict', {'sequence': 'MKT', 'opendde_use_msa': False, 'opendde_use_rna_msa': True}, str(out_dir))
+    with pytest.raises(ValueError):
+        nextflow.compile_nextflow_invocation('opendde', 'predict', {'sequence': 'MKT', 'opendde_msa_backend': 'none', 'opendde_use_rna_msa': True}, str(out_dir))
+    inv_opt = nextflow.compile_nextflow_invocation(
+        'opendde', 'predict',
+        {'sequence': 'MKT', 'opendde_use_template': True, 'opendde_use_rna_msa': True, 'opendde_layernorm_type': 'fast_layernorm'},
+        str(out_dir),
+    )
+    assert inv_opt.native_parameters['opendde_use_template'] is True
+    assert inv_opt.native_parameters['opendde_use_rna_msa'] is True
+    assert inv_opt.native_parameters['opendde_layernorm_type'] == 'fast_layernorm'
 
 
 # 5. Controller MSA handoff (ColabFold & Neurosnap) + plan blocker discharge

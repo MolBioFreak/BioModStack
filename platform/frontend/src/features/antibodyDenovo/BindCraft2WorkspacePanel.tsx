@@ -4,7 +4,7 @@ import { TemplateManagerModal } from '../../components/TemplateManagerModal';
 import { resolveExistingDeNovoGenerator } from '../../components/deNovoGeneratorSelection';
 import { BindCraft2Settings } from '../../components/BindCraft2Settings';
 import { BindCraft2Campaign } from '../../components/BindCraft2Campaign';
-import { BinderRoundSettings } from '../../components/BinderRoundSettings';
+import { BinderRoundSettings, InitialInvocationSettings } from '../../components/BinderRoundSettings';
 import { bc2DisplaySelectors, bc2SelectorSignature } from '../../lib/bc2LeafDisplay';
 import { hydrateBinderRound } from '../../lib/binderRound';
 import { BindCraft2StructureInputs } from '../../components/BindCraft2StructureInputs';
@@ -13,7 +13,12 @@ import { previewBindCraft2Campaign } from '../../lib/bindcraft2AuthoringApi';
 import { portableNativeSource } from '../../lib/nativeBinderAuthoring';
 import { bc2SourceHandoff, initialRoundSteps } from '../../lib/binderShell';
 import { binderShellError } from '../../lib/launchRecipeErrors';
-import { themedPanelStyle } from './helpers';
+import {
+    hasLegacySavedBinderRound,
+    hydrateInitialInvocationDraft,
+    initialInvocationSteps,
+    themedPanelStyle,
+} from './helpers';
 import type { AntibodyDenovoController } from './useAntibodyDenovoController';
 
 interface BindCraft2WorkspacePanelProps {
@@ -23,7 +28,8 @@ interface BindCraft2WorkspacePanelProps {
 export const BindCraft2WorkspacePanel = ({ controller }: BindCraft2WorkspacePanelProps) => {
     const {
         onBack, onOpenNativeRoute, onLoadTemplate, retainedDraft, setRetainedDraft,
-        roundDraft, setRoundDraft, deNovoGenerator, selectDeNovoGenerator, authoringDraft,
+        roundDraft, setRoundDraft, initialInvocationDraft, setInitialInvocationDraft,
+        legacyBinderRoundMode, setLegacyBinderRoundMode, deNovoGenerator, selectDeNovoGenerator, authoringDraft,
         openNativeRoute, jobName, setJobName, showTemplateManager, setShowTemplateManager,
     } = controller;
     const { isRefinementMode } = controller.refinement;
@@ -37,6 +43,19 @@ export const BindCraft2WorkspacePanel = ({ controller }: BindCraft2WorkspacePane
     } = controller.bc2;
     const { submitMutation, bc2CampaignRequest } = controller.submission;
     if (isRefinementMode || deNovoGenerator !== 'bindcraft2') return null;
+    const bc2ActiveTargets = Array.isArray(bc2Settings.targets)
+        ? (bc2Settings.targets as Array<Record<string, unknown>>).filter((t) => t && t.objective !== 'detarget')
+        : [];
+    const bc2Hotspots = bc2ActiveTargets.flatMap((t) =>
+        typeof t.hotspots === 'string' && t.hotspots.trim()
+            ? t.hotspots.split(/[,; ]+/).map((tok) => tok.trim()).filter(Boolean)
+            : [],
+    );
+    const bc2TargetChains = [...new Set(bc2ActiveTargets.flatMap((t) =>
+        typeof t.chains === 'string' && t.chains.trim()
+            ? t.chains.split(/[,; ]+/).map((c) => c.trim()).filter(Boolean)
+            : [],
+    ))];
     return (
         <BindCraft2Campaign
             name={jobName} onNameChange={setJobName} onBack={onBack}
@@ -44,7 +63,33 @@ export const BindCraft2WorkspacePanel = ({ controller }: BindCraft2WorkspacePane
             requestedSettings={requestedBc2Settings} preview={activeBc2Preview}
             inheritedSettings={bc2Inventory?.display && bc2SelectorSignature(bc2Inventory.display.selectors) === bc2SelectorSignature(bc2DisplaySelectors(bc2Settings, bc2Inventory)) ? bc2Inventory.display.values : undefined}
             inheritedOrigins={bc2Inventory?.display && bc2SelectorSignature(bc2Inventory.display.selectors) === bc2SelectorSignature(bc2DisplaySelectors(bc2Settings, bc2Inventory)) ? bc2Inventory.display.origins : undefined}
-            roundSettings={<div hidden={bc2Section !== 'campaign'}><ol aria-label="Initial generation flow">{initialRoundSteps(deNovoGenerator, roundDraft.binder_round).map(step => <li key={step.title}><strong>{step.title}</strong> — {step.detail}</li>)}</ol><BinderRoundSettings values={roundDraft} onChange={setRoundDraft} /></div>}
+            roundSettings={
+                <div hidden={bc2Section !== 'campaign'}>
+                    <ol aria-label="Initial generation flow">
+                        {(legacyBinderRoundMode
+                            ? initialRoundSteps(deNovoGenerator, roundDraft.binder_round)
+                            : initialInvocationSteps(deNovoGenerator, initialInvocationDraft)
+                        ).map((step, index) => (
+                            <li key={`${step.title}-${index}`}><strong>{step.title}</strong> — {step.detail}</li>
+                        ))}
+                    </ol>
+                    {legacyBinderRoundMode ? (
+                        <BinderRoundSettings
+                            values={roundDraft}
+                            onChange={setRoundDraft}
+                            selectedHotspots={bc2Hotspots}
+                            targetChains={bc2TargetChains.length > 0 ? bc2TargetChains : undefined}
+                        />
+                    ) : (
+                        <InitialInvocationSettings
+                            draft={initialInvocationDraft}
+                            onChange={(draft) => setInitialInvocationDraft(draft)}
+                            selectedHotspots={bc2Hotspots}
+                            targetChains={bc2TargetChains.length > 0 ? bc2TargetChains : undefined}
+                        />
+                    )}
+                </div>
+            }
             section={bc2Section} onSectionChange={setBc2Section}
             previewBusy={bc2PreviewBusy} submitting={submitMutation.isPending}
             launchAvailable={bc2LaunchAvailable} error={bc2SubmitError}
@@ -86,6 +131,8 @@ export const BindCraft2WorkspacePanel = ({ controller }: BindCraft2WorkspacePane
                     if (onLoadTemplate) { onLoadTemplate(template); return; }
                     setRetainedDraft(params);
                     setRoundDraft(hydrateBinderRound(params));
+                    setInitialInvocationDraft(hydrateInitialInvocationDraft(params));
+                    setLegacyBinderRoundMode(hasLegacySavedBinderRound(params));
                     setJobName(params.job_name ?? template.name);
                     setBc2Settings(params.bindcraft2_settings && typeof params.bindcraft2_settings === 'object' && !Array.isArray(params.bindcraft2_settings)
                         ? params.bindcraft2_settings : {});

@@ -68,7 +68,8 @@ export const applyClonedJobDataAction = (
     }
     window.dispatchEvent(new Event('bms:execution-target-change'));
     data.params = fampnnUserParams(data.params || {});
-    if (['bindcraft2', 'boltzgen', 'ppiflow', 'antibody_denovo', 'template_antibody_denovo'].includes(data.model_id)) {
+    if (['bindcraft2', 'boltzgen', 'ppiflow', 'antibody_denovo', 'template_antibody_denovo'].includes(data.model_id)
+        || (data.model_id === 'opendde' && data.mode === 'design_backbone')) {
         data.params.binder_round = data.binder_round ?? null;
     } else if (data.binder_round) {
         data.params.binder_round = data.binder_round;
@@ -97,6 +98,7 @@ export const applyClonedJobDataAction = (
     } else if (
         (data.params?.mutagenesis_variants || data.params?.mutation_variant)
         && ['boltz2', 'esmfold2', 'protenix', 'opendde', 'boltz_cp_experimental'].includes(data.model_id)
+        && !(data.model_id === 'opendde' && data.mode === 'design_backbone')
     ) {
         setWizardMode('templates');
         setSelectedTemplateId('structure_prediction');
@@ -207,6 +209,13 @@ export const applyClonedJobDataAction = (
         setClonedValues(draft);
         setDedicatedTemplateVersion((version) => version + 1);
         navigateDeNovo(deNovoNavigation(draft), true);
+    } else if (data.model_id === 'opendde' && data.mode === 'design_backbone') {
+        setWizardMode('manual');
+        setSelectedTemplateId(null);
+        setSelectedModelId('opendde');
+        setSelectedModeId('design_backbone');
+        setClonedValues(data.params);
+        setParams(data.params);
     } else if (['boltz2', 'protenix', 'opendde'].includes(data.model_id) && (data.source_structure || ['predict', 'complex'].includes(data.mode))) {
         setWizardMode('templates');
         setSelectedTemplateId('structure_prediction');
@@ -302,6 +311,20 @@ export const routeUserTemplateAction = (
         setJobName(loadedJobName);
         return;
     }
+    // OpenDDE v2-CO masked backbone design templates route to Binder/Backbone Design, never Structure Prediction.
+    if (
+        template.model_id === 'opendde'
+        && (template.mode === 'design_backbone' || template.params?.opendde_design_task || template.params?.denovo_generator === 'opendde_co')
+    ) {
+        setWizardMode('manual');
+        setSelectedTemplateId(null);
+        setSelectedModelId('opendde');
+        setSelectedModeId('design_backbone');
+        setClonedValues(template.params || {});
+        setParams(template.params || {});
+        setJobName(loadedJobName);
+        return;
+    }
     const rawApiTemplateId = typeof template.base_template_id === 'string' ? template.base_template_id : null;
     const apiTemplateId = rawApiTemplateId === 'boltz_cp_experimental'
         ? 'structure_prediction'
@@ -339,7 +362,9 @@ export const routeUserTemplateAction = (
     if (dedicatedTemplateId) {
         const templateModelId = template.model_id || template.params?.template_model_id;
         const isLegacyEsmfold2 = templateModelId === 'esmfold2';
-        const isLegacyOpendde = templateModelId === 'opendde';
+        const isOpenDDEBackbone = templateModelId === 'opendde'
+            && (template.mode === 'design_backbone' || Boolean(template.params?.opendde_design_task) || template.params?.denovo_generator === 'opendde_co');
+        const isLegacyOpendde = templateModelId === 'opendde' && !isOpenDDEBackbone;
         const isLegacyFoldCp = templateModelId === 'boltz_cp_experimental' || rawApiTemplateId === 'boltz_cp_experimental';
         const isLegacyBoltzGen = templateModelId === 'boltzgen';
         if (dedicatedTemplateId === 'conformational_mapping') {
@@ -387,46 +412,72 @@ export const buildBinderNativeRouteDestination = (
     const destinationKey = 'templateId' in route ? route.templateId : `${route.modelId}:${route.mode}`;
     const inherited: Record<string, UntypedApiValue> = binderDraft ? hydrateBinderRound(binderDraft) : {};
     const sources = route.sources as BC2ShellSourceHandoff | undefined;
-    if (sources?.bc2) inherited.binder_source_handoff = sources;
+    if (sources?.bc2 || sources?.framework) inherited.binder_source_handoff = sources;
+    const boltzgenHandoffModes = [
+        'protein_binder', 'antibody_binder', 'nanobody_binder', 'peptide', 'peptide_binder',
+        'ligand_binder', 'ntp_binder', 'scaffold_around_ligand',
+    ];
+    const ppiflowHandoffModes = ['protein_binder', 'antibody_binder', 'nanobody_binder', 'peptide', 'peptide_binder'];
+    const isBoltzgenHandoff = 'modelId' in route && route.modelId === 'boltzgen' && boltzgenHandoffModes.includes(route.mode);
+    const isPpiflowHandoff = 'modelId' in route && route.modelId === 'ppiflow' && ppiflowHandoffModes.includes(route.mode);
+    const isOpenDDEHandoff = 'modelId' in route && route.modelId === 'opendde' && route.mode === 'design_backbone';
     // Only native fields shared by these contracts inherit sources.
     // Never turn context into a seed complex or infer binder chain roles.
-    if (
-        'modelId' in route
-        && ['boltzgen', 'ppiflow'].includes(route.modelId)
-        && ['protein_binder', 'antibody_binder', 'nanobody_binder', 'peptide', 'peptide_binder'].includes(route.mode)
-    ) {
+    if (isBoltzgenHandoff || isPpiflowHandoff || isOpenDDEHandoff) {
         const target = route.sources?.target;
+        if (isOpenDDEHandoff) {
+            inherited.opendde_checkpoint = 'opendde_v2_co';
+            inherited.opendde_design_task = 'binder_design';
+            inherited.opendde_preserve_original_unk_cif = true;
+        }
         if (target) {
             if (target.reference) inherited.target_source = target.reference;
             if ('modelNumber' in target) inherited.target_model_number = target.modelNumber;
             if ('chain' in target) inherited.selected_chain = target.chain;
-            if (target.chain && route.modelId === 'boltzgen') inherited.target_chains = target.chain;
-            if (target.chain && route.modelId === 'ppiflow' && route.mode === 'protein_binder') inherited.target_chain = target.chain;
             if ('residues' in target) inherited.selected_residues = target.residues;
-            inherited.target_pdb = target.path;
-            inherited.target_pdb_source_reference = {
+            const targetReference = {
                 name: target.name || target.path,
                 ...target.reference,
                 path: target.path,
                 ...(target.modelNumber == null ? {} : { modelNumber: target.modelNumber }),
             };
-        }
-        if (route.modelId === 'ppiflow' && ['antibody_binder', 'nanobody_binder'].includes(route.mode)) {
-            if (route.sources?.framework) {
-                inherited.framework_pdb = route.sources.framework.path;
-                const reference = sources?.bc2?.references.scaffold;
-                inherited.framework_pdb_source_reference = reference && reference.path === inherited.framework_pdb
-                    ? { ...reference.source, path: reference.path }
-                    : { name: route.sources.framework.name || 'BC2 scaffold', path: inherited.framework_pdb };
+            if (isOpenDDEHandoff) {
+                inherited.opendde_target_structure_path = target.path;
+                inherited.opendde_target_structure_path_source_reference = targetReference;
+                if (target.chain) inherited.opendde_target_chains = target.chain;
+            } else {
+                if (target.chain && route.modelId === 'boltzgen') inherited.target_chains = target.chain;
+                if (target.chain && route.modelId === 'ppiflow' && route.mode === 'protein_binder') inherited.target_chain = target.chain;
+                inherited.target_pdb = target.path;
+                inherited.target_pdb_source_reference = targetReference;
             }
-            if (route.sources?.target?.chain) inherited.antigen_chain = route.sources.target.chain;
+        }
+        if (route.sources?.framework) {
+            const reference = sources?.bc2?.references.scaffold;
+            const frameworkRef = reference && reference.path === route.sources.framework.path
+                ? { ...reference.source, path: reference.path }
+                : { name: route.sources.framework.name || 'Scaffold framework', path: route.sources.framework.path };
+            if (route.modelId === 'ppiflow' && ['antibody_binder', 'nanobody_binder'].includes(route.mode)) {
+                inherited.framework_pdb = route.sources.framework.path;
+                inherited.framework_pdb_source_reference = frameworkRef;
+            } else if (route.modelId === 'boltzgen' && ['scaffold_around_ligand', 'antibody_binder', 'nanobody_binder'].includes(route.mode)) {
+                inherited.scaffold_path = route.sources.framework.path;
+                inherited.scaffold_path_source_reference = frameworkRef;
+            } else if (isOpenDDEHandoff) {
+                inherited.framework_pdb = route.sources.framework.path;
+                inherited.framework_pdb_source_reference = frameworkRef;
+            }
+        }
+        if (route.modelId === 'ppiflow' && ['antibody_binder', 'nanobody_binder'].includes(route.mode) && route.sources?.target?.chain) {
+            inherited.antigen_chain = route.sources.target.chain;
         }
     }
     const destination = { ...inherited, ...(binderNativeDrafts[destinationKey] ?? {}), ...route.initialDraft };
-    for (const field of ['target_pdb', 'framework_pdb', 'scaffold_path']) {
+    for (const field of ['target_pdb', 'framework_pdb', 'scaffold_path', 'opendde_target_structure_path', 'opendde_motif_structure_path']) {
         const reference = destination[`${field}_source_reference`];
         if (reference?.path !== destination[field]) delete destination[`${field}_source_reference`];
     }
-    if (destination.target_source?.path !== destination.target_pdb) delete destination.target_source;
+    const activeTargetPath = destination.target_pdb ?? destination.opendde_target_structure_path;
+    if (destination.target_source?.path !== activeTargetPath) delete destination.target_source;
     return destination;
 };

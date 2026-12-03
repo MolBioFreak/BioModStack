@@ -1,21 +1,50 @@
 import React from 'react';
+import {
+    OpenDDEBinderConstraintEditor,
+    type ChainResidueIndexEntry,
+    type OpenDDEBinderConstraintValue,
+} from '../opendde/chemistry/OpenDDEBinderConstraintEditor';
+import type { OpenDDELayerNormType } from '../opendde/chemistryModel/types';
 import type { QualitySettings, UpdateQualitySetting } from './types';
 
 interface OpenDDEValidationSettingsSectionProps {
     settings: QualitySettings;
     updateSetting: UpdateQualitySetting;
+    onSettingsChange?: (settings: QualitySettings) => void;
+    selectedHotspots?: string[];
+    binderEntityIndices?: number[];
+    targetEntityIndex?: number;
+    targetChains?: string[];
+    targetChainResidues?: ChainResidueIndexEntry[];
 }
 
 export const OpenDDEValidationSettingsSection: React.FC<OpenDDEValidationSettingsSectionProps> = ({
     settings,
     updateSetting,
-}) => (
+    onSettingsChange,
+    selectedHotspots = [],
+    binderEntityIndices,
+    targetEntityIndex,
+    targetChains,
+    targetChainResidues,
+}) => {
+    const applyPatch = (patch: Partial<QualitySettings>) => {
+        if (onSettingsChange) {
+            onSettingsChange({ ...settings, ...patch });
+            return;
+        }
+        for (const [key, value] of Object.entries(patch)) {
+            updateSetting(key as keyof QualitySettings, value as never);
+        }
+    };
+
+    return (
     <>
         <div className="flex items-center gap-2 text-sm font-medium text-violet-300">
             Structure Validation (OpenDDE v2)
         </div>
         <p className="text-xs text-slate-500">
-            OpenDDE v2 refolding (v2-only, OpenDDE-v2 Community License weights). Templates, local RNA MSA, and local MSA search are disabled; controller-prepared API MSAs only.
+            OpenDDE v2 refolding (v2-only, OpenDDE-v2 Community License weights). Unconstrained blind refolding is default; opt-in epitope/TFG conditioning is configured below. Supplied templates and RNA MSA are supported where explicitly provided on standalone/co-design routes; local MSA DB search remains disabled (controller-prepared API MSAs only).
         </p>
         <div className="grid grid-cols-2 gap-4">
             <div>
@@ -110,6 +139,41 @@ export const OpenDDEValidationSettingsSection: React.FC<OpenDDEValidationSetting
                 </select>
             </div>
         </div>
+        <OpenDDEBinderConstraintEditor
+            value={{
+                distance_constraint: settings.opendde_distance_constraint,
+                constraint: settings.opendde_tfg_constraint,
+                opendde_use_tfg_guidance: settings.opendde_use_tfg_guidance,
+                opendde_tfg_rigid: settings.opendde_tfg_rigid ?? [],
+                opendde_enable_epitope_constraint: settings.opendde_enable_epitope_constraint,
+                opendde_epitope_max_distance: settings.opendde_epitope_max_distance,
+            }}
+            onChange={(patch: Partial<OpenDDEBinderConstraintValue>) => {
+                const mapped: Partial<QualitySettings> = {};
+                if ('distance_constraint' in patch) mapped.opendde_distance_constraint = patch.distance_constraint;
+                if ('constraint' in patch) mapped.opendde_tfg_constraint = patch.constraint;
+                if ('opendde_use_tfg_guidance' in patch && patch.opendde_use_tfg_guidance !== undefined) {
+                    mapped.opendde_use_tfg_guidance = patch.opendde_use_tfg_guidance;
+                }
+                if ('opendde_tfg_rigid' in patch && patch.opendde_tfg_rigid !== undefined) {
+                    mapped.opendde_tfg_rigid = patch.opendde_tfg_rigid;
+                }
+                if ('opendde_enable_epitope_constraint' in patch && patch.opendde_enable_epitope_constraint !== undefined) {
+                    mapped.opendde_enable_epitope_constraint = patch.opendde_enable_epitope_constraint;
+                }
+                if ('opendde_epitope_max_distance' in patch && patch.opendde_epitope_max_distance !== undefined) {
+                    mapped.opendde_epitope_max_distance = patch.opendde_epitope_max_distance;
+                }
+                applyPatch(mapped);
+            }}
+            showBatchEpitopeToggle={true}
+            enableTf32={settings.opendde_enable_tf32}
+            selectedHotspots={selectedHotspots}
+            binderEntityIndices={binderEntityIndices}
+            targetEntityIndex={targetEntityIndex}
+            targetChains={targetChains}
+            targetChainResidues={targetChainResidues}
+        />
         <details className="rounded-lg border border-slate-800 bg-slate-950/40 p-3 text-xs text-slate-300">
             <summary className="cursor-pointer font-medium">OpenDDE-Kernel, runtime &amp; context parallelism</summary>
             <div className="mt-3 grid grid-cols-2 md:grid-cols-3 gap-3">
@@ -136,12 +200,16 @@ export const OpenDDEValidationSettingsSection: React.FC<OpenDDEValidationSetting
                         <option value="auto">auto</option><option value="cuequivariance">cuequivariance</option><option value="torch">torch</option>
                     </select>
                 </label>
+                <label className="block"><span>LayerNorm type</span>
+                    <select aria-label="OpenDDE LayerNorm type" value={settings.opendde_layernorm_type ?? 'torch'} onChange={(e) => updateSetting('opendde_layernorm_type', e.target.value as OpenDDELayerNormType)} className="mt-1 w-full bg-slate-900 border border-slate-700 rounded px-2 py-1">
+                        <option value="torch">torch</option><option value="fast_layernorm">fast_layernorm</option>
+                    </select>
+                </label>
                 <label className="flex items-center gap-2"><input type="checkbox" checked={settings.opendde_low_memory} onChange={(e) => updateSetting('opendde_low_memory', e.target.checked)} />Low memory</label>
                 <label className="flex items-center gap-2"><input type="checkbox" checked={settings.opendde_enable_cache} onChange={(e) => updateSetting('opendde_enable_cache', e.target.checked)} />Cache</label>
                 <label className="flex items-center gap-2"><input type="checkbox" checked={settings.opendde_enable_fusion} onChange={(e) => updateSetting('opendde_enable_fusion', e.target.checked)} />Fusion</label>
                 <label className="flex items-center gap-2"><input type="checkbox" checked={settings.opendde_enable_tf32} onChange={(e) => updateSetting('opendde_enable_tf32', e.target.checked)} />TF32</label>
                 <label className="flex items-center gap-2"><input type="checkbox" checked={settings.opendde_deterministic} onChange={(e) => updateSetting('opendde_deterministic', e.target.checked)} />Deterministic</label>
-                <label className="flex items-center gap-2"><input type="checkbox" checked={settings.opendde_use_tfg_guidance} onChange={(e) => updateSetting('opendde_use_tfg_guidance', e.target.checked)} />TFG guidance</label>
                 <label
                     className="flex items-center gap-2 text-slate-400 cursor-not-allowed"
                     title="Atom confidence and full PAE outputs are required for ipSAE scoring in batch validation"
@@ -158,4 +226,5 @@ export const OpenDDEValidationSettingsSection: React.FC<OpenDDEValidationSetting
             </div>
         </details>
     </>
-);
+    );
+};

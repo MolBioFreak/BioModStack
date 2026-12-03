@@ -1,17 +1,30 @@
 import React from 'react';
 import { OpenDDEValidationSettingsSection } from './OpenDDEValidationSettingsSection';
+import type { ChainResidueIndexEntry } from '../opendde/chemistry/OpenDDEBinderConstraintEditor';
 import { normalizeProtenixModel, type QualitySettings, type UpdateQualitySetting } from './types';
 
 interface StructureValidationSettingsSectionProps {
     settings: QualitySettings;
     structureValidator: 'boltz2' | 'protenix' | 'esmfold2' | 'opendde';
     updateSetting: UpdateQualitySetting;
+    onSettingsChange?: (settings: QualitySettings) => void;
+    selectedHotspots?: string[];
+    binderEntityIndices?: number[];
+    targetEntityIndex?: number;
+    targetChains?: string[];
+    targetChainResidues?: ChainResidueIndexEntry[];
 }
 
 export const StructureValidationSettingsSection: React.FC<StructureValidationSettingsSectionProps> = ({
     settings,
     structureValidator,
     updateSetting,
+    onSettingsChange,
+    selectedHotspots,
+    binderEntityIndices,
+    targetEntityIndex,
+    targetChains,
+    targetChainResidues,
 }) => (
     <div className="space-y-3 pt-3 border-t border-slate-700/50">
         {structureValidator === 'protenix' ? (
@@ -28,9 +41,9 @@ export const StructureValidationSettingsSection: React.FC<StructureValidationSet
                     </a>
                 </div>
                 <p className="text-xs text-slate-500">
-                    These controls cover the Protenix inference CLI, anchored-target template conditioning, generic template DB usage, and optional OOM retry behavior:
+                    These controls cover the Protenix inference CLI, anchored-target template conditioning, and optional OOM retry behavior:
                     <code className="ml-1">--model_name</code>, <code>--sample</code>, <code>--step</code>, <code>--cycle</code>,
-                    <code> --use_msa</code>, <code>--use_template</code>, <code>--enable_cache</code>, and <code>--enable_fusion</code>.
+                    <code> --use_msa</code>, <code>--enable_cache</code>, and <code>--enable_fusion</code>.
                     Shared workflow MSA settings live in the separate MSA section below.
                 </p>
 
@@ -142,18 +155,6 @@ export const StructureValidationSettingsSection: React.FC<StructureValidationSet
                     <label className="flex items-center gap-2 cursor-pointer">
                         <input
                             type="checkbox"
-                            checked={settings.protenix_use_template}
-                            onChange={(e) => updateSetting('protenix_use_template', e.target.checked)}
-                            className="w-4 h-4 rounded border-slate-600 bg-slate-800 text-cyan-500 focus:ring-cyan-500"
-                        />
-                        <span className="text-sm text-slate-300">
-                            Use Template DB <span className="text-xs text-slate-500">(requires shared mmCIF cache)</span>
-                        </span>
-                    </label>
-
-                    <label className="flex items-center gap-2 cursor-pointer">
-                        <input
-                            type="checkbox"
                             checked={settings.protenix_anchor_target}
                             onChange={(e) => updateSetting('protenix_anchor_target', e.target.checked)}
                             className="w-4 h-4 rounded border-slate-600 bg-slate-800 text-cyan-500 focus:ring-cyan-500"
@@ -218,11 +219,6 @@ export const StructureValidationSettingsSection: React.FC<StructureValidationSet
                     </div>
                 </div>
 
-                {settings.protenix_use_template && (
-                    <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-200">
-                        Template mode requires shared mmCIF data under <code>weights/protenix/mmcif</code>. Submission is rejected if that cache is missing.
-                    </div>
-                )}
                 {settings.protenix_anchor_target && (
                     <div className="rounded-lg border border-cyan-500/30 bg-cyan-500/10 px-3 py-2 text-xs text-cyan-100">
                         Anchored Protenix keeps the current sequence-only co-fold path but stages a task-local template DB built from the experimental target chains. The binder remains free while the target is template-conditioned.
@@ -230,7 +226,16 @@ export const StructureValidationSettingsSection: React.FC<StructureValidationSet
                 )}
             </>
         ) : structureValidator === 'opendde' ? (
-            <OpenDDEValidationSettingsSection settings={settings} updateSetting={updateSetting} />
+            <OpenDDEValidationSettingsSection
+                settings={settings}
+                updateSetting={updateSetting}
+                onSettingsChange={onSettingsChange}
+                selectedHotspots={selectedHotspots}
+                binderEntityIndices={binderEntityIndices}
+                targetEntityIndex={targetEntityIndex}
+                targetChains={targetChains}
+                targetChainResidues={targetChainResidues}
+            />
         ) : (
             <>
                 <div className="flex items-center gap-2 text-sm font-medium text-accent">

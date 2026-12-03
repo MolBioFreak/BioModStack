@@ -132,7 +132,7 @@ export interface AntibodyCdrIndelConfig {
     indel_probability: number;
     allowed_aas?: string[];
     blocked_aas?: string[];
-    predictor: 'boltz2' | 'protenix';
+    predictor: 'protenix' | 'opendde' | 'boltz2' | 'esmfold2';
     msa_provider: 'local' | 'colabfold_api' | 'neurosnap_api';
 }
 
@@ -166,7 +166,7 @@ export const launchAntibodyIteration = (request: LaunchAntibodyIterationRequest)
 export interface ManualMutagenesisConfig {
     chain_id?: string;
     mutation_sets: string[];
-    predictor: 'boltz2' | 'protenix';
+    predictor: 'protenix' | 'opendde' | 'boltz2' | 'esmfold2';
     msa_provider: 'local' | 'colabfold_api' | 'neurosnap_api';
 }
 

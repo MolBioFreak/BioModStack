@@ -426,10 +426,56 @@ params:
     description: Enable deterministic execution for OpenDDE v2
     default: false
 
+  - name: opendde_layernorm_type
+    type: string
+    description: OpenDDE v2 LayerNorm backend (torch default; fast_layernorm falls back to torch if unavailable)
+    default: torch
+    enum:
+      - torch
+      - fast_layernorm
+
+  - name: opendde_enable_epitope_constraint
+    type: boolean
+    description: Opt-in OpenDDE v2 trunk epitope distance_constraint.site from target hotspots (false = blind refolding)
+    default: false
+
+  - name: opendde_epitope_max_distance
+    type: number
+    description: Maximum distance in Angstroms for opt-in OpenDDE v2 epitope site constraint (<= 32 A)
+    default: 8.0
+    minimum: 1.0
+    maximum: 32.0
+    step: 0.5
+
+  - name: opendde_distance_constraint
+    type: object
+    description: Opt-in OpenDDE v2 native trunk distance_constraint object (site and/or pair bounds up to 32 A)
+    required: false
+
+  - name: distance_constraint
+    type: object
+    description: Alias for opendde_distance_constraint (OpenDDE v2 native trunk distance_constraint up to 32 A)
+    required: false
+
   - name: opendde_use_tfg_guidance
     type: boolean
     description: Enable OpenDDE v2 Training-Free Guidance
     default: false
+
+  - name: opendde_tfg_constraint
+    type: object
+    description: Opt-in OpenDDE v2 Training-Free Guidance constraint object (movable_chains, epitope, or contact)
+    required: false
+
+  - name: constraint
+    type: object
+    description: Alias for opendde_tfg_constraint (OpenDDE v2 TFG constraint object)
+    required: false
+
+  - name: opendde_tfg_rigid
+    type: string_list
+    description: Repeatable --tfg_rigid KEY=VALUE overrides for OpenDDE v2 Training-Free Guidance
+    required: false
 
   - name: opendde_need_atom_confidence
     type: boolean

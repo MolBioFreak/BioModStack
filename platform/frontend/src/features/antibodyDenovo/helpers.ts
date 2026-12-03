@@ -10,7 +10,19 @@ import type {
     PPIFlowObjectiveMode,
 } from '../../components/QualitySettingsPanel';
 import { PRESETS, normalizePpiFlowTuningProfile } from '../../components/qualitySettingsLogic';
+import {
+    OPENDDE_MAX_DISTANCE_CONSTRAINT_ANGSTROM,
+    type OpenDDEDistanceConstraint,
+    type OpenDDELayerNormType,
+    type OpenDDETfgConstraint,
+} from '../opendde/chemistryModel/types';
 import { hydrateInitialStageSelection } from '../../components/deNovoGeneratorSelection';
+import {
+    activeInvocationPlan,
+    invocationNames,
+    type InitialInvocationDraft,
+} from '../../lib/binderInvocationPlan';
+import type { SelectedRoundStage } from '../../lib/binderSelectedRound';
 import type { LoopLengthRange } from './types';
 
 export const normalizeRfScreeningScope = (value: unknown): RfScreeningScope =>
@@ -142,6 +154,78 @@ export const normalizeProtenixModel = (model?: string): string => {
     return 'protenix-v2';
 };
 
+export const normalizeProtenixMsaBackend = (raw: unknown): QualitySettings['protenix_msa_backend'] => {
+    if (raw === 'colabfold_api' || raw === 'neurosnap_api') return raw;
+    return 'auto';
+};
+
+const DEPRECATED_LOCAL_MSA_AND_TEMPLATE_KEYS = [
+    'protenix_use_template',
+    'msa_use_gpu',
+    'msa_local_db',
+    'msa_cache_dir',
+    'msa_threads',
+    'msa_gpu_mode',
+    'msa_gpu_threshold',
+    'msa_preferred_gpus',
+    'msa_excluded_gpus',
+    'msa_gpu_server_mode',
+    'msa_gpu_server_wait_timeout',
+    'msa_gpu_server_db_load_mode',
+    'msa_gpu_server_startup_wait',
+] as const;
+
+export const normalizeOpenDDELayerNormType = (raw: unknown): OpenDDELayerNormType =>
+    raw === 'fast_layernorm' ? 'fast_layernorm' : 'torch';
+
+export const normalizeOpenDDETfgRigid = (raw: unknown): string[] => {
+    if (!Array.isArray(raw)) return [];
+    return raw.map((token) => String(token || '').trim()).filter(Boolean);
+};
+
+export const sanitizeOpenDDEDistanceConstraint = (raw: unknown): OpenDDEDistanceConstraint | undefined => {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+    const obj = raw as OpenDDEDistanceConstraint;
+    const site = Array.isArray(obj.site) && obj.site.length > 0 ? structuredClone(obj.site) : undefined;
+    const pair = Array.isArray(obj.pair) && obj.pair.length > 0 ? structuredClone(obj.pair) : undefined;
+    if (!site && !pair) return undefined;
+    return {
+        ...(site ? { site } : {}),
+        ...(pair ? { pair } : {}),
+    };
+};
+
+export const sanitizeOpenDDETfgConstraint = (raw: unknown): OpenDDETfgConstraint | undefined => {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+    const obj = raw as OpenDDETfgConstraint;
+    const movable_chains = Array.isArray(obj.movable_chains) && obj.movable_chains.length > 0
+        ? structuredClone(obj.movable_chains)
+        : undefined;
+    const contact = Array.isArray(obj.contact) && obj.contact.length > 0
+        ? structuredClone(obj.contact)
+        : undefined;
+    const epitope = obj.epitope && typeof obj.epitope === 'object' && Array.isArray(obj.epitope.residues) && obj.epitope.residues.length > 0
+        ? {
+            ...structuredClone(obj.epitope),
+            residues: structuredClone(obj.epitope.residues).map((row) => {
+                const rec = row as Record<string, unknown>;
+                if ('copy_index' in rec) {
+                    const ci = rec.copy_index;
+                    delete rec.copy_index;
+                    if (rec.copy === undefined && ci !== undefined) rec.copy = ci;
+                }
+                return row;
+            }),
+        }
+        : undefined;
+    if (!movable_chains && !contact && !epitope) return undefined;
+    return {
+        ...(movable_chains ? { movable_chains } : {}),
+        ...(contact ? { contact } : {}),
+        ...(epitope ? { epitope } : {}),
+    };
+};
+
 export const mergeQualitySettingsFromParams = (params?: Record<string, UntypedApiValue>): QualitySettings => {
     const legacyPresetKey = typeof params?.quality_preset === 'string' && params.quality_preset in PRESETS
         ? (params.quality_preset as keyof typeof PRESETS)
@@ -198,6 +282,42 @@ export const mergeQualitySettingsFromParams = (params?: Record<string, UntypedAp
         merged.ppiflow_tuning_profile = 'manual';
     }
 
+    merged.protenix_msa_backend = normalizeProtenixMsaBackend(
+        params.protenix_msa_backend ?? merged.protenix_msa_backend,
+    );
+    for (const deprecatedKey of DEPRECATED_LOCAL_MSA_AND_TEMPLATE_KEYS) {
+        delete (merged as unknown as Record<string, unknown>)[deprecatedKey];
+    }
+    merged.opendde_layernorm_type = normalizeOpenDDELayerNormType(
+        params.opendde_layernorm_type ?? merged.opendde_layernorm_type,
+    );
+    merged.opendde_enable_epitope_constraint = Boolean(
+        params.opendde_enable_epitope_constraint ?? merged.opendde_enable_epitope_constraint,
+    );
+    const rawEpitopeMaxDist = Number(
+        params.opendde_epitope_max_distance ?? merged.opendde_epitope_max_distance,
+    );
+    merged.opendde_epitope_max_distance = Number.isFinite(rawEpitopeMaxDist) && rawEpitopeMaxDist >= 1
+        ? Math.min(OPENDDE_MAX_DISTANCE_CONSTRAINT_ANGSTROM, rawEpitopeMaxDist)
+        : 8.0;
+    merged.opendde_tfg_rigid = normalizeOpenDDETfgRigid(
+        params.opendde_tfg_rigid ?? merged.opendde_tfg_rigid,
+    );
+    merged.opendde_distance_constraint = sanitizeOpenDDEDistanceConstraint(
+        params.opendde_distance_constraint
+        ?? params.distance_constraint
+        ?? params.quality_settings?.opendde_distance_constraint
+        ?? params.qualitySettings?.opendde_distance_constraint
+        ?? merged.opendde_distance_constraint,
+    );
+    merged.opendde_tfg_constraint = sanitizeOpenDDETfgConstraint(
+        params.opendde_tfg_constraint
+        ?? params.constraint
+        ?? params.quality_settings?.opendde_tfg_constraint
+        ?? params.qualitySettings?.opendde_tfg_constraint
+        ?? merged.opendde_tfg_constraint,
+    );
+
     return merged;
 };
 
@@ -234,12 +354,121 @@ export const themedTagStyle = (accent: string): React.CSSProperties => ({
 export const residueKeyForChain = (chain: Chain, residue: Chain['residues'][number]): string =>
     `${chain.id}${residue.resNum}${residue.iCode || ''}`;
 
+export const residueKeyMatchesChain = (
+    residueKey: string,
+    selectedChain: string,
+    chains?: Chain[],
+): boolean => {
+    const trimmedKey = residueKey.trim();
+    const trimmedChain = selectedChain.trim();
+    if (!trimmedKey || !trimmedChain) return false;
+    if (chains && chains.length > 0) {
+        const matchedChain = chains.find((chain) => chain.id === trimmedChain);
+        if (matchedChain) {
+            if (matchedChain.residues.some((residue) => residueKeyForChain(matchedChain, residue) === trimmedKey)) {
+                return true;
+            }
+            if (trimmedKey.includes(':')) {
+                return trimmedKey.split(':')[0]?.trim() === trimmedChain;
+            }
+            return false;
+        }
+    }
+    if (trimmedKey.includes(':')) {
+        return trimmedKey.split(':')[0]?.trim() === trimmedChain;
+    }
+    const match = trimmedKey.match(/^([A-Za-z_][A-Za-z0-9_]*?)(-?[0-9]+[A-Za-z]?)$/);
+    if (match) {
+        return match[1] === trimmedChain;
+    }
+    return false;
+};
+
 export const buildAvailableResidueKeySet = (chains: Chain[]): Set<string> =>
     new Set(
         chains.flatMap((chain) => chain.residues.map((residue) => residueKeyForChain(chain, residue)))
     );
 
 export const hydrateDeNovoStageSelection = hydrateInitialStageSelection;
+
+export const hasLegacySavedBinderRound = (values?: Record<string, UntypedApiValue>): boolean => {
+    if (!values) return false;
+    if (values.invocation_draft) return false;
+    const seqEnvelope = values.sequence_design as { schema_version?: number } | null | undefined;
+    if (seqEnvelope && typeof seqEnvelope === 'object' && seqEnvelope.schema_version === 2) return false;
+    return Boolean(values.binder_round && typeof values.binder_round === 'object' && !Array.isArray(values.binder_round));
+};
+
+export const hydrateInitialInvocationDraft = (values?: Record<string, UntypedApiValue>): InitialInvocationDraft => {
+    const rawDraft = values?.invocation_draft as InitialInvocationDraft | undefined;
+    if (rawDraft && typeof rawDraft === 'object' && Array.isArray(rawDraft.stages)) {
+        return structuredClone(rawDraft);
+    }
+    const seqEnvelope = values?.sequence_design as {
+        schema_version?: number;
+        enabled?: boolean;
+        round_plan?: { stages?: SelectedRoundStage[] };
+    } | null | undefined;
+    if (seqEnvelope && typeof seqEnvelope === 'object' && seqEnvelope.schema_version === 2) {
+        const stages = Array.isArray(seqEnvelope.round_plan?.stages) ? seqEnvelope.round_plan.stages : [];
+        return {
+            enabled: Boolean(seqEnvelope.enabled),
+            stages: stages.map((stage) => ({
+                stage: structuredClone(stage),
+                enabled: true,
+                drafts: {},
+            })),
+        };
+    }
+    return { enabled: false, stages: [] };
+};
+
+const GENERATOR_STEP_NAMES: Record<string, string> = {
+    bindcraft2: 'BindCraft2',
+    ppiflow: 'PPIFlow',
+    boltzgen: 'BoltzGen',
+    opendde_co: 'OpenDDE v2-CO',
+};
+
+export const initialInvocationSteps = (
+    generator: string | null,
+    draft: InitialInvocationDraft,
+): Array<{ title: string; detail: string; accent?: string; muted?: boolean; optional?: boolean }> => {
+    const steps: Array<{ title: string; detail: string; accent?: string; muted?: boolean; optional?: boolean }> = [
+        {
+            title: GENERATOR_STEP_NAMES[generator ?? ''] ?? 'Generator',
+            detail: 'Initial candidate generation',
+        },
+    ];
+    if (!draft.enabled) return steps;
+    const plan = activeInvocationPlan(draft.stages);
+    for (const stage of plan.stages) {
+        if (stage.kind === 'maturation') {
+            steps.push({
+                title: 'Maturation',
+                detail: 'Post-generation binder maturation',
+                optional: true,
+            });
+            continue;
+        }
+        for (const call of stage.models) {
+            const detail = stage.kind === 'sequence_design'
+                ? 'Post-generation sequence design'
+                : stage.kind === 'md'
+                    ? 'Post-generation molecular dynamics'
+                    : 'Post-generation structure verification';
+            steps.push({
+                title: invocationNames[call.model_id] ?? call.model_id,
+                detail,
+                optional: true,
+            });
+        }
+    }
+    return steps;
+};
+
+export const isHistoricalAntibodyBoltzgenValues = (values?: Record<string, UntypedApiValue>): boolean =>
+    Boolean(values && Object.keys(values).length > 0);
 
 export const omitTargetFile = (target: SelectedTarget): Omit<SelectedTarget, 'file'> => {
     const copy: Partial<SelectedTarget> = { ...target };
@@ -366,3 +595,42 @@ export const collectResiduesFromDetectedRange = (
 
     return residues;
 };
+
+
+export function resolveOpenDDEValidationEntityLayout(input: {
+    isRefinementMode: boolean;
+    deNovoGenerator: string | null;
+    frameworkType: string;
+    parsedFrameworkChains: Chain[];
+    selectedChain: string | null;
+    parsedChains: Chain[];
+    selectedResidues: Set<string>;
+}): {
+    binderEntityIndices: number[];
+    targetEntityIndex: number;
+    targetChains: string[];
+} {
+    const singleChainGenerator = !input.isRefinementMode
+        && (input.deNovoGenerator === 'boltzgen' || input.deNovoGenerator === 'ppiflow' || input.deNovoGenerator === 'bindcraft2');
+    const twoChainBinder = !singleChainGenerator && (
+        input.frameworkType === 'standard-fv'
+        || (input.frameworkType !== 'nanobody' && input.parsedFrameworkChains.length >= 2)
+    );
+    const binderEntityIndices = twoChainBinder ? [1, 2] : [1];
+    const targetEntityIndex = binderEntityIndices.length + 1;
+    const parsedIds = input.parsedChains.map((c) => c.id);
+    const selectedChain = input.selectedChain?.trim() || '';
+    const hotspotChains = new Set<string>();
+    for (const key of input.selectedResidues) {
+        const trimmed = String(key || '').trim();
+        const explicit = /^([^:]+):[0-9]+[A-Za-z]?$/.exec(trimmed);
+        if (explicit) { hotspotChains.add(explicit[1].trim()); continue; }
+        const compact = /^([A-Za-z_][A-Za-z0-9_]*?)[0-9]+[A-Za-z]?$/.exec(trimmed);
+        if (compact) hotspotChains.add(compact[1].trim());
+    }
+    const spansMultiple = hotspotChains.size > 1 || (Boolean(selectedChain) && [...hotspotChains].some((ch) => ch !== selectedChain));
+    const targetChains = (!spansMultiple && selectedChain)
+        ? [selectedChain]
+        : (parsedIds.length > 0 ? parsedIds : (selectedChain ? [selectedChain] : [...hotspotChains]));
+    return { binderEntityIndices, targetEntityIndex, targetChains };
+}

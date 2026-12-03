@@ -8,6 +8,9 @@ import { binderRoundDesigners, binderRoundPredictors, blindFixedParameters, chan
     roundParameterIsBound, roundStages, toggleRoundStage, withRoundCatalogs, type BinderRoundCatalog, type BinderRoundDraft } from '../lib/binderRound';
 
 import { roundCatalogFields, roundControlGroups, roundControlLabel } from '../lib/binderRoundControls';
+import { OpenDDEBinderConstraintEditor, type ChainResidueIndexEntry, type OpenDDEBinderConstraintValue } from '../features/opendde/chemistry/OpenDDEBinderConstraintEditor';
+
+const OPENDDE_CONSTRAINT_KEYS = new Set(['distance_constraint', 'constraint', 'opendde_use_tfg_guidance', 'opendde_tfg_rigid']);
 
 const names: Record<string, string> = { proteinmpnn: 'ProteinMPNN', fampnn: 'FA-MPNN', caliby_binder: 'Caliby', protenix: 'Protenix V2 (recommended)', opendde: 'OpenDDE v2', boltz2: 'Boltz-2', esmfold2: 'ESMFold2' };
 const models = [...binderRoundDesigners, ...binderRoundPredictors];
@@ -23,9 +26,36 @@ function ChainRoles({ role, value, onChange }: { role: string; value: string[]; 
 }
 
 /** Shared round composition, not a second model settings contract or result gate. */
-export function BinderRoundSettings({ values, onChange }: {
+function collectHotspotTokens(raw: unknown): string[] {
+    if (Array.isArray(raw)) return raw.map((item) => String(item ?? '').trim()).filter(Boolean);
+    if (typeof raw === 'string' && raw.trim()) {
+        return raw.split(/[,; ]+/).map((item) => item.trim()).filter(Boolean);
+    }
+    return [];
+}
+
+function resolveRoundHotspots(explicit: string[] | undefined, values: Record<string, UntypedApiValue>): string[] | undefined {
+    if (explicit && explicit.length > 0) return explicit;
+    for (const candidate of [
+        values.selected_residues,
+        values.specified_hotspots,
+        values.target_binding_positions,
+        values.boltzgen_target_binding_positions,
+    ]) {
+        const tokens = collectHotspotTokens(candidate);
+        if (tokens.length > 0) return tokens;
+    }
+    return explicit;
+}
+
+export function BinderRoundSettings({ values, onChange, selectedHotspots, binderEntityIndices, targetEntityIndex, targetChains, targetChainResidues }: {
     values: Record<string, UntypedApiValue>;
     onChange: (draft: BinderRoundDraft) => void;
+    selectedHotspots?: string[];
+    binderEntityIndices?: number[];
+    targetEntityIndex?: number;
+    targetChains?: string[];
+    targetChainResidues?: ChainResidueIndexEntry[];
 }) {
     const original = hydrateBinderRound(values);
     const [editing, setEditing] = useState<Record<string, string>>({});
@@ -58,7 +88,10 @@ export function BinderRoundSettings({ values, onChange }: {
             const ids = role === 'sequence_design' ? binderRoundDesigners : binderRoundPredictors;
             const stage = stages.find(value => value.model_id === editing[role]) ?? stages[0];
             const catalog = catalogs.find(item => item.id === stage.model_id);
-            const fields = catalog ? roundCatalogFields(catalog).filter(parameter => !roundParameterIsBound(parameter.name)) : [];
+            const isOpenDDEPrediction = role === 'prediction' && stage.model_id === 'opendde';
+            const fields = catalog
+                ? roundCatalogFields(catalog).filter(parameter => !roundParameterIsBound(parameter.name) && !(isOpenDDEPrediction && OPENDDE_CONSTRAINT_KEYS.has(parameter.name)))
+                : [];
             const grouping = roundControlGroups(stage.model_id, fields, stage.params);
             const patch = (values: Record<string, UntypedApiValue>) => onChange(changeRoundStage(draft, role, stage.model_id, values));
             return <fieldset key={role} aria-label={role === 'sequence_design' ? 'Round sequence design' : 'Round complex prediction'} className="min-w-0 space-y-3 rounded-lg border border-[var(--border-primary)] p-4">
@@ -81,6 +114,23 @@ export function BinderRoundSettings({ values, onChange }: {
                 <div data-round-engine={stage.model_id} className="space-y-3">
                 {role === 'prediction' && <p className="text-sm text-[var(--text-secondary)]" data-round-msa-summary>{grouping.msa.summary}</p>}
                 <div className="grid gap-5 md:grid-cols-2" data-round-primary>{grouping.primary.map(parameter => <NativeSetting key={parameter.name} parameter={roundControlLabel(parameter)} values={stage.params} onPatch={patch} chains={[...request.binder_chains, ...request.target_chains]} />)}</div>
+                {isOpenDDEPrediction && (
+                    <OpenDDEBinderConstraintEditor
+                        value={{
+                            distance_constraint: stage.params.distance_constraint,
+                            constraint: stage.params.constraint,
+                            opendde_use_tfg_guidance: stage.params.opendde_use_tfg_guidance,
+                            opendde_tfg_rigid: stage.params.opendde_tfg_rigid,
+                        }}
+                        onChange={(constraintPatch: Partial<OpenDDEBinderConstraintValue>) => patch(constraintPatch as Record<string, UntypedApiValue>)}
+                        enableTf32={stage.params.opendde_enable_tf32 !== false}
+                        selectedHotspots={resolveRoundHotspots(selectedHotspots, values)}
+                        binderEntityIndices={binderEntityIndices}
+                        targetEntityIndex={targetEntityIndex}
+                        targetChains={targetChains ?? (request.target_chains.length > 0 ? request.target_chains : undefined)}
+                        targetChainResidues={targetChainResidues}
+                    />
+                )}
                 {queries[models.indexOf(stage.model_id as typeof models[number])]?.error && <p role="status">{queries[models.indexOf(stage.model_id as typeof models[number])].error?.message} Saved settings remain intact.</p>}
                 {!catalog && <p role="status">Loading model-owned settings…</p>}
                 {[...grouping.groups].map(([group, parameters]) => <details key={group} data-round-group={group}><summary className="cursor-pointer">{group.replaceAll('_', ' ').replace(/^./, letter => letter.toUpperCase())}</summary>
@@ -102,9 +152,14 @@ export function BinderRoundSettings({ values, onChange }: {
 }
 
 /** New initial authoring emits one envelope; legacy saved rounds keep their editor. */
-export function InitialInvocationSettings({ draft, onChange }: {
+export function InitialInvocationSettings({ draft, onChange, selectedHotspots, binderEntityIndices, targetEntityIndex, targetChains, targetChainResidues }: {
     draft: InitialInvocationDraft;
     onChange: (draft: InitialInvocationDraft, envelope: ReturnType<typeof initialInvocationEnvelope>) => void;
+    selectedHotspots?: string[];
+    binderEntityIndices?: number[];
+    targetEntityIndex?: number;
+    targetChains?: string[];
+    targetChainResidues?: ChainResidueIndexEntry[];
 }) {
     const change = (value: InitialInvocationDraft) => onChange(value, initialInvocationEnvelope(value));
     const stageSummary = (kind: 'sequence_design' | 'prediction' | 'md') => {
@@ -178,7 +233,7 @@ export function InitialInvocationSettings({ draft, onChange }: {
                     <div className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">Stage 3 · {predOn ? 'Enabled' : 'Optional'}</div>
                     <div className="mt-0.5 text-xs font-semibold text-slate-100">Structure Verification</div>
                     <div className={`mt-0.5 text-[11px] ${predOn ? 'text-emerald-300' : 'text-slate-400'}`}>
-                        {predInfo.models.length > 0 ? `${predInfo.models.join(', ')} · Frustratometer slot ready` : 'Add Boltz-2, Protenix, OpenDDE v2, Fold-CP, or ESMFold2'}
+                        {predInfo.models.length > 0 ? predInfo.models.join(', ') : 'Add Boltz-2, Protenix, OpenDDE v2, Fold-CP, or ESMFold2'}
                     </div>
                 </div>
                 <div className={`rounded-lg border px-3 py-2.5 ${mdOn ? 'border-emerald-500/45 bg-emerald-500/10' : 'border-slate-800 bg-[#151d2e]/70 opacity-75'}`}>
@@ -193,7 +248,7 @@ export function InitialInvocationSettings({ draft, onChange }: {
             <details open={draft.enabled || undefined} className="rounded-xl border border-slate-800 bg-[#0d1321] p-4">
                 <summary className="cursor-pointer text-xs font-semibold uppercase tracking-wider text-slate-300">Retained operation settings</summary>
                 <div className="mt-4">
-                    <BinderInvocationPlan stages={draft.stages} onChange={stages => change({ ...draft, stages })} />
+                    <BinderInvocationPlan stages={draft.stages} onChange={stages => change({ ...draft, stages })} selectedHotspots={selectedHotspots} binderEntityIndices={binderEntityIndices} targetEntityIndex={targetEntityIndex} targetChains={targetChains} targetChainResidues={targetChainResidues} />
                 </div>
             </details>
         </section>

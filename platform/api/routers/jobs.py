@@ -873,8 +873,11 @@ def _build_manual_mutagenesis_iteration_job(
     predictor = str(config.predictor or "protenix").strip().lower()
     if predictor == "boltz":
         predictor = "boltz2"
-    if predictor not in {"protenix", "boltz2"}:
-        raise HTTPException(status_code=422, detail="Manual mutagenesis currently supports predictor='protenix' or 'boltz2'.")
+    if predictor not in {"protenix", "boltz2", "opendde", "esmfold2"}:
+        raise HTTPException(
+            status_code=422,
+            detail="Manual mutagenesis supports predictor='protenix', 'opendde', 'boltz2', or 'esmfold2'.",
+        )
 
     variants = _generate_manual_mutagenesis_variants(source_job, designs, config)
 
@@ -892,8 +895,14 @@ def _build_manual_mutagenesis_iteration_job(
         effective_msa_provider = resolve_search_backend(requested_msa_provider)
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
+    pred_method_map = {
+        "protenix": "protenix",
+        "boltz2": "boltz",
+        "opendde": "opendde",
+        "esmfold2": "esmfold2",
+    }
     launch_params: Dict[str, Any] = {
-        "pred_method": "protenix" if predictor == "protenix" else "boltz",
+        "pred_method": pred_method_map[predictor],
         "mutagenesis_variants": variants,
         "msa_force_refresh": True,
         "msa_provider": effective_msa_provider,
@@ -944,6 +953,14 @@ def _build_manual_mutagenesis_iteration_job(
         ):
             if key in base_params:
                 launch_params[key] = base_params[key]
+    elif predictor == "opendde":
+        for key, value in base_params.items():
+            if key.startswith("opendde_") or key in {"distance_constraint", "constraint"}:
+                launch_params[key] = value
+    elif predictor == "esmfold2":
+        for key, value in base_params.items():
+            if key.startswith("esmf_") or key.startswith("esmfold2_"):
+                launch_params[key] = value
     else:
         _copy_present_params(base_params, launch_params, BOLTZ_ITERATION_FORWARD_KEYS)
 
@@ -951,11 +968,12 @@ def _build_manual_mutagenesis_iteration_job(
         launch_params.update(dict(param_overrides))
 
     suffix = name_suffix.strip() if isinstance(name_suffix, str) and name_suffix.strip() else "manual_mutagenesis"
-    model_id = "protenix" if predictor == "protenix" else "boltz2"
+    model_id = predictor
+    launch_mode = "predict" if predictor == "esmfold2" else "complex"
     launch_request = JobCreate(
         name=f"{source_job.name}_{suffix}",
         model_id=model_id,
-        mode="complex",
+        mode=launch_mode,
         params=launch_params,
         execution_target_id=source_job.execution_target_id,
         execution_policy=ExecutionPolicy.from_params(source_job.params),
@@ -1113,12 +1131,20 @@ def _build_cdr_indel_iteration_job(
         raise HTTPException(status_code=422, detail="Select at least one CDR loop for the indel round.")
 
     predictor = str(config.predictor or "protenix").strip().lower()
-    if predictor not in {"protenix", "boltz2"}:
-        raise HTTPException(status_code=422, detail="CDR indel rounds currently support predictor='protenix' or 'boltz2'.")
+    if predictor == "boltz":
+        predictor = "boltz2"
+    if predictor not in {"protenix", "boltz2", "opendde", "esmfold2"}:
+        raise HTTPException(
+            status_code=422,
+            detail="CDR indel rounds support predictor='protenix', 'opendde', 'boltz2', or 'esmfold2'.",
+        )
 
-    msa_provider = str(config.msa_provider or "local").strip().lower()
-    if msa_provider not in {"local", "colabfold_api"}:
-        raise HTTPException(status_code=422, detail="msa_provider must be 'local' or 'colabfold_api'.")
+    msa_provider = str(config.msa_provider or "colabfold_api").strip().lower()
+    if msa_provider not in {"auto", "colabfold_api", "neurosnap_api", "local"}:
+        raise HTTPException(
+            status_code=422,
+            detail="msa_provider must be 'auto', 'colabfold_api', or 'neurosnap_api'.",
+        )
 
     region_map = _resolve_loop_region_map(root_job)
     variants: List[Dict[str, Any]] = []
@@ -1188,8 +1214,14 @@ def _build_cdr_indel_iteration_job(
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     base_params = _prune_iteration_params(root_job.params if isinstance(root_job.params, dict) else {})
+    cdr_pred_method_map = {
+        "protenix": "protenix",
+        "boltz2": "boltz",
+        "opendde": "opendde",
+        "esmfold2": "esmfold2",
+    }
     launch_params: Dict[str, Any] = {
-        "pred_method": "protenix" if predictor == "protenix" else "boltz",
+        "pred_method": cdr_pred_method_map[predictor],
         "mutagenesis_variants": variants,
         "msa_force_refresh": True,
         "msa_provider": effective_msa_provider,
@@ -1238,6 +1270,14 @@ def _build_cdr_indel_iteration_job(
         ):
             if key in base_params:
                 launch_params[key] = base_params[key]
+    elif predictor == "opendde":
+        for key, value in base_params.items():
+            if key.startswith("opendde_") or key in {"distance_constraint", "constraint"}:
+                launch_params[key] = value
+    elif predictor == "esmfold2":
+        for key, value in base_params.items():
+            if key.startswith("esmf_") or key.startswith("esmfold2_"):
+                launch_params[key] = value
     else:
         _copy_present_params(base_params, launch_params, BOLTZ_ITERATION_FORWARD_KEYS)
 
@@ -1252,11 +1292,12 @@ def _build_cdr_indel_iteration_job(
         launch_params.update(cleaned_overrides)
 
     suffix = name_suffix.strip() if isinstance(name_suffix, str) and name_suffix.strip() else "cdr_indel_round"
-    model_id = "protenix" if predictor == "protenix" else "boltz2"
+    model_id = predictor
+    launch_mode = "predict" if predictor == "esmfold2" else "complex"
     launch_request = JobCreate(
         name=f"{root_job.name}_{suffix}",
         model_id=model_id,
-        mode="complex",
+        mode=launch_mode,
         params=launch_params,
         execution_target_id=root_job.execution_target_id,
         execution_policy=ExecutionPolicy.from_params(root_job.params),

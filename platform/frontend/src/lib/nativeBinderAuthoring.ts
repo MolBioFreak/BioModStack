@@ -22,7 +22,7 @@ export async function submitNativeBinderRequest(request: Partial<Job>) {
 }
 import type { ResidueRef } from '../structureViewer/contracts/structureIdentity';
 
-export type NativeBinderModel = 'ppiflow' | 'boltzgen';
+export type NativeBinderModel = 'ppiflow' | 'boltzgen' | 'opendde';
 export function nativeBinderDraft(values: Record<string, UntypedApiValue>, jobName: string) {
     const { binder_native_drafts: _drafts, binder_workflow_draft: _workflow, native_job_request: _request, ...settings } = values;
     return { ...settings, job_name: jobName };
@@ -76,24 +76,79 @@ export const nativeBinderField = (name: string) => name.replace(/^boltzgen_/, ''
 export const nativeParameterKey = (parameter: NativeBinderParameter, values: Record<string, UntypedApiValue>) =>
     Object.hasOwn(values, parameter.name) ? parameter.name : parameter.aliases?.find(alias => Object.hasOwn(values, alias)) || parameter.name;
 export interface NativeGenerationInventory {
-    schema_version: string; mode: string; parameters: NativeBinderParameter[];
-    profile?: unknown; assets?: unknown; native_behavior?: unknown;
+    schema_version?: string;
+    model_id?: string;
+    mode: string;
+    parameters: NativeBinderParameter[];
+    parameter_schema?: Record<string, unknown>;
+    profile?: unknown;
+    assets?: unknown;
+    native_behavior?: unknown;
+    checkpoint?: string;
+    v2_only?: boolean;
+    request_field?: string;
+    tasks?: unknown;
+}
+function parametersFromJsonSchema(schema: Record<string, unknown>): NativeBinderParameter[] {
+    const properties = schema.properties;
+    if (!properties || typeof properties !== 'object' || Array.isArray(properties)) return [];
+    const required = new Set(Array.isArray(schema.required) ? schema.required.map(String) : []);
+    return Object.entries(properties as Record<string, Record<string, unknown>>).map(([name, raw]) => {
+        const prop = raw && typeof raw === 'object' ? raw : {};
+        const variants = Array.isArray(prop.anyOf) ? prop.anyOf as Array<Record<string, unknown>> : null;
+        const nonNull = variants ? variants.filter(v => v.type !== 'null') : [];
+        const nullable = variants ? variants.some(v => v.type === 'null') : false;
+        const primary = nonNull[0] ?? prop;
+        const rawType = typeof primary.type === 'string' ? primary.type : (primary.$ref ? 'object' : 'string');
+        const items = primary.items && typeof primary.items === 'object' ? primary.items as { type?: string } : undefined;
+        const type = rawType === 'array' && items?.type === 'string' ? 'string_list' : rawType;
+        const enumValues = Array.isArray(primary.enum)
+            ? primary.enum as Array<string | number>
+            : primary.const !== undefined ? [primary.const as string | number] : undefined;
+        return {
+            name,
+            type,
+            ...(typeof prop.title === 'string' ? { label: prop.title } : {}),
+            ...(typeof prop.description === 'string' ? { description: prop.description } : {}),
+            ...(Object.hasOwn(prop, 'default') ? { default: prop.default } : {}),
+            ...(typeof primary.minimum === 'number' ? { minimum: primary.minimum } : {}),
+            ...(typeof primary.maximum === 'number' ? { maximum: primary.maximum } : {}),
+            ...(enumValues ? { enum: enumValues } : {}),
+            ...(items ? { items } : {}),
+            ...(required.has(name) ? { required: true } : {}),
+            ...(nullable ? { nullable: true } : {}),
+            ...(primary.const !== undefined ? { read_only: true } : {}),
+        };
+    });
 }
 export async function fetchNativeGenerationInventory(model: NativeBinderModel, mode: string): Promise<NativeGenerationInventory> {
     const response = await fetch(`/api/models/${model}/generation-settings?mode=${encodeURIComponent(mode)}`);
     if (!response.ok) throw new Error(`Native settings discovery failed (${response.status}).`);
     const inventory = await response.json() as NativeGenerationInventory;
-    if (inventory.mode !== mode || !Array.isArray(inventory.parameters)) throw new Error('Native settings discovery returned a different mode or no parameter contract.');
+    if (inventory.mode !== mode) throw new Error('Native settings discovery returned a different mode or no parameter contract.');
+    if (!Array.isArray(inventory.parameters)) {
+        if (model === 'opendde' && inventory.parameter_schema && typeof inventory.parameter_schema === 'object') {
+            return { ...inventory, parameters: parametersFromJsonSchema(inventory.parameter_schema) };
+        }
+        throw new Error('Native settings discovery returned a different mode or no parameter contract.');
+    }
     return inventory;
 }
 export const nativeBinderSections = (model: NativeBinderModel) => (model === 'ppiflow'
     ? ['Targets & templates', 'Design', 'Generation', 'Expert']
-    : ['Sources', 'Binder & protocol', 'Generation', 'Native selection', 'Expert']).map(label => ({ id: label, label }));
+    : model === 'opendde'
+        ? ['Targets & design', 'Generation', 'Expert']
+        : ['Sources', 'Binder & protocol', 'Generation', 'Native selection', 'Expert']).map(label => ({ id: label, label }));
 
 /** Presentation grouping only. Applicability, bounds and defaults come from discovery. */
 export function nativeBinderSection(model: NativeBinderModel, parameter: NativeBinderParameter): string {
     if (nativeBinderSections(model).some(section => section.id === parameter.section)) return parameter.section!;
     const key = nativeBinderField(parameter.name);
+    if (model === 'opendde') {
+        if (['opendde_seeds', 'opendde_n_sample', 'opendde_n_step', 'opendde_n_cycle', 'num_parallel_jobs'].includes(key)) return 'Generation';
+        if (['opendde_kernel_mode', 'opendde_numeric_mode', 'opendde_triatt_kernel', 'opendde_trimul_kernel', 'opendde_layernorm_type', 'opendde_cp_size', 'opendde_low_memory', 'opendde_enable_tf32', 'opendde_deterministic', 'opendde_enable_cache', 'opendde_enable_fusion', 'opendde_need_atom_confidence', 'opendde_use_template', 'opendde_use_rna_msa', 'opendde_dtype', 'opendde_checkpoint'].includes(key)) return 'Expert';
+        return 'Targets & design';
+    }
     if (model === 'ppiflow') {
         if (['target_pdb', 'framework_pdb', 'input_csv', 'target_chain', 'antigen_chain', 'heavy_chain', 'light_chain', 'binder_chain'].includes(key)) return 'Targets & templates';
         if (['specified_hotspots', 'samples_min_length', 'samples_max_length', 'sample_hotspot_rate_min', 'sample_hotspot_rate_max', 'cdr_length'].includes(key)) return 'Design';

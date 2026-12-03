@@ -25,6 +25,9 @@ const ProtonPottsSettings = lazy(() => import('./ProtonPottsSettings').then(modu
 import { ExecutionTargetPicker } from './ExecutionTargetPicker';
 import { FrustratometerSettingsPanel } from './frustratometer/FrustratometerSettingsPanel';
 import { hydrateFrustratometerSettings } from '../lib/frustratometerApi';
+import { OpenDDEBinderConstraintEditor, type OpenDDEBinderConstraintValue } from '../features/opendde/chemistry/OpenDDEBinderConstraintEditor';
+
+const OPENDDE_CONSTRAINT_KEYS = new Set(['distance_constraint', 'constraint', 'opendde_use_tfg_guidance', 'opendde_tfg_rigid']);
 
 const models = { refine: 'binder_refinement', caliby: 'caliby_binder', fampnn: 'fampnn', proteinmpnn: 'proteinmpnn', protonpottsmpnn: 'protonpottsmpnn', predict_boltz2: 'boltz2', predict_protenix: 'protenix', predict_opendde: 'opendde', predict_esmfold2: 'esmfold2' } as const;
 const modes = { refine: 'refine', caliby: 'design', fampnn: 'binder_design', proteinmpnn: 'design', protonpottsmpnn: 'redesign', predict_boltz2: 'complex', predict_protenix: 'complex', predict_opendde: 'complex', predict_esmfold2: 'predict' } as const;
@@ -169,6 +172,16 @@ export function BinderOperationEditor({ sourceJobId, selectedDesignIds, selected
         if (editor) editor.onChange({ ...params, [key]: value });
         else setSettings(previous => ({ ...previous, [operation]: { ...previous[operation], [key]: value } }));
     };
+    const updateOpenDDEConstraints = (patch: Partial<OpenDDEBinderConstraintValue>) => {
+        const next: Record<string, UntypedApiValue> = { ...params };
+        for (const [key, value] of Object.entries(patch)) {
+            (touchedRoles.current[operation] ??= new Set()).add(key);
+            if (value === undefined) delete next[key];
+            else next[key] = value;
+        }
+        if (editor) editor.onChange(next);
+        else setSettings(previous => ({ ...previous, [operation]: next }));
+    };
     const roleDocuments = [
         ...selectedDesignIds.map(id => {
             const selector = documentSelections[id];
@@ -196,7 +209,7 @@ export function BinderOperationEditor({ sourceJobId, selectedDesignIds, selected
         try { const { data } = await fetchFiles(path); setFileFolder(path); setFileEntries(data.entries); }
         catch (reason) { setError(String(reason)); }
     };
-    const fields = operation === 'pytorch_frustratometer' ? [] : modelFields(model, operation, editor?.mode).filter((field: UntypedApiValue) => (editor || nativeParameterDisplay(field, params).applicable) && (!editor || !(roundParameterIsBound(field.name) || field.name === 'target_pdb') || ['binder_chains', 'target_chains', 'design_chain', 'target_chain'].includes(field.name)));
+    const fields = operation === 'pytorch_frustratometer' ? [] : modelFields(model, operation, editor?.mode).filter((field: UntypedApiValue) => !(operation === 'predict_opendde' && OPENDDE_CONSTRAINT_KEYS.has(field.name)) && (editor || nativeParameterDisplay(field, params).applicable) && (!editor || !(roundParameterIsBound(field.name) || field.name === 'target_pdb') || ['binder_chains', 'target_chains', 'design_chain', 'target_chain'].includes(field.name)));
     const inspectedModel = inspectionDocument?.models.find(model => model.number === inspectionModel) ?? (inspectionDocument?.models.length === 1 ? inspectionDocument.models[0] : undefined);
     const run = async () => {
         setBusy(true); setError(null); setChildren([]);
@@ -271,6 +284,22 @@ export function BinderOperationEditor({ sourceJobId, selectedDesignIds, selected
         </> : operation === 'protonpottsmpnn' ? <Suspense fallback={<p>Loading native redesign settings…</p>}><ProtonPottsSettings selected parameters={fields.filter((p: UntypedApiValue) => p.name !== 'target_pdb')} values={params} onChange={updateParam}
             renderScalar={param => <ParamField key={param.name} param={displayParameter(param)} params={params} updateParam={updateParam} setShowFileBrowser={setFileField} setActiveSequenceField={setSequenceField} setShowSequenceManager={setShowSequences} ligandPresets={[]} />} /></Suspense> : <>
             {!model && !error && <p role="status">Loading model settings…</p>}
+            {operation === 'predict_opendde' && (
+                <div className="mb-3">
+                    <OpenDDEBinderConstraintEditor
+                        value={{
+                            distance_constraint: params.distance_constraint,
+                            constraint: params.constraint,
+                            opendde_use_tfg_guidance: params.opendde_use_tfg_guidance,
+                            opendde_tfg_rigid: params.opendde_tfg_rigid,
+                        }}
+                        onChange={updateOpenDDEConstraints}
+                        enableTf32={params.opendde_enable_tf32 !== false}
+                        selectedHotspots={[...inspectionResidues]}
+                        targetChainResidues={inspectedModel?.chains}
+                    />
+                </div>
+            )}
             <SequenceDesignerSettings fields={fields} groupForField={editor ? field => nativeParameterDisplay(field, params).applicable && field.display_applicable !== false ? (field.group ?? "Native settings") : "Retained inactive settings" : undefined} renderField={(param: UntypedApiValue) => param.read_only ? <p key={param.name}>{param.label || param.name}: {String(Object.hasOwn(params, param.name) ? params[param.name] : displayParameter(param).default ?? 'Not specified')} · profile fixed{param.fixed_reason || param.unavailable_reason ? ` · ${param.fixed_reason || param.unavailable_reason}` : ''}{param.authority ? ` · ${param.authority}` : ''}</p> : editor && operation.startsWith('predict_') && blindFixedParameters.has(param.name) ? <p key={param.name}>{param.label || param.name}: off · blind prediction uses the current sequence and independent target, not this pose.</p> : param.name === 'ppiflow_protein_scaffold_contig' ? <section key={param.name}><label>{param.label || param.name}<input aria-label={param.name} type="text" value={params[param.name] ?? ''} onChange={event => updateParam(param.name, event.target.value)} /></label><p>{param.description}</p></section> : param.name === 'manual_cdr_definitions' ? <section key={param.name} aria-label="Manual native CDR definitions">
                 <h4>Manual native CDR definitions</h4><p>Assign author residues from the inspected source; no automatic region inference.</p>
                 <label>CDR source chain<select aria-label="CDR source chain" value={cdrChain} onChange={event => setCdrChain(event.target.value)}><option value="">First inspected chain</option>{inspectedModel?.chains.map(chain => <option key={chain.id} value={chain.id}>{chain.id}</option>)}</select></label>
