@@ -259,6 +259,24 @@ async def get_generation_settings(model_id: str, mode: str, generator: str | Non
         if model_id == 'boltzgen':
             from services.boltzgen_request_compatibility import boltzgen_generation_inventory
             return boltzgen_generation_inventory(mode)
+        if selected == 'opendde_co' or (model_id == 'opendde' and mode == 'design_backbone'):
+            from services.opendde_design_service import (
+                OPENDDE_DESIGN_TASKS,
+                generation_settings_inventory,
+            )
+            selected_task = task or 'unconditional'
+            if selected_task not in OPENDDE_DESIGN_TASKS:
+                raise ValueError(
+                    f'Unsupported OpenDDE design task {selected_task!r}; expected one of {list(OPENDDE_DESIGN_TASKS)}.'
+                )
+            inventory = generation_settings_inventory(selected_task)
+            return {
+                **inventory,
+                'model_id': 'opendde',
+                'mode': 'design_backbone',
+                'backend': 'opendde_co',
+                'tasks': list(OPENDDE_DESIGN_TASKS),
+            }
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     raise HTTPException(status_code=404, detail='Model has no initial-generation settings inventory')

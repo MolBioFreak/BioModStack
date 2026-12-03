@@ -34,6 +34,12 @@ engine_references:
     github: https://github.com/NVIDIA-BioNeMo/Proteina-Complexa
     paper: https://arxiv.org/abs/2603.27950
     docs: https://github.com/NVIDIA-BioNeMo/Proteina-Complexa#readme
+  opendde_co:
+    name: OpenDDE v2-CO
+    description: Masked all-atom polymer backbone design (protein, RNA, DNA, ligand, ion)
+    github: https://github.com/aurekaresearch/OpenDDE
+    paper: https://huggingface.co/aurekaresearch/OpenDDE
+    docs: https://github.com/aurekaresearch/OpenDDE#readme
 
 ui_icon: cube
 ui_color: "#22C55E"
@@ -49,7 +55,7 @@ outputs:
 modes:
   - id: de_novo_design
     name: De Novo Design
-    description: Generate new protein candidates with RFD4-Proteina, DISCO, La-Proteina, or Complexa
+    description: Generate new protein candidates with RFD4-Proteina, DISCO, La-Proteina, Complexa, or OpenDDE v2-CO
     params:
       - generator
       - generation_mode
@@ -67,6 +73,55 @@ modes:
       - disco_experiment
       - disco_effort
       - disco_input_json_path
+      - pcad_opendde_co_settings_json
+      - opendde_design_task
+      - opendde_target_lengths
+      - opendde_masked_sequence
+      - opendde_masked_chains
+      - opendde_binder_polymer_type
+      - opendde_binder_count
+      - opendde_motif_structure_path
+      - opendde_motif_contig
+      - opendde_motif_ranges
+      - opendde_target_structure_path
+      - opendde_target_chains
+      - opendde_target_sequence
+      - opendde_target_dna_sequence
+      - opendde_target_rna_sequence
+      - opendde_target_ligand_smiles
+      - opendde_target_ligand_ccd
+      - opendde_target_ligand_sdf
+      - opendde_target_ion
+      - opendde_emit_poly_gly_pdb
+      - opendde_preserve_original_unk_cif
+      - complex_components
+      - covalent_bonds
+      - distance_constraint
+      - constraint
+      - opendde_checkpoint
+      - opendde_use_msa
+      - opendde_msa_backend
+      - opendde_use_template
+      - opendde_use_rna_msa
+      - opendde_layernorm_type
+      - opendde_seeds
+      - opendde_n_sample
+      - opendde_n_step
+      - opendde_n_cycle
+      - opendde_dtype
+      - opendde_enable_cache
+      - opendde_enable_fusion
+      - opendde_enable_tf32
+      - opendde_deterministic
+      - opendde_kernel_mode
+      - opendde_low_memory
+      - opendde_numeric_mode
+      - opendde_triatt_kernel
+      - opendde_trimul_kernel
+      - opendde_use_tfg_guidance
+      - opendde_tfg_rigid
+      - opendde_need_atom_confidence
+      - opendde_cp_size
   - id: region_redesign
     name: Region Redesign
     description: Modify selected regions of an existing protein or complex
@@ -151,7 +206,7 @@ params:
     description: De novo design task
     required: false
     default: unconditional
-    enum: [unconditional, motif_scaffolding, ligand_conditioned, dna_conditioned, rna_conditioned, custom_json]
+    enum: [unconditional, motif_scaffolding, binder_design, ligand_conditioned, dna_conditioned, rna_conditioned, custom_json]
     ui_group: De Novo Design
     ui_order: 2
   - name: num_designs
@@ -315,3 +370,384 @@ params:
     required: false
     ui_group: Region Redesign
     ui_order: 41
+  - name: pcad_opendde_co_settings_json
+    label: OpenDDE v2-CO native settings
+    type: object
+    description: Model-owned OpenDDE v2-CO masked backbone design settings object
+    required: false
+    ui_group: OpenDDE v2-CO
+    ui_order: 23
+  - name: opendde_design_task
+    label: Backbone design task
+    group: design
+    type: string
+    description: Masked backbone design mode (unconditional, motif_scaffolding, or binder_design)
+    required: false
+    default: unconditional
+    enum: [unconditional, motif_scaffolding, binder_design]
+    ui_group: OpenDDE v2-CO
+  - name: opendde_target_lengths
+    label: Target lengths
+    group: design
+    type: string
+    description: Comma-separated designed polymer lengths (e.g. 80,120)
+    required: false
+    default: "100"
+    ui_group: OpenDDE v2-CO
+  - name: opendde_masked_sequence
+    label: Masked sequence
+    group: design
+    type: text
+    description: Explicit wildcard sequence (X for protein, N for RNA/DNA) with optional fixed motif residues
+    required: false
+    ui_group: OpenDDE v2-CO
+  - name: opendde_masked_chains
+    label: Multi-chain masked design
+    group: design
+    type: array
+    description: Ordered list of designed masked chains (e.g. paired VH/VL CDR redesign) with sequence, polymer_type, and count
+    required: false
+    ui_group: OpenDDE v2-CO
+  - name: opendde_binder_polymer_type
+    label: Designed polymer type
+    group: design
+    type: string
+    description: Polymer chemistry for designed masked chain (protein -> UNK, rna/dna -> N)
+    required: false
+    default: protein
+    enum: [protein, rna, dna]
+    ui_group: OpenDDE v2-CO
+  - name: opendde_binder_count
+    label: Designed chain copies
+    group: design
+    type: integer
+    description: Copy count for the designed masked chain
+    required: false
+    default: 1
+    minimum: 1
+    maximum: 8
+    ui_group: OpenDDE v2-CO
+  - name: opendde_motif_structure_path
+    label: Motif structure (PDB/mmCIF)
+    group: design
+    type: string
+    description: Managed PDB/mmCIF structure for motif_scaffolding contig extraction
+    required: false
+    ui_group: OpenDDE v2-CO
+  - name: opendde_motif_contig
+    label: Motif contig
+    group: design
+    type: string
+    description: Contig specification mixing fixed chain spans and masked lengths (e.g. 10-20/A1-12/10)
+    required: false
+    ui_group: OpenDDE v2-CO
+  - name: opendde_motif_ranges
+    label: Motif ranges
+    group: design
+    type: array
+    description: Structured motif residue ranges with left/right masked scaffold padding
+    required: false
+    ui_group: OpenDDE v2-CO
+  - name: opendde_target_structure_path
+    label: Target structure (PDB/mmCIF)
+    group: design
+    type: string
+    description: Managed target PDB/mmCIF structure for binder_design
+    required: false
+    ui_group: OpenDDE v2-CO
+  - name: opendde_target_chains
+    label: Target chains
+    group: design
+    type: string
+    description: Comma-separated chain IDs to extract from target structure
+    required: false
+    ui_group: OpenDDE v2-CO
+  - name: opendde_target_sequence
+    label: Target protein sequence
+    group: design
+    type: text
+    description: Fixed target protein sequence for binder_design
+    required: false
+    ui_group: OpenDDE v2-CO
+  - name: opendde_target_dna_sequence
+    label: Target DNA sequence
+    group: design
+    type: text
+    description: Fixed target DNA sequence for binder_design
+    required: false
+    ui_group: OpenDDE v2-CO
+  - name: opendde_target_rna_sequence
+    label: Target RNA sequence
+    group: design
+    type: text
+    description: Fixed target RNA sequence for binder_design
+    required: false
+    ui_group: OpenDDE v2-CO
+  - name: opendde_target_ligand_smiles
+    label: Target ligand SMILES
+    group: design
+    type: string
+    description: Small-molecule target ligand SMILES string for binder_design
+    required: false
+    ui_group: OpenDDE v2-CO
+  - name: opendde_target_ligand_ccd
+    label: Target ligand CCD
+    group: design
+    type: string
+    description: Small-molecule target ligand CCD code (e.g. CCD_ATP)
+    required: false
+    ui_group: OpenDDE v2-CO
+  - name: opendde_target_ligand_sdf
+    label: Target ligand file
+    group: design
+    type: string
+    description: Managed target ligand SDF/MOL/MOL2/PDB file for binder_design
+    required: false
+    ui_group: OpenDDE v2-CO
+  - name: opendde_target_ion
+    label: Target ion
+    group: design
+    type: string
+    description: Target ion code (e.g. ZN, MG, CA)
+    required: false
+    ui_group: OpenDDE v2-CO
+  - name: opendde_emit_poly_gly_pdb
+    label: Emit UNK->GLY inverse-folding PDBs
+    group: design
+    type: boolean
+    description: Emit poly-GLY backbone PDBs for ProteinMPNN/LigandMPNN/FAMPNN/Caliby while preserving raw UNK CIFs
+    required: false
+    default: true
+    ui_group: OpenDDE v2-CO
+  - name: opendde_preserve_original_unk_cif
+    label: Preserve raw UNK mmCIFs
+    group: design
+    type: boolean
+    description: Always retain untouched raw UNK backbone mmCIF outputs in original/
+    required: false
+    default: true
+    ui_group: OpenDDE v2-CO
+  - name: complex_components
+    type: array
+    description: "Ordered OpenDDE v2 chemistry entities (protein, dna, rna, ligand, ion). Nested contract exposed by mode parameter_schema."
+    required: false
+    ui_group: OpenDDE v2-CO
+  - name: covalent_bonds
+    type: array
+    description: "Native 1-based entity/copy/position/atom covalent bond endpoints preserving component ordering."
+    required: false
+    ui_group: OpenDDE v2-CO
+  - name: distance_constraint
+    type: object
+    description: "Native OpenDDE v2 trunk distance_constraint object (site and pair bounds up to 32 A)."
+    required: false
+    ui_group: OpenDDE v2-CO
+  - name: constraint
+    type: object
+    description: "Optional Training-Free Guidance (TFG) constraint object (movable_chains, contact, epitope)."
+    required: false
+    ui_group: OpenDDE v2-CO
+  - name: opendde_checkpoint
+    label: OpenDDE v2 checkpoint
+    type: string
+    description: OpenDDE v2 checkpoint variant (v2-only; opendde_v1 is excluded; CO design requires opendde_v2_co)
+    required: false
+    default: opendde_v2_co
+    enum: [opendde_v2, opendde_v2_co]
+    ui_group: OpenDDE v2-CO
+  - name: opendde_use_msa
+    label: Use MSA
+    type: boolean
+    description: Use controller-prepared protein MSA features for fixed target chains (default false for CO design)
+    required: false
+    default: false
+    ui_group: OpenDDE v2-CO
+  - name: opendde_msa_backend
+    label: MSA backend
+    type: string
+    description: "Controller-owned Neurosnap or ColabFold API MSA backend; local search is disabled."
+    required: false
+    default: none
+    enum: [auto, colabfold_api, neurosnap_api, none]
+    ui_group: OpenDDE v2-CO
+  - name: opendde_use_template
+    label: Use supplied templates
+    group: runtime
+    type: boolean
+    description: Enable user-supplied protein templatesPath (.hhr/.a3m); local pdb_seqres database search stays disabled
+    required: false
+    default: false
+    ui_group: OpenDDE v2-CO
+  - name: opendde_use_rna_msa
+    label: Use supplied RNA MSA
+    group: runtime
+    type: boolean
+    description: Enable user-supplied RNA unpairedMsa/unpairedMsaPath (requires opendde_use_msa=true); local RNA DB search stays disabled
+    required: false
+    default: false
+    ui_group: OpenDDE v2-CO
+  - name: opendde_layernorm_type
+    label: LayerNorm backend
+    group: runtime
+    type: string
+    description: LayerNorm backend (torch default; fast_layernorm requests upstream fast_layernorm and falls back to torch if CUDA extension is unavailable)
+    required: false
+    default: torch
+    enum: [torch, fast_layernorm]
+    ui_group: OpenDDE v2-CO
+  - name: opendde_seeds
+    label: Random seeds
+    group: sampling
+    type: string
+    description: Comma-separated integer model seeds
+    required: false
+    default: "101"
+    ui_group: OpenDDE v2-CO
+  - name: opendde_n_sample
+    label: Diffusion samples per seed
+    group: sampling
+    type: integer
+    description: Number of diffusion samples per seed
+    required: false
+    default: 5
+    minimum: 1
+    maximum: 32
+    ui_group: OpenDDE v2-CO
+  - name: opendde_n_step
+    label: Diffusion steps
+    group: sampling
+    type: integer
+    description: Number of diffusion denoising steps (200 recommended full quality; 25 available for fast exploration)
+    required: false
+    default: 200
+    minimum: 1
+    maximum: 1000
+    ui_group: OpenDDE v2-CO
+  - name: opendde_n_cycle
+    label: Recycling cycles
+    group: sampling
+    type: integer
+    description: Number of Pairformer trunk recycling cycles
+    required: false
+    default: 10
+    minimum: 1
+    maximum: 20
+    ui_group: OpenDDE v2-CO
+  - name: opendde_dtype
+    label: Inference precision
+    group: runtime
+    type: string
+    description: Inference numerical precision (bf16 default; fp32 full precision)
+    required: false
+    default: bf16
+    enum: [bf16, fp32]
+    ui_group: OpenDDE v2-CO
+  - name: opendde_enable_cache
+    label: Enable diffusion cache
+    group: runtime
+    type: boolean
+    description: Cache shareable variables in the diffusion module
+    required: false
+    default: true
+    ui_group: OpenDDE v2-CO
+  - name: opendde_enable_fusion
+    label: Enable kernel fusion
+    group: runtime
+    type: boolean
+    description: Enable efficient kernel fusion in the diffusion transformer
+    required: false
+    default: true
+    ui_group: OpenDDE v2-CO
+  - name: opendde_enable_tf32
+    label: Enable TF32
+    group: runtime
+    type: boolean
+    description: Enable TF32 for FP32 matrix multiplications (disable when running tuned TFG guidance)
+    required: false
+    default: true
+    ui_group: OpenDDE v2-CO
+  - name: opendde_deterministic
+    label: Deterministic mode
+    group: runtime
+    type: boolean
+    description: Enable deterministic PyTorch algorithms for reproducible inference
+    required: false
+    default: false
+    ui_group: OpenDDE v2-CO
+  - name: opendde_kernel_mode
+    label: OpenDDE-Kernel mode
+    group: runtime
+    type: string
+    description: OpenDDE-Kernel acceleration switch (OPENDDE_KERNEL=auto|1|0)
+    required: false
+    default: auto
+    enum: [auto, "1", "0"]
+    ui_group: OpenDDE v2-CO
+  - name: opendde_low_memory
+    label: Low-memory kernel mode
+    group: runtime
+    type: boolean
+    description: Enable row-owned low-memory mode (OPENDDE_KERNEL_MEMORY_MODE=low_memory) for long complexes
+    required: false
+    default: false
+    ui_group: OpenDDE v2-CO
+  - name: opendde_numeric_mode
+    label: Kernel numeric mode
+    group: runtime
+    type: string
+    description: OpenDDE-Kernel numeric parity mode (default or compat)
+    required: false
+    default: default
+    enum: [default, compat]
+    ui_group: OpenDDE v2-CO
+  - name: opendde_triatt_kernel
+    label: Triangle attention kernel
+    group: runtime
+    type: string
+    description: Triangle attention backend (auto, cuequivariance, or torch)
+    required: false
+    default: auto
+    enum: [auto, cuequivariance, torch]
+    ui_group: OpenDDE v2-CO
+  - name: opendde_trimul_kernel
+    label: Triangle multiplication kernel
+    group: runtime
+    type: string
+    description: Triangle multiplicative update backend (auto, cuequivariance, or torch)
+    required: false
+    default: auto
+    enum: [auto, cuequivariance, torch]
+    ui_group: OpenDDE v2-CO
+  - name: opendde_use_tfg_guidance
+    label: Enable TFG guidance
+    group: guidance
+    type: boolean
+    description: Enable Training-Free Guidance (--use_tfg_guidance) for constraint.contact / constraint.epitope
+    required: false
+    default: false
+    ui_group: OpenDDE v2-CO
+  - name: opendde_tfg_rigid
+    label: TFG rigid overrides
+    group: guidance
+    type: string_list
+    description: Repeatable --tfg_rigid KEY=VALUE overrides (e.g. contact=off, late_start=150)
+    required: false
+    ui_group: OpenDDE v2-CO
+  - name: opendde_need_atom_confidence
+    label: Emit atom confidence and PAE
+    group: sampling
+    type: boolean
+    description: Compute full_data_sample_*.json (atom pLDDT, token-pair PAE/PDE, contact_probs)
+    required: false
+    default: true
+    ui_group: OpenDDE v2-CO
+  - name: opendde_cp_size
+    label: Context-parallel GPU count
+    group: runtime
+    type: integer
+    description: Multi-GPU context parallelism degree via torchrun + OpenDDE-Kernel (1 = single GPU)
+    required: false
+    default: 1
+    minimum: 1
+    maximum: 8
+    ui_group: OpenDDE v2-CO
