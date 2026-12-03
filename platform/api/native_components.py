@@ -624,6 +624,7 @@ class _NativeAnnotations:
                         'modules/opendde_design.nf:OpenDDEDesignBackbone',
                         'modules/conformational_mapping_protenix.nf:CanonicalProtenixEnsemble',
                         'modules/conformational_mapping_opendde.nf:CanonicalOpenDDEEnsemble',
+                        'modules/conformational_mapping_bioemu2.nf:PrepareBioEmu2Execution',
                         'modules/conformational_mapping_bioemu2.nf:CanonicalBioEmu2Ensemble',
                         'modules/conformational_mapping_confornets.nf:RunCanonicalConforNets'}:
             self.asset('support_tool', 'scripts/lib/component_adapter.py', consumer)
@@ -1016,10 +1017,12 @@ def append_native_workflow_metadata(model_id, mode, params, entrypoint, componen
                     a.p.update(canonical_msa_params(cfg))
                     a.msa('protenix', ('PrepCanonicalConforNetsRequest',), consumer='modules/conformational_mapping_confornets.nf:RunCanonicalConforNets')
             elif backend == 'bioemu2_ensemble':
+                from services.conformational_mapping.bioemu2_contract import bioemu2_protein_msa_enabled
                 from services.conformational_mapping.request_builder import canonical_msa_params
-                a.p.update(canonical_msa_params(cfg))
                 after = a.chain(['PrepareBioEmu2Execution', 'CanonicalBioEmu2Ensemble'], after)
-                a.msa('protenix', after, consumer='modules/conformational_mapping_bioemu2.nf:CanonicalBioEmu2Ensemble')
+                if bioemu2_protein_msa_enabled(cfg.get('feature_policy', {})):
+                    a.p.update(canonical_msa_params(cfg))
+                    a.msa('protenix', (), consumer='modules/conformational_mapping_bioemu2.nf:PrepareBioEmu2Execution')
             elif backend == 'external_import':
                 after = a.chain(['CanonicalConformationalImport'])
             else:

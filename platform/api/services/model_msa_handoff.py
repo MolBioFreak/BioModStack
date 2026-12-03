@@ -71,6 +71,7 @@ def generated_msa_service_supported(service) -> bool:
             'modules/protenix.nf:ProtenixFromComplex',
             'modules/conformational_mapping_protenix.nf:CanonicalProtenixEnsemble',
             'modules/conformational_mapping_opendde.nf:CanonicalOpenDDEEnsemble',
+            'modules/conformational_mapping_bioemu2.nf:PrepareBioEmu2Execution',
             'modules/conformational_mapping_confornets.nf:RunCanonicalConforNets'},
         'opendde:generated_msa': {
             'modules/opendde.nf:OpenDDEPredict',

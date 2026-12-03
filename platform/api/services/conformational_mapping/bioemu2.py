@@ -1124,6 +1124,7 @@ def _resolve_chain_a3m_source(
     msa_dir: Path | None,
     msa_cache_dir: Path | None,
     role: str = "unpaired",
+    msa_map_origin: str = "explicit_msa_map",
 ) -> tuple[Path | None, str | None]:
     if msa_map:
         target_entry = msa_map.get(target_id) if isinstance(msa_map.get(target_id), Mapping) else None
@@ -1138,12 +1139,12 @@ def _resolve_chain_a3m_source(
                         candidate = Path(role_val.strip())
                         if not candidate.is_file():
                             raise BioEmu2MappingError(f"explicit {role} A3M path not found for chain {asym_id}: {candidate}")
-                        return candidate, "explicit_msa_map"
+                        return candidate, msa_map_origin
                 elif role == "unpaired" and isinstance(val, str) and val.strip():
                     candidate = Path(val.strip())
                     if not candidate.is_file():
                         raise BioEmu2MappingError(f"explicit A3M path not found for chain {asym_id}: {candidate}")
-                    return candidate, "explicit_msa_map"
+                    return candidate, msa_map_origin
     if msa_dir is not None and msa_dir.is_dir():
         subdirs = [msa_dir / target_id]
         if target_storage_slug:
@@ -1178,6 +1179,7 @@ def stage_bioemu2_msas(
     msa_dir: Path | None = None,
     msa_map: Mapping[str, Any] | None = None,
     msa_cache_dir: Path | None = None,
+    msa_map_origin: str = "explicit_msa_map",
 ) -> dict[str, Any]:
     """Bind precomputed BMS chain-scoped A3Ms (unpaired + paired) or emit explicit MSA-free config (never calls ColabFold)."""
     feature_policy = request.get("feature_policy")
@@ -1243,6 +1245,7 @@ def stage_bioemu2_msas(
                 msa_dir=msa_dir,
                 msa_cache_dir=None,
                 role="unpaired",
+                msa_map_origin=msa_map_origin,
             )
             if src_path is None and "unpaired" in portable_by_chain.get(asym_id, {}):
                 src_path, origin = portable_by_chain[asym_id]["unpaired"]
@@ -1295,6 +1298,7 @@ def stage_bioemu2_msas(
                 msa_dir=msa_dir,
                 msa_cache_dir=None,
                 role="paired",
+                msa_map_origin=msa_map_origin,
             )
             if paired_src is None and "paired" in portable_by_chain.get(asym_id, {}):
                 paired_src, paired_origin = portable_by_chain[asym_id]["paired"]

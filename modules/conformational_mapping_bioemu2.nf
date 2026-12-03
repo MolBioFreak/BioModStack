@@ -29,6 +29,7 @@ process PrepareBioEmu2Execution {
       --snapshots "\$SNAPSHOTS" \
       --weights-root "${params.bioemu2_weights}" \
       --runner-script "${params.code_root}/scripts/run_bioemu2_conformational_mapping.py" \
+      --generated-service protenix:generated_msa \
       ${msa_cache_arg} \
       --out bioemu2_preflight
 

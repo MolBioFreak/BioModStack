@@ -4,7 +4,9 @@
 from __future__ import annotations
 
 import argparse
+from collections.abc import Mapping
 import json
+import os
 from pathlib import Path
 import shutil
 import sys
@@ -49,7 +51,94 @@ from services.conformational_mapping.bioemu2_contract import (  # noqa: E402
     BIOEMU2_CONFIG_RELPATH,
     BIOEMU2_CONFIG_SHA256,
     BIOEMU2_MODEL_ID,
+    BioEmu2ContractError,
+    bioemu2_protein_msa_enabled,
 )
+
+
+def build_bioemu2_generated_msa_payload(
+    bundle: Mapping[str, Any],
+) -> tuple[list[dict[str, Any]], list[tuple[str, list[dict[str, str]]]]]:
+    """Build a Protenix-format generated-MSA native roster from BioEmu2 targets."""
+    payload: list[dict[str, Any]] = []
+    target_chains: list[tuple[str, list[dict[str, str]]]] = []
+    for target in bundle.get("targets") or []:
+        target_id = str(target["target_id"])
+        storage_slug = str(
+            target.get("target_storage_slug")
+            or target["translation"]["target_storage_slug"]
+        )
+        protein_chains = list(target["translation"].get("protein_chains") or [])
+        if not protein_chains:
+            continue
+        counts_by_seq: dict[str, int] = {}
+        ordered_seqs: list[str] = []
+        for chain in protein_chains:
+            seq = str(chain["sequence"]).strip().upper()
+            if seq not in counts_by_seq:
+                ordered_seqs.append(seq)
+                counts_by_seq[seq] = 0
+            counts_by_seq[seq] += 1
+        payload.append(
+            {
+                "name": storage_slug,
+                "sequences": [
+                    {"proteinChain": {"sequence": seq, "count": counts_by_seq[seq]}}
+                    for seq in ordered_seqs
+                ],
+            }
+        )
+        target_chains.append((target_id, protein_chains))
+    return payload, target_chains
+
+
+def resolve_bioemu2_generated_msa(
+    *,
+    generated_service: str,
+    payload: list[dict[str, Any]],
+    target_chains: list[tuple[str, list[dict[str, str]]]],
+) -> dict[str, dict[str, dict[str, str]]]:
+    """Await and verify controller-owned MSA artifacts through the attempt journal."""
+    for extra in (REPO_ROOT, REPO_ROOT / "scripts" / "lib"):
+        if str(extra) not in sys.path:
+            sys.path.insert(0, str(extra))
+    from biomodstack_msa_handoff import hydrate_prepared_protenix_task
+    from component_adapter import await_external_service
+
+    source, manifest_sha256 = await_external_service(generated_service, payload)
+    hydrated = hydrate_prepared_protenix_task(payload, source, manifest_sha256)
+    if len(hydrated) != len(target_chains):
+        raise BioEmu2MappingError(
+            "Controller MSA response task count does not match BioEmu2 target roster"
+        )
+    msa_map: dict[str, dict[str, dict[str, str]]] = {}
+    for (target_id, protein_chains), hydrated_task in zip(target_chains, hydrated):
+        by_seq: dict[str, Mapping[str, Any]] = {}
+        for wrapper in hydrated_task.get("sequences") or []:
+            chain_doc = wrapper.get("proteinChain") if isinstance(wrapper, Mapping) else None
+            if isinstance(chain_doc, Mapping) and isinstance(chain_doc.get("sequence"), str):
+                by_seq[chain_doc["sequence"].strip().upper()] = chain_doc
+        target_map: dict[str, dict[str, str]] = {}
+        for chain in protein_chains:
+            asym_id = str(chain["asym_id"])
+            seq = str(chain["sequence"]).strip().upper()
+            chain_doc = by_seq.get(seq)
+            if not isinstance(chain_doc, Mapping):
+                raise BioEmu2MappingError(
+                    f"Controller MSA response missing chain {asym_id!r} for target {target_id!r}"
+                )
+            entry: dict[str, str] = {}
+            unpaired_path = chain_doc.get("unpairedMsaPath")
+            if isinstance(unpaired_path, str) and unpaired_path.strip():
+                entry["unpaired"] = unpaired_path.strip()
+            paired_path = chain_doc.get("pairedMsaPath")
+            if isinstance(paired_path, str) and paired_path.strip():
+                entry["paired"] = paired_path.strip()
+            if entry:
+                target_map[asym_id] = entry
+        if target_map:
+            msa_map[target_id] = target_map
+    return msa_map
 
 
 def prepare_bioemu2_preflight(
@@ -63,6 +152,7 @@ def prepare_bioemu2_preflight(
     msa_dir: Path | None = None,
     msa_map_path: Path | None = None,
     msa_cache_dir: Path | None = None,
+    generated_service: str = "",
     expected_checkpoint_sha256: str = BIOEMU2_CHECKPOINT_SHA256,
     expected_checkpoint_bytes: int | None = BIOEMU2_CHECKPOINT_BYTES,
     expected_config_sha256: str = BIOEMU2_CONFIG_SHA256,
@@ -94,6 +184,30 @@ def prepare_bioemu2_preflight(
         if not isinstance(loaded_map, dict):
             raise BioEmu2MappingError("msa_map must be a JSON object")
         msa_map = loaded_map
+
+    msa_map_origin = "explicit_msa_map"
+    if (
+        generated_service
+        and os.environ.get("BMS_COMPONENT_CONTEXT")
+        and resolved_msa_dir is None
+        and msa_map is None
+    ):
+        feature_policy = request.get("feature_policy")
+        if not isinstance(feature_policy, Mapping):
+            raise BioEmu2MappingError("request.feature_policy is required")
+        try:
+            protein_msa_enabled = bioemu2_protein_msa_enabled(feature_policy)
+        except BioEmu2ContractError as exc:
+            raise BioEmu2MappingError(str(exc)) from exc
+        if protein_msa_enabled:
+            generated_payload, target_chains = build_bioemu2_generated_msa_payload(bundle)
+            if generated_payload:
+                msa_map = resolve_bioemu2_generated_msa(
+                    generated_service=generated_service,
+                    payload=generated_payload,
+                    target_chains=target_chains,
+                )
+                msa_map_origin = "bms_controller_generated_msa"
 
     resolved_runner = runner_script or (REPO_ROOT / "scripts" / "run_bioemu2_conformational_mapping.py")
     if not resolved_runner.is_file():
@@ -129,6 +243,7 @@ def prepare_bioemu2_preflight(
             msa_dir=resolved_msa_dir,
             msa_map=msa_map,
             msa_cache_dir=msa_cache_dir,
+            msa_map_origin=msa_map_origin,
         )
         (out_dir / "msa_plan.json").write_bytes(canonical_json_bytes(msa_plan))
 
@@ -209,6 +324,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--msa-dir", type=Path, default=None)
     parser.add_argument("--msa-map", type=Path, default=None)
     parser.add_argument("--msa-cache-dir", type=Path, default=None)
+    parser.add_argument(
+        "--generated-service",
+        default="",
+        choices=["", "protenix:generated_msa"],
+        help="Await controller-owned BMS MSA delivery via the attempt journal when BMS_COMPONENT_CONTEXT is set",
+    )
     parser.add_argument("--expected-checkpoint-sha256", default=BIOEMU2_CHECKPOINT_SHA256)
     parser.add_argument("--expected-checkpoint-bytes", type=int, default=BIOEMU2_CHECKPOINT_BYTES)
     parser.add_argument("--expected-config-sha256", default=BIOEMU2_CONFIG_SHA256)
@@ -232,6 +353,7 @@ def main(argv: list[str] | None = None) -> int:
             msa_dir=args.msa_dir,
             msa_map_path=args.msa_map,
             msa_cache_dir=args.msa_cache_dir,
+            generated_service=args.generated_service,
             expected_checkpoint_sha256=args.expected_checkpoint_sha256,
             expected_checkpoint_bytes=ckpt_bytes,
             expected_config_sha256=args.expected_config_sha256,
