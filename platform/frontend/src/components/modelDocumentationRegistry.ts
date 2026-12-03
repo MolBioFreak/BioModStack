@@ -181,14 +181,166 @@ export const MODEL_DOCUMENTATION_LINKS = {
 
 export type ModelDocumentationTopic = keyof typeof MODEL_DOCUMENTATION_LINKS;
 
+export const MODEL_LICENSE_LINKS: Record<ModelDocumentationTopic, readonly DocumentationLink[]> = {
+    alphafold2: [
+        { label: 'AlphaFold2 Apache-2.0', href: 'https://github.com/google-deepmind/alphafold/blob/main/LICENSE' },
+        { label: 'AlphaFold2 Weights CC-BY-4.0', href: 'https://github.com/google-deepmind/alphafold#model-parameters-license' },
+    ],
+    ambertools: [
+        { label: 'AmberTools GPL / LGPL', href: 'https://ambermd.org/AmberTools.php' },
+    ],
+    anarcii: [
+        { label: 'ANARCII BSD-3-Clause', href: 'https://github.com/oxpig/ANARCII/blob/main/LICENCE' },
+    ],
+    antifold: [
+        { label: 'AntiFold BSD-3-Clause', href: 'https://github.com/oxpig/AntiFold/blob/master/LICENSE' },
+    ],
+    bindcraft2: [
+        { label: 'BindCraft2 Source-Available', href: 'https://github.com/PacesaLab/BindCraft2/blob/main/LICENSE' },
+    ],
+    bioemu2: [
+        { label: 'BioEmu2 MIT', href: 'https://github.com/microsoft/bioemu2/blob/main/LICENSE' },
+    ],
+    boltz2: [
+        { label: 'Boltz MIT', href: 'https://github.com/jwohlwend/boltz/blob/main/LICENSE' },
+    ],
+    boltzgen: [
+        { label: 'BoltzGen MIT', href: 'https://github.com/HannesStark/boltzgen/blob/main/LICENSE' },
+    ],
+    caliby: [
+        { label: 'Caliby Apache-2.0', href: 'https://github.com/ProteinDesignLab/caliby/blob/main/LICENSE' },
+    ],
+    chai1: [
+        { label: 'Chai-1 Apache-2.0', href: 'https://github.com/chaidiscovery/chai-lab/blob/main/LICENSE' },
+    ],
+    colabfold: [
+        { label: 'ColabFold MIT', href: 'https://github.com/sokrypton/ColabFold/blob/main/LICENSE' },
+    ],
+    complexa: [
+        { label: 'Complexa Code Apache-2.0', href: 'https://github.com/NVIDIA-BioNeMo/Proteina-Complexa/blob/dev/licenses/license_code.txt' },
+        { label: 'Complexa NVIDIA Open Model', href: 'https://github.com/NVIDIA-BioNeMo/Proteina-Complexa/blob/dev/licenses/license_weights.txt' },
+    ],
+    confornets: [
+        { label: 'ConforNets Apache-2.0', href: 'https://github.com/aqlaboratory/confornets/blob/main/LICENSE' },
+    ],
+    disco: [
+        { label: 'DISCO Apache-2.0', href: 'https://github.com/DISCO-design/DISCO/blob/main/LICENSE' },
+    ],
+    dorado: [
+        { label: 'Dorado ONT-PL-2.0', href: 'https://github.com/nanoporetech/dorado/blob/master/LICENCE.txt' },
+    ],
+    esmfold2: [
+        { label: 'ESMFold2 MIT', href: 'https://github.com/Biohub/esm/blob/main/LICENSE.md' },
+    ],
+    fampnn: [
+        { label: 'FAMPNN MIT', href: 'https://github.com/richardshuai/fampnn/blob/main/LICENSE' },
+    ],
+    famsa: [
+        { label: 'FAMSA GPL-3.0', href: 'https://github.com/refresh-bio/FAMSA/blob/master/LICENSE' },
+    ],
+    fold_cp: [
+        { label: 'Fold-CP MIT', href: 'https://github.com/NVIDIA-BioNeMo/boltz-cp/blob/main/licenses/LICENSE' },
+        { label: 'PyTorch BSD-3-Clause', href: 'https://github.com/pytorch/pytorch/blob/main/LICENSE' },
+    ],
+    foundry: [
+        { label: 'Foundry BSD-3-Clause', href: 'https://github.com/RosettaCommons/foundry/blob/production/LICENSE.md' },
+    ],
+    gromacs: [
+        { label: 'GROMACS LGPL-2.1+', href: 'https://manual.gromacs.org/2026.2/index.html#license' },
+    ],
+    laproteina: [
+        { label: 'La-Proteina Code Apache-2.0', href: 'https://github.com/NVIDIA-BioNeMo/la-proteina/blob/main/LICENSE/license_code.txt' },
+        { label: 'La-Proteina NVIDIA Open Model', href: 'https://github.com/NVIDIA-BioNeMo/la-proteina/blob/main/LICENSE/license_weights.txt' },
+    ],
+    ligandmpnn: [
+        { label: 'LigandMPNN MIT', href: 'https://github.com/dauparas/LigandMPNN/blob/main/LICENSE' },
+    ],
+    mafft: [
+        { label: 'MAFFT BSD', href: 'https://mafft.cbrc.jp/alignment/software/license.txt' },
+    ],
+    mdanalysis: [
+        { label: 'MDAnalysis LGPL-3.0+', href: 'https://github.com/MDAnalysis/mdanalysis/blob/develop/LICENSE' },
+    ],
+    medaka: [
+        { label: 'medaka ONT-PL-2.0', href: 'https://github.com/nanoporetech/medaka/blob/master/LICENSE' },
+    ],
+    minimap2: [
+        { label: 'minimap2 MIT', href: 'https://github.com/lh3/minimap2/blob/master/LICENSE.txt' },
+    ],
+    modkit: [
+        { label: 'modkit ONT-PL-1.0', href: 'https://github.com/nanoporetech/modkit/blob/master/LICENCE.txt' },
+    ],
+    muscle: [
+        { label: 'MUSCLE GPL-3.0', href: 'https://github.com/rcedgar/muscle/blob/main/LICENSE' },
+    ],
+    neurosnap: [
+        { label: 'Neurosnap Terms', href: 'https://neurosnap.ai/terms' },
+    ],
+    ont_signal_tools: [
+        { label: 'slow5tools MIT', href: 'https://github.com/hasindu2008/slow5tools/blob/master/LICENSE' },
+        { label: 'blue-crab MIT', href: 'https://github.com/Psy-Fer/blue-crab/blob/master/LICENSE' },
+        { label: 'Squigualiser MIT', href: 'https://github.com/hiruna72/squigualiser/blob/master/LICENSE' },
+        { label: 'Squigulator MIT', href: 'https://github.com/hasindu2008/squigulator/blob/master/LICENSE' },
+    ],
+    opendde: [
+        { label: 'OpenDDE Code Apache-2.0', href: 'https://github.com/aurekaresearch/OpenDDE/blob/main/LICENSE' },
+        { label: 'OpenDDE v2 Community License', href: 'https://github.com/aurekaresearch/OpenDDE/blob/main/LICENSE-OpenDDE-v2.md' },
+    ],
+    openfold3: [
+        { label: 'OpenFold3 Apache-2.0', href: 'https://github.com/aqlaboratory/openfold-3/blob/main/LICENSE' },
+    ],
+    parmed: [
+        { label: 'ParmEd LGPL', href: 'https://github.com/ParmEd/ParmEd/blob/master/README.md#license' },
+    ],
+    plannotate: [
+        { label: 'pLannotate GPL-3.0', href: 'https://github.com/mmcguffi/pLannotate/blob/master/LICENSE' },
+    ],
+    ppiflow: [
+        { label: 'PPIFlow CC BY-NC-SA 4.0', href: 'https://github.com/Mingchenchen/PPIFlow/blob/main/LICENSE.txt' },
+    ],
+    proteinmpnn: [
+        { label: 'ProteinMPNN MIT', href: 'https://github.com/dauparas/ProteinMPNN/blob/main/LICENSE' },
+    ],
+    protenix: [
+        { label: 'Protenix Apache-2.0', href: 'https://github.com/bytedance/Protenix/blob/main/LICENSE' },
+    ],
+    protonpottsmpnn: [
+        { label: 'ProtonPottsMPNN MIT', href: 'https://github.com/christian-creator/ProtonPottsMPNN/blob/main/LICENSE' },
+    ],
+    pyrosetta: [
+        { label: 'PyRosetta License', href: 'https://www.pyrosetta.org/home/licensing-pyrosetta' },
+    ],
+    pytorch_frustratometer: [
+        { label: 'PyTorch Frustratometer CC-BY-4.0', href: 'https://github.com/ParraLab-ESBG/pytorch-frustratometer/blob/main/pyproject.toml' },
+    ],
+    rfantibody: [
+        { label: 'RFantibody MIT', href: 'https://github.com/RosettaCommons/RFantibody/blob/main/LICENSE' },
+    ],
+    rfd4_proteina: [
+        { label: 'RFD4-Proteina BSD-3-Clause', href: 'https://github.com/RosettaCommons/RFD4-Proteina/blob/main/LICENSE' },
+    ],
+    samtools: [
+        { label: 'samtools MIT', href: 'https://github.com/samtools/samtools/blob/develop/LICENSE' },
+    ],
+    twilight: [
+        { label: 'TWILIGHT MIT', href: 'https://github.com/TurakhiaLab/TWILIGHT/blob/main/LICENSE' },
+    ],
+    wf_clone_validation: [
+        { label: 'wf-clone-validation ONT-PL-1.0', href: 'https://github.com/epi2me-labs/wf-clone-validation/blob/master/LICENSE' },
+    ],
+};
+
 export const isModelDocumentationTopic = (value: string | null | undefined): value is ModelDocumentationTopic =>
     Boolean(value && Object.prototype.hasOwnProperty.call(MODEL_DOCUMENTATION_LINKS, value));
 
-export const getModelDocumentationLinks = (topics: readonly ModelDocumentationTopic[]): DocumentationLink[] => {
+const collectUniqueLinks = (
+    topics: readonly ModelDocumentationTopic[],
+    registry: Record<ModelDocumentationTopic, readonly DocumentationLink[]>,
+): DocumentationLink[] => {
     const seen = new Set<string>();
     const links: DocumentationLink[] = [];
     topics.forEach((topic) => {
-        MODEL_DOCUMENTATION_LINKS[topic].forEach((link) => {
+        registry[topic].forEach((link) => {
             if (seen.has(link.href)) return;
             seen.add(link.href);
             links.push(link);
@@ -196,3 +348,9 @@ export const getModelDocumentationLinks = (topics: readonly ModelDocumentationTo
     });
     return links;
 };
+
+export const getModelDocumentationLinks = (topics: readonly ModelDocumentationTopic[]): DocumentationLink[] =>
+    collectUniqueLinks(topics, MODEL_DOCUMENTATION_LINKS);
+
+export const getModelLicenseLinks = (topics: readonly ModelDocumentationTopic[]): DocumentationLink[] =>
+    collectUniqueLinks(topics, MODEL_LICENSE_LINKS);

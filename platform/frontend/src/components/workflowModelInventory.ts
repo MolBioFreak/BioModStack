@@ -1,4 +1,4 @@
-import { getModelDocumentationLinks, type DocumentationLink, type ModelDocumentationTopic } from './modelDocumentationRegistry.js';
+import { getModelDocumentationLinks, getModelLicenseLinks, type DocumentationLink, type ModelDocumentationTopic } from './modelDocumentationRegistry.js';
 
 export interface WorkflowModelInventoryEntry {
     workflowId: string;
@@ -10,6 +10,7 @@ export interface WorkflowModelInventoryEntry {
 export interface UniqueWorkflowModelEntry {
     topic: ModelDocumentationTopic;
     links: DocumentationLink[];
+    licenseLinks: DocumentationLink[];
 }
 
 export const WORKFLOW_MODEL_INVENTORY: WorkflowModelInventoryEntry[] = [
@@ -169,4 +170,5 @@ export const getUniqueWorkflowModelInventory = (): UniqueWorkflowModelEntry[] =>
     UNIQUE_WORKFLOW_MODEL_TOPICS.map((topic) => ({
         topic,
         links: getModelDocumentationLinks([topic]),
+        licenseLinks: getModelLicenseLinks([topic]),
     }));

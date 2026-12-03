@@ -3,7 +3,7 @@ import {
     msaProviderKeyStatus,
     type MsaHubProvider,
 } from './msaHubTypes';
-import { getModelDocumentationLinks, type ModelDocumentationTopic } from './modelDocumentationRegistry.js';
+import { getModelDocumentationLinks, getModelLicenseLinks, type ModelDocumentationTopic } from './modelDocumentationRegistry.js';
 
 void React;
 
@@ -38,10 +38,11 @@ function MsaProviderRow({ provider, busy, onSave, onClear, onSetController }: {
     const fromEnvironment = provider.source === 'environment';
     const docTopic = msaProviderDocTopic(provider.id);
     const docLinks = docTopic ? getModelDocumentationLinks([docTopic]) : [];
+    const licenseLinks = docTopic ? getModelLicenseLinks([docTopic]) : [];
     return (
         <div className="space-y-2 border border-slate-700 rounded-lg p-2" data-msa-provider={provider.id}>
             <div className="flex items-center justify-between gap-2">
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-2">
                     <span className="text-sm text-slate-300">{provider.label}</span>
                     {docLinks.map((link) => (
                         <a
@@ -52,6 +53,19 @@ function MsaProviderRow({ provider, busy, onSave, onClear, onSetController }: {
                             data-bms-model-doc-linkouts="true"
                             data-doc-topics={docTopic ?? undefined}
                             className="text-[11px] text-blue-300 underline decoration-blue-400/50 hover:text-blue-200"
+                        >
+                            {link.label}
+                        </a>
+                    ))}
+                    {licenseLinks.map((link) => (
+                        <a
+                            key={link.href}
+                            href={link.href}
+                            target="_blank"
+                            rel="noreferrer"
+                            data-bms-model-license-linkouts="true"
+                            data-doc-topics={docTopic ?? undefined}
+                            className="text-[11px] text-amber-300/90 underline decoration-amber-400/50 hover:text-amber-200"
                         >
                             {link.label}
                         </a>

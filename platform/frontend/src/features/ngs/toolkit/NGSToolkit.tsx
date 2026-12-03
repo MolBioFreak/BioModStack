@@ -7,7 +7,7 @@ import { IgvViewerModal } from './IgvViewerModal';
 import { NgsJobsTableSection } from './NgsJobsTableSection';
 import { RunInspectorPanel } from './RunInspectorPanel';
 import { RunLogsModal } from './RunLogsModal';
-import { NANOPORE_DOC_LINKS } from './types';
+import { NANOPORE_DOC_LINKS, NANOPORE_LICENSE_LINKS } from './types';
 import { useIgvBrowserInit } from './useIgvBrowserInit';
 import { useIgvSessionState } from './useIgvSessionState';
 import { useIgvTrackActions } from './useIgvTrackActions';
@@ -133,7 +133,7 @@ export function NGSToolkit() {
                     </nav>
                 </div>
                 <details className="rounded-lg border border-[var(--border-primary)] bg-[var(--bg-secondary)] p-3">
-                    <summary className="cursor-pointer text-sm text-[var(--text-secondary)]">Tool documentation</summary>
+                    <summary className="cursor-pointer text-sm text-[var(--text-secondary)]">Tool documentation &amp; licenses</summary>
                     <div className="mt-2 flex flex-wrap items-center gap-2">
                         {NANOPORE_DOC_LINKS.map((link) => (
                             <a
@@ -146,6 +146,22 @@ export function NGSToolkit() {
                                 {link.label}
                             </a>
                         ))}
+                    </div>
+                    <div data-bms-model-license-linkouts="true" className="mt-2.5 border-t border-[var(--border-primary)] pt-2.5">
+                        <div className="mb-1.5 text-[11px] font-semibold uppercase tracking-[0.14em] text-[var(--text-secondary)]">Licenses</div>
+                        <div className="flex flex-wrap items-center gap-2">
+                            {NANOPORE_LICENSE_LINKS.map((link) => (
+                                <a
+                                    key={link.href}
+                                    href={link.href}
+                                    target="_blank"
+                                    rel="noreferrer"
+                                    className="px-2.5 py-1 rounded border border-[var(--border-primary)] bg-[var(--bg-primary)]/60 text-xs text-[var(--text-secondary)] hover:border-amber-400/60 hover:text-amber-200 transition-colors"
+                                >
+                                    {link.label}
+                                </a>
+                            ))}
+                        </div>
                     </div>
                 </details>
             </header>

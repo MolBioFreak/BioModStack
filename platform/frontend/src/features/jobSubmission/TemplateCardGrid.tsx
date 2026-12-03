@@ -1,5 +1,5 @@
 import { JobLauncherRecentRunsStrip, JobLauncherSavedTemplatesRail } from '../../components/JobLauncherQuickStart';
-import { getModelDocumentationLinks } from '../../components/ModelDocumentationLinks';
+import { getModelDocumentationLinks, getModelLicenseLinks } from '../../components/ModelDocumentationLinks';
 import {
     getCompactStageTools,
     getCompactTemplateDescription,
@@ -17,6 +17,7 @@ interface WorkflowTemplateCardProps {
 function WorkflowTemplateCard({ template, isSelected, onSelect }: WorkflowTemplateCardProps) {
     const docTopics = getTemplateDocumentationTopics(template);
     const docLinks = getModelDocumentationLinks(docTopics);
+    const licenseLinks = getModelLicenseLinks(docTopics);
     const accentColor = template.id === 'molecular_dynamics' ? '#38BDF8' : (template.color || '#83A7FF');
 
     return (
@@ -58,30 +59,56 @@ function WorkflowTemplateCard({ template, isSelected, onSelect }: WorkflowTempla
                             Experimental Alpha
                         </span>
                     )}
-                    {docLinks.length > 0 && (
+                    {(docLinks.length > 0 || licenseLinks.length > 0) && (
                         <div className="group/docs relative inline-block" onClick={(event) => event.stopPropagation()}>
                             <span
                                 className="inline-flex whitespace-nowrap rounded-md border border-[var(--border-primary)] bg-[var(--bg-primary)]/70 px-2 py-0.5 text-[10px] font-bold uppercase tracking-[0.06em] text-[var(--text-secondary)] transition-colors group-hover/docs:border-blue-400/60 group-hover/docs:text-blue-200"
                                 aria-haspopup="true"
                             >
-                                Docs ({docLinks.length})
+                                Docs &amp; Licenses
                             </span>
                             <div
                                 data-bms-workflow-doc-hover="true"
-                                className="pointer-events-none absolute right-0 top-full z-30 mt-1 hidden max-h-72 min-w-56 max-w-[min(28rem,80vw)] flex-wrap gap-1 overflow-y-auto rounded-lg border border-slate-700/80 bg-slate-950/95 p-2 shadow-2xl group-hover/docs:flex group-hover/docs:pointer-events-auto"
+                                className="pointer-events-none absolute right-0 top-full z-30 mt-1 hidden max-h-80 min-w-60 max-w-[min(28rem,80vw)] flex-col gap-2 overflow-y-auto rounded-lg border border-slate-700/80 bg-slate-950/95 p-2.5 shadow-2xl group-hover/docs:flex group-hover/docs:pointer-events-auto"
                             >
-                                {docLinks.map((link) => (
-                                    <a
-                                        key={link.href}
-                                        href={link.href}
-                                        target="_blank"
-                                        rel="noreferrer"
-                                        onClick={(event) => event.stopPropagation()}
-                                        className="inline-flex rounded-md border border-slate-600 bg-slate-900 px-2 py-1 text-[10px] font-medium text-slate-200 transition-colors hover:border-blue-400/60 hover:text-blue-200"
-                                    >
-                                        {link.label}
-                                    </a>
-                                ))}
+                                {docLinks.length > 0 && (
+                                    <div>
+                                        <div className="mb-1 text-[9px] font-semibold uppercase tracking-[0.14em] text-slate-400">Documentation</div>
+                                        <div className="flex flex-wrap gap-1">
+                                            {docLinks.map((link) => (
+                                                <a
+                                                    key={link.href}
+                                                    href={link.href}
+                                                    target="_blank"
+                                                    rel="noreferrer"
+                                                    onClick={(event) => event.stopPropagation()}
+                                                    className="inline-flex rounded-md border border-slate-600 bg-slate-900 px-2 py-1 text-[10px] font-medium text-slate-200 transition-colors hover:border-blue-400/60 hover:text-blue-200"
+                                                >
+                                                    {link.label}
+                                                </a>
+                                            ))}
+                                        </div>
+                                    </div>
+                                )}
+                                {licenseLinks.length > 0 && (
+                                    <div data-bms-workflow-license-hover="true" className="border-t border-slate-800 pt-2">
+                                        <div className="mb-1 text-[9px] font-semibold uppercase tracking-[0.14em] text-slate-400">Licenses</div>
+                                        <div className="flex flex-wrap gap-1">
+                                            {licenseLinks.map((link) => (
+                                                <a
+                                                    key={link.href}
+                                                    href={link.href}
+                                                    target="_blank"
+                                                    rel="noreferrer"
+                                                    onClick={(event) => event.stopPropagation()}
+                                                    className="inline-flex rounded-md border border-slate-700 bg-slate-900/70 px-2 py-1 text-[10px] font-medium text-slate-300 transition-colors hover:border-amber-400/60 hover:text-amber-200"
+                                                >
+                                                    {link.label}
+                                                </a>
+                                            ))}
+                                        </div>
+                                    </div>
+                                )}
                             </div>
                         </div>
                     )}

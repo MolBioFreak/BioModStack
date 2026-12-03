@@ -7,12 +7,15 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import {
     MODEL_DOCUMENTATION_LINKS,
+    MODEL_LICENSE_LINKS,
     getModelDocumentationLinks,
+    getModelLicenseLinks,
     isModelDocumentationTopic,
     type ModelDocumentationTopic,
 } from '../../src/components/modelDocumentationRegistry';
 import {
     WORKFLOW_MODEL_INVENTORY,
+    getUniqueWorkflowModelInventory,
     getWorkflowModelTopics,
 } from '../../src/components/workflowModelInventory';
 import {
@@ -33,7 +36,7 @@ import AlignmentEditor from '../../src/components/alignments/AlignmentEditor';
 import { ConformationalMappingLauncher } from '../../src/components/conformationalMapping/launcher/ConformationalMappingLauncher';
 import { MolecularDynamicsTemplate } from '../../src/components/MolecularDynamicsTemplate';
 import { ModelReferenceCard } from '../../src/components/ModelReferenceCard';
-import { NANOPORE_DOC_LINKS } from '../../src/features/ngs/toolkit/types';
+import { NANOPORE_DOC_LINKS, NANOPORE_LICENSE_LINKS } from '../../src/features/ngs/toolkit/types';
 import { hydrateColabfoldMsaSettings, hydrateNeurosnapMsaSettings } from '../../src/lib/msaPolicy';
 import * as apiModule from '../../src/lib/api';
 
@@ -95,6 +98,37 @@ describe('Model documentation registry and workflow inventory coverage', () => {
         expect(MODEL_DOCUMENTATION_LINKS.fold_cp.some((l) => l.href === 'https://github.com/NVIDIA-BioNeMo/boltz-cp')).toBe(true);
         expect(MODEL_DOCUMENTATION_LINKS.bioemu2.some((l) => l.href === 'https://github.com/microsoft/bioemu2')).toBe(true);
         expect(MODEL_DOCUMENTATION_LINKS.gromacs.some((l) => l.href === 'https://manual.gromacs.org/2026.2/')).toBe(true);
+    });
+
+    it('provides verified https license linkouts for every model topic and workflow inventory entry', () => {
+        const docTopics = Object.keys(MODEL_DOCUMENTATION_LINKS) as ModelDocumentationTopic[];
+        const licTopics = Object.keys(MODEL_LICENSE_LINKS) as ModelDocumentationTopic[];
+        expect(licTopics.sort()).toEqual([...docTopics].sort());
+        for (const topic of docTopics) {
+            const links = getModelLicenseLinks([topic]);
+            expect(links.length, `expected license links for ${topic}`).toBeGreaterThan(0);
+            for (const link of links) {
+                expect(link.label.trim().length).toBeGreaterThan(0);
+                expect(link.href.startsWith('https://')).toBe(true);
+            }
+        }
+        expect(MODEL_LICENSE_LINKS.opendde.map((l) => l.href)).toEqual([
+            'https://github.com/aurekaresearch/OpenDDE/blob/main/LICENSE',
+            'https://github.com/aurekaresearch/OpenDDE/blob/main/LICENSE-OpenDDE-v2.md',
+        ]);
+        expect(MODEL_LICENSE_LINKS.ppiflow[0].label).toContain('CC BY-NC-SA 4.0');
+        expect(MODEL_LICENSE_LINKS.bindcraft2[0].label).toContain('Source-Available');
+        expect(MODEL_LICENSE_LINKS.alphafold2.map((l) => l.href)).toContain('https://github.com/google-deepmind/alphafold#model-parameters-license');
+        expect(MODEL_LICENSE_LINKS.complexa.map((l) => l.href)).toContain('https://github.com/NVIDIA-BioNeMo/Proteina-Complexa/blob/dev/licenses/license_weights.txt');
+        expect(MODEL_LICENSE_LINKS.laproteina.map((l) => l.href)).toContain('https://github.com/NVIDIA-BioNeMo/la-proteina/blob/main/LICENSE/license_weights.txt');
+        for (const entry of getUniqueWorkflowModelInventory()) {
+            expect(entry.licenseLinks.length, `expected inventory licenseLinks for ${entry.topic}`).toBeGreaterThan(0);
+        }
+        const ontLicenseHrefs = NANOPORE_LICENSE_LINKS.map((l) => l.href);
+        expect(ontLicenseHrefs).toContain('https://github.com/nanoporetech/dorado/blob/master/LICENCE.txt');
+        expect(ontLicenseHrefs).toContain('https://github.com/mmcguffi/pLannotate/blob/master/LICENSE');
+        expect(ontLicenseHrefs).toContain('https://github.com/igvteam/igv.js/blob/master/LICENSE');
+        expect(ontLicenseHrefs).toContain('https://github.com/nextflow-io/nextflow/blob/master/COPYING');
     });
 
     it('covers every workflow surface in WORKFLOW_MODEL_INVENTORY including MD, CM backends, alignments, and ONT', () => {
@@ -391,5 +425,90 @@ describe('Mounted workflow surface documentation linkouts', () => {
         const hrefs = Array.from(host.querySelectorAll('a')).map((a) => a.getAttribute('href'));
         expect(hrefs).toContain('https://github.com/RosettaCommons/RFD4-Proteina');
         expect(hrefs).toContain('https://github.com/aqlaboratory/openfold-3');
+        expect(hrefs).toContain('https://github.com/RosettaCommons/RFD4-Proteina/blob/main/LICENSE');
+    });
+
+    it('renders license linkouts as the second section across mounted workflow surfaces', () => {
+        const cmHost = mount(<ConformationalMappingLauncher onBack={vi.fn()} />);
+        const cmLicSection = cmHost.querySelector('[data-bms-model-license-linkouts="true"]');
+        expect(cmLicSection).toBeTruthy();
+        const cmLicHrefs = Array.from(cmLicSection!.querySelectorAll('a')).map((a) => a.getAttribute('href'));
+        expect(cmLicHrefs).toContain('https://github.com/aurekaresearch/OpenDDE/blob/main/LICENSE-OpenDDE-v2.md');
+        expect(cmLicHrefs).toContain('https://github.com/microsoft/bioemu2/blob/main/LICENSE');
+        expect(cmLicHrefs).toContain('https://github.com/bytedance/Protenix/blob/main/LICENSE');
+        expect(cmLicHrefs).toContain('https://github.com/aqlaboratory/confornets/blob/main/LICENSE');
+
+        act(() => { activeRoot!.unmount(); });
+        activeRoot = null;
+        activeHost!.remove();
+        activeHost = null;
+
+        const bc2Host = mount(
+            <BindCraft2Campaign
+                name="Lic test"
+                onNameChange={vi.fn()}
+                onBack={vi.fn()}
+                generatorChooser={<div />}
+                requestedSettings={{}}
+                preview={null}
+                previewBusy={false}
+                submitting={false}
+                onPreview={vi.fn()}
+                onLaunch={vi.fn()}
+                onOpenLibrary={vi.fn()}
+                executionTarget={<div />}
+                library={null}
+            >
+                <div />
+            </BindCraft2Campaign>,
+        );
+        const bc2LicHrefs = Array.from(bc2Host.querySelectorAll('[data-bms-model-license-linkouts="true"] a')).map((a) => a.getAttribute('href'));
+        expect(bc2LicHrefs).toContain('https://github.com/PacesaLab/BindCraft2/blob/main/LICENSE');
+        expect(bc2LicHrefs).toContain('https://github.com/google-deepmind/alphafold#model-parameters-license');
+        expect(bc2LicHrefs).toContain('https://github.com/dauparas/ProteinMPNN/blob/main/LICENSE');
+
+        act(() => { activeRoot!.unmount(); });
+        activeRoot = null;
+        activeHost!.remove();
+        activeHost = null;
+
+        const msaHost = mount(
+            <MsaHubView
+                isOpen={true}
+                onToggle={vi.fn()}
+                onClose={vi.fn()}
+                indicatorClass="bg-emerald-400"
+                providers={[
+                    { id: 'colabfold_api', label: 'ColabFold API', configured: true, ready: true, source: 'default', needs_key: false, needs_controller: false, controller_enabled: true, endpoint_configurable: false },
+                    { id: 'neurosnap_api', label: 'Neurosnap API', configured: false, ready: false, source: 'none', needs_key: true, needs_controller: false, controller_enabled: false, endpoint_configurable: false },
+                ]}
+                providersLoaded={true}
+                busyProvider={null}
+                error={null}
+                onSaveCredential={vi.fn()}
+                onClearCredential={vi.fn()}
+                onSetController={vi.fn()}
+            />,
+        );
+        const msaLicHrefs = Array.from(msaHost.querySelectorAll('a[data-bms-model-license-linkouts="true"]')).map((a) => a.getAttribute('href'));
+        expect(msaLicHrefs).toContain('https://github.com/sokrypton/ColabFold/blob/main/LICENSE');
+        expect(msaLicHrefs).toContain('https://neurosnap.ai/terms');
+
+        act(() => { activeRoot!.unmount(); });
+        activeRoot = null;
+        activeHost!.remove();
+        activeHost = null;
+
+        const micHost = mount(
+            <ModelIntegrationControl
+                modelId="pytorch_frustratometer"
+                workflowId="structure_prediction"
+                checked={false}
+                onChange={vi.fn()}
+                fallbackLabel="Frustration analysis"
+            />,
+        );
+        const micLicHrefs = Array.from(micHost.querySelectorAll('a[data-bms-model-license-linkouts="true"]')).map((a) => a.getAttribute('href'));
+        expect(micLicHrefs).toContain('https://github.com/ParraLab-ESBG/pytorch-frustratometer/blob/main/pyproject.toml');
     });
 });

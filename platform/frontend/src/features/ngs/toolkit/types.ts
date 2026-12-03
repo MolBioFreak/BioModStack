@@ -27,6 +27,22 @@ export const NANOPORE_DOC_LINKS = [
     { label: 'Nextflow docs', href: 'https://www.nextflow.io/docs/latest/index.html' },
 ] as const;
 
+export const NANOPORE_LICENSE_LINKS = [
+    { label: 'Dorado ONT-PL-2.0', href: 'https://github.com/nanoporetech/dorado/blob/master/LICENCE.txt' },
+    { label: 'modkit ONT-PL-1.0', href: 'https://github.com/nanoporetech/modkit/blob/master/LICENCE.txt' },
+    { label: 'wf-clone ONT-PL-1.0', href: 'https://github.com/epi2me-labs/wf-clone-validation/blob/master/LICENSE' },
+    { label: 'medaka ONT-PL-2.0', href: 'https://github.com/nanoporetech/medaka/blob/master/LICENSE' },
+    { label: 'minimap2 MIT', href: 'https://github.com/lh3/minimap2/blob/master/LICENSE.txt' },
+    { label: 'samtools MIT', href: 'https://github.com/samtools/samtools/blob/develop/LICENSE' },
+    { label: 'pLannotate GPL-3.0', href: 'https://github.com/mmcguffi/pLannotate/blob/master/LICENSE' },
+    { label: 'slow5tools MIT', href: 'https://github.com/hasindu2008/slow5tools/blob/master/LICENSE' },
+    { label: 'blue-crab MIT', href: 'https://github.com/Psy-Fer/blue-crab/blob/master/LICENSE' },
+    { label: 'Squigualiser MIT', href: 'https://github.com/hiruna72/squigualiser/blob/master/LICENSE' },
+    { label: 'Squigulator MIT', href: 'https://github.com/hasindu2008/squigulator/blob/master/LICENSE' },
+    { label: 'IGV.js MIT', href: 'https://github.com/igvteam/igv.js/blob/master/LICENSE' },
+    { label: 'Nextflow Apache-2.0', href: 'https://github.com/nextflow-io/nextflow/blob/master/COPYING' },
+] as const;
+
 export interface IgvArtifacts {
     bamPath: string | null;
     bamUrl: string | null;
