@@ -287,7 +287,7 @@ export const useAntibodyDenovoSubmission = (params: SubmissionHookParams) => {
                             action: params.mutagenesisLaunchMode === 'seeded_refinement' ? 'mutation_seeded_refinement' : 'cdr_indel_round',
                             design_ids: params.refinementDesignIds ?? [],
                             review_filter_set_id: params.refinementReviewFilterSetId,
-                            cdr_indel_config: params.cdrIndelConfig as unknown as Parameters<typeof launchAntibodyIteration>[0]['cdr_indel_config'],
+                            cdr_indel_config: params.cdrIndelConfig,
                             param_overrides: refinementOverrides,
                         });
                         clearAntibodyRefinementLaunchState();
@@ -314,7 +314,7 @@ export const useAntibodyDenovoSubmission = (params: SubmissionHookParams) => {
                             manual_mutagenesis_config: {
                                 chain_id: params.manualMutagenesisConfig.chain_id.trim() || undefined,
                                 mutation_sets: mutationSets,
-                                predictor: params.manualMutagenesisConfig.predictor as unknown as 'boltz2' | 'protenix',
+                                predictor: params.manualMutagenesisConfig.predictor,
                                 msa_provider: params.manualMutagenesisConfig.msa_provider,
                             },
                             param_overrides: refinementOverrides,

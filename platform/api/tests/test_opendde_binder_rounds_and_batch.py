@@ -534,3 +534,128 @@ def test_r14_prep_opendde_batch_blind_distance_tfg_and_fail_loud(tmp_path):
                 'site': [{'source': [{'role': 'binder'}], 'site': [{'role': 'target', 'positions': [3]}], 'max_distance': 45.0}],
             }),
         ])
+
+
+# ---------------------------------------------------------------------------
+# Cross-lane integration tests: antibody_denovo + OpenDDE opt-in constraints
+# and Manual Mutagenesis opendde/esmfold2 backend parity
+# ---------------------------------------------------------------------------
+
+def test_cross_lane_antibody_denovo_nextflow_compiles_opendde_constraints_without_complex_components(tmp_path, monkeypatch):
+    from services import nextflow
+
+    monkeypatch.setenv('BMS_DATA', str(tmp_path))
+    target_pdb = tmp_path / 'antigen.pdb'
+    target_pdb.write_text(_make_pdb([('T', 'MKTAYIAKQRQISFVKSHFSRQLE')]), encoding='utf-8')
+    out_dir = tmp_path / 'ab_out'
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    dist_payload = {
+        'site': [{'source': [{'role': 'binder'}], 'site': [{'chain': 'T', 'positions': [4, 7]}], 'max_distance': 10.0}],
+    }
+    tfg_payload = {
+        'epitope': {
+            'residues': [{'role': 'target', 'copy_index': 1, 'position': 5}],
+            'paratope': 'cdr',
+            'min_fraction': 0.3,
+        },
+    }
+    inv = nextflow.compile_nextflow_invocation(
+        'antibody_denovo',
+        'antibody_denovo_pipeline',
+        {
+            'target_pdb': str(target_pdb),
+            'antigen_chains': 'T',
+            'validation_predictor': 'opendde',
+            'opendde_checkpoint': 'opendde_v2',
+            'opendde_layernorm_type': 'fast_layernorm',
+            'opendde_distance_constraint': dist_payload,
+            'distance_constraint': dist_payload,
+            'opendde_use_tfg_guidance': True,
+            'opendde_tfg_constraint': tfg_payload,
+            'constraint': tfg_payload,
+            'opendde_tfg_rigid': ['step_size=0.1'],
+        },
+        str(out_dir),
+    )
+    assert inv.native_parameters['opendde_layernorm_type'] == 'fast_layernorm'
+    assert inv.native_parameters['opendde_distance_constraint_file'].endswith('opendde_distance_constraint.json')
+    assert inv.native_parameters['opendde_tfg_constraint_file'].endswith('opendde_tfg_constraint.json')
+    assert inv.native_parameters['opendde_use_tfg_guidance'] is True
+    assert 'opendde_distance_constraint' not in inv.native_parameters
+    assert 'opendde_tfg_constraint' not in inv.native_parameters
+    gen_paths = [
+        str(getattr(item, 'relative_path', getattr(item, 'path', item)))
+        for item in (inv.generated_inputs.items() if isinstance(inv.generated_inputs, dict) else (inv.generated_inputs or ()))
+    ]
+    assert (out_dir / 'opendde_distance_constraint.json').is_file() or any(
+        p.endswith('opendde_distance_constraint.json') for p in gen_paths
+    )
+    assert (out_dir / 'opendde_tfg_constraint.json').is_file() or any(
+        p.endswith('opendde_tfg_constraint.json') for p in gen_paths
+    )
+
+    # Fail loud on conflicting alias or missing TFG constraint
+    with pytest.raises(ValueError, match='Conflicting'):
+        nextflow.compile_nextflow_invocation(
+            'antibody_denovo',
+            'antibody_denovo_pipeline',
+            {
+                'target_pdb': str(target_pdb),
+                'validation_predictor': 'opendde',
+                'opendde_distance_constraint': dist_payload,
+                'distance_constraint': {'site': [{'source': [{'role': 'binder'}], 'site': [{'chain': 'T', 'positions': [1]}], 'max_distance': 6.0}]},
+            },
+            str(out_dir),
+        )
+    with pytest.raises(ValueError, match='constraint'):
+        nextflow.compile_nextflow_invocation(
+            'antibody_denovo',
+            'antibody_denovo_pipeline',
+            {
+                'target_pdb': str(target_pdb),
+                'validation_predictor': 'opendde',
+                'opendde_use_tfg_guidance': True,
+            },
+            str(out_dir),
+        )
+
+
+def test_cross_lane_manual_mutagenesis_supports_opendde_and_esmfold2(tmp_path, monkeypatch):
+    from database import Design
+    from routers.jobs import ManualMutagenesisConfig, _build_manual_mutagenesis_iteration_job
+
+    pdb = tmp_path / 'd1.pdb'
+    pdb.write_text(_make_pdb([('H', 'ACDEFGHIKL'), ('T', 'MNPQRSTVWY')]), encoding='utf-8')
+    src_job = Job(
+        id='src-ab-1',
+        name='ab_parent',
+        model_id='antibody_denovo',
+        mode='antibody_denovo_pipeline',
+        status='completed',
+        params={'antibody_chains': 'H', 'antigen_chains': 'T', 'opendde_n_sample': 2},
+    )
+    design = Design(id='d1', job_id='src-ab-1', name='d1', pdb_path=str(pdb))
+    monkeypatch.setattr('routers.jobs._resolve_design_structure_path', lambda p: Path(p))
+
+    for pred, exp_mode, exp_method in [
+        ('opendde', 'complex', 'opendde'),
+        ('esmfold2', 'predict', 'esmfold2'),
+    ]:
+        cfg = ManualMutagenesisConfig(
+            chain_id='H',
+            mutation_sets=['A1G'],
+            predictor=pred,
+            msa_provider='neurosnap_api',
+        )
+        req, count, _note = _build_manual_mutagenesis_iteration_job(
+            source_job=src_job,
+            designs=[design],
+            config=cfg,
+            name_suffix=None,
+            param_overrides={},
+        )
+        assert count == 1
+        assert req.model_id == pred
+        assert req.mode == exp_mode
+        assert req.params['pred_method'] == exp_method

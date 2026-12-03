@@ -7376,8 +7376,24 @@ def compile_nextflow_invocation(
                 })
             params = stage_opendde_component_files(params, output_dir=output_dir, write_input=plan_input)
         else:
-            validate_opendde_chemistry(params)
-            params = stage_opendde_component_files(params, output_dir=output_dir, write_input=plan_input)
+            # Normalize batch-validation prefixed constraint aliases onto canonical keys
+            for _alias, _canon in (
+                ('opendde_distance_constraint', 'distance_constraint'),
+                ('opendde_tfg_constraint', 'constraint'),
+            ):
+                _alias_val = params.pop(_alias, None)
+                if _alias_val is not None:
+                    if params.get(_canon) is not None and params[_canon] != _alias_val:
+                        raise ValueError(f'Conflicting {_alias} and {_canon} payloads supplied')
+                    params[_canon] = _alias_val
+            if model_id in {'antibody_denovo', 'template_antibody_denovo'}:
+                # BatchOpenDDEValidation assembles per-design complexes inside prep_opendde_batch.py,
+                # so validate opt-in constraint shapes here (allowing role/chain selectors & auto movable_chains).
+                from services.binder_round_inputs import validate_opendde_round_conditioning_shape
+                validate_opendde_round_conditioning_shape(params)
+            else:
+                validate_opendde_chemistry(params)
+                params = stage_opendde_component_files(params, output_dir=output_dir, write_input=plan_input)
     task_chemistry = {}
     if model_id == 'esmfold2' and isinstance(params.get('complex_components'), dict):
         document = params['complex_components']
