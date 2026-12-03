@@ -25,7 +25,12 @@ def test_cold_warm_lazy_container(tmp_path,monkeypatch):
         pytest.skip('supply independently acquired pinned udocker archives')
     source=(ROOT/'platform/api/services/remote_execution/bootstrap_worker.sh').read_text()
     embedded=source.split("<<'PY_INSTALL'\n",1)[1].split('\nPY_INSTALL',1)[0]
-    monkeypatch.setattr(sys,'argv',['installer',str(tmp_path),str(ROOT/'containers/transport/proot/proot-x86_64-4_8_0')])
+    import importlib.util
+    spec = importlib.util.spec_from_file_location('bms_proot_build', ROOT / 'containers/transport/proot/build.py')
+    assert spec is not None and spec.loader is not None
+    build_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(build_mod)
+    monkeypatch.setattr(sys,'argv',['installer',str(tmp_path),str(build_mod.resolve_proot_binary())])
     monkeypatch.setattr(urllib.request,'urlopen',lambda url,**kw:Path(wheel if url.endswith('.whl') else engines).open('rb'))
     exec(compile(embedded,'pinned-installer','exec'),{})
     tools=tmp_path/'tools/udocker-1.3.17-bms5'

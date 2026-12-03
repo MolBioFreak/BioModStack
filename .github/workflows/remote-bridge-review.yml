@@ -33,6 +33,8 @@ jobs:
           version: '0.12.17'
           python-version: '3.12'
           enable-cache: false
+      - name: Build pinned PRoot transport binary into local runtime cache
+        run: python3 containers/transport/proot/build.py
       - name: Run locked provisioning, transport, lifecycle, and multiworker tests
         working-directory: platform/api
         shell: bash
@@ -42,7 +44,7 @@ jobs:
           # namespace. Never disable the repository's collection-time guards.
           uv sync --frozen --group dev
           parent_namespace="$(readlink /proc/self/ns/net)"
-          sudo env HOME="$HOME" USER="$USER" LOGNAME="$USER" PATH="$PATH" UV_PYTHON="$UV_PYTHON" UV_CACHE_DIR="$UV_CACHE_DIR" \
+          sudo env HOME="$HOME" XDG_DATA_HOME="${XDG_DATA_HOME:-$HOME/.local/share}" USER="$USER" LOGNAME="$USER" PATH="$PATH" UV_PYTHON="$UV_PYTHON" UV_CACHE_DIR="$UV_CACHE_DIR" \
             _BIOXP_PYTEST_NETNS=1 _BIOXP_PYTEST_PARENT_NETNS="$parent_namespace" \
             unshare --net --setgid="$(id -g)" --setuid="$(id -u)" \
             timeout --signal=TERM --kill-after=15s 900s uv run --offline --frozen --group dev python -m pytest -vv --capture=no -o addopts="" -o faulthandler_timeout=90 \

@@ -2043,6 +2043,8 @@ async def finish_activation(session: AsyncSession, identifier: str) -> Execution
                 "Unable to read the remote SSH host key", "Remote readiness probe returned invalid output",
                 "Remote readiness probe is incomplete",
                 "Pinned Nextflow framework JAR is unavailable",
+                critical_runtime.PROOT_MISSING_ERROR,
+                critical_runtime.PROOT_CHECKSUM_ERROR,
                 "Critical runtime boot identity changed",
                 "Authenticated attachment root check failed", "Remote SSH connection or authentication failed",
             }

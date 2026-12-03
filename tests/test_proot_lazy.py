@@ -7,8 +7,17 @@ import sys
 
 import pytest
 
+import importlib.util
+
 ROOT = Path(__file__).resolve().parents[1]
-ENGINE = ROOT / 'containers/transport/proot/proot-x86_64-4_8_0'
+
+
+def _engine() -> Path:
+    spec = importlib.util.spec_from_file_location('bms_proot_build', ROOT / 'containers/transport/proot/build.py')
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module.resolve_proot_binary()
 
 CASES = {
     'read': "f=os.open(p,0);assert os.read(f,8)==b'original';assert os.stat(p).st_blocks>0;assert os.fstat(f).st_ino==os.stat(p).st_ino",
@@ -38,7 +47,7 @@ def project(tmp_path, members):
 
 
 def run(mapping, command, *options):
-    return subprocess.run([str(ENGINE),'-0','-r','/',*options,*command],env=dict(os.environ,BMS_PROOT_COW_MAP=str(mapping)),capture_output=True,text=True,timeout=30)
+    return subprocess.run([str(_engine()),'-0','-r','/',*options,*command],env=dict(os.environ,BMS_PROOT_COW_MAP=str(mapping)),capture_output=True,text=True,timeout=30)
 
 @pytest.mark.parametrize('case', CASES)
 def test_descriptor_semantics(tmp_path,case):

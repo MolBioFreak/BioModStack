@@ -152,7 +152,8 @@ def test_pinned_proot_writable_cache_all_aliases_without_payload_clone(tmp_path)
                   "/home/fixture/weights/native-cache", str(cache_dir)):
         assert mapped[alias] == cache_dir
     assert not (mapped["/weights"] / "native-cache/existing").exists()
-    proot = REPO_ROOT / "containers/transport/proot/proot-x86_64-4_8_0"
+    from services.remote_execution.critical_runtime import resolve_proot_binary
+    proot = resolve_proot_binary(REPO_ROOT)
     command = [str(proot), "-0", "-r", "/"]
     for host, guest in volumes:
         command.extend(["-b", host + ":" + guest])

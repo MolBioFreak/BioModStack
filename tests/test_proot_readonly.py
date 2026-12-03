@@ -8,14 +8,23 @@ import sys
 
 import pytest
 
+import importlib.util
+
 ROOT = Path(__file__).resolve().parents[1]
-PROOT = ROOT / 'containers/transport/proot/proot-x86_64-4_8_0'
 pytestmark = pytest.mark.skipif(sys.platform != 'linux' or platform.machine() != 'x86_64',
                               reason='the pinned worker transport is Linux x86_64')
 
 
+def _proot() -> Path:
+    spec = importlib.util.spec_from_file_location('bms_proot_build', ROOT / 'containers/transport/proot/build.py')
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module.resolve_proot_binary()
+
+
 def run_guest(code, *args):
-    result = subprocess.run([str(PROOT), '-0', '-r', '/', sys.executable, '-B', '-c', code, *map(str, args)],
+    result = subprocess.run([str(_proot()), '-0', '-r', '/', sys.executable, '-B', '-c', code, *map(str, args)],
                             text=True, capture_output=True, timeout=30)
     assert result.returncode == 0, result.stdout + result.stderr
     return result.stdout
@@ -27,7 +36,7 @@ def identity(path):
 
 
 def test_shipped_proot_pin():
-    assert hashlib.sha256(PROOT.read_bytes()).hexdigest() == 'ec158d179ad55c8984af063c7660d0e7c164d0efc85ca8c5edbb8341837b8c54'
+    assert hashlib.sha256(_proot().read_bytes()).hexdigest() == 'ec158d179ad55c8984af063c7660d0e7c164d0efc85ca8c5edbb8341837b8c54'
 
 
 def test_readonly_access_openat2_exec_and_python_script_preserve_identity(tmp_path):
@@ -65,7 +74,7 @@ subprocess.run([script], check=True)
             ro_dir,
         )
         # Also test direct PRoot launch of an immutable 0555 script (pre-launch CLI resolution).
-        direct = subprocess.run([str(PROOT), '-0', '-r', '/', str(script)], text=True, capture_output=True, timeout=30)
+        direct = subprocess.run([str(_proot()), '-0', '-r', '/', str(script)], text=True, capture_output=True, timeout=30)
         assert direct.returncode == 0, direct.stdout + direct.stderr
         assert before == (identity(script), identity(readonly_file), identity(ro_dir))
     finally:
@@ -185,7 +194,7 @@ assert str(p)==sys.argv[6]
         assert before == (identity(image), identity(image.parent))
     run_guest('import os,sys; os.chmod(sys.argv[1],0o600); os.chmod(sys.argv[1],0o400)', image)
     assert hashlib.sha256(image.read_bytes()).hexdigest() == digest
-    result = subprocess.run([str(PROOT), '-0', '-r', '/', sys.executable, '-B', '-c', code, *map(str,args)],
+    result = subprocess.run([str(_proot()), '-0', '-r', '/', sys.executable, '-B', '-c', code, *map(str,args)],
                             text=True, capture_output=True, timeout=30)
     assert result.returncode != 0
     assert 'identity changed since preflight' in result.stderr
@@ -218,7 +227,7 @@ def test_unlink_symlink_does_not_escape_bind_or_mutate_readonly_target(tmp_path)
             'lnk.unlink()'
         )
         result = subprocess.run(
-            [str(PROOT), '-0', '-r', '/', '-b', f'{cow}:{src}', '-w', str(work),
+            [str(_proot()), '-0', '-r', '/', '-b', f'{cow}:{src}', '-w', str(work),
              sys.executable, '-B', '-c', snippet, str(work / 'link'), str(target_dir)],
             text=True, capture_output=True, timeout=30,
         )

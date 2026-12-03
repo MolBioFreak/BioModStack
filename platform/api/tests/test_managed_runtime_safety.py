@@ -53,6 +53,10 @@ def critical_package(tmp_path, monkeypatch, request):
     monkeypatch.setenv('NXF_HOME', str(host / 'nxf'))
     monkeypatch.setattr(nextflow, 'resolve_nextflow_executable', lambda: str(launcher))
     monkeypatch.setattr(nextflow, 'resolve_nextflow_version', lambda: version)
+    proot_fixture = host / 'proot-x86_64-4_8_0'
+    proot_fixture.write_bytes(b'fixture PRoot binary')
+    proot_fixture.chmod(0o755)
+    monkeypatch.setattr(cr, 'resolve_proot_binary', lambda *_a, **_kw: proot_fixture)
     monkeypatch.setattr(bundle, 'current_source_identity', lambda root: ('a' * 40, 'b' * 40))
     requirements = dict(system='Linux', machine='x86_64', java='fixture Java',
                         apptainer='fixture Apptainer', driver='fixture driver')
@@ -400,3 +404,48 @@ def test_normalize_nextflow_launcher_strips_dist_payload(tmp_path):
     assert b'\nNXF_PACK=dist\n' not in content
     assert normalized.stat().st_mode & 0o111 == 0o111
 
+
+def test_resolve_proot_binary_cache_and_pin_enforcement(tmp_path, monkeypatch):
+    from services.remote_execution import critical_runtime as cr
+
+    repo_root = Path(__file__).resolve().parents[3]
+    assert not (repo_root / 'containers/transport/proot/proot-x86_64-4_8_0').exists()
+
+    # Synthetic repo with pinned bytes verifies XDG cache, data_root cache, BMS_PROOT_BINARY, and rejections.
+    payload = b'pinned-proot-test-payload'
+    digest = hashlib.sha256(payload).hexdigest()
+    fake_repo = tmp_path / 'repo'
+    pins_dir = fake_repo / 'containers/transport/proot'
+    pins_dir.mkdir(parents=True)
+    (pins_dir / 'pins.json').write_text(json.dumps({'artifact_sha256': digest, 'artifact_size': len(payload)}))
+
+    xdg = tmp_path / 'xdg'
+    data_root = tmp_path / 'data'
+    monkeypatch.delenv('BMS_PROOT_BINARY', raising=False)
+    monkeypatch.setenv('XDG_DATA_HOME', str(xdg))
+
+    with pytest.raises(cr.CriticalRuntimeBlocked, match='build it with python3 containers/transport/proot/build.py'):
+        cr.resolve_proot_binary(fake_repo, data_root)
+
+    data_cached = data_root / 'runtime/proot' / digest / 'proot-x86_64-4_8_0'
+    data_cached.parent.mkdir(parents=True)
+    data_cached.write_bytes(b'wrong bytes')
+    with pytest.raises(cr.CriticalRuntimeBlocked, match='Pinned PRoot binary is unavailable'):
+        cr.resolve_proot_binary(fake_repo, data_root)
+
+    data_cached.write_bytes(payload)
+    assert cr.resolve_proot_binary(fake_repo, data_root) == data_cached.resolve()
+
+    xdg_cached = xdg / 'biomodstack/runtime/proot' / digest / 'proot-x86_64-4_8_0'
+    xdg_cached.parent.mkdir(parents=True)
+    xdg_cached.write_bytes(payload)
+    assert cr.resolve_proot_binary(fake_repo, data_root) == xdg_cached.resolve()
+
+    override = tmp_path / 'override-proot'
+    override.write_bytes(b'corrupted')
+    monkeypatch.setenv('BMS_PROOT_BINARY', str(override))
+    with pytest.raises(cr.CriticalRuntimeBlocked, match='does not match pinned PRoot checksum'):
+        cr.resolve_proot_binary(fake_repo, data_root)
+
+    override.write_bytes(payload)
+    assert cr.resolve_proot_binary(fake_repo, data_root) == override.resolve()

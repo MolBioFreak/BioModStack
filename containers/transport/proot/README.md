@@ -123,10 +123,19 @@ quiescence and scientific code are unchanged.
 
 ## Rebuild and pins
 
+The compiled GPL-2.0 PRoot binary is **not** committed to this repository;
+instead, build it locally into the BioModStack runtime cache
+(`${XDG_DATA_HOME:-~/.local/share}/biomodstack/runtime/proot/<artifact_sha256>/proot-x86_64-4_8_0`):
+
 ```sh
-python containers/transport/proot/build.py --output /absolute/scratch/proot-rebuilt
-cmp containers/transport/proot/proot-x86_64-4_8_0 /absolute/scratch/proot-rebuilt
+python3 containers/transport/proot/build.py
 ```
+
+`critical_runtime.resolve_proot_binary` (and the PRoot test suites) read and
+SHA-256 verify the cached binary there (or via `BMS_PROOT_BINARY` or
+`<data_root>/runtime/proot/<artifact_sha256>/proot-x86_64-4_8_0`). Passing
+`--output /absolute/scratch/proot-rebuilt` still writes to a custom path for
+independent byte comparison.
 
 Requires Linux x86_64, Git, Docker and network access for pinned source/toolchain
 acquisition. `Dockerfile` uses a digest-pinned Debian base and frozen Debian

@@ -98,6 +98,46 @@ def _links(root):
                        sha256=hashlib.sha256(data).hexdigest(), size_bytes=len(data), mode=0o777)
 
 
+PROOT_MISSING_ERROR = 'Pinned PRoot binary is unavailable; build it with python3 containers/transport/proot/build.py'
+PROOT_CHECKSUM_ERROR = 'Configured BMS_PROOT_BINARY does not match pinned PRoot checksum'
+
+
+def _proot_pins(code_root: Path) -> tuple[str, int]:
+    pins = json.loads((Path(code_root) / 'containers/transport/proot/pins.json').read_text())
+    return str(pins['artifact_sha256']), int(pins['artifact_size'])
+
+
+def _matches_proot_pin(path: Path, expected_sha256: str, expected_size: int, *, allow_symlink: bool = False) -> bool:
+    if not allow_symlink and path.is_symlink():
+        return False
+    if not path.is_file():
+        return False
+    try:
+        return path.stat().st_size == expected_size and _digest(path) == expected_sha256
+    except OSError:
+        return False
+
+
+def resolve_proot_binary(code_root: Path, data_root: Path | None = None) -> Path:
+    """Resolve the locally built, hash-pinned PRoot binary outside git."""
+    expected_sha256, expected_size = _proot_pins(code_root)
+    override = os.environ.get('BMS_PROOT_BINARY', '').strip()
+    if override:
+        candidate = Path(override).expanduser()
+        if not _matches_proot_pin(candidate, expected_sha256, expected_size, allow_symlink=True):
+            raise CriticalRuntimeBlocked(PROOT_CHECKSUM_ERROR)
+        return candidate.resolve(strict=True)
+    xdg = os.environ.get('XDG_DATA_HOME', '').strip()
+    xdg_base = Path(xdg).expanduser() if xdg else (Path.home() / '.local/share')
+    candidates = [xdg_base / 'biomodstack/runtime/proot' / expected_sha256 / 'proot-x86_64-4_8_0']
+    if data_root is not None:
+        candidates.append(Path(data_root) / 'runtime/proot' / expected_sha256 / 'proot-x86_64-4_8_0')
+    for candidate in candidates:
+        if _matches_proot_pin(candidate, expected_sha256, expected_size):
+            return candidate.resolve(strict=True)
+    raise CriticalRuntimeBlocked(PROOT_MISSING_ERROR)
+
+
 def _normalize_nextflow_launcher(launcher: Path, staging_root: Path) -> Path:
     """Use the thin NXF_PACK=one launcher when host Nextflow is a self-contained dist binary.
 
@@ -154,7 +194,7 @@ def project_runtime(remote_root, staging_root):
     sources.append(('bin/bms-nextflow', code_root / 'platform/api/tools/bms_nextflow.sh'))
     sources.append(('nextflow/container-bin/singularity', code_root / 'platform/api/tools/bms_nextflow_singularity.py'))
     sources.append(('lib/bootstrap_worker.sh', Path(__file__).with_name('bootstrap_worker.sh')))
-    sources.append(('lib/proot-x86_64-4_8_0', code_root / 'containers/transport/proot/proot-x86_64-4_8_0'))
+    sources.append(('lib/proot-x86_64-4_8_0', resolve_proot_binary(code_root, get_data_root())))
     for name in ('scripts/__init__.py', 'scripts/lib/__init__.py',
                  'scripts/lib/shared_runtime_images.py', 'scripts/lib/runtime_image_lifecycle.py',
                  'scripts/lib/runtime_image_views.py', 'scripts/lib/container_runtime.py'):

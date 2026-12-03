@@ -498,7 +498,8 @@ def test_proot_remapped_ro_sif_guest_sees_exact_canonical_sha256(tmp_path, monke
             for token in captured_commands[0]
             if token.startswith('--volume=')
         ]
-        proot = repo / 'containers/transport/proot/proot-x86_64-4_8_0'
+        from services.remote_execution.critical_runtime import resolve_proot_binary
+        proot = resolve_proot_binary(repo)
         proot_cmd = [str(proot), '-0', '-r', '/']
         for entry in volumes:
             host, guest = entry.rsplit(':', 1)
