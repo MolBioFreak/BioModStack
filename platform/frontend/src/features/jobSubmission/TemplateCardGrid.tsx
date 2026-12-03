@@ -23,7 +23,7 @@ function WorkflowTemplateCard({ template, isSelected, onSelect }: WorkflowTempla
     return (
         <div
             onClick={() => onSelect(template.id)}
-            className={`group flex min-h-[215px] min-w-0 cursor-pointer flex-col rounded-xl border border-t-2 p-4 transition-all ${
+            className={`group relative z-0 flex min-h-[215px] min-w-0 cursor-pointer flex-col rounded-xl border border-t-2 p-4 transition-all hover:z-40 focus-within:z-40 ${
                 template.experimental
                     ? isSelected
                         ? 'border-orange-400/60 bg-orange-500/10 shadow-xl'
@@ -62,15 +62,17 @@ function WorkflowTemplateCard({ template, isSelected, onSelect }: WorkflowTempla
                     {(docLinks.length > 0 || licenseLinks.length > 0) && (
                         <div className="group/docs relative inline-block" onClick={(event) => event.stopPropagation()}>
                             <span
-                                className="inline-flex whitespace-nowrap rounded-md border border-[var(--border-primary)] bg-[var(--bg-primary)]/70 px-2 py-0.5 text-[10px] font-bold uppercase tracking-[0.06em] text-[var(--text-secondary)] transition-colors group-hover/docs:border-blue-400/60 group-hover/docs:text-blue-200"
+                                className="inline-flex whitespace-nowrap rounded-md border border-[var(--border-primary)] bg-[var(--bg-primary)]/70 px-2 py-0.5 text-[10px] font-bold uppercase tracking-[0.06em] text-[var(--text-secondary)] transition-colors group-hover/docs:border-blue-400/60 group-hover/docs:text-blue-200 group-focus-within/docs:border-blue-400/60 group-focus-within/docs:text-blue-200"
+                                tabIndex={0}
                                 aria-haspopup="true"
                             >
                                 Docs &amp; Licenses
                             </span>
                             <div
                                 data-bms-workflow-doc-hover="true"
-                                className="pointer-events-none absolute right-0 top-full z-30 mt-1 hidden max-h-80 min-w-60 max-w-[min(28rem,80vw)] flex-col gap-2 overflow-y-auto rounded-lg border border-slate-700/80 bg-slate-950/95 p-2.5 shadow-2xl group-hover/docs:flex group-hover/docs:pointer-events-auto"
+                                className="pointer-events-none absolute right-0 top-full z-40 hidden w-[min(20.5rem,85vw)] pt-1.5 group-hover/docs:block group-hover/docs:pointer-events-auto group-focus-within/docs:block group-focus-within/docs:pointer-events-auto"
                             >
+                                <div className="flex max-h-[26rem] flex-col gap-2 overflow-y-auto rounded-lg border border-slate-700 bg-slate-950 p-2.5 shadow-2xl">
                                 {docLinks.length > 0 && (
                                     <div>
                                         <div className="mb-1 text-[9px] font-semibold uppercase tracking-[0.14em] text-slate-400">Documentation</div>
@@ -109,6 +111,7 @@ function WorkflowTemplateCard({ template, isSelected, onSelect }: WorkflowTempla
                                         </div>
                                     </div>
                                 )}
+                                </div>
                             </div>
                         </div>
                     )}
