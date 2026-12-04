@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import re
 from pathlib import Path
 from typing import Any
 
@@ -10,6 +12,58 @@ import requests
 from scripts.child_job_utils import component_runtime_enabled, submit_child_job
 from ._io import canonical_digest
 from .native_config import compatibility_key, final_stage_name, lane_config, lane_count, replica_seed
+
+
+def _resolve_engine_container_path(config: dict[str, Any]) -> str | None:
+    engine_runtime = config.get("engine_runtime")
+    image_name = ""
+    if isinstance(engine_runtime, dict):
+        image_name = str(engine_runtime.get("image_name") or "").strip()
+    if not image_name:
+        chemistry = config.get("chemistry")
+        if isinstance(chemistry, dict):
+            profile_id = str(chemistry.get("profile_id") or "").strip()
+            if profile_id.startswith("cphmd_phbuilder_"):
+                image_name = "gromacs-constantph-phbuilder.sif"
+            elif profile_id.startswith("cphmd_fmm_"):
+                image_name = "gromacs-fmm-constantph.sif"
+    if not image_name or not image_name.endswith(".sif") or Path(image_name).name != image_name:
+        return None
+
+    candidates: list[Path] = []
+    selected_env = "BMS_SELECTED_IMAGE_" + re.sub(r"[^A-Za-z0-9]", "_", image_name).upper()
+    for env_key in (
+        selected_env,
+        "BMS_MD_CPHMD_PHBUILDER_SIF" if image_name == "gromacs-constantph-phbuilder.sif" else "",
+        "BMS_MD_CPHMD_FMM_SIF" if image_name == "gromacs-fmm-constantph.sif" else "",
+        "BMS_MD_GROMACS_SIF" if image_name == "gromacs-md-2026.2.sif" else "",
+    ):
+        if env_key:
+            val = str(os.getenv(env_key) or "").strip()
+            if val:
+                candidates.append(Path(val))
+    if image_name != "gromacs-md-2026.2.sif":
+        global_override = str(os.getenv("BMS_MD_GROMACS_SIF") or "").strip()
+        if global_override and Path(global_override).name == image_name:
+            candidates.append(Path(global_override))
+    container_dir = str(os.getenv("BMS_CONTAINER_DIR") or "").strip()
+    if container_dir:
+        candidates.append(Path(container_dir) / image_name)
+    data_root = str(os.getenv("BMS_DATA") or "").strip()
+    if data_root:
+        candidates.append(Path(data_root) / "apptainer" / image_name)
+    for candidate in candidates:
+        if candidate.is_file():
+            return str(candidate)
+    try:
+        from services.md.chemistry_catalog import resolve_md_engine_image
+
+        resolved = resolve_md_engine_image(image_name)
+        if resolved is not None:
+            return str(resolved)
+    except Exception:
+        pass
+    return None
 
 
 def spawn_replicas(
@@ -38,6 +92,15 @@ def spawn_replicas(
         if config.get("windows"):
             from .aggregate_children import publish_json_immutable
 
+            window_index = replica_index // int(config["replicas"])
+            window = config["windows"][window_index]
+            if isinstance(window, dict) and window.get("ph") is not None:
+                prep = effective.get("preparation")
+                if isinstance(prep, dict):
+                    prep["ph"] = float(window["ph"])
+                    cph = prep.get("constant_ph")
+                    if isinstance(cph, dict):
+                        cph["ph"] = float(window["ph"])
             lane_path = normalized_config.parent / "lanes" / f"replica_{replica_index}.json"
             publish_json_immutable(effective, lane_path)
         execution_plan_sha256 = canonical_digest(effective)
@@ -68,6 +131,9 @@ def spawn_replicas(
             payload["pinned_gpu"] = int(explicit_pin_gpu)
         if config.get("schema") == "bms.md.job.v3":
             payload["params"]["md_final_stage"] = final_stage_name(effective)
+        gromacs_container = _resolve_engine_container_path(effective)
+        if gromacs_container:
+            payload["params"]["md_gromacs_container"] = gromacs_container
         if "window_id" in effective:
             payload["params"].update(
                 md_window_id=effective["window_id"],

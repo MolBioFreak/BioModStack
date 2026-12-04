@@ -23,7 +23,8 @@ from services.md import launch_contract, native_launch, starting_structures
 
 def test_chemistry_catalog_exposes_three_real_profiles_with_correct_owners() -> None:
     view = _catalog().view()
-    ids = {p["id"] for p in view.profiles}
+    selectable = [p for p in view.profiles if p["states"]["selectable"]]
+    ids = {p["id"] for p in selectable}
     assert ids == {
         "amber_ff19sb_opc_protein_v1",
         "amber_ff19sb_ol15_opc_protein_dna_v1",
@@ -31,7 +32,7 @@ def test_chemistry_catalog_exposes_three_real_profiles_with_correct_owners() -> 
     }
     from scripts.bms_md.chemistry.prepare import profile_preparation_owner
 
-    for profile in view.profiles:
+    for profile in selectable:
         assert profile["states"]["selectable"] is True
         assert "structure_sha256" not in profile["launch_constraints"]
     assert profile_preparation_owner("amber_ff19sb_opc_protein_v1") == "gromacs"

@@ -7,6 +7,7 @@ import codecs
 import hashlib
 import io
 import json
+import math
 import os
 import re
 import stat
@@ -28,6 +29,10 @@ from pydantic import BaseModel, ConfigDict, Field, StrictStr, StrictInt, StrictF
 from sqlalchemy import select
 
 from scripts.bms_md.chemistry.prepare import profile_preparation_owner
+from services.md.chemistry_catalog import (
+    cphmd_backend_for_profile,
+    effective_profile_preparation_owner,
+)
 
 from database import Design, Job, MdRun
 from schemas import CandidateRef
@@ -209,6 +214,256 @@ class PredictionSourceCandidatePage(_ClosedModel):
     next_cursor: str | None
 
 
+def _default_guided_box_type(profile_id: str | None) -> Literal["cubic", "triclinic", "dodecahedron", "octahedron"]:
+    if cphmd_backend_for_profile(profile_id) is not None:
+        return "cubic"
+    return "octahedron" if effective_profile_preparation_owner(profile_id) == "amber" else "dodecahedron"
+
+
+def _default_guided_padding_nm(profile_id: str | None) -> float:
+    return 1.5 if cphmd_backend_for_profile(profile_id) is not None else 1.0
+
+
+def _validate_ph_controls(
+    *,
+    ph: float | None,
+    ph_values: list[float] | None,
+    titratable_groups: list[str] | None,
+) -> None:
+    if ph is not None:
+        if isinstance(ph, bool) or not math.isfinite(float(ph)) or not (0.0 <= float(ph) <= 14.0):
+            raise ValueError("ph must be a finite number between 0 and 14")
+    if ph_values is not None:
+        seen_ids: set[str] = set()
+        for value in ph_values:
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(float(value)):
+                raise ValueError("ph_values entries must be finite numbers between 0 and 14")
+            fval = float(value)
+            if not (0.0 <= fval <= 14.0):
+                raise ValueError("ph_values entries must be between 0 and 14")
+            wid = f"ph_{fval:g}"
+            if wid in seen_ids:
+                raise ValueError(f"duplicate pH value in ph_values: {fval:g}")
+            seen_ids.add(wid)
+    if titratable_groups is not None:
+        for group in titratable_groups:
+            if not isinstance(group, str) or not group.strip():
+                raise ValueError("titratable_groups entries must be non-empty strings")
+
+
+def _build_cphmd_preparation(
+    *,
+    backend: str,
+    box_type: str,
+    padding_nm: float,
+    salt_molar: float,
+    neutralize: bool,
+    ph: float,
+    titratable_groups: list[str] | None = None,
+) -> dict[str, Any]:
+    constant_ph: dict[str, Any] = {
+        "backend": backend,
+        "ph": float(ph),
+    }
+    if titratable_groups:
+        cleaned = [str(item).strip() for item in titratable_groups if str(item).strip()]
+        if cleaned:
+            constant_ph["titratable_groups"] = cleaned
+    if backend == "fmm":
+        constant_ph["fmm_tree_depth"] = 3
+        constant_ph["fmm_multipole_order"] = 8
+    return {
+        "box_type": box_type,
+        "padding_nm": float(padding_nm),
+        "salt_molar": float(salt_molar),
+        "neutralize": bool(neutralize),
+        "ph": float(ph),
+        "protonation_method": "cphmd",
+        "constant_ph": constant_ph,
+    }
+
+
+def _build_cphmd_windows(
+    ph_values: list[float] | None,
+    *,
+    backend: str,
+    stage_names: list[str],
+) -> list[dict[str, Any]] | None:
+    if not ph_values or len(ph_values) < 2:
+        return None
+    mdp_key = "constantph-fixed-ph" if backend == "fmm" else "lambda-dynamics-simulation-ph"
+    dynamic_stages = [name for name in stage_names if name not in {"em", "minimization"}]
+    return [
+        {
+            "id": f"ph_{float(val):g}",
+            "ph": float(val),
+            "mdp": {stage_name: {mdp_key: float(val)} for stage_name in dynamic_stages},
+        }
+        for val in ph_values
+    ]
+
+
+def _build_cphmd_v3_stages(
+    *,
+    backend: str,
+    ph: float,
+    minimization_steps: int,
+    minimization_emtol: float,
+    nvt_steps: int,
+    npt_steps: int,
+    production_steps: int,
+    timestep_fs: float,
+    temperature_k: float,
+    pressure_bar: float,
+    trajectory_interval_steps: int,
+    energy_interval_steps: int,
+    checkpoint_interval_minutes: float,
+    random_seed: int,
+    force_field_family: str,
+) -> list[dict[str, Any]]:
+    from scripts.bms_md.native_config import (
+        _nonbonded_mdp,
+        _nstcalcenergy_for,
+        build_guided_v3_stages,
+        replica_seed,
+    )
+
+    if backend == "phbuilder":
+        stages = build_guided_v3_stages(
+            minimization_steps=minimization_steps,
+            minimization_emtol=minimization_emtol,
+            nvt_steps=nvt_steps,
+            npt_steps=npt_steps,
+            production_steps=production_steps,
+            timestep_fs=timestep_fs,
+            temperature_k=temperature_k,
+            pressure_bar=pressure_bar,
+            trajectory_interval_steps=trajectory_interval_steps,
+            energy_interval_steps=energy_interval_steps,
+            checkpoint_interval_minutes=checkpoint_interval_minutes,
+            random_seed=random_seed,
+            replica_index=0,
+            force_field_family=force_field_family,
+        )
+        for stage in stages:
+            if stage["name"] == "minimization":
+                stage["name"] = "em"
+            else:
+                stage["mdp"].update(
+                    {
+                        "lambda-dynamics": "yes",
+                        "lambda-dynamics-simulation-ph": float(ph),
+                    }
+                )
+        return stages
+
+    # FMM constant-pH stages: em, equil_lambda, equil_structure, production
+    dt_ps = round(float(timestep_fs) / 1000.0, 6)
+    nonbonded = {
+        **_nonbonded_mdp(force_field_family),
+        "coulombtype": "FMM",
+        "fmm-override-tree-depth": 3,
+        "fmm-override-multipole-order": 8,
+    }
+    cphmd_mdp: dict[str, Any] = {
+        "constantph-enable": "yes",
+        "lambda-updater-enable": "yes",
+        "constantph-mode": "dynamics",
+        "constantph-ph-mode": "fixed",
+        "constantph-fixed-ph": float(ph),
+        "constantph-output-lambda-as-protonation": "yes",
+    }
+    em_nb = {k: v for k, v in nonbonded.items() if k != "DispCorr"}
+
+    def _fmm_dynamics(steps: int, nstenergy: int, nstxout_compressed: int, *, first: bool) -> dict[str, Any]:
+        nstenergy = max(1, int(nstenergy))
+        mdp: dict[str, Any] = {
+            "integrator": "md",
+            "dt": dt_ps,
+            "nsteps": int(steps),
+            **nonbonded,
+            **cphmd_mdp,
+            "constraints": "h-bonds",
+            "constraint-algorithm": "lincs",
+            "lincs-iter": 1,
+            "lincs-order": 4,
+            "tcoupl": "V-rescale",
+            "tc-grps": "System",
+            "tau-t": 1.0,
+            "ref-t": float(temperature_k),
+            "nstxout": 0,
+            "nstvout": 0,
+            "nstfout": 0,
+            "nstxout-compressed": max(1, int(nstxout_compressed)),
+            "compressed-x-grps": "System",
+            "nstcalcenergy": _nstcalcenergy_for(nstenergy),
+            "nstenergy": nstenergy,
+            "nstlog": nstenergy,
+        }
+        if first:
+            mdp.update(
+                {
+                    "continuation": "no",
+                    "gen-vel": "yes",
+                    "gen-temp": float(temperature_k),
+                    "gen-seed": replica_seed(random_seed, 0),
+                }
+            )
+        else:
+            mdp.update({"continuation": "yes", "gen-vel": "no"})
+        return mdp
+
+    nvt_nstenergy = max(1, int(nvt_steps) // 100)
+    npt_nstenergy = max(1, int(npt_steps) // 100)
+    equil_lambda_mdp = _fmm_dynamics(nvt_steps, nvt_nstenergy, max(1, int(nvt_steps) // 10), first=True)
+    equil_lambda_mdp.update({"define": "-DPOSRES", "pcoupl": "no"})
+    equil_structure_mdp = _fmm_dynamics(npt_steps, npt_nstenergy, max(1, int(npt_steps) // 10), first=False)
+    equil_structure_mdp.update(
+        {
+            "define": "-DPOSRES",
+            "refcoord-scaling": "com",
+            "pcoupl": "C-rescale",
+            "pcoupltype": "isotropic",
+            "tau-p": 5.0,
+            "ref-p": float(pressure_bar),
+            "compressibility": 4.5e-5,
+        }
+    )
+    production_mdp = _fmm_dynamics(production_steps, energy_interval_steps, trajectory_interval_steps, first=False)
+    production_mdp.update(
+        {
+            "pcoupl": "C-rescale",
+            "pcoupltype": "isotropic",
+            "tau-p": 5.0,
+            "ref-p": float(pressure_bar),
+            "compressibility": 4.5e-5,
+        }
+    )
+    return [
+        {
+            "name": "em",
+            "mdp": {
+                "integrator": "steep",
+                "nsteps": int(minimization_steps),
+                "emtol": float(minimization_emtol),
+                "emstep": 0.01,
+                **em_nb,
+                "constraints": "none",
+                "nstenergy": 100,
+                "nstcalcenergy": 100,
+                "nstlog": 100,
+            },
+        },
+        {"name": "equil_lambda", "mdp": equil_lambda_mdp, "checkpoint_interval_minutes": 15.0},
+        {"name": "equil_structure", "mdp": equil_structure_mdp, "checkpoint_interval_minutes": 15.0},
+        {
+            "name": "production",
+            "mdp": production_mdp,
+            "checkpoint_interval_minutes": float(checkpoint_interval_minutes),
+        },
+    ]
+
+
 class MdRequestedSettings(_ClosedModel):
     replicas: int = Field(ge=1, le=8)
     random_seed: int = Field(ge=1, le=2147483647)
@@ -226,6 +481,9 @@ class MdRequestedSettings(_ClosedModel):
     energy_interval_ps: float = Field(gt=0)
     checkpoint_interval_minutes: float = Field(ge=1.0, le=1440)
     ntomp: int = Field(ge=1, le=128)
+    ph: float | None = Field(default=None, ge=0.0, le=14.0)
+    ph_values: list[float] | None = None
+    titratable_groups: list[str] | None = None
 
     @model_validator(mode="after")
     def intervals_fit_production(self) -> "MdRequestedSettings":
@@ -234,7 +492,20 @@ class MdRequestedSettings(_ClosedModel):
             raise ValueError("trajectory_interval_ps cannot exceed production duration")
         if self.energy_interval_ps > production_ps:
             raise ValueError("energy_interval_ps cannot exceed production duration")
+        _validate_ph_controls(
+            ph=self.ph,
+            ph_values=self.ph_values,
+            titratable_groups=self.titratable_groups,
+        )
         return self
+
+    @model_serializer(mode="wrap")
+    def settings_wire(self, handler):
+        data = handler(self)
+        for field in ("ph", "ph_values", "titratable_groups"):
+            if field not in self.model_fields_set and data.get(field) is None:
+                data.pop(field, None)
+        return data
 
 
 from schemas import ExecutionPolicy
@@ -267,12 +538,24 @@ class MdNativeStage(_ClosedModel):
     mdp: dict[str, StrictStr | StrictInt | StrictFloat] | None = None
     mdp_file: str | None = None
     checkpoint_interval_minutes: float | None = Field(default=None, gt=0)
+    plumed: str | None = Field(default=None, min_length=1)
+    plumed_file: str | None = Field(default=None, min_length=1)
 
     @model_validator(mode="after")
     def one_document(self) -> "MdNativeStage":
         if (self.mdp is None) == (self.mdp_file is None):
             raise ValueError("supply exactly one mdp document or mdp_file")
+        if self.plumed is not None and self.plumed_file is not None:
+            raise ValueError("supply at most one of plumed or plumed_file")
         return self
+
+    @model_serializer(mode="wrap")
+    def stage_wire(self, handler):
+        data = handler(self)
+        for field in ("plumed", "plumed_file"):
+            if field not in self.model_fields_set and data.get(field) is None:
+                data.pop(field, None)
+        return data
 
 
 class MdNativeExecution(_ClosedModel):
@@ -292,17 +575,35 @@ class MdGuidedNativeInput(_ClosedModel):
     chemistry_profile_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
     catalog_digest: str = Field(pattern=r"^[0-9a-f]{64}$")
     box_type: Literal["cubic", "triclinic", "dodecahedron", "octahedron"] = Field(
-        default_factory=lambda data: "octahedron" if profile_preparation_owner(data["chemistry_profile_id"]) == "amber" else "dodecahedron",
+        default_factory=lambda data: _default_guided_box_type(data["chemistry_profile_id"]),
     )
-    padding_nm: float = Field(default=1.0, gt=0)
+    padding_nm: float = Field(
+        default_factory=lambda data: _default_guided_padding_nm(data.get("chemistry_profile_id")),
+        gt=0,
+    )
     salt_molar: float = Field(default=0.15, ge=0)
     neutralize: bool = True
+    ph: float | None = Field(default=None, ge=0.0, le=14.0)
+    ph_values: list[float] | None = None
+    titratable_groups: list[str] | None = None
+
+    @model_validator(mode="after")
+    def validate_guided_ph(self) -> "MdGuidedNativeInput":
+        _validate_ph_controls(
+            ph=self.ph,
+            ph_values=self.ph_values,
+            titratable_groups=self.titratable_groups,
+        )
+        return self
 
     @model_serializer(mode="wrap")
     def input_wire(self, handler):
         data = handler(self)
         if "box_type" not in self.model_fields_set:
             data.pop("box_type", None)
+        for field in ("ph", "ph_values", "titratable_groups"):
+            if field not in self.model_fields_set and data.get(field) is None:
+                data.pop(field, None)
         return data
 
 
@@ -325,6 +626,14 @@ class MdNativeWindow(_ClosedModel):
     id: str = Field(min_length=1)
     coordinates: str | None = None
     mdp: dict[str, dict[str, StrictStr | StrictInt | StrictFloat]] | None = None
+    ph: float | None = Field(default=None, ge=0.0, le=14.0)
+
+    @model_serializer(mode="wrap")
+    def window_wire(self, handler):
+        data = handler(self)
+        if "ph" not in self.model_fields_set and data.get("ph") is None:
+            data.pop("ph", None)
+        return data
 
 
 class MdNativeLaunchIntent(_ClosedModel):
@@ -359,6 +668,17 @@ class MdPublicPreparation(_ClosedModel):
     padding_nm: float
     salt_molar: float
     neutralize: bool
+    ph: float | None = Field(default=None, ge=0.0, le=14.0)
+    protonation_method: Literal["default", "propka", "cphmd"] | None = None
+    constant_ph: dict[str, Any] | None = None
+
+    @model_serializer(mode="wrap")
+    def preparation_wire(self, handler):
+        data = handler(self)
+        for field in ("ph", "protonation_method", "constant_ph"):
+            if data.get(field) is None:
+                data.pop(field, None)
+        return data
 
 
 class MdPublicMinimization(_ClosedModel):
@@ -491,7 +811,51 @@ def compile_native_job_intent(
             "catalog_digest": source.catalog_digest,
             "requested_scope": profile["scientific_validation"]["scope"]["launch_scope"],
         }
-        config["preparation"] = {field: getattr(source, field) for field in ("box_type", "padding_nm", "salt_molar", "neutralize")}
+        cphmd_backend = cphmd_backend_for_profile(source.chemistry_profile_id)
+        if cphmd_backend is not None:
+            target_ph = (
+                float(source.ph)
+                if source.ph is not None
+                else (float(source.ph_values[0]) if source.ph_values else 7.0)
+            )
+            config["preparation"] = _build_cphmd_preparation(
+                backend=cphmd_backend,
+                box_type="cubic" if "box_type" not in source.model_fields_set else source.box_type,
+                padding_nm=max(float(source.padding_nm), 1.5),
+                salt_molar=float(source.salt_molar),
+                neutralize=bool(source.neutralize),
+                ph=target_ph,
+                titratable_groups=source.titratable_groups,
+            )
+            if source.ph_values and len(source.ph_values) >= 2 and intent.windows is None:
+                windows = _build_cphmd_windows(
+                    source.ph_values,
+                    backend=cphmd_backend,
+                    stage_names=[str(stage["name"]) for stage in config["stages"]],
+                )
+                if windows:
+                    config["windows"] = windows
+        else:
+            if source.ph_values:
+                raise _error(
+                    "MD_SETTING_UNSUPPORTED_BY_PROFILE",
+                    "Multi-pH titration windows (ph_values) require a constant-pH MD profile.",
+                    422,
+                )
+            if source.titratable_groups:
+                raise _error(
+                    "MD_SETTING_UNSUPPORTED_BY_PROFILE",
+                    "titratable_groups requires a constant-pH MD profile.",
+                    422,
+                )
+            prep: dict[str, Any] = {
+                field: getattr(source, field)
+                for field in ("box_type", "padding_nm", "salt_molar", "neutralize")
+            }
+            if source.ph is not None:
+                prep["ph"] = float(source.ph)
+                prep["protonation_method"] = "propka"
+            config["preparation"] = prep
     else:
         config["input"] = source.model_dump(mode="json", exclude={"kind"}, exclude_none=True)
     if "analysis" in intent.model_fields_set:
@@ -2413,18 +2777,57 @@ def normalize_typed_launch_settings(
                 message="Production output intervals must be positive and cannot exceed production.",
             )
         )
-    box_type: Literal["cubic", "triclinic", "dodecahedron", "octahedron"] = (
-        "octahedron" if profile_preparation_owner(str(profile["id"])) == "amber" else "dodecahedron"
-    )
+    profile_id = str(profile["id"])
+    cphmd_backend = cphmd_backend_for_profile(profile_id)
+    if cphmd_backend is not None:
+        target_ph = (
+            float(requested.ph)
+            if requested.ph is not None
+            else (float(requested.ph_values[0]) if requested.ph_values else 7.0)
+        )
+        effective_padding = max(float(requested.padding_nm), 1.5)
+        if float(requested.padding_nm) < 1.5:
+            warnings.append(
+                MdLaunchNotice(
+                    code="MD_CPHMD_PADDING_RAISED",
+                    message="Constant-pH MD requires at least 1.5 nm solvent padding; raised padding_nm to 1.5 nm.",
+                )
+            )
+        prep_payload = _build_cphmd_preparation(
+            backend=cphmd_backend,
+            box_type="cubic",
+            padding_nm=effective_padding,
+            salt_molar=float(requested.salt_molar),
+            neutralize=requested.neutralize,
+            ph=target_ph,
+            titratable_groups=requested.titratable_groups,
+        )
+    else:
+        if requested.ph_values:
+            raise _error(
+                "MD_SETTING_UNSUPPORTED_BY_PROFILE",
+                "Multi-pH titration windows (ph_values) require a constant-pH MD profile.",
+                422,
+            )
+        if requested.titratable_groups:
+            raise _error(
+                "MD_SETTING_UNSUPPORTED_BY_PROFILE",
+                "titratable_groups requires a constant-pH MD profile.",
+                422,
+            )
+        prep_payload = {
+            "box_type": _default_guided_box_type(profile_id),
+            "padding_nm": float(requested.padding_nm),
+            "salt_molar": float(requested.salt_molar),
+            "neutralize": requested.neutralize,
+        }
+        if requested.ph is not None:
+            prep_payload["ph"] = float(requested.ph)
+            prep_payload["protonation_method"] = "propka"
     effective = MdPublicEffectiveRequest(
         replicas=requested.replicas,
         random_seed=requested.random_seed,
-        preparation=MdPublicPreparation(
-            box_type=box_type,
-            padding_nm=float(requested.padding_nm),
-            salt_molar=float(requested.salt_molar),
-            neutralize=requested.neutralize,
-        ),
+        preparation=MdPublicPreparation(**prep_payload),
         stages=MdPublicStages(
             minimization=MdPublicMinimization(steps=requested.minimization_steps),
             nvt=MdPublicNvt(
@@ -2553,26 +2956,78 @@ def compile_guided_md_job_v3(
     nvt_cfg = stages_cfg["nvt"]
     npt_cfg = stages_cfg["npt"]
     prod_cfg = stages_cfg["production"]
-    v3_stages = build_guided_v3_stages(
-        minimization_steps=int(min_cfg["steps"]),
-        minimization_emtol=float(min_cfg.get("force_tolerance_kj_mol_nm", 1000.0)),
-        nvt_steps=int(nvt_cfg["steps"]),
-        npt_steps=int(npt_cfg["steps"]),
-        production_steps=int(prod_cfg["steps"]),
-        timestep_fs=float(prod_cfg["timestep_fs"]),
-        temperature_k=float(prod_cfg["temperature_k"]),
-        pressure_bar=float(prod_cfg["pressure_bar"]),
-        trajectory_interval_steps=int(prod_cfg["trajectory_interval_steps"]),
-        energy_interval_steps=int(prod_cfg["energy_interval_steps"]),
-        checkpoint_interval_minutes=float(prod_cfg["checkpoint_interval_minutes"]),
-        random_seed=int(effective["random_seed"]),
-        replica_index=0,
-        force_field_family=str(profile.get("family") or "amber"),
-    )
+    cphmd_backend = cphmd_backend_for_profile(preview.chemistry.profile_id)
+    preparation = dict(effective["preparation"])
+    windows: list[dict[str, Any]] | None = None
+    if cphmd_backend is not None:
+        target_ph = float(
+            preparation["ph"]
+            if preparation.get("ph") is not None
+            else (
+                preview.requested_settings.ph
+                if preview.requested_settings.ph is not None
+                else (
+                    preview.requested_settings.ph_values[0]
+                    if preview.requested_settings.ph_values
+                    else 7.0
+                )
+            )
+        )
+        preparation = _build_cphmd_preparation(
+            backend=cphmd_backend,
+            box_type="cubic",
+            padding_nm=max(float(preparation["padding_nm"]), 1.5),
+            salt_molar=float(preparation["salt_molar"]),
+            neutralize=bool(preparation["neutralize"]),
+            ph=target_ph,
+            titratable_groups=preview.requested_settings.titratable_groups,
+        )
+        v3_stages = _build_cphmd_v3_stages(
+            backend=cphmd_backend,
+            ph=target_ph,
+            minimization_steps=int(min_cfg["steps"]),
+            minimization_emtol=float(min_cfg.get("force_tolerance_kj_mol_nm", 1000.0)),
+            nvt_steps=int(nvt_cfg["steps"]),
+            npt_steps=int(npt_cfg["steps"]),
+            production_steps=int(prod_cfg["steps"]),
+            timestep_fs=float(prod_cfg["timestep_fs"]),
+            temperature_k=float(prod_cfg["temperature_k"]),
+            pressure_bar=float(prod_cfg["pressure_bar"]),
+            trajectory_interval_steps=int(prod_cfg["trajectory_interval_steps"]),
+            energy_interval_steps=int(prod_cfg["energy_interval_steps"]),
+            checkpoint_interval_minutes=float(prod_cfg["checkpoint_interval_minutes"]),
+            random_seed=int(effective["random_seed"]),
+            force_field_family=str(profile.get("family") or "amber"),
+        )
+        windows = _build_cphmd_windows(
+            preview.requested_settings.ph_values,
+            backend=cphmd_backend,
+            stage_names=[str(stage["name"]) for stage in v3_stages],
+        )
+    else:
+        if preview.requested_settings.ph is not None:
+            preparation["ph"] = float(preview.requested_settings.ph)
+            preparation["protonation_method"] = "propka"
+        v3_stages = build_guided_v3_stages(
+            minimization_steps=int(min_cfg["steps"]),
+            minimization_emtol=float(min_cfg.get("force_tolerance_kj_mol_nm", 1000.0)),
+            nvt_steps=int(nvt_cfg["steps"]),
+            npt_steps=int(npt_cfg["steps"]),
+            production_steps=int(prod_cfg["steps"]),
+            timestep_fs=float(prod_cfg["timestep_fs"]),
+            temperature_k=float(prod_cfg["temperature_k"]),
+            pressure_bar=float(prod_cfg["pressure_bar"]),
+            trajectory_interval_steps=int(prod_cfg["trajectory_interval_steps"]),
+            energy_interval_steps=int(prod_cfg["energy_interval_steps"]),
+            checkpoint_interval_minutes=float(prod_cfg["checkpoint_interval_minutes"]),
+            random_seed=int(effective["random_seed"]),
+            replica_index=0,
+            force_field_family=str(profile.get("family") or "amber"),
+        )
     execution = dict(effective["execution"])
     execution.pop("placement_authority", None)
     execution["gpu_id"] = "0"
-    return {
+    document: dict[str, Any] = {
         "schema": "bms.md.job.v3",
         "job_id": job_id,
         "engine": effective["engine"],
@@ -2585,10 +3040,13 @@ def compile_guided_md_job_v3(
             "catalog_digest": preview.chemistry.catalog_digest,
             "requested_scope": scope,
         },
-        "preparation": effective["preparation"],
+        "preparation": preparation,
         "stages": v3_stages,
         "execution": execution,
     }
+    if windows:
+        document["windows"] = windows
+    return document
 
 
 def _parse_mmcif_structure(data: bytes):

@@ -116,7 +116,15 @@ async def reconcile_md_analysis_parent(parent_job_id: str, session: AsyncSession
         "child_output_dirs": [str(child.child_output_dir or child.output_dir) for child in completed],
     }
     from paths import get_container_dir
-    image = (parent.params or {}).get("md_gromacs_container") or str(get_container_dir() / "gromacs-md-2026.2.sif")
+    from services.md.chemistry_catalog import resolve_md_engine_image, runtime_image_name_for_config
+
+    parent_params = parent.params or {}
+    image = parent_params.get("md_gromacs_container")
+    if not image:
+        md_spec = parent_params.get("md_job_spec") or parent_params.get("md_config") or {}
+        image_name = runtime_image_name_for_config(md_spec)
+        resolved_image = resolve_md_engine_image(image_name)
+        image = str(resolved_image) if resolved_image is not None else str(get_container_dir() / image_name)
     collection = await _joined_thread(_collect, parent_root, aggregate_path, status_payload, image)
     await session.refresh(parent)
     if parent.status == "cancelled" or parent.awaiting_input or parent.paused:

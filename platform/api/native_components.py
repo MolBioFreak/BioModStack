@@ -5,6 +5,8 @@ Role declarations retain the native process contracts and optional output flags.
 """
 from __future__ import annotations
 
+from pathlib import Path
+
 # source:process -> labels, input declarations, output declarations, helpers, directives
 PROCESS_CONTRACTS = {
     'modules/laproteina_evaluation.nf:EvaluateLaProteina': (('LaProteina', 'gpu'), ("path closure, stageAs: 'la_evaluation_closure'",), ("path 'laproteina_evaluation', emit: native_outputs",), ('scripts/run_laproteina_inference.py', 'scripts/lib/laproteina_contract.py', 'scripts/lib/laproteina_motif_custody.py', 'scripts/bms_complexa/hf_cache.py', 'scripts/bms_complexa/assets.json'), ()),
@@ -307,6 +309,53 @@ LABEL_ASSETS = {
 }
 
 
+def _md_engine_image_name(md_config) -> str:
+    if isinstance(md_config, dict):
+        engine_runtime = md_config.get('engine_runtime')
+        if isinstance(engine_runtime, dict):
+            image_name = str(engine_runtime.get('image_name') or '').strip()
+            if image_name and image_name.endswith('.sif') and Path(image_name).name == image_name:
+                return image_name
+        chemistry = md_config.get('chemistry')
+        if isinstance(chemistry, dict):
+            runtime_identity = chemistry.get('runtime_identity')
+            runtime_id = (
+                str(runtime_identity.get('runtime_id') or '').strip()
+                if isinstance(runtime_identity, dict)
+                else ''
+            )
+            profile_id = str(chemistry.get('profile_id') or '').strip()
+            if runtime_id == 'gromacs-constantph-phbuilder' or profile_id.startswith('cphmd_phbuilder_'):
+                return 'gromacs-constantph-phbuilder.sif'
+            if runtime_id == 'gromacs-fmm-constantph' or profile_id.startswith('cphmd_fmm_'):
+                return 'gromacs-fmm-constantph.sif'
+    return 'gromacs-md-2026.2.sif'
+
+
+def _md_prep_owner_and_needs_container(md_config) -> tuple[str | None, bool]:
+    if not isinstance(md_config, dict):
+        return None, False
+    input_cfg = md_config.get('input')
+    has_structure = isinstance(input_cfg, dict) and bool(input_cfg.get('structure'))
+    chemistry = md_config.get('chemistry') if isinstance(md_config.get('chemistry'), dict) else {}
+    profile_id = str(chemistry.get('profile_id') or '').strip()
+    if not has_structure:
+        if 'input' in md_config or not profile_id:
+            return None, False
+    if profile_id.startswith('cphmd_phbuilder_'):
+        owner = 'cphmd_phbuilder'
+    elif profile_id.startswith('cphmd_fmm_'):
+        owner = 'cphmd_fmm'
+    elif md_config.get('schema') == 'bms.md.job.v1':
+        owner = 'gromacs'
+    else:
+        from scripts.bms_md.chemistry.prepare import profile_preparation_owner
+        owner = profile_preparation_owner(profile_id)
+    prep = md_config.get('preparation') if isinstance(md_config.get('preparation'), dict) else {}
+    needs_container = owner == 'amber' or (owner == 'gromacs' and prep.get('ph') is not None)
+    return owner, needs_container
+
+
 def cm_gpu_requirements(request):
     """Canonical CM capacity constraint, distinct from scheduler reservation.
 
@@ -465,9 +514,12 @@ class _NativeAnnotations:
             if label in LABEL_ASSETS:
                 image, selector, weights, weight_selector = LABEL_ASSETS[label]
                 if label == 'MolecularDynamicsPreparation' and isinstance(self.p.get('md_config'), dict):
-                    from scripts.bms_md.chemistry.prepare import preparation_owner
-                    if preparation_owner(self.p['md_config']) != 'amber':
+                    _prep_owner, needs_prep_container = _md_prep_owner_and_needs_container(self.p['md_config'])
+                    if not needs_prep_container:
                         image, selector, weights, weight_selector = LABEL_ASSETS['MolecularDynamicsCpu']
+                        image = _md_engine_image_name(self.p['md_config'])
+                elif label in {'MolecularDynamicsGromacs', 'MolecularDynamicsCpu'} and isinstance(self.p.get('md_config'), dict):
+                    image = _md_engine_image_name(self.p['md_config'])
                 deps.append(self.asset('image', image, 'nextflow.config:process.withLabel.' + label, selector))
                 if weights and native_name not in {'RunProteinPartialFlow', 'RunPPIFlowGeneration', 'RunBoltz', 'DoradoBasecall', 'PrepCanonicalConforNetsRequest', 'RunCanonicalConforNets'}:
                     deps.append(self.asset('weights', weights, authority, weight_selector))
@@ -845,7 +897,7 @@ def append_native_workflow_metadata(model_id, mode, params, entrypoint, componen
         a.asset('support_tool', 'scripts/bms_md/engine.py', entrypoint)
         cfg = p.get('md_config')
         if workflow == 'orchestrator' and isinstance(cfg, dict) and (cfg.get('analysis') or {}).get('wham'):
-            a.asset('image', 'gromacs-md-2026.2.sif', 'scripts/bms_md/collect_analysis.py:run_native_wham', 'md_gromacs_container')
+            a.asset('image', _md_engine_image_name(cfg), 'scripts/bms_md/collect_analysis.py:run_native_wham', 'md_gromacs_container')
             a.asset('support_tool', 'scripts/lib/container_runtime.py', entrypoint)
         if workflow == 'analyze':
             a.stage('MD_ANALYZE_REPLICA')
@@ -870,8 +922,8 @@ def append_native_workflow_metadata(model_id, mode, params, entrypoint, componen
         engines = [engine] if engine == 'gromacs' else []
         retry = workflow == 'orchestrator' and bool(p.get('md_retry_spawn_receipt'))
         prep = a.chain(['MD_PREPARE_CONFIG']) if workflow == 'orchestrator' and not retry else ()
-        from scripts.bms_md.chemistry.prepare import preparation_owner
-        if prep and (not isinstance(cfg, dict) or preparation_owner(cfg) == 'amber'):
+        _prep_owner, needs_prep_container = _md_prep_owner_and_needs_container(cfg)
+        if prep and (not isinstance(cfg, dict) or needs_prep_container):
             a.asset('runtime_data', 'md-preparation/env-v2-explicit.txt', 'nextflow.config:params.md_preparation_runtime_lock', 'md_preparation_runtime_lock')
         spawn = a.chain(['MD_SPAWN_REPLICAS'], prep) if prep else ()
         for selected_engine in engines:

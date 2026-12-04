@@ -224,6 +224,8 @@ def _qualified_gpu_offload(root: Path, requested: Mapping[str, Any]) -> str | No
         return None
     try:
         manifest = _load_json(manifest_path, "MD_PREPARATION_POLICY_INVALID")
+        if manifest.get("schema") == "bms.md.static-protonation-bundle.v1":
+            return None
         profile = manifest.get("profile")
         runtime = manifest.get("runtime")
         source = manifest.get("source")
@@ -650,6 +652,45 @@ def _wham_report(root: Path, aggregate: Mapping[str, Any], job: MDJobRecord):
     return result
 
 
+def _cphmd_titration_report(root: Path, aggregate: Mapping[str, Any], job: MDJobRecord):
+    collection_path = root / "analysis" / "manifest.json"
+    if not collection_path.is_file():
+        return None
+    collection = _load_json(collection_path, "MD_ANALYSIS_COLLECTION_INVALID")
+    record = collection.get("cphmd_titration")
+    if record is None:
+        return None
+    if not isinstance(record, Mapping):
+        raise MDResultError("MD_ANALYSIS_COLLECTION_INVALID", "CpHMD titration artifact record must be an object", 409)
+    if (collection.get("job_id") != job.id
+            or collection.get("aggregate_manifest_sha256") != _digest(root / "manifest.json")):
+        raise MDResultError("MD_ANALYSIS_REPORT_STALE", "CpHMD titration collection does not bind these dynamics", 409)
+    analysis_root = root / "analysis"
+    path = _contained(analysis_root, str(record.get("path") or ""))
+    with os.fdopen(_open_artifact_beneath(analysis_root, path), "rb") as handle:
+        encoded = handle.read()
+    expected_bytes = record.get("bytes")
+    if (expected_bytes is not None and (isinstance(expected_bytes, bool) or len(encoded) != expected_bytes)) or hashlib.sha256(encoded).hexdigest() != record.get("sha256"):
+        raise MDResultError("MD_ANALYSIS_REPORT_STALE", "CpHMD titration result changed", 409)
+    try:
+        result = json.loads(encoded)
+    except (ValueError, UnicodeError) as exc:
+        raise MDResultError("MD_ANALYSIS_REPORT_INVALID", "CpHMD titration result is invalid", 409) from exc
+    if not isinstance(result, dict):
+        raise MDResultError("MD_ANALYSIS_REPORT_INVALID", "CpHMD titration result is not an object", 409)
+    _assert_finite_json(result, "MD_ANALYSIS_REPORT_INVALID")
+    if result.get("schema") != "bms.md.cphmd-titration.v1":
+        raise MDResultError("MD_ANALYSIS_REPORT_INVALID", "CpHMD titration schema is invalid", 409)
+    indices = {row["replica_index"] for row in aggregate["replicas"]}
+    for source in result.get("inputs", []):
+        if not isinstance(source, Mapping):
+            continue
+        index = source.get("replica")
+        if index not in indices or source.get("manifest_sha256") != _digest(root / "replicas" / f"replica_{index}" / "manifest.json"):
+            raise MDResultError("MD_ANALYSIS_REPORT_STALE", "CpHMD titration window manifest changed", 409)
+    return result
+
+
 def analysis_report(job: MDJobRecord, *, _inventory=None, _digests=None) -> dict[str, Any]:
     if not optional_analysis((job.params or {}).get("md_job_spec")):
         return _analysis_report(job, _inventory=_inventory, _digests=_digests)
@@ -758,6 +799,18 @@ def _analysis_report(job: MDJobRecord, *, _inventory=None, _digests=None) -> dic
             source = next((item for item in inventory if item.replica_index == index and item.semantic_role == "pull_coordinates"), None)
             if source is None or source.sha256 != pull_source.get("sha256"):
                 raise MDResultError("MD_ANALYSIS_REPORT_STALE", "Pull trace does not bind the native output", 409)
+        constant_ph = report.get("constant_ph")
+        if constant_ph is not None:
+            if (
+                not isinstance(constant_ph, Mapping)
+                or constant_ph.get("schema") != "bms.md.cphmd-analysis.v1"
+                or constant_ph.get("backend") not in {"phbuilder", "fmm"}
+                or isinstance(constant_ph.get("ph"), bool)
+                or not isinstance(constant_ph.get("ph"), (int, float))
+                or not (0.0 <= float(constant_ph["ph"]) <= 14.0)
+                or not isinstance(constant_ph.get("sites"), list)
+            ):
+                raise MDResultError("MD_ANALYSIS_REPORT_INVALID", "MD analysis constant_ph report is invalid")
         reports.append(report)
         states.append({"replica": index, "status": report.get("status", "failed"),
                        "failure": report.get("failure"), "reason": report.get("reason"),
@@ -807,7 +860,9 @@ def _analysis_report(job: MDJobRecord, *, _inventory=None, _digests=None) -> dic
         if collection.get("failed_analysis_children") or collection.get("cancelled_analysis_children"):
             overall = "partial" if reports and overall != "failed" else "failed"
     wham = _wham_report(root, aggregate, job) if optional_analysis((job.params or {}).get("md_job_spec")) else None
+    cphmd_titration = _cphmd_titration_report(root, aggregate, job)
     if ((wham and wham.get("status") == "failed")
+            or (cphmd_titration and cphmd_titration.get("status") == "failed")
             or any(report.get("pull_error") or any(item.get("status") == "failed" for item in report.get("specialized_analyzers", [])) for report in reports)):
         overall = "partial" if reports and overall != "failed" else "failed"
     payload = {
@@ -817,6 +872,7 @@ def _analysis_report(job: MDJobRecord, *, _inventory=None, _digests=None) -> dic
         "collection": collection_state,
         "ensemble": ensemble,
         "wham": wham,
+        "cphmd_titration": cphmd_titration,
         "evidence": {
             "status": "insufficient_evidence",
             "reason": "RMSD/RMSF/Rg traces and replica summaries do not by themselves establish equilibrium or population-level certainty",

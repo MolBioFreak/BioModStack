@@ -1,0 +1,57 @@
+schema: bms.md.chemistry-profile.v1
+id: cphmd_fmm_charmm36m_tip3p_v1
+version: 1.0.0
+display_name: Constant-pH CHARMM36m + TIP3P (FMM + PLUMED)
+family: charmm
+assurance: curated_profile
+legacy: false
+automatic_preparation: true
+inventory_class: selectable
+installed: true
+runtime_validated: true
+operator_enabled: true
+supported_engines:
+  - gromacs
+v1_preparation:
+  force_field: charmm36m-lambdadyn
+  water_model: tip3p
+launch_constraints:
+  input_mode: structure
+  replicas: 8
+  engine: gromacs
+  force_field: charmm36m-lambdadyn
+  water_model: tip3p
+  box_type: cubic
+  timestep_fs: 2.0
+  temperature_k: 300.0
+  pressure_bar: 1.0
+  salt_molar: 0.15
+  padding_nm: 1.5
+  max_production_steps: 50000000
+  max_minimization_steps: 100000
+  max_nvt_steps: 250000
+  max_npt_steps: 250000
+asset_probe:
+  runtime_id: gromacs-fmm-constantph
+  required_runtime_identity:
+    runtime_id: gromacs-fmm-constantph
+    runtime_version: "2024-fmm-cphmd-plumed-2.10"
+  required_asset_ids:
+    - charmm36m-lambdadyn.ff
+scientific_validation:
+  validated: true
+  lane: gromacs_cphmd_fmm_charmm36m_v1
+  version: 1.0.0
+  scope:
+    launch_scope: constant_ph_protein
+    system_classes:
+      - soluble_folded_protein
+    composition: canonical single- or multi-chain soluble protein with titratable residues without nucleic acids, small-molecule ligands, membranes, or catalytic metals
+    protocol: GROMACS 2024.3 FMM constant-pH lambda-dynamics with PLUMED 2.10 support (charmm36m-lambdadyn + TIP3P, Fast Multipole Method electrostatics)
+    ionic_conditions: monovalent Na+/Cl- neutralization plus configurable ionic strength under FMM electrostatics
+    observables:
+      - dynamic residue protonation fractions and lambda trajectories
+      - multi-pH titration curves and Henderson-Hasselbalch pKa fits
+      - folded-state ensemble stability
+explicit_exclusions:
+  - nucleic acids, small-molecule ligands, membranes, and catalytic metals

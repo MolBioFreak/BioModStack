@@ -22,12 +22,20 @@ from scripts.bms_md.chemistry.prepare import preparation_owner, validate_amber_s
 from scripts.bms_md.contract import normalize_job_config
 from scripts.bms_md.native_config import INPUT_FILE_FIELDS, NATIVE_JOB_SCHEMA, parse_mdp
 from services.md.chemistry_catalog import (
+    CPHMD_FMM_RUNTIME_ID,
+    CPHMD_PHBUILDER_RUNTIME_ID,
     CatalogView,
     ChemistryCatalog,
     ChemistryProfileSelectionError,
+    DEFAULT_GROMACS_IMAGE,
+    DEFAULT_GROMACS_RUNTIME_ID,
+    DEFAULT_PREPARATION_RUNTIME_ID,
     _memoized_sif_sha256,
     _runtime_image_path,
+    cphmd_backend_for_profile,
+    effective_preparation_owner,
     get_chemistry_catalog,
+    resolve_md_engine_image,
 )
 
 MAX_MD_STRUCTURE_BYTES = 100 * 1024 * 1024
@@ -292,8 +300,58 @@ def _container_dir() -> Path:
     return get_container_dir()
 
 
-def _bound_engine_runtime_identity() -> dict[str, Any] | None:
-    path = _runtime_image_path()
+def _selected_engine_runtime_target(normalized: Mapping[str, Any]) -> str | None:
+    engine_runtime = normalized.get("engine_runtime")
+    if isinstance(engine_runtime, Mapping):
+        image_name = str(engine_runtime.get("image_name") or "").strip()
+        if image_name:
+            return image_name
+    chemistry = normalized.get("chemistry")
+    if isinstance(chemistry, Mapping):
+        runtime_identity = chemistry.get("runtime_identity")
+        if isinstance(runtime_identity, Mapping):
+            runtime_id = str(runtime_identity.get("runtime_id") or "").strip()
+            if runtime_id in {
+                CPHMD_PHBUILDER_RUNTIME_ID,
+                CPHMD_FMM_RUNTIME_ID,
+                DEFAULT_GROMACS_RUNTIME_ID,
+            }:
+                return runtime_id
+        profile_id = str(chemistry.get("profile_id") or "").strip()
+        backend = cphmd_backend_for_profile(profile_id)
+        if backend == "phbuilder":
+            return CPHMD_PHBUILDER_RUNTIME_ID
+        if backend == "fmm":
+            return CPHMD_FMM_RUNTIME_ID
+    return None
+
+
+def _bound_engine_runtime_identity(
+    profile_or_runtime: Mapping[str, Any] | str | None = None,
+) -> dict[str, Any] | None:
+    target: str | None = None
+    if isinstance(profile_or_runtime, Mapping):
+        asset_probe = profile_or_runtime.get("asset_probe")
+        runtime_identity = profile_or_runtime.get("runtime_identity")
+        if isinstance(asset_probe, Mapping) and asset_probe.get("runtime_id"):
+            target = str(asset_probe["runtime_id"]).strip()
+        elif isinstance(runtime_identity, Mapping) and runtime_identity.get("runtime_id"):
+            target = str(runtime_identity["runtime_id"]).strip()
+        elif profile_or_runtime.get("id"):
+            backend = cphmd_backend_for_profile(str(profile_or_runtime["id"]))
+            if backend == "phbuilder":
+                target = CPHMD_PHBUILDER_RUNTIME_ID
+            elif backend == "fmm":
+                target = CPHMD_FMM_RUNTIME_ID
+    elif isinstance(profile_or_runtime, str) and profile_or_runtime.strip():
+        target = profile_or_runtime.strip()
+    if target == DEFAULT_PREPARATION_RUNTIME_ID:
+        target = DEFAULT_GROMACS_RUNTIME_ID
+    path = (
+        _runtime_image_path()
+        if target in {None, DEFAULT_GROMACS_RUNTIME_ID, DEFAULT_GROMACS_IMAGE}
+        else resolve_md_engine_image(target)
+    )
     if path is None or not path.is_file():
         return None
     try:
@@ -625,9 +683,15 @@ def _resolve_v3_chemistry(
         "resolved_preparation": copy.deepcopy(dict(resolved_preparation)),
         "runtime_identity": copy.deepcopy(profile["runtime_identity"]),
     }
-    if preparation_owner(normalized) == "amber":
+    if effective_preparation_owner(normalized) == "amber":
         try:
-            validate_amber_solvent(**normalized["preparation"])
+            prep = normalized["preparation"]
+            validate_amber_solvent(
+                box_type=prep["box_type"],
+                padding_nm=prep["padding_nm"],
+                salt_molar=prep["salt_molar"],
+                neutralize=prep["neutralize"],
+            )
         except ValueError as exc:
             raise MDLaunchError("MD_PREPARATION_UNSUPPORTED", str(exc), status_code=422) from exc
     return normalized
@@ -720,7 +784,11 @@ def materialize_md_job_spec(
         chemistry_catalog=catalog,
         chemistry_view=captured_view,
     )
-    engine_runtime = _bound_engine_runtime_identity()
+    runtime_target = _selected_engine_runtime_target(normalized)
+    if runtime_target in {None, DEFAULT_GROMACS_RUNTIME_ID, DEFAULT_GROMACS_IMAGE}:
+        engine_runtime = _bound_engine_runtime_identity()
+    else:
+        engine_runtime = _bound_engine_runtime_identity(runtime_target)
     if engine_runtime is None:
         raise MDLaunchError(
             "MD_ENGINE_RUNTIME_IDENTITY_REQUIRED",

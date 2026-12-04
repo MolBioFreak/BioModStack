@@ -4364,12 +4364,23 @@ async def compile_native_workflow_provision_request(workflow_request, http_reque
     native_parameters: dict[str, Any] = {'input_bindings': normalized.input_bindings}
     if normalized.model_id == 'molecular_dynamics':
         from paths import get_md_preparation_runtime_lock
-        from scripts.bms_md.chemistry.prepare import preparation_owner
+        from services.md.chemistry_catalog import (
+            effective_preparation_owner,
+            md_preparation_needs_container,
+            resolve_md_engine_image,
+            runtime_image_name_for_config,
+        )
         cfg = normalized.effective_params.get('md_config', {})
-        owner = preparation_owner(cfg)
+        owner = effective_preparation_owner(cfg)
+        needs_prep = md_preparation_needs_container(cfg)
         native_parameters['md_preparation_owner'] = owner or 'prepared'
-        if owner == 'amber':
+        native_parameters['md_preparation_needs_container'] = needs_prep
+        if needs_prep:
             native_parameters['md_preparation_runtime_lock'] = str(get_md_preparation_runtime_lock())
+        image_name = runtime_image_name_for_config(cfg)
+        resolved_engine_image = resolve_md_engine_image(image_name)
+        if resolved_engine_image is not None:
+            native_parameters['md_gromacs_container'] = str(resolved_engine_image)
     plan = build_selected_execution_plan(
         model_id=normalized.model_id, mode=normalized.mode, entrypoint=normalized.entrypoint,
         requested=normalized.requested_params, effective=normalized.effective_params,
@@ -6900,14 +6911,31 @@ def compile_nextflow_invocation(
         and str(params.get('ont_input_mode') or params.get('input_mode') or '').strip() == 'fastq'
     )
 
-    if model_id == 'molecular_dynamics' and mode == 'simulate':
-        from paths import get_md_preparation_runtime_lock
-        from scripts.bms_md.chemistry.prepare import preparation_owner
-        cfg = _native_plan_metadata_settings(model_id, params)['md_config']
-        owner = preparation_owner(cfg)
-        params['md_preparation_owner'] = owner or 'prepared'
-        if owner == 'amber':
-            params['md_preparation_runtime_lock'] = str(get_md_preparation_runtime_lock())
+    if model_id == 'molecular_dynamics' and mode in {'simulate', 'replica'}:
+        from paths import get_container_dir, get_md_preparation_runtime_lock
+        from services.md.chemistry_catalog import (
+            DEFAULT_GROMACS_IMAGE,
+            effective_preparation_owner,
+            md_preparation_needs_container,
+            resolve_md_engine_image,
+            runtime_image_name_for_config,
+        )
+        cfg = _native_plan_metadata_settings(model_id, params).get('md_config')
+        if isinstance(cfg, dict):
+            if mode == 'simulate':
+                owner = effective_preparation_owner(cfg)
+                needs_prep = md_preparation_needs_container(cfg)
+                params['md_preparation_owner'] = owner or 'prepared'
+                params['md_preparation_needs_container'] = needs_prep
+                if needs_prep:
+                    params['md_preparation_runtime_lock'] = str(get_md_preparation_runtime_lock())
+            if not params.get('md_gromacs_container'):
+                image_name = runtime_image_name_for_config(cfg)
+                resolved_engine_image = resolve_md_engine_image(image_name)
+                if resolved_engine_image is not None:
+                    params['md_gromacs_container'] = str(resolved_engine_image)
+                elif image_name != DEFAULT_GROMACS_IMAGE:
+                    params['md_gromacs_container'] = str(get_container_dir() / image_name)
 
     if model_id == 'molecular_dynamics' and params.get('md_job_config'):
         params = dict(params)

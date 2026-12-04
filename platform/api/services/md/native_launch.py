@@ -278,6 +278,11 @@ async def normalize_md_provision_request(
             "catalog_digest": view.catalog_digest,
             "requested_scope": profile["scientific_validation"]["scope"]["launch_scope"],
         }
+        if intent.requested_settings.ph_values and len(intent.requested_settings.ph_values) >= 2:
+            config["windows"] = [
+                {"id": f"ph_{float(val):g}", "ph": float(val)}
+                for val in intent.requested_settings.ph_values
+            ]
         return NativeWorkflowDependencyRequest(
             model_id="molecular_dynamics", mode="simulate",
             requested_params=intent.model_dump(mode="json"),

@@ -29,7 +29,10 @@ from scripts.bms_md.chemistry.prepare import build_preparation_bundle, preparati
 
 config = json.loads(Path('normalized_config.json').read_text())
 bundle = Path('preparation_bundle')
-if preparation_owner(config) == 'amber':
+owner = preparation_owner(config)
+prep_cfg = config.get('preparation') or {}
+ph_value = prep_cfg.get('ph')
+if owner == 'amber':
     chemistry = config['chemistry']
     runtime_image = Path(os.environ.get(
         'BMS_MD_PREPARATION_SIF', '/opt/bms-md-preparation-runtime.sif'
@@ -47,12 +50,32 @@ if preparation_owner(config) == 'amber':
         )),
         runtime_image=runtime_image,
         # Legacy curated preparation has a fixed solvateOct recipe.
-        box_type=config['preparation']['box_type'] if config['schema'] == 'bms.md.job.v3' else 'octahedron',
-        padding_nm=config['preparation']['padding_nm'],
-        salt_molar=config['preparation']['salt_molar'],
-        neutralize=config['preparation']['neutralize'],
+        box_type=prep_cfg['box_type'] if config['schema'] == 'bms.md.job.v3' else 'octahedron',
+        padding_nm=prep_cfg['padding_nm'],
+        salt_molar=prep_cfg['salt_molar'],
+        neutralize=prep_cfg['neutralize'],
+        ph=ph_value,
     )
     bundle_sha = manifest['bundle_sha256']
+elif owner == 'gromacs' and ph_value is not None:
+    from scripts.bms_md.chemistry.prepare import build_static_protonation_bundle
+
+    runtime_image = Path(os.environ.get(
+        'BMS_MD_PREPARATION_SIF', '/opt/bms-md-preparation-runtime.sif'
+    ))
+    if not runtime_image.is_file():
+        raise SystemExit('pinned MD preparation SIF is unavailable')
+    manifest = build_static_protonation_bundle(
+        source_structure=Path(config['input']['structure']),
+        destination=bundle,
+        ph=float(ph_value),
+        runtime_lock=Path(os.environ.get(
+            'BMS_MD_PREPARATION_RUNTIME_LOCK',
+            '/opt/bms-md-preparation-runtime.lock',
+        )),
+        runtime_image=runtime_image,
+    )
+    bundle_sha = manifest.get('bundle_sha256')
 else:
     bundle.mkdir()
     (bundle / 'not_applicable.json').write_text(
