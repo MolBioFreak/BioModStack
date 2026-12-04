@@ -202,6 +202,90 @@
         },
         "neutralize": {
           "type": "boolean"
+        },
+        "ph": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0.0,
+          "maximum": 14.0
+        },
+        "protonation_method": {
+          "enum": [
+            "default",
+            "propka",
+            "cphmd"
+          ]
+        },
+        "constant_ph": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "backend",
+            "ph"
+          ],
+          "properties": {
+            "backend": {
+              "enum": [
+                "phbuilder",
+                "fmm"
+              ]
+            },
+            "ph": {
+              "type": "number",
+              "minimum": 0.0,
+              "maximum": 14.0
+            },
+            "titratable_groups": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1
+              }
+            },
+            "buffer_count": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "minimum": 1
+            },
+            "rmin_protein_nm": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "rmin_buffer_nm": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "rtol_buffer_nm": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "lambda_output_steps": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "barrier_kj_mol": {
+              "type": "number",
+              "minimum": 0
+            },
+            "equil_lambda_steps": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "fmm_tree_depth": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 6
+            },
+            "fmm_multipole_order": {
+              "type": "integer",
+              "minimum": 2,
+              "maximum": 16
+            }
+          }
         }
       }
     },
@@ -408,6 +492,14 @@
           "checkpoint_interval_minutes": {
             "type": "number",
             "exclusiveMinimum": 0
+          },
+          "plumed": {
+            "type": "string",
+            "minLength": 1
+          },
+          "plumed_file": {
+            "type": "string",
+            "minLength": 1
           }
         },
         "oneOf": [
@@ -435,7 +527,10 @@
       }
     },
     "analysis": {
-      "type": ["object", "null"],
+      "type": [
+        "object",
+        "null"
+      ],
       "description": "Optional analysis-owner configuration; not an execution admission condition."
     },
     "windows": {
@@ -468,6 +563,11 @@
             "additionalProperties": {
               "$ref": "#/$defs/mdp"
             }
+          },
+          "ph": {
+            "type": "number",
+            "minimum": 0.0,
+            "maximum": 14.0
           }
         }
       }
