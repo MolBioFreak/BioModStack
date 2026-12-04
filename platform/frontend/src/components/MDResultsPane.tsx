@@ -217,7 +217,7 @@ export default function MDResultsPane({ jobId, returnTo }: { jobId: string; retu
     const structuralLabel = explicitSelection ? 'Selection' : 'Backbone';
     const laneLabel = (replica: number | null | undefined) => mdLaneLabel(lanes.find(lane => lane.replica === replica) ?? { replica: replica ?? undefined });
     const viewerReplicas = [...new Set([...finalStructures.map(item => item.replica), ...(playbackCapability?.supported ? playbackCapability.replicas.map(item => item.replica) : [])])];
-    const hasWindows = lanes.some(lane => lane.window_id != null) || reports.some(report => report.window_id != null || report.pull_coordinates?.some(pull => pull.window != null)) || Boolean(nativeAnalysis?.wham?.request.windows.length);
+    const hasWindows = lanes.some(lane => lane.window_id != null) || reports.some(report => report.window_id != null || report.pull_coordinates?.some(pull => pull.window != null)) || Boolean(nativeAnalysis?.wham?.request.windows.length) || Boolean(nativeAnalysis?.cphmd_titration && nativeAnalysis.cphmd_titration.ph_values.length > 1);
     const playbackFrames = trajectoryRequested && !frameMap.isError ? frameMap.data?.frames ?? [] : [];
     const selectedFrame = selection?.kind === 'point'
         ? playbackFrames.find((frame) => selection.point.replica === activeReplica && frame.source_frame === selection.point.source_frame)
@@ -485,6 +485,18 @@ export default function MDResultsPane({ jobId, returnTo }: { jobId: string; retu
     if (preReplicaTerminal) return <section className="space-y-4" data-bms-result-pane="molecular-dynamics">{lifecyclePanel}</section>;
     const summaryData = summary.isError ? undefined : summary.data?.data;
     const analysisData = nativeAnalysis;
+    const cphmdTitration = analysisData?.cphmd_titration ?? null;
+    const cphmdReports = reports.filter((report): report is typeof report & { constant_ph: NonNullable<typeof report.constant_ph> } => report.constant_ph != null);
+    const cphmdBackend = cphmdTitration?.backend ?? cphmdReports[0]?.constant_ph.backend ?? null;
+    const cphmdSiteRows = cphmdReports.flatMap((report, reportIdx) => {
+        const cp = report.constant_ph;
+        const laneText = `${mdLaneLabel(report)} (pH ${cp.ph})`;
+        return cp.sites.map((site) => ({
+            key: `${report.replica ?? reportIdx}:${site.site_index}:${site.label}`,
+            laneText,
+            site,
+        }));
+    });
     return (
         <section className="space-y-4" data-bms-result-pane="molecular-dynamics">
             {safeReturn && <button type="button" onClick={() => navigate(safeReturn!)}>Return to selected parent</button>}
@@ -708,6 +720,124 @@ export default function MDResultsPane({ jobId, returnTo }: { jobId: string; retu
                         </>
                     ) : (
                         <p className="text-xs text-slate-400">No convergence diagnostics published.</p>
+                    )}
+                </div>
+            )}
+            {(cphmdTitration || cphmdReports.length > 0) && (
+                <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-4" data-bms-md-cphmd="true">
+                    <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+                        <h2 className="font-semibold text-white">Constant-pH protonation &amp; titration</h2>
+                        <div className="flex flex-wrap items-center gap-2 text-xs text-slate-400">
+                            {cphmdBackend && <span className="rounded border border-slate-700 bg-slate-950/60 px-2 py-0.5 text-slate-200">{cphmdBackend}</span>}
+                            {cphmdTitration?.ph_values.length ? (
+                                <span>pH {cphmdTitration.ph_values.join(', ')}</span>
+                            ) : cphmdReports.length === 1 ? (
+                                <span>pH {cphmdReports[0].constant_ph.ph}</span>
+                            ) : null}
+                            {cphmdTitration && (
+                                <span className="rounded border border-cyan-500/30 bg-cyan-500/10 px-2 py-0.5 text-cyan-200">
+                                    {cphmdTitration.status.replaceAll('_', ' ')}
+                                </span>
+                            )}
+                        </div>
+                    </div>
+                    {cphmdTitration && (
+                        cphmdTitration.sites.length > 0 ? (
+                            <div className="overflow-x-auto" data-bms-md-cphmd-titration="true">
+                                <table className="w-full text-left text-xs text-slate-200">
+                                    <thead>
+                                        <tr className="border-b border-slate-700 text-slate-400">
+                                            <th className="py-1 pr-3">Site</th>
+                                            <th className="py-1 pr-3">pKa (± SE)</th>
+                                            <th className="py-1 pr-3">Hill n (± SE)</th>
+                                            <th className="py-1 pr-3">pKa (n=1)</th>
+                                            <th className="py-1 pr-3">R²</th>
+                                            <th className="py-1 pr-3">Fit</th>
+                                            {cphmdReports.length === 0 && <th className="py-1">Protonated frac. by pH</th>}
+                                        </tr>
+                                    </thead>
+                                    <tbody>
+                                        {cphmdTitration.sites.map((site) => (
+                                            <tr key={`${site.site_index}:${site.label}`} className="border-b border-slate-800/80">
+                                                <td className="py-1.5 pr-3 font-medium text-white">{site.label}</td>
+                                                <td className="py-1.5 pr-3">
+                                                    {site.pka != null
+                                                        ? (site.pka_stderr != null ? `${site.pka.toFixed(2)} ± ${site.pka_stderr.toFixed(2)}` : site.pka.toFixed(2))
+                                                        : 'n/a'}
+                                                </td>
+                                                <td className="py-1.5 pr-3">
+                                                    {site.hill_n != null
+                                                        ? (site.hill_n_stderr != null ? `${site.hill_n.toFixed(2)} ± ${site.hill_n_stderr.toFixed(2)}` : site.hill_n.toFixed(2))
+                                                        : 'n/a'}
+                                                </td>
+                                                <td className="py-1.5 pr-3">
+                                                    {site.pka_fixed_hill != null
+                                                        ? (site.pka_fixed_hill_stderr != null ? `${site.pka_fixed_hill.toFixed(2)} ± ${site.pka_fixed_hill_stderr.toFixed(2)}` : site.pka_fixed_hill.toFixed(2))
+                                                        : 'n/a'}
+                                                </td>
+                                                <td className="py-1.5 pr-3">{site.r_squared != null ? site.r_squared.toFixed(3) : 'n/a'}</td>
+                                                <td className="py-1.5 pr-3 text-slate-300">{site.fit_status.replaceAll('_', ' ')}</td>
+                                                {cphmdReports.length === 0 && (
+                                                    <td className="py-1.5 text-slate-300">
+                                                        {site.points.length > 0
+                                                            ? site.points.map((pt) => `pH ${pt.ph}: ${pt.protonated_fraction.toFixed(2)}`).join(' · ')
+                                                            : 'n/a'}
+                                                    </td>
+                                                )}
+                                            </tr>
+                                        ))}
+                                    </tbody>
+                                </table>
+                            </div>
+                        ) : (
+                            <p className="text-xs text-slate-400">Titration fit status: {cphmdTitration.status.replaceAll('_', ' ')}.</p>
+                        )
+                    )}
+                    {cphmdReports.length > 0 && (
+                        <div className={cphmdTitration ? 'mt-4' : undefined} data-bms-md-cphmd-sites="true">
+                            {cphmdTitration && <h3 className="mb-2 text-xs font-semibold text-slate-300">Per-replica site protonation</h3>}
+                            {cphmdSiteRows.length > 0 ? (
+                                <div className="max-h-72 overflow-auto">
+                                    <table className="w-full text-left text-xs text-slate-200">
+                                        <thead>
+                                            <tr className="border-b border-slate-700 text-slate-400">
+                                                {cphmdReports.length > 1 && <th className="py-1 pr-3">Lane / pH</th>}
+                                                <th className="py-1 pr-3">Site</th>
+                                                <th className="py-1 pr-3">Protonated frac.</th>
+                                                <th className="py-1 pr-3">Transitions</th>
+                                                <th className="py-1 pr-3">Mean λ</th>
+                                                <th className="py-1">Unphysical</th>
+                                            </tr>
+                                        </thead>
+                                        <tbody>
+                                            {cphmdSiteRows.map(({ key, laneText, site }) => (
+                                                <tr key={key} className="border-b border-slate-800/80">
+                                                    {cphmdReports.length > 1 && <td className="py-1.5 pr-3 text-slate-300">{laneText}</td>}
+                                                    <td className="py-1.5 pr-3">
+                                                        <span className="font-medium text-white">{site.label}</span>
+                                                        {(site.tautomer_hse_fraction != null || site.tautomer_hsd_fraction != null) && (
+                                                            <span className="ml-1.5 text-[11px] text-slate-400">
+                                                                HSE {site.tautomer_hse_fraction != null ? site.tautomer_hse_fraction.toFixed(2) : 'n/a'} / HSD {site.tautomer_hsd_fraction != null ? site.tautomer_hsd_fraction.toFixed(2) : 'n/a'}
+                                                            </span>
+                                                        )}
+                                                    </td>
+                                                    <td className="py-1.5 pr-3">
+                                                        {site.protonated_fraction != null
+                                                            ? (site.block_sem != null ? `${site.protonated_fraction.toFixed(3)} ± ${site.block_sem.toFixed(3)}` : site.protonated_fraction.toFixed(3))
+                                                            : 'n/a'}
+                                                    </td>
+                                                    <td className="py-1.5 pr-3">{site.transition_count}</td>
+                                                    <td className="py-1.5 pr-3">{site.mean_lambda != null ? site.mean_lambda.toFixed(3) : 'n/a'}</td>
+                                                    <td className="py-1.5">{(site.unphysical_fraction * 100).toFixed(1)}%</td>
+                                                </tr>
+                                            ))}
+                                        </tbody>
+                                    </table>
+                                </div>
+                            ) : (
+                                <p className="text-xs text-slate-400">No titratable sites reported.</p>
+                            )}
+                        </div>
                     )}
                 </div>
             )}

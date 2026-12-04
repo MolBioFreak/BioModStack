@@ -14,8 +14,13 @@ import { Gen2StructureReviewPanel } from './Gen2StructureReviewPanel';
 import { Gen2PredictionReturnBridge, type Gen2PredictionCandidate, type Gen2PredictionPage } from './Gen2PredictionReturnBridge';
 import { Gen2WorkflowControl } from './Gen2WorkflowControl';
 import {
+    DEFAULT_MOLECULAR_DYNAMICS_FORM,
     applyMolecularDynamicsProfileDefaults,
     buildMolecularDynamicsLaunchIntent,
+    formatTitrationPhLadder,
+    hydrateMolecularDynamicsForm,
+    isConstantPhChemistryProfile,
+    parseTitrationPhLadder,
     buildMolecularDynamicsPredictionHandoff,
     buildMolecularDynamicsPredictionRoute,
     estimateMolecularDynamicsScope,
@@ -48,26 +53,6 @@ interface MolecularDynamicsTemplateProps {
     launchContextId?: string | null;
     onDraftChange?: (draft: Record<string, unknown>) => void;
 }
-
-const DEFAULT_FORM: MolecularDynamicsForm = {
-    jobName: 'molecular_dynamics',
-    replicas: 1,
-    productionNs: 0.001,
-    randomSeed: 20260717,
-    paddingNm: 1,
-    saltMolar: 0.15,
-    temperatureK: 300,
-    pressureBar: 1,
-    minimizationSteps: 50000,
-    nvtPs: 100,
-    nptPs: 100,
-    timestepFs: 2,
-    trajectoryIntervalPs: 1,
-    energyIntervalPs: 0.2,
-    checkpointIntervalMinutes: 15,
-    ntomp: 8,
-    neutralize: true,
-};
 
 const panelClass = 'rounded-2xl border border-slate-700/80 bg-slate-900/55 p-5 shadow-lg';
 const inputClass = 'mt-1 w-full rounded-lg border border-slate-700 bg-slate-950/80 px-3 py-2 text-sm text-slate-100 outline-none transition focus:border-cyan-500 disabled:cursor-not-allowed disabled:opacity-65';
@@ -107,57 +92,11 @@ const displayError = (error: unknown, fallback: string): string => {
 };
 
 const initialForm = (initialValues?: Record<string, unknown>): MolecularDynamicsForm => {
-    const initialSpec = (initialValues?.md_job_spec ?? initialValues?.md_job_config) as Record<string, unknown> | undefined;
-    const intent = initialValues?.intent as Record<string, unknown> | undefined;
-    const requested = intent?.requested_settings as Record<string, unknown> | undefined;
-    const rawStages = initialSpec?.stages;
-    const stages = rawStages && typeof rawStages === 'object' && !Array.isArray(rawStages)
-        ? rawStages as Record<string, Record<string, unknown>>
-        : undefined;
-    const preparation = initialSpec?.preparation as Record<string, unknown> | undefined;
-    const execution = initialSpec?.execution as Record<string, unknown> | undefined;
-    const production = stages?.production;
-    const nvt = stages?.nvt;
-    const npt = stages?.npt;
-    const timestep = Number(production?.timestep_fs ?? DEFAULT_FORM.timestepFs);
-    const finite = (value: unknown, fallback: number): number => {
-        const parsed = Number(value);
-        return Number.isFinite(parsed) ? parsed : fallback;
-    };
     const cmRequestId = typeof initialValues?.source_cm_request_id === 'string' ? initialValues.source_cm_request_id.trim() : '';
     const cmCandidateId = typeof initialValues?.source_cm_candidate_id === 'string' ? initialValues.source_cm_candidate_id.trim() : '';
     const cmLabel = typeof initialValues?.source_cm_label === 'string' ? initialValues.source_cm_label.trim() : '';
-    const explicitJobName = initialValues?.name ?? initialValues?.job_name ?? intent?.name;
-    const fallbackJobName = cmRequestId && cmCandidateId ? defaultCmJobName(cmLabel, cmCandidateId) : DEFAULT_FORM.jobName;
-    const result: MolecularDynamicsForm = {
-        ...DEFAULT_FORM,
-        jobName: String(explicitJobName ?? fallbackJobName),
-        replicas: finite(requested?.replicas ?? initialSpec?.replicas, DEFAULT_FORM.replicas),
-        randomSeed: finite(requested?.random_seed ?? initialSpec?.random_seed, DEFAULT_FORM.randomSeed),
-        paddingNm: finite(requested?.padding_nm ?? preparation?.padding_nm, DEFAULT_FORM.paddingNm),
-        saltMolar: finite(requested?.salt_molar ?? preparation?.salt_molar, DEFAULT_FORM.saltMolar),
-        neutralize: requested?.neutralize !== undefined ? requested.neutralize !== false : preparation?.neutralize !== false,
-        temperatureK: finite(requested?.temperature_k ?? production?.temperature_k, DEFAULT_FORM.temperatureK),
-        pressureBar: finite(requested?.pressure_bar ?? production?.pressure_bar, DEFAULT_FORM.pressureBar),
-        timestepFs: finite(requested?.timestep_fs, timestep),
-        minimizationSteps: finite(requested?.minimization_steps ?? stages?.minimization?.steps, DEFAULT_FORM.minimizationSteps),
-        nvtPs: finite(requested?.nvt_ps, finite(nvt?.steps, (DEFAULT_FORM.nvtPs * 1000) / timestep) * timestep / 1000),
-        nptPs: finite(requested?.npt_ps, finite(npt?.steps, (DEFAULT_FORM.nptPs * 1000) / timestep) * timestep / 1000),
-        productionNs: finite(requested?.production_ns, finite(production?.steps, (DEFAULT_FORM.productionNs * 1_000_000) / timestep) * timestep / 1_000_000),
-        trajectoryIntervalPs: finite(requested?.trajectory_interval_ps, finite(production?.trajectory_interval_steps, (DEFAULT_FORM.trajectoryIntervalPs * 1000) / timestep) * timestep / 1000),
-        energyIntervalPs: finite(requested?.energy_interval_ps, finite(production?.energy_interval_steps, (DEFAULT_FORM.energyIntervalPs * 1000) / timestep) * timestep / 1000),
-        checkpointIntervalMinutes: finite(requested?.checkpoint_interval_minutes ?? production?.checkpoint_interval_minutes, DEFAULT_FORM.checkpointIntervalMinutes),
-        ntomp: finite(requested?.ntomp ?? execution?.ntomp, DEFAULT_FORM.ntomp),
-    };
-    const draft = initialValues?.md_form;
-    if (draft && typeof draft === 'object' && !Array.isArray(draft)) {
-        const record = draft as Record<string, unknown>;
-        (Object.keys(result) as Array<keyof MolecularDynamicsForm>).forEach((key) => {
-            const value = record[key];
-            if (typeof value === typeof result[key]) (result as unknown as Record<string, unknown>)[key] = value;
-        });
-    }
-    return result;
+    const fallbackJobName = cmRequestId && cmCandidateId ? defaultCmJobName(cmLabel, cmCandidateId) : DEFAULT_MOLECULAR_DYNAMICS_FORM.jobName;
+    return hydrateMolecularDynamicsForm(initialValues, fallbackJobName);
 };
 
 function SectionTitle({ children, note }: { children: string; note?: string }) {
@@ -182,6 +121,8 @@ export function MolecularDynamicsTemplate({
         retry: (failureCount, error) => !String(error).includes('Invalid chemistry profile inventory response') && failureCount < 1,
     });
     const [form, setForm] = useState<MolecularDynamicsForm>(() => initialForm(initialValues));
+    const [phLadderText, setPhLadderText] = useState<string>(() => formatTitrationPhLadder(form.ph_values));
+    const [phLadderError, setPhLadderError] = useState<string | null>(null);
     const [selectedModelNumber, setSelectedModelNumber] = useState('');
     const [native, setNative] = useState<MolecularDynamicsNativeDraft | null>(() => hydrateMolecularDynamicsNative(initialValues));
     const [nativeEnabled, setNativeEnabled] = useState(() => hydrateMolecularDynamicsNative(initialValues) !== null);
@@ -302,6 +243,7 @@ export function MolecularDynamicsTemplate({
         [chemistryCatalogQuery.data?.profiles],
     );
     const selectedProfile = chemistryProfiles.find((profile) => profile.id === selectedProfileId);
+    const isCphmdProfile = isConstantPhChemistryProfile(selectedProfile);
     const profileDigestIsStale = Boolean(selectedProfile && selectedProfile.profile_sha256 !== selectedProfileDigest);
     const constraints = selectedProfile?.launch_constraints;
     const currentPreviewAuthorityIdentity = useMemo(() => JSON.stringify({
@@ -462,6 +404,10 @@ export function MolecularDynamicsTemplate({
     const selectProfile = (profile: MolecularDynamicsChemistryProfile) => {
         setSelectedProfileId(profile.id);
         setSelectedProfileDigest(profile.profile_sha256);
+        if (!isConstantPhChemistryProfile(profile)) {
+            setPhLadderText('');
+            setPhLadderError(null);
+        }
         if (!nativeEnabled) setForm((current) => applyMolecularDynamicsProfileDefaults(current, profile));
         invalidatePreview();
         if (inspection && promotedSha256 === inspection.identity.sha256) {
@@ -654,8 +600,12 @@ export function MolecularDynamicsTemplate({
                     ? ['Select a chemistry profile after promoting a starting structure.']
                     : validateMolecularDynamicsChemistryProfile(selectedProfile, 'gromacs', true, selectedProfileDigest);
         if (nativeEnabled) return chemistryErrors;
-        return [...validateMolecularDynamicsForm(form, selectedProfile, Boolean(inspection)), ...chemistryErrors];
-    }, [nativeEnabled, native?.input.kind, chemistryCatalogQuery.isError, chemistryCatalogQuery.isPending, form, inspection, selectedProfile, selectedProfileDigest, selectedProfileId]);
+        return [
+            ...validateMolecularDynamicsForm(form, selectedProfile, Boolean(inspection)),
+            ...(isCphmdProfile && phLadderError ? [phLadderError] : []),
+            ...chemistryErrors,
+        ];
+    }, [nativeEnabled, native?.input.kind, chemistryCatalogQuery.isError, chemistryCatalogQuery.isPending, form, inspection, isCphmdProfile, phLadderError, selectedProfile, selectedProfileDigest, selectedProfileId]);
     const scope = useMemo(() => estimateMolecularDynamicsScope(form), [form]);
 
     const guidedStructureReady = Boolean(
@@ -914,7 +864,7 @@ export function MolecularDynamicsTemplate({
                                 stages: mode === 'compiled' ? [] : structuredClone(native?.stages ?? []),
                                 replicas: native?.replicas ?? 1, random_seed: native?.random_seed ?? 20260717,
                                 execution: native?.execution ?? { ntmpi: 1, ntomp: form.ntomp, gpu_offload: 'auto', pin: 'on' },
-                                input: mode === 'guided' ? { kind: 'guided', padding_nm: form.paddingNm, salt_molar: form.saltMolar, neutralize: form.neutralize ?? true } : { kind: mode },
+                                input: mode === 'guided' ? { kind: 'guided', padding_nm: form.paddingNm, salt_molar: form.saltMolar, neutralize: form.neutralize ?? true, ...(form.ph != null ? { ph: form.ph } : {}), ...(form.ph_values?.length ? { ph_values: [...form.ph_values] } : {}), ...(form.titratable_groups?.length ? { titratable_groups: [...form.titratable_groups] } : {}) } : { kind: mode },
                             });
                         }}><option value="original">Original guided protocol (historical defaults)</option><option value="guided">Guided preparation → native protocol</option><option value="prepared">Prepared native system</option><option value="compiled">Compiled TPR / CPT</option></select></label>
                         {(!nativeEnabled || native?.input.kind === 'guided') && <>
@@ -998,6 +948,57 @@ export function MolecularDynamicsTemplate({
                             <Gen2WorkflowControl label="Box padding" unit="nm" value={form.paddingNm} min={0.5} max={5} step={0.1} onChange={(value) => update('paddingNm', value)} />
                             <Gen2WorkflowControl label="Salt" unit="M" value={form.saltMolar} min={0} max={2} step={0.01} onChange={(value) => update('saltMolar', value)} />
                             <label className={labelClass}>Neutralize system<span className="mt-3 flex items-center gap-2 normal-case tracking-normal text-slate-300"><input type="checkbox" checked={form.neutralize !== false} disabled /> Add counterions to neutralize net charge · Required by profile</span>{form.neutralize === false && <span role="alert" className="block normal-case tracking-normal text-amber-200">Saved OFF conflicts with profile policy. <button type="button" onClick={() => update('neutralize', true)} className="underline">Use profile neutralization</button></span>}</label>
+                            <label className={labelClass}>
+                                <span>pH</span>
+                                <input
+                                    aria-label="pH"
+                                    data-md-setting="ph"
+                                    className={inputClass}
+                                    type="number"
+                                    min={0}
+                                    max={14}
+                                    step={0.1}
+                                    placeholder={isCphmdProfile ? '7.0' : 'Default'}
+                                    value={form.ph ?? ''}
+                                    onChange={(event) => {
+                                        const raw = event.target.value.trim();
+                                        if (raw === '') {
+                                            update('ph', null);
+                                        } else {
+                                            const parsed = Number(raw);
+                                            update('ph', Number.isFinite(parsed) ? parsed : null);
+                                        }
+                                    }}
+                                />
+                                <span className="mt-1 block normal-case tracking-normal text-[11px] font-normal text-slate-500">
+                                    {isCphmdProfile
+                                        ? 'Dynamic constant-pH target (0–14, default 7.0).'
+                                        : 'Optional static PROPKA/PDB2PQR protonation pH (0–14).'}
+                                </span>
+                            </label>
+                            {isCphmdProfile && (
+                                <label className={`${labelClass} md:col-span-2`}>
+                                    <span>Titration pH ladder</span>
+                                    <input
+                                        aria-label="Titration pH ladder"
+                                        data-md-setting="ph_values"
+                                        className={inputClass}
+                                        type="text"
+                                        placeholder="4.0, 5.0, 6.0, 7.0"
+                                        value={phLadderText}
+                                        onChange={(event) => {
+                                            const nextText = event.target.value;
+                                            setPhLadderText(nextText);
+                                            const parsed = parseTitrationPhLadder(nextText);
+                                            setPhLadderError(parsed.error);
+                                            update('ph_values', parsed.values);
+                                        }}
+                                    />
+                                    <span className="mt-1 block normal-case tracking-normal text-[11px] font-normal text-slate-500">
+                                        Optional comma-separated pH windows for multi-pH titration (e.g. 4.0, 5.0, 6.0, 7.0).
+                                    </span>
+                                </label>
+                            )}
                         </div><h3 className="my-3 text-sm text-slate-300">Equilibration</h3><div className="grid gap-4 md:grid-cols-3">
                             <Gen2WorkflowControl label="Temperature" unit="K" value={form.temperatureK} min={200} max={500} step={1} onChange={(value) => update('temperatureK', value)} />
                             <Gen2WorkflowControl label="Pressure" unit="bar" value={form.pressureBar} min={0.1} max={1000} step={0.1} onChange={(value) => update('pressureBar', value)} />
@@ -1019,7 +1020,7 @@ export function MolecularDynamicsTemplate({
                 <aside className="space-y-4 lg:sticky lg:top-5 lg:self-start">
                     <section className={panelClass}>
                         <h2 className="text-sm font-semibold text-slate-200">Launch summary</h2>
-                        {nativeEnabled ? <p className="mt-3 text-xs text-slate-300">{native?.input.kind} · {native?.stages.length} ordered stages · {native?.replicas} replicas per window · {native?.windows?.length ?? 0} explicit windows. Effective native time and output follow each stage MDP or the compiled TPR.</p> : <dl className="mt-4 space-y-3 text-xs"><div className="flex justify-between gap-3"><dt className="text-slate-500">Source</dt><dd className="max-w-40 truncate text-right text-slate-200">{inspection?.identity.label ?? 'Not inspected'}</dd></div><div className="flex justify-between gap-3"><dt className="text-slate-500">Profile admission</dt><dd className={inspection?.admission.state === 'admitted' ? 'text-cyan-300' : 'text-amber-300'}>{inspection?.admission.state ?? 'pending'}</dd></div><div className="flex justify-between gap-3"><dt className="text-slate-500">Engine</dt><dd className="text-slate-200" data-md-active-engine>GROMACS</dd></div><div className="flex justify-between gap-3"><dt className="text-slate-500">Replicas</dt><dd className="text-slate-200">{form.replicas}</dd></div><div className="flex justify-between gap-3"><dt className="text-slate-500">Aggregate simulation</dt><dd className="font-semibold text-cyan-300">{scope.aggregateSimulationNs.toLocaleString()} ns</dd></div><div className="flex justify-between gap-3"><dt className="text-slate-500">Steps / replica</dt><dd className="text-slate-200">{scope.productionStepsPerReplica.toLocaleString()}</dd></div><div className="flex justify-between gap-3"><dt className="text-slate-500">Total frames</dt><dd className="text-slate-200">{scope.totalTrajectoryFrames.toLocaleString()}</dd></div></dl>}
+                        {nativeEnabled ? <p className="mt-3 text-xs text-slate-300">{native?.input.kind} · {native?.stages.length} ordered stages · {native?.replicas} replicas per window · {native?.windows?.length ?? 0} explicit windows. Effective native time and output follow each stage MDP or the compiled TPR.</p> : <dl className="mt-4 space-y-3 text-xs"><div className="flex justify-between gap-3"><dt className="text-slate-500">Source</dt><dd className="max-w-40 truncate text-right text-slate-200">{inspection?.identity.label ?? 'Not inspected'}</dd></div><div className="flex justify-between gap-3"><dt className="text-slate-500">Profile admission</dt><dd className={inspection?.admission.state === 'admitted' ? 'text-cyan-300' : 'text-amber-300'}>{inspection?.admission.state ?? 'pending'}</dd></div><div className="flex justify-between gap-3"><dt className="text-slate-500">Engine</dt><dd className="text-slate-200" data-md-active-engine>GROMACS</dd></div><div className="flex justify-between gap-3"><dt className="text-slate-500">Replicas</dt><dd className="text-slate-200">{form.replicas}</dd></div><div className="flex justify-between gap-3"><dt className="text-slate-500">Aggregate simulation</dt><dd className="font-semibold text-cyan-300">{scope.aggregateSimulationNs.toLocaleString()} ns</dd></div><div className="flex justify-between gap-3"><dt className="text-slate-500">Steps / replica</dt><dd className="text-slate-200">{scope.productionStepsPerReplica.toLocaleString()}</dd></div><div className="flex justify-between gap-3"><dt className="text-slate-500">Total frames</dt><dd className="text-slate-200">{scope.totalTrajectoryFrames.toLocaleString()}</dd></div>{(form.ph != null || (form.ph_values && form.ph_values.length > 0)) && <div className="flex justify-between gap-3"><dt className="text-slate-500">{form.ph_values && form.ph_values.length > 0 ? 'Titration pH' : 'pH'}</dt><dd className="text-right text-slate-200">{form.ph_values && form.ph_values.length > 0 ? form.ph_values.join(', ') : form.ph}</dd></div>}</dl>}
                     </section>
                     {formErrors.length > 0 && <section className="rounded-xl border border-red-500/30 bg-red-500/8 p-4"><h2 className="text-xs font-semibold uppercase tracking-wider text-red-300">Resolve before preview</h2><ul className="mt-2 list-disc space-y-1 pl-4 text-xs text-red-200/80">{formErrors.map((error) => <li key={error}>{error}</li>)}</ul></section>}
                     {submitError && <div role="alert" className="rounded-xl border border-red-500/30 bg-red-500/8 p-3 text-xs text-red-200">{submitError}</div>}

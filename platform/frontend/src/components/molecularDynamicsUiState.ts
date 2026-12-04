@@ -8,11 +8,14 @@ export interface MolecularDynamicsNativeStage {
     name: string;
     mdp: NativeMdp;
     checkpoint_interval_minutes?: number;
+    plumed?: string;
+    plumed_file?: string;
 }
 export interface MolecularDynamicsWindow {
     id: string;
     coordinates?: string;
     mdp?: Record<string, NativeMdp>;
+    ph?: number;
 }
 export interface MolecularDynamicsAnalysisOptions {
     selection?: string | null;
@@ -76,6 +79,9 @@ export interface MolecularDynamicsNativeIntent {
         padding_nm?: number;
         salt_molar?: number;
         neutralize?: boolean;
+        ph?: number | null;
+        ph_values?: number[] | null;
+        titratable_groups?: string[] | null;
     };
     stages: MolecularDynamicsNativeStage[];
     windows?: MolecularDynamicsWindow[];
@@ -208,6 +214,9 @@ export interface MolecularDynamicsForm {
     checkpointIntervalMinutes: number;
     ntomp: number;
     neutralize?: boolean;
+    ph?: number | null;
+    ph_values?: number[] | null;
+    titratable_groups?: string[] | null;
 }
 
 export interface MolecularDynamicsStartingStructureInspection {
@@ -282,6 +291,9 @@ export interface MolecularDynamicsRequestedSettings {
     energy_interval_ps: number;
     checkpoint_interval_minutes: number;
     ntomp: number;
+    ph?: number | null;
+    ph_values?: number[] | null;
+    titratable_groups?: string[] | null;
 }
 
 export interface MolecularDynamicsLaunchIntent {
@@ -362,17 +374,174 @@ const asRecord = (value: unknown, contract: string): Record<string, unknown> => 
     return value as Record<string, unknown>;
 };
 
+export const DEFAULT_MOLECULAR_DYNAMICS_FORM: MolecularDynamicsForm = {
+    jobName: 'molecular_dynamics',
+    replicas: 1,
+    productionNs: 0.001,
+    randomSeed: 20260717,
+    paddingNm: 1,
+    saltMolar: 0.15,
+    temperatureK: 300,
+    pressureBar: 1,
+    minimizationSteps: 50000,
+    nvtPs: 100,
+    nptPs: 100,
+    timestepFs: 2,
+    trajectoryIntervalPs: 1,
+    energyIntervalPs: 0.2,
+    checkpointIntervalMinutes: 15,
+    ntomp: 8,
+    neutralize: true,
+    ph: null,
+    ph_values: null,
+    titratable_groups: null,
+};
+
+export const isConstantPhChemistryProfile = (
+    profile: Pick<MolecularDynamicsChemistryProfile, 'id'> | string | null | undefined,
+): boolean => {
+    const id = typeof profile === 'string' ? profile : profile?.id;
+    return typeof id === 'string' && id.startsWith('cphmd_');
+};
+
+export const parseTitrationPhLadder = (text: string): { values: number[] | null; error: string | null } => {
+    const trimmed = text.trim();
+    if (!trimmed) return { values: null, error: null };
+    const parts = trimmed.split(',').map((part) => part.trim()).filter((part) => part.length > 0);
+    if (parts.length === 0) return { values: null, error: null };
+    const parsed: number[] = [];
+    for (const part of parts) {
+        const value = Number(part);
+        if (!Number.isFinite(value) || value < 0 || value > 14) {
+            return { values: null, error: `Invalid pH value '${part}' in titration ladder (must be between 0 and 14).` };
+        }
+        parsed.push(value);
+    }
+    return { values: parsed, error: null };
+};
+
+export const formatTitrationPhLadder = (values: number[] | null | undefined): string =>
+    Array.isArray(values) && values.length > 0 ? values.join(', ') : '';
+
+const parseOptionalPh = (value: unknown): number | null => {
+    if (value == null || value === '') return null;
+    const parsed = Number(value);
+    return Number.isFinite(parsed) && parsed >= 0 && parsed <= 14 ? parsed : null;
+};
+
+const parseOptionalPhValues = (value: unknown): number[] | null => {
+    if (!Array.isArray(value) || value.length === 0) return null;
+    const parsed: number[] = [];
+    for (const item of value) {
+        const num = Number(item);
+        if (!Number.isFinite(num) || num < 0 || num > 14) return null;
+        parsed.push(num);
+    }
+    return parsed.length > 0 ? parsed : null;
+};
+
+const parseOptionalTitratableGroups = (value: unknown): string[] | null => {
+    if (!Array.isArray(value) || value.length === 0) return null;
+    const groups = value
+        .filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
+        .map((item) => item.trim());
+    return groups.length === value.length && groups.length > 0 ? groups : null;
+};
+
+export function hydrateMolecularDynamicsForm(
+    initialValues?: Record<string, unknown>,
+    fallbackJobName = DEFAULT_MOLECULAR_DYNAMICS_FORM.jobName,
+): MolecularDynamicsForm {
+    const initialSpec = (initialValues?.md_job_spec ?? initialValues?.md_job_config) as Record<string, unknown> | undefined;
+    const intent = initialValues?.intent as Record<string, unknown> | undefined;
+    const requested = intent?.requested_settings as Record<string, unknown> | undefined;
+    const rawStages = initialSpec?.stages;
+    const stages = rawStages && typeof rawStages === 'object' && !Array.isArray(rawStages)
+        ? rawStages as Record<string, Record<string, unknown>>
+        : undefined;
+    const preparation = initialSpec?.preparation as Record<string, unknown> | undefined;
+    const constantPh = preparation?.constant_ph as Record<string, unknown> | undefined;
+    const execution = initialSpec?.execution as Record<string, unknown> | undefined;
+    const production = stages?.production;
+    const nvt = stages?.nvt;
+    const npt = stages?.npt;
+    const timestep = Number(production?.timestep_fs ?? DEFAULT_MOLECULAR_DYNAMICS_FORM.timestepFs);
+    const finite = (value: unknown, fallback: number): number => {
+        const parsed = Number(value);
+        return Number.isFinite(parsed) ? parsed : fallback;
+    };
+    const explicitJobName = initialValues?.name ?? initialValues?.job_name ?? intent?.name;
+    const specWindowPhs = Array.isArray(initialSpec?.windows)
+        ? parseOptionalPhValues(
+            initialSpec.windows
+                .map((w) => (w && typeof w === 'object' ? (w as Record<string, unknown>).ph : undefined))
+                .filter((v) => v !== undefined),
+        )
+        : null;
+    const result: MolecularDynamicsForm = {
+        ...DEFAULT_MOLECULAR_DYNAMICS_FORM,
+        jobName: String(explicitJobName ?? fallbackJobName),
+        replicas: finite(requested?.replicas ?? initialSpec?.replicas, DEFAULT_MOLECULAR_DYNAMICS_FORM.replicas),
+        randomSeed: finite(requested?.random_seed ?? initialSpec?.random_seed, DEFAULT_MOLECULAR_DYNAMICS_FORM.randomSeed),
+        paddingNm: finite(requested?.padding_nm ?? preparation?.padding_nm, DEFAULT_MOLECULAR_DYNAMICS_FORM.paddingNm),
+        saltMolar: finite(requested?.salt_molar ?? preparation?.salt_molar, DEFAULT_MOLECULAR_DYNAMICS_FORM.saltMolar),
+        neutralize: requested?.neutralize !== undefined ? requested.neutralize !== false : preparation?.neutralize !== false,
+        temperatureK: finite(requested?.temperature_k ?? production?.temperature_k, DEFAULT_MOLECULAR_DYNAMICS_FORM.temperatureK),
+        pressureBar: finite(requested?.pressure_bar ?? production?.pressure_bar, DEFAULT_MOLECULAR_DYNAMICS_FORM.pressureBar),
+        timestepFs: finite(requested?.timestep_fs, timestep),
+        minimizationSteps: finite(requested?.minimization_steps ?? stages?.minimization?.steps, DEFAULT_MOLECULAR_DYNAMICS_FORM.minimizationSteps),
+        nvtPs: finite(requested?.nvt_ps, finite(nvt?.steps, (DEFAULT_MOLECULAR_DYNAMICS_FORM.nvtPs * 1000) / timestep) * timestep / 1000),
+        nptPs: finite(requested?.npt_ps, finite(npt?.steps, (DEFAULT_MOLECULAR_DYNAMICS_FORM.nptPs * 1000) / timestep) * timestep / 1000),
+        productionNs: finite(requested?.production_ns, finite(production?.steps, (DEFAULT_MOLECULAR_DYNAMICS_FORM.productionNs * 1_000_000) / timestep) * timestep / 1_000_000),
+        trajectoryIntervalPs: finite(requested?.trajectory_interval_ps, finite(production?.trajectory_interval_steps, (DEFAULT_MOLECULAR_DYNAMICS_FORM.trajectoryIntervalPs * 1000) / timestep) * timestep / 1000),
+        energyIntervalPs: finite(requested?.energy_interval_ps, finite(production?.energy_interval_steps, (DEFAULT_MOLECULAR_DYNAMICS_FORM.energyIntervalPs * 1000) / timestep) * timestep / 1000),
+        checkpointIntervalMinutes: finite(requested?.checkpoint_interval_minutes ?? production?.checkpoint_interval_minutes, DEFAULT_MOLECULAR_DYNAMICS_FORM.checkpointIntervalMinutes),
+        ntomp: finite(requested?.ntomp ?? execution?.ntomp, DEFAULT_MOLECULAR_DYNAMICS_FORM.ntomp),
+        ph: parseOptionalPh(requested?.ph ?? preparation?.ph ?? constantPh?.ph),
+        ph_values: parseOptionalPhValues(requested?.ph_values) ?? specWindowPhs,
+        titratable_groups: parseOptionalTitratableGroups(requested?.titratable_groups ?? constantPh?.titratable_groups),
+    };
+    const draft = initialValues?.md_form;
+    if (draft && typeof draft === 'object' && !Array.isArray(draft)) {
+        const record = draft as Record<string, unknown>;
+        (Object.keys(result) as Array<keyof MolecularDynamicsForm>).forEach((key) => {
+            if (key === 'ph' || key === 'ph_values' || key === 'titratable_groups') return;
+            const value = record[key];
+            if (typeof value === typeof result[key]) (result as unknown as Record<string, unknown>)[key] = value;
+        });
+        if (Object.hasOwn(record, 'ph')) {
+            result.ph = record.ph === null ? null : parseOptionalPh(record.ph);
+        }
+        if (Object.hasOwn(record, 'ph_values')) {
+            result.ph_values = record.ph_values === null ? null : parseOptionalPhValues(record.ph_values);
+        }
+        if (Object.hasOwn(record, 'titratable_groups')) {
+            result.titratable_groups = record.titratable_groups === null ? null : parseOptionalTitratableGroups(record.titratable_groups);
+        }
+    }
+    return result;
+}
+
 /** Numeric text is converted only when entered, never blank → zero. Empty MDP values are omitted. */
 export function serializeMolecularDynamicsNativeDraft(draft: MolecularDynamicsNativeDraft): MolecularDynamicsNativeIntent {
     const numeric = new Set([
         'replicas', 'random_seed', 'ntmpi', 'ntomp', 'padding_nm', 'salt_molar', 'checkpoint_interval_minutes',
         'cutoff_angstrom', 'coordinate', 'column', 'temperature_k', 'bins', 'begin_ps', 'end_ps', 'replica', 'coordinate_count',
+        'ph',
     ]);
     const visit = (value: unknown, key = ''): unknown => {
         if (key === 'mdp' && value && typeof value === 'object' && !Array.isArray(value)) {
             return Object.fromEntries(
                 Object.entries(value as Record<string, unknown>).filter(([, v]) => typeof v !== 'string' || v.trim() !== ''),
             );
+        }
+        if (key === 'ph' && typeof value === 'string' && value.trim() === '') {
+            return null;
+        }
+        if (key === 'ph_values' && Array.isArray(value)) {
+            return value
+                .filter((item) => typeof item !== 'string' || item.trim() !== '')
+                .map((item) => (typeof item === 'string' && Number.isFinite(Number(item)) ? Number(item) : item));
         }
         if (Array.isArray(value)) return value.map((item) => visit(item));
         if (value && typeof value === 'object') {
@@ -430,7 +599,31 @@ export function hydrateMolecularDynamicsNative(initial?: Record<string, unknown>
     };
     for (const field of fields) if (typeof input[field] === 'string') Object.assign(nativeInput, { [field]: input[field] });
     if (input.structure) {
-        Object.assign(nativeInput, spec.preparation);
+        const prep = (spec.preparation && typeof spec.preparation === 'object' && !Array.isArray(spec.preparation))
+            ? spec.preparation as Record<string, unknown>
+            : undefined;
+        const constantPh = (prep?.constant_ph && typeof prep.constant_ph === 'object' && !Array.isArray(prep.constant_ph))
+            ? prep.constant_ph as Record<string, unknown>
+            : undefined;
+        if (prep) {
+            const { constant_ph: _ignoredCph, protonation_method: _ignoredMethod, ...restPrep } = prep;
+            Object.assign(nativeInput, restPrep);
+        }
+        if (nativeInput.ph == null && typeof constantPh?.ph === 'number' && Number.isFinite(constantPh.ph)) {
+            nativeInput.ph = constantPh.ph;
+        }
+        if (nativeInput.titratable_groups == null) {
+            const parsedGroups = parseOptionalTitratableGroups(constantPh?.titratable_groups);
+            if (parsedGroups) nativeInput.titratable_groups = parsedGroups;
+        }
+        if (nativeInput.ph_values == null && Array.isArray(spec.windows)) {
+            const windowPhs = parseOptionalPhValues(
+                spec.windows
+                    .map((w) => (w && typeof w === 'object' ? (w as Record<string, unknown>).ph : undefined))
+                    .filter((v) => v !== undefined),
+            );
+            if (windowPhs) nativeInput.ph_values = windowPhs;
+        }
         const chemistry = spec.chemistry as Record<string, unknown>;
         Object.assign(nativeInput, {
             source_ref: resolveMolecularDynamicsCloneSource(initial ?? {}),
@@ -699,6 +892,22 @@ export const validateMolecularDynamicsForm = (
     if (!Number.isFinite(form.saltMolar) || form.saltMolar < 0 || form.saltMolar > 2.0) {
         errors.push('Salt concentration must be between 0 and 2.0 M.');
     }
+    if (form.ph != null && (!Number.isFinite(form.ph) || form.ph < 0 || form.ph > 14)) {
+        errors.push('pH must be between 0 and 14.');
+    }
+    if (form.ph_values != null) {
+        if (!Array.isArray(form.ph_values) || form.ph_values.some((v) => typeof v !== 'number' || !Number.isFinite(v) || v < 0 || v > 14)) {
+            errors.push('Titration pH ladder values must be numbers between 0 and 14.');
+        } else if (chemistryProfile && !isConstantPhChemistryProfile(chemistryProfile) && form.ph_values.length > 0) {
+            errors.push('Titration pH ladder is only supported for constant-pH (cphmd_*) chemistry profiles.');
+        }
+    }
+    if (form.titratable_groups != null && (!Array.isArray(form.titratable_groups) || form.titratable_groups.some((g) => typeof g !== 'string' || !g.trim()))) {
+        errors.push('Titratable groups must be non-empty residue names.');
+    }
+    if (chemistryProfile && isConstantPhChemistryProfile(chemistryProfile) && form.ph == null && !(form.ph_values && form.ph_values.length > 0)) {
+        errors.push('Target pH (0–14) or a titration pH ladder is required for constant-pH chemistry profiles.');
+    }
     if (!Number.isFinite(form.temperatureK) || form.temperatureK < 200 || form.temperatureK > 500) {
         errors.push('Temperature must be between 200 and 500 K.');
     }
@@ -795,14 +1004,27 @@ export const applyMolecularDynamicsProfileDefaults = (
     form: MolecularDynamicsForm,
     profile: MolecularDynamicsChemistryProfile,
 ): MolecularDynamicsForm => {
+    const isCphmd = isConstantPhChemistryProfile(profile);
+    const phDefaults: Pick<MolecularDynamicsForm, 'ph' | 'ph_values' | 'titratable_groups'> = isCphmd
+        ? {
+            ph: form.ph ?? 7.0,
+            ph_values: form.ph_values ?? null,
+            titratable_groups: form.titratable_groups ?? null,
+        }
+        : {
+            ph: form.ph ?? null,
+            ph_values: null,
+            titratable_groups: null,
+        };
     const constraints = profile.launch_constraints;
-    if (!constraints) return { ...form };
+    if (!constraints) return { ...form, ...phDefaults };
     const timestep = form.timestepFs || constraints.timestep_fs;
     const maxProdNs = (constraints.max_production_steps * timestep) / 1_000_000;
     const maxNvtPs = (constraints.max_nvt_steps * timestep) / 1000;
     const maxNptPs = (constraints.max_npt_steps * timestep) / 1000;
     return {
         ...form,
+        ...phDefaults,
         replicas: Math.min(Math.max(1, form.replicas), constraints.replicas),
         minimizationSteps: Math.min(form.minimizationSteps, constraints.max_minimization_steps),
         nvtPs: Math.min(form.nvtPs, maxNvtPs),
@@ -830,6 +1052,9 @@ export const molecularDynamicsRequestedSettings = (
     energy_interval_ps: form.energyIntervalPs,
     checkpoint_interval_minutes: form.checkpointIntervalMinutes,
     ntomp: form.ntomp,
+    ...(form.ph != null ? { ph: form.ph } : {}),
+    ...(form.ph_values && form.ph_values.length > 0 ? { ph_values: form.ph_values } : {}),
+    ...(form.titratable_groups && form.titratable_groups.length > 0 ? { titratable_groups: form.titratable_groups } : {}),
 });
 
 export const buildMolecularDynamicsLaunchIntent = ({
