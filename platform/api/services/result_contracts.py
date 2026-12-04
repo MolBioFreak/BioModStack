@@ -423,6 +423,16 @@ def resolve_result_contract(
         definition = _definition_by_id("structure_prediction_v1")
         assert definition is not None
         return _contract_from_definition(definition)
+    if model_id == "opendde" and _token(stage_mode) == "design_backbone":
+        # OpenDDE v2-CO backbone design runs workflows/denovo_generation.nf under
+        # protein_cad_experimental and emits generated backbones rather than
+        # structure_prediction_v1 validation outputs.
+        if (family in {None, "", "opendde", "protein_cad_experimental"}
+                and _token(artifact_class) in {None, "", "generated_backbone", "generated_complex"}):
+            definition = _definition_by_id("de_novo_generation_v1")
+            assert definition is not None
+            return _contract_from_definition(definition)
+        return ResultContract()
     if (model_id == "conformational_mapping" and _token(stage_mode) == "map"
             and not family and not _token(artifact_class)):
         definition = _definition_by_id("conformational_mapping_ensemble_v1")

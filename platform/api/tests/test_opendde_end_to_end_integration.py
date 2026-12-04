@@ -48,6 +48,17 @@ def test_opendde_all_modes_entrypoint_and_result_contract():
     assert contract is not None and contract.analysis_contract_id == 'structure_prediction_v1'
     cm_contract = resolve_result_contract(result_set='cm_opendde_ensemble')
     assert cm_contract is not None and cm_contract.analysis_contract_id == 'conformational_mapping_opendde_v1'
+    co_contract = resolve_result_contract(
+        model_type='opendde',
+        stage_mode='design_backbone',
+        stage_family='protein_cad_experimental',
+    )
+    assert co_contract is not None and co_contract.analysis_contract_id == 'de_novo_generation_v1'
+    assert resolve_result_contract(
+        model_type='opendde',
+        stage_mode='design_backbone',
+        stage_family='unrelated_family',
+    ).analysis_contract_id is None
 
 
 def test_opendde_native_components_across_validators_and_backbone_design_and_cp_gpus():
