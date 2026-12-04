@@ -102,6 +102,22 @@ def _preprocess_pdb_with_pdb4amber(source: Path, destination: Path) -> list[str]
     return disulfide_bonds
 
 
+def _assign_static_protonation_in_place(pdb_path: Path, ph: float, receipt_path: Path) -> dict[str, Any]:
+    try:
+        from scripts.bms_md.chemistry.protonation import assign_static_protonation
+    except ImportError:
+        from protonation import assign_static_protonation  # type: ignore[no-redef]
+
+    protonated_tmp = pdb_path.with_name(f"_{pdb_path.stem}_protonated.pdb")
+    try:
+        receipt = assign_static_protonation(pdb_path, protonated_tmp, float(ph), receipt_path)
+        protonated_tmp.replace(pdb_path)
+        return receipt
+    except Exception:
+        protonated_tmp.unlink(missing_ok=True)
+        raise
+
+
 def split_cmap_atom_types(structure: Any) -> dict[str, int]:
     """Split shared central CMAP atom types (e.g. ff19SB XC) per distinct CMAP grid.
 
@@ -343,7 +359,16 @@ def prepare(request_path: Path) -> dict[str, Any]:
     padding_nm = float(request["padding_nm"])
     salt_molar = float(request["salt_molar"])
     neutralize = bool(request["neutralize"])
+    static_ph = request.get("ph")
     disulfide_bonds = _preprocess_pdb_with_pdb4amber(Path("source.pdb"), Path("prepared_input.pdb"))
+
+    protonation_receipt: dict[str, Any] | None = None
+    if static_ph is not None:
+        protonation_receipt = _assign_static_protonation_in_place(
+            Path("prepared_input.pdb"),
+            float(static_ph),
+            Path("protonation_receipt.json"),
+        )
 
     Path("prepass.leap").write_text(
         _leap_script(profile, padding_nm, 0, 0, "prepass", disulfide_bonds), encoding="utf-8"
@@ -418,6 +443,10 @@ def prepare(request_path: Path) -> dict[str, Any]:
         "cmap_export": {**cmap_split, "exported_gromacs_cmaptypes": exported_cmap_entries},
         "amber_single_point_kj_mol": amber_single_point,
     }
+    if protonation_receipt is not None:
+        report["static_ph"] = float(static_ph)
+        report["protonation_method"] = protonation_receipt.get("method")
+        report["protonation_net_charge"] = protonation_receipt.get("net_charge")
     Path("preparation_report.json").write_text(
         json.dumps(report, sort_keys=True, separators=(",", ":")) + "\n", encoding="utf-8"
     )

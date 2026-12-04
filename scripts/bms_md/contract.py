@@ -13,7 +13,12 @@ from pathlib import Path, PurePosixPath
 from typing import Any, Mapping
 
 from ._io import fsync_directory as _fsync_directory, sha256_file
-from .native_config import INPUT_FILE_FIELDS, NATIVE_JOB_SCHEMA, normalize_native_config
+from .native_config import (
+    INPUT_FILE_FIELDS,
+    NATIVE_JOB_SCHEMA,
+    normalize_native_config,
+    validate_preparation_options,
+)
 
 MD_JOB_SCHEMA = "bms.md.job.v1"
 MD_JOB_SCHEMA_V2 = "bms.md.job.v2"
@@ -143,6 +148,9 @@ def normalize_job_config(raw: Mapping[str, Any]) -> dict[str, Any]:
     config["engine"] = engine
     config["replicas"] = _positive_int(config.get("replicas"), "replicas")
     config["random_seed"] = _positive_int(config.get("random_seed"), "random_seed")
+
+    if "preparation" in config and config["preparation"] is not None:
+        config["preparation"] = validate_preparation_options(config["preparation"])
 
     input_config = config.get("input")
     if not isinstance(input_config, Mapping):

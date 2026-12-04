@@ -12,6 +12,111 @@ from typing import Any
 NATIVE_JOB_SCHEMA = "bms.md.job.v3"
 INPUT_FILE_FIELDS = ("structure", "coordinates", "topology", "tpr", "checkpoint", "index", "restraint_reference")
 _GROMACS_MAX_SEED = 2_147_483_647
+_MINIMIZERS = frozenset({"steep", "cg", "l-bfgs"})
+_PROTONATION_METHODS = frozenset({"default", "propka", "cphmd"})
+_CPHMD_BACKENDS = frozenset({"phbuilder", "fmm"})
+_CPHMD_ALLOWED_KEYS = frozenset({
+    "backend",
+    "ph",
+    "titratable_groups",
+    "buffer_count",
+    "rmin_protein_nm",
+    "rmin_buffer_nm",
+    "rtol_buffer_nm",
+    "lambda_output_steps",
+    "barrier_kj_mol",
+    "equil_lambda_steps",
+    "fmm_tree_depth",
+    "fmm_multipole_order",
+})
+
+
+def _validate_ph_value(value: Any, field: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{field} must be a number between 0 and 14")
+    ph = float(value)
+    if not math.isfinite(ph) or not (0.0 <= ph <= 14.0):
+        raise ValueError(f"{field} must be finite and between 0.0 and 14.0")
+    return ph
+
+
+def _validate_pos_number(value: Any, field: str, *, allow_zero: bool = False) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{field} must be a number")
+    num = float(value)
+    if not math.isfinite(num) or (num < 0.0 if allow_zero else num <= 0.0):
+        bound = ">= 0" if allow_zero else "> 0"
+        raise ValueError(f"{field} must be finite and {bound}")
+    return num
+
+
+def _validate_int_range(value: Any, field: str, *, minimum: int, maximum: int | None = None) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"{field} must be an integer")
+    if value < minimum or (maximum is not None and value > maximum):
+        if maximum is not None:
+            raise ValueError(f"{field} must be between {minimum} and {maximum}")
+        raise ValueError(f"{field} must be >= {minimum}")
+    return value
+
+
+def validate_preparation_options(preparation: Mapping[str, Any]) -> dict[str, Any]:
+    """Validate and preserve optional static-pH and constant-pH preparation fields."""
+    if not isinstance(preparation, Mapping):
+        raise ValueError("preparation must be an object")
+    prep = copy.deepcopy(dict(preparation))
+    if "ph" in prep and prep["ph"] is not None:
+        prep["ph"] = _validate_ph_value(prep["ph"], "preparation.ph")
+    if "protonation_method" in prep and prep["protonation_method"] is not None:
+        method = prep["protonation_method"]
+        if not isinstance(method, str) or method not in _PROTONATION_METHODS:
+            raise ValueError("preparation.protonation_method must be default, propka, or cphmd")
+    if "constant_ph" in prep and prep["constant_ph"] is not None:
+        raw_cph = prep["constant_ph"]
+        if not isinstance(raw_cph, Mapping):
+            raise ValueError("preparation.constant_ph must be an object")
+        unknown = set(raw_cph.keys()) - _CPHMD_ALLOWED_KEYS
+        if unknown:
+            raise ValueError(f"unsupported preparation.constant_ph keys: {sorted(unknown)!r}")
+        cph = dict(raw_cph)
+        backend = cph.get("backend")
+        if not isinstance(backend, str) or backend not in _CPHMD_BACKENDS:
+            raise ValueError("preparation.constant_ph.backend must be phbuilder or fmm")
+        if "ph" not in cph or cph["ph"] is None:
+            raise ValueError("preparation.constant_ph.ph is required")
+        cph["ph"] = _validate_ph_value(cph["ph"], "preparation.constant_ph.ph")
+        if "titratable_groups" in cph and cph["titratable_groups"] is not None:
+            groups = cph["titratable_groups"]
+            if not isinstance(groups, list) or not all(isinstance(g, str) and g.strip() for g in groups):
+                raise ValueError("preparation.constant_ph.titratable_groups must be a list of non-empty strings")
+            cph["titratable_groups"] = [g.strip() for g in groups]
+        if "buffer_count" in cph and cph["buffer_count"] is not None:
+            cph["buffer_count"] = _validate_int_range(cph["buffer_count"], "preparation.constant_ph.buffer_count", minimum=1)
+        for key in ("rmin_protein_nm", "rmin_buffer_nm", "rtol_buffer_nm"):
+            if key in cph and cph[key] is not None:
+                cph[key] = _validate_pos_number(cph[key], f"preparation.constant_ph.{key}")
+        if "lambda_output_steps" in cph and cph["lambda_output_steps"] is not None:
+            cph["lambda_output_steps"] = _validate_int_range(
+                cph["lambda_output_steps"], "preparation.constant_ph.lambda_output_steps", minimum=1
+            )
+        if "barrier_kj_mol" in cph and cph["barrier_kj_mol"] is not None:
+            cph["barrier_kj_mol"] = _validate_pos_number(
+                cph["barrier_kj_mol"], "preparation.constant_ph.barrier_kj_mol", allow_zero=True
+            )
+        if "equil_lambda_steps" in cph and cph["equil_lambda_steps"] is not None:
+            cph["equil_lambda_steps"] = _validate_int_range(
+                cph["equil_lambda_steps"], "preparation.constant_ph.equil_lambda_steps", minimum=1
+            )
+        if "fmm_tree_depth" in cph and cph["fmm_tree_depth"] is not None:
+            cph["fmm_tree_depth"] = _validate_int_range(
+                cph["fmm_tree_depth"], "preparation.constant_ph.fmm_tree_depth", minimum=1, maximum=6
+            )
+        if "fmm_multipole_order" in cph and cph["fmm_multipole_order"] is not None:
+            cph["fmm_multipole_order"] = _validate_int_range(
+                cph["fmm_multipole_order"], "preparation.constant_ph.fmm_multipole_order", minimum=2, maximum=16
+            )
+        prep["constant_ph"] = cph
+    return prep
 
 
 def replica_seed(base_seed: int, replica_index: int) -> int:
@@ -243,6 +348,8 @@ def normalize_native_config(raw: Mapping[str, Any]) -> dict[str, Any]:
     for field in ("replicas", "random_seed"):
         if type(config[field]) is not int or config[field] < 1:
             raise ValueError(f"{field} must be >= 1")
+    if "preparation" in config and config["preparation"] is not None:
+        config["preparation"] = validate_preparation_options(config["preparation"])
     inputs = config["input"]
     if not isinstance(inputs, Mapping):
         raise ValueError("input must be an object")
@@ -274,6 +381,16 @@ def normalize_native_config(raw: Mapping[str, Any]) -> dict[str, Any]:
             render_mdp(stage["mdp"])
         elif not stage.get("mdp_file"):
             raise ValueError("native stages require mdp or mdp_file")
+        has_plumed = "plumed" in stage and stage["plumed"] is not None
+        has_plumed_file = "plumed_file" in stage and stage["plumed_file"] is not None
+        if has_plumed and has_plumed_file:
+            raise ValueError("stage cannot specify both plumed and plumed_file")
+        if has_plumed:
+            if not isinstance(stage["plumed"], str) or not stage["plumed"].strip():
+                raise ValueError("stage plumed must be a non-empty string")
+        if has_plumed_file:
+            if not isinstance(stage["plumed_file"], str) or not stage["plumed_file"].strip():
+                raise ValueError("stage plumed_file must be a non-empty string")
     execution = config.get("execution")
     if not isinstance(execution, Mapping):
         raise ValueError("execution must be an object")
@@ -301,6 +418,8 @@ def normalize_native_config(raw: Mapping[str, Any]) -> dict[str, Any]:
         ids.add(identity)
         if inputs.get("tpr") and window.get("coordinates"):
             raise ValueError("compiled TPR input cannot be changed by window coordinates")
+        if "ph" in window and window["ph"] is not None:
+            window["ph"] = _validate_ph_value(window["ph"], "window.ph")
         for name, entries in (window.get("mdp") or {}).items():
             if name not in names:
                 raise ValueError("window MDP must name an existing stage")
@@ -310,6 +429,30 @@ def normalize_native_config(raw: Mapping[str, Any]) -> dict[str, Any]:
 
 def lane_count(config: Mapping[str, Any]) -> int:
     return int(config["replicas"]) * ((len(config.get("windows") or []) or 1) if config.get("schema") == NATIVE_JOB_SCHEMA else 1)
+
+
+def _find_mdp_key(mdp: Mapping[str, Any], canonical: str) -> str | None:
+    norm = canonical.lower().replace("_", "-")
+    for key in mdp:
+        if key.lower().replace("_", "-") == norm:
+            return key
+    return None
+
+
+def _infer_cphmd_backend(config: Mapping[str, Any]) -> str | None:
+    prep = config.get("preparation")
+    if isinstance(prep, Mapping):
+        cph = prep.get("constant_ph")
+        if isinstance(cph, Mapping):
+            backend = str(cph.get("backend") or "").strip().lower()
+            if backend in _CPHMD_BACKENDS:
+                return backend
+    pid = str((config.get("chemistry") or {}).get("profile_id") or "").strip()
+    if pid.startswith("cphmd_fmm_"):
+        return "fmm"
+    if pid.startswith("cphmd_phbuilder_"):
+        return "phbuilder"
+    return None
 
 
 def lane_config(config: Mapping[str, Any], replica_index: int) -> dict[str, Any]:
@@ -328,6 +471,43 @@ def lane_config(config: Mapping[str, Any], replica_index: int) -> dict[str, Any]
         for key in ("coordinates", "coordinates_sha256", "coordinates_bytes"):
             if key in window:
                 lane["input"][key] = window[key]
+
+    window_ph = window.get("ph")
+    if window_ph is not None:
+        ph_value = _validate_ph_value(window_ph, "window.ph")
+        prep = lane.get("preparation")
+        if isinstance(prep, dict):
+            if isinstance(prep.get("constant_ph"), dict):
+                prep["constant_ph"]["ph"] = ph_value
+            if "ph" in prep and prep["ph"] is not None:
+                prep["ph"] = ph_value
+        backend = _infer_cphmd_backend(lane)
+        mdp_ph_key = (
+            "constantph-fixed-ph" if backend == "fmm"
+            else "lambda-dynamics-simulation-ph" if backend == "phbuilder"
+            else None
+        )
+        if mdp_ph_key is not None:
+            for stage in lane["stages"]:
+                mdp = stage.get("mdp")
+                if not isinstance(mdp, dict):
+                    continue
+                existing_key = _find_mdp_key(mdp, mdp_ph_key)
+                integrator_key = _find_mdp_key(mdp, "integrator")
+                integrator = str(mdp[integrator_key]).strip().lower() if integrator_key is not None else ""
+                cph_enable_key = _find_mdp_key(
+                    mdp, "constantph-enable" if backend == "fmm" else "lambda-dynamics"
+                )
+                cph_enabled = (
+                    str(mdp[cph_enable_key]).strip().lower() == "yes"
+                    if cph_enable_key is not None
+                    else False
+                )
+                if existing_key is not None:
+                    mdp[existing_key] = ph_value
+                elif cph_enabled or (integrator not in _MINIMIZERS):
+                    mdp[mdp_ph_key] = ph_value
+
     for stage in lane["stages"]:
         override = (window.get("mdp") or {}).get(stage["name"], {})
         if override:
