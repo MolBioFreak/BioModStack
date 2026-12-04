@@ -110,6 +110,39 @@ def run_native_wham(manifests, request, output_dir, *, gmx="gmx", gromacs_contai
     return result
 
 
+def _load_cphmd_replica_reports(
+    analysis_root: Path,
+    completed_records: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    reports: list[dict[str, Any]] = []
+    for item in completed_records:
+        if item.get("status") == "failed":
+            continue
+        artifacts = item.get("artifacts") or []
+        report_record = next(
+            (
+                art
+                for art in artifacts
+                if art.get("semantic_role") in {"md_analysis_report", "analysis_summary"}
+                or art.get("name") in {"analysis_report", "summary"}
+            ),
+            None,
+        )
+        if report_record is None:
+            continue
+        relative = report_record.get("path")
+        if not isinstance(relative, str) or not relative.endswith(".json"):
+            continue
+        report_path = _contained_regular_file(analysis_root, relative)
+        try:
+            payload = json.loads(report_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, json.JSONDecodeError):
+            continue
+        if isinstance(payload, dict) and isinstance(payload.get("constant_ph"), dict):
+            reports.append(payload)
+    return reports
+
+
 def collect_analysis(
     child_status_path: Path, aggregate_manifest: Path, output_dir: Path,
     *, spawn_receipt: Path | None = None, gmx: str = "gmx", gromacs_container: str | None = None,
@@ -276,6 +309,20 @@ def collect_analysis(
         result_path = analysis_root / "wham" / "result.json"
         publish_json_immutable(result, result_path)
         collection["wham"] = {"path": "wham/result.json", "bytes": result_path.stat().st_size, "sha256": _sha256(result_path)}
+    cphmd_reports = _load_cphmd_replica_reports(analysis_root, completed_records)
+    if cphmd_reports and (is_complete or optional):
+        from .cphmd_analysis import aggregate_cphmd_titration
+
+        titration = aggregate_cphmd_titration(cphmd_reports)
+        if titration is not None:
+            titration_path = analysis_root / "cphmd_titration.json"
+            publish_json_immutable(titration, titration_path)
+            collection["cphmd_titration"] = {
+                "path": "cphmd_titration.json",
+                "bytes": titration_path.stat().st_size,
+                "sha256": _sha256(titration_path),
+                "status": titration["status"],
+            }
     if is_complete or optional:
         publish_json_immutable(collection, analysis_root / "manifest.json")
     else:

@@ -14,6 +14,7 @@ from typing import Any, Mapping
 
 from .analyzers import prepare_specialized_analyzers
 from .contract import atom_order_identity, build_atom_order_manifest
+from .cphmd_analysis import analyze_replica_cphmd
 
 ANALYSIS_SCHEMA = "bms.md.analysis.v1"
 METHOD = "md_backbone_rmsd_v1"
@@ -305,6 +306,34 @@ def _base_report(
     }
 
 
+def _attach_constant_ph(
+    report: dict[str, Any],
+    manifest_path: Path,
+    manifest: Mapping[str, Any],
+    *,
+    max_points: int,
+) -> None:
+    options = manifest.get("config", {}).get("analysis") or {}
+    raw_discard = options.get("cphmd_discard_fraction", 0.0)
+    discard_fraction = float(raw_discard) if raw_discard is not None else 0.0
+    try:
+        constant_ph = analyze_replica_cphmd(
+            manifest_path,
+            manifest,
+            max_points=max_points,
+            discard_fraction=discard_fraction,
+        )
+    except MDAnalysisContractError:
+        raise
+    except Exception as exc:
+        raise MDAnalysisContractError(
+            "MD_ANALYSIS_CPHMD_FAILED",
+            f"constant-pH analysis failed: {exc}",
+        ) from exc
+    if constant_ph is not None:
+        report["constant_ph"] = constant_ph
+
+
 def _analyze_manifest_from_snapshots(
     manifest_path: Path,
     *,
@@ -434,6 +463,7 @@ def _analyze_manifest_from_snapshots(
                     for analyzer in specialized:
                         analyzer.sample(int(ts.frame), float(ts.time))
             report["specialized_analyzers"] = states + [analyzer.result() for analyzer in specialized]
+            _attach_constant_ph(report, manifest_path, manifest, max_points=max_points)
             report["analysis_identity_sha256"] = analysis_identity_sha256(report)
             return report
 
@@ -623,6 +653,7 @@ def _analyze_manifest_from_snapshots(
             raise MDAnalysisContractError("MD_ANALYSIS_ARTIFACT_MISSING", "verified artifact disappeared during analysis") from exc
         if not stat.S_ISREG(current_stat.st_mode) or _stat_fingerprint(current_stat) != expected_fp:
             raise MDAnalysisContractError("MD_ANALYSIS_HASH_MISMATCH", "verified artifact changed during analysis")
+    _attach_constant_ph(report, manifest_path, manifest, max_points=max_points)
     report["analysis_identity_sha256"] = analysis_identity_sha256(report)
     return report
 
