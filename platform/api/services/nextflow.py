@@ -5728,7 +5728,7 @@ def _apply_model_specific_nextflow_params(
         params.setdefault('diffusion_method', 'boltzgen')
         if model_id == 'antibody_denovo':
             from services.boltzgen_request_compatibility import compile_boltzgen_settings
-            params = compile_boltzgen_settings(params)
+            params = compile_boltzgen_settings(params, mode=mode)
         # For BoltzGen: Apply all BoltzGen-specific parameter mappings
         # These were previously in global param_mapping and broke other workflows!
         if 'boltzgen_binding_site_residues' not in params:

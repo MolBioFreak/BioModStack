@@ -280,7 +280,16 @@ function NativeGenerationWorkbench({ adapter, jobId, status, launchContextId, se
     const returnCandidate = new URLSearchParams(window.location.search).get('native_candidate');
     const localSelection = local && (returnCandidate == null || local.key === returnCandidate)
         && (local.scope === scope || (!selectedDesignId && artifactId == null && targetState == null)) ? local : undefined;
-    const activeId = localSelection?.key ?? (selectedDesignId ? cohort.find(entry => byId.get(entry.id)?.design_id === selectedDesignId)?.id : returnCandidate ?? (artifactId ? cohort.find(entry => byId.get(entry.id)?.structures?.some(doc => doc.artifact_id === artifactId))?.id : cohort[0]?.id));
+    const defaultColdEntry = cohort.find(entry => {
+        const item = byId.get(entry.id);
+        if (!item) return false;
+        const outcome = nativeComparisonOutcome(item) || String(entry.values.outcome ?? entry.values.disposition ?? '');
+        return nativeOutcomePopulation(outcome) === 'passed' && Boolean(item.design_id || item.structures?.length);
+    }) ?? cohort.find(entry => {
+        const item = byId.get(entry.id);
+        return Boolean(item?.design_id || item?.structures?.length);
+    }) ?? cohort[0];
+    const activeId = localSelection?.key ?? (selectedDesignId ? cohort.find(entry => byId.get(entry.id)?.design_id === selectedDesignId)?.id : returnCandidate ?? (artifactId ? cohort.find(entry => byId.get(entry.id)?.structures?.some(doc => doc.artifact_id === artifactId))?.id : defaultColdEntry?.id));
     const row = activeId ? byId.get(activeId) : undefined;
     const focusedInspection = useRef(false);
     useEffect(() => {

@@ -30,7 +30,7 @@ if str(SCRIPTS_DIR) not in sys.path:
 from Bio.PDB import MMCIFParser, PDBIO, PDBParser, Superimposer
 
 from opendde_chemistry import MODEL_VERSION, WEIGHTS_LICENSE, validate_checkpoint_name
-from scientific_alignment_identity import validate_scientific_revision, validate_scientific_roles
+from scientific_alignment_identity import apply_explicit_residue_identities, validate_residue_identities_schema, validate_scientific_revision, validate_scientific_roles
 
 ALIGNED_ERROR_FORMAT = 'opendde_full_json'
 ALIGNED_ERROR_MATRIX_KEY = 'token_pair_pae'
@@ -80,7 +80,11 @@ def load_chain_roles(path: Path | None, *, strict: bool = False) -> dict[str, di
             roles = binder + target
             if any(not isinstance(c, str) or not c or c != c.strip() or ',' in c for c in roles) or len(set(roles)) != len(roles):
                 raise ValueError(f'Ambiguous or overlapping producer roles for {name}')
-            validated[name] = {'binder_chain_ids': binder, 'target_chain_ids': target}
+            entry_payload = {'binder_chain_ids': binder, 'target_chain_ids': target}
+            if entry.get('residue_identities') is not None:
+                validate_residue_identities_schema(entry['residue_identities'])
+                entry_payload['residue_identities'] = entry['residue_identities']
+            validated[name] = entry_payload
         return validated
     chain_roles: dict[str, dict[str, list[str]]] = {}
     for entry in entries:
@@ -92,6 +96,7 @@ def load_chain_roles(path: Path | None, *, strict: bool = False) -> dict[str, di
         chain_roles[name] = {
             'binder_chain_ids': [str(cid).strip() for cid in entry.get('binder_chain_ids', []) if str(cid).strip()],
             'target_chain_ids': [str(cid).strip() for cid in entry.get('target_chain_ids', []) if str(cid).strip()],
+            **({'residue_identities': entry['residue_identities']} if isinstance(entry.get('residue_identities'), dict) else {}),
         }
     return chain_roles
 
@@ -511,7 +516,10 @@ def align_structure(task_args):
                         f'Could not determine binder/target chains. design_chains={sorted(ref_chain_ids)} opendde_chains={sorted(mobile_chain_ids)}'
                     )
 
-            if revision is None:
+            residue_identities = meta.get('residue_identities')
+            if residue_identities is not None:
+                apply_explicit_residue_identities(ref_structure, mobile_structure, residue_identities)
+            elif revision is None:
                 renumber_mobile_residues_by_order(
                     ref_structure,
                     mobile_structure,
@@ -541,7 +549,10 @@ def align_structure(task_args):
                 'final_target_rmsd': round(rmsd_target, 2),
             }
         else:
-            if revision is None:
+            residue_identities = meta.get('residue_identities')
+            if residue_identities is not None:
+                apply_explicit_residue_identities(ref_structure, mobile_structure, residue_identities)
+            elif revision is None:
                 renumber_mobile_residues_by_order(ref_structure, mobile_structure, chains=None)
             ref_atoms, mobile_atoms = get_matched_ca_atoms(ref_structure, mobile_structure, None, **rev_kwargs)
             superimposer = Superimposer()
@@ -720,6 +731,7 @@ def main(argv: list[str] | None = None) -> int:
             'seed': _parse_int_or_str(seed_token),
             'sample_rank': _parse_int_or_str(sample_rank_str),
             'validation_conditioning': validation_conditioning,
+            'residue_identities': resolved_roles.get('residue_identities'),
         }
         tasks.append((
             design_path,

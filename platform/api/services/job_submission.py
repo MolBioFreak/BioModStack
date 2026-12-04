@@ -1770,7 +1770,7 @@ async def _create_job(
         )
         if scientific_revision == 1 and normalized_model_id in {'boltzgen', 'boltzgen_child'}:
             from services.boltzgen_request_compatibility import compile_boltzgen_settings
-            job_data.params = compile_boltzgen_settings(job_data.params)
+            job_data.params = compile_boltzgen_settings(job_data.params, mode=normalized_mode)
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 

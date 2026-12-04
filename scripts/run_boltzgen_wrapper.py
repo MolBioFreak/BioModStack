@@ -507,9 +507,23 @@ def main():
     
     for batch_dir in batch_dirs:
         # Prefer final ranked outputs; fallback to intermediate outputs.
+        # Stop at the highest-priority directory containing ranked CIFs so
+        # 1-based final_*_designs and 0-based intermediate_ranked_*_designs
+        # mirrors of the same structures are never double-converted.
+        ranked_dir = batch_dir / "final_ranked_designs"
+        extra_final = (
+            sorted(p for p in ranked_dir.glob("final_*_designs") if p.is_dir() and p.name != "final_30_designs")
+            if ranked_dir.exists() else []
+        )
+        extra_inter = (
+            sorted(p for p in ranked_dir.glob("intermediate_ranked_*_designs") if p.is_dir() and p.name != "intermediate_ranked_10_designs")
+            if ranked_dir.exists() else []
+        )
         preferred_globs = [
-            batch_dir / "final_ranked_designs" / "final_30_designs",
-            batch_dir / "final_ranked_designs" / "intermediate_ranked_10_designs",
+            ranked_dir / "final_30_designs",
+            *extra_final,
+            ranked_dir / "intermediate_ranked_10_designs",
+            *extra_inter,
         ]
         fallback_globs = [
             batch_dir / "intermediate_designs_inverse_folded",
@@ -520,12 +534,18 @@ def main():
         candidate_cifs = []
         for search_dir in preferred_globs:
             if search_dir.exists():
-                candidate_cifs.extend(search_dir.rglob("*.cif"))
+                found = [p for p in sorted(search_dir.rglob("*.cif")) if "/before_refolding/" not in str(p)]
+                if found:
+                    candidate_cifs = found
+                    break
 
         if not candidate_cifs:
             for search_dir in fallback_globs:
                 if search_dir.exists():
-                    candidate_cifs.extend(search_dir.rglob("*.cif"))
+                    found = [p for p in sorted(search_dir.rglob("*.cif")) if "/before_refolding/" not in str(p)]
+                    if found:
+                        candidate_cifs = found
+                        break
 
         if not candidate_cifs:
             continue

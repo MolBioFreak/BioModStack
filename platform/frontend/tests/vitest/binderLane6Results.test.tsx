@@ -584,4 +584,39 @@ describe('Lane 6 native binder results, comparison, stats scope, exact-MODEL pre
         const receiptKeyInput = tree!.root.findByProps({ 'aria-label': 'Receipt candidate key' });
         expect(receiptKeyInput.props.value).toBe('idx-999:0');
     });
+
+    it('W6: cold load skips leading rejected/unevaluable BoltzGen candidates and opens first passed inspectable candidate', async () => {
+        const missingRow: NativeGenerationRecord = {
+            candidate_id: 'rank0_missing',
+            candidate_key: 'rank0_missing',
+            disposition: 'unevaluable_missing',
+            selected: false,
+            structures: [],
+        };
+        const invalidRow: NativeGenerationRecord = {
+            candidate_id: 'rank1_invalid',
+            candidate_key: 'rank1_invalid',
+            disposition: 'invalid_evidence',
+            selected: false,
+            structures: [
+                {
+                    artifact_id: 'bg-rejected-art',
+                    primary: true,
+                    sha256: '9'.repeat(64),
+                    logical_path: 'boltzgen/raw/rank1_invalid.pdb',
+                    download_url: '/api/files/download/results/rank1_invalid.pdb',
+                },
+            ],
+        };
+        installTransport({
+            job: bgJob,
+            modelId: 'boltzgen',
+            records: [missingRow, invalidRow, bgRetainedRecord],
+        });
+
+        await mount(<NativeBinderGenerationResults jobId='bg-job' status='completed' />);
+        expect(viewerCalls.urls).toEqual(['/api/files/download/results/bg_keep_1.pdb']);
+        const exactIdInput = tree!.root.findByProps({ 'aria-label': 'Exact candidate identifier' });
+        expect(exactIdInput.props.value).toBe('bg_keep_1');
+    });
 });

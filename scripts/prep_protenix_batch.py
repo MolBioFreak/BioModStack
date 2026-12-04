@@ -70,6 +70,7 @@ def extract_chain_sequences(
     chain_filter: set[str] | None = None,
     model_number: int | None = None,
     residue_positions: dict[tuple[str, int, str], int] | None = None,
+    residue_identities: dict[str, list[list[object]]] | None = None,
 ) -> list[tuple[str, str]]:
     chain_sequences: "OrderedDict[str, list[str]]" = OrderedDict()
     seen_residues: dict[str, set[tuple[int, str]]] = {}
@@ -122,6 +123,8 @@ def extract_chain_sequences(
             chain_sequences[chain_id].append(aa)
             if residue_positions is not None:
                 residue_positions[(chain_id, res_num, insertion_code)] = len(chain_sequences[chain_id])
+            if residue_identities is not None:
+                residue_identities.setdefault(chain_id, []).append([res_num, insertion_code, res_name])
 
     return [(chain_id, "".join(seq)) for chain_id, seq in chain_sequences.items() if seq]
 
@@ -582,10 +585,15 @@ def main() -> None:
     all_target_chain_ids: list[str] = []
     for pdb_path in pdb_files:
         residue_positions: dict[tuple[str, int, str], int] = {}
+        entry_residue_identities: dict[str, list[list[object]]] = {}
         if args.external_target_as_target:
             if target_pdb is None:
                 raise ValueError("--external-target-as-target requires --target_pdb")
-            source_chain_sequences = extract_chain_sequences(pdb_path, model_number=1)
+            source_identities: dict[str, list[list[object]]] = {}
+            target_identities: dict[str, list[list[object]]] = {}
+            source_chain_sequences = extract_chain_sequences(
+                pdb_path, model_number=1, residue_identities=source_identities
+            )
             if not source_chain_sequences:
                 raise ValueError(f"No amino-acid binder chains found in {pdb_path}")
             source_chain_ids = [chain_id for chain_id, _seq in source_chain_sequences]
@@ -594,6 +602,7 @@ def main() -> None:
                 chain_filter=target_chains or None,
                 model_number=args.target_model_number,
                 residue_positions=residue_positions,
+                residue_identities=target_identities,
             )
             if not external_target_sequences:
                 raise ValueError(
@@ -617,6 +626,12 @@ def main() -> None:
                 target_chain_count=len(target_source_chain_ids),
             )
             target_alias_map = dict(zip(target_source_chain_ids, target_alias_ids))
+            for cid in binder_chain_ids:
+                if cid in source_identities:
+                    entry_residue_identities[cid] = list(source_identities[cid])
+            for src_cid in target_source_chain_ids:
+                if src_cid in target_identities:
+                    entry_residue_identities[target_alias_map[src_cid]] = list(target_identities[src_cid])
             target_sequences = [
                 (target_alias_map[chain_id], sequence)
                 for chain_id, sequence in external_target_sequences
@@ -642,7 +657,16 @@ def main() -> None:
                     target_model_number=args.target_model_number,
                 )
         else:
-            entry_sequences = extract_chain_sequences(pdb_path, model_number=1, residue_positions=residue_positions)
+            source_identities: dict[str, list[list[object]]] = {}
+            entry_sequences = extract_chain_sequences(
+                pdb_path,
+                model_number=1,
+                residue_positions=residue_positions,
+                residue_identities=source_identities,
+            )
+            for cid, _seq in entry_sequences:
+                if cid in source_identities:
+                    entry_residue_identities[cid] = list(source_identities[cid])
             binder_chain_ids_for_entry, target_chain_ids_for_entry = infer_internal_chain_roles(
                 entry_sequences,
                 default_binder_chains=default_binder_chains,
@@ -673,6 +697,7 @@ def main() -> None:
                 "name": pdb_path.stem,
                 "binder_chain_ids": list(binder_chain_ids_for_entry),
                 "target_chain_ids": list(target_chain_ids_for_entry),
+                "residue_identities": entry_residue_identities,
             }
         )
         all_binder_chain_ids.extend(binder_chain_ids_for_entry)

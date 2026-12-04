@@ -495,6 +495,14 @@ def candidate_roles(owner, design, request):
                     or roles.get('target') or roles.get('target_chains') or declared_target
                     or params.get('target_chains') or params.get('target_chain')
                     or params.get('antigen_chains') or params.get('antigen_chain'))
+    if (not binder or not target) and getattr(owner, 'model_id', None) in {'boltzgen', 'boltzgen_child'}:
+        from services.binder_diagnostic_selection import boltzgen_chain_roles
+        bg_roles = boltzgen_chain_roles(owner, design)
+        if isinstance(bg_roles, dict):
+            if not binder:
+                binder = chains(request.binder_chains or bg_roles.get('binder_chains'))
+            if not target:
+                target = chains(request.target_chains or bg_roles.get('target_chains'))
     if not binder:
         raise ValueError('Candidate has no declared binder chain roles; set binder_round.binder_chains')
     return binder, target

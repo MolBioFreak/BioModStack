@@ -221,11 +221,14 @@ async def ingest(job, output, session, *, commit=True):
     revalidate_prepared_publication(root, receipt)
     # Entire set has been checked. Only now may review cleanup and writes occur.
     await session.execute(delete(Design).where(Design.job_id == job.id, Design.source_stage.is_not(None)))
+    from services.binder_diagnostic_selection import boltzgen_chain_roles
     for candidate, item in prepared.items():
         payload = item['payload']
         design_id = str(uuid.uuid4())
+        role_map = boltzgen_chain_roles(job, item['artifacts']['structure']['path'], payload)
         design = Design(id=design_id, job_id=job.id, name=candidate, producer_model_id='boltzgen',
             pdb_path=item['artifacts']['structure']['path'], json_path=item['artifacts']['metrics']['path'],
+            review_role_map=role_map,
             confidence_metrics={**payload, 'core_protein_scientific_contract': 1,
                                 'core_protein_scientific': scalar_block(item, design_id),
                                 'core_protein_candidate_artifacts': item['artifacts']})

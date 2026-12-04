@@ -256,7 +256,7 @@ include { BoltzFromSequence } from '../modules/structure_prediction'
 include { ANARCII } from '../modules/utils/anarci'
 include { PredictTargetComplex } from '../modules/predict_target_complex'
 include { FrustratometerParentFanout } from '../modules/frustratometer_parent.nf'
-include { BatchBoltzValidation ; BatchProtenixValidation ; BatchESMFold2Validation ; BatchOpenDDEValidation } from '../modules/antibody_batch'
+include { BatchBoltzValidation ; AlignBoltzValidation ; BatchProtenixValidation ; BatchESMFold2Validation ; BatchOpenDDEValidation } from '../modules/antibody_batch'
 
 include { FinalizeSequentialValidationOutputs ; FinalizeTerminalAntibodyOutputs } from '../modules/antibody_output_finalization'
 

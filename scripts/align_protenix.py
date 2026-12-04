@@ -16,7 +16,7 @@ import math
 import shutil
 import sys
 from multiprocessing import Pool
-from scientific_alignment_identity import validate_scientific_revision, validate_scientific_roles
+from scientific_alignment_identity import apply_explicit_residue_identities, validate_residue_identities_schema, validate_scientific_revision, validate_scientific_roles
 from pathlib import Path
 from typing import Iterable
 
@@ -66,7 +66,11 @@ def load_chain_roles(path: Path | None, *, strict: bool = False) -> dict[str, di
             roles = binder + target
             if any(not isinstance(c, str) or not c or c != c.strip() or ',' in c for c in roles) or len(set(roles)) != len(roles):
                 raise ValueError(f"Ambiguous or overlapping producer roles for {name}")
-            validated[name] = {"binder_chain_ids": binder, "target_chain_ids": target}
+            entry_payload = {"binder_chain_ids": binder, "target_chain_ids": target}
+            if entry.get("residue_identities") is not None:
+                validate_residue_identities_schema(entry["residue_identities"])
+                entry_payload["residue_identities"] = entry["residue_identities"]
+            validated[name] = entry_payload
         return validated
     chain_roles: dict[str, dict[str, list[str]]] = {}
     for entry in entries:
@@ -86,6 +90,7 @@ def load_chain_roles(path: Path | None, *, strict: bool = False) -> dict[str, di
                 for chain_id in entry.get("target_chain_ids", [])
                 if str(chain_id).strip()
             ],
+            **({"residue_identities": entry["residue_identities"]} if isinstance(entry.get("residue_identities"), dict) else {}),
         }
     return chain_roles
 
@@ -289,7 +294,9 @@ def find_full_data_sidecar(summary_json: Path) -> Path | None:
 
 def align_structure(args):
     design_path, json_path, output_dir, design_type, binder_chains_arg, target_chains_arg, geometry_mode, strict_target_rmsd = args[:8]
-    revision, chain_map = args[8:] if len(args) > 8 else (None, None)
+    revision = args[8] if len(args) > 8 else None
+    chain_map = args[9] if len(args) > 9 else None
+    residue_identities = args[10] if len(args) > 10 else None
 
     try:
         validate_scientific_revision(revision)
@@ -367,7 +374,9 @@ def align_structure(args):
                         f"design_chains={sorted(ref_chain_ids)} protenix_chains={sorted(mobile_chain_ids)}"
                     )
 
-            if revision is None:
+            if residue_identities is not None:
+                apply_explicit_residue_identities(ref_structure, mobile_structure, residue_identities)
+            elif revision is None:
                 renumber_mobile_residues_by_order(
                     ref_structure,
                     mobile_structure,
@@ -406,7 +415,9 @@ def align_structure(args):
                     f"anchored target drift {rmsd_target:.2f}A exceeded threshold {strict_target_rmsd:.2f}A"
                 )
         else:
-            if revision is None:
+            if residue_identities is not None:
+                apply_explicit_residue_identities(ref_structure, mobile_structure, residue_identities)
+            elif revision is None:
                 renumber_mobile_residues_by_order(ref_structure, mobile_structure, chains=None)
             ref_atoms, mobile_atoms = get_matched_ca_atoms(ref_structure, mobile_structure, None, **({"contract_revision": revision} if revision is not None else {}))
             superimposer = Superimposer()
@@ -517,20 +528,21 @@ def main() -> None:
         binder_chain_csv = ",".join(resolved_roles.get("binder_chain_ids") or []) or args.binder_chains
         target_chain_csv = ",".join(resolved_roles.get("target_chain_ids") or []) or args.target_chains
 
-        tasks.append(
-            (
-                design_path,
-                json_file,
-                args.output_dir,
-                args.design_type,
-                binder_chain_csv,
-                target_chain_csv,
-                args.geometry_mode,
-                args.strict_target_rmsd,
-                args.core_protein_scientific_contract,
-                chain_map,
-            )
+        task_entry = (
+            design_path,
+            json_file,
+            args.output_dir,
+            args.design_type,
+            binder_chain_csv,
+            target_chain_csv,
+            args.geometry_mode,
+            args.strict_target_rmsd,
+            args.core_protein_scientific_contract,
+            chain_map,
         )
+        if resolved_roles.get("residue_identities") is not None:
+            task_entry = (*task_entry, resolved_roles["residue_identities"])
+        tasks.append(task_entry)
 
     if not tasks:
         logger.error("No alignable Protenix tasks were found")

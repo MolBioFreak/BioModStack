@@ -140,7 +140,7 @@ def workflow_params(job: Any, params: Mapping) -> dict:
         result[REVISION_KEY] = revision
         if getattr(job, 'model_id', None) in {'boltzgen', 'boltzgen_child'}:
             from services.boltzgen_request_compatibility import compile_boltzgen_settings
-            result = compile_boltzgen_settings(result)
+            result = compile_boltzgen_settings(result, mode=getattr(job, 'mode', None))
         declaration = (getattr(job, 'provenance', None) or {}).get('fampnn_analysis_declaration')
         if declaration is not None:
             result['fampnn_analysis_declaration'] = deepcopy(declaration)

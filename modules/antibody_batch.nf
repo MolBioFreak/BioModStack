@@ -233,6 +233,7 @@ process BatchProtenixValidation {
     def enable_fusion = (params.protenix_enable_fusion == true || params.protenix_enable_fusion == 'true' || params.protenix_enable_fusion == null)
     def use_msa = (params.protenix_use_msa == true || params.protenix_use_msa == 'true' || params.protenix_use_msa == null)
     def msa_backend = params.protenix_msa_backend ?: 'auto'
+    def enableAutoPocket = (params.protenix_auto_pocket_if_missing == true || params.protenix_auto_pocket_if_missing == 'true')
     def externalTargetAsTarget = (
         params.protenix_external_target_as_target == true ||
         params.protenix_external_target_as_target == 'true' ||
@@ -295,7 +296,7 @@ process BatchProtenixValidation {
         --target_pdb "${params.target_pdb}" \\
         --target_chains "${params.antigen_chains ?: params.target_chains ?: ''}" \\
         ${params.epitope_residues ? '--epitope_residues "' + params.epitope_residues + '"' : ''} \\
-        --auto_pocket_if_missing \\
+        ${enableAutoPocket ? '--auto_pocket_if_missing' : ''} \\
         --auto_pocket_max_residues ${params.protenix_auto_pocket_residue_count ?: 24} \\
         --pocket_max_distance ${params.protenix_pocket_max_distance ?: 8.0} \\
         ${externalTargetAsTarget ? '--external-target-as-target' : ''} \\

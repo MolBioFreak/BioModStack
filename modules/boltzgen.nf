@@ -176,6 +176,9 @@ process FilterBoltzGen {
     def alpha = params.get('boltzgen_alpha') != null ? params.get('boltzgen_alpha') : '0.01'
     def filterBiased = params.containsKey('boltzgen_filter_biased') ? (params.get('boltzgen_filter_biased') != false) : true
     def metricsOverride = params.get('boltzgen_metrics_override') ?: ''
+    if (!metricsOverride && (params.get('boltzgen_protocol') in ['protein-anything', 'peptide-anything', 'nanobody-anything', 'antibody-anything']) && params.get('boltzgen_rank_affinity_probability_weight') == null) {
+        metricsOverride = 'affinity_probability=none'
+    }
     def additionalFilters = params.get('boltzgen_additional_filters') ?: ''
     def sizeBuckets = params.get('boltzgen_size_buckets') ?: ''
 

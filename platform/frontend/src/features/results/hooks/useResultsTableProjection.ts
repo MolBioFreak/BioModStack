@@ -163,10 +163,16 @@ export function useResultsTableProjection(core: ResultsCoreState, jobsState: Res
     // Reward-table and timing rows are observations, not generated candidates; the page reports the
     // molecular count separately, and the raw total is the fallback when it does not.
     const publishedNativeTotal = publishedNativeTotalQuery.data?.record_counts?.molecular_records ?? publishedNativeTotalQuery.data?.total;
+    const publishedNativeReceipt = publishedNativeTotalQuery.data?.receipt as Record<string, unknown> | undefined;
     const activeBadgeLabel = useMemo(() => {
         if (activeJob?.model_id === 'bindcraft2') return 'Campaign results';
         if (nativeSequenceResultKind(activeJob)) return 'Native sequence results';
-        if (publishedNativeJob) return publishedNativeTotal == null ? 'Native results' : `${publishedNativeTotal.toLocaleString()} generated candidates`;
+        if (publishedNativeJob) {
+            if (activeJob?.model_id === 'boltzgen' && typeof publishedNativeReceipt?.final_count === 'number' && typeof publishedNativeReceipt?.input_count === 'number') {
+                return `${publishedNativeReceipt.final_count.toLocaleString()} passed · ${publishedNativeReceipt.input_count.toLocaleString()} evaluated`;
+            }
+            return publishedNativeTotal == null ? 'Native results' : `${publishedNativeTotal.toLocaleString()} generated candidates`;
+        }
         if (isPostRFantibodyReview && reviewSelectionRequired) {
             return 'Select a review source';
         }
@@ -177,7 +183,7 @@ export function useResultsTableProjection(core: ResultsCoreState, jobsState: Res
             return `${tableDesigns.length.toLocaleString()} visible`;
         }
         return `${totalDesigns.toLocaleString()} designs`;
-    }, [activeJob, publishedNativeJob, publishedNativeTotal, activeCurrentSetLabel, isPostRFantibodyReview, outputSourceFilter, reviewSelectionRequired, tableDesigns.length, totalDesigns]);
+    }, [activeJob, publishedNativeJob, publishedNativeTotal, publishedNativeReceipt, activeCurrentSetLabel, isPostRFantibodyReview, outputSourceFilter, reviewSelectionRequired, tableDesigns.length, totalDesigns]);
     const paginationSubject = isPostRFantibodyReview
         ? reviewSelectionRequired
             ? 'outputs'

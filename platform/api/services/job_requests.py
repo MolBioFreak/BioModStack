@@ -1113,7 +1113,7 @@ def normalize_job_request(job_data: JobCreate, *, registry=None, md_input_resolv
     if (normalized_model_id, normalized_mode) == ('antibody_denovo', 'nanobody_binder'):
         from services.boltzgen_request_compatibility import compile_boltzgen_settings
         try:
-            job_data.params = compile_boltzgen_settings(job_data.params)
+            job_data.params = compile_boltzgen_settings(job_data.params, mode=normalized_mode)
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
     if normalized_model_id == "protein_modification_experimental" and normalized_mode == "region_redesign":

@@ -21,7 +21,41 @@ class BoltzGenRankWeights(BaseModel):
     filter_rmsd: float | None = Field(default=1., gt=0, allow_inf_nan=False)
 
 
-def compile_boltzgen_settings(params):
+BOLTZGEN_AFFINITY_PROTOCOLS = frozenset({'protein-small_molecule'})
+BOLTZGEN_NON_AFFINITY_PROTOCOLS = frozenset({
+    'protein-anything', 'peptide-anything', 'nanobody-anything', 'antibody-anything',
+})
+BOLTZGEN_AFFINITY_MODES = frozenset({
+    'ligand_binder', 'ntp_binder', 'scaffold_around_ligand', 'backbone_docking',
+})
+BOLTZGEN_NON_AFFINITY_MODES = frozenset({
+    'protein_binder', 'peptide_binder', 'nanobody_binder', 'antibody_binder',
+})
+
+
+def _default_affinity_probability_weight(params, *, mode=None) -> float | None:
+    """BoltzGen emits affinity_probability only under protein-small_molecule."""
+    protocol = str(params.get('boltzgen_protocol') or params.get('protocol') or '').strip().lower()
+    if protocol in BOLTZGEN_AFFINITY_PROTOCOLS:
+        return 1.0
+    if protocol in BOLTZGEN_NON_AFFINITY_PROTOCOLS:
+        return None
+    effective_mode = str(
+        mode or params.get('boltzgen_mode') or params.get('boltzgen_generation_mode') or params.get('mode') or ''
+    ).strip().lower()
+    if effective_mode in BOLTZGEN_AFFINITY_MODES:
+        return 1.0
+    if effective_mode in BOLTZGEN_NON_AFFINITY_MODES:
+        return None
+    if any(params.get(k) for k in (
+        'boltzgen_ligand_smiles', 'ligand_smiles', 'ligand_description',
+        'boltzgen_ntp_type', 'ntp_type', 'boltzgen_ligand_pdb', 'ligand_pdb',
+    )):
+        return 1.0
+    return 1.0
+
+
+def compile_boltzgen_settings(params, *, mode=None):
     result = dict(params)
     for key in ('min_plddt', 'boltzgen_min_plddt'):
         if result.get(key) is not None:
@@ -51,6 +85,8 @@ def compile_boltzgen_settings(params):
             if name in values and value != values[name]:
                 raise ValueError('conflicting typed and legacy rank weights')
             values[name] = value
+    if 'affinity_probability' not in values:
+        values['affinity_probability'] = _default_affinity_probability_weight(result, mode=mode)
     weights = BoltzGenRankWeights.model_validate(values).model_dump()
     result.update({f'boltzgen_rank_{name}_weight': weight for name, weight in weights.items()})
     result['boltzgen_metrics_override'] = ' '.join(f'{name}={"none" if weight is None else weight}' for name, weight in weights.items())
@@ -238,7 +274,7 @@ def normalize_boltzgen_generation_request(mode, params):
             raise ValueError('Conflicting BoltzGen mode: ' + key)
     # Resolve explicitly supplied legacy weights BEFORE injecting typed defaults.
     # Otherwise a saved override would conflict with a newly injected weight=1.
-    rank = compile_boltzgen_settings(result)
+    rank = compile_boltzgen_settings(result, mode=mode)
     for name in BoltzGenRankWeights.model_fields:
         key = 'boltzgen_rank_' + name + '_weight'
         result[key] = rank[key]

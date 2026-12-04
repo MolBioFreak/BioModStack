@@ -1422,7 +1422,7 @@ async def validate_bound_job(
                 # a generated transport path is not an operator setting change.
                 requested = (job.provenance or {}).get("core_protein_requested_params")
                 try:
-                    effective = compile_boltzgen_settings(expected_job_params)
+                    effective = compile_boltzgen_settings(expected_job_params, mode=job.mode)
                 except ValueError:
                     effective = {}
                 params_match = (

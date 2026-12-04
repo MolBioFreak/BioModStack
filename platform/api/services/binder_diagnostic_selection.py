@@ -146,6 +146,186 @@ def boltzgen_targets(job):
                  chains=[c['id'] for c in components], source_bindings=identity,
                  sha256=identity_digest(identity))] if components else []
 
+_PDB_AA3_TO_1 = {
+    'ALA': 'A', 'ARG': 'R', 'ASN': 'N', 'ASP': 'D', 'CYS': 'C',
+    'GLN': 'Q', 'GLU': 'E', 'GLY': 'G', 'HIS': 'H', 'ILE': 'I',
+    'LEU': 'L', 'LYS': 'K', 'MET': 'M', 'PHE': 'F', 'PRO': 'P',
+    'SER': 'S', 'THR': 'T', 'TRP': 'W', 'TYR': 'Y', 'VAL': 'V',
+}
+
+
+def _pdb_protein_chain_sequences(pdb_path: Path) -> dict[str, str]:
+    chains_seq: dict[str, list[str]] = {}
+    seen: dict[str, set[tuple[int, str]]] = {}
+    for line in pdb_path.read_text(encoding='utf-8', errors='replace').splitlines():
+        if line.startswith('ENDMDL'):
+            if chains_seq:
+                break
+            continue
+        if not line.startswith('ATOM  ') or len(line) < 27:
+            continue
+        if line[12:16].strip() != 'CA':
+            continue
+        aa = _PDB_AA3_TO_1.get(line[17:20].strip().upper())
+        if aa is None:
+            continue
+        cid = line[21].strip()
+        if not cid:
+            continue
+        try:
+            resnum = int(line[22:26].strip())
+        except ValueError:
+            continue
+        key = (resnum, line[26].strip())
+        if key in seen.setdefault(cid, set()):
+            continue
+        seen[cid].add(key)
+        chains_seq.setdefault(cid, []).append(aa)
+    return {cid: ''.join(seq) for cid, seq in chains_seq.items() if seq}
+
+
+def boltzgen_chain_roles(job, design_or_path, payload: dict | None = None) -> dict | None:
+    """Resolve authoritative emitted output chain roles for a BoltzGen candidate.
+
+    Uses verified native correspondence, verified boltzgen_input.yaml target
+    sequences (checked against boltzgen_prepared_sha256), and native CSV
+    designed_chain_sequence/designed_sequence against actual emitted PDB chains.
+    Returns None when roles cannot be established unambiguously.
+    """
+    from paths import resolve_runtime_data_path
+
+    raw_path = design_or_path if isinstance(design_or_path, (str, Path)) else getattr(design_or_path, 'pdb_path', None)
+    if not raw_path:
+        return None
+    try:
+        pdb_path = resolve_runtime_data_path(Path(raw_path))
+    except Exception:
+        pdb_path = Path(raw_path)
+    if not pdb_path.exists():
+        return None
+    pdb_seqs = _pdb_protein_chain_sequences(pdb_path)
+    if not pdb_seqs:
+        return None
+    pdb_chains = list(pdb_seqs.keys())
+
+    design_prov = getattr(design_or_path, 'provenance', None) if not isinstance(design_or_path, (str, Path)) else None
+    if payload is None and not isinstance(design_or_path, (str, Path)):
+        cm = getattr(design_or_path, 'confidence_metrics', None)
+        if isinstance(cm, dict):
+            payload = cm
+        elif getattr(design_or_path, 'json_path', None):
+            try:
+                jp = resolve_runtime_data_path(Path(design_or_path.json_path))
+                if jp.exists():
+                    payload = json.loads(jp.read_text(encoding='utf-8'))
+            except Exception:
+                payload = None
+    payload = payload if isinstance(payload, dict) else {}
+
+    # 1. Explicit target chains from source correspondence mapping if present.
+    target_chains: list[str] = []
+    mapping = (design_prov or {}).get('target_residue_mapping') if isinstance(design_prov, dict) else None
+    if mapping is None:
+        mapping = payload.get('target_residue_mapping')
+        if isinstance(mapping, str):
+            try:
+                mapping = json.loads(mapping)
+            except (ValueError, TypeError):
+                mapping = None
+    if mapping:
+        entries = mapping if isinstance(mapping, list) else [mapping]
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            for row in (entry.get('residues') or []):
+                out_cid = ((row.get('output') or {}).get('chain_id') if isinstance(row, dict) else None)
+                if out_cid in pdb_seqs and out_cid not in target_chains:
+                    target_chains.append(out_cid)
+
+    # 2. Match verified fixed target protein sequences from boltzgen_input.yaml.
+    yaml_binder_ids: list[str] = []
+    params = getattr(job, 'params', None) or {}
+    if params.get('boltzgen_yaml_config'):
+        try:
+            target_groups = boltzgen_targets(job)
+        except Exception:
+            target_groups = []
+        target_protein_seqs: list[tuple[str, str]] = []
+        for group in target_groups:
+            for comp in group.get('components') or []:
+                if comp.get('type') == 'protein' and isinstance(comp.get('sequence'), str) and comp['sequence']:
+                    target_protein_seqs.append((str(comp.get('id') or ''), comp['sequence'].upper()))
+        if not target_chains and target_protein_seqs:
+            used_targets: set[str] = set()
+            matched_targets: list[str] = []
+            for _tid, tseq in target_protein_seqs:
+                candidates = [c for c in pdb_chains if c not in used_targets and pdb_seqs[c] == tseq]
+                if len(candidates) == 1:
+                    chosen = candidates[0]
+                elif len(candidates) > 1 and _tid in candidates:
+                    chosen = _tid
+                else:
+                    matched_targets = []
+                    break
+                used_targets.add(chosen)
+                matched_targets.append(chosen)
+            if len(matched_targets) == len(target_protein_seqs):
+                target_chains = matched_targets
+        try:
+            import yaml
+            directory = resolve_runtime_data_path(params['boltzgen_yaml_config'])
+            cfg_path = directory / 'boltzgen_input.yaml' if directory.is_dir() else directory
+            doc = yaml.safe_load(cfg_path.read_text(encoding='utf-8'))
+            for entity in (doc or {}).get('entities') or []:
+                if not isinstance(entity, dict) or not entity:
+                    continue
+                kind, spec = next(iter(entity.items()))
+                if kind == 'protein' and isinstance(spec, dict):
+                    seq_val = spec.get('sequence')
+                    eid = str(spec.get('id') or '').strip()
+                    is_designed = (not isinstance(seq_val, str)) or (not seq_val.isalpha()) or (
+                        params.get('boltzgen_binder_sequence') and seq_val == params.get('boltzgen_binder_sequence')
+                    )
+                    if is_designed and eid and eid not in yaml_binder_ids:
+                        yaml_binder_ids.append(eid)
+                elif kind == 'file' and isinstance(spec, dict) and spec.get('design'):
+                    for item in (spec.get('design') or []):
+                        cid = ((item.get('chain') or {}).get('id') if isinstance(item, dict) else None)
+                        if cid and str(cid) not in yaml_binder_ids:
+                            yaml_binder_ids.append(str(cid))
+        except Exception:
+            pass
+
+    # 3. Match emitted binder chain(s) against native designed sequence.
+    designed_seq = str(payload.get('designed_chain_sequence') or payload.get('designed_sequence') or '').strip().upper()
+    non_target = [c for c in pdb_chains if c not in set(target_chains)]
+    binder_chains: list[str] = []
+    if designed_seq:
+        seq_matches = [c for c in non_target if pdb_seqs[c] == designed_seq]
+        if len(seq_matches) == 1:
+            binder_chains = seq_matches
+        elif len(seq_matches) > 1 and len(non_target) == len(seq_matches):
+            binder_chains = seq_matches
+    if not binder_chains and yaml_binder_ids:
+        if all(c in non_target for c in yaml_binder_ids) and set(yaml_binder_ids).isdisjoint(target_chains):
+            binder_chains = list(yaml_binder_ids)
+    if not binder_chains and target_chains and len(non_target) == 1:
+        if not designed_seq or pdb_seqs[non_target[0]] == designed_seq:
+            binder_chains = [non_target[0]]
+
+    if not binder_chains or not set(binder_chains).isdisjoint(target_chains):
+        return None
+    if not (set(binder_chains) | set(target_chains)) <= set(pdb_chains):
+        return None
+    return {
+        'binder_chains': binder_chains,
+        'target_chains': target_chains,
+        'chain_roles': {
+            **{c: 'binder' for c in binder_chains},
+            **{c: 'target' for c in target_chains},
+        },
+    }
+
 
 def _is_opendde_co_job(job, params: dict) -> bool:
     model_id = str(getattr(job, 'model_id', '') or '').strip().lower()
