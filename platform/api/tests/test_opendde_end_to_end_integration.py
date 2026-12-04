@@ -323,3 +323,26 @@ def test_batch_opendde_validation_generated_msa_roundtrip(tmp_path: Path, monkey
     (tampered_dir / 'msa-inputs.json').write_bytes(tampered_bytes)
     with pytest.raises(ValueError, match='binding conflicts'):
         model_msa_handoff.accept_generated_msa(_FakeRuntime(artifact_root, request), request_id, tampered_sha)
+
+
+def test_supports_api_msa_launch_allows_opendde_generated_msa_and_rejects_unsupported():
+    from services.job_submission import _supports_api_msa_launch
+
+    preview_with_gen_msa = {
+        'plan': {
+            'metadata': {
+                'external_services': [{
+                    'logical_id': 'opendde:generated_msa',
+                    'provider': 'neurosnap_api',
+                    'state': 'planned_from_generated_candidates',
+                    'authority': 'platform/api/services/model_msa_handoff.py; modules/antibody_batch.nf:BatchOpenDDEValidation',
+                }],
+            },
+        },
+    }
+    assert _supports_api_msa_launch('antibody_child', 'validation_batch', {'structure_validator': 'opendde'}, preview_with_gen_msa) is True
+    assert _supports_api_msa_launch('antibody_child', 'validation_batch', {'structure_validator': 'opendde'}, None) is True
+    assert _supports_api_msa_launch('opendde', 'design_backbone', {}, None) is True
+    assert _supports_api_msa_launch('protein_modification_experimental', 'de_novo_design', {'generator': 'opendde_co'}, None) is True
+    assert _supports_api_msa_launch('rfdiffusion', 'design', {}, None) is False
+    assert _supports_api_msa_launch('antibody_child', 'validation_batch', {'structure_validator': 'boltz2'}, None) is False

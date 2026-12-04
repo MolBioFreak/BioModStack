@@ -497,6 +497,32 @@ def _default_msa_provider_for_job(model_id: str, mode: str) -> str:
     return ""
 
 
+def _supports_api_msa_launch(model_id: str, mode: str, params: dict | None, execution_preview: dict | None = None) -> bool:
+    if _supports_colabfold_api_single_job(model_id, mode):
+        return True
+    normalized_model = str(model_id or '').strip().lower()
+    normalized_mode = str(mode or '').strip().lower()
+    if normalized_model == 'esmfold2' and normalized_mode in {'predict', 'complex'}:
+        return True
+    if execution_preview is not None:
+        from services.model_msa_handoff import generated_msa_service_supported
+        plan_services = ((execution_preview.get('plan') or {}).get('metadata') or {}).get('external_services') or []
+        if any(generated_msa_service_supported(svc) for svc in plan_services):
+            return True
+    payload = params or {}
+    if normalized_model == 'opendde' and normalized_mode == 'design_backbone':
+        return True
+    if (normalized_model == 'protein_modification_experimental'
+            and normalized_mode == 'de_novo_design'
+            and str(payload.get('pcad_backend') or payload.get('generator') or '').strip().lower() == 'opendde_co'):
+        return True
+    if (normalized_model == 'antibody_child'
+            and normalized_mode in {'validation', 'validation_batch'}
+            and str(payload.get('structure_validator') or '').strip().lower() in {'protenix', 'opendde', 'opendde_v2', 'opendde_v2_co'}):
+        return True
+    return False
+
+
 def _validate_antibody_runtime_paths(model_id: str, params: dict) -> None:
     if not _is_antibody_launch(model_id, params) or not isinstance(params, dict):
         return
@@ -1853,9 +1879,7 @@ async def _create_job(
 
     from services.msa_policy import requires_msa_search
     if msa_provider in {"colabfold_api", "neurosnap_api"} and requires_msa_search(job_data.model_id, job_data.params):
-        if not (_supports_colabfold_api_single_job(job_data.model_id, job_data.mode)
-                or (job_data.model_id == "esmfold2"
-                    and job_data.mode in {"predict", "complex"})):
+        if not _supports_api_msa_launch(job_data.model_id, job_data.mode, job_data.params, execution_preview):
             raise HTTPException(
                 status_code=422,
                 detail=(
