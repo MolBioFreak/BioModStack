@@ -1635,7 +1635,7 @@ with open('wait_result.json') as f:
             child_idx="\$TOTAL_CHILDREN"
             
             # Search multiple possible locations where validator outputs may be published
-            for subdir in "pdb_files/predictions" "pdb_files/aligned_error" "pdb_files" "run/boltz/predictions" "run/boltz" "run/protenix/predictions/aligned_error" "run/protenix/predictions" "run/protenix" "run/opendde/predictions/aligned_error" "run/opendde/predictions" "run/opendde" ""; do
+            for subdir in "pdb_files/predictions" "pdb_files/predictions/aligned_error" "pdb_files/aligned_error" "pdb_files" "run/boltz/predictions" "run/boltz" "run/protenix/predictions/aligned_error" "run/protenix/predictions" "run/protenix" "run/opendde/predictions/aligned_error" "run/opendde/predictions" "run/opendde" ""; do
                 search_path="\$child_dir/\$subdir"
                 if [ -d "\$search_path" ]; then
                     while IFS= read -r -d '' artifact_path; do

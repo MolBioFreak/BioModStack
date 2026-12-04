@@ -197,7 +197,7 @@ process BatchProtenixValidation {
     publishDir "${params.out_dir}/pdb_files", mode: 'copy', pattern: "predictions/*.pdb"
     publishDir "${params.out_dir}/pdb_files", mode: 'copy', pattern: "predictions/*.cif"
     publishDir "${params.out_dir}/pdb_files", mode: 'copy', pattern: "predictions/*.json"
-    publishDir "${params.out_dir}/pdb_files/aligned_error", mode: 'copy', pattern: "predictions/aligned_error/*.json"
+    publishDir "${params.out_dir}/pdb_files", mode: 'copy', pattern: "predictions/aligned_error/*.json"
     publishDir "${params.out_dir}/run/protenix", mode: 'copy', pattern: "*.log"
 
     input:
@@ -491,7 +491,7 @@ process BatchOpenDDEValidation {
     publishDir "${params.out_dir}/pdb_files", mode: 'copy', pattern: "predictions/*.pdb"
     publishDir "${params.out_dir}/pdb_files", mode: 'copy', pattern: "predictions/*.cif"
     publishDir "${params.out_dir}/pdb_files", mode: 'copy', pattern: "predictions/*.json"
-    publishDir "${params.out_dir}/pdb_files/aligned_error", mode: 'copy', pattern: "predictions/aligned_error/*.json"
+    publishDir "${params.out_dir}/pdb_files", mode: 'copy', pattern: "predictions/aligned_error/*.json"
     publishDir "${params.out_dir}/run/opendde", mode: 'copy', pattern: "*.log"
     publishDir "${params.out_dir}/run/opendde", mode: 'copy', pattern: "opendde_run_manifest.json"
     publishDir "${params.out_dir}/run/opendde/original", mode: 'copy', pattern: "original/**", saveAs: { filename -> filename.substring('original/'.length()) }

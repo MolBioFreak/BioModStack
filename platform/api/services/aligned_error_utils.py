@@ -31,7 +31,9 @@ STANDARD_RESIDUES = {
 
 BOLTZ_PAE_NPZ_FORMAT = "boltz_pae_npz"
 PROTENIX_FULL_JSON_FORMAT = "protenix_full_json"
+OPENDDE_FULL_JSON_FORMAT = "opendde_full_json"
 CONFIDENCE_JSON_FORMAT = "confidence_json"
+_TOKEN_PAIR_JSON_FORMATS = frozenset({PROTENIX_FULL_JSON_FORMAT, OPENDDE_FULL_JSON_FORMAT})
 
 
 
@@ -278,7 +280,7 @@ def _load_strict_aligned_error(
     }:
         raise ValueError("Invalid producer identity evidence keys")
     key = matrix_key if matrix_key is not None else (
-        "token_pair_pae" if aligned_error_format == PROTENIX_FULL_JSON_FORMAT else "pae"
+        "token_pair_pae" if aligned_error_format in _TOKEN_PAIR_JSON_FORMATS else "pae"
     )
     if not isinstance(key, str) or not key or identity_evidence["matrix_key"] != key:
         raise ValueError("Foreign aligned-error matrix_key identity")
@@ -293,7 +295,7 @@ def _load_strict_aligned_error(
             if key not in payload:
                 raise ValueError(f"Aligned-error artifact is missing matrix_key {key}")
             matrix = np.asarray(payload[key])
-    elif aligned_error_format in (CONFIDENCE_JSON_FORMAT, PROTENIX_FULL_JSON_FORMAT):
+    elif aligned_error_format in (CONFIDENCE_JSON_FORMAT, PROTENIX_FULL_JSON_FORMAT, OPENDDE_FULL_JSON_FORMAT):
         payload = json.loads(source)
         if key not in payload:
             raise ValueError(f"Aligned-error artifact is missing matrix_key {key}")
@@ -352,14 +354,14 @@ def load_aligned_error_artifact(
             matrix = np.asarray(payload[key], dtype=float)
         matrix = _validate_square_matrix(matrix, artifact_path)
         matrix = _reduce_atom_token_matrix(matrix, token_mask, len(residues), artifact_path)
-    elif aligned_error_format in {PROTENIX_FULL_JSON_FORMAT, CONFIDENCE_JSON_FORMAT}:
+    elif aligned_error_format in {PROTENIX_FULL_JSON_FORMAT, OPENDDE_FULL_JSON_FORMAT, CONFIDENCE_JSON_FORMAT}:
         payload = json.loads(artifact_path.read_text())
-        key = matrix_key or ("token_pair_pae" if aligned_error_format == PROTENIX_FULL_JSON_FORMAT else "pae")
+        key = matrix_key or ("token_pair_pae" if aligned_error_format in _TOKEN_PAIR_JSON_FORMATS else "pae")
         if key not in payload:
             raise ValueError(f"Aligned-error JSON artifact {artifact_path} is missing key {key}")
         matrix = np.asarray(payload[key], dtype=float)
         matrix = _validate_square_matrix(matrix, artifact_path)
-        if aligned_error_format == PROTENIX_FULL_JSON_FORMAT:
+        if aligned_error_format in _TOKEN_PAIR_JSON_FORMATS:
             matrix = _reduce_protenix_matrix(matrix, payload, token_mask, len(residues), artifact_path)
         elif matrix.shape[0] != len(residues):
             raise ValueError(
@@ -451,16 +453,30 @@ def detect_aligned_error_artifact(
         if isinstance(payload, dict):
             raw_artifact_ref = str(payload.get("aligned_error_artifact") or "").strip()
             if raw_artifact_ref:
-                candidate = Path(raw_artifact_ref)
-                if not candidate.is_absolute():
-                    candidate = summary.parent / candidate
-                candidate = candidate.expanduser().resolve()
-                if candidate.exists():
-                    artifact_format = str(payload.get("aligned_error_format") or "").strip() or PROTENIX_FULL_JSON_FORMAT
-                    matrix_key = str(payload.get("aligned_error_key") or "").strip()
-                    if not matrix_key:
-                        matrix_key = "pae" if artifact_format == CONFIDENCE_JSON_FORMAT else "token_pair_pae"
-                    return candidate, artifact_format, matrix_key
+                raw_candidate = Path(raw_artifact_ref)
+                candidate_paths = []
+                if raw_candidate.is_absolute():
+                    candidate_paths.append(raw_candidate)
+                else:
+                    candidate_paths.append(summary.parent / raw_candidate)
+                    if (
+                        summary.parent.name == "validated_designs"
+                        and ".." not in raw_candidate.parts
+                        and raw_candidate.parts[:1] == ("aligned_error",)
+                    ):
+                        candidate_paths.append(summary.parent.parent / raw_candidate)
+                for raw_path in candidate_paths:
+                    candidate = raw_path.expanduser().resolve()
+                    if candidate.exists():
+                        artifact_format = str(payload.get("aligned_error_format") or "").strip() or PROTENIX_FULL_JSON_FORMAT
+                        matrix_key = str(
+                            payload.get("aligned_error_key")
+                            or payload.get("aligned_error_matrix_key")
+                            or ""
+                        ).strip()
+                        if not matrix_key:
+                            matrix_key = "pae" if artifact_format == CONFIDENCE_JSON_FORMAT else "token_pair_pae"
+                        return candidate, artifact_format, matrix_key
 
         protenix_candidates = []
         if "_summary_confidence_sample_" in summary.name:
@@ -481,7 +497,13 @@ def detect_aligned_error_artifact(
                 continue
             seen_candidates.add(candidate_str)
             if candidate.exists():
-                return candidate, PROTENIX_FULL_JSON_FORMAT, "token_pair_pae"
+                detected_format = PROTENIX_FULL_JSON_FORMAT
+                if isinstance(payload, dict):
+                    declared_fmt = str(payload.get("aligned_error_format") or "").strip()
+                    validator_tok = str(payload.get("validator") or "").strip().lower()
+                    if declared_fmt == OPENDDE_FULL_JSON_FORMAT or validator_tok in {"opendde", "opendde_v2", "opendde_v2_co"}:
+                        detected_format = OPENDDE_FULL_JSON_FORMAT
+                return candidate, detected_format, "token_pair_pae"
 
         if isinstance(payload, dict) and "pae" in payload:
             return summary, CONFIDENCE_JSON_FORMAT, "pae"

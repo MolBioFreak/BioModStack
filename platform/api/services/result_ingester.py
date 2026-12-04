@@ -561,6 +561,34 @@ def _trusted_producer_review_fields(job: Optional[Job], payload: Any) -> Dict[st
     return fields
 
 
+def _resolve_protenix_dialect_producer_model_id(
+    job: Optional[Job],
+    job_params: Dict[str, Any],
+    metrics: Optional[Dict[str, Any]] = None,
+) -> str:
+    """Distinguish OpenDDE v2 from Protenix when sharing the Protenix-dialect ingester."""
+    opendde_tokens = {"opendde", "opendde_v2", "opendde_v2_co"}
+    if isinstance(metrics, dict):
+        validator = str(metrics.get("validator") or "").strip().lower()
+        if validator in opendde_tokens:
+            return "opendde"
+        if validator in {"protenix", "protenix_v2"}:
+            return "protenix"
+        if str(metrics.get("model_version") or "").strip().lower() == "opendde_v2":
+            return "opendde"
+        if str(metrics.get("aligned_error_format") or "").strip().lower() == "opendde_full_json":
+            return "opendde"
+    if (
+        str(getattr(job, "model_id", "") or "").strip().lower() == "opendde"
+        or str(job_params.get("pred_method", "") or "").strip().lower() in opendde_tokens
+        or str(job_params.get("structure_validator", "") or "").strip().lower() in opendde_tokens
+        or str(job_params.get("generator", "") or "").strip().lower() == "opendde_co"
+        or str(job_params.get("pcad_backend", "") or "").strip().lower() == "opendde_co"
+    ):
+        return "opendde"
+    return "protenix"
+
+
 def _fampnn_producer_identity(payload: Any, structure_path: Optional[Path]) -> Optional[str]:
     # The native sidecar binds the produced structure, not an upstream sequence
     # whose scores may also accompany a later prediction. No path/name inference.
@@ -5702,13 +5730,8 @@ async def ingest_loose_files(
                                 import re
                                 label = re.sub(r"[^A-Za-z0-9._-]", "_", relative.with_suffix('').as_posix())[:100]
                                 digest = hashlib.sha256(relative.as_posix().encode()).hexdigest()[:12]
-                                _is_opendde = (
-                                    str(getattr(current_job, "model_id", "") or "").strip().lower() == "opendde"
-                                    or str(job_params.get("pred_method", "")).strip().lower() == "opendde"
-                                    or str(job_params.get("generator", "")).strip().lower() == "opendde_co"
-                                    or str(job_params.get("pcad_backend", "")).strip().lower() == "opendde_co"
-                                )
-                                design_name = f"{'opendde' if _is_opendde else 'protenix'}_{label}_{digest}"
+                                _producer = _resolve_protenix_dialect_producer_model_id(current_job, job_params)
+                                design_name = f"{_producer}_{label}_{digest}"
 
                 if design_name in ingested_names:
                     metric_results_found = True
@@ -5841,12 +5864,9 @@ async def ingest_loose_files(
                     stage_mode=(metrics.get("stage_mode") or job_context.get("stage_mode")),
                     selected_loop_scope=job_context.get("selected_loop_scope"),
                     provenance=job_context.get("provenance", {}),
-                    producer_model_id=("opendde" if (
-                        str(getattr(current_job, "model_id", "") or "").strip().lower() == "opendde"
-                        or str(job_params.get("pred_method", "")).strip().lower() == "opendde"
-                        or str(job_params.get("generator", "")).strip().lower() == "opendde_co"
-                        or str(job_params.get("pcad_backend", "")).strip().lower() == "opendde_co"
-                    ) else "protenix"),
+                    producer_model_id=_resolve_protenix_dialect_producer_model_id(
+                        current_job, job_params, metrics,
+                    ),
                     **_geometry_design_fields(geometry_fields),
 
                     plddt_overall=safe_float(plddt),

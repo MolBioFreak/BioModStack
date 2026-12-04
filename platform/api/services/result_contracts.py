@@ -416,7 +416,8 @@ def resolve_result_contract(
     family = _token(stage_family)
     model_id = _token(model_type) or _token((provenance or {}).get("model_id"))
     if (model_id == "antibody_child" and _token(stage_mode) in {"validation", "validation_batch"}
-            and not family and not _token(artifact_class)):
+            and family in {None, "", "antibody", "validation"}
+            and _token(artifact_class) in {None, "", "validated_complex"}):
         # This child publishes predictor structures/confidence, not the parent's
         # aggregate closeout report. Reuse its existing prediction reader.
         definition = _definition_by_id("structure_prediction_v1")
