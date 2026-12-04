@@ -39,6 +39,7 @@ from .providers import get_provider
 from .transport import (
     BOOTSTRAP_ERRORS,
     RemoteConnection,
+    RemoteHelperError,
     RemoteTransportError,
     RemoteConnectionError,
     capture_host_key,
@@ -2048,7 +2049,17 @@ async def finish_activation(session: AsyncSession, identifier: str) -> Execution
                 "Critical runtime boot identity changed",
                 "Authenticated attachment root check failed", "Remote SSH connection or authentication failed",
             }
-            message = str(exc) if str(exc) in safe else f"Remote setup failed during {phase}; retry Attach"
+            if isinstance(exc, RemoteHelperError):
+                message = str(exc)
+            else:
+                message = str(exc) if str(exc) in safe else f"Remote setup failed during {phase}; retry Attach"
+            logging.getLogger(__name__).warning(
+                "Remote setup failed for %s during %s (%s): %s",
+                identifier,
+                phase,
+                type(exc).__name__,
+                exc.code if isinstance(exc, RemoteHelperError) else (str(exc) if str(exc) in safe else "sanitized"),
+            )
             await fail_setup(session, identifier, started_at, message,
                 revoke_attachment=isinstance(exc, RemoteConnectionError)
                     or "SSH host key changed" in str(exc))

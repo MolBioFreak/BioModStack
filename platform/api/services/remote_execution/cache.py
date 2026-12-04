@@ -43,6 +43,15 @@ def _concurrency(name: str, default: int) -> int:
 # id, incoming directory and lock set, so concurrency does not share state.
 PROBE_CONCURRENCY = _concurrency('BMS_CACHE_PROBE_CONCURRENCY', 8)
 TRANSFER_CONCURRENCY = _concurrency('BMS_CACHE_TRANSFER_CONCURRENCY', 6)
+HF_TRANSFER_CONCURRENCY = _concurrency('BMS_HF_TRANSFER_CONCURRENCY', 2)
+HF_TRANSIENT_RETRIES = 2
+HF_TRANSIENT_RETRY_DELAY = 2.0
+HF_TRANSIENT_ERROR_CODES = frozenset({
+    'hf_transfer_timeout',
+    'hf_transport_timeout',
+    'hf_transport_failed',
+    'hf_range_length_mismatch',
+})
 MATERIALIZE_CONCURRENCY = _concurrency('BMS_CACHE_MATERIALIZE_CONCURRENCY', 4)
 
 
@@ -252,6 +261,7 @@ async def _cache_artifacts(*, connection, artifacts, operation_id, progress, che
                 acquired = {}
                 busy_deadline = time.monotonic() + max(0.0, float(os.getenv('BMS_HF_BUSY_WAIT_SECONDS', '300')))
                 busy_wait = 1.0
+                transient_retries = 0
                 cached_by_peer = False
                 for _renewal in range(4):
                     while True:
@@ -264,13 +274,20 @@ async def _cache_artifacts(*, connection, artifacts, operation_id, progress, che
                                                    **owner, 'source': sources[key(entry)]})
                             break
                         except RemoteHelperError as exc:
-                            if exc.code != 'hf_acquisition_busy':
+                            if exc.code == 'hf_acquisition_busy':
+                                if time.monotonic() >= busy_deadline:
+                                    raise
+                                await report('transferring', name, 'Waiting for concurrent Hugging Face download')
+                                await asyncio.sleep(min(busy_wait, max(0.1, busy_deadline - time.monotonic())))
+                                busy_wait = min(10.0, busy_wait * 1.5)
+                            elif exc.code in HF_TRANSIENT_ERROR_CODES and transient_retries < HF_TRANSIENT_RETRIES:
+                                transient_retries += 1
+                                await report('transferring', name, 'Resuming interrupted Hugging Face download')
+                                delay = HF_TRANSIENT_RETRY_DELAY * (2 ** (transient_retries - 1))
+                                if delay > 0:
+                                    await asyncio.sleep(delay)
+                            else:
                                 raise
-                            if time.monotonic() >= busy_deadline:
-                                raise
-                            await report('transferring', name, 'Waiting for concurrent Hugging Face download')
-                            await asyncio.sleep(min(busy_wait, max(0.1, busy_deadline - time.monotonic())))
-                            busy_wait = min(10.0, busy_wait * 1.5)
                             await check_fence()
                             probed = await call({'action': 'probe', 'artifacts': [identity(entry)]})
                             rows = probed.get('artifacts') or []
@@ -372,11 +389,17 @@ async def _cache_artifacts(*, connection, artifacts, operation_id, progress, che
         await report('transferring', None,
                      f'Transferring {len(staged_plans)} artifact batch(es), {TRANSFER_CONCURRENCY} at a time')
     transfer_limit = asyncio.Semaphore(TRANSFER_CONCURRENCY)
+    hf_transfer_limit = asyncio.Semaphore(max(1, min(TRANSFER_CONCURRENCY, HF_TRANSFER_CONCURRENCY)))
 
     async def run_plan(plan):
         batch, direct, use_hf = plan
-        async with transfer_limit:
-            await transfer(batch, direct=direct, use_hf=use_hf)
+        if use_hf:
+            async with hf_transfer_limit:
+                async with transfer_limit:
+                    await transfer(batch, direct=direct, use_hf=use_hf)
+        else:
+            async with transfer_limit:
+                await transfer(batch, direct=direct, use_hf=use_hf)
 
     # A fence failure or cancelled staging must not leave sibling batches
     # running: the group cancels them, and each batch owns its own incoming
@@ -496,6 +519,7 @@ async def _install_weight_archive(*, connection, helper, layout, operation_id, p
     acquired = {}
     busy_deadline = time.monotonic() + max(0.0, float(os.getenv('BMS_HF_BUSY_WAIT_SECONDS', '300')))
     busy_wait = 1.0
+    transient_retries = 0
     for _renewal in range(4):
         while True:
             sources = await hf_assets.prepare_sources([archive], check_fence=check_fence)
@@ -508,11 +532,21 @@ async def _install_weight_archive(*, connection, helper, layout, operation_id, p
                                        'source': sources[(False, archive.sha256)]})
                 break
             except RemoteHelperError as exc:
-                if exc.code != 'hf_acquisition_busy' or time.monotonic() >= busy_deadline:
+                if exc.code == 'hf_acquisition_busy':
+                    if time.monotonic() >= busy_deadline:
+                        raise
+                    await announce('Waiting for concurrent shared weight archive download')
+                    await asyncio.sleep(min(busy_wait, max(0.1, busy_deadline - time.monotonic())))
+                    busy_wait = min(10.0, busy_wait * 1.5)
+                elif exc.code in HF_TRANSIENT_ERROR_CODES and transient_retries < HF_TRANSIENT_RETRIES:
+                    transient_retries += 1
+                    await announce('Resuming interrupted shared weight archive download')
+                    delay = HF_TRANSIENT_RETRY_DELAY * (2 ** (transient_retries - 1))
+                    if delay > 0:
+                        await asyncio.sleep(delay)
+                else:
                     raise
-                await announce('Waiting for concurrent shared weight archive download')
-                await asyncio.sleep(min(busy_wait, max(0.1, busy_deadline - time.monotonic())))
-                busy_wait = min(10.0, busy_wait * 1.5)
+                await check_fence()
                 observed = await call({'action': 'weights_archive_probe', 'archive': detail, 'layout': layout})
                 if observed.get('state') == 'ready':
                     await call({'action': 'remove_incoming', **owner})
