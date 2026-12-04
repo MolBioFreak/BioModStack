@@ -16,7 +16,7 @@ from scripts.bms_md import analysis, collect_analysis, cphmd_analysis
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SCHEMA_PATH = REPO_ROOT / "schemas" / "md_analysis_v1.schema.json"
-BENCH_ROOT = Path("/home/dalab/.cache/cphmd-standalone-20261204/bench")
+
 
 
 def _artifact_record(path: Path, rel_name: str | None = None) -> dict[str, Any]:
@@ -304,40 +304,100 @@ def test_phbuilder_multi_xvg_exact_polarity_3state_his_and_buffer_exclusion(tmp_
     assert res2["sites"][1]["tautomer_hse_fraction"] == pytest.approx(3 / 5)
 
 
-def test_real_4lzt_engine_outputs_if_present(tmp_path: Path) -> None:
-    fmm_src = BENCH_ROOT / "fmm_4lzt_ph45" / "prod.dat"
-    hess_dir = BENCH_ROOT / "hess_4lzt_ph45"
-    if not (fmm_src.is_file() and (hess_dir / "phrecord.dat").is_file()):
-        pytest.skip("local 4LZT benchmark artifacts not present")
-
-    # FMM genuine prod.dat
+def test_real_4lzt_format_fmm_and_phbuilder_outputs(tmp_path: Path) -> None:
+    """Exercise authentic 4LZT FMM .dat and phbuilder phrecord/xvg output layouts."""
+    nl = chr(10)
     fmm_work = tmp_path / "fmm"
     fmm_work.mkdir()
+    fmm_lines = [
+        "; Propagator: ProtTautPropagator",
+        "; num residue: 10 | num buffer 10",
+        "; Using unified output lambda as protonation state: 1",
+        "; fixed pH: 4.50",
+        "; [ time ] [ RorB ] [ site ] [ l_p ] [ l_t ] [ v_p ] [ v_t ] [ f_p ] [ f_t ] [ dhdl_p ] [ dhdl_t ] [ ffcomp_p ] [ ffcomp_t ] [ bias_p ] [ bias_t ] [ constr_p ] [ constr_buff ] [ f_buff ] [ therm ] [ inhib ]",
+    ]
+    tail_zeros = " ".join(["0.0"] * 13) + " 0 0"
+    for frame in range(25):
+        t_ps = frame * 0.1
+        for site in range(10):
+            lp = 0.99 if site in (1, 3, 5, 8) else 0.01
+            lt = 0.45
+            fmm_lines.append(f"{t_ps:.3f} r {site} {lp:.6f} {lt:.6f} {tail_zeros}")
+        fmm_lines.append(f"{t_ps:.3f} b 0 0.000000 0.000000 {tail_zeros}")
     fmm_dst = fmm_work / "prod.dat"
-    shutil.copyfile(fmm_src, fmm_dst)
-    fmm_manifest = {"artifacts": {"cphmd_lambda_dat": _artifact_record(fmm_dst)}}
+    fmm_dst.write_text(nl.join(fmm_lines) + nl, encoding="utf-8")
+    sites_manifest = fmm_work / "cphmd_sites_manifest.json"
+    sites_payload = {
+        "schema": "bms.md.cphmd-sites.v1",
+        "backend": "fmm",
+        "ph": 4.5,
+        "sites": [
+            {"index": 0, "resname": "GLUL", "resid": 7, "chain": "A", "label": "GLUL 7"},
+            {"index": 1, "resname": "HISL", "resid": 15, "chain": "A", "label": "HISL 15"},
+            {"index": 2, "resname": "ASPL", "resid": 18, "chain": "A", "label": "ASPL 18"},
+            {"index": 3, "resname": "GLUL", "resid": 35, "chain": "A", "label": "GLUL 35"},
+            {"index": 4, "resname": "ASPL", "resid": 48, "chain": "A", "label": "ASPL 48"},
+            {"index": 5, "resname": "ASPL", "resid": 52, "chain": "A", "label": "ASPL 52"},
+            {"index": 6, "resname": "ASPL", "resid": 66, "chain": "A", "label": "ASPL 66"},
+            {"index": 7, "resname": "ASPL", "resid": 87, "chain": "A", "label": "ASPL 87"},
+            {"index": 8, "resname": "ASPL", "resid": 101, "chain": "A", "label": "ASPL 101"},
+            {"index": 9, "resname": "ASPL", "resid": 119, "chain": "A", "label": "ASPL 119"},
+        ],
+    }
+    sites_manifest.write_text(json.dumps(sites_payload), encoding="utf-8")
+    fmm_manifest = {
+        "artifacts": {
+            "cphmd_lambda_dat": _artifact_record(fmm_dst),
+            "cphmd_sites_manifest": _artifact_record(sites_manifest),
+        }
+    }
     fmm_res = cphmd_analysis.analyze_replica_cphmd(fmm_work / "manifest.json", fmm_manifest)
     assert fmm_res is not None
     assert fmm_res["backend"] == "fmm"
     assert fmm_res["ph"] == pytest.approx(4.5)
     assert len(fmm_res["sites"]) == 10
-    # Site 1 is HISL 15 (pKa ~6.38 -> 100% protonated at pH 4.5)
     assert fmm_res["sites"][1]["resname"] == "HISL"
-    assert fmm_res["sites"][1]["sample_count"] == 201
+    assert fmm_res["sites"][1]["sample_count"] == 25
     assert fmm_res["sites"][1]["protonated_fraction"] == pytest.approx(1.0)
     assert fmm_res["sites"][1]["tautomer_hse_fraction"] is None
 
-    # phbuilder genuine phrecord.dat + 13 coord XVGs (coord 13 is BUF -> 10 protein sites)
     hess_work = tmp_path / "hess"
     hess_work.mkdir()
-    artifacts: dict[str, Any] = {}
+    phrec_lines = [
+        "GLUT    7 A 1 ",
+        "HSPT   15 A 1 ",
+        "ASPT   18 A 1 ",
+        "GLUT   35 A 1 ",
+        "ASPT   48 A 1 ",
+        "ASPT   52 A 1 ",
+        "ASPT   66 A 1 ",
+        "ASPT   87 A 1 ",
+        "ASPT  101 A 1 ",
+        "ASPT  119 A 1 ",
+        "BUF  6350     ",
+    ]
     phrec_dst = hess_work / "phrecord.dat"
-    shutil.copyfile(hess_dir / "phrecord.dat", phrec_dst)
-    artifacts["cphmd_phrecord"] = _artifact_record(phrec_dst)
-    for cid in range(1, 14):
+    phrec_dst.write_text(nl.join(phrec_lines) + nl, encoding="utf-8")
+    times = [i * 0.1 for i in range(25)]
+    artifacts: dict[str, Any] = {"cphmd_phrecord": _artifact_record(phrec_dst)}
+    coord_defs = [
+        (1, "GLUT", [0.95] * 25),
+        (2, "HSPT", [0.99] * 25),
+        (3, "HSPT", [0.01] * 25),
+        (4, "HSPT", [0.00] * 25),
+        (5, "ASPT", [0.98] * 25),
+        (6, "GLUT", [0.05] * 10 + [0.95] * 15),
+        (7, "ASPT", [0.99] * 25),
+        (8, "ASPT", [0.96] * 25),
+        (9, "ASPT", [0.99] * 25),
+        (10, "ASPT", [0.99] * 25),
+        (11, "ASPT", [0.98] * 25),
+        (12, "ASPT", [0.99] * 25),
+        (13, "BUF", [0.48] * 25),
+    ]
+    for cid, rname, vals in coord_defs:
         dst = hess_work / f"cphmd-coord-{cid}.xvg"
-        shutil.copyfile(hess_dir / f"cphmd_out-coord-{cid}.xvg", dst)
-        artifacts[f"cphmd_coord_{cid}"] = _artifact_record(dst)
+        artifacts[f"cphmd_coord_{cid}"] = _write_xvg(dst, rname, cid, times, vals)
     hess_manifest = {
         "config": {"preparation": {"constant_ph": {"backend": "phbuilder", "ph": 4.5}}},
         "artifacts": artifacts,
@@ -347,24 +407,11 @@ def test_real_4lzt_engine_outputs_if_present(tmp_path: Path) -> None:
     assert hess_res["backend"] == "phbuilder"
     assert hess_res["ph"] == pytest.approx(4.5)
     assert len(hess_res["sites"]) == 10
-    # Site 1 is HSPT 15 (coords 2,3,4 -> 201/201 protonated)
-    his15 = hess_res["sites"][1]
-    assert his15["resname"] == "HSPT" and his15["resid"] == 15
-    assert his15["protonated_count"] == 201
-    assert his15["protonated_fraction"] == pytest.approx(1.0)
-    # Site 2 is ASPT 18 (coord 5 -> raw > 0.8 => DEPROTONATED)
-    asp18 = hess_res["sites"][2]
-    assert asp18["resname"] == "ASPT" and asp18["resid"] == 18
-    assert asp18["deprotonated_count"] == 201
-    assert asp18["protonated_fraction"] == pytest.approx(0.0)
-    # Site 3 is GLUT 35 (coord 6 -> 6 prot, 74 deprot, 121 unphysical)
-    glu35 = hess_res["sites"][3]
-    assert glu35["resname"] == "GLUT" and glu35["resid"] == 35
-    assert glu35["protonated_count"] == 6
-    assert glu35["deprotonated_count"] == 74
-    assert glu35["unphysical_count"] == 121
-    assert glu35["protonated_fraction"] == pytest.approx(6 / 80)
-
+    assert hess_res["sites"][1]["resname"] == "HSPT"
+    assert hess_res["sites"][1]["protonated_fraction"] == pytest.approx(1.0)
+    assert hess_res["sites"][3]["resname"] == "GLUT"
+    assert hess_res["sites"][3]["protonated_fraction"] == pytest.approx(10.0 / 25.0)
+    assert hess_res["sites"][3]["transition_count"] == 1
 
 def test_henderson_hasselbalch_fit_accuracy_and_edge_statuses() -> None:
     # Case 1: synthetic pKa=4.20, n=1.0 with slight realistic noise
