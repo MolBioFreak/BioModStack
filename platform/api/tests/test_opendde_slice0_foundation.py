@@ -140,6 +140,53 @@ def test_run_opendde_inference_dry_run_single_and_multigpu_cp(tmp_path: Path):
         run_opendde_inference.resolve_checkpoint_name("opendde_v1")
 
 
+def test_run_opendde_inference_auto_kernel_mode_disables_bioir_on_fp32_or_turing(tmp_path: Path):
+    inp = tmp_path / "in.json"
+    inp.write_text("[]", encoding="utf-8")
+    ckpt = tmp_path / "opendde_v2.pt"
+    ckpt.write_bytes(b"ckpt")
+
+    args_fp32 = run_opendde_inference.parse_args([
+        "--input", str(inp), "--out-dir", str(tmp_path / "out_fp32"),
+        "--dtype", "fp32", "--kernel-mode", "auto",
+    ])
+    plan_fp32 = run_opendde_inference.build_execution_plan(args_fp32, cache_root=tmp_path, checkpoint_path=ckpt)
+    assert plan_fp32["kernel_mode"] == "0"
+    assert plan_fp32["requested_kernel_mode"] == "auto"
+    assert plan_fp32["env_overrides"]["OPENDDE_KERNEL"] == "0"
+
+    args_bf16 = run_opendde_inference.parse_args([
+        "--input", str(inp), "--out-dir", str(tmp_path / "out_t4"),
+        "--dtype", "bf16", "--kernel-mode", "auto",
+    ])
+    plan_t4 = run_opendde_inference.build_execution_plan(
+        args_bf16, cache_root=tmp_path, checkpoint_path=ckpt, gpu_compute_capability=(7, 5),
+    )
+    assert plan_t4["kernel_mode"] == "0"
+    assert plan_t4["env_overrides"]["OPENDDE_KERNEL"] == "0"
+
+    plan_ampere = run_opendde_inference.build_execution_plan(
+        args_bf16, cache_root=tmp_path, checkpoint_path=ckpt, gpu_compute_capability=(8, 0),
+    )
+    assert plan_ampere["kernel_mode"] == "auto"
+    assert plan_ampere["env_overrides"]["OPENDDE_KERNEL"] == "auto"
+
+    args_forced = run_opendde_inference.parse_args([
+        "--input", str(inp), "--out-dir", str(tmp_path / "out_forced"),
+        "--dtype", "fp32", "--kernel-mode", "1",
+    ])
+    plan_forced = run_opendde_inference.build_execution_plan(args_forced, cache_root=tmp_path, checkpoint_path=ckpt)
+    assert plan_forced["kernel_mode"] == "1"
+    assert plan_forced["env_overrides"]["OPENDDE_KERNEL"] == "1"
+
+
+def test_opendde_nf_modules_preserve_kernel_mode_zero():
+    for rel in ('modules/antibody_batch.nf', 'modules/opendde.nf', 'modules/opendde_design.nf'):
+        text = (REPO_ROOT / rel).read_text(encoding='utf-8')
+        assert "opendde_kernel_mode', 'auto') ?: 'auto'" not in text, rel
+        assert "params.opendde_kernel_mode ?: 'auto'" not in text, rel
+
+
 def test_attest_opendde_runtime_rejects_v1_and_bad_provenance(tmp_path: Path):
     with pytest.raises(attest_opendde_runtime.OpenDDERuntimeAttestationError, match="v2-only"):
         attest_opendde_runtime.validate_checkpoint_name("opendde_v1")

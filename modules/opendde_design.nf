@@ -80,7 +80,7 @@ process PrepOpenDDEDesignRequest {
         --enable-fusion ${params.opendde_enable_fusion == false ? 'false' : 'true'} \
         --enable-tf32 ${params.opendde_enable_tf32 == false ? 'false' : 'true'} \
         --deterministic ${params.opendde_deterministic == true ? 'true' : 'false'} \
-        --kernel-mode "${params.opendde_kernel_mode ?: 'auto'}" \
+        --kernel-mode "${(params.opendde_kernel_mode != null && params.opendde_kernel_mode.toString().trim()) ? params.opendde_kernel_mode.toString().trim() : 'auto'}" \
         --low-memory ${params.opendde_low_memory == true ? 'true' : 'false'} \
         --numeric-mode "${params.opendde_numeric_mode ?: 'default'}" \
         --triatt-kernel "${params.opendde_triatt_kernel ?: 'auto'}" \

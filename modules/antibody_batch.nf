@@ -549,7 +549,8 @@ process BatchOpenDDEValidation {
     def enable_fusion = parseBoolParam('opendde_enable_fusion', true)
     def enable_tf32 = parseBoolParam('opendde_enable_tf32', true)
     def deterministic = parseBoolParam('opendde_deterministic', false)
-    def kernel_mode = (params.get('opendde_kernel_mode', 'auto') ?: 'auto').toString()
+    def raw_kernel_mode = params.get('opendde_kernel_mode', null)
+    def kernel_mode = (raw_kernel_mode != null && raw_kernel_mode.toString().trim()) ? raw_kernel_mode.toString().trim() : 'auto'
     def low_memory = parseBoolParam('opendde_low_memory', false)
     def numeric_mode = (params.get('opendde_numeric_mode', 'default') ?: 'default').toString()
     def triatt_kernel = (params.get('opendde_triatt_kernel', 'auto') ?: 'auto').toString()

@@ -100,7 +100,26 @@ def detect_visible_gpu_count() -> int:
         return 0
 
 
-def build_execution_plan(args: argparse.Namespace, *, cache_root: Path, checkpoint_path: Path) -> dict[str, Any]:
+def detect_visible_gpu_min_compute_capability() -> tuple[int, int] | None:
+    try:
+        import torch
+        if not torch.cuda.is_available():
+            return None
+        count = int(torch.cuda.device_count())
+        if count <= 0:
+            return None
+        return min(tuple(int(v) for v in torch.cuda.get_device_capability(i)) for i in range(count))
+    except Exception:
+        return None
+
+
+def build_execution_plan(
+    args: argparse.Namespace,
+    *,
+    cache_root: Path,
+    checkpoint_path: Path,
+    gpu_compute_capability: tuple[int, int] | None = None,
+) -> dict[str, Any]:
     checkpoint_name = resolve_checkpoint_name(args.checkpoint)
     cp_size = int(args.cp_size)
     if cp_size < 1 or cp_size > 8:
@@ -113,8 +132,16 @@ def build_execution_plan(args: argparse.Namespace, *, cache_root: Path, checkpoi
         raise ValueError(f"Unsupported kernel_mode {kernel_mode!r}; expected auto, 1, or 0")
     if cp_size > 1 and kernel_mode == "0":
         raise ValueError("Multi-GPU context parallelism (cp_size > 1) requires OPENDDE_KERNEL != 0")
+    requested_kernel_mode = kernel_mode
     if cp_size > 1:
         kernel_mode = "1"
+    elif kernel_mode == "auto":
+        # OpenDDE-Kernel BioIR requires BF16 and rejects FP32. Pre-Ampere GPUs
+        # (compute capability < 8.0, e.g. Turing T4 sm_75) also force FP32 inside
+        # OpenDDE. Route auto single-GPU FP32 / CC<8 runs to OPENDDE_KERNEL=0
+        # so the unmodified OpenDDE FP32 PyTorch path runs cleanly.
+        if dtype == "fp32" or (gpu_compute_capability is not None and gpu_compute_capability < (8, 0)):
+            kernel_mode = "0"
     numeric_mode = str(args.numeric_mode or "default").strip().lower()
     if numeric_mode not in {"default", "compat"}:
         raise ValueError(f"Unsupported numeric_mode {numeric_mode!r}; expected default or compat")
@@ -218,6 +245,7 @@ def build_execution_plan(args: argparse.Namespace, *, cache_root: Path, checkpoi
         "layernorm_type": layernorm_type,
         "use_tfg_guidance": use_tfg,
         "kernel_mode": kernel_mode,
+        "requested_kernel_mode": requested_kernel_mode,
         "low_memory": low_memory,
         "numeric_mode": numeric_mode,
         "cache_root": str(cache_root),
@@ -278,7 +306,20 @@ def main(argv: Sequence[str] | None = None) -> int:
     else:
         cache_root, ckpt_path = prepare_writable_cache_root(args.weights_dir, work_cache, args.checkpoint)
 
-    plan = build_execution_plan(args, cache_root=cache_root, checkpoint_path=ckpt_path)
+    gpu_cc = None
+    if (
+        not args.dry_run
+        and int(args.cp_size) == 1
+        and str(args.kernel_mode or "auto").strip().lower() == "auto"
+        and str(args.dtype or "bf16").strip().lower() != "fp32"
+    ):
+        gpu_cc = detect_visible_gpu_min_compute_capability()
+    plan = build_execution_plan(
+        args,
+        cache_root=cache_root,
+        checkpoint_path=ckpt_path,
+        gpu_compute_capability=gpu_cc,
+    )
     plan["started_at"] = datetime.now(timezone.utc).isoformat()
 
     manifest_path = args.manifest_out or (out_dir / "opendde_run_manifest.json")
