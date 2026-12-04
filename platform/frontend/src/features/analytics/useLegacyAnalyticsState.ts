@@ -152,8 +152,19 @@ export function useLegacyAnalyticsState({
 
     const getMetricValue = useCallback((design: Design, key: string): number | null => {
         const normalizedKey = key.trim().toLowerCase();
+        const isNativeInterchainMetric =
+            normalizedKey === 'iptm' ||
+            normalizedKey === 'protein_iptm' ||
+            normalizedKey === 'ligand_iptm' ||
+            normalizedKey === 'pair_chains_iptm' ||
+            normalizedKey === 'ipsae' ||
+            normalizedKey === 'ipsae_binder_to_target' ||
+            normalizedKey === 'ipsae_target_to_binder' ||
+            normalizedKey === 'ipsae_d0chn' ||
+            normalizedKey === 'ipsae_d0dom';
         if (
-            /(binder|interface|interaction|iptm|ipsae|affinity|epitope|target_(contact|distance)|hotspot)/.test(normalizedKey)
+            !isNativeInterchainMetric
+            && /(binder|interface|interaction|iptm|ipsae|affinity|epitope|target_(contact|distance)|hotspot)/.test(normalizedKey)
             && !supportsViewerCapability(design, 'complex_interface_metrics')
         ) return null;
         if (

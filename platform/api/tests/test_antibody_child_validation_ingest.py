@@ -238,5 +238,15 @@ async def test_antibody_child_validation_batch_ingests_profile_producer_and_ipsa
             assert 'structure_viewer' in response.viewer_capabilities
             assert response.review_artifact_manifest['artifacts']['aligned_error']['state'] == 'ready'
             assert (response.provenance or {}).get('producer_model_id') == expected_producer
+            assert response.iptm == pytest.approx(0.65)
+            assert response.ipsae == pytest.approx(design.ipsae)
+            assert response.ipsae_binder_to_target == pytest.approx(design.ipsae_binder_to_target)
+            assert response.ipsae_target_to_binder == pytest.approx(design.ipsae_target_to_binder)
+            assert response.ipsae_d0chn == pytest.approx(design.ipsae_d0chn)
+            assert response.ipsae_d0dom == pytest.approx(design.ipsae_d0dom)
+            assert response.ipsae_chain_pair == design.ipsae_chain_pair
+            assert response.rmsd_binder is None
+            assert response.rmsd_target is None
+            assert response.detected_target_chain is None
     finally:
         await engine.dispose()

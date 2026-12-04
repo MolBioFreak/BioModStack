@@ -13,7 +13,7 @@
     "id": "Apache-2.0",
     "url": "https://github.com/aurekaresearch/OpenDDE/blob/19bd569566c62e19879f1fd7cf77b55490336b69/LICENSE"
   },
-  "notes": "OpenDDE v2.0.0 with OpenDDE-Kernel 1.0.0 on CUDA 13.0 / PyTorch 2.12 / Python 3.13 (v2-only). Code and kernels are Apache-2.0; opendde_v2.pt and opendde_v2_co.pt are under the OpenDDE-v2 Community License (free for internal R&D and commercial drug discovery; external public model services require agreement with Aureka). Weights and common/ assets are staged separately and bind-mounted read-only at runtime. Requires an NVIDIA GPU.",
+  "notes": "OpenDDE v2.0.0 with OpenDDE-Kernel 1.0.0 (including AOT-precompiled SM80/SM120 FlashPairformer extensions and minimal CUDA 13.0 nvcc toolchain) on CUDA 13.0 / PyTorch 2.12 / Python 3.13 (v2-only). Code and kernels are Apache-2.0; opendde_v2.pt and opendde_v2_co.pt are under the OpenDDE-v2 Community License (free for internal R&D and commercial drug discovery; external public model services require agreement with Aureka). Weights and common/ assets are staged separately and bind-mounted read-only at runtime. Requires an NVIDIA GPU.",
   "images": [
     {
       "filename": "opendde.sif",
@@ -32,6 +32,14 @@
           "argv": [
             "opendde",
             "--version"
+          ]
+        },
+        {
+          "name": "flashpairformer-aot-and-nvcc",
+          "argv": [
+            "python3",
+            "-c",
+            "from pathlib import Path; import torch, opendde_kernel; from opendde_kernel.native_build import discover_cuda_toolkit; h, _, v = discover_cuda_toolkit(torch.version.cuda); assert h and v == (13, 0); lib = Path(opendde_kernel.__file__).resolve().parent / \"lib\"; assert (lib / \"triattn_sm80_ext_32.so\").is_file() and (lib / \"triattn_sm120_ext_32.so\").is_file()"
           ]
         },
         {

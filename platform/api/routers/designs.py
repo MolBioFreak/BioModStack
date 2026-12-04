@@ -2015,8 +2015,10 @@ def _design_to_response(
                 data[field_name] = None
 
     if "complex_interface_metrics" not in capabilities:
+        # Native interchain confidence (iptm*, ipsae*) has no binder/target-role
+        # prerequisite and matches _review_metric_allowed().
         clear_review_fields(
-            prefixes=("binder_", "epitope_", "target_", "ipsae"),
+            prefixes=("binder_", "epitope_", "target_"),
             names=(
                 "plddt_binder", "plddt_target", "pae_interaction", "rmsd_binder", "rmsd_target",
                 "affinity_score",

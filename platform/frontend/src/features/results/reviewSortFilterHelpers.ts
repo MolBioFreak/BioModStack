@@ -107,9 +107,11 @@ export const sanitizeDesignForReview = (design: Design): Design => {
         });
     };
     if (!capabilities.has('complex_interface_metrics')) {
-        clear(['binder_', 'epitope_', 'target_', 'ipsae'], [
+        // Native interchain confidence (iptm*, ipsae*) has no binder/target-role
+        // prerequisite and stays aligned with backend _design_to_response().
+        clear(['binder_', 'epitope_', 'target_'], [
             'plddt_binder', 'plddt_target', 'pae_interaction', 'rmsd_binder', 'rmsd_target',
-            'iptm', 'protein_iptm', 'ligand_iptm', 'pair_chains_iptm', 'affinity_score',
+            'affinity_score',
             'binder_probability', 'detected_target_chain',
         ]);
     }
