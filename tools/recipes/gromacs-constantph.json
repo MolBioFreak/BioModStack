@@ -1,0 +1,75 @@
+{
+  "schema": "bms.tool-recipe.v1",
+  "id": "gromacs-constantph",
+  "name": "GROMACS Constant-pH PME + phbuilder (2021-cphmd-phbuilder-1.5)",
+  "label": "builds-from-clean",
+  "modules": [
+    "molecular_dynamics"
+  ],
+  "upstream": {
+    "homepage": "https://gitlab.com/gromacs-constantph/constantph",
+    "also": [
+      "https://gitlab.com/gromacs-constantph/phbuilder"
+    ]
+  },
+  "license": {
+    "id": "LGPL-2.1-or-later AND GPL-3.0-or-later",
+    "url": "https://gitlab.com/gromacs-constantph/constantph/-/blob/main/gromacs-constantph/COPYING"
+  },
+  "notes": "Multi-stage source build of the constant-pH GROMACS PME fork (commit 28807b1162cacd9dc797520bc509d12edca13d1a) with the CUDA 12.8 atomicAdd(float4) compatibility patch and phbuilder 1.5 (commit 4bc0fa208a5a6f15c2f263247abb38f3d00db7a9) + SciPy on pinned CUDA 12.8.1 (nvidia/cuda:12.8.1-base-ubuntu24.04 + libcufft-12-8) targeting sm_75;80;86;89;90;100;120 + compute_120 with AVX2_256 SIMD and bundled charmm36-mar2019-cphmd.ff and amber14sb_mod.ff force fields. No weights.",
+  "images": [
+    {
+      "filename": "gromacs-constantph-phbuilder.sif",
+      "def": "containers/gromacs-constantph/gromacs-constantph-phbuilder.def",
+      "approx_size_gb": 0.5,
+      "build_dir": "containers/gromacs-constantph",
+      "sources": [
+        "nvidia/cuda@sha256:520292dbb4f755fd360766059e62956e9379485d9e073bbd2f6e3c20c270ed66",
+        "nvidia/cuda@sha256:133c78a0575303be34164d0b90137a042172bdf60696af01a3c424ab402d86e2",
+        "https://gitlab.com/gromacs-constantph/constantph.git#28807b1162cacd9dc797520bc509d12edca13d1a",
+        "https://gitlab.com/gromacs-constantph/phbuilder.git#4bc0fa208a5a6f15c2f263247abb38f3d00db7a9"
+      ],
+      "smoke": [
+        {
+          "name": "gmx-version",
+          "argv": [
+            "gmx",
+            "--version"
+          ]
+        },
+        {
+          "name": "gmx-cphmd-help",
+          "argv": [
+            "gmx",
+            "cphmd",
+            "-h"
+          ]
+        },
+        {
+          "name": "phbuilder-help",
+          "argv": [
+            "phbuilder",
+            "--help"
+          ]
+        },
+        {
+          "name": "charmm36-cphmd-ff-present",
+          "argv": [
+            "test",
+            "-d",
+            "/usr/local/gromacs/share/gromacs/top/charmm36-mar2019-cphmd.ff"
+          ]
+        },
+        {
+          "name": "amber14sb-mod-ff-present",
+          "argv": [
+            "test",
+            "-d",
+            "/usr/local/gromacs/share/gromacs/top/amber14sb_mod.ff"
+          ]
+        }
+      ]
+    }
+  ],
+  "weights": []
+}

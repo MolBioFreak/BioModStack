@@ -1,0 +1,15 @@
+--- src/gromacs/fmm/fmsolvr-gpu/input_output.hpp
++++ src/gromacs/fmm/fmsolvr-gpu/input_output.hpp
+@@ -51,10 +51,10 @@
+     typedef std::vector<Real2_, cuda_host_allocator<Real2_>>                  host_AB_charges_type;
+     typedef std::vector<size_t, cuda_host_allocator<size_t>>                  host_AB_particle_index_type;
+ 
+-    typedef std::vector<int4,   Device<int4>>                                 AB_interaction_ranges_type;
++    typedef std::vector<int4,   cuda_allocator<int4>>                         AB_interaction_ranges_type;
+     typedef cudavector<Real,  cuda_device_allocator<Real>>                    lambda_vector_type;
+     typedef cudavector<Real,  cuda_host_allocator<Real>>                      lambda_vector_type_host;
+-    typedef std::vector<Real2_, Device<Real2_>>                               lambda_weight_type;
++    typedef std::vector<Real2_, cuda_allocator<Real2_>>                       lambda_weight_type;
+ 
+     typedef cudavector<size_t, cuda_host_allocator<size_t>>                   host_AB_site_type;
+     typedef cudavector<size_t, cuda_device_allocator<size_t>>                 AB_site_type;

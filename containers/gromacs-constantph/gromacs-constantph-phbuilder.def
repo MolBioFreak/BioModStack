@@ -1,0 +1,131 @@
+Bootstrap: docker
+From: nvidia/cuda@sha256:520292dbb4f755fd360766059e62956e9379485d9e073bbd2f6e3c20c270ed66
+Stage: builder
+
+%files
+    patches/hess-cuda128-atomicadd.patch /opt/hess-cuda128-atomicadd.patch
+
+%post
+    set -eu
+    export DEBIAN_FRONTEND=noninteractive
+    apt-get update
+    apt-get install -y --no-install-recommends \
+        build-essential \
+        cmake \
+        pkg-config \
+        libfftw3-dev \
+        libhwloc-dev \
+        git \
+        ca-certificates \
+        patch \
+        python3
+    rm -rf /var/lib/apt/lists/*
+
+    mkdir -p /opt/src
+    git clone --depth 1 https://gitlab.com/gromacs-constantph/constantph.git /opt/src/constantph
+    if [ "$(git -C /opt/src/constantph rev-parse HEAD)" != "28807b1162cacd9dc797520bc509d12edca13d1a" ]; then
+        git -C /opt/src/constantph fetch --depth 1 origin 28807b1162cacd9dc797520bc509d12edca13d1a
+        git -C /opt/src/constantph checkout --detach FETCH_HEAD
+    fi
+    test "$(git -C /opt/src/constantph rev-parse HEAD)" = "28807b1162cacd9dc797520bc509d12edca13d1a"
+
+    git clone --depth 1 https://gitlab.com/gromacs-constantph/phbuilder.git /opt/phbuilder-src
+    if [ "$(git -C /opt/phbuilder-src rev-parse HEAD)" != "4bc0fa208a5a6f15c2f263247abb38f3d00db7a9" ]; then
+        git -C /opt/phbuilder-src fetch --depth 1 origin 4bc0fa208a5a6f15c2f263247abb38f3d00db7a9
+        git -C /opt/phbuilder-src checkout --detach FETCH_HEAD
+    fi
+    test "$(git -C /opt/phbuilder-src rev-parse HEAD)" = "4bc0fa208a5a6f15c2f263247abb38f3d00db7a9"
+    rm -rf /opt/phbuilder-src/.git
+
+    cd /opt/src/constantph/gromacs-constantph
+    patch -p0 < /opt/hess-cuda128-atomicadd.patch
+
+    mkdir -p /opt/src/constantph/gromacs-constantph/build
+    cd /opt/src/constantph/gromacs-constantph/build
+    cmake .. \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_INSTALL_PREFIX=/usr/local/gromacs \
+        -DCMAKE_POLICY_DEFAULT_CMP0146=OLD \
+        -DGMX_GPU=CUDA \
+        -DCUDA_TOOLKIT_ROOT_DIR=/usr/local/cuda \
+        -DGMX_CUDA_TARGET_SM="75;80;86;89;90;100;120" \
+        -DGMX_CUDA_TARGET_COMPUTE="120" \
+        -DGMX_SIMD=AVX2_256 \
+        -DGMX_FFT_LIBRARY=fftw3 \
+        -DGMX_MPI=OFF \
+        -DGMX_THREAD_MPI=ON \
+        -DGMX_OPENMP=ON \
+        -DGMX_DOUBLE=OFF \
+        -DGMX_HWLOC=ON \
+        -DREGRESSIONTEST_DOWNLOAD=OFF \
+        -DBUILD_TESTING=OFF
+
+    BUILD_JOBS="$(nproc)"
+    if [ "${BUILD_JOBS}" -gt 12 ]; then
+        BUILD_JOBS=12
+    fi
+    make -j"${BUILD_JOBS}"
+    make install
+    rm -rf /opt/src /opt/hess-cuda128-atomicadd.patch
+
+Bootstrap: docker
+From: nvidia/cuda@sha256:133c78a0575303be34164d0b90137a042172bdf60696af01a3c424ab402d86e2
+Stage: final
+
+%files from builder
+    /usr/local/gromacs /usr/local/gromacs
+    /opt/phbuilder-src /opt/phbuilder-src
+
+%labels
+    org.opencontainers.image.title "BioModStack GROMACS Constant-pH PME + phbuilder runtime"
+    org.opencontainers.image.version "2021-cphmd-phbuilder-1.5"
+    org.opencontainers.image.base.name "nvidia/cuda@sha256:133c78a0575303be34164d0b90137a042172bdf60696af01a3c424ab402d86e2"
+    org.biomodstack.runtime.id "gromacs-constantph-phbuilder"
+    org.biomodstack.gromacs_constantph.commit "28807b1162cacd9dc797520bc509d12edca13d1a"
+    org.biomodstack.phbuilder.commit "4bc0fa208a5a6f15c2f263247abb38f3d00db7a9"
+    org.biomodstack.gromacs.variant "avx2_256"
+    org.biomodstack.gromacs.cuda_architectures "75;80;86;89;90;100;120"
+
+%post
+    set -eu
+    export DEBIAN_FRONTEND=noninteractive
+    apt-get update
+    apt-get install -y --no-install-recommends \
+        python3 \
+        python3-venv \
+        python3-pip \
+        libcufft-12-8 \
+        libgomp1 \
+        libfftw3-single3 \
+        libhwloc15 \
+        ca-certificates
+    rm -rf /var/lib/apt/lists/*
+
+    python3 -m venv /opt/phbuilder-venv
+    /opt/phbuilder-venv/bin/pip install --no-cache-dir /opt/phbuilder-src scipy
+    rm -rf /opt/phbuilder-src
+
+    PHBUILDER_FFIELD="$(/opt/phbuilder-venv/bin/python -c 'import pathlib, phbuilder; print(pathlib.Path(phbuilder.__file__).resolve().parent / "ffield")')"
+    ln -sfn "${PHBUILDER_FFIELD}/charmm36-mar2019-cphmd.ff" /usr/local/gromacs/share/gromacs/top/charmm36-mar2019-cphmd.ff
+    ln -sfn "${PHBUILDER_FFIELD}/amber14sb_mod.ff" /usr/local/gromacs/share/gromacs/top/amber14sb_mod.ff
+    ldconfig
+
+%environment
+    export PATH="/usr/local/gromacs/bin:/opt/phbuilder-venv/bin:${PATH}"
+    export LD_LIBRARY_PATH="/usr/local/gromacs/lib:/usr/local/cuda/lib64:${LD_LIBRARY_PATH:-}"
+
+%test
+    set -eu
+    command -v gmx
+    command -v phbuilder
+    gmx --version
+    gmx cphmd -h >/dev/null
+    phbuilder --help >/dev/null
+    test -d /usr/local/gromacs/share/gromacs/top/charmm36-mar2019-cphmd.ff
+    test -d /usr/local/gromacs/share/gromacs/top/amber14sb_mod.ff
+    /opt/phbuilder-venv/bin/python - <<'PY'
+import pathlib, phbuilder, scipy
+ffield = pathlib.Path(phbuilder.__file__).resolve().parent / 'ffield'
+assert (ffield / 'charmm36-mar2019-cphmd.ff').is_dir(), ffield
+assert (ffield / 'amber14sb_mod.ff').is_dir(), ffield
+PY
