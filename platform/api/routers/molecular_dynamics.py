@@ -392,22 +392,31 @@ def browse_starting_structure_server_files(
 )
 async def starting_structure_content(
     source_kind: Literal[
-        "rcsb", "design", "upload", "managed_fixture", "prior_md_input", "server_file", "candidate"
+        "rcsb", "design", "upload", "managed_fixture", "prior_md_input", "server_file", "candidate", "cm_candidate"
     ],
     source_id: str,
     expected_sha256: str = Query(pattern=r"^[0-9a-f]{64}$"),
     selection: str | None = Query(default=None, max_length=8192),
+    cm_candidate_id: str | None = Query(default=None, min_length=1, max_length=256),
     session: AsyncSession = Depends(get_session),
 ) -> Response:
     resolved = None
     try:
         expected = require_expected_sha256(expected_sha256)
         try:
-            source_ref = (StartingStructureSourceRef.model_validate_json(selection) if selection else
-                          StartingStructureSourceRef(kind=source_kind, id=source_id))
+            if selection:
+                source_ref = StartingStructureSourceRef.model_validate_json(selection)
+            elif cm_candidate_id is not None:
+                source_ref = StartingStructureSourceRef(kind=source_kind, id=source_id, cm_candidate_id=cm_candidate_id)
+            else:
+                source_ref = StartingStructureSourceRef(kind=source_kind, id=source_id)
         except ValueError as exc:
             raise StartingStructureError("MD_STARTING_STRUCTURE_SOURCE_INVALID", "Invalid exact source selection.") from exc
-        if source_ref.kind != source_kind or source_ref.id != source_id:
+        if (
+            source_ref.kind != source_kind
+            or source_ref.id != source_id
+            or (cm_candidate_id is not None and source_ref.cm_candidate_id != cm_candidate_id)
+        ):
             raise StartingStructureError("MD_STARTING_STRUCTURE_SOURCE_ID_MISMATCH", "Selection differs from content owner.", status_code=409)
         resolved = await resolve_source(source_ref, session)
         snapshot = await asyncio.to_thread(

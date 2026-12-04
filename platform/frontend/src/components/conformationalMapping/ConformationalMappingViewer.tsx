@@ -9,12 +9,17 @@ import { parseWorkflowResultViewState, updateWorkflowResultViewSearch } from '..
 import { StructureWorkbench } from '../../structureViewer/StructureWorkbench';
 import type { Job } from '../../lib/api';
 import FrustratometerResultsViewer from '../frustratometer/FrustratometerResultsViewer';
+import type { MetricLayer } from '../../structureViewer/metrics/metricContracts.js';
 import type { ResidueRef } from '../../structureViewer/contracts/structureIdentity';
+import type { StructureSceneController } from '../../structureViewer/runtime/StructureSceneController';
+import { buildMolecularDynamicsCmCandidateRoute } from '../gen2StartingStructureState';
 
 import {
     cancelCmRequest,
     cmApiError,
     cmArtifactUrl,
+    cmBioEmu2RmsfUrl,
+    getCmBioEmu2Rmsf,
     getCmFailureReceipts,
     getCmLandscape,
     parseCmLegacyLandscapePage,
@@ -72,6 +77,18 @@ import {
 } from './stateLandscapeWorkspace';
 import { CmEvidencePage } from './CmEvidencePage';
 import { BioEmu2PropagationPanel } from './BioEmu2PropagationPanel';
+import {
+    BioEmu2RmsfPanel,
+    buildBioEmu2RmsfMetricLayer,
+    type BioEmu2RmsfScope,
+} from './BioEmu2RmsfPanel';
+import {
+    BioEmu2TrajectoryControls,
+    buildBioEmu2MDSceneState,
+    discoverBioEmu2Trajectories,
+    type BioEmu2PlaybackSpeed,
+    type BioEmu2ViewerMode,
+} from './BioEmu2TrajectoryControls';
 import { BioEmu2MdsScatterPlot, clusterColorForId } from './BioEmu2EnsembleCharts';
 import { formatCandidateCardHeader, formatCandidateHumanLabel, hasMultipleX0Sources } from './bioemu2VisualHelpers';
 import { CandidateNativeConfidence, CandidatePhysicalityBadge } from './CandidateNativeConfidence';
@@ -86,6 +103,7 @@ interface Props {
         getProgress?: typeof getCmProgress;
         getFailureReceipts?: typeof getCmFailureReceipts;
         getResults?: typeof getCmResults;
+        getBioEmu2Rmsf?: typeof getCmBioEmu2Rmsf;
         getStateAnalysis?: typeof getCmStateLandscapeAnalysis;
         getStateAnalysisRows?: typeof getCmStateLandscapeAnalysisRows;
         getLogs?: typeof getCmLogs;
@@ -106,6 +124,9 @@ const pct = (value: unknown): string => typeof value === 'number' && Number.isFi
 const scalar = (value: unknown): string => value == null ? '—' : typeof value === 'number' && Number.isFinite(value) ? value.toFixed(5).replace(/0+$/, '').replace(/\.$/, '') : String(value);
 const shortHash = (value: unknown): string => typeof value === 'string' && value.length > 20 ? `${value.slice(0, 16)}…${value.slice(-8)}` : String(value ?? '—');
 const json = (value: unknown) => <pre className="max-h-96 overflow-auto whitespace-pre-wrap break-words rounded-lg bg-slate-950 p-3 font-mono text-[11px] leading-5 text-slate-400">{JSON.stringify(value, null, 2)}</pre>;
+const EMPTY_METRIC_LAYERS: readonly MetricLayer[] = [];
+const EMPTY_OVERLAY_STRUCTURES: { id: string; structureUrl: string; format: 'cif'; label: string }[] = [];
+
 const tabClass = (active: boolean) => `rounded-lg px-3 py-2 text-xs font-medium ${active ? 'bg-orange-500 text-slate-950' : 'border border-slate-700 text-slate-300 hover:border-slate-500'}`;
 
 
@@ -232,12 +253,12 @@ export function ConformationalMappingViewer({
         }
         navigate({ pathname: location.pathname, search: `?${next}` });
     };
-    const setSelectedCandidateId = (candidateId: string) => {
+    const setSelectedCandidateId = (candidateId: string, options?: { replace?: boolean }) => {
         const next = new URLSearchParams(location.search);
         next.set('cm_candidate_id', candidateId);
         next.delete('frustratometer_candidate');
         next.set('result_model', producerModelId);
-        navigate({ pathname: location.pathname, search: `?${next}` });
+        navigate({ pathname: location.pathname, search: `?${next}` }, options?.replace ? { replace: true } : undefined);
     };
     const [addToProjectOpen, setAddToProjectOpen] = useState(false);
     const [overlayIds, setOverlayIds] = useState<string[]>([]);
@@ -264,6 +285,16 @@ export function ConformationalMappingViewer({
     const [structureMapRows, setStructureMapRows] = useState<CmStructureMapRow[]>([]);
     const [structureMapNextOffset, setStructureMapNextOffset] = useState<number | null>(null);
 
+    const [viewerMode, setViewerMode] = useState<BioEmu2ViewerMode>('static');
+    const [activeTrajectoryLaneId, setActiveTrajectoryLaneId] = useState<string | null>(null);
+    const [trajectoryFrameIndex, setTrajectoryFrameIndex] = useState(0);
+    const [trajectoryPlaying, setTrajectoryPlaying] = useState(false);
+    const [trajectorySpeed, setTrajectorySpeed] = useState<BioEmu2PlaybackSpeed>(1);
+    const [trajectoryLoop, setTrajectoryLoop] = useState(true);
+    const [sceneController, setSceneController] = useState<StructureSceneController | null>(null);
+    const [rmsfScope, setRmsfScope] = useState<BioEmu2RmsfScope>({ kind: 'all' });
+    const [colorByRmsf, setColorByRmsf] = useState(false);
+    const [rmsfResidueSelections, setRmsfResidueSelections] = useState<readonly ResidueRef[]>([]);
     const [isViewerFullscreen, setIsViewerFullscreen] = useState(false);
     const viewerShellRef = useRef<HTMLElement | null>(null);
 
@@ -326,7 +357,10 @@ export function ConformationalMappingViewer({
     const hasFrustratometerJob = Boolean(cmJobId);
     const recomputeCmStats = useMutation({
         mutationFn: () => recomputeCmAnalysis(requestId),
-        onSuccess: () => { void queryClient.invalidateQueries({ queryKey: ['cm-results', requestId] }); },
+        onSuccess: () => {
+            void queryClient.invalidateQueries({ queryKey: ['cm-results', requestId] });
+            void queryClient.invalidateQueries({ queryKey: ['cm-bioemu2-rmsf', requestId] });
+        },
     });
     const confornetsMdsQuery = useQuery({
         queryKey: ['job-analysis', cmJobId, 'confornets_mds'],
@@ -612,6 +646,13 @@ export function ConformationalMappingViewer({
         setStateAnalysisResidueSelections([]);
         setPendingStateResidue(null);
         setStateResidueSelectionReason(null);
+        setViewerMode('static');
+        setActiveTrajectoryLaneId(null);
+        setTrajectoryFrameIndex(0);
+        setTrajectoryPlaying(false);
+        setRmsfScope({ kind: 'all' });
+        setColorByRmsf(false);
+        setRmsfResidueSelections([]);
     }, [requestId]);
     useEffect(() => {
         if (!stateAnalysisSummaryParsed.data) return;
@@ -661,6 +702,131 @@ export function ConformationalMappingViewer({
             return { id, structureUrl: (services?.artifactUrl || cmArtifactUrl)(requestId, artifact.artifact_id), format: 'cif' as const, label: candidateLabel(candidate) };
         });
     }, [overlayIds, parsed.data, requestId, selected, services?.artifactUrl]);
+    const isBioEmu2Backend = parsed.data?.ensemble.backend === 'bioemu2_ensemble';
+    const bioemu2RmsfQuery = useQuery({
+        queryKey: ['cm-bioemu2-rmsf', requestId],
+        queryFn: () => (services?.getBioEmu2Rmsf || getCmBioEmu2Rmsf)(requestId),
+        enabled: Boolean(
+            status.data?.status === 'completed'
+            && isBioEmu2Backend
+            && (!services || Boolean(services.getBioEmu2Rmsf)),
+        ),
+        retry: false,
+    });
+
+    const bioemu2TrajectoryLanes = useMemo(() => {
+        if (!parsed.data || !isBioEmu2Backend || isBioEmu2Endpoints) return [];
+        return discoverBioEmu2Trajectories(
+            parsed.data.value.artifacts,
+            parsed.data.candidates,
+            parsed.data.bioemu2Mds,
+            isBioEmu2Rollout,
+        );
+    }, [isBioEmu2Backend, isBioEmu2Endpoints, isBioEmu2Rollout, parsed.data]);
+
+    const activeTrajectoryLane = useMemo(() => {
+        if (bioemu2TrajectoryLanes.length === 0) return null;
+        return bioemu2TrajectoryLanes.find((lane) => lane.laneId === activeTrajectoryLaneId) ?? bioemu2TrajectoryLanes[0];
+    }, [activeTrajectoryLaneId, bioemu2TrajectoryLanes]);
+
+    useEffect(() => {
+        if (bioemu2TrajectoryLanes.length === 0) {
+            if (viewerMode !== 'static') setViewerMode('static');
+            if (activeTrajectoryLaneId !== null) setActiveTrajectoryLaneId(null);
+            if (trajectoryPlaying) setTrajectoryPlaying(false);
+            return;
+        }
+        if (!activeTrajectoryLaneId || !bioemu2TrajectoryLanes.some((lane) => lane.laneId === activeTrajectoryLaneId)) {
+            setActiveTrajectoryLaneId(bioemu2TrajectoryLanes[0].laneId);
+            setTrajectoryFrameIndex(0);
+        }
+    }, [activeTrajectoryLaneId, bioemu2TrajectoryLanes, trajectoryPlaying, viewerMode]);
+
+    const activeTrajectoryMdScene = useMemo(() => {
+        if (viewerMode !== 'trajectory' || !activeTrajectoryLane) return undefined;
+        return buildBioEmu2MDSceneState(
+            bioemu2TrajectoryLanes,
+            activeTrajectoryLane.laneId,
+            trajectoryFrameIndex,
+            trajectoryPlaying ? 'playing' : 'paused',
+            2 * trajectorySpeed,
+        );
+    }, [activeTrajectoryLane, bioemu2TrajectoryLanes, trajectoryFrameIndex, trajectoryPlaying, trajectorySpeed, viewerMode]);
+
+    const effectiveTrajectoryMode = viewerMode === 'trajectory' && Boolean(activeTrajectoryMdScene);
+    const activeStructureDocumentId = effectiveTrajectoryMode && activeTrajectoryLane
+        ? `md:replica:${activeTrajectoryLane.replica}`
+        : 'primary';
+
+    const rmsfMetricLayer = useMemo(
+        () => buildBioEmu2RmsfMetricLayer(bioemu2RmsfQuery.data, rmsfScope, { documentId: activeStructureDocumentId }),
+        [activeStructureDocumentId, bioemu2RmsfQuery.data, rmsfScope],
+    );
+
+    const resolveCmArtifactUrl = useCallback(
+        (artifactId: string) => (services?.artifactUrl || cmArtifactUrl)(requestId, artifactId),
+        [requestId, services?.artifactUrl],
+    );
+
+    const syncTrajectoryToCandidate = useCallback((candidateId: string) => {
+        for (const lane of bioemu2TrajectoryLanes) {
+            const idx = lane.frames.findIndex((frame) => frame.candidateId === candidateId);
+            if (idx >= 0) {
+                setActiveTrajectoryLaneId(lane.laneId);
+                setTrajectoryFrameIndex(idx);
+                return;
+            }
+        }
+    }, [bioemu2TrajectoryLanes]);
+
+    const handleViewerModeChange = useCallback((nextMode: BioEmu2ViewerMode) => {
+        setViewerMode(nextMode);
+        if (nextMode !== 'trajectory') {
+            setTrajectoryPlaying(false);
+        } else if (selected) {
+            syncTrajectoryToCandidate(selected.candidate_id);
+        }
+    }, [selected, syncTrajectoryToCandidate]);
+
+    const handleTrajectorySelectCandidate = useCallback((candidateId: string) => {
+        if (candidateId === selected?.candidate_id) return;
+        setSelectedCandidateId(candidateId, { replace: true });
+    }, [selected?.candidate_id, setSelectedCandidateId]);
+
+    const handleSelectCandidateFromUi = (candidateId: string) => {
+        selectCandidateForStateAnalysis(candidateId);
+        if (viewerMode === 'trajectory') {
+            setTrajectoryPlaying(false);
+            syncTrajectoryToCandidate(candidateId);
+        }
+    };
+
+    const mergedResidueSelections = useMemo<readonly ResidueRef[]>(() => {
+        if (rmsfResidueSelections.length === 0) return stateAnalysisResidueSelections;
+        const normalizedRmsf = rmsfResidueSelections.map((ref) => ({
+            ...ref,
+            documentId: activeStructureDocumentId,
+        }));
+        if (stateAnalysisResidueSelections.length === 0) return normalizedRmsf;
+        return [...stateAnalysisResidueSelections, ...normalizedRmsf];
+    }, [activeStructureDocumentId, rmsfResidueSelections, stateAnalysisResidueSelections]);
+
+    const selectedCandidateHumanLabel = useMemo(() => {
+        if (!selected) return '';
+        return formatCandidateHumanLabel(selected, { multiX0 });
+    }, [multiX0, selected]);
+
+    const selectedCandidateMdRoute = useMemo(() => {
+        if (!selected) return '';
+        try {
+            return buildMolecularDynamicsCmCandidateRoute(requestId, selected.candidate_id, {
+                returnTo: `${location.pathname}${location.search}`,
+                label: selectedCandidateHumanLabel || candidateLabel(selected),
+            });
+        } catch {
+            return '';
+        }
+    }, [location.pathname, location.search, requestId, selected, selectedCandidateHumanLabel]);
 
 
     const lifecycle = useMutation({
@@ -859,7 +1025,7 @@ export function ConformationalMappingViewer({
                 {!statusContractError && parsed.data && selected && selectedArtifact && <>
                     {effectiveModelDataView === 'producer' && <>
                     <section className="grid gap-4 xl:grid-cols-[360px_minmax(0,1fr)]">
-                        <aside className="max-h-[760px] overflow-auto rounded-2xl border border-slate-800 bg-slate-900/70 p-3" aria-label={isBioEmu2Rollout ? 'Canonical sequential rollout conformations in API order' : isBioEmu2Endpoints ? 'Canonical time-lagged endpoints in API order' : 'Canonical structural hypotheses in API order'}><div className="sticky top-0 z-10 mb-2 bg-slate-900 pb-2"><h2 className="text-sm font-semibold text-white">{isBioEmu2Rollout ? 'Sequential rollout conformations in API order' : isBioEmu2Endpoints ? 'Time-lagged endpoints in API order' : 'Structural hypotheses in API order'}</h2><p className="mt-1 text-[11px] text-slate-500">{isBioEmu2Rollout ? 'Choose the primary ordered sequential rollout step conformation, then compare immutable alternative conformations as overlays.' : isBioEmu2Endpoints ? 'Choose the primary independent time-lagged endpoint conformation, then compare immutable alternative endpoint conformations as overlays.' : 'Choose the primary coordinate set, then compare immutable alternative candidate coordinates as overlays. These are predicted hypotheses, not time-resolved sampling or state populations.'}</p></div>{parsed.data.candidates.map((candidate, index) => { const isPrimary = candidate.candidate_id === selected.candidate_id; const header = formatCandidateCardHeader(candidate, index, { multiX0 }); return <div key={candidate.candidate_id} data-cm-candidate-card={candidate.candidate_id} className={`mb-2 rounded-lg border p-2 ${isPrimary ? 'border-orange-400/60 bg-orange-500/10' : 'border-slate-800'}`}><button type="button" title={candidate.candidate_id} onClick={() => selectCandidateForStateAnalysis(candidate.candidate_id)} className="w-full text-left"><div className="flex flex-wrap items-center justify-between gap-1"><span className="text-xs font-medium text-white">{header.title}</span>{isPrimary && <span className="rounded border border-orange-400/50 bg-orange-500/20 px-1.5 py-0.5 text-[10px] font-medium text-orange-200">{isBioEmu2Rollout ? 'Primary step' : isBioEmu2Endpoints ? 'Primary endpoint' : 'Primary'}</span>}</div><div className="mt-0.5 text-[11px] leading-4 text-slate-400">{header.subtitle}</div><div className="mt-1.5 flex flex-wrap gap-1">{(parsed.data!.ensemble.backend === 'bioemu2_ensemble' || candidate.physicality) && <CandidatePhysicalityBadge physicality={candidate.physicality} />}{isPartialFrustratometer && (scoredCandidateIdSet.has(candidate.candidate_id) ? <span data-cm-candidate-frustra="scored" className="inline-block rounded border border-emerald-500/30 bg-emerald-500/10 px-1.5 py-0.5 text-[10px] text-emerald-200">Frustratometer scored</span> : <span data-cm-candidate-frustra="unscored" className="inline-block rounded border border-slate-700 bg-slate-800/70 px-1.5 py-0.5 text-[10px] text-slate-400">Unscored (Frustratometer skipped)</span>)}</div></button><label className="mt-2 flex items-center gap-2 text-[11px] text-slate-400"><input type="checkbox" checked={overlayIds.includes(candidate.candidate_id)} disabled={isPrimary || (!overlayIds.includes(candidate.candidate_id) && overlayIds.length >= 5)} onChange={(event) => setOverlayIds((current) => event.target.checked ? [...current, candidate.candidate_id] : current.filter((id) => id !== candidate.candidate_id))} />Compare as structural overlay</label></div>; })}</aside>
+                        <aside className="max-h-[760px] overflow-auto rounded-2xl border border-slate-800 bg-slate-900/70 p-3" aria-label={isBioEmu2Rollout ? 'Canonical sequential rollout conformations in API order' : isBioEmu2Endpoints ? 'Canonical time-lagged endpoints in API order' : 'Canonical structural hypotheses in API order'}><div className="sticky top-0 z-10 mb-2 bg-slate-900 pb-2"><h2 className="text-sm font-semibold text-white">{isBioEmu2Rollout ? 'Sequential rollout conformations in API order' : isBioEmu2Endpoints ? 'Time-lagged endpoints in API order' : 'Structural hypotheses in API order'}</h2><p className="mt-1 text-[11px] text-slate-500">{isBioEmu2Rollout ? 'Choose the primary ordered sequential rollout step conformation, then compare immutable alternative conformations as overlays.' : isBioEmu2Endpoints ? 'Choose the primary independent time-lagged endpoint conformation, then compare immutable alternative endpoint conformations as overlays.' : 'Choose the primary coordinate set, then compare immutable alternative candidate coordinates as overlays. These are predicted hypotheses, not time-resolved sampling or state populations.'}</p></div>{parsed.data.candidates.map((candidate, index) => { const isPrimary = candidate.candidate_id === selected.candidate_id; const header = formatCandidateCardHeader(candidate, index, { multiX0 }); return <div key={candidate.candidate_id} data-cm-candidate-card={candidate.candidate_id} className={`mb-2 rounded-lg border p-2 ${isPrimary ? 'border-orange-400/60 bg-orange-500/10' : 'border-slate-800'}`}><button type="button" title={candidate.candidate_id} onClick={() => handleSelectCandidateFromUi(candidate.candidate_id)} className="w-full text-left"><div className="flex flex-wrap items-center justify-between gap-1"><span className="text-xs font-medium text-white">{header.title}</span>{isPrimary && <span className="rounded border border-orange-400/50 bg-orange-500/20 px-1.5 py-0.5 text-[10px] font-medium text-orange-200">{isBioEmu2Rollout ? 'Primary step' : isBioEmu2Endpoints ? 'Primary endpoint' : 'Primary'}</span>}</div><div className="mt-0.5 text-[11px] leading-4 text-slate-400">{header.subtitle}</div><div className="mt-1.5 flex flex-wrap gap-1">{(parsed.data!.ensemble.backend === 'bioemu2_ensemble' || candidate.physicality) && <CandidatePhysicalityBadge physicality={candidate.physicality} />}{isPartialFrustratometer && (scoredCandidateIdSet.has(candidate.candidate_id) ? <span data-cm-candidate-frustra="scored" className="inline-block rounded border border-emerald-500/30 bg-emerald-500/10 px-1.5 py-0.5 text-[10px] text-emerald-200">Frustratometer scored</span> : <span data-cm-candidate-frustra="unscored" className="inline-block rounded border border-slate-700 bg-slate-800/70 px-1.5 py-0.5 text-[10px] text-slate-400">Unscored (Frustratometer skipped)</span>)}</div></button><label className="mt-2 flex items-center gap-2 text-[11px] text-slate-400"><input type="checkbox" checked={overlayIds.includes(candidate.candidate_id)} disabled={isPrimary || (!overlayIds.includes(candidate.candidate_id) && overlayIds.length >= 5)} onChange={(event) => setOverlayIds((current) => event.target.checked ? [...current, candidate.candidate_id] : current.filter((id) => id !== candidate.candidate_id))} />Compare as structural overlay</label></div>; })}</aside>
                         <div className="space-y-3">
                             <section
                                 ref={viewerShellRef}
@@ -872,24 +1038,81 @@ export function ConformationalMappingViewer({
                                         <span className="ml-2 text-xs text-slate-500">{overlays.length ? `${overlays.length} immutable alternative coordinate overlay${overlays.length === 1 ? '' : 's'}` : 'no alternative selected'}</span>
                                         <p className="mt-1 text-[11px] text-slate-500">{isBioEmu2Rollout ? 'Overlay visibility compares registered sequential rollout conformations in 3D only.' : isBioEmu2Endpoints ? 'Overlay visibility compares registered independent time-lagged endpoints in 3D only.' : 'Overlay visibility compares registered candidate coordinates only; it does not estimate conformer populations, kinetics, thermodynamics, or trajectories.'}</p>
                                     </div>
-                                    <div className="flex items-center gap-2">
+                                    <div className="flex flex-wrap items-center gap-2">
+                                        {rmsfMetricLayer && (
+                                            <button
+                                                type="button"
+                                                data-testid="bioemu2-color-by-rmsf-toggle"
+                                                aria-pressed={colorByRmsf}
+                                                onClick={() => setColorByRmsf((current) => !current)}
+                                                className={`rounded border px-3 py-1.5 text-xs font-medium transition ${
+                                                    colorByRmsf
+                                                        ? 'border-amber-400/70 bg-amber-500/20 text-amber-100'
+                                                        : 'border-slate-700 bg-slate-950/60 text-slate-200 hover:border-amber-400/60'
+                                                }`}
+                                                title="Color 3D backbone by Kabsch CA-aligned per-residue RMSF (blue rigid -> red mobile)"
+                                            >
+                                                {colorByRmsf ? 'CA-RMSF colors: On' : 'Color by CA-RMSF'}
+                                            </button>
+                                        )}
+                                        {selectedCandidateMdRoute && (
+                                            <button
+                                                type="button"
+                                                data-testid="cm-run-in-gromacs-md"
+                                                onClick={() => navigate(selectedCandidateMdRoute)}
+                                                className="rounded border border-emerald-500/50 bg-emerald-500/15 px-3 py-1.5 text-xs font-medium text-emerald-100 hover:border-emerald-400 hover:bg-emerald-500/25"
+                                                title={`Launch GROMACS Molecular Dynamics from pinned conformer ${selectedCandidateHumanLabel || selected.candidate_id}`}
+                                            >
+                                                Run in GROMACS MD
+                                            </button>
+                                        )}
                                         <button type="button" onClick={() => void toggleViewerFullscreen()} className="rounded border border-slate-700 px-3 py-1.5 text-xs text-slate-200 hover:border-orange-400" title={isViewerFullscreen ? 'Exit fullscreen' : 'Open fullscreen'}>{isViewerFullscreen ? 'Exit fullscreen' : 'Fullscreen'}</button>
                                     </div>
                                 </div>
+                                {bioemu2TrajectoryLanes.length > 0 && (
+                                    <div className="border-b border-slate-800 bg-slate-950/50 px-3 py-2">
+                                        <BioEmu2TrajectoryControls
+                                            lanes={bioemu2TrajectoryLanes}
+                                            mode={viewerMode}
+                                            onModeChange={handleViewerModeChange}
+                                            activeLaneId={activeTrajectoryLane?.laneId ?? null}
+                                            onLaneChange={(laneId) => {
+                                                setActiveTrajectoryLaneId(laneId);
+                                                setTrajectoryFrameIndex(0);
+                                            }}
+                                            frameIndex={trajectoryFrameIndex}
+                                            onFrameIndexChange={setTrajectoryFrameIndex}
+                                            isPlaying={trajectoryPlaying}
+                                            onPlayingChange={setTrajectoryPlaying}
+                                            speed={trajectorySpeed}
+                                            onSpeedChange={setTrajectorySpeed}
+                                            loop={trajectoryLoop}
+                                            onLoopChange={setTrajectoryLoop}
+                                            controller={sceneController}
+                                            onSelectCandidate={handleTrajectorySelectCandidate}
+                                        />
+                                    </div>
+                                )}
                                 <div className={`min-h-0 ${isViewerFullscreen ? 'flex-1' : 'h-[680px]'}`}>
                                     <Workbench
                                         mode="standard"
-                                        structureUrl={(services?.artifactUrl || cmArtifactUrl)(requestId, selectedArtifact.artifact_id)}
+                                        structureUrl={effectiveTrajectoryMode ? undefined : resolveCmArtifactUrl(selectedArtifact.artifact_id)}
                                         format="cif"
                                         height="100%"
-                                        label={candidateLabel(selected)}
-                                        overlayStructures={overlays}
+                                        label={effectiveTrajectoryMode && activeTrajectoryLane ? activeTrajectoryLane.label : candidateLabel(selected)}
+                                        overlayStructures={effectiveTrajectoryMode ? EMPTY_OVERLAY_STRUCTURES : overlays}
+                                        structureDocumentId={activeStructureDocumentId}
+                                        molecularDynamics={effectiveTrajectoryMode ? activeTrajectoryMdScene : undefined}
+                                        resolveArtifactUrl={bioemu2TrajectoryLanes.length > 0 ? resolveCmArtifactUrl : undefined}
+                                        onSceneControllerChange={setSceneController}
+                                        metricLayers={colorByRmsf && rmsfMetricLayer ? [rmsfMetricLayer] : EMPTY_METRIC_LAYERS}
+                                        activeMetricId={colorByRmsf && rmsfMetricLayer ? rmsfMetricLayer.descriptor.id : undefined}
                                         showMetricWorkbench={false}
                                         showSequenceTrack={false}
                                         showComplexWorkbench={false}
                                         showM6Workbench={false}
                                         showMeasurements={false}
-                                        residueSelections={stateAnalysisResidueSelections}
+                                        residueSelections={mergedResidueSelections}
                                     />
                                 </div>
                             </section>
@@ -959,9 +1182,29 @@ export function ConformationalMappingViewer({
                             artifacts={parsed.data.value.artifacts}
                             artifactUrl={services?.artifactUrl || cmArtifactUrl}
                             selectedCandidateId={selected.candidate_id}
-                            onSelectCandidate={selectCandidateForStateAnalysis}
+                            onSelectCandidate={handleSelectCandidateFromUi}
                             onJumpToViewer={scrollToViewer}
                             convergence={parsed.data.bioemu2Convergence}
+                        />
+                    )}
+                    {detailTab === 'ensemble' && isBioEmu2Backend && (
+                        <BioEmu2RmsfPanel
+                            rmsf={bioemu2RmsfQuery.data}
+                            loading={bioemu2RmsfQuery.isLoading}
+                            error={bioemu2RmsfQuery.isError ? cmApiError(bioemu2RmsfQuery.error, 'Per-residue CA-RMSF is unavailable.') : null}
+                            documentId={activeStructureDocumentId}
+                            scope={rmsfScope}
+                            onScopeChange={setRmsfScope}
+                            colorByRmsf={colorByRmsf}
+                            onColorByRmsfChange={setColorByRmsf}
+                            selectedResidues={rmsfResidueSelections}
+                            onSelectResidues={(residues) => {
+                                setStateAnalysisResidueSelections([]);
+                                setRmsfResidueSelections(residues);
+                                if (residues.length > 0) scrollToViewer();
+                            }}
+                            jsonDownloadUrl={cmBioEmu2RmsfUrl(requestId, 'json')}
+                            csvDownloadUrl={cmBioEmu2RmsfUrl(requestId, 'csv')}
                         />
                     )}
                     {detailTab === 'ensemble' && parsed.data.bioemu2Mds && (() => {
@@ -1122,7 +1365,7 @@ export function ConformationalMappingViewer({
                                                 mds={mds}
                                                 candidates={parsed.data!.candidates}
                                                 selectedCandidateId={selected.candidate_id}
-                                                onSelectCandidate={selectCandidateForStateAnalysis}
+                                                onSelectCandidate={handleSelectCandidateFromUi}
                                                 medoidCandidateIds={medoids}
                                                 isRollout={isBioEmu2Rollout}
                                                 onJumpToViewer={scrollToViewer}

@@ -124,6 +124,8 @@ export default function StructureViewerHost({
     selections: callerSelections,
     onResidueClick: callerResidueClick,
     onControllerReady: callerControllerReady,
+    onSceneControllerChange,
+    resolveArtifactUrl,
     restoredPresentation,
     ...viewerProps
 }: StructureViewerHostProps) {
@@ -443,7 +445,7 @@ export default function StructureViewerHost({
         >
             <div className="bms-structure-workspace-layout" data-workbench-visible={Boolean(renderWorkbench && !workbenchCollapsed)}>
             <div className="bms-structure-canvas">
-                <MolstarViewerImpl {...viewerProps} height="100%" artifactJobId={artifactJobId} structureUrl={ownedStructureUrl ?? viewerProps.structureUrl} selections={selections} residueMetricLayer={residueMetricLayer} measurements={measurements} scenePresentation={scenePresentation} cameraResetToken={cameraResetToken} onResidueClick={handleResidueClick} onControllerReady={handleControllerReady} />
+                <MolstarViewerImpl {...viewerProps} height="100%" artifactJobId={artifactJobId} resolveArtifactUrl={resolveArtifactUrl} structureUrl={ownedStructureUrl ?? viewerProps.structureUrl} selections={selections} residueMetricLayer={residueMetricLayer} measurements={measurements} scenePresentation={scenePresentation} cameraResetToken={cameraResetToken} onResidueClick={handleResidueClick} onControllerReady={handleControllerReady} onSceneControllerChange={onSceneControllerChange} />
             </div>
             {!showMetricWorkbench && hasWorkbenchContent && onMetricWorkbenchVisibilityChange && (
                 <button

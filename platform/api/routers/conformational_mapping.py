@@ -113,6 +113,14 @@ from schemas import ExecutionPolicy
 from services.remote_execution.targets import ExecutionTargetError, submission_target_fields
 from services.job_control import cancel_job_lineage
 from services.conformational_mapping.submission import SubmitRequest
+from services.conformational_mapping.bioemu2_contract import BIOEMU2_BACKEND
+from services.conformational_mapping.bioemu2_rmsf import (
+    BIOEMU2_MDS_ARTIFACT_FILENAME,
+    build_bioemu2_rmsf_status_payload,
+    get_or_compute_bioemu2_rmsf,
+    resolve_bioemu2_canonical_result_dir,
+    serialize_bioemu2_rmsf_csv,
+)
 from services.workflow_request_types import NativeWorkflowDependencyRequest
 
 
@@ -3109,3 +3117,79 @@ async def download_artifact(
     if status_code == 206:
         headers["Content-Range"] = f"bytes {start}-{end}/{artifact.size_bytes}"
     return StreamingResponse(content(), status_code=status_code, media_type=artifact.media_type, headers=headers)
+
+
+@router.get("/requests/{request_id}/bioemu2/rmsf")
+async def request_bioemu2_rmsf(
+    request_id: str,
+    request: Request,
+    format: Literal["json", "csv"] = Query(default="json"),
+    recompute: bool = Query(default=False),
+    session: AsyncSession = Depends(get_session),
+):
+    record = await _authorized_record(request_id, request, session)
+    if record.backend != BIOEMU2_BACKEND:
+        payload = build_bioemu2_rmsf_status_payload(
+            request_id=request_id,
+            status="unavailable",
+            reason="not_bioemu2_ensemble",
+        )
+    else:
+        job = await session.get(Job, record.job_id)
+        status, _progress, _failure = _project_request_state(record, job)
+        if status != "completed":
+            payload = build_bioemu2_rmsf_status_payload(
+                request_id=request_id,
+                status="unavailable",
+                reason="request_not_completed",
+            )
+        else:
+            canonical_dir = resolve_bioemu2_canonical_result_dir(
+                job.output_dir if job is not None else None
+            )
+            if canonical_dir is None:
+                payload = build_bioemu2_rmsf_status_payload(
+                    request_id=request_id,
+                    status="unavailable",
+                    reason="result_directory_unavailable",
+                )
+            else:
+                db_mds_payload: Mapping[str, Any] | None = None
+                if not (canonical_dir / BIOEMU2_MDS_ARTIFACT_FILENAME).is_file():
+                    mds_row = (
+                        await session.execute(
+                            select(
+                                sql_cast(ConformationalMappingRecord.payload_json, Text).label("payload_json"),
+                            ).where(
+                                ConformationalMappingRecord.request_id == request_id,
+                                ConformationalMappingRecord.record_type == "bioemu2_mds",
+                                ConformationalMappingRecord.record_key == "cm_bioemu2_mds_v1",
+                            )
+                        )
+                    ).one_or_none()
+                    if mds_row is not None:
+                        try:
+                            resolved_mds = resolve_json_value(mds_row.payload_json)
+                            if isinstance(resolved_mds, Mapping):
+                                db_mds_payload = resolved_mds
+                        except (OSError, ScientificArtifactError, TypeError, ValueError):
+                            db_mds_payload = None
+                payload = await asyncio.to_thread(
+                    get_or_compute_bioemu2_rmsf,
+                    canonical_dir,
+                    request_id=request_id,
+                    recompute=recompute,
+                    mds_payload=db_mds_payload,
+                )
+
+    if format == "csv":
+        safe_id = re.sub(r"[^A-Za-z0-9._-]+", "_", str(request_id)).strip("_") or "request"
+        return Response(
+            content=serialize_bioemu2_rmsf_csv(payload),
+            media_type="text/csv; charset=utf-8",
+            headers={
+                "X-Content-Type-Options": "nosniff",
+                "Content-Disposition": f'attachment; filename="bioemu2_rmsf_{safe_id}.csv"',
+            },
+        )
+    return payload

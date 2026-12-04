@@ -24,6 +24,7 @@ BIOEMU2_CONTAINER_NAME = 'bioemu2.sif'
 BIOEMU2_BACKEND_DIR = 'canonical_bioemu2'
 BIOEMU2_PAIRWISE_RMSD_FILENAME = 'bioemu2_pairwise_rmsd_v1.json'
 BIOEMU2_ROLLOUT_RMSD_FILENAME = 'bioemu2_rollout_rmsd_v1.json'
+BIOEMU2_RMSF_FILENAME = 'bioemu2_rmsf_v1.json'
 BIOEMU2_CONVERGENCE_MIN_FRAMES = 12
 
 BIOEMU2_MODES = ('equilibrium', 'structure')

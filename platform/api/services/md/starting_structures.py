@@ -15,7 +15,7 @@ import time
 import uuid
 from dataclasses import dataclass
 from datetime import datetime
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, Literal, Mapping
 from urllib.parse import quote
 
@@ -46,6 +46,7 @@ SOURCE_KINDS = Literal[
     "prior_md_input",
     "server_file",
     "candidate",
+    "cm_candidate",
 ]
 PUBLIC_STRUCTURE_FORMAT = Literal["pdb", "cif"]
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -68,13 +69,14 @@ class StartingStructureSourceRef(_ClosedModel):
     kind: SOURCE_KINDS
     id: str = Field(min_length=1, max_length=256)
     candidate_ref: CandidateRef | None = None
+    cm_candidate_id: str | None = Field(default=None, min_length=1, max_length=256)
     model_number: int | None = None
     snapshot_job_id: str | None = None
 
     @model_serializer(mode="wrap")
     def source_wire(self, handler):
         data = handler(self)
-        for field in ("candidate_ref", "model_number", "snapshot_job_id"):
+        for field in ("candidate_ref", "cm_candidate_id", "model_number", "snapshot_job_id"):
             if data.get(field) is None:
                 data.pop(field, None)
         return data
@@ -88,6 +90,11 @@ class StartingStructureSourceRef(_ClosedModel):
                 raise ValueError("Select a structure document, not a sequence or observation")
         elif self.candidate_ref is not None:
             raise ValueError("candidate_ref belongs to candidate sources")
+        if self.kind == "cm_candidate":
+            if self.cm_candidate_id is None or not self.cm_candidate_id.strip():
+                raise ValueError("cm_candidate source requires cm_candidate_id")
+        elif self.cm_candidate_id is not None:
+            raise ValueError("cm_candidate_id belongs to cm_candidate sources")
         return self
 
 
@@ -241,7 +248,7 @@ class MdLaunchIntent(_ClosedModel):
             data.pop("return_to", None)
         return data
 
-    return_to: str | None = Field(default=None, pattern=r"^/designs/[^\\\s?#]+(?:[?#][^\\\r\n]*)?$")
+    return_to: str | None = Field(default=None, pattern=r"^/[^/\\\s?#][^\\\s?#]*(?:[?#][^\\\r\n]*)?$")
     schema_version: Literal["bms.md.launch-intent.v1"]
     name: str = Field(min_length=1, max_length=255)
     source_ref: StartingStructureSourceRef
@@ -321,7 +328,7 @@ class MdNativeWindow(_ClosedModel):
 
 
 class MdNativeLaunchIntent(_ClosedModel):
-    return_to: str | None = Field(default=None, pattern=r"^/designs/[^\\\s?#]+(?:[?#][^\\\r\n]*)?$")
+    return_to: str | None = Field(default=None, pattern=r"^/[^/\\\s?#][^\\\s?#]*(?:[?#][^\\\r\n]*)?$")
     schema_version: Literal["bms.md.launch-intent.v2"]
     launch_context_id: str | None = None
     name: str = Field(min_length=1, max_length=255)
@@ -550,6 +557,7 @@ class ResolvedStartingStructure:
     suffix: str | None = None
     retained_handles: list[Any] | None = None
     original_runtime_path: str | None = None
+    format: PUBLIC_STRUCTURE_FORMAT | None = None
 
     def close(self) -> None:
         if self.descriptor is not None:
@@ -1408,9 +1416,382 @@ def _declared_pdb_accession(structure: StructureFile) -> str | None:
     return None
 
 
+_CM_CANONICAL_BACKEND_DIRS: dict[str, str] = {
+    "bioemu2_ensemble": "canonical_bioemu2",
+    "protenix_v2_ensemble": "canonical_protenix",
+    "confornets": "canonical_confornets",
+    "external_import": "canonical_import",
+    "opendde": "canonical_opendde",
+}
+
+
+def _resolve_safe_cm_subdir(base: Path, rel_parts: tuple[str, ...]) -> Path | None:
+    current = base
+    for part in rel_parts:
+        current = current / part
+        try:
+            info = os.lstat(current)
+        except OSError:
+            return None
+        if stat.S_ISLNK(info.st_mode):
+            raise _error(
+                "MD_STARTING_STRUCTURE_UNSAFE",
+                "A conformational-mapping result path component is symlinked.",
+                409,
+            )
+        if not stat.S_ISDIR(info.st_mode):
+            return None
+    resolved = current.resolve(strict=True)
+    if not resolved.is_relative_to(base):
+        raise _error(
+            "MD_STARTING_STRUCTURE_UNSAFE",
+            "The conformational-mapping canonical result directory escapes job output_dir.",
+            409,
+        )
+    return resolved
+
+
+def _locate_cm_canonical_result_dir(job_output_root: Path, backend: str | None) -> Path:
+    candidate_parts: list[tuple[str, ...]] = []
+    backend_dir = _CM_CANONICAL_BACKEND_DIRS.get(str(backend or "").strip())
+    if backend_dir:
+        candidate_parts.extend([
+            ("final", "conformational_mapping", backend_dir, "canonical_result"),
+            ("final", "conformational_mapping", backend_dir),
+            (backend_dir, "canonical_result"),
+            (backend_dir,),
+        ])
+    candidate_parts.append(())
+    cm_parent = _resolve_safe_cm_subdir(job_output_root, ("final", "conformational_mapping"))
+    if cm_parent is not None:
+        for child in sorted(cm_parent.iterdir(), key=lambda p: p.name):
+            if not child.name.startswith("canonical_") or child.name == backend_dir:
+                continue
+            candidate_parts.append(("final", "conformational_mapping", child.name, "canonical_result"))
+            candidate_parts.append(("final", "conformational_mapping", child.name))
+    for parts in candidate_parts:
+        target = job_output_root if not parts else _resolve_safe_cm_subdir(job_output_root, parts)
+        if target is None:
+            continue
+        manifest = target / "cm_ensemble_v1.json"
+        try:
+            info = os.lstat(manifest)
+        except OSError:
+            continue
+        if stat.S_ISLNK(info.st_mode):
+            raise _error(
+                "MD_STARTING_STRUCTURE_UNSAFE",
+                "The conformational-mapping manifest cm_ensemble_v1.json is symlinked.",
+                409,
+            )
+        if stat.S_ISREG(info.st_mode):
+            return target
+    return job_output_root
+
+
+def _load_cm_manifest_json(result_root: Path, filename: str) -> dict[str, Any]:
+    path = result_root / filename
+    try:
+        info = os.lstat(path)
+    except OSError as exc:
+        raise _error(
+            "MD_STARTING_STRUCTURE_NOT_FOUND",
+            f"The conformational-mapping manifest {filename} is unavailable.",
+            404,
+        ) from exc
+    if stat.S_ISLNK(info.st_mode):
+        raise _error(
+            "MD_STARTING_STRUCTURE_UNSAFE",
+            f"The conformational-mapping manifest {filename} is symlinked.",
+            409,
+        )
+    if not stat.S_ISREG(info.st_mode):
+        raise _error(
+            "MD_STARTING_STRUCTURE_UNSAFE",
+            f"The conformational-mapping manifest {filename} is not a regular file.",
+            409,
+        )
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        raise _error(
+            "MD_STARTING_STRUCTURE_SOURCE_INVALID",
+            f"The conformational-mapping manifest {filename} could not be parsed.",
+            422,
+        ) from exc
+    if not isinstance(payload, dict):
+        raise _error(
+            "MD_STARTING_STRUCTURE_SOURCE_INVALID",
+            f"The conformational-mapping manifest {filename} must be a JSON object.",
+            422,
+        )
+    return payload
+
+
+async def _resolve_cm_candidate(
+    source_ref: StartingStructureSourceRef, session: Any
+) -> ResolvedStartingStructure:
+    from paths import resolve_runtime_data_path
+    from services.conformational_mapping.contracts import canonical_sha256
+    from services.conformational_mapping.persistence import get_request
+
+    request_id = source_ref.id.strip()
+    candidate_id = (source_ref.cm_candidate_id or "").strip()
+    if not request_id or not candidate_id:
+        raise _error(
+            "MD_STARTING_STRUCTURE_SOURCE_INVALID",
+            "Conformational-mapping candidate source requires request_id and cm_candidate_id.",
+        )
+    record = await get_request(session, request_id)
+    if record is None:
+        raise _error(
+            "MD_STARTING_STRUCTURE_NOT_FOUND",
+            "The conformational-mapping request was not found.",
+            404,
+        )
+    job = await session.get(Job, record.job_id)
+    if job is None or not job.output_dir:
+        raise _error(
+            "MD_STARTING_STRUCTURE_NOT_FOUND",
+            "The conformational-mapping result directory is unavailable.",
+            404,
+        )
+    raw_root = Path(str(job.output_dir)).expanduser()
+    if raw_root.is_symlink():
+        raise _error(
+            "MD_STARTING_STRUCTURE_UNSAFE",
+            "The conformational-mapping result directory is symlinked.",
+            409,
+        )
+    root_candidate = raw_root
+    if not root_candidate.exists():
+        remapped = resolve_runtime_data_path(raw_root)
+        if remapped.is_symlink():
+            raise _error(
+                "MD_STARTING_STRUCTURE_UNSAFE",
+                "The conformational-mapping result directory is symlinked.",
+                409,
+            )
+        root_candidate = remapped
+    try:
+        root_stat = os.lstat(root_candidate)
+    except OSError as exc:
+        raise _error(
+            "MD_STARTING_STRUCTURE_NOT_FOUND",
+            "The conformational-mapping result directory is unavailable.",
+            404,
+        ) from exc
+    if stat.S_ISLNK(root_stat.st_mode):
+        raise _error(
+            "MD_STARTING_STRUCTURE_UNSAFE",
+            "The conformational-mapping result directory is symlinked.",
+            409,
+        )
+    if not stat.S_ISDIR(root_stat.st_mode):
+        raise _error(
+            "MD_STARTING_STRUCTURE_NOT_FOUND",
+            "The conformational-mapping result directory is unavailable.",
+            404,
+        )
+    job_output_root = root_candidate.resolve(strict=True)
+    result_root = _locate_cm_canonical_result_dir(job_output_root, getattr(record, "backend", None))
+
+    ensemble = _load_cm_manifest_json(result_root, "cm_ensemble_v1.json")
+    native = _load_cm_manifest_json(result_root, "cm_native_artifacts_v1.json")
+    if ensemble.get("schema_name") != "cm_ensemble" or ensemble.get("schema_version") != 1:
+        raise _error(
+            "MD_STARTING_STRUCTURE_SOURCE_INVALID",
+            "cm_ensemble_v1.json schema header is unsupported.",
+            422,
+        )
+    if native.get("schema_name") != "cm_native_artifacts" or native.get("schema_version") != 1:
+        raise _error(
+            "MD_STARTING_STRUCTURE_SOURCE_INVALID",
+            "cm_native_artifacts_v1.json schema header is unsupported.",
+            422,
+        )
+    if ensemble.get("request_id") != request_id or native.get("request_id") != request_id:
+        raise _error(
+            "MD_STARTING_STRUCTURE_SOURCE_ID_MISMATCH",
+            "Conformational-mapping manifests do not match the requested request_id.",
+            409,
+        )
+    expected_manifest_sha = ensemble.get("native_manifest_sha256")
+    if expected_manifest_sha is not None and expected_manifest_sha != canonical_sha256(native):
+        raise _error(
+            "MD_STARTING_STRUCTURE_CHANGED",
+            "cm_native_artifacts_v1.json digest does not match cm_ensemble_v1.json.",
+            409,
+        )
+
+    candidates = ensemble.get("candidates")
+    if not isinstance(candidates, list):
+        raise _error(
+            "MD_STARTING_STRUCTURE_SOURCE_INVALID",
+            "cm_ensemble_v1.json candidates list is invalid.",
+            422,
+        )
+    matches = [
+        item for item in candidates
+        if isinstance(item, Mapping) and item.get("candidate_id") == candidate_id
+    ]
+    if not matches:
+        raise _error(
+            "MD_STARTING_STRUCTURE_NOT_FOUND",
+            f"Conformational-mapping candidate {candidate_id!r} was not found.",
+            404,
+        )
+    if len(matches) > 1:
+        raise _error(
+            "MD_STARTING_STRUCTURE_SOURCE_INVALID",
+            f"Conformational-mapping candidate {candidate_id!r} is ambiguous in cm_ensemble_v1.json.",
+            422,
+        )
+    candidate = matches[0]
+    expected_sha256 = candidate.get("authoritative_structure_sha256")
+    if not isinstance(expected_sha256, str) or _SHA256_RE.fullmatch(expected_sha256) is None:
+        raise _error(
+            "MD_STARTING_STRUCTURE_DIGEST_INVALID",
+            "Conformational-mapping candidate has an invalid authoritative_structure_sha256.",
+            422,
+        )
+    rel_path = candidate.get("authoritative_structure_path")
+    if not isinstance(rel_path, str) or not rel_path.strip():
+        raise _error(
+            "MD_STARTING_STRUCTURE_SOURCE_INVALID",
+            "Conformational-mapping candidate is missing authoritative_structure_path.",
+            422,
+        )
+
+    native_files = native.get("files")
+    if not isinstance(native_files, list):
+        raise _error(
+            "MD_STARTING_STRUCTURE_SOURCE_INVALID",
+            "cm_native_artifacts_v1.json files list is invalid.",
+            422,
+        )
+    cif_entries = [
+        item for item in native_files
+        if isinstance(item, Mapping)
+        and item.get("semantic_role") == "authoritative_cif"
+        and item.get("candidate_id") == candidate_id
+    ]
+    if len(cif_entries) != 1:
+        raise _error(
+            "MD_STARTING_STRUCTURE_NOT_FOUND",
+            f"Conformational-mapping candidate {candidate_id!r} has no unique authoritative_cif manifest entry.",
+            404,
+        )
+    native_entry = cif_entries[0]
+    if native_entry.get("relative_path") != rel_path:
+        raise _error(
+            "MD_STARTING_STRUCTURE_SOURCE_INVALID",
+            "Conformational-mapping candidate structure path disagrees with cm_native_artifacts_v1.json.",
+            422,
+        )
+    if native_entry.get("sha256") != expected_sha256:
+        raise _error(
+            "MD_STARTING_STRUCTURE_CHANGED",
+            "Conformational-mapping candidate SHA-256 disagrees with cm_native_artifacts_v1.json.",
+            409,
+        )
+
+    pure = PurePosixPath(rel_path)
+    if (
+        pure.is_absolute()
+        or str(pure) != rel_path
+        or chr(92) in rel_path
+        or not pure.parts
+        or any(part in {"", ".", ".."} for part in pure.parts)
+    ):
+        raise _error(
+            "MD_STARTING_STRUCTURE_FORBIDDEN",
+            "Conformational-mapping candidate structure path is unsafe.",
+            422,
+        )
+    current = result_root
+    for part in pure.parts:
+        current = current / part
+        try:
+            part_stat = os.lstat(current)
+        except OSError as exc:
+            raise _error(
+                "MD_STARTING_STRUCTURE_NOT_FOUND",
+                "Conformational-mapping candidate structure file is missing.",
+                404,
+            ) from exc
+        if stat.S_ISLNK(part_stat.st_mode):
+            raise _error(
+                "MD_STARTING_STRUCTURE_UNSAFE",
+                "Conformational-mapping candidate structure path is symlinked.",
+                409,
+            )
+    try:
+        resolved_cif = current.resolve(strict=True)
+        resolved_cif.relative_to(result_root)
+    except (OSError, ValueError) as exc:
+        raise _error(
+            "MD_STARTING_STRUCTURE_FORBIDDEN",
+            "Conformational-mapping candidate structure path escapes the request directory.",
+            422,
+        ) from exc
+    if not resolved_cif.is_file():
+        raise _error(
+            "MD_STARTING_STRUCTURE_UNSAFE",
+            "Conformational-mapping candidate structure path is not a regular file.",
+            409,
+        )
+
+    structure = read_structure_file(resolved_cif)
+    if structure.format != "cif":
+        raise _error(
+            "MD_STARTING_STRUCTURE_FORMAT_UNSUPPORTED",
+            "Conformational-mapping authoritative candidate structure must be mmCIF.",
+            422,
+        )
+    if structure.sha256 != expected_sha256:
+        raise _error(
+            "MD_STARTING_STRUCTURE_CHANGED",
+            "Conformational-mapping candidate structure SHA-256 does not match authoritative_structure_sha256.",
+            409,
+        )
+    expected_bytes = native_entry.get("bytes")
+    if isinstance(expected_bytes, int) and not isinstance(expected_bytes, bool) and structure.size_bytes != expected_bytes:
+        raise _error(
+            "MD_STARTING_STRUCTURE_CHANGED",
+            "Conformational-mapping candidate structure byte size does not match cm_native_artifacts_v1.json.",
+            409,
+        )
+
+    backend = str(ensemble.get("backend") or record.backend or "")
+    raw_label = f"{job.name} - {candidate_id}" if str(job.name or "").strip() else f"CM {candidate_id}"
+    label = _safe_label(raw_label, fallback=f"cm-{candidate_id}")
+    source_provenance: dict[str, Any] = {
+        "cm_request_id": request_id,
+        "cm_candidate_id": candidate_id,
+        "authoritative_structure_sha256": expected_sha256,
+        "backend": backend,
+        "source_job_id": str(job.id),
+        "authoritative_structure_path": rel_path,
+    }
+    if isinstance(candidate.get("backend_coordinates"), Mapping):
+        source_provenance["backend_coordinates"] = copy.deepcopy(dict(candidate["backend_coordinates"]))
+    return ResolvedStartingStructure(
+        source_ref=source_ref,
+        path=resolved_cif,
+        label=label,
+        producer_job_id=str(job.id),
+        source_provenance=source_provenance,
+        suffix=".cif",
+        format="cif",
+    )
+
+
 async def _resolve_source(
     source_ref: StartingStructureSourceRef, session: Any
 ) -> ResolvedStartingStructure:
+    if source_ref.kind == "cm_candidate":
+        return await _resolve_cm_candidate(source_ref, session)
     if source_ref.kind == "candidate":
         from services.binder_source_materialization import StructureSourceRequest, resolve_structure_source
         from services.binder_diagnostic_selection import CandidateDocument
@@ -2316,8 +2697,8 @@ def inspect_resolved_structure(
         f"/api/molecular-dynamics/starting-structures/{encoded_kind}/{encoded_id}/content"
         f"?expected_sha256={structure_file.sha256}"
     )
-    if (resolved.source_ref.candidate_ref is not None or resolved.source_ref.model_number is not None
-            or resolved.source_ref.snapshot_job_id is not None):
+    if (resolved.source_ref.candidate_ref is not None or resolved.source_ref.cm_candidate_id is not None
+            or resolved.source_ref.model_number is not None or resolved.source_ref.snapshot_job_id is not None):
         viewer_url += "&selection=" + quote(resolved.source_ref.model_dump_json(exclude_none=True), safe="")
     return StartingStructureInspection(
         schema_version="bms.md.starting-structure-inspection.v1",

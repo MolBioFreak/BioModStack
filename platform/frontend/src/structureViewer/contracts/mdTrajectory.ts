@@ -8,6 +8,8 @@ export interface MDTrajectoryArtifactRef {
     readonly topologySha256: string;
     readonly trajectorySha256: string;
     readonly trajectoryFormat: 'xtc';
+    /** Topology format parsed by Mol* for XTC playback (defaults to 'gro'). */
+    readonly topologyFormat?: 'gro' | 'mmcif';
 }
 
 export interface MDSourceFrameRef {
@@ -47,6 +49,9 @@ export const validateMDSceneState = (state: MDSceneState): ViewerResult<MDSceneS
     }
     if (state.replicas.some((item) => !item.atomOrderIdentity || !SHA256.test(item.topologySha256) || !SHA256.test(item.trajectorySha256))) {
         return viewerUnsupported('MD trajectory metadata requires atom-order identity and artifact hashes', 'trajectories');
+    }
+    if (state.replicas.some((item) => item.topologyFormat !== undefined && item.topologyFormat !== 'gro' && item.topologyFormat !== 'mmcif')) {
+        return viewerUnsupported('MD trajectory topologyFormat must be gro or mmcif', 'trajectories');
     }
     if (!state.playbackCapability.supported && state.playback.state !== 'unsupported') {
         return viewerUnsupported('Unsupported MD playback must remain explicitly unsupported', 'trajectories');

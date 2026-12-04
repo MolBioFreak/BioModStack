@@ -2,6 +2,8 @@ import axios from 'axios';
 import type { HostedMsaSettings } from '../../lib/msaPolicy';
 
 import { api, prepareExecutionPlacement, type ExecutionPlacement, type JobLogs } from '../../lib/api';
+import type { CmBioEmu2RmsfResponse } from './BioEmu2RmsfPanel';
+export type { CmBioEmu2RmsfResponse };
 import type { FrustratometerSettings } from '../../lib/frustratometerApi';
 
 export interface CmFrustratometerInspectableEntity {
@@ -1223,3 +1225,22 @@ export const recomputeCmAnalysis = async (requestId: string): Promise<{ request_
 
 export const cmArtifactUrl = (requestId: string, artifactId: string): string =>
     `/api/conformational-mapping/requests/${encodeURIComponent(requestId)}/artifacts/${encodeURIComponent(artifactId)}`;
+
+export const cmBioEmu2RmsfUrl = (
+    requestId: string,
+    format: 'json' | 'csv' = 'json',
+    recompute = false,
+): string => {
+    const params = new URLSearchParams({ format });
+    if (recompute) params.set('recompute', 'true');
+    return `/api/conformational-mapping/requests/${encodeURIComponent(requestId)}/bioemu2/rmsf?${params.toString()}`;
+};
+
+export const getCmBioEmu2Rmsf = async (
+    requestId: string,
+    options?: { recompute?: boolean },
+): Promise<CmBioEmu2RmsfResponse> =>
+    (await api.get<CmBioEmu2RmsfResponse>(
+        `/api/conformational-mapping/requests/${encodeURIComponent(requestId)}/bioemu2/rmsf`,
+        { params: { format: 'json', ...(options?.recompute ? { recompute: true } : {}) } },
+    )).data;

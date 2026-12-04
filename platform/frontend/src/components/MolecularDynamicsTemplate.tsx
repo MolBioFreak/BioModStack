@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { useNavigate } from 'react-router-dom';
+import { Link, useNavigate } from 'react-router-dom';
 import { savePredictionOperationDetour } from '../lib/binderSelectedRound';
 
 import { MolecularDynamicsNativeSettings } from './MolecularDynamicsNativeSettings';
@@ -29,6 +29,7 @@ import {
     parseMolecularDynamicsStartingStructureInspection,
     resolveMolecularDynamicsCloneSource,
     molecularDynamicsSourceKey,
+    sanitizeRelativeReturnTo,
     storeMolecularDynamicsDraft,
     validateMolecularDynamicsChemistryProfile,
     validateMolecularDynamicsForm,
@@ -72,7 +73,13 @@ const panelClass = 'rounded-2xl border border-slate-700/80 bg-slate-900/55 p-5 s
 const inputClass = 'mt-1 w-full rounded-lg border border-slate-700 bg-slate-950/80 px-3 py-2 text-sm text-slate-100 outline-none transition focus:border-cyan-500 disabled:cursor-not-allowed disabled:opacity-65';
 const labelClass = 'block text-xs font-semibold uppercase tracking-[0.12em] text-slate-400';
 
-type SourceMode = 'fixture' | 'rcsb' | 'upload' | 'prediction' | 'design' | 'prior_md_input' | 'server_file' | 'candidate';
+type SourceMode = 'fixture' | 'rcsb' | 'upload' | 'prediction' | 'design' | 'prior_md_input' | 'server_file' | 'candidate' | 'cm_candidate';
+
+const defaultCmJobName = (label: string | null | undefined, candidateId: string): string => {
+    const raw = (label || candidateId).trim().replace(/\s+/g, ' ');
+    const clean = raw.replace(/[^A-Za-z0-9._ -]+/g, '-').replace(/^[ ._-]+|[ ._-]+$/g, '').slice(0, 120);
+    return clean ? `MD - ${clean}` : `MD - ${candidateId.slice(0, 120)}`;
+};
 
 const displayError = (error: unknown, fallback: string): string => {
     if (error && typeof error === 'object') {
@@ -117,9 +124,14 @@ const initialForm = (initialValues?: Record<string, unknown>): MolecularDynamics
         const parsed = Number(value);
         return Number.isFinite(parsed) ? parsed : fallback;
     };
+    const cmRequestId = typeof initialValues?.source_cm_request_id === 'string' ? initialValues.source_cm_request_id.trim() : '';
+    const cmCandidateId = typeof initialValues?.source_cm_candidate_id === 'string' ? initialValues.source_cm_candidate_id.trim() : '';
+    const cmLabel = typeof initialValues?.source_cm_label === 'string' ? initialValues.source_cm_label.trim() : '';
+    const explicitJobName = initialValues?.name ?? initialValues?.job_name ?? intent?.name;
+    const fallbackJobName = cmRequestId && cmCandidateId ? defaultCmJobName(cmLabel, cmCandidateId) : DEFAULT_FORM.jobName;
     const result: MolecularDynamicsForm = {
         ...DEFAULT_FORM,
-        jobName: String(initialValues?.name ?? initialValues?.job_name ?? intent?.name ?? DEFAULT_FORM.jobName),
+        jobName: String(explicitJobName ?? fallbackJobName),
         replicas: finite(requested?.replicas ?? initialSpec?.replicas, DEFAULT_FORM.replicas),
         randomSeed: finite(requested?.random_seed ?? initialSpec?.random_seed, DEFAULT_FORM.randomSeed),
         paddingNm: finite(requested?.padding_nm ?? preparation?.padding_nm, DEFAULT_FORM.paddingNm),
@@ -184,15 +196,49 @@ export function MolecularDynamicsTemplate({
     const routedDesignId = typeof initialValues?.source_design_id === 'string'
         ? initialValues.source_design_id
         : '';
+    const routedCmRequestId = typeof initialValues?.source_cm_request_id === 'string'
+        ? initialValues.source_cm_request_id.trim()
+        : '';
+    const routedCmCandidateId = typeof initialValues?.source_cm_candidate_id === 'string'
+        ? initialValues.source_cm_candidate_id.trim()
+        : '';
+    const routedCmLabel = typeof initialValues?.source_cm_label === 'string'
+        ? initialValues.source_cm_label.trim()
+        : '';
+    const isCmCandidateHandoff = Boolean(routedCmRequestId && routedCmCandidateId);
+    const routedCmSourceRef = useMemo<MolecularDynamicsStartingStructureRef | null>(
+        () => isCmCandidateHandoff
+            ? { kind: 'cm_candidate', id: routedCmRequestId, cm_candidate_id: routedCmCandidateId }
+            : null,
+        [isCmCandidateHandoff, routedCmRequestId, routedCmCandidateId],
+    );
+    const cmReturnTo = useMemo<string | null>(() => {
+        const raw = typeof initialValues?.md_return_to === 'string'
+            ? initialValues.md_return_to
+            : typeof initialValues?.return_to === 'string'
+                ? initialValues.return_to
+                : null;
+        return sanitizeRelativeReturnTo(raw);
+    }, [initialValues?.md_return_to, initialValues?.return_to]);
+    const userEditedJobNameRef = useRef<boolean>(Boolean(
+        initialValues?.name
+        || initialValues?.job_name
+        || initialIntent?.name
+        || (initialValues?.md_form && typeof initialValues.md_form === 'object' && !Array.isArray(initialValues.md_form)
+            && typeof (initialValues.md_form as Record<string, unknown>).jobName === 'string'),
+    ));
     const isResultsViewerDesignHandoff = Boolean(routedPredictionJobId && routedDesignId);
     const cloneSource = useMemo(
-        () => isResultsViewerDesignHandoff ? null : resolveMolecularDynamicsCloneSource(initialValues || {}),
-        [initialValues, isResultsViewerDesignHandoff],
+        () => (isResultsViewerDesignHandoff || isCmCandidateHandoff) ? null : resolveMolecularDynamicsCloneSource(initialValues || {}),
+        [initialValues, isResultsViewerDesignHandoff, isCmCandidateHandoff],
     );
     const [selectedProfileId, setSelectedProfileId] = useState(String(initialValues?.md_selected_profile_id ?? native?.input.chemistry_profile_id ?? initialIntent?.chemistry_profile_id ?? initialChemistry?.profile_id ?? initialPreparation?.chemistry_profile_id ?? ''));
     const [selectedProfileDigest, setSelectedProfileDigest] = useState(String(initialValues?.md_selected_profile_digest ?? native?.input.chemistry_profile_sha256 ?? initialIntent?.chemistry_profile_sha256 ?? initialChemistry?.profile_sha256 ?? initialPreparation?.chemistry_profile_sha256 ?? ''));
     const returnedPredictionJobId = cloneSource?.kind === 'design' ? '' : routedPredictionJobId;
-    const [sourceMode, setSourceMode] = useState<SourceMode>((initialValues?.md_source_mode as SourceMode | undefined) ?? (cloneSource?.kind === 'design' ? 'design' : returnedPredictionJobId ? 'prediction' : 'rcsb'));
+    const [sourceMode, setSourceMode] = useState<SourceMode>(
+        (initialValues?.md_source_mode as SourceMode | undefined)
+        ?? (isCmCandidateHandoff ? 'cm_candidate' : cloneSource?.kind === 'cm_candidate' ? 'cm_candidate' : cloneSource?.kind === 'design' ? 'design' : returnedPredictionJobId ? 'prediction' : 'rcsb'),
+    );
     const [inspection, setInspection] = useState<MolecularDynamicsStartingStructureInspection | null>(null);
     const [admissionAuthority, setAdmissionAuthority] = useState<{
         sourceSha256: string;
@@ -211,6 +257,7 @@ export function MolecularDynamicsTemplate({
     const [uploadFile, setUploadFile] = useState<File | null>(null);
     const [predictionJobId, setPredictionJobId] = useState(String(initialValues?.md_prediction_job_id ?? returnedPredictionJobId));
     const loadedReturnedPredictionRef = useRef<string | null>(null);
+    const loadedCmCandidateRef = useRef<string | null>(null);
     const [predictionPage, setPredictionPage] = useState<Gen2PredictionPage | null>(null);
     const [selectedPredictionCandidate, setSelectedPredictionCandidate] = useState<Gen2PredictionCandidate | null>(null);
     const retainedSequence = initialValues?.md_sequence_snapshot
@@ -488,6 +535,25 @@ export function MolecularDynamicsTemplate({
     };
 
     useEffect(() => {
+        if (!routedCmSourceRef) return;
+        const routeKey = `${routedCmSourceRef.id}:${routedCmSourceRef.cm_candidate_id}`;
+        if (loadedCmCandidateRef.current === routeKey) return;
+        loadedCmCandidateRef.current = routeKey;
+        setSourceMode('cm_candidate');
+        void inspectSource(routedCmSourceRef, selectedProfile);
+        // Pinned CM candidate route is immutable for this mount generation.
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [routedCmSourceRef]);
+
+    useEffect(() => {
+        if (!routedCmSourceRef || userEditedJobNameRef.current || routedCmLabel) return;
+        if (!inspection || inspection.source_ref.kind !== 'cm_candidate') return;
+        if (inspection.source_ref.id !== routedCmSourceRef.id || inspection.source_ref.cm_candidate_id !== routedCmSourceRef.cm_candidate_id) return;
+        const nextName = defaultCmJobName(inspection.identity.label, routedCmSourceRef.cm_candidate_id || '');
+        setForm((current) => (current.jobName === nextName ? current : { ...current, jobName: nextName }));
+    }, [inspection, routedCmLabel, routedCmSourceRef]);
+
+    useEffect(() => {
         if (!returnedPredictionJobId) return;
         const routeGeneration = `${returnedPredictionJobId}:${routedDesignId}:${JSON.stringify(initialValues?.source_ref)}`;
         if (loadedReturnedPredictionRef.current === routeGeneration) return;
@@ -557,8 +623,8 @@ export function MolecularDynamicsTemplate({
                 round_plan: { schema_version: 2 as const, stages: [] }, md_draft: retainedDraft,
                 destination_launch_context_id: launchContextId,
                 ...(initialValues?.candidate_ref ? { candidate_ref: JSON.parse(JSON.stringify(initialValues.candidate_ref)) } : {}),
-                ...(typeof initialValues?.md_return_to === 'string' ? { return_to: initialValues.md_return_to }
-                    : typeof initialValues?.return_to === 'string' ? { return_to: initialValues.return_to } : {}),
+                ...(typeof initialValues?.md_return_to === 'string' && initialValues.md_return_to.startsWith('/designs/') ? { return_to: initialValues.md_return_to }
+                    : typeof initialValues?.return_to === 'string' && initialValues.return_to.startsWith('/designs/') ? { return_to: initialValues.return_to } : {}),
             };
             if (project_id && setup_context_id) {
                 await savePredictionOperationDetour({ project_id, setup_context_id }, detour);
@@ -738,6 +804,16 @@ export function MolecularDynamicsTemplate({
         };
     }, [activeInspectionSha256]);
     const viewerCurrent = viewerState === 'loaded' && viewerLoadedSha256 === activeInspectionSha256;
+    const pinnedCmCandidate = routedCmSourceRef
+        ?? (inspection?.source_ref.kind === 'cm_candidate' ? inspection.source_ref : null)
+        ?? (cloneSource?.kind === 'cm_candidate' ? cloneSource : null);
+    const isCmInspectionActive = Boolean(
+        pinnedCmCandidate
+        && inspection
+        && inspection.source_ref.kind === 'cm_candidate'
+        && inspection.source_ref.id === pinnedCmCandidate.id
+        && inspection.source_ref.cm_candidate_id === pinnedCmCandidate.cm_candidate_id,
+    );
     const activeSourceTab: Gen2StructureSourceTab = sourceMode === 'rcsb'
         ? 'rcsb'
         : sourceMode === 'upload'
@@ -771,12 +847,62 @@ export function MolecularDynamicsTemplate({
                 <ModelDocumentationLinks topics={['gromacs', 'ambertools', 'parmed', 'mdanalysis']} title="MD references" compact summary="GROMACS 2026.2 simulation, AmberTools + ParmEd preparation, and MDAnalysis trajectory references." />
             </header>
             <Gen2StartingStructure returned={Boolean(returnedPredictionJobId && predictionPage)} />
+            {pinnedCmCandidate && (
+                <section
+                    aria-label="Pinned conformational-mapping conformer"
+                    data-bms-cm-candidate-banner="true"
+                    className="rounded-xl border border-emerald-500/40 bg-emerald-500/10 px-4 py-3 text-emerald-100"
+                >
+                    <div className="flex flex-wrap items-start justify-between gap-3">
+                        <div className="space-y-1">
+                            <div className="flex flex-wrap items-center gap-2">
+                                <span className="inline-flex items-center rounded-full border border-emerald-400/40 bg-emerald-500/20 px-2 py-0.5 text-[11px] font-semibold uppercase tracking-wider text-emerald-200">
+                                    Pinned conformer
+                                </span>
+                                <span className="text-sm font-semibold text-emerald-50">
+                                    {routedCmLabel || (isCmInspectionActive && inspection ? inspection.identity.label : pinnedCmCandidate.cm_candidate_id)}
+                                </span>
+                            </div>
+                            <div className="text-xs text-emerald-200/80">
+                                Candidate <span className="font-mono text-emerald-100">{pinnedCmCandidate.cm_candidate_id}</span>
+                                {' · '}
+                                CM request <span className="font-mono text-emerald-100">{pinnedCmCandidate.id}</span>
+                            </div>
+                            <div className="text-xs text-emerald-200/90">
+                                {isCmInspectionActive && inspection ? (
+                                    <>
+                                        <span className="font-semibold text-emerald-300">SHA-256 verified</span>
+                                        {' · '}
+                                        <span className="break-all font-mono text-[11px] text-emerald-100/90">
+                                            {inspection.identity.sha256}
+                                        </span>
+                                    </>
+                                ) : sourceBusy ? (
+                                    <span>Verifying pinned mmCIF SHA-256…</span>
+                                ) : sourceError ? (
+                                    <span className="text-amber-200">Verification failed — see source error below.</span>
+                                ) : (
+                                    <span>Awaiting server SHA-256 verification…</span>
+                                )}
+                            </div>
+                        </div>
+                        {cmReturnTo && (
+                            <Link
+                                to={cmReturnTo}
+                                className="shrink-0 rounded-lg border border-emerald-400/40 bg-emerald-950/50 px-3 py-1.5 text-xs font-semibold text-emerald-100 transition hover:border-emerald-300 hover:bg-emerald-900/50"
+                            >
+                                ← Back to Conformational Mapping
+                            </Link>
+                        )}
+                    </div>
+                </section>
+            )}
 
             <div className="grid gap-5 lg:grid-cols-[minmax(0,1fr)_22rem]">
                 <div className="space-y-5">
                     <section className={panelClass}>
                         <SectionTitle children="Starting structure" note="Inspect and select exact coordinates." />
-                        <label className={labelClass}>Job name<input className={inputClass} value={form.jobName} onChange={(event) => update('jobName', event.target.value)} /></label>
+                        <label className={labelClass}>Job name<input className={inputClass} value={form.jobName} onChange={(event) => { userEditedJobNameRef.current = true; update('jobName', event.target.value); }} /></label>
                         <label className={`${labelClass} mt-4`}>Protocol<select aria-label="Protocol" className={inputClass} value={nativeEnabled ? native?.input.kind : 'original'} onChange={event => {
                             const kind = event.target.value; invalidatePreview();
                             if (kind === 'original') { setNativeEnabled(false); return; }
@@ -793,7 +919,7 @@ export function MolecularDynamicsTemplate({
                         }}><option value="original">Original guided protocol (historical defaults)</option><option value="guided">Guided preparation → native protocol</option><option value="prepared">Prepared native system</option><option value="compiled">Compiled TPR / CPT</option></select></label>
                         {(!nativeEnabled || native?.input.kind === 'guided') && <>
                         <div className="mt-4"><Gen2StructureSourceSelector active={activeSourceTab} onChange={changeSourceTab} /></div>
-                        {activeSourceTab === 'runs' && <label className={`${labelClass} mt-3`}>Existing source<select aria-label="Existing source" className={inputClass} value={sourceMode} onChange={event => setSourceMode(event.target.value as SourceMode)}><option value="prediction">Prediction Job</option><option value="design">Design</option><option value="prior_md_input">Prior MD input</option><option value="server_file">Governed server file</option></select></label>}
+                        {activeSourceTab === 'runs' && <label className={`${labelClass} mt-3`}>Existing source<select aria-label="Existing source" className={inputClass} value={sourceMode} onChange={event => setSourceMode(event.target.value as SourceMode)}>{pinnedCmCandidate && <option value="cm_candidate">Pinned CM conformer</option>}<option value="prediction">Prediction Job</option><option value="design">Design</option><option value="prior_md_input">Prior MD input</option><option value="server_file">Governed server file</option></select></label>}
                         {sourceMode !== 'prediction' && <button type="button" onClick={() => setSourceMode('prediction')} className="mt-4 w-full rounded-xl border border-violet-500/30 bg-violet-500/10 p-4 text-left"><span className="block text-sm font-semibold text-violet-100">Predict structure from sequence</span><span className="mt-1 block text-xs text-violet-200/70">Open Structure Prediction with your sequence.</span></button>}
 
                         <div className="mt-4 grid gap-4 xl:grid-cols-2">
@@ -818,6 +944,7 @@ export function MolecularDynamicsTemplate({
                                     <div className="border-t border-slate-800 pt-4"><label className={labelClass}>Completed prediction Job ID<input className={inputClass} value={predictionJobId} onChange={(event) => setPredictionJobId(event.target.value)} /></label><button type="button" disabled={sourceBusy || !predictionJobId.trim()} onClick={() => void loadPredictionCandidates()} className="mt-3 rounded-lg bg-cyan-500 px-3 py-2 text-sm font-semibold text-slate-950 disabled:opacity-50">Load prediction candidates</button></div>
                                 </div>}
                                 {sourceMode === 'candidate' && <p className="text-xs text-slate-300">Exact selected producer document. Changing another source does not retarget this selection.</p>}
+                                {sourceMode === 'cm_candidate' && pinnedCmCandidate && <div className="space-y-2"><h3 className="text-sm font-semibold text-emerald-200">Pinned Conformational Mapping conformer</h3><p className="text-xs text-slate-400">Exact authoritative mmCIF for candidate <span className="font-mono text-slate-200">{pinnedCmCandidate.cm_candidate_id}</span> from request <span className="font-mono text-slate-200">{pinnedCmCandidate.id}</span>. Server SHA-256 verification binds the starting bytes.</p><button type="button" disabled={sourceBusy} onClick={() => void inspectSource(pinnedCmCandidate, selectedProfile)} className="mt-2 rounded-lg border border-emerald-500/40 bg-emerald-500/15 px-3 py-2 text-xs font-semibold text-emerald-100 disabled:opacity-50">Re-inspect pinned conformer</button></div>}
                                 {sourceMode === 'design' && <div><label className={labelClass}>Completed Design ID<input className={inputClass} value={designId} onChange={(event) => setDesignId(event.target.value)} /></label><button type="button" disabled={sourceBusy || !designId.trim()} onClick={() => void inspectSource({ kind: 'design', id: designId.trim() })} className="mt-3 rounded-lg bg-cyan-500 px-3 py-2 text-sm font-semibold text-slate-950 disabled:opacity-50">Inspect Design</button></div>}
                                 {sourceMode === 'prior_md_input' && <div><label className={labelClass}>Prior MD Job ID<input className={inputClass} value={priorMdJobId} onChange={(event) => setPriorMdJobId(event.target.value)} /></label><p className="mt-2 text-xs text-slate-500">Reopen the prior Job-owned immutable input; browser-visible host paths are never reused.</p><button type="button" disabled={sourceBusy || !priorMdJobId.trim()} onClick={() => void inspectSource({ kind: 'prior_md_input', id: priorMdJobId.trim() })} className="mt-3 rounded-lg bg-cyan-500 px-3 py-2 text-sm font-semibold text-slate-950 disabled:opacity-50">Inspect prior MD input</button></div>}
                                 {sourceMode === 'server_file' && <div><label className={labelClass}>Search governed server files<input className={inputClass} value={serverSearch} onChange={(event) => { setServerSearch(event.target.value); setServerCursor(null); }} /></label>{serverFilesQuery.isError && <p className="mt-3 text-xs text-amber-300">The policy-controlled server-file browser is unavailable.</p>}<div className="mt-3 max-h-64 space-y-2 overflow-auto">{serverFilesQuery.data?.items.map((item) => <button key={item.id} type="button" onClick={() => void inspectSource({ kind: 'server_file', id: item.id })} className="block w-full rounded border border-slate-700 p-2 text-left text-xs text-slate-300"><span className="font-semibold">{item.label}</span><span className="ml-2 text-slate-500">{item.format.toUpperCase()} · {item.bytes.toLocaleString()} bytes</span></button>)}</div></div>}

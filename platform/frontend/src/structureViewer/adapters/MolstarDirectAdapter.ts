@@ -492,7 +492,7 @@ export class MolstarDirectAdapter {
     }
 
     /**
-     * Load the governed active replica through Mol* 4.5's public GRO/XTC state transforms.
+     * Load the governed active replica through Mol* 4.5's public GRO/mmCIF + XTC state transforms.
      * Artifact URLs are resolved at this runtime boundary and never copied into MDSceneState.
      */
     async loadMolecularDynamics(state: MDSceneState): Promise<ViewerResult<void>> {
@@ -500,13 +500,18 @@ export class MolstarDirectAdapter {
         if (!replica || replica.trajectoryFormat !== 'xtc') {
             return viewerUnsupported('Direct Mol* trajectory playback requires an active XTC replica', 'trajectories');
         }
-        if (!this.resolveViewerArtifactUrl) {
+        const resolveViewerArtifactUrl = this.resolveViewerArtifactUrl;
+        if (!resolveViewerArtifactUrl) {
             return viewerUnsupported('Direct Mol* trajectory playback requires a runtime artifact URL resolver', 'trajectories');
         }
+        const topologyFormat = replica.topologyFormat ?? 'gro';
+        const topologyFormatLabel = topologyFormat === 'mmcif' ? 'mmCIF' : 'GRO';
 
         const generation = this.sceneGeneration;
-        const plugin = this.requirePlugin();
-        try {
+        const task = this.sceneQueue.then(async (): Promise<ViewerResult<void>> => {
+            if (!this.isSceneCurrent(generation)) throw new MolstarDirectAdapterCancelledError();
+            const plugin = this.requirePlugin();
+            try {
             // Clear any previously loaded static structure or replica trajectory
             // so switching replicas never stacks multiple models on top of each other.
             await plugin.clear();
@@ -514,18 +519,18 @@ export class MolstarDirectAdapter {
             this.molecularDynamics = undefined;
             this.assertSceneCurrent(generation);
             const topologyData = await plugin.builders.data.download({
-                url: Asset.Url(this.resolveViewerArtifactUrl(replica.topologyArtifactId)),
+                url: Asset.Url(resolveViewerArtifactUrl(replica.topologyArtifactId)),
                 isBinary: false,
-                label: `MD replica ${replica.replica} GRO topology`,
+                label: `MD replica ${replica.replica} ${topologyFormatLabel} topology`,
             }, { state: { isGhost: true } });
             this.assertSceneCurrent(generation);
-            const topologyTrajectory = await plugin.builders.structure.parseTrajectory(topologyData, 'gro');
+            const topologyTrajectory = await plugin.builders.structure.parseTrajectory(topologyData, topologyFormat);
             this.assertSceneCurrent(generation);
             const topologyModel = await plugin.builders.structure.createModel(topologyTrajectory, { modelIndex: 0 });
             this.assertSceneCurrent(generation);
 
             const coordinateData = await plugin.builders.data.download({
-                url: Asset.Url(this.resolveViewerArtifactUrl(replica.trajectoryArtifactId)),
+                url: Asset.Url(resolveViewerArtifactUrl(replica.trajectoryArtifactId)),
                 isBinary: true,
                 label: `MD replica ${replica.replica} XTC coordinates`,
             }, { state: { isGhost: true } });
@@ -545,7 +550,7 @@ export class MolstarDirectAdapter {
             const preset = await plugin.builders.structure.hierarchy.applyPreset(trajectory, 'default', {
                 structure: { name: 'model', params: {} },
                 showUnitcell: false,
-                representationPreset: 'atomic-detail',
+                representationPreset: topologyFormat === 'mmcif' ? 'auto' : 'atomic-detail',
             });
             this.assertSceneCurrent(generation);
 
@@ -570,6 +575,9 @@ export class MolstarDirectAdapter {
             this.molecularDynamics = undefined;
             return viewerError(error);
         }
+        });
+        this.sceneQueue = task.then(() => undefined, () => undefined);
+        return task;
     }
 
     /** Select an XTC frame strictly by the bounded Mol* model/display index. */

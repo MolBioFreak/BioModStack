@@ -42,12 +42,14 @@ export type MolecularDynamicsStartingStructureKind =
     | 'managed_fixture'
     | 'prior_md_input'
     | 'server_file'
-    | 'candidate';
+    | 'candidate'
+    | 'cm_candidate';
 
 export interface MolecularDynamicsStartingStructureRef {
     kind: MolecularDynamicsStartingStructureKind;
     id: string;
     candidate_ref?: CandidateRef | null;
+    cm_candidate_id?: string | null;
     model_number?: number | null;
     snapshot_job_id?: string | null;
 }
@@ -333,6 +335,7 @@ export interface MolecularDynamicsNativePreview
 }
 
 export {
+    buildMolecularDynamicsCmCandidateRoute,
     buildMolecularDynamicsHandoffInitialValues,
     buildMolecularDynamicsPredictionRoute,
     buildMolecularDynamicsPredictionReturnRoute,
@@ -341,13 +344,14 @@ export {
     parseMolecularDynamicsHandoffRoute,
     parseMolecularDynamicsHandoffUserSequence,
     parseMolecularDynamicsHandoffUserSequencePage,
+    sanitizeRelativeReturnTo,
     storeMolecularDynamicsDraft,
 } from './gen2StartingStructureState.js';
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const SHA256_RE = /^[0-9a-f]{64}$/;
 const SOURCE_KINDS = new Set<MolecularDynamicsStartingStructureKind>([
-    'rcsb', 'design', 'upload', 'managed_fixture', 'prior_md_input', 'server_file', 'candidate',
+    'rcsb', 'design', 'upload', 'managed_fixture', 'prior_md_input', 'server_file', 'candidate', 'cm_candidate',
 ]);
 const finitePositive = (value: number) => Number.isFinite(value) && value > 0;
 const stepsFromPs = (picoseconds: number, timestepFs: number) => Math.round((picoseconds * 1000) / timestepFs);
@@ -461,6 +465,7 @@ export const molecularDynamicsSourceKey = (source: MolecularDynamicsStartingStru
     return JSON.stringify([
         source.kind,
         source.id,
+        source.cm_candidate_id ?? null,
         source.model_number ?? null,
         source.snapshot_job_id ?? null,
         ref?.kind === 'design'
@@ -487,6 +492,15 @@ export const parseMolecularDynamicsSourceRef = (value: unknown, contract: string
         if (!['design', 'native_document'].includes(String(ref.kind)) || ref.job_id !== record.id) {
             throw new Error(`Invalid ${contract} candidate.`);
         }
+    } else if (record.candidate_ref != null) {
+        throw new Error(`Invalid ${contract} candidate.`);
+    }
+    if (record.kind === 'cm_candidate') {
+        if (typeof record.cm_candidate_id !== 'string' || !record.cm_candidate_id.trim() || record.cm_candidate_id.length > 256) {
+            throw new Error(`Invalid ${contract} CM candidate.`);
+        }
+    } else if (record.cm_candidate_id != null) {
+        throw new Error(`Invalid ${contract} CM candidate.`);
     }
     return record as unknown as MolecularDynamicsStartingStructureRef;
 };
@@ -644,6 +658,7 @@ export function parseMolecularDynamicsLaunchPreview(
         if (
             sourceRef.kind !== expectedIntent.source_ref.kind
             || sourceRef.id !== expectedIntent.source_ref.id
+            || (sourceRef.cm_candidate_id ?? null) !== (expectedIntent.source_ref.cm_candidate_id ?? null)
             || source.sha256 !== expectedIntent.expected_source_sha256
             || chemistry.profile_id !== expectedIntent.chemistry_profile_id
             || chemistry.profile_sha256 !== expectedIntent.chemistry_profile_sha256
@@ -883,6 +898,11 @@ export const resolveMolecularDynamicsCloneSource = (
     }
     if (initialValues.source_ref) {
         try { return parseMolecularDynamicsSourceRef(initialValues.source_ref, 'clone source'); } catch { return null; }
+    }
+    const sourceCmRequestId = typeof initialValues.source_cm_request_id === 'string' ? initialValues.source_cm_request_id.trim() : '';
+    const sourceCmCandidateId = typeof initialValues.source_cm_candidate_id === 'string' ? initialValues.source_cm_candidate_id.trim() : '';
+    if (UUID_RE.test(sourceCmRequestId) && sourceCmCandidateId) {
+        return { kind: 'cm_candidate', id: sourceCmRequestId, cm_candidate_id: sourceCmCandidateId };
     }
     const sourceDesignId = typeof initialValues.source_design_id === 'string' ? initialValues.source_design_id.trim() : '';
     if (UUID_RE.test(sourceDesignId)) return { kind: 'design', id: sourceDesignId };

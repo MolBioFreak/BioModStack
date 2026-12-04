@@ -15,6 +15,9 @@ export interface MolecularDynamicsHandoffRoute {
     draftId: string | null;
     sourcePredictionJobId: string | null;
     sourceDesignId: string | null;
+    sourceCmRequestId?: string | null;
+    sourceCmCandidateId?: string | null;
+    sourceCmLabel?: string | null;
     returnTemplate: 'molecular_dynamics' | null;
     sourceRef?: MolecularDynamicsStartingStructureRef | null;
     returnTo?: string | null;
@@ -94,6 +97,51 @@ export const buildResultsViewerMolecularDynamicsRoute = (jobId: string, designId
     return `/submit?${params}`;
 };
 
+const RELATIVE_RETURN_RE = /^\/[^/\\\s?#][^\\\s?#]*(?:[?#][^\\\r\n]*)?$/;
+
+export const sanitizeRelativeReturnTo = (
+    raw: string | null | undefined,
+    baseUrl = mountedApplicationBase(),
+): string | null => {
+    if (typeof raw !== 'string') return null;
+    const trimmed = raw.trim();
+    if (!trimmed || /[\r\n\\]/.test(trimmed)) return null;
+    const base = (baseUrl || '/').replace(/\/+$/, '');
+    const route = base && trimmed.startsWith(`${base}/`) ? trimmed.slice(base.length) : trimmed;
+    if (!RELATIVE_RETURN_RE.test(route)) return null;
+    try {
+        const parsed = new URL(route, 'https://bms.local');
+        if (parsed.origin !== 'https://bms.local' || !parsed.pathname.startsWith('/') || parsed.pathname.startsWith('//')) {
+            return null;
+        }
+        return `${parsed.pathname}${parsed.search}${parsed.hash}`;
+    } catch {
+        return null;
+    }
+};
+
+export const buildMolecularDynamicsCmCandidateRoute = (
+    requestId: string,
+    candidateId: string,
+    options?: { returnTo?: string | null; label?: string | null },
+): string => {
+    requireUuid(requestId, 'source_cm_request_id');
+    const normalizedCandidateId = candidateId.trim();
+    if (!normalizedCandidateId || normalizedCandidateId.length > 256) {
+        throw new Error('Invalid Molecular Dynamics handoff route: source_cm_candidate_id is required.');
+    }
+    const params = new URLSearchParams({
+        template: 'molecular_dynamics',
+        source_cm_request_id: requestId,
+        source_cm_candidate_id: normalizedCandidateId,
+    });
+    const trimmedLabel = options?.label?.trim().slice(0, 180);
+    if (trimmedLabel) params.set('source_cm_label', trimmedLabel);
+    const safeReturnTo = sanitizeRelativeReturnTo(options?.returnTo);
+    if (safeReturnTo) params.set('return_to', safeReturnTo);
+    return `/submit?${params}`;
+};
+
 export const requireMolecularDynamicsReturn = (raw: string, baseUrl = mountedApplicationBase()): string => {
     // Same local Designs return policy as ResultsViewer, stripping mounted router basename.
     const route = sourceResultReturn(raw, baseUrl);
@@ -104,7 +152,7 @@ export const requireMolecularDynamicsReturn = (raw: string, baseUrl = mountedApp
 export const parseMolecularDynamicsHandoffRoute = (search: string): MolecularDynamicsHandoffRoute => {
     const query = search.startsWith('?') ? search.slice(1) : search;
     const params = new URLSearchParams(query);
-    const controlled = ['source_sequence_id', 'return_template', 'md_draft_id', 'source_prediction_job_id', 'source_design_id', 'source_ref', 'return_to', 'md_operation_id'] as const;
+    const controlled = ['source_sequence_id', 'return_template', 'md_draft_id', 'source_prediction_job_id', 'source_design_id', 'source_cm_request_id', 'source_cm_candidate_id', 'source_cm_label', 'source_ref', 'return_to', 'md_operation_id'] as const;
     for (const key of params.keys()) {
         if (/^(source_|return_|md_)/.test(key) && !controlled.includes(key as typeof controlled[number])) {
             throw new Error(`Invalid Molecular Dynamics handoff route: unknown ${key}.`);
@@ -118,12 +166,27 @@ export const parseMolecularDynamicsHandoffRoute = (search: string): MolecularDyn
     const draftId = value('md_draft_id');
     const sourcePredictionJobId = value('source_prediction_job_id');
     const sourceDesignId = value('source_design_id');
+    const sourceCmRequestId = value('source_cm_request_id');
+    const rawCmCandidateId = value('source_cm_candidate_id');
+    const sourceCmCandidateId = rawCmCandidateId !== null ? rawCmCandidateId.trim() : null;
+    const rawCmLabel = value('source_cm_label');
+    const sourceCmLabel = rawCmLabel !== null ? rawCmLabel.trim().slice(0, 180) || null : null;
     const rawReturnTemplate = value('return_template');
     if (sourceSequenceId) requireUuid(sourceSequenceId, 'source_sequence_id');
     if (draftId) requireUuid(draftId, 'md_draft_id');
     if (value('md_operation_id')) requireUuid(value('md_operation_id')!, 'md_operation_id');
     if (sourcePredictionJobId) requireUuid(sourcePredictionJobId, 'source_prediction_job_id');
     if (sourceDesignId) requireUuid(sourceDesignId, 'source_design_id');
+    if (sourceCmRequestId) requireUuid(sourceCmRequestId, 'source_cm_request_id');
+    if (Boolean(sourceCmRequestId) !== Boolean(sourceCmCandidateId)) {
+        throw new Error('Invalid Molecular Dynamics handoff route: incomplete Conformational Mapping candidate handoff.');
+    }
+    if (sourceCmCandidateId && sourceCmCandidateId.length > 256) {
+        throw new Error('Invalid Molecular Dynamics handoff route: source_cm_candidate_id is too long.');
+    }
+    if (sourceCmLabel && !sourceCmRequestId) {
+        throw new Error('Invalid Molecular Dynamics handoff route: source_cm_label requires a Conformational Mapping candidate.');
+    }
     if (rawReturnTemplate && rawReturnTemplate !== 'molecular_dynamics') {
         throw new Error('Invalid Molecular Dynamics handoff route: unknown return_template.');
     }
@@ -133,13 +196,27 @@ export const parseMolecularDynamicsHandoffRoute = (search: string): MolecularDyn
     if (rawReturnTemplate === 'molecular_dynamics' && (!sourceSequenceId || !draftId)) {
         throw new Error('Invalid Molecular Dynamics handoff route: incomplete Structure Prediction return contract.');
     }
+    const rawReturnTo = value('return_to');
+    let validatedReturnTo: string | undefined;
+    if (rawReturnTo) {
+        if (sourceCmRequestId) {
+            const safe = sanitizeRelativeReturnTo(rawReturnTo);
+            if (!safe) throw new Error('Invalid Molecular Dynamics return route.');
+            validatedReturnTo = safe;
+        } else {
+            validatedReturnTo = requireMolecularDynamicsReturn(rawReturnTo);
+        }
+    }
     return {
         sourceSequenceId,
         draftId,
         sourcePredictionJobId,
         sourceDesignId,
+        ...(sourceCmRequestId ? { sourceCmRequestId } : {}),
+        ...(sourceCmCandidateId ? { sourceCmCandidateId } : {}),
+        ...(sourceCmLabel ? { sourceCmLabel } : {}),
         ...(value('source_ref') ? { sourceRef: parseMolecularDynamicsSourceRef(JSON.parse(value('source_ref')!), 'MD route') } : {}),
-        ...(value('return_to') ? { returnTo: requireMolecularDynamicsReturn(value('return_to')!) } : {}),
+        ...(validatedReturnTo ? { returnTo: validatedReturnTo } : {}),
         returnTemplate: rawReturnTemplate as 'molecular_dynamics' | null,
     };
 };
@@ -172,18 +249,38 @@ export const buildMolecularDynamicsHandoffInitialValues = (
     for (const key of ['execution_target_id', 'execution_policy', 'complex_components', 'primary_chain_id']) {
         if (savedDraft && Object.hasOwn(savedDraft, key)) result[key] = savedDraft[key];
     }
-    if (savedDraft?.return_to != null) result.md_return_to = requireMolecularDynamicsReturn(String(savedDraft.return_to));
+    if (savedDraft?.return_to != null) {
+        if (route.sourceCmRequestId) {
+            const safe = sanitizeRelativeReturnTo(String(savedDraft.return_to));
+            if (!safe) throw new Error('Invalid Molecular Dynamics return route.');
+            result.md_return_to = safe;
+        } else {
+            result.md_return_to = requireMolecularDynamicsReturn(String(savedDraft.return_to));
+        }
+    }
     if (savedDraft?.sequenceSnapshot) {
         result.md_sequence_snapshot = parseMolecularDynamicsHandoffUserSequence(savedDraft.sequenceSnapshot);
         result.md_sequence_source = savedDraft.sequenceSource;
-        if (!route.sourcePredictionJobId && !route.sourceDesignId) result.md_source_mode = 'prediction';
+        if (!route.sourcePredictionJobId && !route.sourceDesignId && !route.sourceCmRequestId) result.md_source_mode = 'prediction';
     }
     // Cancel/back restores source; successful prediction must use its new document.
-    if (!route.sourcePredictionJobId && !route.sourceDesignId && savedDraft?.source_ref) {
+    if (!route.sourcePredictionJobId && !route.sourceDesignId && !route.sourceCmRequestId && savedDraft?.source_ref) {
         result.source_ref = parseMolecularDynamicsSourceRef(savedDraft.source_ref, 'Saved MD draft');
     }
     if (route.sourcePredictionJobId) result.source_prediction_job_id = route.sourcePredictionJobId;
     if (route.sourceDesignId) result.source_design_id = route.sourceDesignId;
+    if (route.sourceCmRequestId && route.sourceCmCandidateId) {
+        result.source_cm_request_id = route.sourceCmRequestId;
+        result.source_cm_candidate_id = route.sourceCmCandidateId;
+        if (route.sourceCmLabel) result.source_cm_label = route.sourceCmLabel;
+        if (!route.sourceRef) {
+            result.source_ref = {
+                kind: 'cm_candidate',
+                id: route.sourceCmRequestId,
+                cm_candidate_id: route.sourceCmCandidateId,
+            };
+        }
+    }
     if (route.sourceRef) result.source_ref = route.sourceRef;
     if (route.returnTo) result.md_return_to = route.returnTo;
     return result;
