@@ -487,3 +487,54 @@ def test_containall_execute_skips_host_cwd_automount_and_uses_root_workdir(tmp_p
     assert '--workdir=/' in cmd
     assert '--hostenv' not in cmd
     assert not any(tok.endswith(':' + str(host_cwd)) for tok in cmd if tok.startswith('--volume='))
+
+
+def test_execute_skips_dangling_cwd_sentinel_symlinks_and_mounts_live_targets(tmp_path, monkeypatch):
+    from contextlib import contextmanager
+
+    rootfs = tmp_path / 'private/rootfs'
+    rootfs.mkdir(parents=True)
+    launcher = tmp_path / 'udocker'
+    launcher.write_text('#!/bin/sh\nexit 0\n')
+    launcher.chmod(0o755)
+
+    staged_inputs = tmp_path / 'bundle/inputs/item'
+    staged_inputs.mkdir(parents=True)
+    live_pdb = staged_inputs / 'complex.pdb'
+    live_pdb.write_text('ATOM\n')
+
+    existing_sentinel_dir = tmp_path / 'existing-lib'
+    existing_sentinel_dir.mkdir()
+    missing_sentinel_dir = tmp_path / 'missing-lib'
+
+    host_cwd = tmp_path / 'task-work'
+    host_cwd.mkdir()
+    (host_cwd / 'complex.pdb').symlink_to(live_pdb)
+    (host_cwd / 'NO_MSA').symlink_to(missing_sentinel_dir / 'NO_MSA')
+    (host_cwd / 'NO_TARGET_PDB').symlink_to(existing_sentinel_dir / 'NO_TARGET_PDB')
+
+    monkeypatch.chdir(host_cwd)
+    monkeypatch.setenv('BMS_RUNTIME_IMAGE_STORE', str(tmp_path / 'store'))
+    monkeypatch.setenv('BMS_CONTAINER_WORK_ROOT', str(tmp_path / 'work'))
+    monkeypatch.setenv('BMS_UDOCKER', str(launcher))
+    monkeypatch.delenv('BMS_SHARED_WEIGHTS_ROOT', raising=False)
+    monkeypatch.setattr(driver, 'canonical_image', lambda *_: (tmp_path / 'image', 'a' * 64))
+
+    @contextmanager
+    def fake_view(*args, shared_files=None):
+        yield {'rootfs': rootfs, 'image_fd': 0}
+
+    monkeypatch.setattr(driver.views, 'private_image_view', fake_view)
+    monkeypatch.setattr(driver, 'host_system_bindings', lambda _: [])
+
+    commands = []
+    monkeypatch.setattr(driver, 'run_owned', lambda cmd, *_: (commands.append(list(cmd)), 0)[1])
+
+    inv = driver.parse_exec(['/img.sif', '/bin/true'])
+    assert driver.execute(inv, {}) == 0
+    cmd = commands[0]
+    volumes = [tok for tok in cmd if tok.startswith('--volume=')]
+    assert f'--volume={host_cwd}:{host_cwd}' in volumes
+    assert f'--volume={staged_inputs}:{staged_inputs}' in volumes
+    assert not any(str(existing_sentinel_dir) in tok for tok in volumes)
+    assert not any(str(missing_sentinel_dir) in tok for tok in volumes)

@@ -877,7 +877,13 @@ def execute(invocation, identity):
             # Nextflow normally auto-mounts absolute targets of staged symlinks.
             for node in cwd.iterdir():
                 if node.is_symlink():
-                    resolved = node.resolve(strict=True)
+                    try:
+                        resolved = node.resolve(strict=True)
+                    except FileNotFoundError:
+                        # Nextflow stages optional-input sentinels (for example
+                        # NO_MSA or NO_TARGET_PDB) as dangling symlinks; leave
+                        # the link visible in cwd without auto-mounting a target.
+                        continue
                     mount = resolved if resolved.is_dir() else resolved.parent
                     volumes.append((str(mount), str(mount)))
         volumes.extend(host_system_bindings(private))
