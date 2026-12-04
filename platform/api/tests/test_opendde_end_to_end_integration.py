@@ -203,3 +203,123 @@ def test_opendde_design_backbone_with_complex_components_routes_to_denovo_genera
     assert inv_denovo.native_parameters['pcad_task'] == 'unconditional'
     assert inv_denovo.native_parameters['pcad_target_lengths'] == '80'
     assert '--pcad_opendde_co_settings_json' in inv_denovo.command
+
+
+@pytest.mark.parametrize('provider', ['neurosnap_api', 'colabfold_api'])
+def test_opendde_msa_preview_defers_controller_preparation(provider):
+    from schemas import JobCreate
+    from services.job_requests import _execution_plan_preview
+
+    seq_a = 'MQIFVKTLTGKTITLEVEPSDTIENVKAKIQDKEGIPPDQQRLIFAGKQLEDGRTLSDYNIQKESTLHLVLRLRGG'
+    seq_b = 'MQYKLILNGKTLKGETTTEAVDAATAEKVFKQYANDNGVDGEWTYDDATKTFTVTE'
+    for mode, params in [
+        ('predict', {
+            'sequence': seq_a,
+            'opendde_checkpoint': 'opendde_v2',
+            'opendde_use_msa': True,
+            'msa_provider': provider,
+            'opendde_msa_backend': provider,
+            'opendde_use_template': False,
+        }),
+        ('complex', {
+            'sequence': seq_a,
+            'complex_components': [
+                {'type': 'protein', 'sequence': seq_a},
+                {'type': 'protein', 'sequence': seq_b},
+            ],
+            'opendde_checkpoint': 'opendde_v2',
+            'opendde_use_msa': True,
+            'msa_provider': provider,
+            'opendde_msa_backend': provider,
+            'opendde_use_template': False,
+        }),
+    ]:
+        preview = _execution_plan_preview(JobCreate(
+            name=f'test-opendde-{mode}-{provider}',
+            model_id='opendde',
+            mode=mode,
+            params=params,
+        ))
+        assert preview['admissible'] is True, preview['blockers']
+        assert preview['blockers'] == []
+        assert preview['deferred_preparation'] == ['opendde:msa']
+
+
+def test_batch_opendde_validation_generated_msa_roundtrip(tmp_path: Path, monkeypatch):
+    import hashlib, shutil
+    from component_runtime import ComponentRuntime, digest as runtime_digest
+    from services import model_msa_handoff, msa_preparation
+
+    service = {
+        'logical_id': 'opendde:generated_msa',
+        'provider': 'neurosnap_api',
+        'authority': 'platform/api/services/model_msa_handoff.py; platform/api/services/msa_preparation.py; modules/antibody_batch.nf:BatchOpenDDEValidation',
+        'state': 'planned_from_generated_candidates',
+        'settings_json': {
+            'msa_provider': 'neurosnap_api',
+            'opendde_msa_backend': 'neurosnap_api',
+            'opendde_use_msa': True,
+            'opendde_checkpoint': 'opendde_v2',
+            'opendde_dtype': 'bf16',
+            'opendde_n_cycle': 2,
+        },
+        'input_role_ids': [],
+        'output_role_ids': ['opendde:generated_msa'],
+        'operation_identity': None,
+    }
+    assert model_msa_handoff.generated_msa_service_supported(service) is True
+    assert model_msa_handoff.generated_msa_service_supported({**service, 'provider': 'local'}) is False
+    assert model_msa_handoff.generated_msa_service_supported({**service, 'authority': 'modules/other.nf:Unknown'}) is False
+
+    a3m_dir = tmp_path / 'cache_a3m'
+    a3m_dir.mkdir()
+    def fake_prepare(*, sequences, params):
+        arts = []
+        for idx, seq in enumerate(sequences):
+            p = a3m_dir / f'ns_{idx}.a3m'
+            raw = f'>query\n{seq}\n>hit1\n{seq}\n'.encode('ascii')
+            p.write_bytes(raw)
+            arts.append({'chain_index': idx, 'role': 'unpaired', 'path': str(p), 'sha256': hashlib.sha256(raw).hexdigest(), 'size_bytes': len(raw)})
+        return {'provider': 'neurosnap_api', 'request_digest': 'b' * 64, 'cache_hit': False, 'provenance': {'provider': 'neurosnap_api'}, 'artifacts': arts}
+    monkeypatch.setattr(msa_preparation, 'prepare_model_msa', fake_prepare)
+
+    native_input = [{'name': 'design_0', 'modelSeeds': [42], 'sequences': [{'proteinChain': {'sequence': 'MQIFVKTLTGKTITLEVEPSDTIENVKAKIQDKEGIPPDQQRLIF', 'count': 1}}]}]
+    req_body = {'service': service, 'native_input': native_input, 'attempt_id': 'att1', 'root_job_id': 'job1', 'target_id': 'colab:g4', 'lease_id': 'lease1', 'source_identity': {'revision': 'rev1'}, 'plan_sha256': 'p' * 64}
+    request_id = runtime_digest(req_body)
+    request = {**req_body, 'request_id': request_id}
+
+    artifact_root = tmp_path / 'artifacts'
+    stage_dir = tmp_path / 'prepared'
+    sha = model_msa_handoff.prepare_generated_msa(request, stage_dir)
+    delivered_dir = artifact_root / 'external-services' / request_id / sha
+    delivered_dir.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copytree(stage_dir, delivered_dir)
+
+    class _FakeRuntime:
+        def __init__(self, root, req):
+            self.artifact_root = root
+            self._req = dict(req)
+            self._result = None
+        def external_service(self, rid):
+            assert rid == self._req['request_id']
+            return {**self._req, 'result': self._result}
+        def complete_external_service(self, rid, ref):
+            assert rid == self._req['request_id']
+            self._result = {'state': 'completed', 'sha256': ref.sha256, 'relative_path': ref.relative_path}
+
+    rt = _FakeRuntime(artifact_root, request)
+    accepted = model_msa_handoff.accept_generated_msa(rt, request_id, sha)
+    assert accepted['state'] == 'completed'
+    assert accepted['sha256'] == sha
+
+    # Tampered settings must still fail closed
+    tampered_path = delivered_dir / 'msa-inputs.json'
+    tampered = json.loads(tampered_path.read_text(encoding='utf-8'))
+    tampered['settings']['msa_neurosnap_identity_percent'] = 99
+    tampered_bytes = json.dumps(tampered, sort_keys=True, indent=2).encode('utf-8')
+    tampered_sha = hashlib.sha256(tampered_bytes).hexdigest()
+    tampered_dir = artifact_root / 'external-services' / request_id / tampered_sha
+    shutil.copytree(stage_dir, tampered_dir)
+    (tampered_dir / 'msa-inputs.json').write_bytes(tampered_bytes)
+    with pytest.raises(ValueError, match='binding conflicts'):
+        model_msa_handoff.accept_generated_msa(_FakeRuntime(artifact_root, request), request_id, tampered_sha)

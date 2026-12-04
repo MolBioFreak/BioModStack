@@ -74,6 +74,7 @@ def generated_msa_service_supported(service) -> bool:
             'modules/conformational_mapping_bioemu2.nf:PrepareBioEmu2Execution',
             'modules/conformational_mapping_confornets.nf:RunCanonicalConforNets'},
         'opendde:generated_msa': {
+            'modules/antibody_batch.nf:BatchOpenDDEValidation',
             'modules/opendde.nf:OpenDDEPredict',
             'modules/opendde.nf:OpenDDEFromComplex',
             'modules/opendde_design.nf:OpenDDEDesignBackbone'},
@@ -394,8 +395,14 @@ def accept_generated_msa(runtime, request_id: str, manifest_sha256: str) -> dict
     source = runtime.artifact_root / 'external-services' / request_id / manifest_sha256
     manifest_path = source / 'msa-inputs.json'
     manifest = json.loads(manifest_path.read_bytes())
+    policy_model = _generated_policy_model(request['service'])
+    expected_settings = (
+        opendde_msa_settings(request['service']['settings_json'])
+        if policy_model == 'opendde'
+        else apply_msa_policy(policy_model, request['service']['settings_json'])
+    )
     if (manifest.get('external_service_request_id') != request_id
-            or manifest.get('settings') != apply_msa_policy(_generated_policy_model(request['service']), request['service']['settings_json'])
+            or manifest.get('settings') != expected_settings
             or manifest.get('model_input') != request['native_input']):
         raise ValueError('Generated MSA roster/settings/request binding conflicts')
     hydrate_prepared_protenix_task(request['native_input'], source, manifest_sha256)

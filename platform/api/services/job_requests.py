@@ -1267,7 +1267,7 @@ def _execution_plan_preview(job_data: JobCreate, declared_expansions=None) -> di
     roles = {row.role_id: row for row in metadata.artifact_roles}
     resolvable = set()
     for service in metadata.external_services:
-        if (service.logical_id in {'protenix:msa', 'boltz2:msa'}
+        if (service.logical_id in {'protenix:msa', 'opendde:msa', 'boltz2:msa'}
                 and service.provider in {'colabfold_api', 'neurosnap_api'}
                 and 'platform/api/services/model_msa_handoff.py' in service.authority
                 and service.state in {'unresolved', 'planned', 'supplied_or_prepared'}
