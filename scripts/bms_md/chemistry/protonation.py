@@ -434,13 +434,16 @@ def assign_static_protonation(
         )
 
         pka_candidates = sorted(
-            [*work_dir.glob("*.pka"), *work_dir.glob("*.propka")],
+            [*work_dir.glob("*.pka"), *work_dir.glob("*.propka"), *work_dir.glob("*.log")],
             key=lambda p: p.name,
         )
         pka_map: dict[tuple[str, int], tuple[str, float | None]] = {}
-        if pka_candidates:
-            pka_text = pka_candidates[0].read_text(encoding="utf-8", errors="replace")
-            pka_map = parse_propka_pka(pka_text)
+        for cand in pka_candidates:
+            pka_text = cand.read_text(encoding="utf-8", errors="replace")
+            parsed = parse_propka_pka(pka_text)
+            if parsed:
+                pka_map = parsed
+                break
 
         keys_to_record: set[tuple[str, int]] = set(pka_map.keys())
         for key, assigned in assigned_resnames.items():

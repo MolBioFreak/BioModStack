@@ -14,7 +14,6 @@ from typing import Any, Mapping
 
 from .analyzers import prepare_specialized_analyzers
 from .contract import atom_order_identity, build_atom_order_manifest
-from .cphmd_analysis import analyze_replica_cphmd
 
 ANALYSIS_SCHEMA = "bms.md.analysis.v1"
 METHOD = "md_backbone_rmsd_v1"
