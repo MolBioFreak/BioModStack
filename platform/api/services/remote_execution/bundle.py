@@ -920,6 +920,11 @@ def _runtime_assets(model_id: str, mode: str, params: dict[str, Any], *,
             # pinned layout generation (e.g. complexa-evaluators/, huggingface/).
             from paths import resolve_weight_dependency
             path = resolve_weight_dependency(relative, root)
+        elif (dependency.logical_id == 'runtime_data:md-preparation/env-v2-explicit.txt'
+              and relative == 'md-preparation/env-v2-explicit.txt'
+              and not (root / relative).exists()
+              and (source_root / 'containers' / 'md-preparation' / 'env-v2-explicit.txt').is_file()):
+            path = source_root / 'containers' / 'md-preparation' / 'env-v2-explicit.txt'
         else:
             path = root / relative if relative else None
         if dependency.selector_subpath is not None:
@@ -951,7 +956,12 @@ def _runtime_assets(model_id: str, mode: str, params: dict[str, Any], *,
                           'ngs/wf-clone-validation/compatibility.patch'}
              and _under(path, source_root)
              or (relative or '').startswith('ngs/wf-clone-validation/nxf-home/framework/')))
-        if not clone_source_leaf and not any(_under(path, allowed_root) for allowed_root in allowed):
+        md_prep_source_leaf = (
+            dependency.logical_id == 'runtime_data:md-preparation/env-v2-explicit.txt'
+            and relative == 'md-preparation/env-v2-explicit.txt'
+            and path == (source_root / 'containers' / 'md-preparation' / 'env-v2-explicit.txt').resolve()
+        )
+        if not clone_source_leaf and not md_prep_source_leaf and not any(_under(path, allowed_root) for allowed_root in allowed):
             raise RemoteBundleError('Selected runtime dependency escapes managed storage: ' + dependency.logical_id)
         if not path.exists():
             raise RemoteBundleError('Required runtime asset is unavailable: ' + dependency.logical_id)

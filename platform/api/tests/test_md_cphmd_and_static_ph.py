@@ -785,3 +785,57 @@ def test_results_exposes_verified_cphmd_titration_and_replica_constant_ph(
         results.analysis_report(job)
     assert exc.value.code == "MD_ANALYSIS_REPORT_STALE"
     assert exc.value.status_code == 409
+
+
+def test_remote_runtime_assets_allow_source_owned_md_preparation_lock_only(tmp_path, monkeypatch):
+    from component_runtime import SourceIdentity
+    from paths import get_md_preparation_runtime_lock
+    from services.nextflow import build_selected_execution_plan
+    from services.remote_execution import bundle as remote_bundle
+
+    containers = tmp_path / 'containers'
+    containers.mkdir()
+    for name in ('gromacs-md-2026.2.sif', 'md-preparation-v2.sif', 'md-analysis-1.0.0.sif'):
+        (containers / name).write_bytes(b'sif-placeholder')
+    weights = tmp_path / 'weights'
+    weights.mkdir()
+    data = tmp_path / 'data'
+    data.mkdir()
+    monkeypatch.setattr(remote_bundle, 'get_container_dir', lambda: containers)
+    monkeypatch.setattr(remote_bundle, 'get_weights_root', lambda: weights)
+    monkeypatch.setattr(remote_bundle, 'get_data_root', lambda: data)
+    cfg = {
+        'engine': 'gromacs',
+        'replicas': 1,
+        'chemistry': {'profile_id': 'amber_ff19sb_opc_protein_v1'},
+        'preparation': {'ph': 4.5, 'protonation_method': 'propka'},
+    }
+    lock_path = get_md_preparation_runtime_lock().resolve()
+    assert lock_path.is_file()
+    native_params = {
+        'md_preparation_owner': 'amber',
+        'md_preparation_needs_container': True,
+        'md_preparation_runtime_lock': str(lock_path),
+        'md_gromacs_container': str(containers / 'gromacs-md-2026.2.sif'),
+    }
+    plan = build_selected_execution_plan(
+        model_id='molecular_dynamics',
+        mode='simulate',
+        entrypoint='workflows/experimental/molecular_dynamics/orchestrator.nf',
+        requested={'md_config': cfg},
+        effective={'md_config': cfg},
+        metadata_settings={'md_config': cfg},
+        native_parameters=native_params,
+        source_identity=SourceIdentity('a' * 40, 'b' * 40),
+    )
+    assets = dict((rel, path) for path, rel in remote_bundle._runtime_assets('molecular_dynamics', 'simulate', {'md_config': cfg, **native_params}, selected_plan=plan))
+    assert assets['data/md-preparation/env-v2-explicit.txt'] == lock_path
+
+    # Also resolves checked-in lockfile when selector param is omitted
+    assets_default = dict((rel, path) for path, rel in remote_bundle._runtime_assets('molecular_dynamics', 'simulate', {'md_config': cfg, 'md_gromacs_container': str(containers / 'gromacs-md-2026.2.sif')}, selected_plan=plan))
+    assert assets_default['data/md-preparation/env-v2-explicit.txt'] == lock_path
+
+    rogue = tmp_path / 'rogue.txt'
+    rogue.write_text('nope', encoding='utf-8')
+    with pytest.raises(remote_bundle.RemoteBundleError, match='escapes managed storage'):
+        remote_bundle._runtime_assets('molecular_dynamics', 'simulate', {'md_config': cfg, **native_params, 'md_preparation_runtime_lock': str(rogue)}, selected_plan=plan)
