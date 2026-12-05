@@ -624,9 +624,13 @@ def _parse_phbuilder_phrecord(phrecord_path: Path, ph: float) -> dict[str, Any]:
 
             if not raw_resname:
                 continue
-            resname = _PHBUILDER_RESNAME_MAP.get(raw_resname, raw_resname)
-            is_histidine = raw_resname == "HSPT" or resname in {"HIS", "HSD", "HSE", "HSP", "HID", "HIE", "HIP"}
+            if raw_resname.startswith("BUF") or raw_resname in {"SOL", "WAT", "HOH", "NA", "CL", "K", "MG", "CA", "ZN"}:
+                continue
             numeric_lambdas = [t for t in lambda_tokens if re.fullmatch(r"[-+]?[0-9]+(?:[.][0-9]+)?", t)]
+            if not numeric_lambdas:
+                continue
+            resname = _PHBUILDER_RESNAME_MAP.get(raw_resname, raw_resname)
+            is_histidine = raw_resname in {"HSPT", "HIPT"} or resname in {"HIS", "HSD", "HSE", "HSP", "HID", "HIE", "HIP"}
             n_coords = 3 if (is_histidine or len(numeric_lambdas) == 3) else 1
             coord_indices = list(range(next_coord, next_coord + n_coords))
             next_coord += n_coords
