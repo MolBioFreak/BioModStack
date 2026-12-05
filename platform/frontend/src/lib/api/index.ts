@@ -26,3 +26,4 @@ export * from './ontRawSignal';
 export * from './ontSignalTypes';
 export * from './ontSignalComparisonTypes';
 export * from './ontSignal';
+export * from './projectJobCards';

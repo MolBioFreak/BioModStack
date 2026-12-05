@@ -1498,14 +1498,16 @@ def _confornets_snapshot(
     return snapshot
 
 
-@router.post("/requests", status_code=201)
-async def submit_request(
+async def submit_cm_request_internal(
     body: SubmitRequest,
-    request: Request,
-    response: Response,
-    session: AsyncSession = Depends(get_session),
-):
-    principal_id = cm_submission._mutation_principal(request)
+    session: AsyncSession,
+    *,
+    principal_id: str,
+    batch_id: str | None = None,
+    batch_name: str | None = None,
+    created_at: datetime | None = None,
+    pinned_gpu: int | None = None,
+) -> tuple[dict[str, Any], str | None]:
     normalized = await cm_submission._normalize_cm_submission(body, principal_id, session)
     if normalized.checkpoint_source is not None:
         session.add(normalized.checkpoint_source)
@@ -1541,7 +1543,7 @@ async def submit_request(
             "coordinate_plan_sha256": existing_request.coordinate_plan_sha256,
             "expected_cardinality": existing_request.coordinate_plan_json["expected_cardinality"],
             "idempotent_retry": True,
-        }
+        }, None
     root = get_results_dir() / f"conformational_mapping_{request_id}"
     staged_import = None
     try:
@@ -1689,12 +1691,22 @@ async def submit_request(
             admission=admission,
             request_payload=admission_request,
         )
+        extra_job_fields: dict[str, Any] = {}
+        if batch_id is not None:
+            extra_job_fields["batch_id"] = batch_id
+        if batch_name is not None:
+            extra_job_fields["batch_name"] = batch_name
+        if created_at is not None:
+            extra_job_fields["created_at"] = created_at
+        if pinned_gpu is not None and not body.execution_target_id:
+            extra_job_fields["pinned_gpu"] = pinned_gpu
         job = Job(
             id=request_id, name=body.name.strip(), status="queued", model_id="conformational_mapping",
             mode="map", params={**materialized.launch_params, "remote_result_policy": body.execution_policy.remote_result_policy},
             output_dir=str(root), queue_status="queued",
             **target_fields,
             **admission,
+            **extra_job_fields,
             lineage_root_job_id=request_id, stage_family="conformational_mapping", stage_mode=body.backend,
             provenance={
                 "cm_request_sha256": request_payload["request_sha256"],
@@ -1716,18 +1728,13 @@ async def submit_request(
         if cm_record.status == "prepared":
             await transition_request(session, cm_record, status="queued", progress={"phase": "queued"})
         await session.commit()
-        response.set_cookie(
-            key=_capability_cookie_name(request_id), value=token,
-            httponly=True, secure=request.url.scheme == "https", samesite="strict",
-            path=f"/api/conformational-mapping/requests/{request_id}",
-        )
         return {
             "request_id": request_id, "job_id": request_id, "status": "queued",
             **_cm_placement_projection(job),
             "backend": body.backend, "request_sha256": request_payload["request_sha256"],
             "coordinate_plan_sha256": coordinate_plan["coordinate_plan_sha256"],
             "expected_cardinality": coordinate_plan["expected_cardinality"],
-        }
+        }, token
     except HTTPException:
         await session.rollback()
         _remove_request_root(root)
@@ -1751,6 +1758,24 @@ async def submit_request(
         _remove_request_root(root)
         logging.getLogger(__name__).exception("CM request materialization failed")
         raise HTTPException(status_code=500, detail="conformational-mapping request could not be materialized") from exc
+
+
+@router.post("/requests", status_code=201)
+async def submit_request(
+    body: SubmitRequest,
+    request: Request,
+    response: Response,
+    session: AsyncSession = Depends(get_session),
+):
+    principal_id = cm_submission._mutation_principal(request)
+    result, token = await submit_cm_request_internal(body, session, principal_id=principal_id)
+    if token is not None:
+        response.set_cookie(
+            key=_capability_cookie_name(result["request_id"]), value=token,
+            httponly=True, secure=request.url.scheme == "https", samesite="strict",
+            path=f"/api/conformational-mapping/requests/{result['request_id']}",
+        )
+    return result
 
 
 def _project_request_state(
@@ -2153,11 +2178,12 @@ async def launch_resampling(
         raise HTTPException(status_code=500, detail="conformational-mapping resampling could not be materialized") from exc
 
 
-@router.post("/requests/{request_id}/cancel")
-async def cancel_request(
-    request_id: str, request: Request, session: AsyncSession = Depends(get_session)
-):
-    record = await _authorized_record(request_id, request, session, mutation=True)
+async def cancel_cm_request_internal(
+    record: ConformationalMappingRequest,
+    session: AsyncSession,
+    *,
+    error_message: str = "Cancelled through typed CM API",
+) -> dict[str, Any]:
     if record.status not in {"prepared", "queued", "running"}:
         raise HTTPException(status_code=409, detail="request is not cancellable")
     try:
@@ -2180,7 +2206,7 @@ async def cancel_request(
         await cancel_job_lineage(
             record.job_id,
             session,
-            error_message="Cancelled through typed CM API",
+            error_message=error_message,
             commit=True,
             before_intent_commit=persist_cancellation_intent,
             before_terminal_commit=persist_terminal_cancellation,
@@ -2188,7 +2214,15 @@ async def cancel_request(
     except Exception:
         await session.rollback()
         raise
-    return {"request_id": request_id, "status": "cancelled"}
+    return {"request_id": record.request_id, "status": "cancelled"}
+
+
+@router.post("/requests/{request_id}/cancel")
+async def cancel_request(
+    request_id: str, request: Request, session: AsyncSession = Depends(get_session)
+):
+    record = await _authorized_record(request_id, request, session, mutation=True)
+    return await cancel_cm_request_internal(record, session)
 
 
 def _clean_retry_launch_params(

@@ -12,6 +12,7 @@ import {
     getCompletedScientificResultStatus,
     getJobOutputSummary,
 } from '../../lib/jobOutputSummary';
+import { isInternalChildJob } from '../project-manager/SaveJobToProjectDialog';
 
 type SortColumn = 'name' | 'mode' | 'status' | 'designs' | 'created';
 type SortDirection = 'asc' | 'desc';
@@ -30,6 +31,7 @@ interface JobQueueTableProps {
     onViewLogs: (jobId: string) => void;
     onViewQuick: (jobId: string) => void;
     onClone?: (job: Job) => void;
+    onSaveToProject?: (job: Job) => void;
     onDelete?: (jobId: string, name: string) => void;
     onForceRun?: (jobId: string, gpuId?: number) => void;
     quickViewJobId: string | null;
@@ -63,6 +65,7 @@ export function JobQueueTable({
     onViewLogs,
     onViewQuick,
     onClone,
+    onSaveToProject,
     onDelete,
     onForceRun,
     quickViewJobId,
@@ -414,6 +417,20 @@ export function JobQueueTable({
                             Retry
                         </button>
                     </>
+                )}
+
+                {onSaveToProject && !isInternalChildJob(job) && !ngsJob && (
+                    <button
+                        type="button"
+                        onClick={(event) => {
+                            event.stopPropagation();
+                            onSaveToProject(job);
+                        }}
+                        className={`${buttonClass} rounded bg-indigo-500/20 text-indigo-300 transition-colors hover:bg-indigo-500/30 hover:text-indigo-200`}
+                        title="Save job configuration to a Project as a card or template"
+                    >
+                        Save to Project
+                    </button>
                 )}
 
                 {!mdJob && onDelete && (

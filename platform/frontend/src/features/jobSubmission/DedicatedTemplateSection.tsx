@@ -25,6 +25,7 @@ export function DedicatedTemplateSection({ state }: DedicatedTemplateSectionProp
         handleDedicatedTemplateBack,
         binderDraftRef,
         projectSetup,
+        projectCard,
         setProjectDraftValues,
         submitBinderRequest,
         binderInitialDraft,
@@ -58,6 +59,8 @@ export function DedicatedTemplateSection({ state }: DedicatedTemplateSectionProp
         templateDetail,
     } = state;
 
+    const projectDraftActive = projectSetup.active || projectCard.active;
+
     if (selectedTemplateId === 'binder_design' && clonedValues?.model_id === 'bindcraft2' && clonedValues.mode && clonedValues.mode !== 'campaign') {
         return (
             <BindCraft2LifecycleDraft
@@ -66,7 +69,7 @@ export function DedicatedTemplateSection({ state }: DedicatedTemplateSectionProp
                 onBack={handleDedicatedTemplateBack}
                 onDraftChange={(draft) => {
                     binderDraftRef.current = draft;
-                    if (projectSetup.active) setProjectDraftValues(draft);
+                    if (projectDraftActive) setProjectDraftValues(draft);
                 }}
                 onSubmitRequest={submitBinderRequest}
             />
@@ -85,10 +88,10 @@ export function DedicatedTemplateSection({ state }: DedicatedTemplateSectionProp
                 onSubmitRequest={submitBinderRequest}
                 onDraftChange={(draft) => {
                     binderDraftRef.current = draft;
-                    if (!projectSetup.active) {
+                    if (!projectDraftActive) {
                         writeBinderAuthoringSession(sessionStorage, binderAuthoringKey(location.search), { ...draft, binder_native_drafts: binderNativeDrafts.current });
                     }
-                    if (projectSetup.active) {
+                    if (projectDraftActive) {
                         setProjectDraftValues({ ...draft, binder_native_drafts: binderNativeDrafts.current });
                     }
                 }}
@@ -127,7 +130,7 @@ export function DedicatedTemplateSection({ state }: DedicatedTemplateSectionProp
                 initialValues={durableMdDetour.data
                     ? { ...durableMdDetour.data.composition, md_exact_sequence: durableMdDetour.data.composition.sequence }
                     : (clonedValues ?? (legacyMutagenesisRoute ? { open_mutagenesis_panel: true } : undefined))}
-                onDraftChange={projectSetup.active ? setProjectDraftValues : undefined}
+                onDraftChange={projectDraftActive ? setProjectDraftValues : undefined}
                 sourceSequenceId={durableMdDetour.data ? null : mdHandoff.route?.sourceSequenceId ?? null}
                 mdDraftId={mdHandoff.route?.draftId ?? null}
                 returnTemplate={mdHandoff.route?.returnTemplate ?? null}
@@ -165,14 +168,14 @@ export function DedicatedTemplateSection({ state }: DedicatedTemplateSectionProp
                 key={`molecular_dynamics:${dedicatedTemplateVersion}`}
                 onBack={handleDedicatedTemplateBack}
                 initialValues={molecularDynamicsInitialValues}
-                onDraftChange={projectSetup.active ? setProjectDraftValues : undefined}
+                onDraftChange={projectDraftActive ? setProjectDraftValues : undefined}
                 launchContextId={launchContextId}
             />
         );
     }
 
     if (selectedTemplateId === 'conformational_mapping') {
-        const isProjectCmDraft = projectSetup.active && Boolean(clonedValues && Object.keys(clonedValues).length > 0);
+        const isProjectCmDraft = projectDraftActive && Boolean(clonedValues && Object.keys(clonedValues).length > 0);
         const isCloneCmDraft = Boolean(clonedValues?._cmAuthoritative);
         const cmInitialValues = isProjectCmDraft || isCloneCmDraft
             ? (clonedValues as Record<string, unknown>)
@@ -192,7 +195,7 @@ export function DedicatedTemplateSection({ state }: DedicatedTemplateSectionProp
                 onBack={handleDedicatedTemplateBack}
                 initialValues={cmInitialValues}
                 initialValuesSource={cmInitialSource}
-                onDraftChange={projectSetup.active ? setProjectDraftValues : undefined}
+                onDraftChange={projectDraftActive ? setProjectDraftValues : undefined}
             />
         );
     }

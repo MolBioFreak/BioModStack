@@ -19,6 +19,7 @@ import { GenericTemplateConfigSection } from './GenericTemplateConfigSection';
 import { DEDICATED_TEMPLATES } from './jobSubmissionHelpers';
 import { ManualModelConfigSection } from './ManualModelConfigSection';
 import { PreparedStructureConfirmView } from './PreparedStructureConfirmView';
+import { ProjectJobCardBar } from './ProjectJobCardBar';
 import { TemplateChooserLanding } from './TemplateCardGrid';
 import { useJobSubmissionState } from './useJobSubmissionState';
 
@@ -27,6 +28,7 @@ export function JobSubmission() {
     const {
         searchParams,
         projectSetup,
+        projectCard,
         projectDraftValues,
         projectActionError,
         setProjectActionError,
@@ -59,6 +61,7 @@ export function JobSubmission() {
         isReady,
         launchBlockedReason,
         workflowRequest,
+        buildWorkflowRequest,
         initialReturnPolicy,
         wizardMode,
         setWizardMode,
@@ -69,6 +72,7 @@ export function JobSubmission() {
         selectedModeId,
         setSelectedModeId,
         jobName,
+        setJobName,
         params,
         showFileBrowser,
         setShowFileBrowser,
@@ -107,7 +111,7 @@ export function JobSubmission() {
     if (continuationDestination !== 'sequence' && continuationSource && continuationQuery.isError) {
         return <p role="alert">{String(continuationQuery.error)}</p>;
     }
-    if (preparedStructureScheduler && !projectSetup.active) {
+    if (preparedStructureScheduler && !projectSetup.active && !projectCard.active) {
         return <PreparedStructureConfirmView state={state} />;
     }
     if (launchContextId && launchContextQuery.isLoading) {
@@ -133,6 +137,12 @@ export function JobSubmission() {
     }
     if (projectSetup.active && (projectSetup.error || !projectSetup.setup)) {
         return <div role="alert" className="min-h-screen bg-slate-950 p-6 text-red-200">Project workflow setup is unavailable or invalid.</div>;
+    }
+    if (projectCard.isEditMode && (projectCard.isLoading || (projectCard.card && projectCard.hydratedIdentityRef.current !== projectCard.identity))) {
+        return <div role="status" className="min-h-screen bg-slate-950 p-6 text-slate-100">Loading Project job card...</div>;
+    }
+    if (projectCard.isEditMode && (projectCard.error || !projectCard.card)) {
+        return <div role="alert" className="min-h-screen bg-slate-950 p-6 text-red-200">Project job card is unavailable or invalid.</div>;
     }
 
     const browserDefaultPolicy = newJobExecutionPolicy().remote_result_policy;
@@ -232,6 +242,40 @@ export function JobSubmission() {
                                 <ProjectTechnicalDetails setup={projectSetup.setup} />
                             </section>
                         </>
+                    )}
+                    {projectCard.active && projectCard.projectId && (
+                        <ProjectJobCardBar
+                            projectId={projectCard.projectId}
+                            projectName={projectCard.projectName}
+                            isCreateMode={projectCard.isCreateMode}
+                            effectiveState={projectCard.card?.effective_state ?? null}
+                            cardName={projectCard.cardName}
+                            onCardNameChange={(nextName) => {
+                                projectCard.updateCardName(nextName);
+                                setJobName(nextName);
+                            }}
+                            experimentId={projectCard.experimentId}
+                            experiments={projectCard.experiments}
+                            onExperimentChange={projectCard.updateExperimentId}
+                            canSave={Boolean(selectedTemplateId || (wizardMode === 'manual' && selectedModelId) || projectCard.card)}
+                            saving={projectCard.saving}
+                            saveConfirmation={projectCard.saveConfirmation}
+                            saveError={projectCard.saveError}
+                            onSave={async (targetState) => {
+                                const rawDraft = await resolveProjectActionPayload();
+                                const liveWorkflowRequest = !isDedicatedSelected ? buildWorkflowRequest() : null;
+                                await projectCard.saveCard(targetState, {
+                                    draft: rawDraft as Record<string, unknown>,
+                                    wizardMode,
+                                    selectedTemplateId,
+                                    selectedModelId,
+                                    selectedModeId,
+                                    jobName,
+                                    params,
+                                    workflowRequest: liveWorkflowRequest,
+                                });
+                            }}
+                        />
                     )}
                     {!isChooserLanding && !isNativeBinderGeneration && !(isTemplateMode && isDedicatedSelected) && (
                         <ExecutionTargetPicker workflowRequest={workflowRequest} />

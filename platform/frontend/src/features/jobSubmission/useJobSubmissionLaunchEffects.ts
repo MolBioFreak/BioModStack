@@ -33,6 +33,7 @@ import {
     buildPreparedStructureRequest,
     resolvePreparedStructureScheduler,
 } from './jobSubmissionHelpers';
+import { useProjectJobCard } from './useProjectJobCard';
 
 export function useJobSubmissionLaunchEffects() {
     const queryClient = useQueryClient();
@@ -40,12 +41,14 @@ export function useJobSubmissionLaunchEffects() {
     const location = useLocation();
     const [searchParams, setSearchParams] = useSearchParams();
     const projectSetup = useProjectWorkflowSetup();
+    const projectCard = useProjectJobCard();
+    const projectDraftActive = projectSetup.active || projectCard.active;
     const [projectDraftValues, setProjectDraftValues] = useState<Record<string, UntypedApiValue>>({});
     const [projectActionError, setProjectActionError] = useState<string | null>(null);
     const [projectActionBusy, setProjectActionBusy] = useState(false);
 
     const [retainedBinderSession] = useState(() =>
-        !projectSetup.active && !localStorage.getItem('clonedJobData')
+        !projectDraftActive && !localStorage.getItem('clonedJobData')
             ? readBinderAuthoringSession(sessionStorage, binderAuthoringKey(location.search))
             : undefined,
     );
@@ -167,11 +170,11 @@ export function useJobSubmissionLaunchEffects() {
     };
     const reportDeNovoDraft = useCallback((draft: Record<string, unknown>) => {
         deNovoDraftRef.current = draft;
-        if (projectSetup.active) setProjectDraftValues(deNovoAuthoringEnvelope(draft));
-    }, [projectSetup.active]);
+        if (projectDraftActive) setProjectDraftValues(deNovoAuthoringEnvelope(draft));
+    }, [projectDraftActive]);
     useEffect(() => {
         const refresh = () => {
-            if (deNovoDraftRef.current && projectSetup.active) {
+            if (deNovoDraftRef.current && projectDraftActive) {
                 setProjectDraftValues(deNovoAuthoringEnvelope(deNovoDraftRef.current));
             }
         };
@@ -181,7 +184,7 @@ export function useJobSubmissionLaunchEffects() {
             window.removeEventListener('bms:execution-target-change', refresh);
             window.removeEventListener('bms:execution-policy-change', refresh);
         };
-    }, [projectSetup.active]);
+    }, [projectDraftActive]);
 
     const preparedStructureModelId = launchContextQuery.data?.pinned_scheduler?.model_id;
     const isPreparedStructureFamily = ['boltz2', 'protenix', 'opendde'].includes(String(preparedStructureModelId));
@@ -211,6 +214,7 @@ export function useJobSubmissionLaunchEffects() {
         searchParams,
         setSearchParams,
         projectSetup,
+        projectCard,
         projectDraftValues,
         setProjectDraftValues,
         projectActionError,

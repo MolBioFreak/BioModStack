@@ -1980,6 +1980,76 @@ class MdReconcilerLease(Base):
     updated_at = Column(LenientSQLiteDateTime, nullable=False, default=datetime.utcnow)
 
 
+class ProjectJobCard(Base):
+    """Unified Project Job Card, Template, and On-Command Queue item."""
+
+    __tablename__ = "project_job_cards"
+    __table_args__ = (
+        CheckConstraint(
+            "card_state IN ('draft', 'staged', 'template')",
+            name="ck_project_job_cards_card_state",
+        ),
+        CheckConstraint(
+            "payload_kind IN ('core_job', 'md_intent', 'cm_request')",
+            name="ck_project_job_cards_payload_kind",
+        ),
+        CheckConstraint(
+            "project_id IS NOT NULL OR card_state = 'template'",
+            name="ck_project_job_cards_global_template_only",
+        ),
+        Index(
+            "ix_project_job_cards_project_state_pos",
+            "project_id",
+            "card_state",
+            "queue_position",
+        ),
+        Index("ix_project_job_cards_active_job", "active_job_id"),
+        Index(
+            "ux_project_job_cards_setup_context",
+            "source_setup_context_id",
+            unique=True,
+            sqlite_where=text("source_setup_context_id IS NOT NULL"),
+        ),
+    )
+
+    id = Column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    project_id = Column(String(128), nullable=True, index=True)
+    experiment_id = Column(String(128), nullable=True, index=True)
+    name = Column(String(255), nullable=False)
+    description = Column(String(500), nullable=True)
+    card_state = Column(String(24), nullable=False, default="draft")
+    is_ready = Column(Boolean, nullable=False, default=True)
+    payload_kind = Column(String(24), nullable=False, default="core_job")
+    model_id = Column(String(64), nullable=False)
+    mode = Column(String(100), nullable=False)
+    native_route = Column(String(500), nullable=False)
+    editor_state = Column(JSON, nullable=False, default=dict)
+    submission_payload = Column(JSON, nullable=False, default=dict)
+    settings_summary = Column(JSON, nullable=False, default=list)
+    execution_target_id = Column(String(160), nullable=True)
+    execution_policy = Column(JSON, nullable=False, default=lambda: {"remote_result_policy": "manual"})
+    pinned_gpu = Column(Integer, nullable=True)
+    queue_position = Column(Integer, nullable=True)
+    source_template_id = Column(String(36), ForeignKey("project_job_cards.id", ondelete="SET NULL"), nullable=True)
+    source_job_id = Column(String(36), ForeignKey("jobs.id", ondelete="SET NULL"), nullable=True)
+    source_setup_context_id = Column(String(128), nullable=True)
+    active_job_id = Column(String(36), ForeignKey("jobs.id", ondelete="SET NULL"), nullable=True)
+    run_history_job_ids = Column(JSON, nullable=False, default=list)
+    created_at = Column(LenientSQLiteDateTime, nullable=False, default=datetime.utcnow)
+    updated_at = Column(LenientSQLiteDateTime, nullable=False, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+
+class ProjectJobCardDispatchClaim(Base):
+    """Idempotency ledger for Project Job Card batch dispatches."""
+
+    __tablename__ = "project_job_card_dispatch_claims"
+
+    idempotency_key = Column(String(128), primary_key=True)
+    request_sha256 = Column(String(64), nullable=False)
+    response_json = Column(JSON, nullable=False)
+    created_at = Column(LenientSQLiteDateTime, nullable=False, default=datetime.utcnow)
+
+
 # MSACache removed - now using file-based caching (see BMS_MSA_CACHE).
 
 
@@ -2293,6 +2363,9 @@ async def init_db():
     if db_path is not None:
         await asyncio.to_thread(_attest_sqlite_startup, str(db_path))
 
+    async with engine.begin() as conn:
+        await ensure_project_job_cards_tables(conn)
+
 
 async def _ensure_sqlite_indexes(conn):
     """Install indexes required by high-volume list/count paths on legacy DBs."""
@@ -2356,6 +2429,43 @@ async def _ensure_sqlite_indexes(conn):
             "ON ngs_pooled_assignment_release_targets (assignment_job_id)"
         )
     )
+    await _ensure_project_job_cards_indexes(conn)
+
+
+async def _ensure_project_job_cards_indexes(conn):
+    """Install idempotent indexes for project_job_cards on legacy and fresh DBs."""
+    await conn.execute(
+        text(
+            "CREATE INDEX IF NOT EXISTS ix_project_job_cards_project_state_pos "
+            "ON project_job_cards (project_id, card_state, queue_position)"
+        )
+    )
+    await conn.execute(
+        text(
+            "CREATE INDEX IF NOT EXISTS ix_project_job_cards_active_job "
+            "ON project_job_cards (active_job_id)"
+        )
+    )
+    await conn.execute(
+        text(
+            "CREATE UNIQUE INDEX IF NOT EXISTS ux_project_job_cards_setup_context "
+            "ON project_job_cards (source_setup_context_id) "
+            "WHERE source_setup_context_id IS NOT NULL"
+        )
+    )
+
+
+async def ensure_project_job_cards_tables(conn):
+    """Idempotently create project_job_cards tables and indexes on migrated core DBs."""
+    await conn.run_sync(
+        lambda sync_conn: Base.metadata.create_all(
+            sync_conn,
+            tables=[ProjectJobCard.__table__, ProjectJobCardDispatchClaim.__table__],
+            checkfirst=True,
+        )
+    )
+    if conn.dialect.name == "sqlite":
+        await _ensure_project_job_cards_indexes(conn)
 
 
 async def _ensure_ngs_reference_set_immutability(conn):

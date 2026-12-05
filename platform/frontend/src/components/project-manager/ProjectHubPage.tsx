@@ -10,6 +10,7 @@ import {
 } from '../../lib/projectManager';
 import { removeMolecularProjectMember } from '../../lib/molecularProjectMembership';
 import { ProjectSavedRecords } from './ProjectSavedRecords';
+import { ProjectJobCardsSection } from './ProjectJobCardsSection';
 import { ProjectAttachmentDialog } from './ProjectAttachmentDialog';
 import { ProjectFormDialog, ProjectLifecycleDialog } from './ProjectFormDialog';
 
@@ -393,6 +394,13 @@ export function ProjectHubPage({ projectId }: { projectId: string }) {
             )}
 
             <ProjectSavedRecords key={project.id} project={project} />
+            {capabilities.has_in_silico && project.project_scope !== 'ngs_molbio_local' && (
+                <ProjectJobCardsSection
+                    key={`job-cards-${project.id}`}
+                    projectId={project.id}
+                    searchQuery={trimmedSearch}
+                />
+            )}
             {hubQuery.hasNextPage && <button className="text-cyan-300" disabled={hubQuery.isFetchingNextPage} onClick={() => void hubQuery.fetchNextPage()}>Load more project items</button>}
             {groupBy === 'type' ? (
                 <div className="space-y-3">

@@ -49,6 +49,7 @@ export function useJobSubmissionState() {
         searchParams,
         setSearchParams,
         projectSetup,
+        projectCard,
         projectDraftValues,
         setProjectActionError,
         setProjectActionBusy,
@@ -266,7 +267,11 @@ export function useJobSubmissionState() {
         const projectTemplate = canonicalLauncherTemplateId(
             projectSetup.setup ? new URLSearchParams(projectSetup.setup.setup_destination.split('?')[1] ?? '').get('template') : null,
         );
-        const retainedProject = projectSetup.active && projectTemplate === canonicalTemplateId
+        const projectCardTemplate = canonicalLauncherTemplateId(
+            projectCard.card ? new URLSearchParams(projectCard.card.native_route.split('?')[1] ?? '').get('template') : null,
+        );
+        const retainedProject = ((projectSetup.active && projectTemplate === canonicalTemplateId)
+            || (projectCard.isEditMode && projectCardTemplate === canonicalTemplateId))
             ? projectDraftValues.editor_state ?? projectDraftValues
             : undefined;
         setClonedValues(retainedProject ?? retainedDeNovo ?? getDedicatedTemplateInitialValues(canonicalTemplateId));
@@ -297,7 +302,7 @@ export function useJobSubmissionState() {
                 return;
             }
             setSelectedTemplateId(canonicalTemplateId);
-            setEngineChooserOpen(!retained && !clonedValues && Object.keys(binderNativeDrafts.current).length === 0 && !projectSetup.active && !searchParams.has('engine'));
+            setEngineChooserOpen(!retained && !clonedValues && Object.keys(binderNativeDrafts.current).length === 0 && !projectSetup.active && !projectCard.isEditMode && !searchParams.has('engine'));
             return;
         }
         setSelectedTemplateId(canonicalTemplateId);

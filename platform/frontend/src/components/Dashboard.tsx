@@ -12,6 +12,7 @@ import { GpuSchedulerControls } from './dashboard/SystemResources';
 import { DashboardTelemetry } from './dashboard/DashboardTelemetry';
 import { JobQueueTable } from './dashboard/JobQueueTable';
 import { JobFilters } from './dashboard/JobFilters';
+import { SaveJobToProjectDialog } from './project-manager/SaveJobToProjectDialog';
 import { StructureReorchestratePanel } from './dashboard/StructureReorchestratePanel';
 import { ExecutionTargetPicker } from './ExecutionTargetPicker';
 import { buildGpuCatalog, listGpuCatalogEntries } from './gpuCatalog';
@@ -135,6 +136,7 @@ export function Dashboard() {
     const queryClient = useQueryClient();
 
     const [quickViewJobId, setQuickViewJobId] = useState<string | null>(null);
+    const [saveToProjectJob, setSaveToProjectJob] = useState<Job | null>(null);
     const [logsModalJobId, setLogsModalJobId] = useState<string | null>(null);
     const [logsData, setLogsData] = useState<JobLogs | null>(null);
     const [logsLoading, setLogsLoading] = useState(false);
@@ -970,6 +972,7 @@ export function Dashboard() {
                                 onViewLogs={handleViewLogs}
                                 onViewQuick={setQuickViewJobId}
                                 onClone={handleClone}
+                                onSaveToProject={setSaveToProjectJob}
                                 onDelete={handleDelete}
                                 onForceRun={handleForceRun}
                                 quickViewJobId={quickViewJobId}
@@ -989,6 +992,11 @@ export function Dashboard() {
                     );
                 })()}
             </section>
+            <SaveJobToProjectDialog
+                open={saveToProjectJob !== null}
+                job={saveToProjectJob}
+                onClose={() => setSaveToProjectJob(null)}
+            />
         </div >
     );
 }

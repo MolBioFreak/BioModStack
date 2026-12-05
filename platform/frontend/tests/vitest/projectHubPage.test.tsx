@@ -32,6 +32,20 @@ vi.mock('../../src/lib/molecularProjectMembership', async () => {
     };
 });
 
+vi.mock('../../src/lib/api/projectJobCards', async () => {
+    const actual = await vi.importActual<typeof import('../../src/lib/api/projectJobCards')>('../../src/lib/api/projectJobCards');
+    return {
+        ...actual,
+        listProjectJobCards: vi.fn().mockResolvedValue({
+            project_id: 'proj-1',
+            cards: [],
+            type_groups: [],
+            targets: { local_gpus: [], remote_targets: [] },
+            unimported_setups: [],
+        }),
+    };
+});
+
 let container: HTMLDivElement;
 let root: Root;
 

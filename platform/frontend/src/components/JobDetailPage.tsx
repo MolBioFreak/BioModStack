@@ -5,6 +5,7 @@ import { resolveApiResourceUrl } from '../runtime/tailnetEnvironment';
  * Fetches job by ID from URL params and displays results with MolstarViewer.
  */
 
+import { useState } from 'react';
 import { useParams, Link, Navigate, useLocation } from 'react-router-dom';
 import { useQuery } from '@tanstack/react-query';
 import { sourceResultReturn } from '../lib/sourceResultReturn';
@@ -16,6 +17,7 @@ import { jobPollingInterval } from '../lib/queryPolling';
 import { RemoteResultsPrompt } from './RemoteResultsPrompt';
 import { RemoteDiagnosticsPrompt } from './RemoteDiagnosticsPrompt';
 import { remoteResultsState } from './remoteResultsState';
+import { isInternalChildJob, SaveJobToProjectDialog } from './project-manager/SaveJobToProjectDialog';
 
 interface StructureFile {
     name: string;
@@ -30,6 +32,7 @@ export function JobDetailPage() {
     const location = useLocation();
     const returnParams = new URLSearchParams(location.search);
     const returnTo = sourceResultReturn(returnParams.get('return_to'));
+    const [saveDialogOpen, setSaveDialogOpen] = useState(false);
 
     // Fetch job details
     const { data: job, isLoading: jobLoading, error: jobError } = useQuery<Job>({
@@ -96,7 +99,27 @@ export function JobDetailPage() {
                 Conformational Mapping request identity is unavailable for this job.
             </div>;
         }
-        return <ConformationalMappingViewer requestId={job.conformational_mapping_request_id} title={job.name} job={job} />;
+        return (
+            <>
+                {!isInternalChildJob(job) && (
+                    <div className="max-w-6xl mx-auto px-4 pt-4 flex justify-end">
+                        <button
+                            type="button"
+                            onClick={() => setSaveDialogOpen(true)}
+                            className="px-3 py-1 bg-indigo-500/10 text-indigo-300 border border-indigo-500/30 rounded-lg text-sm font-medium hover:bg-indigo-500/20 transition-colors"
+                        >
+                            Save to Project
+                        </button>
+                    </div>
+                )}
+                <ConformationalMappingViewer requestId={job.conformational_mapping_request_id} title={job.name} job={job} />
+                <SaveJobToProjectDialog
+                    open={saveDialogOpen}
+                    job={job}
+                    onClose={() => setSaveDialogOpen(false)}
+                />
+            </>
+        );
     }
 
     return (
@@ -118,6 +141,15 @@ export function JobDetailPage() {
                     <h1 className="text-2xl font-bold text-white">{job.name}</h1>
                     <div className="flex items-center gap-3">
                         <StatusBadge status={job.status} />
+                        {!isInternalChildJob(job) && (
+                            <button
+                                type="button"
+                                onClick={() => setSaveDialogOpen(true)}
+                                className="px-3 py-1 bg-indigo-500/10 text-indigo-300 border border-indigo-500/30 rounded-lg text-sm font-medium hover:bg-indigo-500/20 transition-colors"
+                            >
+                                Save to Project
+                            </button>
+                        )}
                         {isMolecularDynamicsJob && (
                             <Link
                                 to={`/designs/${job.id}`}
@@ -258,6 +290,11 @@ export function JobDetailPage() {
                     </>
                 )}
             </div>
+            <SaveJobToProjectDialog
+                open={saveDialogOpen}
+                job={job}
+                onClose={() => setSaveDialogOpen(false)}
+            />
         </div>
     );
 }

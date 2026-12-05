@@ -8,8 +8,14 @@ import { hasEmbeddedCmRequestAuthority, resolveConformationalMappingCloneData } 
 import { hydrateFrustratometerSettings, type FrustratometerSettings } from '../../lib/frustratometerApi';
 import { nativeBinderDraft, nativeBinderField } from '../../lib/nativeBinderAuthoring';
 import { isDedicatedLauncherTemplate } from '../../components/jobSubmissionTemplateState.js';
+import { DE_NOVO_TEMPLATE, deNovoNavigation } from '../../components/deNovoWorkflowRoute';
 import { canonicalBindCraft2Entry } from '../../components/tabs/BindCraft2Tab';
 import type { WizardMode } from './jobSubmissionRouting';
+import {
+    extractCardHydrationDraft,
+    extractDraftLauncherName,
+    resolveCardLauncherRoute,
+} from './useProjectJobCard';
 import type { useJobSubmissionCatalogAndConfig } from './useJobSubmissionCatalogAndConfig';
 import type { useJobSubmissionLaunchEffects } from './useJobSubmissionLaunchEffects';
 
@@ -87,6 +93,8 @@ export function useJobSubmissionSyncEffects(input: UseJobSubmissionSyncEffectsIn
         searchParams,
         setSearchParams,
         projectSetup,
+        projectCard,
+        projectDraftValues,
         setProjectDraftValues,
         launchContextQuery,
         routeTemplateId,
@@ -95,6 +103,7 @@ export function useJobSubmissionSyncEffects(input: UseJobSubmissionSyncEffectsIn
         continuationKey,
         appliedContinuation: appliedContinuationRef,
         continuationQuery,
+        navigateDeNovo,
     } = launch;
 
     const {
@@ -204,6 +213,118 @@ export function useJobSubmissionSyncEffects(input: UseJobSubmissionSyncEffectsIn
             setJobName(typeof draft.job_name === 'string' ? draft.job_name : '');
         }
     }, [appliedContinuationRef, binderDraftRef, binderNativeDraftsRef, continuationKey, hydratedProjectSetupRef, projectSetup.active, projectSetup.settings, projectSetup.setup, setBinderInitialDraft, setClonedValues, setInitialReturnPolicy, setJobName, setParams, setProjectDraftValues, setSelectedModeId, setSelectedModelId, setSelectedTemplateId, setWizardMode]);
+
+    useEffect(() => {
+        if (!projectCard.isEditMode || !projectCard.card || !projectCard.identity) {
+            if (!projectCard.active) {
+                projectCard.hydratedIdentityRef.current = null;
+            }
+            return;
+        }
+        if (projectCard.hydratedIdentityRef.current === projectCard.identity) return;
+        projectCard.hydratedIdentityRef.current = projectCard.identity;
+
+        const card = projectCard.card;
+        const draft = extractCardHydrationDraft(card);
+        const routeTarget = resolveCardLauncherRoute(card, draft);
+
+        if (card.execution_target_id) {
+            sessionStorage.setItem(EXECUTION_TARGET_STORAGE_KEY, card.execution_target_id);
+        } else {
+            sessionStorage.removeItem(EXECUTION_TARGET_STORAGE_KEY);
+        }
+        window.dispatchEvent(new Event('bms:execution-target-change'));
+
+        const normalizedPolicy = {
+            remote_result_policy: normalizeResultPolicy(card.execution_policy?.remote_result_policy),
+        };
+        setInitialReturnPolicy(normalizedPolicy);
+        setDraftExecutionPolicy(normalizedPolicy);
+
+        setBinderInitialDraft(undefined);
+        binderDraftRef.current = draft.binder_workflow_draft as Record<string, UntypedApiValue> | undefined;
+        binderNativeDraftsRef.current = draft.binder_native_drafts && typeof draft.binder_native_drafts === 'object' && !Array.isArray(draft.binder_native_drafts)
+            ? { ...(draft.binder_native_drafts as Record<string, Record<string, UntypedApiValue>>) }
+            : {};
+
+        const resolvedName = String(card.name || draft.job_name || draft.name || '');
+        setJobName(resolvedName);
+        projectCard.hydrateCardMetadata(card, resolvedName);
+        setClonedValues(draft as Record<string, UntypedApiValue>);
+        const hasSubmissionPayload = card.submission_payload && typeof card.submission_payload === 'object' && Object.keys(card.submission_payload).length > 0;
+        setProjectDraftValues(
+            card.payload_kind === 'cm_request'
+                ? draft as Record<string, UntypedApiValue>
+                : {
+                    editor_state: draft,
+                    ...(card.payload_kind === 'core_job' && hasSubmissionPayload ? { native_job_request: card.submission_payload } : {}),
+                } as Record<string, UntypedApiValue>,
+        );
+
+        if (routeTarget.kind === 'conformational_mapping') {
+            sessionStorage.removeItem('bms.conformational-mapping.launcher.v1');
+            setWizardMode('templates');
+            if (selectedTemplateId === 'conformational_mapping') {
+                pendingTemplateRouteRef.current = 'conformational_mapping';
+                setSelectedTemplateIdInternal('conformational_mapping');
+            } else {
+                setSelectedTemplateId('conformational_mapping');
+            }
+            setSelectedModelId(null);
+            setSelectedModeId(null);
+        } else if (routeTarget.kind === 'de_novo') {
+            setWizardMode('templates');
+            pendingTemplateRouteRef.current = DE_NOVO_TEMPLATE;
+            setSelectedTemplateIdInternal(DE_NOVO_TEMPLATE);
+            setSelectedModelId(null);
+            setSelectedModeId(null);
+            navigateDeNovo(deNovoNavigation(draft), true);
+        } else if (routeTarget.kind === 'template') {
+            setWizardMode('templates');
+            if (selectedTemplateId === routeTarget.templateId) {
+                pendingTemplateRouteRef.current = routeTarget.templateId;
+                setSelectedTemplateIdInternal(routeTarget.templateId);
+            } else {
+                setSelectedTemplateId(routeTarget.templateId);
+            }
+            setSelectedModelId(null);
+            setSelectedModeId(null);
+            if (!isDedicatedLauncherTemplate(routeTarget.templateId)) {
+                setParams(draft as Record<string, UntypedApiValue>);
+            }
+        } else {
+            setWizardMode('manual');
+            setSelectedTemplateId(null);
+            setSelectedModelId(routeTarget.modelId);
+            setSelectedModeId(routeTarget.mode);
+            setParams(draft as Record<string, UntypedApiValue>);
+        }
+        setDedicatedTemplateVersion((version) => version + 1);
+    }, [
+        binderDraftRef,
+        binderNativeDraftsRef,
+        navigateDeNovo,
+        pendingTemplateRouteRef,
+        projectCard.active,
+        projectCard.card,
+        projectCard.hydrateCardMetadata,
+        projectCard.hydratedIdentityRef,
+        projectCard.identity,
+        projectCard.isEditMode,
+        selectedTemplateId,
+        setBinderInitialDraft,
+        setClonedValues,
+        setDedicatedTemplateVersion,
+        setInitialReturnPolicy,
+        setJobName,
+        setParams,
+        setProjectDraftValues,
+        setSelectedModeId,
+        setSelectedModelId,
+        setSelectedTemplateId,
+        setSelectedTemplateIdInternal,
+        setWizardMode,
+    ]);
 
     useEffect(() => {
         const context = launchContextQuery.data;
@@ -363,7 +484,71 @@ export function useJobSubmissionSyncEffects(input: UseJobSubmissionSyncEffectsIn
     }, [binderDraftRef, binderNativeDraftsRef, clonedValues, jobName, params, projectSetup.active, selectedModeId, selectedModelId, setProjectDraftValues, wizardMode]);
 
     useEffect(() => {
-        if (projectSetup.active) return;
+        if (!projectCard.active) return;
+        if (projectCard.isEditMode && projectCard.hydratedIdentityRef.current !== projectCard.identity) return;
+        if (wizardMode === 'manual' && selectedModelId) {
+            if (['boltzgen', 'ppiflow'].includes(selectedModelId) || (selectedModelId === 'opendde' && selectedModeId === 'design_backbone')) {
+                setProjectDraftValues({
+                    ...nativeBinderDraft(params, jobName),
+                    model_id: selectedModelId,
+                    mode: selectedModeId,
+                    native_generation_authoring: true,
+                    binder_workflow_draft: binderDraftRef.current,
+                    binder_native_drafts: { ...binderNativeDraftsRef.current, [`${selectedModelId}:${selectedModeId}`]: nativeBinderDraft(params, jobName) },
+                });
+            } else {
+                setProjectDraftValues({
+                    ...params,
+                    job_name: jobName,
+                    name: jobName,
+                    model_id: selectedModelId,
+                    mode: selectedModeId,
+                });
+            }
+        } else if (wizardMode !== 'manual' && selectedTemplateId && !isDedicatedLauncherTemplate(selectedTemplateId)) {
+            setProjectDraftValues({
+                ...params,
+                job_name: jobName,
+                name: jobName,
+            });
+        }
+    }, [
+        binderDraftRef,
+        binderNativeDraftsRef,
+        jobName,
+        params,
+        projectCard.active,
+        projectCard.hydratedIdentityRef,
+        projectCard.identity,
+        projectCard.isEditMode,
+        selectedModeId,
+        selectedModelId,
+        selectedTemplateId,
+        setProjectDraftValues,
+        wizardMode,
+    ]);
+
+    useEffect(() => {
+        if (!projectCard.active) return;
+        if (projectCard.isEditMode && projectCard.hydratedIdentityRef.current !== projectCard.identity) return;
+        const isDedicated = Boolean(selectedTemplateId && isDedicatedLauncherTemplate(selectedTemplateId));
+        const emittedName = isDedicated
+            ? extractDraftLauncherName(projectDraftValues)
+            : (jobName.trim() || null);
+        projectCard.syncLauncherName(emittedName);
+    }, [
+        jobName,
+        projectCard.active,
+        projectCard.hydratedIdentityRef,
+        projectCard.identity,
+        projectCard.isEditMode,
+        projectCard.syncLauncherName,
+        projectDraftValues,
+        selectedTemplateId,
+    ]);
+
+    useEffect(() => {
+        if (projectSetup.active || projectCard.active) return;
         const persist = () => {
             if (isNativeBinderGeneration && initializedModelParams.current?.clone === clonedValues) {
                 writeBinderAuthoringSession(sessionStorage, binderAuthoringKey(location.search), { ...nativeBinderDraft(params, jobName), binder_workflow_draft: binderDraftRef.current, binder_native_drafts: binderNativeDraftsRef.current });
@@ -374,7 +559,7 @@ export function useJobSubmissionSyncEffects(input: UseJobSubmissionSyncEffectsIn
         persist();
         window.addEventListener('bms:execution-target-change', persist);
         return () => window.removeEventListener('bms:execution-target-change', persist);
-    }, [binderDraftRef, binderNativeDraftsRef, clonedValues, isNativeBinderGeneration, jobName, location.search, params, projectSetup.active, selectedTemplateId]);
+    }, [binderDraftRef, binderNativeDraftsRef, clonedValues, isNativeBinderGeneration, jobName, location.search, params, projectCard.active, projectSetup.active, selectedTemplateId]);
 
     useEffect(() => {
         setSequencePreparationError(null);

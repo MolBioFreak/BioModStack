@@ -16,7 +16,8 @@ from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import load_only
 
-from database import Design, Job
+from database import Design, Job, ProjectJobCard, async_session as core_async_session
+from services.job_control import visible_job_clause
 from experiment_models import (
     ExperimentAggregateHead,
     ExperimentExternalEntityReceipt,
@@ -514,11 +515,66 @@ def _format_seq_subtitle(item: dict[str, Any]) -> str:
     return " · ".join(parts)
 
 
+async def _index_project_card_jobs_for_counts(
+    core_session: AsyncSession,
+    project_ids: list[str],
+    in_silico_ids: dict[str, set[str]],
+    align_ids: dict[str, set[str]],
+    job_cards_count: dict[str, int],
+) -> None:
+    card_rows = (
+        await core_session.execute(
+            select(
+                ProjectJobCard.project_id,
+                ProjectJobCard.active_job_id,
+                ProjectJobCard.run_history_job_ids,
+            ).where(ProjectJobCard.project_id.in_(project_ids))
+        )
+    ).all()
+    if not card_rows:
+        return
+    candidate_by_project: dict[str, set[str]] = defaultdict(set)
+    all_job_ids: set[str] = set()
+    for pid, active_jid, hist in card_rows:
+        if not pid:
+            continue
+        job_cards_count[pid] += 1
+        if active_jid:
+            candidate_by_project[pid].add(str(active_jid))
+            all_job_ids.add(str(active_jid))
+        if isinstance(hist, list):
+            for jid in hist:
+                if jid:
+                    candidate_by_project[pid].add(str(jid))
+                    all_job_ids.add(str(jid))
+    if not all_job_ids:
+        return
+    visible_jobs = (
+        await core_session.execute(
+            select(Job)
+            .options(load_only(Job.id, Job.model_id, Job.mode))
+            .where(Job.id.in_(list(all_job_ids)), visible_job_clause())
+        )
+    ).scalars().all()
+    visible_by_id = {str(j.id): j for j in visible_jobs}
+    for pid, jids in candidate_by_project.items():
+        for jid in jids:
+            job = visible_by_id.get(jid)
+            if job is None:
+                continue
+            bucket = _classify_core_job("job", job)
+            if bucket == "alignment":
+                align_ids[pid].add(jid)
+            elif bucket == "in_silico":
+                in_silico_ids[pid].add(jid)
+
+
 async def get_projects_summary_counts(
     session: AsyncSession,
     native_session: AsyncSession | None,
     molbio_session: AsyncSession,
     project_ids: list[str],
+    core_session: AsyncSession | None = None,
 ) -> dict[str, dict[str, int]]:
     """Batched per-project 4-bucket counts for the /projects index table."""
     counts: dict[str, dict[str, int]] = {
@@ -661,6 +717,20 @@ async def get_projects_summary_counts(
         except HTTPException as exc:
             if exc.status_code != 503:
                 raise
+    job_cards_count: dict[str, int] = defaultdict(int)
+    if core_session is not None:
+        await _index_project_card_jobs_for_counts(
+            core_session, project_ids, in_silico_ids, align_ids, job_cards_count
+        )
+    else:
+        try:
+            async with core_async_session() as own_core_session:
+                await _index_project_card_jobs_for_counts(
+                    own_core_session, project_ids, in_silico_ids, align_ids, job_cards_count
+                )
+        except Exception:
+            pass
+
     for pid in project_ids:
         # Avoid double counting sample/ref receipts when native table rows exist
         total_samples = len(sample_ids[pid]) if sample_ids[pid] else len(sample_ids_from_rcpt[pid])
@@ -670,6 +740,7 @@ async def get_projects_summary_counts(
             "molecular_sequences": len(seq_ids[pid]),
             "molecular_operations": len(op_ids[pid]),
             "ngs_ont_and_alignments": total_samples + total_refs + len(align_ids[pid]),
+            "job_cards": int(job_cards_count[pid]),
         }
     return counts
 
@@ -912,6 +983,111 @@ async def get_project_hub_payload(
                 "experiment_id": exp_id,
                 "updated_at": updated_val,
                 "open_href": _in_silico_open_href(r.entity_kind, r.entity_id, job, ack, project_id),
+                "detach": None,
+            }
+            if bucket == "alignment":
+                alignment_items.append(item_obj)
+            elif bucket == "ngs_job":
+                ngs_ont_items.append(item_obj)
+            else:
+                in_silico_items.append(item_obj)
+
+    # Non-unqueued jobs launched from ProjectJobCards (read-only index, deduplicated against seen_core_jobs)
+    project_cards_rows = (
+        await core_session.execute(
+            select(
+                ProjectJobCard.id,
+                ProjectJobCard.experiment_id,
+                ProjectJobCard.active_job_id,
+                ProjectJobCard.run_history_job_ids,
+            ).where(ProjectJobCard.project_id == project_id)
+        )
+    ).all()
+    job_cards_total = len(project_cards_rows)
+    card_job_exp: dict[str, str | None] = {}
+    for _cid, card_exp_id, active_jid, hist in project_cards_rows:
+        eff_exp = card_exp_id if card_exp_id in exp_ids else None
+        if active_jid and str(active_jid) not in seen_core_jobs:
+            card_job_exp.setdefault(str(active_jid), eff_exp)
+        if isinstance(hist, list):
+            for jid in hist:
+                if jid and str(jid) not in seen_core_jobs:
+                    card_job_exp.setdefault(str(jid), eff_exp)
+    if card_job_exp:
+        card_job_ids = list(card_job_exp.keys())
+        card_jobs = (
+            await core_session.execute(
+                select(Job)
+                .options(
+                    load_only(
+                        Job.id,
+                        Job.name,
+                        Job.model_id,
+                        Job.mode,
+                        Job.status,
+                        Job.stage_family,
+                        Job.stage_mode,
+                        Job.created_at,
+                        Job.completed_at,
+                    )
+                )
+                .where(Job.id.in_(card_job_ids), visible_job_clause())
+            )
+        ).scalars().all()
+        card_design_stats: dict[str, dict[str, Any]] = {}
+        if card_jobs:
+            try:
+                d_rows = (
+                    await core_session.execute(
+                        select(
+                            Design.job_id,
+                            func.count(Design.id),
+                            func.max(Design.iptm),
+                            func.max(Design.ptm),
+                            func.max(Design.plddt_mean),
+                        )
+                        .where(Design.job_id.in_([str(j.id) for j in card_jobs]))
+                        .group_by(Design.job_id)
+                    )
+                ).all()
+                for jid, cnt, max_iptm, max_ptm, max_plddt in d_rows:
+                    card_design_stats[str(jid)] = {
+                        "count": int(cnt or 0),
+                        "iptm": float(max_iptm) if max_iptm is not None else None,
+                        "ptm": float(max_ptm) if max_ptm is not None else None,
+                        "plddt": float(max_plddt) if max_plddt is not None else None,
+                    }
+            except Exception:
+                card_design_stats = {}
+        for job in card_jobs:
+            jid = str(job.id)
+            if jid in seen_core_jobs:
+                continue
+            seen_core_jobs.add(jid)
+            bucket = _classify_core_job("job", job)
+            stats = card_design_stats.get(jid)
+            sub_parts = []
+            if job.mode:
+                sub_parts.append(str(job.mode).replace("_", " "))
+            if stats:
+                if stats["count"]:
+                    sub_parts.append(f"{stats['count']} designs")
+                if stats["iptm"] is not None:
+                    sub_parts.append(f"ipTM {stats['iptm']:.2f}")
+                elif stats["ptm"] is not None:
+                    sub_parts.append(f"pTM {stats['ptm']:.2f}")
+                elif stats["plddt"] is not None:
+                    sub_parts.append(f"pLDDT {stats['plddt']:.1f}")
+            item_obj = {
+                "id": jid,
+                "title": str(job.name or jid),
+                "subtitle": " · ".join(sub_parts),
+                "kind": bucket,
+                "badges": [str(job.model_id)] if job.model_id else [],
+                "status": str(job.status or "queued"),
+                "experiment_id": card_job_exp.get(jid),
+                "updated_at": _iso(job.completed_at or job.created_at),
+                "open_href": _in_silico_open_href("job", jid, job, {}, project_id),
                 "detach": None,
             }
             if bucket == "alignment":
@@ -1280,7 +1456,7 @@ async def get_project_hub_payload(
                 if _normalize_scope(pl) == "ngs_molbio_local":
                     local_heads.append((head, pl))
             local_ids = [h.aggregate_id for h, _pl in local_heads]
-            local_counts = await get_projects_summary_counts(session, native_session, molbio_session, local_ids)
+            local_counts = await get_projects_summary_counts(session, native_session, molbio_session, local_ids, core_session=core_session)
             for head, pl in local_heads:
                 linked_local_projects.append(
                     {
@@ -1299,6 +1475,7 @@ async def get_project_hub_payload(
         "molecular_operations": len(molecular_operation_items),
         "ngs_ont": len(ngs_ont_items),
         "alignments": len(alignment_items),
+        "job_cards": job_cards_total,
     }
 
     setups = (await session.execute(
