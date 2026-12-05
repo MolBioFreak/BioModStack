@@ -54,6 +54,7 @@ Stage: builder
     export PATH="/usr/local/plumed/bin:${PATH}"
     export LD_LIBRARY_PATH="/usr/local/plumed/lib:${LD_LIBRARY_PATH:-}"
     export PKG_CONFIG_PATH="/usr/local/plumed/lib/pkgconfig:${PKG_CONFIG_PATH:-}"
+    cd /opt
     rm -rf /opt/plumed-2.10.0
 
     # 3. Clone pinned grubmueller/fmm constant_ph_stable, apply GCC 13 allocator fix, and patch with PLUMED
@@ -98,6 +99,7 @@ Stage: builder
     make install
     tar -xzf /opt/cphmd-assets/charmm36m-lambdadyn.ff.tar.gz -C /usr/local/gromacs/share/gromacs/top/
     tar -xzf /opt/cphmd-assets/amber99sb-star-ildn-lambdadyn.ff.tar.gz -C /usr/local/gromacs/share/gromacs/top/
+    cd /opt
     rm -rf /opt/fmm-src /opt/fmm-gcc13-allocator.patch /opt/cphmd-assets
 
 Bootstrap: docker
