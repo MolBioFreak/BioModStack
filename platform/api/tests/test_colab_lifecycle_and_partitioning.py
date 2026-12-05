@@ -5,6 +5,7 @@ import asyncio
 from collections import deque
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
+import copy
 import json
 import os
 from pathlib import Path
@@ -1435,11 +1436,22 @@ def test_selected_plan_target_resources_coordinator_cap_and_colab_tier_adaptatio
     assert p_t4["metadata"]["static_components"][0]["resources_json"]["cpus"]["value"] == 2
     assert c_t4[c_t4.index("--cpus_per_gpu") + 1] == "2" and c_t4[c_t4.index("--memory_gpu") + 1] == "9GB"
 
-    for accel, expected_cpus in (("T4", 8), ("L4", 12), ("A100", 12), ("H100", 26)):
+    # Larger Colab tiers must preserve the native per-job CPU/RAM request (no whole-host scale-up)
+    # so multiple jobs can pack concurrently onto one GPU, while still clamping oversized requests.
+    for accel, tier_cpus in (("T4", 8), ("L4", 12), ("A100", 12), ("H100", 26)):
         t_hi = SimpleNamespace(id=f"colab:{accel.lower()}-hm", provider="colab", remote_root="/opt/bms", capabilities={"accelerator": accel, "machine_shape": "hm", "gpu_count": 1})
         r_hi, _, c_hi = bundle._adapt_remote_target_resources(t_hi, base_resources, base_plan, list(base_cmd), is_nextflow_command=True, original_command=list(base_cmd))
-        assert r_hi["required"]["cpus"] == expected_cpus and r_hi["required"]["memory_bytes"] == 32 * gib
-        assert c_hi[c_hi.index("--cpus_per_gpu") + 1] == str(expected_cpus) and c_hi[c_hi.index("--memory_gpu") + 1] == "32GB"
+        assert r_hi["required"]["cpus"] == 4 and r_hi["required"]["memory_bytes"] == 12 * gib
+        assert "target_adapted" not in r_hi
+        assert c_hi[c_hi.index("--cpus_per_gpu") + 1] == "4" and c_hi[c_hi.index("--memory_gpu") + 1] == "12GB"
+
+        oversized = copy.deepcopy(base_resources)
+        oversized["required"]["cpus"] = tier_cpus + 4
+        oversized["compute"]["cpus"] = tier_cpus + 4
+        r_clamped, _, c_clamped = bundle._adapt_remote_target_resources(t_hi, oversized, base_plan, list(base_cmd), is_nextflow_command=True, original_command=list(base_cmd))
+        assert r_clamped["required"]["cpus"] == tier_cpus
+        assert r_clamped["target_adapted"]["cpus"] == tier_cpus
+        assert c_clamped[c_clamped.index("--cpus_per_gpu") + 1] == str(tier_cpus)
 
 
 def test_md_child_launch_respects_target_adapted_root_and_rejects_oversized_child(tmp_path, monkeypatch):
@@ -1711,3 +1723,147 @@ async def test_projected_paused_component_child_does_not_block_target_detach_or_
         parent.status = parent.queue_status = "running"
         await s.commit()
         assert await targets._has_nonterminal_jobs(s, "colab:md-deadlock-ep") is True
+
+
+@pytest.mark.asyncio
+async def test_colab_g4_adapted_resources_allow_multi_job_packing_and_gate_on_power_ratio(db_factory, monkeypatch):
+    """Colab G4 adaptation keeps per-job CPU/RAM budgets and packs by VRAM + power ratio (not NVML util)."""
+    factory, tmp_path = db_factory
+    gib = 1024**3
+    now = datetime.utcnow()
+    tid = "colab:gpu-g4-pack"
+    target = ExecutionTarget(
+        id=tid,
+        provider="colab",
+        provider_instance_id="gpu-g4-pack",
+        name="Colab G4",
+        state="ready",
+        active=True,
+        host="8080-g4.colab.dev",
+        port=443,
+        username="root",
+        remote_root="/opt/biomodstack",
+        host_key_sha256="h" * 64,
+        capabilities={"accelerator": "G4", "machine_shape": "standard", "gpu_count": 1, "gpu_vram_mb": 97887},
+        provider_metadata={
+            "inventory": {"status": "complete", "present": True, "running": True, "checked_at": now.isoformat()},
+            "managed_boot_id": "boot-g4",
+        },
+    )
+    async with factory() as s:
+        s.add(target)
+        for idx in (1, 2, 3):
+            s.add(Job(
+                id=f"g4-job-{idx}",
+                name=f"g4-job-{idx}",
+                model_id="protenix",
+                mode="complex",
+                status="queued",
+                queue_status="queued",
+                paused=False,
+                params={},
+                priority=0,
+                execution_target_id=tid,
+                output_dir=str(tmp_path / f"g4-job-{idx}"),
+                vram_estimate_mb=12800,
+                provenance={
+                    "execution_plan_approval": {
+                        "plan": {"resources": {"required": {"cpus": 4, "memory_bytes": 12 * gib, "gpus": 1}}}
+                    }
+                },
+            ))
+        await s.commit()
+
+    monkeypatch.setattr(
+        scheduler,
+        "read_scheduler_config",
+        lambda: {
+            "global": {
+                "enabled": True,
+                "target_vram_fill": 0.90,
+                "vram_safety_margin_mb": 2048,
+                "busy_threshold": 0.95,
+                "cooldown_ms": 0,
+            },
+            "overrides": {},
+            "concurrency_limits": {},
+        },
+    )
+
+    sample_state = {"util": 0, "used_mb": 0, "power_draw_w": 55.0, "power_limit_w": 600.0}
+
+    def _tel():
+        return {
+            "available": True,
+            "observed_at": now.isoformat() + "Z",
+            "cpu": {"allocated_cores": 48},
+            "ram": {"limit_bytes": 177 * gib, "used_bytes": 12 * gib},
+            "gpus": [{
+                "index": 0,
+                "uuid": "GPU-G4-0",
+                "name": "RTX PRO 6000",
+                "memory_total_mb": 97887,
+                "memory_used_mb": sample_state["used_mb"],
+                "utilization": sample_state["util"],
+                "power_draw_w": sample_state["power_draw_w"],
+                "power_limit_w": sample_state["power_limit_w"],
+            }],
+            "gpu_processes": [],
+        }
+
+    monkeypatch.setattr(telemetry_mod.remote_telemetry, "read", lambda t, include_history=False: _tel())
+
+    async def _remote_tel(t):
+        return _tel()
+
+    monkeypatch.setattr(targets, "remote_target_telemetry", _remote_tel)
+
+    async with factory() as s:
+        j1 = await s.get(Job, "g4-job-1")
+        assert await scheduler._claim_remote_job(s, j1, gpu_id=None, vram_estimate_mb=12800) is not None
+
+        # Simulate bundle._adapt_remote_target_resources persisting resources on Colab G4.
+        base_resources = {
+            "schema": "bms.selected-plan-target-resources.v1",
+            "execution_target_id": tid,
+            "policy": "vram_packing",
+            "required": {"cpus": 4, "memory_bytes": 12 * gib, "scratch_bytes": 0},
+            "gpu_ids": [0],
+            "components": [],
+            "compute": {"cpus": 4, "memory_bytes": 12 * gib},
+            "coordinator_overlap": {"cpus": 0, "memory_bytes": 0},
+            "minimum_gpu_memory_mb": 0,
+            "admission_required": True,
+        }
+        t_row = await s.get(ExecutionTarget, tid)
+        adapted, _, _ = bundle._adapt_remote_target_resources(
+            t_row,
+            base_resources,
+            {"metadata": {"static_components": []}},
+            ["/opt/bms/nextflow", "run", "/opt/bms/main.nf"],
+            is_nextflow_command=True,
+            original_command=["/opt/bms/nextflow", "run", "/opt/bms/main.nf"],
+        )
+        assert adapted["required"]["cpus"] == 4
+        assert adapted["required"]["memory_bytes"] == 12 * gib
+        prov = dict(j1.provenance or {})
+        prov["remote_execution_assignment"] = {**prov["remote_execution_assignment"], "resources": adapted}
+        j1.provenance = prov
+        j1.status = "running"
+        j1.queue_status = "running"
+        j1.remote_state = "running"
+        await s.commit()
+
+        # 1) NVML util is 100%, but wattage is 403W/600W (67% < 95%) -> job 2 MUST pack.
+        sample_state.update(util=100, used_mb=10200, power_draw_w=403.0, power_limit_w=600.0)
+        j2 = await s.get(Job, "g4-job-2")
+        assert await scheduler._claim_remote_job(s, j2, gpu_id=None, vram_estimate_mb=12800) is not None
+
+        # 2) Wattage saturates at 580W/600W (96.7% >= 95%) -> job 3 MUST wait.
+        sample_state.update(util=100, used_mb=20400, power_draw_w=580.0, power_limit_w=600.0)
+        j3 = await s.get(Job, "g4-job-3")
+        assert await scheduler._claim_remote_job(s, j3, gpu_id=None, vram_estimate_mb=12800) is None
+
+        # 3) Missing wattage telemetry skips busy check (does not fall back to NVML util=100) -> job 3 packs.
+        sample_state.update(util=100, used_mb=20400, power_draw_w=None, power_limit_w=None)
+        assert await scheduler._claim_remote_job(s, j3, gpu_id=None, vram_estimate_mb=12800) is not None

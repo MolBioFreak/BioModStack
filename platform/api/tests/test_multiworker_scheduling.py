@@ -393,7 +393,8 @@ async def test_target_qualified_policy_uses_same_target_claims(workers, monkeypa
         if policy == 'busy':
             async def telemetry(target):
                 return dict(available=True, gpus=[dict(index=0, uuid='GPU-0', memory_total_mb=48000,
-                    memory_used_mb=0, utilization=90 if target.id == 'vast:1' else 0)])
+                    memory_used_mb=0, utilization=99,
+                    power_draw_w=540.0 if target.id == 'vast:1' else 150.0, power_limit_w=600.0)])
             monkeypatch.setattr(targets, 'remote_target_telemetry', telemetry)
         else:
             config['overrides']['vast:1:gpu:0'] = {'max_concurrent_jobs': 1}

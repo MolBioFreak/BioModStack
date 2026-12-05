@@ -148,3 +148,69 @@ def test_docker_context_excludes_only_scheduler_state_patterns() -> None:
     assert ".gpu_config.json" in entries
     assert ".gpu_*.json" in entries
     assert ".gpu_*.lock" in entries
+
+
+def test_local_packing_and_diagnostics_gate_busy_threshold_on_power_ratio() -> None:
+    from types import SimpleNamespace
+    from services.gpu_orchestrator import build_queue_scheduler_diagnostics
+
+    job = JobInfo(
+        id="job-power-1",
+        name="job-power-1",
+        model_type="protenix",
+        vram_estimate_mb=12000,
+        sequence_length=450,
+        priority=0,
+        pinned_gpu=None,
+        created_at=datetime(2026, 1, 1),
+        scheduler_reservation_mb=12000,
+    )
+    queued_row = SimpleNamespace(
+        id="job-power-1",
+        name="job-power-1",
+        model_id="protenix",
+        mode="complex",
+        params={},
+        vram_estimate_mb=12000,
+        sequence_length=450,
+        priority=0,
+        pinned_gpu=None,
+        created_at=datetime(2026, 1, 1),
+        batch_id=None,
+        execution_target_id=None,
+    )
+    cfg = {
+        "global": {
+            "busy_threshold": 0.95,
+            "cooldown_ms": 0,
+            "target_vram_fill": 0.90,
+            "vram_safety_margin_mb": 2048,
+        },
+        "overrides": {},
+        "concurrency_limits": {},
+    }
+
+    # High NVML util (100%) but low wattage (150W / 600W = 25% < 95%) must pack.
+    gpu_low_power = GPUState(0, "RTX PRO 6000", 10000, 97887, 87887, 100, 54, power_draw_w=150.0, power_limit_w=600.0)
+    assert len(pack_jobs_to_gpus([job], [gpu_low_power], 0.90, cfg)) == 1
+    diag_low = build_queue_scheduler_diagnostics([queued_row], [], [gpu_low_power], cfg)
+    assert diag_low["job-power-1"]["scheduler_ready"] is True
+
+    # Saturated wattage (575W / 600W = 95.8% >= 95%) blocks packing and reports busy threshold.
+    gpu_sat_power = GPUState(0, "RTX PRO 6000", 10000, 97887, 87887, 100, 72, power_draw_w=575.0, power_limit_w=600.0)
+    assert pack_jobs_to_gpus([job], [gpu_sat_power], 0.90, cfg) == []
+    diag_sat = build_queue_scheduler_diagnostics([queued_row], [], [gpu_sat_power], cfg)
+    assert diag_sat["job-power-1"]["scheduler_ready"] is False
+    assert any("busy threshold reached" in b for b in diag_sat["job-power-1"]["scheduler_blockers"])
+
+    # Explicit busy_threshold=0 or force_available bypasses wattage gating.
+    cfg_off = {**cfg, "global": {**cfg["global"], "busy_threshold": 0.0}}
+    assert len(pack_jobs_to_gpus([job], [gpu_sat_power], 0.90, cfg_off)) == 1
+    cfg_force = {**cfg, "overrides": {"0": {"force_available": True}}}
+    assert len(pack_jobs_to_gpus([job], [gpu_sat_power], 0.90, cfg_force)) == 1
+
+    # Missing/zero power_limit_w skips busy check even when NVML util is 100% (VRAM still gates).
+    gpu_no_power = GPUState(0, "vGPU", 10000, 97887, 87887, 100, 50, power_draw_w=0.0, power_limit_w=0.0)
+    assert len(pack_jobs_to_gpus([job], [gpu_no_power], 0.90, cfg)) == 1
+    gpu_vram_full = GPUState(0, "vGPU", 82000, 97887, 15887, 100, 50, power_draw_w=None, power_limit_w=None)
+    assert pack_jobs_to_gpus([job], [gpu_vram_full], 0.90, cfg) == []

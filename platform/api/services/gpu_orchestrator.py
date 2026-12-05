@@ -210,6 +210,27 @@ class GPUState:
     memory_free_mb: int
     utilization: int
     temperature: int
+    power_draw_w: Optional[float] = None
+    power_limit_w: Optional[float] = None
+
+
+def _optional_float(value: Any) -> Optional[float]:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        return None
+    return parsed if math.isfinite(parsed) else None
+
+
+def _gpu_power_utilization_ratio(gpu: GPUState) -> Optional[float]:
+    """Return power_draw_w / power_limit_w when valid wattage telemetry is reported."""
+    draw = _optional_float(getattr(gpu, "power_draw_w", None))
+    limit = _optional_float(getattr(gpu, "power_limit_w", None))
+    if draw is None or limit is None or limit <= 0.0 or draw < 0.0:
+        return None
+    return draw / limit
 
 
 @dataclass
@@ -2022,6 +2043,8 @@ async def _reserve_remote_capacity(
                 memory_free_mb=max(0, raw_total_mb - effective_used_mb),
                 utilization=int(row.get("utilization") or 0),
                 temperature=0,
+                power_draw_w=_optional_float(row.get("power_draw_w")),
+                power_limit_w=_optional_float(row.get("power_limit_w")),
             )
             states.append(state)
             effective_card_mb = min(raw_total_mb, max_vram_mb) if max_vram_mb is not None else raw_total_mb
@@ -2803,7 +2826,8 @@ def pack_jobs_to_gpus(
             if max_jobs is not None and projected_jobs_per_gpu.get(gpu.index, 0) >= max_jobs and not availability_override:
                 continue
 
-            if busy_threshold > 0 and (gpu.utilization / 100.0) >= busy_threshold and not availability_override:
+            power_ratio = _gpu_power_utilization_ratio(gpu)
+            if busy_threshold > 0 and power_ratio is not None and power_ratio >= busy_threshold and not availability_override:
                 continue
 
             last_launch_at = gpu_last_launch_at.get(gpu.index)
@@ -3016,6 +3040,8 @@ def build_queue_scheduler_diagnostics(
                 memory_free_mb=gpu.memory_total_mb - effective_used,
                 utilization=gpu.utilization,
                 temperature=gpu.temperature,
+                power_draw_w=_optional_float(getattr(gpu, "power_draw_w", None)),
+                power_limit_w=_optional_float(getattr(gpu, "power_limit_w", None)),
             )
         )
 
@@ -3150,7 +3176,8 @@ def build_queue_scheduler_diagnostics(
                 reason_buckets.setdefault("max concurrent jobs reached", []).append(gpu.index)
                 continue
 
-            if busy_threshold > 0 and (gpu.utilization / 100.0) >= busy_threshold and not availability_override:
+            power_ratio = _gpu_power_utilization_ratio(gpu)
+            if busy_threshold > 0 and power_ratio is not None and power_ratio >= busy_threshold and not availability_override:
                 reason_buckets.setdefault("busy threshold reached", []).append(gpu.index)
                 continue
 
@@ -3980,7 +4007,9 @@ class GPUOrchestrator:
                 memory_total_mb=g.memory_total_mb,
                 memory_free_mb=g.memory_total_mb - effective_used,
                 utilization=g.utilization,
-                temperature=g.temperature
+                temperature=g.temperature,
+                power_draw_w=_optional_float(getattr(g, "power_draw_w", None)),
+                power_limit_w=_optional_float(getattr(g, "power_limit_w", None)),
             ))
 
         from services.local_resource_placement import (

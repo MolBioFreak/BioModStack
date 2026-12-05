@@ -2165,15 +2165,11 @@ def _adapt_remote_target_resources(
     original_compute = copy.deepcopy(resources["compute"])
     original_overlap = copy.deepcopy(resources["coordinator_overlap"])
     is_colab = str(getattr(target, "provider", "") or "").strip().lower() == "colab"
-    caps = getattr(target, "capabilities", None)
-    raw_gpu_count = caps.get("gpu_count") if isinstance(caps, dict) else None
-    gpu_count = int(raw_gpu_count) if isinstance(raw_gpu_count, int) and not isinstance(raw_gpu_count, bool) and raw_gpu_count > 0 else 1
 
     changed = False
     clamped = False
     if target_cpus is not None:
         req_cpus = resources["required"]["cpus"]
-        compute_cpus = resources["compute"]["cpus"]
         overlap_cpus = resources["coordinator_overlap"]["cpus"]
         if req_cpus > target_cpus:
             overlap = min(overlap_cpus, max(0, target_cpus - 1))
@@ -2183,17 +2179,9 @@ def _adapt_remote_target_resources(
             resources["required"]["cpus"] = compute + overlap
             changed = True
             clamped = True
-        elif is_colab and not any(flag in original_command for flag in ("--cpus", "--cpus_per_gpu")):
-            per_gpu = max(1, target_cpus // max(1, gpu_count))
-            desired_compute = max(compute_cpus, min(per_gpu, max(1, target_cpus - overlap_cpus)))
-            if desired_compute != compute_cpus:
-                resources["compute"]["cpus"] = desired_compute
-                resources["required"]["cpus"] = desired_compute + overlap_cpus
-                changed = True
 
     if target_mem_bytes is not None and target_mem_bytes > 0:
         req_mem = resources["required"]["memory_bytes"]
-        compute_mem = resources["compute"]["memory_bytes"]
         overlap_mem = resources["coordinator_overlap"]["memory_bytes"]
         if req_mem > target_mem_bytes:
             overlap = min(overlap_mem, target_mem_bytes // 4) if overlap_mem > 0 else 0
@@ -2203,12 +2191,6 @@ def _adapt_remote_target_resources(
             resources["required"]["memory_bytes"] = compute + overlap
             changed = True
             clamped = True
-        elif is_colab and not any(flag in original_command for flag in ("--memory_gpu", "--memory_cpu")):
-            desired_compute = max(compute_mem, min(32 * _GIB, max(1, target_mem_bytes - overlap_mem)))
-            if desired_compute != compute_mem:
-                resources["compute"]["memory_bytes"] = desired_compute
-                resources["required"]["memory_bytes"] = desired_compute + overlap_mem
-                changed = True
 
     if clamped:
         resources["target_adapted"] = {
