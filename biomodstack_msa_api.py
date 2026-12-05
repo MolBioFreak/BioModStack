@@ -18,7 +18,7 @@ the immutable request identity.
 ColabFold: use_env=True, use_filter=True, use_templates=False (True unsupported),
 pairing_mode='unpaired' ('paired', 'unpaired_paired'), pairing_strategy='greedy'
 ('complete'). Paired requests require >=2 distinct chains, without duplicates.
-Neurosnap: coverage=35, identity_threshold=50, max_sequences=1000000,
+Neurosnap: coverage=35, identity_threshold=25, max_sequences=1000000,
 force_uppercase=False, pad_sequences=False, pairing_mode='unpaired'. Only one
 monomer with native insertion semantics is supported; archives/ambiguous output
 layouts fail closed. No model applicability or consumer qualification is implied.
@@ -180,7 +180,7 @@ def effective_settings(provider: str, settings: dict, sequences: list[str]) -> d
         defaults = dict(use_env=True, use_filter=True, use_templates=False,
                         pairing_mode="unpaired", pairing_strategy="greedy")
     else:
-        defaults = dict(coverage=35, identity_threshold=50, max_sequences=1000000,
+        defaults = dict(coverage=35, identity_threshold=25, max_sequences=1000000,
                         force_uppercase=False, pad_sequences=False, pairing_mode="unpaired")
     unsupported = set(settings) - set(defaults)
     if unsupported:

@@ -120,7 +120,7 @@ params:
   - name: msa_neurosnap_identity_percent
     type: number
     description: "Neurosnap API only — Identity threshold: Provider minimum identity to query (%); not local redundancy filtering."
-    default: 50
+    default: 25
     minimum: 25
     maximum: 100
 

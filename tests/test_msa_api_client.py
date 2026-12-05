@@ -217,7 +217,7 @@ def test_neurosnap_multipart_native_artifact_and_durable_id(tmp_path, setup):
     assert kwargs["data"] is None
     fields = {key: value for key, (filename, value) in kwargs["files"].items() if filename is None}
     assert fields == {"Query Sequence": json.dumps({"aa": {"query": SEQ}, "dna": {}, "rna": {}}),
-                      "Coverage": "35", "Identity threshold": "50", "Max Sequences": "1000000",
+                      "Coverage": "35", "Identity threshold": "25", "Max Sequences": "1000000",
                       "Force Uppercase": "false", "Pad Sequences": "false"}
     assert transport.calls[-1][1].endswith("/out/provider%20chosen%20MSA.a3m")
     assert Path(result["artifacts"][0]["path"]).read_bytes() == a3m(identifier="query")
@@ -296,6 +296,9 @@ def test_neurosnap_alias_defaults_and_bounds():
         "msa_neurosnap_force_uppercase": False, "msa_neurosnap_pad_sequences": False}) == {
             "coverage": 90, "identity_threshold": 25, "max_sequences": 10,
             "force_uppercase": False, "pad_sequences": False, "pairing_mode": "unpaired"}
+    assert api.validate_settings("neurosnap_api", {}) == {
+        "coverage": 35, "identity_threshold": 25, "max_sequences": 1000000,
+        "force_uppercase": False, "pad_sequences": False, "pairing_mode": "unpaired"}
     assert api.validate_settings("colabfold_api", {})["use_env"] is True
 
 
