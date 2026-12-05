@@ -1698,7 +1698,13 @@ async def submit_cm_request_internal(
             extra_job_fields["batch_name"] = batch_name
         if created_at is not None:
             extra_job_fields["created_at"] = created_at
-        if pinned_gpu is not None and not body.execution_target_id:
+        from services.remote_execution.targets import is_execution_target_pool
+        if pinned_gpu is not None and not is_execution_target_pool(body.execution_target_id):
+            if body.execution_target_id:
+                cm_target = await session.get(ExecutionTarget, str(body.execution_target_id), populate_existing=True)
+                cm_gpu_count = int((cm_target.capabilities or {}).get("gpu_count") or 0) if cm_target is not None else 0
+                if pinned_gpu < 0 or pinned_gpu >= cm_gpu_count:
+                    raise HTTPException(status_code=422, detail=f"pinned_gpu {pinned_gpu} is outside target GPU inventory (gpu_count={cm_gpu_count})")
             extra_job_fields["pinned_gpu"] = pinned_gpu
         job = Job(
             id=request_id, name=body.name.strip(), status="queued", model_id="conformational_mapping",

@@ -220,6 +220,7 @@ export interface RemoteTelemetrySample {
     cpu?: { scope?: string; allocated_cores?: number; utilization?: number | null };
     ram?: { scope?: string; used_bytes?: number | null; limit_bytes?: number | null };
     disk?: { path?: string; free_bytes?: number | null; total_bytes?: number | null };
+    pids?: { scope?: string | null; current?: number | null; limit?: number | null; events_max?: number | null; percent?: number | null };
     network?: Array<{ interface: string; rx_bytes_per_second: number | null; tx_bytes_per_second: number | null }>;
 }
 

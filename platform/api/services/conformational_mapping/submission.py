@@ -1092,7 +1092,8 @@ async def validate_cm_submission_target_capacity(
     admission: Mapping[str, Any],
     request_payload: Mapping[str, Any] | None = None,
 ) -> None:
-    if not execution_target_id:
+    from services.remote_execution.targets import is_execution_target_pool
+    if not execution_target_id or is_execution_target_pool(execution_target_id):
         return
     from database import ExecutionTarget
 

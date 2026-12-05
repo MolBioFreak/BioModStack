@@ -3,6 +3,12 @@ import { Link } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { projectManagerErrorMessage } from '../../lib/projectManager';
 import {
+    EXECUTION_TARGET_POOL_ANY_REMOTE,
+    EXECUTION_TARGET_POOL_ANY_WORKER,
+    formatExecutionTargetPoolLabel,
+    isExecutionTargetPool,
+} from '../../lib/api/remoteTargets';
+import {
     createProjectJobCard,
     deleteProjectJobCard,
     dispatchProjectJobCards,
@@ -658,6 +664,8 @@ export function ProjectJobCardsSection({
 
     const formatPreviewTarget = (item: DispatchPreviewCardItem): string => {
         if (!item.effective_target_id) return 'Local';
+        const poolLabel = formatExecutionTargetPoolLabel(item.effective_target_id);
+        if (poolLabel) return poolLabel;
         const remote = remoteTargetById.get(item.effective_target_id);
         return remote ? formatRemoteTargetLabel(remote) : `Remote · ${item.effective_target_id}`;
     };
@@ -825,6 +833,8 @@ export function ProjectJobCardsSection({
                             >
                                 <option value={KEEP_CARD_TARGETS}>Keep card targets</option>
                                 <option value={LOCAL_TARGET_VALUE}>Local</option>
+                                <option value={EXECUTION_TARGET_POOL_ANY_REMOTE}>Any Ready Remote</option>
+                                <option value={EXECUTION_TARGET_POOL_ANY_WORKER}>Any Worker (Local + Remote)</option>
                                 {readyRemoteTargets.map((target) => (
                                     <option key={target.id} value={target.id}>
                                         {formatRemoteTargetLabel(target)}
@@ -916,9 +926,31 @@ export function ProjectJobCardsSection({
                                     : null;
                                 const editHref = buildEditCardHref(projectId, card);
                                 const currentTargetValue = card.execution_target_id ?? LOCAL_TARGET_VALUE;
+                                const currentTargetIsPool = isExecutionTargetPool(card.execution_target_id);
                                 const currentTargetMissingReady =
                                     Boolean(card.execution_target_id) &&
+                                    !currentTargetIsPool &&
                                     !readyRemoteTargets.some((t) => t.id === card.execution_target_id);
+                                const cardRemoteTarget =
+                                    card.execution_target_id && !currentTargetIsPool
+                                        ? remoteTargetById.get(card.execution_target_id)
+                                        : undefined;
+                                const cardPinGpuOptions: Array<{ index: number; label: string }> =
+                                    card.execution_target_id === null
+                                        ? localGpus.length > 1
+                                            ? localGpus.map((gpu) => ({ index: gpu.index, label: `GPU ${gpu.index} · ${gpu.name}` }))
+                                            : []
+                                        : !currentTargetIsPool && cardRemoteTarget && cardRemoteTarget.gpu_count > 1
+                                            ? (cardRemoteTarget.gpus && cardRemoteTarget.gpus.length > 0
+                                                ? cardRemoteTarget.gpus.map((gpu) => ({
+                                                      index: gpu.index,
+                                                      label: `GPU ${gpu.index}${gpu.name ? ` · ${gpu.name}` : ''}`,
+                                                  }))
+                                                : Array.from({ length: cardRemoteTarget.gpu_count }, (_, idx) => ({
+                                                      index: idx,
+                                                      label: `GPU ${idx}${cardRemoteTarget.gpu_name ? ` · ${cardRemoteTarget.gpu_name}` : ''}`,
+                                                  })))
+                                            : [];
                                 const missingTargetInfo = card.execution_target_id
                                     ? remoteTargetById.get(card.execution_target_id)
                                     : undefined;
@@ -1060,6 +1092,8 @@ export function ProjectJobCardsSection({
                                                 className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs text-slate-100 focus:border-cyan-400 focus:outline-none disabled:opacity-50"
                                             >
                                                 <option value={LOCAL_TARGET_VALUE}>{localTargetLabel}</option>
+                                                <option value={EXECUTION_TARGET_POOL_ANY_REMOTE}>Any Ready Remote</option>
+                                                <option value={EXECUTION_TARGET_POOL_ANY_WORKER}>Any Worker (Local + Remote)</option>
                                                 {readyRemoteTargets.map((target) => (
                                                     <option key={target.id} value={target.id}>
                                                         {formatRemoteTargetLabel(target)}
@@ -1072,6 +1106,35 @@ export function ProjectJobCardsSection({
                                                 )}
                                             </select>
                                         </label>
+
+                                        {cardPinGpuOptions.length > 1 && (
+                                            <label className="block text-[11px] font-medium text-slate-400">
+                                                GPU pin
+                                                <select
+                                                    aria-label={`GPU pin for ${card.name}`}
+                                                    value={card.pinned_gpu ?? ''}
+                                                    disabled={active || cardBusy}
+                                                    onChange={(event) => {
+                                                        const nextGpu =
+                                                            event.target.value === ''
+                                                                ? null
+                                                                : Number(event.target.value);
+                                                        updateCardMutation.mutate({
+                                                            cardId: card.id,
+                                                            payload: { pinned_gpu: nextGpu },
+                                                        });
+                                                    }}
+                                                    className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs text-slate-100 focus:border-cyan-400 focus:outline-none disabled:opacity-50"
+                                                >
+                                                    <option value="">Auto GPU</option>
+                                                    {cardPinGpuOptions.map((gpu) => (
+                                                        <option key={gpu.index} value={gpu.index}>
+                                                            {gpu.label}
+                                                        </option>
+                                                    ))}
+                                                </select>
+                                            </label>
+                                        )}
 
                                         <div className="mt-auto flex flex-wrap items-center gap-1.5 border-t border-slate-800 pt-2.5">
                                             <Link

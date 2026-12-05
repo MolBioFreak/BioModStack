@@ -278,11 +278,50 @@ def inventory_fresh(target: ExecutionTarget) -> bool:
     return age is not None and -5 <= age <= INVENTORY_MAX_AGE_SECONDS
 
 
+EXECUTION_TARGET_POOL_ANY_REMOTE = "pool:any_remote"
+EXECUTION_TARGET_POOL_ANY_WORKER = "pool:any_worker"
+EXECUTION_TARGET_POOLS = frozenset({
+    EXECUTION_TARGET_POOL_ANY_REMOTE,
+    EXECUTION_TARGET_POOL_ANY_WORKER,
+})
+
+
+def is_execution_target_pool(execution_target_id: str | None) -> bool:
+    return str(execution_target_id or "").strip() in EXECUTION_TARGET_POOLS
+
+
+def is_any_remote_pool(execution_target_id: str | None) -> bool:
+    return str(execution_target_id or "").strip() == EXECUTION_TARGET_POOL_ANY_REMOTE
+
+
+def is_any_worker_pool(execution_target_id: str | None) -> bool:
+    return str(execution_target_id or "").strip() == EXECUTION_TARGET_POOL_ANY_WORKER
+
+
+def pool_target_label(execution_target_id: str | None) -> str | None:
+    value = str(execution_target_id or "").strip()
+    if value == EXECUTION_TARGET_POOL_ANY_REMOTE:
+        return "Any Ready Remote"
+    if value == EXECUTION_TARGET_POOL_ANY_WORKER:
+        return "Any Worker (Local + Remote)"
+    return None
+
+
 def target_eligible(target: ExecutionTarget) -> bool:
     inventory = (target.provider_metadata or {}).get("inventory", {})
     # Asset downloads do not consume a scientific execution slot.
     return bool(target.active and target.state == "ready" and inventory_fresh(target)
                 and inventory.get("present") is True and inventory.get("running") is True)
+
+
+async def list_ready_targets(session: AsyncSession) -> list[ExecutionTarget]:
+    rows = list((await session.scalars(
+        select(ExecutionTarget)
+        .where(ExecutionTarget.active.is_(True), ExecutionTarget.state == "ready")
+        .order_by(ExecutionTarget.id.asc())
+        .execution_options(populate_existing=True)
+    )).all())
+    return [row for row in rows if target_eligible(row)]
 
 
 async def invalidate_vast_inventory(session: AsyncSession) -> None:
@@ -794,9 +833,10 @@ async def submission_target_fields(
     fields = {"execution_target_id": target_id}
     if target_id is None:
         return fields
-    target = await session.get(ExecutionTarget, target_id, populate_existing=True)
-    if target is None or not target_eligible(target):
-        raise ExecutionTargetError("execution_target_id is not an active ready execution target")
+    if not is_execution_target_pool(target_id):
+        target = await session.get(ExecutionTarget, target_id, populate_existing=True)
+        if target is None or not target_eligible(target):
+            raise ExecutionTargetError("execution_target_id is not an active ready execution target")
     if parent_job is not None:
         revision, tree = parent_job.execution_source_revision, parent_job.execution_source_tree
         if not revision or not tree:
@@ -2305,6 +2345,130 @@ async def admit_target_resources(
             "required": requirements, "available": observed,
             "minimum_gpu_memory_mb": minimum_gpu_memory_mb,
             "devices": [{"gpu_index": i, "gpu_uuid": devices[i]["uuid"]} for i in gpu_ids]}
+
+
+def selected_plan_cpu_ram_requirements(plan) -> dict[str, int]:
+    """Pure CPU/RAM/GPU count projection from a selected native plan or metadata."""
+    import re
+    from decimal import Decimal
+    from types import SimpleNamespace
+    from biomodstack_local_resources import GIB
+
+    if isinstance(plan, dict):
+        resources = plan.get("resources")
+        if isinstance(resources, dict):
+            req = resources.get("required")
+            if isinstance(req, dict):
+                req_cpus = req.get("cpus")
+                req_mem = req.get("memory_bytes")
+                cpus_val = int(req_cpus) if isinstance(req_cpus, int) and not isinstance(req_cpus, bool) and req_cpus > 0 else 0
+                mem_val = int(req_mem) if isinstance(req_mem, int) and not isinstance(req_mem, bool) and req_mem > 0 else 0
+                if cpus_val > 0 or mem_val > 0:
+                    req_gpus = req.get("gpus")
+                    min_gpu_mb = req.get("minimum_gpu_memory_mb")
+                    return {
+                        "cpus": cpus_val,
+                        "memory_bytes": mem_val,
+                        "required_gpus": int(req_gpus) if isinstance(req_gpus, int) and not isinstance(req_gpus, bool) and req_gpus > 0 else 0,
+                        "minimum_gpu_memory_mb": int(min_gpu_mb) if isinstance(min_gpu_mb, int) and not isinstance(min_gpu_mb, bool) and min_gpu_mb > 0 else 0,
+                    }
+        metadata = plan.get("metadata") if isinstance(plan.get("metadata"), dict) else plan
+        raw_components = [
+            row
+            for key in ("static_components", "dynamic_templates")
+            for row in (metadata.get(key) or [])
+            if isinstance(row, dict)
+        ]
+        components = tuple(
+            SimpleNamespace(
+                **dict(
+                    row,
+                    resources_json=(
+                        row["resources_json"]
+                        if isinstance(row.get("resources_json"), str)
+                        else json.dumps(row.get("resources_json") or {})
+                    ),
+                )
+            )
+            for row in raw_components
+        )
+        raw_native_params = plan.get("native_parameters_json")
+    else:
+        metadata = getattr(plan, "metadata", plan)
+        components = (*getattr(metadata, "static_components", ()), *getattr(metadata, "dynamic_templates", ()))
+        raw_native_params = getattr(plan, "native_parameters_json", None)
+
+    native_params: dict[str, Any] = {}
+    if isinstance(raw_native_params, dict):
+        native_params = raw_native_params
+    elif isinstance(raw_native_params, (str, bytes)) and raw_native_params:
+        try:
+            parsed_params = json.loads(raw_native_params)
+            if isinstance(parsed_params, dict):
+                native_params = parsed_params
+        except (TypeError, ValueError):
+            native_params = {}
+
+    if not components:
+        return {"cpus": 0, "memory_bytes": 0, "required_gpus": 0, "minimum_gpu_memory_mb": 0}
+
+    coordinator_max_cpus = 1
+    coordinator_max_memory_bytes = 2 * GIB
+    cpus = memory = required_gpus = minimum_gpu_memory_mb = 0
+    coordinators: dict[str, tuple[int, int]] = {}
+    for component in components:
+        try:
+            raw_res = getattr(component, "resources_json", None)
+            resource = json.loads(raw_res) if isinstance(raw_res, str) else (raw_res or {})
+            cpu = (resource.get("cpus") or {}).get("value")
+            raw_memory = (resource.get("memory") or {}).get("value")
+            match = re.fullmatch(r"([0-9]+(?:\.[0-9]+)?)\s*(B|KB|MB|GB|TB)", str(raw_memory or "").strip(), re.IGNORECASE)
+            if type(cpu) is not int or cpu <= 0 or match is None:
+                continue
+            scale = {"B": 1, "KB": GIB // (1024 * 1024), "MB": GIB // 1024, "GB": GIB, "TB": GIB * 1024}[match[2].upper()]
+            size = Decimal(match[1]) * scale
+            if size <= 0 or size != int(size):
+                continue
+            gpu = resource.get("gpu")
+            count = gpu.get("count", 0) if isinstance(gpu, dict) else 0
+            if type(count) is not int or count < 0:
+                count = 0
+            authority_text = str(getattr(component, "authority", "") or "").lower()
+            if isinstance(gpu, dict) and "opendde" in authority_text and "opendde_cp_size" in native_params:
+                raw_cp = native_params.get("opendde_cp_size")
+                if isinstance(raw_cp, str) and raw_cp.strip().isdigit():
+                    cp_size = int(raw_cp.strip())
+                elif isinstance(raw_cp, int) and not isinstance(raw_cp, bool):
+                    cp_size = raw_cp
+                else:
+                    cp_size = 0
+                if 1 <= cp_size <= 8 and cp_size > count:
+                    count = cp_size
+            floor = gpu.get("minimum_gpu_memory_mb", 0) if isinstance(gpu, dict) else 0
+            if type(floor) is int and floor > 0:
+                minimum_gpu_memory_mb = max(minimum_gpu_memory_mb, floor)
+            role = resource.get("execution_role", "compute")
+            if role == "coordinator":
+                key = str(getattr(component, "authority", ""))
+                previous = coordinators.get(key, (0, 0))
+                coordinators[key] = (
+                    max(previous[0], min(cpu, coordinator_max_cpus)),
+                    max(previous[1], min(int(size), coordinator_max_memory_bytes)),
+                )
+            else:
+                cpus = max(cpus, cpu)
+                memory = max(memory, int(size))
+                required_gpus = max(required_gpus, count)
+        except (KeyError, TypeError, ValueError):
+            continue
+    coord_cpus = max((row[0] for row in coordinators.values()), default=0)
+    coord_mem = max((row[1] for row in coordinators.values()), default=0)
+    return {
+        "cpus": cpus + coord_cpus,
+        "memory_bytes": memory + coord_mem,
+        "required_gpus": required_gpus,
+        "minimum_gpu_memory_mb": minimum_gpu_memory_mb,
+    }
 
 
 def selected_plan_target_resources(target, plan, *, gpu_ids, scratch_bytes) -> dict[str, Any]:

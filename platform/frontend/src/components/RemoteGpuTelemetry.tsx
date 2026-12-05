@@ -179,6 +179,16 @@ export function RemoteGpuTelemetry({ dashboardSize = 'standard', executionTarget
                             { title: 'Disk free', suffix: ' GiB', decimals: 0, ...(diskTotal ? { range: [0, diskTotal / GIB] as [number, number] } : {}), color: METRIC_COLORS.secondary, label: 'Free',
                                 current: `${fixed(latest?.disk?.free_bytes != null ? latest.disk.free_bytes / GIB : null, 0, '')} / ${fixed(diskTotal != null ? diskTotal / GIB : null, 0, ' GiB')}`,
                                 value: s => s.disk?.free_bytes == null ? null : s.disk.free_bytes / GIB },
+                            ...(latest?.pids?.current != null ? [{
+                                title: 'Processes (PIDs)',
+                                suffix: '',
+                                decimals: 0,
+                                ...(latest.pids.limit ? { range: [0, latest.pids.limit] as [number, number] } : {}),
+                                color: METRIC_COLORS.temperature,
+                                label: 'PIDs',
+                                current: `${latest.pids.current}${latest.pids.limit != null ? ` / ${latest.pids.limit}` : ''}${latest.pids.events_max ? ` (${latest.pids.events_max} limit hits)` : ''}`,
+                                value: (s: RemoteTelemetrySample) => s.pids?.current ?? null,
+                            }] : []),
                         ])}
                     </PanelFrame>
                 </article>

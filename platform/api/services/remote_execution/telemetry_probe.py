@@ -88,7 +88,7 @@ def gpu_processes(root):
 
 
 def snapshot(root):
-    result = {'worker_time': time.monotonic(), 'gpus': [], 'cpu': {}, 'ram': {}, 'disk': {}, 'network': {}}
+    result = {'worker_time': time.monotonic(), 'gpus': [], 'cpu': {}, 'ram': {}, 'disk': {}, 'network': {}, 'pids': {}}
     query = 'index,uuid,name,memory.total,memory.used,utilization.gpu,temperature.gpu,power.draw,power.limit'
     try:
         proc = subprocess.run(['nvidia-smi', '--query-gpu=' + query, '--format=csv,noheader,nounits'],
@@ -156,6 +156,41 @@ def snapshot(root):
                      'limit_bytes': min(limit, mem['MemTotal']) if limit is not None and 'MemTotal' in mem else (limit if limit is not None else mem.get('MemTotal')),
                      'used_bytes': used if used is not None else
                          mem.get('MemTotal', 0) - mem.get('MemAvailable', 0) if 'MemAvailable' in mem else None}
+    def read_pids():
+        def parse_int(raw):
+            if raw is None or raw == 'max':
+                return None
+            val = number(raw)
+            return int(val) if val is not None else None
+        def parse_events_max(raw):
+            if not raw:
+                return None
+            for line in raw.splitlines():
+                parts = line.split()
+                if len(parts) == 2 and parts[0] == 'max':
+                    return parse_int(parts[1])
+            return None
+        cur_raw = read(cg / 'pids.current')
+        max_raw = read(cg / 'pids.max')
+        if cur_raw is not None or max_raw is not None:
+            return {
+                'scope': 'cgroup',
+                'current': parse_int(cur_raw),
+                'limit': parse_int(max_raw),
+                'events_max': parse_events_max(read(cg / 'pids.events')),
+            }
+        cg1_pids = cg / 'pids'
+        cur_raw = read(cg1_pids / 'pids.current')
+        max_raw = read(cg1_pids / 'pids.max')
+        if cur_raw is not None or max_raw is not None:
+            return {
+                'scope': 'cgroup',
+                'current': parse_int(cur_raw),
+                'limit': parse_int(max_raw),
+                'events_max': parse_events_max(read(cg1_pids / 'pids.events')),
+            }
+        return {'scope': 'unavailable', 'current': None, 'limit': None, 'events_max': None}
+    result['pids'] = read_pids()
     try:
         disk = shutil.disk_usage(root)
         result['disk'] = {'path': root, 'total_bytes': disk.total, 'free_bytes': disk.free}

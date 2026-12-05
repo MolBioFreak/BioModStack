@@ -19,6 +19,21 @@ export function inferExecutionTargetProvider(
     return null;
 }
 
+export const EXECUTION_TARGET_POOL_ANY_REMOTE = 'pool:any_remote';
+export const EXECUTION_TARGET_POOL_ANY_WORKER = 'pool:any_worker';
+
+export function isExecutionTargetPool(targetId?: string | null): boolean {
+    const value = (targetId ?? '').trim();
+    return value === EXECUTION_TARGET_POOL_ANY_REMOTE || value === EXECUTION_TARGET_POOL_ANY_WORKER;
+}
+
+export function formatExecutionTargetPoolLabel(targetId?: string | null): string | null {
+    const value = (targetId ?? '').trim();
+    if (value === EXECUTION_TARGET_POOL_ANY_REMOTE) return 'Any Ready Remote';
+    if (value === EXECUTION_TARGET_POOL_ANY_WORKER) return 'Any Worker (Local + Remote)';
+    return null;
+}
+
 export function formatProviderLabel(provider?: ProviderName | string | null): string {
     if (provider === 'colab') return 'Colab';
     if (provider === 'vast') return 'Vast';

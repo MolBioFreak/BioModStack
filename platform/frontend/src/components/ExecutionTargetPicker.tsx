@@ -4,16 +4,22 @@ import { CatalogProvisionPanel, WorkflowProvisionPanel } from './dashboard/Indep
 import { useExecutionPlacement } from '../contexts/ExecutionPlacementContext';
 
 import {
+    EXECUTION_TARGET_POOL_ANY_REMOTE,
+    EXECUTION_TARGET_POOL_ANY_WORKER,
     EXECUTION_TARGET_STORAGE_KEY,
     fetchExecutionTargets,
+    formatExecutionTargetPoolLabel,
     formatProviderLabel,
     inferExecutionTargetProvider,
+    isExecutionTargetPool,
     prepareJobSubmission, prepareExecutionPlacement, type WorkflowProvisionRequest, type CatalogProvisionSelection, type WorkflowPackSelection,
 } from '../lib/api';
 
 interface ExecutionTargetPickerProps {
     value?: string | null;
     onChange?: (targetId: string | null) => void;
+    pinnedGpu?: number | null;
+    onPinnedGpuChange?: (gpu: number | null) => void;
     disabled?: boolean;
     compact?: boolean;
     workflowRequest?: WorkflowProvisionRequest | null;
@@ -21,7 +27,7 @@ interface ExecutionTargetPickerProps {
     submissionOptions?: { launchContext?: boolean };
 }
 
-export function ExecutionTargetPicker({ value, onChange, disabled = false, compact = false, workflowRequest, preloadSelection, submissionOptions }: ExecutionTargetPickerProps = {}) {
+export function ExecutionTargetPicker({ value, onChange, pinnedGpu, onPinnedGpuChange, disabled = false, compact = false, workflowRequest, preloadSelection, submissionOptions }: ExecutionTargetPickerProps = {}) {
     const placementContext = useExecutionPlacement();
     const [, policyChanged] = useState(0);
     useEffect(() => {
@@ -60,6 +66,9 @@ export function ExecutionTargetPicker({ value, onChange, disabled = false, compa
     );
 
     const selectTarget = (targetId: string) => {
+        if (targetId !== selectedTargetId) {
+            onPinnedGpuChange?.(null);
+        }
         if (controlled) { onChange?.(targetId || null); return; }
         if (placementContext) { placementContext.setExecutionTargetId(targetId); return; }
         setSelectedTargetId(targetId);
@@ -71,9 +80,17 @@ export function ExecutionTargetPicker({ value, onChange, disabled = false, compa
         window.dispatchEvent(new Event('bms:execution-target-change'));
     };
 
+    const selectedPoolLabel = formatExecutionTargetPoolLabel(selectedTargetId);
+    const selectedPool = isExecutionTargetPool(selectedTargetId);
+    const remoteGpuOptions = (target: typeof readyTargets[number] | undefined): number[] => {
+        const count = Number(target?.capabilities?.gpu_count ?? 0);
+        return Number.isFinite(count) && count > 1 ? Array.from({ length: count }, (_, idx) => idx) : [];
+    };
+
     if (compact) {
-        const selectedReady = selectedTargetId ? readyTargets.find(target => target.id === selectedTargetId) : undefined;
-        const selectedAny = selectedTargetId ? targets.find(item => item.id === selectedTargetId) : undefined;
+        const selectedReady = selectedTargetId && !selectedPool ? readyTargets.find(target => target.id === selectedTargetId) : undefined;
+        const selectedAny = selectedTargetId && !selectedPool ? targets.find(item => item.id === selectedTargetId) : undefined;
+        const compactRemoteGpus = remoteGpuOptions(selectedReady);
         return (
             <section className="flex min-w-0 flex-wrap items-center gap-2.5" aria-label="Execution target">
                 <span className="whitespace-nowrap text-[11px] font-bold uppercase tracking-[0.05em] text-[var(--text-muted)]">
@@ -94,6 +111,30 @@ export function ExecutionTargetPicker({ value, onChange, disabled = false, compa
                             className={`h-2 w-2 rounded-full ${selectedTargetId === '' ? 'bg-[var(--success)] shadow-[0_0_0_3px_rgba(84,216,162,0.18)]' : 'bg-slate-500'}`}
                         />
                         Local
+                    </button>
+                    <button
+                        type="button"
+                        onClick={() => selectTarget(EXECUTION_TARGET_POOL_ANY_REMOTE)}
+                        aria-pressed={selectedTargetId === EXECUTION_TARGET_POOL_ANY_REMOTE}
+                        disabled={disabled}
+                        title="Dispatch to any ready remote worker; never falls back to Local"
+                        className={`inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg border px-3 py-1.5 text-xs font-semibold transition-colors ${selectedTargetId === EXECUTION_TARGET_POOL_ANY_REMOTE
+                            ? 'border-[var(--accent-primary)]/60 bg-[var(--accent-primary)]/16 text-[var(--text-primary)]'
+                            : 'border-[var(--border-primary)] bg-[var(--bg-primary)] text-[var(--text-secondary)] hover:border-[var(--border-secondary)]'}`}
+                    >
+                        Any Ready Remote
+                    </button>
+                    <button
+                        type="button"
+                        onClick={() => selectTarget(EXECUTION_TARGET_POOL_ANY_WORKER)}
+                        aria-pressed={selectedTargetId === EXECUTION_TARGET_POOL_ANY_WORKER}
+                        disabled={disabled}
+                        title="Dispatch to any ready remote worker or overflow to Local"
+                        className={`inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg border px-3 py-1.5 text-xs font-semibold transition-colors ${selectedTargetId === EXECUTION_TARGET_POOL_ANY_WORKER
+                            ? 'border-[var(--accent-primary)]/60 bg-[var(--accent-primary)]/16 text-[var(--text-primary)]'
+                            : 'border-[var(--border-primary)] bg-[var(--bg-primary)] text-[var(--text-secondary)] hover:border-[var(--border-secondary)]'}`}
+                    >
+                        Any Worker
                     </button>
                     {activeTargets.map((target) => (
                         <button
@@ -116,7 +157,29 @@ export function ExecutionTargetPicker({ value, onChange, disabled = false, compa
                         </button>
                     ))}
                 </div>
-                {selectedReady ? (
+                {selectedReady && onPinnedGpuChange && compactRemoteGpus.length > 1 && (
+                    <select
+                        aria-label="Remote GPU pin"
+                        value={pinnedGpu ?? ''}
+                        disabled={disabled}
+                        onChange={(e) => onPinnedGpuChange(e.target.value === '' ? null : Number(e.target.value))}
+                        className="rounded-lg border border-[var(--border-primary)] bg-[var(--bg-primary)] px-2 py-1 text-xs text-[var(--text-primary)]"
+                    >
+                        <option value="">Auto GPU</option>
+                        {compactRemoteGpus.map((idx) => (
+                            <option key={idx} value={idx}>GPU {idx}</option>
+                        ))}
+                    </select>
+                )}
+                {selectedPool ? (
+                    <span className="whitespace-nowrap text-xs text-[var(--text-secondary)]">
+                        {selectedPoolLabel} · {selectedTargetId === EXECUTION_TARGET_POOL_ANY_WORKER
+                            ? `${readyTargets.length} remote ready + Local`
+                            : readyTargets.length === 0
+                                ? '0 remote ready · queued jobs wait for a worker'
+                                : `${readyTargets.length} remote ${readyTargets.length === 1 ? 'worker' : 'workers'} ready`}
+                    </span>
+                ) : selectedReady ? (
                     <span className="whitespace-nowrap text-xs text-[var(--text-secondary)]">
                         {String(selectedReady.capabilities.gpu_count ?? '?')} × {String(selectedReady.capabilities.gpu_name ?? 'GPU')}
                     </span>
@@ -184,6 +247,30 @@ export function ExecutionTargetPicker({ value, onChange, disabled = false, compa
                 >
                     Local
                 </button>
+                <button
+                    type="button"
+                    onClick={() => selectTarget(EXECUTION_TARGET_POOL_ANY_REMOTE)}
+                    aria-pressed={selectedTargetId === EXECUTION_TARGET_POOL_ANY_REMOTE}
+                    disabled={disabled}
+                    title="Dispatch to any ready remote worker; never falls back to Local"
+                    className={`rounded-lg border px-3 py-2 text-sm ${selectedTargetId === EXECUTION_TARGET_POOL_ANY_REMOTE
+                        ? 'border-[var(--accent-primary)] bg-[color-mix(in_srgb,var(--accent-primary)_12%,var(--bg-secondary))] text-[var(--text-primary)]'
+                        : 'border-[var(--border-primary)] bg-[var(--bg-primary)] text-[var(--text-secondary)]'}`}
+                >
+                    Any Ready Remote
+                </button>
+                <button
+                    type="button"
+                    onClick={() => selectTarget(EXECUTION_TARGET_POOL_ANY_WORKER)}
+                    aria-pressed={selectedTargetId === EXECUTION_TARGET_POOL_ANY_WORKER}
+                    disabled={disabled}
+                    title="Dispatch to any ready remote worker or overflow to Local"
+                    className={`rounded-lg border px-3 py-2 text-sm ${selectedTargetId === EXECUTION_TARGET_POOL_ANY_WORKER
+                        ? 'border-[var(--accent-primary)] bg-[color-mix(in_srgb,var(--accent-primary)_12%,var(--bg-secondary))] text-[var(--text-primary)]'
+                        : 'border-[var(--border-primary)] bg-[var(--bg-primary)] text-[var(--text-secondary)]'}`}
+                >
+                    Any Worker (Local + Remote)
+                </button>
                 {activeTargets.map((target) => (
                     <button
                         key={target.id}
@@ -203,9 +290,42 @@ export function ExecutionTargetPicker({ value, onChange, disabled = false, compa
             </div>
 
             {selectedTargetId && (() => {
+                if (selectedPool) {
+                    return (
+                        <p className="mt-3 text-xs text-[var(--text-secondary)]">
+                            {selectedPoolLabel} · {selectedTargetId === EXECUTION_TARGET_POOL_ANY_WORKER
+                                ? `${readyTargets.length} remote ${readyTargets.length === 1 ? 'worker' : 'workers'} ready + Local`
+                                : readyTargets.length === 0
+                                    ? '0 remote workers ready · queued jobs wait until a worker connects (never falls back to Local)'
+                                    : `${readyTargets.length} remote ${readyTargets.length === 1 ? 'worker' : 'workers'} ready · never falls back to Local`}
+                        </p>
+                    );
+                }
                 const selected = readyTargets.find((target) => target.id === selectedTargetId);
                 if (selected) {
-                    return <p className="mt-3 text-xs text-[var(--text-secondary)]">{String(selected.capabilities.gpu_count ?? '?')} × {String(selected.capabilities.gpu_name ?? 'GPU')}</p>;
+                    const fullRemoteGpus = remoteGpuOptions(selected);
+                    return (
+                        <div className="mt-3 flex flex-wrap items-center gap-3 text-xs text-[var(--text-secondary)]">
+                            <span>{String(selected.capabilities.gpu_count ?? '?')} × {String(selected.capabilities.gpu_name ?? 'GPU')}</span>
+                            {onPinnedGpuChange && fullRemoteGpus.length > 1 && (
+                                <label className="inline-flex items-center gap-1.5">
+                                    <span>GPU</span>
+                                    <select
+                                        aria-label="Remote GPU pin"
+                                        value={pinnedGpu ?? ''}
+                                        disabled={disabled}
+                                        onChange={(e) => onPinnedGpuChange(e.target.value === '' ? null : Number(e.target.value))}
+                                        className="rounded border border-[var(--border-primary)] bg-[var(--bg-primary)] px-2 py-1 text-xs text-[var(--text-primary)]"
+                                    >
+                                        <option value="">Auto GPU</option>
+                                        {fullRemoteGpus.map((idx) => (
+                                            <option key={idx} value={idx}>GPU {idx}</option>
+                                        ))}
+                                    </select>
+                                </label>
+                            )}
+                        </div>
+                    );
                 }
                 if (targetsQuery.isLoading) {
                     return <p role="status" className="mt-3 text-xs text-[var(--text-secondary)]">Checking execution target {selectedTargetId}…</p>;

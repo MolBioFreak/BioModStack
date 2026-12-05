@@ -91,6 +91,7 @@ export interface ProjectJobCardRemoteTarget {
     provider: string;
     gpu_name: string | null;
     gpu_count: number;
+    gpus?: Array<{ index: number; name?: string | null }>;
     ready: boolean;
     phase: string | null;
 }

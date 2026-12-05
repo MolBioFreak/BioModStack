@@ -1581,18 +1581,46 @@ async def _create_job(
             job_data.execution_target_id = parent_target_id
             inherited_source_revision = execution_parent.execution_source_revision
             inherited_source_tree = execution_parent.execution_source_tree
+    is_pool_execution_target = False
+    requires_remote_contract = False
     if job_data.execution_target_id:
-        selected_execution_target = await session.get(
-            ExecutionTarget,
-            str(job_data.execution_target_id),
-            populate_existing=True,
+        from services.remote_execution.targets import (
+            is_execution_target_pool,
+            target_eligible,
         )
-        from services.remote_execution.targets import target_eligible
-        if selected_execution_target is None or not target_eligible(selected_execution_target):
-            raise HTTPException(
-                status_code=422,
-                detail="execution_target_id is not an active ready execution target",
+        target_id_str = str(job_data.execution_target_id).strip()
+        job_data.execution_target_id = target_id_str
+        is_pool_execution_target = is_execution_target_pool(target_id_str)
+        requires_remote_contract = True
+        if is_pool_execution_target:
+            if execution_parent is not None:
+                raise HTTPException(
+                    status_code=422,
+                    detail="Child execution_target_id must match the parent Job",
+                )
+            if job_data.pinned_gpu is not None:
+                raise HTTPException(
+                    status_code=422,
+                    detail="pinned_gpu cannot be used with a worker pool target",
+                )
+        else:
+            selected_execution_target = await session.get(
+                ExecutionTarget,
+                target_id_str,
+                populate_existing=True,
             )
+            if selected_execution_target is None or not target_eligible(selected_execution_target):
+                raise HTTPException(
+                    status_code=422,
+                    detail="execution_target_id is not an active ready execution target",
+                )
+            if job_data.pinned_gpu is not None:
+                target_gpu_count = int((selected_execution_target.capabilities or {}).get("gpu_count") or 0)
+                if job_data.pinned_gpu < 0 or job_data.pinned_gpu >= target_gpu_count:
+                    raise HTTPException(
+                        status_code=422,
+                        detail=f"pinned_gpu {job_data.pinned_gpu} is outside target '{target_id_str}' GPU inventory (gpu_count={target_gpu_count})",
+                    )
         if execution_parent is not None:
             if not inherited_source_revision or not inherited_source_tree:
                 raise HTTPException(
@@ -1611,7 +1639,12 @@ async def _create_job(
                     detail="Committed BMS source identity is unavailable",
                 ) from exc
     job_data = await _prepare_remote_model_request(
-        job_data, normalized_model_id, normalized_mode, selected_execution_target, original_requested_params)
+        job_data,
+        normalized_model_id,
+        normalized_mode,
+        selected_execution_target if selected_execution_target is not None else (job_data.execution_target_id if requires_remote_contract else None),
+        original_requested_params,
+    )
 
     bc2_action_source = None
     bc2_action_prepared = False
@@ -1648,7 +1681,7 @@ async def _create_job(
                     raise HTTPException(status_code=409, detail='BC2 prepared output already belongs to a Job')
                 _preallocated_job_id = prepared_id
                 bc2_action_prepared = True
-            elif selected_execution_target is not None:
+            elif requires_remote_contract:
                 # Allocate through the existing controller-only identity seam.
                 # The response contains a receipt reference, not a writable output
                 # override. Approval must bind these exact already-prepared bytes.
@@ -1671,7 +1704,7 @@ async def _create_job(
                 # Same-name local actions must not share a timestamp output.
                 _preallocated_job_id = str(uuid.uuid5(uuid.NAMESPACE_URL, 'bms-bc2-action:' + str(uuid.uuid4())))
 
-    if selected_execution_target is not None:
+    if requires_remote_contract:
         approval_request.execution_target_id = job_data.execution_target_id
         if isinstance(_approved_execution_plan, ApprovedExecutionPlan):
             from component_runtime import canonical_bytes
@@ -2263,6 +2296,8 @@ async def _create_job(
                 provenance_source_selection_count = 1
                 provenance_source_selection_manifest_path = round_step_metadata['source_binding']['selection_manifest']
 
+        if is_pool_execution_target and job_data.execution_target_id:
+            provenance_payload['requested_execution_target_id'] = str(job_data.execution_target_id)
         _attach_execution_approval(provenance_payload, job_data, job_params, output_dir,
                                    execution_preview, _approved_execution_plan)
 
@@ -3126,11 +3161,19 @@ async def preview_submission(job_data: JobCreate, session: AsyncSession, experim
                 attach_resource_authority=not native_child)
         except LaunchContextError as exc:
             raise _launch_context_http_error(exc) from exc
-    from services.remote_execution.targets import target_eligible
+    from services.remote_execution.targets import is_execution_target_pool, target_eligible
     if job_data.execution_target_id:
-        target = await session.get(ExecutionTarget, job_data.execution_target_id, populate_existing=True)
-        if target is None or not target_eligible(target):
-            raise HTTPException(status_code=422, detail='execution_target_id is not an active ready execution target')
+        if is_execution_target_pool(job_data.execution_target_id):
+            if job_data.pinned_gpu is not None:
+                raise HTTPException(status_code=422, detail='pinned_gpu cannot be used with a worker pool target')
+        else:
+            target = await session.get(ExecutionTarget, job_data.execution_target_id, populate_existing=True)
+            if target is None or not target_eligible(target):
+                raise HTTPException(status_code=422, detail='execution_target_id is not an active ready execution target')
+            if job_data.pinned_gpu is not None:
+                gpu_count = int((target.capabilities or {}).get('gpu_count') or 0)
+                if job_data.pinned_gpu < 0 or job_data.pinned_gpu >= gpu_count:
+                    raise HTTPException(status_code=422, detail=f'pinned_gpu {job_data.pinned_gpu} is outside target GPU inventory (gpu_count={gpu_count})')
     try:
         from services.declared_job_expansion import declarations
         expansions = await declarations(job_data, session)
@@ -3384,10 +3427,11 @@ async def create_resubmitted_job(
         resubmit_target = placement.execution_target_id if isinstance(placement, ResubmitJobRequest) else None
         resubmit_source_revision = resubmit_source_tree = None
         if resubmit_target:
-            from services.remote_execution.targets import target_eligible
-            target = await session.get(ExecutionTarget, resubmit_target, populate_existing=True)
-            if target is None or not target_eligible(target):
-                raise HTTPException(status_code=422, detail="execution_target_id is not an active ready execution target")
+            from services.remote_execution.targets import is_execution_target_pool, target_eligible
+            if not is_execution_target_pool(resubmit_target):
+                target = await session.get(ExecutionTarget, resubmit_target, populate_existing=True)
+                if target is None or not target_eligible(target):
+                    raise HTTPException(status_code=422, detail="execution_target_id is not an active ready execution target")
             from services.remote_execution.bundle import current_source_identity
             resubmit_source_revision, resubmit_source_tree = current_source_identity()
 

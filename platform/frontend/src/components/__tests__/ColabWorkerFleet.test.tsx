@@ -14,6 +14,8 @@ import { useLiveGpuCatalog } from '../useLiveGpuCatalog';
 import {
     api,
     assertLocalOnlySubmission,
+    EXECUTION_TARGET_POOL_ANY_REMOTE,
+    EXECUTION_TARGET_POOL_ANY_WORKER,
     EXECUTION_TARGET_STORAGE_KEY,
     fetchExecutionTargets,
     type ColabAccountUsage,
@@ -1077,5 +1079,176 @@ describe('Provider-aware remote surfaces', () => {
         expect(() => assertLocalOnlySubmission('Boltz API')).not.toThrow();
         window.sessionStorage.setItem(EXECUTION_TARGET_STORAGE_KEY, 'colab:m-s-abc123');
         expect(() => assertLocalOnlySubmission('Boltz API')).toThrow(/Local/i);
+    });
+
+    it('renders pool options and multi-GPU remote pin selector in ExecutionTargetPicker and keeps useLiveGpuCatalog unblocked for pools', async () => {
+        window.history.replaceState({}, '', '/submit');
+        const dualVast = vastTarget({
+            id: 'vast:dual-99',
+            capabilities: { gpu_count: 2, gpu_name: 'RTX 5090', gpu_vram_mb: 32768 },
+        });
+        const client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } });
+        client.setQueryData(['execution-targets'], { data: [dualVast] });
+        client.setQueryData(['system'], { data: { gpus: [] } });
+
+        let chosenTarget: string | null = null;
+        let chosenPin: number | null = null;
+        const latest: { catalog: ReturnType<typeof useLiveGpuCatalog> | null } = { catalog: null };
+        function PoolCatalogProbe() {
+            latest.catalog = useLiveGpuCatalog({ enabled: true, requireFresh: true, followExecutionTarget: true });
+            return <span data-probe-refusal={latest.catalog.telemetryRefusal ?? 'none'} />;
+        }
+
+        const container = document.createElement('div');
+        document.body.appendChild(container);
+        const root = createRoot(container);
+        try {
+            await act(async () => {
+                root.render(
+                    <QueryClientProvider client={client}>
+                        <ExecutionTargetPicker
+                            value={dualVast.id}
+                            onChange={(t) => { chosenTarget = t; }}
+                            pinnedGpu={chosenPin}
+                            onPinnedGpuChange={(g) => { chosenPin = g; }}
+                        />
+                        <PoolCatalogProbe />
+                    </QueryClientProvider>,
+                );
+                await flush();
+            });
+            const buttons = [...container.querySelectorAll('button')];
+            const anyRemoteBtn = buttons.find((b) => b.textContent?.includes('Any Ready Remote'));
+            const anyWorkerBtn = buttons.find((b) => b.textContent?.includes('Any Worker'));
+            expect(anyRemoteBtn).toBeDefined();
+            expect(anyWorkerBtn).toBeDefined();
+
+            const pinSelect = container.querySelector<HTMLSelectElement>('select[aria-label="Remote GPU pin"]');
+            expect(pinSelect).not.toBeNull();
+            await act(async () => {
+                const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value')!.set!;
+                setter.call(pinSelect!, '1');
+                pinSelect!.dispatchEvent(new Event('change', { bubbles: true }));
+                await flush();
+            });
+            expect(chosenPin).toBe(1);
+
+            await act(async () => {
+                anyRemoteBtn!.click();
+                await flush();
+            });
+            expect(chosenTarget).toBe(EXECUTION_TARGET_POOL_ANY_REMOTE);
+            expect(chosenPin).toBeNull();
+
+            await act(async () => {
+                anyWorkerBtn!.click();
+                await flush();
+            });
+            expect(chosenTarget).toBe(EXECUTION_TARGET_POOL_ANY_WORKER);
+
+            // useLiveGpuCatalog must NOT emit a telemetryRefusal for pool targets
+            await act(async () => {
+                window.sessionStorage.setItem(EXECUTION_TARGET_STORAGE_KEY, EXECUTION_TARGET_POOL_ANY_REMOTE);
+                window.dispatchEvent(new Event('bms:execution-target-change'));
+                await flush();
+            });
+            expect(latest.catalog?.telemetryRefusal).toBeNull();
+            expect(latest.catalog?.gpuOptions).toEqual([]);
+
+            await act(async () => {
+                window.sessionStorage.setItem(EXECUTION_TARGET_STORAGE_KEY, EXECUTION_TARGET_POOL_ANY_WORKER);
+                window.dispatchEvent(new Event('bms:execution-target-change'));
+                await flush();
+            });
+            expect(latest.catalog?.telemetryRefusal).toBeNull();
+        } finally {
+            await act(async () => root.unmount());
+            client.clear();
+        }
+    });
+
+    it('renders pool labels and remote GPU badge in JobQueuePanel and PIDs telemetry card in RemoteGpuTelemetry', async () => {
+        const client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } });
+        const dualVast = vastTarget({
+            id: 'vast:dual-7',
+            capabilities: { gpu_count: 2, gpu_name: 'RTX 4090', gpu_vram_mb: 24576 },
+        });
+        client.setQueryData(['execution-targets'], { data: [dualVast] });
+        client.setQueryData(['system'], {
+            data: {
+                gpus: [], gpu_error: null,
+                cpu: { name: 'CPU', cores_physical: 4, cores_logical: 8, utilization: 0, per_core_utilization: [], frequency_current_mhz: 2000, frequency_max_mhz: 3000, temperature: null, power_watts: null },
+                ram: { total_gb: 32, used_gb: 8, available_gb: 24, utilization: 25, swap_total_gb: 0, swap_used_gb: 0, swap_percent: 0 },
+                timestamp: '2026-11-29T00:00:00Z', cpu_history: [], ram_history: [],
+            },
+        });
+        client.setQueryData(['cancelledJobs'], { data: [] });
+        client.setQueryData(['queue'], {
+            data: [
+                {
+                    id: 'job-pool-ar', name: 'Pool remote job', model_id: 'boltz2', mode: 'predict',
+                    queue_status: 'queued', paused: false, priority: 0, vram_estimate_mb: 6000,
+                    live_vram_mb: null, assigned_gpu: null, pinned_gpu: null, display_gpu_ids: null,
+                    execution_target_id: EXECUTION_TARGET_POOL_ANY_REMOTE, remote_state: 'waiting_remote_target',
+                    sequence_length: null, batch_id: null, batch_name: null, retry_count: 0, max_retries: 0,
+                    created_at: '2026-11-29T00:00:00Z', started_at: null,
+                    current_stage: null, stage_progress: null, scheduler_required_mb: null,
+                    scheduler_candidate_gpus: null, scheduler_ready: null, scheduler_blockers: null,
+                },
+                {
+                    id: 'job-vast-pin', name: 'Vast pinned job', model_id: 'boltz2', mode: 'predict',
+                    queue_status: 'queued', paused: false, priority: 0, vram_estimate_mb: 6000,
+                    live_vram_mb: null, assigned_gpu: null, pinned_gpu: 1, display_gpu_ids: null,
+                    execution_target_id: 'vast:dual-7', remote_state: 'queued',
+                    sequence_length: null, batch_id: null, batch_name: null, retry_count: 0, max_retries: 0,
+                    created_at: '2026-11-29T00:00:00Z', started_at: null,
+                    current_stage: null, stage_progress: null, scheduler_required_mb: null,
+                    scheduler_candidate_gpus: null, scheduler_ready: null, scheduler_blockers: null,
+                },
+            ],
+        });
+        client.setQueryData(['active-remote-gpu-telemetry', 'vast:dual-7'], {
+            data: {
+                source: 'active_vast',
+                provider: 'vast',
+                available: true,
+                target: dualVast,
+                observed_at: '2026-11-29T00:05:00Z',
+                gpus: [],
+                history: [
+                    {
+                        ts: 1700000000,
+                        cpu: { used_percent: 25, allocated_cores: 16 },
+                        ram: { used_bytes: 8 * 1024**3, limit_bytes: 64 * 1024**3 },
+                        disk: { path: '/workspace', free_bytes: 200 * 1024**3, total_bytes: 400 * 1024**3 },
+                        pids: { scope: 'cgroup_v2', current: 84, limit: 2048, events_max: 1, percent: 4.1 },
+                    },
+                ],
+            },
+        });
+
+        const container = document.createElement('div');
+        document.body.appendChild(container);
+        const root = createRoot(container);
+        try {
+            await act(async () => {
+                root.render(
+                    <MemoryRouter>
+                        <QueryClientProvider client={client}>
+                            <JobQueuePanel />
+                            <RemoteGpuTelemetry executionTargetId="vast:dual-7" />
+                        </QueryClientProvider>
+                    </MemoryRouter>,
+                );
+                await flush();
+            });
+            expect(container.textContent).toContain('Any Ready Remote');
+            expect(container.textContent).toContain('Vast · Pin GPU 1 · queued');
+            expect(container.textContent).toContain('Processes (PIDs)');
+            expect(container.textContent).toContain('84 / 2048 (1 limit hits)');
+        } finally {
+            await act(async () => root.unmount());
+            client.clear();
+        }
     });
 });

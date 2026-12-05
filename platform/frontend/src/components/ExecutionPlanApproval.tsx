@@ -14,7 +14,7 @@ import {
     TableHeader,
     TableRow,
 } from './ui';
-import type { Job } from '../lib/api';
+import { formatExecutionTargetPoolLabel, type Job } from '../lib/api';
 
 export interface ExecutionPlanPreview {
     schema: 'bms.job.execution-preview.v1';
@@ -63,7 +63,7 @@ function ExecutionPlanDetails({ preview }: { preview: ExecutionPlanPreview }) {
     return (
         <section className='space-y-2.5 text-xs text-content-primary'>
             <p>
-                <strong>{preview.request.model_id} / {preview.request.mode}</strong> → {preview.request.execution_target_id}
+                <strong>{preview.request.model_id} / {preview.request.mode}</strong> → {formatExecutionTargetPoolLabel(preview.request.execution_target_id) ?? preview.request.execution_target_id}
             </p>
             <p>
                 Selected components: {[...preview.plan.metadata.static_components, ...preview.plan.metadata.dynamic_templates]

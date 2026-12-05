@@ -2,7 +2,7 @@ import { useState } from 'react';
 import { useJobCategoryVisibility } from '../lib/useJobCategoryVisibility';
 import { useNavigate } from 'react-router-dom';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
-import { fetchJobs, fetchJobById, cancelJob, resubmitJob, fetchJobLogs, resumeJob, deleteJobPermanently, forceRunJob, fetchExecutionTargets } from '../lib/api';
+import { fetchJobs, fetchJobById, cancelJob, resubmitJob, fetchJobLogs, resumeJob, deleteJobPermanently, forceRunJob, fetchExecutionTargets, isExecutionTargetPool } from '../lib/api';
 import type { JobLogs, Job } from '../lib/api';
 import { jobPollingInterval } from '../lib/queryPolling';
 
@@ -153,10 +153,11 @@ export function Dashboard() {
         enabled: !!resumeSettingsJob && isStructureReorchestrateJob(resumeSettingsJob),
         refetchInterval: 15_000,
     });
-    const selectedWorker = !targetsQuery.isError
+    const resumeTargetIsPool = isExecutionTargetPool(resumeExecutionTargetId);
+    const selectedWorker = !targetsQuery.isError && !resumeTargetIsPool
         ? targetsQuery.data?.data.find((target) => target.id === resumeExecutionTargetId && target.active && target.state === 'ready')
         : undefined;
-    const remoteSelectionBlocked = resumeExecutionTargetId !== null && !selectedWorker;
+    const remoteSelectionBlocked = resumeExecutionTargetId !== null && !resumeTargetIsPool && !selectedWorker;
     const { gpuOptions: localGpuOptions } = useLiveGpuCatalog();
     const workerGpuCount = Number(selectedWorker?.capabilities.gpu_count ?? 0);
     const workerGpuOptions = listGpuCatalogEntries(buildGpuCatalog(

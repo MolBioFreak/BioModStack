@@ -642,18 +642,35 @@ async def pin_job_to_gpu(
     
     if not job:
         raise HTTPException(status_code=404, detail="Job not found")
-    if job.execution_target_id:
-        raise HTTPException(
-            status_code=409,
-            detail="Local GPU pin controls do not apply to remote Jobs",
-        )
-
     if job.queue_status not in ['queued', 'paused']:
         raise HTTPException(status_code=400, detail="Can only pin queued or paused jobs")
-    
-    # Validate GPU index against live/proxied GPU status, not only the API
-    # container's local nvidia-smi view.
-    if request.gpu_id is not None:
+
+    if job.execution_target_id:
+        from database import ExecutionTarget
+        from services.remote_execution.targets import is_execution_target_pool
+        if is_execution_target_pool(job.execution_target_id):
+            if request.gpu_id is not None:
+                raise HTTPException(
+                    status_code=409,
+                    detail="Pool-targeted Jobs cannot be pinned to a specific GPU index",
+                )
+        elif request.gpu_id is not None:
+            target = await session.get(ExecutionTarget, job.execution_target_id)
+            if target is None:
+                raise HTTPException(
+                    status_code=404,
+                    detail=f"Execution target {job.execution_target_id} not found",
+                )
+            caps = target.capabilities if isinstance(target.capabilities, dict) else {}
+            gpu_count = int(caps.get("gpu_count") or 0)
+            if request.gpu_id < 0 or request.gpu_id >= gpu_count:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"GPU {request.gpu_id} is out of range for remote target {target.id} (0..{max(gpu_count - 1, 0)})",
+                )
+    elif request.gpu_id is not None:
+        # Validate GPU index against live/proxied GPU status, not only the API
+        # container's local nvidia-smi view.
         _validate_queue_gpu_index(request.gpu_id)
     
     job.pinned_gpu = request.gpu_id

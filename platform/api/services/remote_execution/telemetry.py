@@ -54,7 +54,27 @@ def derive(raw, previous):
             delta = counters[key] - old[key] if key in old else -1
             rates[direction + '_bytes_per_second'] = delta / elapsed if elapsed > 0 and delta >= 0 else None
         network.append({'interface': name, **rates})
-    return {'cpu': cpu, 'ram': raw.get('ram', {}), 'disk': raw.get('disk', {}), 'network': network}
+    raw_pids = raw.get('pids') if isinstance(raw.get('pids'), dict) else None
+    pids = None
+    if raw_pids is not None:
+        cur = raw_pids.get('current')
+        lim = raw_pids.get('limit')
+        ev_max = raw_pids.get('events_max')
+        cur_i = int(cur) if isinstance(cur, (int, float)) and not isinstance(cur, bool) and cur >= 0 else None
+        lim_i = int(lim) if isinstance(lim, (int, float)) and not isinstance(lim, bool) and lim > 0 else None
+        ev_i = int(ev_max) if isinstance(ev_max, (int, float)) and not isinstance(ev_max, bool) and ev_max >= 0 else None
+        pct = round(min(100.0, (cur_i / lim_i) * 100.0), 1) if (cur_i is not None and lim_i) else None
+        pids = {
+            'scope': raw_pids.get('scope') if isinstance(raw_pids.get('scope'), str) else None,
+            'current': cur_i,
+            'limit': lim_i,
+            'events_max': ev_i,
+            'percent': pct,
+        }
+    derived = {'cpu': cpu, 'ram': raw.get('ram', {}), 'disk': raw.get('disk', {}), 'network': network}
+    if pids is not None:
+        derived['pids'] = pids
+    return derived
 
 
 class RemoteTelemetry:

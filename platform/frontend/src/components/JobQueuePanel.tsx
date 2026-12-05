@@ -16,6 +16,7 @@ import {
     fetchCancelledJobs,
     killActiveNextflowJobs,
     forceLaunchQueueJob,
+    formatExecutionTargetPoolLabel,
     formatProviderLabel,
     inferExecutionTargetProvider,
     type ExecutionTarget,
@@ -802,11 +803,13 @@ function JobRow({
     const launchGpuLabel = formatGpuList(job.display_gpu_ids, gpuCatalog);
     const isMd = isMolecularDynamicsJob(job.model_id, job.mode);
     const isRemoteJob = Boolean(job.execution_target_id);
-    const remoteProviderLabel = formatProviderLabel(
-        inferExecutionTargetProvider(
-            job.execution_target_id ? { id: job.execution_target_id, provider: targetProvider } : null,
-        ),
-    );
+    const remoteProviderLabel =
+        formatExecutionTargetPoolLabel(job.execution_target_id) ??
+        formatProviderLabel(
+            inferExecutionTargetProvider(
+                job.execution_target_id ? { id: job.execution_target_id, provider: targetProvider } : null,
+            ),
+        );
 
     return (
         <div className="bg-slate-700/30 rounded-lg p-3 hover:bg-slate-700/50 transition-colors">
@@ -841,7 +844,14 @@ function JobRow({
                                     className="px-2 py-0.5 rounded text-xs font-medium bg-emerald-500/20 text-emerald-300"
                                     title={job.execution_target_id ?? undefined}
                                 >
-                                    {remoteProviderLabel} · {job.remote_state || 'queued'}
+                                    {remoteProviderLabel}
+                                    {job.assigned_gpu !== null && job.assigned_gpu !== undefined
+                                        ? ` · GPU ${job.assigned_gpu}`
+                                        : job.pinned_gpu !== null && job.pinned_gpu !== undefined
+                                            ? ` · Pin GPU ${job.pinned_gpu}`
+                                            : ''}
+                                    {' · '}
+                                    {job.remote_state || 'queued'}
                                 </span>
                             ) : (
                                 <GPUBadge

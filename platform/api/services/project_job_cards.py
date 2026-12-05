@@ -69,7 +69,7 @@ from services.md.starting_structures import (
 from services.md.chemistry_catalog import ChemistryProfileSelectionError
 from services.md.launch_contract import MDLaunchError
 from services.remote_execution.claims import outstanding_claim_clause
-from services.remote_execution.targets import target_eligible
+from services.remote_execution.targets import is_execution_target_pool, target_eligible
 from services.workflow_request_types import SubmitRequest
 
 logger = logging.getLogger(__name__)
@@ -287,7 +287,7 @@ def _sync_placement(
     """Synchronize placement across card columns, submission_payload, and editor_state."""
     target_id = execution_target_id.strip() if isinstance(execution_target_id, str) and execution_target_id.strip() else None
     policy = _normalize_execution_policy(execution_policy)
-    eff_pinned_gpu = None if target_id is not None else pinned_gpu
+    eff_pinned_gpu = None if is_execution_target_pool(target_id) else pinned_gpu
 
     sub = copy.deepcopy(dict(submission_payload or {}))
     ed = copy.deepcopy(dict(editor_state or {}))
@@ -893,13 +893,29 @@ async def _list_remote_targets_readonly(core_session: AsyncSession) -> list[dict
             gpu_count = int(gpu_count_raw) if gpu_count_raw is not None else 1
         except (TypeError, ValueError):
             gpu_count = 1
+        inv_gpus_raw = inventory.get("gpus") if isinstance(inventory.get("gpus"), list) else []
+        norm_gpu_count = max(1, gpu_count)
+        gpus_list = [
+            {
+                "index": int(g["index"]),
+                "name": str(g.get("name") or caps.get("gpu_name") or f"GPU {g['index']}"),
+            }
+            for g in inv_gpus_raw
+            if isinstance(g, dict) and isinstance(g.get("index"), int)
+        ]
+        if not gpus_list:
+            gpus_list = [
+                {"index": idx, "name": str(caps.get("gpu_name") or f"GPU {idx}")}
+                for idx in range(norm_gpu_count)
+            ]
         items.append(
             {
                 "id": str(t.id),
                 "label": str(t.name or t.id),
                 "provider": str(t.provider or ""),
                 "gpu_name": str(caps["gpu_name"]) if caps.get("gpu_name") else None,
-                "gpu_count": max(1, gpu_count),
+                "gpu_count": norm_gpu_count,
+                "gpus": gpus_list,
                 "ready": bool(target_eligible(t)),
                 "phase": str(setup.get("phase") or t.state or "") or None,
             }
@@ -1311,8 +1327,14 @@ async def update_project_job_card(
     raw_sub = copy.deepcopy(updates["submission_payload"]) if "submission_payload" in updates and updates["submission_payload"] is not None else copy.deepcopy(card.submission_payload or {})
     raw_ed = copy.deepcopy(updates["editor_state"]) if "editor_state" in updates and updates["editor_state"] is not None else copy.deepcopy(card.editor_state or {})
     target_id = updates["execution_target_id"] if "execution_target_id" in updates else card.execution_target_id
+    norm_req_target = target_id.strip() if isinstance(target_id, str) and target_id.strip() else None
     policy = updates["execution_policy"] if "execution_policy" in updates and updates["execution_policy"] is not None else card.execution_policy
-    pinned_gpu = updates["pinned_gpu"] if "pinned_gpu" in updates else card.pinned_gpu
+    if "pinned_gpu" in updates:
+        pinned_gpu = updates["pinned_gpu"]
+    elif norm_req_target != card.execution_target_id:
+        pinned_gpu = None
+    else:
+        pinned_gpu = card.pinned_gpu
 
     if "name" in updates and updates["name"] is not None:
         if card.payload_kind == "core_job":
@@ -1653,19 +1675,19 @@ def _resolve_effective_target_for_card(
         eff_pol = _normalize_execution_policy(
             selector.get("execution_policy") if selector.get("execution_policy") is not None else card.execution_policy
         )
-        if eff_tid is not None:
+        if is_execution_target_pool(eff_tid):
             eff_gpu = None
-        elif "pinned_gpu" in selector and selector.get("pinned_gpu") is not None:
-            eff_gpu = selector["pinned_gpu"]
-        elif "pinned_gpu" in selector and selector.get("pinned_gpu") is None:
-            eff_gpu = None
-        else:
+        elif "pinned_gpu" in selector:
+            eff_gpu = selector.get("pinned_gpu")
+        elif eff_tid == card.execution_target_id:
             eff_gpu = card.pinned_gpu
+        else:
+            eff_gpu = None
         return eff_tid, eff_pol, eff_gpu
     return (
         card.execution_target_id,
         _normalize_execution_policy(card.execution_policy),
-        None if card.execution_target_id else card.pinned_gpu,
+        None if is_execution_target_pool(card.execution_target_id) else card.pinned_gpu,
     )
 
 
@@ -1780,12 +1802,20 @@ async def _preview_single_card(
         base["blockers"] = [{"reason": f"Card already has an active job ({projected_card['effective_state']})"}]
         return base
 
-    # Check remote target eligibility early
+    # Check remote target eligibility and GPU pin bounds early
     if effective_target_id is not None:
-        target = await core_session.get(ExecutionTarget, effective_target_id, populate_existing=True)
-        if target is None or not target_eligible(target):
-            base["blockers"] = [{"reason": f"Execution target '{effective_target_id}' is not an active ready remote target"}]
-            return base
+        if is_execution_target_pool(effective_target_id):
+            effective_pinned_gpu = None
+        else:
+            target = await core_session.get(ExecutionTarget, effective_target_id, populate_existing=True)
+            if target is None or not target_eligible(target):
+                base["blockers"] = [{"reason": f"Execution target '{effective_target_id}' is not an active ready remote target"}]
+                return base
+            if effective_pinned_gpu is not None:
+                target_gpu_count = int((target.capabilities or {}).get("gpu_count") or 0)
+                if effective_pinned_gpu < 0 or effective_pinned_gpu >= target_gpu_count:
+                    base["blockers"] = [{"reason": f"Pinned GPU {effective_pinned_gpu} is outside target '{effective_target_id}' GPU inventory (gpu_count={target_gpu_count})"}]
+                    return base
 
     if card.payload_kind == "core_job":
         try:
@@ -2258,7 +2288,7 @@ async def dispatch_project_job_cards(
                     created_job.batch_id = batch_id
                     created_job.batch_name = batch_name
                     created_job.created_at = target_created_at
-                    if eff_tid is None and eff_gpu is not None:
+                    if eff_gpu is not None and not is_execution_target_pool(eff_tid):
                         created_job.pinned_gpu = eff_gpu
                 created_job_id = str(job_resp.id)
                 created_job_name = str(job_resp.name)
@@ -2757,7 +2787,7 @@ async def save_job_as_card(
             "mode": mode,
         }
         native_route = default_native_route(payload_kind, model_id, mode)
-        pinned_gpu = None if job.execution_target_id else job.pinned_gpu
+        pinned_gpu = None if is_execution_target_pool(job.execution_target_id) else job.pinned_gpu
 
     elif job.model_id == "conformational_mapping" or cm_record is not None:
         if cm_record is None:
@@ -2772,7 +2802,7 @@ async def save_job_as_card(
         sub = {"backend": mode, "request": cm_req}
         ed = {"backend": mode, "request": copy.deepcopy(cm_req), "_cmAuthoritative": True}
         native_route = default_native_route(payload_kind, model_id, mode)
-        pinned_gpu = None if job.execution_target_id else job.pinned_gpu
+        pinned_gpu = None if is_execution_target_pool(job.execution_target_id) else job.pinned_gpu
 
     else:
         payload_kind = "core_job"
@@ -2812,7 +2842,7 @@ async def save_job_as_card(
         if "binder_round" in sub:
             ed["binder_round"] = copy.deepcopy(sub["binder_round"])
         native_route = default_native_route(payload_kind, model_id, mode)
-        pinned_gpu = None if job.execution_target_id else job.pinned_gpu
+        pinned_gpu = None if is_execution_target_pool(job.execution_target_id) else job.pinned_gpu
 
     sub, ed, norm_target, norm_policy, norm_gpu = _sync_placement(
         payload_kind,

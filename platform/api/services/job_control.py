@@ -69,10 +69,13 @@ async def retain_permanent_delete_cleanup(session: AsyncSession, job: Job) -> bo
     its unused output paths and the hidden row.
     """
     from services.remote_execution.claims import outstanding_claim_clause
+    from services.remote_execution.targets import is_execution_target_pool
     await session.refresh(job)
     if not job.execution_target_id:
         return False
     outstanding = await session.scalar(select(Job.id).where(Job.id == job.id, outstanding_claim_clause()))
+    if is_execution_target_pool(job.execution_target_id) and not outstanding and not job.remote_attempt_id and not job.nextflow_run_id:
+        return False
     receipt = (job.params or {}).get("cancellation_receipt") or {}
     if not outstanding and receipt.get("remote_stop_verified") is True:
         return False
@@ -280,8 +283,13 @@ async def retry_job(job_id: str, session: AsyncSession) -> Job:
                 raise HTTPException(status_code=409, detail="Job state changed before retry could be committed")
             if job.retry_count >= job.max_retries:
                 raise HTTPException(status_code=400, detail=f"Max retries ({job.max_retries}) exceeded")
-            target = await session.get(ExecutionTarget, str(job.execution_target_id), populate_existing=True)
-            if job_has_claim(target, job):
+            from services.remote_execution.targets import is_execution_target_pool
+            target = (
+                None
+                if is_execution_target_pool(job.execution_target_id)
+                else await session.get(ExecutionTarget, str(job.execution_target_id), populate_existing=True)
+            )
+            if target is not None and job_has_claim(target, job):
                 raise HTTPException(
                     status_code=409,
                     detail="Remote Job still holds a worker GPU claim; wait for terminal reconciliation before retrying",
@@ -947,10 +955,11 @@ async def resume_workflow_job(job_id, session, request, from_stage, background_t
     execution_source_tree = job.execution_source_tree if cached_ont else None
     source_changed = False
     if execution_target_id:
-        from services.remote_execution.targets import target_eligible
-        target = await session.get(ExecutionTarget, execution_target_id, populate_existing=True)
-        if target is None or not target_eligible(target):
-            raise HTTPException(status_code=422, detail="execution_target_id is not an active ready execution target")
+        from services.remote_execution.targets import is_execution_target_pool, target_eligible
+        if not is_execution_target_pool(execution_target_id):
+            target = await session.get(ExecutionTarget, execution_target_id, populate_existing=True)
+            if target is None or not target_eligible(target):
+                raise HTTPException(status_code=422, detail="execution_target_id is not an active ready execution target")
         if not cached_ont and not target_changed and (not job.execution_source_revision or not job.execution_source_tree):
             raise HTTPException(status_code=409, detail="Remote source Job is missing its immutable source identity")
         try:
