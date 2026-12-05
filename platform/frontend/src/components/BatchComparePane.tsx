@@ -12,6 +12,7 @@ import type { CohortCompareJobOption } from '../features/analytics/CohortStructu
 
 const NativeBinderComparison = lazy(() => import('./NativeBinderComparison').then(module => ({ default: module.NativeBinderComparison })));
 const CohortStructuralComparePane = lazy(() => import('../features/analytics/CohortStructuralComparePane').then(module => ({ default: module.CohortStructuralComparePane })));
+const ProteinAdvancedStatsPanel = lazy(() => import('../features/analytics/ProteinAdvancedStatsPanel').then(module => ({ default: module.ProteinAdvancedStatsPanel })));
 
 function isStructureBearingJob(job: Job | undefined): boolean {
     if (!job) return true;
@@ -289,6 +290,21 @@ export function BatchComparePane({ initialJobId, jobIds, onJobIdsChange, nativeM
                         ) : (
                             <div className="text-center text-red-400">Failed to load comparison data</div>
                         )}
+                        <div className="mt-6">
+                            <Suspense fallback={null}>
+                                <ProteinAdvancedStatsPanel
+                                    jobs={jobs.map((job) => ({
+                                        id: job.id,
+                                        name: job.name || job.id,
+                                        model_id: job.model_id ?? null,
+                                        design_count: typeof job.design_count === "number" ? job.design_count : undefined,
+                                    }))}
+                                    selectedJobIds={selectedJobIds}
+                                    referenceJobId={selectedJobIds[0] ?? null}
+                                    defaultMetric="iptm"
+                                />
+                            </Suspense>
+                        </div>
                     </>
                 )}
             </div>

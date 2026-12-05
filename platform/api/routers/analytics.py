@@ -1066,4 +1066,3 @@ async def get_cohort_structural_compare_aligned_cif(
         media_type="chemical/x-mmcif",
         headers={"Content-Disposition": f'inline; filename="{safe_name}_aligned.cif"'},
     )
-
