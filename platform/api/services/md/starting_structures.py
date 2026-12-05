@@ -416,27 +416,30 @@ def _build_cphmd_v3_stages(
     nvt_nstenergy = max(1, int(nvt_steps) // 100)
     npt_nstenergy = max(1, int(npt_steps) // 100)
     equil_lambda_mdp = _fmm_dynamics(nvt_steps, nvt_nstenergy, max(1, int(nvt_steps) // 10), first=True)
-    equil_lambda_mdp.update({"define": "-DPOSRES", "pcoupl": "no"})
+    equil_lambda_mdp.update(
+        {
+            "define": "-DPOSRES",
+            "pcoupl": "no",
+            "constantph-bias-initial-barrier": 1.0,
+        }
+    )
     equil_structure_mdp = _fmm_dynamics(npt_steps, npt_nstenergy, max(1, int(npt_steps) // 10), first=False)
     equil_structure_mdp.update(
         {
-            "define": "-DPOSRES",
-            "refcoord-scaling": "com",
-            "pcoupl": "C-rescale",
-            "pcoupltype": "isotropic",
-            "tau-p": 5.0,
-            "ref-p": float(pressure_bar),
-            "compressibility": 4.5e-5,
+            "pcoupl": "no",
+            "constantph-bias-initial-barrier": 6.0,
         }
     )
     production_mdp = _fmm_dynamics(production_steps, energy_interval_steps, trajectory_interval_steps, first=False)
     production_mdp.update(
         {
-            "pcoupl": "C-rescale",
-            "pcoupltype": "isotropic",
-            "tau-p": 5.0,
-            "ref-p": float(pressure_bar),
-            "compressibility": 4.5e-5,
+            "pcoupl": "no",
+            "constantph-bias-initial-barrier": 6.0,
+            "constantph-online-well-position-adjustment": "yes",
+            "constantph-online-barrier-height-adjustment": "yes",
+            "constantph-target-protonation-in-transition-fraction": 0.15,
+            "constantph-target-tautomer-in-transition-fraction": 0.15,
+            "constantph-in-transition-fraction-tolerance": 0.05,
         }
     )
     return [
