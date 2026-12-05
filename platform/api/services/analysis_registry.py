@@ -69,12 +69,14 @@ CONFORNETS_MDS_ANALYSIS = "confornets_mds"
 FRUSTRATOMETER_SUMMARY_ANALYSIS = "frustratometer_summary"
 SELECTION_METRIC_SUMMARY_ANALYSIS = "selection_metric_summary"
 SELECTION_BATCH_SUMMARY_ANALYSIS = "selection_batch_summary"
+COHORT_STRUCTURAL_COMPARE_ANALYSIS = "cohort_structural_compare_v1"
 
 TOOLKIT_BACKED_ANALYSIS_TYPES = frozenset({
     JOB_METRIC_SUMMARY_ANALYSIS,
     JOB_CORRELATION_MATRIX_ANALYSIS,
     SELECTION_METRIC_SUMMARY_ANALYSIS,
     SELECTION_BATCH_SUMMARY_ANALYSIS,
+    COHORT_STRUCTURAL_COMPARE_ANALYSIS,
     FRUSTRATOMETER_SUMMARY_ANALYSIS,
 })
 
@@ -534,6 +536,14 @@ async def build_job_metric_summary_signature(job: Job, params: dict[str, Any], s
     return _json_hash(payload)
 
 
+def normalize_cohort_structural_compare_params(raw: dict[str, Any] | None) -> dict[str, Any]:
+    from services.cohort_structural_analytics import (
+        normalize_cohort_structural_compare_params as _normalize,
+    )
+
+    return _normalize(raw)
+
+
 def build_selection_input_signature(selection: Any, params: dict[str, Any], _session: AsyncSession) -> str:
     if isinstance(selection, dict):
         sig = str(selection.get("selection_signature") or selection.get("signature") or "").strip()
@@ -759,6 +769,15 @@ ANALYSIS_DEFINITIONS: Dict[str, AnalysisDefinition] = {
         version="2026-11-25-v1",
         resource_class="cpu_light",
         normalize_params=normalize_selection_batch_summary_params,
+        build_input_signature=build_selection_input_signature,
+        toolkit_backed=True,
+    ),
+    COHORT_STRUCTURAL_COMPARE_ANALYSIS: AnalysisDefinition(
+        analysis_type=COHORT_STRUCTURAL_COMPARE_ANALYSIS,
+        subject_kind="selection",
+        version="2026-12-05-v1",
+        resource_class="cpu_heavy",
+        normalize_params=normalize_cohort_structural_compare_params,
         build_input_signature=build_selection_input_signature,
         toolkit_backed=True,
     ),

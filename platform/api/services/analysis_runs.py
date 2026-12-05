@@ -13,6 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from database import AnalysisRun, Design, Job
 from paths import get_analysis_cache_dir, resolve_allowed_path, to_allowed_relative
 from services.analysis_registry import (
+    COHORT_STRUCTURAL_COMPARE_ANALYSIS,
     AnalysisDefinition,
     _design_supports_job_analysis,
     build_analysis_input_signature,
@@ -702,6 +703,16 @@ def _assemble_toolkit_analysis_result(run: AnalysisRun, raw_outputs: Any) -> Any
 
 
 def load_analysis_result(run: AnalysisRun) -> Any:
+    if run.analysis_type == COHORT_STRUCTURAL_COMPARE_ANALYSIS:
+        if run.result_inline_json is not None:
+            return run.result_inline_json
+        result_path = _resolve_artifact_path(run, "result_json")
+        if result_path is None or not result_path.exists():
+            return None
+        try:
+            return json.loads(result_path.read_text())
+        except Exception:
+            return None
     stats_run = extract_stats_run(run)
     if stats_run is not None:
         raw_outputs = stats_toolkit_client.get_stats_toolkit_client().read_run_outputs(str(stats_run["run_id"]))

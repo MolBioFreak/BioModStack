@@ -28,6 +28,7 @@ from services.analysis_registry import (
     JOB_CORRELATION_MATRIX_ANALYSIS,
     JOB_METRIC_SUMMARY_ANALYSIS,
     PAE_MATRIX_ANALYSIS,
+    COHORT_STRUCTURAL_COMPARE_ANALYSIS,
     SELECTION_BATCH_SUMMARY_ANALYSIS,
     SELECTION_METRIC_SUMMARY_ANALYSIS,
     STRUCTURE_SUMMARY_ANALYSIS,
@@ -1336,6 +1337,14 @@ async def _run_analysis_with_session(session, run_id: str) -> int:
                 result_payload, summary_payload, inline_payload, stats_run = await _compute_selection_batch_summary(
                     session, str(run.subject_id), params, bms_run_id=str(run.id)
                 )
+            elif run.analysis_type == COHORT_STRUCTURAL_COMPARE_ANALYSIS:
+                result_payload, summary_payload, inline_payload, stats_run = await _compute_cohort_structural_compare(
+                    session,
+                    str(run.subject_id),
+                    params,
+                    cache_key=str(run.cache_key),
+                    bms_run_id=str(run.id),
+                )
             else:
                 raise ValueError(f"Unsupported selection analysis type: {run.analysis_type}")
         else:
@@ -1360,7 +1369,9 @@ async def _run_analysis_with_session(session, run_id: str) -> int:
 
         summary_path = resolve_allowed_path(str(manifest["summary_json"]))
         _write_json(summary_path, summary_record)
-        if stats_run is None and result_payload is not None:
+        if result_payload is not None and (
+            stats_run is None or run.analysis_type == COHORT_STRUCTURAL_COMPARE_ANALYSIS
+        ):
             result_path = resolve_allowed_path(str(manifest["result_json"]))
             _write_json(result_path, result_payload)
 
@@ -1379,6 +1390,25 @@ async def _run_analysis_with_session(session, run_id: str) -> int:
         run.artifact_manifest = manifest
         await session.commit()
     return 0
+
+
+async def _compute_cohort_structural_compare(
+    session,
+    selection_signature: str,
+    params: dict[str, Any],
+    *,
+    cache_key: str,
+    bms_run_id: str,
+) -> tuple[dict[str, Any], dict[str, Any], None, dict[str, Any] | None]:
+    from services.cohort_structural_analytics import compute_cohort_structural_compare
+
+    return await compute_cohort_structural_compare(
+        session,
+        selection_signature=selection_signature,
+        params=params,
+        cache_key=cache_key,
+        bms_run_id=bms_run_id,
+    )
 
 
 async def _compute_job_confornets_mds(
