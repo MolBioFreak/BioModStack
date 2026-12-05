@@ -316,6 +316,7 @@ def _attach_constant_ph(
     raw_discard = options.get("cphmd_discard_fraction", 0.0)
     discard_fraction = float(raw_discard) if raw_discard is not None else 0.0
     try:
+        from .cphmd_analysis import analyze_replica_cphmd
         constant_ph = analyze_replica_cphmd(
             manifest_path,
             manifest,
