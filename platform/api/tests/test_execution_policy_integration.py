@@ -26,7 +26,8 @@ def test_unknown_and_scientific_lane_rejected():
         ExecutionPolicy(remote_result_policy="automatic", diagnostics="automatic")
     with pytest.raises(ValidationError):
         JobCreate(name="test", model_id="boltz2", mode="predict", params={"remote_result_policy": "automatic"})
-    assert request().execution_policy.remote_result_policy == "manual"
+    assert request().execution_policy.remote_result_policy == "automatic"
+    assert ExecutionPolicy.from_params({}).remote_result_policy == "manual"
     schema = JobCreate.model_json_schema()["$defs"]["ExecutionPolicy"]
     assert schema["additionalProperties"] is False
     assert schema["properties"]["remote_result_policy"]["enum"] == ["manual", "automatic"]
