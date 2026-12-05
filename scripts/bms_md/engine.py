@@ -54,8 +54,15 @@ _PHBUILDER_GROUP_MAP: dict[str, str] = {
 }
 _PHBUILDER_RESNAME_MAP: dict[str, str] = {
     "ASPT": "ASP",
+    "ASHT": "ASP",
     "GLUT": "GLU",
+    "GLHT": "GLU",
     "HSPT": "HIS",
+    "HIPT": "HIS",
+    "HIET": "HIS",
+    "HIDT": "HIS",
+    "HSET": "HIS",
+    "HSDT": "HIS",
     "LYST": "LYS",
     "ARGT": "ARG",
     "CYST": "CYS",

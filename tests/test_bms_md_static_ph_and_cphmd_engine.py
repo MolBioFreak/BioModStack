@@ -1112,3 +1112,23 @@ def test_static_protonation_bundle_tamper_and_missing_receipt_fail_closed(tmp_pa
             runner=missing_receipt_runner,
             ph=6.5,
         )
+
+
+def test_parse_phbuilder_phrecord_ignores_non_titratable_and_normalizes_amber14sb(tmp_path: Path) -> None:
+    phrec = tmp_path / "phrecord.dat"
+    phrec.write_text(
+        "LYS     1 A   " + chr(10)
+        + "GLHT    7 A 0 " + chr(10)
+        + "ARG    14 A   " + chr(10)
+        + "HIPT   15 A 1 " + chr(10)
+        + "ASHT   18 A 0 " + chr(10)
+        + "SOL   130     " + chr(10)
+        + "BUF  6330     " + chr(10)
+        + "NA   6351     " + chr(10)
+        + "CL   6395     " + chr(10),
+        encoding="utf-8",
+    )
+    parsed = engine._parse_phbuilder_phrecord(phrec, 5.0)
+    assert [s["label"] for s in parsed["sites"]] == ["A:GLU7", "A:HIS15", "A:ASP18"]
+    assert [s["coord_indices"] for s in parsed["sites"]] == [[1], [2, 3, 4], [5]]
+    assert parsed["sites"][1]["is_histidine"] is True

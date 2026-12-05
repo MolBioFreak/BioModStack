@@ -409,6 +409,12 @@ def test_guided_v1_cphmd_phbuilder_and_fmm_single_and_titration_windows() -> Non
     assert prod_mdp["constantph-ph-mode"] == "fixed"
     assert prod_mdp["constantph-fixed-ph"] == pytest.approx(6.0)
     assert prod_mdp["constantph-output-lambda-as-protonation"] == "yes"
+    assert prod_mdp["pcoupl"] == "no"
+    assert prod_mdp["constantph-online-well-position-adjustment"] == "yes"
+    assert prod_mdp["constantph-online-barrier-height-adjustment"] == "yes"
+    assert fmm_spec["stages"][1]["mdp"]["constantph-bias-initial-barrier"] == pytest.approx(1.0)
+    assert fmm_spec["stages"][2]["mdp"]["pcoupl"] == "no"
+    assert fmm_spec["stages"][2]["mdp"]["constantph-bias-initial-barrier"] == pytest.approx(6.0)
     assert [w["id"] for w in fmm_spec["windows"]] == ["ph_4.5", "ph_6", "ph_8.5"]
     assert fmm_spec["windows"][2]["mdp"]["production"]["constantph-fixed-ph"] == pytest.approx(8.5)
     fmm_norm = launch_contract.normalize_md_job_spec(
