@@ -8,7 +8,33 @@ import type { Job } from '../lib/api';
 import { isNgsJob } from '../lib/ngsResultRouting';
 import { fetchJobById } from '../lib/api';
 import { hasNativeComparison } from '../lib/nativeBinderComparison';
+import type { CohortCompareJobOption } from '../features/analytics/CohortStructuralComparePane';
+
 const NativeBinderComparison = lazy(() => import('./NativeBinderComparison').then(module => ({ default: module.NativeBinderComparison })));
+const CohortStructuralComparePane = lazy(() => import('../features/analytics/CohortStructuralComparePane').then(module => ({ default: module.CohortStructuralComparePane })));
+
+function isStructureBearingJob(job: Job | undefined): boolean {
+    if (!job) return true;
+    if (isNgsJob(job)) return false;
+    if (job.mode === 'alignment' || job.model_id === 'alignment') return false;
+    if (typeof job.design_count === 'number' && job.design_count <= 0 && !(job.native_result_count && job.native_result_count > 0)) {
+        return false;
+    }
+    return true;
+}
+
+function toCohortJobOption(job: Job): CohortCompareJobOption {
+    const withChainLabels = job as Job & { chain_labels?: Record<string, string> };
+    return {
+        id: job.id,
+        name: job.name,
+        model_id: job.model_id,
+        mode: job.mode,
+        design_count: job.design_count,
+        chain_labels: withChainLabels.chain_labels,
+        params: job.params as Record<string, unknown>,
+    };
+}
 
 interface BatchComparePaneProps {
     initialJobId?: string;
@@ -22,6 +48,7 @@ interface BatchComparePaneProps {
 export function BatchComparePane({ initialJobId, jobIds, onJobIdsChange, nativeMetrics = false, launchContextId }: BatchComparePaneProps) {
     const queryClient = useQueryClient();
     const [localIds, setLocalIds] = useState<string[]>(initialJobId ? [initialJobId] : []);
+    const [compareMode, setCompareMode] = useState<'metrics' | 'structural'>('metrics');
     const selectedJobIds = jobIds ?? localIds;
     const setSelectedJobIds = (ids: string[]) => { setLocalIds(ids); onJobIdsChange?.(ids); };
 
@@ -33,6 +60,24 @@ export function BatchComparePane({ initialJobId, jobIds, onJobIdsChange, nativeM
     const jobs = useMemo(
         () => (jobsData?.data.jobs ?? []).filter((j: Job) => !isNgsJob(j)),
         [jobsData]
+    );
+    const jobsById = useMemo(() => new Map(jobs.map((job) => [job.id, job])), [jobs]);
+    const structureBearingJobIds = useMemo(
+        () => selectedJobIds.filter((id) => isStructureBearingJob(jobsById.get(id))),
+        [jobsById, selectedJobIds],
+    );
+    const canStructuralCompare = structureBearingJobIds.length >= 2;
+    const activeCompareMode: 'metrics' | 'structural' = canStructuralCompare ? compareMode : 'metrics';
+    const selectedCohortJobs = useMemo<CohortCompareJobOption[]>(
+        () => structureBearingJobIds.map((id) => {
+            const found = jobsById.get(id);
+            return found ? toCohortJobOption(found) : { id, name: id.slice(0, 8) };
+        }),
+        [jobsById, structureBearingJobIds],
+    );
+    const allCohortJobs = useMemo<CohortCompareJobOption[]>(
+        () => jobs.filter((job) => isStructureBearingJob(job)).map(toCohortJobOption),
+        [jobs],
     );
 
     useEffect(() => {
@@ -91,7 +136,7 @@ export function BatchComparePane({ initialJobId, jobIds, onJobIdsChange, nativeM
     }) : [];
 
     return (
-        <div className="flex min-w-0 flex-col lg:h-[800px] lg:flex-row">
+        <div className={`flex min-w-0 flex-col lg:flex-row ${activeCompareMode === 'structural' ? 'lg:min-h-[800px]' : 'lg:h-[800px]'}`}>
             {/* Sidebar: Job Selector */}
             <div className="flex max-h-64 min-w-0 flex-col border-b border-slate-800 bg-slate-900/30 lg:max-h-none lg:w-80 lg:shrink-0 lg:border-b-0 lg:border-r">
                 <div className="p-4 border-b border-slate-800">
@@ -143,63 +188,108 @@ export function BatchComparePane({ initialJobId, jobIds, onJobIdsChange, nativeM
                         <div className="text-4xl mb-4">📊</div>
                         <p>Select jobs to begin comparison</p>
                     </div>
-                ) : isLoading ? (
-                    <div className="h-full flex items-center justify-center">
-                        <div className="animate-spin rounded-full h-8 w-8 border-b-2 border-blue-500" />
-                    </div>
-                ) : comparison || nativeMetrics ? (
-                    <div className="space-y-8">
-                        {useNative && <>
-                            <Suspense fallback={<p>Loading native comparison…</p>}><NativeBinderComparison jobIds={selectedJobIds} launchContextId={launchContextId} /></Suspense>
-                            {canonicalJobIds.length > 0 && (points.isError ? <p role="alert">Native comparison measurements could not be loaded.</p>
-                                : points.isPending ? <p>Loading native measurements…</p>
-                                : points.data.length ? <>
-                                    <ScientificAnalytics jobId={canonicalJobIds.length === 1 ? canonicalJobIds[0] : undefined} points={points.data} cohorts={comparison?.scientific_cohorts ?? []} statsRunId={comparison?.stats_run?.run_id} statsStatus={comparison?.stats_status} statsReason={comparison?.reason} onRecomputeSummary={(opts) => recomputeBatch.mutate(opts)} isRecomputingSummary={recomputeBatch.isPending} />
-                                    <details><summary>Retained native records and producer scopes</summary><div className="overflow-auto"><table className="text-left text-xs"><thead><tr><th>Design / owning Job</th><th>Producer version / scope / unit</th><th>Availability</th></tr></thead><tbody>
-                                        {points.data.map(point => <tr key={`${point.source_job_id}:${point.id}`}><td className="p-2">{point.name} ({point.id})<br />{point.source_job_id}</td>
-                                            <td>{[...new Set(Object.values(point.metric_descriptors).map(d => `${d.producer_version} / ${d.scope} / ${d.unit}`))].join('; ') || 'Unavailable'}</td>
-                                            <td>{point.publication_state?.reason_code ?? (Object.keys(point.metric_states).length ? `${Object.values(point.metric_states).filter(s => s.state === 'ok').length} observed measurements` : 'Measurements unavailable')}</td></tr>)}
-                                    </tbody></table></div></details>
-                                </>
-                                : <p>No canonical native measurements reported for this selection.</p>)}
-                        </>}
-                        {!useNative && <>
-                        {/* Summary Table */}
-                        <div className="bg-slate-800/50 rounded-xl p-6 border border-slate-700/50">
-                            <div className="flex flex-wrap items-center justify-between gap-2 mb-4">
-                                <h3 className="text-lg font-semibold text-white">Summary Statistics</h3>
-                                <StatsPanelControls kind="summary" statsRunId={comparison?.stats_run?.run_id} status={comparison?.stats_status} reason={comparison?.reason} onRecompute={(opts) => recomputeBatch.mutate(opts)} isRecomputing={recomputeBatch.isPending} />
-                            </div>
-                            <div className="overflow-x-auto">
-                                <table className="w-full text-sm">
-                                    <thead>
-                                        <tr className="border-b border-slate-700 text-slate-400">
-                                            <th className="px-4 py-2 text-left">Job</th>
-                                            <th className="px-4 py-2 text-center text-blue-400">Avg pLDDT</th>
-                                            <th className="px-4 py-2 text-center text-amber-400">Avg PAE</th>
-                                            <th className="px-4 py-2 text-center text-violet-400">Avg pTM</th>
-                                            <th className="px-4 py-2 text-center text-emerald-400">Designs</th>
-                                        </tr>
-                                    </thead>
-                                    <tbody className="divide-y divide-slate-800">
-                                        {tableRows.map((stat) => (
-                                            <tr key={stat.job_id} className="hover:bg-slate-800/30">
-                                                <td className="px-4 py-3 font-medium text-slate-200">{stat.job_name}</td>
-                                                <td className="px-4 py-3 text-center font-mono">{stat.avg_plddt?.toFixed(1) || '—'}</td>
-                                                <td className="px-4 py-3 text-center font-mono">{stat.avg_pae?.toFixed(1) || '—'}</td>
-                                                <td className="px-4 py-3 text-center font-mono">{stat.avg_ptm?.toFixed(2) || '—'}</td>
-                                                <td className="px-4 py-3 text-center font-mono">{stat.total_designs ?? '—'}</td>
-                                            </tr>
-                                        ))}
-                                    </tbody>
-                                </table>
-                            </div>
-                        </div>
-
-                        </>}
-                    </div>
                 ) : (
-                    <div className="text-center text-red-400">Failed to load comparison data</div>
+                    <>
+                        {canStructuralCompare && (
+                            <div
+                                role="tablist"
+                                aria-label="Comparison view mode"
+                                className="mb-6 flex flex-wrap items-center gap-2 border-b border-slate-800 pb-3"
+                            >
+                                <button
+                                    type="button"
+                                    role="tab"
+                                    aria-selected={activeCompareMode === 'metrics'}
+                                    onClick={() => setCompareMode('metrics')}
+                                    className={`rounded-lg px-3 py-1.5 text-xs font-semibold transition-colors ${activeCompareMode === 'metrics'
+                                        ? 'bg-blue-600 text-white'
+                                        : 'border border-slate-700 bg-slate-900/60 text-slate-300 hover:bg-slate-800 hover:text-white'
+                                        }`}
+                                >
+                                    Metrics &amp; Binder Compare
+                                </button>
+                                <button
+                                    type="button"
+                                    role="tab"
+                                    aria-selected={activeCompareMode === 'structural'}
+                                    onClick={() => setCompareMode('structural')}
+                                    className={`rounded-lg px-3 py-1.5 text-xs font-semibold transition-colors ${activeCompareMode === 'structural'
+                                        ? 'bg-blue-600 text-white'
+                                        : 'border border-slate-700 bg-slate-900/60 text-slate-300 hover:bg-slate-800 hover:text-white'
+                                        }`}
+                                >
+                                    Structural Cohort Compare ({structureBearingJobIds.length})
+                                </button>
+                            </div>
+                        )}
+
+                        {activeCompareMode === 'structural' ? (
+                            <Suspense fallback={<p role="status" className="text-sm text-slate-400">Loading structural cohort comparison…</p>}>
+                                <CohortStructuralComparePane
+                                    jobIds={structureBearingJobIds}
+                                    jobs={selectedCohortJobs}
+                                    allJobs={allCohortJobs}
+                                />
+                            </Suspense>
+                        ) : isLoading ? (
+                            <div className="h-full flex items-center justify-center">
+                                <div className="animate-spin rounded-full h-8 w-8 border-b-2 border-blue-500" />
+                            </div>
+                        ) : comparison || nativeMetrics ? (
+                            <div className="space-y-8">
+                                {useNative && <>
+                                    <Suspense fallback={<p>Loading native comparison…</p>}><NativeBinderComparison jobIds={selectedJobIds} launchContextId={launchContextId} /></Suspense>
+                                    {canonicalJobIds.length > 0 && (points.isError ? <p role="alert">Native comparison measurements could not be loaded.</p>
+                                        : points.isPending ? <p>Loading native measurements…</p>
+                                        : points.data.length ? <>
+                                            <ScientificAnalytics jobId={canonicalJobIds.length === 1 ? canonicalJobIds[0] : undefined} points={points.data} cohorts={comparison?.scientific_cohorts ?? []} statsRunId={comparison?.stats_run?.run_id} statsStatus={comparison?.stats_status} statsReason={comparison?.reason} onRecomputeSummary={(opts) => recomputeBatch.mutate(opts)} isRecomputingSummary={recomputeBatch.isPending} />
+                                            <details><summary>Retained native records and producer scopes</summary><div className="overflow-auto"><table className="text-left text-xs"><thead><tr><th>Design / owning Job</th><th>Producer version / scope / unit</th><th>Availability</th></tr></thead><tbody>
+                                                {points.data.map(point => <tr key={`${point.source_job_id}:${point.id}`}><td className="p-2">{point.name} ({point.id})<br />{point.source_job_id}</td>
+                                                    <td>{[...new Set(Object.values(point.metric_descriptors).map(d => `${d.producer_version} / ${d.scope} / ${d.unit}`))].join('; ') || 'Unavailable'}</td>
+                                                    <td>{point.publication_state?.reason_code ?? (Object.keys(point.metric_states).length ? `${Object.values(point.metric_states).filter(s => s.state === 'ok').length} observed measurements` : 'Measurements unavailable')}</td></tr>)}
+                                            </tbody></table></div></details>
+                                        </>
+                                        : <p>No canonical native measurements reported for this selection.</p>)}
+                                </>}
+                                {!useNative && <>
+                                {/* Summary Table */}
+                                <div className="bg-slate-800/50 rounded-xl p-6 border border-slate-700/50">
+                                    <div className="flex flex-wrap items-center justify-between gap-2 mb-4">
+                                        <h3 className="text-lg font-semibold text-white">Summary Statistics</h3>
+                                        <StatsPanelControls kind="summary" statsRunId={comparison?.stats_run?.run_id} status={comparison?.stats_status} reason={comparison?.reason} onRecompute={(opts) => recomputeBatch.mutate(opts)} isRecomputing={recomputeBatch.isPending} />
+                                    </div>
+                                    <div className="overflow-x-auto">
+                                        <table className="w-full text-sm">
+                                            <thead>
+                                                <tr className="border-b border-slate-700 text-slate-400">
+                                                    <th className="px-4 py-2 text-left">Job</th>
+                                                    <th className="px-4 py-2 text-center text-blue-400">Avg pLDDT</th>
+                                                    <th className="px-4 py-2 text-center text-amber-400">Avg PAE</th>
+                                                    <th className="px-4 py-2 text-center text-violet-400">Avg pTM</th>
+                                                    <th className="px-4 py-2 text-center text-emerald-400">Designs</th>
+                                                </tr>
+                                            </thead>
+                                            <tbody className="divide-y divide-slate-800">
+                                                {tableRows.map((stat) => (
+                                                    <tr key={stat.job_id} className="hover:bg-slate-800/30">
+                                                        <td className="px-4 py-3 font-medium text-slate-200">{stat.job_name}</td>
+                                                        <td className="px-4 py-3 text-center font-mono">{stat.avg_plddt?.toFixed(1) || '—'}</td>
+                                                        <td className="px-4 py-3 text-center font-mono">{stat.avg_pae?.toFixed(1) || '—'}</td>
+                                                        <td className="px-4 py-3 text-center font-mono">{stat.avg_ptm?.toFixed(2) || '—'}</td>
+                                                        <td className="px-4 py-3 text-center font-mono">{stat.total_designs ?? '—'}</td>
+                                                    </tr>
+                                                ))}
+                                            </tbody>
+                                        </table>
+                                    </div>
+                                </div>
+
+                                </>}
+                            </div>
+                        ) : (
+                            <div className="text-center text-red-400">Failed to load comparison data</div>
+                        )}
+                    </>
                 )}
             </div>
         </div>
