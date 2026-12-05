@@ -1203,8 +1203,8 @@ class GromacsEngine:
         solvent_coords = _solvent_coordinates_for(water_model, explicit_solvent)
         salt_molar = float(preparation.get("salt_molar", 0.15))
         padding_nm = max(1.5, float(preparation.get("padding_nm", 1.5)))
-        rmin_protein_nm = float(cph["rmin_protein_nm"]) if cph.get("rmin_protein_nm") is not None else 1.5
-        rmin_buffer_nm = float(cph["rmin_buffer_nm"]) if cph.get("rmin_buffer_nm") is not None else 2.0
+        rmin_protein_nm = float(cph["rmin_protein_nm"]) if cph.get("rmin_protein_nm") is not None else 2.0
+        rmin_buffer_nm = float(cph["rmin_buffer_nm"]) if cph.get("rmin_buffer_nm") is not None else 3.0
         rtol_buffer_nm = float(cph["rtol_buffer_nm"]) if cph.get("rtol_buffer_nm") is not None else 0.3
         default_pos_ion = "NA" if force_field.lower().startswith("amber") else "SOD"
         default_neg_ion = "CL" if force_field.lower().startswith("amber") else "CLA"
