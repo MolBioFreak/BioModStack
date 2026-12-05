@@ -154,18 +154,22 @@ def produce(tmp_path, monkeypatch, *, confidence=True, pae=True, cif=CIF):
         def fold(self, model, spi, **kwargs):
             observed.append((spi, kwargs))
             return samples
+    loaded = []
+    backends = []
     class Model:
         @classmethod
         def from_pretrained(cls, *args, **kwargs):
+            loaded.append((args, kwargs))
             return cls()
         def to(self, device): return self
         def eval(self): return self
+        def set_kernel_backend(self, backend):
+            backends.append(backend)
     modules = {
         'torch': dict(cuda=SimpleNamespace(is_available=lambda: False, device_count=lambda: 0)),
-        'esm.models.esmfold2': dict(ESMFold2InputBuilder=Builder,
+        'esm.models.esmfold2': dict(ESMFold2InputBuilder=Builder, EsmFold2Model=Model,
             **{key: lambda **kw: SimpleNamespace(**kw) for key in ('ProteinInput', 'DNAInput', 'RNAInput', 'LigandInput', 'StructurePredictionInput')}),
         'esm.utils.msa': dict(MSA=object),
-        'transformers.models.esmfold2.modeling_esmfold2': dict(ESMFold2Model=Model),
     }
     for name, values in modules.items():
         module = ModuleType(name)
@@ -195,6 +199,9 @@ def produce(tmp_path, monkeypatch, *, confidence=True, pae=True, cif=CIF):
     assert len(observed) == 1
     assert observed[0][0].sequences[0].sequence == 'ACD'
     assert observed[0][1]['num_diffusion_samples'] == 2
+    assert loaded[0][0][0] == 'biohub/ESMFold2.1-Fast'
+    assert loaded[0][1]['esmc_precision'] == 'fp8'
+    assert backends == ['fast']
     return output, samples
 
 
@@ -237,7 +244,7 @@ async def test_producer_ingest_fresh_api_sample_binding(tmp_path, monkeypatch, m
                 assert residue['values'] == [.005, .8, .4]
                 assert residue['axis']['confidence_scope'] == 'collapsed_residue'
                 assert residue['axis']['stored_units'] == 'percent'
-                assert 'c94ed8d' in residue['axis']['producer_version']
+                assert '0e49787' in residue['axis']['producer_version']
                 positions = residue['axis']['residues']
                 assert [r['chain_id'] for r in positions] == ['A', 'B', 'L']
                 assert [r['label_asym_id'] for r in positions] == ['X', 'Y', 'Z']

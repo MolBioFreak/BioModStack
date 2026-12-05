@@ -10,24 +10,63 @@ from sqlalchemy import select
 from database import Design, Job
 from services.core_protein_scientific_contract import revision_for_job, validate_metrics
 
-SCALAR_DIALECT = {'name': 'biohub_esmfold2_token_scalar_v1',
-    'esm_commit': 'c94ed8d763bbd7088b296949e5b401e8ea12073a',
-    'transformers_commit': '3a8956fb4d4ea16b0ec8e71deef2c2909b6a5cbf'}
-PRODUCER_VERSION = 'Biohub/esm@' + SCALAR_DIALECT['esm_commit'] + ';Biohub/transformers@' + SCALAR_DIALECT['transformers_commit']
-DESCRIPTORS = [dict(metric_key=key, unit='fraction' if key == 'plddt' else 'dimensionless', direction='higher_is_better',
-    scope='model_token_mean' if key == 'plddt' else 'model',
-    producer_version=PRODUCER_VERSION, derivation_version=SCALAR_DIALECT['name'])
-    for key in ('plddt', 'ptm', 'iptm')]
+SCALAR_DIALECT = {
+    'name': 'biohub_esmfold2_token_scalar_v1',
+    'esm_commit': '0e49787c701f63416d39b0007a2ee4269e740620',
+}
+LEGACY_SCALAR_DIALECTS = (
+    {
+        'name': 'biohub_esmfold2_token_scalar_v1',
+        'esm_commit': 'c94ed8d763bbd7088b296949e5b401e8ea12073a',
+        'transformers_commit': '3a8956fb4d4ea16b0ec8e71deef2c2909b6a5cbf',
+    },
+)
+ACCEPTED_SCALAR_DIALECTS = (SCALAR_DIALECT, *LEGACY_SCALAR_DIALECTS)
+
+
+def _producer_version_for_dialect(dialect):
+    if isinstance(dialect, dict):
+        esm_commit = dialect.get('esm_commit')
+        transformers_commit = dialect.get('transformers_commit')
+        if isinstance(esm_commit, str) and esm_commit:
+            if isinstance(transformers_commit, str) and transformers_commit:
+                return f'Biohub/esm@{esm_commit};Biohub/transformers@{transformers_commit}'
+            return f'Biohub/esm@{esm_commit}'
+    return 'Biohub/esm@' + SCALAR_DIALECT['esm_commit']
+
+
+PRODUCER_VERSION = _producer_version_for_dialect(SCALAR_DIALECT)
+
+
+def _descriptors_for_dialect(dialect):
+    producer_version = _producer_version_for_dialect(dialect)
+    derivation_version = (
+        dialect['name']
+        if isinstance(dialect, dict) and isinstance(dialect.get('name'), str)
+        else SCALAR_DIALECT['name']
+    )
+    return [
+        dict(metric_key=key, unit='fraction' if key == 'plddt' else 'dimensionless', direction='higher_is_better',
+             scope='model_token_mean' if key == 'plddt' else 'model',
+             producer_version=producer_version, derivation_version=derivation_version)
+        for key in ('plddt', 'ptm', 'iptm')
+    ]
+
+
+DESCRIPTORS = _descriptors_for_dialect(SCALAR_DIALECT)
 
 
 def scalar_block(payload, *, candidate_id, document_id, artifact_sha256):
     source = dict(candidate_id=candidate_id, document_id=document_id, artifact_sha256=artifact_sha256)
+    dialect = payload.get('scalar_dialect')
+    verified_dialect = dialect in ACCEPTED_SCALAR_DIALECTS
+    descriptors = _descriptors_for_dialect(dialect) if verified_dialect else DESCRIPTORS
     records = []
-    for descriptor in DESCRIPTORS:
+    for descriptor in descriptors:
         key = 'plddt_mean' if descriptor['metric_key'] == 'plddt' else descriptor['metric_key']
         value = payload.get(key)
         state, reason = 'ok', None
-        if payload.get('scalar_dialect') != SCALAR_DIALECT:
+        if not verified_dialect:
             state, reason = 'unavailable', 'unverified_scalar_dialect'
         elif (payload.get('scalar_states') or {}).get(key) == 'invalid':
             state, reason = 'invalid', 'invalid_native_scalar'
@@ -38,7 +77,7 @@ def scalar_block(payload, *, candidate_id, document_id, artifact_sha256):
         records.append(dict(descriptor, state=state, value=value if state == 'ok' else None,
                             reason_code=reason, source=source))
     return dict(schema_version=1, producer='esmfold2', candidate_id=candidate_id,
-        document_id=document_id, metrics=validate_metrics(records, DESCRIPTORS, expected_source=source))
+        document_id=document_id, metrics=validate_metrics(records, descriptors, expected_source=source))
 
 
 def canonical_bytes(value):
@@ -221,6 +260,9 @@ def scalar_records_from_publication(design, job, read):
 
 
 CONFIDENCE_DIALECT = {**SCALAR_DIALECT, 'name': 'biohub_esmfold2_native_confidence_v1'}
+ACCEPTED_CONFIDENCE_DIALECTS = tuple(
+    {**dialect, 'name': 'biohub_esmfold2_native_confidence_v1'} for dialect in ACCEPTED_SCALAR_DIALECTS
+)
 _ERRORS = (ValueError, TypeError, KeyError, IndexError, OSError, RuntimeError, BadZipFile, EOFError)
 
 
@@ -267,7 +309,7 @@ def _cif_residue_confidence(selected):
     """
     from io import StringIO
     from Bio.PDB.MMCIF2Dict import MMCIF2Dict
-    if selected['source_kind'] != 'mmcif' or selected['payload'].get('scalar_dialect') != SCALAR_DIALECT:
+    if selected['source_kind'] != 'mmcif' or selected['payload'].get('scalar_dialect') not in ACCEPTED_SCALAR_DIALECTS:
         raise ValueError('unverified_esmfold2_cif_confidence_dialect')
     table = MMCIF2Dict(StringIO(selected['snapshots']['structure'].decode('utf-8')))
     scores = table['_atom_site.B_iso_or_equiv']
@@ -301,7 +343,8 @@ def _cif_residue_confidence(selected):
         grouped.setdefault(key, (residue, value))
     axis = dict(_binding(selected), source_sha256=selected['artifacts']['structure']['sha256'],
         residues=[dict(r, index=i) for i, (r, _) in enumerate(grouped.values())],
-        producer_version=PRODUCER_VERSION, confidence_scope='collapsed_residue', stored_units='percent')
+        producer_version=_producer_version_for_dialect(selected['payload'].get('scalar_dialect')),
+        confidence_scope='collapsed_residue', stored_units='percent')
     return axis, [value for _, value in grouped.values()]
 
 
@@ -328,7 +371,7 @@ async def compute_persisted_native_metric(design, metric, session, *, selected=N
 def _native_pae(selected):
     import numpy as np
     from io import BytesIO
-    if selected['payload'].get('confidence_dialect') != CONFIDENCE_DIALECT:
+    if selected['payload'].get('confidence_dialect') not in ACCEPTED_CONFIDENCE_DIALECTS:
         raise ValueError('unverified_native_confidence_dialect')
     with np.load(BytesIO(selected['snapshots']['native_confidence']), allow_pickle=False) as arrays:
         if arrays['sample_id'].item() != selected['block']['candidate_id']:
@@ -347,7 +390,7 @@ def _native_pae(selected):
             values = arrays[key] if key in arrays else None
             metadata[key] = values.tolist() if values is not None and values.shape == (n,) and values.dtype.kind in 'iu' else [None] * n
         axis = dict(_binding(selected), source_sha256=selected['artifacts']['structure']['sha256'],
-            axis_kind='model_token', producer_version=PRODUCER_VERSION,
+            axis_kind='model_token', producer_version=_producer_version_for_dialect(selected['payload'].get('confidence_dialect')),
             mapping_reason='native_token_to_structure_mapping_unavailable', orientation='native_output_order',
             tokens=[dict(index=i, **{k: v[i] for k, v in metadata.items()}) for i in range(n)])
         return axis, matrix
@@ -359,7 +402,7 @@ async def compute_persisted_pae(design, params, session, *, selected=None):
         if selected['design_id'] != design.id:
             raise ValueError('foreign_selected_native_snapshot')
         if 'native_confidence' not in selected['artifacts']:
-            reason = ('native_pae_not_reported' if selected['payload'].get('confidence_dialect') == CONFIDENCE_DIALECT
+            reason = ('native_pae_not_reported' if selected['payload'].get('confidence_dialect') in ACCEPTED_CONFIDENCE_DIALECTS
                       else 'not_retained_by_producer')
             result = _unavailable(design, 'pae', reason)
         else:

@@ -6201,14 +6201,14 @@ def _apply_model_specific_nextflow_params(
         if variant not in {'fast', 'full'}:
             variant = 'fast'
         params['esmf_model_variant'] = variant
-        default_model_id = 'biohub/ESMFold2' if variant == 'full' else 'biohub/ESMFold2-Fast'
+        default_model_id = 'biohub/ESMFold2.1' if variant == 'full' else 'biohub/ESMFold2.1-Fast'
         current_model_id = str(params.get('esmf_model_id_or_path') or '').strip()
         if (
             not current_model_id
             or (
                 ui_model_variant_present
                 and not ui_model_path_present
-                and current_model_id in {'biohub/ESMFold2-Fast', 'biohub/ESMFold2'}
+                and current_model_id in {'biohub/ESMFold2-Fast', 'biohub/ESMFold2', 'biohub/ESMFold2.1-Fast', 'biohub/ESMFold2.1'}
                 and current_model_id != default_model_id
             )
         ):

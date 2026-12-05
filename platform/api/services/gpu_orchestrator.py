@@ -265,7 +265,7 @@ VRAM_PROFILES = {
     # ──────────────────────────────────────────────────────────────────────────
     'antibody_child': {'base': 6000, 'scale': 25},  # Antibody validation (Boltz + scoring) ~6-8GB
     'maturation_child': {'base': 18500, 'scale': 25},  # PPIFlow child jobs need one-per-24/32GB GPU, not startup VRAM
-    'esmfold2': {'base': 22000, 'scale': 35},  # Canonical ESMFold2 high-pressure profile
+    'esmfold2': {'base': 8000, 'scale': 50},  # Measured RTX 5060 Ti (ESMFold2.1 fp8+bf16): 7.8-7.9 GiB @ 76 res, 8.6 GiB @ 400 res
 
     'nanopore': {'base': 12288, 'scale': 0},        # Display estimate; packing books nanopore_vram_fraction of the card
     'default': {'base': 6000, 'scale': 25},     # Conservative fallback
@@ -274,7 +274,6 @@ VRAM_PROFILES = {
 # Models that need heavy GPUs (exclude 5060 Ti)
 HEAVY_MODELS = {
     'maturation_child',
-    'esmfold2',
 }
 PROTENIX_MODELS = {'protenix', 'protenix_esm', 'protenix_mini_esm'}
 

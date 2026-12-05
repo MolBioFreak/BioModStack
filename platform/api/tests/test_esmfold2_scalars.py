@@ -33,6 +33,8 @@ def test_runner_serializes_malformed_and_missing_scalars_without_nan():
 
 
 DIALECT = {'name': 'biohub_esmfold2_token_scalar_v1',
+    'esm_commit': '0e49787c701f63416d39b0007a2ee4269e740620'}
+LEGACY_DIALECT = {'name': 'biohub_esmfold2_token_scalar_v1',
     'esm_commit': 'c94ed8d763bbd7088b296949e5b401e8ea12073a',
     'transformers_commit': '3a8956fb4d4ea16b0ec8e71deef2c2909b6a5cbf'}
 
@@ -71,3 +73,20 @@ async def test_native_scalars_persist_without_magnitude_inference(tmp_path, valu
                 await verified_esmfold2_design(row, session)
     finally:
         await engine.dispose()
+
+
+def test_legacy_scalar_dialect_remains_accepted_with_original_producer_version():
+    from services.esmfold2_scientific_consumer import scalar_block
+    block = scalar_block(
+        {'scalar_dialect': LEGACY_DIALECT, 'plddt_mean': 0.8, 'ptm': 0.7, 'iptm': 0.5},
+        candidate_id='legacy_000',
+        document_id='legacy_000.metrics.json',
+        artifact_sha256='a' * 64,
+    )
+    metrics = {m['metric_key']: m for m in block['metrics']}
+    assert metrics['plddt']['state'] == 'ok'
+    assert metrics['plddt']['value'] == 0.8
+    assert metrics['plddt']['producer_version'] == (
+        'Biohub/esm@c94ed8d763bbd7088b296949e5b401e8ea12073a;'
+        'Biohub/transformers@3a8956fb4d4ea16b0ec8e71deef2c2909b6a5cbf'
+    )

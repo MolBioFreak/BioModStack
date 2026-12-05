@@ -82,9 +82,9 @@ def test_global_margin_inheritance_and_explicit_zero_override_change_admission()
     assert len(pack_jobs_to_gpus([job], [gpu], 0.9, explicit_zero)) == 1
 
 
-def test_canonical_esmfold2_has_heavy_22gb_reservation() -> None:
-    assert VRAM_PROFILES["esmfold2"]["base"] >= 22000
-    assert "esmfold2" in HEAVY_MODELS
+def test_canonical_esmfold2_uses_measured_fp8_bf16_reservation() -> None:
+    assert 8000 <= VRAM_PROFILES["esmfold2"]["base"] < 16000
+    assert "esmfold2" not in HEAVY_MODELS
     assert "esmfold" not in HEAVY_MODELS
 
 

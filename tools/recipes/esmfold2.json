@@ -14,7 +14,7 @@
     {
       "filename": "esmfold2.sif",
       "def": "apptainer/esmfold2.def",
-      "approx_size_gb": 12
+      "approx_size_gb": 9
     }
   ],
   "weights": [
@@ -26,7 +26,7 @@
       ],
       "fetch": {
         "type": "manual",
-        "instructions": "Model files are read from <weights>/esmfold2/hf_home (a Hugging Face cache). See docs/ESMFold2_Acquisition_Release_Gap.md for which upstream repositories and revisions to download into it."
+        "instructions": "Model files are read from <weights>/esmfold2/hf_home (a Hugging Face cache containing biohub/ESMFold2.1-Fast, biohub/ESMFold2.1, and biohub/ESMFold2 ccd.pkl). See scripts/probes/esmfold2_upstream_inventory.py and docs/ESMFold2_Native_Fidelity.md for pinned upstream revisions."
       }
     }
   ]

@@ -114,16 +114,11 @@ def run(output):
     # Inert model boundary: exercise actual writer and resident caller, not inference.
     from types import SimpleNamespace
     from unittest.mock import patch
-    # Model module eagerly initializes Triton even for CPU import. Replace this
-    # entire model boundary, never enable GPU access to qualify a writer.
-    from types import ModuleType
-    model_module = ModuleType('transformers.models.esmfold2.modeling_esmfold2')
+    import esm.models.esmfold2 as esmfold2_pkg
     class ESMFold2Model:
         @classmethod
         def from_pretrained(cls, *args, **kwargs):
             raise AssertionError('real model construction forbidden')
-    model_module.ESMFold2Model = ESMFold2Model
-    sys.modules[model_module.__name__] = model_module
     from Bio.PDB import PDBParser, MMCIFIO
     from io import StringIO
     structure = PDBParser(QUIET=True).get_structure('fixture', str(pdb))
@@ -147,7 +142,7 @@ def run(output):
         writer_requests.append({'argv':['--sequence','ACMS','--sequence-name',name,
             '--output-dir',str(output/'writer'/name),'--device','cpu','--seed','0',
             '--num-loops','2','--num-sampling-steps','7','--num-diffusion-samples','2']})
-    with patch.object(ESMFold2Model, 'from_pretrained', return_value=InertModel()) as load, patch.object(ESMFold2InputBuilder, 'fold', inert_fold):
+    with patch.object(esmfold2_pkg, 'EsmFold2Model', ESMFold2Model), patch.object(ESMFold2Model, 'from_pretrained', return_value=InertModel()) as load, patch.object(ESMFold2InputBuilder, 'fold', inert_fold):
         run_requests(writer_requests)
         assert load.call_count == 1
     assert len(calls) == 2 and all(c['seed'] == 0 and c['num_loops'] == 2 and c['num_sampling_steps'] == 7 and c['num_diffusion_samples'] == 2 for c in calls)

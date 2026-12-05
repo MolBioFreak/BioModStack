@@ -62,7 +62,8 @@ export const MODEL_DOCUMENTATION_LINKS = {
     ],
     esmfold2: [
         { label: 'Biohub ESM GitHub', href: 'https://github.com/Biohub/esm' },
-        { label: 'ESMFold2-Fast HF', href: 'https://huggingface.co/biohub/ESMFold2-Fast' },
+        { label: 'ESMFold2.1 HF', href: 'https://huggingface.co/biohub/ESMFold2.1' },
+        { label: 'ESMFold2.1-Fast HF', href: 'https://huggingface.co/biohub/ESMFold2.1-Fast' },
         { label: 'ESM protein paper', href: 'https://biohub.ai/papers/esm_protein.pdf' },
     ],
     fampnn: [

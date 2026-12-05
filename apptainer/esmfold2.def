@@ -3,10 +3,10 @@ From: nvidia/cuda:13.5.0-cudnn-devel-ubuntu24.04
 
 %labels
     Author BioModStack
-    Version 0.1.0
-    Description Biohub ESMFold2 experimental runtime pinned for local BMS all-atom protein/complex folding
-    BiohubESMCommit d49ee4606ea4a95a8bc7388171a6e21fefdf1c26
-    BiohubTransformersCommit 3a8956fb4d4ea16b0ec8e71deef2c2909b6a5cbf
+    Version 0.2.0
+    Description Biohub ESMFold2.1 (esm v3.5.1) runtime pinned for local BMS all-atom protein/complex folding
+    BiohubESMVersion 3.5.1
+    BiohubESMCommit 0e49787c701f63416d39b0007a2ee4269e740620
 
 %post
     set -eu
@@ -44,7 +44,9 @@ From: nvidia/cuda:13.5.0-cudnn-devel-ubuntu24.04
             ;;
     esac
     UV_TMP="$(mktemp -d)"
-    curl -fsSL --retry 3 --retry-delay 2         "https://github.com/astral-sh/uv/releases/download/${UV_VERSION}/uv-${UV_TARGET}.tar.gz"         -o "${UV_TMP}/uv.tar.gz"
+    curl -fsSL --retry 3 --retry-delay 2 \
+        "https://github.com/astral-sh/uv/releases/download/${UV_VERSION}/uv-${UV_TARGET}.tar.gz" \
+        -o "${UV_TMP}/uv.tar.gz"
     printf '%s  %s\n' "${UV_SHA256}" "${UV_TMP}/uv.tar.gz" | sha256sum -c -
     tar -xzf "${UV_TMP}/uv.tar.gz" -C "${UV_TMP}"
     install -D -m 0755 "${UV_TMP}/uv-${UV_TARGET}/uv" /usr/local/bin/uv
@@ -65,13 +67,22 @@ From: nvidia/cuda:13.5.0-cudnn-devel-ubuntu24.04
     export UV_DEFAULT_INDEX="https://pypi.org/simple"
     printf '%s\n' 'torch==2.15.0+cu134' 'torchvision==0.29.2+cu134' 'torchaudio==2.11.1+cu134' > "$UV_CONSTRAINT"
     # PyTorch release built for CUDA 13.4 (includes RTX 50-series sm_120 kernels).
-    uv pip install --python /opt/esmfold2/.venv/bin/python --compile --no-cache         torch==2.15.0+cu134 torchvision==0.29.2+cu134 torchaudio==2.11.1+cu134         --index https://download.pytorch.org/whl/cu134 --default-index https://pypi.org/simple
+    uv pip install --python /opt/esmfold2/.venv/bin/python --compile --no-cache \
+        torch==2.15.0+cu134 torchvision==0.29.2+cu134 torchaudio==2.11.1+cu134 \
+        --index https://download.pytorch.org/whl/cu134 --default-index https://pypi.org/simple
 
-    # Biohub ESM pulls the pinned Biohub transformers fork from pyproject.toml.
-    uv pip install \
-        "git+https://github.com/Biohub/esm.git@d49ee4606ea4a95a8bc7388171a6e21fefdf1c26"
+    # Biohub ESM v3.5.1 (native EsmFold2Model, Triton fused/fast kernels, fp8 ESMC, transformers>=5.16).
+    uv pip install --index-strategy unsafe-best-match --no-cache \
+        "git+https://github.com/Biohub/esm.git@0e49787c701f63416d39b0007a2ee4269e740620"
 
-    uv pip install --index-strategy unsafe-best-match huggingface_hub safetensors accelerate
+    # Optional sm_90a / row-sharded pair kernels (H100 fast/big acceleration; safely inactive on other GPUs).
+    if [ "$(uname -m)" = "x86_64" ] || [ "$(uname -m)" = "amd64" ]; then
+        uv pip install --index-strategy unsafe-best-match --no-cache \
+            "https://github.com/evolutionaryscale/wheels/releases/download/opt-core/v0.5.228.0/opt_core-0.5.228.0-py3-none-any.whl" \
+            "cuda-bindings>=13.3,<14"
+    fi
+
+    uv pip install --index-strategy unsafe-best-match --no-cache huggingface_hub safetensors accelerate
     uv pip freeze > /opt/esmfold2/requirements.lock 2>/dev/null || true
 
 %environment
@@ -84,20 +95,19 @@ From: nvidia/cuda:13.5.0-cudnn-devel-ubuntu24.04
     export XDG_CACHE_HOME=/cache/general
     export TRITON_CACHE_DIR=/cache/triton
     export MPLCONFIGDIR=/cache/matplotlib
+    export PYTORCH_CUDA_ALLOC_CONF=${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}
 
 %test
     . /opt/esmfold2/.venv/bin/activate
-    python3 -c "import torch; print(torch.__version__)"
-    # Do not import transformers.models.esmfold2.modeling_esmfold2 during image
-    # build: Triton initializes an active CUDA driver at import time, and the
-    # Dockerized Apptainer builder does not expose the host NVIDIA driver.
-    python3 -c "from esm.models.esmfold2 import ESMFold2InputBuilder, ProteinInput, StructurePredictionInput; import transformers; print('ESMFold2 runtime package imports ok')"
+    python3 -c "import importlib.util, torch, transformers, triton; print('torch', torch.__version__, 'transformers', transformers.__version__, 'triton', triton.__version__, 'opt_core_spec', bool(importlib.util.find_spec('opt_core')))"
+    python3 -c "from esm.models.esmfold2 import EsmFold2Model, ESMFold2InputBuilder, ProteinInput, StructurePredictionInput, MSA; print('ESMFold2 v3.5.1 runtime package imports ok')"
 
 %help
-    BioModStack ESMFold2 experimental runtime.
+    BioModStack ESMFold2.1 (Biohub esm v3.5.1) runtime.
 
     Scope:
-    - pinned Biohub ESM runtime for local ESMFold2-Fast protein and complex folds
+    - pinned Biohub ESM v3.5.1 runtime for local ESMFold2.1-Fast and ESMFold2.1 protein and complex folds
+    - native EsmFold2Model with fp8 ESMC backbone, Triton fast/fused kernels, and optional H100 opt_core kernels
     - supports protein, DNA/RNA, ligand, local PDB sequence-source, and user MSA inputs
     - PDB coordinates are sequence sources only; no structural-template conditioning is claimed here
     - no Biohub remote API path
@@ -105,5 +115,5 @@ From: nvidia/cuda:13.5.0-cudnn-devel-ubuntu24.04
       $BMS_WEIGHTS/esmfold2/hf_home on the host
 
     Upstream pins:
-    - Biohub/esm@d49ee4606ea4a95a8bc7388171a6e21fefdf1c26
-    - Biohub/transformers@3a8956fb4d4ea16b0ec8e71deef2c2909b6a5cbf
+    - Biohub/esm@0e49787c701f63416d39b0007a2ee4269e740620 (v3.5.1)
+    - opt_core v0.5.228.0 (x86_64 optional H100 / row-sharded pair kernels)

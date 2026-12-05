@@ -15,9 +15,8 @@ import urllib.error
 import urllib.request
 
 PINS = {
-    "biohub/ESMFold2-Fast": "0438ea0d932a314950665e0b4d0af4322ae88250",
-    "biohub/ESMFold2": "e1e189d0f5fb70c2693da2332eca4443c0ccccd6",
-    "biohub/ESMC-6B": "89c554c46a44d825fbfbe3ce2a6bdc539770bdaa",
+    "biohub/ESMFold2.1-Fast": "73e24c78cc3e437bb9b151a80abd375f24030c60",
+    "biohub/ESMFold2.1": "3d5aa4942daeadab5a45d5485193e59848a62100",
 }
 LIMIT = 1024 * 1024
 
@@ -72,14 +71,17 @@ def inventory(repo, revision, metadata, fetch=read_small):
                           candidate_resolve_url=url, verification=basis))
     if "config.json" not in seen:
         raise ValueError("missing model configuration")
-    if repo.endswith("ESMC-6B"):
+    if repo.endswith("ESMC-6B") or "model.safetensors.index.json" in seen:
         index = bodies.get("model.safetensors.index.json", {})
         shards = set(index.get("weight_map", {}).values())
         actual = {name for name in seen if name.endswith(".safetensors")}
         if not shards or shards != actual:
             raise ValueError("index/shard closure mismatch")
-    elif bodies["config.json"].get("esmc_id") != "biohub/ESMC-6B":
-        raise ValueError("unreviewed language-model dependency")
+    if not repo.endswith("ESMC-6B"):
+        cfg = bodies["config.json"]
+        bundled_esmc = isinstance(cfg.get("esmc_config"), dict) and bool(cfg["esmc_config"])
+        if not bundled_esmc and cfg.get("esmc_id") != "biohub/ESMC-6B":
+            raise ValueError("unreviewed language-model dependency")
     return dict(repository=repo, revision=revision, license_card=metadata.get("cardData", {}),
                 files=sorted(files, key=lambda item: item["path"]),
                 size_bytes=sum(item["size_bytes"] for item in files))
