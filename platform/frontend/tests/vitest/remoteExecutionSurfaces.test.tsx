@@ -674,14 +674,14 @@ describe('remote execution operator surfaces', () => {
         const post = vi.spyOn(api, 'post').mockRejectedValue(new Error('Selected worker unavailable'));
         await expect(submitJob(job)).rejects.toThrow('Selected worker unavailable');
         expect(post).toHaveBeenCalledTimes(1);
-        expect(post.mock.calls[0][1]).toEqual({ ...job, execution_target_id: readyTarget.id, execution_policy: { remote_result_policy: 'manual' } });
+        expect(post.mock.calls[0][1]).toEqual({ ...job, execution_target_id: readyTarget.id, execution_policy: { remote_result_policy: 'automatic' } });
         await act(async () => localButton.click());
         expect(window.sessionStorage.getItem(EXECUTION_TARGET_STORAGE_KEY)).toBeNull();
         expect(localButton.getAttribute('aria-pressed')).toBe('true');
         post.mockResolvedValue(response({}));
         await submitJob(job);
         expect(post).toHaveBeenCalledTimes(2);
-        expect(post.mock.calls[1][1]).toEqual({ ...job, execution_target_id: null, execution_policy: { remote_result_policy: 'manual' } });
+        expect(post.mock.calls[1][1]).toEqual({ ...job, execution_target_id: null, execution_policy: { remote_result_policy: 'automatic' } });
         await act(async () => root.unmount());
         client.clear();
     });

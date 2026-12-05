@@ -162,6 +162,11 @@ export function UnifiedInputModal({
                                                         <div>
                                                             <div className={`font-medium ${isSelected ? 'text-blue-300' : 'text-slate-300'}`}>
                                                                 Chain {chain.id}
+                                                                {chain.name && (
+                                                                    <span className="ml-2 text-xs font-normal text-slate-400">
+                                                                        · {chain.name}
+                                                                    </span>
+                                                                )}
                                                             </div>
                                                         </div>
                                                     </div>

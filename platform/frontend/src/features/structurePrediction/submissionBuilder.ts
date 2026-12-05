@@ -211,6 +211,11 @@ export function buildStructureSubmission(
         }
     }
 
+    if (input.chainLabels && Object.keys(input.chainLabels).length > 0) {
+        // Presentation-only display labels; never mutates model inference payloads.
+        params.chain_labels = { ...input.chainLabels };
+    }
+
     if (batchEntries.length > 0) {
         params.sequence_batch_entries = batchEntries;
         params.sequence_batch_input = input.sequenceBatchInput;

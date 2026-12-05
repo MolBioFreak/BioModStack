@@ -51,6 +51,7 @@ export interface Residue {
 
 export interface Chain {
     id: string;
+    name?: string;
     sequence: string;
     residues: Residue[];
     length: number;
@@ -69,6 +70,7 @@ export interface ParsedPDB {
     models: PDBModel[];
     title?: string;
     format?: StructureFormat;
+    chainNames?: Record<string, string>;
 }
 
 export interface FormatResidueDisplayOptions {
@@ -114,7 +116,10 @@ function compareICodes(a?: string, b?: string): number {
     return left < right ? -1 : 1;
 }
 
-function finalizeChains(chainMap: Map<string, Map<string, ResidueEntry>>): Chain[] {
+function finalizeChains(
+    chainMap: Map<string, Map<string, ResidueEntry>>,
+    chainNames?: ReadonlyMap<string, string>,
+): Chain[] {
     const chains: Chain[] = [];
     for (const [id, entryMap] of chainMap.entries()) {
         const residues = Array.from(entryMap.values(), (entry) => entry.residue);
@@ -126,8 +131,10 @@ function finalizeChains(chainMap: Map<string, Map<string, ResidueEntry>>): Chain
             ...residue,
             seqIndex: idx + 1,
         }));
+        const name = chainNames?.get(id)?.trim();
         chains.push({
             id,
+            ...(name ? { name } : {}),
             sequence: indexedResidues.map((r) => r.aa).join(''),
             residues: indexedResidues,
             length: indexedResidues.length,
@@ -135,6 +142,103 @@ function finalizeChains(chainMap: Map<string, Map<string, ResidueEntry>>): Chain
     }
     chains.sort((a, b) => a.id.localeCompare(b.id));
     return chains;
+}
+
+const WATER_RESNAMES = new Set(['HOH', 'WAT', 'DOD', 'H2O']);
+
+function normalizeChainDescription(raw: string | undefined): string | undefined {
+    if (!raw) return undefined;
+    const cleaned = raw.replace(/\s+/g, ' ').replace(/;+\s*$/, '').trim();
+    if (!cleaned || cleaned === '.' || cleaned === '?' || cleaned.toLowerCase() === 'water') return undefined;
+    return cleaned;
+}
+
+function extractPdbChainNames(lines: string[]): Map<string, string> {
+    const chainNames = new Map<string, string>();
+    const compndParts: string[] = [];
+    const hetNames = new Map<string, string>();
+    const hetChainResNames = new Map<string, string>();
+
+    for (const rawLine of lines) {
+        const line = rawLine.replace(/\r$/, '');
+        if (line.startsWith('COMPND')) {
+            const text = line.slice(10).trim();
+            if (text) compndParts.push(text);
+            continue;
+        }
+        if (line.startsWith('HETNAM')) {
+            const hetId = line.slice(11, 14).trim().toUpperCase();
+            const desc = line.slice(15).trim();
+            if (hetId && desc && !WATER_RESNAMES.has(hetId)) {
+                const prev = hetNames.get(hetId);
+                hetNames.set(hetId, prev ? `${prev} ${desc}` : desc);
+            }
+            continue;
+        }
+        if (line.startsWith('HETATM')) {
+            const resName = line.slice(17, 20).trim().toUpperCase();
+            const chainId = line.slice(21, 22).trim();
+            if (chainId && resName && !AA3TO1[resName] && !WATER_RESNAMES.has(resName) && !hetChainResNames.has(chainId)) {
+                hetChainResNames.set(chainId, resName);
+            }
+        }
+    }
+
+    if (compndParts.length > 0) {
+        const joined = compndParts.join(' ');
+        const directives = joined.split(';');
+        let currentMolecule = '';
+        let currentChains: string[] = [];
+        let lastKey = '';
+
+        const flushMol = () => {
+            const molecule = normalizeChainDescription(currentMolecule);
+            if (molecule && currentChains.length > 0) {
+                for (const cid of currentChains) {
+                    if (cid && !chainNames.has(cid)) chainNames.set(cid, molecule);
+                }
+            }
+            currentMolecule = '';
+            currentChains = [];
+            lastKey = '';
+        };
+
+        for (const rawDirective of directives) {
+            const piece = rawDirective.trim();
+            if (!piece) continue;
+            const match = /^(MOL_ID|MOLECULE|CHAIN|FRAGMENT|SYNONYM|EC|ENGINEERED|MUTATION|BIOLOGICAL_UNIT|OTHER_DETAILS)\s*:\s*(.*)$/i.exec(piece);
+            if (!match) {
+                if (lastKey === 'MOLECULE') {
+                    currentMolecule = currentMolecule ? `${currentMolecule}; ${piece}` : piece;
+                }
+                continue;
+            }
+            const key = match[1].toUpperCase();
+            const value = match[2].trim();
+            lastKey = key;
+            if (key === 'MOL_ID') {
+                flushMol();
+                lastKey = key;
+            } else if (key === 'MOLECULE') {
+                currentMolecule = value;
+            } else if (key === 'CHAIN') {
+                const parsed = value
+                    .split(',')
+                    .map((token) => token.trim())
+                    .filter((token) => Boolean(token) && token.toUpperCase() !== 'NULL');
+                currentChains.push(...parsed);
+            }
+        }
+        flushMol();
+    }
+
+    for (const [chainId, resName] of hetChainResNames.entries()) {
+        if (chainNames.has(chainId)) continue;
+        const desc = normalizeChainDescription(hetNames.get(resName));
+        if (desc) chainNames.set(chainId, desc);
+    }
+
+    return chainNames;
 }
 
 function upsertChainResidue(
@@ -154,7 +258,7 @@ function upsertChainResidue(
     }
 }
 
-function parseChainsFromLines(lines: string[]): Chain[] {
+function parseChainsFromLines(lines: string[], chainNames?: ReadonlyMap<string, string>): Chain[] {
     const chainMap = new Map<string, Map<string, ResidueEntry>>();
 
     for (const line of lines) {
@@ -183,7 +287,7 @@ function parseChainsFromLines(lines: string[]): Chain[] {
         );
     }
 
-    return finalizeChains(chainMap);
+    return finalizeChains(chainMap, chainNames);
 }
 
 function buildModelContent(headerLines: string[], bodyLines: string[]): string {
@@ -194,19 +298,26 @@ function buildModelContent(headerLines: string[], bodyLines: string[]): string {
     return `${merged.join('\n')}\n`;
 }
 
-function createModel(index: number, modelNumber: number, headerLines: string[], bodyLines: string[]): PDBModel | null {
+function createModel(
+    index: number,
+    modelNumber: number,
+    headerLines: string[],
+    bodyLines: string[],
+    chainNames?: ReadonlyMap<string, string>,
+): PDBModel | null {
     if (bodyLines.length === 0) return null;
     return {
         index,
         modelNumber,
         label: `Model ${modelNumber}`,
-        chains: parseChainsFromLines(bodyLines),
+        chains: parseChainsFromLines(bodyLines, chainNames),
         content: buildModelContent(headerLines, bodyLines),
     };
 }
 
 export function parsePDB(pdbContent: string): ParsedPDB & { format: 'pdb' } {
     const lines = pdbContent.split(/\r?\n/);
+    const chainNames = extractPdbChainNames(lines);
     const headerLines: string[] = [];
     const defaultBodyLines: string[] = [];
     const models: PDBModel[] = [];
@@ -219,7 +330,7 @@ export function parsePDB(pdbContent: string): ParsedPDB & { format: 'pdb' } {
 
     const pushCurrentModel = () => {
         if (!insideModel || currentModelNumber == null) return;
-        const model = createModel(modelIndex, currentModelNumber, headerLines, currentModelLines);
+        const model = createModel(modelIndex, currentModelNumber, headerLines, currentModelLines, chainNames);
         if (model) {
             models.push(model);
         }
@@ -271,17 +382,19 @@ export function parsePDB(pdbContent: string): ParsedPDB & { format: 'pdb' } {
     pushCurrentModel();
 
     if (models.length === 0) {
-        const fallbackModel = createModel(1, 1, headerLines, defaultBodyLines);
+        const fallbackModel = createModel(1, 1, headerLines, defaultBodyLines, chainNames);
         if (fallbackModel) {
             models.push(fallbackModel);
         }
     }
 
+    const chainNamesRecord = chainNames.size > 0 ? Object.fromEntries(chainNames.entries()) : undefined;
     return {
         chains: models[0]?.chains ?? [],
         models,
         title: title.trim() || undefined,
         format: 'pdb',
+        ...(chainNamesRecord ? { chainNames: chainNamesRecord } : {}),
     };
 }
 
@@ -468,9 +581,204 @@ function extractStructTitle(lines: string[]): string | undefined {
     return undefined;
 }
 
+function extractMmCifCategoryRows(lines: string[], categoryPrefix: string): Array<Record<string, string>> {
+    const rows: Array<Record<string, string>> = [];
+    const kvRow: Record<string, string> = {};
+    let inSemicolon = false;
+    let seenDataBlock = false;
+
+    for (let i = 0; i < lines.length; i += 1) {
+        const line = lines[i];
+        if (inSemicolon) {
+            if (line.startsWith(';')) inSemicolon = false;
+            continue;
+        }
+        if (line.startsWith(';')) {
+            inSemicolon = true;
+            continue;
+        }
+
+        const tokens = tokenizeCifLine(line);
+        if (tokens.length === 0) continue;
+
+        const first = tokens[0];
+        if (!first.quoted && /^data_/i.test(first.value)) {
+            if (seenDataBlock) break;
+            seenDataBlock = true;
+            continue;
+        }
+
+        if (!first.quoted && first.value === 'loop_') {
+            const headers: string[] = [];
+            let cursor = i + 1;
+            while (cursor < lines.length) {
+                const hTokens = tokenizeCifLine(lines[cursor]);
+                if (hTokens.length === 0) {
+                    cursor += 1;
+                    continue;
+                }
+                if (!hTokens[0].quoted && hTokens[0].value.startsWith('_')) {
+                    headers.push(hTokens[0].value);
+                    cursor += 1;
+                    continue;
+                }
+                break;
+            }
+            const matchesCategory = headers.length > 0 && headers.every((h) => h.startsWith(categoryPrefix));
+            if (matchesCategory) {
+                const colNames = headers.map((h) => h.slice(categoryPrefix.length));
+                const pending: CifToken[] = [];
+                const flushRow = (rowTokens: CifToken[]) => {
+                    const entry: Record<string, string> = {};
+                    for (let c = 0; c < colNames.length; c += 1) {
+                        const val = mmCifValue(rowTokens[c]?.value);
+                        if (val !== undefined) entry[colNames[c]] = val;
+                    }
+                    if (Object.keys(entry).length > 0) rows.push(entry);
+                };
+                while (cursor < lines.length) {
+                    const rLine = lines[cursor];
+                    const trimmed = rLine.trim();
+                    if (!trimmed) {
+                        cursor += 1;
+                        continue;
+                    }
+                    if (trimmed.startsWith('#')) {
+                        break;
+                    }
+                    if (rLine.startsWith(';')) {
+                        const parts: string[] = [rLine.slice(1)];
+                        cursor += 1;
+                        while (cursor < lines.length && !lines[cursor].startsWith(';')) {
+                            parts.push(lines[cursor]);
+                            cursor += 1;
+                        }
+                        pending.push({ value: parts.join(' '), quoted: true });
+                        while (pending.length >= colNames.length) {
+                            flushRow(pending.splice(0, colNames.length));
+                        }
+                        cursor += 1;
+                        continue;
+                    }
+                    const rTokens = tokenizeCifLine(rLine);
+                    if (rTokens.length === 0) {
+                        cursor += 1;
+                        continue;
+                    }
+                    const rFirst = rTokens[0];
+                    if (!rFirst.quoted && (rFirst.value === 'loop_' || rFirst.value.startsWith('_') || /^data_/i.test(rFirst.value) || /^stop_/i.test(rFirst.value) || /^save_/i.test(rFirst.value))) {
+                        break;
+                    }
+                    pending.push(...rTokens);
+                    while (pending.length >= colNames.length) {
+                        flushRow(pending.splice(0, colNames.length));
+                    }
+                    cursor += 1;
+                }
+            }
+            i = cursor - 1;
+            continue;
+        }
+
+        if (!first.quoted && first.value.startsWith(categoryPrefix)) {
+            const colName = first.value.slice(categoryPrefix.length);
+            if (tokens.length >= 2) {
+                const val = mmCifValue(tokens[1].value);
+                if (val !== undefined) kvRow[colName] = val;
+                continue;
+            }
+            for (let j = i + 1; j < lines.length; j += 1) {
+                const nextLine = lines[j];
+                if (nextLine.startsWith(';')) {
+                    const parts: string[] = [nextLine.slice(1)];
+                    let k = j + 1;
+                    while (k < lines.length && !lines[k].startsWith(';')) {
+                        parts.push(lines[k]);
+                        k += 1;
+                    }
+                    const val = mmCifValue(parts.join(' '));
+                    if (val !== undefined) kvRow[colName] = val;
+                    i = k;
+                    break;
+                }
+                const nextTokens = tokenizeCifLine(nextLine);
+                if (nextTokens.length === 0) continue;
+                if (!nextTokens[0].quoted && (nextTokens[0].value.startsWith('_') || nextTokens[0].value === 'loop_' || /^data_/i.test(nextTokens[0].value))) {
+                    i = j - 1;
+                    break;
+                }
+                const val = mmCifValue(nextTokens[0].value);
+                if (val !== undefined) kvRow[colName] = val;
+                i = j;
+                break;
+            }
+        }
+    }
+
+    if (Object.keys(kvRow).length > 0) rows.unshift(kvRow);
+    return rows;
+}
+
+function extractMmCifNameCatalog(lines: string[]) {
+    const entityDesc = new Map<string, string>();
+    for (const row of extractMmCifCategoryRows(lines, '_entity.')) {
+        const id = row.id;
+        const desc = normalizeChainDescription(row.pdbx_description);
+        if (id && desc && row.type?.toLowerCase() !== 'water') {
+            entityDesc.set(id, desc);
+        }
+    }
+
+    const nonpolyCompName = new Map<string, string>();
+    for (const row of extractMmCifCategoryRows(lines, '_pdbx_entity_nonpoly.')) {
+        const eid = row.entity_id;
+        const compId = row.comp_id?.toUpperCase();
+        const name = normalizeChainDescription(row.name) ?? (compId && !WATER_RESNAMES.has(compId) ? compId : undefined);
+        if (eid && name && !entityDesc.has(eid)) {
+            entityDesc.set(eid, name);
+        }
+        if (compId && name && !WATER_RESNAMES.has(compId) && !nonpolyCompName.has(compId)) {
+            nonpolyCompName.set(compId, name);
+        }
+    }
+
+    const chemCompName = new Map<string, string>();
+    for (const row of extractMmCifCategoryRows(lines, '_chem_comp.')) {
+        const compId = row.id?.toUpperCase();
+        const name = normalizeChainDescription(row.name);
+        if (compId && name && !WATER_RESNAMES.has(compId) && !chemCompName.has(compId)) {
+            chemCompName.set(compId, name);
+        }
+    }
+
+    const byAuthChain = new Map<string, string>();
+    for (const row of extractMmCifCategoryRows(lines, '_entity_poly.')) {
+        const eid = row.entity_id;
+        const desc = eid ? entityDesc.get(eid) : undefined;
+        if (!desc || !row.pdbx_strand_id) continue;
+        for (const strand of row.pdbx_strand_id.split(',')) {
+            const cid = strand.trim();
+            if (cid && !byAuthChain.has(cid)) byAuthChain.set(cid, desc);
+        }
+    }
+
+    const byLabelChain = new Map<string, string>();
+    for (const row of extractMmCifCategoryRows(lines, '_struct_asym.')) {
+        const asymId = row.id;
+        const eid = row.entity_id;
+        const desc = eid ? entityDesc.get(eid) : undefined;
+        if (asymId && desc && !byLabelChain.has(asymId)) {
+            byLabelChain.set(asymId, desc);
+        }
+    }
+
+    return { entityDesc, nonpolyCompName, chemCompName, byAuthChain, byLabelChain };
+}
+
 export function parseMmCIF(cifContent: string): ParsedPDB & { format: 'cif' } {
     const lines = cifContent.split(/\r?\n/);
     const title = extractStructTitle(lines);
+    const nameCatalog = extractMmCifNameCatalog(lines);
 
     let inSemicolon = false;
     let seenDataBlock = false;
@@ -531,6 +839,7 @@ export function parseMmCIF(cifContent: string): ParsedPDB & { format: 'cif' } {
         const colAuthCompId = columnNames.indexOf('auth_comp_id');
         const colLabelAsymId = columnNames.indexOf('label_asym_id');
         const colAuthAsymId = columnNames.indexOf('auth_asym_id');
+        const colLabelEntityId = columnNames.indexOf('label_entity_id');
         const colLabelSeqId = columnNames.indexOf('label_seq_id');
         const colAuthSeqId = columnNames.indexOf('auth_seq_id');
         const colInsCode = columnNames.indexOf('pdbx_PDB_ins_code');
@@ -538,6 +847,7 @@ export function parseMmCIF(cifContent: string): ParsedPDB & { format: 'cif' } {
 
         const modelChains = new Map<number, Map<string, Map<string, ResidueEntry>>>();
         const modelRawRows = new Map<number, string[]>();
+        const resolvedChainNames = new Map<string, string>(nameCatalog.byAuthChain);
 
         const processAtomRow = (row: CifToken[], rawLineForRow: string | null) => {
             const rawModelNum = colModelNum >= 0 ? mmCifValue(row[colModelNum]?.value) : undefined;
@@ -560,6 +870,11 @@ export function parseMmCIF(cifContent: string): ParsedPDB & { format: 'cif' } {
             const group = colGroupPdb >= 0 ? (mmCifValue(row[colGroupPdb]?.value)?.toUpperCase() || 'ATOM') : 'ATOM';
             if (group !== 'ATOM' && group !== 'HETATM') return;
 
+            const authAsymId = colAuthAsymId >= 0 ? mmCifValue(row[colAuthAsymId]?.value) : undefined;
+            const labelAsymId = colLabelAsymId >= 0 ? mmCifValue(row[colLabelAsymId]?.value) : undefined;
+            const labelEntityId = colLabelEntityId >= 0 ? mmCifValue(row[colLabelEntityId]?.value) : undefined;
+            const chainId = authAsymId || labelAsymId || 'A';
+
             const authComp = colAuthCompId >= 0 ? mmCifValue(row[colAuthCompId]?.value)?.toUpperCase() : undefined;
             const labelComp = colLabelCompId >= 0 ? mmCifValue(row[colLabelCompId]?.value)?.toUpperCase() : undefined;
             const resName = (authComp && AA3TO1[authComp])
@@ -567,13 +882,21 @@ export function parseMmCIF(cifContent: string): ParsedPDB & { format: 'cif' } {
                 : (labelComp && AA3TO1[labelComp])
                     ? labelComp
                     : (authComp || labelComp);
+
+            if (!resolvedChainNames.has(chainId)) {
+                const candidate =
+                    (labelEntityId ? nameCatalog.entityDesc.get(labelEntityId) : undefined)
+                    ?? (authAsymId ? nameCatalog.byAuthChain.get(authAsymId) : undefined)
+                    ?? (labelAsymId ? nameCatalog.byLabelChain.get(labelAsymId) : undefined)
+                    ?? (group === 'HETATM' && resName && !WATER_RESNAMES.has(resName)
+                        ? (nameCatalog.nonpolyCompName.get(resName) ?? nameCatalog.chemCompName.get(resName))
+                        : undefined);
+                if (candidate) resolvedChainNames.set(chainId, candidate);
+            }
+
             if (!resName) return;
             const aa = AA3TO1[resName];
             if (!aa) return;
-
-            const authAsymId = colAuthAsymId >= 0 ? mmCifValue(row[colAuthAsymId]?.value) : undefined;
-            const labelAsymId = colLabelAsymId >= 0 ? mmCifValue(row[colLabelAsymId]?.value) : undefined;
-            const chainId = authAsymId || labelAsymId || 'A';
 
             const rawAuthSeq = colAuthSeqId >= 0 ? mmCifValue(row[colAuthSeqId]?.value) : undefined;
             const rawLabelSeq = colLabelSeqId >= 0 ? mmCifValue(row[colLabelSeqId]?.value) : undefined;
@@ -666,12 +989,16 @@ export function parseMmCIF(cifContent: string): ParsedPDB & { format: 'cif' } {
         const suffixLines = lines.slice(dataEndLine);
         const orderedModelNumbers = Array.from(modelRawRows.keys()).sort((a, b) => a - b);
 
+        for (const [asymId, desc] of nameCatalog.byLabelChain.entries()) {
+            if (!resolvedChainNames.has(asymId)) resolvedChainNames.set(asymId, desc);
+        }
+
         const models: PDBModel[] = orderedModelNumbers.map((modelNumber, idx) => {
             const rows = modelRawRows.get(modelNumber) ?? [];
             const headerPrefix = hasDataHeader ? prefixLines : [`data_model_${modelNumber}`, ...prefixLines];
             const merged = [...headerPrefix, ...rows, ...suffixLines];
             const content = `${merged.join('\n').replace(/\n+$/, '')}\n`;
-            const chains = finalizeChains(modelChains.get(modelNumber) ?? new Map());
+            const chains = finalizeChains(modelChains.get(modelNumber) ?? new Map(), resolvedChainNames);
             return {
                 index: idx + 1,
                 modelNumber,
@@ -681,11 +1008,13 @@ export function parseMmCIF(cifContent: string): ParsedPDB & { format: 'cif' } {
             };
         });
 
+        const chainNamesRecord = resolvedChainNames.size > 0 ? Object.fromEntries(resolvedChainNames.entries()) : undefined;
         return {
             chains: models[0]?.chains ?? [],
             models,
             title,
             format: 'cif',
+            ...(chainNamesRecord ? { chainNames: chainNamesRecord } : {}),
         };
     }
 

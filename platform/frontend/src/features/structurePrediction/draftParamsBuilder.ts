@@ -119,6 +119,7 @@ export interface StructureTemplateParamsInput {
     batchEntriesPreview: Array<{ name: string; sequence: string }>;
     batchError?: string;
     resolvedSequenceBatchComponentId: string;
+    chainLabels?: Record<string, string>;
 }
 
 export function buildTemplateDraftParams(input: StructureTemplateParamsInput): Record<string, UntypedApiValue> {
@@ -255,6 +256,10 @@ export function buildTemplateDraftParams(input: StructureTemplateParamsInput): R
         params.primary_chain_id = resolvedPrimaryId;
         params.target_chains = resolvedPrimaryId;
         if (binderIds.length > 0) params.binder_chains = binderIds.join(',');
+    }
+
+    if (input.chainLabels && Object.keys(input.chainLabels).length > 0) {
+        params.chain_labels = input.chainLabels;
     }
 
     if (input.sequenceBatchInput) {

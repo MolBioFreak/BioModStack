@@ -2,13 +2,16 @@ import { predictionSequences } from '../../lib/predictionSequences';
 import { StructureMutagenesisPanel } from '../../components/StructureMutagenesisPanel';
 import type { Chain } from '../../utils/pdbUtils';
 import type { VariantSequence } from '../../utils/mutationUtils';
-import type { FocusedResidueState, ProteinBatchTarget } from './types';
+import type { ChainDisplayNameItem, FocusedResidueState, ProteinBatchTarget } from './types';
 
 interface SequenceAndBatchSectionProps {
     primaryInput: string;
     sequence: string;
     sequenceName: string;
     setSequenceName: (name: string) => void;
+    primaryChainId?: string;
+    chainDisplayItems?: ChainDisplayNameItem[];
+    onChainLabelChange?: (chainId: string, value: string) => void;
     sequenceError?: string;
     geometryResetNotice: string | null;
     onPrimarySequenceEdit: (raw: string, normalized: string) => void;
@@ -45,6 +48,9 @@ export function SequenceAndBatchSection({
     sequence,
     sequenceName,
     setSequenceName,
+    primaryChainId = 'A',
+    chainDisplayItems = [],
+    onChainLabelChange,
     sequenceError,
     geometryResetNotice,
     onPrimarySequenceEdit,
@@ -107,7 +113,10 @@ export function SequenceAndBatchSection({
                         const record = predictionSequences(raw, 'primary').entries[0];
                         const nextSeq = record?.sequence ?? raw;
                         onPrimarySequenceEdit(nextSeq, nextSeq);
-                        if (record?.name) setSequenceName(record.name);
+                        if (record?.name) {
+                            setSequenceName(record.name);
+                            onChainLabelChange?.(primaryChainId || 'A', record.name);
+                        }
                     }}
                     placeholder="Enter amino acid sequence (A-Z)..."
                     rows={5}
@@ -160,6 +169,37 @@ export function SequenceAndBatchSection({
                     </div>
                 )}
             </div>
+
+            {chainDisplayItems.length > 0 && (sequence.length > 0 || complexMode || chainDisplayItems.some((item) => item.value.trim().length > 0)) && (
+                <div className="rounded-lg border border-slate-700/60 bg-slate-900/40 p-3 space-y-2" aria-label="Chain display names">
+                    <div className="flex flex-wrap items-baseline justify-between gap-2">
+                        <span className="text-xs font-semibold text-slate-200">Chain Display Names</span>
+                        <span className="text-[11px] text-slate-500">Presentation labels only; model inference inputs stay unchanged.</span>
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                        {chainDisplayItems.map((item) => (
+                            <div key={item.chainId}>
+                                <label
+                                    htmlFor={`chain-display-name-${item.chainId}`}
+                                    className="block text-xs text-slate-400 mb-1"
+                                >
+                                    Chain {item.chainId} <span className="text-slate-500">({item.role})</span>
+                                </label>
+                                <input
+                                    id={`chain-display-name-${item.chainId}`}
+                                    aria-label={`Chain ${item.chainId} display name`}
+                                    type="text"
+                                    maxLength={120}
+                                    value={item.value}
+                                    onChange={(e) => onChainLabelChange?.(item.chainId, e.target.value)}
+                                    placeholder={item.placeholder}
+                                    className="w-full bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-white text-xs focus:border-blue-500 outline-none"
+                                />
+                            </div>
+                        ))}
+                    </div>
+                </div>
+            )}
 
             {showSequenceBatch && (
                 <>

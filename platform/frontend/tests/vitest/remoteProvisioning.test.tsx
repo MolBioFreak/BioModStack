@@ -665,10 +665,10 @@ describe('picker workflow binding and De Novo preparation', () => {
         await click('Preview artifact downloads');
         expect(button('Start provision')!.disabled).toBe(false);
 
-        await selectOption('Successful remote results', 'automatic');
+        await selectOption('Successful remote results', 'manual');
         expect(button('Start provision')!.disabled).toBe(true);
         await click('Preview artifact downloads');
-        expect(posts.at(-1)?.body).toMatchObject({ workflow_request: { execution_policy: { remote_result_policy: 'automatic' } } });
+        expect(posts.at(-1)?.body).toMatchObject({ workflow_request: { execution_policy: { remote_result_policy: 'manual' } } });
 
         await click('Local');
         expect(container.querySelector('[aria-label="Provision preview"]')).toBeNull();

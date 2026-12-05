@@ -70,6 +70,9 @@ export function StructurePredictionTemplate(props: StructurePredictionTemplatePr
                     sequence={ctrl.sequence}
                     sequenceName={ctrl.sequenceName}
                     setSequenceName={ctrl.setSequenceName}
+                    primaryChainId={ctrl.primaryChainId}
+                    chainDisplayItems={ctrl.chainDisplayItems}
+                    onChainLabelChange={ctrl.setChainDisplayLabel}
                     sequenceError={ctrl.sequenceError}
                     geometryResetNotice={ctrl.targetModal.geometryResetNotice}
                     onPrimarySequenceEdit={ctrl.targetModal.handlePrimarySequenceEdit}

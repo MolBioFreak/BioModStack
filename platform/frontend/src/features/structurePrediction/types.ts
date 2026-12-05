@@ -43,3 +43,11 @@ export interface ProteinBatchTarget {
     name: string;
     role: string;
 }
+
+export interface ChainDisplayNameItem {
+    chainId: string;
+    role: string;
+    type: string;
+    value: string;
+    placeholder: string;
+}

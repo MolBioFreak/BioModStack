@@ -32,6 +32,7 @@ interface UseTargetImportModalParams {
     protenixTargetGeometryMode: TargetGeometryMode;
     setBoltzTargetGeometryMode: Dispatch<SetStateAction<TargetGeometryMode>>;
     setProtenixTargetGeometryMode: Dispatch<SetStateAction<TargetGeometryMode>>;
+    onImportedChainNames?: (labels: Record<string, string>) => void;
 }
 
 export function useTargetImportModal({
@@ -49,6 +50,7 @@ export function useTargetImportModal({
     protenixTargetGeometryMode,
     setBoltzTargetGeometryMode,
     setProtenixTargetGeometryMode,
+    onImportedChainNames,
 }: UseTargetImportModalParams) {
     const [targetSource, setTargetSource] = useState<SelectedTarget | null>((initialValues?.target_source as SelectedTarget | null) || null);
     const [targetSourcePath, setTargetSourcePath] = useState<string | null>(
@@ -327,8 +329,10 @@ export function useTargetImportModal({
 
             if (parsed.chains.length === 1) {
                 const onlyChain = parsed.chains[0];
+                const parsedName = onlyChain.name?.trim() || '';
                 if (importTargetRef.current === 'additional') {
-                    setLigands((prev) => [...prev, { id: onlyChain.id, type: 'protein', sequence: onlyChain.sequence, name: `Chain ${onlyChain.id}` }]);
+                    setLigands((prev) => [...prev, { id: onlyChain.id, type: 'protein', sequence: onlyChain.sequence, name: parsedName || `Chain ${onlyChain.id}` }]);
+                    if (parsedName) onImportedChainNames?.({ [onlyChain.id]: parsedName });
                 } else {
                     setTargetSource(target);
                     setTargetSourcePath(target.path || null);
@@ -336,6 +340,7 @@ export function useTargetImportModal({
                     setTargetContentType(resolvedContentType);
                     adoptModalPreviewForTarget();
                     setSequence(onlyChain.sequence);
+                    setSequenceName(parsedName || cleanName);
                     setPrimaryChainId(onlyChain.id || 'A');
                     setTargetSourceChainId(onlyChain.id || 'A');
                     setTargetSourceSequence(onlyChain.sequence);
@@ -344,6 +349,7 @@ export function useTargetImportModal({
                     setSelectedSeqPositions(new Set());
                     setFocusedResidue(null);
                     setGeometryResetNotice(null);
+                    if (parsedName) onImportedChainNames?.({ [onlyChain.id || 'A']: parsedName });
                 }
                 setShowInputModal(false);
                 closePdbModalState();
@@ -364,9 +370,15 @@ export function useTargetImportModal({
         const selectedChains = sourceChains.filter((_, i) => selectedChainIndices.has(i));
         if (selectedChains.length === 0) return;
         selectedChains.sort((a, b) => a.id.localeCompare(b.id));
+        const importedNames: Record<string, string> = {};
+        for (const c of selectedChains) {
+            const parsedName = c.name?.trim();
+            if (parsedName) importedNames[c.id] = parsedName;
+        }
         if (importTargetRef.current === 'additional') {
-            const newLigands: LigandEntry[] = selectedChains.map((c) => ({ id: c.id, type: 'protein', sequence: c.sequence, name: `Chain ${c.id}` }));
+            const newLigands: LigandEntry[] = selectedChains.map((c) => ({ id: c.id, type: 'protein', sequence: c.sequence, name: c.name?.trim() || `Chain ${c.id}` }));
             setLigands((prev) => [...prev, ...newLigands]);
+            if (Object.keys(importedNames).length > 0) onImportedChainNames?.(importedNames);
             setShowInputModal(false);
             closePdbModalState();
             return;
@@ -378,6 +390,7 @@ export function useTargetImportModal({
         adoptModalPreviewForTarget();
         const primary = selectedChains[0];
         setSequence(primary.sequence);
+        if (primary.name?.trim()) setSequenceName(primary.name.trim());
         setPrimaryChainId(primary.id || 'A');
         setTargetSourceChainId(primary.id || 'A');
         setTargetSourceSequence(primary.sequence);
@@ -390,9 +403,10 @@ export function useTargetImportModal({
         setGeometryResetNotice(null);
         const others = selectedChains.slice(1);
         if (others.length > 0) {
-            const newLigands: LigandEntry[] = others.map((c) => ({ id: c.id, type: 'protein', sequence: c.sequence, name: `Chain ${c.id}` }));
+            const newLigands: LigandEntry[] = others.map((c) => ({ id: c.id, type: 'protein', sequence: c.sequence, name: c.name?.trim() || `Chain ${c.id}` }));
             setLigands((prev) => [...prev, ...newLigands]);
         }
+        if (Object.keys(importedNames).length > 0) onImportedChainNames?.(importedNames);
         setShowInputModal(false);
         closePdbModalState();
     };

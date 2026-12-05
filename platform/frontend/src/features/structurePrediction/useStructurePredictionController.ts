@@ -22,6 +22,7 @@ import {
     type Esmfold2Distogram,
 } from '../../components/Esmfold2ChemistryControls';
 import { completeCurrentLaunchContext, fetchUserSequence, submitJob } from '../../lib/api';
+import { isGenericChainPlaceholder, MAX_CHAIN_LABEL_LENGTH } from '../../lib/api/proteinChainLabels';
 import { buildMolecularDynamicsPredictionReturnRoute, parseMolecularDynamicsHandoffUserSequence } from '../../components/gen2StartingStructureState.js';
 import type { LigandEntry } from '../../components/LigandSelector';
 import { componentIdFromIndex } from '../../components/ligandSelectorData';
@@ -54,7 +55,7 @@ import {
     variantsToFastaText,
 } from './helpers';
 import { buildStructureSubmission, buildTemplateDraftParams, type StructureTemplateParamsInput } from './submissionBuilder';
-import type { ContinuationChainItem, StructurePredictionTemplateProps } from './types';
+import type { ChainDisplayNameItem, ContinuationChainItem, StructurePredictionTemplateProps } from './types';
 import { useBoltzApiAndMsaCache } from './useBoltzApiAndMsaCache';
 import { useStructurePredictionModelState } from './useStructurePredictionModelState';
 import { useTargetImportModal } from './useTargetImportModal';
@@ -166,12 +167,48 @@ export function useStructurePredictionController({
     const [sequenceBatchPrefix, setSequenceBatchPrefix] = useState(initialValues?.sequence_batch_prefix || initialValues?.sequence_name || initialValues?.name || 'variant');
     const [sequenceBatchComponentId, setSequenceBatchComponentId] = useState(initialValues?.sequence_batch_component_id || '');
 
+    const [chainLabelOverrides, setChainLabelOverrides] = useState<Record<string, string>>(() => {
+        const next: Record<string, string> = {};
+        const raw = initialValues?.chain_labels;
+        if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+            for (const [cid, label] of Object.entries(raw as Record<string, unknown>)) {
+                const key = cid.trim();
+                if (key && typeof label === 'string' && label.trim()) {
+                    next[key] = label.trim().slice(0, MAX_CHAIN_LABEL_LENGTH);
+                }
+            }
+        }
+        return next;
+    });
+
+    const handleImportedChainNames = useCallback((labels: Record<string, string>) => {
+        setChainLabelOverrides((prev) => {
+            const next = { ...prev };
+            for (const [cid, label] of Object.entries(labels)) {
+                const key = cid.trim();
+                const clean = label.trim().slice(0, MAX_CHAIN_LABEL_LENGTH);
+                if (key && clean) next[key] = clean;
+            }
+            return next;
+        });
+    }, []);
+
+    const setChainDisplayLabel = useCallback((chainId: string, value: string) => {
+        const key = chainId.trim();
+        if (!key) return;
+        setChainLabelOverrides((prev) => ({
+            ...prev,
+            [key]: value.slice(0, MAX_CHAIN_LABEL_LENGTH),
+        }));
+    }, []);
+
     const targetModal = useTargetImportModal({
         initialValues, sequence, sequenceName, primaryChainId,
         setSequence, setSequenceName, setPrimaryChainId, setLigands,
         setContinuationSource, setContinuationChain,
         boltzTargetGeometryMode, protenixTargetGeometryMode,
         setBoltzTargetGeometryMode, setProtenixTargetGeometryMode,
+        onImportedChainNames: handleImportedChainNames,
     });
 
     const [launchError, setLaunchError] = useState<string | null>(null);
@@ -313,6 +350,54 @@ export function useStructurePredictionController({
             : boltzCpGpuSettings.error)
     ) : undefined;
 
+    const chainDisplayItems = useMemo<ChainDisplayNameItem[]>(() => {
+        const items: ChainDisplayNameItem[] = [];
+        const seen = new Set<string>();
+        const primaryId = (primaryChainId || 'A').trim() || 'A';
+        seen.add(primaryId);
+        const autoPrimary = !isGenericChainPlaceholder(primaryId, sequenceName) ? sequenceName.trim() : '';
+        items.push({
+            chainId: primaryId,
+            role: 'Primary',
+            type: 'protein',
+            value: chainLabelOverrides[primaryId] !== undefined ? chainLabelOverrides[primaryId] : autoPrimary,
+            placeholder: autoPrimary || `Display name for chain ${primaryId}`,
+        });
+        for (const ligand of ligands) {
+            const ids = Array.isArray(ligand.copy_ids) && ligand.copy_ids.length > 0
+                ? ligand.copy_ids
+                : [ligand.id];
+            const rawLigandName = (ligand.name || '').trim();
+            const autoLigandName = rawLigandName
+                && !isGenericChainPlaceholder(ligand.id, rawLigandName)
+                && !/^Protein Chain \(\d+aa\)$/i.test(rawLigandName)
+                ? rawLigandName
+                : '';
+            for (const rawId of ids) {
+                const cid = String(rawId || '').trim();
+                if (!cid || seen.has(cid)) continue;
+                seen.add(cid);
+                items.push({
+                    chainId: cid,
+                    role: ligand.type === 'protein' || ligand.type === 'peptide' ? 'Partner' : ligand.type.toUpperCase(),
+                    type: ligand.type,
+                    value: chainLabelOverrides[cid] !== undefined ? chainLabelOverrides[cid] : autoLigandName,
+                    placeholder: autoLigandName || `Display name for chain ${cid}`,
+                });
+            }
+        }
+        return items;
+    }, [primaryChainId, sequenceName, ligands, chainLabelOverrides]);
+
+    const resolvedChainLabels = useMemo<Record<string, string>>(() => {
+        const result: Record<string, string> = {};
+        for (const item of chainDisplayItems) {
+            const trimmed = item.value.trim().slice(0, MAX_CHAIN_LABEL_LENGTH);
+            if (trimmed) result[item.chainId] = trimmed;
+        }
+        return result;
+    }, [chainDisplayItems]);
+
     const templateParamsInput: StructureTemplateParamsInput = {
         initialValues, jobName, primaryInput, primarySequenceError: primaryRecord.error, sequence, sequenceName, primaryChainId, executionTargetId,
         continuationSource, continuationCandidateSource, continuationRecipe, continuationChains, continuationChain,
@@ -327,6 +412,7 @@ export function useStructurePredictionController({
         targetSource: targetModal.targetSource, targetSourcePath: targetModal.targetSourcePath, targetSourceChainId: targetModal.targetSourceChainId,
         selectedTargetModel: targetModal.selectedTargetModel, targetSourceSequence: targetModal.targetSourceSequence,
         complexMode, buildComplexComponents, sequenceBatchInput, sequenceBatchPrefix, batchEntriesPreview, batchError, resolvedSequenceBatchComponentId,
+        chainLabels: resolvedChainLabels,
     };
     const currentTemplateParams = buildTemplateDraftParams(templateParamsInput);
     const submissionInput = {
@@ -474,6 +560,7 @@ export function useStructurePredictionController({
         boltzCpPlacementError, currentTemplateParams, workflowRequest,
         msaCacheLoading, msaCacheError, msaCacheReady, msaCacheSummary,
         activeBatchTargetChainId, activeBatchTargetSequence, activeBatchTargetChain, handleApplyVariantsToBatch,
+        chainDisplayItems, setChainDisplayLabel, resolvedChainLabels,
         handleSubmit, structureDocumentationTopics, targetModal,
     };
 }

@@ -49,6 +49,7 @@ export const toDirectPresentation = (state: StructureSceneState): MolstarDirectP
         : STRUCTURE_COMPONENT_TYPES.filter((componentType) => !visible.has(componentType));
     const activeLayer = [...(state.presentation?.layers ?? [])].sort((left, right) => right.order - left.order)[0];
     const colorQueries = activeLayer && !activeLayer.visible ? [] : (state.presentation?.colorQueries ?? []);
+    const chainLabels = (state.presentation as (StructureScenePresentation & { chainLabels?: Readonly<Record<string, string>> }) | undefined)?.chainLabels;
     return {
         selectionSelections: state.presentation?.selection?.flatMap(set => set.residues.map(residue => toDirectQuery({
             documentId: residue.documentId, entityId: residue.entityId,
@@ -71,6 +72,7 @@ export const toDirectPresentation = (state: StructureSceneState): MolstarDirectP
         ],
         representations: state.presentation?.representations,
         nonSelectedColor: state.presentation?.nonSelectedColor,
+        ...(chainLabels !== undefined ? { chainLabels } : {}),
     };
 };
 
@@ -85,6 +87,8 @@ export class MolstarDirectSceneEngineAdapter implements MolstarEngineAdapter {
     subscribeMeasurementResults(handler: () => void) { return this.adapter.subscribeMeasurementResults(handler); }
     getExactAtomSelections() { return this.adapter.getExactAtomSelections(); }
     getEntityType(residue: ResidueRef) { return this.adapter.getEntityType(residue); }
+    setChainLabels(chainLabels?: Readonly<Record<string, string>> | null) { this.adapter.setChainLabels(chainLabels); }
+    getInterfaceResidues(cutoffAngstrom = 4.5) { return this.adapter.getInterfaceResidues(cutoffAngstrom); }
 
     subscribeResidueClicks(handler: (click: EngineResidueClick) => void): () => void {
         let active = true;
@@ -177,8 +181,11 @@ export class MolstarDirectSceneEngineAdapter implements MolstarEngineAdapter {
                 if (selected.status !== 'ok') return selected;
             }
         }
+        const prevChainLabels = (previous?.presentation as (StructureScenePresentation & { chainLabels?: Readonly<Record<string, string>> }) | undefined)?.chainLabels;
+        const nextChainLabels = (next.presentation as (StructureScenePresentation & { chainLabels?: Readonly<Record<string, string>> }) | undefined)?.chainLabels;
+        const chainLabelsChanged = JSON.stringify(prevChainLabels ?? null) !== JSON.stringify(nextChainLabels ?? null);
         if (documentsReloaded || reconciliation.representationChanged || reconciliation.presentationChanged || reconciliation.layerChanged
-            || reconciliation.selectionChanged || reconciliation.filterChanged) {
+            || reconciliation.selectionChanged || reconciliation.filterChanged || chainLabelsChanged) {
             try {
                 const presentation = toDirectPresentation(next);
                 await this.adapter.applyPresentation({
