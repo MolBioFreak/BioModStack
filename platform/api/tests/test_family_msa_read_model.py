@@ -1,6 +1,6 @@
 import pytest
 
-from services.family_msa.read_model import alignment_document
+from services.family_msa.read_model import alignment_document, alignment_reference_similarity
 
 
 ROSTER = [{'row_id': 'a', 'header': 'same'}, {'row_id': 'b', 'header': 'same'}]
@@ -115,3 +115,38 @@ def test_similarity_gap_only_sequence_has_no_coverage_denominator():
     assert pair['identity_percent'] is None
     assert pair['left_map'] == []
     assert pair['right_map'] == [[0, 0, 1], [0, 0, 1]]
+
+
+def test_alignment_reference_similarity_exceeds_all_pairs_limit():
+    roster = [{'row_id': f'r{i}', 'header': f'Seq {i}'} for i in range(25)]
+    fasta = ''.join(f'>r{i}\n' + ('A-CG' if i % 2 == 0 else 'ATCG') + '\n' for i in range(25))
+    doc = alignment_document(result_id='big', fasta=fasta, roster=roster)
+    assert doc.similarity['pairs_complete'] is False
+    assert doc.similarity['pairs'] == []
+    ref = alignment_reference_similarity(result_id='big', fasta=fasta, roster=roster, reference_row_id='r1')
+    assert ref['result_id'] == 'big'
+    assert ref['reference_row_id'] == 'r1'
+    assert ref['pairs_complete'] is True
+    assert ref['pair_count'] == 24
+    assert len(ref['pairs']) == 24
+    r0 = next(p for p in ref['pairs'] if p['right_row_id'] == 'r0')
+    assert (r0['identical'], r0['compared']) == (3, 3)
+    assert r0['left_aligned_percent'] == 75
+    assert r0['right_aligned_percent'] == 100
+    with pytest.raises(KeyError):
+        alignment_reference_similarity(result_id='big', fasta=fasta, roster=roster, reference_row_id='missing')
+
+
+def test_alignment_reference_similarity_fallback_loader(monkeypatch):
+    import services.family_msa.read_model as rm
+    monkeypatch.setattr(rm, '_similarity_module', object())
+    monkeypatch.setattr(rm, '_FALLBACK_SIMILARITY_MODULE', None)
+    ref = alignment_reference_similarity(
+        result_id='fb',
+        fasta='>a\nA-CG\n>b\nATCG\n',
+        roster=[{'row_id': 'a', 'header': 'A'}, {'row_id': 'b', 'header': 'B'}],
+        reference_row_id='a',
+    )
+    assert ref['pairs_complete'] is True
+    assert ref['pairs'][0]['identity_percent'] == 100
+    assert ref['pairs'][0]['right_aligned_percent'] == 75

@@ -39,6 +39,18 @@ export interface AlignmentSimilarity {
   pairs: AlignmentPairSimilarity[]
 }
 
+export interface AlignmentReferenceSimilarity {
+  result_id?: string
+  policy: string
+  reference_row_id: string
+  pairs_complete: boolean
+  pair_count: number
+  pair_count_limit: number
+  pair_cell_limit: number
+  map_bin_limit?: number
+  pairs: AlignmentPairSimilarity[]
+}
+
 export type AlignmentMolecule = 'protein' | 'dna' | 'rna'
 
 export interface AlignmentOutputCheck {

@@ -20,6 +20,7 @@ export interface AlignmentWorkspaceProps {
   projectId?: string
   receiptId?: string
   document?: AlignmentDocument
+  referenceSimilarityUrl?: string
   viewers?: Partial<Record<AlignmentViewerId, ComponentType<AlignmentViewerProps>>>
   onSelectionChange?: (anchor: ResidueAnchor) => void
   // Already-authorized artifact URLs supplied by the caller; this component never fetches external data.
@@ -31,7 +32,7 @@ const viewerNames: Record<AlignmentViewerId, string> = {
 }
 
 /** Host for real viewer adapters. It never silently substitutes a fake renderer. */
-export default function AlignmentWorkspace({ projectLabel, projectId, receiptId, document, viewers = {}, downloads = [], onSelectionChange, importedStateIds }: AlignmentWorkspaceProps) {
+export default function AlignmentWorkspace({ projectLabel, projectId, receiptId, document, referenceSimilarityUrl, viewers = {}, downloads = [], onSelectionChange, importedStateIds }: AlignmentWorkspaceProps) {
   const [viewerId, setViewerId] = useState<AlignmentViewerId>('jbrowse')
   const [selection, setSelection] = useState<ResidueAnchor>()
   const [rowId, setRowId] = useState('')
@@ -73,7 +74,7 @@ export default function AlignmentWorkspace({ projectLabel, projectId, receiptId,
         </label>
       </div>
       <p className="alignment-hint">Each row is a sequence and each column a position. Dashes are gaps. Click a residue to see its position in the original sequence.</p>
-      <AlignmentSimilaritySummary document={document} selectedRowId={currentSelection?.rowId ?? rowId} onSelectRow={selectRow}/>
+      <AlignmentSimilaritySummary document={document} selectedRowId={currentSelection?.rowId ?? rowId} onSelectRow={selectRow} referenceSimilarityUrl={referenceSimilarityUrl}/>
       <div className="alignment-viewer-slot">
         {Viewer ? <ViewerBoundary key={viewerId} name={viewerNames[viewerId]}><Suspense fallback={<p role="status">Loading {viewerNames[viewerId]}…</p>}><Viewer document={displayed!} selection={currentSelection} onSelect={select} marks={marks.filter(mark => selectedMarks.includes(mark.id))} rendererState={rendererState} onRendererStateChange={updateRendererState} /></Suspense></ViewerBoundary> : <p role="status">{viewerNames[viewerId]} is not available; try another viewer. The files can still be downloaded below.</p>}
       </div>

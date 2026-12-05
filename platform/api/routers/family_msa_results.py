@@ -2,7 +2,7 @@
 import json
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import Response
 from pydantic import BaseModel, ConfigDict, Field, StrictInt
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -22,6 +22,7 @@ from services.family_msa.results import (
     document,
     native_output_check,
     project_result_data,
+    reference_similarity_document,
     unavailable,
 )
 from services.family_msa.shared import SharedState
@@ -254,6 +255,18 @@ async def get_job_document(request: Request, job_id: str, artifact_id: str, sess
     return await document(entries, read, artifact_id)
 
 
+@router.get('/jobs/{job_id}/documents/{artifact_id}/similarity')
+async def get_job_document_similarity(
+    request: Request,
+    job_id: str,
+    artifact_id: str,
+    reference_row_id: str = Query(..., min_length=1),
+    session: AsyncSession = Depends(get_session),
+):
+    entries, read = await job_result(request, session, job_id)
+    return await reference_similarity_document(entries, read, artifact_id, reference_row_id)
+
+
 @router.get('/projects/{project_id}/receipts/{receipt_id}')
 async def get_project(request: Request, project_id: str, receipt_id: str, session: AsyncSession = Depends(get_experiment_session)):
     entries, _ = await project_result(request, session, project_id, receipt_id)
@@ -277,6 +290,19 @@ async def get_project_artifact(request: Request, project_id: str, receipt_id: st
 async def get_project_document(request: Request, project_id: str, receipt_id: str, artifact_id: str, session: AsyncSession = Depends(get_experiment_session)):
     entries, read = await project_result(request, session, project_id, receipt_id)
     return await document(entries, read, artifact_id)
+
+
+@router.get('/projects/{project_id}/receipts/{receipt_id}/documents/{artifact_id}/similarity')
+async def get_project_document_similarity(
+    request: Request,
+    project_id: str,
+    receipt_id: str,
+    artifact_id: str,
+    reference_row_id: str = Query(..., min_length=1),
+    session: AsyncSession = Depends(get_experiment_session),
+):
+    entries, read = await project_result(request, session, project_id, receipt_id)
+    return await reference_similarity_document(entries, read, artifact_id, reference_row_id)
 
 
 class BrowserExport(BaseModel):

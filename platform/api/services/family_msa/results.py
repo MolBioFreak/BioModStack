@@ -1,6 +1,7 @@
 """Verified retained family alignment readers shared by routes and workers."""
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 from pathlib import PurePosixPath
@@ -14,7 +15,7 @@ from experiment_models import (
 )
 from experiment_services import ValidationFailure
 from services.family_msa.publication import CustodyError, retained_path
-from services.family_msa.read_model import alignment_document
+from services.family_msa.read_model import alignment_document, alignment_reference_similarity
 from services.global_experiments.result_surfaces import (
     _acknowledgement,
     _validate_persisted_authority,
@@ -121,34 +122,65 @@ def native_output_check(requested, fasta, row_map):
         return {'status': 'unavailable', 'errors': [f'Output check could not run: {exc}']}
 
 
-async def document(entries, read, artifact_id):
+async def _load_alignment_inputs(entries, read, artifact_id):
     selected = next((x for x in entries if x['id'] == artifact_id and x['role'] == 'alignment'), None)
     receipts = [x for x in entries if x['role'] == 'receipt']
     if not selected or len(receipts) != 1:
         raise HTTPException(404, detail='Alignment document not found')
+    receipt = json.loads(await read(receipts[0]['id']))
+    requested = receipt['requested']
+    roster = requested['roster']['rows']
+    fasta = (await read(artifact_id)).decode('utf-8')
+    parent = PurePosixPath(selected.get('logical_path') or '').parent
+    maps = [x for x in entries if x['role'] == 'row_map' and PurePosixPath(x.get('logical_path') or '').parent == parent]
+    if len(maps) > 1:
+        raise ValueError('ambiguous row map')
+    row_map = json.loads(await read(maps[0]['id'])) if maps else None
+    settings = requested.get('settings', {})
+    if not isinstance(settings, dict):
+        raise ValueError('invalid native alignment settings')
+    direction = settings.get('direction') if settings.get('engine', 'mafft') == 'mafft' else None
+    return requested, roster, fasta, row_map, direction
+
+
+async def document(entries, read, artifact_id):
     try:
-        receipt = json.loads(await read(receipts[0]['id']))
-        requested = receipt['requested']
-        roster = requested['roster']['rows']
-        fasta = (await read(artifact_id)).decode('utf-8')
-        parent = PurePosixPath(selected.get('logical_path') or '').parent
-        maps = [x for x in entries if x['role'] == 'row_map' and PurePosixPath(x.get('logical_path') or '').parent == parent]
-        if len(maps) > 1:
-            raise ValueError('ambiguous row map')
-        row_map = json.loads(await read(maps[0]['id'])) if maps else None
-        settings = requested.get('settings', {})
-        if not isinstance(settings, dict):
-            raise ValueError('invalid native alignment settings')
+        requested, roster, fasta, row_map, direction = await _load_alignment_inputs(entries, read, artifact_id)
         output_check = None
         if 'settings' in requested:
             # Report whether the engine kept every input row and residue. The
             # result stays readable either way; the reader sees the finding.
             output_check = native_output_check(requested, fasta, row_map)
-        direction = settings.get('direction') if settings.get('engine', 'mafft') == 'mafft' else None
         projected = alignment_document(result_id=artifact_id, fasta=fasta, roster=roster, row_map=row_map,
                                        molecule=requested['roster'].get('molecule'), mafft_direction=direction).model_dump()
         return {**projected, 'output_check': output_check}
+    except HTTPException:
+        raise
     except (ValueError, KeyError, TypeError, UnicodeError) as exc:
+        raise unavailable(exc) from exc
+
+
+async def reference_similarity_document(entries, read, artifact_id, reference_row_id: str):
+    try:
+        requested, roster, fasta, row_map, direction = await _load_alignment_inputs(entries, read, artifact_id)
+    except HTTPException:
+        raise
+    except (ValueError, KeyError, TypeError, UnicodeError) as exc:
+        raise unavailable(exc) from exc
+    try:
+        return await asyncio.to_thread(
+            alignment_reference_similarity,
+            result_id=artifact_id,
+            fasta=fasta,
+            roster=roster,
+            reference_row_id=reference_row_id,
+            row_map=row_map,
+            molecule=requested['roster'].get('molecule'),
+            mafft_direction=direction,
+        )
+    except KeyError as exc:
+        raise HTTPException(404, detail='Reference sequence not found') from exc
+    except (ValueError, TypeError, UnicodeError) as exc:
         raise unavailable(exc) from exc
 
 
