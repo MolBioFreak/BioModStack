@@ -1,0 +1,541 @@
+.pas-panel {
+    border: 1px solid var(--border-primary, #293a59);
+    border-radius: 0.75rem;
+    background: var(--card-bg, var(--bg-secondary, #151e33));
+    color: var(--text-primary, #eef4ff);
+    box-shadow: var(--shadow-card, none);
+    overflow: hidden;
+}
+
+.pas-disclosure-btn {
+    width: 100%;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.75rem;
+    padding: 0.65rem 0.9rem;
+    background: transparent;
+    border: 0;
+    color: var(--text-primary, #eef4ff);
+    cursor: pointer;
+    text-align: left;
+    transition: background-color 140ms ease;
+}
+
+.pas-disclosure-btn:hover {
+    background: var(--card-hover, var(--bg-tertiary, #1b2740));
+}
+
+.pas-disclosure-btn:focus-visible,
+.pas-tab:focus-visible,
+.pas-btn:focus-visible,
+.pas-input:focus-visible,
+.pas-select:focus-visible,
+.pas-textarea:focus-visible,
+.pas-stats-link:focus-visible {
+    outline: 2px solid var(--accent-primary, #83a7ff);
+    outline-offset: 2px;
+}
+
+.pas-disclosure-title-group {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: 0.5rem;
+    min-width: 0;
+}
+
+.pas-disclosure-title {
+    font-size: 0.875rem;
+    font-weight: 600;
+    color: var(--text-primary, #eef4ff);
+}
+
+.pas-disclosure-subtitle {
+    font-size: 0.75rem;
+    color: var(--text-muted, #939fb6);
+}
+
+.pas-disclosure-meta {
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+    flex-shrink: 0;
+}
+
+.pas-chevron {
+    font-size: 0.75rem;
+    color: var(--text-secondary, #a6b3ca);
+    font-weight: 600;
+}
+
+.pas-body {
+    border-top: 1px solid var(--border-primary, #293a59);
+    padding: 0.85rem 0.95rem 1rem;
+    display: flex;
+    flex-direction: column;
+    gap: 0.85rem;
+}
+
+.pas-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.25rem;
+    padding: 0.15rem 0.5rem;
+    border-radius: 9999px;
+    font-size: 0.7rem;
+    font-weight: 600;
+    border: 1px solid var(--border-secondary, #3b4f73);
+    background: var(--bg-tertiary, #1b2740);
+    color: var(--text-secondary, #a6b3ca);
+    white-space: nowrap;
+}
+
+.pas-pill--ready,
+.pas-pill--completed {
+    border-color: color-mix(in srgb, var(--success, #54d8a2) 45%, transparent);
+    background: color-mix(in srgb, var(--success, #54d8a2) 14%, transparent);
+    color: var(--text-success, var(--success, #54d8a2));
+}
+
+.pas-pill--partial,
+.pas-pill--skipped {
+    border-color: color-mix(in srgb, var(--warning, #ffb84a) 45%, transparent);
+    background: color-mix(in srgb, var(--warning, #ffb84a) 14%, transparent);
+    color: var(--text-warning, var(--warning, #ffb84a));
+}
+
+.pas-pill--unavailable,
+.pas-pill--error {
+    border-color: color-mix(in srgb, var(--error, #ff6b78) 45%, transparent);
+    background: color-mix(in srgb, var(--error, #ff6b78) 14%, transparent);
+    color: var(--text-error, var(--error, #ff6b78));
+}
+
+.pas-pill--accent {
+    border-color: color-mix(in srgb, var(--accent-primary, #83a7ff) 45%, transparent);
+    background: color-mix(in srgb, var(--accent-primary, #83a7ff) 14%, transparent);
+    color: var(--accent-primary, #83a7ff);
+}
+
+.pas-banner {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.65rem;
+    padding: 0.65rem 0.8rem;
+    border-radius: 0.5rem;
+    font-size: 0.8rem;
+}
+
+.pas-banner--unavailable {
+    border: 1px solid color-mix(in srgb, var(--warning, #ffb84a) 50%, transparent);
+    background: color-mix(in srgb, var(--warning, #ffb84a) 12%, transparent);
+    color: var(--text-primary, #eef4ff);
+}
+
+.pas-banner--error {
+    border: 1px solid color-mix(in srgb, var(--error, #ff6b78) 50%, transparent);
+    background: color-mix(in srgb, var(--error, #ff6b78) 12%, transparent);
+    color: var(--text-primary, #eef4ff);
+}
+
+.pas-banner--partial {
+    border: 1px solid color-mix(in srgb, var(--warning, #ffb84a) 40%, transparent);
+    background: color-mix(in srgb, var(--warning, #ffb84a) 10%, transparent);
+    color: var(--text-secondary, #a6b3ca);
+}
+
+.pas-banner-text {
+    display: flex;
+    flex-direction: column;
+    gap: 0.2rem;
+}
+
+.pas-banner-title {
+    font-weight: 600;
+    color: var(--text-primary, #eef4ff);
+}
+
+.pas-banner-detail {
+    font-size: 0.75rem;
+    color: var(--text-secondary, #a6b3ca);
+}
+
+.pas-tablist {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.35rem;
+    border-bottom: 1px solid var(--border-primary, #293a59);
+    padding-bottom: 0.5rem;
+}
+
+.pas-tab {
+    padding: 0.38rem 0.75rem;
+    border-radius: 0.45rem;
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--text-secondary, #a6b3ca);
+    font-size: 0.78rem;
+    font-weight: 500;
+    cursor: pointer;
+    transition: background-color 140ms ease, color 140ms ease, border-color 140ms ease;
+}
+
+.pas-tab:hover {
+    background: var(--bg-tertiary, #1b2740);
+    color: var(--text-primary, #eef4ff);
+}
+
+.pas-tab--active {
+    background: color-mix(in srgb, var(--accent-primary, #83a7ff) 16%, transparent);
+    border-color: color-mix(in srgb, var(--accent-primary, #83a7ff) 50%, transparent);
+    color: var(--text-primary, #eef4ff);
+    font-weight: 600;
+}
+
+.pas-tabpanel {
+    display: flex;
+    flex-direction: column;
+    gap: 0.8rem;
+}
+
+.pas-controls-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-end;
+    gap: 0.65rem;
+    padding: 0.65rem 0.75rem;
+    border-radius: 0.55rem;
+    border: 1px solid var(--border-primary, #293a59);
+    background: var(--bg-primary, #0b1020);
+}
+
+.pas-field {
+    display: flex;
+    flex-direction: column;
+    gap: 0.25rem;
+    min-width: 7.5rem;
+}
+
+.pas-field--grow {
+    flex: 1 1 14rem;
+}
+
+.pas-label {
+    font-size: 0.72rem;
+    font-weight: 500;
+    color: var(--text-secondary, #a6b3ca);
+}
+
+.pas-input,
+.pas-select,
+.pas-textarea {
+    border: 1px solid var(--border-primary, #293a59);
+    border-radius: 0.4rem;
+    background: var(--surface-control, var(--bg-tertiary, #1b2740));
+    color: var(--text-primary, #eef4ff);
+    font-size: 0.78rem;
+    padding: 0.35rem 0.55rem;
+}
+
+.pas-textarea {
+    width: 100%;
+    min-height: 4.75rem;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    resize: vertical;
+}
+
+.pas-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 0.35rem;
+    padding: 0.4rem 0.75rem;
+    border-radius: 0.42rem;
+    border: 1px solid var(--border-secondary, #3b4f73);
+    background: var(--bg-tertiary, #1b2740);
+    color: var(--text-primary, #eef4ff);
+    font-size: 0.78rem;
+    font-weight: 500;
+    cursor: pointer;
+    white-space: nowrap;
+}
+
+.pas-btn:hover:not(:disabled) {
+    background: var(--card-hover, #1b2740);
+    border-color: var(--accent-primary, #83a7ff);
+}
+
+.pas-btn:disabled {
+    opacity: 0.5;
+    cursor: not-allowed;
+}
+
+.pas-btn--primary {
+    background: var(--accent-primary, #83a7ff);
+    border-color: var(--accent-primary, #83a7ff);
+    color: var(--text-on-accent, #000000);
+    font-weight: 600;
+}
+
+.pas-btn--primary:hover:not(:disabled) {
+    opacity: 0.92;
+    background: var(--accent-primary, #83a7ff);
+}
+
+.pas-btn--sm {
+    padding: 0.22rem 0.5rem;
+    font-size: 0.72rem;
+}
+
+.pas-segmented {
+    display: inline-flex;
+    border: 1px solid var(--border-primary, #293a59);
+    border-radius: 0.45rem;
+    overflow: hidden;
+    background: var(--bg-secondary, #151e33);
+}
+
+.pas-segmented-btn {
+    padding: 0.3rem 0.65rem;
+    border: 0;
+    background: transparent;
+    color: var(--text-secondary, #a6b3ca);
+    font-size: 0.75rem;
+    cursor: pointer;
+}
+
+.pas-segmented-btn--active {
+    background: color-mix(in srgb, var(--accent-primary, #83a7ff) 20%, transparent);
+    color: var(--text-primary, #eef4ff);
+    font-weight: 600;
+}
+
+.pas-card-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+    gap: 0.75rem;
+}
+
+.pas-card {
+    border: 1px solid var(--border-primary, #293a59);
+    border-radius: 0.55rem;
+    background: var(--bg-primary, #0b1020);
+    padding: 0.75rem;
+    display: flex;
+    flex-direction: column;
+    gap: 0.55rem;
+}
+
+.pas-card-header {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.45rem;
+}
+
+.pas-card-title {
+    margin: 0;
+    font-size: 0.82rem;
+    font-weight: 600;
+    color: var(--text-primary, #eef4ff);
+}
+
+.pas-card-subtitle {
+    margin: 0;
+    font-size: 0.72rem;
+    color: var(--text-muted, #939fb6);
+}
+
+.pas-kpi-row {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(110px, 1fr));
+    gap: 0.5rem;
+}
+
+.pas-kpi {
+    border: 1px solid var(--border-primary, #293a59);
+    border-radius: 0.42rem;
+    background: var(--bg-secondary, #151e33);
+    padding: 0.45rem 0.55rem;
+}
+
+.pas-kpi-label {
+    font-size: 0.68rem;
+    color: var(--text-muted, #939fb6);
+    text-transform: uppercase;
+    letter-spacing: 0.03em;
+}
+
+.pas-kpi-value {
+    margin-top: 0.15rem;
+    font-size: 0.92rem;
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+    color: var(--text-primary, #eef4ff);
+}
+
+.pas-table-wrap {
+    width: 100%;
+    overflow-x: auto;
+}
+
+.pas-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 0.76rem;
+    font-variant-numeric: tabular-nums;
+}
+
+.pas-table th,
+.pas-table td {
+    padding: 0.42rem 0.55rem;
+    border-bottom: 1px solid var(--border-primary, #293a59);
+    text-align: left;
+    white-space: nowrap;
+}
+
+.pas-table th {
+    font-size: 0.7rem;
+    font-weight: 600;
+    color: var(--text-secondary, #a6b3ca);
+    background: var(--bg-secondary, #151e33);
+}
+
+.pas-table td {
+    color: var(--text-primary, #eef4ff);
+}
+
+.pas-num {
+    text-align: right;
+}
+
+.pas-stats-link {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.25rem;
+    padding: 0.16rem 0.45rem;
+    border-radius: 0.35rem;
+    border: 1px solid color-mix(in srgb, var(--link, #83a7ff) 45%, transparent);
+    background: color-mix(in srgb, var(--link, #83a7ff) 12%, transparent);
+    color: var(--link, #83a7ff);
+    font-size: 0.7rem;
+    font-weight: 500;
+    text-decoration: underline;
+    white-space: nowrap;
+}
+
+.pas-stats-link:hover {
+    color: var(--link-hover, #b8cbff);
+    background: color-mix(in srgb, var(--link, #83a7ff) 20%, transparent);
+}
+
+.pas-link-group {
+    display: inline-flex;
+    flex-wrap: wrap;
+    gap: 0.3rem;
+}
+
+.pas-svg-wrap {
+    width: 100%;
+    overflow-x: auto;
+    border: 1px solid var(--border-primary, #293a59);
+    border-radius: 0.45rem;
+    background: var(--surface-plot, var(--bg-secondary, #151e33));
+    padding: 0.45rem;
+}
+
+.pas-svg {
+    display: block;
+    width: 100%;
+    height: auto;
+}
+
+.pas-pair-builder {
+    display: flex;
+    flex-direction: column;
+    gap: 0.45rem;
+}
+
+.pas-pair-row {
+    display: grid;
+    grid-template-columns: minmax(90px, 0.8fr) minmax(140px, 1fr) minmax(140px, 1fr) auto;
+    gap: 0.45rem;
+    align-items: center;
+}
+
+.pas-control-tagger {
+    display: flex;
+    flex-direction: column;
+    gap: 0.4rem;
+    max-height: 12rem;
+    overflow-y: auto;
+    padding: 0.5rem;
+    border: 1px solid var(--border-primary, #293a59);
+    border-radius: 0.45rem;
+    background: var(--bg-secondary, #151e33);
+}
+
+.pas-control-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.5rem;
+    padding: 0.3rem 0.45rem;
+    border-radius: 0.35rem;
+    background: var(--bg-primary, #0b1020);
+    font-size: 0.76rem;
+}
+
+.pas-control-checks {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.65rem;
+}
+
+.pas-check-label {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.3rem;
+    font-size: 0.74rem;
+    color: var(--text-secondary, #a6b3ca);
+    cursor: pointer;
+}
+
+.pas-metric-chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.35rem;
+}
+
+.pas-metric-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.3rem;
+    padding: 0.22rem 0.5rem;
+    border-radius: 0.38rem;
+    border: 1px solid var(--border-primary, #293a59);
+    background: var(--bg-secondary, #151e33);
+    font-size: 0.73rem;
+    color: var(--text-primary, #eef4ff);
+    cursor: pointer;
+}
+
+.pas-empty {
+    margin: 0;
+    font-size: 0.76rem;
+    color: var(--text-muted, #939fb6);
+}
+
+.pas-tools-footer {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.35rem;
+    font-size: 0.7rem;
+    color: var(--text-muted, #939fb6);
+}
