@@ -24,7 +24,7 @@ export interface StructureSceneProvenance {
     readonly jobId?: string;
 }
 
-export type StructureRenderingProfile = 'auto' | 'atomic-detail' | 'polymer-cartoon';
+export type StructureRenderingProfile = 'auto' | 'atomic-detail' | 'polymer-cartoon' | 'polymer-and-ligand';
 
 export interface StructureSceneState {
     readonly schemaVersion: 1;
@@ -42,13 +42,15 @@ export interface StructureSceneState {
 export type StructureSceneStateInput = Omit<StructureSceneState, 'schemaVersion'>;
 
 /**
- * Result-contract override wins. Otherwise, ordinary structures are cartoon and
- * MD scenes delegate representation choice to Mol*'s data-aware automatic preset.
+ * Result-contract override wins. Otherwise, ordinary static structures use
+ * Mol*'s polymer-and-ligand preset (polymers as cartoon with ligands, ions,
+ * carbohydrates, and non-standard residues visible) and MD scenes delegate
+ * representation choice to Mol*'s data-aware automatic preset.
  */
 export const resolveSceneRenderingProfile = (
     scene: Pick<StructureSceneState, 'molecularDynamics' | 'renderingProfile'>,
 ): StructureRenderingProfile => (
-    scene.renderingProfile ?? (scene.molecularDynamics ? 'auto' : 'polymer-cartoon')
+    scene.renderingProfile ?? (scene.molecularDynamics ? 'auto' : 'polymer-and-ligand')
 );
 
 const SHA256 = /^[0-9a-f]{64}$/i;
@@ -84,8 +86,8 @@ export const createStructureSceneState = (input: StructureSceneStateInput): View
     if (!input.provenance.createdBy.trim() || !input.provenance.createdAt.trim()) {
         return viewerUnsupported('Scene provenance requires createdBy and createdAt', 'provenance');
     }
-    if (input.renderingProfile !== undefined && !['auto', 'atomic-detail', 'polymer-cartoon'].includes(input.renderingProfile)) {
-        return viewerUnsupported('renderingProfile must be auto, atomic-detail, or polymer-cartoon', 'scene-rendering');
+    if (input.renderingProfile !== undefined && !['auto', 'atomic-detail', 'polymer-cartoon', 'polymer-and-ligand'].includes(input.renderingProfile)) {
+        return viewerUnsupported('renderingProfile must be auto, atomic-detail, polymer-cartoon, or polymer-and-ligand', 'scene-rendering');
     }
     if (input.molecularDynamics) {
         const md = validateMDSceneState(input.molecularDynamics);

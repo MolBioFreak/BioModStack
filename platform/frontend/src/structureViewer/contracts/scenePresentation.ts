@@ -3,7 +3,7 @@ import type { ResidueRef } from './structureIdentity.js';
 
 export type StructureComponentType = 'protein' | 'dna' | 'rna' | 'ligand' | 'glycan' | 'ion' | 'water' | 'unknown';
 
-export type StructureRepresentationKind = 'cartoon' | 'surface' | 'ball-and-stick' | 'spacefill' | 'line' | 'gaussian-surface';
+export type StructureRepresentationKind = 'cartoon' | 'surface' | 'ball-and-stick' | 'spacefill' | 'line' | 'gaussian-surface' | 'carbohydrate';
 
 export interface StructureRepresentationState {
     readonly representationId: string;

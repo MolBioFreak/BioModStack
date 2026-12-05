@@ -170,6 +170,7 @@ const representationKind = (name: string): StructureRepresentationKind | undefin
     spacefill: 'spacefill',
     line: 'line',
     'gaussian-surface': 'gaussian-surface',
+    carbohydrate: 'carbohydrate',
 }[name] as StructureRepresentationKind | undefined);
 
 export interface MolstarDirectResidueClick {
