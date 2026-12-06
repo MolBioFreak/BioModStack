@@ -96,6 +96,7 @@ class AnalysisDefinition:
     normalize_params: AnalysisParamsBuilder
     build_input_signature: InputSignatureBuilder
     toolkit_backed: bool = False
+    persists_result_json: bool = False
 
 
 def _json_hash(payload: dict[str, Any]) -> str:
@@ -780,6 +781,7 @@ ANALYSIS_DEFINITIONS: Dict[str, AnalysisDefinition] = {
         normalize_params=normalize_cohort_structural_compare_params,
         build_input_signature=build_selection_input_signature,
         toolkit_backed=True,
+        persists_result_json=True,
     ),
     JOB_AA_COMPOSITION_ANALYSIS: AnalysisDefinition(
         analysis_type=JOB_AA_COMPOSITION_ANALYSIS,
@@ -826,6 +828,11 @@ ANALYSIS_DEFINITIONS: Dict[str, AnalysisDefinition] = {
 
 def get_analysis_definition(analysis_type: str) -> AnalysisDefinition | None:
     return ANALYSIS_DEFINITIONS.get(str(analysis_type or "").strip().lower())
+
+
+def analysis_persists_result_json(analysis_type: str) -> bool:
+    definition = get_analysis_definition(analysis_type)
+    return bool(definition and definition.persists_result_json)
 
 
 def is_toolkit_backed_analysis(analysis_type: str) -> bool:

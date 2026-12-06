@@ -33,6 +33,7 @@ from services.analysis_registry import (
     SELECTION_METRIC_SUMMARY_ANALYSIS,
     STRUCTURE_SUMMARY_ANALYSIS,
     _design_supports_job_analysis,
+    analysis_persists_result_json,
     build_analysis_input_signature,
     get_analysis_definition,
 )
@@ -1370,7 +1371,7 @@ async def _run_analysis_with_session(session, run_id: str) -> int:
         summary_path = resolve_allowed_path(str(manifest["summary_json"]))
         _write_json(summary_path, summary_record)
         if result_payload is not None and (
-            stats_run is None or run.analysis_type == COHORT_STRUCTURAL_COMPARE_ANALYSIS
+            stats_run is None or analysis_persists_result_json(run.analysis_type)
         ):
             result_path = resolve_allowed_path(str(manifest["result_json"]))
             _write_json(result_path, result_payload)

@@ -56,6 +56,7 @@ _ALIGNMENT_ENTITY_KINDS = {
 }
 _NGS_REF_ENTITY_KINDS = {"ngs_molbio_reference_revision", "ngs_reference_revision"}
 _NGS_SAMPLE_ENTITY_KINDS = {"ngs_molbio_sample_revision", "ngs_sample_revision"}
+_ANALYTICS_ENTITY_KINDS = {"stats_toolkit_run", "analysis_run"}
 _INTERNAL_BOOKKEEPING_KINDS = {
     "ngs_molbio_domain_state",
     "ngs_molbio_global_binding",
@@ -103,7 +104,7 @@ def resolve_hub_capabilities(request: Request | None) -> dict[str, bool]:
                 "has_in_silico": bool(override.get("has_in_silico", True)),
                 "has_molbio": bool(override.get("has_molbio", True)),
                 "has_ngs_ont": bool(override.get("has_ngs_ont", True)),
-                "has_stats": False,
+                "has_stats": bool(override.get("has_stats", False)),
             }
 
     from biomodstack_runtime_profile import resolve_install_features
@@ -116,7 +117,7 @@ def resolve_hub_capabilities(request: Request | None) -> dict[str, bool]:
         "has_in_silico": bool(installed["protein_compute"] and mounted["protein_compute"]),
         "has_molbio": True,  # The molecular toolset is independent of optional NGS hardware.
         "has_ngs_ont": bool(installed["ngs_ont"] and mounted["ngs_ont"] and not get_molbio_ngs_startup_error()),
-        "has_stats": False,
+        "has_stats": bool(installed.get("stats", False) and mounted.get("stats", False)),
     }
 
 
@@ -835,6 +836,8 @@ async def get_project_hub_payload(
                         Job.model_id,
                         Job.mode,
                         Job.status,
+                        Job.batch_id,
+                        Job.batch_name,
                         Job.stage_family,
                         Job.stage_mode,
                         Job.created_at,
@@ -852,17 +855,19 @@ async def get_project_hub_payload(
                     select(
                         Design.job_id,
                         func.count(Design.id),
+                        func.max(Design.ipsae),
                         func.max(Design.iptm),
                         func.max(Design.ptm),
-                        func.max(Design.plddt_mean),
+                        func.max(Design.plddt_overall),
                     )
                     .where(Design.job_id.in_(core_job_ids))
                     .group_by(Design.job_id)
                 )
             ).all()
-            for jid, cnt, max_iptm, max_ptm, max_plddt in design_rows:
+            for jid, cnt, max_ipsae, max_iptm, max_ptm, max_plddt in design_rows:
                 design_stats_by_job[jid] = {
                     "count": int(cnt or 0),
+                    "ipsae": float(max_ipsae) if max_ipsae is not None else None,
                     "iptm": float(max_iptm) if max_iptm is not None else None,
                     "ptm": float(max_ptm) if max_ptm is not None else None,
                     "plddt": float(max_plddt) if max_plddt is not None else None,
@@ -870,9 +875,11 @@ async def get_project_hub_payload(
         except Exception:
             design_stats_by_job = {}
 
-    # Build sections: in_silico, ngs_ont_and_alignments, molecular_operations
+    # Build sections: in_silico, analytics_runs, ngs_ont_and_alignments, molecular_operations
     in_silico_items: list[dict[str, Any]] = []
     seen_core_jobs: set[str] = set()
+    analytics_run_items: list[dict[str, Any]] = []
+    seen_analytics_runs: dict[str, int] = {}
     ngs_ont_items: list[dict[str, Any]] = []
     alignment_items: list[dict[str, Any]] = []
     seen_alignments: set[str] = set()
@@ -937,6 +944,80 @@ async def get_project_hub_payload(
             )
             continue
 
+        if r.entity_kind in _ANALYTICS_ENTITY_KINDS:
+            is_verified = (
+                r.availability == "available"
+                and r.verification_authority not in {"legacy_unverified", "caller_unverified"}
+            )
+            meta = ack.get("metadata") if isinstance(ack.get("metadata"), dict) else {}
+            caller_ack = ack.get("caller_acknowledgement") if isinstance(ack.get("caller_acknowledgement"), dict) else {}
+            title = str(
+                meta.get("title")
+                or caller_ack.get("title")
+                or ack.get("title")
+                or meta.get("tool_id")
+                or caller_ack.get("tool_id")
+                or r.entity_id
+            )
+            tool_id = str(
+                meta.get("tool_id")
+                or caller_ack.get("tool_id")
+                or ack.get("tool_id")
+                or ("stats_toolkit" if r.entity_kind == "stats_toolkit_run" else "analysis_run")
+            )
+            toolkit_version = str(
+                meta.get("toolkit_version")
+                or caller_ack.get("toolkit_version")
+                or ack.get("toolkit_version")
+                or r.generation_or_revision
+                or ""
+            )
+            source_job_ids = meta.get("source_job_ids") if isinstance(meta.get("source_job_ids"), list) else []
+            reopen_uri = ack.get("reopen_uri") if isinstance(ack.get("reopen_uri"), str) else None
+            if not reopen_uri:
+                reopen_uri = (
+                    f"/stats?run_id={quote(str(r.entity_id), safe='')}"
+                    if r.entity_kind == "stats_toolkit_run"
+                    else f"/projects/{quote(project_id, safe='')}/analytics?analysis_run_id={quote(str(r.entity_id), safe='')}"
+                )
+            analytics_href = f"/projects/{quote(project_id, safe='')}/analytics"
+            if source_job_ids:
+                analytics_href += "?" + urlencode({"jobs": ",".join(str(j) for j in source_job_ids[:100])})
+            sub_parts = [tool_id]
+            if source_job_ids:
+                sub_parts.append(f"{len(source_job_ids)} runs")
+            if toolkit_version:
+                sub_parts.append(f"v{toolkit_version}" if not toolkit_version.startswith("v") else toolkit_version)
+            badges = [
+                "Verified" if is_verified else "Unverified",
+                "Stats Toolkit" if r.entity_kind == "stats_toolkit_run" else "AnalysisRun",
+            ]
+            item_obj = {
+                "id": str(r.entity_id),
+                "receipt_id": str(r.resource_id),
+                "title": title,
+                "subtitle": " · ".join(p for p in sub_parts if p),
+                "kind": r.entity_kind,
+                "tool_id": tool_id,
+                "verified": is_verified,
+                "verification_authority": str(r.verification_authority),
+                "source_job_ids": [str(j) for j in source_job_ids],
+                "badges": badges,
+                "status": "verified" if is_verified else str(r.availability or "unavailable"),
+                "experiment_id": exp_id,
+                "updated_at": _iso(r.created_at),
+                "open_href": reopen_uri,
+                "analytics_href": analytics_href,
+                "detach": None,
+            }
+            existing_idx = seen_analytics_runs.get(str(r.entity_id))
+            if existing_idx is None:
+                seen_analytics_runs[str(r.entity_id)] = len(analytics_run_items)
+                analytics_run_items.append(item_obj)
+            elif is_verified and not analytics_run_items[existing_idx].get("verified"):
+                analytics_run_items[existing_idx] = item_obj
+            continue
+
         if r.store_id in _CORE_STORES:
             if r.entity_id in seen_core_jobs:
                 continue
@@ -966,7 +1047,9 @@ async def get_project_hub_payload(
             if stats:
                 if stats["count"]:
                     sub_parts.append(f"{stats['count']} designs")
-                if stats["iptm"] is not None:
+                if stats.get("ipsae") is not None:
+                    sub_parts.append(f"ipSAE {stats['ipsae']:.3f}")
+                elif stats["iptm"] is not None:
                     sub_parts.append(f"ipTM {stats['iptm']:.2f}")
                 elif stats["ptm"] is not None:
                     sub_parts.append(f"pTM {stats['ptm']:.2f}")
@@ -978,6 +1061,14 @@ async def get_project_hub_payload(
                 "title": str(title),
                 "subtitle": " · ".join(sub_parts),
                 "kind": bucket,
+                "model_id": str(model_label) if model_label else None,
+                "mode": str(mode_label) if mode_label else None,
+                "batch_id": (str(job.batch_id) if job is not None and job.batch_id else None),
+                "batch_name": (str(job.batch_name) if job is not None and job.batch_name else None),
+                "design_count": int(stats["count"]) if stats else 0,
+                "max_ipsae": stats.get("ipsae") if stats else None,
+                "max_iptm": stats.get("iptm") if stats else None,
+                "max_plddt": stats.get("plddt") if stats else None,
                 "badges": [str(model_label)] if model_label else [],
                 "status": str(status_val),
                 "experiment_id": exp_id,
@@ -1025,6 +1116,8 @@ async def get_project_hub_payload(
                         Job.model_id,
                         Job.mode,
                         Job.status,
+                        Job.batch_id,
+                        Job.batch_name,
                         Job.stage_family,
                         Job.stage_mode,
                         Job.created_at,
@@ -1042,17 +1135,19 @@ async def get_project_hub_payload(
                         select(
                             Design.job_id,
                             func.count(Design.id),
+                            func.max(Design.ipsae),
                             func.max(Design.iptm),
                             func.max(Design.ptm),
-                            func.max(Design.plddt_mean),
+                            func.max(Design.plddt_overall),
                         )
                         .where(Design.job_id.in_([str(j.id) for j in card_jobs]))
                         .group_by(Design.job_id)
                     )
                 ).all()
-                for jid, cnt, max_iptm, max_ptm, max_plddt in d_rows:
+                for jid, cnt, max_ipsae, max_iptm, max_ptm, max_plddt in d_rows:
                     card_design_stats[str(jid)] = {
                         "count": int(cnt or 0),
+                        "ipsae": float(max_ipsae) if max_ipsae is not None else None,
                         "iptm": float(max_iptm) if max_iptm is not None else None,
                         "ptm": float(max_ptm) if max_ptm is not None else None,
                         "plddt": float(max_plddt) if max_plddt is not None else None,
@@ -1072,7 +1167,9 @@ async def get_project_hub_payload(
             if stats:
                 if stats["count"]:
                     sub_parts.append(f"{stats['count']} designs")
-                if stats["iptm"] is not None:
+                if stats.get("ipsae") is not None:
+                    sub_parts.append(f"ipSAE {stats['ipsae']:.3f}")
+                elif stats["iptm"] is not None:
                     sub_parts.append(f"ipTM {stats['iptm']:.2f}")
                 elif stats["ptm"] is not None:
                     sub_parts.append(f"pTM {stats['ptm']:.2f}")
@@ -1083,6 +1180,14 @@ async def get_project_hub_payload(
                 "title": str(job.name or jid),
                 "subtitle": " · ".join(sub_parts),
                 "kind": bucket,
+                "model_id": str(job.model_id) if job.model_id else None,
+                "mode": str(job.mode) if job.mode else None,
+                "batch_id": str(job.batch_id) if job.batch_id else None,
+                "batch_name": str(job.batch_name) if job.batch_name else None,
+                "design_count": int(stats["count"]) if stats else 0,
+                "max_ipsae": stats.get("ipsae") if stats else None,
+                "max_iptm": stats.get("iptm") if stats else None,
+                "max_plddt": stats.get("plddt") if stats else None,
                 "badges": [str(job.model_id)] if job.model_id else [],
                 "status": str(job.status or "queued"),
                 "experiment_id": card_job_exp.get(jid),
@@ -1406,6 +1511,7 @@ async def get_project_hub_payload(
 
     if experiment_id:
         in_silico_items = [i for i in in_silico_items if i.get("experiment_id") == experiment_id]
+        analytics_run_items = [i for i in analytics_run_items if i.get("experiment_id") == experiment_id]
         molecular_sequence_items = [i for i in molecular_sequence_items if i.get("experiment_id") == experiment_id]
         molecular_operation_items = [i for i in molecular_operation_items if i.get("experiment_id") == experiment_id]
         ngs_ont_items = [i for i in ngs_ont_items if i.get("experiment_id") == experiment_id]
@@ -1471,6 +1577,7 @@ async def get_project_hub_payload(
 
     counts = {
         "in_silico": len(in_silico_items),
+        "analytics_runs": len(analytics_run_items),
         "molecular_sequences": len(molecular_sequence_items),
         "molecular_operations": len(molecular_operation_items),
         "ngs_ont": len(ngs_ont_items),
@@ -1486,8 +1593,11 @@ async def get_project_hub_payload(
         .order_by(ExperimentWorkflowSetupContext.updated_at.desc(), ExperimentWorkflowSetupContext.setup_context_id)
     )).all()
     buckets = {
-        "in_silico": in_silico_items, "molecular_sequences": molecular_sequence_items,
-        "molecular_operations": molecular_operation_items, "ngs_ont_and_alignments": ngs_ont_and_alignments,
+        "in_silico": in_silico_items,
+        "analytics_runs": analytics_run_items,
+        "molecular_sequences": molecular_sequence_items,
+        "molecular_operations": molecular_operation_items,
+        "ngs_ont_and_alignments": ngs_ont_and_alignments,
     }
     # Advance each bucket by the same page width, with a deterministic tie breaker.
     if cursor is not None and (len(cursor) > 12 or not cursor.isascii() or not cursor.isdecimal()):

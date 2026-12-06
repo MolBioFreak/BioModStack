@@ -1,6 +1,6 @@
 import { api } from '../../lib/api/http';
 
-export type CohortAlignmentMode = 'sequence_global' | 'raw_index';
+export type CohortAlignmentMode = 'sequence_global' | 'residue_number';
 export type CohortCompareStatus = 'queued' | 'running' | 'completed' | 'failed';
 export type StatsToolkitBundleStatus = 'ready' | 'unavailable' | 'partial';
 

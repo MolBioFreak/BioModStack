@@ -20,40 +20,32 @@ export function buildJobSelectorOptions(
         jobCount: number;
     }>();
 
+    // First pass: identify legacy _msa parent batches that genuinely have an MSA job.
     sortedJobs.forEach((job) => {
-        // NGS and alignment outputs are routed to their own result surfaces;
-        // do not collapse their jobs into protein design lineage groups.
         if (jobCategory(job) !== 'other') return;
         if (job.parent_job_id) {
             childJobIds.add(job.id);
         }
         if (!job.batch_id) return;
         const isMsaJob = job.mode === 'msa_generation' || job.name.endsWith('_msa');
-        const existing = batchMap.get(job.batch_id);
-        if (existing) {
-            if (isMsaJob) {
-                existing.msaJob = job;
-                existing.totalDesigns += job.design_count || 0;
-            } else {
-                existing.children.push(job);
-                existing.totalDesigns += job.design_count || 0;
-                childJobIds.add(job.id);
-            }
-            return;
-        }
-        if (isMsaJob) {
+        if (isMsaJob && !batchMap.has(job.batch_id)) {
             batchMap.set(job.batch_id, {
                 msaJob: job,
                 children: [],
                 totalDesigns: job.design_count || 0,
             });
-            return;
         }
-        batchMap.set(job.batch_id, {
-            msaJob: null,
-            children: [job],
-            totalDesigns: job.design_count || 0,
-        });
+    });
+
+    // Second pass: only collapse batch children when a real legacy _msa job owns that batch.
+    // Modern ProjectJobCard and multi-run batches have no _msa job and stay individually visible.
+    sortedJobs.forEach((job) => {
+        if (jobCategory(job) !== 'other') return;
+        if (!job.batch_id) return;
+        const existing = batchMap.get(job.batch_id);
+        if (!existing || existing.msaJob?.id === job.id) return;
+        existing.children.push(job);
+        existing.totalDesigns += job.design_count || 0;
         childJobIds.add(job.id);
     });
 
@@ -83,7 +75,7 @@ export function buildJobSelectorOptions(
         const dateStr = date.toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
         const timeStr = date.toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' });
         const batchData = job.batch_id ? batchMap.get(job.batch_id) : null;
-        const hasChildren = Boolean(batchData && batchData.children.length > 0);
+        const hasChildren = Boolean(batchData && batchData.msaJob?.id === job.id && batchData.children.length > 0);
         const displayDesigns = (() => {
             if (jobCategory(job) === 'alignments') return 'Family alignment';
             if (jobCategory(job) === 'ngs') return 'NGS results';

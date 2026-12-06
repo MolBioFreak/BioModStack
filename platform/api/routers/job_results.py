@@ -196,6 +196,7 @@ async def list_jobs(
     mode: Optional[str] = None,
     remote_state: Optional[str] = None,
     batch_id: Optional[str] = None,
+    job_ids: Optional[list[str]] = Query(None),
     limit: int = Query(100, ge=1, le=500),
     offset: int = Query(0, ge=0),
     model_ids: Optional[list[str]] = Query(None),
@@ -300,6 +301,21 @@ async def list_jobs(
                     Job.params["batch_id"].as_string() == batch_id_value,
                 )
             )
+    if job_ids:
+        parsed_job_ids: list[str] = []
+        seen_ids: set[str] = set()
+        for raw_entry in job_ids:
+            for part in str(raw_entry or "").split(","):
+                cleaned = part.strip()
+                if cleaned and cleaned not in seen_ids:
+                    seen_ids.add(cleaned)
+                    parsed_job_ids.append(cleaned)
+                    if len(parsed_job_ids) >= 500:
+                        break
+            if len(parsed_job_ids) >= 500:
+                break
+        if parsed_job_ids:
+            filters.append(Job.id.in_(parsed_job_ids))
     if q:
         # Dashboard search was a literal substring, not a SQL wildcard pattern.
         escaped = q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")

@@ -431,9 +431,13 @@ def test_project_capabilities_follow_install_switches_even_with_mounted_routes(m
     from services.project_hub import resolve_hub_capabilities
     monkeypatch.setenv("BMS_FEATURE_PROTEIN_COMPUTE", "0")
     monkeypatch.setenv("BMS_FEATURE_NGS_ONT", "0")
+    monkeypatch.setenv("BMS_FEATURE_STATS", "0")
     app = FastAPI()
     app.add_api_route("/api/jobs", lambda: None)
     app.add_api_route("/api/ngs", lambda: None)
-    app.state.mounted_features = {"ngs_ont": True, "protein_compute": True}
+    app.state.mounted_features = {"ngs_ont": True, "protein_compute": True, "stats": True}
     for request in (None, Request({"type": "http", "app": app})):
         assert resolve_hub_capabilities(request) == {"has_in_silico": False, "has_molbio": True, "has_ngs_ont": False, "has_stats": False}
+    monkeypatch.setenv("BMS_FEATURE_STATS", "1")
+    for request in (None, Request({"type": "http", "app": app})):
+        assert resolve_hub_capabilities(request)["has_stats"] is True

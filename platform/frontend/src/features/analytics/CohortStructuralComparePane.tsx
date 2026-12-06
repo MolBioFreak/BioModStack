@@ -241,8 +241,35 @@ function extractSeedStratifiedEntry(
         if (isFiniteNumber(byJob.between_range) || isFiniteNumber(byJob.stratum_mean_median)) return byJob;
     }
     const byMetric = seedStratified[metricKey];
-    if (isRecord(byMetric) && isRecord(byMetric[jobId])) {
-        return byMetric[jobId] as Record<string, unknown>;
+    if (isRecord(byMetric)) {
+        if (isRecord(byMetric[jobId])) {
+            return byMetric[jobId] as Record<string, unknown>;
+        }
+        // Backend descriptive.hierarchical_summary emits outer strata keyed `${jobId}::${seedLabel}`.
+        const strataObj = isRecord(byMetric.strata) ? byMetric.strata : byMetric;
+        const prefix = `${jobId}::`;
+        const seedMeans: number[] = [];
+        const withinStds: number[] = [];
+        for (const [k, rawVal] of Object.entries(strataObj)) {
+            if (!k.startsWith(prefix) || !isRecord(rawVal)) continue;
+            const meanVal = isFiniteNumber(rawVal.mean) ? rawVal.mean : isFiniteNumber(rawVal.median) ? rawVal.median : null;
+            if (meanVal !== null) seedMeans.push(meanVal);
+            if (isFiniteNumber(rawVal.std)) withinStds.push(rawVal.std);
+        }
+        if (seedMeans.length > 0) {
+            seedMeans.sort((a, b) => a - b);
+            const mid = Math.floor(seedMeans.length / 2);
+            const median = seedMeans.length % 2 === 1 ? seedMeans[mid] : (seedMeans[mid - 1] + seedMeans[mid]) / 2;
+            const meanWithin = withinStds.length > 0
+                ? withinStds.reduce((acc, v) => acc + v, 0) / withinStds.length
+                : null;
+            return {
+                stratum_count: seedMeans.length,
+                stratum_mean_median: median,
+                between_range: seedMeans[seedMeans.length - 1] - seedMeans[0],
+                within_std_mean: meanWithin,
+            };
+        }
     }
     return null;
 }
@@ -290,7 +317,16 @@ function parseGroupTests(
                 ? rawEntry.pairwise
                 : Array.isArray(kw.pairwise)
                     ? kw.pairwise
-                    : [];
+                    : isRecord(rawEntry.mann_whitney_vs_ref)
+                        ? Object.entries(rawEntry.mann_whitney_vs_ref)
+                            .filter(([, v]) => isRecord(v))
+                            .map(([jid, v]) => ({
+                                ...(v as Record<string, unknown>),
+                                first_level: (v as Record<string, unknown>).first_level ?? jid,
+                                second_level: (v as Record<string, unknown>).second_level ?? 'reference',
+                                method: (v as Record<string, unknown>).method ?? 'Mann-Whitney U',
+                            }))
+                        : [];
         const pairwise = rawPairwise
             .filter(isRecord)
             .map((entry) => {
@@ -896,7 +932,7 @@ export function CohortStructuralComparePane({
                             onChange={(event) => setAlignmentMode(event.target.value as CohortAlignmentMode)}
                         >
                             <option value="sequence_global">Sequence-Aligned Global</option>
-                            <option value="raw_index">Raw Index</option>
+                            <option value="residue_number">Residue Number</option>
                         </select>
                     </label>
 
@@ -2090,17 +2126,20 @@ function ResiduePlddtOverlayChart({
                         return (
                             <g key={run.job_id} data-plddt-series={run.job_id}>
                                 <path d={d} fill="none" stroke={color} strokeWidth={2} strokeLinejoin="round" />
-                                {sortedRows.length <= 60 && sortedRows.map((row, idx) => {
+                                {sortedRows.map((row, idx) => {
+                                    // For long chains (>60 residues), keep transparent click hit targets while rendering visible dots on stride/focus.
                                     const source = mode === 'delta' ? row.per_run_delta_plddt : row.per_run_plddt;
                                     const val = source?.[run.job_id];
                                     if (!isFiniteNumber(val)) return null;
+                                    const isFocused = focusedAlignedPos === row.aligned_pos;
+                                    const showDot = sortedRows.length <= 60 || isFocused;
                                     return (
                                         <circle
                                             key={`${run.job_id}:${row.aligned_pos}`}
                                             cx={xScale(idx)}
                                             cy={yScale(val)}
-                                            r={focusedAlignedPos === row.aligned_pos ? 4.5 : 2.6}
-                                            fill={color}
+                                            r={isFocused ? 4.5 : showDot ? 2.6 : 4}
+                                            fill={showDot ? color : 'transparent'}
                                             style={{ cursor: 'pointer' }}
                                             onClick={() => onFocusResidue(row.aligned_pos, row.canonical_label)}
                                         >

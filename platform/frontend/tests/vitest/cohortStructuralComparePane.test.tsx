@@ -712,7 +712,7 @@ describe('CohortStructuralComparePane', () => {
         };
 
         await act(async () => {
-            setValue(alignSelect, 'raw_index');
+            setValue(alignSelect, 'residue_number');
             setValue(plddtSelect, '70');
             setValue(refLabelInput, '4LX0');
             setValue(refOffsetInput, '12');
@@ -726,7 +726,7 @@ describe('CohortStructuralComparePane', () => {
         await vi.waitFor(() => {
             const payloads = httpMock.post.mock.calls.map((call) => call[1] as CohortCompareRequest);
             expect(payloads.some((p) => (
-                p.alignment_mode === 'raw_index'
+                p.alignment_mode === 'residue_number'
                 && p.plddt_threshold === 70
                 && p.reference_label === '4LX0'
                 && p.reference_numbering_offset === 12

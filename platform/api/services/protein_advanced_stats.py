@@ -68,7 +68,10 @@ _METRIC_CANDIDATES: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
     ),
 }
 
-_SEED_NUM_RE = re.compile(r"(?:^|[/_.-])seed[_-]?([0-9]+)(?:$|[/_.-])", re.IGNORECASE)
+_SEED_NUM_RE = re.compile(
+    r"(?:^|[/_.-])seed(?:_(-?[0-9]+)|-(-?[0-9]+)|([0-9]+))(?:$|[/_.-])",
+    re.IGNORECASE,
+)
 _SEED_ALNUM_RE = re.compile(r"(?:^|[/_.-])seed[_-]([A-Za-z0-9]+)(?:$|[/_.-])", re.IGNORECASE)
 _BACKBONE_RE = re.compile(r"(?:^|[/_.-])backbone[_-]?([A-Za-z0-9]+)(?:$|[/_.-])", re.IGNORECASE)
 
@@ -410,11 +413,17 @@ def extract_design_metric(design: Any, metric: str) -> float | None:
 def _extract_seed_from_mapping(payload: Any) -> str | None:
     if not isinstance(payload, Mapping):
         return None
-    direct = payload.get("seed")
-    if direct is not None and not isinstance(direct, bool) and str(direct).strip():
-        raw = str(direct).strip()
-        return raw if raw.lower().startswith("seed") else f"seed_{raw}"
-    for nested_key in ("native_sample", "producer", "sample"):
+    for seed_key in ("seed", "producer_seed", "random_seed"):
+        direct = payload.get(seed_key)
+        if direct is not None and not isinstance(direct, bool) and str(direct).strip():
+            raw = str(direct).strip()
+            return raw if raw.lower().startswith("seed") else f"seed_{raw}"
+    for path_key in ("producer_output_key", "output_key", "sample_id"):
+        raw_text = payload.get(path_key)
+        found_text = _parse_seed_from_text(raw_text)
+        if found_text:
+            return found_text
+    for nested_key in ("native_sample", "native_producer", "external_import", "producer", "sample"):
         nested = payload.get(nested_key)
         if isinstance(nested, Mapping):
             found = _extract_seed_from_mapping(nested)
@@ -428,7 +437,9 @@ def _parse_seed_from_text(text: Any) -> str | None:
         return None
     match = _SEED_NUM_RE.search(text)
     if match:
-        return f"seed_{match.group(1)}"
+        token = next((grp for grp in match.groups() if grp is not None), None)
+        if token is not None:
+            return f"seed_{token}"
     match = _SEED_ALNUM_RE.search(text)
     if match:
         return f"seed_{match.group(1)}"

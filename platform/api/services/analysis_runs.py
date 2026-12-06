@@ -16,6 +16,7 @@ from services.analysis_registry import (
     COHORT_STRUCTURAL_COMPARE_ANALYSIS,
     AnalysisDefinition,
     _design_supports_job_analysis,
+    analysis_persists_result_json,
     build_analysis_input_signature,
     get_analysis_definition,
 )
@@ -703,7 +704,7 @@ def _assemble_toolkit_analysis_result(run: AnalysisRun, raw_outputs: Any) -> Any
 
 
 def load_analysis_result(run: AnalysisRun) -> Any:
-    if run.analysis_type == COHORT_STRUCTURAL_COMPARE_ANALYSIS:
+    if analysis_persists_result_json(run.analysis_type):
         if run.result_inline_json is not None:
             return run.result_inline_json
         result_path = _resolve_artifact_path(run, "result_json")

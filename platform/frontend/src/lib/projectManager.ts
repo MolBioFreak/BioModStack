@@ -103,6 +103,20 @@ export interface ProjectHubItem {
     detach: ProjectHubDetachTarget | null;
     unavailable?: boolean;
     unavailable_reason?: string | null;
+    model_id?: string | null;
+    mode?: string | null;
+    batch_id?: string | null;
+    batch_name?: string | null;
+    design_count?: number;
+    max_ipsae?: number | null;
+    max_iptm?: number | null;
+    max_plddt?: number | null;
+    receipt_id?: string;
+    tool_id?: string;
+    verified?: boolean;
+    verification_authority?: string;
+    source_job_ids?: string[];
+    analytics_href?: string;
 }
 
 export interface ProjectHubExperimentSummary {
@@ -138,6 +152,7 @@ export interface ProjectHubResponse {
     };
     counts: {
         in_silico: number;
+        analytics_runs?: number;
         molecular_sequences: number;
         molecular_operations: number;
         ngs_ont: number;
@@ -145,6 +160,7 @@ export interface ProjectHubResponse {
     };
     sections: {
         in_silico: ProjectHubItem[];
+        analytics_runs?: ProjectHubItem[];
         molecular_sequences: ProjectHubItem[];
         molecular_operations: ProjectHubItem[];
         ngs_ont_and_alignments: ProjectHubItem[];
@@ -607,9 +623,21 @@ export async function getProjectHub(
     })).data;
 }
 
-export async function listProjectResearchRecords(projectId: string, cursor?: string, signal?: AbortSignal) {
+export async function listProjectResearchRecords(
+    projectId: string,
+    cursor?: string,
+    signal?: AbortSignal,
+    options?: { bodySchema?: string; excludeSchemas?: string[] },
+) {
     return (await api.get<{ items: ProjectResearchRecord[]; next_cursor: string | null }>(`/api/projects/${segment(projectId)}/records`, {
-        params: { include_descendants: true, limit: 50, cursor }, signal,
+        params: {
+            include_descendants: true,
+            limit: 50,
+            cursor,
+            body_schema: options?.bodySchema,
+            exclude_schemas: options?.excludeSchemas,
+        },
+        signal,
     })).data;
 }
 
@@ -727,7 +755,11 @@ export function safeProjectNavigationReturn(raw: string | null): string | null {
     if (!raw || !raw.startsWith('/projects/') || /[\\\r\n]/.test(raw)) return null;
     try {
         const uri = new URL(raw, 'https://bms.local');
-        if (uri.origin !== 'https://bms.local' || !/^\/projects\/[^/\\\s]+$/.test(decodeURIComponent(uri.pathname))) return null;
+        const decodedPath = decodeURIComponent(uri.pathname);
+        if (
+            uri.origin !== 'https://bms.local'
+            || (!/^\/projects\/[^/\\\s]+$/.test(decodedPath) && !/^\/projects\/[^/\\\s]+\/analytics$/.test(decodedPath))
+        ) return null;
         return `${uri.pathname}${uri.search}${uri.hash}`;
     } catch { return null; }
 }
@@ -744,6 +776,8 @@ export function verifiedProjectReturnUri(context: Pick<LaunchContext, 'project_i
         if (path === `/projects/${context.project_id}`) {
             if (Array.from(query.keys()).some(key => !['focus', 'selected', 'view', 'candidate_source', 'candidate_search', 'candidate_family', 'state_revision_id', 'map_cursor'].includes(key))
                 || query.get('focus') !== context.global_experiment_id || !query.get('selected')) return null;
+        } else if (path === `/projects/${context.project_id}/analytics`) {
+            if (Array.from(query.keys()).some(key => !['jobs', 'tab', 'analysis_run_id', 'run_id'].includes(key))) return null;
         } else if (path === `/projects/${context.project_id}/experiments/${context.global_experiment_id}/domains/${context.domain_experiment_id}`) {
             if (Array.from(query.keys()).some(key => !['workspace', 'section'].includes(key))
                 || query.get('workspace') !== 'protein'
