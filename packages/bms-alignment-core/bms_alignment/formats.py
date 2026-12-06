@@ -1,5 +1,12 @@
 from collections import Counter
+import math
+from typing import Any
 from .models import Row, SequenceSet
+
+_CANONICAL_PROTEIN = frozenset('ACDEFGHIKLMNPQRSTVWY')
+_CANONICAL_DNA = frozenset('ACGT')
+_CANONICAL_RNA = frozenset('ACGU')
+_GAP_CHARS = frozenset('-.')
 
 
 def parse(text: str | bytes, fmt: str, molecule: str) -> SequenceSet:
@@ -159,6 +166,89 @@ def coordinates(row: Row) -> list[int | None]:
             for c, p in zip(row.sequence, positions)]
 
 
+def _canonical_alphabet(molecule: str) -> tuple[frozenset[str], int, bool]:
+    kind = molecule.strip().lower()
+    if kind == 'protein':
+        return _CANONICAL_PROTEIN, 20, False
+    if kind == 'dna':
+        return _CANONICAL_DNA, 4, False
+    if kind == 'rna':
+        return _CANONICAL_RNA, 4, False
+    if kind == 'nucleic':
+        return _CANONICAL_DNA, 4, True
+    raise ValueError(f'unsupported molecule for conservation: {molecule}')
+
+
+def column_conservation(roster: SequenceSet, *, molecule: str | None = None) -> list[dict[str, Any]]:
+    """Compute per-column Shannon-entropy conservation and occupancy statistics.
+
+    Supports rectangular alignments and A3M rosters (projected to match columns
+    via ``project_a3m``). Ambiguous residues (``X``, ``B``, ``Z``, ``J``, ``N``,
+    etc.) are counted transparently in ``ambiguous_count`` without distorting
+    canonical Shannon entropy.
+    """
+    effective_molecule = molecule if molecule is not None else (getattr(roster, 'molecule', None) or 'protein')
+    canonical_alphabet, alphabet_size, fold_u_to_t = _canonical_alphabet(effective_molecule)
+    if not roster.rows:
+        return []
+    if roster.source_format == 'a3m':
+        sequences = [item['match_columns'] for item in project_a3m(roster)]
+    else:
+        sequences = [row.sequence for row in roster.rows]
+    lengths = {len(seq) for seq in sequences}
+    if len(lengths) != 1:
+        raise ValueError('column_conservation requires rectangular alignment')
+    if next(iter(lengths)) == 0:
+        return []
+
+    max_entropy = math.log2(alphabet_size)
+    total_rows = len(sequences)
+    result: list[dict[str, Any]] = []
+    for col_idx, column in enumerate(zip(*sequences), start=1):
+        non_gap_chars = [c.upper() for c in column if c not in _GAP_CHARS]
+        non_gap = len(non_gap_chars)
+        occupancy = non_gap / total_rows
+        canonical_counts: Counter[str] = Counter()
+        for ch in non_gap_chars:
+            norm = 'T' if (fold_u_to_t and ch == 'U') else ch
+            if norm in canonical_alphabet:
+                canonical_counts[norm] += 1
+        canonical_total = sum(canonical_counts.values())
+        ambiguous_count = non_gap - canonical_total
+        if canonical_total > 0:
+            consensus = min(canonical_counts, key=lambda x: (-canonical_counts[x], x))
+            modal_fraction: float | None = canonical_counts[consensus] / non_gap
+            entropy = -sum(
+                (count / canonical_total) * math.log2(count / canonical_total)
+                for count in canonical_counts.values()
+                if count > 0
+            )
+            if entropy <= 0.0:
+                entropy = 0.0
+            conservation_entropy: float | None = max(0.0, min(1.0, 1.0 - (entropy / max_entropy)))
+            gap_weighted: float | None = occupancy * conservation_entropy
+            shannon_entropy: float | None = entropy
+        else:
+            consensus = None
+            modal_fraction = None
+            shannon_entropy = None
+            conservation_entropy = None
+            gap_weighted = None
+        result.append({
+            'column_index': col_idx,
+            'consensus': consensus,
+            'modal_fraction': modal_fraction,
+            'occupancy': occupancy,
+            'shannon_entropy': shannon_entropy,
+            'conservation_entropy': conservation_entropy,
+            'gap_weighted_conservation': gap_weighted,
+            'ambiguous_count': ambiguous_count,
+            'non_gap': non_gap,
+            'total_rows': total_rows,
+        })
+    return result
+
+
 def summary(roster: SequenceSet) -> list[dict]:
     if roster.source_format == 'a3m':
         raise ValueError('A3M insertion-aware summary unavailable; use project_a3m')
@@ -167,15 +257,28 @@ def summary(roster: SequenceSet) -> list[dict]:
     lengths = {len(r.sequence) for r in roster.rows}
     if len(lengths) != 1:
         raise ValueError('summary requires rectangular alignment')
+    conservation_cols = column_conservation(roster, molecule=roster.molecule)
     result = []
-    for column in zip(*(r.sequence for r in roster.rows)):
-        counts = Counter(c.upper() for c in column if c not in '-.')
+    for col_stats, column in zip(conservation_cols, zip(*(r.sequence for r in roster.rows))):
+        counts = Counter(c.upper() for c in column if c not in _GAP_CHARS)
         non_gap = sum(counts.values())
         consensus = min(counts, key=lambda x: (-counts[x], x)) if counts else None
-        result.append({'counts': dict(counts), 'rows': len(column), 'non_gap': non_gap,
-                       'occupancy': non_gap / len(column), 'consensus': consensus,
-                       'conservation': counts[consensus] / non_gap if consensus else None,
-                       'policy': 'each occurrence weighted once; gaps excluded from consensus; ambiguity is literal'})
+        result.append({
+            'column_index': col_stats['column_index'],
+            'counts': dict(counts),
+            'rows': len(column),
+            'total_rows': col_stats['total_rows'],
+            'non_gap': non_gap,
+            'occupancy': non_gap / len(column),
+            'consensus': consensus,
+            'conservation': counts[consensus] / non_gap if consensus else None,
+            'modal_fraction': col_stats['modal_fraction'],
+            'shannon_entropy': col_stats['shannon_entropy'],
+            'conservation_entropy': col_stats['conservation_entropy'],
+            'gap_weighted_conservation': col_stats['gap_weighted_conservation'],
+            'ambiguous_count': col_stats['ambiguous_count'],
+            'policy': 'each occurrence weighted once; gaps excluded from consensus; ambiguity is literal',
+        })
     return result
 
 

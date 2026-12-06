@@ -874,3 +874,66 @@ async def import_bundle_zip(request: Request, project_id: str, replay_key: str,
     except (ValueError, KeyError, TypeError, OSError, CustodyError, zipfile.BadZipFile, RuntimeError) as exc:
         await session.rollback()
         raise HTTPException(400, detail='Invalid or unavailable import bundle') from exc
+
+
+class ConservationPositionInput(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    aligned_pos: StrictInt
+    residue: str = Field(max_length=8)
+
+
+class ConservationProjectionRequest(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    receipt_id: str = Field(min_length=1, max_length=255)
+    target_sequence: str | None = None
+    positions: list[ConservationPositionInput] | None = None
+    reference_row_id: str | None = None
+    design_id: str | None = None
+    structure_digest: str | None = None
+    chain: str | None = None
+    artifact_id: str | None = None
+    min_identity: float = Field(default=0.25, ge=0.0, le=1.0)
+
+
+@router.get('/projects/{project_id}/linkable-msas')
+async def get_linkable_project_msas(
+    request: Request,
+    project_id: str,
+    session: AsyncSession = Depends(get_experiment_session),
+):
+    """List read-only Family MSA job results and imports linkable in this Project."""
+    from services.family_msa.conservation_bridge import list_linkable_project_msas
+
+    await _require_mutation_owner(request, session, resource_id=project_id)
+    items = await list_linkable_project_msas(session, project_id)
+    return {'items': items}
+
+
+@router.post('/projects/{project_id}/conservation-projection')
+async def post_project_conservation_projection(
+    request: Request,
+    project_id: str,
+    payload: ConservationProjectionRequest,
+    session: AsyncSession = Depends(get_experiment_session),
+):
+    """Project per-column conservation from a retained Family MSA onto a target sequence."""
+    from services.family_msa.conservation_bridge import project_msa_conservation_onto_sequence
+
+    await _require_mutation_owner(request, session, resource_id=project_id)
+    return await project_msa_conservation_onto_sequence(
+        session,
+        project_id,
+        payload.receipt_id,
+        target_sequence=payload.target_sequence,
+        positions=(
+            [pos.model_dump() for pos in payload.positions]
+            if payload.positions is not None
+            else None
+        ),
+        reference_row_id=payload.reference_row_id,
+        design_id=payload.design_id,
+        structure_digest=payload.structure_digest,
+        chain=payload.chain,
+        min_identity=payload.min_identity,
+        artifact_id=payload.artifact_id,
+    )
