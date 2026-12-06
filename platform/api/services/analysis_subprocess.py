@@ -29,6 +29,8 @@ from services.analysis_registry import (
     JOB_METRIC_SUMMARY_ANALYSIS,
     PAE_MATRIX_ANALYSIS,
     COHORT_STRUCTURAL_COMPARE_ANALYSIS,
+    STRUCTURAL_CROSS_ANALYSIS_V1,
+    STRUCTURAL_SURFACE_V1,
     SELECTION_BATCH_SUMMARY_ANALYSIS,
     SELECTION_METRIC_SUMMARY_ANALYSIS,
     STRUCTURE_SUMMARY_ANALYSIS,
@@ -1346,6 +1348,22 @@ async def _run_analysis_with_session(session, run_id: str) -> int:
                     cache_key=str(run.cache_key),
                     bms_run_id=str(run.id),
                 )
+            elif run.analysis_type == STRUCTURAL_CROSS_ANALYSIS_V1:
+                result_payload, summary_payload, inline_payload, stats_run = await _compute_structural_cross_analysis(
+                    session,
+                    str(run.subject_id),
+                    params,
+                    cache_key=str(run.cache_key),
+                    bms_run_id=str(run.id),
+                )
+            elif run.analysis_type == STRUCTURAL_SURFACE_V1:
+                result_payload, summary_payload, inline_payload, stats_run = await _compute_structural_surface(
+                    session,
+                    str(run.subject_id),
+                    params,
+                    cache_key=str(run.cache_key),
+                    bms_run_id=str(run.id),
+                )
             else:
                 raise ValueError(f"Unsupported selection analysis type: {run.analysis_type}")
         else:
@@ -1404,6 +1422,44 @@ async def _compute_cohort_structural_compare(
     from services.cohort_structural_analytics import compute_cohort_structural_compare
 
     return await compute_cohort_structural_compare(
+        session,
+        selection_signature=selection_signature,
+        params=params,
+        cache_key=cache_key,
+        bms_run_id=bms_run_id,
+    )
+
+
+async def _compute_structural_cross_analysis(
+    session,
+    selection_signature: str,
+    params: dict[str, Any],
+    *,
+    cache_key: str,
+    bms_run_id: str,
+) -> tuple[dict[str, Any], dict[str, Any], None, dict[str, Any] | None]:
+    from services.structural_cross_analysis import compute_structural_cross_analysis
+
+    return await compute_structural_cross_analysis(
+        session,
+        selection_signature=selection_signature,
+        params=params,
+        cache_key=cache_key,
+        bms_run_id=bms_run_id,
+    )
+
+
+async def _compute_structural_surface(
+    session,
+    selection_signature: str,
+    params: dict[str, Any],
+    *,
+    cache_key: str,
+    bms_run_id: str,
+) -> tuple[dict[str, Any], dict[str, Any], None, dict[str, Any] | None]:
+    from services.structural_surface_analytics import compute_structural_surface
+
+    return await compute_structural_surface(
         session,
         selection_signature=selection_signature,
         params=params,

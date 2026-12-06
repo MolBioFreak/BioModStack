@@ -70,6 +70,8 @@ FRUSTRATOMETER_SUMMARY_ANALYSIS = "frustratometer_summary"
 SELECTION_METRIC_SUMMARY_ANALYSIS = "selection_metric_summary"
 SELECTION_BATCH_SUMMARY_ANALYSIS = "selection_batch_summary"
 COHORT_STRUCTURAL_COMPARE_ANALYSIS = "cohort_structural_compare_v1"
+STRUCTURAL_CROSS_ANALYSIS_V1 = "structural_cross_analysis_v1"
+STRUCTURAL_SURFACE_V1 = "structural_surface_v1"
 
 TOOLKIT_BACKED_ANALYSIS_TYPES = frozenset({
     JOB_METRIC_SUMMARY_ANALYSIS,
@@ -77,6 +79,8 @@ TOOLKIT_BACKED_ANALYSIS_TYPES = frozenset({
     SELECTION_METRIC_SUMMARY_ANALYSIS,
     SELECTION_BATCH_SUMMARY_ANALYSIS,
     COHORT_STRUCTURAL_COMPARE_ANALYSIS,
+    STRUCTURAL_CROSS_ANALYSIS_V1,
+    STRUCTURAL_SURFACE_V1,
     FRUSTRATOMETER_SUMMARY_ANALYSIS,
 })
 
@@ -545,6 +549,22 @@ def normalize_cohort_structural_compare_params(raw: dict[str, Any] | None) -> di
     return _normalize(raw)
 
 
+def normalize_structural_cross_analysis_params(raw: dict[str, Any] | None) -> dict[str, Any]:
+    from services.structural_cross_analysis import (
+        normalize_structural_cross_analysis_params as _normalize,
+    )
+
+    return _normalize(raw)
+
+
+def normalize_structural_surface_params(raw: dict[str, Any] | None) -> dict[str, Any]:
+    from services.structural_surface_analytics import (
+        normalize_structural_surface_params as _normalize,
+    )
+
+    return _normalize(raw)
+
+
 def build_selection_input_signature(selection: Any, params: dict[str, Any], _session: AsyncSession) -> str:
     if isinstance(selection, dict):
         sig = str(selection.get("selection_signature") or selection.get("signature") or "").strip()
@@ -779,6 +799,26 @@ ANALYSIS_DEFINITIONS: Dict[str, AnalysisDefinition] = {
         version="2026-12-05-v1",
         resource_class="cpu_heavy",
         normalize_params=normalize_cohort_structural_compare_params,
+        build_input_signature=build_selection_input_signature,
+        toolkit_backed=True,
+        persists_result_json=True,
+    ),
+    STRUCTURAL_CROSS_ANALYSIS_V1: AnalysisDefinition(
+        analysis_type=STRUCTURAL_CROSS_ANALYSIS_V1,
+        subject_kind="selection",
+        version="2026-12-06-v1",
+        resource_class="cpu_heavy",
+        normalize_params=normalize_structural_cross_analysis_params,
+        build_input_signature=build_selection_input_signature,
+        toolkit_backed=True,
+        persists_result_json=True,
+    ),
+    STRUCTURAL_SURFACE_V1: AnalysisDefinition(
+        analysis_type=STRUCTURAL_SURFACE_V1,
+        subject_kind="selection",
+        version="2026-12-06-v1",
+        resource_class="cpu_heavy",
+        normalize_params=normalize_structural_surface_params,
         build_input_signature=build_selection_input_signature,
         toolkit_backed=True,
         persists_result_json=True,

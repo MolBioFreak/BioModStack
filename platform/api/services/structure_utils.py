@@ -18,7 +18,7 @@ from functools import lru_cache
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
-from typing import Optional, Tuple, List, Union, Dict, Any
+from typing import Optional, Tuple, List, Union, Dict, Any, Mapping
 import numpy as np
 
 # Biotite imports
@@ -169,6 +169,117 @@ def get_secondary_structure(path: Union[str, Path]) -> dict:
     except Exception as e:
         logger.error(f"[structure_utils] Error computing SSE for {path}: {e}")
         return {'helix': 0.0, 'sheet': 0.0, 'coil': 0.0}
+
+
+_SSE_CODE_TO_LABEL: Dict[str, str] = {
+    "a": "helix",
+    "b": "sheet",
+    "c": "coil",
+}
+
+
+def get_per_residue_secondary_structure(
+    path: Union[str, Path],
+    chain_id: Optional[str] = None,
+) -> List[Dict[str, Any]]:
+    """
+    Annotate per-residue secondary structure using Biotite's P-SEA algorithm.
+
+    Args:
+        path: Path to structure file (.pdb or .cif)
+        chain_id: Optional chain ID filter
+
+    Returns:
+        List of dicts per residue containing chain_id, res_num, ins_code,
+        res_name, sse ('a'/'b'/'c'), and human-readable label.
+    """
+    try:
+        structure = load_structure(path)
+        protein = structure[struc.filter_amino_acids(structure)]
+        if chain_id is not None:
+            target_chain = str(chain_id).strip()
+            protein = protein[protein.chain_id == target_chain]
+        if len(protein) == 0:
+            return []
+
+        sse = struc.annotate_sse(protein)
+        starts = struc.get_residue_starts(protein)
+        has_ins = "ins_code" in protein.get_annotation_categories()
+        result: List[Dict[str, Any]] = []
+        for idx, raw_code in zip(starts.tolist(), sse.tolist()):
+            code = str(raw_code or "c").strip().lower()
+            if code not in _SSE_CODE_TO_LABEL:
+                code = "c"
+            ins_code = _normalize_ins_code(protein.ins_code[idx]) if has_ins else ""
+            result.append(
+                {
+                    "chain_id": str(protein.chain_id[idx]),
+                    "res_num": int(protein.res_id[idx]),
+                    "ins_code": ins_code,
+                    "res_name": str(protein.res_name[idx]).strip(),
+                    "sse": code,
+                    "label": _SSE_CODE_TO_LABEL[code],
+                }
+            )
+        return result
+    except Exception as e:
+        logger.error(f"[structure_utils] Error computing per-residue SSE for {path}: {e}")
+        return []
+
+
+def detect_helix_spans_hbond(
+    ca_by_seq: Mapping[int, Any],
+    o_by_seq: Mapping[int, Any],
+    n_by_seq: Mapping[int, Any],
+    *,
+    cutoff_angstrom: float = 3.55,
+    min_length: int = 4,
+) -> List[Tuple[int, int]]:
+    """
+    Detect alpha-helix spans from backbone O(i) - N(i+4) hydrogen-bond distances.
+
+    Marks residues [s..s+4] helical whenever ||O(s) - N(s+4)|| <= cutoff_angstrom,
+    then groups contiguous helical residue runs of length >= min_length into
+    inclusive (start_seq, end_seq) tuples.
+    """
+    if not ca_by_seq:
+        return []
+    seqs = sorted(int(s) for s in ca_by_seq.keys())
+    o_map = {int(k): v for k, v in o_by_seq.items()}
+    n_map = {int(k): v for k, v in n_by_seq.items()}
+    cutoff = float(cutoff_angstrom)
+    min_len = max(1, int(min_length))
+
+    is_h = {s: False for s in seqs}
+    for s in seqs:
+        if s in o_map and (s + 4) in n_map:
+            o_coord = np.asarray(o_map[s], dtype=np.float64)
+            n_coord = np.asarray(n_map[s + 4], dtype=np.float64)
+            if float(np.linalg.norm(o_coord - n_coord)) <= cutoff:
+                for k in range(s, s + 5):
+                    if k in is_h:
+                        is_h[k] = True
+
+    runs: List[Tuple[int, int]] = []
+    cur: Optional[List[int]] = None
+    for s in seqs:
+        if is_h[s]:
+            if cur is None:
+                cur = [s, s]
+            elif s == cur[1] + 1:
+                cur[1] = s
+            else:
+                if cur[1] - cur[0] + 1 >= min_len:
+                    runs.append((cur[0], cur[1]))
+                cur = [s, s]
+        else:
+            if cur is not None:
+                if cur[1] - cur[0] + 1 >= min_len:
+                    runs.append((cur[0], cur[1]))
+                cur = None
+    if cur is not None and cur[1] - cur[0] + 1 >= min_len:
+        runs.append((cur[0], cur[1]))
+    return runs
 
 
 def compute_rmsd(
