@@ -23,7 +23,7 @@ from services.scientific_viewer_contract import (
     ScientificAtomMetric, ScientificChainMetric, ScientificViewerMetric, ViewerDocument,
 )
 
-PINNED_PRODUCER = 'bd54a05d047b8925a241056f36d619700604068a'
+PINNED_PRODUCER = '85767b811c40ed46e73a9b39519cf6bfca8701ba'
 _STANDARD = frozenset('ALA ARG ASN ASP CYS GLN GLU GLY HIS ILE LEU LYS MET PHE PRO SER THR TRP TYR VAL UNK A G C U N DA DG DC DT DN'.split())
 _ERRORS = (ValueError, TypeError, KeyError, IndexError, OSError, RuntimeError)
 

@@ -636,7 +636,7 @@ def native_checkpoint_dependencies(process: str, params: dict):
             'services.caliby_native:selected_assets; MODEL_PARAMS_DIR'))
     elif process in {'ProtenixPredict', 'ProtenixFromComplex', 'BatchProtenixValidation',
                    'CanonicalProtenixEnsemble', 'PrepareProtenixExecution'}:
-        # Installed Protenix bd54a05d047b8925a241056f36d619700604068a:
+        # Installed Protenix 85767b811c40ed46e73a9b39519cf6bfca8701ba:
         # runner/inference.py:download_inference_cache,load_checkpoint and
         # configs/configs_data.py,configs_inference.py. These are native input
         # members, not an acquisition allowlist or generated kernel/font caches.

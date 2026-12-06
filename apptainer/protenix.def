@@ -59,7 +59,7 @@ From: nvidia/cuda:13.5.0-cudnn-devel-ubuntu24.04
 
     # Upstream Protenix at a fixed commit that includes Protenix-v2 model support.
     git clone https://github.com/bytedance/Protenix.git /opt/protenix
-    git -C /opt/protenix checkout bd54a05d047b8925a241056f36d619700604068a
+    git -C /opt/protenix checkout 85767b811c40ed46e73a9b39519cf6bfca8701ba
     # Drop upstream triton==3.3.1 pin (conflicts with torch 2.15+cu134 triton>=3.9) and use cu13 cuequivariance ops.
     sed -i -e "/^triton==/d" -e "s/^cuequivariance-ops-torch-cu12==0.8.0$/cuequivariance-ops-torch-cu13==0.8.0/" /opt/protenix/requirements.txt
     uv pip install --python /opt/venv/bin/python --compile --no-cache --override "$UV_CONSTRAINT" --index-strategy unsafe-best-match /opt/protenix
@@ -184,7 +184,10 @@ if not updated_any:
 PY
 
 %environment
-    export PATH="/opt/venv/bin:$PATH"
+    export CUDA_HOME=/usr/local/cuda
+    export CUDA_PATH=/usr/local/cuda
+    unset NVCC_CCBIN || true
+    export PATH="/opt/venv/bin:/usr/local/cuda/bin:$PATH"
     export PYTHONNOUSERSITE=1
     export CUTLASS_PATH=/opt/cutlass
     export XDG_CACHE_HOME=/tmp
@@ -192,7 +195,10 @@ PY
 
 %test
     set -eu
-    export PATH="/opt/venv/bin:$PATH"
+    export CUDA_HOME=/usr/local/cuda
+    export CUDA_PATH=/usr/local/cuda
+    unset NVCC_CCBIN || true
+    export PATH="/opt/venv/bin:/usr/local/cuda/bin:$PATH"
     export PYTHONNOUSERSITE=1
     export MPLCONFIGDIR=/tmp/matplotlib
     mkdir -p "$MPLCONFIGDIR"
@@ -217,7 +223,8 @@ else:
     print("CUDA arch list unavailable in build-time test environment; skipping sm_120 assert")
 assert "/home/" not in str(Path(protenix.__file__)), f"protenix imported from user/home path: {protenix.__file__}"
 
-from runner.inference import URL
+from runner.inference import URL, fix_cterminal_carboxyl_oxygens
+assert callable(fix_cterminal_carboxyl_oxygens), 'C-terminal carboxyl oxygen fix missing from Protenix runtime'
 assert "protenix-v2" in URL, "Protenix-v2 checkpoint mapping missing from runtime"
 print("Protenix-v2 checkpoint mapping available")
 

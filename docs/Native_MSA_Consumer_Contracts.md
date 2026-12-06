@@ -61,7 +61,7 @@ TaxID contract, not generic A3M concatenation.
 
 ## Protenix complex/default pairing: do not treat raw paired A3M as sufficient
 
-The BMS runtime pin is [bd54a05](https://github.com/bytedance/Protenix/tree/bd54a05d047b8925a241056f36d619700604068a)
+The BMS runtime pin is [85767b8](https://github.com/bytedance/Protenix/tree/85767b811c40ed46e73a9b39519cf6bfca8701ba)
 (`apptainer/protenix.def`). Native per-`proteinChain` inputs are
 `pairedMsaPath` and `unpairedMsaPath` (legacy `pairing.a3m`/`non_pairing.a3m`
 directories are converted by `runner/msa_search.py`). Copy `count` and sequence
