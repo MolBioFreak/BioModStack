@@ -135,6 +135,28 @@ export interface ProjectHubLinkedLocalProject {
     counts?: ProjectSummaryCounts;
 }
 
+export interface ProjectHubWorkflowSetupItem {
+    id: string;
+    label: string;
+    state: string;
+    validation_state?: string | null;
+    capability_id?: string | null;
+    workflow_label?: string | null;
+    experiment_id?: string | null;
+    experiment_name?: string | null;
+    batch_id?: string | null;
+    batch_name?: string | null;
+    model_id?: string | null;
+    mode?: string | null;
+    settings_summary?: Array<{ key: string; label: string; value: string; span?: number }>;
+    job_id?: string | null;
+    job_status?: string | null;
+    job_open_href?: string | null;
+    created_at?: string | null;
+    updated_at?: string | null;
+    submitted_at?: string | null;
+}
+
 export interface ProjectHubResponse {
     next_cursor?: string | null;
     capabilities: ProjectHubCapabilities;
@@ -146,7 +168,7 @@ export interface ProjectHubResponse {
         project_scope: 'global' | 'ngs_molbio_local';
         created_at: string | null;
         updated_at: string | null;
-        workflow_setups?: { id: string; label: string; state: string }[];
+        workflow_setups?: ProjectHubWorkflowSetupItem[];
         experiments: ProjectHubExperimentSummary[];
         linked_local_projects: ProjectHubLinkedLocalProject[];
     };

@@ -103,6 +103,28 @@ export interface ProjectJobCardUnimportedSetup {
     updated_at: string | null;
 }
 
+export interface ProjectExternalActiveJob {
+    job_id: string;
+    name: string;
+    model_id: string;
+    mode: string;
+    type_label: string;
+    status: string;
+    queue_status: string;
+    effective_state: ProjectJobCardEffectiveState;
+    batch_id: string | null;
+    batch_name: string | null;
+    experiment_id: string | null;
+    experiment_name: string | null;
+    setup_context_id: string | null;
+    execution_target_id: string | null;
+    execution_target_label: string;
+    settings_summary: ProjectJobCardSummaryField[];
+    created_at: string | null;
+    open_href: string;
+    can_recall_to_staged: boolean;
+}
+
 export interface ProjectJobCardsListResponse {
     project_id: string;
     cards: ProjectJobCard[];
@@ -112,6 +134,20 @@ export interface ProjectJobCardsListResponse {
         remote_targets: ProjectJobCardRemoteTarget[];
     };
     unimported_setups: ProjectJobCardUnimportedSetup[];
+    external_active_jobs?: ProjectExternalActiveJob[];
+}
+
+export interface AdoptActiveJobsRequest {
+    job_ids?: string[];
+    recall_to_staged?: boolean;
+}
+
+export interface AdoptActiveJobsResponse {
+    project_id: string;
+    adopted_count: number;
+    recalled_count: number;
+    skipped: Array<{ job_id: string; name?: string | null; detail: string }>;
+    cards: ProjectJobCard[];
 }
 
 export interface CreateProjectJobCardRequest {
@@ -312,5 +348,16 @@ export const unqueueProjectJobCard = async (
 
 export const saveJobAsProjectCard = async (jobId: string, payload: SaveJobAsCardRequest): Promise<ProjectJobCard> => {
     const { data } = await api.post<ProjectJobCard>(`/api/jobs/${encodeURIComponent(jobId)}/save-as-card`, payload);
+    return data;
+};
+
+export const adoptProjectActiveJobs = async (
+    projectId: string,
+    payload: AdoptActiveJobsRequest = {},
+): Promise<AdoptActiveJobsResponse> => {
+    const { data } = await api.post<AdoptActiveJobsResponse>(
+        `/api/projects/${encodeURIComponent(projectId)}/job-cards/adopt-active-jobs`,
+        payload,
+    );
     return data;
 };

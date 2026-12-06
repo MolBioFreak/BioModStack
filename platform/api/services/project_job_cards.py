@@ -37,7 +37,9 @@ from database import (
 )
 from experiment_models import (
     ExperimentAggregateHead,
+    ExperimentLaunchContext,
     ExperimentRevision,
+    ExperimentRunAttempt,
     ExperimentWorkflowSetupContext,
 )
 from schemas import ExecutionPolicy, JobCreate
@@ -1000,6 +1002,258 @@ async def _list_unimported_open_setups(
     return result
 
 
+async def _list_untracked_active_project_jobs(
+    experiment_session: AsyncSession,
+    core_session: AsyncSession,
+    project_id: str,
+    tracked_active_job_ids: set[str],
+    remote_targets_by_id: Mapping[str, Mapping[str, Any]],
+) -> list[dict[str, Any]]:
+    """Read-only discovery of live/queued project jobs not yet tracked by a ProjectJobCard."""
+    lc_rows = (
+        await experiment_session.execute(
+            select(
+                ExperimentLaunchContext.canonical_job_id,
+                ExperimentLaunchContext.global_experiment_id,
+                ExperimentLaunchContext.workflow_id,
+            ).where(
+                ExperimentLaunchContext.project_id == project_id,
+                ExperimentLaunchContext.canonical_job_id.is_not(None),
+            )
+        )
+    ).all()
+    ra_rows = (
+        await experiment_session.execute(
+            select(
+                ExperimentRunAttempt.scheduler_job_id,
+                ExperimentLaunchContext.global_experiment_id,
+                ExperimentLaunchContext.domain_experiment_id,
+                ExperimentLaunchContext.workflow_id,
+            )
+            .outerjoin(
+                ExperimentLaunchContext,
+                ExperimentLaunchContext.run_attempt_id == ExperimentRunAttempt.resource_id,
+            )
+            .where(
+                ExperimentRunAttempt.workspace_id == project_id,
+                ExperimentRunAttempt.scheduler_job_id.is_not(None),
+            )
+        )
+    ).all()
+
+    job_meta: dict[str, dict[str, str | None]] = {}
+    wf_ids_needed: set[str] = set()
+    dom_ids_needed: set[str] = set()
+    exp_ids_needed: set[str] = set()
+    for jid_raw, gexp_id, wf_id in lc_rows:
+        jid = str(jid_raw or "").strip()
+        if not jid or jid in tracked_active_job_ids:
+            continue
+        job_meta[jid] = {
+            "experiment_id": str(gexp_id) if gexp_id else None,
+            "workflow_id": str(wf_id) if wf_id else None,
+            "domain_id": None,
+        }
+        if gexp_id:
+            exp_ids_needed.add(str(gexp_id))
+        if wf_id:
+            wf_ids_needed.add(str(wf_id))
+    for jid_raw, gexp_id, dom_id, wf_id in ra_rows:
+        jid = str(jid_raw or "").strip()
+        if not jid or jid in tracked_active_job_ids:
+            continue
+        entry = job_meta.setdefault(jid, {"experiment_id": None, "workflow_id": None, "domain_id": None})
+        if gexp_id and not entry["experiment_id"]:
+            entry["experiment_id"] = str(gexp_id)
+            exp_ids_needed.add(str(gexp_id))
+        if dom_id and not entry["domain_id"]:
+            entry["domain_id"] = str(dom_id)
+            dom_ids_needed.add(str(dom_id))
+        if wf_id and not entry["workflow_id"]:
+            entry["workflow_id"] = str(wf_id)
+            wf_ids_needed.add(str(wf_id))
+
+    if not job_meta:
+        return []
+
+    candidate_ids = list(job_meta.keys())
+    active_jobs = list(
+        (
+            await core_session.scalars(
+                select(Job)
+                .where(
+                    Job.id.in_(candidate_ids),
+                    visible_job_clause(),
+                    Job.status.in_(("queued", "preparing", "running", "awaiting_input")),
+                )
+                .order_by(Job.created_at.asc(), Job.id.asc())
+            )
+        ).all()
+    )
+    active_jobs = [j for j in active_jobs if not _is_internal_child_job(j)]
+    if not active_jobs:
+        return []
+
+    active_ids = [str(j.id) for j in active_jobs]
+    claimed_ids = set(
+        str(jid)
+        for jid in (
+            await core_session.scalars(
+                select(Job.id).where(Job.id.in_(active_ids), outstanding_claim_clause())
+            )
+        ).all()
+    )
+    started_child_parents = set(
+        str(pid)
+        for pid in (
+            await core_session.scalars(
+                select(Job.parent_job_id).where(
+                    Job.parent_job_id.in_(active_ids),
+                    or_(
+                        Job.status != "queued",
+                        ~Job.queue_status.in_(("queued", "paused")),
+                        Job.started_at.is_not(None),
+                        Job.assigned_gpu.is_not(None),
+                        Job.nextflow_run_id.is_not(None),
+                        Job.remote_attempt_id.is_not(None),
+                        outstanding_claim_clause(),
+                    ),
+                )
+            )
+        ).all()
+        if pid
+    )
+
+    # Resolve experiment names and setup_context_ids cleanly in batched read-only queries
+    dom_to_exp: dict[str, str] = {}
+    if dom_ids_needed:
+        dom_rows = (
+            await experiment_session.execute(
+                select(ExperimentAggregateHead.aggregate_id, ExperimentAggregateHead.parent_id).where(
+                    ExperimentAggregateHead.aggregate_id.in_(list(dom_ids_needed))
+                )
+            )
+        ).all()
+        for did, pid_exp in dom_rows:
+            if pid_exp:
+                dom_to_exp[str(did)] = str(pid_exp)
+                exp_ids_needed.add(str(pid_exp))
+
+    exp_names: dict[str, str] = {}
+    if exp_ids_needed:
+        exp_rows = (
+            await experiment_session.execute(
+                select(ExperimentAggregateHead.aggregate_id, ExperimentAggregateHead.display_name).where(
+                    ExperimentAggregateHead.aggregate_id.in_(list(exp_ids_needed))
+                )
+            )
+        ).all()
+        exp_names = {str(eid): str(name or eid) for eid, name in exp_rows}
+
+    wf_to_setup: dict[str, str] = {}
+    if wf_ids_needed:
+        sc_rows = (
+            await experiment_session.execute(
+                select(
+                    ExperimentWorkflowSetupContext.workflow_id,
+                    ExperimentWorkflowSetupContext.setup_context_id,
+                ).where(
+                    ExperimentWorkflowSetupContext.project_id == project_id,
+                    ExperimentWorkflowSetupContext.workflow_id.in_(list(wf_ids_needed)),
+                    ExperimentWorkflowSetupContext.deleted_at.is_(None),
+                )
+            )
+        ).all()
+        for wf_id, sid in sc_rows:
+            if wf_id and str(wf_id) not in wf_to_setup:
+                wf_to_setup[str(wf_id)] = str(sid)
+
+    result: list[dict[str, Any]] = []
+    for job in active_jobs:
+        jid = str(job.id)
+        meta = job_meta.get(jid) or {}
+        exp_id = meta.get("experiment_id") or (dom_to_exp.get(meta["domain_id"]) if meta.get("domain_id") else None)
+        wf_id = meta.get("workflow_id")
+        setup_id = wf_to_setup.get(wf_id) if wf_id else None
+
+        status_lower = str(job.status or "").strip().lower()
+        q_status_lower = str(job.queue_status or "").strip().lower()
+        remote_state_lower = str(job.remote_state or "").strip().lower()
+        unstarted_unclaimed = (
+            status_lower == "queued"
+            and q_status_lower in {"queued", "paused"}
+            and job.started_at is None
+            and job.assigned_gpu is None
+            and job.nextflow_run_id is None
+            and job.remote_attempt_id is None
+            and jid not in claimed_ids
+        )
+        if status_lower in {"running", "awaiting_input"}:
+            eff_state = status_lower
+            can_recall = False
+        elif (
+            q_status_lower in {"preparing", "cancelling"}
+            or remote_state_lower == "preparing"
+            or (status_lower == "queued" and not unstarted_unclaimed)
+        ):
+            eff_state = "preparing"
+            can_recall = False
+        else:
+            eff_state = "queued"
+            can_recall = jid not in started_child_parents
+
+        target_id = str(job.execution_target_id) if job.execution_target_id else None
+        if not target_id:
+            target_label = "Local"
+        elif target_id in remote_targets_by_id:
+            rt = remote_targets_by_id[target_id]
+            target_label = f"Remote · {rt.get('label') or target_id}"
+        elif is_execution_target_pool(target_id):
+            target_label = target_id.replace("pool:", "Pool · ")
+        else:
+            target_label = f"Remote · {target_id}"
+
+        params = job.params if isinstance(job.params, dict) else {}
+        payload_kind = (
+            "md_intent"
+            if job.model_id == "molecular_dynamics"
+            else "cm_request"
+            if job.model_id == "conformational_mapping"
+            else "core_job"
+        )
+        summary = build_settings_summary(
+            payload_kind,
+            str(job.model_id or ""),
+            str(job.mode or ""),
+            {"params": params} if payload_kind == "core_job" else params,
+            params,
+        )
+        result.append(
+            {
+                "job_id": jid,
+                "name": str(job.name or jid),
+                "model_id": str(job.model_id or ""),
+                "mode": str(job.mode or ""),
+                "type_label": _type_group_label(str(job.model_id or ""), job.mode),
+                "status": str(job.status or "queued"),
+                "queue_status": str(job.queue_status or ""),
+                "effective_state": eff_state,
+                "batch_id": str(job.batch_id) if job.batch_id else None,
+                "batch_name": str(job.batch_name) if job.batch_name else None,
+                "experiment_id": exp_id,
+                "experiment_name": exp_names.get(exp_id) if exp_id else None,
+                "setup_context_id": setup_id,
+                "execution_target_id": target_id,
+                "execution_target_label": target_label,
+                "settings_summary": summary,
+                "created_at": _iso(job.created_at),
+                "open_href": _job_open_href(job),
+                "can_recall_to_staged": can_recall,
+            }
+        )
+    return result
+
+
 async def list_project_job_cards(
     core_session: AsyncSession,
     experiment_session: AsyncSession,
@@ -1056,6 +1310,19 @@ async def list_project_job_cards(
     local_gpus = await asyncio.to_thread(_list_local_gpus_safe)
     remote_targets = await _list_remote_targets_readonly(core_session)
     unimported_setups = await _list_unimported_open_setups(experiment_session, core_session, project_id)
+    tracked_active_job_ids = {
+        str(item["active_job_id"])
+        for item in projected
+        if item.get("active_job_id")
+    }
+    remote_targets_by_id = {str(t["id"]): t for t in remote_targets}
+    external_active_jobs = await _list_untracked_active_project_jobs(
+        experiment_session,
+        core_session,
+        project_id,
+        tracked_active_job_ids,
+        remote_targets_by_id,
+    )
 
     return {
         "project_id": project_id,
@@ -1066,6 +1333,7 @@ async def list_project_job_cards(
             "remote_targets": remote_targets,
         },
         "unimported_setups": unimported_setups,
+        "external_active_jobs": external_active_jobs,
     }
 
 
@@ -1265,6 +1533,7 @@ async def create_project_job_card(
     return (await _project_cards(core_session, [card]))[0]
 
 
+
 async def update_project_job_card(
     core_session: AsyncSession,
     experiment_session: AsyncSession,
@@ -1400,6 +1669,7 @@ async def update_project_job_card(
     await core_session.commit()
     await core_session.refresh(card)
     return (await _project_cards(core_session, [card]))[0]
+
 
 
 async def reorder_project_job_cards(
@@ -2900,3 +3170,140 @@ async def save_job_as_card(
     await core_session.commit()
     await core_session.refresh(card)
     return (await _project_cards(core_session, [card]))[0]
+
+
+async def adopt_project_active_jobs(
+    core_session: AsyncSession,
+    experiment_session: AsyncSession,
+    project_id: str,
+    *,
+    job_ids: Sequence[str] | None = None,
+    recall_to_staged: bool = False,
+) -> dict[str, Any]:
+    """Adopt live/queued project jobs into ProjectJobCards, optionally recalling queued jobs to staged."""
+    await _load_project_meta(experiment_session, project_id, require_compute=True)
+
+    existing_cards = list(
+        (
+            await core_session.scalars(
+                select(ProjectJobCard).where(ProjectJobCard.project_id == project_id)
+            )
+        ).all()
+    )
+    tracked_active = {str(c.active_job_id) for c in existing_cards if c.active_job_id}
+    remote_targets = await _list_remote_targets_readonly(core_session)
+    remote_by_id = {str(t["id"]): t for t in remote_targets}
+    candidates = await _list_untracked_active_project_jobs(
+        experiment_session,
+        core_session,
+        project_id,
+        tracked_active,
+        remote_by_id,
+    )
+    cand_by_id = {str(c["job_id"]): c for c in candidates}
+
+    if job_ids is not None:
+        requested = [str(jid).strip() for jid in job_ids if str(jid).strip()]
+        unknown = [jid for jid in requested if jid not in cand_by_id]
+        if unknown:
+            raise HTTPException(
+                status_code=404,
+                detail=f"Active project job(s) not found or already tracked: {', '.join(unknown[:5])}",
+            )
+        targets = [cand_by_id[jid] for jid in dict.fromkeys(requested)]
+    else:
+        targets = candidates
+
+    adopted_cards: list[dict[str, Any]] = []
+    skipped: list[dict[str, Any]] = []
+    recalled_count = 0
+
+    for item in targets:
+        jid = str(item["job_id"])
+        try:
+            created = await save_job_as_card(
+                core_session,
+                experiment_session,
+                jid,
+                {
+                    "project_id": project_id,
+                    "experiment_id": item.get("experiment_id"),
+                    "name": item.get("name"),
+                    "card_state": "staged",
+                },
+            )
+        except HTTPException as exc:
+            if not recall_to_staged and exc.status_code == 422:
+                try:
+                    created = await save_job_as_card(
+                        core_session,
+                        experiment_session,
+                        jid,
+                        {
+                            "project_id": project_id,
+                            "experiment_id": item.get("experiment_id"),
+                            "name": item.get("name"),
+                            "card_state": "draft",
+                        },
+                    )
+                except HTTPException as draft_exc:
+                    skipped.append({"job_id": jid, "name": item.get("name"), "detail": str(draft_exc.detail)})
+                    continue
+            else:
+                skipped.append({"job_id": jid, "name": item.get("name"), "detail": str(exc.detail)})
+                continue
+
+        db_card = await core_session.get(ProjectJobCard, created["id"], populate_existing=True)
+        if db_card is None:
+            continue
+        db_card.active_job_id = jid
+        if item.get("setup_context_id"):
+            existing_setup_card = await core_session.scalar(
+                select(ProjectJobCard.id).where(
+                    ProjectJobCard.source_setup_context_id == str(item["setup_context_id"])
+                )
+            )
+            if existing_setup_card is None:
+                db_card.source_setup_context_id = str(item["setup_context_id"])
+        db_card.updated_at = datetime.utcnow()
+        await core_session.commit()
+
+        if recall_to_staged:
+            if not item.get("can_recall_to_staged"):
+                projected_card = (await _project_cards(core_session, [db_card]))[0]
+                adopted_cards.append(projected_card)
+                skipped.append({
+                    "job_id": jid,
+                    "name": item.get("name"),
+                    "detail": "Job is already preparing or running; adopted as a live card without cancelling.",
+                })
+                continue
+            try:
+                recalled_card = await unqueue_project_job_card(
+                    core_session,
+                    experiment_session,
+                    project_id,
+                    str(db_card.id),
+                    restore_state="staged",
+                )
+                adopted_cards.append(recalled_card)
+                recalled_count += 1
+            except HTTPException as exc:
+                await core_session.refresh(db_card)
+                adopted_cards.append((await _project_cards(core_session, [db_card]))[0])
+                skipped.append({
+                    "job_id": jid,
+                    "name": item.get("name"),
+                    "detail": str(exc.detail),
+                })
+        else:
+            await core_session.refresh(db_card)
+            adopted_cards.append((await _project_cards(core_session, [db_card]))[0])
+
+    return {
+        "project_id": project_id,
+        "adopted_count": len(adopted_cards),
+        "recalled_count": recalled_count,
+        "skipped": skipped,
+        "cards": adopted_cards,
+    }

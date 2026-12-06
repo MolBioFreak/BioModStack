@@ -77,6 +77,13 @@ class ImportSetupsBody(BaseModel):
     card_state: Literal["draft", "staged"] = "draft"
 
 
+class AdoptActiveJobsBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    job_ids: list[str] | None = None
+    recall_to_staged: bool = False
+
+
 class DispatchSelectorBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -157,6 +164,23 @@ async def import_project_workflow_setups(
         project_id,
         setup_context_ids=req.setup_context_ids,
         card_state=req.card_state,
+    )
+
+
+@router.post("/api/projects/{project_id}/job-cards/adopt-active-jobs")
+async def adopt_project_active_jobs(
+    project_id: str,
+    body: AdoptActiveJobsBody | None = Body(default=None),
+    session: AsyncSession = Depends(get_session),
+    experiment_session: AsyncSession = Depends(get_experiment_session),
+):
+    req = body or AdoptActiveJobsBody()
+    return await service.adopt_project_active_jobs(
+        session,
+        experiment_session,
+        project_id,
+        job_ids=req.job_ids,
+        recall_to_staged=req.recall_to_staged,
     )
 
 

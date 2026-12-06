@@ -9,6 +9,7 @@ import {
     isExecutionTargetPool,
 } from '../../lib/api/remoteTargets';
 import {
+    adoptProjectActiveJobs,
     createProjectJobCard,
     deleteProjectJobCard,
     dispatchProjectJobCards,
@@ -22,6 +23,7 @@ import {
     type DispatchPreviewCardItem,
     type DispatchPreviewResponse,
     type DispatchSelectorRequest,
+    type ProjectExternalActiveJob,
     type ProjectJobCard,
     type ProjectJobCardEffectiveState,
     type ProjectJobCardLocalGpu,
@@ -29,6 +31,7 @@ import {
     type ProjectJobCardTypeGroup,
     type UpdateProjectJobCardRequest,
 } from '../../lib/api/projectJobCards';
+import { ProjectExternalActiveJobsPanel } from './ProjectExternalActiveJobsPanel';
 
 type FilterTabId = 'all' | 'staged' | 'drafts' | 'active' | 'templates';
 
@@ -285,13 +288,18 @@ export function ProjectJobCardsSection({
         queryFn: ({ signal }) => listProjectJobCards(projectId, signal),
         refetchInterval: (query) => {
             const list = query.state.data?.cards ?? [];
-            return list.some((card) => isCardActive(card)) ? 5000 : false;
+            const ext = query.state.data?.external_active_jobs ?? [];
+            return list.some((card) => isCardActive(card)) || ext.length > 0 ? 5000 : false;
         },
     });
 
     const cards = cardsQuery.data?.cards ?? [];
     const typeGroups = cardsQuery.data?.type_groups ?? [];
     const unimportedSetups = cardsQuery.data?.unimported_setups ?? [];
+    const externalActiveJobs = useMemo(
+        () => cardsQuery.data?.external_active_jobs ?? [],
+        [cardsQuery.data?.external_active_jobs],
+    );
     const localGpus = cardsQuery.data?.targets.local_gpus ?? [];
     const remoteTargets = cardsQuery.data?.targets.remote_targets ?? [];
     const readyRemoteTargets = useMemo(
@@ -303,7 +311,7 @@ export function ProjectJobCardsSection({
         [remoteTargets],
     );
 
-    const hasContent = cards.length > 0 || unimportedSetups.length > 0;
+    const hasContent = cards.length > 0 || unimportedSetups.length > 0 || externalActiveJobs.length > 0;
     const isOpen = manualOpen !== null ? manualOpen : hasContent;
 
     const orderedStagedCards = useMemo(
@@ -321,11 +329,32 @@ export function ProjectJobCardsSection({
         () => cards.filter((card) => matchesCardSearch(card, trimmedSearch)),
         [cards, trimmedSearch],
     );
+    const searchedExternalActiveJobs = useMemo<ProjectExternalActiveJob[]>(() => {
+        if (!trimmedSearch) return externalActiveJobs;
+        const needle = trimmedSearch.toLowerCase();
+        return externalActiveJobs.filter((job) =>
+            [
+                job.name,
+                job.model_id,
+                job.mode,
+                job.type_label,
+                job.batch_name,
+                job.experiment_name,
+                job.status,
+                job.execution_target_label,
+                ...job.settings_summary.map((f) => `${f.label} ${f.value}`),
+            ]
+                .filter(Boolean)
+                .join(' ')
+                .toLowerCase()
+                .includes(needle),
+        );
+    }, [externalActiveJobs, trimmedSearch]);
 
     const tabCounts = useMemo(() => {
         let staged = 0;
         let drafts = 0;
-        let active = 0;
+        let active = searchedExternalActiveJobs.length;
         let templates = 0;
         for (const card of searchedCards) {
             if (isCardActive(card)) active += 1;
@@ -334,13 +363,13 @@ export function ProjectJobCardsSection({
             else if (card.effective_state === 'template') templates += 1;
         }
         return {
-            all: searchedCards.length,
+            all: searchedCards.length + searchedExternalActiveJobs.length,
             staged,
             drafts,
             active,
             templates,
         };
-    }, [searchedCards]);
+    }, [searchedCards, searchedExternalActiveJobs.length]);
 
     const visibleCards = useMemo(() => {
         let list: ProjectJobCard[];
@@ -399,6 +428,37 @@ export function ProjectJobCardsSection({
         }
         await Promise.all(tasks);
     };
+
+    const adoptActiveMutation = useMutation({
+        mutationFn: ({ recallToStaged, jobIds }: { recallToStaged: boolean; jobIds?: string[] }) =>
+            adoptProjectActiveJobs(projectId, {
+                recall_to_staged: recallToStaged,
+                ...(jobIds && jobIds.length > 0 ? { job_ids: jobIds } : {}),
+            }),
+        onMutate: () => {
+            setActionError(null);
+            setActionNotice(null);
+        },
+        onSuccess: async (result, vars) => {
+            if (vars.recallToStaged) {
+                setActionNotice(
+                    `Moved ${result.recalled_count} queued job${result.recalled_count === 1 ? '' : 's'} into the Staged project queue` +
+                        (result.skipped.length > 0 ? ` (${result.skipped.length} kept live/skipped)` : '') +
+                        '.',
+                );
+            } else {
+                setActionNotice(
+                    `Now tracking ${result.adopted_count} live project job${result.adopted_count === 1 ? '' : 's'} as Job Cards` +
+                        (result.skipped.length > 0 ? ` (${result.skipped.length} skipped)` : '') +
+                        '.',
+                );
+            }
+            await invalidateProjectCards(true);
+        },
+        onError: (error) => {
+            setActionError(extractCardErrorMessage(error));
+        },
+    });
 
     const importSetupsMutation = useMutation({
         mutationFn: () => importProjectWorkflowSetups(projectId, {}),
@@ -706,12 +766,12 @@ export function ProjectJobCardsSection({
                     </span>
                     <span
                         className={
-                            cards.length > 0
+                            cards.length + externalActiveJobs.length > 0
                                 ? 'inline-flex min-w-[1.75rem] justify-center rounded-full border border-slate-500 bg-slate-700 px-2 py-0.5 text-xs font-semibold text-slate-100'
                                 : 'inline-flex min-w-[1.75rem] justify-center rounded-full border border-slate-600 bg-slate-900 px-2 py-0.5 text-xs font-semibold text-slate-300'
                         }
                     >
-                        {cards.length}
+                        {cards.length + externalActiveJobs.length}
                     </span>
                     {tabCounts.staged > 0 && (
                         <span className="rounded-full border border-cyan-500/40 bg-cyan-950/60 px-2 py-0.5 text-[11px] font-medium text-cyan-200">
@@ -903,12 +963,22 @@ export function ProjectJobCardsSection({
                         </div>
                     </div>
 
+                    {(activeTab === 'all' || activeTab === 'active') && searchedExternalActiveJobs.length > 0 && (
+                        <ProjectExternalActiveJobsPanel
+                            jobs={searchedExternalActiveJobs}
+                            busy={adoptActiveMutation.isPending}
+                            onAdoptAll={(recallToStaged, jobIds) => adoptActiveMutation.mutate({ recallToStaged, jobIds })}
+                        />
+                    )}
+
                     {!cardsQuery.isLoading && visibleCards.length === 0 ? (
-                        <div className="rounded-xl border border-dashed border-slate-700 bg-slate-950/40 px-4 py-6 text-center text-sm text-slate-400">
-                            {cards.length === 0
-                                ? 'No job cards yet. Use + New Job Card to configure a run in a native launcher.'
-                                : 'No job cards match this filter.'}
-                        </div>
+                        (activeTab === 'all' || activeTab === 'active') && searchedExternalActiveJobs.length > 0 ? null : (
+                            <div className="rounded-xl border border-dashed border-slate-700 bg-slate-950/40 px-4 py-6 text-center text-sm text-slate-400">
+                                {cards.length === 0 && externalActiveJobs.length === 0
+                                    ? 'No job cards yet. Use + New Job Card to configure a run in a native launcher.'
+                                    : 'No job cards match this filter.'}
+                            </div>
+                        )
                     ) : (
                         <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
                             {visibleCards.map((card) => {

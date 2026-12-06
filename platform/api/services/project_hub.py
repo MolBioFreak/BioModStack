@@ -21,8 +21,10 @@ from services.job_control import visible_job_clause
 from experiment_models import (
     ExperimentAggregateHead,
     ExperimentExternalEntityReceipt,
+    ExperimentLaunchContext,
     ExperimentLineageEdge,
     ExperimentRevision,
+    ExperimentRunAttempt,
     ExperimentWorkflowSetupContext,
 )
 from molbio_models import (
@@ -1202,6 +1204,172 @@ async def get_project_hub_payload(
             else:
                 in_silico_items.append(item_obj)
 
+    # Active/queued/historical project jobs tracked via launch_contexts / run_attempts (deduplicated)
+    lc_rows = (
+        await session.execute(
+            select(
+                ExperimentLaunchContext.canonical_job_id,
+                ExperimentLaunchContext.global_experiment_id,
+                ExperimentLaunchContext.workflow_id,
+            ).where(
+                ExperimentLaunchContext.project_id == project_id,
+                ExperimentLaunchContext.canonical_job_id.is_not(None),
+            )
+        )
+    ).all()
+    ra_rows = (
+        await session.execute(
+            select(
+                ExperimentRunAttempt.scheduler_job_id,
+                ExperimentLaunchContext.global_experiment_id,
+                ExperimentLaunchContext.domain_experiment_id,
+                ExperimentLaunchContext.workflow_id,
+            )
+            .outerjoin(
+                ExperimentLaunchContext,
+                ExperimentLaunchContext.run_attempt_id == ExperimentRunAttempt.resource_id,
+            )
+            .where(
+                ExperimentRunAttempt.workspace_id == project_id,
+                ExperimentRunAttempt.scheduler_job_id.is_not(None),
+            )
+        )
+    ).all()
+    wf_to_job_id: dict[str, str] = {}
+    attempt_job_exp: dict[str, str | None] = {}
+    for jid_raw, gexp_id, wf_id in lc_rows:
+        jid = str(jid_raw or "").strip()
+        if not jid:
+            continue
+        if wf_id and str(wf_id) not in wf_to_job_id:
+            wf_to_job_id[str(wf_id)] = jid
+        if jid not in seen_core_jobs:
+            eff_exp = gexp_id if gexp_id in exp_ids else None
+            attempt_job_exp.setdefault(jid, eff_exp)
+    for jid_raw, gexp_id, dom_id, wf_id in ra_rows:
+        jid = str(jid_raw or "").strip()
+        if not jid:
+            continue
+        if wf_id and str(wf_id) not in wf_to_job_id:
+            wf_to_job_id[str(wf_id)] = jid
+        if jid in seen_core_jobs:
+            continue
+        eff_exp = (
+            gexp_id
+            if gexp_id in exp_ids
+            else (domain_to_exp.get(dom_id) if dom_id else None)
+        )
+        if jid not in attempt_job_exp or (attempt_job_exp[jid] is None and eff_exp is not None):
+            attempt_job_exp[jid] = eff_exp
+
+    if attempt_job_exp:
+        from services.project_job_cards import _is_internal_child_job
+
+        att_job_ids = list(attempt_job_exp.keys())
+        att_jobs = (
+            await core_session.execute(
+                select(Job)
+                .options(
+                    load_only(
+                        Job.id,
+                        Job.name,
+                        Job.model_id,
+                        Job.mode,
+                        Job.status,
+                        Job.queue_status,
+                        Job.batch_id,
+                        Job.batch_name,
+                        Job.parent_job_id,
+                        Job.child_stage,
+                        Job.stage_family,
+                        Job.stage_mode,
+                        Job.created_at,
+                        Job.completed_at,
+                    )
+                )
+                .where(Job.id.in_(att_job_ids), visible_job_clause())
+            )
+        ).scalars().all()
+        visible_att_jobs = [j for j in att_jobs if not _is_internal_child_job(j)]
+        for j in visible_att_jobs:
+            jobs_by_id.setdefault(str(j.id), j)
+        att_design_stats: dict[str, dict[str, Any]] = {}
+        if visible_att_jobs:
+            try:
+                d_rows = (
+                    await core_session.execute(
+                        select(
+                            Design.job_id,
+                            func.count(Design.id),
+                            func.max(Design.ipsae),
+                            func.max(Design.iptm),
+                            func.max(Design.ptm),
+                            func.max(Design.plddt_overall),
+                        )
+                        .where(Design.job_id.in_([str(j.id) for j in visible_att_jobs]))
+                        .group_by(Design.job_id)
+                    )
+                ).all()
+                for jid, cnt, max_ipsae, max_iptm, max_ptm, max_plddt in d_rows:
+                    att_design_stats[str(jid)] = {
+                        "count": int(cnt or 0),
+                        "ipsae": float(max_ipsae) if max_ipsae is not None else None,
+                        "iptm": float(max_iptm) if max_iptm is not None else None,
+                        "ptm": float(max_ptm) if max_ptm is not None else None,
+                        "plddt": float(max_plddt) if max_plddt is not None else None,
+                    }
+            except Exception:
+                att_design_stats = {}
+        for job in visible_att_jobs:
+            jid = str(job.id)
+            if jid in seen_core_jobs:
+                continue
+            seen_core_jobs.add(jid)
+            bucket = _classify_core_job("job", job)
+            stats = att_design_stats.get(jid)
+            sub_parts = []
+            if job.mode:
+                sub_parts.append(str(job.mode).replace("_", " "))
+            if job.batch_name:
+                sub_parts.append(str(job.batch_name))
+            if stats:
+                if stats["count"]:
+                    sub_parts.append(f"{stats['count']} designs")
+                if stats.get("ipsae") is not None:
+                    sub_parts.append(f"ipSAE {stats['ipsae']:.3f}")
+                elif stats["iptm"] is not None:
+                    sub_parts.append(f"ipTM {stats['iptm']:.2f}")
+                elif stats["ptm"] is not None:
+                    sub_parts.append(f"pTM {stats['ptm']:.2f}")
+                elif stats["plddt"] is not None:
+                    sub_parts.append(f"pLDDT {stats['plddt']:.1f}")
+            item_obj = {
+                "id": jid,
+                "title": str(job.name or jid),
+                "subtitle": " · ".join(sub_parts),
+                "kind": bucket,
+                "model_id": str(job.model_id) if job.model_id else None,
+                "mode": str(job.mode) if job.mode else None,
+                "batch_id": str(job.batch_id) if job.batch_id else None,
+                "batch_name": str(job.batch_name) if job.batch_name else None,
+                "design_count": int(stats["count"]) if stats else 0,
+                "max_ipsae": stats.get("ipsae") if stats else None,
+                "max_iptm": stats.get("iptm") if stats else None,
+                "max_plddt": stats.get("plddt") if stats else None,
+                "badges": [str(job.model_id)] if job.model_id else [],
+                "status": str(job.status or "queued"),
+                "experiment_id": attempt_job_exp.get(jid),
+                "updated_at": _iso(job.completed_at or job.created_at),
+                "open_href": _in_silico_open_href("job", jid, job, {}, project_id),
+                "detach": None,
+            }
+            if bucket == "alignment":
+                alignment_items.append(item_obj)
+            elif bucket == "ngs_job":
+                ngs_ont_items.append(item_obj)
+            else:
+                in_silico_items.append(item_obj)
+
     # Molecular sequences (using the exact same server helper as /sequences)
     if capabilities.get("has_ngs_ont", True) and native_session is not None:
         seq_payload = await get_project_sequences_payload(
@@ -1585,13 +1753,160 @@ async def get_project_hub_payload(
         "job_cards": job_cards_total,
     }
 
+    from services.project_job_cards import (
+        _extract_setup_label,
+        _type_group_label,
+        build_settings_summary,
+    )
+
+    exp_name_by_id = {e.aggregate_id: str(e.display_name or e.aggregate_id) for e in experiments}
     setups = (await session.execute(
-        select(ExperimentWorkflowSetupContext.setup_context_id, ExperimentWorkflowSetupContext.lifecycle_state,
-               ExperimentWorkflowSetupContext.capability_id, ExperimentAggregateHead.display_name)
-        .join(ExperimentAggregateHead, ExperimentAggregateHead.aggregate_id == ExperimentWorkflowSetupContext.workflow_id)
+        select(
+            ExperimentWorkflowSetupContext.setup_context_id,
+            ExperimentWorkflowSetupContext.lifecycle_state,
+            ExperimentWorkflowSetupContext.validation_state,
+            ExperimentWorkflowSetupContext.capability_id,
+            ExperimentWorkflowSetupContext.workflow_id,
+            ExperimentWorkflowSetupContext.global_experiment_id,
+            ExperimentWorkflowSetupContext.draft_json,
+            ExperimentWorkflowSetupContext.created_at,
+            ExperimentWorkflowSetupContext.updated_at,
+            ExperimentWorkflowSetupContext.submitted_at,
+            ExperimentAggregateHead.display_name,
+        )
+        .outerjoin(ExperimentAggregateHead, ExperimentAggregateHead.aggregate_id == ExperimentWorkflowSetupContext.workflow_id)
         .where(ExperimentWorkflowSetupContext.project_id == project_id, ExperimentWorkflowSetupContext.deleted_at.is_(None))
         .order_by(ExperimentWorkflowSetupContext.updated_at.desc(), ExperimentWorkflowSetupContext.setup_context_id)
     )).all()
+
+    missing_setup_job_ids = list({
+        wf_to_job_id[str(row[4])]
+        for row in setups
+        if row[4] and str(row[4]) in wf_to_job_id and wf_to_job_id[str(row[4])] not in jobs_by_id
+    })
+    if missing_setup_job_ids:
+        extra_jobs = (
+            await core_session.execute(
+                select(Job)
+                .options(
+                    load_only(
+                        Job.id,
+                        Job.name,
+                        Job.model_id,
+                        Job.mode,
+                        Job.status,
+                        Job.batch_id,
+                        Job.batch_name,
+                        Job.created_at,
+                        Job.completed_at,
+                    )
+                )
+                .where(Job.id.in_(missing_setup_job_ids))
+            )
+        ).scalars().all()
+        for ej in extra_jobs:
+            jobs_by_id[str(ej.id)] = ej
+
+    workflow_setups_payload: list[dict[str, Any]] = []
+    for (
+        sid,
+        state,
+        validation_state,
+        cap,
+        wf_id,
+        gexp_id,
+        draft_json,
+        created_at,
+        updated_at,
+        submitted_at,
+        wf_display_name,
+    ) in setups:
+        draft = _safe_json(draft_json)
+        native_req = draft.get("native_job_request") if isinstance(draft.get("native_job_request"), Mapping) else {}
+        editor_state = draft.get("editor_state") if isinstance(draft.get("editor_state"), Mapping) else {}
+        linked_jid = wf_to_job_id.get(str(wf_id)) if wf_id else None
+        linked_job = jobs_by_id.get(linked_jid) if linked_jid else None
+
+        model_id = (
+            (str(linked_job.model_id) if linked_job is not None and linked_job.model_id else None)
+            or (str(native_req.get("model_id")) if native_req.get("model_id") else None)
+            or (str(cap).split(".")[-1] if cap else None)
+        )
+        mode = (
+            (str(linked_job.mode) if linked_job is not None and linked_job.mode else None)
+            or (str(native_req.get("mode")) if native_req.get("mode") else None)
+        )
+        batch_id = (
+            (str(linked_job.batch_id) if linked_job is not None and linked_job.batch_id else None)
+            or (str(native_req.get("batch_id")) if native_req.get("batch_id") else None)
+            or (str(editor_state.get("cohort")) if editor_state.get("cohort") else None)
+        )
+        batch_name = (
+            (str(linked_job.batch_name) if linked_job is not None and linked_job.batch_name else None)
+            or (str(native_req.get("batch_name")) if native_req.get("batch_name") else None)
+        )
+        setup_label = (
+            (str(linked_job.name) if linked_job is not None and linked_job.name else None)
+            or _extract_setup_label(draft, wf_display_name, str(cap or ""))
+        )
+        if str(cap or "").startswith("family_msa"):
+            workflow_label = "Family MSA (Nucleic)" if "nucleic" in str(cap) else "Family MSA (Protein)"
+            raw_seqs = draft.get("sequences") or editor_state.get("sequences")
+            settings_summary: list[dict[str, Any]] = []
+            if isinstance(raw_seqs, list) and raw_seqs:
+                settings_summary.append({"key": "sequences", "label": "Sequences", "value": f"{len(raw_seqs)} seqs"})
+            engine_val = draft.get("engine") or editor_state.get("engine")
+            if engine_val:
+                settings_summary.append({"key": "engine", "label": "Engine", "value": str(engine_val)})
+        else:
+            workflow_label = (
+                _type_group_label(str(model_id), mode)
+                if model_id
+                else str(wf_display_name or cap or "Workflow")
+            )
+            payload_kind = (
+                "md_intent"
+                if model_id == "molecular_dynamics"
+                else "cm_request"
+                if model_id == "conformational_mapping"
+                else "core_job"
+            )
+            settings_summary = build_settings_summary(
+                payload_kind,
+                str(model_id or ""),
+                str(mode or ""),
+                native_req if native_req else draft,
+                editor_state,
+            )
+
+        job_status = str(linked_job.status) if linked_job is not None and linked_job.status else None
+        job_open_href = (
+            _in_silico_open_href("job", linked_jid, linked_job, {}, project_id)
+            if linked_jid
+            else None
+        )
+        workflow_setups_payload.append({
+            "id": str(sid),
+            "state": str(state),
+            "validation_state": str(validation_state) if validation_state else None,
+            "label": setup_label,
+            "capability_id": str(cap) if cap else None,
+            "workflow_label": workflow_label,
+            "experiment_id": str(gexp_id) if gexp_id else None,
+            "experiment_name": exp_name_by_id.get(str(gexp_id)) if gexp_id else None,
+            "batch_id": batch_id,
+            "batch_name": batch_name,
+            "model_id": model_id,
+            "mode": mode,
+            "settings_summary": settings_summary,
+            "job_id": linked_jid,
+            "job_status": job_status,
+            "job_open_href": job_open_href,
+            "created_at": _iso(created_at),
+            "updated_at": _iso(updated_at),
+            "submitted_at": _iso(submitted_at),
+        })
+
     buckets = {
         "in_silico": in_silico_items,
         "analytics_runs": analytics_run_items,
@@ -1618,7 +1933,7 @@ async def get_project_hub_payload(
             "created_at": _iso(project_head.created_at),
             "updated_at": _iso(project_head.updated_at),
             "experiments": experiments_list,
-            "workflow_setups": [{"id": sid, "state": state, "label": label or cap} for sid, state, cap, label in setups],
+            "workflow_setups": workflow_setups_payload,
             "linked_local_projects": linked_local_projects,
         },
         "counts": counts,
