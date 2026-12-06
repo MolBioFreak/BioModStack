@@ -147,11 +147,14 @@ export default function MolstarViewer({
     const [status, setStatus] = useState<ViewerStatus>('idle');
     const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
+    const latestOnLoadStateChangeRef = useRef(onLoadStateChange);
+    latestOnLoadStateChangeRef.current = onLoadStateChange;
+
     useEffect(() => {
-        if (status === 'loading') onLoadStateChange?.('loading');
-        else if (status === 'ready') onLoadStateChange?.('loaded', undefined);
-        else if (status === 'error') onLoadStateChange?.('failed', (errorMessage ?? 'Unable to load structure viewer').slice(0, 512));
-    }, [errorMessage, onLoadStateChange, status]);
+        if (status === 'loading') latestOnLoadStateChangeRef.current?.('loading');
+        else if (status === 'ready') latestOnLoadStateChangeRef.current?.('loaded', undefined);
+        else if (status === 'error') latestOnLoadStateChangeRef.current?.('failed', (errorMessage ?? 'Unable to load structure viewer').slice(0, 512));
+    }, [errorMessage, status]);
 
     useEffect(() => {
         latestMeasurementsRef.current = measurements;

@@ -438,6 +438,10 @@ function SelectedOverview({
         [design, chain.data, orderedChainIds],
     );
 
+    const handleViewerLoadStateChange = useCallback((state: 'loading' | 'loaded' | 'failed') => {
+        if (state === 'loaded') setViewerLoadedEpoch((epoch) => epoch + 1);
+    }, []);
+
     const syncChainLabelsToMolstar = useCallback(() => {
         const mountEl = canvasContainerRef.current?.querySelector<HTMLElement>('[data-bms-molstar-mount="true"]');
         if (mountEl) {
@@ -790,9 +794,7 @@ function SelectedOverview({
                         showMeasurements={false}
                         showComplexWorkbench={false}
                         showSequenceTrack={false}
-                        onLoadStateChange={(state) => {
-                            if (state === 'loaded') setViewerLoadedEpoch((epoch) => epoch + 1);
-                        }}
+                        onLoadStateChange={handleViewerLoadStateChange}
                         height="100%"
                         backgroundColor={colors.bgPrimary}
                         label={label}
