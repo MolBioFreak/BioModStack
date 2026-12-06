@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useId, useMemo, useState, type ReactNode } from 'react';
+import { InlineStatsToolkitEmbed } from '../../components/InlineStatsToolkitEmbed';
 import {
     PROTEIN_STATS_METRICS, buildFixedEffectCells, buildOddsRatioCells, buildStatsToolkitRunUrl,
     computeBootstrapStripLayout, computePairedSlopeLayout, fetchProteinStatsCapabilities, formatPVal,
@@ -50,6 +51,16 @@ function SectionCard({ title, subtitle, status, statsRun, right, dataAttr, child
                 )}
             </div>
             {children}
+            {statsRun?.run_id && (
+                <div className="mt-2">
+                    <InlineStatsToolkitEmbed
+                        runId={statsRun.run_id}
+                        title={`${title} (Stats Toolkit)`}
+                        buttonLabel="Preview in Stats Toolkit"
+                        height={360}
+                    />
+                </div>
+            )}
         </div>
     );
 }

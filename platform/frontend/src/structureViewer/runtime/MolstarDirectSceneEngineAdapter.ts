@@ -72,6 +72,11 @@ export const toDirectPresentation = (state: StructureSceneState): MolstarDirectP
         ],
         representations: state.presentation?.representations,
         nonSelectedColor: state.presentation?.nonSelectedColor,
+        hiddenDocumentIds: state.presentation?.hiddenDocumentIds,
+        showMolecularSurface: state.presentation?.showMolecularSurface,
+        surfaceOpacity: state.presentation?.surfaceOpacity,
+        residueColorTrack: state.presentation?.residueColorTrack,
+        documentUniformColors: state.presentation?.documentUniformColors,
         ...(chainLabels !== undefined ? { chainLabels } : {}),
     };
 };

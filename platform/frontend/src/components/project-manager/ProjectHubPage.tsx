@@ -1,5 +1,5 @@
 import { useMemo, useState, type ReactNode } from 'react';
-import { Link } from 'react-router-dom';
+import { Link, useNavigate } from 'react-router-dom';
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
     getProject,
@@ -85,40 +85,70 @@ interface HubItemRowProps {
     kindLabel?: string;
     detachingId: string | null;
     onDetach?: (item: ProjectHubItem) => void;
+    selectable?: boolean;
+    selected?: boolean;
+    onToggleSelect?: (id: string) => void;
 }
 
-function HubItemRow({ item, kindLabel, detachingId, onDetach }: HubItemRowProps) {
+function HubItemRow({
+    item,
+    kindLabel,
+    detachingId,
+    onDetach,
+    selectable = false,
+    selected = false,
+    onToggleSelect,
+}: HubItemRowProps) {
     const isDetaching = detachingId === item.id;
     return (
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800 px-4 py-3 last:border-b-0 hover:bg-slate-800/40">
-            <div className="min-w-0 flex-1">
-                <div className="flex flex-wrap items-center gap-2">
-                    <span className="font-medium text-slate-100">{item.title}</span>
-                    {kindLabel && (
-                        <span className="rounded border border-slate-600 bg-slate-800 px-2 py-0.5 text-xs font-medium text-slate-200">
-                            {kindLabel}
-                        </span>
-                    )}
-                    {item.badges.map((badge, index) => (
-                        <span
-                            key={`${badge}-${index}`}
-                            className="rounded border border-slate-600 bg-slate-800 px-2 py-0.5 text-xs font-medium text-slate-200"
-                        >
-                            {badge}
-                        </span>
-                    ))}
-                    {item.status && (
-                        <span className="rounded border border-slate-600 bg-slate-900 px-2 py-0.5 text-xs font-medium text-slate-200">
-                            {item.status}
-                        </span>
+            <div className="flex min-w-0 flex-1 items-start gap-2.5">
+                {selectable && onToggleSelect && (
+                    <input
+                        type="checkbox"
+                        aria-label={`Select ${item.title} for analytics`}
+                        checked={selected}
+                        onChange={() => onToggleSelect(item.id)}
+                        className="mt-1 h-4 w-4 rounded border-slate-500 accent-cyan-400"
+                    />
+                )}
+                <div className="min-w-0 flex-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                        <span className="font-medium text-slate-100">{item.title}</span>
+                        {kindLabel && (
+                            <span className="rounded border border-slate-600 bg-slate-800 px-2 py-0.5 text-xs font-medium text-slate-200">
+                                {kindLabel}
+                            </span>
+                        )}
+                        {item.badges.map((badge, index) => (
+                            <span
+                                key={`${badge}-${index}`}
+                                className="rounded border border-slate-600 bg-slate-800 px-2 py-0.5 text-xs font-medium text-slate-200"
+                            >
+                                {badge}
+                            </span>
+                        ))}
+                        {item.status && (
+                            <span className="rounded border border-slate-600 bg-slate-900 px-2 py-0.5 text-xs font-medium text-slate-200">
+                                {item.status}
+                            </span>
+                        )}
+                    </div>
+                    {item.subtitle && (
+                        <p className="mt-1 text-xs text-slate-300">{item.subtitle}</p>
                     )}
                 </div>
-                {item.subtitle && (
-                    <p className="mt-1 text-xs text-slate-300">{item.subtitle}</p>
-                )}
             </div>
             <div className="flex shrink-0 items-center gap-2">
                 <span className="text-xs text-slate-300">{formatShortDate(item.updated_at)}</span>
+                {item.analytics_href && (
+                    <Link
+                        to={item.analytics_href}
+                        className="rounded-lg border border-slate-600 bg-slate-900 px-3 py-1 text-xs font-semibold text-slate-200 hover:bg-slate-800"
+                    >
+                        Reopen in Analytics
+                    </Link>
+                )}
                 {item.unavailable || !item.open_href ? (
                     <span
                         title={item.unavailable_reason || undefined}
@@ -150,10 +180,12 @@ function HubItemRow({ item, kindLabel, detachingId, onDetach }: HubItemRowProps)
 }
 
 export function ProjectHubPage({ projectId }: { projectId: string }) {
+    const navigate = useNavigate();
     const queryClient = useQueryClient();
     const [searchText, setSearchText] = useState('');
     const [groupBy, setGroupBy] = useState<'type' | 'experiment'>('type');
     const [openSections, setOpenSections] = useState<Record<string, boolean>>({});
+    const [selectedJobIds, setSelectedJobIds] = useState<string[]>([]);
     const [editOpen, setEditOpen] = useState(false);
     const [attachOpen, setAttachOpen] = useState(false);
     const [lifecycleAction, setLifecycleAction] = useState<'archive' | 'restore' | null>(null);
@@ -167,6 +199,7 @@ export function ProjectHubPage({ projectId }: { projectId: string }) {
         getNextPageParam: page => page.next_cursor ?? undefined,
         select: ({ pages }) => ({ ...pages[0], sections: {
             in_silico: pages.flatMap(p => p.sections.in_silico),
+            analytics_runs: pages.flatMap(p => p.sections.analytics_runs ?? []),
             molecular_sequences: pages.flatMap(p => p.sections.molecular_sequences),
             molecular_operations: pages.flatMap(p => p.sections.molecular_operations),
             ngs_ont_and_alignments: pages.flatMap(p => p.sections.ngs_ont_and_alignments),
@@ -219,6 +252,43 @@ export function ProjectHubPage({ projectId }: { projectId: string }) {
         () => (hub?.sections.in_silico ?? []).filter((item) => matchesQuery(item, trimmedSearch)),
         [hub?.sections.in_silico, trimmedSearch],
     );
+    const filteredAnalyticsRuns = useMemo(
+        () => (hub?.sections.analytics_runs ?? []).filter((item) => matchesQuery(item, trimmedSearch)),
+        [hub?.sections.analytics_runs, trimmedSearch],
+    );
+    const selectedJobSet = useMemo(() => new Set(selectedJobIds), [selectedJobIds]);
+    const cohortChips = useMemo(() => {
+        const groups = new Map<string, { label: string; ids: string[] }>();
+        for (const item of filteredInSilico) {
+            const batchLabel = item.batch_name || item.batch_id;
+            if (batchLabel) {
+                const key = `batch:${batchLabel}`;
+                const existing = groups.get(key) ?? { label: batchLabel, ids: [] };
+                existing.ids.push(item.id);
+                groups.set(key, existing);
+            }
+            if (item.mode) {
+                const key = `mode:${item.mode}`;
+                const existing = groups.get(key) ?? { label: item.mode.replaceAll('_', ' '), ids: [] };
+                existing.ids.push(item.id);
+                groups.set(key, existing);
+            }
+        }
+        return [...groups.values()].filter((g) => g.ids.length >= 2).slice(0, 8);
+    }, [filteredInSilico]);
+
+    const toggleJobSelected = (id: string) => {
+        setSelectedJobIds((prev) => (prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id]));
+    };
+
+    const launchProjectAnalytics = (ids: readonly string[] = selectedJobIds) => {
+        const base = `/projects/${encodeURIComponent(projectId)}/analytics`;
+        if (ids.length > 0) {
+            navigate(`${base}?jobs=${encodeURIComponent(ids.join(','))}`);
+        } else {
+            navigate(base);
+        }
+    };
     const filteredSequences = useMemo(
         () => (hub?.sections.molecular_sequences ?? []).filter((item) => matchesQuery(item, trimmedSearch)),
         [hub?.sections.molecular_sequences, trimmedSearch],
@@ -337,6 +407,16 @@ export function ProjectHubPage({ projectId }: { projectId: string }) {
                         >
                             Attach
                         </button>
+                        {(capabilities.has_stats || capabilities.has_in_silico) && (
+                            <Link
+                                to={selectedJobIds.length > 0
+                                    ? `/projects/${encodeURIComponent(projectId)}/analytics?jobs=${encodeURIComponent(selectedJobIds.join(','))}`
+                                    : `/projects/${encodeURIComponent(projectId)}/analytics`}
+                                className="rounded-lg border border-accent bg-accent/15 px-3 py-1.5 text-xs font-semibold text-accent hover:bg-accent/25"
+                            >
+                                Project Analytics{selectedJobIds.length > 0 ? ` (${selectedJobIds.length})` : ''}
+                            </Link>
+                        )}
                         <button
                             type="button"
                             onClick={() => setLifecycleAction(isArchived ? 'restore' : 'archive')}
@@ -404,6 +484,34 @@ export function ProjectHubPage({ projectId }: { projectId: string }) {
             {hubQuery.hasNextPage && <button className="text-cyan-300" disabled={hubQuery.isFetchingNextPage} onClick={() => void hubQuery.fetchNextPage()}>Load more project items</button>}
             {groupBy === 'type' ? (
                 <div className="space-y-3">
+                    {(capabilities.has_stats || filteredAnalyticsRuns.length > 0) && (
+                        <CollapsibleSection
+                            id="section-analytics-runs"
+                            title="Saved Analytics & Stats Runs"
+                            count={filteredAnalyticsRuns.length}
+                            open={Boolean(openSections['analytics_runs'])}
+                            onToggle={() => toggleSection('analytics_runs')}
+                            action={(
+                                <Link
+                                    to="/stats"
+                                    className="rounded-lg border border-slate-600 bg-slate-900 px-3 py-1.5 text-xs font-semibold text-slate-200 hover:bg-slate-800"
+                                >
+                                    Open in Stats Toolkit
+                                </Link>
+                            )}
+                        >
+                            {filteredAnalyticsRuns.length === 0 ? (
+                                <p className="px-4 py-4 text-sm text-slate-300">
+                                    No saved analytics receipts yet. Launch Project Analytics to persist verified Stats Toolkit or AnalysisRun receipts.
+                                </p>
+                            ) : (
+                                filteredAnalyticsRuns.map((item) => (
+                                    <HubItemRow key={`${item.receipt_id ?? item.id}`} item={item} detachingId={detachingId} />
+                                ))
+                            )}
+                        </CollapsibleSection>
+                    )}
+
                     {capabilities.has_in_silico && (
                         <CollapsibleSection
                             id="section-in-silico"
@@ -411,12 +519,69 @@ export function ProjectHubPage({ projectId }: { projectId: string }) {
                             count={filteredInSilico.length}
                             open={Boolean(openSections['in_silico'])}
                             onToggle={() => toggleSection('in_silico')}
+                            action={filteredInSilico.length >= 2 ? (
+                                <button
+                                    type="button"
+                                    onClick={() => launchProjectAnalytics(selectedJobIds.length >= 2 ? selectedJobIds : filteredInSilico.map((i) => i.id))}
+                                    className="rounded-lg border border-cyan-500/60 bg-cyan-950/60 px-3 py-1.5 text-xs font-semibold text-cyan-200 hover:bg-cyan-900/70"
+                                >
+                                    {selectedJobIds.length >= 2 ? `Analyze Selected (${selectedJobIds.length}) →` : 'Analyze All →'}
+                                </button>
+                            ) : undefined}
                         >
+                            {filteredInSilico.length > 0 && (
+                                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 bg-slate-950/40 px-4 py-2 text-xs">
+                                    <div className="flex flex-wrap items-center gap-1.5">
+                                        <button
+                                            type="button"
+                                            onClick={() => setSelectedJobIds(filteredInSilico.map((i) => i.id))}
+                                            className="rounded-full border border-slate-600 bg-slate-800 px-2.5 py-0.5 font-semibold text-slate-200 hover:border-cyan-400"
+                                        >
+                                            Select all ({filteredInSilico.length})
+                                        </button>
+                                        {cohortChips.map((chip) => (
+                                            <button
+                                                key={chip.label}
+                                                type="button"
+                                                onClick={() => setSelectedJobIds(chip.ids)}
+                                                className="rounded-full border border-slate-600 bg-slate-900 px-2.5 py-0.5 font-medium text-slate-200 hover:border-cyan-400"
+                                            >
+                                                {chip.label} ({chip.ids.length})
+                                            </button>
+                                        ))}
+                                        {selectedJobIds.length > 0 && (
+                                            <button
+                                                type="button"
+                                                onClick={() => setSelectedJobIds([])}
+                                                className="rounded-full border border-slate-700 px-2.5 py-0.5 text-slate-300 hover:text-slate-100"
+                                            >
+                                                Clear
+                                            </button>
+                                        )}
+                                    </div>
+                                    {selectedJobIds.length >= 2 && (
+                                        <button
+                                            type="button"
+                                            onClick={() => launchProjectAnalytics(selectedJobIds)}
+                                            className="rounded-lg border border-cyan-500/60 bg-cyan-950/60 px-3 py-1 font-semibold text-cyan-200 hover:bg-cyan-900/70"
+                                        >
+                                            Analyze Selected ({selectedJobIds.length}) →
+                                        </button>
+                                    )}
+                                </div>
+                            )}
                             {filteredInSilico.length === 0 ? (
                                 <p className="px-4 py-4 text-sm text-slate-300">No in silico items in this project.</p>
                             ) : (
                                 filteredInSilico.map((item) => (
-                                    <HubItemRow key={item.id} item={item} detachingId={detachingId} />
+                                    <HubItemRow
+                                        key={item.id}
+                                        item={item}
+                                        detachingId={detachingId}
+                                        selectable
+                                        selected={selectedJobSet.has(item.id)}
+                                        onToggleSelect={toggleJobSelected}
+                                    />
                                 ))
                             )}
                         </CollapsibleSection>
@@ -563,6 +728,9 @@ export function ProjectHubPage({ projectId }: { projectId: string }) {
                                         item={item}
                                         kindLabel={kindLabel}
                                         detachingId={detachingId}
+                                        selectable={kindLabel === 'In silico'}
+                                        selected={selectedJobSet.has(item.id)}
+                                        onToggleSelect={kindLabel === 'In silico' ? toggleJobSelected : undefined}
                                         onDetach={item.detach ? (target) => detachMutation.mutate(target) : undefined}
                                     />
                                 ))

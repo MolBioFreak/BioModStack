@@ -4,13 +4,18 @@ import { resolveApiResourceUrl } from '../../runtime/tailnetEnvironment';
 export const PROTEIN_STATS_API_PREFIX = '/api/analytics/protein-stats';
 
 export const PROTEIN_STATS_METRICS = [
-    { value: 'iptm', label: 'ipTM' },
-    { value: 'ptm', label: 'pTM' },
-    { value: 'conf_score', label: 'Confidence Score' },
-    { value: 'score', label: 'Score' },
-    { value: 'plddt', label: 'pLDDT' },
-    { value: 'rmsd', label: 'RMSD' },
-    { value: 'pae', label: 'PAE' },
+    { value: 'ipsae', label: 'ipSAE', lowerIsBetter: false },
+    { value: 'ipsae_target_to_binder', label: 'ipSAE (target→binder)', lowerIsBetter: false },
+    { value: 'ipsae_binder_to_target', label: 'ipSAE (binder→target)', lowerIsBetter: false },
+    { value: 'pair_iptm_AB', label: 'pair ipTM (A↔B)', lowerIsBetter: false },
+    { value: 'iptm', label: 'ipTM', lowerIsBetter: false },
+    { value: 'ptm', label: 'pTM', lowerIsBetter: false },
+    { value: 'conf_score', label: 'Confidence Score', lowerIsBetter: false },
+    { value: 'complex_ipde', label: 'complex ipDE / gPDE (↓)', lowerIsBetter: true },
+    { value: 'score', label: 'Score', lowerIsBetter: false },
+    { value: 'plddt', label: 'pLDDT', lowerIsBetter: false },
+    { value: 'rmsd', label: 'RMSD (↓)', lowerIsBetter: true },
+    { value: 'pae', label: 'PAE (↓)', lowerIsBetter: true },
 ] as const;
 
 export type ProteinStatsMetric = (typeof PROTEIN_STATS_METRICS)[number]['value'];
@@ -191,6 +196,8 @@ export interface CalibrationScreeningRequest {
     enrichment_category?: string | null;
     top_k_fraction?: number;
     regression_metric?: string | null;
+    exclude_groups?: string[];
+    aggregation_unit?: 'design_sample' | 'job_median' | 'seed_mean';
     alpha?: number;
 }
 
@@ -203,6 +210,9 @@ export interface ClassificationLeaderboardRow {
     youden_j: number | null;
     optimal_threshold: number | null;
     enrichment_factors?: Record<string, number | null> | null;
+    inverted_for_roc?: boolean;
+    roc_curve?: Array<{ fpr: number; tpr: number; threshold?: number }>;
+    pr_curve?: Array<{ recall: number; precision: number; threshold?: number }>;
     raw_result?: Record<string, unknown> | null;
     stats_run?: ProteinStatsRunRef | null;
 }
@@ -255,6 +265,9 @@ export interface CalibrationScreeningResponse {
     n_total: number;
     n_positive: number;
     n_negative: number;
+    aggregation_unit?: 'design_sample' | 'job_median' | 'seed_mean';
+    excluded_groups?: string[];
+    roc_overlay_stats_run?: ProteinStatsRunRef | null;
     classification_leaderboard: ClassificationLeaderboardRow[];
     enrichment: HypergeometricEnrichmentResult | null;
     logistic_regression: LogisticRegressionResult | null;

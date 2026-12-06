@@ -17,7 +17,7 @@ import type { MolstarResidueMetricLayer } from '../lib/molstar-metrics';
 import { createStructureSceneState } from '../structureViewer/contracts/sceneState';
 import type { MDSceneState } from '../structureViewer/contracts/mdTrajectory';
 import type { ViewerMeasurement } from '../structureViewer/contracts/measurements';
-import type { StructureScenePresentation } from '../structureViewer/contracts/scenePresentation';
+import type { StructureResidueColorTrack, StructureScenePresentation } from '../structureViewer/contracts/scenePresentation';
 import type { ViewerEvent } from '../structureViewer/contracts/viewerEvents';
 import { MolstarDirectSceneEngineAdapter } from '../structureViewer/runtime/MolstarDirectSceneEngineAdapter';
 import type { EngineResidueClick } from '../structureViewer/runtime/MolstarEngineAdapter';
@@ -40,6 +40,8 @@ interface OverlayStructure {
     structureUrl: string;
     format?: 'cif' | 'pdb' | 'sdf';
     label?: string;
+    colorHex?: string;
+    transformRowMajor4x4?: readonly number[];
 }
 
 export interface MolstarViewerProps {
@@ -65,6 +67,13 @@ export interface MolstarViewerProps {
     measurements?: readonly ViewerMeasurement[];
     /** Complete declarative presentation state owned by the shared scene controller. */
     scenePresentation?: StructureScenePresentation;
+    /** Incrementally hidden document IDs (primary or `overlay:<id>`) toggled without reloading Mol*. */
+    hiddenDocumentIds?: readonly string[];
+    /** Programmatic polymer molecular surface overlay toggle. */
+    showMolecularSurface?: boolean;
+    surfaceOpacity?: number;
+    /** Fast O(1) per-residue scalar track coloring (ESP, C-alpha shift, RMSF, MSA conservation). */
+    residueColorTrack?: StructureResidueColorTrack | null;
     /** Monotonic token; changing it resets the camera to the complete scene bounds. */
     cameraResetToken?: number;
     /** Governed, hash-bound MD metadata; playback remains capability-gated by the direct adapter. */
@@ -123,6 +132,10 @@ export default function MolstarViewer({
     onViewerEvent,
     measurements,
     scenePresentation,
+    hiddenDocumentIds,
+    showMolecularSurface,
+    surfaceOpacity,
+    residueColorTrack,
     cameraResetToken,
     molecularDynamics,
     onControllerReady,
@@ -141,7 +154,48 @@ export default function MolstarViewer({
     const controllerRef = useRef<StructureSceneController | null>(null);
     const sceneRequestGenerationRef = useRef(0);
     const latestMeasurementsRef = useRef(measurements);
-    const latestScenePresentationRef = useRef(scenePresentation);
+    const overlayUniformColors = useMemo<Readonly<Record<string, string>> | undefined>(() => {
+        if (!overlayStructures?.length) return undefined;
+        const map: Record<string, string> = {};
+        for (const overlay of overlayStructures) {
+            if (overlay.colorHex && overlay.colorHex.trim()) {
+                map[`overlay:${overlay.id}`] = overlay.colorHex.trim();
+            }
+        }
+        return Object.keys(map).length > 0 ? map : undefined;
+    }, [overlayStructures]);
+
+    const mergedScenePresentation = useMemo<StructureScenePresentation | undefined>(() => {
+        if (
+            scenePresentation === undefined
+            && hiddenDocumentIds === undefined
+            && showMolecularSurface === undefined
+            && surfaceOpacity === undefined
+            && residueColorTrack === undefined
+            && overlayUniformColors === undefined
+        ) {
+            return undefined;
+        }
+        return {
+            ...scenePresentation,
+            ...(hiddenDocumentIds !== undefined ? { hiddenDocumentIds } : {}),
+            ...(showMolecularSurface !== undefined ? { showMolecularSurface } : {}),
+            ...(surfaceOpacity !== undefined ? { surfaceOpacity } : {}),
+            ...(residueColorTrack !== undefined ? { residueColorTrack } : {}),
+            ...(overlayUniformColors !== undefined
+                ? { documentUniformColors: { ...overlayUniformColors, ...scenePresentation?.documentUniformColors } }
+                : {}),
+        };
+    }, [
+        hiddenDocumentIds,
+        overlayUniformColors,
+        residueColorTrack,
+        scenePresentation,
+        showMolecularSurface,
+        surfaceOpacity,
+    ]);
+
+    const latestScenePresentationRef = useRef(mergedScenePresentation);
     const appliedCameraResetTokenRef = useRef(cameraResetToken);
     const viewerIdRef = useRef(`molstar-viewer-${crypto.randomUUID()}`);
     const [status, setStatus] = useState<ViewerStatus>('idle');
@@ -158,8 +212,8 @@ export default function MolstarViewer({
 
     useEffect(() => {
         latestMeasurementsRef.current = measurements;
-        latestScenePresentationRef.current = scenePresentation;
-    }, [measurements, scenePresentation]);
+        latestScenePresentationRef.current = mergedScenePresentation;
+    }, [measurements, mergedScenePresentation]);
 
 
     const absoluteUrl = useMemo(() => toAbsoluteStructureUrl(structureUrl), [structureUrl]);
@@ -459,7 +513,7 @@ export default function MolstarViewer({
         return () => {
             cancelled = true;
         };
-    }, [adapterEpoch, buildRequestedScene, measurements, scenePresentation]);
+    }, [adapterEpoch, buildRequestedScene, measurements, mergedScenePresentation]);
 
     const selectedMdFrame = molecularDynamics?.playback.selectedFrame;
     useEffect(() => {

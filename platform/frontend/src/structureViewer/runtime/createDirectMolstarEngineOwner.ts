@@ -12,6 +12,7 @@ import { PluginSpec } from 'molstar/lib/mol-plugin/spec';
 import { MolstarEngineOwner } from './MolstarEngineOwner';
 import type { MolstarPluginFactory } from './MolstarEngineOwner';
 import { BmsPLDDTQualityAssessment } from './BmsPLDDTQualityAssessment';
+import { BmsResidueScalarColorBehavior } from './BmsResidueScalarColorTheme';
 
 export const MOLSTAR_DIRECT_ENGINE_VERSION = '4.5.0' as const;
 
@@ -37,6 +38,7 @@ export function createBmsMolstarUiSpec({
         behaviors: [
             ...(defaults.behaviors ?? []),
             PluginSpec.Behavior(MolViewSpec),
+            PluginSpec.Behavior(BmsResidueScalarColorBehavior),
             ...(alphafoldView ? [PluginSpec.Behavior(BmsPLDDTQualityAssessment, {
                 autoAttach: true,
                 showTooltip: true,

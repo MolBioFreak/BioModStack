@@ -32,15 +32,17 @@ import { radToDeg } from 'molstar/lib/mol-math/misc';
 import type { AtomRef, ResidueRef } from '../contracts/structureIdentity';
 import type { MeasurementResult } from '../contracts/measurements';
 import { Box3D } from 'molstar/lib/mol-math/geometry';
+import { setSubtreeVisibility } from 'molstar/lib/mol-plugin/behavior/static/state';
 import { PluginCommands } from 'molstar/lib/mol-plugin/commands';
 import type { PluginUIContext } from 'molstar/lib/mol-plugin-ui/context';
 
 
 import { createDirectMolstarEngineOwner } from '../runtime/createDirectMolstarEngineOwner';
+import { BMS_RESIDUE_SCALAR_COLOR_THEME_NAME, parseHexToMolstarColor } from '../runtime/BmsResidueScalarColorTheme';
 import type { MolstarEngineOwner } from '../runtime/MolstarEngineOwner';
 import type { MDPlaybackState, MDSceneState } from '../contracts/mdTrajectory';
 import { assessMeasurement, type ViewerMeasurement } from '../contracts/measurements';
-import type { StructureCameraState, StructureRepresentationKind, StructureRepresentationState, StructureScenePresentation, StructureComponentType } from '../contracts/scenePresentation';
+import type { StructureCameraState, StructureRepresentationKind, StructureRepresentationState, StructureResidueColorTrack, StructureScenePresentation, StructureComponentType } from '../contracts/scenePresentation';
 import { resolveSceneRenderingProfile, type StructureSceneState } from '../contracts/sceneState';
 import {
     absoluteContourValue,
@@ -102,6 +104,15 @@ export interface MolstarDirectPresentation {
     readonly representations?: readonly StructureRepresentationState[];
     /** Presentation-only chain display labels shown in hover tooltips; never alters structure data. */
     readonly chainLabels?: Readonly<Record<string, string>>;
+    /** Incrementally hidden document IDs toggled via subtree visibility without reloading Mol*. */
+    readonly hiddenDocumentIds?: readonly string[];
+    /** Programmatic polymer molecular/gaussian surface representation toggle. */
+    readonly showMolecularSurface?: boolean;
+    readonly surfaceOpacity?: number;
+    /** O(1) per-residue scalar theme track (ESP, RMSF, C-alpha shift, MSA conservation). */
+    readonly residueColorTrack?: StructureResidueColorTrack | null;
+    /** Uniform per-document colors (e.g. multi-structure overlay palette swatches). */
+    readonly documentUniformColors?: Readonly<Record<string, string>>;
 }
 
 export interface MolstarInterfaceResidue {
@@ -402,6 +413,9 @@ export class MolstarDirectAdapter {
     private hasTransparency = false;
     private hasTooltips = false;
     private tooltipSignature: string | undefined;
+    private hiddenDocumentSignature = '[]';
+    private molecularSurfaceSignature = 'false:0.65';
+    private residueColorThemeSignature = 'none';
     private paintCache = new WeakMap<Structure, { signature: string; loci: StructureElement.Loci[]; bundles: StructureElement.Bundle[] }>();
     private tooltipProvider: LociLabelProvider | undefined;
     private chainLabelProvider: LociLabelProvider | undefined;
@@ -524,6 +538,9 @@ export class MolstarDirectAdapter {
                 this.molecularDynamics = undefined;
                 this.documentStructures = new WeakMap<Structure, string>();
                 this.measurementSelectionRefs = [];
+                this.hiddenDocumentSignature = '[]';
+                this.molecularSurfaceSignature = 'false:0.65';
+                this.residueColorThemeSignature = 'none';
 
                 const documentsToLoad = scene.molecularDynamics?.playbackCapability.supported ? [] : documents;
                 for (const document of documentsToLoad) {
@@ -1014,6 +1031,23 @@ export class MolstarDirectAdapter {
             const tooltips = presentation.tooltipSelections ?? [];
             const hidden = presentation.hiddenSelections ?? [];
             if (presentation.representations) await this.applyRepresentations(presentation.representations);
+            if (presentation.showMolecularSurface !== undefined) {
+                await this.applyMolecularSurface(
+                    plugin,
+                    Boolean(presentation.showMolecularSurface),
+                    presentation.surfaceOpacity ?? 0.68,
+                );
+            }
+            if (presentation.residueColorTrack !== undefined || presentation.documentUniformColors !== undefined) {
+                await this.applyPolymerColorThemes(
+                    plugin,
+                    presentation.residueColorTrack ?? null,
+                    presentation.documentUniformColors ?? null,
+                );
+            }
+            if (presentation.hiddenDocumentIds !== undefined) {
+                this.applyHiddenDocumentIds(plugin, presentation.hiddenDocumentIds);
+            }
             if (presentation.selectionSelections !== undefined) {
                 this.applySelectionSelections(plugin, presentation.selectionSelections);
             }
@@ -1391,6 +1425,135 @@ export class MolstarDirectAdapter {
         }
         this.hasOverpaint = false;
         this.hasTransparency = false;
+    }
+
+    private applyHiddenDocumentIds(plugin: PluginUIContext, hiddenDocumentIds: readonly string[]): void {
+        const sorted = [...new Set(hiddenDocumentIds)].sort();
+        const sig = JSON.stringify(sorted);
+        if (sig === this.hiddenDocumentSignature) return;
+        const hiddenSet = new Set(sorted);
+        for (const structureRef of plugin.managers.structure.hierarchy.current.structures) {
+            const structure = structureRef.cell.obj?.data;
+            if (!structure) continue;
+            const documentId = this.documentStructures.get(structure.root);
+            if (!documentId) continue;
+            setSubtreeVisibility(plugin.state.data, structureRef.cell.transform.ref, hiddenSet.has(documentId));
+        }
+        this.hiddenDocumentSignature = sig;
+    }
+
+    private async applyMolecularSurface(
+        plugin: PluginUIContext,
+        showSurface: boolean,
+        opacity: number,
+    ): Promise<void> {
+        const clampedOpacity = Math.max(0.15, Math.min(1, Number.isFinite(opacity) ? opacity : 0.68));
+        const sig = `${showSurface}:${clampedOpacity.toFixed(2)}`;
+        if (sig === this.molecularSurfaceSignature) return;
+        const update = plugin.state.data.build();
+        let mutated = false;
+        for (const structureRef of plugin.managers.structure.hierarchy.current.structures) {
+            for (const component of structureRef.components) {
+                const isPolymer = (component.key ?? '').includes('polymer')
+                    || component.representations.some((r) => (r.cell.transform.params as { type?: { name?: string } } | undefined)?.type?.name === 'cartoon');
+                if (!isPolymer) continue;
+                const existing = component.representations.find((r) =>
+                    Array.isArray(r.cell.transform.tags) && r.cell.transform.tags.includes('bms-molecular-surface'));
+                if (showSurface) {
+                    if (existing) {
+                        const prevParams = (existing.cell.transform.params ?? {}) as Record<string, unknown>;
+                        const prevType = (prevParams.type ?? {}) as { name?: string; params?: Record<string, unknown> };
+                        update.to(existing.cell.transform.ref).update({
+                            ...prevParams,
+                            type: {
+                                name: prevType.name ?? 'gaussian-surface',
+                                params: { ...(prevType.params ?? {}), alpha: clampedOpacity },
+                            },
+                        });
+                        mutated = true;
+                    } else {
+                        update.to(component.cell.transform.ref).apply(
+                            StateTransforms.Representation.StructureRepresentation3D,
+                            {
+                                type: { name: 'gaussian-surface', params: { alpha: clampedOpacity, smoothness: 1.2, radiusOffset: 0 } },
+                                colorTheme: { name: 'chain-id', params: {} },
+                                sizeTheme: { name: 'physical', params: {} },
+                            },
+                            { tags: ['bms-molecular-surface'] },
+                        );
+                        mutated = true;
+                    }
+                } else if (existing) {
+                    update.delete(existing.cell.transform.ref);
+                    mutated = true;
+                }
+            }
+        }
+        if (mutated) {
+            await update.commit({ doNotUpdateCurrent: true });
+            // Force theme re-sync on newly attached surfaces.
+            this.residueColorThemeSignature = 'dirty';
+        }
+        this.molecularSurfaceSignature = sig;
+    }
+
+    private async applyPolymerColorThemes(
+        plugin: PluginUIContext,
+        track: StructureResidueColorTrack | null,
+        uniformColors: Readonly<Record<string, string>> | null,
+    ): Promise<void> {
+        const sig = JSON.stringify({
+            trackId: track?.trackId ?? null,
+            mapLen: track ? Object.keys(track.colorByResidueKey).length : 0,
+            fallback: track?.fallbackColor ?? null,
+            docs: track?.documentIds ?? null,
+            uniformColors: uniformColors ?? null,
+        });
+        if (sig === this.residueColorThemeSignature) return;
+        const targetDocSet = track?.documentIds ? new Set(track.documentIds) : null;
+        const colorMapJson = track ? JSON.stringify(track.colorByResidueKey) : '{}';
+        const fallbackColor = track?.fallbackColor ?? '#64748b';
+        const update = plugin.state.data.build();
+        let mutated = false;
+        for (const structureRef of plugin.managers.structure.hierarchy.current.structures) {
+            const structure = structureRef.cell.obj?.data;
+            if (!structure) continue;
+            const documentId = this.documentStructures.get(structure.root);
+            if (!documentId) continue;
+            const useTrack = Boolean(track && (!targetDocSet || targetDocSet.has(documentId)));
+            const uniformHex = !useTrack && uniformColors ? uniformColors[documentId] : undefined;
+            for (const component of structureRef.components) {
+                const isPolymer = (component.key ?? '').includes('polymer')
+                    || component.representations.some((r) => {
+                        const tname = (r.cell.transform.params as { type?: { name?: string } } | undefined)?.type?.name;
+                        return tname === 'cartoon' || tname === 'gaussian-surface' || tname === 'molecular-surface';
+                    });
+                if ((track?.polymerOnly ?? true) && !isPolymer) continue;
+                for (const representation of component.representations) {
+                    const prevParams = (representation.cell.transform.params ?? {}) as Record<string, unknown>;
+                    const nextColorTheme = useTrack
+                        ? {
+                            name: BMS_RESIDUE_SCALAR_COLOR_THEME_NAME,
+                            params: { colorMapJson, fallbackColor },
+                        }
+                        : uniformHex
+                            ? {
+                                name: 'uniform',
+                                params: { value: parseHexToMolstarColor(uniformHex) },
+                            }
+                            : { name: 'chain-id', params: {} };
+                    update.to(representation.cell.transform.ref).update({
+                        ...prevParams,
+                        colorTheme: nextColorTheme,
+                    });
+                    mutated = true;
+                }
+            }
+        }
+        if (mutated) {
+            await update.commit({ doNotUpdateCurrent: true });
+        }
+        this.residueColorThemeSignature = sig;
     }
 
     private async applyColorSelections(
