@@ -133,7 +133,7 @@ function MetricStrip({ height, samples, yAxis, series, showXAxisLabels = true, x
                 // A gap sentinel may share the resumed sample timestamp; prefer the actual reading.
                 const indices = (line.x ?? []).flatMap((x, index) => parseSeriesTimestamp(x) === selectedTime ? [index] : []);
                 const value = line.y?.[indices.at(-1) ?? -1];
-                return <span key={i} style={{ color: line.line?.color }}> · {line.axis?.title ?? line.name}: {value == null || !Number.isFinite(value) ? 'n/a' : `${value}${yAxis.suffix ?? ''}`}</span>;
+                return <span key={i} style={{ color: line.line?.color }}> · {line.axis?.title ?? line.name}: {value == null || !Number.isFinite(value) ? 'n/a' : formatValue(value, line.axis ?? yAxis)}</span>;
             })}
         </div>}
         {showXAxisLabels && <div className="absolute bottom-0 right-2 flex justify-between text-[10px] tabular-nums text-[var(--text-muted)]" style={{ left: 82 }}>

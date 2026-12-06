@@ -102,6 +102,8 @@ export function buildChartSample(point: TelemetryChartPoint, pollIntervalMs: Pol
     };
 }
 
+let observedServerClockOffsetMs = 0;
+
 export async function fetchTelemetryWindowHistory(
     queryClient: QueryClient,
     historyQueryKey: readonly unknown[],
@@ -109,7 +111,7 @@ export async function fetchTelemetryWindowHistory(
     displayIntervalMs: number,
     bucketIntervalMs: number,
 ): Promise<TelemetryChartHistoryResponse> {
-    const nowMs = Date.now();
+    const nowMs = Date.now() + observedServerClockOffsetMs;
     const [stableStartMs, stableEndMs] = resolveTelemetryWindowBounds(
         nowMs,
         windowMinutes,
@@ -129,11 +131,18 @@ export async function fetchTelemetryWindowHistory(
         bucketIntervalMs,
         cursor,
     );
+    const serverGeneratedAtMs = chartHistory.data.generated_at_ms;
+    if (Number.isFinite(serverGeneratedAtMs)) {
+        observedServerClockOffsetMs = serverGeneratedAtMs - Date.now();
+    }
+    const [mergedStartMs, mergedEndMs] = Number.isFinite(serverGeneratedAtMs)
+        ? resolveTelemetryWindowBounds(serverGeneratedAtMs, windowMinutes, displayIntervalMs)
+        : [stableStartMs, stableEndMs];
     return mergeTelemetryChartHistory(
         cursor == null ? undefined : previous,
         chartHistory.data,
-        stableStartMs,
-        stableEndMs,
+        mergedStartMs,
+        mergedEndMs,
     );
 }
 
@@ -144,7 +153,7 @@ export function slicePlaceholderTelemetryHistory(
 ): TelemetryChartHistoryResponse | undefined {
     if (!previousData) return undefined;
     const [stableStartMs, stableEndMs] = resolveTelemetryWindowBounds(
-        Date.now(),
+        Date.now() + observedServerClockOffsetMs,
         windowMinutes,
         displayIntervalMs,
     );

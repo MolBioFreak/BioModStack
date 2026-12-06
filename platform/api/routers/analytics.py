@@ -392,12 +392,12 @@ async def get_job_design_metrics(
             id=d.id,
             name=d.name,
             metrics={
-                "plddt_overall": d.plddt_overall or 0,
-                "pae_overall": d.pae_overall or 0,
-                "ptm": d.ptm or 0,
+                **({"plddt_overall": d.plddt_overall} if d.plddt_overall is not None else {}),
+                **({"pae_overall": d.pae_overall} if d.pae_overall is not None else {}),
+                **({"ptm": d.ptm} if d.ptm is not None else {}),
                 **(
                     {
-                        "rmsd_binder": d.rmsd_binder or 0,
+                        **({"rmsd_binder": d.rmsd_binder} if d.rmsd_binder is not None else {}),
                     }
                     if "complex_interface_metrics" in resolve_result_contract(
                         review_profile_id=d.review_profile_id,
@@ -405,8 +405,9 @@ async def get_job_design_metrics(
                     else {}
                 ),
                 **(
-                    {"fampnn_psce": d.fampnn_psce or 0}
-                    if "sequence_design_metrics" in resolve_result_contract(
+                    {"fampnn_psce": d.fampnn_psce}
+                    if d.fampnn_psce is not None
+                    and "sequence_design_metrics" in resolve_result_contract(
                         review_profile_id=d.review_profile_id,
                     ).viewer_capabilities
                     else {}
@@ -424,14 +425,18 @@ async def get_job_design_metrics(
                 ),
                 **(
                     {
-                        "maturation_interface_score": d.maturation_interface_score or 0,
-                        "maturation_rmsd": d.maturation_rmsd or 0,
-                        "maturation_delta_interface": d.maturation_delta_interface or 0,
-                        "maturation_selected_interface_score": d.maturation_selected_interface_score or 0,
-                        "maturation_selected_rmsd": d.maturation_selected_rmsd or 0,
-                        "maturation_nonselected_rmsd": d.maturation_nonselected_rmsd or 0,
-                        "ppiflow_objective_score": d.ppiflow_objective_score or 0,
-                        "ppiflow_primary_loop_rmsd": d.ppiflow_primary_loop_rmsd or 0,
+                        key: val
+                        for key, val in (
+                            ("maturation_interface_score", d.maturation_interface_score),
+                            ("maturation_rmsd", d.maturation_rmsd),
+                            ("maturation_delta_interface", d.maturation_delta_interface),
+                            ("maturation_selected_interface_score", d.maturation_selected_interface_score),
+                            ("maturation_selected_rmsd", d.maturation_selected_rmsd),
+                            ("maturation_nonselected_rmsd", d.maturation_nonselected_rmsd),
+                            ("ppiflow_objective_score", d.ppiflow_objective_score),
+                            ("ppiflow_primary_loop_rmsd", d.ppiflow_primary_loop_rmsd),
+                        )
+                        if val is not None
                     }
                     if "ppiflow_maturation_metrics" in resolve_result_contract(
                         review_profile_id=d.review_profile_id,
