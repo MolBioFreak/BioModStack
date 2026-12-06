@@ -389,8 +389,13 @@ async def run_launch_context_recovery_once(
     limit: int = 10,
 ) -> tuple[int, int, int]:
     """Recover stale launch-context claims, drain managed dispatches, and reconcile active run groups."""
-    from sqlalchemy import select
-    from experiment_models import ExperimentRunGroup
+    from sqlalchemy import exists, select
+    from experiment_models import (
+        ExperimentLineageEdge,
+        ExperimentRunAttempt,
+        ExperimentRunGroup,
+        ExperimentWorkflowRun,
+    )
     from experiment_services import (
         ExistingJobMaterializer,
         dispatch_pending_outbox,
@@ -434,7 +439,8 @@ async def run_launch_context_recovery_once(
                     break
         if dispatched == 0:
             break
-    # Reconcile active run groups against canonical Job truth (zero writes when unchanged).
+    # Reconcile active run groups and terminal groups with unlinked late outputs
+    # against canonical Job truth (zero writes when unchanged).
     async with experiment_session_factory() as experiment_session:
         active_groups = list(
             (
@@ -450,7 +456,38 @@ async def run_launch_context_recovery_once(
                 )
             ).all()
         )
-    for workspace_id, run_group_id in active_groups:
+        late_output_groups = list(
+            (
+                await experiment_session.execute(
+                    select(ExperimentRunGroup.workspace_id, ExperimentRunGroup.resource_id)
+                    .distinct()
+                    .join(
+                        ExperimentWorkflowRun,
+                        ExperimentWorkflowRun.run_group_id == ExperimentRunGroup.resource_id,
+                    )
+                    .join(
+                        ExperimentRunAttempt,
+                        ExperimentRunAttempt.workflow_run_id == ExperimentWorkflowRun.resource_id,
+                    )
+                    .where(
+                        ExperimentRunGroup.state.in_(("completed", "failed", "cancelled")),
+                        ExperimentRunAttempt.state.in_(("completed", "failed", "cancelled")),
+                        ExperimentRunAttempt.terminal_receipt_json.like('%"output_evidence"%'),
+                        ~exists(
+                            select(1).where(
+                                ExperimentLineageEdge.source_resource_id == ExperimentRunAttempt.resource_id,
+                                ExperimentLineageEdge.edge_mode == "produced",
+                                ExperimentLineageEdge.edge_key == "verified-terminal-output",
+                            )
+                        ),
+                    )
+                    .order_by(ExperimentRunGroup.updated_at.desc())
+                    .limit(max(bounded, 200))
+                )
+            ).all()
+        )
+    groups_to_reconcile = list(dict.fromkeys([*active_groups, *late_output_groups]))
+    for workspace_id, run_group_id in groups_to_reconcile:
         async with experiment_session_factory() as experiment_session:
             async with async_session() as core_session:
                 try:
@@ -465,7 +502,8 @@ async def run_launch_context_recovery_once(
                         workspace_id,
                         run_group_id,
                     )
-                    if updated_group.generation != before_gen:
+                    linked_late = bool(experiment_session.info.pop("_reconcile_linked_late_outputs", False))
+                    if updated_group.generation != before_gen or linked_late:
                         await experiment_session.commit()
                 except Exception as exc:
                     logger.warning("[WORKER] Run group reconciliation failed for %s: %s", run_group_id, exc)

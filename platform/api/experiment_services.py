@@ -3090,6 +3090,16 @@ LIVE_CORE_JOB_STATE_MAP = {
 LIVE_CORE_JOB_STATES = set(LIVE_CORE_JOB_STATE_MAP)
 
 
+def _is_remote_results_awaiting_input(job: Any, status: str) -> bool:
+    """Return True while a remote Job is only waiting to pull/ingest results."""
+    if status != "awaiting_input":
+        return False
+    return (
+        getattr(job, "awaiting_stage", None) == "remote_results"
+        or getattr(job, "remote_state", None) in {"results_available", "result_pull_failed"}
+    )
+
+
 def _public_runtime_metadata(value: Any) -> Any:
     """Remove filesystem/process launch details from durable public receipts."""
     if isinstance(value, dict):
@@ -3354,6 +3364,7 @@ async def reconcile_run_group(
         )
     ).scalars().all()
     changed = False
+    session.info.pop("_reconcile_linked_late_outputs", None)
     for run in runs:
         attempts = (
             await session.execute(
@@ -3390,6 +3401,7 @@ async def reconcile_run_group(
                                 )
                             # Linked: this attempt never needs the check again.
                             _late_output_checks.pop(attempt.resource_id, None)
+                            session.info["_reconcile_linked_late_outputs"] = True
                         except Exception:
                             # Retain pending evidence without a lifecycle change.
                             pass
@@ -3407,7 +3419,22 @@ async def reconcile_run_group(
         status = str(job.status).lower()
         event_type = ""
         idempotency_key = ""
-        if status in TERMINAL_CORE_JOB_STATES:
+        if _is_remote_results_awaiting_input(job, status):
+            projected_state = "running"
+            receipt = _core_job_live_receipt(job, status)
+            receipt_json = canonical_json(receipt)
+            if (
+                attempt.state == projected_state
+                and run.state == projected_state
+                and attempt.runtime_identity_json == receipt_json
+            ):
+                continue
+            attempt.runtime_identity_json = receipt_json
+            event_type = "core_live_projected"
+            idempotency_key = (
+                f"core-live:{attempt.scheduler_job_id}:{sha256_text(receipt_json)}"
+            )
+        elif status in TERMINAL_CORE_JOB_STATES:
             projected_state = (
                 "completed"
                 if status in {"completed", "succeeded", "awaiting_input"}
