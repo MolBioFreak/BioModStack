@@ -14,6 +14,8 @@ from services.protein_advanced_stats import (
     CapabilitiesResponse,
     EnsembleInferenceRequest,
     EnsembleInferenceResponse,
+    FactorialMatrixRequest,
+    FactorialMatrixResponse,
     PairedCompareRequest,
     PairedCompareResponse,
     ProteinStatsInputError,
@@ -21,6 +23,7 @@ from services.protein_advanced_stats import (
     discover_capabilities,
     run_calibration_screening,
     run_ensemble_inference,
+    run_factorial_matrix,
     run_paired_compare,
 )
 from services.stats_toolkit_client import StatsToolkitClient, get_stats_toolkit_client
@@ -80,6 +83,21 @@ async def post_calibration_screening(
     """Run ROC/PR leaderboard, hypergeometric enrichment, logistic, and robust linear calibration."""
     try:
         return await run_calibration_screening(session, req, client=client)
+    except ProteinStatsNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ProteinStatsInputError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@router.post("/factorial-matrix", response_model=FactorialMatrixResponse)
+async def post_factorial_matrix(
+    req: FactorialMatrixRequest,
+    session: AsyncSession = Depends(get_session),
+    client: StatsToolkitClient = Depends(get_toolkit_client),
+) -> FactorialMatrixResponse:
+    """Run factorial matrix summaries, factorial ANOVA, PCA, clustering, and Mann-Whitney contrasts."""
+    try:
+        return await run_factorial_matrix(session, req, client=client)
     except ProteinStatsNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except ProteinStatsInputError as exc:

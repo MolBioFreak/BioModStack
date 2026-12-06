@@ -15,6 +15,7 @@ import math
 import re
 from collections import Counter
 from dataclasses import dataclass
+from itertools import combinations
 from typing import Any, Literal, Mapping
 
 from pydantic import BaseModel, Field
@@ -44,7 +45,84 @@ PROTEIN_STATS_REQUIRED_TOOLS: tuple[str, ...] = (
     "inference.hypergeometric_enrichment",
     "models.logistic_regression",
     "models.robust_linear",
+    "descriptive.summary",
+    "inference.factorial_anova",
 )
+
+_METRIC_ALIASES: dict[str, str] = {
+    "ipsae_t2b": "ipsae_target_to_binder",
+    "ipsae_b2t": "ipsae_binder_to_target",
+}
+
+METRIC_METADATA: dict[str, dict[str, Any]] = {
+    "iptm": {
+        "label": "ipTM",
+        "lower_is_better": False,
+        "provenance_note": None,
+    },
+    "ptm": {
+        "label": "pTM",
+        "lower_is_better": False,
+        "provenance_note": None,
+    },
+    "conf_score": {
+        "label": "Confidence Score",
+        "lower_is_better": False,
+        "provenance_note": None,
+    },
+    "score": {
+        "label": "Score",
+        "lower_is_better": False,
+        "provenance_note": None,
+    },
+    "plddt": {
+        "label": "pLDDT",
+        "lower_is_better": False,
+        "provenance_note": None,
+    },
+    "rmsd": {
+        "label": "RMSD",
+        "lower_is_better": True,
+        "provenance_note": None,
+    },
+    "pae": {
+        "label": "PAE",
+        "lower_is_better": True,
+        "provenance_note": None,
+    },
+    "ipsae": {
+        "label": "ipSAE",
+        "lower_is_better": False,
+        "provenance_note": "Interface predicted aligned error score (Dunbrack ipSAE; higher indicates stronger predicted interface).",
+    },
+    "ipsae_target_to_binder": {
+        "label": "ipSAE (Target -> Binder)",
+        "lower_is_better": False,
+        "provenance_note": "Directional ipSAE aligned on target chains and scored over binder chains (alias: ipsae_t2b).",
+    },
+    "ipsae_binder_to_target": {
+        "label": "ipSAE (Binder -> Target)",
+        "lower_is_better": False,
+        "provenance_note": "Directional ipSAE aligned on binder chains and scored over target chains (alias: ipsae_b2t).",
+    },
+    "complex_ipde": {
+        "label": "Complex iPDE",
+        "lower_is_better": True,
+        "provenance_note": (
+            "Boltz-2 reports native interface PDE (complex_ipde), whereas Protenix and OpenDDE "
+            "populate this column with global predicted distance error (gpde); verify producer_model_id "
+            "before pooling across predictors."
+        ),
+    },
+    "pair_iptm_AB": {
+        "label": "Chain-Pair ipTM (A,B)",
+        "lower_is_better": False,
+        "provenance_note": (
+            "Off-diagonal chain-pair ipTM extracted from pair_chains_iptm (defaults to chain_pair=(0, 1); "
+            "returns null for monomers, 1x1 matrices, or out-of-bounds indices)."
+        ),
+    },
+}
 
 _METRIC_CANDIDATES: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
     "iptm": (("iptm", "protein_iptm", "ligand_iptm"), ("iptm", "i_ptm", "protein_iptm", "ligand_iptm")),
@@ -65,6 +143,26 @@ _METRIC_CANDIDATES: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
     "pae": (
         ("pae_interaction", "pae_overall"),
         ("pae_interaction", "pae_overall", "i_pae", "pae"),
+    ),
+    "ipsae": (
+        ("ipsae",),
+        ("ipsae", "ipSAE", "ipsae_max"),
+    ),
+    "ipsae_target_to_binder": (
+        ("ipsae_target_to_binder",),
+        ("ipsae_target_to_binder", "ipsae_t2b"),
+    ),
+    "ipsae_binder_to_target": (
+        ("ipsae_binder_to_target",),
+        ("ipsae_binder_to_target", "ipsae_b2t"),
+    ),
+    "complex_ipde": (
+        ("complex_ipde",),
+        ("complex_ipde", "ipde", "gpde"),
+    ),
+    "pair_iptm_AB": (
+        ("pair_chains_iptm",),
+        ("pair_chains_iptm", "chain_pair_iptm"),
     ),
 }
 
@@ -89,17 +187,27 @@ class ProteinStatsInputError(ValueError):
 # ---------------------------------------------------------------------------
 
 
+class MetricCatalogEntry(BaseModel):
+    metric: str
+    label: str
+    lower_is_better: bool
+    provenance_note: str | None = None
+    aliases: list[str] = Field(default_factory=list)
+
+
 class CapabilitiesResponse(BaseModel):
     stats_toolkit_status: Literal["ready", "unavailable"]
     reason: str | None = None
     available_tools: list[str] = Field(default_factory=list)
     missing_tools: list[str] = Field(default_factory=list)
+    metrics_catalog: list[MetricCatalogEntry] = Field(default_factory=list)
 
 
 class EnsembleInferenceRequest(BaseModel):
     job_ids: list[str] = Field(..., min_length=1)
     reference_job_id: str | None = None
     metric: str = "iptm"
+    chain_pair: tuple[int, int] | None = None
     random_effect: Literal["seed", "parent_design", "none"] = "seed"
     n_bootstrap: int = Field(default=1000, ge=2, le=50000)
     n_permutations: int = Field(default=1000, ge=1, le=50000)
@@ -170,6 +278,7 @@ class PairedCompareRequest(BaseModel):
     label_a: str = "Condition A"
     label_b: str = "Condition B"
     metric: str = "iptm"
+    chain_pair: tuple[int, int] | None = None
     pairs: list[PairedCompareEntry] = Field(..., min_length=1)
     n_bootstrap: int = Field(default=1000, ge=2, le=50000)
     alpha: float = Field(default=0.05, gt=0.0, lt=1.0)
@@ -230,6 +339,9 @@ class CalibrationRecordInput(BaseModel):
     label_positive: bool | None = None
     assay_value: float | None = None
     category: str | None = None
+    group: str | None = None
+    job_id: str | None = None
+    seed: str | None = None
     metrics: dict[str, float | None] = Field(default_factory=dict)
 
 
@@ -238,6 +350,9 @@ class CalibrationScreeningRequest(BaseModel):
     negative_job_ids: list[str] = Field(default_factory=list)
     records: list[CalibrationRecordInput] = Field(default_factory=list)
     metrics: list[str] = Field(default_factory=lambda: ["iptm", "ptm", "conf_score"])
+    chain_pair: tuple[int, int] | None = None
+    exclude_groups: list[str] = Field(default_factory=list)
+    aggregation_unit: Literal["design_sample", "job_median", "seed_mean"] = "design_sample"
     enrichment_category: str | None = None
     top_k_fraction: float = Field(default=0.2, gt=0.0, le=1.0)
     regression_metric: str | None = None
@@ -252,6 +367,7 @@ class ClassificationMetricEntry(BaseModel):
     pr_auc: float | None = None
     youden_j: float | None = None
     optimal_threshold: float | None = None
+    inverted_for_roc: bool = False
     enrichment_factors: dict[str, float] = Field(default_factory=dict)
     raw_result: dict[str, Any] = Field(default_factory=dict)
     stats_run: dict[str, Any] = Field(default_factory=dict)
@@ -291,10 +407,165 @@ class CalibrationScreeningResponse(BaseModel):
     n_total: int
     n_positive: int
     n_negative: int
+    aggregation_unit: Literal["design_sample", "job_median", "seed_mean"] = "design_sample"
+    excluded_groups: list[str] = Field(default_factory=list)
+    roc_overlay_stats_run: dict[str, Any] | None = None
     classification_leaderboard: list[ClassificationMetricEntry] = Field(default_factory=list)
     enrichment: EnrichmentSummary
     logistic_regression: LogisticRegressionSummary
     robust_linear: RobustLinearSummary
+    tools_invoked: list[str] = Field(default_factory=list)
+
+
+class FactorialCellSpec(BaseModel):
+    job_id: str
+    row_factor: str
+    col_factor: str
+    expected_positive: bool | None = None
+    subgroup: str | None = None
+    label: str | None = None
+
+
+class FactorialMatrixRequest(BaseModel):
+    project_id: str | None = None
+    factor_rows: list[FactorialCellSpec] = Field(..., min_length=1)
+    metric: str = "ipsae"
+    chain_pair: tuple[int, int] | None = None
+    aggregation_unit: Literal["seed_mean", "design_sample", "job_median"] = "seed_mean"
+    anova_subgrid_rows: list[str] | None = None
+    anova_subgrid_cols: list[str] | None = None
+    pca_n_clusters: int = Field(default=4, ge=2, le=10)
+    contrasts: list[tuple[str, str, str]] | None = None
+    workspace_id: str | None = None
+    alpha: float = Field(default=0.05, gt=0.0, lt=1.0)
+
+
+class FactorialMatrixCell(BaseModel):
+    row_factor: str
+    col_factor: str
+    job_id: str
+    job_ids: list[str] = Field(default_factory=list)
+    label: str | None = None
+    expected_positive: bool | None = None
+    subgroup: str | None = None
+    n_designs: int = 0
+    n_seeds: int = 0
+    n_units: int = 0
+    mean: float | None = None
+    median: float | None = None
+    std: float | None = None
+    iqr: float | None = None
+    q1: float | None = None
+    q3: float | None = None
+    min: float | None = None
+    max: float | None = None
+    summary_value: float | None = None
+    seed_means: list[float] = Field(default_factory=list)
+
+
+class AnovaSubgridInfo(BaseModel):
+    rows: list[str] = Field(default_factory=list)
+    cols: list[str] = Field(default_factory=list)
+    dropped_rows: list[str] = Field(default_factory=list)
+    dropped_cols: list[str] = Field(default_factory=list)
+    selection_mode: Literal["full", "explicit", "auto_largest_complete", "none"] = "none"
+    n_cells: int = 0
+    n_observations: int = 0
+    design_columns: int = 0
+    df_resid: int = 0
+
+
+class FactorialAnovaSummary(BaseModel):
+    status: Literal["completed", "skipped", "unavailable"]
+    reason: str | None = None
+    anova_table: list[dict[str, Any]] = Field(default_factory=list)
+    cell_summaries: list[dict[str, Any]] = Field(default_factory=list)
+    marginal_summaries: list[dict[str, Any]] = Field(default_factory=list)
+    residual_degrees_of_freedom: int | None = None
+    raw_result: dict[str, Any] = Field(default_factory=dict)
+    stats_run: dict[str, Any] | None = None
+
+
+class FactorialPcaSummary(BaseModel):
+    status: Literal["completed", "skipped", "unavailable"]
+    reason: str | None = None
+    row_labels: list[str] = Field(default_factory=list)
+    feature_names: list[str] = Field(default_factory=list)
+    dropped_cols: list[str] = Field(default_factory=list)
+    group_labels: list[str] = Field(default_factory=list)
+    explained_variance_ratio: list[float] = Field(default_factory=list)
+    scores: list[list[float]] = Field(default_factory=list)
+    loadings: list[list[float]] = Field(default_factory=list)
+    group_summaries: list[dict[str, Any]] = Field(default_factory=list)
+    raw_result: dict[str, Any] = Field(default_factory=dict)
+    stats_run: dict[str, Any] | None = None
+
+
+class FactorialClusterEntry(BaseModel):
+    cluster_id: int
+    size: int
+    medoid_index: int
+    medoid_label: str | None = None
+    mean_intra_distance: float | None = None
+    member_indices: list[int] = Field(default_factory=list)
+    member_labels: list[str] = Field(default_factory=list)
+
+
+class FactorialClusteringSummary(BaseModel):
+    status: Literal["completed", "skipped", "unavailable"]
+    reason: str | None = None
+    row_labels: list[str] = Field(default_factory=list)
+    n_clusters: int = 0
+    labels: list[int] = Field(default_factory=list)
+    clusters: list[FactorialClusterEntry] = Field(default_factory=list)
+    silhouette_mean: float | None = None
+    mds_coordinates: list[list[float]] = Field(default_factory=list)
+    raw_result: dict[str, Any] = Field(default_factory=dict)
+    stats_run: dict[str, Any] | None = None
+
+
+class FactorialContrastEntry(BaseModel):
+    contrast_id: str
+    row_a: str
+    row_b: str
+    col_factor: str
+    status: Literal["completed", "skipped", "unavailable"] = "completed"
+    reason: str | None = None
+    n_a: int = 0
+    n_b: int = 0
+    median_a: float | None = None
+    median_b: float | None = None
+    u_statistic: float | None = None
+    p_value: float | None = None
+    fdr_q: float | None = None
+    significant: bool | None = None
+    cliffs_delta: float | None = None
+    rank_biserial_correlation: float | None = None
+    stats_run: dict[str, Any] | None = None
+
+
+class FactorialContrastsSummary(BaseModel):
+    status: Literal["completed", "skipped", "unavailable"]
+    reason: str | None = None
+    items: list[FactorialContrastEntry] = Field(default_factory=list)
+    stats_run: dict[str, Any] | None = None
+
+
+class FactorialMatrixResponse(BaseModel):
+    stats_toolkit_status: Literal["ready", "partial", "unavailable"]
+    reason: str | None = None
+    project_id: str | None = None
+    metric: str
+    aggregation_unit: Literal["seed_mean", "design_sample", "job_median"]
+    row_levels: list[str] = Field(default_factory=list)
+    col_levels: list[str] = Field(default_factory=list)
+    matrix_cells: list[FactorialMatrixCell] = Field(default_factory=list)
+    summary_stats_run: dict[str, Any] | None = None
+    anova_subgrid: AnovaSubgridInfo = Field(default_factory=AnovaSubgridInfo)
+    factorial_anova: FactorialAnovaSummary
+    pca: FactorialPcaSummary
+    clustering: FactorialClusteringSummary
+    contrasts: FactorialContrastsSummary
     tools_invoked: list[str] = Field(default_factory=list)
 
 
@@ -383,14 +654,138 @@ async def _load_job_and_designs(
     return job, designs
 
 
-def extract_design_metric(design: Any, metric: str) -> float | None:
-    """Extract a finite numeric metric from a BMS Design row or confidence payload."""
+def normalize_metric_name(metric: str) -> str:
+    """Resolve known metric aliases (e.g. ipsae_t2b -> ipsae_target_to_binder)."""
     key = (metric or "").strip()
-    if not key:
+    return _METRIC_ALIASES.get(key, key)
+
+
+def is_lower_is_better_metric(metric: str) -> bool:
+    """Return True when smaller values indicate better quality for this metric."""
+    canonical = normalize_metric_name(metric)
+    meta = METRIC_METADATA.get(canonical)
+    return bool(meta.get("lower_is_better")) if isinstance(meta, Mapping) else False
+
+
+def _metric_display_label(metric: str, *, inverted: bool = False) -> str:
+    canonical = normalize_metric_name(metric)
+    meta = METRIC_METADATA.get(canonical)
+    base = str(meta["label"]) if isinstance(meta, Mapping) and meta.get("label") else (metric or canonical)
+    label = f"-{base} (inverted)" if inverted else base
+    return label[:200]
+
+
+def _build_metrics_catalog() -> list[MetricCatalogEntry]:
+    aliases_by_canonical: dict[str, list[str]] = {}
+    for alias, canonical in _METRIC_ALIASES.items():
+        aliases_by_canonical.setdefault(canonical, []).append(alias)
+    catalog: list[MetricCatalogEntry] = []
+    for metric_key, meta in METRIC_METADATA.items():
+        catalog.append(
+            MetricCatalogEntry(
+                metric=metric_key,
+                label=str(meta["label"]),
+                lower_is_better=bool(meta["lower_is_better"]),
+                provenance_note=meta.get("provenance_note"),
+                aliases=list(aliases_by_canonical.get(metric_key, [])),
+            )
+        )
+    return catalog
+
+
+def _lookup_chain_pair_entry(raw: Any, i: int, j: int) -> float | None:
+    if isinstance(raw, list):
+        if len(raw) < 2 or i >= len(raw) or j >= len(raw):
+            return None
+        row_i = raw[i]
+        if isinstance(row_i, (list, tuple)) and j < len(row_i):
+            val = _safe_finite_float(row_i[j])
+            if val is not None:
+                return val
+        row_j = raw[j]
+        if isinstance(row_j, (list, tuple)) and i < len(row_j):
+            return _safe_finite_float(row_j[i])
         return None
+
+    if isinstance(raw, Mapping):
+        if not raw:
+            return None
+        distinct_keys: set[str] = set()
+        for rk, rv in raw.items():
+            distinct_keys.add(str(rk))
+            if isinstance(rv, Mapping):
+                distinct_keys.update(str(ck) for ck in rv.keys())
+            elif isinstance(rv, (list, tuple)):
+                distinct_keys.update(str(idx) for idx in range(len(rv)))
+        if len(distinct_keys) < 2:
+            return None
+
+        def _get_cell(row_idx: int, col_idx: int) -> float | None:
+            row_obj = raw.get(str(row_idx))
+            if row_obj is None:
+                row_obj = raw.get(row_idx)
+            if isinstance(row_obj, Mapping):
+                val = row_obj.get(str(col_idx))
+                if val is None:
+                    val = row_obj.get(col_idx)
+                return _safe_finite_float(val)
+            if isinstance(row_obj, (list, tuple)) and 0 <= col_idx < len(row_obj):
+                return _safe_finite_float(row_obj[col_idx])
+            return None
+
+        direct = _get_cell(i, j)
+        if direct is not None:
+            return direct
+        return _get_cell(j, i)
+
+    return None
+
+
+def _extract_pair_chains_iptm(
+    design: Any,
+    conf_map: Mapping[str, Any],
+    *,
+    chain_pair: tuple[int, int] | None = None,
+) -> float | None:
+    """Extract normalized off-diagonal pair_chains_iptm for Boltz-2 dicts and Protenix lists."""
+    pair = chain_pair if chain_pair is not None else (0, 1)
+    if len(pair) != 2:
+        return None
+    i, j = int(pair[0]), int(pair[1])
+    if i < 0 or j < 0 or i == j:
+        return None
+
+    candidates = (
+        getattr(design, "pair_chains_iptm", None),
+        conf_map.get("pair_chains_iptm"),
+        conf_map.get("chain_pair_iptm"),
+    )
+    for raw in candidates:
+        if raw is None:
+            continue
+        val = _lookup_chain_pair_entry(raw, i, j)
+        if val is not None:
+            return val
+    return None
+
+
+def extract_design_metric(
+    design: Any,
+    metric: str,
+    *,
+    chain_pair: tuple[int, int] | None = None,
+) -> float | None:
+    """Extract a finite numeric metric from a BMS Design row or confidence payload."""
+    raw_key = (metric or "").strip()
+    if not raw_key:
+        return None
+    key = normalize_metric_name(raw_key)
 
     confidence = getattr(design, "confidence_metrics", None)
     conf_map = confidence if isinstance(confidence, Mapping) else {}
+
+    if key == "pair_iptm_AB":
+        return _extract_pair_chains_iptm(design, conf_map, chain_pair=chain_pair)
 
     if key in _METRIC_CANDIDATES:
         attr_names, conf_keys = _METRIC_CANDIDATES[key]
@@ -404,10 +799,17 @@ def extract_design_metric(design: Any, metric: str) -> float | None:
                 return val
         return None
 
-    direct = _safe_finite_float(getattr(design, key, None))
+    direct = _safe_finite_float(getattr(design, raw_key, None))
     if direct is not None:
         return direct
-    return _safe_finite_float(conf_map.get(key))
+    if key != raw_key:
+        direct_canonical = _safe_finite_float(getattr(design, key, None))
+        if direct_canonical is not None:
+            return direct_canonical
+    conf_val = _safe_finite_float(conf_map.get(raw_key))
+    if conf_val is not None:
+        return conf_val
+    return _safe_finite_float(conf_map.get(key)) if key != raw_key else None
 
 
 def _extract_seed_from_mapping(payload: Any) -> str | None:
@@ -496,8 +898,40 @@ async def _run_tool_async(
     tool_id: str,
     inputs: dict[str, Any],
 ) -> tuple[dict[str, Any], dict[str, Any]]:
-    run_ref, result = await asyncio.to_thread(client.run_tool, workspace_id, tool_id, inputs)
+    runner = getattr(client, "run_tool_with_parquet_overflow", None)
+    if callable(runner):
+        run_ref, result = await asyncio.to_thread(runner, workspace_id, tool_id, inputs)
+    else:
+        run_ref, result = await asyncio.to_thread(client.run_tool, workspace_id, tool_id, inputs)
     return _normalize_stats_run(run_ref), result
+
+
+async def _run_descriptive_summary_batched(
+    client: StatsToolkitClient,
+    workspace_id: str,
+    columns: dict[str, list[float]],
+    tools_invoked: list[str],
+) -> tuple[dict[str, Any] | None, dict[str, Mapping[str, Any]]]:
+    """Run descriptive.summary in a single batched call (chunking at 5,000 columns if oversized)."""
+    if not columns:
+        return None, {}
+    keys = list(columns.keys())
+    chunk_size = 5000
+    merged_cols: dict[str, Mapping[str, Any]] = {}
+    last_ref: dict[str, Any] | None = None
+    for start in range(0, len(keys), chunk_size):
+        chunk_keys = keys[start : start + chunk_size]
+        chunk_payload = {"columns": {key: columns[key] for key in chunk_keys}}
+        ref, res = await _run_tool_async(client, workspace_id, "descriptive.summary", chunk_payload)
+        _record_tool_invoked(tools_invoked, "descriptive.summary")
+        last_ref = ref
+        cols_out = res.get("columns")
+        if isinstance(cols_out, Mapping):
+            for key in chunk_keys:
+                col_stat = cols_out.get(key)
+                if isinstance(col_stat, Mapping):
+                    merged_cols[key] = col_stat
+    return last_ref, merged_cols
 
 
 def _extract_random_intercept_variance(result: Mapping[str, Any]) -> float | None:
@@ -538,6 +972,7 @@ def _probe_health_ready(client: StatsToolkitClient) -> dict[str, Any]:
 def discover_capabilities(client: StatsToolkitClient | None = None) -> CapabilitiesResponse:
     """Check live Stats Toolkit readiness and report available vs missing protein-stats tools."""
     active_client = client if client is not None else get_stats_toolkit_client()
+    metrics_catalog = _build_metrics_catalog()
     try:
         ready_payload = _probe_health_ready(active_client)
     except (StatsToolkitUnavailableError, StatsToolkitError) as exc:
@@ -546,6 +981,7 @@ def discover_capabilities(client: StatsToolkitClient | None = None) -> Capabilit
             reason=str(exc) or STATS_TOOLKIT_UNAVAILABLE_REASON,
             available_tools=[],
             missing_tools=list(PROTEIN_STATS_REQUIRED_TOOLS),
+            metrics_catalog=metrics_catalog,
         )
 
     ready_state = str(ready_payload.get("status") or "").strip().lower()
@@ -555,6 +991,7 @@ def discover_capabilities(client: StatsToolkitClient | None = None) -> Capabilit
             reason=f"Stats Toolkit reported non-ready status: {ready_state or 'unknown'}",
             available_tools=[],
             missing_tools=list(PROTEIN_STATS_REQUIRED_TOOLS),
+            metrics_catalog=metrics_catalog,
         )
 
     try:
@@ -565,6 +1002,7 @@ def discover_capabilities(client: StatsToolkitClient | None = None) -> Capabilit
             reason=str(exc) or STATS_TOOLKIT_UNAVAILABLE_REASON,
             available_tools=[],
             missing_tools=list(PROTEIN_STATS_REQUIRED_TOOLS),
+            metrics_catalog=metrics_catalog,
         )
 
     raw_tools = tools_payload.get("tools")
@@ -583,6 +1021,7 @@ def discover_capabilities(client: StatsToolkitClient | None = None) -> Capabilit
         reason=None,
         available_tools=available,
         missing_tools=missing,
+        metrics_catalog=metrics_catalog,
     )
 
 
@@ -617,7 +1056,7 @@ async def run_ensemble_inference(
         clustered: list[tuple[float, str]] = []
         clusters: set[str] = set()
         for design in designs:
-            val = extract_design_metric(design, req.metric)
+            val = extract_design_metric(design, req.metric, chain_pair=req.chain_pair)
             if val is None:
                 continue
             vals.append(val)
@@ -955,7 +1394,7 @@ async def run_paired_compare(
         vals = [
             val
             for design in designs
-            if (val := extract_design_metric(design, req.metric)) is not None
+            if (val := extract_design_metric(design, req.metric, chain_pair=req.chain_pair)) is not None
         ]
         job_vectors[jid] = vals
 
@@ -1005,6 +1444,7 @@ async def run_paired_compare(
         values_a: list[float] = []
         values_b: list[float] = []
         deltas: list[float] = []
+        pair_labels: list[str] = []
         for entry in req.pairs:
             va = _safe_finite_float(entry.value_a)
             if va is None and entry.job_id_a:
@@ -1021,6 +1461,8 @@ async def run_paired_compare(
             values_a.append(va)
             values_b.append(vb)
             deltas.append(delta)
+            clean_label = str(entry.pair_id or "").strip()[:200]
+            pair_labels.append(clean_label)
 
         if len(resolved_pairs) < 2:
             skip_msg = "Paired comparison requires at least 2 complete numeric pairs"
@@ -1040,7 +1482,7 @@ async def run_paired_compare(
 
         # A. Wilcoxon signed-rank test (inference.wilcoxon_signed_rank)
         try:
-            wilcox_payload = {
+            wilcox_payload: dict[str, Any] = {
                 "before": values_a,
                 "after": values_b,
                 "alternative": "two_sided",
@@ -1048,6 +1490,8 @@ async def run_paired_compare(
                 "method": "auto",
                 "alpha": float(req.alpha),
             }
+            if pair_labels and all(pair_labels):
+                wilcox_payload["pair_labels"] = pair_labels
             w_ref, w_res = await _run_tool_async(
                 active_client, workspace_id, "inference.wilcoxon_signed_rank", wilcox_payload
             )
@@ -1194,6 +1638,27 @@ def _format_enrichment_factors(raw_factors: Any) -> dict[str, float]:
     return out
 
 
+def _lookup_record_metric(metrics: Mapping[str, float], metric_name: str) -> float | None:
+    if metric_name in metrics:
+        return metrics[metric_name]
+    canonical = normalize_metric_name(metric_name)
+    if canonical in metrics:
+        return metrics[canonical]
+    for alias, target in _METRIC_ALIASES.items():
+        if target == canonical and alias in metrics:
+            return metrics[alias]
+    return None
+
+
+@dataclass
+class _PendingCalibrationUnit:
+    record_id: str
+    label_positive: bool | None
+    category: str | None
+    assay_values: list[float]
+    metric_vectors: dict[str, list[float]]
+
+
 async def run_calibration_screening(
     session: AsyncSession,
     req: CalibrationScreeningRequest,
@@ -1203,50 +1668,171 @@ async def run_calibration_screening(
     requested_metrics = list(dict.fromkeys(m.strip() for m in req.metrics if m and m.strip()))
     reg_metric = (req.regression_metric or (requested_metrics[0] if requested_metrics else "iptm")).strip()
     all_extract_metrics = list(dict.fromkeys([*requested_metrics, reg_metric]))
+    excluded_groups_list = list(
+        dict.fromkeys(g.strip() for g in req.exclude_groups if isinstance(g, str) and g.strip())
+    )
+    excluded_set = set(excluded_groups_list)
 
-    records: list[_ResolvedCalibrationRecord] = []
+    resolved_direct_records: list[_ResolvedCalibrationRecord] = []
+    pending_units: list[_PendingCalibrationUnit] = []
+    explicit_unit_buckets: dict[tuple[str, str], _PendingCalibrationUnit] = {}
 
-    # Explicit caller records
+    # 1. Explicit caller records (filtering exclude_groups)
     for rec in req.records:
+        rec_cat = rec.category.strip() if isinstance(rec.category, str) and rec.category.strip() else None
+        rec_group = rec.group.strip() if isinstance(rec.group, str) and rec.group.strip() else None
+        rec_job = rec.job_id.strip() if isinstance(rec.job_id, str) and rec.job_id.strip() else None
+        rec_seed = rec.seed.strip() if isinstance(rec.seed, str) and rec.seed.strip() else None
+        if excluded_set and (
+            rec.record_id.strip() in excluded_set
+            or (rec_cat is not None and rec_cat in excluded_set)
+            or (rec_group is not None and rec_group in excluded_set)
+            or (rec_job is not None and rec_job in excluded_set)
+        ):
+            continue
+
         clean_metrics: dict[str, float] = {}
         for mkey, mval in (rec.metrics or {}).items():
             parsed = _safe_finite_float(mval)
             if parsed is not None:
                 clean_metrics[mkey] = parsed
-        records.append(
-            _ResolvedCalibrationRecord(
-                record_id=rec.record_id,
-                label_positive=rec.label_positive,
-                assay_value=_safe_finite_float(rec.assay_value),
-                category=rec.category.strip() if isinstance(rec.category, str) and rec.category.strip() else None,
-                metrics=clean_metrics,
-            )
-        )
+        assay_val = _safe_finite_float(rec.assay_value)
 
-    # DB designs from positive_job_ids and negative_job_ids
+        if req.aggregation_unit == "job_median" and rec_job is not None:
+            bkey = ("explicit_job", rec_job)
+            bucket = explicit_unit_buckets.get(bkey)
+            if bucket is None:
+                bucket = _PendingCalibrationUnit(
+                    record_id=rec_job,
+                    label_positive=rec.label_positive,
+                    category=rec_cat or rec_group,
+                    assay_values=[],
+                    metric_vectors={},
+                )
+                explicit_unit_buckets[bkey] = bucket
+                pending_units.append(bucket)
+            if assay_val is not None:
+                bucket.assay_values.append(assay_val)
+            for mkey in all_extract_metrics:
+                val = _lookup_record_metric(clean_metrics, mkey)
+                if val is not None:
+                    bucket.metric_vectors.setdefault(mkey, []).append(val)
+        elif req.aggregation_unit == "seed_mean" and rec_seed is not None:
+            seed_scope = rec_job or rec_cat or rec_group or "explicit"
+            bkey = ("explicit_seed", f"{seed_scope}::{rec_seed}")
+            bucket = explicit_unit_buckets.get(bkey)
+            if bucket is None:
+                bucket = _PendingCalibrationUnit(
+                    record_id=f"{seed_scope}::{rec_seed}",
+                    label_positive=rec.label_positive,
+                    category=rec_cat or rec_group,
+                    assay_values=[],
+                    metric_vectors={},
+                )
+                explicit_unit_buckets[bkey] = bucket
+                pending_units.append(bucket)
+            if assay_val is not None:
+                bucket.assay_values.append(assay_val)
+            for mkey in all_extract_metrics:
+                val = _lookup_record_metric(clean_metrics, mkey)
+                if val is not None:
+                    bucket.metric_vectors.setdefault(mkey, []).append(val)
+        else:
+            resolved_direct_records.append(
+                _ResolvedCalibrationRecord(
+                    record_id=rec.record_id,
+                    label_positive=rec.label_positive,
+                    assay_value=assay_val,
+                    category=rec_cat or rec_group,
+                    metrics=clean_metrics,
+                )
+            )
+
+    # 2. DB designs from positive_job_ids and negative_job_ids (filtering exclude_groups)
+    seen_design_ids: set[str] = set()
     for is_positive, job_list in ((True, req.positive_job_ids), (False, req.negative_job_ids)):
         for jid in dict.fromkeys(j.strip() for j in job_list if j and j.strip()):
             job, designs = await _load_job_and_designs(session, jid, include_children=True)
             cat = str(job.name or jid)
+            batch_name = str(job.batch_name).strip() if getattr(job, "batch_name", None) else None
+            if excluded_set and (
+                jid in excluded_set
+                or cat in excluded_set
+                or (batch_name is not None and batch_name in excluded_set)
+            ):
+                continue
+
+            unique_designs: list[Design] = []
             for design in designs:
-                extracted: dict[str, float] = {}
-                for mkey in all_extract_metrics:
-                    val = extract_design_metric(design, mkey)
-                    if val is not None:
-                        extracted[mkey] = val
-                records.append(
-                    _ResolvedCalibrationRecord(
-                        record_id=str(design.id),
+                did = str(design.id)
+                if did in seen_design_ids:
+                    continue
+                seen_design_ids.add(did)
+                unique_designs.append(design)
+
+            if req.aggregation_unit == "design_sample":
+                for design in unique_designs:
+                    extracted: dict[str, float] = {}
+                    for mkey in all_extract_metrics:
+                        val = extract_design_metric(design, mkey, chain_pair=req.chain_pair)
+                        if val is not None:
+                            extracted[mkey] = val
+                    resolved_direct_records.append(
+                        _ResolvedCalibrationRecord(
+                            record_id=str(design.id),
+                            label_positive=is_positive,
+                            assay_value=None,
+                            category=cat,
+                            metrics=extracted,
+                        )
+                    )
+            elif req.aggregation_unit == "job_median":
+                if not unique_designs:
+                    continue
+                mvecs: dict[str, list[float]] = {}
+                for design in unique_designs:
+                    for mkey in all_extract_metrics:
+                        val = extract_design_metric(design, mkey, chain_pair=req.chain_pair)
+                        if val is not None:
+                            mvecs.setdefault(mkey, []).append(val)
+                pending_units.append(
+                    _PendingCalibrationUnit(
+                        record_id=jid,
                         label_positive=is_positive,
-                        assay_value=None,
                         category=cat,
-                        metrics=extracted,
+                        assay_values=[],
+                        metric_vectors=mvecs,
                     )
                 )
+            else:  # seed_mean
+                seed_groups: dict[str, list[Design]] = {}
+                for design in unique_designs:
+                    seed_key = extract_design_cluster_key(design, "seed") or "default_seed"
+                    seed_groups.setdefault(seed_key, []).append(design)
+                for seed_key, seed_designs in seed_groups.items():
+                    mvecs = {}
+                    for design in seed_designs:
+                        for mkey in all_extract_metrics:
+                            val = extract_design_metric(design, mkey, chain_pair=req.chain_pair)
+                            if val is not None:
+                                mvecs.setdefault(mkey, []).append(val)
+                    pending_units.append(
+                        _PendingCalibrationUnit(
+                            record_id=f"{jid}::{seed_key}",
+                            label_positive=is_positive,
+                            category=cat,
+                            assay_values=[],
+                            metric_vectors=mvecs,
+                        )
+                    )
 
-    n_total = len(records)
-    n_positive = sum(1 for r in records if r.label_positive is True)
-    n_negative = sum(1 for r in records if r.label_positive is False)
+    n_total = len(resolved_direct_records) + len(pending_units)
+    n_positive = sum(1 for r in resolved_direct_records if r.label_positive is True) + sum(
+        1 for u in pending_units if u.label_positive is True
+    )
+    n_negative = sum(1 for r in resolved_direct_records if r.label_positive is False) + sum(
+        1 for u in pending_units if u.label_positive is False
+    )
 
     active_client = client if client is not None else get_stats_toolkit_client()
     try:
@@ -1259,6 +1845,9 @@ async def run_calibration_screening(
             n_total=n_total,
             n_positive=n_positive,
             n_negative=n_negative,
+            aggregation_unit=req.aggregation_unit,
+            excluded_groups=excluded_groups_list,
+            roc_overlay_stats_run=None,
             classification_leaderboard=[],
             enrichment=EnrichmentSummary(
                 status="unavailable",
@@ -1273,38 +1862,91 @@ async def run_calibration_screening(
     tools_invoked: list[str] = []
     partial_reasons: list[str] = []
     leaderboard: list[ClassificationMetricEntry] = []
+    roc_overlay_stats_run: dict[str, Any] | None = None
 
     try:
+        # 3. Resolve aggregated units (job_median / seed_mean) strictly via single batched descriptive.summary
+        records: list[_ResolvedCalibrationRecord] = list(resolved_direct_records)
+        if pending_units:
+            stat_field = "median" if req.aggregation_unit == "job_median" else "mean"
+            summary_columns: dict[str, list[float]] = {}
+            for idx, unit in enumerate(pending_units):
+                if unit.assay_values:
+                    summary_columns[f"u{idx}::__assay__"] = unit.assay_values
+                for mkey, vals in unit.metric_vectors.items():
+                    if vals:
+                        summary_columns[f"u{idx}::m::{mkey}"] = vals
+
+            _sum_ref, sum_cols = await _run_descriptive_summary_batched(
+                active_client, workspace_id, summary_columns, tools_invoked
+            )
+            for idx, unit in enumerate(pending_units):
+                agg_assay: float | None = None
+                assay_col = sum_cols.get(f"u{idx}::__assay__")
+                if isinstance(assay_col, Mapping):
+                    agg_assay = _safe_finite_float(assay_col.get(stat_field))
+                agg_metrics: dict[str, float] = {}
+                for mkey in unit.metric_vectors:
+                    mstat = sum_cols.get(f"u{idx}::m::{mkey}")
+                    if isinstance(mstat, Mapping):
+                        parsed = _safe_finite_float(mstat.get(stat_field))
+                        if parsed is not None:
+                            agg_metrics[mkey] = parsed
+                records.append(
+                    _ResolvedCalibrationRecord(
+                        record_id=unit.record_id,
+                        label_positive=unit.label_positive,
+                        assay_value=agg_assay,
+                        category=unit.category,
+                        metrics=agg_metrics,
+                    )
+                )
+
+        n_total = len(records)
+        n_positive = sum(1 for r in records if r.label_positive is True)
+        n_negative = sum(1 for r in records if r.label_positive is False)
+
         # A. Per-metric ROC/PR/Youden/EF leaderboard (ranking.classification_metrics)
         enrichment_fractions = _build_enrichment_fractions(req.top_k_fraction)
+        metric_labeled_counts: dict[str, int] = {}
         for metric_name in requested_metrics:
+            inverted = is_lower_is_better_metric(metric_name)
             labels_vec: list[int] = []
             scores_vec: list[float] = []
             for rec in records:
                 if rec.label_positive is None:
                     continue
-                score = rec.metrics.get(metric_name)
+                score = _lookup_record_metric(rec.metrics, metric_name)
                 if score is None:
                     continue
                 labels_vec.append(1 if rec.label_positive else 0)
-                scores_vec.append(score)
+                scores_vec.append(-score if inverted else score)
 
             if len(labels_vec) < 4 or len(set(labels_vec)) < 2:
                 partial_reasons.append(
                     f"classification({metric_name}): requires at least 4 binary-labeled observations with both classes"
                 )
                 continue
+            metric_labeled_counts[metric_name] = len(labels_vec)
             try:
-                cls_payload = {
+                cls_payload: dict[str, Any] = {
                     "labels": labels_vec,
                     "scores": scores_vec,
                     "enrichment_fractions": enrichment_fractions,
                     "alpha": float(req.alpha),
                 }
+                series_label = _metric_display_label(metric_name, inverted=inverted)
+                if series_label:
+                    cls_payload["score_label"] = series_label
                 cls_ref, cls_res = await _run_tool_async(
                     active_client, workspace_id, "ranking.classification_metrics", cls_payload
                 )
                 _record_tool_invoked(tools_invoked, "ranking.classification_metrics")
+                raw_thr = _safe_finite_float(cls_res.get("youden_threshold"))
+                if inverted and raw_thr is not None:
+                    opt_thr = 0.0 if raw_thr == 0.0 else -raw_thr
+                else:
+                    opt_thr = raw_thr
                 leaderboard.append(
                     ClassificationMetricEntry(
                         metric=metric_name,
@@ -1313,7 +1955,8 @@ async def run_calibration_screening(
                         roc_auc_ci_high=_safe_finite_float(cls_res.get("roc_auc_ci_high")),
                         pr_auc=_safe_finite_float(cls_res.get("pr_auc")),
                         youden_j=_safe_finite_float(cls_res.get("youden_j")),
-                        optimal_threshold=_safe_finite_float(cls_res.get("youden_threshold")),
+                        optimal_threshold=opt_thr,
+                        inverted_for_roc=inverted,
                         enrichment_factors=_format_enrichment_factors(cls_res.get("enrichment_factors")),
                         raw_result=dict(cls_res),
                         stats_run=cls_ref,
@@ -1326,6 +1969,74 @@ async def run_calibration_screening(
             key=lambda item: (item.roc_auc is not None, item.roc_auc if item.roc_auc is not None else -1.0),
             reverse=True,
         )
+
+        # A2. Multi-series ROC/PR overlay run when >= 2 metrics are evaluated
+        if len(leaderboard) == 1:
+            roc_overlay_stats_run = leaderboard[0].stats_run
+        elif len(leaderboard) >= 2:
+            primary_metric = leaderboard[0].metric
+            primary_inverted = is_lower_is_better_metric(primary_metric)
+            labeled_with_primary = [
+                rec
+                for rec in records
+                if rec.label_positive is not None
+                and _lookup_record_metric(rec.metrics, primary_metric) is not None
+            ]
+            chosen_others: list[str] = []
+            active_rows = labeled_with_primary
+            for candidate_entry in leaderboard[1:13]:
+                cand_metric = candidate_entry.metric
+                next_rows = [
+                    rec
+                    for rec in active_rows
+                    if _lookup_record_metric(rec.metrics, cand_metric) is not None
+                ]
+                next_classes = {1 if rec.label_positive else 0 for rec in next_rows}
+                if len(next_rows) >= 4 and len(next_classes) >= 2:
+                    chosen_others.append(cand_metric)
+                    active_rows = next_rows
+
+            if chosen_others and len(active_rows) >= 4:
+                common_labels = [1 if rec.label_positive else 0 for rec in active_rows]
+                primary_scores = [
+                    (-val if primary_inverted else val)
+                    for rec in active_rows
+                    if (val := _lookup_record_metric(rec.metrics, primary_metric)) is not None
+                ]
+                primary_label = _metric_display_label(primary_metric, inverted=primary_inverted)
+                used_labels: set[str] = {primary_label}
+                comparison_series: dict[str, list[float]] = {}
+                for other_metric in chosen_others:
+                    other_inv = is_lower_is_better_metric(other_metric)
+                    other_label = _metric_display_label(other_metric, inverted=other_inv)
+                    if other_label in used_labels:
+                        other_label = f"{other_label} [{other_metric}]"[:200]
+                    used_labels.add(other_label)
+                    comparison_series[other_label] = [
+                        (-val if other_inv else val)
+                        for rec in active_rows
+                        if (val := _lookup_record_metric(rec.metrics, other_metric)) is not None
+                    ]
+                if comparison_series:
+                    try:
+                        overlay_payload: dict[str, Any] = {
+                            "labels": common_labels,
+                            "scores": primary_scores,
+                            "score_label": primary_label,
+                            "comparison_series": comparison_series,
+                            "enrichment_fractions": enrichment_fractions,
+                            "alpha": float(req.alpha),
+                        }
+                        overlay_ref, overlay_res = await _run_tool_async(
+                            active_client, workspace_id, "ranking.classification_metrics", overlay_payload
+                        )
+                        _record_tool_invoked(tools_invoked, "ranking.classification_metrics")
+                        roc_overlay_stats_run = overlay_ref
+                        if len(common_labels) == metric_labeled_counts.get(primary_metric):
+                            leaderboard[0].stats_run = overlay_ref
+                            leaderboard[0].raw_result = dict(overlay_res)
+                    except StatsToolkitValidationError as exc:
+                        partial_reasons.append(f"classification_overlay: {exc}")
 
         # B. Hypergeometric enrichment (inference.hypergeometric_enrichment)
         enrich_cat = req.enrichment_category.strip() if isinstance(req.enrichment_category, str) else ""
@@ -1345,8 +2056,11 @@ async def run_calibration_screening(
                     1 for r in labeled if r.label_positive is True and r.category == enrich_cat
                 )
             else:
-                scored = [r for r in records if reg_metric in r.metrics]
-                scored.sort(key=lambda r: r.metrics[reg_metric], reverse=True)
+                scored = [r for r in records if _lookup_record_metric(r.metrics, reg_metric) is not None]
+                scored.sort(
+                    key=lambda r: _lookup_record_metric(r.metrics, reg_metric) or 0.0,
+                    reverse=not is_lower_is_better_metric(reg_metric),
+                )
                 population_size = len(scored)
                 population_successes = sum(1 for r in scored if r.category == enrich_cat)
                 sample_size = max(1, int(math.ceil(population_size * req.top_k_fraction))) if population_size else 0
@@ -1394,12 +2108,18 @@ async def run_calibration_screening(
         # C. Logistic regression (models.logistic_regression) when binary labels & >= 10 rows
         labeled_records = [r for r in records if r.label_positive is not None]
         candidate_features = [
-            m for m in requested_metrics if sum(1 for r in labeled_records if m in r.metrics) >= 10
+            m
+            for m in requested_metrics
+            if sum(1 for r in labeled_records if _lookup_record_metric(r.metrics, m) is not None) >= 10
         ]
         complete_rows: list[_ResolvedCalibrationRecord] = []
         chosen_features: list[str] = []
         if candidate_features:
-            joint = [r for r in labeled_records if all(m in r.metrics for m in candidate_features)]
+            joint = [
+                r
+                for r in labeled_records
+                if all(_lookup_record_metric(r.metrics, m) is not None for m in candidate_features)
+            ]
             if len(joint) >= max(10, len(candidate_features) + 2):
                 complete_rows = joint
                 chosen_features = candidate_features[:30]
@@ -1407,9 +2127,13 @@ async def run_calibration_screening(
                 # Fall back to single metric with maximum labeled coverage
                 best_feature = max(
                     candidate_features,
-                    key=lambda m: sum(1 for r in labeled_records if m in r.metrics),
+                    key=lambda m: sum(
+                        1 for r in labeled_records if _lookup_record_metric(r.metrics, m) is not None
+                    ),
                 )
-                complete_rows = [r for r in labeled_records if best_feature in r.metrics]
+                complete_rows = [
+                    r for r in labeled_records if _lookup_record_metric(r.metrics, best_feature) is not None
+                ]
                 chosen_features = [best_feature]
 
         y_log = [1 if r.label_positive else 0 for r in complete_rows]
@@ -1419,7 +2143,10 @@ async def run_calibration_screening(
                 reason="Logistic regression requires at least 10 complete binary-labeled rows with both classes",
             )
         else:
-            x_log = [[r.metrics[m] for m in chosen_features] for r in complete_rows]
+            x_log = [
+                [_lookup_record_metric(r.metrics, m) for m in chosen_features]
+                for r in complete_rows
+            ]
             try:
                 log_payload = {
                     "x": x_log,
@@ -1451,9 +2178,9 @@ async def run_calibration_screening(
 
         # D. Robust linear regression (models.robust_linear) when continuous assay_value is provided
         assay_rows = [
-            (r.assay_value, r.metrics[reg_metric])
+            (r.assay_value, val)
             for r in records
-            if r.assay_value is not None and reg_metric in r.metrics
+            if r.assay_value is not None and (val := _lookup_record_metric(r.metrics, reg_metric)) is not None
         ]
         if len(assay_rows) == 0:
             robust_out = RobustLinearSummary(
@@ -1519,6 +2246,9 @@ async def run_calibration_screening(
             n_total=n_total,
             n_positive=n_positive,
             n_negative=n_negative,
+            aggregation_unit=req.aggregation_unit,
+            excluded_groups=excluded_groups_list,
+            roc_overlay_stats_run=None,
             classification_leaderboard=[],
             enrichment=EnrichmentSummary(
                 status="unavailable",
@@ -1537,6 +2267,9 @@ async def run_calibration_screening(
         n_total=n_total,
         n_positive=n_positive,
         n_negative=n_negative,
+        aggregation_unit=req.aggregation_unit,
+        excluded_groups=excluded_groups_list,
+        roc_overlay_stats_run=roc_overlay_stats_run,
         classification_leaderboard=leaderboard,
         enrichment=enrichment_out,
         logistic_regression=logistic_out,
@@ -1545,7 +2278,939 @@ async def run_calibration_screening(
     )
 
 
+# ---------------------------------------------------------------------------
+# 5. Factorial Matrix (Batched Summary + Factorial ANOVA + PCA + Clustering + Contrasts)
+# ---------------------------------------------------------------------------
+
+
+def _select_anova_subgrid(
+    row_levels: list[str],
+    col_levels: list[str],
+    cell_obs_counts: Mapping[tuple[str, str], int],
+    *,
+    explicit_rows: list[str] | None = None,
+    explicit_cols: list[str] | None = None,
+    max_levels_per_factor: int = 20,
+    max_design_columns: int = 64,
+) -> AnovaSubgridInfo:
+    """Resolve explicit or largest complete non-empty rectangular sub-grid for factorial ANOVA."""
+    row_set = set(row_levels)
+    col_set = set(col_levels)
+
+    def _build_info(
+        rows: list[str],
+        cols: list[str],
+        mode: Literal["full", "explicit", "auto_largest_complete", "none"],
+    ) -> AnovaSubgridInfo:
+        n_cells = len(rows) * len(cols)
+        n_obs = sum(cell_obs_counts.get((r, c), 0) for r in rows for c in cols)
+        return AnovaSubgridInfo(
+            rows=rows,
+            cols=cols,
+            dropped_rows=[r for r in row_levels if r not in rows],
+            dropped_cols=[c for c in col_levels if c not in cols],
+            selection_mode=mode,
+            n_cells=n_cells,
+            n_observations=n_obs,
+            design_columns=n_cells,
+            df_resid=n_obs - n_cells,
+        )
+
+    if explicit_rows is not None or explicit_cols is not None:
+        if explicit_rows is not None:
+            cleaned_rows = list(dict.fromkeys(r.strip() for r in explicit_rows if isinstance(r, str) and r.strip()))
+            unknown_rows = [r for r in cleaned_rows if r not in row_set]
+            if unknown_rows:
+                raise ProteinStatsInputError(f"Unknown anova_subgrid_rows: {', '.join(unknown_rows)}")
+        else:
+            cleaned_rows = []
+        if explicit_cols is not None:
+            cleaned_cols = list(dict.fromkeys(c.strip() for c in explicit_cols if isinstance(c, str) and c.strip()))
+            unknown_cols = [c for c in cleaned_cols if c not in col_set]
+            if unknown_cols:
+                raise ProteinStatsInputError(f"Unknown anova_subgrid_cols: {', '.join(unknown_cols)}")
+        else:
+            cleaned_cols = []
+
+        if explicit_rows is not None and explicit_cols is None:
+            complete = [
+                c for c in col_levels if cleaned_rows and all(cell_obs_counts.get((r, c), 0) > 0 for r in cleaned_rows)
+            ]
+            cleaned_cols = complete if complete else list(col_levels)
+        elif explicit_cols is not None and explicit_rows is None:
+            complete = [
+                r for r in row_levels if cleaned_cols and all(cell_obs_counts.get((r, c), 0) > 0 for c in cleaned_cols)
+            ]
+            cleaned_rows = complete if complete else list(row_levels)
+        return _build_info(cleaned_rows, cleaned_cols, "explicit")
+
+    n_rows = len(row_levels)
+    n_cols = len(col_levels)
+    if (
+        2 <= n_rows <= max_levels_per_factor
+        and 2 <= n_cols <= max_levels_per_factor
+        and n_rows * n_cols <= max_design_columns
+        and all(cell_obs_counts.get((r, c), 0) > 0 for r in row_levels for c in col_levels)
+    ):
+        return _build_info(list(row_levels), list(col_levels), "full")
+
+    if n_rows < 2 or n_cols < 2:
+        return _build_info([], [], "none")
+
+    best_score: tuple[int, int, int] = (0, -1, -1)
+    best_pair: tuple[list[int], list[int]] | None = None
+
+    def _consider(r_indices: list[int], c_indices: list[int]) -> None:
+        nonlocal best_score, best_pair
+        if len(r_indices) < 2 or len(c_indices) < 2:
+            return
+        if len(r_indices) > max_levels_per_factor or len(c_indices) > max_levels_per_factor:
+            return
+        area = len(r_indices) * len(c_indices)
+        if area > max_design_columns:
+            return
+        total_obs = sum(cell_obs_counts.get((row_levels[i], col_levels[j]), 0) for i in r_indices for j in c_indices)
+        non_saturated = 1 if (total_obs >= 8 and total_obs > area) else 0
+        score = (area, non_saturated, total_obs)
+        if score > best_score:
+            best_score = score
+            best_pair = (list(r_indices), list(c_indices))
+
+    row_masks = [
+        sum((1 << j) for j, c in enumerate(col_levels) if cell_obs_counts.get((r, c), 0) > 0)
+        for r in row_levels
+    ]
+    col_masks = [
+        sum((1 << i) for i, r in enumerate(row_levels) if cell_obs_counts.get((r, c), 0) > 0)
+        for c in col_levels
+    ]
+
+    def _bits_to_indices(mask: int, limit: int) -> list[int]:
+        return [idx for idx in range(limit) if (mask >> idx) & 1]
+
+    if min(n_rows, n_cols) <= 16:
+        if n_rows <= n_cols:
+            all_cols_mask = (1 << n_cols) - 1
+            for k in range(2, min(n_rows, max_levels_per_factor) + 1):
+                max_other = min(n_cols, max_levels_per_factor, max_design_columns // k)
+                if max_other < 2:
+                    break
+                for r_subset in combinations(range(n_rows), k):
+                    inter = all_cols_mask
+                    for r_idx in r_subset:
+                        inter &= row_masks[r_idx]
+                        if inter == 0:
+                            break
+                    compat_cols = _bits_to_indices(inter, n_cols)
+                    if len(compat_cols) < 2:
+                        continue
+                    if len(compat_cols) > max_other:
+                        compat_cols = sorted(
+                            compat_cols,
+                            key=lambda j: (
+                                sum(cell_obs_counts.get((row_levels[i], col_levels[j]), 0) for i in r_subset),
+                                -j,
+                            ),
+                            reverse=True,
+                        )[:max_other]
+                        compat_cols.sort()
+                    _consider(list(r_subset), compat_cols)
+        else:
+            all_rows_mask = (1 << n_rows) - 1
+            for k in range(2, min(n_cols, max_levels_per_factor) + 1):
+                max_other = min(n_rows, max_levels_per_factor, max_design_columns // k)
+                if max_other < 2:
+                    break
+                for c_subset in combinations(range(n_cols), k):
+                    inter = all_rows_mask
+                    for c_idx in c_subset:
+                        inter &= col_masks[c_idx]
+                        if inter == 0:
+                            break
+                    compat_rows = _bits_to_indices(inter, n_rows)
+                    if len(compat_rows) < 2:
+                        continue
+                    if len(compat_rows) > max_other:
+                        compat_rows = sorted(
+                            compat_rows,
+                            key=lambda i: (
+                                sum(cell_obs_counts.get((row_levels[i], col_levels[j]), 0) for j in c_subset),
+                                -i,
+                            ),
+                            reverse=True,
+                        )[:max_other]
+                        compat_rows.sort()
+                    _consider(compat_rows, list(c_subset))
+    else:
+        # Large matrix fallback: peel sparsest row/column until complete, then trim to cap
+        cur_rows = list(range(n_rows))
+        cur_cols = list(range(n_cols))
+        while len(cur_rows) >= 2 and len(cur_cols) >= 2:
+            row_fills = {
+                i: sum(1 for j in cur_cols if cell_obs_counts.get((row_levels[i], col_levels[j]), 0) > 0)
+                for i in cur_rows
+            }
+            col_fills = {
+                j: sum(1 for i in cur_rows if cell_obs_counts.get((row_levels[i], col_levels[j]), 0) > 0)
+                for j in cur_cols
+            }
+            min_r = min(cur_rows, key=lambda i: (row_fills[i], i))
+            min_c = min(cur_cols, key=lambda j: (col_fills[j], j))
+            if row_fills[min_r] == len(cur_cols) and col_fills[min_c] == len(cur_rows):
+                while len(cur_rows) > max_levels_per_factor:
+                    cur_rows.pop()
+                while len(cur_cols) > max_levels_per_factor:
+                    cur_cols.pop()
+                while len(cur_rows) * len(cur_cols) > max_design_columns:
+                    if len(cur_rows) >= len(cur_cols):
+                        cur_rows.pop()
+                    else:
+                        cur_cols.pop()
+                _consider(cur_rows, cur_cols)
+                break
+            if row_fills[min_r] / len(cur_cols) <= col_fills[min_c] / len(cur_rows):
+                cur_rows.remove(min_r)
+            else:
+                cur_cols.remove(min_c)
+
+    if best_pair is None:
+        return _build_info([], [], "none")
+    chosen_rows = [row_levels[i] for i in best_pair[0]]
+    chosen_cols = [col_levels[j] for j in best_pair[1]]
+    return _build_info(chosen_rows, chosen_cols, "auto_largest_complete")
+
+
+def _generate_default_contrasts(
+    row_levels: list[str],
+    col_levels: list[str],
+    unit_vectors: Mapping[tuple[str, str], list[float]],
+    cell_expected_positive: Mapping[tuple[str, str], bool | None],
+    *,
+    max_contrasts: int = 32,
+) -> list[tuple[str, str, str]]:
+    """Auto-generate key positive-vs-negative and adjacent paralog contrasts per column."""
+    generated: list[tuple[str, str, str]] = []
+    seen: set[tuple[str, str, str]] = set()
+
+    def _add(row_a: str, row_b: str, col: str) -> None:
+        if row_a == row_b or len(generated) >= max_contrasts:
+            return
+        key = (row_a, row_b, col)
+        rev_key = (row_b, row_a, col)
+        if key in seen or rev_key in seen:
+            return
+        seen.add(key)
+        generated.append(key)
+
+    for col in col_levels:
+        eligible = [r for r in row_levels if len(unit_vectors.get((r, col), ())) >= 2]
+        if len(eligible) < 2:
+            continue
+        pos_rows = [r for r in eligible if cell_expected_positive.get((r, col)) is True]
+        neg_rows = [r for r in eligible if cell_expected_positive.get((r, col)) is False]
+        for pr in pos_rows:
+            for nr in neg_rows:
+                _add(pr, nr, col)
+        for idx in range(len(eligible) - 1):
+            _add(eligible[idx], eligible[idx + 1], col)
+        if len(generated) >= max_contrasts:
+            break
+    return generated
+
+
+def _euclidean_distance_matrix(rows: list[list[float]]) -> list[list[float]]:
+    n = len(rows)
+    matrix: list[list[float]] = [[0.0] * n for _ in range(n)]
+    for i in range(n):
+        ri = rows[i]
+        for j in range(i + 1, n):
+            rj = rows[j]
+            dist = math.sqrt(sum((a - b) * (a - b) for a, b in zip(ri, rj)))
+            matrix[i][j] = dist
+            matrix[j][i] = dist
+    return matrix
+
+
+async def run_factorial_matrix(
+    session: AsyncSession,
+    req: FactorialMatrixRequest,
+    client: StatsToolkitClient | None = None,
+) -> FactorialMatrixResponse:
+    """Run factorial matrix summaries, factorial ANOVA, PCA, clustering, and Mann-Whitney contrasts via Stats Toolkit."""
+    if not req.factor_rows:
+        raise ProteinStatsInputError("factor_rows must contain at least one cell specification")
+
+    row_levels: list[str] = []
+    col_levels: list[str] = []
+    normalized_specs: list[tuple[str, str, str, FactorialCellSpec]] = []
+    for spec in req.factor_rows:
+        jid = (spec.job_id or "").strip()
+        row_f = (spec.row_factor or "").strip()
+        col_f = (spec.col_factor or "").strip()
+        if not jid or not row_f or not col_f:
+            raise ProteinStatsInputError("Each factor_rows entry requires non-empty job_id, row_factor, and col_factor")
+        if row_f not in row_levels:
+            row_levels.append(row_f)
+        if col_f not in col_levels:
+            col_levels.append(col_f)
+        normalized_specs.append((jid, row_f, col_f, spec))
+
+    # Upfront structural validation (HTTP 422 regardless of Stats Toolkit availability)
+    row_level_set = set(row_levels)
+    col_level_set = set(col_levels)
+    if req.anova_subgrid_rows is not None:
+        cleaned_sub_rows = [r.strip() for r in req.anova_subgrid_rows if isinstance(r, str) and r.strip()]
+        unknown_rows = [r for r in cleaned_sub_rows if r not in row_level_set]
+        if unknown_rows:
+            raise ProteinStatsInputError(f"Unknown anova_subgrid_rows: {', '.join(unknown_rows)}")
+    if req.anova_subgrid_cols is not None:
+        cleaned_sub_cols = [c.strip() for c in req.anova_subgrid_cols if isinstance(c, str) and c.strip()]
+        unknown_cols = [c for c in cleaned_sub_cols if c not in col_level_set]
+        if unknown_cols:
+            raise ProteinStatsInputError(f"Unknown anova_subgrid_cols: {', '.join(unknown_cols)}")
+    if req.contrasts is not None:
+        for row_a_raw, row_b_raw, col_raw in req.contrasts:
+            if not (row_a_raw or "").strip() or not (row_b_raw or "").strip() or not (col_raw or "").strip():
+                raise ProteinStatsInputError("Each contrast tuple (row_a, row_b, col) must have non-empty strings")
+
+    # Load all referenced jobs once (404 on missing job)
+    loaded_jobs: dict[str, tuple[Job, list[Design]]] = {}
+    for jid, _r, _c, _spec in normalized_specs:
+        if jid not in loaded_jobs:
+            loaded_jobs[jid] = await _load_job_and_designs(session, jid, include_children=True)
+
+    # Assemble deduplicated designs per (row_factor, col_factor) cell and per (job_id, seed)
+    cell_job_ids: dict[tuple[str, str], list[str]] = {}
+    cell_labels: dict[tuple[str, str], str | None] = {}
+    cell_expected_positive: dict[tuple[str, str], bool | None] = {}
+    cell_subgroups: dict[tuple[str, str], str | None] = {}
+    cell_seen_designs: dict[tuple[str, str], set[str]] = {}
+    cell_all_samples: dict[tuple[str, str], list[float]] = {}
+    cell_seed_samples: dict[tuple[str, str], dict[tuple[str, str], list[float]]] = {}
+    cell_job_samples: dict[tuple[str, str], dict[str, list[float]]] = {}
+    row_subgroups: dict[str, str | None] = {}
+
+    for jid, row_f, col_f, spec in normalized_specs:
+        cell_key = (row_f, col_f)
+        job, designs = loaded_jobs[jid]
+        cell_job_ids.setdefault(cell_key, [])
+        if jid not in cell_job_ids[cell_key]:
+            cell_job_ids[cell_key].append(jid)
+        if cell_key not in cell_labels:
+            cell_labels[cell_key] = (
+                spec.label.strip() if isinstance(spec.label, str) and spec.label.strip() else str(job.name or jid)
+            )
+        if cell_key not in cell_expected_positive and spec.expected_positive is not None:
+            cell_expected_positive[cell_key] = spec.expected_positive
+        if cell_key not in cell_subgroups and isinstance(spec.subgroup, str) and spec.subgroup.strip():
+            cell_subgroups[cell_key] = spec.subgroup.strip()
+        if row_f not in row_subgroups and isinstance(spec.subgroup, str) and spec.subgroup.strip():
+            row_subgroups[row_f] = spec.subgroup.strip()
+
+        seen_ids = cell_seen_designs.setdefault(cell_key, set())
+        all_vals = cell_all_samples.setdefault(cell_key, [])
+        seed_map = cell_seed_samples.setdefault(cell_key, {})
+        job_map = cell_job_samples.setdefault(cell_key, {})
+
+        for design in designs:
+            did = str(design.id)
+            if did in seen_ids:
+                continue
+            seen_ids.add(did)
+            val = extract_design_metric(design, req.metric, chain_pair=req.chain_pair)
+            if val is None:
+                continue
+            all_vals.append(val)
+            seed_key = extract_design_cluster_key(design, "seed") or f"job_{design.job_id}"
+            seed_map.setdefault((jid, seed_key), []).append(val)
+            job_map.setdefault(jid, []).append(val)
+
+    def _unavailable_response(reason: str) -> FactorialMatrixResponse:
+        skeleton_cells: list[FactorialMatrixCell] = []
+        for r in row_levels:
+            for c in col_levels:
+                ckey = (r, c)
+                if ckey not in cell_job_ids:
+                    continue
+                jids = cell_job_ids[ckey]
+                skeleton_cells.append(
+                    FactorialMatrixCell(
+                        row_factor=r,
+                        col_factor=c,
+                        job_id=jids[0],
+                        job_ids=list(jids),
+                        label=cell_labels.get(ckey),
+                        expected_positive=cell_expected_positive.get(ckey),
+                        subgroup=cell_subgroups.get(ckey),
+                        n_designs=len(cell_all_samples.get(ckey, [])),
+                        n_seeds=len(cell_seed_samples.get(ckey, {})),
+                        n_units=0,
+                    )
+                )
+        return FactorialMatrixResponse(
+            stats_toolkit_status="unavailable",
+            reason=reason,
+            project_id=req.project_id,
+            metric=req.metric,
+            aggregation_unit=req.aggregation_unit,
+            row_levels=row_levels,
+            col_levels=col_levels,
+            matrix_cells=skeleton_cells,
+            summary_stats_run=None,
+            anova_subgrid=AnovaSubgridInfo(),
+            factorial_anova=FactorialAnovaSummary(status="unavailable", reason=reason),
+            pca=FactorialPcaSummary(status="unavailable", reason=reason),
+            clustering=FactorialClusteringSummary(status="unavailable", reason=reason),
+            contrasts=FactorialContrastsSummary(status="unavailable", reason=reason),
+            tools_invoked=[],
+        )
+
+    active_client = client if client is not None else get_stats_toolkit_client()
+    try:
+        workspace_id = (
+            req.workspace_id.strip()
+            if isinstance(req.workspace_id, str) and req.workspace_id.strip()
+            else await _resolve_workspace_async(active_client)
+        )
+    except StatsToolkitUnavailableError as exc:
+        return _unavailable_response(str(exc) or STATS_TOOLKIT_UNAVAILABLE_REASON)
+
+    tools_invoked: list[str] = []
+    partial_reasons: list[str] = []
+
+    try:
+        # 1. Batched descriptive.summary for raw cell samples, per-seed means, and per-job medians (zero local math)
+        batch1_columns: dict[str, list[float]] = {}
+        ordered_cell_keys = [
+            (r, c) for r in row_levels for c in col_levels if (r, c) in cell_job_ids
+        ]
+        seed_col_keys: dict[tuple[str, str], list[str]] = {}
+        job_col_keys: dict[tuple[str, str], list[str]] = {}
+        for c_idx, ckey in enumerate(ordered_cell_keys):
+            raw_vals = cell_all_samples.get(ckey, [])
+            if raw_vals:
+                batch1_columns[f"c{c_idx}::raw"] = raw_vals
+            s_keys: list[str] = []
+            for s_idx, (_seed_pair, svals) in enumerate(cell_seed_samples.get(ckey, {}).items()):
+                if svals:
+                    col_k = f"c{c_idx}::s{s_idx}"
+                    batch1_columns[col_k] = svals
+                    s_keys.append(col_k)
+            seed_col_keys[ckey] = s_keys
+            if req.aggregation_unit == "job_median":
+                j_keys: list[str] = []
+                for j_idx, (_jid, jvals) in enumerate(cell_job_samples.get(ckey, {}).items()):
+                    if jvals:
+                        col_k = f"c{c_idx}::j{j_idx}"
+                        batch1_columns[col_k] = jvals
+                        j_keys.append(col_k)
+                job_col_keys[ckey] = j_keys
+
+        summary_run_ref, batch1_out = await _run_descriptive_summary_batched(
+            active_client, workspace_id, batch1_columns, tools_invoked
+        )
+
+        # Extract per-seed means & analysis unit vectors
+        cell_seed_means: dict[tuple[str, str], list[float]] = {}
+        cell_unit_vectors: dict[tuple[str, str], list[float]] = {}
+        batch2_columns: dict[str, list[float]] = {}
+
+        for c_idx, ckey in enumerate(ordered_cell_keys):
+            s_means: list[float] = []
+            for sk in seed_col_keys.get(ckey, []):
+                stat = batch1_out.get(sk)
+                if isinstance(stat, Mapping):
+                    mval = _safe_finite_float(stat.get("mean"))
+                    if mval is not None:
+                        s_means.append(mval)
+            cell_seed_means[ckey] = s_means
+
+            if req.aggregation_unit == "seed_mean":
+                cell_unit_vectors[ckey] = list(s_means)
+                if s_means:
+                    batch2_columns[f"c{c_idx}::unit"] = s_means
+            elif req.aggregation_unit == "job_median":
+                j_meds: list[float] = []
+                for jk in job_col_keys.get(ckey, []):
+                    stat = batch1_out.get(jk)
+                    if isinstance(stat, Mapping):
+                        med_v = _safe_finite_float(stat.get("median"))
+                        if med_v is not None:
+                            j_meds.append(med_v)
+                cell_unit_vectors[ckey] = j_meds
+                if len(j_meds) >= 2:
+                    batch2_columns[f"c{c_idx}::unit"] = j_meds
+            else:  # design_sample
+                cell_unit_vectors[ckey] = list(cell_all_samples.get(ckey, []))
+
+        batch2_out: dict[str, Mapping[str, Any]] = {}
+        if batch2_columns:
+            unit_run_ref, batch2_out = await _run_descriptive_summary_batched(
+                active_client, workspace_id, batch2_columns, tools_invoked
+            )
+            if unit_run_ref is not None:
+                summary_run_ref = unit_run_ref
+
+        # Build matrix_cells and cell summary lookup for PCA/clustering
+        matrix_cells: list[FactorialMatrixCell] = []
+        cell_summary_val: dict[tuple[str, str], float] = {}
+        cell_obs_counts: dict[tuple[str, str], int] = {}
+
+        for c_idx, ckey in enumerate(ordered_cell_keys):
+            r, c = ckey
+            jids = cell_job_ids[ckey]
+            raw_stat = batch1_out.get(f"c{c_idx}::raw")
+            unit_stat = batch2_out.get(f"c{c_idx}::unit")
+            active_stat = unit_stat if isinstance(unit_stat, Mapping) else (
+                raw_stat if isinstance(raw_stat, Mapping) else {}
+            )
+            mean_v = _safe_finite_float(active_stat.get("mean"))
+            median_v = _safe_finite_float(active_stat.get("median"))
+            std_v = _safe_finite_float(active_stat.get("std"))
+            iqr_v = _safe_finite_float(active_stat.get("iqr"))
+            q1_v = _safe_finite_float(active_stat.get("q1"))
+            q3_v = _safe_finite_float(active_stat.get("q3"))
+            min_v = _safe_finite_float(active_stat.get("min"))
+            max_v = _safe_finite_float(active_stat.get("max"))
+            unit_vec = cell_unit_vectors.get(ckey, [])
+            cell_obs_counts[ckey] = len(unit_vec)
+
+            if req.aggregation_unit == "job_median":
+                summary_v = median_v if median_v is not None else mean_v
+            else:
+                summary_v = mean_v if mean_v is not None else median_v
+            if summary_v is not None:
+                cell_summary_val[ckey] = summary_v
+
+            matrix_cells.append(
+                FactorialMatrixCell(
+                    row_factor=r,
+                    col_factor=c,
+                    job_id=jids[0],
+                    job_ids=list(jids),
+                    label=cell_labels.get(ckey),
+                    expected_positive=cell_expected_positive.get(ckey),
+                    subgroup=cell_subgroups.get(ckey),
+                    n_designs=len(cell_all_samples.get(ckey, [])),
+                    n_seeds=len(cell_seed_means.get(ckey, [])),
+                    n_units=len(unit_vec),
+                    mean=mean_v,
+                    median=median_v,
+                    std=std_v,
+                    iqr=iqr_v,
+                    q1=q1_v,
+                    q3=q3_v,
+                    min=min_v,
+                    max=max_v,
+                    summary_value=summary_v,
+                    seed_means=list(cell_seed_means.get(ckey, [])),
+                )
+            )
+
+        # 2. Factorial ANOVA (inference.factorial_anova) on complete rectangular sub-grid
+        anova_subgrid = _select_anova_subgrid(
+            row_levels,
+            col_levels,
+            cell_obs_counts,
+            explicit_rows=req.anova_subgrid_rows,
+            explicit_cols=req.anova_subgrid_cols,
+        )
+        sub_rows = anova_subgrid.rows
+        sub_cols = anova_subgrid.cols
+        empty_in_subgrid = [
+            f"{r}×{c}" for r in sub_rows for c in sub_cols if cell_obs_counts.get((r, c), 0) < 1
+        ]
+        if len(sub_rows) < 2 or len(sub_cols) < 2:
+            anova_out = FactorialAnovaSummary(
+                status="skipped",
+                reason="Factorial ANOVA requires a complete sub-grid of at least 2 row_factor levels and 2 col_factor levels",
+            )
+            partial_reasons.append(anova_out.reason or "factorial_anova skipped")
+        elif empty_in_subgrid:
+            anova_out = FactorialAnovaSummary(
+                status="skipped",
+                reason=f"Active factorial sub-grid contains empty cells: {', '.join(empty_in_subgrid[:6])}",
+            )
+            partial_reasons.append(anova_out.reason or "factorial_anova skipped")
+        elif len(sub_rows) > 20 or len(sub_cols) > 20 or len(sub_rows) * len(sub_cols) > 64:
+            anova_out = FactorialAnovaSummary(
+                status="skipped",
+                reason=(
+                    f"Active factorial sub-grid ({len(sub_rows)}x{len(sub_cols)}={len(sub_rows) * len(sub_cols)} cells) "
+                    "exceeds Stats Toolkit limits (max 20 levels per factor and 64 design columns)"
+                ),
+            )
+            partial_reasons.append(anova_out.reason or "factorial_anova skipped")
+        elif anova_subgrid.n_observations < 8:
+            anova_out = FactorialAnovaSummary(
+                status="skipped",
+                reason=f"Factorial ANOVA requires at least 8 observations in active sub-grid (got {anova_subgrid.n_observations})",
+            )
+            partial_reasons.append(anova_out.reason or "factorial_anova skipped")
+        elif anova_subgrid.df_resid <= 0:
+            anova_out = FactorialAnovaSummary(
+                status="skipped",
+                reason=(
+                    f"Factorial design is saturated (n_obs={anova_subgrid.n_observations} <= "
+                    f"{len(sub_rows)}x{len(sub_cols)}={anova_subgrid.design_columns} design columns, "
+                    f"df_resid={anova_subgrid.df_resid}); single-seed cells require replicate seeds or design_sample aggregation"
+                ),
+            )
+            partial_reasons.append(anova_out.reason or "factorial_anova skipped")
+        else:
+            anova_values: list[float] = []
+            anova_factor_a: list[str] = []
+            anova_factor_b: list[str] = []
+            for r in sub_rows:
+                for c in sub_cols:
+                    for val in cell_unit_vectors.get((r, c), []):
+                        anova_values.append(val)
+                        anova_factor_a.append(r)
+                        anova_factor_b.append(c)
+            anova_payload = {
+                "values": anova_values,
+                "factor_a": anova_factor_a,
+                "factor_b": anova_factor_b,
+                "include_interaction": True,
+                "sum_of_squares": "type_2",
+                "alpha": float(req.alpha),
+                "factor_a_level_order": list(sub_rows),
+                "factor_b_level_order": list(sub_cols),
+            }
+            try:
+                anova_ref, anova_res = await _run_tool_async(
+                    active_client, workspace_id, "inference.factorial_anova", anova_payload
+                )
+                _record_tool_invoked(tools_invoked, "inference.factorial_anova")
+                anova_out = FactorialAnovaSummary(
+                    status="completed",
+                    reason=None,
+                    anova_table=list(anova_res.get("anova_table") or []),
+                    cell_summaries=list(anova_res.get("cell_summaries") or []),
+                    marginal_summaries=list(anova_res.get("marginal_summaries") or []),
+                    residual_degrees_of_freedom=(
+                        int(anova_res["residual_degrees_of_freedom"])
+                        if isinstance(anova_res.get("residual_degrees_of_freedom"), (int, float))
+                        else anova_subgrid.df_resid
+                    ),
+                    raw_result=dict(anova_res),
+                    stats_run=anova_ref,
+                )
+            except StatsToolkitValidationError as exc:
+                anova_out = FactorialAnovaSummary(status="skipped", reason=str(exc))
+                partial_reasons.append(f"factorial_anova: {exc}")
+
+        # 3. Distance clustering + PCA on row_factor x complete col_factor summary matrix
+        active_rows = [
+            r for r in row_levels if any((r, c) in cell_summary_val for c in col_levels)
+        ]
+        complete_cols = [
+            c for c in col_levels if active_rows and all((r, c) in cell_summary_val for r in active_rows)
+        ]
+        dropped_pca_cols = [c for c in col_levels if c not in complete_cols]
+        summary_matrix = [
+            [cell_summary_val[(r, c)] for c in complete_cols]
+            for r in active_rows
+        ]
+
+        pca_group_labels: list[str] | None = None
+        if len(active_rows) < 3 or len(complete_cols) < 1:
+            clustering_out = FactorialClusteringSummary(
+                status="skipped",
+                reason="Distance clustering requires at least 3 rows and 1 complete column with finite values",
+                row_labels=active_rows,
+            )
+            partial_reasons.append(clustering_out.reason or "clustering skipped")
+        else:
+            dist_matrix = _euclidean_distance_matrix(summary_matrix)
+            eff_k = max(1, min(int(req.pca_n_clusters), len(active_rows)))
+            clust_payload = {
+                "distance_matrix": dist_matrix,
+                "method": "hierarchical",
+                "linkage": "average",
+                "n_clusters": eff_k,
+                "mds_components": min(2, len(active_rows) - 1),
+            }
+            try:
+                clust_ref, clust_res = await _run_tool_async(
+                    active_client, workspace_id, "multivariate.distance_clustering", clust_payload
+                )
+                _record_tool_invoked(tools_invoked, "multivariate.distance_clustering")
+                raw_labels = [int(lbl) for lbl in (clust_res.get("labels") or [])]
+                cluster_entries: list[FactorialClusterEntry] = []
+                for c_item in clust_res.get("clusters") or []:
+                    if not isinstance(c_item, Mapping):
+                        continue
+                    med_idx = int(c_item.get("medoid_index", 0))
+                    mem_indices = [int(i) for i in (c_item.get("member_indices") or [])]
+                    cluster_entries.append(
+                        FactorialClusterEntry(
+                            cluster_id=int(c_item.get("cluster_id", len(cluster_entries) + 1)),
+                            size=int(c_item.get("size", len(mem_indices))),
+                            medoid_index=med_idx,
+                            medoid_label=active_rows[med_idx] if 0 <= med_idx < len(active_rows) else None,
+                            mean_intra_distance=_safe_finite_float(c_item.get("mean_intra_distance")),
+                            member_indices=mem_indices,
+                            member_labels=[active_rows[i] for i in mem_indices if 0 <= i < len(active_rows)],
+                        )
+                    )
+                if len(raw_labels) == len(active_rows):
+                    pca_group_labels = [f"Cluster {lbl}" for lbl in raw_labels]
+                clustering_out = FactorialClusteringSummary(
+                    status="completed",
+                    reason=None,
+                    row_labels=active_rows,
+                    n_clusters=int(clust_res.get("n_clusters", len(cluster_entries))),
+                    labels=raw_labels,
+                    clusters=cluster_entries,
+                    silhouette_mean=_safe_finite_float(clust_res.get("silhouette_mean")),
+                    mds_coordinates=list(clust_res.get("mds_coordinates") or []),
+                    raw_result=dict(clust_res),
+                    stats_run=clust_ref,
+                )
+            except StatsToolkitValidationError as exc:
+                clustering_out = FactorialClusteringSummary(
+                    status="skipped",
+                    reason=str(exc),
+                    row_labels=active_rows,
+                )
+                partial_reasons.append(f"clustering: {exc}")
+
+        if pca_group_labels is None and active_rows and all(row_subgroups.get(r) for r in active_rows):
+            pca_group_labels = [str(row_subgroups[r]) for r in active_rows]
+
+        if len(active_rows) < 2 or len(complete_cols) < 1:
+            pca_out = FactorialPcaSummary(
+                status="skipped",
+                reason="PCA requires at least 2 rows and 1 complete column with no missing values",
+                row_labels=active_rows,
+                feature_names=complete_cols,
+                dropped_cols=dropped_pca_cols,
+            )
+            partial_reasons.append(pca_out.reason or "pca skipped")
+        else:
+            pca_payload: dict[str, Any] = {
+                "matrix": summary_matrix,
+                "n_components": min(3, len(active_rows), len(complete_cols)),
+                "standardize": False,
+                "feature_names": list(complete_cols),
+                "sample_labels": [str(r)[:200] for r in active_rows],
+            }
+            if pca_group_labels and len(pca_group_labels) == len(active_rows):
+                pca_payload["group_labels"] = [str(g)[:200] for g in pca_group_labels]
+            try:
+                pca_ref, pca_res = await _run_tool_async(
+                    active_client, workspace_id, "multivariate.pca", pca_payload
+                )
+                _record_tool_invoked(tools_invoked, "multivariate.pca")
+                pca_out = FactorialPcaSummary(
+                    status="completed",
+                    reason=None,
+                    row_labels=active_rows,
+                    feature_names=list(pca_res.get("feature_names") or complete_cols),
+                    dropped_cols=dropped_pca_cols,
+                    group_labels=list(pca_res.get("group_labels") or (pca_group_labels or [])),
+                    explained_variance_ratio=[
+                        float(v) for v in (pca_res.get("explained_variance_ratio") or [])
+                    ],
+                    scores=list(pca_res.get("scores") or []),
+                    loadings=list(pca_res.get("loadings") or []),
+                    group_summaries=list(pca_res.get("group_summaries") or []),
+                    raw_result=dict(pca_res),
+                    stats_run=pca_ref,
+                )
+            except StatsToolkitValidationError as exc:
+                pca_out = FactorialPcaSummary(
+                    status="skipped",
+                    reason=str(exc),
+                    row_labels=active_rows,
+                    feature_names=complete_cols,
+                    dropped_cols=dropped_pca_cols,
+                )
+                partial_reasons.append(f"pca: {exc}")
+
+        # 4. Pairwise contrasts (inference.mann_whitney_u + BH-FDR via inference.adjust_p_values)
+        if req.contrasts is not None:
+            requested_contrasts: list[tuple[str, str, str]] = []
+            seen_c: set[tuple[str, str, str]] = set()
+            for row_a_raw, row_b_raw, col_raw in req.contrasts:
+                ra = (row_a_raw or "").strip()
+                rb = (row_b_raw or "").strip()
+                col = (col_raw or "").strip()
+                if not ra or not rb or not col:
+                    raise ProteinStatsInputError("Each contrast tuple (row_a, row_b, col) must have non-empty strings")
+                if ra == rb:
+                    continue
+                ctup = (ra, rb, col)
+                if ctup not in seen_c:
+                    seen_c.add(ctup)
+                    requested_contrasts.append(ctup)
+        else:
+            requested_contrasts = _generate_default_contrasts(
+                row_levels,
+                col_levels,
+                cell_unit_vectors,
+                cell_expected_positive,
+            )
+
+        contrast_items: list[FactorialContrastEntry] = []
+        fdr_indices: list[int] = []
+        fdr_p_values: list[float] = []
+        fdr_labels: list[str] = []
+        first_mwu_run: dict[str, Any] | None = None
+
+        for ra, rb, col in requested_contrasts:
+            cid = f"{ra} vs {rb} @ {col}"
+            vec_a = cell_unit_vectors.get((ra, col), [])
+            vec_b = cell_unit_vectors.get((rb, col), [])
+            if len(vec_a) < 2 or len(vec_b) < 2:
+                skip_reason = (
+                    f"Mann-Whitney U requires at least 2 observations per cell (got n_a={len(vec_a)}, n_b={len(vec_b)})"
+                )
+                contrast_items.append(
+                    FactorialContrastEntry(
+                        contrast_id=cid,
+                        row_a=ra,
+                        row_b=rb,
+                        col_factor=col,
+                        status="skipped",
+                        reason=skip_reason,
+                        n_a=len(vec_a),
+                        n_b=len(vec_b),
+                    )
+                )
+                if req.contrasts is not None:
+                    partial_reasons.append(f"contrast({cid}): {skip_reason}")
+                continue
+            try:
+                mwu_payload = {
+                    "group1": vec_a,
+                    "group2": vec_b,
+                    "alternative": "two_sided",
+                    "method": "auto",
+                    "alpha": float(req.alpha),
+                }
+                mwu_ref, mwu_res = await _run_tool_async(
+                    active_client, workspace_id, "inference.mann_whitney_u", mwu_payload
+                )
+                _record_tool_invoked(tools_invoked, "inference.mann_whitney_u")
+                if first_mwu_run is None:
+                    first_mwu_run = mwu_ref
+                p_val = _safe_finite_float(mwu_res.get("p_value"))
+                g1 = mwu_res.get("group1") if isinstance(mwu_res.get("group1"), Mapping) else {}
+                g2 = mwu_res.get("group2") if isinstance(mwu_res.get("group2"), Mapping) else {}
+                if p_val is not None:
+                    fdr_indices.append(len(contrast_items))
+                    fdr_p_values.append(p_val)
+                    fdr_labels.append(cid[:200])
+                contrast_items.append(
+                    FactorialContrastEntry(
+                        contrast_id=cid,
+                        row_a=ra,
+                        row_b=rb,
+                        col_factor=col,
+                        status="completed",
+                        reason=None,
+                        n_a=len(vec_a),
+                        n_b=len(vec_b),
+                        median_a=_safe_finite_float(g1.get("median")),
+                        median_b=_safe_finite_float(g2.get("median")),
+                        u_statistic=_safe_finite_float(mwu_res.get("statistic")),
+                        p_value=p_val,
+                        fdr_q=None,
+                        significant=bool(mwu_res["significant"]) if isinstance(mwu_res.get("significant"), bool) else None,
+                        cliffs_delta=_safe_finite_float(mwu_res.get("cliffs_delta")),
+                        rank_biserial_correlation=_safe_finite_float(mwu_res.get("rank_biserial_correlation")),
+                        stats_run=mwu_ref,
+                    )
+                )
+            except StatsToolkitValidationError as exc:
+                contrast_items.append(
+                    FactorialContrastEntry(
+                        contrast_id=cid,
+                        row_a=ra,
+                        row_b=rb,
+                        col_factor=col,
+                        status="skipped",
+                        reason=str(exc),
+                        n_a=len(vec_a),
+                        n_b=len(vec_b),
+                    )
+                )
+                partial_reasons.append(f"contrast({cid}): {exc}")
+
+        contrasts_run_ref: dict[str, Any] | None = first_mwu_run
+        if len(fdr_p_values) >= 2:
+            try:
+                fdr_payload = {
+                    "p_values": fdr_p_values,
+                    "method": "benjamini_hochberg",
+                    "alpha": float(req.alpha),
+                    "labels": fdr_labels,
+                }
+                fdr_ref, fdr_res = await _run_tool_async(
+                    active_client, workspace_id, "inference.adjust_p_values", fdr_payload
+                )
+                _record_tool_invoked(tools_invoked, "inference.adjust_p_values")
+                contrasts_run_ref = fdr_ref
+                adjusted = fdr_res.get("adjusted_p_values") or []
+                rejected = fdr_res.get("rejected") or []
+                for pos, item_idx in enumerate(fdr_indices):
+                    if pos < len(adjusted):
+                        contrast_items[item_idx].fdr_q = _safe_finite_float(adjusted[pos])
+                    if pos < len(rejected) and isinstance(rejected[pos], bool):
+                        contrast_items[item_idx].significant = rejected[pos]
+            except StatsToolkitValidationError as exc:
+                partial_reasons.append(f"contrasts_fdr: {exc}")
+
+        if not contrast_items:
+            contrasts_out = FactorialContrastsSummary(
+                status="skipped",
+                reason="No feasible pairwise contrasts with at least 2 observations per cell",
+                items=[],
+                stats_run=None,
+            )
+            if req.contrasts is not None:
+                partial_reasons.append(contrasts_out.reason or "contrasts skipped")
+        elif any(item.status == "completed" for item in contrast_items):
+            contrasts_out = FactorialContrastsSummary(
+                status="completed",
+                reason=None,
+                items=contrast_items,
+                stats_run=contrasts_run_ref,
+            )
+        else:
+            contrasts_out = FactorialContrastsSummary(
+                status="skipped",
+                reason="All pairwise contrasts were skipped due to insufficient observations",
+                items=contrast_items,
+                stats_run=None,
+            )
+    except StatsToolkitUnavailableError as exc:
+        return _unavailable_response(str(exc) or STATS_TOOLKIT_UNAVAILABLE_REASON)
+
+    overall_status: Literal["ready", "partial"] = "partial" if partial_reasons else "ready"
+    return FactorialMatrixResponse(
+        stats_toolkit_status=overall_status,
+        reason="; ".join(partial_reasons) if partial_reasons else None,
+        project_id=req.project_id,
+        metric=req.metric,
+        aggregation_unit=req.aggregation_unit,
+        row_levels=row_levels,
+        col_levels=col_levels,
+        matrix_cells=matrix_cells,
+        summary_stats_run=summary_run_ref,
+        anova_subgrid=anova_subgrid,
+        factorial_anova=anova_out,
+        pca=pca_out,
+        clustering=clustering_out,
+        contrasts=contrasts_out,
+        tools_invoked=tools_invoked,
+    )
+
+
 __all__ = [
+    "AnovaSubgridInfo",
     "BootstrapCIResult",
     "CalibrationRecordInput",
     "CalibrationScreeningRequest",
@@ -1557,7 +3222,19 @@ __all__ = [
     "EnsembleInferenceRequest",
     "EnsembleInferenceResponse",
     "EnrichmentSummary",
+    "FactorialAnovaSummary",
+    "FactorialCellSpec",
+    "FactorialClusterEntry",
+    "FactorialClusteringSummary",
+    "FactorialContrastEntry",
+    "FactorialContrastsSummary",
+    "FactorialMatrixCell",
+    "FactorialMatrixRequest",
+    "FactorialMatrixResponse",
+    "FactorialPcaSummary",
     "LogisticRegressionSummary",
+    "METRIC_METADATA",
+    "MetricCatalogEntry",
     "MixedEffectsSummary",
     "PROTEIN_STATS_REQUIRED_TOOLS",
     "PairedCompareEntry",
@@ -1573,7 +3250,10 @@ __all__ = [
     "discover_capabilities",
     "extract_design_cluster_key",
     "extract_design_metric",
+    "is_lower_is_better_metric",
+    "normalize_metric_name",
     "run_calibration_screening",
     "run_ensemble_inference",
+    "run_factorial_matrix",
     "run_paired_compare",
 ]

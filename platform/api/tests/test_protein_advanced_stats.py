@@ -29,6 +29,8 @@ from services.protein_advanced_stats import (
     CalibrationRecordInput,
     CalibrationScreeningRequest,
     EnsembleInferenceRequest,
+    FactorialCellSpec,
+    FactorialMatrixRequest,
     PROTEIN_STATS_REQUIRED_TOOLS,
     PairedCompareEntry,
     PairedCompareRequest,
@@ -37,6 +39,7 @@ from services.protein_advanced_stats import (
     extract_design_metric,
     run_calibration_screening,
     run_ensemble_inference,
+    run_factorial_matrix,
     run_paired_compare,
 )
 from services.stats_toolkit_client import (
@@ -203,6 +206,12 @@ LIVE_TOOL_REQUEST_SCHEMAS: dict[str, dict[str, Any]] = {
         "properties": {
             "before": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 10000},
             "after": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 10000},
+            "pair_labels": {
+                "type": ["array", "null"],
+                "items": {"type": "string", "minLength": 1, "maxLength": 200},
+                "minItems": 2,
+                "maxItems": 10000,
+            },
             "alternative": {"type": "string", "enum": ["two_sided", "less", "greater"]},
             "zero_method": {"type": "string", "enum": ["wilcox", "pratt"]},
             "method": {"type": "string", "enum": ["auto", "exact", "asymptotic"]},
@@ -252,6 +261,18 @@ LIVE_TOOL_REQUEST_SCHEMAS: dict[str, dict[str, Any]] = {
                 "maxItems": 50000,
             },
             "scores": {"type": "array", "items": {"type": "number"}, "minItems": 4, "maxItems": 50000},
+            "score_label": {"type": ["string", "null"], "minLength": 1, "maxLength": 200},
+            "comparison_series": {
+                "type": ["object", "null"],
+                "minProperties": 1,
+                "maxProperties": 12,
+                "additionalProperties": {
+                    "type": "array",
+                    "items": {"type": "number"},
+                    "minItems": 4,
+                    "maxItems": 50000,
+                },
+            },
             "enrichment_fractions": {
                 "type": "array",
                 "items": {"type": "number", "exclusiveMinimum": 0.0, "maximum": 1.0},
@@ -267,6 +288,107 @@ LIVE_TOOL_REQUEST_SCHEMAS: dict[str, dict[str, Any]] = {
             "alpha": {"type": "number", "exclusiveMinimum": 0.0, "exclusiveMaximum": 1.0},
         },
         "required": ["labels", "scores"],
+    },
+    "inference.factorial_anova": {
+        "type": "object",
+        "additionalProperties": False,
+        "properties": {
+            "values": {"type": "array", "items": {"type": "number"}, "minItems": 8, "maxItems": 10000},
+            "factor_a": {
+                "type": "array",
+                "items": {"type": "string", "minLength": 1, "maxLength": 200},
+                "minItems": 8,
+                "maxItems": 10000,
+            },
+            "factor_b": {
+                "type": "array",
+                "items": {"type": "string", "minLength": 1, "maxLength": 200},
+                "minItems": 8,
+                "maxItems": 10000,
+            },
+            "include_interaction": {"type": "boolean"},
+            "sum_of_squares": {"type": "string", "enum": ["type_2", "type_3"]},
+            "alpha": {"type": "number", "exclusiveMinimum": 0, "exclusiveMaximum": 1},
+            "factor_a_level_order": {
+                "type": "array",
+                "items": {"type": "string", "minLength": 1, "maxLength": 200},
+                "minItems": 2,
+                "maxItems": 20,
+            },
+            "factor_b_level_order": {
+                "type": "array",
+                "items": {"type": "string", "minLength": 1, "maxLength": 200},
+                "minItems": 2,
+                "maxItems": 20,
+            },
+            "factor_a_reference": {"type": "string", "minLength": 1, "maxLength": 200},
+            "factor_b_reference": {"type": "string", "minLength": 1, "maxLength": 200},
+        },
+        "required": ["values", "factor_a", "factor_b"],
+    },
+    "inference.mann_whitney_u": {
+        "type": "object",
+        "additionalProperties": False,
+        "properties": {
+            "group1": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 10000},
+            "group2": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 10000},
+            "alternative": {"type": "string", "enum": ["two_sided", "less", "greater"]},
+            "method": {"type": "string", "enum": ["auto", "exact", "asymptotic"]},
+            "alpha": {"type": "number", "exclusiveMinimum": 0, "exclusiveMaximum": 1},
+        },
+        "required": ["group1", "group2"],
+    },
+    "multivariate.pca": {
+        "type": "object",
+        "additionalProperties": False,
+        "properties": {
+            "matrix": {
+                "type": "array",
+                "minItems": 2,
+                "maxItems": 5000,
+                "items": {"type": "array", "items": {"type": "number"}, "minItems": 1, "maxItems": 2000},
+            },
+            "n_components": {"type": "integer", "minimum": 1, "maximum": 50},
+            "standardize": {"type": "boolean"},
+            "feature_names": {
+                "type": "array",
+                "items": {"type": "string", "minLength": 1},
+                "minItems": 1,
+                "maxItems": 2000,
+            },
+            "sample_labels": {
+                "type": ["array", "null"],
+                "items": {"type": "string", "minLength": 1, "maxLength": 200},
+                "minItems": 2,
+                "maxItems": 5000,
+            },
+            "group_labels": {
+                "type": ["array", "null"],
+                "items": {"type": "string", "minLength": 1, "maxLength": 200},
+                "minItems": 2,
+                "maxItems": 5000,
+            },
+        },
+        "required": ["matrix"],
+    },
+    "multivariate.distance_clustering": {
+        "type": "object",
+        "additionalProperties": False,
+        "properties": {
+            "distance_matrix": {
+                "type": "array",
+                "minItems": 3,
+                "maxItems": 1000,
+                "items": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 1000},
+            },
+            "method": {"type": "string", "enum": ["hierarchical", "dbscan"]},
+            "linkage": {"type": "string", "enum": ["average", "complete", "single", "ward_approx"]},
+            "n_clusters": {"type": "integer", "minimum": 1, "maximum": 1000},
+            "distance_threshold": {"type": "number", "minimum": 0.0},
+            "min_samples": {"type": "integer", "minimum": 1, "maximum": 1000},
+            "mds_components": {"type": "integer", "minimum": 0, "maximum": 5},
+        },
+        "required": ["distance_matrix"],
     },
     "inference.hypergeometric_enrichment": {
         "type": "object",
@@ -520,7 +642,25 @@ class SchemaStrictFakeStatsToolkitClient:
             }
 
         if tool_id == "inference.wilcoxon_signed_rank":
-            return {"statistic": 0.0, "p_value": 0.03125, "n_pairs": len(inputs["before"])}
+            before = inputs["before"]
+            after = inputs["after"]
+            p_labels = inputs.get("pair_labels")
+            plot_pairs = [
+                {
+                    "label": p_labels[i] if isinstance(p_labels, list) and i < len(p_labels) else f"Pair {i + 1}",
+                    "before": float(before[i]),
+                    "after": float(after[i]),
+                    "delta": float(after[i]) - float(before[i]),
+                }
+                for i in range(len(before))
+            ]
+            return {
+                "statistic": 0.0,
+                "p_value": 0.03125,
+                "n_pairs": len(before),
+                "plot_pairs": plot_pairs,
+                "plot_pairs_delta_convention": "after minus before",
+            }
 
         if tool_id == "inference.paired_t":
             return {
@@ -533,6 +673,25 @@ class SchemaStrictFakeStatsToolkitClient:
         if tool_id == "ranking.classification_metrics":
             first_score = float(inputs["scores"][0])
             roc = self.classification_auc_by_first_score.get(first_score, 0.88)
+            comparison_results = None
+            comp_series = inputs.get("comparison_series")
+            if isinstance(comp_series, dict) and comp_series:
+                comparison_results = []
+                for label, vec in comp_series.items():
+                    c_roc = self.classification_auc_by_first_score.get(float(vec[0]), 0.80)
+                    comparison_results.append(
+                        {
+                            "label": label,
+                            "roc_auc": c_roc,
+                            "roc_auc_ci_low": round(max(0.0, c_roc - 0.08), 4),
+                            "roc_auc_ci_high": round(min(1.0, c_roc + 0.06), 4),
+                            "pr_auc": round(c_roc - 0.02, 4),
+                            "youden_j": 0.65,
+                            "youden_threshold": 0.70,
+                            "roc_curve": [{"fpr": 0.0, "tpr": 0.0, "threshold": 1.0}, {"fpr": 1.0, "tpr": 1.0, "threshold": 0.0}],
+                            "pr_curve": [{"recall": 0.0, "precision": 1.0, "threshold": 1.0}, {"recall": 1.0, "precision": 0.5, "threshold": 0.0}],
+                        }
+                    )
             return {
                 "roc_auc": roc,
                 "roc_auc_ci_low": round(max(0.0, roc - 0.08), 4),
@@ -540,10 +699,101 @@ class SchemaStrictFakeStatsToolkitClient:
                 "pr_auc": round(roc - 0.02, 4),
                 "youden_j": 0.72,
                 "youden_threshold": 0.77,
+                "score_label": inputs.get("score_label"),
+                "comparison_results": comparison_results,
                 "enrichment_factors": [
                     {"fraction": frac, "ef": round(2.2 - frac, 3)}
                     for frac in inputs.get("enrichment_fractions", [0.2])
                 ],
+            }
+
+        if tool_id == "inference.factorial_anova":
+            fa_levels = inputs.get("factor_a_level_order") or list(dict.fromkeys(inputs["factor_a"]))
+            fb_levels = inputs.get("factor_b_level_order") or list(dict.fromkeys(inputs["factor_b"]))
+            n_obs = len(inputs["values"])
+            df_resid = max(1, n_obs - len(fa_levels) * len(fb_levels))
+            return {
+                "method": "statsmodels_ols_factorial_anova",
+                "anova_table": [
+                    {"term": "factor_a", "degrees_of_freedom": float(len(fa_levels) - 1), "sum_of_squares": 1.2, "mean_square": 0.6, "f_statistic": 15.0, "p_value": 0.001, "partial_eta_squared": 0.65, "reject": True},
+                    {"term": "factor_b", "degrees_of_freedom": float(len(fb_levels) - 1), "sum_of_squares": 0.8, "mean_square": 0.4, "f_statistic": 10.0, "p_value": 0.005, "partial_eta_squared": 0.52, "reject": True},
+                    {"term": "factor_a:factor_b", "degrees_of_freedom": float((len(fa_levels) - 1) * (len(fb_levels) - 1)), "sum_of_squares": 0.4, "mean_square": 0.2, "f_statistic": 5.0, "p_value": 0.03, "partial_eta_squared": 0.35, "reject": True},
+                    {"term": "residual", "degrees_of_freedom": float(df_resid), "sum_of_squares": 0.3, "mean_square": 0.04, "f_statistic": None, "p_value": None, "partial_eta_squared": None, "reject": None},
+                ],
+                "cell_summaries": [
+                    {"factor_a_level": a, "factor_b_level": b, "n": 3, "mean": 0.75, "std": 0.04, "se": 0.023}
+                    for a in fa_levels
+                    for b in fb_levels
+                ],
+                "marginal_summaries": [
+                    {"factor": "factor_a", "level": a, "n": 6, "mean": 0.75, "std": 0.05, "se": 0.02}
+                    for a in fa_levels
+                ],
+                "residual_degrees_of_freedom": df_resid,
+            }
+
+        if tool_id == "inference.mann_whitney_u":
+            g1 = inputs["group1"]
+            g2 = inputs["group2"]
+            return {
+                "statistic": float(len(g1) * len(g2)),
+                "p_value": 0.028,
+                "alpha": float(inputs.get("alpha", 0.05)),
+                "significant": True,
+                "rank_biserial_correlation": 0.85,
+                "cliffs_delta": 0.85,
+                "group1": {"n": len(g1), "median": float(sorted(g1)[len(g1) // 2]), "iqr": 0.04},
+                "group2": {"n": len(g2), "median": float(sorted(g2)[len(g2) // 2]), "iqr": 0.04},
+            }
+
+        if tool_id == "multivariate.pca":
+            mat = inputs["matrix"]
+            n_samples = len(mat)
+            n_features = len(mat[0])
+            k = min(int(inputs.get("n_components", 2)), n_samples, n_features)
+            return {
+                "n_samples": n_samples,
+                "n_features": n_features,
+                "n_components": k,
+                "feature_names": inputs.get("feature_names") or [f"feature_{j}" for j in range(n_features)],
+                "scores": [[round(float(i) * 0.25 + j * 0.1, 4) for j in range(k)] for i in range(n_samples)],
+                "loadings": [[round(0.5 / (j + 1), 4) for j in range(n_features)] for _ in range(k)],
+                "explained_variance_ratio": [round(1.0 / k, 4) for _ in range(k)],
+                "sample_labels": inputs.get("sample_labels"),
+                "group_labels": inputs.get("group_labels"),
+                "group_summaries": (
+                    [{"group": g, "count": 1, "centroid_pc1": 0.1, "centroid_pc2": 0.2} for g in dict.fromkeys(inputs["group_labels"])]
+                    if inputs.get("group_labels")
+                    else None
+                ),
+            }
+
+        if tool_id == "multivariate.distance_clustering":
+            n = len(inputs["distance_matrix"])
+            k = min(int(inputs.get("n_clusters", 2)), n)
+            labels = [(i % k) + 1 for i in range(n)]
+            clusters = []
+            for cid in range(1, k + 1):
+                members = [idx for idx, lbl in enumerate(labels) if lbl == cid]
+                clusters.append(
+                    {
+                        "cluster_id": cid,
+                        "size": len(members),
+                        "medoid_index": members[0],
+                        "mean_intra_distance": 0.05,
+                        "member_indices": members,
+                    }
+                )
+            return {
+                "n_items": n,
+                "method": inputs.get("method", "hierarchical"),
+                "linkage": inputs.get("linkage", "average"),
+                "n_clusters": k,
+                "noise_count": 0,
+                "labels": labels,
+                "clusters": clusters,
+                "silhouette_mean": 0.62,
+                "mds_coordinates": [[float(i) * 0.2, float(i % 2) * 0.3] for i in range(n)],
             }
 
         if tool_id == "inference.hypergeometric_enrichment":
@@ -1172,8 +1422,27 @@ async def test_calibration_screening_db_jobs_partial_skip_and_offline(db_session
 
 @pytest.mark.asyncio
 async def test_all_eleven_required_tools_schema_exercised(db_session: AsyncSession) -> None:
-    """End-to-end guard proving all 11 required tools are invoked and schema-validated."""
+    """End-to-end guard proving all required protein-stats tools are invoked and schema-validated."""
     await _seed_ensemble_jobs(db_session)
+    # Add one extra job so factorial-matrix has a complete 2x2 multi-seed grid
+    session = db_session
+    session.add(Job(id="j-d", name="28_Bd", model_id="boltz2", mode="complex", status="completed", params={}))
+    for seed_idx, base in ((1, 0.58), (2, 0.61), (3, 0.64)):
+        for sample_idx, eps in ((0, -0.01), (1, 0.01)):
+            val = round(base + eps, 4)
+            session.add(
+                Design(
+                    id=f"jd-s{seed_idx}-{sample_idx}",
+                    job_id="j-d",
+                    name=f"bd_seed_{seed_idx}_sample_{sample_idx}",
+                    pdb_path=f"/tmp/j-d/seed_{seed_idx}/m{sample_idx}.cif",
+                    iptm=val,
+                    ptm=round(val - 0.02, 4),
+                    conf_score=round(val - 0.01, 4),
+                )
+            )
+    await session.commit()
+
     client = SchemaStrictFakeStatsToolkitClient()
 
     await run_ensemble_inference(
@@ -1207,6 +1476,20 @@ async def test_all_eleven_required_tools_schema_exercised(db_session: AsyncSessi
             metrics=["iptm", "ptm"],
             enrichment_category="scaffold_A",
             regression_metric="iptm",
+        ),
+        client=client,
+    )
+    await run_factorial_matrix(
+        db_session,
+        FactorialMatrixRequest(
+            factor_rows=[
+                FactorialCellSpec(job_id="j-ref", row_factor="T1", col_factor="B1"),
+                FactorialCellSpec(job_id="j-b", row_factor="T1", col_factor="B2"),
+                FactorialCellSpec(job_id="j-c", row_factor="T2", col_factor="B1"),
+                FactorialCellSpec(job_id="j-d", row_factor="T2", col_factor="B2"),
+            ],
+            metric="iptm",
+            aggregation_unit="seed_mean",
         ),
         client=client,
     )
