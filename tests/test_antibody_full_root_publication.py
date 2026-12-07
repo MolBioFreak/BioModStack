@@ -14,6 +14,14 @@ import sys
 
 import pytest
 
+
+def _require_nextflow_jar() -> str:
+    jar = os.environ.get('BMS_TEST_NEXTFLOW_JAR', '').strip()
+    if not jar or not Path(jar).is_file():
+        pytest.skip('BMS_TEST_NEXTFLOW_JAR not configured to an offline Nextflow JAR')
+    return jar
+
+
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -48,7 +56,7 @@ def test_native_full_root_publication_and_readback(tmp_path, monkeypatch, valida
     # the same returned bytes are ingested below using the actual API service.
     shim.write_text(f'#!/bin/bash\ncase "$1" in\n"{ROOT}/scripts/result_ingester.py"|"{ROOT}/scripts/stage_reporter.py") exit 0;;\nesac\nexec "{sys.executable}" "$@"\n')
     shim.chmod(0o755)
-    run = subprocess.run(['java', '-jar', os.environ['BMS_TEST_NEXTFLOW_JAR'], 'run', str(harness),
+    run = subprocess.run(['java', '-jar', _require_nextflow_jar(), 'run', str(harness),
         '-c', str(config), '-params-file', str(params), '-work-dir', str(tmp_path / 'work'), '-ansi-log', 'false'],
         cwd=tmp_path, env=dict(os.environ, NXF_OFFLINE='true', NXF_DISABLE_CHECK_LATEST='true',
             PATH=str(shim_dir) + os.pathsep + os.environ['PATH']), capture_output=True, text=True, timeout=150)

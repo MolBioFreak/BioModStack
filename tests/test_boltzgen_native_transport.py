@@ -6,6 +6,15 @@ import subprocess
 import sys
 
 import numpy as np
+import pytest
+
+
+def _require_nextflow_jar() -> str:
+    jar = os.environ.get('BMS_TEST_NEXTFLOW_JAR', '').strip()
+    if not jar or not Path(jar).is_file():
+        pytest.skip('BMS_TEST_NEXTFLOW_JAR not configured to an offline Nextflow JAR')
+    return jar
+
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'scripts'))
@@ -28,7 +37,7 @@ def test_native_bytes_survive_literal_filter_staging(tmp_path, monkeypatch):
               'boltzgen_filter_biased': False, 'boltzgen_budget': 1, 'boltzgen_alpha': 0,
               'boltzgen_metrics_override': 'design_ptm=none affinity_probability=none filter_rmsd=none'}
     params_file = tmp_path / 'params.json'; params_file.write_text(json.dumps(params))
-    jar = os.environ['BMS_TEST_NEXTFLOW_JAR']
+    jar = _require_nextflow_jar()
     env = dict(os.environ, NXF_OFFLINE='true', NXF_DISABLE_CHECK_LATEST='true',
                PATH=str(Path(sys.executable).parent) + os.pathsep + os.environ['PATH'])
     result = subprocess.run(['java', '-jar', jar, 'run', str(harness), '-c', str(config), '-params-file', str(params_file),

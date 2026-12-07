@@ -14,6 +14,14 @@ from schemas import JobCreate
 from services.nextflow import compile_job_nextflow_invocation, compile_nextflow_invocation
 from services.remote_execution.bundle import compile_remote_dependencies
 
+
+def _require_nextflow_jar() -> str:
+    jar = os.environ.get('BMS_TEST_NEXTFLOW_JAR', '').strip()
+    if not jar or not Path(jar).is_file():
+        pytest.skip('BMS_TEST_NEXTFLOW_JAR not configured to an offline Nextflow JAR')
+    return jar
+
+
 ROOT = Path(__file__).resolve().parents[3]
 ROWS = [('fampnn', mode) for mode in ('design', 'fixed_backbone', 'binder_design')] + [('proteinmpnn', 'design')]
 
@@ -158,7 +166,7 @@ def test_real_nextflow_params_document_preserves_empty_false_zero(tmp_path):
     harness = tmp_path / 'read-params.nf'
     harness.write_text("nextflow.enable.dsl=2\nworkflow { println('PARAMS=' + groovy.json.JsonOutput.toJson([omit:params.mpnn_omitAAs,noise:params.mpnn_backbone_noise,cycles:params.mpnn_relax_max_cycles,engine:params.sequence_design_engine])) }\n")
     config = tmp_path / 'minimal.config'; config.write_text('process.executor="local"\n')
-    result = subprocess.run(['java', '-jar', os.environ['BMS_TEST_NEXTFLOW_JAR'], '-C', str(config),
+    result = subprocess.run(['java', '-jar', _require_nextflow_jar(), '-C', str(config),
         'run', str(harness), '-params-file', str(tmp_path / 'compiled/.sequence-design-settings.json'),
         '-w', str(tmp_path / 'work')], cwd=tmp_path, text=True, capture_output=True, timeout=120)
     assert result.returncode == 0, result.stdout + result.stderr
@@ -313,7 +321,7 @@ async def test_actual_compiled_command_native_wrapper_and_sqlite_consumer(admiss
     config = tmp_path / 'offline.config'
     config.write_text('process.executor="local"\nprocess.cpus=1\nprocess.memory="128 MB"\n'
                       'apptainer.enabled=false\nsingularity.enabled=false\ndocker.enabled=false\n')
-    command = ['java', '-jar', os.environ['BMS_TEST_NEXTFLOW_JAR'],
+    command = ['java', '-jar', _require_nextflow_jar(),
                '-C', str(ROOT / 'nextflow.config') + ',' + str(config), *command[1:],
                '-with-trace', str(tmp_path / 'native-trace.tsv')]
     result = subprocess.run(command, cwd=ROOT, env=helper.install_scientific_doubles(tmp_path),

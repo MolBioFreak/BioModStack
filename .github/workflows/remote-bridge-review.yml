@@ -35,6 +35,15 @@ jobs:
           enable-cache: false
       - name: Build pinned PRoot transport binary into local runtime cache
         run: python3 containers/transport/proot/build.py
+      - name: Run pinned PRoot transport tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          (cd platform/api && uv sync --frozen --group dev)
+          "$PWD/platform/api/.venv/bin/python" -m pytest -vv --basetemp="$RUNNER_TEMP/proot-basetemp" \
+            tests/test_proot_readonly.py \
+            tests/test_proot_lazy.py \
+            --junitxml="$RUNNER_TEMP/remote-bridge-evidence/junit-proot.xml"
       - name: Run locked provisioning, transport, lifecycle, and multiworker tests
         working-directory: platform/api
         shell: bash

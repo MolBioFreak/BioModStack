@@ -29,23 +29,20 @@ REPO_ROOT = API_ROOT.parent.parent
 # without creating a repository-local symlink or copying the governed image.
 SIF_PATH = Path(os.environ.get("BMS_NGS_RUNTIME_SIF", str(REPO_ROOT / "apptainer" / "dorado.sif")))
 
-# Known tool paths (sandbox PATH is limited; tools live outside it)
-MICROMAMBA_BIN = Path.home() / "micromamba" / "bin"
-LOCAL_BIN = Path.home() / ".local" / "bin"
-
-# Directories to add to PATH when running Nextflow in local mode
-TOOL_DIRS = [
-    p for p in (MICROMAMBA_BIN, LOCAL_BIN)
-    if p.exists()
-]
+def _tool_dirs() -> list[Path]:
+    """Lazily inspect optional user tool directories only when executing runtime smoke."""
+    return [
+        p for p in (Path.home() / "micromamba" / "bin", Path.home() / ".local" / "bin")
+        if p.exists()
+    ]
 
 
 def _which(name: str) -> str | None:
-    """Like shutil.which but also checks known tool directories."""
+    """Like shutil.which but also checks optional user tool directories."""
     found = shutil.which(name)
     if found:
         return found
-    for d in TOOL_DIRS:
+    for d in _tool_dirs():
         candidate = d / name
         if candidate.exists():
             return str(candidate)
@@ -59,14 +56,9 @@ def _require_runtime_command(*names: str) -> None:
 
 
 def _detect_execution_mode() -> str:
-    """Return 'local', 'container', or 'skip' based on available tooling."""
-    # Prefer local mode when minimap2/samtools are available — the Singularity
-    # SIF extraction path fails in Alpine-based Nextflow containers (liblzo2).
+    """Return 'local', 'container', or skip based on available tooling."""
     if all(_which(command) is not None for command in ("minimap2", "samtools", "create_report")):
         return "local"
-    if MICROMAMBA_BIN.exists():
-        if all((MICROMAMBA_BIN / command).exists() for command in ("minimap2", "samtools", "create_report")):
-            return "local"
 
     has_container_engine = (
         _which("apptainer") is not None
@@ -138,6 +130,7 @@ def test_ont_fastq_qc_runtime_emits_core_artifacts(tmp_path: Path):
 
     env = os.environ.copy()
     env.update({
+        "NXF_HOME": str(tmp_path / "nxf-home"),
         "NXF_VER": "25.10.1",
         "NXF_OFFLINE": "true",
         "NXF_DISABLE_CHECK_LATEST": "true",
@@ -147,7 +140,7 @@ def test_ont_fastq_qc_runtime_emits_core_artifacts(tmp_path: Path):
     })
 
     # Add known tool dirs to PATH so subprocess can find nextflow + tools
-    extra = ":".join(str(d) for d in TOOL_DIRS)
+    extra = ":".join(str(d) for d in _tool_dirs())
     if extra:
         env["PATH"] = f"{extra}:{env['PATH']}"
 
@@ -176,7 +169,12 @@ def test_ont_fastq_qc_runtime_emits_core_artifacts(tmp_path: Path):
         def log_message(self, format: str, *args: object) -> None:
             return
 
-    reporter_server = ThreadingHTTPServer(("127.0.0.1", 0), StageReporterHandler)
+    try:
+        reporter_server = ThreadingHTTPServer(("127.0.0.1", 0), StageReporterHandler)
+    except Exception as exc:
+        if type(exc).__name__ == "SocketBlockedError":
+            pytest.skip("Localhost HTTP stage reporter unavailable inside route-free test netns")
+        raise
     reporter_thread = threading.Thread(target=reporter_server.serve_forever, daemon=True)
     reporter_thread.start()
     env["API_BASE_URL"] = f"http://127.0.0.1:{reporter_server.server_address[1]}"

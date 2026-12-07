@@ -10,6 +10,14 @@ import subprocess
 
 import pytest
 
+
+def _require_nextflow_jar() -> str:
+    jar = os.environ.get('BMS_TEST_NEXTFLOW_JAR', '').strip()
+    if not jar or not Path(jar).is_file():
+        pytest.skip('BMS_TEST_NEXTFLOW_JAR not configured to an offline Nextflow JAR')
+    return jar
+
+
 ROOT = Path(__file__).resolve().parents[3]
 
 
@@ -242,7 +250,7 @@ os.execv('/bin/bash', sys.argv[index:])
            'NXF_APPTAINER_CACHEDIR': str(tmp_path / 'images'), 'LAUNCH_SELECTION': str(tmp_path / 'observed-selection.json')}
     # The transport recorder is not a container/GPU qualification. It reads
     # the compiler hint at the exact scientific-launcher boundary.
-    result = subprocess.run(['java', '-jar', os.environ['BMS_TEST_NEXTFLOW_JAR'], 'run', str(tmp_path / 'main.nf'),
+    result = subprocess.run(['java', '-jar', _require_nextflow_jar(), 'run', str(tmp_path / 'main.nf'),
         '-c', str(tmp_path / 'fixture.config'), '-work-dir', str(tmp_path / 'work'), '-ansi-log', 'false'],
         cwd=tmp_path, env=env, text=True, capture_output=True, timeout=90)
     assert result.returncode == 0, result.stdout + result.stderr
@@ -252,7 +260,7 @@ os.execv('/bin/bash', sys.argv[index:])
 @pytest.mark.parametrize('module', ['ligandmpnn_design', 'protonpottsmpnn'])
 @pytest.mark.parametrize('backend', ['apptainer', 'udocker'])
 def test_explicit_launcher_emitted_argv(tmp_path, module, backend):
-    jar = os.environ['BMS_TEST_NEXTFLOW_JAR']
+    jar = _require_nextflow_jar()
     text = (ROOT / f'modules/{module}.nf').read_text().split('script:', 1)[1]
     end = text.rfind('"""') + 3
     script = tmp_path / 'render.groovy'

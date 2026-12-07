@@ -20,7 +20,10 @@ def _proot() -> Path:
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    return module.resolve_proot_binary()
+    try:
+        return module.resolve_proot_binary()
+    except FileNotFoundError as exc:
+        pytest.skip(f'PRoot binary not pre-built in local runtime cache: {exc}')
 
 
 def run_guest(code, *args):

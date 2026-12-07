@@ -14,19 +14,27 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+
+def _require_nextflow_jar() -> str:
+    jar = os.environ.get('BMS_TEST_NEXTFLOW_JAR', '').strip()
+    if not jar or not Path(jar).is_file():
+        raise unittest.SkipTest('BMS_TEST_NEXTFLOW_JAR not configured to an offline Nextflow JAR')
+    return jar
+
+
 ROOT=Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT/'scripts'))
 
 
 class Controls(unittest.TestCase):
     def setUp(self):
-        self.temp=tempfile.TemporaryDirectory(dir=os.environ['TMPDIR'])
+        self.temp=tempfile.TemporaryDirectory(dir=os.environ.get('TMPDIR'))
         self.work=Path(self.temp.name)
     def tearDown(self): self.temp.cleanup()
 
     def groovy(self, code):
         script=self.work/'probe.groovy';script.write_text(code)
-        result=subprocess.run(['java','-cp',os.environ['BMS_TEST_NEXTFLOW_JAR'],'groovy.ui.GroovyMain',str(script)],capture_output=True,text=True)
+        result=subprocess.run(['java','-cp',_require_nextflow_jar(),'groovy.ui.GroovyMain',str(script)],capture_output=True,text=True)
         self.assertEqual(result.returncode,0,result.stderr)
         return result.stdout
 

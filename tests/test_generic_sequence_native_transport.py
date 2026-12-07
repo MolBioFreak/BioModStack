@@ -16,6 +16,14 @@ import sys
 
 import pytest
 
+
+def _require_nextflow_jar() -> str:
+    jar = os.environ.get('BMS_TEST_NEXTFLOW_JAR', '').strip()
+    if not jar or not Path(jar).is_file():
+        pytest.skip('BMS_TEST_NEXTFLOW_JAR not configured to an offline Nextflow JAR')
+    return jar
+
+
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -250,8 +258,7 @@ else:
 
 
 def run_wrapper(tmp_path, engine, mode, override=None, text=None, marked=False):
-    jar = os.environ.get('BMS_TEST_NEXTFLOW_JAR')
-    assert jar and Path(jar).is_file(), 'BMS_TEST_NEXTFLOW_JAR must be the cached pinned Nextflow 25.10.1 JAR'
+    jar = _require_nextflow_jar()
     source=tmp_path/'subject.pdb'
     if text is None:
         text = (atom(1,'A',10)+atom(2,'A',15)) if engine == 'proteinmpnn' else (atom(1,'A',10)+atom(2,'B',21)+atom(3,'Z',77))

@@ -8,6 +8,14 @@ import sys
 import pytest
 import yaml
 
+
+def _require_nextflow_jar() -> str:
+    jar = os.environ.get('BMS_TEST_NEXTFLOW_JAR', '').strip()
+    if not jar or not Path(jar).is_file():
+        pytest.skip('BMS_TEST_NEXTFLOW_JAR not configured to an offline Nextflow JAR')
+    return jar
+
+
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from scripts.prep_boltzgen import preparation_parser, build_design_config
@@ -105,7 +113,7 @@ def test_literal_nextflow_preparation_handles_matching_source_names(tmp_path):
     config.write_text("process.executor = 'local'\nprocess.shell = ['/bin/bash', '-euo', 'pipefail']\n")
     env = dict(os.environ, NXF_OFFLINE='true', NXF_DISABLE_CHECK_LATEST='true',
         NXF_HOME=str(tmp_path / 'nxf'), PATH=str(Path(sys.executable).parent) + os.pathsep + os.environ['PATH'])
-    result = subprocess.run(['java', '-jar', os.environ['BMS_TEST_NEXTFLOW_JAR'], 'run', str(harness),
+    result = subprocess.run(['java', '-jar', _require_nextflow_jar(), 'run', str(harness),
         '-c', str(config), '-params-file', str(params_file), '-work-dir', str(tmp_path / 'work'), '-ansi-log', 'false'],
         cwd=tmp_path, env=env, capture_output=True, text=True, timeout=120)
     assert result.returncode == 0, result.stdout + result.stderr
@@ -187,7 +195,7 @@ def test_public_workflow_zero_yield_graph_with_explicit_non_science_runner(tmp_p
     (tmp_path / 'local.config').write_text("process.executor = 'local'\nprocess.shell = ['/bin/bash', '-euo', 'pipefail']\n")
     env = dict(os.environ, NXF_OFFLINE='true', NXF_DISABLE_CHECK_LATEST='true', NXF_HOME=str(tmp_path / 'nxf'),
         PATH=str(Path(sys.executable).parent) + os.pathsep + os.environ['PATH'])
-    result = subprocess.run(['java', '-jar', os.environ['BMS_TEST_NEXTFLOW_JAR'], 'run', str(tmp_path / 'public.nf'),
+    result = subprocess.run(['java', '-jar', _require_nextflow_jar(), 'run', str(tmp_path / 'public.nf'),
         '-c', str(tmp_path / 'local.config'), '-params-file', str(tmp_path / 'params.json'),
         '-work-dir', str(tmp_path / 'work'), '-with-trace', str(tmp_path / 'trace.txt'), '-ansi-log', 'false'],
         cwd=tmp_path, env=env, capture_output=True, text=True, timeout=120)

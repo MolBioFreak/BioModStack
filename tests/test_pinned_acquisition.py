@@ -81,18 +81,18 @@ def source():
             else:
                 self.wfile.write(payload[offset:])
     server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
-    worker = threading.Thread(target=server.serve_forever)
+    worker = threading.Thread(target=server.serve_forever, daemon=True)
     worker.start()
-    authority = f'127.0.0.1:{server.server_port}'
-    artifact = Artifact('fixture', 'image', f'http://{authority}/bytes',
-                        hashlib.sha256(PAYLOAD).hexdigest(), len(PAYLOAD),
-                        authority, 'TEST-ONLY-NOT-RELEASE-APPROVAL')
     try:
+        authority = f'127.0.0.1:{server.server_port}'
+        artifact = Artifact('fixture', 'image', f'http://{authority}/bytes',
+                            hashlib.sha256(PAYLOAD).hexdigest(), len(PAYLOAD),
+                            authority, 'TEST-ONLY-NOT-RELEASE-APPROVAL')
         yield artifact, Handler
     finally:
         server.shutdown()
         server.server_close()
-        worker.join()
+        worker.join(timeout=5)
 
 
 def test_oversize_rejection_cannot_be_laundered_by_resume(source, tmp_path):

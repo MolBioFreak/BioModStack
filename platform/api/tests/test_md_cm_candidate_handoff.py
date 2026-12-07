@@ -474,7 +474,7 @@ async def test_http_inspect_content_and_preview_routes_for_cm_candidate(
         await engine.dispose()
 
 
-@pytest.mark.anyio
+@pytest.mark.asyncio
 async def test_cm_candidate_nested_bioemu2_canonical_result_layout(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify _resolve_cm_candidate resolves real nested final/conformational_mapping/canonical_bioemu2/canonical_result layouts."""
     req_id = str(uuid.uuid4())

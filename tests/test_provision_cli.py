@@ -34,47 +34,47 @@ def cli(tmp_path, request):
             self.end_headers()
             self.wfile.write(body[offset:offset+5] if self.failed and self.path == '/member' else body[offset:])
     server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
-    thread = threading.Thread(target=server.serve_forever)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
-    home = tmp_path / 'home'
-    home.mkdir()
-    env = {**os.environ, 'HOME': str(home), 'XDG_CONFIG_HOME': str(home / 'config'),
-           'XDG_STATE_HOME': str(home / 'state'), 'XDG_DATA_HOME': str(home / 'data'),
-           'BMS_CONTAINER_DIR': str(tmp_path / 'images'), 'BMS_WEIGHTS': str(tmp_path / 'weights')}
-    for key in list(env):
-        if key.startswith('BMS_') and key not in {'BMS_CONTAINER_DIR', 'BMS_WEIGHTS'}:
-            del env[key]
-    authority = f'127.0.0.1:{server.server_port}'
-    entries = []
-    for kind, path, member in [('image', f'{model_id}.sif', None), ('weights', model_id,
-                               'checkpoint/protenix-v2.pt' if model_id == 'protenix' else 'nested/model.bin')]:
-        entries.append({'artifact_id': f'fixture-{kind}', 'dependency': {'kind': kind, 'relative_path': path},
-                        'url': f'http://{authority}/' + ('image' if kind == 'image' else 'member'),
-                        'sha256': hashlib.sha256(Handler.payload).hexdigest(), 'size_bytes': len(Handler.payload),
-                        'source_authority': authority, 'approval_ref': 'TEST-ONLY-NOT-APPROVAL',
-                        'license_id': 'TEST-LICENSE' if member else None, 'member_path': member})
-    fixture = tmp_path / 'fixture.json'
-    fixture.write_text(json.dumps({'entries': entries, 'model_id': model_id}))
-    bindir = tmp_path / 'bin'
-    bindir.mkdir()
-    python = bindir / 'python3'
-    python.write_text(f'#!{sys.executable}\nimport runpy, sys\nsys.argv = [{str(ROOT / "tests/provision_cli_fixture_harness.py")!r}, {str(fixture)!r}, *sys.argv[1:]]\nrunpy.run_path(sys.argv[0], run_name="__main__")\n')
-    python.chmod(0o700)
-    env['PATH'] = str(bindir) + os.pathsep + os.environ['PATH']
-    def run(action, *args, production=False):
-        selected_env = dict(env)
-        if production:
-            selected_env['PATH'] = str(Path(sys.executable).parent) + os.pathsep + os.environ['PATH']
-        result = subprocess.run(['bash', str(ROOT / 'start_ui.sh'), action, '--json', '--model', model_id, *args],
-                                env=selected_env, text=True, capture_output=True, timeout=20)
-        assert result.returncode in (0, 3), result.stderr
-        return result.returncode, json.loads(result.stdout)
     try:
+        home = tmp_path / 'home'
+        home.mkdir()
+        env = {**os.environ, 'HOME': str(home), 'XDG_CONFIG_HOME': str(home / 'config'),
+               'XDG_STATE_HOME': str(home / 'state'), 'XDG_DATA_HOME': str(home / 'data'),
+               'BMS_CONTAINER_DIR': str(tmp_path / 'images'), 'BMS_WEIGHTS': str(tmp_path / 'weights')}
+        for key in list(env):
+            if key.startswith('BMS_') and key not in {'BMS_CONTAINER_DIR', 'BMS_WEIGHTS'}:
+                del env[key]
+        authority = f'127.0.0.1:{server.server_port}'
+        entries = []
+        for kind, path, member in [('image', f'{model_id}.sif', None), ('weights', model_id,
+                                   'checkpoint/protenix-v2.pt' if model_id == 'protenix' else 'nested/model.bin')]:
+            entries.append({'artifact_id': f'fixture-{kind}', 'dependency': {'kind': kind, 'relative_path': path},
+                            'url': f'http://{authority}/' + ('image' if kind == 'image' else 'member'),
+                            'sha256': hashlib.sha256(Handler.payload).hexdigest(), 'size_bytes': len(Handler.payload),
+                            'source_authority': authority, 'approval_ref': 'TEST-ONLY-NOT-APPROVAL',
+                            'license_id': 'TEST-LICENSE' if member else None, 'member_path': member})
+        fixture = tmp_path / 'fixture.json'
+        fixture.write_text(json.dumps({'entries': entries, 'model_id': model_id}))
+        bindir = tmp_path / 'bin'
+        bindir.mkdir()
+        python = bindir / 'python3'
+        python.write_text(f'#!{sys.executable}\nimport runpy, sys\nsys.argv = [{str(ROOT / "tests/provision_cli_fixture_harness.py")!r}, {str(fixture)!r}, *sys.argv[1:]]\nrunpy.run_path(sys.argv[0], run_name="__main__")\n')
+        python.chmod(0o700)
+        env['PATH'] = str(bindir) + os.pathsep + os.environ['PATH']
+        def run(action, *args, production=False):
+            selected_env = dict(env)
+            if production:
+                selected_env['PATH'] = str(Path(sys.executable).parent) + os.pathsep + os.environ['PATH']
+            result = subprocess.run(['bash', str(ROOT / 'start_ui.sh'), action, '--json', '--model', model_id, *args],
+                                    env=selected_env, text=True, capture_output=True, timeout=20)
+            assert result.returncode in (0, 3), result.stderr
+            return result.returncode, json.loads(result.stdout)
         yield run, Handler, tmp_path, env, fixture
     finally:
         server.shutdown()
         server.server_close()
-        thread.join()
+        thread.join(timeout=5)
         for p in tmp_path.rglob('*'):
             if p.is_dir():
                 p.chmod(0o700)

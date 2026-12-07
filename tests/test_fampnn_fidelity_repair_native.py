@@ -18,18 +18,28 @@ import unittest
 from types import SimpleNamespace
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / 'scripts'))
 NATIVE = Path(os.environ.get('BMS_G09_FAMPNN_SOURCE', '/app/fampnn'))
-sys.path.insert(0, str(NATIVE))
-os.environ['CUDA_VISIBLE_DEVICES'] = ''
-socket.socket.connect = lambda *a, **kw: (_ for _ in ()).throw(AssertionError('network prohibited'))
-import numpy as np
-import pandas as pd
-import torch
-from fampnn import sampling_utils
-from fampnn.data import protein
-from fampnn.data.data import load_feats_from_pdb
-from fampnn.model import sd_model
+if str(ROOT / 'scripts') not in sys.path:
+    sys.path.insert(0, str(ROOT / 'scripts'))
+if NATIVE.is_dir() and str(NATIVE) not in sys.path:
+    sys.path.insert(0, str(NATIVE))
+
+try:
+    import numpy as np
+    import pandas as pd
+    import torch
+    from fampnn import sampling_utils
+    from fampnn.data import protein
+    from fampnn.data.data import load_feats_from_pdb
+    from fampnn.model import sd_model
+except ImportError as _exc:  # Container-only installed-native dependency
+    _MISSING_NATIVE_REASON = f'FAMPNN installed-native container environment required: {_exc}'
+    try:
+        import pytest as _pytest
+    except ImportError:
+        raise unittest.SkipTest(_MISSING_NATIVE_REASON) from _exc
+    _pytest.skip(_MISSING_NATIVE_REASON, allow_module_level=True)
+
 from prep_fampnn_constraints_generic import write_constraints, fampnn_correspondence
 from analyse_fampnn import average_per_residue_bfactor, compute_psce_profile, psce_policy, predicted_sidechain_summary
 from analyse_fampnn_seq_probs import analyze_sample_pkl
@@ -51,9 +61,19 @@ def definition(text, name, scope):
 
 class FidelityRepair(unittest.TestCase):
     def setUp(self):
-        self.temp = tempfile.TemporaryDirectory(dir=os.environ['TMPDIR'])
+        self._prev_cuda = os.environ.get('CUDA_VISIBLE_DEVICES')
+        os.environ['CUDA_VISIBLE_DEVICES'] = ''
+        self._orig_socket_connect = socket.socket.connect
+        socket.socket.connect = lambda *a, **kw: (_ for _ in ()).throw(AssertionError('network prohibited'))
+        self.temp = tempfile.TemporaryDirectory(dir=os.environ.get('TMPDIR'))
         self.work = Path(self.temp.name)
+
     def tearDown(self):
+        socket.socket.connect = self._orig_socket_connect
+        if self._prev_cuda is None:
+            os.environ.pop('CUDA_VISIBLE_DEVICES', None)
+        else:
+            os.environ['CUDA_VISIBLE_DEVICES'] = self._prev_cuda
         self.temp.cleanup()
 
     def test_public_csv_actual_native_reader_and_masks(self):

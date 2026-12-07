@@ -12,8 +12,14 @@ import {parseMetricPoints, parseScientificCohorts, validateScientificEnvelope, t
 
 const path = process.env.BMS_ANALYTICS_WIRE;
 const wire = path ? JSON.parse(readFileSync(path,'utf8')) : null;
+const originalAdapter = api.defaults.adapter;
 let root: ReturnType<typeof createRoot> | undefined;
-afterEach(async () => {if (root) await act(async()=>root!.unmount()); document.body.innerHTML='';});
+afterEach(async () => {
+    if (root) await act(async()=>root!.unmount());
+    root = undefined;
+    api.defaults.adapter = originalAdapter;
+    document.body.innerHTML='';
+});
 
 test('published SQLite API bytes reach the existing Custom charts and distributions', async () => {
     expect(wire, 'BMS_ANALYTICS_WIRE must be produced by the API fixture').not.toBeNull();

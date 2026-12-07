@@ -97,10 +97,38 @@ def default_network_namespace_active() -> bool:
     )
 
 
+def _is_pytest_cli_invocation() -> bool:
+    """Return True when sys.argv carries real pytest CLI arguments rather than python -c/-."""
+    if not sys.argv:
+        return False
+    prog = Path(sys.argv[0]).name
+    if prog in {"-c", "-", ""}:
+        return False
+    return "pytest" in prog or prog == "__main__.py"
+
+
+def _unshare_user_flag(unshare: str) -> str:
+    """Prefer --map-current-user (preserves non-root POSIX checks) when supported."""
+    probe = subprocess.run(
+        [unshare, "--user", "--map-current-user", "--net", "true"],
+        check=False,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    return "--map-current-user" if probe.returncode == 0 else "--map-root-user"
+
+
 def _enter_default_network_namespace() -> None:
     """Launch pytest in an unprivileged network namespace before collection."""
     if default_network_namespace_active():
         return
+    if not _is_pytest_cli_invocation():
+        raise pytest.UsageError(
+            "platform/api/tests/conftest.py cannot re-exec into a route-free network namespace "
+            "from an inline python -c/- invocation without discarding pytest.main() arguments; "
+            "invoke pytest via 'python -m pytest ...' or pre-enter a route-free netns with "
+            "unshare --user --map-current-user --net."
+        )
     unshare = shutil.which("unshare")
     if unshare is None:
         raise pytest.UsageError(
@@ -112,7 +140,7 @@ def _enter_default_network_namespace() -> None:
     argv = [
         unshare,
         "--user",
-        "--map-root-user",
+        _unshare_user_flag(unshare),
         "--net",
         sys.executable,
         "-m",
@@ -124,19 +152,13 @@ def _enter_default_network_namespace() -> None:
             argv,
             env=environment,
             check=False,
-            text=True,
-            capture_output=True,
+            stdout=sys.__stdout__,
+            stderr=sys.__stderr__,
         )
     except OSError as exc:
         raise pytest.UsageError(
             f"could not enter the required BioXP network namespace: {exc}"
         ) from exc
-    stdout = sys.__stdout__ or sys.stdout
-    stderr = sys.__stderr__ or sys.stderr
-    stdout.write(completed.stdout)
-    stderr.write(completed.stderr)
-    stdout.flush()
-    stderr.flush()
     return_code = (
         completed.returncode if completed.returncode >= 0 else 128 - completed.returncode
     )
@@ -439,7 +461,7 @@ def pytest_runtest_setup(item: pytest.Item) -> None:
             f"@pytest.mark.{_RUNTIME_INTEGRATION_MARKER} requires exact "
             f"{_RUNTIME_INTEGRATION_ENV}=1"
         )
-    if is_bioxp_test or is_live or is_authorized:
+    if is_bioxp_test or is_live:
         _disable_child_processes()
     else:
         # Safe children inherit the route-free namespace. Real runtime control

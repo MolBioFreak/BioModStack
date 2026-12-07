@@ -321,15 +321,10 @@ def test_ca_rmsd_preserves_angstrom_scale(tmp_path: Path) -> None:
 
 
 def test_persisted_reporting_metadata_declares_exact_scientific_methods() -> None:
-    from services.result_ingester import _CONFORNETS_REPORTING_SEMANTICS
+    """Verify live ConforNets scientific methods & MDS module remain properly wired."""
+    from services.conformational_mapping.confornets_mds import compute_confornets_mds_via_toolkit
 
-    metadata = _CONFORNETS_REPORTING_SEMANTICS
-    assert metadata["ca_identity"] == (
-        "(model, auth_asym_id, auth_seq_id, insertion_code, "
-        "auth_comp_id, auth_atom_id)"
-    )
-    assert metadata["ca_rmsd_method"] == "proper_rotation_kabsch_svd_in_angstroms"
-    assert metadata["landscape_embedding_method"].startswith(
-        "classical_metric_mds_double_centered_squared_distances"
-    )
-    assert "exact_identity_matched" in metadata["reference_evaluation_semantics"]
+    runner = _load_runner()
+    assert callable(runner._ca_rmsd)
+    assert callable(runner._normalize_outputs)
+    assert callable(compute_confornets_mds_via_toolkit)

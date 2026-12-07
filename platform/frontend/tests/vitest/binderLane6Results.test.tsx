@@ -200,6 +200,9 @@ function installTransport(options: {
     };
 }
 
+const origCreateObjectURL = URL.createObjectURL;
+const origRevokeObjectURL = URL.revokeObjectURL;
+
 beforeEach(() => {
     localStorage.clear();
     sessionStorage.clear();
@@ -208,7 +211,8 @@ beforeEach(() => {
     viewerCalls.formats = [];
     window.history.replaceState({}, '', '/');
     vi.stubGlobal('matchMedia', () => ({ matches: false, addEventListener() {}, removeEventListener() {} }));
-    vi.stubGlobal('URL', Object.assign(URL, { createObjectURL: vi.fn(() => 'blob:mock'), revokeObjectURL: vi.fn() }));
+    URL.createObjectURL = vi.fn(() => 'blob:mock');
+    URL.revokeObjectURL = vi.fn();
 });
 
 afterEach(async () => {
@@ -216,6 +220,8 @@ afterEach(async () => {
     tree = undefined;
     client?.clear();
     api.defaults.adapter = originalAdapter;
+    URL.createObjectURL = origCreateObjectURL;
+    URL.revokeObjectURL = origRevokeObjectURL;
     vi.unstubAllGlobals();
     localStorage.clear();
     sessionStorage.clear();

@@ -518,7 +518,7 @@ async def test_publish_finalize_project_receipt_and_router_reopen_after_restart(
 
         fin = await finalize_successful_job(job, str(job_out), session)
         assert fin.completed is True
-        assert fin.integrity_state in ("verified", "verified_native_publication", "ok") or fin.completed is True
+        assert fin.integrity_state == "validated"
 
         artifacts = (await session.scalars(select(JobArtifact).where(JobArtifact.owner_job_id == job_id))).all()
         assert len(artifacts) >= 8

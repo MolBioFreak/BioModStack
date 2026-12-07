@@ -6,6 +6,7 @@ import math
 import os
 from pathlib import Path
 import subprocess
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import patch
 
@@ -201,9 +202,15 @@ def test_no_t_u_conversion_or_imported_geometry():
 
 
 def test_unconfigured_optional_adapter(monkeypatch):
-    monkeypatch.delenv('BMS_MOLECULAR_GEOMETRY_BUNDLE',raising=False)
-    with pytest.raises(GeometryUnavailable,match='Selected RDKit graph provider is not installed'):
-        construct_geometry(MolecularGeometryRequest.model_validate(payload()))
+    from services.molecular_construction import ConstructionUnavailable
+
+    monkeypatch.delenv('BMS_MOLECULAR_GEOMETRY_BUNDLE', raising=False)
+    with patch('services.molecular_geometry.construct_graph', side_effect=ConstructionUnavailable('Selected RDKit graph provider is not installed')):
+        with pytest.raises(GeometryUnavailable, match='Selected RDKit graph provider is not installed'):
+            construct_geometry(MolecularGeometryRequest.model_validate(payload()))
+    with patch('services.molecular_geometry.construct_graph', return_value=SimpleNamespace()):
+        with pytest.raises(GeometryUnavailable, match='opt-in AmberTools wrapper bundle is not configured'):
+            construct_geometry(MolecularGeometryRequest.model_validate(payload()))
 
 
 @pytest.mark.asyncio

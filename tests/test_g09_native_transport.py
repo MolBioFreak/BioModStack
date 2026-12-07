@@ -12,6 +12,14 @@ import dataclasses
 import numpy as np
 
 
+def _require_nextflow_jar() -> str:
+    jar = os.environ.get('BMS_TEST_NEXTFLOW_JAR', '').strip()
+    if not jar or not Path(jar).is_file():
+        pytest.skip('BMS_TEST_NEXTFLOW_JAR not configured to an offline Nextflow JAR')
+    return jar
+
+
+
 @pytest.mark.parametrize('producer', ['ppiflow', 'fampnn'])
 def test_all_sealed_source_hooks_compile(producer):
     root = Path(os.environ['BMS_G09_' + producer.upper() + '_SOURCE'])
@@ -223,7 +231,7 @@ workflow {{
 }}
 ''')
     env = dict(os.environ, NXF_OFFLINE='true', NXF_HOME=str(tmp_path/'nxf'), BMS_SCIENTIFIC_ARTIFACT_ROOT=str(tmp_path/'artifacts'))
-    command = ['java', '-jar', os.environ['BMS_TEST_NEXTFLOW_JAR'], 'run', str(harness), '-work-dir', str(tmp_path/'work')]
+    command = ['java', '-jar', _require_nextflow_jar(), 'run', str(harness), '-work-dir', str(tmp_path/'work')]
     result = subprocess.run(command, cwd=tmp_path, env=env, capture_output=True, text=True, timeout=120)
     assert result.returncode == 0, result.stdout + result.stderr
     outputs = list((tmp_path/'work').glob('*/*/scores/native_maturation_score.json'))

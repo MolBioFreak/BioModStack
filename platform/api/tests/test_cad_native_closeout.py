@@ -12,6 +12,14 @@ from types import SimpleNamespace
 import pytest
 import yaml
 
+
+def _require_nextflow_jar() -> str:
+    jar = os.environ.get('BMS_TEST_NEXTFLOW_JAR', '').strip()
+    if not jar or not Path(jar).is_file():
+        pytest.skip('BMS_TEST_NEXTFLOW_JAR not configured to an offline Nextflow JAR')
+    return jar
+
+
 ROOT = Path(__file__).resolve().parents[3]
 
 
@@ -195,7 +203,7 @@ def test_la_shared_source_snapshot_keeps_motif_generations_distinct(tmp_path, mo
 
 @pytest.mark.parametrize('native_exit', [0, 7])
 def test_complexa_real_nextflow_collects_failure_without_success(tmp_path, native_exit):
-    jar=os.environ['BMS_TEST_NEXTFLOW_JAR']
+    jar=_require_nextflow_jar()
     closure=tmp_path/'closure'; closure.mkdir(); (closure/'request.json').write_text('{}')
     code=tmp_path/'code/scripts'; code.mkdir(parents=True)
     (code/'run_complexa_inference.py').write_text("import pathlib,sys\np=pathlib.Path('results');p.mkdir()\n(p/'manifest.json').write_text('partial fixture')\nsys.exit("+str(native_exit)+")\n")

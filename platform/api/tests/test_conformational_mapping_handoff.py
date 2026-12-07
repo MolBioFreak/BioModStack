@@ -81,13 +81,32 @@ def test_cm9_007_changed_key_distinct() -> None:
 
 
 def test_cm9_008_transactional_no_partial_registration() -> None:
-    prepared: list[dict] = []
-    try:
-        prepared.append(_prepare())
-        raise RuntimeError("registration boundary")
-    except RuntimeError:
-        prepared.clear()
-    assert prepared == []
+    import copy
+
+    ensemble, analysis, snapshot, structure_map = _authorities()
+    original_authorities = copy.deepcopy((ensemble, analysis, snapshot, structure_map))
+    valid_handoff = _prepare()
+
+    # A failing prepare_handoff must raise without mutating caller authority objects.
+    with pytest.raises(MutagenesisHandoffError, match="changed"):
+        prepare_handoff(
+            ensemble=ensemble,
+            analysis=analysis,
+            complex_snapshot=snapshot,
+            structure_map=structure_map,
+            source_row_key=analysis["results"][0]["source_row_key"],
+            substitution="V",
+            feature_policy={"mode": "regenerate_mutated_protein_v1", "protein_msa_enabled": True, "templates_enabled": False, "rna_msa_enabled": False},
+            resampling_settings={"ordered_seeds": [101, 202], "samples_per_seed": 2, "runtime_policy": {"use_default_params": True}},
+            expected_source_hashes={"ensemble": "0" * 64, "analysis": "0" * 64, "complex": "0" * 64, "structure_map": "0" * 64},
+        )
+    assert (ensemble, analysis, snapshot, structure_map) == original_authorities
+
+    # canonical_handoff_set must fail atomically when any item in a batch is invalid.
+    broken_handoff = copy.deepcopy(valid_handoff)
+    broken_handoff.pop("idempotency_key")
+    with pytest.raises((MutagenesisHandoffError, KeyError, ValueError)):
+        canonical_handoff_set([valid_handoff, broken_handoff])
 
 
 def test_cm9_009_handoff_carries_ranking_and_lineage() -> None:

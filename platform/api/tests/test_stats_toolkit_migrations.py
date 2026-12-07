@@ -209,20 +209,22 @@ def test_md_replica_convergence_diagnostics_delegates_durable_run(monkeypatch: p
     assert diag["replicas"][0]["stats_run"]["run_id"] == "run-md-conv-0"
 
 
-def _live_stats_toolkit_reachable() -> bool:
+def _require_live_stats_toolkit() -> str:
+    """Opt-in runtime gate: never probe localhost during pytest import/collection."""
+    if os.environ.get("BMS_LIVE_STATS_TOOLKIT_TESTS") != "1":
+        pytest.skip("Set BMS_LIVE_STATS_TOOLKIT_TESTS=1 to run live Stats Toolkit integration tests")
     url = (os.environ.get("BMS_STATS_TOOLKIT_URL") or "http://127.0.0.1:18181").rstrip("/")
     try:
         resp = httpx.get(f"{url}/health/ready", timeout=1.5)
-        return resp.status_code == 200
-    except Exception:
-        return False
+        if resp.status_code != 200:
+            pytest.skip(f"Live Stats Toolkit at {url} returned HTTP {resp.status_code}")
+    except Exception as exc:
+        pytest.skip(f"Live Stats Toolkit service not reachable in this test namespace: {exc}")
+    return url
 
 
-@pytest.mark.skipif(
-    not _live_stats_toolkit_reachable(),
-    reason="Live Stats Toolkit service not reachable in this test namespace",
-)
 def test_live_stats_toolkit_end_to_end_migrations() -> None:
+    live_url = _require_live_stats_toolkit()
     items = {("t", idx): {"strata": {seed: {"valid_inner": ["0"], "mean": float(10 - idx)}
                                 for seed in ("1", "2", "3")}} for idx in range(5)}
     rank = _rank_stability(
@@ -233,7 +235,7 @@ def test_live_stats_toolkit_end_to_end_migrations() -> None:
         common_minimum=3,
     )
     assert rank.value == pytest.approx(1.0)
-    client = StatsToolkitClient(base_url=os.environ.get("BMS_STATS_TOOLKIT_URL", "http://127.0.0.1:18181"))
+    client = StatsToolkitClient(base_url=live_url)
     assert rank.summary_run is not None
     assert client.read_run_outputs(rank.summary_run["run_id"])["columns"]["spearman"]["median"] == rank.value
     assert len(rank.common) == 5 and len(rank.pairwise) == 3 and not rank.excluded
@@ -270,15 +272,15 @@ def test_live_stats_toolkit_end_to_end_migrations() -> None:
     assert diag["replicas"][0]["converged"] is True
 
 
-@pytest.mark.skipif(not _live_stats_toolkit_reachable(), reason="Live Stats Toolkit service not reachable in this test namespace")
 def test_live_cm_report_references_final_statistic() -> None:
+    live_url = _require_live_stats_toolkit()
     from services.conformational_mapping.analysis import analyze_landscapes
     from test_step5_cm_md_confornets import _make_cm_fixture
 
     ensemble, landscapes, policy = _make_cm_fixture()
     report = analyze_landscapes(ensemble, landscapes, policy=policy)
     refs = {ref["role"]: ref for ref in report["stats_runs"]}
-    client = StatsToolkitClient(base_url=os.environ.get("BMS_STATS_TOOLKIT_URL", "http://127.0.0.1:18181"))
+    client = StatsToolkitClient(base_url=live_url)
     summary = refs["rank_stability:t1"]
     correlation = refs["rank_correlations:t1"]
     assert summary["tool_id"] == "descriptive.summary"

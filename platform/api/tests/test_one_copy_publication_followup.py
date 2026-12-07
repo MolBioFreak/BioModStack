@@ -13,7 +13,14 @@ import pytest
 from services.frustratometer import reader as frustra_reader
 from services.scientific_artifacts import writer
 from scripts.lib.local_msa import cache
-from test_remote_close_confornets import staged, package_fixture, upstream_namespace, adapter, compiled as confor_compiled
+from test_remote_close_confornets import (
+    _resolve_java_17_plus,
+    adapter,
+    compiled as confor_compiled,
+    package_fixture,
+    staged,
+    upstream_namespace,
+)
 
 ROOT = Path(__file__).resolve().parents[3]
 JAR = Path(os.environ.get('BMS_TEST_NEXTFLOW_JAR', str(Path.home() / '.nextflow' / 'framework' / '25.10.1' / 'nextflow-25.10.1-one.jar')))
@@ -134,8 +141,9 @@ def test_real_nextflow_parent_stage_preview_and_shell(tmp_path, record_property)
         assert jar.is_file(), f'BMS_TEST_NEXTFLOW_JAR missing: {jar}'
     elif not jar.is_file():
         pytest.skip('offline Nextflow jar not installed; set BMS_TEST_NEXTFLOW_JAR')
-    if shutil.which('java') is None:
-        pytest.skip('java executable not installed on PATH')
+    java_bin = _resolve_java_17_plus()
+    if java_bin is None:
+        pytest.skip('Java 17+ runtime not available for Nextflow execution')
     source = tmp_path / 'source.pdb'; source.write_bytes(b'ATOM\n'); source.chmod(0o444)
     pipeline = tmp_path / 'probe.nf'
     pipeline.write_text(
@@ -146,8 +154,14 @@ def test_real_nextflow_parent_stage_preview_and_shell(tmp_path, record_property)
         f'workflow {{ StageFrustratometerParentCandidate(Channel.of(tuple([candidate_id:{chr(39)}c1{chr(39)}, parent_job_id:{chr(39)}p1{chr(39)}, parent_workflow_id:{chr(39)}structure_prediction{chr(39)}, producer_stage:{chr(39)}native{chr(39)}, producer_candidate_key:{chr(39)}c1{chr(39)}], file({chr(39)}{source}{chr(39)})))) }}\n'
     )
     config = tmp_path / 'probe.config'; config.write_text('process.executor = "local"\n')
-    env = dict(os.environ, NXF_HOME=str(tmp_path / 'nxfhome'))
-    command = ['java', '-jar', str(jar), '-log', str(tmp_path / 'nextflow.log'), 'run', str(pipeline),
+    java_home = str(java_bin.resolve().parent.parent)
+    env = dict(
+        os.environ,
+        NXF_HOME=str(tmp_path / 'nxfhome'),
+        JAVA_HOME=java_home,
+        PATH=f"{java_bin.parent}:{os.environ.get('PATH', '')}",
+    )
+    command = [str(java_bin), '-jar', str(jar), '-log', str(tmp_path / 'nextflow.log'), 'run', str(pipeline),
                '-c', str(config), '-work-dir', str(tmp_path / 'work')]
     for extra in (['-preview'], []):
         result = subprocess.run(command + extra, cwd=tmp_path, env=env, capture_output=True, text=True, timeout=120)

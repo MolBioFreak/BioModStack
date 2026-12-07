@@ -75,25 +75,21 @@ def test_pae_params_and_job_scope_are_normalized() -> None:
     }
 
 
-def test_analysis_artifact_manifest_uses_analysis_cache_root() -> None:
-    previous_bms_data = os.environ.get("BMS_DATA")
-    with TemporaryDirectory() as tmpdir:
-        os.environ["BMS_DATA"] = tmpdir
-        run = SimpleNamespace(
-            id="run-123",
-            subject_kind="design",
-            subject_id="design-abc",
-            analysis_type="structure_summary",
-            cache_key="cache-xyz",
-        )
-        manifest = build_artifact_manifest_for_run(run)
-        assert str(manifest["cache_dir"]).startswith("analysis_cache/")
-        assert str(manifest["result_json"]).endswith("/result.json")
-        assert str(manifest["summary_json"]).endswith("/summary.json")
-    if previous_bms_data is None:
-        os.environ.pop("BMS_DATA", None)
-    else:
-        os.environ["BMS_DATA"] = previous_bms_data
+def test_analysis_artifact_manifest_uses_analysis_cache_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("BMS_DATA", str(tmp_path))
+    run = SimpleNamespace(
+        id="run-123",
+        subject_kind="design",
+        subject_id="design-abc",
+        analysis_type="structure_summary",
+        cache_key="cache-xyz",
+    )
+    manifest = build_artifact_manifest_for_run(run)
+    assert str(manifest["cache_dir"]).startswith("analysis_cache/")
+    assert str(manifest["result_json"]).endswith("/result.json")
+    assert str(manifest["summary_json"]).endswith("/summary.json")
 
 
 def test_serialize_analysis_run_missing_returns_missing_status() -> None:

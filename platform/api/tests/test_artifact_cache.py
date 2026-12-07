@@ -108,12 +108,19 @@ def test_concurrent_single_publication(tmp_path):
     ctx = multiprocessing.get_context('fork')
     output = ctx.Queue()
     children = [ctx.Process(target=_concurrent, args=(root, identity(data), source, output)) for _ in range(4)]
-    for child in children:
-        child.start()
-    for child in children:
-        child.join(15)
-        assert child.exitcode == 0
-    assert sorted(output.get(timeout=1) for _ in children) == [False, True, True, True]
+    try:
+        for child in children:
+            child.start()
+        for child in children:
+            child.join(15)
+            assert child.exitcode == 0
+        assert sorted(output.get(timeout=1) for _ in children) == [False, True, True, True]
+    finally:
+        for child in children:
+            if child.is_alive():
+                child.kill()
+                child.join(5)
+        output.close()
 
 
 def test_symlink_and_traversal_rejected(tmp_path):

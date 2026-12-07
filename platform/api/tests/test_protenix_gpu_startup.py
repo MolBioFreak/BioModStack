@@ -7,6 +7,14 @@ import sys
 
 import pytest
 
+
+def _require_nextflow_jar() -> str:
+    jar = os.environ.get('BMS_TEST_NEXTFLOW_JAR', '').strip()
+    if not jar or not Path(jar).is_file():
+        pytest.skip('BMS_TEST_NEXTFLOW_JAR not configured to an offline Nextflow JAR')
+    return jar
+
+
 ROOT = Path(__file__).resolve().parents[3]
 WRAPPER = ROOT / 'scripts/run_protenix_inference.py'
 
@@ -133,7 +141,7 @@ def test_actual_module_prediction_command_consumes_wrapper(native, process, case
     groovy = root / 'command.groovy'
     groovy.write_text('\n'.join(f'def {k} = new groovy.json.JsonSlurper().parseText({json.dumps(json.dumps(v))})'
         for k, v in bindings.items()) + '\nprint """' + command + '"""\n')
-    rendered = subprocess.run(['java', '-cp', os.environ['BMS_TEST_NEXTFLOW_JAR'],
+    rendered = subprocess.run(['java', '-cp', _require_nextflow_jar(),
         'groovy.ui.GroovyMain', str(groovy)], cwd=root, capture_output=True, text=True, timeout=30)
     assert rendered.returncode == 0, rendered.stderr
     result = subprocess.run(['bash', '-euo', 'pipefail', '-c', rendered.stdout],

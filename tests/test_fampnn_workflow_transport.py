@@ -13,6 +13,14 @@ from pathlib import Path
 import numpy as np
 import pytest
 
+
+def _require_nextflow_jar() -> str:
+    jar = os.environ.get('BMS_TEST_NEXTFLOW_JAR', '').strip()
+    if not jar or not Path(jar).is_file():
+        pytest.skip('BMS_TEST_NEXTFLOW_JAR not configured to an offline Nextflow JAR')
+    return jar
+
+
 ROOT = Path(__file__).resolve().parents[1]
 DIALECT = 'fampnn-18363df253dbeb7b2cb963daf7a732fbaa25157d'
 
@@ -20,8 +28,7 @@ DIALECT = 'fampnn-18363df253dbeb7b2cb963daf7a732fbaa25157d'
 @pytest.mark.parametrize('deferred', [False, True])
 @pytest.mark.parametrize('missing_pkl_directory', [False, True])
 def test_real_module_transports_marked_policy_and_runs_analyzer(tmp_path, deferred, missing_pkl_directory):
-    jar = os.environ.get('BMS_TEST_NEXTFLOW_JAR')
-    assert jar and Path(jar).is_file(), 'Set BMS_TEST_NEXTFLOW_JAR to a native Nextflow 25.10.1 jar (no Docker wrapper)'
+    jar = _require_nextflow_jar()
     launcher = ['java', '-jar', jar]
     source = tmp_path / 'input.pdb'
     source.write_text('ATOM      1  CA  ALA Z  10       0.000   0.000   0.000  1.00 20.00           C\n')
@@ -125,8 +132,7 @@ else:
 
 
 def test_workflow_and_child_authority_gates(tmp_path):
-    jar = os.environ.get('BMS_TEST_NEXTFLOW_JAR')
-    assert jar and Path(jar).is_file(), 'Set BMS_TEST_NEXTFLOW_JAR for Groovy authority-gate acceptance'
+    jar = _require_nextflow_jar()
     script = tmp_path / 'authority.groovy'
     script.write_text('''
 assert FampnnAnalysisPolicy.forWorkflow([:], 'protein_design', 'declared_protein_inputs') == [:]
@@ -178,8 +184,7 @@ def test_real_antibody_prep_publishes_parent_owned_chain(tmp_path):
     """Real Nextflow prep/publication; only the geometry engine is doubled."""
     sys.path.insert(0, str(ROOT/'scripts'))
     from antibody_fampnn_provenance import native_export, NATIVE_SOURCES, input_sources
-    jar = os.environ.get('BMS_TEST_NEXTFLOW_JAR')
-    assert jar and Path(jar).is_file()
+    jar = _require_nextflow_jar()
     source = tmp_path/'native.pdb'
     atom = 'ATOM      1  CA  ALA H   1       0.000   0.000   0.000  1.00 20.00           C'
     framework = tmp_path/'framework.pdb'; framework.write_text(atom)

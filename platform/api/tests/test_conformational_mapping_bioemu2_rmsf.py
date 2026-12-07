@@ -699,8 +699,8 @@ def test_mobile_regions_cap_at_6_multichain_and_zero_variance() -> None:
     assert regions[3]["chain_id"] == "A" and regions[3]["start_seq_id"] == 40 and regions[3]["end_seq_id"] == 40
 
 
-def test_readonly_real_persisted_2375507f_ensemble() -> None:
-    """Read-only verification against real persisted 1UBQ BioEmu2 rollout ensemble when present on host."""
+def test_readonly_real_persisted_bioemu2_ensemble() -> None:
+    """Read-only verification against a persisted BioEmu2 rollout ensemble when configured via env."""
     raw_dir = os.environ.get("BMS_REAL_BIOEMU2_RESULT_DIR", "").strip()
     if not raw_dir:
         pytest.skip("BMS_REAL_BIOEMU2_RESULT_DIR not set")

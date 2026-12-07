@@ -1,10 +1,16 @@
 from __future__ import annotations
 
 import importlib
+import json
 import logging
+from pathlib import Path
+import subprocess
+import sys
 import warnings
 
 from pydantic.warnings import PydanticDeprecatedSince20
+
+API_ROOT = Path(__file__).resolve().parents[1]
 
 
 PYDANTIC_SCHEMA_MODULES = [
@@ -18,10 +24,23 @@ PYDANTIC_SCHEMA_MODULES = [
 
 
 def test_schema_modules_do_not_emit_pydantic_v2_config_deprecations() -> None:
-    with warnings.catch_warnings():
-        warnings.simplefilter("error", PydanticDeprecatedSince20)
-        for module_name in PYDANTIC_SCHEMA_MODULES:
-            importlib.import_module(module_name)
+    # Run in a fresh interpreter so prior tests' sys.modules cache cannot mask import warnings.
+    code = (
+        "import importlib, warnings; "
+        "from pydantic.warnings import PydanticDeprecatedSince20; "
+        "warnings.simplefilter('error', PydanticDeprecatedSince20); "
+        f"mods = {json.dumps(PYDANTIC_SCHEMA_MODULES)}; "
+        "[importlib.import_module(m) for m in mods]"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        cwd=str(API_ROOT),
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
 
 
 def test_missing_nvidia_smi_is_optional_gpu_metadata_info(monkeypatch, caplog) -> None:

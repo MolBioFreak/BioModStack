@@ -5,6 +5,7 @@ import sys
 import pytest
 ROOT=Path(__file__).resolve().parents[1]
 sys.path[:0]=[str(ROOT),str(ROOT/'scripts')]
+pytest.importorskip('proteinfoundation', reason='Requires Complexa/LaProteina native container environment')
 
 
 def atom(serial, name, residue=10, insertion='A'):

@@ -6,6 +6,9 @@ from urllib.error import HTTPError
 
 import pytest
 pytest.importorskip('database')
+pytest.importorskip('fastapi')
+pytest.importorskip('sqlalchemy')
+pytest.importorskip('test_project_manager_adapters')
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine

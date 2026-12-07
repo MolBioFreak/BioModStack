@@ -10,6 +10,14 @@ import pytest
 from test_generic_sequence_native_transport import ROOT, atom, run_wrapper
 
 
+def _require_nextflow_jar() -> str:
+    jar = os.environ.get('BMS_TEST_NEXTFLOW_JAR', '').strip()
+    if not jar or not Path(jar).is_file():
+        pytest.skip('BMS_TEST_NEXTFLOW_JAR not configured to an offline Nextflow JAR')
+    return jar
+
+
+
 def emit_native_fa(source, output, count, mutable_ids=None):
     """Execute installed parser and writer definitions, replacing only tensors/science."""
     import dataclasses
@@ -160,7 +168,10 @@ def full_backbone():
 
 
 def test_caliby_native_cleaner_relabel_mapping(tmp_path):
-    image = Path(os.environ['BMS_TEST_CALIBY_IMAGE'])
+    caliby_img = os.environ.get('BMS_TEST_CALIBY_IMAGE', '').strip()
+    if not caliby_img or not Path(caliby_img).is_file():
+        pytest.skip('BMS_TEST_CALIBY_IMAGE not configured')
+    image = Path(caliby_img)
     source = tmp_path/'renamed.pdb'
     # Original B->Z, A->B; native parser sorts chains before cleaner labels them.
     source.write_text(''.join(l[:21] + {'B':'Z','A':'B'}[l[21]] + l[22:] if l.startswith('ATOM') else l
@@ -179,9 +190,12 @@ def test_caliby_native_cleaner_relabel_mapping(tmp_path):
 
 
 def test_caliby_real_cleaning_compiled_shell(tmp_path):
-    image = Path(os.environ['BMS_TEST_CALIBY_IMAGE'])
+    caliby_img = os.environ.get('BMS_TEST_CALIBY_IMAGE', '').strip()
+    if not caliby_img or not Path(caliby_img).is_file():
+        pytest.skip('BMS_TEST_CALIBY_IMAGE not configured')
+    image = Path(caliby_img)
     assert image.is_file()
-    jar = os.environ['BMS_TEST_NEXTFLOW_JAR']
+    jar = _require_nextflow_jar()
     source=tmp_path/'selected.pdb'; source.write_text(full_backbone())
     inert=tmp_path/'inert.py'; inert.write_text(CALIBY_INERT)
     bin_dir=tmp_path/'bin'; bin_dir.mkdir()

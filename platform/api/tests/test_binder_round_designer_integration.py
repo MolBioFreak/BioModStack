@@ -23,6 +23,14 @@ from test_generic_sequence_launch_closeout import request, compile_request
 from test_binder_continuation import selected
 from test_project_workflow_setups import setup_store
 
+
+def _require_nextflow_jar() -> str:
+    jar = os.environ.get('BMS_TEST_NEXTFLOW_JAR', '').strip()
+    if not jar or not Path(jar).is_file():
+        pytest.skip('BMS_TEST_NEXTFLOW_JAR not configured to an offline Nextflow JAR')
+    return jar
+
+
 ROOT = Path(__file__).resolve().parents[3]
 
 
@@ -89,7 +97,7 @@ async def test_role_request_real_compiled_native_transport_and_ingestion(admissi
     command[command.index('-w') + 1] = str(tmp_path / 'work')
     config = tmp_path / 'offline.config'
     config.write_text('process.executor="local"\nprocess.cpus=1\nprocess.memory="128 MB"\napptainer.enabled=false\nsingularity.enabled=false\ndocker.enabled=false\n')
-    command = ['java', '-jar', os.environ['BMS_TEST_NEXTFLOW_JAR'], '-C', str(ROOT / 'nextflow.config') + ',' + str(config), *command[1:]]
+    command = ['java', '-jar', _require_nextflow_jar(), '-C', str(ROOT / 'nextflow.config') + ',' + str(config), *command[1:]]
     result = subprocess.run(command, cwd=tmp_path, env=fixture.install_scientific_doubles(tmp_path), text=True, capture_output=True, timeout=150)
     (tmp_path / 'native-transport.log').write_text(result.stdout + result.stderr)
     assert result.returncode == 0, result.stdout + result.stderr
@@ -184,7 +192,7 @@ runner.main()
     command = list(invocation.command)
     command[2] = str(ROOT / invocation.entrypoint)
     command[command.index('-w') + 1] = str(tmp_path / 'work')
-    command = ['java', '-jar', os.environ['BMS_TEST_NEXTFLOW_JAR'], '-C', str(ROOT / 'nextflow.config') + ',' + str(config), *command[1:]]
+    command = ['java', '-jar', _require_nextflow_jar(), '-C', str(ROOT / 'nextflow.config') + ',' + str(config), *command[1:]]
     result = subprocess.run(command, cwd=tmp_path, env=dict(os.environ, PATH=str(bin_dir) + os.pathsep + os.environ['PATH']), text=True, capture_output=True, timeout=150)
     (tmp_path / 'caliby-transport.log').write_text(result.stdout + result.stderr)
     assert result.returncode == 0, result.stdout + result.stderr

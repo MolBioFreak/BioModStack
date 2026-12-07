@@ -274,15 +274,20 @@ def _mock_toolkit_client(handler) -> StatsToolkitClient:
     )
 
 
-def _live_stats_toolkit_reachable() -> bool:
+def _require_live_stats_toolkit() -> str:
+    """Opt-in runtime gate: never probe localhost during pytest import/collection."""
+    if os.environ.get("BMS_LIVE_STATS_TOOLKIT_TESTS") != "1":
+        pytest.skip("Set BMS_LIVE_STATS_TOOLKIT_TESTS=1 to run live Stats Toolkit integration tests")
     if os.environ.get("_BIOXP_PYTEST_NETNS") == "1":
-        return False
+        pytest.skip("Live Stats Toolkit service not reachable inside route-free test netns")
     url = (os.environ.get("BMS_STATS_TOOLKIT_URL") or "http://127.0.0.1:18181").rstrip("/")
     try:
         resp = httpx.get(f"{url}/health/ready", timeout=5.0)
-        return resp.status_code == 200
-    except Exception:
-        return False
+        if resp.status_code != 200:
+            pytest.skip(f"Live Stats Toolkit at {url} returned HTTP {resp.status_code}")
+    except Exception as exc:
+        pytest.skip(f"Live Stats Toolkit service not reachable in this test namespace: {exc}")
+    return url
 
 
 def _write_rollout_rmsd_json(
@@ -1518,15 +1523,11 @@ async def test_bioemu2_convergence_unavailable_zero_fallback_partial_errors_and_
 
 
 @pytest.mark.asyncio
-@pytest.mark.skipif(
-    not _live_stats_toolkit_reachable(),
-    reason="Live Stats Toolkit service not reachable in this test namespace",
-)
 async def test_live_bioemu2_convergence_stats_toolkit(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    live_url = (os.environ.get("BMS_STATS_TOOLKIT_URL") or "http://127.0.0.1:18181").rstrip("/")
+    live_url = _require_live_stats_toolkit()
     monkeypatch.setenv("BMS_STATS_TOOLKIT_URL", live_url)
     monkeypatch.setenv("BMS_DATA", str(tmp_path / "bms_data"))
     monkeypatch.setenv("BMS_RESULTS_DIR", str(tmp_path / "bms_results"))

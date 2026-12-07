@@ -59,7 +59,7 @@ def modified_context():
 
 class CandidateChemistryTests(unittest.TestCase):
     def setUp(self):
-        self.temp = tempfile.TemporaryDirectory(prefix='plr-candidate-', dir=os.environ['TMPDIR'])
+        self.temp = tempfile.TemporaryDirectory(prefix='plr-candidate-', dir=os.environ.get('TMPDIR'))
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
 
@@ -74,6 +74,7 @@ class CandidateChemistryTests(unittest.TestCase):
         out, native = self.root / 'contract.json', self.root / 'native.json'
         subprocess.run([sys.executable, str(SCRIPT), '--input-pdb', str(self.root / 'selected.pdb'),
                         '--candidate-id', 'selected-candidate', '--model-seeds', '29,17',
+                        '--opendde-seeds', '29,17',
                         '--contract-out', str(out), '--protenix-out', str(native)], check=True)
         self.assertEqual(json.loads(out.read_text()), contract)
         self.assertEqual(json.loads(native.read_text()), contract['protenix_input'])

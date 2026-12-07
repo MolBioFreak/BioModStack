@@ -293,8 +293,13 @@ def test_abrupt_process_death_before_publication_and_retry(tree):
 
     process = multiprocessing.get_context('fork').Process(target=child)
     process.start()
-    process.join(10)
-    assert process.exitcode == 91
+    try:
+        process.join(10)
+        assert process.exitcode == 91
+    finally:
+        if process.is_alive():
+            process.kill()
+            process.join(5)
     assert marker.read_bytes() == before
     orphans = list(root.parent.parent.glob('cache/artifacts/v1/objects/modes/*/.partial-*'))
     assert len(orphans) == 1 and orphans[0].read_bytes() == b'new ima'
@@ -319,9 +324,16 @@ def test_admission_lock_real_competing_process_and_release(tree):
     with m.admission_lock(root, cache):
         process = multiprocessing.get_context('fork').Process(target=child)
         process.start()
-        assert receiver.poll(10) and receiver.recv() == 'busy'
-        process.join(10)
-        assert process.exitcode == 0
+        try:
+            assert receiver.poll(10) and receiver.recv() == 'busy'
+            process.join(10)
+            assert process.exitcode == 0
+        finally:
+            if process.is_alive():
+                process.kill()
+                process.join(5)
+            receiver.close()
+            sender.close()
     assert m.install(root, successor, m.boot_id(), cache)['release']['state'] == 'verified'
 
 

@@ -410,11 +410,17 @@ def test_concurrent_runtime_publication_has_one_object(tmp_path):
     item = image_item(source.read_bytes())
     ctx = multiprocessing.get_context('fork')
     children = [ctx.Process(target=_publish_process, args=(root, item, source)) for _ in range(4)]
-    for child in children:
-        child.start()
-    for child in children:
-        child.join(20)
-        assert child.exitcode == 0
+    try:
+        for child in children:
+            child.start()
+        for child in children:
+            child.join(20)
+            assert child.exitcode == 0
+    finally:
+        for child in children:
+            if child.is_alive():
+                child.kill()
+                child.join(5)
     store = tool.Cache(root)
     assert store.probe(item)['state'] == 'cache_hit'
     assert len(list(store.image_store.rglob('runtime.sif'))) == 1
@@ -499,7 +505,10 @@ def test_proot_remapped_ro_sif_guest_sees_exact_canonical_sha256(tmp_path, monke
             if token.startswith('--volume=')
         ]
         from services.remote_execution.critical_runtime import resolve_proot_binary
-        proot = resolve_proot_binary(repo)
+        try:
+            proot = resolve_proot_binary(repo)
+        except FileNotFoundError as exc:
+            pytest.skip(f'PRoot binary not pre-built in local runtime cache: {exc}')
         proot_cmd = [str(proot), '-0', '-r', '/']
         for entry in volumes:
             host, guest = entry.rsplit(':', 1)
