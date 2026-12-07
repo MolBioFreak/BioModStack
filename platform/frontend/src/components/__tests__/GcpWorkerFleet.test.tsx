@@ -44,11 +44,11 @@ const sampleGcpConfig = (overrides: Partial<GcpProviderConfigStatus> = {}): GcpP
     quotas: {
         quotas_available: true,
         gpus_all_regions: 2,
-        rtx_pro_6000_preemptible: { 'us-central1': 1 },
-        rtx_pro_6000_standard: { 'us-central1': 0 },
+        rtx_pro_6000_preemptible: { 'us-central1': 1, 'us-south1': 1 },
+        rtx_pro_6000_standard: { 'us-central1': 0, 'us-south1': 0 },
         l4_preemptible: { 'us-central1': 1 },
         l4_standard: { 'us-central1': 1 },
-        hyperdisk_balanced_gb: { 'us-central1': 500 },
+        hyperdisk_balanced_gb: { 'us-central1': 500, 'us-south1': 500 },
         provisioning_availability: {
             g4: { SPOT: true, FLEX_START: true, STANDARD: false },
             g2: { SPOT: true, FLEX_START: true, STANDARD: true },
@@ -67,7 +67,7 @@ const sampleGcpConfig = (overrides: Partial<GcpProviderConfigStatus> = {}): GcpP
             memory_gb: 180,
             disk_type: 'hyperdisk-balanced',
             fractional: false,
-            candidate_zones: ['us-central1-b', 'us-central1-c', 'us-central1-f'],
+            candidate_zones: ['us-central1-b', 'us-central1-c', 'us-central1-f', 'us-south1-a'],
             estimated_hourly_usd: { SPOT: 1.738, FLEX_START: 2.25, STANDARD: 4.5 },
             advisory: null,
         },
@@ -238,7 +238,7 @@ describe('GcpWorkerFleet', () => {
         expect(formatProviderLabel('gcp')).toBe('GCP');
     });
 
-    it('renders quota summary, preset cards with quota-aware provisioning buttons, and advisories', async () => {
+    it('starts collapsed to avoid dashboard clutter, toggles Show GCP drawer, and exposes presets, quotas, region picker, workload advisor, and cost estimator in the Create VM modal', async () => {
         const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
         const adapter: AxiosAdapter = async (config) => {
             if (config.method === 'get' && config.url === '/api/execution-targets/providers/gcp/config') {
@@ -258,19 +258,41 @@ describe('GcpWorkerFleet', () => {
             await renderAndFlush(root, <QueryClientProvider client={client}><GcpFleetHarness /></QueryClientProvider>);
             expect(container.querySelector('[data-bms-gcp-worker-fleet="true"]')).not.toBeNull();
             expect(container.querySelector('[data-bms-worker-fleet]')).toBeNull();
+            // Collapsed by default: only header bar + status pill + VM count, zero preset wall / quota box / empty state.
             expect(container.textContent).toContain('GCP Compute Engine');
+            expect(container.textContent).toContain('0 VMs');
+            expect(container.querySelector('#bms-gcp-workers-panel')).toBeNull();
+            expect(container.querySelector('[role="dialog"]')).toBeNull();
+            expect(container.querySelector('[aria-label="GCP machine presets"]')).toBeNull();
+            expect(container.textContent).not.toContain('Attach worker');
+
+            // Expand Show GCP drawer to inspect project/auth, quotas, and empty state.
+            const showBtn = [...container.querySelectorAll('button')].find((b) => b.textContent?.trim() === 'Show GCP')!;
+            await act(async () => { showBtn.click(); });
+            expect(container.querySelector('#bms-gcp-workers-panel')).not.toBeNull();
             expect(container.textContent).toContain('example-bms-project');
             expect(container.textContent).toContain('adc_user');
             expect(container.textContent).toContain('RTX PRO 6000 Spot/Flex: us-central1: 1');
             expect(container.textContent).toContain('Hyperdisk Balanced (GB): us-central1: 500');
-            expect(container.textContent).toContain('G4 · 1× RTX PRO 6000 (96 GB)');
-            expect(container.textContent).toContain('Fractional G4 requires -grid-gcp vGPU guest driver');
-            expect(container.textContent).toContain('G2 Flex-start bills at standard on-demand rates');
             expect(container.textContent).toContain('No owned GCP VMs');
-            expect(container.textContent).not.toContain('Attach worker');
+
+            // Collapse again cleanly.
+            const hideBtn = [...container.querySelectorAll('button')].find((b) => b.textContent?.trim() === 'Hide GCP')!;
+            await act(async () => { hideBtn.click(); });
+            expect(container.querySelector('#bms-gcp-workers-panel')).toBeNull();
+
+            // Open Create GCP VM modal dialog: presets, quotas, workload advisor, region->zone filtering, and cost estimator live inside the popup.
+            const createBtn = [...container.querySelectorAll('button')].find((b) => b.textContent?.trim() === 'Create GCP VM')!;
+            await act(async () => { createBtn.click(); });
+            const dialog = container.querySelector('[role="dialog"]')!;
+            expect(dialog).not.toBeNull();
+            expect(dialog.textContent).toContain('G4 · 1× RTX PRO 6000 (96 GB)');
+            expect(dialog.textContent).toContain('Fractional G4 requires -grid-gcp vGPU guest driver');
+            expect(dialog.textContent).toContain('G2 Flex-start bills at standard on-demand rates');
+            expect(dialog.querySelector('[aria-label="GCP cost and quota estimate"]')?.textContent).toContain('Estimated cost');
 
             // G4 Standard has 0 quota and must be disabled on G4 presets; G2 Standard has quota and stays enabled.
-            const presetCards = [...container.querySelectorAll('[aria-label="GCP machine presets"] > div')];
+            const presetCards = [...dialog.querySelectorAll('[aria-label="GCP machine presets"] > div')];
             expect(presetCards).toHaveLength(3);
             const g4StandardBtn = [...presetCards[0].querySelectorAll('button')].find((b) => b.textContent?.includes('Standard'))!;
             const g4SpotBtn = [...presetCards[0].querySelectorAll('button')].find((b) => b.textContent?.includes('Spot'))!;
@@ -280,6 +302,36 @@ describe('GcpWorkerFleet', () => {
             expect(g4SpotBtn.disabled).toBe(false);
             expect(g4SpotBtn.textContent).toContain('est. $1.738/hr');
             expect(g2StandardBtn.disabled).toBe(false);
+
+            // Region selector filters Zone dropdown and updates regional quota headroom.
+            const regionSelect = dialog.querySelector<HTMLSelectElement>('select[aria-label="GCP region"]')!;
+            const zoneSelect = dialog.querySelector<HTMLSelectElement>('select[aria-label="GCP zone"]')!;
+            expect([...regionSelect.options].some((o) => o.value === 'us-south1' && o.textContent?.includes('Dallas'))).toBe(true);
+            await act(async () => { setSelectValue(regionSelect, 'us-south1'); });
+            expect([...zoneSelect.options].map((o) => o.value)).toEqual(['us-south1-a']);
+            expect(zoneSelect.value).toBe('us-south1-a');
+            expect(dialog.querySelector('[aria-label="GCP cost and quota estimate"]')?.textContent).toContain('Quota headroom (us-south1)');
+
+            // Workload advisor sets recommended machine, provisioning model, and disk size.
+            const mdAdvisorBtn = [...dialog.querySelectorAll('button')].find((b) => b.textContent?.trim() === 'MD / Long Trajectories')!;
+            await act(async () => { mdAdvisorBtn.click(); });
+            expect(dialog.querySelector<HTMLSelectElement>('select[aria-label="GCP provisioning model"]')!.value).toBe('FLEX_START');
+            expect(dialog.querySelector<HTMLInputElement>('input[aria-label="Flex-start max run duration (seconds)"]')!.value).toBe('28800');
+            expect(dialog.textContent).toContain('Best match');
+
+            const budgetAdvisorBtn = [...dialog.querySelectorAll('button')].find((b) => b.textContent?.trim() === 'Budget / Light Inference')!;
+            await act(async () => { budgetAdvisorBtn.click(); });
+            expect(dialog.querySelector<HTMLSelectElement>('select[aria-label="GCP machine type"]')!.value).toBe('g2-standard-8');
+            expect(dialog.querySelector<HTMLInputElement>('input[aria-label="GCP boot disk size (GB)"]')!.value).toBe('120');
+
+            // Preset filter pill filters visible cards cleanly.
+            const g2FilterBtn = [...dialog.querySelectorAll<HTMLButtonElement>('[aria-label="Filter GCP presets"] button')].find((b) => b.textContent?.trim() === 'G2 L4')!;
+            await act(async () => { g2FilterBtn.click(); });
+            expect(dialog.querySelectorAll('[aria-label="GCP machine presets"] > div')).toHaveLength(1);
+
+            // Escape closes the modal cleanly.
+            await act(async () => { window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' })); });
+            expect(container.querySelector('[role="dialog"]')).toBeNull();
             expect(container.querySelector('[role="alert"]')).toBeNull();
         } finally {
             await act(async () => root.unmount());
@@ -322,6 +374,10 @@ describe('GcpWorkerFleet', () => {
                 await renderAndFlush(root, <QueryClientProvider client={client}><GcpFleetHarness /></QueryClientProvider>);
                 expect(container.querySelector('[role="alert"]')).toBeNull();
                 if (mode === 'quotas_unavailable') {
+                    await act(async () => {
+                        [...container.querySelectorAll('button')].find((b) => b.textContent?.trim() === 'Create GCP VM')!.click();
+                    });
+                    expect(container.querySelector('[role="alert"]')).toBeNull();
                     expect(container.textContent).toContain('Cloud Quotas API returned 403');
                     // Preset Standard button must NOT be disabled when quotas_available is false.
                     const g4Card = container.querySelector('[aria-label="GCP machine presets"] > div')!;
@@ -516,6 +572,11 @@ describe('GcpWorkerFleet', () => {
         const root = createRoot(container);
         try {
             await renderAndFlush(root, <QueryClientProvider client={client}><GcpFleetHarness /></QueryClientProvider>);
+            expect(container.textContent).toContain('4 VMs');
+            expect(container.querySelector('[aria-label="GCP workers"]')).toBeNull();
+            await act(async () => {
+                [...container.querySelectorAll('button')].find((b) => b.textContent?.trim() === 'Show GCP')!.click();
+            });
             const cards = [...container.querySelectorAll('[aria-label="GCP workers"] > div')];
             expect(cards).toHaveLength(4);
 
@@ -801,6 +862,10 @@ describe('GcpWorkerFleet', () => {
         const root = createRoot(container);
         try {
             await renderAndFlush(root, <QueryClientProvider client={client}><GcpFleetHarness /></QueryClientProvider>);
+            expect(container.textContent).toContain('1 active · 2 VMs');
+            await act(async () => {
+                [...container.querySelectorAll('button')].find((b) => b.textContent?.trim() === 'Show GCP')!.click();
+            });
             const cards = [...container.querySelectorAll('[aria-label="GCP workers"] > div')];
             expect(cards).toHaveLength(2);
             for (const card of cards) {
