@@ -195,8 +195,8 @@ def model_runtime_dependencies(model_id: str, *, internal: bool = False) -> tupl
     if model_id in weights:
         refs.append(RuntimeDependencyRef(kind="weights", relative_path=weights[model_id]))
     # Native preparation/filter stages are part of these models, not optional
-    # remote additions (modules/{fampnn,proteinmpnn,boltzgen}.nf).
-    if model_id in {"fampnn", "proteinmpnn", "boltzgen"}:
+    # remote additions (modules/{fampnn,proteinmpnn}.nf).
+    if model_id in {"fampnn", "proteinmpnn"}:
         refs.append(RuntimeDependencyRef(kind="image", relative_path="pyrosetta_tools.sif"))
     return tuple(refs)
 
@@ -404,6 +404,7 @@ def _denovo_component_dependencies(component_id: str) -> tuple[RuntimeDependency
         refs = [*model_image_dependencies('opendde'), *native('OpenDDEPredict', {'opendde_checkpoint': 'both'})]
     elif component_id == 'molecular_dynamics':
         refs = [image('MolecularDynamicsPreparation'), image('MolecularDynamicsGromacs'),
+                image('MolecularDynamicsConstantPhPhbuilder'), image('MolecularDynamicsConstantPhFmm'),
                 image('MolecularDynamicsAnalysis'),
                 RuntimeDependencyRef(kind='runtime_data', relative_path='md-preparation/env-v2-explicit.txt')]
     else:
@@ -451,7 +452,8 @@ def workflow_pack_dependencies(workflow_id: str, component_ids=None):
         from native_components import LABEL_ASSETS
         refs = list(_denovo_runtime_dependencies())
         for label in ('RFD4Proteina', 'Complexa', 'MolecularDynamicsPreparation',
-                      'MolecularDynamicsGromacs', 'MolecularDynamicsAnalysis'):
+                      'MolecularDynamicsGromacs', 'MolecularDynamicsConstantPhPhbuilder',
+                      'MolecularDynamicsConstantPhFmm', 'MolecularDynamicsAnalysis'):
             refs.append(RuntimeDependencyRef(kind='image', relative_path=LABEL_ASSETS[label][0]))
         for model_id in ('ligandmpnn', 'protonpottsmpnn'):
             refs.extend(model_runtime_dependencies(model_id, internal=True))
@@ -472,14 +474,15 @@ def workflow_pack_dependencies(workflow_id: str, component_ids=None):
         images.update(LABEL_ASSETS[label][0] for label in (
             'BoltzGen', 'PPIFlow', 'MPNN', 'FAMPNN', 'Caliby', 'Antiberty',
             'pyrosetta_tools', 'Foundry', 'MolecularDynamicsPreparation',
-            'MolecularDynamicsGromacs', 'MolecularDynamicsAnalysis'))
+            'MolecularDynamicsGromacs', 'MolecularDynamicsConstantPhPhbuilder',
+            'MolecularDynamicsConstantPhFmm', 'MolecularDynamicsAnalysis'))
         images.update(ref.relative_path for model_id in ('protenix', 'opendde', 'boltz2', 'esmfold2')
                       for ref in model_image_dependencies(model_id))
         images.update(ref.relative_path for ref in model_runtime_dependencies('pytorch_frustratometer')
                       if ref.kind == 'image')
         refs = [RuntimeDependencyRef(kind='image', relative_path=path) for path in sorted(images)]
         refs.append(RuntimeDependencyRef(kind='runtime_data',
-            relative_path='md-preparation/env-v1-explicit.txt'))
+            relative_path='md-preparation/env-v2-explicit.txt'))
         refs.extend(RuntimeDependencyRef(kind='weights', relative_path=member)
                     for members in groups.values() for member in members)
         return tuple(dict.fromkeys(refs))

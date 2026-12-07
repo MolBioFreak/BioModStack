@@ -4,7 +4,10 @@ From: nvidia/cuda:13.5.0-cudnn-devel-ubuntu24.04
 %post
     set -eu
     export DEBIAN_FRONTEND=noninteractive
-    apt-get update && apt-get install -y --no-install-recommends         wget         git         curl         ca-certificates         python3         python3-pip         python3-venv         hmmer         && apt-get clean         && rm -rf /var/lib/apt/lists/*
+    apt-get update && apt-get install -y --no-install-recommends \
+        wget git curl ca-certificates hmmer \
+        && apt-get clean \
+        && rm -rf /var/lib/apt/lists/*
 
     # Install pinned uv 0.13.10 with SHA256 verification
     UV_VERSION="0.13.10"
@@ -23,21 +26,26 @@ From: nvidia/cuda:13.5.0-cudnn-devel-ubuntu24.04
             ;;
     esac
     UV_TMP="$(mktemp -d)"
-    curl -fsSL --retry 3 --retry-delay 2         "https://github.com/astral-sh/uv/releases/download/${UV_VERSION}/uv-${UV_TARGET}.tar.gz"         -o "${UV_TMP}/uv.tar.gz"
+    curl -fsSL --retry 3 --retry-delay 2 \
+        "https://github.com/astral-sh/uv/releases/download/${UV_VERSION}/uv-${UV_TARGET}.tar.gz" \
+        -o "${UV_TMP}/uv.tar.gz"
     printf '%s  %s\n' "${UV_SHA256}" "${UV_TMP}/uv.tar.gz" | sha256sum -c -
     tar -xzf "${UV_TMP}/uv.tar.gz" -C "${UV_TMP}"
     install -D -m 0755 "${UV_TMP}/uv-${UV_TARGET}/uv" /usr/local/bin/uv
     install -D -m 0755 "${UV_TMP}/uv-${UV_TARGET}/uvx" /usr/local/bin/uvx
     rm -rf "${UV_TMP}"
 
-    # Create virtual environment
+    # AntiFold >=0.4 requires Python >=3.13
     uv python install 3.13
     uv venv --python 3.13 /opt/venv
     export VIRTUAL_ENV=/opt/venv
     export PATH="/opt/venv/bin:$PATH"
+    export PYTHONNOUSERSITE=1
 
     # Install PyTorch 2.15.0+cu134 for CUDA 13.5 / Blackwell
-    uv pip install --compile --no-cache         torch==2.15.0+cu134 torchvision==0.29.2+cu134 torchaudio==2.11.1+cu134         --index-url https://download.pytorch.org/whl/cu134
+    uv pip install --compile --no-cache \
+        torch==2.15.0+cu134 torchvision==0.29.2+cu134 torchaudio==2.11.1+cu134 \
+        --index-url https://download.pytorch.org/whl/cu134
 
     cat > /opt/bms-gpu-constraints.txt <<'EOF'
 torch==2.15.0+cu134
@@ -46,38 +54,63 @@ torchaudio==2.11.1+cu134
 triton==3.9.0
 EOF
 
-    # Install biopython (required by antibody tools)
-    uv pip install --compile --no-cache --override /opt/bms-gpu-constraints.txt --index-strategy unsafe-best-match biopython
-
-    # Install ANARCII (deep learning antibody numbering - IMGT scheme)
+    # Clone ANARCII (IMGT numbering) and AntiFold (antibody inverse folding)
     git clone https://github.com/oxpig/ANARCII.git /opt/ANARCII
-    cd /opt/ANARCII
-    uv pip install --compile --no-cache --override /opt/bms-gpu-constraints.txt --index-strategy unsafe-best-match -e .
-    cd /
-
-    # Install AntiFold
     git clone https://github.com/oxpig/AntiFold.git /opt/AntiFold
-    cd /opt/AntiFold
-    uv pip install --compile --no-cache --override /opt/bms-gpu-constraints.txt --index-strategy unsafe-best-match .
-    cd /
 
-    # Install OpenMM and pdbfixer for structure refinement
-    uv pip install --compile --no-cache --override /opt/bms-gpu-constraints.txt --index-strategy unsafe-best-match openmm black-pdbfixer
+    # AntiFold CoordBatchConverter_mask_gpu initializes CUDA inside DataLoader collate_fn,
+    # crashing forked workers under PyTorch 2.15; dataset_dataloader_to_predictions_list
+    # already transfers each batch to the model device.
+    python3 - <<'PY'
+from pathlib import Path
+p = Path('/opt/AntiFold/antifold/antiscripts.py')
+s = p.read_text()
+assert 'CoordBatchConverter_mask_gpu' in s
+p.write_text(s.replace('CoordBatchConverter_mask_gpu', 'CoordBatchConverter_mask'))
+PY
 
-    # Install ImmuneBuilder (structure prediction from sequence)
-    uv pip install --compile --no-cache --override /opt/bms-gpu-constraints.txt --index-strategy unsafe-best-match ImmuneBuilder
+    # Single unified resolve so numpy/pandas stay mutually compatible across ANARCII, AntiFold, and AntiBERTy
+    uv pip install --compile --no-cache \
+        --override /opt/bms-gpu-constraints.txt \
+        --index-strategy unsafe-best-match \
+        biopython -e /opt/ANARCII /opt/AntiFold antiberty
 
-    # Install AntiBERTy for immunogenicity scoring
-    uv pip install --compile --no-cache --override /opt/bms-gpu-constraints.txt --index-strategy unsafe-best-match antiberty
-
-    # Cleanup
-    rm -f /opt/bms-gpu-constraints.txt
-    rm -rf /root/.cache/uv
-
-    # Generate lockfile for reproducibility
+    rm -rf /opt/ANARCII/.git /opt/AntiFold/.git /opt/bms-gpu-constraints.txt /root/.cache/uv
     uv pip freeze > /opt/venv/requirements.lock 2>/dev/null || true
 
 %environment
-    export PATH="/opt/venv/bin:/opt/AntiFold:/opt/ANARCII:$PATH"
+    export CUDA_HOME=/usr/local/cuda
+    export CUDA_PATH=/usr/local/cuda
+    unset NVCC_CCBIN || true
+    export PATH="/opt/venv/bin:/opt/AntiFold:/opt/ANARCII:/usr/local/cuda/bin:$PATH"
     export PYTHONPATH="/opt/AntiFold:/opt/ANARCII:$PYTHONPATH"
     export VIRTUAL_ENV=/opt/venv
+    export PYTHONNOUSERSITE=1
+    export XDG_CACHE_HOME="${XDG_CACHE_HOME:-/tmp}"
+    export HF_HOME="${HF_HOME:-/tmp/huggingface}"
+
+%test
+    set -eu
+    export CUDA_HOME=/usr/local/cuda
+    export CUDA_PATH=/usr/local/cuda
+    unset NVCC_CCBIN || true
+    export PATH="/opt/venv/bin:/opt/AntiFold:/opt/ANARCII:/usr/local/cuda/bin:$PATH"
+    export PYTHONPATH="/opt/AntiFold:/opt/ANARCII:$PYTHONPATH"
+    export VIRTUAL_ENV=/opt/venv
+    export PYTHONNOUSERSITE=1
+    export XDG_CACHE_HOME="${XDG_CACHE_HOME:-/tmp}"
+    export HF_HOME="${HF_HOME:-/tmp/huggingface}"
+
+    python3 -m antifold.main --help | head -5
+    python3 - <<'PY'
+import Bio, numpy, pandas, torch
+import anarcii, antiberty, antifold.main
+print('torch:', torch.__version__, 'cuda:', torch.version.cuda)
+print('numpy:', numpy.__version__, 'pandas:', pandas.__version__)
+print('anarcii:', getattr(anarcii, '__version__', 'ok'))
+assert hasattr(antifold.main, 'main')
+assert hasattr(antiberty, 'AntiBERTyRunner')
+import inspect, antifold.antiscripts
+assert 'CoordBatchConverter_mask_gpu' not in inspect.getsource(antifold.antiscripts)
+PY
+    echo "Antibody tools container tests passed"

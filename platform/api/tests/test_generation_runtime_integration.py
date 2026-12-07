@@ -55,7 +55,7 @@ def test_boltzgen_graph_uses_exact_existing_processes(mode, protocol, prepared):
     assert {d.relative_path for d in metadata.dependencies if d.kind == 'weights'} == {
         *('boltzgen/' + member for member in members), 'boltzgen/mols.zip'}
     assert {d.relative_path for d in metadata.dependencies if d.kind == 'image'} == {
-        'boltzgen.sif', 'pyrosetta_tools.sif'}
+        'boltzgen.sif'}
 
 
 @pytest.mark.parametrize('process,module', [('RunPPIFlowGeneration', 'ppiflow'),

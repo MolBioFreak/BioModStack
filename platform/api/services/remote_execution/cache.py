@@ -754,15 +754,27 @@ def independent_plan(selection, *, dependencies=None, publication=None):
         root = {'image': get_container_dir, 'weights': get_weights_root,
                 'runtime_data': get_data_root}[ref.kind]().resolve()
         # Preserve installation selection authority before resolving legacy aliases.
+        source_owned = False
         if ref.kind == 'weights':
             from paths import resolve_weight_dependency
             path = resolve_weight_dependency(ref.relative_path, root)
+        elif (ref.kind == 'runtime_data'
+              and ref.relative_path == 'md-preparation/env-v2-explicit.txt'
+              and not (root / ref.relative_path).exists()):
+            source_root = Path(__file__).resolve().parents[4]
+            candidate = source_root / 'containers' / 'md-preparation' / 'env-v2-explicit.txt'
+            if candidate.is_file() and candidate.resolve().is_relative_to(source_root.resolve()):
+                path = candidate.resolve()
+                source_owned = True
+            else:
+                path = root / ref.relative_path
         else:
             path = (image_reference(ref.relative_path, root)[0].resolve() if ref.kind == 'image'
                     else root / ref.relative_path)
         from .bundle import _selected_weight_members
         selected = (_selected_weight_members(path, model_id, resolved=resolved) if ref.kind == 'weights' and path.exists() else None)
-        if ((path.is_symlink() and selected is None) or (ref.kind != 'image' and not path.resolve().is_relative_to(root))):
+        if ((path.is_symlink() and selected is None)
+                or (ref.kind != 'image' and not source_owned and not path.resolve().is_relative_to(root))):
             raise ValueError('Independent runtime asset is not a contained regular asset')
         prefix = {'image': 'containers/', 'weights': 'weights/',
                   'runtime_data': 'data/'}[ref.kind] + ref.relative_path

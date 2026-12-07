@@ -6,7 +6,7 @@ def boltzgenPublishMode(workDir, outputDir) {
 }
 
 process PrepBoltzGenInput {
-    label 'pyrosetta_tools'
+    label 'BoltzGenCpu'
 
     input:
     val ligand_smiles
@@ -65,15 +65,6 @@ process PrepBoltzGenInput {
     if (catalytic_site) argv += ' --catalytic_site'
     if (params.get('boltzgen_cyclic')) argv += ' --cyclic'
     """
-    export MAMBA_ROOT_PREFIX=/opt/conda/
-    if [ -x /opt/conda/envs/pyrosetta/bin/python3 ]; then
-        export PATH=/opt/conda/envs/pyrosetta/bin:\$PATH
-    elif command -v micromamba >/dev/null 2>&1; then
-        eval "\$(micromamba shell hook --shell bash)"
-        if micromamba env list 2>/dev/null | awk '{print \$1}' | grep -qx 'pyrosetta'; then
-            micromamba activate pyrosetta
-        fi
-    fi
     python3 ${quote(params.code_root + '/scripts/prep_boltzgen.py')} ${argv}
     python3 ${quote(params.code_root + '/scripts/lib/boltzgen_inputs.py')} --config boltzgen_input.yaml --output boltzgen_prepared
     """
@@ -150,7 +141,7 @@ process RunBoltzGen {
 process FilterBoltzGen {
     // The filter reads a private directory of regular retained leaves below.
     stageInMode 'symlink'
-    label 'pyrosetta_tools'
+    label 'BoltzGenCpu'
     publishDir "${params.out_dir}/run/filter_boltzgen", mode: 'copy', pattern: "*.log"
     publishDir "${params.out_dir}/run/filter_boltzgen", mode: 'copy', pattern: "filtered/*.json"
     publishDir "${params.out_dir}/collected/boltzgen_filtered", mode: "${boltzgenPublishMode(workflow.workDir, params.out_dir)}", pattern: "filtered/*.pdb", saveAs: { filename -> filename.split('/')[-1] }
@@ -183,15 +174,6 @@ process FilterBoltzGen {
     def sizeBuckets = params.get('boltzgen_size_buckets') ?: ''
 
     """
-    export MAMBA_ROOT_PREFIX=/opt/conda/
-    if [ -x /opt/conda/envs/pyrosetta/bin/python3 ]; then
-        export PATH=/opt/conda/envs/pyrosetta/bin:\$PATH
-    elif command -v micromamba >/dev/null 2>&1; then
-        eval "\$(micromamba shell hook --shell bash)"
-        if micromamba env list 2>/dev/null | awk '{print \$1}' | grep -qx 'pyrosetta'; then
-            micromamba activate pyrosetta
-        fi
-    fi
 
     python3 - ${pdbs} ${jsons} <<'PY'
 import errno
