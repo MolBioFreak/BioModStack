@@ -3,6 +3,10 @@ import {
     resolveUiSurfaceLabel,
     type UiDiagnosticsPayload,
 } from '../../runtime/uiDiagnostics';
+import {
+    getDesktopShellBridge,
+    isTauriDesktopShell,
+} from '../../runtime/desktopShell';
 import type { RuntimePortSettings } from '../../runtime/runtimeSwitch';
 import { buildIdentity } from '../../lib/buildIdentity';
 
@@ -53,6 +57,14 @@ export async function readRuntimePortSettings(): Promise<RuntimePortSettings> {
 }
 
 export async function startRuntimeTarget(target: 'dev' | 'prod' | 'both'): Promise<void> {
+    const bridge = getDesktopShellBridge();
+    if (typeof bridge?.startRuntimeTarget === 'function') {
+        const result = await bridge.startRuntimeTarget(target);
+        if (result && result.ok === false) {
+            throw new Error(result.message || `runtime target start failed (${target})`);
+        }
+        return;
+    }
     const response = await fetch(RUNTIME_START_TARGET_ENDPOINT, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -65,13 +77,19 @@ export async function startRuntimeTarget(target: 'dev' | 'prod' | 'both'): Promi
 }
 
 export async function collectUiDiagnosticsPayload(): Promise<UiDiagnosticsPayload> {
+    const bridge = getDesktopShellBridge();
+    const shellContext = typeof bridge?.getShellContext === 'function'
+        ? await bridge.getShellContext().catch(() => null)
+        : null;
     const apiHealth = await readApiHealth();
-    const routerBasename = window.__BMS_ROUTER_BASENAME__
+    const routerBasename = shellContext?.routerBasename
+        ?? window.__BMS_ROUTER_BASENAME__
         ?? import.meta.env.BASE_URL
         ?? '/';
     const surfaceLabel = resolveUiSurfaceLabel({
         viteDev: import.meta.env.MODE === 'development',
         cordovaShell: Boolean(window.cordova),
+        tauriShell: isTauriDesktopShell(),
     });
 
     return buildUiDiagnosticsPayload({
@@ -84,6 +102,7 @@ export async function collectUiDiagnosticsPayload(): Promise<UiDiagnosticsPayloa
         apiHealth: apiHealth.status,
         frontendBuildRevision: buildIdentity.revision,
         apiBuildRevision: apiHealth.buildRevision,
+        shellContext,
         userAgent: navigator.userAgent,
     });
 }

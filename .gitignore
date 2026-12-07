@@ -118,3 +118,7 @@ platform/api/.venv
 
 # Locally built GPL PRoot transport binary (reproducible via containers/transport/proot/build.py)
 containers/transport/proot/proot-x86_64-4_8_0
+
+# Tauri v2 desktop build artifacts and generated schemas
+platform/desktop-tauri/src-tauri/target/
+platform/desktop-tauri/src-tauri/gen/

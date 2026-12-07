@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import importlib.util
+import io
 import sys
 from pathlib import Path
 
@@ -21,6 +22,9 @@ def test_explicit_surface_overrides_preferences() -> None:
     prefs = {"default_surface": "browser", "auto_open_hosted_web_on_start": False}
 
     assert module.resolve_surface_choice("panel", prefs) == "panel"
+    assert module.resolve_surface_choice("desktop", prefs) == "desktop"
+    assert module.resolve_surface_choice("tauri", prefs) == "desktop"
+    assert module.resolve_surface_choice(None, {"default_surface": "tauri"}) == "desktop"
     assert module.resolve_surface_choice(None, prefs) == "browser"
     assert module.resolve_surface_choice("electron", prefs) == "browser"
 
@@ -105,8 +109,10 @@ def test_main_panel_and_compact_flags(monkeypatch) -> None:
     assert seen == [("dev", "panel", True)]
 
 
-def test_main_reports_missing_dependency_as_error(monkeypatch, capsys) -> None:
+def test_main_reports_missing_dependency_as_error(monkeypatch) -> None:
     module = load_module()
+    stderr = io.StringIO()
+    monkeypatch.setattr(module.sys, "stderr", stderr)
     monkeypatch.setattr(
         module,
         "launch_ui",
@@ -114,7 +120,7 @@ def test_main_reports_missing_dependency_as_error(monkeypatch, capsys) -> None:
     )
 
     assert module.main(["--runtime", "dev", "--surface", "none"]) == 1
-    assert "ERROR: systemctl" in capsys.readouterr().err
+    assert "ERROR: systemctl" in stderr.getvalue()
 
 
 def test_main_omits_runtime_to_allow_environment_default(monkeypatch) -> None:
@@ -128,3 +134,118 @@ def test_main_omits_runtime_to_allow_environment_default(monkeypatch) -> None:
 
     assert module.main(["--headless"]) == 0
     assert seen == [None]
+
+
+def test_desktop_surface_starts_services_and_launches_tauri_without_browser(monkeypatch) -> None:
+    module = load_module()
+    order: list[str] = []
+    opened: list[str] = []
+    desktop_calls: list[tuple[Path, str | None, str | None]] = []
+
+    monkeypatch.setattr(module, "apply_host_selectors", lambda: order.append("selectors"))
+    monkeypatch.setattr(module, "start_all", lambda project_root=None, runtime_mode=None: order.append(f"start:{runtime_mode}"))
+    monkeypatch.setattr(
+        module,
+        "runtime_descriptor",
+        lambda project_root=None, runtime_mode=None: {
+            "runtime_mode": runtime_mode or "dev",
+            "browser_url": "http://127.0.0.1:18082/",
+            "launch_preferences": {"default_surface": "browser", "auto_open_hosted_web_on_start": True},
+        },
+    )
+    monkeypatch.setattr(
+        module,
+        "launch_desktop_app",
+        lambda root, *, runtime_mode=None, url=None: desktop_calls.append((root, runtime_mode, url))
+        or {"launched": True, "pid": 9001, "binary_path": "/fake/biomodstack-desktop", "runtime_mode": runtime_mode, "shell": "tauri-v2"},
+    )
+    monkeypatch.setattr(module.webbrowser, "open_new_tab", lambda url: opened.append(url))
+
+    result = module.launch_ui(runtime_mode="dev", surface="tauri")
+
+    assert order == ["selectors", "start:dev"]
+    assert desktop_calls == [(module.REPO_ROOT, "dev", "http://127.0.0.1:18082/")]
+    assert opened == []
+    assert result["surface"] == "desktop"
+    assert result["desktop_app"]["pid"] == 9001
+
+
+def test_desktop_surface_falls_back_to_browser_only_when_not_explicitly_forced(monkeypatch) -> None:
+    module = load_module()
+    opened: list[str] = []
+
+    monkeypatch.setattr(module, "apply_host_selectors", lambda: None)
+    monkeypatch.setattr(
+        module,
+        "load_launch_preferences",
+        lambda: {"default_surface": "desktop", "auto_open_hosted_web_on_start": True},
+    )
+    monkeypatch.setattr(module, "start_all", lambda project_root=None, runtime_mode=None: None)
+    monkeypatch.setattr(
+        module,
+        "runtime_descriptor",
+        lambda project_root=None, runtime_mode=None: {
+            "runtime_mode": "dev",
+            "browser_url": "http://127.0.0.1:18082/",
+            "launch_preferences": {"default_surface": "desktop", "auto_open_hosted_web_on_start": True},
+        },
+    )
+    monkeypatch.setattr(
+        module,
+        "launch_desktop_app",
+        lambda *args, **kwargs: (_ for _ in ()).throw(FileNotFoundError("build with ./start_ui.sh desktop-build")),
+    )
+    monkeypatch.setattr(module.webbrowser, "open_new_tab", lambda url: opened.append(url))
+
+    module.launch_ui(runtime_mode="dev", surface=None)
+    assert opened == ["http://127.0.0.1:18082/"]
+
+
+def test_main_explicit_desktop_flag_fails_with_build_hint_when_binary_missing(monkeypatch) -> None:
+    module = load_module()
+    opened: list[str] = []
+    stderr = io.StringIO()
+    monkeypatch.setattr(module.sys, "stderr", stderr)
+
+    monkeypatch.setattr(module, "apply_host_selectors", lambda: None)
+    monkeypatch.setattr(module, "start_all", lambda project_root=None, runtime_mode=None: None)
+    monkeypatch.setattr(
+        module,
+        "runtime_descriptor",
+        lambda project_root=None, runtime_mode=None: {
+            "runtime_mode": "dev",
+            "browser_url": "http://127.0.0.1:18082/",
+            "launch_preferences": {"default_surface": "browser", "auto_open_hosted_web_on_start": True},
+        },
+    )
+    monkeypatch.setattr(
+        module,
+        "launch_desktop_app",
+        lambda *args, **kwargs: (_ for _ in ()).throw(
+            FileNotFoundError("BioModStack desktop app binary is not built yet. Build it with: ./start_ui.sh desktop-build")
+        ),
+    )
+    monkeypatch.setattr(module.webbrowser, "open_new_tab", lambda url: opened.append(url))
+
+    assert module.main(["--desktop", "--runtime", "dev"]) == 1
+    assert "./start_ui.sh desktop-build" in stderr.getvalue()
+    assert opened == []
+
+
+def test_main_desktop_and_tauri_surface_flags(monkeypatch) -> None:
+    module = load_module()
+    seen: list[tuple[str | None, str | None, bool]] = []
+    monkeypatch.setattr(
+        module,
+        "launch_ui",
+        lambda runtime_mode=None, surface=None, *, compact=False: seen.append((runtime_mode, surface, compact)) or {},
+    )
+
+    assert module.main(["--desktop", "--runtime", "dev"]) == 0
+    assert module.main(["--surface", "tauri", "--runtime", "container"]) == 0
+    assert module.main(["--surface", "desktop"]) == 0
+    assert seen == [
+        ("dev", "desktop", False),
+        ("container", "desktop", False),
+        (None, "desktop", False),
+    ]

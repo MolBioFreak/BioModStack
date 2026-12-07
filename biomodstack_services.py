@@ -138,13 +138,18 @@ DEV_HTTP_WAIT_TIMEOUT_SECONDS = 120.0
 CONTAINER_HTTP_WAIT_TIMEOUT_SECONDS = 180.0
 
 BROWSER_LAUNCH_SURFACE = "browser"
+DESKTOP_LAUNCH_SURFACE = "desktop"
 PANEL_LAUNCH_SURFACE = "panel"
 NONE_LAUNCH_SURFACE = "none"
 SUPPORTED_LAUNCH_SURFACES = (
     BROWSER_LAUNCH_SURFACE,
+    DESKTOP_LAUNCH_SURFACE,
     PANEL_LAUNCH_SURFACE,
     NONE_LAUNCH_SURFACE,
 )
+DESKTOP_TAURI_BINARY_NAME = "biomodstack-desktop"
+DESKTOP_TAURI_BUILD_COMMAND = "./start_ui.sh desktop-build"
+DESKTOP_TAURI_SHELL = "tauri-v2"
 DEFAULT_LAUNCH_PREFERENCES = {
     "default_surface": BROWSER_LAUNCH_SURFACE,
     "auto_open_hosted_web_on_start": True,
@@ -311,6 +316,8 @@ def get_launch_preferences_path() -> Path:
 def normalize_launch_preferences(raw: Mapping[str, object] | None) -> dict[str, object]:
     raw = raw or {}
     surface = str(raw.get("default_surface") or BROWSER_LAUNCH_SURFACE).strip().lower()
+    if surface == "tauri":
+        surface = DESKTOP_LAUNCH_SURFACE
     if surface not in SUPPORTED_LAUNCH_SURFACES:
         surface = BROWSER_LAUNCH_SURFACE
     return {
@@ -339,6 +346,97 @@ def install_profile_snapshot(profile: Mapping[str, object] | None = None, projec
 def launcher_panel_available(project_root: Path | None = None) -> bool:
     root = (project_root or get_project_root()).resolve()
     return (root / "scripts" / "bms_launcher" / "window.py").is_file()
+
+
+def find_desktop_tauri_binary(project_root: Path | None = None) -> Path | None:
+    """Locate the native Tauri v2 desktop binary without hardcoded host paths."""
+    root = (project_root or get_project_root()).resolve()
+    candidates: list[Path] = []
+    env_bin = os.getenv("BMS_DESKTOP_BIN", "").strip()
+    if env_bin:
+        candidates.append(Path(env_bin).expanduser())
+    tauri_target = root / "platform" / "desktop-tauri" / "src-tauri" / "target"
+    candidates.extend(
+        (
+            tauri_target / "release" / DESKTOP_TAURI_BINARY_NAME,
+            tauri_target / "debug" / DESKTOP_TAURI_BINARY_NAME,
+        )
+    )
+    for candidate in candidates:
+        try:
+            resolved = candidate.resolve()
+        except OSError:
+            continue
+        if resolved.is_file() and os.access(resolved, os.X_OK):
+            return resolved
+    which_bin = shutil.which(DESKTOP_TAURI_BINARY_NAME)
+    if which_bin:
+        try:
+            resolved = Path(which_bin).expanduser().resolve()
+        except OSError:
+            return None
+        if resolved.is_file() and os.access(resolved, os.X_OK):
+            return resolved
+    return None
+
+
+def desktop_app_status(project_root: Path | None = None) -> dict[str, object]:
+    """Return availability and build metadata for the native Tauri v2 desktop app."""
+    binary = find_desktop_tauri_binary(project_root=project_root)
+    return {
+        "available": binary is not None,
+        "binary_path": str(binary) if binary is not None else None,
+        "build_command": DESKTOP_TAURI_BUILD_COMMAND,
+        "shell": DESKTOP_TAURI_SHELL,
+    }
+
+
+def launch_desktop_app(
+    project_root: Path | None = None,
+    *,
+    runtime_mode: str | None = None,
+    url: str | None = None,
+) -> dict[str, object]:
+    """Spawn the native Tauri v2 desktop app detached from the caller process."""
+    root = (project_root or get_project_root()).resolve()
+    binary = find_desktop_tauri_binary(project_root=root)
+    if binary is None:
+        raise FileNotFoundError(
+            f"BioModStack desktop app binary ({DESKTOP_TAURI_BINARY_NAME}) is not built yet. "
+            f"Build it with: {DESKTOP_TAURI_BUILD_COMMAND}"
+        )
+
+    raw_mode = str(runtime_mode).strip() if runtime_mode is not None else ""
+    mode = resolve_runtime_mode(raw_mode) if raw_mode else None
+
+    argv = [str(binary), "--bms-home", str(root)]
+    if mode is not None:
+        argv.extend(["--runtime", mode])
+    clean_url = str(url).strip() if url else ""
+    if clean_url:
+        argv.extend(["--url", clean_url])
+
+    env = os.environ.copy()
+    env["BMS_HOME"] = str(root)
+    if mode is not None:
+        env["BMS_RUNTIME_MODE"] = mode
+
+    proc = subprocess.Popen(
+        argv,
+        cwd=str(root),
+        env=env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    return {
+        "launched": True,
+        "pid": proc.pid,
+        "binary_path": str(binary),
+        "runtime_mode": mode,
+        "shell": DESKTOP_TAURI_SHELL,
+    }
 
 
 class ServiceManagerError(RuntimeError):
@@ -1231,6 +1329,7 @@ def runtime_descriptor(project_root: Path | None = None, runtime_mode: str | Non
         "install_profile": dict(install_profile),
         "paths": dict(resolved_paths),
         "launcher_panel_available": bool(launcher_panel_available(project_root=root)),
+        "desktop_app": desktop_app_status(project_root=root),
         "capabilities": {
             "open_in_browser": True,
             "restart_all": True,

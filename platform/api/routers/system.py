@@ -11,6 +11,7 @@ import subprocess
 import sys
 from collections.abc import Callable, Mapping
 from pathlib import Path
+from urllib.parse import urlparse
 
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, StrictInt, StrictFloat
@@ -33,6 +34,8 @@ from biomodstack_services import (  # noqa: E402
     CORE_RUNTIME_SERVICE,
     WORKFLOW_ADAPTER_SERVICE,
     ServiceManagerError,
+    desktop_app_status,
+    launch_desktop_app,
     resolve_runtime_mode,
     restart_all,
     restart_api,
@@ -130,6 +133,44 @@ DEV_INSTALL_FEATURES: dict[str, bool] = {
 
 class RuntimeStartTargetPayload(BaseModel):
     target: str | None = None
+
+
+class LaunchDesktopAppPayload(BaseModel):
+    runtime: str | None = None
+    url: str | None = None
+
+
+_LOOPBACK_URL_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+
+
+def _validate_loopback_desktop_url(raw_url: str | None) -> str | None:
+    if raw_url is None:
+        return None
+    cleaned = raw_url.strip()
+    if not cleaned:
+        return None
+    parsed = urlparse(cleaned)
+    if parsed.scheme not in {"http", "https"}:
+        raise HTTPException(
+            status_code=400,
+            detail="Desktop app URL must use http or https on a loopback host (127.0.0.1, localhost, or ::1)",
+        )
+    if parsed.username is not None or parsed.password is not None:
+        raise HTTPException(
+            status_code=400,
+            detail="Desktop app URL must not include embedded credentials",
+        )
+    host = (parsed.hostname or "").lower()
+    if host not in _LOOPBACK_URL_HOSTS:
+        raise HTTPException(
+            status_code=400,
+            detail="Desktop app URL must target a loopback host (127.0.0.1, localhost, or ::1)",
+        )
+    try:
+        _ = parsed.port
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=f"Invalid port in desktop app URL: {exc}") from exc
+    return cleaned
 
 
 
@@ -360,6 +401,52 @@ async def restart_runtime(request: Request, runtime: str | None = None):
 @router.post("/runtime/restart-api")
 async def restart_runtime_api(request: Request, runtime: str | None = None):
     return await asyncio.to_thread(_run_runtime_action, request, runtime, "restart-api", restart_api)
+
+
+@router.get("/desktop-app/status")
+async def get_desktop_app_status(request: Request):
+    _require_local_admin(request)
+    return await asyncio.to_thread(desktop_app_status)
+
+
+@router.post("/launch-desktop-app")
+async def post_launch_desktop_app(
+    request: Request,
+    payload: LaunchDesktopAppPayload | None = None,
+):
+    _require_local_admin(request)
+    raw_runtime = payload.runtime.strip() if payload and payload.runtime is not None else ""
+    runtime_mode = _resolve_runtime(raw_runtime) if raw_runtime else None
+    validated_url = _validate_loopback_desktop_url(payload.url if payload else None)
+
+    if _core_runtime_mode_enabled():
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "Cannot launch the native desktop app from inside the containerized BioModStack API. "
+                "Launch it on the host using the BioModStack GTK4 launcher or `./start_ui.sh desktop`."
+            ),
+        )
+
+    try:
+        return await asyncio.to_thread(
+            launch_desktop_app,
+            runtime_mode=runtime_mode,
+            url=validated_url,
+        )
+    except FileNotFoundError as exc:
+        detail = str(exc).strip()
+        if "./start_ui.sh desktop-build" not in detail:
+            detail = (
+                f"{detail} — build it with `./start_ui.sh desktop-build`"
+                if detail
+                else "BioModStack desktop app is not built yet; run `./start_ui.sh desktop-build`"
+            )
+        raise HTTPException(status_code=409, detail=detail) from exc
+    except ServiceManagerError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except OSError as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
 
 
 @router.get("/install-profile")

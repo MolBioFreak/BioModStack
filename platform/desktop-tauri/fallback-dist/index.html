@@ -1,0 +1,241 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>BioModStack Desktop</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #0b1020;
+      --panel: #121b30;
+      --border: #263757;
+      --text: #eef4ff;
+      --muted: #98a8c7;
+      --accent: #38bdf8;
+      --ok: #34d399;
+      --warn: #fbbf24;
+      --err: #f87171;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      background: radial-gradient(circle at top, #13203d 0%, var(--bg) 62%);
+      color: var(--text);
+      font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      padding: 24px;
+    }
+    .card {
+      width: min(560px, 100%);
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      padding: 26px 28px;
+      box-shadow: 0 24px 60px rgba(0, 0, 0, 0.45);
+    }
+    .header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 14px;
+    }
+    .title {
+      font-size: 20px;
+      font-weight: 700;
+      letter-spacing: 0.01em;
+    }
+    .badge {
+      font-size: 11px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      padding: 4px 10px;
+      border-radius: 999px;
+      background: rgba(56, 189, 248, 0.16);
+      color: var(--accent);
+      border: 1px solid rgba(56, 189, 248, 0.35);
+    }
+    .status {
+      font-size: 14px;
+      color: var(--muted);
+      line-height: 1.5;
+      margin: 0 0 14px;
+    }
+    .meta {
+      background: rgba(6, 10, 22, 0.72);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 12px 14px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 12px;
+      color: #c8d7f5;
+      white-space: pre-wrap;
+      word-break: break-word;
+      margin-bottom: 18px;
+    }
+    .actions {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+    button {
+      appearance: none;
+      border: 1px solid var(--border);
+      background: #1a2744;
+      color: var(--text);
+      border-radius: 10px;
+      padding: 9px 14px;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: background 120ms ease, border-color 120ms ease;
+    }
+    button:hover:not(:disabled) {
+      background: #22345a;
+      border-color: #3d5788;
+    }
+    button.primary {
+      background: #0284c7;
+      border-color: #0ea5e9;
+      color: #fff;
+    }
+    button.primary:hover:not(:disabled) {
+      background: #0369a1;
+    }
+    button:disabled {
+      opacity: 0.55;
+      cursor: wait;
+    }
+    .msg {
+      margin-top: 12px;
+      font-size: 12px;
+      color: var(--warn);
+      min-height: 18px;
+    }
+  </style>
+</head>
+<body>
+  <main class="card">
+    <div class="header">
+      <div class="title">BioModStack Desktop</div>
+      <span class="badge" id="lane-badge">Tauri v2</span>
+    </div>
+    <p class="status" id="status-line">
+      Connecting to the local BioModStack runtime…
+    </p>
+    <div class="meta" id="meta-box">Resolving local runtime endpoints…</div>
+    <div class="actions">
+      <button class="primary" id="btn-retry">Retry Connection</button>
+      <button id="btn-start">Start Services</button>
+      <button id="btn-switch">Switch Lane</button>
+      <button id="btn-panel">Control Panel</button>
+      <button id="btn-logs">Logs Folder</button>
+    </div>
+    <div class="msg" id="msg-line"></div>
+  </main>
+  <script>
+    const statusEl = document.getElementById('status-line');
+    const metaEl = document.getElementById('meta-box');
+    const badgeEl = document.getElementById('lane-badge');
+    const msgEl = document.getElementById('msg-line');
+    const buttons = Array.from(document.querySelectorAll('button'));
+    let currentMode = 'dev';
+
+    function setBusy(busy, message) {
+      buttons.forEach((b) => { b.disabled = busy; });
+      if (message !== undefined) msgEl.textContent = message;
+    }
+
+    async function refresh(autoNavigate) {
+      const bridge = window.biomodstack;
+      if (!bridge) {
+        statusEl.textContent = 'Desktop shell bridge is initializing…';
+        setTimeout(() => refresh(autoNavigate), 250);
+        return;
+      }
+      try {
+        const ctx = await bridge.getShellContext();
+        currentMode = ctx.runtimeMode === 'container' ? 'container' : 'dev';
+        badgeEl.textContent = currentMode === 'dev' ? 'Development' : 'Production';
+        const status = await bridge.serviceStatus(currentMode).catch(() => null);
+        const targetUrl = (status && status.browser_url) || ctx.browserUrl || ctx.windowUrl || '';
+        const reachable = Boolean(status && status.frontend_reachable);
+        metaEl.textContent = [
+          `Shell:    Tauri v2 (${ctx.shellVersion || '0.1.0'})`,
+          `Runtime:  ${currentMode}`,
+          `Target:   ${targetUrl || 'unresolved'}`,
+          `API:      ${status && status.api_reachable ? 'ready' : 'offline'}`,
+          `Frontend: ${reachable ? 'ready' : 'offline'}`,
+        ].join('\n');
+        if (reachable && targetUrl && autoNavigate) {
+          statusEl.textContent = `Opening ${targetUrl}…`;
+          window.location.assign(targetUrl);
+          return;
+        }
+        statusEl.textContent = reachable
+          ? `BioModStack (${currentMode}) is reachable.`
+          : `BioModStack (${currentMode}) is not reachable yet. Start services below or switch lanes.`;
+      } catch (err) {
+        statusEl.textContent = 'Could not query BioModStack runtime state.';
+        metaEl.textContent = String(err);
+      }
+    }
+
+    document.getElementById('btn-retry').addEventListener('click', async () => {
+      setBusy(true, 'Checking runtime reachability…');
+      await refresh(true);
+      setBusy(false);
+    });
+
+    document.getElementById('btn-start').addEventListener('click', async () => {
+      setBusy(true, `Starting ${currentMode} runtime services…`);
+      try {
+        const res = await window.biomodstack.serviceAction('start', currentMode);
+        msgEl.textContent = res.message || `Started ${currentMode}`;
+        await refresh(true);
+      } catch (err) {
+        msgEl.textContent = `Start failed: ${err}`;
+      } finally {
+        setBusy(false);
+      }
+    });
+
+    document.getElementById('btn-switch').addEventListener('click', async () => {
+      const nextMode = currentMode === 'dev' ? 'container' : 'dev';
+      setBusy(true, `Switching to ${nextMode}…`);
+      try {
+        await window.biomodstack.switchRuntime(nextMode);
+        await refresh(true);
+      } catch (err) {
+        msgEl.textContent = `Switch failed: ${err}`;
+      } finally {
+        setBusy(false);
+      }
+    });
+
+    document.getElementById('btn-panel').addEventListener('click', async () => {
+      try {
+        await window.biomodstack.openControlPanel(currentMode);
+        msgEl.textContent = 'Opened GTK4 Control Panel.';
+      } catch (err) {
+        msgEl.textContent = `Control panel failed: ${err}`;
+      }
+    });
+
+    document.getElementById('btn-logs').addEventListener('click', async () => {
+      try {
+        await window.biomodstack.openLogsDir();
+      } catch (err) {
+        msgEl.textContent = `Could not open logs folder: ${err}`;
+      }
+    });
+
+    refresh(true);
+  </script>
+</body>
+</html>

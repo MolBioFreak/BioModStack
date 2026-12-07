@@ -29,6 +29,7 @@ def repo_root_from_module() -> Path:
 def render_desktop_entry(project_root: Path, *, compact: bool = False) -> str:
     root = project_root.resolve()
     launcher = root / "scripts" / "launch_biomodstack_ui.py"
+    start_ui = root / "start_ui.sh"
     icon = root / "platform" / "assets" / "icons" / "biomodstack_256.png"
     extra = " --compact" if compact else ""
     return (
@@ -44,6 +45,11 @@ def render_desktop_entry(project_root: Path, *, compact: bool = False) -> str:
         f"StartupWMClass={APP_ID}\n"
         "StartupNotify=true\n"
         f"Path={root}\n"
+        "Actions=OpenDesktop;\n"
+        "\n"
+        "[Desktop Action OpenDesktop]\n"
+        "Name=Open BioModStack Desktop App\n"
+        f"Exec={start_ui} desktop\n"
     )
 
 

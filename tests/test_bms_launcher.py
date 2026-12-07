@@ -170,6 +170,9 @@ def test_desktop_entries_detect_stale_markers_and_install_cleanly(tmp_path: Path
     rendered = render_desktop_entry(repo)
     assert "/usr/bin/python3 -B" in rendered
     assert "--panel" in rendered
+    assert "Actions=OpenDesktop;" in rendered
+    assert "[Desktop Action OpenDesktop]" in rendered
+    assert f"Exec={repo.resolve() / 'start_ui.sh'} desktop" in rendered
     assert app_entry.read_text(encoding="utf-8") == rendered
     assert desk_entry.read_text(encoding="utf-8") == rendered
 
@@ -264,3 +267,69 @@ def test_dev_auto_deploy_status_respects_pause_control(tmp_path: Path, monkeypat
     active_status = services._dev_auto_deploy_status(REPO_ROOT)
     assert active_status["paused"] is False
     assert active_status["active"] is True
+
+
+def test_controller_desktop_app_available_and_open_desktop_app(tmp_path: Path, monkeypatch) -> None:
+    import scripts.bms_launcher.controller as ctrl_mod
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    ctrl = LauncherController(repo)
+    try:
+        monkeypatch.setattr(ctrl_mod, "desktop_app_status", lambda root: {"available": True})
+        assert ctrl.desktop_app_available() is True
+
+        monkeypatch.setattr(ctrl_mod, "desktop_app_status", lambda root: {"available": False})
+        assert ctrl.desktop_app_available() is False
+
+        # Healthy snapshot launches directly without calling start
+        healthy = parse_runtime_snapshot(_sample_dev_payload())
+        started: list[tuple[str, str]] = []
+        launched: list[tuple[Path, str | None, str | None]] = []
+        monkeypatch.setattr(ctrl, "run_service_action", lambda action, mode: started.append((action, mode)) or (True, "ok"))
+        monkeypatch.setattr(
+            ctrl_mod,
+            "launch_desktop_app",
+            lambda root, *, runtime_mode=None, url=None: launched.append((root, runtime_mode, url))
+            or {"launched": True, "pid": 7777, "binary_path": "/bin/bms", "runtime_mode": runtime_mode, "shell": "tauri-v2"},
+        )
+
+        ok, msg = ctrl.open_desktop_app("dev", healthy)
+        assert ok is True
+        assert "7777" in msg
+        assert started == []
+        assert launched == [(repo.resolve(), "dev", "http://127.0.0.1:18082/")]
+
+        # Stopped / missing snapshot starts the lane first, refreshes status, then launches
+        launched.clear()
+        monkeypatch.setattr(ctrl, "fetch_status", lambda mode: healthy)
+        ok, msg = ctrl.open_desktop_app("dev", None)
+        assert ok is True
+        assert started == [("start", "dev")]
+        assert launched == [(repo.resolve(), "dev", "http://127.0.0.1:18082/")]
+
+        # Missing binary returns actionable build hint
+        monkeypatch.setattr(
+            ctrl_mod,
+            "launch_desktop_app",
+            lambda *args, **kwargs: (_ for _ in ()).throw(FileNotFoundError("missing")),
+        )
+        ok, msg = ctrl.open_desktop_app("dev", healthy)
+        assert ok is False
+        assert msg == "Desktop app not built yet; run ./start_ui.sh desktop-build"
+
+        # Failed lane start aborts before launching desktop binary
+        monkeypatch.setattr(ctrl, "run_service_action", lambda action, mode: (False, "systemd failed"))
+        ok, msg = ctrl.open_desktop_app("dev", None)
+        assert ok is False
+        assert msg == "systemd failed"
+    finally:
+        ctrl.shutdown()
+
+
+def test_launcher_window_exposes_desktop_app_button_wiring() -> None:
+    window_src = (REPO_ROOT / "scripts" / "bms_launcher" / "window.py").read_text(encoding="utf-8")
+    assert 'self.btn_open_desktop = Gtk.Button(label="Desktop App")' in window_src
+    assert "def _run_open_desktop(self)" in window_src
+    assert "self.controller.open_desktop_app(" in window_src
+    assert "self.btn_open_desktop" in window_src

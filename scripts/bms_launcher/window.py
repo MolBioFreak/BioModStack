@@ -231,6 +231,11 @@ def launch_panel(
             self.btn_open = Gtk.Button(label="Open Web UI", hexpand=True)
             self.btn_open.add_css_class("suggested-action")
             self.btn_open.connect("clicked", lambda *_: self._run_open_ui())
+            self.btn_open_desktop = Gtk.Button(label="Desktop App")
+            self.btn_open_desktop.set_tooltip_text(
+                "Launch native Tauri desktop app (build with ./start_ui.sh desktop-build if missing)"
+            )
+            self.btn_open_desktop.connect("clicked", lambda *_: self._run_open_desktop())
             self.btn_start = Gtk.Button(label="Start")
             self.btn_start.connect("clicked", lambda *_: self._run_lifecycle("start"))
             self.btn_restart = Gtk.Button(label="Restart")
@@ -238,7 +243,7 @@ def launch_panel(
             self.btn_stop = Gtk.Button(label="Stop")
             self.btn_stop.add_css_class("destructive-action")
             self.btn_stop.connect("clicked", lambda *_: self._run_lifecycle("stop"))
-            for btn in (self.btn_open, self.btn_start, self.btn_restart, self.btn_stop):
+            for btn in (self.btn_open, self.btn_open_desktop, self.btn_start, self.btn_restart, self.btn_stop):
                 actions.append(btn)
             lane_card.append(actions)
             box.append(lane_card)
@@ -450,7 +455,7 @@ def launch_panel(
 
         def _set_busy(self, busy: bool, status_text: str) -> None:
             self.busy = busy
-            for btn in (self.btn_open, self.btn_start, self.btn_restart, self.btn_stop):
+            for btn in (self.btn_open, self.btn_open_desktop, self.btn_start, self.btn_restart, self.btn_stop):
                 btn.set_sensitive(not busy)
             self.footer_label.set_text(status_text)
 
@@ -607,6 +612,17 @@ def launch_panel(
             self.controller.submit(
                 lambda: self.controller.open_web_ui(lane, snap),
                 lambda res, err: GLib.idle_add(self._finish_action, "Open Web UI", res, err),
+            )
+
+        def _run_open_desktop(self) -> None:
+            if self.busy:
+                return
+            lane = self.lane
+            snap = self.snapshot
+            self._set_busy(True, f"Opening Desktop App ({lane})…")
+            self.controller.submit(
+                lambda: self.controller.open_desktop_app(lane, snap),
+                lambda res, err: GLib.idle_add(self._finish_action, "Desktop App", res, err),
             )
 
         def _run_backup(self, action: str) -> None:

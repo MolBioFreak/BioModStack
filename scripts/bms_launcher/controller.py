@@ -24,6 +24,15 @@ from .state import (
     summarize_tools_status,
 )
 
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+
+from biomodstack_services import (  # noqa: E402
+    desktop_app_status,
+    launch_desktop_app,
+)
+
 
 def _config_dir() -> Path:
     base = Path(os.getenv("XDG_CONFIG_HOME", str(Path.home() / ".config"))).expanduser().resolve()
@@ -121,6 +130,32 @@ class LauncherController:
         url = current.browser_url or ("http://127.0.0.1:18082/" if runtime_mode == "dev" else "http://127.0.0.1:18080/bms/")
         self.open_url(url)
         return True, f"Opened {url}"
+
+    def desktop_app_available(self) -> bool:
+        return bool(desktop_app_status(self.project_root).get("available"))
+
+    def open_desktop_app(self, runtime_mode: str, snapshot: LauncherSnapshot | None) -> tuple[bool, str]:
+        current = snapshot
+        if current is None or current.overall_state != "ok":
+            ok, msg = self.run_service_action("start", runtime_mode)
+            if not ok:
+                return False, msg
+            current = self.fetch_status(runtime_mode)
+        url = current.browser_url or (
+            "http://127.0.0.1:18082/" if runtime_mode == "dev" else "http://127.0.0.1:18080/bms/"
+        )
+        try:
+            result = launch_desktop_app(
+                self.project_root,
+                runtime_mode=runtime_mode,
+                url=url,
+            )
+        except FileNotFoundError:
+            return False, "Desktop app not built yet; run ./start_ui.sh desktop-build"
+        except OSError as exc:
+            return False, f"Failed to launch Desktop App: {exc}"
+        pid = result.get("pid")
+        return True, f"Launched Desktop App (pid {pid}) → {url}" if pid else f"Launched Desktop App → {url}"
 
     def read_log_tail(self, entry: LogEntry, *, max_lines: int = 160) -> str:
         if entry.path.startswith("docker:"):
