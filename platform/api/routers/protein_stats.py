@@ -8,6 +8,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from database import get_session
+from experiment_database import get_experiment_session
 from services.protein_advanced_stats import (
     CalibrationScreeningRequest,
     CalibrationScreeningResponse,
@@ -20,11 +21,14 @@ from services.protein_advanced_stats import (
     PairedCompareResponse,
     ProteinStatsInputError,
     ProteinStatsNotFoundError,
+    SuggestFactorTableRequest,
+    SuggestFactorTableResponse,
     discover_capabilities,
     run_calibration_screening,
     run_ensemble_inference,
     run_factorial_matrix,
     run_paired_compare,
+    suggest_factor_table,
 )
 from services.stats_toolkit_client import StatsToolkitClient, get_stats_toolkit_client
 
@@ -98,6 +102,22 @@ async def post_factorial_matrix(
     """Run factorial matrix summaries, factorial ANOVA, PCA, clustering, and Mann-Whitney contrasts."""
     try:
         return await run_factorial_matrix(session, req, client=client)
+    except ProteinStatsNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ProteinStatsInputError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+@router.post("/suggest-factor-table", response_model=SuggestFactorTableResponse)
+async def post_suggest_factor_table(
+    req: SuggestFactorTableRequest,
+    session: AsyncSession = Depends(get_session),
+    experiment_session: AsyncSession = Depends(get_experiment_session),
+) -> SuggestFactorTableResponse:
+    """Auto-suggest a 2-factor factorial table read-only from project job metadata."""
+    try:
+        return await suggest_factor_table(
+            session, req, experiment_session=experiment_session
+        )
     except ProteinStatsNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except ProteinStatsInputError as exc:
