@@ -1537,6 +1537,58 @@ async def _claim_job_for_gpu(
     return await _claim_local_job(session, job, gpu_id, vram_estimate_mb, scheduler_params)
 
 
+_UNSET_CURRENT_SOURCE = object()
+_QUEUED_SOURCE_REBIND_BLOCKED_PARAMS = frozenset({
+    "resume_work_dir",
+    "resume_source_dir",
+    "resume_from_job_id",
+    "mutation_seed_refinement_trigger",
+})
+_QUEUED_SOURCE_REBIND_BLOCKED_PROVENANCE = frozenset({
+    "component_retry",
+    "component_checkpoint_resume",
+    "component_md_resume",
+    "declared_job_expansion",
+    "remote_execution_receipt",
+    "reorchestrated_from_job_id",
+})
+
+
+def _can_rebind_queued_remote_source(job: Any) -> bool:
+    """Return True when a never-started queued standalone root remote Job may
+    advance its stamped source identity to the current clean committed checkout
+    at dispatch claim time.
+
+    Child jobs, retained/legacy resumes, component continuations, declared
+    expansions, and already-started/bundled jobs retain their pinned source.
+    """
+    if getattr(job, "status", None) != "queued" or getattr(job, "queue_status", None) != "queued":
+        return False
+    if (
+        getattr(job, "started_at", None) is not None
+        or getattr(job, "remote_attempt_id", None) is not None
+        or getattr(job, "nextflow_run_id", None) is not None
+        or getattr(job, "execution_bundle_sha256", None) is not None
+        or getattr(job, "parent_job_id", None) is not None
+    ):
+        return False
+    revision = str(getattr(job, "execution_source_revision", "") or "").strip()
+    tree = str(getattr(job, "execution_source_tree", "") or "").strip()
+    if not revision or not tree:
+        return False
+    params = _normalize_job_params(getattr(job, "params", None))
+    if any(params.get(key) for key in _QUEUED_SOURCE_REBIND_BLOCKED_PARAMS):
+        return False
+    provenance = getattr(job, "provenance", None)
+    if isinstance(provenance, dict):
+        if any(provenance.get(key) for key in _QUEUED_SOURCE_REBIND_BLOCKED_PROVENANCE):
+            return False
+        approval = provenance.get("execution_plan_approval")
+        if isinstance(approval, dict) and approval.get("declared_expansions"):
+            return False
+    return True
+
+
 async def _claim_local_job(session, job, gpu_id, vram_estimate_mb, scheduler_params):
     """Publish the exclusive Job owner before either local handoff."""
     from sqlalchemy import update, func
@@ -1560,17 +1612,32 @@ async def _claim_local_job(session, job, gpu_id, vram_estimate_mb, scheduler_par
         next_provenance['component_checkpoint_resume'] = {
             **pending, 'continuation_lease_id': uuid.uuid4().hex}
         provenance_changed = True
+    extra_values: Dict[str, Any] = {}
+    extra_where: list[Any] = []
     if from_any_worker_pool:
         next_provenance.setdefault('requested_execution_target_id', str(expected_target_id))
         next_provenance['resolved_execution_target'] = 'local'
         provenance_changed = True
-    extra_values: Dict[str, Any] = {}
-    if provenance_changed:
-        extra_values['provenance'] = next_provenance
-    if from_any_worker_pool:
         extra_values['execution_target_id'] = None
         extra_values['remote_state'] = None
         extra_values['error_message'] = None
+        if _can_rebind_queued_remote_source(job):
+            expected_rev = getattr(job, "execution_source_revision", None)
+            expected_tree = getattr(job, "execution_source_tree", None)
+            next_provenance.setdefault(
+                'submitted_execution_source',
+                {'revision': expected_rev, 'tree': expected_tree},
+            )
+            extra_values['execution_source_revision'] = None
+            extra_values['execution_source_tree'] = None
+            extra_where.extend([
+                Job.execution_source_revision == expected_rev,
+                Job.execution_source_tree == expected_tree,
+                Job.remote_attempt_id.is_(None),
+                Job.execution_bundle_sha256.is_(None),
+            ])
+    if provenance_changed:
+        extra_values['provenance'] = next_provenance
     target_clause = (
         Job.execution_target_id == str(expected_target_id)
         if from_any_worker_pool
@@ -1582,6 +1649,7 @@ async def _claim_local_job(session, job, gpu_id, vram_estimate_mb, scheduler_par
             (Job.provenance == provenance if getattr(job, "provenance", None) is not None
              else func.json_extract(Job.provenance, '$').is_(None)),
             target_clause,
+            *extra_where,
             Job.model_id == getattr(job, "model_id", None),
             Job.mode == getattr(job, "mode", None),
             Job.batch_id == getattr(job, "batch_id", None),
@@ -1614,6 +1682,9 @@ async def _claim_local_job(session, job, gpu_id, vram_estimate_mb, scheduler_par
         job.execution_target_id = None
         job.remote_state = None
         job.error_message = None
+        if 'execution_source_revision' in extra_values:
+            job.execution_source_revision = None
+            job.execution_source_tree = None
         job.provenance = next_provenance
     return scheduler_params
 
@@ -2126,6 +2197,7 @@ async def _claim_remote_job(
     gpu_ids: List[int] | None = None,
     admission_snapshot: Dict[str, Any] | None = None,
     target_id_override: str | None = None,
+    current_source: Any = _UNSET_CURRENT_SOURCE,
 ) -> Dict[str, Any] | None:
     """Atomically claim one Job for its persisted or pooled remote execution target."""
     from sqlalchemy import update
@@ -2157,6 +2229,27 @@ async def _claim_remote_job(
         except Exception:
             if vram_estimate_mb:
                 return None
+    expected_source_revision = getattr(job, "execution_source_revision", None)
+    expected_source_tree = getattr(job, "execution_source_tree", None)
+    rebound_source: tuple[str, str] | None = None
+    if _can_rebind_queued_remote_source(job):
+        if current_source is _UNSET_CURRENT_SOURCE:
+            from services.remote_execution.bundle import RemoteBundleError, current_source_identity
+            try:
+                resolved_source = await asyncio.to_thread(current_source_identity)
+            except (RemoteBundleError, OSError, subprocess.SubprocessError, ValueError) as exc:
+                logger.warning(
+                    "[REMOTE CLAIM] Deferring queued job %s while committed source identity is unavailable: %s",
+                    getattr(job, "id", ""),
+                    exc,
+                )
+                return None
+        elif current_source is None:
+            return None
+        else:
+            resolved_source = current_source
+        if resolved_source != (expected_source_revision, expected_source_tree):
+            rebound_source = resolved_source
     started_immediate = await _begin_immediate_if_sqlite(session, release_clean_read_tx=True)
     claimed = False
     try:
@@ -2182,6 +2275,27 @@ async def _claim_remote_job(
                 provenance.setdefault("requested_execution_target_id", expected_target_id)
                 provenance["resolved_execution_target_id"] = resolved_target_id
             provenance["remote_execution_assignment"] = assignment
+            source_where: list[Any] = []
+            source_values: Dict[str, Any] = {}
+            if rebound_source is not None:
+                provenance.setdefault(
+                    "submitted_execution_source",
+                    {"revision": expected_source_revision, "tree": expected_source_tree},
+                )
+                provenance["queued_source_rebind"] = {
+                    "from_revision": expected_source_revision,
+                    "from_tree": expected_source_tree,
+                    "to_revision": rebound_source[0],
+                    "to_tree": rebound_source[1],
+                }
+                source_where.extend([
+                    Job.execution_source_revision == expected_source_revision,
+                    Job.execution_source_tree == expected_source_tree,
+                    Job.remote_attempt_id.is_(None),
+                    Job.execution_bundle_sha256.is_(None),
+                ])
+                source_values["execution_source_revision"] = rebound_source[0]
+                source_values["execution_source_tree"] = rebound_source[1]
             transition = await session.execute(
                 update(Job)
                 .where(
@@ -2195,6 +2309,7 @@ async def _claim_remote_job(
                     Job.params == original,
                     Job.started_at.is_(None),
                     Job.nextflow_run_id.is_(None),
+                    *source_where,
                 )
                 .values(
                     status="queued",
@@ -2207,6 +2322,7 @@ async def _claim_remote_job(
                     provenance=provenance,
                     remote_state="preparing",
                     error_message=None,
+                    **source_values,
                 )
                 .execution_options(synchronize_session=False)
             )
@@ -2231,6 +2347,15 @@ async def _claim_remote_job(
     job.provenance = provenance
     job.remote_state = "preparing"
     job.error_message = None
+    if rebound_source is not None:
+        job.execution_source_revision = rebound_source[0]
+        job.execution_source_tree = rebound_source[1]
+        logger.info(
+            "[REMOTE CLAIM] Rebound queued job %s source %s -> %s",
+            job.id,
+            str(expected_source_revision)[:8],
+            rebound_source[0][:8],
+        )
     await session.commit()
     return scheduler_params
 
@@ -3471,6 +3596,17 @@ class GPUOrchestrator:
                 cached_ready_targets: list[Any] | None = None
                 pool_claim_counts: dict[str, int] | None = None
                 handled_remote_ids: set[str] = set()
+                current_remote_source: Any = _UNSET_CURRENT_SOURCE
+                if any(_can_rebind_queued_remote_source(rjob) for rjob in remote_jobs):
+                    from services.remote_execution.bundle import RemoteBundleError, current_source_identity
+                    try:
+                        current_remote_source = await asyncio.to_thread(current_source_identity)
+                    except (RemoteBundleError, OSError, subprocess.SubprocessError, ValueError) as exc:
+                        logger.warning(
+                            "[REMOTE CLAIM] Deferring queued remote claims while committed source identity is unavailable: %s",
+                            exc,
+                        )
+                        current_remote_source = None
 
                 async def _get_telemetry(target_obj: Any) -> dict[str, Any]:
                     tid = str(target_obj.id)
@@ -3612,6 +3748,9 @@ class GPUOrchestrator:
                                 admission_snapshot["telemetry"] = cand_telemetry
                             if session.new or session.dirty or session.deleted:
                                 await session.commit()
+                            claim_kwargs: Dict[str, Any] = {}
+                            if current_remote_source is not _UNSET_CURRENT_SOURCE:
+                                claim_kwargs["current_source"] = current_remote_source
                             claimed_params = await _claim_remote_job(
                                 session,
                                 job,
@@ -3620,6 +3759,7 @@ class GPUOrchestrator:
                                 vram_estimate_mb=int(vram),
                                 admission_snapshot=admission_snapshot,
                                 target_id_override=str(cand.id),
+                                **claim_kwargs,
                             )
                             if claimed_params is not None:
                                 pool_claim_counts[str(cand.id)] = pool_claim_counts.get(str(cand.id), 0) + 1
@@ -3681,6 +3821,9 @@ class GPUOrchestrator:
                         # _begin_immediate_if_sqlite always acquires BEGIN IMMEDIATE.
                         if session.new or session.dirty or session.deleted:
                             await session.commit()
+                        claim_kwargs_explicit: Dict[str, Any] = {}
+                        if current_remote_source is not _UNSET_CURRENT_SOURCE:
+                            claim_kwargs_explicit["current_source"] = current_remote_source
                         claimed_params = await _claim_remote_job(
                             session,
                             job,
@@ -3688,6 +3831,7 @@ class GPUOrchestrator:
                             gpu_ids=requested_remote_gpus,
                             vram_estimate_mb=int(vram),
                             admission_snapshot=admission_snapshot,
+                            **claim_kwargs_explicit,
                         )
                         if claimed_params is None:
                             await _mark_remote_waiting(
