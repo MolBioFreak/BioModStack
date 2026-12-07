@@ -14,21 +14,40 @@ from __future__ import annotations
 import asyncio
 from datetime import datetime, timedelta, timezone
 import hashlib
+import inspect
 import json
+import math
 import os
 from pathlib import Path
 import re
 import stat
 from typing import Any
+import urllib.parse
 from uuid import uuid4
 
 from sqlalchemy import delete, select, text
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from database import OntInstrumentRun, OntInstrumentRunEvent, OntInstrumentRunPreflight, OntProtocolOptionReceipt, async_session
 from paths import get_inputs_dir
 from services.host_agent_client import HostAgentRequestError, get_ont_position, get_ont_status, request_host_agent
-from services.ont_device_control import _public_mk1d_device
+from services.ont_device_control import (
+    SUPPORTED_DEVICE_TYPES,
+    _DEVICE_TYPE_MAP,
+    _public_flow_cell,
+    _public_mk1d_device,
+    _public_ont_device,
+    _public_pqc_result,
+    _public_temperature,
+    _safe_enum,
+    _safe_float,
+    _safe_host_error_detail,
+    _safe_int,
+    _safe_protocol_id,
+    _safe_short_str,
+    _safe_text,
+)
 from services.ont_raw_signal import (
     live_conversion_enabled,
     live_pod5_identity_snapshot,
@@ -38,7 +57,7 @@ from services.ont_raw_signal import (
 )
 
 
-RUN_STATES = frozenset({"armed", "starting", "running", "stopping", "stopped", "completed", "failed", "unknown"})
+RUN_STATES = frozenset({"armed", "starting", "running", "paused", "stopping", "stopped", "completed", "failed", "unknown"})
 TERMINAL_RUN_STATES = frozenset({"stopped", "completed", "failed"})
 TERMINAL_ARTIFACT_MANIFEST_SCHEMA = "bms.ont.instrument-terminal-artifacts.v1"
 TERMINAL_ARTIFACT_MANIFEST_SCHEMA_VERSION = 1
@@ -57,8 +76,9 @@ _TERMINAL_ARTIFACT_MANIFEST_FIELDS = frozenset(
 _TERMINAL_ARTIFACT_FIELDS = frozenset({"kind", "path", "bytes", "sha256"})
 _ALLOWED_STATE_EDGES: dict[str, frozenset[str]] = {
     "armed": frozenset({"armed", "starting", "failed", "unknown"}),
-    "starting": frozenset({"starting", "running", "stopping", "stopped", "completed", "failed", "unknown"}),
-    "running": frozenset({"running", "stopping", "stopped", "completed", "failed", "unknown"}),
+    "starting": frozenset({"starting", "running", "paused", "stopping", "stopped", "completed", "failed", "unknown"}),
+    "running": frozenset({"running", "paused", "stopping", "stopped", "completed", "failed", "unknown"}),
+    "paused": frozenset({"paused", "running", "stopping", "stopped", "completed", "failed", "unknown"}),
     "stopping": frozenset({"stopping", "stopped", "completed", "failed", "unknown"}),
     "stopped": frozenset({"stopped"}),
     "completed": frozenset({"completed"}),
@@ -112,17 +132,215 @@ def _sanitize_label(value: Any, fallback: str) -> str:
     return text[:160] if text else fallback
 
 
-def _option_snapshot(position: str, host_payload: dict[str, Any]) -> dict[str, Any]:
+_KIT_RE = re.compile(r"^[A-Z0-9][A-Z0-9-]{2,63}$")
+_PROTOCOL_ID_RE = re.compile(r"^[A-Za-z0-9_.:/@-]{1,200}$")
+_BARCODE_NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
+_OUTPUT_SUBDIR_RE = re.compile(r"^[A-Za-z0-9._-]{1,120}$")
+_SAFE_IDENT_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
+_SAFE_RUN_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
+_BARCODE_SAMPLE_TYPES = frozenset({"test_sample", "positive_control", "negative_control", "no_template_control"})
+_STOP_DATA_ACTIONS = frozenset({"default", "finish_processing", "keep_all_data"})
+_REPORT_FORMATS = frozenset({"html", "json"})
+
+_RUN_UNTIL_INT_CRITERIA: dict[str, tuple[int, int | None]] = {
+    "runtime_seconds": (1, 604800),
+    "estimated_bases": (1, None),
+    "passed_basecalled_bases": (1, None),
+    "number_available_pores": (0, None),
+    "read_count": (1, None),
+    "barcode_read_count": (1, None),
+}
+_RUN_UNTIL_FLOAT_CRITERIA: dict[str, tuple[float, float | None, bool]] = {
+    # (min_val, max_val, min_inclusive)
+    "available_pores_percent": (0.0, 100.0, True),
+    "coverage": (0.0, None, False),
+    "barcode_coverage": (0.0, None, False),
+    "bed_coverage": (0.0, None, False),
+    "bed_barcode_coverage": (0.0, None, False),
+}
+_ALL_RUN_UNTIL_CRITERIA_KEYS = frozenset(_RUN_UNTIL_INT_CRITERIA) | frozenset(_RUN_UNTIL_FLOAT_CRITERIA)
+
+
+def _sanitize_available_barcoding_kits(raw: Any) -> list[dict[str, Any]]:
+    if not isinstance(raw, list):
+        return []
+    result: list[dict[str, Any]] = []
+    for item in raw[:200]:
+        if not isinstance(item, dict):
+            continue
+        kit_id = str(item.get("id") or "").strip()
+        if not _KIT_RE.fullmatch(kit_id):
+            continue
+        barcodes = [
+            str(b).strip()
+            for b in (item.get("barcodes") or [])[:384]
+            if isinstance(b, str) and _BARCODE_NAME_RE.fullmatch(b.strip())
+        ]
+        count = _safe_int(item.get("barcode_count"))
+        if count is None:
+            count = len(barcodes)
+        result.append(
+            {
+                "id": kit_id,
+                "barcode_count": max(0, count),
+                "barcodes": barcodes,
+                "both_ends_supported": item.get("both_ends_supported") is True,
+            }
+        )
+    return result
+
+
+def _sanitize_kit_catalog(raw: Any) -> list[dict[str, Any]]:
+    if not isinstance(raw, list):
+        return []
+    result: list[dict[str, Any]] = []
+    for item in raw[:300]:
+        if not isinstance(item, dict):
+            continue
+        kit_id = str(item.get("id") or "").strip()
+        if not _KIT_RE.fullmatch(kit_id):
+            continue
+        filters = [
+            label
+            for label in (_safe_short_str(f, max_len=64) for f in (item.get("filters") or [])[:32])
+            if label
+        ]
+        expansion_kits = [
+            str(x).strip()
+            for x in (item.get("expansion_kits") or [])[:64]
+            if _KIT_RE.fullmatch(str(x).strip())
+        ]
+        result.append(
+            {
+                "id": kit_id,
+                "filters": filters,
+                "is_barcoding": item.get("is_barcoding") is True,
+                "expansion_kits": expansion_kits,
+                "barcode_count": _safe_int(item.get("barcode_count")),
+            }
+        )
+    return result
+
+
+def _sanitize_expansion_kit_catalog(raw: Any) -> list[dict[str, Any]]:
+    if not isinstance(raw, list):
+        return []
+    result: list[dict[str, Any]] = []
+    for item in raw[:200]:
+        if not isinstance(item, dict):
+            continue
+        kit_id = str(item.get("id") or "").strip()
+        if not _KIT_RE.fullmatch(kit_id):
+            continue
+        result.append(
+            {
+                "id": kit_id,
+                "is_barcoding": item.get("is_barcoding") is True,
+                "barcode_count": _safe_int(item.get("barcode_count")),
+            }
+        )
+    return result
+
+
+def _sanitize_available_protocols(raw: Any) -> list[dict[str, Any]]:
+    if not isinstance(raw, list):
+        return []
+    result: list[dict[str, Any]] = []
+    for item in raw[:100]:
+        if not isinstance(item, dict):
+            continue
+        identifier = _safe_protocol_id(item.get("identifier"))
+        if not identifier:
+            continue
+        result.append(
+            {
+                "identifier": identifier,
+                "name": _sanitize_label(item.get("name"), identifier),
+                "experiment_type": _safe_short_str(item.get("experiment_type"), max_len=64) or "sequencing",
+                "speed": _safe_int(item.get("speed")),
+                "sample_rate": _safe_int(item.get("sample_rate")),
+            }
+        )
+    return result
+
+
+def _sanitize_output_subdirectories(raw: Any) -> list[str]:
+    if not isinstance(raw, list):
+        return []
+    result: list[str] = []
+    for item in raw[:200]:
+        name = str(item or "").strip()
+        if name and name not in {".", ".."} and _OUTPUT_SUBDIR_RE.fullmatch(name) and name not in result:
+            result.append(name)
+    return result
+
+
+def _sanitize_model_versions(raw_versions: Any) -> list[str]:
+    if not isinstance(raw_versions, list):
+        return []
+    result: list[str] = []
+    for item in raw_versions[:32]:
+        raw = item.get("version") if isinstance(item, dict) else item
+        text = str(raw or "").strip()
+        if "@" in text:
+            text = text.rsplit("@", 1)[-1]
+        text = text.lstrip("@")
+        if text and re.fullmatch(r"[A-Za-z0-9._-]{1,32}", text) and text not in result:
+            result.append(text)
+    return result
+
+
+def _option_snapshot(
+    position: str,
+    host_payload: dict[str, Any],
+    *,
+    expansion_kits: list[str] | None = None,
+    requested_protocol_id: str | None = None,
+) -> dict[str, Any]:
     """Retain host-authoritative details server-side; never return them to callers."""
-    return {
+    raw_selected_exp = host_payload.get("selected_expansion_kits")
+    if isinstance(raw_selected_exp, list):
+        selected_exp = [str(item).strip() for item in raw_selected_exp if _KIT_RE.fullmatch(str(item).strip())]
+    else:
+        selected_exp = list(expansion_kits or [])
+    flow_cell = host_payload.get("flow_cell") if isinstance(host_payload.get("flow_cell"), dict) else {"present": False}
+    barcoding_kits_for_sel = [
+        str(item).strip()
+        for item in (host_payload.get("barcoding_kits_for_selection") or [])
+        if _KIT_RE.fullmatch(str(item).strip())
+    ]
+    barcode_names = [
+        str(item).strip()
+        for item in (host_payload.get("barcode_names") or [])[:384]
+        if isinstance(item, str) and _BARCODE_NAME_RE.fullmatch(item.strip())
+    ]
+    snapshot: dict[str, Any] = {
         "position": position,
         "protocol_id": host_payload.get("protocol_id"),
         "kit": host_payload.get("kit"),
+        "expansion_kits": selected_exp,
         "basecalling_enabled": host_payload.get("basecalling_enabled") is True,
         "basecalling_options": host_payload.get("basecalling_options") if isinstance(host_payload.get("basecalling_options"), dict) else {},
         "output_directories": host_payload.get("output_directories") if isinstance(host_payload.get("output_directories"), dict) else {},
-        "flow_cell": host_payload.get("flow_cell") if isinstance(host_payload.get("flow_cell"), dict) else {"present": False},
+        "flow_cell": flow_cell,
     }
+    if requested_protocol_id:
+        snapshot["requested_protocol_id"] = requested_protocol_id
+    if barcoding_kits_for_sel:
+        snapshot["barcoding_kits_for_selection"] = barcoding_kits_for_sel
+    if barcode_names:
+        snapshot["barcode_names"] = barcode_names
+    if host_payload.get("barcoding_supported") is True:
+        snapshot["barcoding_supported"] = True
+    available_bc_kits = _sanitize_available_barcoding_kits(host_payload.get("available_barcoding_kits"))
+    if available_bc_kits:
+        snapshot["available_barcoding_kits"] = available_bc_kits
+    if host_payload.get("is_flongle") is True:
+        snapshot["is_flongle"] = True
+    channel_count = _safe_int(flow_cell.get("channel_count")) or _safe_int(host_payload.get("channel_count"))
+    if channel_count is not None and channel_count > 0:
+        snapshot["channel_count"] = channel_count
+    return snapshot
 
 
 def _basecalling_models(snapshot: Any) -> list[dict[str, Any]]:
@@ -145,6 +363,8 @@ def _public_basecalling_choices(snapshot: Any) -> list[dict[str, Any]]:
             "quality": str(model["variant"]),
             "default": model["name"] == default,
             "default_min_qscore": model.get("min_qscore"),
+            "versions": _sanitize_model_versions(model.get("versions")),
+            "duplex_supported": model.get("duplex_supported") is True,
             "modified_bases": [
                 {"id": str(item["variant"]), "canonical_base": item.get("canonical_base"), "context": item.get("context")}
                 for item in model.get("modified_models") or [] if isinstance(item, dict) and item.get("variant")
@@ -154,12 +374,40 @@ def _public_basecalling_choices(snapshot: Any) -> list[dict[str, Any]]:
     ]
 
 
+_BASECALLING_ALLOWED_KEYS = frozenset(
+    {
+        "enabled",
+        "quality",
+        "model_version",
+        "duplex",
+        "modified_bases",
+        "min_qscore",
+        "min_duplex_qscore",
+        "min_read_length",
+        "min_bases",
+        "max_bases",
+        "enable_read_splitting",
+        "min_score_read_splitting",
+        "estimate_poly_a",
+    }
+)
+
+
 def _basecalling_choice(value: Any, snapshot: Any) -> dict[str, Any] | None:
-    """Resolve the chosen accuracy, modifications and read-quality cutoff to MinKNOW's own model names."""
+    """Resolve the chosen accuracy, modifications, filtering and read-quality options to MinKNOW's own model names."""
     if not value:
         return None
-    if not isinstance(value, dict) or set(value) - {"quality", "modified_bases", "min_qscore"}:
-        raise ValueError("basecalling accepts quality, modified_bases and min_qscore")
+    if not isinstance(value, dict) or set(value) - _BASECALLING_ALLOWED_KEYS:
+        raise ValueError(
+            "basecalling accepts quality, model_version, duplex, modified_bases, min_qscore, filtering, read_splitting and poly_a options"
+        )
+    if "enabled" in value:
+        if not isinstance(value["enabled"], bool):
+            raise ValueError("basecalling.enabled must be boolean")
+        if value["enabled"] is False:
+            if isinstance(snapshot, dict) and snapshot.get("basecalling_enabled") is True:
+                raise ValueError("basecalling.enabled does not match the protocol option receipt")
+            return {"enabled": False}
     if not isinstance(snapshot, dict) or snapshot.get("basecalling_enabled") is not True:
         raise ValueError("basecalling is off for this run")
     models = _basecalling_models(snapshot)
@@ -171,59 +419,535 @@ def _basecalling_choice(value: Any, snapshot: Any) -> dict[str, Any] | None:
         model = next((item for item in models if item["variant"] == str(quality).strip().lower()), None)
     if model is None:
         raise ValueError("MinKNOW offers no basecalling model of that accuracy for this kit and flow cell")
+    simplex_model = str(model["name"])
+    model_version = value.get("model_version")
+    if model_version is not None:
+        if not isinstance(model_version, str) or not re.fullmatch(r"[A-Za-z0-9._-]{1,32}", model_version.strip()):
+            raise ValueError("model_version must be a valid version label")
+        cleaned_version = model_version.strip().lstrip("@")
+        available_versions = _sanitize_model_versions(model.get("versions"))
+        if available_versions and cleaned_version not in available_versions:
+            raise ValueError(f"MinKNOW does not offer version {cleaned_version} for {str(model['variant']).upper()} basecalling")
+        version_models = model.get("version_models")
+        if isinstance(version_models, dict) and version_models.get(cleaned_version):
+            simplex_model = str(version_models[cleaned_version])
+        model_version = cleaned_version
+    duplex = value.get("duplex")
+    if duplex is not None and not isinstance(duplex, bool):
+        raise ValueError("duplex must be boolean")
+    if duplex is True and model.get("duplex_supported") is False:
+        raise ValueError("duplex basecalling is not supported for this accuracy model")
     chosen: list[dict[str, Any]] = []
     for name in value.get("modified_bases") or []:
-        match = next((item for item in model.get("modified_models") or []
-                      if isinstance(item, dict) and item.get("variant") == name), None)
+        match = next(
+            (
+                item
+                for item in model.get("modified_models") or []
+                if isinstance(item, dict) and item.get("variant") == name
+            ),
+            None,
+        )
         if match is None:
             raise ValueError(
-                f"MinKNOW offers no {name} modification model for {str(model['variant']).upper()} basecalling with this kit")
-        if any((item.get("canonical_base") or item["name"]) == (match.get("canonical_base") or match["name"]) for item in chosen):
+                f"MinKNOW offers no {name} modification model for {str(model['variant']).upper()} basecalling with this kit"
+            )
+        if any(
+            (item.get("canonical_base") or item["name"]) == (match.get("canonical_base") or match["name"])
+            for item in chosen
+        ):
             raise ValueError("choose one modification model per base")
         chosen.append(match)
     min_qscore = value.get("min_qscore")
     if min_qscore is None:
         min_qscore = model.get("min_qscore")
-    elif isinstance(min_qscore, bool) or not isinstance(min_qscore, (int, float)) or not 0 <= min_qscore <= 30:
+    elif isinstance(min_qscore, bool) or not isinstance(min_qscore, (int, float)) or not math.isfinite(float(min_qscore)) or not 0 <= min_qscore <= 30:
         raise ValueError("min_qscore must be a number from 0 to 30")
-    return {
+    min_duplex_qscore = value.get("min_duplex_qscore")
+    if min_duplex_qscore is not None:
+        if isinstance(min_duplex_qscore, bool) or not isinstance(min_duplex_qscore, (int, float)) or not math.isfinite(float(min_duplex_qscore)) or not 0 <= min_duplex_qscore <= 30:
+            raise ValueError("min_duplex_qscore must be a number from 0 to 30")
+    min_read_length = value.get("min_read_length")
+    if min_read_length is not None:
+        if isinstance(min_read_length, bool) or not isinstance(min_read_length, int) or min_read_length not in {20, 200, 1000}:
+            raise ValueError("min_read_length must be 20, 200, or 1000")
+    min_bases = value.get("min_bases")
+    if min_bases is not None:
+        if isinstance(min_bases, bool) or not isinstance(min_bases, int) or min_bases < 0:
+            raise ValueError("min_bases must be a non-negative integer")
+    max_bases = value.get("max_bases")
+    if max_bases is not None:
+        if isinstance(max_bases, bool) or not isinstance(max_bases, int) or max_bases < 0:
+            raise ValueError("max_bases must be a non-negative integer")
+    if min_bases is not None and max_bases is not None and max_bases > 0 and min_bases > max_bases:
+        raise ValueError("min_bases must be less than or equal to max_bases")
+    enable_read_splitting = value.get("enable_read_splitting")
+    if enable_read_splitting is not None and not isinstance(enable_read_splitting, bool):
+        raise ValueError("enable_read_splitting must be boolean")
+    min_score_read_splitting = value.get("min_score_read_splitting")
+    if min_score_read_splitting is not None:
+        if (
+            isinstance(min_score_read_splitting, bool)
+            or not isinstance(min_score_read_splitting, (int, float))
+            or not math.isfinite(float(min_score_read_splitting))
+            or not 0 <= min_score_read_splitting <= 20
+        ):
+            raise ValueError("min_score_read_splitting must be a number from 0 to 20")
+    estimate_poly_a = value.get("estimate_poly_a")
+    if estimate_poly_a is not None and not isinstance(estimate_poly_a, bool):
+        raise ValueError("estimate_poly_a must be boolean")
+
+    result: dict[str, Any] = {
         "quality": str(model["variant"]),
-        "simplex_model": str(model["name"]),
+        "simplex_model": simplex_model,
         "modified_bases": [str(item["variant"]) for item in chosen],
         "modified_models": [str(item["name"]) for item in chosen],
         "min_qscore": min_qscore,
     }
+    if model_version is not None:
+        result["model_version"] = model_version
+    if duplex is not None:
+        result["duplex"] = duplex
+        if duplex is True:
+            stereo_list = model.get("stereo_models") if isinstance(model.get("stereo_models"), list) else []
+            stereo = (
+                model.get("stereo_model")
+                or (stereo_list[0] if stereo_list else None)
+                or (snapshot.get("basecalling_options") or {}).get("stereo_model")
+            )
+            if stereo:
+                result["stereo_model"] = str(stereo)
+    if min_duplex_qscore is not None:
+        result["min_duplex_qscore"] = min_duplex_qscore
+    if min_read_length is not None:
+        result["min_read_length"] = min_read_length
+    if min_bases is not None:
+        result["min_bases"] = min_bases
+    if max_bases is not None:
+        result["max_bases"] = max_bases
+    if enable_read_splitting is not None:
+        result["enable_read_splitting"] = enable_read_splitting
+    if min_score_read_splitting is not None:
+        result["min_score_read_splitting"] = min_score_read_splitting
+    if estimate_poly_a is not None:
+        result["estimate_poly_a"] = estimate_poly_a
+    return result
+
+
+def _resolve_uploaded_input_file(raw_value: Any, *, label: str) -> str | None:
+    """Resolve one BMS-uploaded ``inputs/...`` path to a verified absolute regular file."""
+    from paths import resolve_allowed_path  # noqa: PLC0415
+
+    relative = str(raw_value or "").strip()
+    if not relative:
+        return None
+    if not relative.startswith("inputs/"):
+        raise ValueError(f"{label} files must be uploaded to BMS first")
+    path = resolve_allowed_path(relative)
+    if not path.is_file():
+        raise ValueError(f"{label} file was not found: {Path(relative).name}")
+    return str(path)
+
+
+_BARCODING_ALLOWED_KEYS = frozenset(
+    {"enabled", "kits", "trim_barcodes", "barcodes_both_ends", "ignore_unspecified_barcodes"}
+)
+
+
+def _barcoding_choice(value: Any, snapshot: Any) -> dict[str, Any] | None:
+    if value is None:
+        return None
+    if not isinstance(value, dict) or set(value) - _BARCODING_ALLOWED_KEYS:
+        raise ValueError("barcoding accepts enabled, kits, trim_barcodes, barcodes_both_ends, and ignore_unspecified_barcodes")
+    result: dict[str, Any] = {}
+    if "enabled" in value and value["enabled"] is not None:
+        if not isinstance(value["enabled"], bool):
+            raise ValueError("barcoding.enabled must be boolean")
+        result["enabled"] = value["enabled"]
+        if value["enabled"] is False:
+            return {"enabled": False}
+    if "kits" in value and value["kits"] is not None:
+        raw_kits = value["kits"]
+        if not isinstance(raw_kits, list) or len(raw_kits) > 16:
+            raise ValueError("barcoding.kits must be a list of up to 16 ONT kit codes")
+        kits: list[str] = []
+        known_kits: set[str] = set(_barcoding_kits())
+        if isinstance(snapshot, dict):
+            if snapshot.get("kit"):
+                known_kits.add(str(snapshot["kit"]))
+            for k in snapshot.get("expansion_kits") or []:
+                known_kits.add(str(k))
+            for k in snapshot.get("barcoding_kits_for_selection") or []:
+                known_kits.add(str(k))
+            for entry in snapshot.get("available_barcoding_kits") or []:
+                if isinstance(entry, dict) and entry.get("id"):
+                    known_kits.add(str(entry["id"]))
+        for item in raw_kits:
+            kit_code = str(item or "").strip()
+            if not _KIT_RE.fullmatch(kit_code):
+                raise ValueError("barcoding.kits must contain valid ONT kit codes")
+            if known_kits and kit_code not in known_kits:
+                raise ValueError(f"unsupported barcoding kit: {kit_code}")
+            if kit_code not in kits:
+                kits.append(kit_code)
+        result["kits"] = kits
+    for flag in ("trim_barcodes", "barcodes_both_ends", "ignore_unspecified_barcodes"):
+        if flag in value and value[flag] is not None:
+            if not isinstance(value[flag], bool):
+                raise ValueError(f"barcoding.{flag} must be boolean")
+            result[flag] = value[flag]
+    return result or None
+
+
+def _alignment_choice(value: Any, snapshot: Any) -> dict[str, Any] | None:
+    if not value:
+        return None
+    if not isinstance(value, dict) or set(value) - {"reference_path", "bed_path", "filter_unaligned"}:
+        raise ValueError("alignment accepts reference_path, bed_path, and filter_unaligned")
+    if isinstance(snapshot, dict) and snapshot.get("basecalling_enabled") is not True:
+        raise ValueError("live alignment requires basecalling to be enabled")
+    reference = _resolve_uploaded_input_file(value.get("reference_path"), label="alignment")
+    if not reference:
+        raise ValueError("alignment requires a reference_path uploaded to BMS")
+    bed = _resolve_uploaded_input_file(value.get("bed_path"), label="alignment")
+    result: dict[str, Any] = {"reference_path": reference}
+    if bed:
+        result["bed_path"] = bed
+    if "filter_unaligned" in value and value["filter_unaligned"] is not None:
+        if not isinstance(value["filter_unaligned"], bool):
+            raise ValueError("alignment.filter_unaligned must be boolean")
+        result["filter_unaligned"] = value["filter_unaligned"]
+    return result
+
+
+_ADAPTIVE_SAMPLING_ALLOWED_KEYS = frozenset(
+    {
+        "mode",
+        "reference_path",
+        "bed_path",
+        "first_channel",
+        "last_channel",
+        "skip_rejected_reads",
+        "barcode_balance_barcodes",
+        "barcode_balance_after_seconds",
+        "barcode_balance_min_percent",
+    }
+)
 
 
 def _adaptive_sampling_choice(value: Any) -> dict[str, Any] | None:
     """The adaptive sampling mode and its uploaded files, as absolute paths for the MinKNOW bridge."""
     if not value:
         return None
-    if not isinstance(value, dict) or set(value) - {"mode", "reference_path", "bed_path"}:
-        raise ValueError("adaptive_sampling accepts mode, reference_path and bed_path")
+    if not isinstance(value, dict) or set(value) - _ADAPTIVE_SAMPLING_ALLOWED_KEYS:
+        raise ValueError("adaptive_sampling accepts mode, reference_path, bed_path, channel range, and barcode balance options")
     mode = str(value.get("mode") or "")
     if mode not in {"enrich", "deplete", "barcode_balance"}:
         raise ValueError("adaptive sampling mode must be enrich, deplete or barcode_balance")
-    if mode == "barcode_balance":
-        return {"mode": mode}
-    from paths import resolve_allowed_path  # noqa: PLC0415
+    result: dict[str, Any] = {"mode": mode}
+    if mode != "barcode_balance":
+        reference = _resolve_uploaded_input_file(value.get("reference_path"), label="adaptive sampling")
+        if not reference:
+            raise ValueError("enrich and deplete need a reference FASTA")
+        result["reference_path"] = reference
+        bed = _resolve_uploaded_input_file(value.get("bed_path"), label="adaptive sampling")
+        if bed:
+            result["bed_path"] = bed
+    first_channel = value.get("first_channel")
+    last_channel = value.get("last_channel")
+    if first_channel is not None:
+        if isinstance(first_channel, bool) or not isinstance(first_channel, int) or not 1 <= first_channel <= 3000:
+            raise ValueError("adaptive_sampling.first_channel must be an integer from 1 to 3000")
+        result["first_channel"] = first_channel
+    if last_channel is not None:
+        if isinstance(last_channel, bool) or not isinstance(last_channel, int) or not 1 <= last_channel <= 3000:
+            raise ValueError("adaptive_sampling.last_channel must be an integer from 1 to 3000")
+        result["last_channel"] = last_channel
+    if first_channel is not None and last_channel is not None and first_channel > last_channel:
+        raise ValueError("adaptive_sampling.first_channel must be less than or equal to last_channel")
+    if "skip_rejected_reads" in value and value["skip_rejected_reads"] is not None:
+        if not isinstance(value["skip_rejected_reads"], bool):
+            raise ValueError("adaptive_sampling.skip_rejected_reads must be boolean")
+        result["skip_rejected_reads"] = value["skip_rejected_reads"]
+    if "barcode_balance_barcodes" in value and value["barcode_balance_barcodes"] is not None:
+        raw_barcodes = value["barcode_balance_barcodes"]
+        if not isinstance(raw_barcodes, list) or len(raw_barcodes) > 384:
+            raise ValueError("adaptive_sampling.barcode_balance_barcodes must be a list of barcode names")
+        barcodes: list[str] = []
+        for item in raw_barcodes:
+            name = str(item or "").strip()
+            if not _BARCODE_NAME_RE.fullmatch(name):
+                raise ValueError("adaptive_sampling.barcode_balance_barcodes contains an invalid barcode name")
+            if name not in barcodes:
+                barcodes.append(name)
+        result["barcode_balance_barcodes"] = barcodes
+    if "barcode_balance_after_seconds" in value and value["barcode_balance_after_seconds"] is not None:
+        after_s = value["barcode_balance_after_seconds"]
+        if isinstance(after_s, bool) or not isinstance(after_s, int) or not 0 <= after_s <= 86400:
+            raise ValueError("adaptive_sampling.barcode_balance_after_seconds must be an integer from 0 to 86400")
+        result["barcode_balance_after_seconds"] = after_s
+    if "barcode_balance_min_percent" in value and value["barcode_balance_min_percent"] is not None:
+        min_pct = value["barcode_balance_min_percent"]
+        if isinstance(min_pct, bool) or not isinstance(min_pct, int) or not 0 <= min_pct <= 100:
+            raise ValueError("adaptive_sampling.barcode_balance_min_percent must be an integer from 0 to 100")
+        result["barcode_balance_min_percent"] = min_pct
+    return result
 
-    def uploaded(key: str) -> str | None:
-        relative = str(value.get(key) or "").strip()
-        if not relative:
-            return None
-        if not relative.startswith("inputs/"):
-            raise ValueError("adaptive sampling files must be uploaded to BMS first")
-        path = resolve_allowed_path(relative)
-        if not path.is_file():
-            raise ValueError(f"adaptive sampling file was not found: {Path(relative).name}")
-        return str(path)
 
-    reference = uploaded("reference_path")
-    if not reference:
-        raise ValueError("enrich and deplete need a reference FASTA")
-    bed = uploaded("bed_path")
-    return {"mode": mode, "reference_path": reference, **({"bed_path": bed} if bed else {})}
+_SEQUENCING_ALLOWED_KEYS = frozenset(
+    {
+        "active_channel_selection",
+        "mux_scan_period",
+        "pore_reserve",
+        "group_change_period",
+        "start_bias_voltage",
+        "simulation_path",
+    }
+)
+
+
+def _sequencing_choice(value: Any) -> dict[str, Any] | None:
+    if not value:
+        return None
+    if not isinstance(value, dict) or set(value) - _SEQUENCING_ALLOWED_KEYS:
+        raise ValueError("sequencing accepts active_channel_selection, mux_scan_period, pore_reserve, group_change_period, start_bias_voltage, and simulation_path")
+    result: dict[str, Any] = {}
+    for flag in ("active_channel_selection", "pore_reserve"):
+        if flag in value and value[flag] is not None:
+            if not isinstance(value[flag], bool):
+                raise ValueError(f"sequencing.{flag} must be boolean")
+            result[flag] = value[flag]
+    if "mux_scan_period" in value and value["mux_scan_period"] is not None:
+        period = value["mux_scan_period"]
+        if isinstance(period, bool) or not isinstance(period, (int, float)) or not math.isfinite(float(period)) or not 0 <= float(period) <= 24:
+            raise ValueError("sequencing.mux_scan_period must be a number from 0 to 24")
+        result["mux_scan_period"] = float(period)
+    if "group_change_period" in value and value["group_change_period"] is not None:
+        gperiod = value["group_change_period"]
+        if isinstance(gperiod, bool) or not isinstance(gperiod, (int, float)) or not math.isfinite(float(gperiod)) or not 0.5 <= float(gperiod) <= 48:
+            raise ValueError("sequencing.group_change_period must be a number from 0.5 to 48")
+        result["group_change_period"] = float(gperiod)
+    if "start_bias_voltage" in value and value["start_bias_voltage"] is not None:
+        voltage = value["start_bias_voltage"]
+        if isinstance(voltage, bool) or not isinstance(voltage, int) or not -300 <= voltage <= -100 or voltage % 5 != 0:
+            raise ValueError("sequencing.start_bias_voltage must be an integer from -300 to -100 in steps of 5")
+        result["start_bias_voltage"] = voltage
+    if "simulation_path" in value and value["simulation_path"] is not None:
+        sim_path = _resolve_uploaded_input_file(value.get("simulation_path"), label="simulation")
+        if sim_path:
+            result["simulation_path"] = sim_path
+    return result or None
+
+
+def _validate_run_until_criteria(raw: Any, *, section: str) -> dict[str, Any]:
+    if not isinstance(raw, dict):
+        raise ValueError(f"{section} must be an object")
+    unknown = set(raw) - _ALL_RUN_UNTIL_CRITERIA_KEYS
+    if unknown:
+        raise ValueError(f"{section} contains unsupported criteria")
+    normalized: dict[str, Any] = {}
+    for key, (min_val, max_val) in _RUN_UNTIL_INT_CRITERIA.items():
+        if key not in raw or raw[key] is None:
+            continue
+        val = raw[key]
+        if isinstance(val, bool) or not isinstance(val, int) or val < min_val or (max_val is not None and val > max_val):
+            raise ValueError(f"{section}.{key} is outside the allowed integer range")
+        normalized[key] = val
+    for key, (min_val, max_val, min_inclusive) in _RUN_UNTIL_FLOAT_CRITERIA.items():
+        if key not in raw or raw[key] is None:
+            continue
+        val = raw[key]
+        if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(float(val)):
+            raise ValueError(f"{section}.{key} must be a finite number")
+        fval = float(val)
+        if (fval < min_val if min_inclusive else fval <= min_val) or (max_val is not None and fval > max_val):
+            raise ValueError(f"{section}.{key} is outside the allowed range")
+        normalized[key] = fval
+    return normalized
+
+
+def _run_until_choice(value: Any) -> dict[str, Any] | None:
+    if value is None:
+        return None
+    if not isinstance(value, dict) or set(value) - {"stop_criteria", "pause_criteria"}:
+        raise ValueError("run_until accepts only stop_criteria and pause_criteria")
+    result: dict[str, Any] = {}
+    for section in ("stop_criteria", "pause_criteria"):
+        if section in value and value[section] is not None:
+            criteria = _validate_run_until_criteria(value[section], section=section)
+            if criteria:
+                result[section] = criteria
+    return result or None
+
+
+_OUTPUT_BOOL_KEYS = frozenset(
+    {
+        "pod5",
+        "fastq",
+        "fastq_compress",
+        "bam",
+        "bam_only_primary_alignment",
+        "split_files_by_barcode",
+        "split_pod5_files_by_barcode",
+        "generate_bulk_file",
+    }
+)
+_OUTPUT_INT_LIMITS: dict[str, tuple[int, int | None]] = {
+    "pod5_reads_per_file": (1, 1_000_000),
+    "pod5_bases_per_batch": (1, None),
+    "pod5_batch_duration": (1, 86400),
+    "fastq_reads_per_file": (1, 1_000_000),
+    "fastq_bases_per_batch": (1, None),
+    "fastq_batch_duration": (1, 86400),
+    "bam_reads_per_file": (1, 1_000_000),
+    "bam_bases_per_batch": (1, None),
+    "bam_batch_duration": (1, 86400),
+}
+_OUTPUT_ALLOWED_KEYS = _OUTPUT_BOOL_KEYS | frozenset(_OUTPUT_INT_LIMITS) | frozenset({"bulk_file_content", "output_subdirectory"})
+
+
+def _output_choice(value: Any) -> dict[str, Any] | None:
+    if not value:
+        return None
+    if not isinstance(value, dict) or set(value) - _OUTPUT_ALLOWED_KEYS:
+        raise ValueError("output contains unsupported fields")
+    result: dict[str, Any] = {}
+    for key in _OUTPUT_BOOL_KEYS:
+        if key in value and value[key] is not None:
+            if not isinstance(value[key], bool):
+                raise ValueError(f"output.{key} must be boolean")
+            result[key] = value[key]
+    for key, (min_val, max_val) in _OUTPUT_INT_LIMITS.items():
+        if key in value and value[key] is not None:
+            val = value[key]
+            if isinstance(val, bool) or not isinstance(val, int) or val < min_val or (max_val is not None and val > max_val):
+                raise ValueError(f"output.{key} is outside the allowed integer range")
+            result[key] = val
+    if "bulk_file_content" in value and value["bulk_file_content"] is not None:
+        raw_content = value["bulk_file_content"]
+        if not isinstance(raw_content, list) or len(raw_content) > 32:
+            raise ValueError("output.bulk_file_content must be a list of up to 32 entries")
+        cleaned: list[str] = []
+        for item in raw_content:
+            token = str(item or "").strip()
+            if not re.fullmatch(r"[A-Za-z0-9_.:-]{1,64}", token):
+                raise ValueError("output.bulk_file_content contains an invalid entry")
+            if token not in cleaned:
+                cleaned.append(token)
+        result["bulk_file_content"] = cleaned
+    if "output_subdirectory" in value and value["output_subdirectory"] is not None:
+        subdir = str(value["output_subdirectory"]).strip()
+        if subdir:
+            if subdir in {".", ".."} or not _OUTPUT_SUBDIR_RE.fullmatch(subdir):
+                raise ValueError("output.output_subdirectory must be a safe folder name (letters, numbers, ., _, -)")
+            result["output_subdirectory"] = subdir
+    return result or None
+
+
+
+_SUPPORTED_DEVICE_TYPE_IDS = frozenset(
+    str(item["id"]).strip().lower()
+    for item in SUPPORTED_DEVICE_TYPES
+    if isinstance(item, dict) and str(item.get("id") or "").strip()
+)
+
+
+def _is_supported_device_type(device_type: Any) -> bool:
+    raw = str(device_type or "").strip().lower()
+    if not raw:
+        return False
+    normalized = _DEVICE_TYPE_MAP.get(raw, raw)
+    return normalized in _SUPPORTED_DEVICE_TYPE_IDS
+
+
+_REPORT_UNIX_HOST_PATH_RE = re.compile(
+    r"(?<![A-Za-z0-9_:/.-])/(?:var|opt|home|etc|tmp|mnt|usr|srv|root|proc|sys|run|dev|boot|private|Users|Volumes|Library|System)(?:/[^\s\"'<>`,)}\]\\]*)+"
+)
+_REPORT_UNIX_FULL_HOST_PATH_RE = re.compile(
+    r"^\s*/(?:var|opt|home|etc|tmp|mnt|usr|srv|root|proc|sys|run|dev|boot|private|Users|Volumes|Library|System)(?:/[^\r\n]*)?$"
+)
+_REPORT_SCRIPT_HOST_PATH_RE = re.compile(
+    r"(?<![A-Za-z0-9_:/.-])/(?:var/(?:lib|log|run|tmp|spool|cache)|opt/(?:ont|minknow|local)|home/[A-Za-z0-9._-]+|etc/[A-Za-z0-9._-]+|tmp/[A-Za-z0-9._-]+|mnt/[A-Za-z0-9._-]+|usr/(?:local|share|lib|bin)|srv/[A-Za-z0-9._-]+|root/[A-Za-z0-9._-]+|Users/[A-Za-z0-9._-]+|Volumes/[A-Za-z0-9._-]+|private/(?:var|tmp|etc))(?:/[^\s\"'<>`,)}\]\\]*)*"
+)
+_REPORT_WIN_HOST_PATH_RE = re.compile(r"(?<![A-Za-z0-9_])[A-Za-z]:\\(?:[^\s\"'<>`,)}\]\\]+)")
+_REPORT_DATA_ASSIGN_RE = re.compile(r"((?:(?:const|let|var)\s+|window\.)reportData\s*=\s*)")
+_REPORT_SCRIPT_OR_STYLE_RE = re.compile(
+    r"(<(?:script|style)\b[^>]*>.*?</(?:script|style)>)", re.IGNORECASE | re.DOTALL
+)
+_REPORT_REDACTED_PATH = "<redacted-path>"
+
+
+def _scrub_report_text(text: str) -> str:
+    if not text:
+        return text
+    cleaned = _REPORT_UNIX_HOST_PATH_RE.sub(_REPORT_REDACTED_PATH, text)
+    return _REPORT_WIN_HOST_PATH_RE.sub(_REPORT_REDACTED_PATH, cleaned)
+
+
+def _scrub_report_json_string(value: str) -> str:
+    if not value:
+        return value
+    if _REPORT_UNIX_FULL_HOST_PATH_RE.fullmatch(value):
+        return _REPORT_REDACTED_PATH
+    return _scrub_report_text(value)
+
+
+def _scrub_report_json_value(value: Any) -> Any:
+    if isinstance(value, str):
+        return _scrub_report_json_string(value)
+    if isinstance(value, list):
+        return [_scrub_report_json_value(item) for item in value]
+    if isinstance(value, dict):
+        return {
+            (_scrub_report_json_string(k) if isinstance(k, str) else k): _scrub_report_json_value(v)
+            for k, v in value.items()
+        }
+    return value
+
+
+def _scrub_report_content(content: str, *, report_format: str | None = None) -> str:
+    if not content:
+        return ""
+    fmt = str(report_format or "").strip().lower()
+    trimmed = content.lstrip()
+    if fmt == "json" or (not fmt and trimmed.startswith(("{", "["))):
+        try:
+            parsed = json.loads(content)
+        except json.JSONDecodeError:
+            return _scrub_report_text(content)
+        return json.dumps(_scrub_report_json_value(parsed), ensure_ascii=False, separators=(",", ":"))
+    decoder = json.JSONDecoder()
+    out: list[str] = []
+    cursor = 0
+    for match in _REPORT_DATA_ASSIGN_RE.finditer(content):
+        if match.start() < cursor:
+            continue
+        json_start = match.end()
+        try:
+            parsed, json_end = decoder.raw_decode(content, json_start)
+        except json.JSONDecodeError:
+            continue
+        out.append(content[cursor:json_start])
+        dumped = (
+            json.dumps(_scrub_report_json_value(parsed), ensure_ascii=False, separators=(",", ":"))
+            .replace("</", r"<\/")
+            .replace("\u2028", "\\u2028")
+            .replace("\u2029", "\\u2029")
+        )
+        out.append(dumped)
+        cursor = json_end
+    scrubbed = "".join([*out, content[cursor:]]) if cursor else content
+    parts = _REPORT_SCRIPT_OR_STYLE_RE.split(scrubbed)
+    result: list[str] = []
+    for idx, part in enumerate(parts):
+        if not part:
+            continue
+        if idx % 2 == 1:
+            cleaned = _REPORT_SCRIPT_HOST_PATH_RE.sub(_REPORT_REDACTED_PATH, part)
+            cleaned = _REPORT_WIN_HOST_PATH_RE.sub(_REPORT_REDACTED_PATH, cleaned)
+            result.append(cleaned)
+        else:
+            result.append(_scrub_report_text(part))
+    return "".join(result)
 
 
 def _catalog_blockers(host_payload: dict[str, Any]) -> list[str]:
@@ -234,6 +958,7 @@ def _catalog_blockers(host_payload: dict[str, Any]) -> list[str]:
         "basecalling_model_missing",
         "output_directory_missing",
         "protocol_unavailable",
+        "unsupported_device_type",
     }
     blockers: list[str] = []
     for item in host_payload.get("blockers") or []:
@@ -241,6 +966,9 @@ def _catalog_blockers(host_payload: dict[str, Any]) -> list[str]:
         public_reason = reason if reason in public_reasons else "host_preflight_unavailable"
         if public_reason not in blockers:
             blockers.append(public_reason)
+    if "device_type" in host_payload and not _is_supported_device_type(host_payload.get("device_type")):
+        if "unsupported_device_type" not in blockers:
+            blockers.append("unsupported_device_type")
     if not str(host_payload.get("protocol_id") or "").strip() and "protocol_unavailable" not in blockers:
         blockers.append("protocol_unavailable")
     return blockers
@@ -277,6 +1005,8 @@ def build_start_preflight(
     protocol_id: str | None = None,
 ) -> dict[str, Any]:
     blockers: list[str] = []
+    if "device_type" in position and not _is_supported_device_type(position.get("device_type")):
+        blockers.append("unsupported_device_type")
     if not _flowcell_present(position):
         blockers.append("flowcell_absent")
     if bool(position.get("running")):
@@ -304,28 +1034,45 @@ def build_start_preflight(
 
 
 def refresh_position_state(position: str) -> dict[str, Any]:
-    host_payload = request_host_agent("POST", f"/ont/positions/{position}/refresh", {"confirm_refresh": True})
+    quoted = urllib.parse.quote(str(position), safe="")
+    try:
+        host_payload = request_host_agent("POST", f"/ont/positions/{quoted}/refresh", {"confirm_refresh": True})
+    except HostAgentRequestError as exc:
+        if exc.status_code == 404:
+            raise KeyError(position) from exc
+        raise
     if not isinstance(host_payload, dict):
         raise RuntimeError(f"host-agent returned non-object refresh payload: {host_payload!r}")
-    safe_position = _public_mk1d_device(_normalize_position_payload(host_payload))
+    safe_position = _public_ont_device(_normalize_position_payload(host_payload))
     if safe_position is None:
-        raise ValueError("only Mk1D position refresh is available")
+        raise ValueError("position refresh returned an invalid position payload")
     return {
         "action": "refresh",
-        "detail": "Re-read the Mk1D position state without a power cycle.",
+        "detail": "Re-read the ONT position state without a power cycle.",
         "position": safe_position,
         "fake_or_demo_devices": False,
     }
 
 
-def restart_position(position: str, *, confirm_restart: bool) -> dict[str, Any]:
+def restart_position(position: str, *, confirm_restart: bool, force: bool = False) -> dict[str, Any]:
     if confirm_restart is not True:
         raise ValueError("confirm_restart=true is required before requesting an ONT instrument restart")
-    host_payload = request_host_agent(
-        "POST",
-        f"/ont/positions/{position}/restart",
-        {"confirm_restart": True},
-    )
+    if not isinstance(force, bool):
+        raise ValueError("force must be boolean")
+    quoted = urllib.parse.quote(str(position), safe="")
+    body: dict[str, Any] = {"confirm_restart": True}
+    if force is True:
+        body["force"] = True
+    try:
+        host_payload = request_host_agent(
+            "POST",
+            f"/ont/positions/{quoted}/restart",
+            body,
+        )
+    except HostAgentRequestError as exc:
+        if exc.status_code == 404:
+            raise KeyError(position) from exc
+        raise
     if not isinstance(host_payload, dict):
         raise RuntimeError(f"host-agent returned non-object restart payload: {host_payload!r}")
     return {
@@ -337,12 +1084,342 @@ def restart_position(position: str, *, confirm_restart: bool) -> dict[str, Any]:
     }
 
 
+def set_position_temperature(position: str, *, temperature: float) -> dict[str, Any]:
+    if isinstance(temperature, bool) or not isinstance(temperature, (int, float)) or not math.isfinite(float(temperature)):
+        raise ValueError("temperature must be a finite number from 15.0 to 45.0")
+    value = float(temperature)
+    if not 15.0 <= value <= 45.0:
+        raise ValueError("temperature must be between 15.0 and 45.0 °C")
+    quoted = urllib.parse.quote(str(position), safe="")
+    try:
+        host_payload = request_host_agent(
+            "POST",
+            f"/ont/positions/{quoted}/temperature",
+            {"temperature": value},
+            timeout=15.0,
+        )
+    except HostAgentRequestError as exc:
+        if exc.status_code == 404:
+            raise KeyError(position) from exc
+        raise
+    if not isinstance(host_payload, dict):
+        raise RuntimeError("host-agent returned non-object temperature payload")
+    raw_temp = host_payload.get("temperature") if isinstance(host_payload.get("temperature"), dict) else host_payload
+    return {
+        "position": position,
+        "temperature": _public_temperature(raw_temp),
+        "detail": _sanitize_label(host_payload.get("detail"), f"Target temperature set to {value:g} °C."),
+        "fake_or_demo_devices": False,
+    }
+
+
+def set_position_flow_cell_identity(
+    position: str,
+    *,
+    flow_cell_id: str | None = None,
+    product_code: str | None = None,
+) -> dict[str, Any]:
+    body: dict[str, Any] = {}
+    if flow_cell_id is not None:
+        cleaned_fc = str(flow_cell_id).strip()
+        if cleaned_fc and not _SAFE_IDENT_RE.fullmatch(cleaned_fc):
+            raise ValueError("flow_cell_id must be 1-64 characters of letters, numbers, ., _, or -")
+        body["flow_cell_id"] = cleaned_fc
+    if product_code is not None:
+        cleaned_pc = str(product_code).strip()
+        if cleaned_pc and not _SAFE_IDENT_RE.fullmatch(cleaned_pc):
+            raise ValueError("product_code must be 1-64 characters of letters, numbers, ., _, or -")
+        body["product_code"] = cleaned_pc
+    if not body:
+        raise ValueError("provide flow_cell_id and/or product_code")
+    quoted = urllib.parse.quote(str(position), safe="")
+    try:
+        host_payload = request_host_agent(
+            "POST",
+            f"/ont/positions/{quoted}/flow-cell-identity",
+            body,
+            timeout=15.0,
+        )
+    except HostAgentRequestError as exc:
+        if exc.status_code == 404:
+            raise KeyError(position) from exc
+        raise
+    if not isinstance(host_payload, dict):
+        raise RuntimeError("host-agent returned non-object flow-cell identity payload")
+    raw_fc = host_payload.get("flow_cell") if isinstance(host_payload.get("flow_cell"), dict) else host_payload
+    return {
+        "position": position,
+        "flow_cell": _public_flow_cell(raw_fc),
+        "detail": _sanitize_label(host_payload.get("detail"), "Updated user-specified flow cell identity."),
+        "fake_or_demo_devices": False,
+    }
+
+
+def increment_position_flow_cell_wash(position: str, *, confirm_increment: bool) -> dict[str, Any]:
+    if confirm_increment is not True:
+        raise ValueError("confirm_increment=true is required before incrementing flow cell wash count")
+    quoted = urllib.parse.quote(str(position), safe="")
+    try:
+        host_payload = request_host_agent(
+            "POST",
+            f"/ont/positions/{quoted}/flow-cell-wash",
+            {"confirm_increment": True},
+            timeout=15.0,
+        )
+    except HostAgentRequestError as exc:
+        if exc.status_code == 404:
+            raise KeyError(position) from exc
+        raise
+    if not isinstance(host_payload, dict):
+        raise RuntimeError("host-agent returned non-object flow-cell wash payload")
+    raw_fc = host_payload.get("flow_cell") if isinstance(host_payload.get("flow_cell"), dict) else host_payload
+    return {
+        "position": position,
+        "flow_cell": _public_flow_cell(raw_fc),
+        "detail": _sanitize_label(host_payload.get("detail"), "Incremented flow cell wash count."),
+        "fake_or_demo_devices": False,
+    }
+
+
+def start_flow_cell_check(position: str, *, confirm_start: bool) -> dict[str, Any]:
+    if confirm_start is not True:
+        raise ValueError("confirm_start=true is required before starting a flow cell check")
+    quoted = urllib.parse.quote(str(position), safe="")
+    try:
+        host_payload = request_host_agent(
+            "POST",
+            f"/ont/positions/{quoted}/flow-cell-check",
+            {"confirm_start": True},
+            timeout=30.0,
+        )
+    except HostAgentRequestError as exc:
+        if exc.status_code == 404:
+            raise KeyError(position) from exc
+        raise
+    if not isinstance(host_payload, dict):
+        raise RuntimeError("host-agent returned non-object flow-cell-check payload")
+    return {
+        "run_id": _safe_short_str(host_payload.get("run_id"), max_len=128) or "",
+        "position": position,
+        "flow_cell_id": _safe_short_str(host_payload.get("flow_cell_id"), max_len=64),
+        "product_code": _safe_short_str(host_payload.get("product_code"), max_len=64),
+        "status": _safe_enum(host_payload.get("status")) or "starting",
+        "fake_or_demo_devices": False,
+    }
+
+
+def list_flow_cell_checks(position: str) -> dict[str, Any]:
+    quoted = urllib.parse.quote(str(position), safe="")
+    try:
+        host_payload = request_host_agent("GET", f"/ont/positions/{quoted}/flow-cell-checks", timeout=20.0)
+    except HostAgentRequestError as exc:
+        if exc.status_code == 404:
+            raise KeyError(position) from exc
+        raise
+    if not isinstance(host_payload, dict):
+        raise RuntimeError("host-agent returned non-object flow-cell-checks payload")
+    checks: list[dict[str, Any]] = []
+    for item in (host_payload.get("checks") or [])[:100]:
+        if not isinstance(item, dict):
+            continue
+        run_id = _safe_short_str(item.get("run_id"), max_len=128)
+        if not run_id:
+            continue
+        pore_count = _safe_int(item.get("total_pore_count"))
+        checks.append(
+            {
+                "run_id": run_id,
+                "flow_cell_id": _safe_short_str(item.get("flow_cell_id"), max_len=64),
+                "product_code": _safe_short_str(item.get("product_code"), max_len=64),
+                "passed": item.get("passed") is True,
+                "total_pore_count": pore_count if pore_count is not None else 0,
+                "started_at": _safe_int(item.get("started_at")),
+                "completed_at": _safe_int(item.get("completed_at")),
+                "state": _safe_enum(item.get("state")) or "unknown",
+            }
+        )
+    return {
+        "position": position,
+        "checks": checks,
+        "fake_or_demo_devices": False,
+    }
+
+
+def start_hardware_check(position: str, *, confirm_start: bool) -> dict[str, Any]:
+    if confirm_start is not True:
+        raise ValueError("confirm_start=true is required before starting a hardware check")
+    quoted = urllib.parse.quote(str(position), safe="")
+    try:
+        host_payload = request_host_agent(
+            "POST",
+            f"/ont/positions/{quoted}/hardware-check",
+            {"confirm_start": True},
+            timeout=30.0,
+        )
+    except HostAgentRequestError as exc:
+        if exc.status_code == 404:
+            raise KeyError(position) from exc
+        raise
+    if not isinstance(host_payload, dict):
+        raise RuntimeError("host-agent returned non-object hardware-check payload")
+    return {
+        "hardware_check_id": _safe_short_str(host_payload.get("hardware_check_id") or host_payload.get("run_id"), max_len=128) or "",
+        "position": position,
+        "status": _safe_enum(host_payload.get("status")) or "running",
+        "fake_or_demo_devices": False,
+    }
+
+
+def stop_hardware_check(check_id: str, *, confirm_stop: bool) -> dict[str, Any]:
+    if confirm_stop is not True:
+        raise ValueError("confirm_stop=true is required before stopping a hardware check")
+    cleaned = str(check_id or "").strip()
+    if not _SAFE_RUN_ID_RE.fullmatch(cleaned):
+        raise ValueError("invalid hardware_check_id")
+    quoted = urllib.parse.quote(cleaned, safe="")
+    try:
+        host_payload = request_host_agent(
+            "POST",
+            f"/ont/hardware-checks/{quoted}/stop",
+            {"confirm_stop": True},
+            timeout=20.0,
+        )
+    except HostAgentRequestError as exc:
+        if exc.status_code == 404:
+            raise KeyError(cleaned) from exc
+        raise
+    if not isinstance(host_payload, dict):
+        raise RuntimeError("host-agent returned non-object hardware-check stop payload")
+    return {
+        "hardware_check_id": cleaned,
+        "status": _safe_enum(host_payload.get("status")) or "stopping",
+        "stopped": host_payload.get("stopped", True) is not False,
+        "detail": _sanitize_label(host_payload.get("detail"), "Hardware check stop requested."),
+        "fake_or_demo_devices": False,
+    }
+
+
+def list_hardware_checks(position: str | None = None) -> dict[str, Any]:
+    query = {"position": position.strip()} if position and position.strip() else None
+    host_payload = request_host_agent("GET", "/ont/hardware-checks", query=query, timeout=20.0)
+    if not isinstance(host_payload, dict):
+        raise RuntimeError("host-agent returned non-object hardware-checks payload")
+    checks: list[dict[str, Any]] = []
+    for item in (host_payload.get("hardware_checks") or [])[:50]:
+        if not isinstance(item, dict):
+            continue
+        cid = _safe_short_str(item.get("hardware_check_id") or item.get("id"), max_len=128)
+        if not cid:
+            continue
+        positions: list[dict[str, Any]] = []
+        for pos in (item.get("positions") or [])[:64]:
+            if not isinstance(pos, dict):
+                continue
+            positions.append(
+                {
+                    "position_id": _safe_short_str(pos.get("position_id"), max_len=64) or "",
+                    "device_type": _safe_short_str(pos.get("device_type"), max_len=32) or "unknown",
+                    "status": _safe_enum(pos.get("status")) or "unknown",
+                    "failure_reason": _safe_text(pos.get("failure_reason"), max_len=240) or "",
+                    "adapter_id": _safe_short_str(pos.get("adapter_id"), max_len=64),
+                }
+            )
+        overall = item.get("overall_result")
+        progress_pct = _safe_int(item.get("progress_percent"))
+        eta_s = _safe_int(item.get("progress_eta_seconds"))
+        checks.append(
+            {
+                "hardware_check_id": cid,
+                "state": _safe_enum(item.get("state")) or "unknown",
+                "progress_percent": progress_pct if progress_pct is not None else 0,
+                "progress_eta_seconds": eta_s if eta_s is not None else 0,
+                "overall_result": overall if isinstance(overall, bool) else None,
+                "started_at": _safe_int(item.get("started_at")),
+                "completed_at": _safe_int(item.get("completed_at")),
+                "positions": positions,
+            }
+        )
+    return {
+        "hardware_checks": checks,
+        "fake_or_demo_devices": False,
+    }
+
+
+def get_hardware_check_report(check_id: str) -> dict[str, Any]:
+    cleaned = str(check_id or "").strip()
+    if not _SAFE_RUN_ID_RE.fullmatch(cleaned):
+        raise ValueError("invalid hardware_check_id")
+    quoted = urllib.parse.quote(cleaned, safe="")
+    try:
+        host_payload = request_host_agent("GET", f"/ont/hardware-checks/{quoted}/report", timeout=30.0)
+    except HostAgentRequestError as exc:
+        if exc.status_code == 404:
+            raise KeyError(cleaned) from exc
+        raise
+    if not isinstance(host_payload, dict):
+        raise RuntimeError("host-agent returned non-object hardware-check report payload")
+    rep_fmt = _safe_short_str(host_payload.get("format"), max_len=16) or "json"
+    return {
+        "hardware_check_id": cleaned,
+        "format": rep_fmt,
+        "content": _scrub_report_content(str(host_payload.get("content") or ""), report_format=rep_fmt),
+        "fake_or_demo_devices": False,
+    }
+
+
+def validate_reference_files(*, reference_path: str, bed_path: str | None = None) -> dict[str, Any]:
+    """Validate uploaded reference FASTA/MMI and optional BED via MinKNOW manager."""
+    resolved_ref = _resolve_uploaded_input_file(reference_path, label="reference")
+    if not resolved_ref:
+        raise ValueError("reference_path is required")
+    body: dict[str, Any] = {"reference_path": resolved_ref}
+    if bed_path is not None and str(bed_path).strip():
+        resolved_bed = _resolve_uploaded_input_file(bed_path, label="BED")
+        if resolved_bed:
+            body["bed_path"] = resolved_bed
+    host_payload = request_host_agent("POST", "/ont/validate-reference", body, timeout=30.0)
+    if not isinstance(host_payload, dict):
+        raise RuntimeError("host-agent returned non-object reference validation payload")
+    ref_raw = host_payload.get("reference") if isinstance(host_payload.get("reference"), dict) else {}
+    bed_raw = host_payload.get("bed") if isinstance(host_payload.get("bed"), dict) else None
+    ref_valid = ref_raw.get("valid") is True
+    ref_error = _safe_text(ref_raw.get("error"), max_len=280)
+    if not ref_valid and ref_raw.get("error") is not None and not ref_error:
+        ref_error = "Reference validation failed"
+    bed_out = None
+    if bed_raw is not None:
+        bed_valid = bed_raw.get("valid") is True
+        bed_error = _safe_text(bed_raw.get("error"), max_len=280)
+        if not bed_valid and bed_raw.get("error") is not None and not bed_error:
+            bed_error = "BED validation failed"
+        bed_out = {
+            "valid": bed_valid,
+            "error": bed_error,
+        }
+    return {
+        "valid": host_payload.get("valid") is True,
+        "reference": {
+            "valid": ref_valid,
+            "sequence_count": _safe_int(ref_raw.get("sequence_count")),
+            "total_length": _safe_int(ref_raw.get("total_length")),
+            "error": ref_error,
+        },
+        "bed": bed_out,
+    }
+
+
 def _normalized_state(value: Any, *, fallback: str | None = None) -> str:
     raw = str(value or "").strip().lower()
     if not raw and fallback:
         return fallback
     aliases = {
         "active": "running",
+        "paused": "paused",
+        "phase_paused": "paused",
+        "protocol_paused": "paused",
+        "protocol_state_paused": "paused",
+        "pausing": "paused",
+        "phase_pausing": "paused",
         "complete": "completed",
         "stop": "stopped",
         "stopped_by_operator": "stopped",
@@ -691,7 +1768,9 @@ async def _run_summary_response(
         "run_id": record.id,
         "position_id": record.position_id,
         "status": record.state,
-        "can_stop": bool(record.minknow_run_id) and record.state in {"starting", "running", "unknown"},
+        "can_stop": bool(record.minknow_run_id) and record.state in {"starting", "running", "paused", "unknown"},
+        "can_pause": bool(record.minknow_run_id) and record.state == "running",
+        "can_resume": bool(record.minknow_run_id) and record.state == "paused",
         "observed_at": _json_datetime(record.observed_at),
         "observed_generation": record.observed_generation,
         "created_at": _json_datetime(record.created_at),
@@ -719,6 +1798,9 @@ async def _run_response(session: AsyncSession, record: OntInstrumentRun) -> dict
         "position": record.position_id,
         "state": record.state,
         "status": record.state,
+        "can_stop": bool(record.minknow_run_id) and record.state in {"starting", "running", "paused", "unknown"},
+        "can_pause": bool(record.minknow_run_id) and record.state == "running",
+        "can_resume": bool(record.minknow_run_id) and record.state == "paused",
         "observed_at": _json_datetime(record.observed_at),
         "observed_generation": record.observed_generation,
         "sample_id": record.sample_id,
@@ -814,11 +1896,99 @@ async def reset_ont_run_store() -> None:
 
 
 DEFAULT_RUN_HOURS = 24.0
-_KIT_RE = re.compile(r"^[A-Z0-9][A-Z0-9-]{2,63}$")
+MAX_RUN_HOURS = 168.0
+
+
+def _parse_expansion_kits(expansion_kits: list[str] | str | None) -> list[str]:
+    if expansion_kits is None:
+        return []
+    raw_items = expansion_kits.split(",") if isinstance(expansion_kits, str) else list(expansion_kits)
+    parsed: list[str] = []
+    for item in raw_items:
+        code = str(item or "").strip()
+        if not code:
+            continue
+        if not _KIT_RE.fullmatch(code):
+            raise ValueError(f"expansion_kits contains invalid ONT kit code: {code!r}")
+        if code not in parsed:
+            parsed.append(code)
+    if len(parsed) > 16:
+        raise ValueError("at most 16 expansion kits may be selected")
+    return parsed
+
+
+def _call_get_position_protocol_options(
+    position: str,
+    kit: str | None = None,
+    *,
+    expansion_kits: list[str] | None = None,
+    protocol_id: str | None = None,
+    basecalling_enabled: bool = True,
+) -> dict[str, Any]:
+    """Invoke get_position_protocol_options while tolerating legacy 2/3-arg test stubs."""
+    fn = get_position_protocol_options
+    sig = inspect.signature(fn)
+    params = sig.parameters
+    has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+    kwargs: dict[str, Any] = {}
+    if has_varkw or "expansion_kits" in params:
+        kwargs["expansion_kits"] = expansion_kits
+    if has_varkw or "protocol_id" in params:
+        kwargs["protocol_id"] = protocol_id
+    if has_varkw or "basecalling_enabled" in params:
+        kwargs["basecalling_enabled"] = basecalling_enabled
+    return fn(position, kit, **kwargs)
+
+
+def _derive_barcoding_kits_for_selection(snapshot: dict[str, Any]) -> list[str]:
+    explicit = snapshot.get("barcoding_kits_for_selection")
+    if isinstance(explicit, list) and explicit:
+        return [str(k) for k in explicit if _KIT_RE.fullmatch(str(k))]
+    known = set(_barcoding_kits())
+    for entry in snapshot.get("available_barcoding_kits") or []:
+        if isinstance(entry, dict) and entry.get("id"):
+            known.add(str(entry["id"]))
+    derived: list[str] = []
+    kit = snapshot.get("kit")
+    if kit and str(kit) in known:
+        derived.append(str(kit))
+    for exp in snapshot.get("expansion_kits") or []:
+        if str(exp) in known and str(exp) not in derived:
+            derived.append(str(exp))
+    return derived
+
+
+def _derive_barcode_names(snapshot: dict[str, Any], selected_barcoding_kits: list[str]) -> list[str]:
+    explicit = snapshot.get("barcode_names")
+    if isinstance(explicit, list) and explicit:
+        return [str(b) for b in explicit[:384]]
+    by_kit = {
+        str(entry["id"]): list(entry.get("barcodes") or [])
+        for entry in (snapshot.get("available_barcoding_kits") or [])
+        if isinstance(entry, dict) and entry.get("id")
+    }
+    names: list[str] = []
+    for kit_id in selected_barcoding_kits:
+        for b in by_kit.get(kit_id) or []:
+            if b not in names:
+                names.append(b)
+    if names:
+        return names[:384]
+    if selected_barcoding_kits:
+        first_kit = selected_barcoding_kits[0]
+        limit = 24 if first_kit.endswith("-24") else 96
+        return [f"barcode{idx:02d}" for idx in range(1, limit + 1)]
+    return []
 
 
 async def issue_position_protocol_catalog(
-    position: str, *, kit: str | None = None, run_hours: float = DEFAULT_RUN_HOURS,
+    position: str,
+    *,
+    kit: str | None = None,
+    expansion_kits: list[str] | str | None = None,
+    protocol_id: str | None = None,
+    basecalling_enabled: bool = True,
+    run_hours: float = DEFAULT_RUN_HOURS,
 ) -> dict[str, Any]:
     """Return a still-valid identical-context receipt, or persist a new live option.
 
@@ -827,9 +1997,24 @@ async def issue_position_protocol_catalog(
     """
     if kit is not None and not _KIT_RE.fullmatch(kit):
         raise ValueError("kit must be an ONT kit code such as SQK-LSK114")
-    if isinstance(run_hours, bool) or not 0 < float(run_hours) <= 96:
-        raise ValueError("run_hours must be greater than 0 and at most 96")
-    host_payload = await asyncio.to_thread(get_position_protocol_options, position, kit)
+    parsed_expansion_kits = _parse_expansion_kits(expansion_kits)
+    cleaned_protocol_id: str | None = None
+    if protocol_id is not None and str(protocol_id).strip():
+        cleaned_protocol_id = _safe_protocol_id(protocol_id)
+        if not cleaned_protocol_id:
+            raise ValueError("protocol_id must be a valid MinKNOW protocol identifier")
+    if not isinstance(basecalling_enabled, bool):
+        raise ValueError("basecalling_enabled must be boolean")
+    if isinstance(run_hours, bool) or not 0 < float(run_hours) <= MAX_RUN_HOURS:
+        raise ValueError(f"run_hours must be greater than 0 and at most {int(MAX_RUN_HOURS)}")
+    host_payload = await asyncio.to_thread(
+        _call_get_position_protocol_options,
+        position,
+        kit,
+        expansion_kits=parsed_expansion_kits or None,
+        protocol_id=cleaned_protocol_id,
+        basecalling_enabled=basecalling_enabled,
+    )
     if not isinstance(host_payload, dict):
         raise RuntimeError(f"host-agent returned non-object protocol options payload: {host_payload!r}")
     blockers = _catalog_blockers(host_payload)
@@ -841,32 +2026,56 @@ async def issue_position_protocol_catalog(
         and basecalling_evidence_valid
         and not blockers
     )
+    raw_selected_exp = host_payload.get("selected_expansion_kits")
+    selected_expansion_kits = (
+        [str(item).strip() for item in raw_selected_exp if _KIT_RE.fullmatch(str(item).strip())]
+        if isinstance(raw_selected_exp, list)
+        else list(parsed_expansion_kits)
+    )
+    safe_flow_cell = _public_flow_cell(host_payload.get("flow_cell"))
     safe_response: dict[str, Any] = {
         "position": position,
         "can_start": can_start,
         "blockers": blockers,
         "flow_cell_present": flow_cell_present,
+        "flow_cell": safe_flow_cell,
+        "basecalling_enabled": host_payload.get("basecalling_enabled") is True,
         "kit": kit,
         "available_kits": [
             str(item) for item in (host_payload.get("available_kits") or []) if _KIT_RE.fullmatch(str(item))
         ][:200],
+        "kit_catalog": _sanitize_kit_catalog(host_payload.get("kit_catalog")),
+        "expansion_kit_catalog": _sanitize_expansion_kit_catalog(host_payload.get("expansion_kit_catalog")),
+        "available_barcoding_kits": _sanitize_available_barcoding_kits(host_payload.get("available_barcoding_kits")),
+        "available_protocols": _sanitize_available_protocols(host_payload.get("available_protocols")),
+        "selected_expansion_kits": selected_expansion_kits,
+        "output_subdirectories": _sanitize_output_subdirectories(host_payload.get("output_subdirectories")),
         "run_hours": float(run_hours),
         "options": [],
         "fake_or_demo_devices": False,
     }
-    if str(host_payload.get("device_type") or "").strip().lower() != "mk1d":
+    if not _is_supported_device_type(host_payload.get("device_type")):
         safe_response["can_start"] = False
         safe_response["blockers"] = ["unsupported_device_type"]
         return safe_response
     if not can_start:
         return safe_response
 
-    snapshot = {**_option_snapshot(position, host_payload), "run_hours": float(run_hours)}
+    snapshot = {
+        **_option_snapshot(
+            position,
+            host_payload,
+            expansion_kits=selected_expansion_kits,
+            requested_protocol_id=cleaned_protocol_id,
+        ),
+        "run_hours": float(run_hours),
+    }
     source_digest = _canonical_digest(snapshot)
     capability_digest = _canonical_digest(
         {
             "protocol_id": snapshot["protocol_id"],
             "kit": snapshot["kit"],
+            "expansion_kits": snapshot["expansion_kits"],
             "basecalling_enabled": snapshot["basecalling_enabled"],
             "basecalling_options": snapshot["basecalling_options"],
         }
@@ -910,6 +2119,11 @@ async def issue_position_protocol_catalog(
         option_id = receipt.option_id
         receipt_id = receipt.id
         expires_at = receipt.expires_at
+    barcoding_kits_for_selection = _derive_barcoding_kits_for_selection(snapshot)
+    barcode_names = _derive_barcode_names(snapshot, barcoding_kits_for_selection)
+    product_code = str(safe_flow_cell.get("user_specified_product_code") or safe_flow_cell.get("product_code") or "").upper()
+    is_flongle = snapshot.get("is_flongle") is True or "FLG" in product_code
+    channel_count = snapshot.get("channel_count") or safe_flow_cell.get("channel_count")
     safe_response["options"] = [
         {
             "option_id": option_id,
@@ -920,6 +2134,11 @@ async def issue_position_protocol_catalog(
             ),
             "basecalling_enabled": snapshot["basecalling_enabled"],
             "basecalling_choices": _public_basecalling_choices(snapshot) if snapshot["basecalling_enabled"] else [],
+            "barcoding_supported": snapshot.get("barcoding_supported") is True or bool(barcoding_kits_for_selection),
+            "barcoding_kits_for_selection": barcoding_kits_for_selection,
+            "barcode_names": barcode_names,
+            "is_flongle": is_flongle,
+            "channel_count": channel_count,
             "output_policy_id": f"ont-output-policy-{source_digest[:16]}",
             "output_policy_label": "MinKNOW-managed output policy",
         }
@@ -944,49 +2163,140 @@ def _barcoding_kits() -> frozenset[str]:
     return accepted_barcode_kits()
 
 
-def _barcode_samples(value: Any, kit: Any) -> list[dict[str, str]]:
-    """Barcode and sample-name pairs for a run on a barcoding kit."""
+def _barcode_samples(
+    value: Any,
+    kit: Any,
+    *,
+    snapshot: dict[str, Any] | None = None,
+    barcoding_choice: dict[str, Any] | None = None,
+) -> list[dict[str, str]]:
+    """Barcode and sample-name pairs for a run on a barcoding kit (up to 384 barcodes)."""
     if not value:
         return []
-    if kit not in _barcoding_kits():
+    if not isinstance(value, list) or len(value) > 384:
+        raise ValueError("barcode_samples accepts at most 384 entries")
+    snap = snapshot if isinstance(snapshot, dict) else {}
+    selected_kits: list[str] = []
+    if isinstance(barcoding_choice, dict) and barcoding_choice.get("enabled") is False:
+        raise ValueError("barcode sample names cannot be supplied when barcoding is disabled")
+    if isinstance(barcoding_choice, dict) and isinstance(barcoding_choice.get("kits"), list):
+        selected_kits.extend(str(k) for k in barcoding_choice["kits"] if str(k).strip())
+    if not selected_kits:
+        selected_kits = _derive_barcoding_kits_for_selection(snap)
+    if not selected_kits and kit in _barcoding_kits():
+        selected_kits = [str(kit)]
+    if not selected_kits and snap.get("barcoding_supported") is not True:
         raise ValueError("barcode sample names need a barcoding kit")
-    limit = 24 if str(kit).endswith("-24") else 96
+
+    allowed_names: set[str] = set()
+    for name in _derive_barcode_names(snap, selected_kits):
+        allowed_names.add(name)
+    limit = 24 if (selected_kits and all(k.endswith("-24") for k in selected_kits)) else 384
+    if not allowed_names:
+        limit = 24 if str(kit).endswith("-24") else (96 if kit in _barcoding_kits() else 384)
+
     samples: list[dict[str, str]] = []
     for item in value:
-        barcode = str((item or {}).get("barcode") or "").strip()
-        alias = str((item or {}).get("alias") or "").strip()
-        if (not re.fullmatch(r"barcode(?:0[1-9]|[1-8][0-9]|9[0-6])", barcode) or int(barcode[7:]) > limit
-                or not re.fullmatch(r"[A-Za-z0-9_-]{1,40}", alias) or re.fullmatch(r"barcode[0-9]+", alias)
-                or alias == "unclassified"
-                or any(barcode == seen["barcode"] or alias == seen["alias"] for seen in samples)):
+        if not isinstance(item, dict):
+            raise ValueError("each barcode sample entry must be an object")
+        if set(item) - {"barcode", "alias", "sample_type"}:
+            raise ValueError("barcode sample entries accept only barcode, alias, and optional sample_type")
+        barcode = str(item.get("barcode") or "").strip()
+        alias = str(item.get("alias") or "").strip()
+        sample_type = item.get("sample_type")
+        if sample_type is not None:
+            sample_type = str(sample_type).strip()
+            if sample_type not in _BARCODE_SAMPLE_TYPES:
+                raise ValueError("barcode sample_type must be test_sample, positive_control, negative_control, or no_template_control")
+        if allowed_names:
+            barcode_ok = barcode in allowed_names
+        else:
+            match = re.fullmatch(r"barcode([0-9]{2,3})", barcode)
+            barcode_ok = bool(match) and 1 <= int(match.group(1)) <= limit
+        if (
+            not barcode_ok
+            or not re.fullmatch(r"[A-Za-z0-9_-]{1,40}", alias)
+            or re.fullmatch(r"barcode[0-9]+", alias)
+            or alias == "unclassified"
+            or any(barcode == seen["barcode"] or alias == seen["alias"] for seen in samples)
+        ):
             raise ValueError(
-                f"barcode sample names must pair barcode01 to barcode{limit} with unique names of letters, numbers, _ or -")
-        samples.append({"barcode": barcode, "alias": alias})
+                f"barcode sample names must pair valid barcodes (up to {limit}) with unique names of letters, numbers, _ or -"
+            )
+        entry: dict[str, str] = {"barcode": barcode, "alias": alias}
+        if sample_type is not None:
+            entry["sample_type"] = sample_type
+        samples.append(entry)
     return sorted(samples, key=lambda item: item["barcode"])
 
 
-def _run_barcode_samples(events: list[OntInstrumentRunEvent]) -> list[dict[str, str]]:
+def _preflight_armed_payload(events: list[OntInstrumentRunEvent]) -> dict[str, Any]:
     for event in events:
-        payload = event.minknow_payload if isinstance(event.minknow_payload, dict) else {}
-        if event.event_type == "preflight_armed" and payload.get("barcode_samples"):
-            return list(payload["barcode_samples"])
+        if event.event_type == "preflight_armed" and isinstance(event.minknow_payload, dict):
+            return event.minknow_payload
+    return {}
+
+
+def _run_barcode_samples(events: list[OntInstrumentRunEvent]) -> list[dict[str, str]]:
+    payload = _preflight_armed_payload(events)
+    if payload.get("barcode_samples"):
+        return list(payload["barcode_samples"])
     return []
 
 
 def _run_basecalling_choice(events: list[OntInstrumentRunEvent]) -> dict[str, Any] | None:
-    for event in events:
-        payload = event.minknow_payload if isinstance(event.minknow_payload, dict) else {}
-        if event.event_type == "preflight_armed" and isinstance(payload.get("basecalling"), dict):
-            return dict(payload["basecalling"])
+    payload = _preflight_armed_payload(events)
+    if isinstance(payload.get("basecalling"), dict):
+        return dict(payload["basecalling"])
+    return None
+
+
+def _run_barcoding_choice(events: list[OntInstrumentRunEvent]) -> dict[str, Any] | None:
+    payload = _preflight_armed_payload(events)
+    if isinstance(payload.get("barcoding"), dict):
+        return dict(payload["barcoding"])
+    return None
+
+
+def _run_alignment_choice(events: list[OntInstrumentRunEvent]) -> dict[str, Any] | None:
+    payload = _preflight_armed_payload(events)
+    if isinstance(payload.get("alignment"), dict):
+        return dict(payload["alignment"])
     return None
 
 
 def _run_adaptive_sampling(events: list[OntInstrumentRunEvent]) -> dict[str, Any] | None:
-    for event in events:
-        payload = event.minknow_payload if isinstance(event.minknow_payload, dict) else {}
-        if event.event_type == "preflight_armed" and isinstance(payload.get("adaptive_sampling"), dict):
-            return dict(payload["adaptive_sampling"])
+    payload = _preflight_armed_payload(events)
+    if isinstance(payload.get("adaptive_sampling"), dict):
+        return dict(payload["adaptive_sampling"])
     return None
+
+
+def _run_sequencing_choice(events: list[OntInstrumentRunEvent]) -> dict[str, Any] | None:
+    payload = _preflight_armed_payload(events)
+    if isinstance(payload.get("sequencing"), dict):
+        return dict(payload["sequencing"])
+    return None
+
+
+def _run_until_choice_from_events(events: list[OntInstrumentRunEvent]) -> dict[str, Any] | None:
+    payload = _preflight_armed_payload(events)
+    if isinstance(payload.get("run_until"), dict):
+        return dict(payload["run_until"])
+    return None
+
+
+def _run_output_choice(events: list[OntInstrumentRunEvent]) -> dict[str, Any] | None:
+    payload = _preflight_armed_payload(events)
+    if isinstance(payload.get("output"), dict):
+        return dict(payload["output"])
+    return None
+
+
+def _run_pool_output(events: list[OntInstrumentRunEvent]) -> bool | None:
+    payload = _preflight_armed_payload(events)
+    val = payload.get("pool_output")
+    return val if isinstance(val, bool) else None
 
 
 def _allowed_relative(path: Path) -> str:
@@ -1027,18 +2337,38 @@ async def build_barcode_basecall_handoff(run_id: str) -> dict[str, Any]:
             "fake_or_demo_devices": False}
 
 
+_INTENT_ALLOWED_KEYS = frozenset(
+    {
+        "option_id",
+        "option_receipt_id",
+        "sample_id",
+        "experiment_group",
+        "pool_output",
+        "barcode_samples",
+        "basecalling",
+        "barcoding",
+        "alignment",
+        "adaptive_sampling",
+        "sequencing",
+        "run_until",
+        "output",
+    }
+)
+
+
 async def create_run_intent(position: str, payload: dict[str, Any]) -> dict[str, Any]:
     """Consume one opaque option receipt into an ARMED durable ledger row."""
-    allowed = {"option_id", "option_receipt_id", "sample_id", "experiment_group", "barcode_samples", "basecalling",
-               "adaptive_sampling"}
-    if not isinstance(payload, dict) or set(payload) - allowed:
-        raise ValueError("run intent accepts only opaque option receipt IDs and bounded sample metadata")
+    if not isinstance(payload, dict) or set(payload) - _INTENT_ALLOWED_KEYS:
+        raise ValueError("run intent accepts only opaque option receipt IDs and bounded sample/protocol metadata")
     option_id = str(payload.get("option_id") or "").strip()
     receipt_id = str(payload.get("option_receipt_id") or "").strip()
     if not option_id or not receipt_id:
         raise ValueError("opaque option_id and option_receipt_id are required")
     sample_id = _bounded_metadata(payload, "sample_id")
     experiment_group = _bounded_metadata(payload, "experiment_group")
+    pool_output = payload.get("pool_output")
+    if pool_output is not None and not isinstance(pool_output, bool):
+        raise ValueError("pool_output must be boolean")
     async with async_session() as session:
         # The shared opaque handle remains single-use even when several callers
         # selected it from passive catalog reads. Check expiry after lock wait.
@@ -1055,11 +2385,20 @@ async def create_run_intent(position: str, payload: dict[str, Any]) -> dict[str,
         ).scalar_one_or_none()
         if receipt is None or receipt.consumed_at is not None or receipt.expires_at <= now:
             raise ValueError("opaque option receipt is unknown, expired, or already consumed")
+        snapshot = receipt.source_snapshot if isinstance(receipt.source_snapshot, dict) else {}
+        basecalling_choice = _basecalling_choice(payload.get("basecalling"), snapshot)
+        barcoding_choice = _barcoding_choice(payload.get("barcoding"), snapshot)
         barcode_samples = _barcode_samples(
             payload.get("barcode_samples"),
-            receipt.source_snapshot.get("kit") if isinstance(receipt.source_snapshot, dict) else None)
-        basecalling_choice = _basecalling_choice(payload.get("basecalling"), receipt.source_snapshot)
+            snapshot.get("kit"),
+            snapshot=snapshot,
+            barcoding_choice=barcoding_choice,
+        )
+        alignment_choice = _alignment_choice(payload.get("alignment"), snapshot)
         adaptive_choice = _adaptive_sampling_choice(payload.get("adaptive_sampling"))
+        sequencing_choice = _sequencing_choice(payload.get("sequencing"))
+        run_until_choice = _run_until_choice(payload.get("run_until"))
+        output_choice = _output_choice(payload.get("output"))
         run_id = _new_run_id()
         record = OntInstrumentRun(
             id=run_id,
@@ -1070,12 +2409,8 @@ async def create_run_intent(position: str, payload: dict[str, Any]) -> dict[str,
             observed_generation=1,
             sample_id=sample_id,
             experiment_group=experiment_group,
-            kit=receipt.source_snapshot.get("kit") if isinstance(receipt.source_snapshot, dict) else None,
-            output_directories=(
-                dict(receipt.source_snapshot.get("output_directories") or {})
-                if isinstance(receipt.source_snapshot, dict)
-                else {}
-            ),
+            kit=snapshot.get("kit"),
+            output_directories=dict(snapshot.get("output_directories") or {}),
             output_files={"fastq": [], "pod5": [], "bam": []},
             handoff_ready=False,
             last_minknow_payload={"source_digest": receipt.source_digest, "event": "preflight_armed"},
@@ -1092,6 +2427,28 @@ async def create_run_intent(position: str, payload: dict[str, Any]) -> dict[str,
             expires_at=receipt.expires_at,
             created_at=now,
         )
+        armed_payload: dict[str, Any] = {
+            "preflight_id": preflight.id,
+            "source_digest": receipt.source_digest,
+        }
+        if pool_output is not None:
+            armed_payload["pool_output"] = pool_output
+        if barcode_samples:
+            armed_payload["barcode_samples"] = barcode_samples
+        if basecalling_choice:
+            armed_payload["basecalling"] = basecalling_choice
+        if barcoding_choice:
+            armed_payload["barcoding"] = barcoding_choice
+        if alignment_choice:
+            armed_payload["alignment"] = alignment_choice
+        if adaptive_choice:
+            armed_payload["adaptive_sampling"] = adaptive_choice
+        if sequencing_choice:
+            armed_payload["sequencing"] = sequencing_choice
+        if run_until_choice:
+            armed_payload["run_until"] = run_until_choice
+        if output_choice:
+            armed_payload["output"] = output_choice
         event = OntInstrumentRunEvent(
             id=_new_event_id(),
             run_id=run_id,
@@ -1099,16 +2456,27 @@ async def create_run_intent(position: str, payload: dict[str, Any]) -> dict[str,
             state="armed",
             observed_at=now,
             observed_generation=1,
-            minknow_payload={"preflight_id": preflight.id, "source_digest": receipt.source_digest,
-                             **({"barcode_samples": barcode_samples} if barcode_samples else {}),
-                             **({"basecalling": basecalling_choice} if basecalling_choice else {}),
-                             **({"adaptive_sampling": adaptive_choice} if adaptive_choice else {})},
+            minknow_payload=armed_payload,
             output_files={"fastq": [], "pod5": [], "bam": []},
         )
         receipt.consumed_at = now
         session.add_all((record, preflight, event))
         await session.commit()
         return await _run_response(session, record)
+
+
+_EXTENDED_BASECALLING_START_KEYS = (
+    "model_version",
+    "duplex",
+    "stereo_model",
+    "min_duplex_qscore",
+    "min_read_length",
+    "min_bases",
+    "max_bases",
+    "enable_read_splitting",
+    "min_score_read_splitting",
+    "estimate_poly_a",
+)
 
 
 async def validate_armed_intent_start(run_id: str, payload: dict[str, Any]) -> dict[str, Any]:
@@ -1132,14 +2500,29 @@ async def validate_armed_intent_start(run_id: str, payload: dict[str, Any]) -> d
             await session.commit()
             raise ValueError("protocol preflight receipt has expired")
         # The browser-facing position route is intentionally redacted. Re-read
-        # the server-side protocol/options seam so the durable receipt can be
-        # compared against the real flow-cell and capability data without
-        # sending it back to the browser.
-        snapshot_kit = (preflight.source_snapshot or {}).get("kit") if isinstance(preflight.source_snapshot, dict) else None
-        live = await asyncio.to_thread(get_position_protocol_options, record.position_id, snapshot_kit)
+        # the server-side protocol/options seam once with the exact saved
+        # selection parameters so the durable receipt can be compared against
+        # real flow-cell and capability data without sending it to the browser.
+        stored_snapshot = preflight.source_snapshot if isinstance(preflight.source_snapshot, dict) else {}
+        snapshot_kit = stored_snapshot.get("kit")
+        snapshot_exp = list(stored_snapshot.get("expansion_kits") or [])
+        snapshot_req_protocol = stored_snapshot.get("requested_protocol_id")
+        snapshot_bc_enabled = stored_snapshot.get("basecalling_enabled") is True
+        live = await asyncio.to_thread(
+            _call_get_position_protocol_options,
+            record.position_id,
+            snapshot_kit,
+            expansion_kits=snapshot_exp or None,
+            protocol_id=snapshot_req_protocol,
+            basecalling_enabled=snapshot_bc_enabled,
+        )
         invalid_reason = None
-        if str(live.get("position") or record.position_id) != record.position_id:
+        if not isinstance(live, dict):
+            invalid_reason = "protocol_capability_unavailable"
+        elif str(live.get("position") or record.position_id) != record.position_id:
             invalid_reason = "position_mismatch"
+        elif not _is_supported_device_type(live.get("device_type")):
+            invalid_reason = "unsupported_device_type"
         elif not _flowcell_present(live):
             invalid_reason = "flowcell_absent"
         elif _flow_cell_identity(live) != preflight.flow_cell_identity_sha256:
@@ -1149,36 +2532,36 @@ async def validate_armed_intent_start(run_id: str, payload: dict[str, Any]) -> d
             or live.get("current_protocol")
         ):
             invalid_reason = "position_protocol_changed"
+        elif (
+            live.get("can_start") is not True
+            or not isinstance(live.get("basecalling_enabled"), bool)
+            or _catalog_blockers(live)
+        ):
+            invalid_reason = "protocol_capability_unavailable"
         else:
-            fresh_catalog = await asyncio.to_thread(get_position_protocol_options, record.position_id, snapshot_kit)
-            if not isinstance(fresh_catalog, dict):
-                invalid_reason = "protocol_capability_unavailable"
-            elif str(fresh_catalog.get("device_type") or "").strip().lower() != "mk1d":
-                invalid_reason = "unsupported_device_type"
-            elif (
-                fresh_catalog.get("can_start") is not True
-                or not isinstance(fresh_catalog.get("basecalling_enabled"), bool)
-                or _catalog_blockers(fresh_catalog)
-            ):
-                invalid_reason = "protocol_capability_unavailable"
-            else:
-                fresh_snapshot = {
-                    **_option_snapshot(record.position_id, fresh_catalog),
-                    "run_hours": (preflight.source_snapshot or {}).get("run_hours", DEFAULT_RUN_HOURS),
+            fresh_snapshot = {
+                **_option_snapshot(
+                    record.position_id,
+                    live,
+                    expansion_kits=snapshot_exp,
+                    requested_protocol_id=snapshot_req_protocol,
+                ),
+                "run_hours": stored_snapshot.get("run_hours", DEFAULT_RUN_HOURS),
+            }
+            fresh_source_digest = _canonical_digest(fresh_snapshot)
+            fresh_capability_digest = _canonical_digest(
+                {
+                    "protocol_id": fresh_snapshot["protocol_id"],
+                    "kit": fresh_snapshot["kit"],
+                    "expansion_kits": fresh_snapshot["expansion_kits"],
+                    "basecalling_enabled": fresh_snapshot["basecalling_enabled"],
+                    "basecalling_options": fresh_snapshot["basecalling_options"],
                 }
-                fresh_source_digest = _canonical_digest(fresh_snapshot)
-                fresh_capability_digest = _canonical_digest(
-                    {
-                        "protocol_id": fresh_snapshot["protocol_id"],
-                        "kit": fresh_snapshot["kit"],
-                        "basecalling_enabled": fresh_snapshot["basecalling_enabled"],
-                        "basecalling_options": fresh_snapshot["basecalling_options"],
-                    }
-                )
-                if fresh_capability_digest != preflight.capability_digest:
-                    invalid_reason = "capability_mismatch"
-                elif fresh_source_digest != preflight.source_digest:
-                    invalid_reason = "source_digest_mismatch"
+            )
+            if fresh_capability_digest != preflight.capability_digest:
+                invalid_reason = "capability_mismatch"
+            elif fresh_source_digest != preflight.source_digest:
+                invalid_reason = "source_digest_mismatch"
         if invalid_reason:
             preflight.invalidated_at = now
             preflight.invalidation_reason = invalid_reason
@@ -1186,37 +2569,94 @@ async def validate_armed_intent_start(run_id: str, payload: dict[str, Any]) -> d
             await session.commit()
             raise ValueError(f"protocol preflight is stale: {invalid_reason}")
         await _append_observation(session, record, event_type="preflight_revalidated", state="armed", minknow_payload={"source": "fresh_position_read"})
-        snapshot = preflight.source_snapshot if isinstance(preflight.source_snapshot, dict) else {}
+        snapshot = stored_snapshot
         basecalling = snapshot.get("basecalling_options") if isinstance(snapshot.get("basecalling_options"), dict) else {}
         simplex_models = basecalling.get("simplex_models") or []
         armed_events = await _events_for_run(session, run_id)
         choice = _run_basecalling_choice(armed_events)
-        start_request = {
+        barcoding_choice = _run_barcoding_choice(armed_events)
+        bc_enabled = snapshot.get("basecalling_enabled") is True
+        start_request: dict[str, Any] = {
             "confirm_start": True,
             "start_request_id": record.id,
             "protocol_id": snapshot.get("protocol_id"),
-            "basecalling_enabled": snapshot.get("basecalling_enabled") is True,
-            "simplex_model": choice["simplex_model"] if choice else (simplex_models[0] if simplex_models else None),
-            "min_qscore": choice["min_qscore"] if choice else basecalling.get("min_qscore"),
-            **({"modified_models": choice["modified_models"]} if choice and choice.get("modified_models") else {}),
+            "basecalling_enabled": bc_enabled,
+            "simplex_model": (
+                (choice.get("simplex_model") if choice else (simplex_models[0] if simplex_models else None))
+                if bc_enabled
+                else None
+            ),
+            "min_qscore": (
+                (choice.get("min_qscore") if choice else basecalling.get("min_qscore"))
+                if bc_enabled
+                else None
+            ),
             "run_hours": float(snapshot.get("run_hours") or DEFAULT_RUN_HOURS),
-            **({"barcoding_kits": [snapshot["kit"]]} if snapshot.get("kit") in _barcoding_kits() else {}),
-            **({"barcode_samples": samples} if (samples := _run_barcode_samples(armed_events)) else {}),
-            **({"adaptive_sampling": adaptive} if (adaptive := _run_adaptive_sampling(armed_events)) else {}),
             "sample_id": record.sample_id,
             "experiment_group": record.experiment_group,
         }
+        if snapshot_exp:
+            start_request["expansion_kits"] = snapshot_exp
+        if choice and choice.get("modified_models"):
+            start_request["modified_models"] = choice["modified_models"]
+        if choice:
+            extended_bc = {k: choice[k] for k in _EXTENDED_BASECALLING_START_KEYS if k in choice}
+            if extended_bc:
+                start_request.update(extended_bc)
+                start_request["basecalling"] = {
+                    "enabled": bc_enabled,
+                    **extended_bc,
+                }
+                if extended_bc.get("duplex") is True and snapshot.get("kit"):
+                    start_request["kit"] = snapshot["kit"]
+        if barcoding_choice and barcoding_choice.get("enabled") is False:
+            start_request["barcoding"] = {"enabled": False}
+        else:
+            effective_bc_kits: list[str] = []
+            if barcoding_choice and barcoding_choice.get("kits"):
+                effective_bc_kits = list(barcoding_choice["kits"])
+            else:
+                effective_bc_kits = _derive_barcoding_kits_for_selection(snapshot)
+            if effective_bc_kits:
+                start_request["barcoding_kits"] = effective_bc_kits
+            if barcoding_choice:
+                bc_payload = dict(barcoding_choice)
+                if effective_bc_kits and "kits" not in bc_payload:
+                    bc_payload["kits"] = effective_bc_kits
+                start_request["barcoding"] = bc_payload
+                for flag in ("trim_barcodes", "barcodes_both_ends", "ignore_unspecified_barcodes"):
+                    if flag in barcoding_choice:
+                        start_request[flag] = barcoding_choice[flag]
+        if (pool_output := _run_pool_output(armed_events)) is not None:
+            start_request["pool_output"] = pool_output
+        if samples := _run_barcode_samples(armed_events):
+            start_request["barcode_samples"] = samples
+        if alignment := _run_alignment_choice(armed_events):
+            start_request["alignment"] = alignment
+        if adaptive := _run_adaptive_sampling(armed_events):
+            start_request["adaptive_sampling"] = adaptive
+        if sequencing := _run_sequencing_choice(armed_events):
+            start_request["sequencing"] = sequencing
+        if run_until := _run_until_choice_from_events(armed_events):
+            start_request["run_until"] = run_until
+        if output := _run_output_choice(armed_events):
+            start_request["output"] = output
         # Durably record that BMS is about to start before calling MinKNOW, so a
         # crash or timeout can never leave an untracked run behind.
         await _append_observation(session, record, event_type="start_requested", state="starting",
                                   minknow_payload={"protocol_id": start_request["protocol_id"]})
         await session.commit()
+        quoted_pos = urllib.parse.quote(str(record.position_id), safe="")
         try:
-            started = await asyncio.to_thread(request_host_agent,
-                "POST", f"/ont/positions/{record.position_id}/protocol-runs", start_request, timeout=60.0,
+            started = await asyncio.to_thread(
+                request_host_agent,
+                "POST",
+                f"/ont/positions/{quoted_pos}/protocol-runs",
+                start_request,
+                timeout=60.0,
             )
         except HostAgentRequestError as exc:
-            detail = exc.detail.get("detail") if isinstance(exc.detail, dict) else exc.detail
+            detail = _safe_host_error_detail(exc, "MinKNOW refused to start the run")
             known_rejection = (exc.status_code < 500 or
                                isinstance(exc.detail, dict) and exc.detail.get("start_outcome") == "rejected")
             if not known_rejection:
@@ -1246,24 +2686,284 @@ async def validate_armed_intent_start(run_id: str, payload: dict[str, Any]) -> d
     return await reconcile_instrument_run(run_id)
 
 
-async def stop_instrument_run(run_id: str, *, confirm_stop: bool) -> dict[str, Any]:
-    """Ask MinKNOW to stop a running BMS-managed run; status polling records the result."""
-    if confirm_stop is not True:
-        raise ValueError("confirm_stop=true is required to stop a run")
+async def pause_instrument_run(run_id: str, *, confirm_pause: bool) -> dict[str, Any]:
+    """Ask MinKNOW to pause a running BMS-managed sequencing run."""
+    if confirm_pause is not True:
+        raise ValueError("confirm_pause=true is required to pause a run")
     async with async_session() as session:
         record = await _load_run(session, run_id)
         if record.state not in {"starting", "running", "unknown"} or not record.minknow_run_id:
-            raise ValueError(f"run is {record.state}; only an active MinKNOW run can be stopped")
+            raise ValueError(f"run is {record.state}; only an active MinKNOW run can be paused")
+        quoted = urllib.parse.quote(str(record.minknow_run_id), safe="")
         try:
-            await asyncio.to_thread(request_host_agent, "POST", f"/ont/runs/{record.minknow_run_id}/stop", {"confirm_stop": True}, timeout=30.0)
+            await asyncio.to_thread(
+                request_host_agent,
+                "POST",
+                f"/ont/runs/{quoted}/pause",
+                {"confirm_pause": True},
+                timeout=30.0,
+            )
         except HostAgentRequestError as exc:
-            detail = exc.detail.get("detail") if isinstance(exc.detail, dict) else exc.detail
+            detail = _safe_host_error_detail(exc, "MinKNOW refused to pause the run")
+            raise ValueError(f"MinKNOW did not pause the run: {detail}") from exc
+        if record.state != "unknown":
+            await _append_observation(
+                session,
+                record,
+                event_type="pause_requested",
+                state="paused",
+                minknow_payload={"source": "bms_pause"},
+            )
+            await session.commit()
+    return await reconcile_instrument_run(run_id)
+
+
+async def resume_instrument_run(run_id: str, *, confirm_resume: bool) -> dict[str, Any]:
+    """Ask MinKNOW to resume a paused BMS-managed sequencing run."""
+    if confirm_resume is not True:
+        raise ValueError("confirm_resume=true is required to resume a run")
+    async with async_session() as session:
+        record = await _load_run(session, run_id)
+        if record.state not in {"paused", "running", "unknown"} or not record.minknow_run_id:
+            raise ValueError(f"run is {record.state}; only a paused MinKNOW run can be resumed")
+        quoted = urllib.parse.quote(str(record.minknow_run_id), safe="")
+        try:
+            await asyncio.to_thread(
+                request_host_agent,
+                "POST",
+                f"/ont/runs/{quoted}/resume",
+                {"confirm_resume": True},
+                timeout=30.0,
+            )
+        except HostAgentRequestError as exc:
+            detail = _safe_host_error_detail(exc, "MinKNOW refused to resume the run")
+            raise ValueError(f"MinKNOW did not resume the run: {detail}") from exc
+        if record.state == "paused":
+            await _append_observation(
+                session,
+                record,
+                event_type="resume_requested",
+                state="running",
+                minknow_payload={"source": "bms_resume"},
+            )
+            await session.commit()
+    return await reconcile_instrument_run(run_id)
+
+
+async def trigger_instrument_run_mux_scan(run_id: str, *, confirm_mux_scan: bool) -> dict[str, Any]:
+    """Ask MinKNOW to trigger an immediate mux scan on an active BMS-managed run."""
+    if confirm_mux_scan is not True:
+        raise ValueError("confirm_mux_scan=true is required to trigger a mux scan")
+    async with async_session() as session:
+        record = await _load_run(session, run_id)
+        if record.state not in {"starting", "running", "paused", "unknown"} or not record.minknow_run_id:
+            raise ValueError(f"run is {record.state}; only an active MinKNOW run can trigger a mux scan")
+        minknow_run_id = record.minknow_run_id
+    quoted = urllib.parse.quote(str(minknow_run_id), safe="")
+    try:
+        host_payload = await asyncio.to_thread(
+            request_host_agent,
+            "POST",
+            f"/ont/runs/{quoted}/mux-scan",
+            {"confirm_mux_scan": True},
+            timeout=30.0,
+        )
+    except HostAgentRequestError as exc:
+        detail = _safe_host_error_detail(exc, "MinKNOW refused to trigger a mux scan")
+        raise ValueError(f"MinKNOW did not trigger a mux scan: {detail}") from exc
+    payload = host_payload if isinstance(host_payload, dict) else {}
+    accepted = payload.get("accepted", payload.get("triggered", True)) is not False
+    return {
+        "run_id": run_id,
+        "accepted": accepted,
+        "triggered": accepted,
+        "detail": _sanitize_label(payload.get("detail"), "Mux scan requested."),
+        "fake_or_demo_devices": False,
+    }
+
+
+async def stop_instrument_run(
+    run_id: str,
+    *,
+    confirm_stop: bool,
+    data_action: str = "default",
+) -> dict[str, Any]:
+    """Ask MinKNOW to stop an active or paused BMS-managed run; status polling records the result."""
+    if confirm_stop is not True:
+        raise ValueError("confirm_stop=true is required to stop a run")
+    if data_action not in _STOP_DATA_ACTIONS:
+        raise ValueError("data_action must be default, finish_processing, or keep_all_data")
+    async with async_session() as session:
+        record = await _load_run(session, run_id)
+        if record.state not in {"starting", "running", "paused", "unknown"} or not record.minknow_run_id:
+            raise ValueError(f"run is {record.state}; only an active MinKNOW run can be stopped")
+        stop_body: dict[str, Any] = {"confirm_stop": True}
+        if data_action != "default":
+            stop_body["data_action"] = data_action
+        quoted = urllib.parse.quote(str(record.minknow_run_id), safe="")
+        try:
+            await asyncio.to_thread(
+                request_host_agent,
+                "POST",
+                f"/ont/runs/{quoted}/stop",
+                stop_body,
+                timeout=30.0,
+            )
+        except HostAgentRequestError as exc:
+            detail = _safe_host_error_detail(exc, "MinKNOW refused to stop the run")
             raise ValueError(f"MinKNOW did not stop the run: {detail}") from exc
         if record.state != "unknown":
             await _append_observation(session, record, event_type="stop_requested", state="stopping",
-                                      minknow_payload={"source": "bms_stop"})
+                                      minknow_payload={"source": "bms_stop", "data_action": data_action})
             await session.commit()
     return await reconcile_instrument_run(run_id)
+
+
+def _sanitize_run_until_state(raw: Any) -> dict[str, Any] | None:
+    if not isinstance(raw, dict):
+        return None
+    stop_raw = raw.get("stop_criteria")
+    pause_raw = raw.get("pause_criteria")
+    progress_raw = raw.get("progress")
+    result: dict[str, Any] = {}
+    if isinstance(stop_raw, dict):
+        result["stop_criteria"] = {
+            str(k): v
+            for k, v in stop_raw.items()
+            if str(k) in _ALL_RUN_UNTIL_CRITERIA_KEYS and (isinstance(v, (int, float)) and not isinstance(v, bool))
+        }
+    else:
+        result["stop_criteria"] = {}
+    if isinstance(pause_raw, dict):
+        result["pause_criteria"] = {
+            str(k): v
+            for k, v in pause_raw.items()
+            if str(k) in _ALL_RUN_UNTIL_CRITERIA_KEYS and (isinstance(v, (int, float)) and not isinstance(v, bool))
+        }
+    else:
+        result["pause_criteria"] = {}
+    if isinstance(progress_raw, dict):
+        safe_progress: dict[str, Any] = {}
+        for k, v in list(progress_raw.items())[:64]:
+            key = _safe_short_str(k, max_len=64)
+            if not key:
+                continue
+            if isinstance(v, (bool, int, float)):
+                if isinstance(v, float) and not math.isfinite(v):
+                    continue
+                safe_progress[key] = v
+            elif isinstance(v, dict):
+                safe_progress[key] = {
+                    str(sk): sv
+                    for sk, sv in list(v.items())[:32]
+                    if isinstance(sv, (bool, int, float)) and not (isinstance(sv, float) and not math.isfinite(sv))
+                }
+        result["progress"] = safe_progress
+    else:
+        result["progress"] = {}
+    result["eta_seconds"] = _safe_int(raw.get("eta_seconds"))
+    return result
+
+
+async def get_instrument_run_until(run_id: str) -> dict[str, Any]:
+    """Read current live Run-Until criteria and progress for one BMS-managed run."""
+    async with async_session() as session:
+        record = await _load_run(session, run_id)
+        if not record.minknow_run_id:
+            raise ValueError("run has not started in MinKNOW")
+        minknow_run_id = record.minknow_run_id
+    quoted = urllib.parse.quote(str(minknow_run_id), safe="")
+    try:
+        host_payload = await asyncio.to_thread(
+            request_host_agent, "GET", f"/ont/runs/{quoted}/run-until", timeout=20.0
+        )
+    except HostAgentRequestError as exc:
+        detail = _safe_host_error_detail(exc, "Could not read run-until criteria from MinKNOW")
+        raise ValueError(detail) from exc
+    state = _sanitize_run_until_state(host_payload) or {
+        "stop_criteria": {},
+        "pause_criteria": {},
+        "progress": {},
+        "eta_seconds": None,
+    }
+    return {"run_id": run_id, **state, "fake_or_demo_devices": False}
+
+
+async def update_instrument_run_until(run_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+    """Update live Run-Until stop/pause criteria for an active BMS-managed run."""
+    if not isinstance(payload, dict) or set(payload) - {"stop_criteria", "pause_criteria"}:
+        raise ValueError("run-until update accepts only stop_criteria and pause_criteria")
+    body: dict[str, Any] = {}
+    for section in ("stop_criteria", "pause_criteria"):
+        if section in payload and payload[section] is not None:
+            body[section] = _validate_run_until_criteria(payload[section], section=section)
+    async with async_session() as session:
+        record = await _load_run(session, run_id)
+        if record.state not in {"starting", "running", "paused", "unknown"} or not record.minknow_run_id:
+            raise ValueError(f"run is {record.state}; only an active MinKNOW run can update run-until criteria")
+        minknow_run_id = record.minknow_run_id
+    quoted = urllib.parse.quote(str(minknow_run_id), safe="")
+    try:
+        host_payload = await asyncio.to_thread(
+            request_host_agent, "POST", f"/ont/runs/{quoted}/run-until", body, timeout=20.0
+        )
+    except HostAgentRequestError as exc:
+        detail = _safe_host_error_detail(exc, "MinKNOW refused run-until criteria update")
+        raise ValueError(detail) from exc
+    state = _sanitize_run_until_state(host_payload) or {
+        "stop_criteria": body.get("stop_criteria", {}),
+        "pause_criteria": body.get("pause_criteria", {}),
+        "progress": {},
+        "eta_seconds": None,
+    }
+    return {"run_id": run_id, **state, "fake_or_demo_devices": False}
+
+
+async def get_instrument_run_report(run_id: str, *, report_format: str = "html") -> dict[str, Any]:
+    """Generate/fetch MinKNOW's official HTML or JSON run report for a BMS-managed run."""
+    if report_format not in _REPORT_FORMATS:
+        raise ValueError("format must be html or json")
+    async with async_session() as session:
+        record = await _load_run(session, run_id)
+        if not record.minknow_run_id:
+            raise ValueError("run has not started in MinKNOW")
+        minknow_run_id = record.minknow_run_id
+    quoted = urllib.parse.quote(str(minknow_run_id), safe="")
+    try:
+        host_payload = await asyncio.to_thread(
+            request_host_agent,
+            "GET",
+            f"/ont/runs/{quoted}/report",
+            query={"format": report_format},
+            timeout=60.0,
+        )
+    except HostAgentRequestError as exc:
+        detail = _safe_host_error_detail(exc, "MinKNOW could not generate the run report")
+        raise ValueError(detail) from exc
+    if not isinstance(host_payload, dict):
+        raise RuntimeError("host-agent returned non-object run report payload")
+    return {
+        "run_id": run_id,
+        "format": report_format,
+        "content": _scrub_report_content(str(host_payload.get("content") or ""), report_format=report_format),
+        "fake_or_demo_devices": False,
+    }
+
+
+def _safe_histogram(raw: Any) -> dict[str, Any] | None:
+    if not isinstance(raw, dict) or not isinstance(raw.get("buckets"), list) or not raw["buckets"]:
+        return None
+    buckets: list[dict[str, Any]] = []
+    for item in raw["buckets"][:240]:
+        if not isinstance(item, dict):
+            continue
+        start = _safe_float(item.get("start"))
+        end = _safe_float(item.get("end"))
+        val = _safe_int(item.get("value"))
+        if start is None or end is None or val is None:
+            continue
+        buckets.append({"start": start, "end": end, "value": val})
+    return {"buckets": buckets} if buckets else None
 
 
 def _live_charts(value: Any) -> dict[str, Any]:
@@ -1275,26 +2975,118 @@ def _live_charts(value: Any) -> dict[str, Any]:
         return [dict(item) for item in value.get(key) or [] if isinstance(item, dict)][:240]
 
     lengths = value.get("read_lengths")
-    return {"pore_activity": rows("pore_activity"), "cumulative": rows("cumulative"),
-            "read_lengths": lengths if isinstance(lengths, dict) and lengths.get("buckets") else None}
+    charts: dict[str, Any] = {
+        "pore_activity": rows("pore_activity"),
+        "cumulative": rows("cumulative"),
+        "read_lengths": lengths if isinstance(lengths, dict) and lengths.get("buckets") else None,
+    }
+    if "q_scores" in value:
+        charts["q_scores"] = _safe_histogram(value.get("q_scores"))
+    if "q_accuracy" in value:
+        charts["q_accuracy"] = _safe_histogram(value.get("q_accuracy"))
+    for series_key in ("q_score_boxplots", "speed_boxplots", "temperature", "bias_voltages"):
+        if series_key in value:
+            charts[series_key] = rows(series_key)
+    return charts
 
 
-async def get_instrument_run_live(run_id: str) -> dict[str, Any]:
-    """Live reads, basecalled yield, per-barcode output and channel use for one run, read from MinKNOW."""
-    async with async_session() as session:
-        record = await _load_run(session, run_id)
-        samples = {item["barcode"]: item["alias"] for item in _run_barcode_samples(await _events_for_run(session, run_id))}
-        minknow_run_id, state = record.minknow_run_id, record.state
-        barcoding = record.kit in _barcoding_kits()
-    empty = {"run_id": run_id, "status": state, "available": False, "fake_or_demo_devices": False}
-    if not minknow_run_id:
-        return empty
-    try:
-        live = await asyncio.to_thread(request_host_agent, "GET", f"/ont/runs/{minknow_run_id}/live", timeout=30.0)
-    except Exception:  # noqa: BLE001 - monitoring is read-only; an unreachable MinKNOW shows as unavailable
-        return empty
-    if not isinstance(live, dict) or live.get("available") is not True:
-        return empty
+def _sanitize_mux_scans(raw: Any) -> list[dict[str, Any]]:
+    if not isinstance(raw, list):
+        return []
+    scans: list[dict[str, Any]] = []
+    for item in raw[:240]:
+        if not isinstance(item, dict):
+            continue
+        ts = _safe_int(item.get("timestamp_seconds"))
+        counts_raw = item.get("counts")
+        if ts is None or not isinstance(counts_raw, dict):
+            continue
+        counts = {
+            str(k): int(v)
+            for k, v in list(counts_raw.items())[:32]
+            if isinstance(k, str) and len(k) <= 64 and isinstance(v, int) and not isinstance(v, bool)
+        }
+        scans.append({"timestamp_seconds": ts, "counts": counts})
+    return scans
+
+
+def _sanitize_alignment_summary(raw: Any) -> list[dict[str, Any]]:
+    if not isinstance(raw, list):
+        return []
+    entries: list[dict[str, Any]] = []
+    for item in raw[:500]:
+        if not isinstance(item, dict):
+            continue
+        ref_raw = str(item.get("reference") or "").strip()
+        if not ref_raw:
+            continue
+        ref_name = Path(ref_raw).name if "/" in ref_raw else ref_raw
+        ref_name = _safe_short_str(ref_name, max_len=160) or "reference"
+        entries.append(
+            {
+                "reference": ref_name,
+                "barcode": _safe_short_str(item.get("barcode"), max_len=64),
+                "read_count": _safe_int(item.get("read_count")) or 0,
+                "pass_reads": _safe_int(item.get("pass_reads")) or 0,
+                "pass_bases": _safe_int(item.get("pass_bases")) or 0,
+            }
+        )
+    return entries
+
+
+def _sanitize_writer_throughput(raw: Any) -> dict[str, int] | None:
+    if not isinstance(raw, dict):
+        return None
+    bw = _safe_int(raw.get("bytes_written"))
+    rw = _safe_int(raw.get("reads_written"))
+    fw = _safe_int(raw.get("files_written"))
+    if bw is None and rw is None and fw is None:
+        return None
+    return {
+        "bytes_written": bw or 0,
+        "reads_written": rw or 0,
+        "files_written": fw or 0,
+    }
+
+
+def _sanitize_channel_map(raw: Any) -> dict[str, Any] | None:
+    if not isinstance(raw, dict):
+        return None
+    width = _safe_int(raw.get("width"))
+    height = _safe_int(raw.get("height"))
+    raw_channels = raw.get("channels")
+    if width is None or height is None or not isinstance(raw_channels, list):
+        return None
+    channels: list[dict[str, Any]] = []
+    for item in raw_channels[:3072]:
+        if not isinstance(item, dict):
+            continue
+        ch = _safe_int(item.get("channel"))
+        x = _safe_int(item.get("x"))
+        y = _safe_int(item.get("y"))
+        if ch is None or x is None or y is None:
+            continue
+        channels.append(
+            {
+                "channel": ch,
+                "x": x,
+                "y": y,
+                "state": _safe_enum(item.get("state")) or "unknown",
+                "group": _safe_enum(item.get("group")) or "inactive",
+            }
+        )
+    return {"width": width, "height": height, "channels": channels}
+
+
+def _project_live_telemetry(
+    live: dict[str, Any],
+    *,
+    run_id: str,
+    state: str,
+    samples: dict[str, str],
+    barcoding: bool,
+    include_channels: bool,
+) -> dict[str, Any]:
     totals = {key: int(value or 0) for key, value in (live.get("totals") or {}).items()}
     barcodes = []
     for item in live.get("barcodes") or []:
@@ -1307,7 +3099,7 @@ async def get_instrument_run_live(run_id: str) -> dict[str, Any]:
             **{key: int(item.get(key) or 0) for key in totals},
         })
     latest = live.get("latest_acquisition") if isinstance(live.get("latest_acquisition"), dict) else {}
-    return {
+    projected: dict[str, Any] = {
         "run_id": run_id,
         "status": state,
         "available": True,
@@ -1315,15 +3107,620 @@ async def get_instrument_run_live(run_id: str) -> dict[str, Any]:
         "fraction_basecalled": latest.get("fraction_basecalled"),
         "fraction_skipped": latest.get("fraction_skipped"),
         "acquisition_count": live.get("acquisition_count"),
-        "barcoding_enabled": barcoding,
+        "barcoding_enabled": barcoding or (live.get("barcoding_enabled") is True),
         "barcodes_available": live.get("barcodes_available") is not False,
         "started_at": latest.get("started_at"),
         "ended_at": latest.get("ended_at"),
         "channel_count": latest.get("channel_count"),
+        "protocol_phase": _safe_enum(live.get("protocol_phase")),
+        "can_pause": live.get("can_pause") is True,
+        "can_trigger_mux_scan": live.get("can_trigger_mux_scan") is True,
+        "run_until": _sanitize_run_until_state(live.get("run_until")),
+        "mux_scans": _sanitize_mux_scans(live.get("mux_scans")),
+        "alignment_summary": _sanitize_alignment_summary(live.get("alignment_summary")),
+        "writer_throughput": _sanitize_writer_throughput(live.get("writer_throughput")),
         "totals": totals,
         "barcodes": barcodes,
         "channels": live.get("channels") if isinstance(live.get("channels"), dict) else None,
         "charts": _live_charts(live.get("charts")),
+        "channel_map": _sanitize_channel_map(live.get("channel_map")) if include_channels else None,
+        "fake_or_demo_devices": False,
+    }
+    return projected
+
+
+async def get_instrument_run_live(run_id: str, *, include_channels: bool = False) -> dict[str, Any]:
+    """Live or completed telemetry (reads, basecalled yield, charts, pore map) for one BMS run."""
+    async with async_session() as session:
+        record = await _load_run(session, run_id)
+        events = await _events_for_run(session, run_id)
+        samples = {item["barcode"]: item["alias"] for item in _run_barcode_samples(events)}
+        minknow_run_id, state = record.minknow_run_id, record.state
+        bc_choice = _run_barcoding_choice(events)
+        barcoding = (
+            (bc_choice is None or bc_choice.get("enabled") is not False)
+            and (record.kit in _barcoding_kits() or bool(bc_choice and bc_choice.get("kits")) or bool(samples))
+        )
+    empty = {"run_id": run_id, "status": state, "available": False, "fake_or_demo_devices": False}
+    if not minknow_run_id:
+        return empty
+    quoted = urllib.parse.quote(str(minknow_run_id), safe="")
+    try:
+        if include_channels:
+            live = await asyncio.to_thread(
+                request_host_agent,
+                "GET",
+                f"/ont/runs/{quoted}/live",
+                query={"include_channels": "1"},
+                timeout=30.0,
+            )
+        else:
+            live = await asyncio.to_thread(
+                request_host_agent,
+                "GET",
+                f"/ont/runs/{quoted}/live",
+                timeout=30.0,
+            )
+    except Exception:  # noqa: BLE001 - monitoring is read-only; an unreachable MinKNOW shows as unavailable
+        return empty
+    if not isinstance(live, dict) or live.get("available") is not True:
+        return empty
+    return _project_live_telemetry(
+        live,
+        run_id=run_id,
+        state=state,
+        samples=samples,
+        barcoding=barcoding,
+        include_channels=include_channels,
+    )
+
+
+async def list_position_minknow_runs(position: str) -> dict[str, Any]:
+    """List recent MinKNOW protocol runs on a position and cross-link BMS-tracked runs."""
+    quoted = urllib.parse.quote(str(position), safe="")
+    try:
+        host_payload = await asyncio.to_thread(
+            request_host_agent, "GET", f"/ont/positions/{quoted}/runs", timeout=20.0
+        )
+    except HostAgentRequestError as exc:
+        if exc.status_code == 404:
+            raise KeyError(position) from exc
+        raise
+    if not isinstance(host_payload, dict):
+        raise RuntimeError("host-agent returned non-object position runs payload")
+    raw_runs = host_payload.get("runs") if isinstance(host_payload.get("runs"), list) else []
+    minknow_ids = [
+        str(item.get("minknow_run_id") or item.get("run_id") or "").strip()
+        for item in raw_runs[:200]
+        if isinstance(item, dict)
+    ]
+    minknow_ids = [rid for rid in minknow_ids if rid]
+    tracked_by_minknow_id: dict[str, str] = {}
+    if minknow_ids:
+        async with async_session() as session:
+            rows = (
+                await session.execute(
+                    select(OntInstrumentRun.minknow_run_id, OntInstrumentRun.id).where(
+                        OntInstrumentRun.minknow_run_id.in_(minknow_ids)
+                    )
+                )
+            ).all()
+            tracked_by_minknow_id = {str(mk_id): str(bms_id) for mk_id, bms_id in rows if mk_id}
+    runs: list[dict[str, Any]] = []
+    for item in raw_runs[:200]:
+        if not isinstance(item, dict):
+            continue
+        mk_id = _safe_short_str(item.get("minknow_run_id") or item.get("run_id"), max_len=128)
+        if not mk_id:
+            continue
+        runs.append(
+            {
+                "minknow_run_id": mk_id,
+                "protocol_id": _safe_protocol_id(item.get("protocol_id")),
+                "purpose": _safe_short_str(item.get("purpose"), max_len=64),
+                "state": _safe_enum(item.get("state")),
+                "phase": _safe_enum(item.get("phase")),
+                "sample_id": _safe_short_str(item.get("sample_id"), max_len=255),
+                "experiment_group": _safe_short_str(item.get("experiment_group"), max_len=255),
+                "started_at": _safe_int(item.get("started_at")),
+                "ended_at": _safe_int(item.get("ended_at")),
+                "flow_cell_id": _safe_short_str(item.get("flow_cell_id"), max_len=64),
+                "product_code": _safe_short_str(item.get("product_code"), max_len=64),
+                "pqc_result": _public_pqc_result(item.get("pqc_result")),
+                "already_tracked_bms_run_id": tracked_by_minknow_id.get(mk_id),
+            }
+        )
+    return {
+        "position": position,
+        "runs": runs,
+        "fake_or_demo_devices": False,
+    }
+
+
+async def get_position_minknow_run_report(
+    position: str,
+    minknow_run_id: str,
+    *,
+    report_format: str = "html",
+) -> dict[str, Any]:
+    """Fetch official HTML or JSON report for any MinKNOW run on a position (tracked or external)."""
+    cleaned_pos = str(position or "").strip()
+    if not cleaned_pos:
+        raise ValueError("position is required")
+    if report_format not in _REPORT_FORMATS:
+        raise ValueError("format must be html or json")
+    cleaned = str(minknow_run_id or "").strip()
+    if not _SAFE_RUN_ID_RE.fullmatch(cleaned):
+        raise ValueError("invalid minknow_run_id")
+    quoted = urllib.parse.quote(cleaned, safe="")
+    try:
+        host_payload = await asyncio.to_thread(
+            request_host_agent,
+            "GET",
+            f"/ont/runs/{quoted}/report",
+            query={"format": report_format, "position": cleaned_pos},
+            timeout=60.0,
+        )
+    except HostAgentRequestError as exc:
+        if exc.status_code == 404:
+            raise KeyError(cleaned) from exc
+        detail = _safe_host_error_detail(exc, "MinKNOW could not generate the run report")
+        raise ValueError(detail) from exc
+    if not isinstance(host_payload, dict):
+        raise RuntimeError("host-agent returned non-object run report payload")
+    reported_pos = _safe_short_str(host_payload.get("position"), max_len=64)
+    if reported_pos is not None:
+        if reported_pos != cleaned_pos:
+            raise KeyError(cleaned)
+    else:
+        quoted_pos = urllib.parse.quote(cleaned_pos, safe="")
+        try:
+            pos_runs = await asyncio.to_thread(
+                request_host_agent,
+                "GET",
+                f"/ont/positions/{quoted_pos}/runs",
+                timeout=20.0,
+            )
+        except HostAgentRequestError as exc:
+            if exc.status_code == 404:
+                raise KeyError(cleaned) from exc
+            detail = _safe_host_error_detail(exc, "Could not verify position run ownership")
+            raise ValueError(detail) from exc
+        run_ids = {
+            str(item.get("minknow_run_id") or item.get("run_id") or "").strip()
+            for item in (pos_runs.get("runs") if isinstance(pos_runs, dict) else []) or []
+            if isinstance(item, dict)
+        }
+        if cleaned not in run_ids:
+            raise KeyError(cleaned)
+    return {
+        "run_id": cleaned,
+        "format": report_format,
+        "content": _scrub_report_content(str(host_payload.get("content") or ""), report_format=report_format),
+        "fake_or_demo_devices": False,
+    }
+
+
+def _active_run_id_for_position(position: str) -> str:
+    quoted = urllib.parse.quote(str(position), safe="")
+    try:
+        pos_payload = get_ont_position(position)
+    except HostAgentRequestError as exc:
+        if exc.status_code == 404:
+            raise KeyError(position) from exc
+        raise
+    pos_obj = _normalize_position_payload(pos_payload)
+    cp = pos_obj.get("current_protocol") if isinstance(pos_obj, dict) else None
+    run_id = str(cp.get("run_id") or "").strip() if isinstance(cp, dict) else ""
+    if not run_id:
+        try:
+            live = request_host_agent("GET", f"/ont/positions/{quoted}/active-run/live", timeout=15.0)
+            if isinstance(live, dict):
+                run_id = str(live.get("minknow_run_id") or live.get("run_id") or "").strip()
+        except Exception:  # noqa: BLE001
+            run_id = ""
+    if not run_id:
+        raise ValueError(f"no active protocol run is running on position {position}")
+    return run_id
+
+
+def _request_position_active_run(
+    method: str,
+    position: str,
+    suffix: str,
+    payload: dict[str, Any] | None = None,
+    *,
+    timeout: float = 30.0,
+) -> dict[str, Any]:
+    quoted = urllib.parse.quote(str(position), safe="")
+    try:
+        result = request_host_agent(
+            method,
+            f"/ont/positions/{quoted}/active-run/{suffix}",
+            payload,
+            timeout=timeout,
+        )
+    except HostAgentRequestError as exc:
+        detail_val = exc.detail.get("detail") if isinstance(exc.detail, dict) else exc.detail
+        if exc.status_code == 404 and str(detail_val or "").strip().lower() == "not found":
+            active_id = _active_run_id_for_position(position)
+            quoted_id = urllib.parse.quote(active_id, safe="")
+            result = request_host_agent(method, f"/ont/runs/{quoted_id}/{suffix}", payload, timeout=timeout)
+        else:
+            raise
+    if not isinstance(result, dict):
+        raise RuntimeError(f"host-agent returned non-object active-run {suffix} payload")
+    return result
+
+
+async def get_position_active_run_live(position: str, *, include_channels: bool = False) -> dict[str, Any]:
+    """Read live telemetry for whichever run (BMS or external) is currently active on a position."""
+    quoted = urllib.parse.quote(str(position), safe="")
+    empty = {"run_id": position, "position": position, "status": "idle", "available": False, "fake_or_demo_devices": False}
+    try:
+        live = await asyncio.to_thread(
+            request_host_agent,
+            "GET",
+            f"/ont/positions/{quoted}/active-run/live",
+            query={"include_channels": "1"} if include_channels else None,
+            timeout=30.0,
+        )
+    except HostAgentRequestError as exc:
+        if exc.status_code == 404:
+            raise KeyError(position) from exc
+        return empty
+    except Exception:  # noqa: BLE001
+        return empty
+    if not isinstance(live, dict) or live.get("available") is not True:
+        return empty
+    mk_run_id = _safe_short_str(live.get("minknow_run_id") or live.get("run_id"), max_len=128)
+    bms_run_id: str | None = None
+    samples: dict[str, str] = {}
+    if mk_run_id:
+        async with async_session() as session:
+            tracked = (
+                await session.execute(
+                    select(OntInstrumentRun).where(OntInstrumentRun.minknow_run_id == mk_run_id)
+                )
+            ).scalar_one_or_none()
+            if tracked is not None:
+                bms_run_id = tracked.id
+                samples = {item["barcode"]: item["alias"] for item in _run_barcode_samples(await _events_for_run(session, tracked.id))}
+    raw_status = str(live.get("status") or "running").strip().lower()
+    try:
+        state = _normalized_state(raw_status, fallback="running")
+    except ValueError:
+        state = "running"
+    projected = _project_live_telemetry(
+        live,
+        run_id=bms_run_id or mk_run_id or position,
+        state=state,
+        samples=samples,
+        barcoding=bool(live.get("barcoding_enabled") or live.get("barcodes")),
+        include_channels=include_channels,
+    )
+    projected["position"] = position
+    projected["already_tracked_bms_run_id"] = bms_run_id
+    return projected
+
+
+async def pause_position_active_run(position: str, *, confirm_pause: bool) -> dict[str, Any]:
+    if confirm_pause is not True:
+        raise ValueError("confirm_pause=true is required to pause an active run")
+    try:
+        host_payload = await asyncio.to_thread(
+            _request_position_active_run, "POST", position, "pause", {"confirm_pause": True}
+        )
+    except HostAgentRequestError as exc:
+        if exc.status_code == 404:
+            raise KeyError(position) from exc
+        raise ValueError(_safe_host_error_detail(exc, "MinKNOW refused to pause the active run")) from exc
+    return {
+        "position": position,
+        "accepted": host_payload.get("accepted", True) is not False,
+        "detail": _sanitize_label(host_payload.get("detail"), "Pause requested for active run."),
+        "fake_or_demo_devices": False,
+    }
+
+
+async def resume_position_active_run(position: str, *, confirm_resume: bool) -> dict[str, Any]:
+    if confirm_resume is not True:
+        raise ValueError("confirm_resume=true is required to resume an active run")
+    try:
+        host_payload = await asyncio.to_thread(
+            _request_position_active_run, "POST", position, "resume", {"confirm_resume": True}
+        )
+    except HostAgentRequestError as exc:
+        if exc.status_code == 404:
+            raise KeyError(position) from exc
+        raise ValueError(_safe_host_error_detail(exc, "MinKNOW refused to resume the active run")) from exc
+    return {
+        "position": position,
+        "accepted": host_payload.get("accepted", True) is not False,
+        "detail": _sanitize_label(host_payload.get("detail"), "Resume requested for active run."),
+        "fake_or_demo_devices": False,
+    }
+
+
+async def trigger_position_active_run_mux_scan(position: str, *, confirm_mux_scan: bool) -> dict[str, Any]:
+    if confirm_mux_scan is not True:
+        raise ValueError("confirm_mux_scan=true is required to trigger a mux scan")
+    try:
+        host_payload = await asyncio.to_thread(
+            _request_position_active_run, "POST", position, "mux-scan", {"confirm_mux_scan": True}
+        )
+    except HostAgentRequestError as exc:
+        if exc.status_code == 404:
+            raise KeyError(position) from exc
+        raise ValueError(_safe_host_error_detail(exc, "MinKNOW refused to trigger a mux scan")) from exc
+    accepted = host_payload.get("accepted", host_payload.get("triggered", True)) is not False
+    return {
+        "position": position,
+        "accepted": accepted,
+        "triggered": accepted,
+        "detail": _sanitize_label(host_payload.get("detail"), "Mux scan requested for active run."),
+        "fake_or_demo_devices": False,
+    }
+
+
+async def stop_position_active_run(
+    position: str,
+    *,
+    confirm_stop: bool,
+    data_action: str = "default",
+) -> dict[str, Any]:
+    if confirm_stop is not True:
+        raise ValueError("confirm_stop=true is required to stop an active run")
+    if data_action not in _STOP_DATA_ACTIONS:
+        raise ValueError("data_action must be default, finish_processing, or keep_all_data")
+    body: dict[str, Any] = {"confirm_stop": True}
+    if data_action != "default":
+        body["data_action"] = data_action
+    try:
+        host_payload = await asyncio.to_thread(
+            _request_position_active_run, "POST", position, "stop", body
+        )
+    except HostAgentRequestError as exc:
+        if exc.status_code == 404:
+            raise KeyError(position) from exc
+        raise ValueError(_safe_host_error_detail(exc, "MinKNOW refused to stop the active run")) from exc
+    return {
+        "position": position,
+        "accepted": host_payload.get("accepted", True) is not False,
+        "detail": _sanitize_label(host_payload.get("detail"), "Stop requested for active run."),
+        "fake_or_demo_devices": False,
+    }
+
+
+async def get_position_active_run_until(position: str) -> dict[str, Any]:
+    try:
+        host_payload = await asyncio.to_thread(
+            _request_position_active_run, "GET", position, "run-until", timeout=20.0
+        )
+    except HostAgentRequestError as exc:
+        if exc.status_code == 404:
+            raise KeyError(position) from exc
+        raise ValueError(_safe_host_error_detail(exc, "Could not read run-until criteria from MinKNOW")) from exc
+    state = _sanitize_run_until_state(host_payload) or {
+        "stop_criteria": {},
+        "pause_criteria": {},
+        "progress": {},
+        "eta_seconds": None,
+    }
+    return {"position": position, **state, "fake_or_demo_devices": False}
+
+
+async def update_position_active_run_until(position: str, payload: dict[str, Any]) -> dict[str, Any]:
+    if not isinstance(payload, dict) or set(payload) - {"stop_criteria", "pause_criteria"}:
+        raise ValueError("run-until update accepts only stop_criteria and pause_criteria")
+    body: dict[str, Any] = {}
+    for section in ("stop_criteria", "pause_criteria"):
+        if section in payload and payload[section] is not None:
+            body[section] = _validate_run_until_criteria(payload[section], section=section)
+    try:
+        host_payload = await asyncio.to_thread(
+            _request_position_active_run, "POST", position, "run-until", body, timeout=20.0
+        )
+    except HostAgentRequestError as exc:
+        if exc.status_code == 404:
+            raise KeyError(position) from exc
+        raise ValueError(_safe_host_error_detail(exc, "MinKNOW refused run-until criteria update")) from exc
+    state = _sanitize_run_until_state(host_payload) or {
+        "stop_criteria": body.get("stop_criteria", {}),
+        "pause_criteria": body.get("pause_criteria", {}),
+        "progress": {},
+        "eta_seconds": None,
+    }
+    return {"position": position, **state, "fake_or_demo_devices": False}
+
+
+async def adopt_minknow_run(position: str, payload: dict[str, Any]) -> dict[str, Any]:
+    """Bind an externally started MinKNOW protocol run to a durable BMS OntInstrumentRun row."""
+    if not isinstance(payload, dict) or set(payload) - {"minknow_run_id", "experiment_group", "sample_id"}:
+        raise ValueError("adopt-run accepts only minknow_run_id, experiment_group, and sample_id")
+    minknow_run_id = str(payload.get("minknow_run_id") or "").strip()
+    if not minknow_run_id or not _SAFE_RUN_ID_RE.fullmatch(minknow_run_id):
+        raise ValueError("valid minknow_run_id is required")
+    sample_id = _bounded_metadata(payload, "sample_id")
+    experiment_group = _bounded_metadata(payload, "experiment_group")
+
+    async with async_session() as session:
+        existing = (
+            await session.execute(
+                select(OntInstrumentRun).where(OntInstrumentRun.minknow_run_id == minknow_run_id)
+            )
+        ).scalar_one_or_none()
+        if existing is not None:
+            if existing.position_id != position:
+                raise KeyError(minknow_run_id)
+            existing_id = existing.id
+            return await reconcile_instrument_run(existing_id)
+
+    # Verify the run exists on MinKNOW and resolve server-side metadata & output roots.
+    quoted_pos = urllib.parse.quote(str(position), safe="")
+    quoted_run = urllib.parse.quote(minknow_run_id, safe="")
+    run_meta: dict[str, Any] = {}
+    try:
+        pos_runs = await asyncio.to_thread(
+            request_host_agent, "GET", f"/ont/positions/{quoted_pos}/runs", timeout=20.0
+        )
+        if isinstance(pos_runs, dict) and isinstance(pos_runs.get("runs"), list):
+            for candidate in pos_runs["runs"]:
+                if isinstance(candidate, dict) and str(candidate.get("minknow_run_id") or candidate.get("run_id") or "").strip() == minknow_run_id:
+                    run_meta = candidate
+                    break
+    except HostAgentRequestError as exc:
+        if exc.status_code == 404:
+            raise KeyError(position) from exc
+    except Exception:  # noqa: BLE001
+        pass
+
+    observed: dict[str, Any] = {}
+    try:
+        obs_payload = await asyncio.to_thread(request_host_agent, "GET", f"/ont/runs/{quoted_run}", timeout=20.0)
+        if isinstance(obs_payload, dict):
+            observed = obs_payload
+    except Exception:  # noqa: BLE001
+        observed = {}
+
+    observed_found = (
+        bool(observed)
+        and (
+            observed.get("found") is True
+            or (
+                "found" not in observed
+                and str(observed.get("status") or "").strip().lower() not in {"", "unknown"}
+            )
+        )
+    )
+    observed_position = _safe_short_str(observed.get("position"), max_len=64) if observed_found else None
+    if observed_found and observed_position is not None and observed_position != position:
+        raise KeyError(minknow_run_id)
+    if not run_meta and (not observed_found or observed_position != position):
+        raise KeyError(minknow_run_id)
+
+    output_directories: dict[str, str] = {}
+    if isinstance(observed.get("output_directories"), dict):
+        for key in ("output", "reads"):
+            path = _lexical_absolute_path(observed["output_directories"].get(key))
+            if path is not None:
+                output_directories[key] = str(path)
+    if not output_directories and observed.get("output_path"):
+        path = _lexical_absolute_path(observed.get("output_path"))
+        if path is not None:
+            output_directories["output"] = str(path)
+    if not output_directories:
+        try:
+            opts = await asyncio.to_thread(_call_get_position_protocol_options, position, None)
+            if isinstance(opts, dict) and isinstance(opts.get("output_directories"), dict):
+                for key in ("output", "reads"):
+                    path = _lexical_absolute_path(opts["output_directories"].get(key))
+                    if path is not None:
+                        output_directories[key] = str(path)
+        except Exception:  # noqa: BLE001
+            pass
+
+    effective_sample = sample_id or _safe_short_str(run_meta.get("sample_id"), max_len=255)
+    effective_group = experiment_group or _safe_short_str(run_meta.get("experiment_group"), max_len=255)
+    detected_kit = _safe_short_str(run_meta.get("kit"), max_len=64)
+    if not detected_kit and isinstance(run_meta.get("protocol_id"), str):
+        for part in str(run_meta["protocol_id"]).split(":"):
+            if _KIT_RE.fullmatch(part.strip()):
+                detected_kit = part.strip()
+                break
+
+    run_id = _new_run_id()
+    now = _utc_now()
+    async with async_session() as session:
+        record = OntInstrumentRun(
+            id=run_id,
+            position_id=position,
+            minknow_run_id=minknow_run_id,
+            state="unknown",
+            observed_at=now,
+            observed_generation=1,
+            sample_id=effective_sample,
+            experiment_group=effective_group,
+            kit=detected_kit,
+            output_directories=output_directories,
+            output_files={"fastq": [], "pod5": [], "bam": []},
+            handoff_ready=False,
+            last_minknow_payload={"source": "run_adopted"},
+        )
+        event = OntInstrumentRunEvent(
+            id=_new_event_id(),
+            run_id=run_id,
+            event_type="run_adopted",
+            state="unknown",
+            observed_at=now,
+            observed_generation=1,
+            minknow_payload={"source": "run_adopted"},
+            output_files={"fastq": [], "pod5": [], "bam": []},
+        )
+        session.add_all((record, event))
+        try:
+            await session.commit()
+        except IntegrityError:
+            await session.rollback()
+            existing = (
+                await session.execute(
+                    select(OntInstrumentRun).where(OntInstrumentRun.minknow_run_id == minknow_run_id)
+                )
+            ).scalar_one_or_none()
+            if existing is None:
+                raise
+            run_id = existing.id
+    return await reconcile_instrument_run(run_id)
+
+
+def get_notifications() -> dict[str, Any]:
+    """Fetch MinKNOW notifications and user messages via the host agent."""
+    host_payload = request_host_agent("GET", "/ont/notifications", timeout=15.0)
+    if not isinstance(host_payload, dict):
+        raise RuntimeError("host-agent returned non-object notifications payload")
+    items: list[dict[str, Any]] = []
+    for raw in (host_payload.get("notifications") or [])[:200]:
+        if not isinstance(raw, dict):
+            continue
+        nid = _safe_short_str(raw.get("id"), max_len=128)
+        if not nid:
+            continue
+        source = str(raw.get("source") or "notification").strip().lower()
+        if source not in {"notification", "user_message"}:
+            source = "notification"
+        items.append(
+            {
+                "id": nid,
+                "severity": _safe_enum(raw.get("severity")) or "info",
+                "code": _safe_short_str(raw.get("code"), max_len=64),
+                "message": _safe_text(raw.get("message"), max_len=500) or "",
+                "created_at": _safe_int(raw.get("created_at")),
+                "read": raw.get("read") is True,
+                "position": _safe_short_str(raw.get("position"), max_len=64),
+                "source": source,
+            }
+        )
+    return {"notifications": items, "fake_or_demo_devices": False}
+
+
+def mark_notifications_read(ids: list[str]) -> dict[str, Any]:
+    """Mark MinKNOW notifications as read."""
+    if not isinstance(ids, list) or not ids or len(ids) > 200:
+        raise ValueError("ids must be a non-empty list of up to 200 notification IDs")
+    cleaned: list[str] = []
+    for item in ids:
+        nid = _safe_short_str(item, max_len=128)
+        if not nid:
+            raise ValueError("ids contains an invalid notification ID")
+        if nid not in cleaned:
+            cleaned.append(nid)
+    host_payload = request_host_agent("POST", "/ont/notifications/mark-read", {"ids": cleaned}, timeout=15.0)
+    if not isinstance(host_payload, dict):
+        raise RuntimeError("host-agent returned non-object mark-read payload")
+    marked = _safe_int(host_payload.get("marked"))
+    return {
+        "marked": marked if marked is not None else len(cleaned),
+        "detail": _sanitize_label(host_payload.get("detail"), "Notifications marked as read."),
         "fake_or_demo_devices": False,
     }
 
@@ -1443,6 +3840,7 @@ def _bounded_host_snapshot(record: OntInstrumentRun, payload: dict[str, Any]) ->
 def _event_type_for_observed_state(state: str) -> str:
     return {
         "running": "active_observed",
+        "paused": "paused_observed",
         "completed": "completed_observed",
         "failed": "failed_observed",
         "stopped": "stopped_observed",
@@ -1727,11 +4125,30 @@ async def build_plasmid_qc_handoff(run_id: str, payload: dict[str, Any]) -> dict
         }
 
 
-def get_position_protocol_options(position: str, kit: str | None = None) -> dict[str, Any]:
+def get_position_protocol_options(
+    position: str,
+    kit: str | None = None,
+    *,
+    expansion_kits: list[str] | None = None,
+    protocol_id: str | None = None,
+    basecalling_enabled: bool = True,
+) -> dict[str, Any]:
     """Return host-agent protocol options/preflight for one ONT position."""
+    quoted = urllib.parse.quote(str(position), safe="")
+    query: dict[str, Any] = {
+        "basecalling_enabled": "1" if basecalling_enabled else "0",
+    }
+    if kit:
+        query["kit"] = kit
+    if expansion_kits:
+        query["expansion_kits"] = ",".join(expansion_kits)
+    if protocol_id:
+        query["protocol_id"] = protocol_id
     host_payload = request_host_agent(
-        "GET", f"/ont/positions/{position}/protocol-options",
-        query={"kit": kit} if kit else None, timeout=30.0,
+        "GET",
+        f"/ont/positions/{quoted}/protocol-options",
+        query=query,
+        timeout=30.0,
     )
     if isinstance(host_payload, dict) and "can_start" in host_payload:
         return host_payload
@@ -1747,12 +4164,12 @@ def get_position_protocol_options(position: str, kit: str | None = None) -> dict
     return build_start_preflight(
         position=position_detail,
         kit=None,
-        basecalling_enabled=True,
+        basecalling_enabled=basecalling_enabled,
         output_directories=output_directories,
     )
 
 
-ACTIVE_RUN_STATES = ("starting", "running", "stopping", "unknown")
+ACTIVE_RUN_STATES = ("starting", "running", "paused", "stopping", "unknown")
 
 
 async def reconcile_active_runs_once(*, limit: int = 100) -> int:

@@ -309,6 +309,7 @@ def test_adaptive_sampling_files_are_copied_where_minknow_can_read_and_passed_to
     tools.BasecallingArgs = lambda **kw: kw
     tools.ReadUntilArgs = lambda **kw: kw
     monkeypatch.setenv("BMS_ONT_ADAPTIVE_SAMPLING_DIR", str(tmp_path / "shared"))
+    monkeypatch.setenv("BMS_HOST_AGENT_ALLOWED_INPUT_ROOTS", str(tmp_path))
     reference = tmp_path / "upload.fa"; reference.write_text(">p\nACGT\n")
     bed = tmp_path / "upload.bed"; bed.write_text("p\t0\t4\n")
     code, _ = host.start_protocol("X1", {

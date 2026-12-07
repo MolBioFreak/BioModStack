@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import math
 import re
 from datetime import datetime
 from pathlib import Path
@@ -52,6 +54,8 @@ from schemas import ExecutionPolicy, JobCreate, JobResponse
 from services.job_requests import JobExecutionPlanPreview
 from starlette.concurrency import run_in_threadpool
 from services import alignment_access, ont_raw_signal, ont_run_control, ont_submission_trust
+from services.host_agent_client import HostAgentRequestError
+from services.ont_device_control import _safe_host_error_detail
 from services.ont_barcode_batches import (
     BarcodeBatchError,
     BarcodeBatchRequest,
@@ -115,10 +119,17 @@ ONT_MANAGED_REFERENCE_EVIDENCE_PARAMS = frozenset(
 )
 
 
+def _raise_ont_host_error(exc: HostAgentRequestError, fallback: str) -> None:
+    detail = _safe_host_error_detail(exc, fallback)
+    status = exc.status_code if 400 <= exc.status_code < 500 else 502
+    raise HTTPException(status_code=status, detail=detail) from exc
+
+
 class OntRestartRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     confirm_restart: StrictBool
+    force: StrictBool = False
 
     @field_validator("confirm_restart")
     @classmethod
@@ -126,6 +137,132 @@ class OntRestartRequest(BaseModel):
         if value is not True:
             raise ValueError("confirm_restart must be literal true")
         return value
+
+
+class OntConfirmStartRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+
+    confirm_start: StrictBool
+
+    @field_validator("confirm_start")
+    @classmethod
+    def require_literal_true(cls, value: bool) -> bool:
+        if value is not True:
+            raise ValueError("confirm_start must be literal true")
+        return value
+
+
+class OntTemperatureRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+
+    temperature: float = Field(ge=15.0, le=45.0)
+
+    @field_validator("temperature", mode="before")
+    @classmethod
+    def reject_bool_and_non_finite(cls, value: Any) -> Any:
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(float(value)):
+            raise ValueError("temperature must be a finite number between 15.0 and 45.0")
+        return value
+
+
+class OntFlowCellIdentityRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+
+    flow_cell_id: str | None = Field(default=None, max_length=64)
+    product_code: str | None = Field(default=None, max_length=64)
+
+    @model_validator(mode="after")
+    def require_at_least_one(self) -> "OntFlowCellIdentityRequest":
+        if self.flow_cell_id is None and self.product_code is None:
+            raise ValueError("provide flow_cell_id and/or product_code")
+        return self
+
+
+class OntFlowCellWashRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+
+    confirm_increment: StrictBool
+
+    @field_validator("confirm_increment")
+    @classmethod
+    def require_literal_true(cls, value: bool) -> bool:
+        if value is not True:
+            raise ValueError("confirm_increment must be literal true")
+        return value
+
+
+class OntValidateReferenceRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+
+    reference_path: str = Field(min_length=1, max_length=500)
+    bed_path: str | None = Field(default=None, max_length=500)
+
+
+class OntPauseRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+
+    confirm_pause: StrictBool
+
+    @field_validator("confirm_pause")
+    @classmethod
+    def require_literal_true(cls, value: bool) -> bool:
+        if value is not True:
+            raise ValueError("confirm_pause must be literal true")
+        return value
+
+
+class OntResumeRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+
+    confirm_resume: StrictBool
+
+    @field_validator("confirm_resume")
+    @classmethod
+    def require_literal_true(cls, value: bool) -> bool:
+        if value is not True:
+            raise ValueError("confirm_resume must be literal true")
+        return value
+
+
+class OntMuxScanRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+
+    confirm_mux_scan: StrictBool
+
+    @field_validator("confirm_mux_scan")
+    @classmethod
+    def require_literal_true(cls, value: bool) -> bool:
+        if value is not True:
+            raise ValueError("confirm_mux_scan must be literal true")
+        return value
+
+
+class OntStopRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+
+    confirm_stop: StrictBool
+    data_action: Literal["default", "finish_processing", "keep_all_data"] = "default"
+
+    @field_validator("confirm_stop")
+    @classmethod
+    def require_literal_true(cls, value: bool) -> bool:
+        if value is not True:
+            raise ValueError("confirm_stop must be literal true")
+        return value
+
+
+class OntAdoptRunRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+
+    minknow_run_id: str = Field(min_length=1, max_length=128, pattern=r"^[A-Za-z0-9._:-]{1,128}$")
+    experiment_group: str | None = Field(default=None, max_length=255)
+    sample_id: str | None = Field(default=None, max_length=255)
+
+
+class OntNotificationsMarkReadRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+
+    ids: list[Annotated[str, Field(min_length=1, max_length=128)]] = Field(min_length=1, max_length=200)
 
 # Browser-submitted handoff tuning is a separate, tiny allowlist below; primary
 # input, output/reference paths, and source provenance never enter it.
@@ -192,28 +329,142 @@ class OntNgsPreparedReview(BaseModel):
     preview: JobExecutionPlanPreview
 
 
+class OntRunBarcodeSample(BaseModel):
+    """Per-barcode alias and optional control type for MinKNOW sample labeling."""
+
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+
+    barcode: str = Field(min_length=1, max_length=32, pattern=r"^[A-Za-z0-9_-]{1,32}$")
+    alias: str = Field(min_length=1, max_length=64)
+    sample_type: Literal["test_sample", "positive_control", "negative_control", "no_template_control"] | None = None
+
+
 class OntRunBasecallingChoice(BaseModel):
     """Live basecalling picked from the choices the protocol option listed; no model names."""
 
     model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
 
+    enabled: StrictBool | None = None
     quality: str | None = Field(default=None, pattern=r"^[a-z]{2,12}$")
+    model_version: str | None = Field(default=None, pattern=r"^[A-Za-z0-9._-]{1,32}$")
+    duplex: StrictBool | None = None
     modified_bases: list[Annotated[str, Field(pattern=r"^[A-Za-z0-9_]{1,40}$")]] | None = Field(default=None, max_length=8)
     min_qscore: float | None = Field(default=None, ge=0, le=30)
+    min_duplex_qscore: float | None = Field(default=None, ge=0, le=30)
+    min_read_length: Literal[20, 200, 1000] | None = None
+    min_bases: StrictInt | None = Field(default=None, ge=0, le=10_000_000)
+    max_bases: StrictInt | None = Field(default=None, ge=0, le=10_000_000)
+    enable_read_splitting: StrictBool | None = None
+    min_score_read_splitting: float | None = Field(default=None, ge=0, le=20)
+    estimate_poly_a: StrictBool | None = None
+
+
+class OntRunBarcodingChoice(BaseModel):
+    """Live MinKNOW barcoding kit and demultiplexing options."""
+
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+
+    enabled: StrictBool | None = None
+    kits: list[Annotated[str, Field(pattern=r"^[A-Z0-9][A-Z0-9-]{2,63}$")]] | None = Field(default=None, max_length=16)
+    trim_barcodes: StrictBool | None = None
+    barcodes_both_ends: StrictBool | None = None
+    ignore_unspecified_barcodes: StrictBool | None = None
+
+
+class OntRunAlignmentChoice(BaseModel):
+    """Live MinKNOW alignment against an uploaded BMS reference FASTA/MMI."""
+
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+
+    reference_path: str = Field(min_length=1, max_length=500)
+    bed_path: str | None = Field(default=None, max_length=500)
+    filter_unaligned: StrictBool | None = None
 
 
 class OntRunAdaptiveSampling(BaseModel):
-    """Adaptive sampling run by MinKNOW: the mode, and files already uploaded to BMS."""
+    """Adaptive sampling run by MinKNOW: mode, uploaded BMS files, and channel/balance options."""
 
     model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
 
     mode: Literal["enrich", "deplete", "barcode_balance"]
     reference_path: str | None = Field(default=None, max_length=500)
     bed_path: str | None = Field(default=None, max_length=500)
+    first_channel: StrictInt | None = Field(default=None, ge=1, le=3000)
+    last_channel: StrictInt | None = Field(default=None, ge=1, le=3000)
+    skip_rejected_reads: StrictBool | None = None
+    barcode_balance_barcodes: list[Annotated[str, Field(pattern=r"^[A-Za-z0-9_-]{1,32}$")]] | None = Field(default=None, max_length=384)
+    barcode_balance_after_seconds: StrictInt | None = Field(default=None, ge=0, le=86400)
+    barcode_balance_min_percent: StrictInt | None = Field(default=None, ge=0, le=100)
+
+
+class OntRunSequencingOptions(BaseModel):
+    """Advanced MinKNOW sequencing and pore-management controls."""
+
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+
+    active_channel_selection: StrictBool | None = None
+    mux_scan_period: float | None = Field(default=None, ge=0, le=24)
+    pore_reserve: StrictBool | None = None
+    group_change_period: float | None = Field(default=None, ge=0.5, le=48)
+    start_bias_voltage: StrictInt | None = Field(default=None, ge=-300, le=-100)
+    simulation_path: str | None = Field(default=None, max_length=500)
+
+
+class OntRunUntilCriteria(BaseModel):
+    """MinKNOW Run-Until stop or pause threshold criteria."""
+
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+
+    runtime_seconds: StrictInt | None = Field(default=None, ge=1, le=604800)
+    estimated_bases: StrictInt | None = Field(default=None, ge=1)
+    passed_basecalled_bases: StrictInt | None = Field(default=None, ge=1)
+    available_pores_percent: float | None = Field(default=None, ge=0, le=100)
+    number_available_pores: StrictInt | None = Field(default=None, ge=0)
+    coverage: float | None = Field(default=None, gt=0)
+    barcode_coverage: float | None = Field(default=None, gt=0)
+    bed_coverage: float | None = Field(default=None, gt=0)
+    bed_barcode_coverage: float | None = Field(default=None, gt=0)
+    read_count: StrictInt | None = Field(default=None, ge=1)
+    barcode_read_count: StrictInt | None = Field(default=None, ge=1)
+
+
+class OntRunUntilChoice(BaseModel):
+    """Stop and pause Run-Until criteria set at start or edited mid-run."""
+
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+
+    stop_criteria: OntRunUntilCriteria | None = None
+    pause_criteria: OntRunUntilCriteria | None = None
+
+
+class OntRunOutputOptions(BaseModel):
+    """MinKNOW output format, compression, batching, bulk file, and safe subfolder controls."""
+
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+
+    pod5: StrictBool | None = None
+    fastq: StrictBool | None = None
+    fastq_compress: StrictBool | None = None
+    bam: StrictBool | None = None
+    bam_only_primary_alignment: StrictBool | None = None
+    split_files_by_barcode: StrictBool | None = None
+    split_pod5_files_by_barcode: StrictBool | None = None
+    pod5_reads_per_file: StrictInt | None = Field(default=None, ge=1, le=1_000_000)
+    pod5_bases_per_batch: StrictInt | None = Field(default=None, ge=1)
+    pod5_batch_duration: StrictInt | None = Field(default=None, ge=1, le=86400)
+    fastq_reads_per_file: StrictInt | None = Field(default=None, ge=1, le=1_000_000)
+    fastq_bases_per_batch: StrictInt | None = Field(default=None, ge=1)
+    fastq_batch_duration: StrictInt | None = Field(default=None, ge=1, le=86400)
+    bam_reads_per_file: StrictInt | None = Field(default=None, ge=1, le=1_000_000)
+    bam_bases_per_batch: StrictInt | None = Field(default=None, ge=1)
+    bam_batch_duration: StrictInt | None = Field(default=None, ge=1, le=86400)
+    generate_bulk_file: StrictBool | None = None
+    bulk_file_content: list[Annotated[str, Field(pattern=r"^[A-Za-z0-9_.:-]{1,64}$")]] | None = Field(default=None, max_length=32)
+    output_subdirectory: str | None = Field(default=None, pattern=r"^[A-Za-z0-9._-]{1,120}$")
 
 
 class OntRunIntentRequest(BaseModel):
-    """Bounded browser input: only server-issued option handles and metadata."""
+    """Bounded browser input: only server-issued option handles and validated sequencing options."""
 
     model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
 
@@ -221,9 +472,15 @@ class OntRunIntentRequest(BaseModel):
     option_receipt_id: str = Field(min_length=1, max_length=80)
     sample_id: str | None = Field(default=None, max_length=255)
     experiment_group: str | None = Field(default=None, max_length=255)
-    barcode_samples: list[dict[str, str]] | None = Field(default=None, max_length=96)
+    pool_output: StrictBool | None = None
+    barcode_samples: list[OntRunBarcodeSample] | None = Field(default=None, max_length=384)
     basecalling: OntRunBasecallingChoice | None = None
+    barcoding: OntRunBarcodingChoice | None = None
+    alignment: OntRunAlignmentChoice | None = None
     adaptive_sampling: OntRunAdaptiveSampling | None = None
+    sequencing: OntRunSequencingOptions | None = None
+    run_until: OntRunUntilChoice | None = None
+    output: OntRunOutputOptions | None = None
 
 
 class OntIntentStartRequest(BaseModel):
@@ -263,10 +520,13 @@ class OntRunSummaryResponse(BaseModel):
     run_id: str
     position_id: str
     can_stop: bool = False
+    can_pause: bool = False
+    can_resume: bool = False
     status: Literal[
         "armed",
         "starting",
         "running",
+        "paused",
         "stopping",
         "stopped",
         "completed",
@@ -444,19 +704,48 @@ async def _create_pipeline_job(
 async def ont_position_protocol_options(
     position: str,
     kit: str | None = Query(None, max_length=64),
-    run_hours: float = Query(ont_run_control.DEFAULT_RUN_HOURS, gt=0, le=96),
+    expansion_kits: str | None = Query(None, max_length=512),
+    protocol_id: str | None = Query(None, max_length=200),
+    basecalling_enabled: bool = Query(True),
+    run_hours: float = Query(ont_run_control.DEFAULT_RUN_HOURS, gt=0, le=168),
 ) -> dict[str, Any]:
-    """Issue an expiring protocol option for one live position, kit and run length."""
+    """Issue an expiring protocol option for one live position, kit, expansion kits, and run length."""
     try:
-        return await ont_run_control.issue_position_protocol_catalog(position, kit=kit, run_hours=run_hours)
+        return await ont_run_control.issue_position_protocol_catalog(
+            position,
+            kit=kit,
+            expansion_kits=expansion_kits,
+            protocol_id=protocol_id,
+            basecalling_enabled=basecalling_enabled,
+            run_hours=run_hours,
+        )
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except HostAgentRequestError as exc:
+        _raise_ont_host_error(exc, "MinKNOW protocol options are unavailable.")
+
+
+@router.post("/validate-reference")
+async def ont_validate_reference(payload: OntValidateReferenceRequest) -> dict[str, Any]:
+    """Validate uploaded reference FASTA/MMI and optional BED files against MinKNOW."""
+    try:
+        return await asyncio.to_thread(
+            ont_run_control.validate_reference_files,
+            reference_path=payload.reference_path,
+            bed_path=payload.bed_path,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except HostAgentRequestError as exc:
+        _raise_ont_host_error(exc, "MinKNOW reference validation failed.")
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail="ONT host-agent is unavailable.") from exc
 
 
 @router.post("/positions/{position}/run-intents")
 async def ont_create_run_intent(position: str, payload: OntRunIntentRequest) -> dict[str, Any]:
     try:
-        return await ont_run_control.create_run_intent(position, payload.model_dump())
+        return await ont_run_control.create_run_intent(position, payload.model_dump(exclude_unset=True))
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
@@ -480,32 +769,213 @@ async def ont_validate_and_start_intent(run_id: str, payload: dict[str, Any]) ->
         raise HTTPException(status_code=502, detail=str(exc)) from exc
 
 
-@router.post("/positions/{position}/hardware-check")
-async def ont_begin_position_hardware_check(position: str, payload: dict[str, Any]) -> dict[str, Any]:
-    """Hardware checks run from MinKNOW; BMS reads their results with the position."""
-    del position, payload
-    raise HTTPException(
-        status_code=501,
-        detail="Run hardware checks from MinKNOW; BMS shows the result the next time it reads the position.",
-    )
+@router.post("/positions/{position}/hardware-check", status_code=201)
+async def ont_begin_position_hardware_check(
+    position: str,
+    payload: OntConfirmStartRequest,
+) -> dict[str, Any]:
+    """Start a MinKNOW hardware check on one live position."""
+    try:
+        return await asyncio.to_thread(
+            ont_run_control.start_hardware_check,
+            position,
+            confirm_start=payload.confirm_start,
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=f"unknown ONT position: {position}") from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except HostAgentRequestError as exc:
+        _raise_ont_host_error(exc, "MinKNOW could not start the hardware check.")
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail="ONT host-agent is unavailable.") from exc
+
+
+@router.get("/hardware-checks")
+async def ont_list_hardware_checks(
+    position: str | None = Query(None, max_length=64),
+) -> dict[str, Any]:
+    """List recent MinKNOW hardware check runs and per-position outcomes."""
+    try:
+        return await asyncio.to_thread(ont_run_control.list_hardware_checks, position)
+    except HostAgentRequestError as exc:
+        _raise_ont_host_error(exc, "MinKNOW hardware check history is unavailable.")
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail="ONT host-agent is unavailable.") from exc
+
+
+@router.post("/hardware-checks/{check_id}/stop")
+async def ont_stop_hardware_check(
+    check_id: str,
+    payload: OntStopRequest,
+) -> dict[str, Any]:
+    """Stop an in-progress MinKNOW hardware check."""
+    try:
+        return await asyncio.to_thread(
+            ont_run_control.stop_hardware_check,
+            check_id,
+            confirm_stop=payload.confirm_stop,
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=f"unknown hardware check: {check_id}") from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except HostAgentRequestError as exc:
+        _raise_ont_host_error(exc, "MinKNOW could not stop the hardware check.")
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail="ONT host-agent is unavailable.") from exc
+
+
+@router.get("/hardware-checks/{check_id}/report")
+async def ont_get_hardware_check_report(check_id: str) -> dict[str, Any]:
+    """Fetch the MinKNOW hardware check report for one hardware check ID."""
+    try:
+        return await asyncio.to_thread(ont_run_control.get_hardware_check_report, check_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=f"unknown hardware check: {check_id}") from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except HostAgentRequestError as exc:
+        _raise_ont_host_error(exc, "MinKNOW hardware check report is unavailable.")
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail="ONT host-agent is unavailable.") from exc
+
+
+@router.post("/positions/{position}/flow-cell-check", status_code=201)
+async def ont_start_flow_cell_check(
+    position: str,
+    payload: OntConfirmStartRequest,
+) -> dict[str, Any]:
+    """Start a MinKNOW Platform QC (Flow Cell Check) on one position."""
+    try:
+        return await asyncio.to_thread(
+            ont_run_control.start_flow_cell_check,
+            position,
+            confirm_start=payload.confirm_start,
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=f"unknown ONT position: {position}") from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except HostAgentRequestError as exc:
+        _raise_ont_host_error(exc, "MinKNOW could not start the flow cell check.")
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail="ONT host-agent is unavailable.") from exc
+
+
+@router.get("/positions/{position}/flow-cell-checks")
+async def ont_list_flow_cell_checks(position: str) -> dict[str, Any]:
+    """List past Platform QC (Flow Cell Check) results on one position."""
+    try:
+        return await asyncio.to_thread(ont_run_control.list_flow_cell_checks, position)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=f"unknown ONT position: {position}") from exc
+    except HostAgentRequestError as exc:
+        _raise_ont_host_error(exc, "MinKNOW flow cell check history is unavailable.")
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail="ONT host-agent is unavailable.") from exc
+
+
+@router.post("/positions/{position}/temperature")
+async def ont_set_position_temperature(
+    position: str,
+    payload: OntTemperatureRequest,
+) -> dict[str, Any]:
+    """Set target temperature (15.0 to 45.0 °C) on one ONT position."""
+    try:
+        return await asyncio.to_thread(
+            ont_run_control.set_position_temperature,
+            position,
+            temperature=payload.temperature,
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=f"unknown ONT position: {position}") from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except HostAgentRequestError as exc:
+        _raise_ont_host_error(exc, "MinKNOW could not set the position temperature.")
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail="ONT host-agent is unavailable.") from exc
+
+
+@router.post("/positions/{position}/flow-cell-identity")
+async def ont_set_position_flow_cell_identity(
+    position: str,
+    payload: OntFlowCellIdentityRequest,
+) -> dict[str, Any]:
+    """Set user-specified flow cell ID and/or product code for EEPROM-less flow cells."""
+    try:
+        return await asyncio.to_thread(
+            ont_run_control.set_position_flow_cell_identity,
+            position,
+            flow_cell_id=payload.flow_cell_id,
+            product_code=payload.product_code,
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=f"unknown ONT position: {position}") from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except HostAgentRequestError as exc:
+        _raise_ont_host_error(exc, "MinKNOW could not update flow cell identity.")
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail="ONT host-agent is unavailable.") from exc
+
+
+@router.post("/positions/{position}/flow-cell-wash")
+async def ont_increment_position_flow_cell_wash(
+    position: str,
+    payload: OntFlowCellWashRequest,
+) -> dict[str, Any]:
+    """Increment the washed flow cell use counter in MinKNOW."""
+    try:
+        return await asyncio.to_thread(
+            ont_run_control.increment_position_flow_cell_wash,
+            position,
+            confirm_increment=payload.confirm_increment,
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=f"unknown ONT position: {position}") from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except HostAgentRequestError as exc:
+        _raise_ont_host_error(exc, "MinKNOW could not increment flow cell wash count.")
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail="ONT host-agent is unavailable.") from exc
 
 
 @router.post("/positions/{position}/refresh")
 async def ont_refresh_position_state(position: str) -> dict[str, Any]:
     """Re-read MinKNOW state for a position without power-cycling the instrument."""
     try:
-        return ont_run_control.refresh_position_state(position)
+        return await asyncio.to_thread(ont_run_control.refresh_position_state, position)
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=f"unknown ONT position: {position}") from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except HostAgentRequestError as exc:
+        _raise_ont_host_error(exc, "MinKNOW position refresh failed.")
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail="ONT host-agent is unavailable.") from exc
 
 
 @router.post("/positions/{position}/restart")
 async def ont_restart_position(position: str, payload: OntRestartRequest) -> dict[str, Any]:
-    """Restart request; the host bridge reports that power-cycling is not available."""
+    """Reset position software via MinKNOW manager.reset_position."""
     try:
-        return ont_run_control.restart_position(position, confirm_restart=payload.confirm_restart)
+        return await asyncio.to_thread(
+            ont_run_control.restart_position,
+            position,
+            confirm_restart=payload.confirm_restart,
+            force=payload.force,
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=f"unknown ONT position: {position}") from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except HostAgentRequestError as exc:
+        _raise_ont_host_error(exc, "MinKNOW position reset failed.")
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail="ONT host-agent is unavailable.") from exc
 
 
 @router.post("/positions/{position}/start")
@@ -578,9 +1048,14 @@ async def ont_get_instrument_run(run_id: str) -> dict[str, Any]:
 
 
 @router.get("/runs/{run_id}/live")
-async def ont_get_instrument_run_live(run_id: str) -> dict[str, Any]:
-    """Live reads, basecalled yield and per-barcode output from MinKNOW. Read-only."""
+async def ont_get_instrument_run_live(
+    run_id: str,
+    include_channels: bool = Query(False),
+) -> dict[str, Any]:
+    """Live or completed telemetry (reads, yield, charts, pore map) from MinKNOW. Read-only."""
     try:
+        if include_channels:
+            return await ont_run_control.get_instrument_run_live(run_id, include_channels=True)
         return await ont_run_control.get_instrument_run_live(run_id)
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=f"unknown ONT instrument run: {run_id}") from exc
@@ -1517,18 +1992,272 @@ async def ont_submit_plasmid_qc_from_run(
     return created
 
 
-class OntStopRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
-
-    confirm_stop: StrictBool
-
-
 @router.post("/runs/{run_id}/stop")
 async def ont_stop_instrument_run(run_id: str, payload: OntStopRequest) -> dict[str, Any]:
-    """Stop an active run in MinKNOW. Data acquired so far is kept and sealed."""
+    """Stop an active or paused run in MinKNOW. Data acquired so far is kept and sealed."""
     try:
-        return await ont_run_control.stop_instrument_run(run_id, confirm_stop=payload.confirm_stop)
+        return await ont_run_control.stop_instrument_run(
+            run_id,
+            confirm_stop=payload.confirm_stop,
+            data_action=payload.data_action,
+        )
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=f"unknown ONT instrument run: {run_id}") from exc
     except ValueError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@router.post("/runs/{run_id}/pause")
+async def ont_pause_instrument_run(run_id: str, payload: OntPauseRequest) -> dict[str, Any]:
+    """Pause an active BMS-managed run in MinKNOW."""
+    try:
+        return await ont_run_control.pause_instrument_run(run_id, confirm_pause=payload.confirm_pause)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=f"unknown ONT instrument run: {run_id}") from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@router.post("/runs/{run_id}/resume")
+async def ont_resume_instrument_run(run_id: str, payload: OntResumeRequest) -> dict[str, Any]:
+    """Resume a paused BMS-managed run in MinKNOW."""
+    try:
+        return await ont_run_control.resume_instrument_run(run_id, confirm_resume=payload.confirm_resume)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=f"unknown ONT instrument run: {run_id}") from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@router.post("/runs/{run_id}/mux-scan")
+async def ont_trigger_instrument_run_mux_scan(run_id: str, payload: OntMuxScanRequest) -> dict[str, Any]:
+    """Trigger an immediate mux scan on an active BMS-managed run."""
+    try:
+        return await ont_run_control.trigger_instrument_run_mux_scan(
+            run_id, confirm_mux_scan=payload.confirm_mux_scan
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=f"unknown ONT instrument run: {run_id}") from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@router.get("/runs/{run_id}/run-until")
+async def ont_get_instrument_run_until(run_id: str) -> dict[str, Any]:
+    """Read active Run-Until criteria and progress for a BMS-managed run."""
+    try:
+        return await ont_run_control.get_instrument_run_until(run_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=f"unknown ONT instrument run: {run_id}") from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail="ONT host-agent is unavailable.") from exc
+
+
+@router.post("/runs/{run_id}/run-until")
+async def ont_update_instrument_run_until(run_id: str, payload: OntRunUntilChoice) -> dict[str, Any]:
+    """Update Run-Until stop/pause criteria live on a BMS-managed run."""
+    try:
+        return await ont_run_control.update_instrument_run_until(
+            run_id, payload.model_dump(exclude_unset=True)
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=f"unknown ONT instrument run: {run_id}") from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail="ONT host-agent is unavailable.") from exc
+
+
+@router.get("/runs/{run_id}/report")
+async def ont_get_instrument_run_report(
+    run_id: str,
+    format: Literal["html", "json"] = Query("html"),
+) -> dict[str, Any]:
+    """Fetch official MinKNOW HTML or JSON run report for a BMS-managed run."""
+    try:
+        return await ont_run_control.get_instrument_run_report(run_id, report_format=format)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=f"unknown ONT instrument run: {run_id}") from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail="ONT host-agent is unavailable.") from exc
+
+
+@router.get("/positions/{position}/minknow-runs")
+async def ont_list_position_minknow_runs(position: str) -> dict[str, Any]:
+    """List recent MinKNOW protocol runs on one position, cross-linked with BMS tracking."""
+    try:
+        return await ont_run_control.list_position_minknow_runs(position)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=f"unknown ONT position: {position}") from exc
+    except HostAgentRequestError as exc:
+        _raise_ont_host_error(exc, "MinKNOW run history is unavailable.")
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail="ONT host-agent is unavailable.") from exc
+
+
+@router.get("/positions/{position}/minknow-runs/{minknow_run_id}/report")
+async def ont_get_position_minknow_run_report(
+    position: str,
+    minknow_run_id: str,
+    format: Literal["html", "json"] = Query("html"),
+) -> dict[str, Any]:
+    """Fetch official MinKNOW HTML or JSON run report for any MinKNOW run on a position."""
+    try:
+        return await ont_run_control.get_position_minknow_run_report(
+            position, minknow_run_id, report_format=format
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=f"unknown MinKNOW run: {minknow_run_id}") from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail="ONT host-agent is unavailable.") from exc
+
+
+@router.get("/positions/{position}/active-run/live")
+async def ont_get_position_active_run_live(
+    position: str,
+    include_channels: bool = Query(False),
+) -> dict[str, Any]:
+    """Read live telemetry for whichever run (BMS or external) is active on one position."""
+    try:
+        return await ont_run_control.get_position_active_run_live(
+            position, include_channels=include_channels
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=f"unknown ONT position: {position}") from exc
+
+
+@router.post("/positions/{position}/active-run/pause")
+async def ont_pause_position_active_run(position: str, payload: OntPauseRequest) -> dict[str, Any]:
+    """Pause the active protocol run on one position (including externally started runs)."""
+    try:
+        return await ont_run_control.pause_position_active_run(position, confirm_pause=payload.confirm_pause)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=f"unknown ONT position: {position}") from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail="ONT host-agent is unavailable.") from exc
+
+
+@router.post("/positions/{position}/active-run/resume")
+async def ont_resume_position_active_run(position: str, payload: OntResumeRequest) -> dict[str, Any]:
+    """Resume the paused protocol run on one position (including externally started runs)."""
+    try:
+        return await ont_run_control.resume_position_active_run(position, confirm_resume=payload.confirm_resume)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=f"unknown ONT position: {position}") from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail="ONT host-agent is unavailable.") from exc
+
+
+@router.post("/positions/{position}/active-run/mux-scan")
+async def ont_trigger_position_active_run_mux_scan(
+    position: str,
+    payload: OntMuxScanRequest,
+) -> dict[str, Any]:
+    """Trigger an immediate mux scan on the active protocol run on one position."""
+    try:
+        return await ont_run_control.trigger_position_active_run_mux_scan(
+            position, confirm_mux_scan=payload.confirm_mux_scan
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=f"unknown ONT position: {position}") from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail="ONT host-agent is unavailable.") from exc
+
+
+@router.post("/positions/{position}/active-run/stop")
+async def ont_stop_position_active_run(position: str, payload: OntStopRequest) -> dict[str, Any]:
+    """Stop the active protocol run on one position (including externally started runs)."""
+    try:
+        return await ont_run_control.stop_position_active_run(
+            position,
+            confirm_stop=payload.confirm_stop,
+            data_action=payload.data_action,
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=f"unknown ONT position: {position}") from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail="ONT host-agent is unavailable.") from exc
+
+
+@router.get("/positions/{position}/active-run/run-until")
+async def ont_get_position_active_run_until(position: str) -> dict[str, Any]:
+    """Read Run-Until criteria and progress for the active run on one position."""
+    try:
+        return await ont_run_control.get_position_active_run_until(position)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=f"unknown ONT position: {position}") from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail="ONT host-agent is unavailable.") from exc
+
+
+@router.post("/positions/{position}/active-run/run-until")
+async def ont_update_position_active_run_until(
+    position: str,
+    payload: OntRunUntilChoice,
+) -> dict[str, Any]:
+    """Update Run-Until stop/pause criteria live for the active run on one position."""
+    try:
+        return await ont_run_control.update_position_active_run_until(
+            position, payload.model_dump(exclude_unset=True)
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=f"unknown ONT position: {position}") from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail="ONT host-agent is unavailable.") from exc
+
+
+@router.post("/positions/{position}/adopt-run", status_code=201)
+async def ont_adopt_position_run(position: str, payload: OntAdoptRunRequest) -> dict[str, Any]:
+    """Adopt an externally started MinKNOW run into the durable BMS run ledger and reconcile."""
+    try:
+        return await ont_run_control.adopt_minknow_run(position, payload.model_dump(exclude_unset=True))
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=f"unknown ONT position or MinKNOW run: {exc}") from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except HostAgentRequestError as exc:
+        _raise_ont_host_error(exc, "Could not adopt MinKNOW run.")
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail="ONT host-agent is unavailable.") from exc
+
+
+@router.get("/notifications")
+async def ont_get_notifications() -> dict[str, Any]:
+    """Fetch MinKNOW notifications and user messages."""
+    try:
+        return await asyncio.to_thread(ont_run_control.get_notifications)
+    except HostAgentRequestError as exc:
+        _raise_ont_host_error(exc, "MinKNOW notifications are unavailable.")
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail="ONT host-agent is unavailable.") from exc
+
+
+@router.post("/notifications/mark-read")
+async def ont_mark_notifications_read(payload: OntNotificationsMarkReadRequest) -> dict[str, Any]:
+    """Mark MinKNOW notifications as read."""
+    try:
+        return await asyncio.to_thread(ont_run_control.mark_notifications_read, payload.ids)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except HostAgentRequestError as exc:
+        _raise_ont_host_error(exc, "Could not mark MinKNOW notifications as read.")
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail="ONT host-agent is unavailable.") from exc

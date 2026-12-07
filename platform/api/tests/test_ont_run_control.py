@@ -829,21 +829,44 @@ def test_public_terminal_run_projection_survives_unknown_host_status_without_raw
 def test_hardware_check_public_route_is_a_fail_closed_tombstone(monkeypatch) -> None:
     calls: list[tuple[str, str, dict | None]] = []
 
-    def forbidden_request(method, path, payload=None, *, query=None):
+    def fake_request(method, path, payload=None, *, query=None, timeout=None):
         calls.append((method, path, payload))
-        raise AssertionError("hardware-check tombstone must not contact the host agent")
+        return {
+            "hardware_check_id": "hc-run-42",
+            "position": "MD-105428",
+            "status": "running",
+            "fake_or_demo_devices": False,
+        }
 
-    monkeypatch.setattr(ont_run_control, "request_host_agent", forbidden_request)
+    monkeypatch.setattr(ont_run_control, "request_host_agent", fake_request)
 
     app = FastAPI()
     app.include_router(ont_runs.router, prefix="/api/ont")
-    response = TestClient(app).post("/api/ont/positions/MD-105428/hardware-check", json={"confirm_hardware_check": True})
+    client = TestClient(app)
 
-    assert response.status_code == 501
-    assert response.json() == {
-        "detail": "Run hardware checks from MinKNOW; BMS shows the result the next time it reads the position."
-    }
+    invalid_bodies = (
+        {},
+        {"confirm_hardware_check": True},
+        {"confirm_start": False},
+        {"confirm_start": "true"},
+        {"confirm_start": 1},
+        {"confirm_start": None},
+        {"confirm_start": True, "extra": "forbidden"},
+    )
+    for body in invalid_bodies:
+        rejected = client.post("/api/ont/positions/MD-105428/hardware-check", json=body)
+        assert rejected.status_code == 422, body
     assert calls == []
+
+    accepted = client.post("/api/ont/positions/MD-105428/hardware-check", json={"confirm_start": True})
+    assert accepted.status_code == 201, accepted.text
+    assert accepted.json() == {
+        "hardware_check_id": "hc-run-42",
+        "position": "MD-105428",
+        "status": "running",
+        "fake_or_demo_devices": False,
+    }
+    assert calls == [("POST", "/ont/positions/MD-105428/hardware-check", {"confirm_start": True})]
 
 
 @pytest.mark.asyncio

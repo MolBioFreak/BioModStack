@@ -1,30 +1,63 @@
 #!/usr/bin/env python3
-"""Host-local BioModStack ONT/MinKNOW bridge daemon.
+"""Host-local BioModStack control daemon.
 
-Exposes narrow localhost HTTP endpoints used by the socket-free BMS API to
-discover and control local Oxford Nanopore Mk1D / MinKNOW instrumentation.
+This is intentionally narrow: it exposes only localhost HTTP endpoints used by the
+socket-free BMS API container to inspect/control optional host-owned services.
 """
 from __future__ import annotations
 
 import argparse
 import json
 import os
+from pathlib import Path
 import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 from urllib.parse import parse_qs, unquote, urlparse
 
 from lib.native_diagnostics import redact_text
+from lib.ont_minknow_host import active_run_action as ont_active_run_action
+from lib.ont_minknow_host import active_run_get_run_until as get_ont_active_run_until
+from lib.ont_minknow_host import active_run_live_stats as ont_active_run_live_stats
+from lib.ont_minknow_host import active_run_update_run_until as update_ont_active_run_until
+from lib.ont_minknow_host import add_simulated_device as add_ont_simulated_device
+from lib.ont_minknow_host import begin_flow_cell_check as begin_ont_flow_cell_check
 from lib.ont_minknow_host import begin_hardware_check as begin_ont_hardware_check
 from lib.ont_minknow_host import discover_status as discover_ont_status
+from lib.ont_minknow_host import generate_run_report as ont_run_report
+from lib.ont_minknow_host import get_run_until as get_ont_run_until
+from lib.ont_minknow_host import hardware_check_report as ont_hardware_check_report
+from lib.ont_minknow_host import increment_flow_cell_use_count as increment_ont_flow_cell_use_count
+from lib.ont_minknow_host import list_flow_cell_checks as list_ont_flow_cell_checks
+from lib.ont_minknow_host import list_hardware_checks as list_ont_hardware_checks
+from lib.ont_minknow_host import list_notifications as list_ont_notifications
+from lib.ont_minknow_host import list_position_runs as list_ont_position_runs
+from lib.ont_minknow_host import mark_notifications_read as mark_ont_notifications_read
+from lib.ont_minknow_host import normalize_device_type as normalize_ont_device_type
 from lib.ont_minknow_host import observe_run as observe_ont_run
+from lib.ont_minknow_host import pause_protocol as pause_ont_protocol
 from lib.ont_minknow_host import protocol_options as discover_ont_protocol_options
 from lib.ont_minknow_host import refresh_position as refresh_ont_position
+from lib.ont_minknow_host import remove_simulated_device as remove_ont_simulated_device
 from lib.ont_minknow_host import restart_position as restart_ont_position
+from lib.ont_minknow_host import resume_protocol as resume_ont_protocol
 from lib.ont_minknow_host import run_live_stats as ont_run_live_stats
+from lib.ont_minknow_host import set_flow_cell_identity as set_ont_flow_cell_identity
+from lib.ont_minknow_host import set_position_temperature as set_ont_position_temperature
 from lib.ont_minknow_host import start_protocol as start_ont_protocol
+from lib.ont_minknow_host import stop_hardware_check as stop_ont_hardware_check
 from lib.ont_minknow_host import stop_protocol as stop_ont_protocol
+from lib.ont_minknow_host import trigger_mux_scan as trigger_ont_mux_scan
+from lib.ont_minknow_host import update_run_until as update_ont_run_until
+from lib.ont_minknow_host import validate_reference as validate_ont_reference
 from lib.ont_start_receipts import read_start_receipt
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+DEFAULT_PROJECT = "biomodstack-core-runtime"
+DEFAULT_COMPOSE_FILE = REPO_ROOT / "compose.core-runtime.yml"
+SUPPORTED_ACTIONS = {"status", "health", "logs", "start", "restart", "stop"}
+
+SERVICES: dict[str, dict[str, Any]] = {}
 
 
 def redact_value(value: Any) -> Any:
@@ -39,106 +72,457 @@ def redact_value(value: Any) -> Any:
     return value
 
 
-def _public_ont_device(device: dict[str, Any]) -> dict[str, Any] | None:
-    """Return the host-agent's safe browser/API status projection for Mk1D only."""
-    if str(device.get("device_type") or "").strip().lower() != "mk1d":
+def _safe_str(value: Any, *, max_len: int = 160) -> str | None:
+    if value is None or isinstance(value, (bool, dict, list, tuple)):
         return None
-    raw_flow_cell = device.get("flow_cell")
-    flow_cell = raw_flow_cell if isinstance(raw_flow_cell, dict) else {}
+    text = str(value).strip()
+    if not text or len(text) > max_len:
+        return None
+    return text
+
+
+def _safe_int(value: Any) -> int | None:
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        return int(value)
+    return None
+
+
+def _safe_float(value: Any) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    return None
+
+
+def _public_flow_cell(raw: Any) -> dict[str, Any]:
+    fc = raw if isinstance(raw, dict) else {}
+    raw_barcodes = fc.get("barcodes")
+    barcodes = (
+        [str(item).strip() for item in raw_barcodes if isinstance(item, str) and item.strip()][:384]
+        if isinstance(raw_barcodes, list)
+        else []
+    )
     return {
-        "position": str(device.get("position") or "").strip() or "Mk1D position",
-        "device_type": "mk1d",
-        "state": device.get("state"),
+        "present": fc.get("present") is True,
+        "is_ctc": fc.get("is_ctc") is True,
+        "has_adapter": fc.get("has_adapter") is True,
+        "adapter_id": _safe_str(fc.get("adapter_id"), max_len=128),
+        "flow_cell_id": _safe_str(fc.get("flow_cell_id"), max_len=128),
+        "user_specified_flow_cell_id": _safe_str(fc.get("user_specified_flow_cell_id"), max_len=128),
+        "product_code": _safe_str(fc.get("product_code"), max_len=128),
+        "user_specified_product_code": _safe_str(fc.get("user_specified_product_code"), max_len=128),
+        "sample_rate": _safe_int(fc.get("sample_rate")),
+        "channel_count": _safe_int(fc.get("channel_count")),
+        "wells_per_channel": _safe_int(fc.get("wells_per_channel")),
+        "use_count": _safe_int(fc.get("use_count")),
+        "use_count_limit": _safe_int(fc.get("use_count_limit")),
+        "barcode_kit": _safe_str(fc.get("barcode_kit"), max_len=128),
+        "barcodes": barcodes,
+        "asic_version": _safe_str(fc.get("asic_version"), max_len=64),
+    }
+
+
+def _public_temperature(raw: Any, *, device_info: dict[str, Any] | None = None) -> dict[str, Any] | None:
+    if not isinstance(raw, dict):
+        return None
+    can_set = raw.get("can_set_temperature") is True or (
+        isinstance(device_info, dict) and device_info.get("can_set_temperature") is True
+    )
+    return {
+        "current": _safe_float(raw.get("current")),
+        "target": _safe_float(raw.get("target")),
+        "heatsink": _safe_float(raw.get("heatsink")),
+        "asic": _safe_float(raw.get("asic")),
+        "can_set_temperature": can_set,
+        "fan_speed": _safe_int(raw.get("fan_speed")),
+    }
+
+
+def _public_current_protocol(raw: Any) -> dict[str, Any] | None:
+    if not isinstance(raw, dict) or not _safe_str(raw.get("run_id"), max_len=128):
+        return None
+    pqc_raw = raw.get("pqc_result")
+    pqc_result = (
+        {
+            "flow_cell_id": _safe_str(pqc_raw.get("flow_cell_id"), max_len=128),
+            "passed": pqc_raw.get("passed") is True,
+            "total_pore_count": _safe_int(pqc_raw.get("total_pore_count")) or 0,
+        }
+        if isinstance(pqc_raw, dict)
+        else None
+    )
+    hc_raw = raw.get("hardware_check_result")
+    hc_result = (
+        {
+            "status": _safe_str(hc_raw.get("status"), max_len=64),
+            "failure_reason": _safe_str(hc_raw.get("failure_reason"), max_len=64),
+        }
+        if isinstance(hc_raw, dict)
+        else None
+    )
+    return {
+        "run_id": _safe_str(raw.get("run_id"), max_len=128),
+        "protocol_id": _safe_str(raw.get("protocol_id"), max_len=256),
+        "purpose": _safe_str(raw.get("purpose"), max_len=128),
+        "state": _safe_str(raw.get("state"), max_len=128),
+        "phase": _safe_str(raw.get("phase"), max_len=128),
+        "can_pause": raw.get("can_pause") is True,
+        "can_trigger_mux_scan": raw.get("can_trigger_mux_scan") is True,
+        "sample_id": _safe_str(raw.get("sample_id"), max_len=256),
+        "experiment_group": _safe_str(raw.get("experiment_group"), max_len=256),
+        "started_at": _safe_int(raw.get("started_at")),
+        "hardware_check_like": raw.get("hardware_check_like") is True,
+        "platform_qc_like": raw.get("platform_qc_like") is True,
+        "pqc_result": pqc_result,
+        "hardware_check_result": hc_result,
+    }
+
+
+def _public_last_flow_cell_check(raw: Any) -> dict[str, Any] | None:
+    if not isinstance(raw, dict) or not _safe_str(raw.get("run_id"), max_len=128):
+        return None
+    return {
+        "run_id": _safe_str(raw.get("run_id"), max_len=128),
+        "flow_cell_id": _safe_str(raw.get("flow_cell_id"), max_len=128),
+        "product_code": _safe_str(raw.get("product_code"), max_len=128),
+        "passed": raw.get("passed") is True,
+        "total_pore_count": _safe_int(raw.get("total_pore_count")) or 0,
+        "completed_at": _safe_int(raw.get("completed_at")),
+    }
+
+
+def _public_last_hardware_check(raw: Any) -> dict[str, Any] | None:
+    if not isinstance(raw, dict) or not _safe_str(raw.get("run_id"), max_len=128):
+        return None
+    overall = raw.get("overall_result")
+    return {
+        "run_id": _safe_str(raw.get("run_id"), max_len=128),
+        "status": _safe_str(raw.get("status"), max_len=64) or "UNKNOWN",
+        "overall_result": overall if isinstance(overall, bool) else None,
+        "completed_at": _safe_int(raw.get("completed_at")),
+    }
+
+
+def _public_host_info(raw: Any) -> dict[str, Any] | None:
+    if not isinstance(raw, dict):
+        return None
+    return {
+        "minknow_version": _safe_str(raw.get("minknow_version"), max_len=64),
+        "bream_version": _safe_str(raw.get("bream_version"), max_len=64),
+        "basecaller_version": _safe_str(raw.get("basecaller_version"), max_len=64),
+        "protocol_configuration_version": _safe_str(raw.get("protocol_configuration_version"), max_len=64),
+        "live_basecalling_supported": raw.get("live_basecalling_supported") is True,
+        "adaptive_sampling_supported": raw.get("adaptive_sampling_supported") is True,
+    }
+
+
+def _public_disk_space(raw: Any) -> dict[str, Any] | None:
+    if not isinstance(raw, dict):
+        return None
+    return {
+        "bytes_available": _safe_int(raw.get("bytes_available")) or 0,
+        "bytes_capacity": _safe_int(raw.get("bytes_capacity")) or 0,
+        "bytes_used": _safe_int(raw.get("bytes_used")) or 0,
+        "recommended_for_stopping": raw.get("recommended_for_stopping") is True,
+        "recommended_for_alert": raw.get("recommended_for_alert") is True,
+    }
+
+
+def _public_ont_device(device: dict[str, Any]) -> dict[str, Any] | None:
+    """Return the host-agent's safe browser/API status projection for all ONT device types."""
+    if not isinstance(device, dict):
+        return None
+    device_info = device.get("device_info") if isinstance(device.get("device_info"), dict) else {}
+    raw_flow_cell = device.get("flow_cell")
+    flow_cell = _public_flow_cell(raw_flow_cell)
+
+    position_name = _safe_str(device.get("position"), max_len=128) or "ONT position"
+    raw_type = device.get("device_type") or device_info.get("device_type")
+    device_type = normalize_ont_device_type(
+        raw_type,
+        position_name=position_name,
+        product_code=flow_cell.get("user_specified_product_code") or flow_cell.get("product_code"),
+    )
+
+    raw_dev_state = device.get("device_state")
+    if isinstance(raw_dev_state, dict):
+        device_state = _safe_str(raw_dev_state.get("device_state"), max_len=64)
+        flow_cell_connector = _safe_str(
+            device.get("flow_cell_connector") or raw_dev_state.get("flow_cell_connector"),
+            max_len=64,
+        )
+    else:
+        device_state = _safe_str(raw_dev_state, max_len=64)
+        flow_cell_connector = _safe_str(device.get("flow_cell_connector"), max_len=64)
+
+    fw_raw = device.get("firmware_version")
+    if fw_raw is None:
+        fw_raw = device_info.get("firmware_version")
+    firmware_version = [
+        {
+            "component": _safe_str(item.get("component"), max_len=64) or "",
+            "version": _safe_str(item.get("version"), max_len=64) or "",
+        }
+        for item in (fw_raw if isinstance(fw_raw, list) else [])
+        if isinstance(item, dict)
+    ]
+
+    return {
+        "position": position_name,
+        "device_type": device_type,
+        "device_id": _safe_str(device.get("device_id") or device_info.get("device_id"), max_len=128) or position_name,
+        "is_simulated": device.get("is_simulated") is True or device_info.get("is_simulated") is True,
+        "state": _safe_str(device.get("state"), max_len=64),
+        "device_state": device_state,
+        "flow_cell_connector": flow_cell_connector,
         "running": device.get("running") is True,
         "available_for_run": device.get("available_for_run") is True,
-        "flow_cell": {"present": flow_cell.get("present") is True},
+        "protocol_state": _safe_str(device.get("protocol_state"), max_len=64),
+        "flow_cell": flow_cell,
+        "temperature": _public_temperature(device.get("temperature"), device_info=device_info),
+        "bias_voltage": _safe_float(device.get("bias_voltage")),
+        "firmware_version": firmware_version,
+        "current_protocol": _public_current_protocol(device.get("current_protocol")),
+        "last_flow_cell_check": _public_last_flow_cell_check(device.get("last_flow_cell_check")),
+        "last_hardware_check": _public_last_hardware_check(device.get("last_hardware_check")),
         "fake_or_demo_device": False,
     }
 
 
-def ont_route_payload(path: str) -> dict[str, Any] | None:
-    """Return host-agent ONT route payloads or None for unknown/not-found routes."""
+def _query_bool(query: dict[str, list[str]], key: str, default: bool = False) -> bool:
+    values = query.get(key)
+    if not values:
+        return default
+    text = str(values[0]).strip().lower()
+    if text in {"1", "true", "yes", "on"}:
+        return True
+    if text in {"0", "false", "no", "off"}:
+        return False
+    return default
+
+
+def ont_get_route_response(path: str) -> tuple[int, dict[str, Any]] | None:
+    """Return (status_code, payload) for host-agent ONT GET routes, or None if not matched."""
     parsed = urlparse(path)
     route_path = parsed.path.rstrip("/") or "/"
-    if route_path.startswith("/ont/positions/") and "/start-requests/" in route_path:
-        position, request_id = route_path.removeprefix("/ont/positions/").split("/start-requests/", 1)
-        try:
-            return read_start_receipt(unquote(position), unquote(request_id))
-        except ValueError:
-            return None
-    if route_path.startswith("/ont/runs/") and route_path.endswith("/live"):
-        return ont_run_live_stats(
-            unquote(route_path.removeprefix("/ont/runs/").removesuffix("/live")).strip().rstrip("/")
-        )
+    query = parse_qs(parsed.query)
+
+    # Notifications
+    if route_path == "/ont/notifications":
+        return 200, list_ont_notifications()
+
+    # Hardware checks
+    if route_path == "/ont/hardware-checks":
+        pos = (query.get("position") or [None])[0]
+        return 200, list_ont_hardware_checks(position=pos)
+    if route_path.startswith("/ont/hardware-checks/") and route_path.endswith("/report"):
+        check_id = unquote(route_path.removeprefix("/ont/hardware-checks/").removesuffix("/report")).strip().rstrip("/")
+        return ont_hardware_check_report(check_id)
+
+    # Run-scoped routes (specific suffixes before bare /ont/runs/{id})
     if route_path.startswith("/ont/runs/"):
-        minknow_run_id = unquote(route_path.removeprefix("/ont/runs/")).strip()
-        return observe_ont_run(minknow_run_id)
+        rest = route_path.removeprefix("/ont/runs/")
+        if rest.endswith("/live"):
+            run_id = unquote(rest.removesuffix("/live")).strip().rstrip("/")
+            if _query_bool(query, "include_channels", False):
+                return 200, ont_run_live_stats(run_id, include_channels=True)
+            return 200, ont_run_live_stats(run_id)
+        if rest.endswith("/run-until"):
+            run_id = unquote(rest.removesuffix("/run-until")).strip().rstrip("/")
+            return get_ont_run_until(run_id)
+        if rest.endswith("/report"):
+            run_id = unquote(rest.removesuffix("/report")).strip().rstrip("/")
+            fmt = str((query.get("format") or ["html"])[0]).strip().lower()
+            pos = (query.get("position") or [None])[0]
+            if pos:
+                return ont_run_report(run_id, report_format=fmt, position=str(pos).strip())
+            return ont_run_report(run_id, report_format=fmt)
+        minknow_run_id = unquote(rest).strip()
+        return 200, observe_ont_run(minknow_run_id)
+
+    # Position-scoped routes that do not need full discover_ont_status()
+    if route_path.startswith("/ont/positions/"):
+        rest = route_path.removeprefix("/ont/positions/")
+        if "/start-requests/" in rest:
+            position, request_id = rest.split("/start-requests/", 1)
+            try:
+                return 200, read_start_receipt(unquote(position), unquote(request_id))
+            except ValueError:
+                return None
+        if rest.endswith("/flow-cell-checks"):
+            position = unquote(rest.removesuffix("/flow-cell-checks")).strip().rstrip("/")
+            return list_ont_flow_cell_checks(position)
+        if rest.endswith("/runs"):
+            position = unquote(rest.removesuffix("/runs")).strip().rstrip("/")
+            return list_ont_position_runs(position)
+        if rest.endswith("/active-run/live"):
+            position = unquote(rest.removesuffix("/active-run/live")).strip().rstrip("/")
+            inc = _query_bool(query, "include_channels", False)
+            return 200, ont_active_run_live_stats(position, include_channels=inc)
+        if rest.endswith("/active-run/run-until"):
+            position = unquote(rest.removesuffix("/active-run/run-until")).strip().rstrip("/")
+            return get_ont_active_run_until(position)
+
     if route_path not in {"/ont/status", "/ont/positions"} and not route_path.startswith("/ont/positions/"):
         return None
 
     status = discover_ont_status()
     raw_devices = list(status.get("live_devices") or []) if isinstance(status, dict) else []
-    devices = [
-        projection
-        for projection in (_public_ont_device(device) for device in raw_devices)
-        if projection is not None
-    ]
+    devices = [projection for projection in (_public_ont_device(device) for device in raw_devices) if projection is not None]
+    impl_status = status.get("implementation_status") if isinstance(status, dict) else "unknown"
     base = {
-        "implementation_status": status.get("implementation_status") if isinstance(status, dict) else "unknown",
+        "implementation_status": impl_status,
         "fake_or_demo_devices": False,
     }
     if route_path == "/ont/status":
-        return {
+        return 200, {
             **base,
+            "host_info": _public_host_info(status.get("host_info") if isinstance(status, dict) else None),
+            "disk_space": _public_disk_space(status.get("disk_space") if isinstance(status, dict) else None),
             "live_devices": devices,
             "message": (
-                "Mk1D discovery is available."
-                if base["implementation_status"] == "configured"
-                else "Mk1D discovery is unavailable."
+                "MinKNOW device discovery is available."
+                if impl_status == "configured"
+                else "MinKNOW device discovery is unavailable."
             ),
         }
     if route_path == "/ont/positions":
-        return {**base, "positions": devices}
+        return 200, {**base, "positions": devices}
 
     if route_path.endswith("/protocol-options"):
-        requested = (
-            unquote(route_path.removeprefix("/ont/positions/").removesuffix("/protocol-options")).strip().rstrip("/")
-        )
-        query = parse_qs(parsed.query)
+        requested = unquote(route_path.removeprefix("/ont/positions/").removesuffix("/protocol-options")).strip().rstrip("/")
         kit = (query.get("kit") or [None])[0]
         basecalling_text = str((query.get("basecalling_enabled") or ["1"])[0]).strip().lower()
         basecalling_enabled = basecalling_text not in {"0", "false", "no", "off"}
-        return discover_ont_protocol_options(
+        extra_kwargs: dict[str, Any] = {}
+        expansion_raw = (query.get("expansion_kits") or [None])[0]
+        if expansion_raw:
+            extra_kwargs["expansion_kits"] = expansion_raw
+        proto_raw = (query.get("protocol_id") or [None])[0]
+        if proto_raw:
+            extra_kwargs["protocol_id"] = proto_raw
+        hours_raw = (query.get("run_hours") or [None])[0]
+        if hours_raw is not None:
+            try:
+                extra_kwargs["run_hours"] = float(hours_raw)
+            except ValueError:
+                return 400, {"detail": "run_hours must be a number", "fake_or_demo_devices": False}
+        result = discover_ont_protocol_options(
             requested,
             kit=kit,
             basecalling_enabled=basecalling_enabled,
             status=status,
+            **extra_kwargs,
         )
+        return (200, result) if result is not None else None
 
     requested = unquote(route_path.removeprefix("/ont/positions/")).strip()
     for device in devices:
         if str(device.get("position") or "") == requested:
-            return {**base, "position": device}
+            return 200, {**base, "position": device}
     return None
+
+
+def ont_route_payload(path: str) -> dict[str, Any] | None:
+    """Return host-agent ONT GET route payloads or None for unknown/not-found routes."""
+    matched = ont_get_route_response(path)
+    if matched is None:
+        return None
+    _status, body = matched
+    return body
 
 
 def ont_post_route_payload(path: str, payload: dict[str, Any]) -> tuple[int, dict[str, Any]] | None:
     route_path = urlparse(path).path.rstrip("/") or "/"
-    if route_path.startswith("/ont/positions/") and route_path.endswith("/hardware-check"):
-        position = unquote(route_path.removeprefix("/ont/positions/").removesuffix("/hardware-check")).strip().rstrip("/")
-        return begin_ont_hardware_check(position, payload)
-    if route_path.startswith("/ont/positions/") and route_path.endswith("/refresh"):
-        position = unquote(route_path.removeprefix("/ont/positions/").removesuffix("/refresh")).strip().rstrip("/")
-        return refresh_ont_position(position)
-    if route_path.startswith("/ont/positions/") and route_path.endswith("/restart"):
-        position = unquote(route_path.removeprefix("/ont/positions/").removesuffix("/restart")).strip().rstrip("/")
-        return restart_ont_position(position, payload)
-    if route_path.startswith("/ont/positions/") and route_path.endswith("/protocol-runs"):
-        position = unquote(route_path.removeprefix("/ont/positions/").removesuffix("/protocol-runs")).strip().rstrip("/")
-        return start_ont_protocol(position, payload)
-    if route_path.startswith("/ont/runs/") and route_path.endswith("/stop"):
-        minknow_run_id = unquote(route_path.removeprefix("/ont/runs/").removesuffix("/stop")).strip().rstrip("/")
-        return stop_ont_protocol(minknow_run_id, payload)
+
+    # Top-level ONT actions
+    if route_path == "/ont/validate-reference":
+        return validate_ont_reference(payload)
+    if route_path == "/ont/simulated-devices":
+        return add_ont_simulated_device(payload)
+    if route_path.startswith("/ont/simulated-devices/") and route_path.endswith("/remove"):
+        name = unquote(route_path.removeprefix("/ont/simulated-devices/").removesuffix("/remove")).strip().rstrip("/")
+        return remove_ont_simulated_device(name, payload)
+    if route_path == "/ont/notifications/mark-read":
+        return mark_ont_notifications_read(payload)
+    if route_path.startswith("/ont/hardware-checks/") and route_path.endswith("/stop"):
+        check_id = unquote(route_path.removeprefix("/ont/hardware-checks/").removesuffix("/stop")).strip().rstrip("/")
+        return stop_ont_hardware_check(check_id, payload)
+
+    # Position-scoped actions
+    if route_path.startswith("/ont/positions/"):
+        rest = route_path.removeprefix("/ont/positions/")
+        if rest.endswith("/refresh"):
+            position = unquote(rest.removesuffix("/refresh")).strip().rstrip("/")
+            code, body = refresh_ont_position(position)
+            if code == 200 and isinstance(body, dict) and isinstance(body.get("position"), dict):
+                projected = _public_ont_device(body["position"])
+                if projected is not None:
+                    body = {**body, "position": projected}
+            return code, body
+        if rest.endswith("/restart"):
+            position = unquote(rest.removesuffix("/restart")).strip().rstrip("/")
+            return restart_ont_position(position, payload)
+        if rest.endswith("/temperature"):
+            position = unquote(rest.removesuffix("/temperature")).strip().rstrip("/")
+            return set_ont_position_temperature(position, payload)
+        if rest.endswith("/flow-cell-identity"):
+            position = unquote(rest.removesuffix("/flow-cell-identity")).strip().rstrip("/")
+            return set_ont_flow_cell_identity(position, payload)
+        if rest.endswith("/flow-cell-wash"):
+            position = unquote(rest.removesuffix("/flow-cell-wash")).strip().rstrip("/")
+            return increment_ont_flow_cell_use_count(position, payload)
+        if rest.endswith("/flow-cell-check"):
+            position = unquote(rest.removesuffix("/flow-cell-check")).strip().rstrip("/")
+            return begin_ont_flow_cell_check(position, payload)
+        if rest.endswith("/hardware-check"):
+            position = unquote(rest.removesuffix("/hardware-check")).strip().rstrip("/")
+            return begin_ont_hardware_check(position, payload)
+        if rest.endswith("/protocol-runs"):
+            position = unquote(rest.removesuffix("/protocol-runs")).strip().rstrip("/")
+            return start_ont_protocol(position, payload)
+        for act in ("pause", "resume", "mux-scan", "stop"):
+            suffix = f"/active-run/{act}"
+            if rest.endswith(suffix):
+                position = unquote(rest.removesuffix(suffix)).strip().rstrip("/")
+                return ont_active_run_action(position, act, payload)
+        if rest.endswith("/active-run/run-until"):
+            position = unquote(rest.removesuffix("/active-run/run-until")).strip().rstrip("/")
+            return update_ont_active_run_until(position, payload)
+
+    # Run-scoped actions
+    if route_path.startswith("/ont/runs/"):
+        rest = route_path.removeprefix("/ont/runs/")
+        if rest.endswith("/pause"):
+            minknow_run_id = unquote(rest.removesuffix("/pause")).strip().rstrip("/")
+            return pause_ont_protocol(minknow_run_id, payload)
+        if rest.endswith("/resume"):
+            minknow_run_id = unquote(rest.removesuffix("/resume")).strip().rstrip("/")
+            return resume_ont_protocol(minknow_run_id, payload)
+        if rest.endswith("/mux-scan"):
+            minknow_run_id = unquote(rest.removesuffix("/mux-scan")).strip().rstrip("/")
+            return trigger_ont_mux_scan(minknow_run_id, payload)
+        if rest.endswith("/stop"):
+            minknow_run_id = unquote(rest.removesuffix("/stop")).strip().rstrip("/")
+            return stop_ont_protocol(minknow_run_id, payload)
+        if rest.endswith("/run-until"):
+            minknow_run_id = unquote(rest.removesuffix("/run-until")).strip().rstrip("/")
+            return update_ont_run_until(minknow_run_id, payload)
+
+    return None
+
+
+def ont_delete_route_payload(path: str) -> tuple[int, dict[str, Any]] | None:
+    route_path = urlparse(path).path.rstrip("/") or "/"
+    if route_path.startswith("/ont/simulated-devices/"):
+        name = unquote(route_path.removeprefix("/ont/simulated-devices/")).strip().rstrip("/")
+        if name and "/" not in name:
+            return remove_ont_simulated_device(name, {"confirm_remove": True})
     return None
 
 
@@ -170,9 +554,10 @@ class HostAgentHandler(BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:  # noqa: N802
         parsed = urlparse(self.path)
-        ont_payload = ont_route_payload(self.path)
-        if ont_payload is not None:
-            self._send_json(200, ont_payload)
+        ont_response = ont_get_route_response(self.path)
+        if ont_response is not None:
+            status, body = ont_response
+            self._send_json(status, body)
             return
         if parsed.path.rstrip("/") in {"/health", "/api/host-agent/health"}:
             self._send_json(200, {"status": "healthy", "service": "bms-host-agent"})
@@ -186,6 +571,14 @@ class HostAgentHandler(BaseHTTPRequestHandler):
             self._send_json(400, {"detail": str(exc)})
             return
         ont_payload = ont_post_route_payload(self.path, payload)
+        if ont_payload is not None:
+            status, body = ont_payload
+            self._send_json(status, body)
+            return
+        self._send_json(404, {"detail": "not found"})
+
+    def do_DELETE(self) -> None:  # noqa: N802
+        ont_payload = ont_delete_route_payload(self.path)
         if ont_payload is not None:
             status, body = ont_payload
             self._send_json(status, body)

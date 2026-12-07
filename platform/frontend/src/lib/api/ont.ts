@@ -1,21 +1,146 @@
-import { api } from './http';
+import type { OntRunUntilCriteria } from './ontParityTypes';
+
+export type OntDeviceType =
+    | 'mk1d'
+    | 'mk1b'
+    | 'mk1c'
+    | 'gridion'
+    | 'promethion'
+    | 'p2_solo'
+    | 'p2_integrated'
+    | 'pebble'
+    | 'unknown'
+    | (string & {});
+
+export interface OntSupportedDeviceType {
+    id: string;
+    display_name: string;
+    requires_minknow: boolean;
+    primary: boolean;
+}
+
+export interface OntHostInfo {
+    minknow_version?: string | null;
+    bream_version?: string | null;
+    basecaller_version?: string | null;
+    protocol_configuration_version?: string | null;
+    live_basecalling_supported?: boolean;
+    adaptive_sampling_supported?: boolean;
+}
+
+export interface OntDiskSpace {
+    bytes_available: number;
+    bytes_capacity: number;
+    bytes_used: number;
+    recommended_for_stopping: boolean;
+    recommended_for_alert: boolean;
+}
 
 export interface OntFlowCellInfo {
     present: boolean;
+    is_ctc?: boolean;
+    has_adapter?: boolean;
+    adapter_id?: string | null;
+    flow_cell_id?: string | null;
+    user_specified_flow_cell_id?: string | null;
+    product_code?: string | null;
+    user_specified_product_code?: string | null;
+    sample_rate?: number | null;
+    channel_count?: number | null;
+    wells_per_channel?: number | null;
+    use_count?: number | null;
+    use_count_limit?: number | null;
+    barcode_kit?: string | null;
+    barcodes?: string[];
+    asic_version?: string | null;
+}
+
+export interface OntTemperatureInfo {
+    current?: number | null;
+    target?: number | null;
+    heatsink?: number | null;
+    asic?: number | null;
+    can_set_temperature?: boolean;
+    fan_speed?: number | null;
+}
+
+export interface OntFirmwareComponent {
+    component: string;
+    version: string;
+}
+
+export interface OntPqcResult {
+    flow_cell_id?: string | null;
+    passed: boolean;
+    total_pore_count: number;
+}
+
+export interface OntHardwareCheckBriefResult {
+    status: string;
+    failure_reason?: string | null;
+}
+
+export interface OntCurrentProtocol {
+    run_id: string;
+    protocol_id?: string | null;
+    purpose?: string | null;
+    state?: string | null;
+    phase?: string | null;
+    can_pause?: boolean;
+    can_trigger_mux_scan?: boolean;
+    sample_id?: string | null;
+    experiment_group?: string | null;
+    started_at?: number | null;
+    hardware_check_like?: boolean;
+    platform_qc_like?: boolean;
+    pqc_result?: OntPqcResult | null;
+    hardware_check_result?: OntHardwareCheckBriefResult | null;
+}
+
+export interface OntLastFlowCellCheck {
+    run_id: string;
+    flow_cell_id?: string | null;
+    product_code?: string | null;
+    passed: boolean;
+    total_pore_count: number;
+    completed_at?: number | null;
+}
+
+export interface OntLastHardwareCheck {
+    run_id: string;
+    status: string;
+    overall_result?: boolean | null;
+    completed_at?: number | null;
 }
 
 export interface OntLiveDevice {
     position: string;
-    device_type: 'mk1d';
+    device_type: OntDeviceType;
+    device_id?: string | null;
+    is_simulated?: boolean;
     state?: string | null;
+    device_state?: string | null;
+    flow_cell_connector?: string | null;
     running: boolean;
     available_for_run: boolean;
+    protocol_state?: string | null;
     flow_cell: OntFlowCellInfo;
+    temperature?: OntTemperatureInfo | null;
+    bias_voltage?: number | null;
+    firmware_version?: OntFirmwareComponent[];
+    current_protocol?: OntCurrentProtocol | null;
+    last_flow_cell_check?: OntLastFlowCellCheck | null;
+    last_hardware_check?: OntLastHardwareCheck | null;
     fake_or_demo_device: false;
 }
 
 export interface OntDeviceStatus {
+    owner?: string;
+    analysis_owner?: string;
     implementation_status: string;
+    supported_device_types?: OntSupportedDeviceType[];
+    host_info?: OntHostInfo | null;
+    disk_space?: OntDiskSpace | null;
     live_devices: OntLiveDevice[];
     fake_or_demo_devices: false;
     message?: string;
@@ -46,7 +171,38 @@ export interface OntBasecallingChoice {
     quality: string;
     default: boolean;
     default_min_qscore: number | null;
+    versions?: string[];
+    duplex_supported?: boolean;
     modified_bases: Array<{ id: string; canonical_base: string | null; context: string | null }>;
+}
+
+export interface OntKitCatalogEntry {
+    id: string;
+    filters: string[];
+    is_barcoding: boolean;
+    expansion_kits: string[];
+    barcode_count?: number | null;
+}
+
+export interface OntExpansionKitCatalogEntry {
+    id: string;
+    is_barcoding: boolean;
+    barcode_count?: number | null;
+}
+
+export interface OntBarcodingKitInfo {
+    id: string;
+    barcode_count: number;
+    barcodes: string[];
+    both_ends_supported: boolean;
+}
+
+export interface OntAvailableProtocol {
+    identifier: string;
+    name: string;
+    experiment_type: string;
+    speed?: number | null;
+    sample_rate?: number | null;
 }
 
 export interface OntProtocolOption {
@@ -56,6 +212,11 @@ export interface OntProtocolOption {
     protocol_label: string;
     basecalling_enabled: boolean;
     basecalling_choices?: OntBasecallingChoice[];
+    barcoding_supported?: boolean;
+    barcoding_kits_for_selection?: string[];
+    barcode_names?: string[];
+    is_flongle?: boolean;
+    channel_count?: number | null;
     output_policy_id: string;
     output_policy_label: string;
 }
@@ -65,117 +226,44 @@ export interface OntProtocolOptions {
     can_start: boolean;
     blockers: string[];
     flow_cell_present: boolean;
+    flow_cell?: OntFlowCellInfo;
+    basecalling_enabled?: boolean;
     kit?: string | null;
     available_kits?: string[];
+    kit_catalog?: OntKitCatalogEntry[];
+    expansion_kit_catalog?: OntExpansionKitCatalogEntry[];
+    available_barcoding_kits?: OntBarcodingKitInfo[];
+    available_protocols?: OntAvailableProtocol[];
+    selected_expansion_kits?: string[];
+    output_subdirectories?: string[];
     run_hours?: number;
     options: OntProtocolOption[];
     fake_or_demo_devices: false;
 }
 
-export const fetchOntDeviceStatus = () =>
-    api.get<OntDeviceStatus>('/api/ont/devices/status');
+export type OntBarcodeSampleType =
+    | 'test_sample'
+    | 'positive_control'
+    | 'negative_control'
+    | 'no_template_control';
 
-export interface OntMk1dReconnectResponse {
-    action: 'manual_mk1d_reconnect';
-    receipt: {
-        receipt_id: string;
-        status: 'completed' | 'failed' | 'blocked' | 'busy';
-        minknow: string;
-        host_agent_recreate: string;
-        host_agent_health: string;
-    };
-    device_status_observed: boolean;
-    connected: boolean;
+export interface OntBarcodeSampleInput {
+    barcode: string;
+    alias: string;
+    sample_type?: OntBarcodeSampleType;
 }
 
-export const requestMk1dReconnect = () =>
-    api.post<OntMk1dReconnectResponse>('/api/ont/devices/reconnect', { confirm_reconnect: true });
-
-export const fetchOntProtocolOptions = (position: string, selection: { kit?: string; run_hours?: number } = {}) =>
-    api.get<OntProtocolOptions>(`/api/ont/positions/${encodeURIComponent(position)}/protocol-options`, {
-        params: { kit: selection.kit || undefined, run_hours: selection.run_hours },
-    });
-
-export const createOntRunIntent = (position: string, payload: {
-    option_id: string;
-    option_receipt_id: string;
-    sample_id?: string;
-    experiment_group?: string;
-    barcode_samples?: Array<{ barcode: string; alias: string }>;
-    basecalling?: { quality?: string; modified_bases?: string[]; min_qscore?: number };
-    adaptive_sampling?: { mode: 'enrich' | 'deplete' | 'barcode_balance'; reference_path?: string; bed_path?: string };
-}) => api.post<OntInstrumentRun>(`/api/ont/positions/${encodeURIComponent(position)}/run-intents`, payload);
-
-export interface OntBarcodeBasecallHandoff {
-    run_id: string;
-    pod5_dir: string;
-    barcode_kit: string | null;
-    barcode_samples: Array<{ barcode: string; alias: string }>;
-    sample_sheet: string | null;
+export interface OntRunUntilPayload {
+    stop_criteria?: OntRunUntilCriteria;
+    pause_criteria?: OntRunUntilCriteria;
 }
 
-/** A finished run's POD5 folder, barcoding kit and sample names, ready for the ONT form. */
-export const requestOntBarcodeBasecallHandoff = (runId: string) =>
-    api.post<OntBarcodeBasecallHandoff>(`/api/ont/runs/${encodeURIComponent(runId)}/handoff/barcode-basecall`, {});
-
-export const startOntRunIntent = (runId: string, payload: { confirm_start: boolean; intent_generation: number }) =>
-    api.post<OntInstrumentRun>(`/api/ont/runs/${encodeURIComponent(runId)}/start`, payload);
-
-export const stopOntInstrumentRun = (runId: string) =>
-    api.post<OntInstrumentRun>(`/api/ont/runs/${encodeURIComponent(runId)}/stop`, { confirm_stop: true });
-
-export interface OntRunLiveYield {
-    read_count: number;
-    basecalled_pass_read_count: number;
-    basecalled_fail_read_count: number;
-    basecalled_pass_bases: number;
-    basecalled_fail_bases: number;
-    estimated_selected_bases: number;
+export interface OntPositionRefreshResponse {
+    action: 'refresh';
+    detail: string;
+    position: OntLiveDevice;
+    fake_or_demo_devices: false;
 }
-
-export interface OntRunLiveActivity {
-    start_seconds: number;
-    sequencing: number;
-    pore: number;
-    recovering: number;
-    inactive: number;
-    unclassified: number;
-}
-
-export type OntRunLiveCumulative = OntRunLiveYield & { seconds: number };
-
-export interface OntRunLiveReadLengths {
-    n50: number;
-    buckets: Array<{ start: number; end: number; value: number; rejected?: number }>;
-}
-
-export interface OntRunLive {
-    run_id: string;
-    status: string;
-    available: boolean;
-    basecalling_enabled?: boolean;
-    fraction_basecalled?: number | null;
-    fraction_skipped?: number | null;
-    acquisition_count?: number | null;
-    barcoding_enabled?: boolean;
-    barcodes_available?: boolean;
-    channel_count?: number | null;
-    totals?: OntRunLiveYield;
-    barcodes?: Array<OntRunLiveYield & { barcode: string; alias: string | null }>;
-    channels?: { sequencing_fraction: number; open_pore_fraction: number; other_fraction: number } | null;
-    charts?: {
-        pore_activity: OntRunLiveActivity[];
-        cumulative: OntRunLiveCumulative[];
-        read_lengths: OntRunLiveReadLengths | null;
-    };
-}
-
-/** Live reads, basecalled yield and per-barcode output MinKNOW reports for a run. Read-only. */
-export const fetchOntInstrumentRunLive = (runId: string) =>
-    api.get<OntRunLive>(`/api/ont/runs/${encodeURIComponent(runId)}/live`);
-
-export const fetchOntInstrumentRun = (runId: string) =>
-    api.get<OntInstrumentRun>(`/api/ont/runs/${encodeURIComponent(runId)}`);
 
 export interface OntRunSummary {
     run_id: string;

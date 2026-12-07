@@ -16,6 +16,50 @@ for path in (API_ROOT, SCRIPTS_ROOT):
 from services import ont_device_control
 
 
+def _expected_empty_flow_cell() -> dict:
+    return {
+        "present": False,
+        "is_ctc": False,
+        "has_adapter": False,
+        "adapter_id": None,
+        "flow_cell_id": None,
+        "user_specified_flow_cell_id": None,
+        "product_code": None,
+        "user_specified_product_code": None,
+        "sample_rate": None,
+        "channel_count": None,
+        "wells_per_channel": None,
+        "use_count": None,
+        "use_count_limit": None,
+        "barcode_kit": None,
+        "barcodes": [],
+        "asic_version": None,
+    }
+
+
+def _expected_projected_device(position: str, *, device_type: str = "mk1d", device_id: str | None = None) -> dict:
+    return {
+        "position": position,
+        "device_type": device_type,
+        "device_id": device_id,
+        "is_simulated": False,
+        "state": None,
+        "device_state": None,
+        "flow_cell_connector": None,
+        "running": False,
+        "available_for_run": False,
+        "protocol_state": None,
+        "flow_cell": _expected_empty_flow_cell(),
+        "temperature": None,
+        "bias_voltage": None,
+        "firmware_version": [],
+        "current_protocol": None,
+        "last_flow_cell_check": None,
+        "last_hardware_check": None,
+        "fake_or_demo_device": False,
+    }
+
+
 def test_device_status_delegates_to_host_agent_when_enabled(monkeypatch) -> None:
     monkeypatch.setenv("BMS_ONT_MINKNOW_ENABLED", "1")
     monkeypatch.setenv("BMS_HOST_AGENT_URL", "http://127.0.0.1:8798")
@@ -40,16 +84,13 @@ def test_device_status_delegates_to_host_agent_when_enabled(monkeypatch) -> None
     assert payload["owner"] == "bms_service_api"
     assert payload["analysis_owner"] == "nextflow_analysis"
     assert payload["implementation_status"] == "configured"
-    assert payload["live_devices"] == [{
-        "position": "X1",
-        "device_type": "mk1d",
-        "state": None,
-        "running": False,
-        "available_for_run": False,
-        "flow_cell": {"present": False},
-        "fake_or_demo_device": False,
-    }]
+    assert payload["message"] == "MinKNOW device discovery is available."
+    assert payload["host_info"] is None
+    assert payload["disk_space"] is None
+    assert payload["live_devices"] == [_expected_projected_device("X1", device_type="mk1d", device_id=None)]
     assert payload["fake_or_demo_devices"] is False
+    assert "localhost" not in str(payload)
+    assert "9502" not in str(payload)
 
 
 def test_device_status_reports_host_agent_unavailable_without_fake_devices(monkeypatch) -> None:
@@ -66,7 +107,7 @@ def test_device_status_reports_host_agent_unavailable_without_fake_devices(monke
     assert payload["implementation_status"] == "host_agent_unavailable"
     assert payload["live_devices"] == []
     assert payload["fake_or_demo_devices"] is False
-    assert payload["message"] == "Mk1D discovery is unavailable."
+    assert payload["message"] == "MinKNOW device discovery is unavailable."
     assert "connection refused" not in str(payload)
 
 
@@ -122,65 +163,24 @@ def test_host_agent_ont_routes_return_discovery_payload(monkeypatch) -> None:
         },
     )
 
+    expected_x1 = _expected_projected_device("X1", device_type="mk1d", device_id="X1")
+    expected_x2 = _expected_projected_device("X2", device_type="mk1d", device_id="X2")
+
     assert bms_host_agent.ont_route_payload("/ont/status") == {
         "implementation_status": "configured",
-        "live_devices": [
-            {
-                "position": "X1",
-                "device_type": "mk1d",
-                "state": None,
-                "running": False,
-                "available_for_run": False,
-                "flow_cell": {"present": False},
-                "fake_or_demo_device": False,
-            },
-            {
-                "position": "X2",
-                "device_type": "mk1d",
-                "state": None,
-                "running": False,
-                "available_for_run": False,
-                "flow_cell": {"present": False},
-                "fake_or_demo_device": False,
-            },
-        ],
+        "host_info": None,
+        "disk_space": None,
+        "live_devices": [expected_x1, expected_x2],
         "fake_or_demo_devices": False,
-        "message": "Mk1D discovery is available.",
+        "message": "MinKNOW device discovery is available.",
     }
     assert bms_host_agent.ont_route_payload("/ont/positions") == {
-        "positions": [
-            {
-                "position": "X1",
-                "device_type": "mk1d",
-                "state": None,
-                "running": False,
-                "available_for_run": False,
-                "flow_cell": {"present": False},
-                "fake_or_demo_device": False,
-            },
-            {
-                "position": "X2",
-                "device_type": "mk1d",
-                "state": None,
-                "running": False,
-                "available_for_run": False,
-                "flow_cell": {"present": False},
-                "fake_or_demo_device": False,
-            },
-        ],
+        "positions": [expected_x1, expected_x2],
         "implementation_status": "configured",
         "fake_or_demo_devices": False,
     }
     assert bms_host_agent.ont_route_payload("/ont/positions/X2") == {
-        "position": {
-            "position": "X2",
-            "device_type": "mk1d",
-            "state": None,
-            "running": False,
-            "available_for_run": False,
-            "flow_cell": {"present": False},
-            "fake_or_demo_device": False,
-        },
+        "position": expected_x2,
         "implementation_status": "configured",
         "fake_or_demo_devices": False,
     }
@@ -244,42 +244,84 @@ def test_host_agent_start_route_delegates_to_minknow_start(monkeypatch) -> None:
     assert bms_host_agent.ont_post_route_payload("/ont/positions/MD-105428/start", {"confirm_start": True}) is None
 
 
-def test_host_agent_hardware_check_route_fails_closed() -> None:
+def test_host_agent_hardware_check_route_fails_closed(monkeypatch) -> None:
     import bms_host_agent  # noqa: PLC0415
+    from lib import ont_minknow_host  # noqa: PLC0415
 
-    status, payload = bms_host_agent.ont_post_route_payload(
-        "/ont/positions/MD-105428/hardware-check",
-        {"confirm_hardware_check": True},
+    monkeypatch.setattr(
+        ont_minknow_host,
+        "build_manager",
+        lambda _config: (_ for _ in ()).throw(AssertionError("unconfirmed hardware check must not construct MinKNOW Manager")),
     )
 
-    assert status == 501
-    assert payload == {
-        "detail": "Run hardware checks from MinKNOW; BMS shows the result the next time it reads the position.",
-        "position": "MD-105428",
-        "fake_or_demo_devices": False,
-    }
+    for invalid_payload in ({}, {"confirm_hardware_check": True}, {"confirm_start": False}, {"confirm_start": "true"}, {"confirm_start": 1}):
+        status, payload = bms_host_agent.ont_post_route_payload(
+            "/ont/positions/MD-105428/hardware-check",
+            invalid_payload,
+        )
+        assert status == 400, invalid_payload
+        assert payload["fake_or_demo_devices"] is False
+        assert "confirm_start=true" in payload["detail"]
+
+    seen = []
+    monkeypatch.setattr(
+        bms_host_agent,
+        "begin_ont_hardware_check",
+        lambda position, payload: seen.append((position, payload)) or (
+            201,
+            {"hardware_check_id": "hc-99", "position": position, "status": "running", "fake_or_demo_devices": False},
+        ),
+    )
+    status, payload = bms_host_agent.ont_post_route_payload(
+        "/ont/positions/MD-105428/hardware-check",
+        {"confirm_start": True},
+    )
+    assert status == 201
+    assert payload == {"hardware_check_id": "hc-99", "position": "MD-105428", "status": "running", "fake_or_demo_devices": False}
+    assert seen == [("MD-105428", {"confirm_start": True})]
 
 
 def test_begin_hardware_check_never_discovers_or_constructs_minknow_manager(monkeypatch) -> None:
+    from types import SimpleNamespace
     from lib import ont_minknow_host  # noqa: PLC0415
 
     monkeypatch.setattr(
         ont_minknow_host,
         "discover_status",
-        lambda: (_ for _ in ()).throw(AssertionError("hardware-check tombstone must not discover live state")),
+        lambda: (_ for _ in ()).throw(AssertionError("unconfirmed hardware check must not discover live state")),
     )
     monkeypatch.setattr(
         ont_minknow_host,
         "build_manager",
-        lambda _config: (_ for _ in ()).throw(AssertionError("hardware-check tombstone must not construct a manager")),
+        lambda _config: (_ for _ in ()).throw(AssertionError("unconfirmed hardware check must not construct a manager")),
     )
 
-    for payload in ({}, {"confirm_hardware_check": True}):
+    for payload in ({}, {"confirm_hardware_check": True}, {"confirm_start": False}, {"confirm_start": "true"}, {"confirm_start": 1}, {"confirm_start": None}):
         status, response = ont_minknow_host.begin_hardware_check("MD-105428", payload)
-        assert status == 501
-        assert response["position"] == "MD-105428"
+        assert status == 400, payload
         assert response["fake_or_demo_devices"] is False
-        assert "MinKNOW" in response["detail"]
+        assert "confirm_start=true" in response["detail"]
+
+    started_for: list[list[str]] = []
+    fake_manager = SimpleNamespace(
+        hardware_check=SimpleNamespace(
+            start_hardware_check=lambda *, position_ids: started_for.append(list(position_ids))
+            or SimpleNamespace(hardware_check_id="hc-real-1"),
+        )
+    )
+    status, response = ont_minknow_host.begin_hardware_check(
+        "MD-105428",
+        {"confirm_start": True},
+        manager_factory=lambda _cfg: fake_manager,
+    )
+    assert status == 201
+    assert response == {
+        "hardware_check_id": "hc-real-1",
+        "position": "MD-105428",
+        "status": "running",
+        "fake_or_demo_devices": False,
+    }
+    assert started_for == [["MD-105428"]]
 
 
 def test_normalize_minknow_run_id_histories_and_current_hardware_check() -> None:

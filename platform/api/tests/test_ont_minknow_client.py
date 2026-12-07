@@ -60,16 +60,23 @@ def test_infer_ont_device_type_only_classifies_explicit_mk_tokens() -> None:
 def test_normalize_position_emits_only_browser_safe_mk1d_discovery_fields() -> None:
     normalized = normalize_position(FakePosition())
 
-    assert normalized == {
-        "position": "X1",
-        "device_type": "mk1d",
-        "state": "STATE_RUNNING",
-        "running": False,
-        "available_for_run": True,
-        "flow_cell": {"present": True},
-    }
+    assert normalized["position"] == "X1"
+    assert normalized["device_type"] == "mk1d"
+    assert normalized["device_id"] == "X1"
+    assert normalized["is_simulated"] is False
+    assert normalized["state"] == "STATE_RUNNING"
+    assert normalized["running"] is False
+    assert normalized["available_for_run"] is True
+    assert normalized["protocol_state"] == "PROTOCOL_IDLE"
+    assert normalized["fake_or_demo_device"] is False
+    assert normalized["flow_cell"]["present"] is True
+    assert normalized["flow_cell"]["flow_cell_id"] == "FAK12345"
+    assert normalized["flow_cell"]["product_code"] == "MIN-106D"
+    assert normalized["flow_cell"]["user_specified_product_code"] == "Mk1D"
+    assert normalized["flow_cell"]["sample_rate"] == 5000
+
     rendered = str(normalized)
-    for secret in ("FAK12345", "MIN-106D", "Mk1D", "9503", "rpc_ports", "connection_error"):
+    for secret in ("9503", "rpc_ports", "connection_error"):
         assert secret not in rendered
 
 

@@ -22,6 +22,8 @@ export * from './molbioCloning';
 export * from './molbioPrimers';
 export * from './molbioPcr';
 export * from './ont';
+export * from './ontParityTypes';
+export * from './ontParity';
 export * from './ontRawSignal';
 export * from './ontSignalTypes';
 export * from './ontSignalComparisonTypes';

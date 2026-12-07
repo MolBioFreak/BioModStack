@@ -63,18 +63,54 @@ def test_device_status_filters_non_mk1d_and_redacts_raw_minknow_details(monkeypa
         lambda: {
             "implementation_status": "configured",
             "minknow": {"host": "PRIVATE-HOST", "output_directories": {"reads": "/private/output"}},
+            "host_info": {
+                "minknow_version": "6.10.22",
+                "bream_version": "8.10.20",
+                "basecaller_version": "7.13.13",
+                "protocol_configuration_version": "6.11.1",
+                "live_basecalling_supported": True,
+                "adaptive_sampling_supported": True,
+            },
+            "disk_space": {
+                "filesystem_id": "/dev/nvme0n1p1",
+                "mount_path": "/private/mount/minknow",
+                "bytes_available": 500_000_000_000,
+                "bytes_capacity": 1_000_000_000_000,
+                "bytes_used": 500_000_000_000,
+                "recommended_for_stopping": False,
+                "recommended_for_alert": False,
+            },
             "live_devices": [
                 {
-                    "position": "Mk1D safe label",
+                    "position": "PRO-001",
+                    "device_type": "promethion",
+                    "available_for_run": True,
+                    "flow_cell": {"present": True, "flow_cell_id": "PAO99999", "product_code": "FLO-PRO114M"},
+                },
+                {
+                    "position": "MN-10002",
+                    "device_type": "mk1b",
+                    "available_for_run": True,
+                    "flow_cell": {"present": True, "flow_cell_id": "FAW22222", "product_code": "FLO-MIN114"},
+                },
+                {
+                    "position": "MD-105428",
                     "device_type": "mk1d",
                     "available_for_run": True,
-                    "flow_cell": {"present": True, "flow_cell_id": "PRIVATE-FLOWCELL", "product_code": "PRIVATE-PRODUCT"},
+                    "flow_cell": {"present": True, "flow_cell_id": "FAX12345", "product_code": "FLO-MIN114"},
                     "output_directories": {"reads": "/private/output"},
                     "rpc_ports": {"secure": 9502},
-                    "current_protocol": {"protocol_id": "PRIVATE-PROTOCOL"},
+                    "connection_error": "internal grpc stacktrace /private/secret",
+                    "current_protocol": {
+                        "run_id": "run-safe-1",
+                        "protocol_id": "sequencing/sequencing_MIN114_DNA:FLO-MIN114:SQK-LSK114",
+                        "state": "PROTOCOL_RUNNING",
+                        "phase": "PHASE_SEQUENCING",
+                        "can_pause": True,
+                        "can_trigger_mux_scan": True,
+                    },
                     "protocol_runs": [{"raw": "PRIVATE-HISTORY"}],
                 },
-                {"position": "Mk1B must not escape", "device_type": "mk1b", "flow_cell": {"present": True}},
             ],
             "fake_or_demo_devices": False,
         },
@@ -82,17 +118,51 @@ def test_device_status_filters_non_mk1d_and_redacts_raw_minknow_details(monkeypa
 
     payload = get_device_control_status()
 
-    assert payload["live_devices"] == [{
-        "position": "Mk1D safe label",
-        "device_type": "mk1d",
-        "state": None,
-        "running": False,
-        "available_for_run": True,
-        "flow_cell": {"present": True},
-        "fake_or_demo_device": False,
-    }]
+    # All ONT device types are projected, with Mk1D/MinION primary types sorted ahead of PromethION.
+    assert [d["position"] for d in payload["live_devices"]] == ["MD-105428", "MN-10002", "PRO-001"]
+    assert [d["device_type"] for d in payload["live_devices"]] == ["mk1d", "mk1b", "promethion"]
+    assert payload["message"] == "MinKNOW device discovery is available."
+
+    # Safe operational metadata is exposed cleanly.
+    mk1d = payload["live_devices"][0]
+    assert mk1d["available_for_run"] is True
+    assert mk1d["fake_or_demo_device"] is False
+    assert mk1d["flow_cell"]["present"] is True
+    assert mk1d["flow_cell"]["flow_cell_id"] == "FAX12345"
+    assert mk1d["flow_cell"]["product_code"] == "FLO-MIN114"
+    assert mk1d["current_protocol"]["run_id"] == "run-safe-1"
+    assert mk1d["current_protocol"]["state"] == "PROTOCOL_RUNNING"
+    assert mk1d["current_protocol"]["can_pause"] is True
+    assert payload["host_info"] == {
+        "minknow_version": "6.10.22",
+        "bream_version": "8.10.20",
+        "basecaller_version": "7.13.13",
+        "protocol_configuration_version": "6.11.1",
+        "live_basecalling_supported": True,
+        "adaptive_sampling_supported": True,
+    }
+    assert payload["disk_space"] == {
+        "bytes_available": 500_000_000_000,
+        "bytes_capacity": 1_000_000_000_000,
+        "bytes_used": 500_000_000_000,
+        "recommended_for_stopping": False,
+        "recommended_for_alert": False,
+    }
+
+    # Sensitive/internal host details STILL NEVER leak.
     rendered = str(payload)
-    for secret in ("PRIVATE-HOST", "PRIVATE-FLOWCELL", "PRIVATE-PRODUCT", "/private/output", "PRIVATE-PROTOCOL", "PRIVATE-HISTORY", "Mk1B must not escape"):
+    for secret in (
+        "PRIVATE-HOST",
+        "/private/output",
+        "/private/mount/minknow",
+        "/dev/nvme0n1p1",
+        "9502",
+        "rpc_ports",
+        "PRIVATE-HISTORY",
+        "connection_error",
+        "internal grpc stacktrace",
+        "output_directories",
+    ):
         assert secret not in rendered
 
 

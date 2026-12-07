@@ -97,12 +97,17 @@ def _request_object(
     payload: dict[str, Any] | None = None,
     *,
     query: dict[str, Any] | None = None,
+    timeout: float | None = None,
 ) -> dict[str, Any]:
-    parsed = request_host_agent(method, path, payload, query=query)
+    parsed = request_host_agent(method, path, payload, query=query, timeout=timeout)
     if not isinstance(parsed, dict):
         base_url = host_agent_base_url() or "<unconfigured>"
         raise RuntimeError(f"Host Agent returned non-object JSON for {base_url}{path}: {parsed!r}")
     return parsed
+
+
+def _quote(segment: str) -> str:
+    return urllib.parse.quote(str(segment), safe="")
 
 
 def get_ont_status() -> dict[str, Any]:
@@ -114,5 +119,236 @@ def get_ont_positions() -> dict[str, Any]:
 
 
 def get_ont_position(position: str) -> dict[str, Any]:
-    quoted_position = urllib.parse.quote(str(position), safe="")
-    return _request_object("GET", f"/ont/positions/{quoted_position}")
+    return _request_object("GET", f"/ont/positions/{_quote(position)}")
+
+
+def refresh_ont_position(position: str) -> dict[str, Any]:
+    return _request_object("POST", f"/ont/positions/{_quote(position)}/refresh", {"confirm_refresh": True}, timeout=15.0)
+
+
+def restart_ont_position(position: str, *, confirm_restart: bool = True, force: bool = False) -> dict[str, Any]:
+    return _request_object(
+        "POST",
+        f"/ont/positions/{_quote(position)}/restart",
+        {"confirm_restart": bool(confirm_restart), "force": bool(force)},
+        timeout=30.0,
+    )
+
+
+def set_ont_position_temperature(position: str, *, temperature: float) -> dict[str, Any]:
+    return _request_object(
+        "POST",
+        f"/ont/positions/{_quote(position)}/temperature",
+        {"temperature": float(temperature)},
+        timeout=15.0,
+    )
+
+
+def set_ont_flow_cell_identity(
+    position: str,
+    *,
+    flow_cell_id: str | None = None,
+    product_code: str | None = None,
+) -> dict[str, Any]:
+    body: dict[str, Any] = {}
+    if flow_cell_id is not None:
+        body["flow_cell_id"] = flow_cell_id
+    if product_code is not None:
+        body["product_code"] = product_code
+    return _request_object("POST", f"/ont/positions/{_quote(position)}/flow-cell-identity", body, timeout=15.0)
+
+
+def increment_ont_flow_cell_use_count(position: str, *, confirm_increment: bool = True) -> dict[str, Any]:
+    return _request_object(
+        "POST",
+        f"/ont/positions/{_quote(position)}/flow-cell-wash",
+        {"confirm_increment": bool(confirm_increment)},
+        timeout=15.0,
+    )
+
+
+def add_ont_simulated_device(*, device_type: str, name: str | None = None) -> dict[str, Any]:
+    body: dict[str, Any] = {"device_type": device_type}
+    if name is not None:
+        body["name"] = name
+    return _request_object("POST", "/ont/simulated-devices", body, timeout=30.0)
+
+
+def remove_ont_simulated_device(name: str, *, confirm_remove: bool = True) -> dict[str, Any]:
+    return _request_object(
+        "POST",
+        f"/ont/simulated-devices/{_quote(name)}/remove",
+        {"confirm_remove": bool(confirm_remove)},
+        timeout=30.0,
+    )
+
+
+def begin_ont_flow_cell_check(position: str, *, confirm_start: bool = True) -> dict[str, Any]:
+    return _request_object(
+        "POST",
+        f"/ont/positions/{_quote(position)}/flow-cell-check",
+        {"confirm_start": bool(confirm_start)},
+        timeout=30.0,
+    )
+
+
+def list_ont_flow_cell_checks(position: str) -> dict[str, Any]:
+    return _request_object("GET", f"/ont/positions/{_quote(position)}/flow-cell-checks", timeout=20.0)
+
+
+def begin_ont_hardware_check(position: str, *, confirm_start: bool = True) -> dict[str, Any]:
+    return _request_object(
+        "POST",
+        f"/ont/positions/{_quote(position)}/hardware-check",
+        {"confirm_start": bool(confirm_start)},
+        timeout=30.0,
+    )
+
+
+def stop_ont_hardware_check(check_id: str, *, confirm_stop: bool = True) -> dict[str, Any]:
+    return _request_object(
+        "POST",
+        f"/ont/hardware-checks/{_quote(check_id)}/stop",
+        {"confirm_stop": bool(confirm_stop)},
+        timeout=20.0,
+    )
+
+
+def list_ont_hardware_checks(*, position: str | None = None) -> dict[str, Any]:
+    query = {"position": position} if position else None
+    return _request_object("GET", "/ont/hardware-checks", query=query, timeout=20.0)
+
+
+def get_ont_hardware_check_report(check_id: str) -> dict[str, Any]:
+    return _request_object("GET", f"/ont/hardware-checks/{_quote(check_id)}/report", timeout=30.0)
+
+
+def get_ont_protocol_options(
+    position: str,
+    *,
+    kit: str | None = None,
+    expansion_kits: list[str] | str | None = None,
+    protocol_id: str | None = None,
+    basecalling_enabled: bool = True,
+    run_hours: float | None = None,
+) -> dict[str, Any]:
+    query: dict[str, Any] = {"basecalling_enabled": "1" if basecalling_enabled else "0"}
+    if kit:
+        query["kit"] = kit
+    if expansion_kits:
+        query["expansion_kits"] = ",".join(expansion_kits) if isinstance(expansion_kits, list) else str(expansion_kits)
+    if protocol_id:
+        query["protocol_id"] = protocol_id
+    if run_hours is not None:
+        query["run_hours"] = run_hours
+    return _request_object("GET", f"/ont/positions/{_quote(position)}/protocol-options", query=query, timeout=30.0)
+
+
+def validate_ont_reference(*, reference_path: str, bed_path: str | None = None) -> dict[str, Any]:
+    body: dict[str, Any] = {"reference_path": reference_path}
+    if bed_path:
+        body["bed_path"] = bed_path
+    return _request_object("POST", "/ont/validate-reference", body, timeout=30.0)
+
+
+def start_ont_protocol(position: str, payload: dict[str, Any]) -> dict[str, Any]:
+    return _request_object("POST", f"/ont/positions/{_quote(position)}/protocol-runs", payload, timeout=60.0)
+
+
+def observe_ont_run(minknow_run_id: str) -> dict[str, Any]:
+    return _request_object("GET", f"/ont/runs/{_quote(minknow_run_id)}", timeout=20.0)
+
+
+def get_ont_run_live_stats(minknow_run_id: str, *, include_channels: bool = False) -> dict[str, Any]:
+    query = {"include_channels": "1"} if include_channels else None
+    return _request_object("GET", f"/ont/runs/{_quote(minknow_run_id)}/live", query=query, timeout=30.0)
+
+
+def pause_ont_run(minknow_run_id: str, *, confirm_pause: bool = True) -> dict[str, Any]:
+    return _request_object(
+        "POST",
+        f"/ont/runs/{_quote(minknow_run_id)}/pause",
+        {"confirm_pause": bool(confirm_pause)},
+        timeout=20.0,
+    )
+
+
+def resume_ont_run(minknow_run_id: str, *, confirm_resume: bool = True) -> dict[str, Any]:
+    return _request_object(
+        "POST",
+        f"/ont/runs/{_quote(minknow_run_id)}/resume",
+        {"confirm_resume": bool(confirm_resume)},
+        timeout=20.0,
+    )
+
+
+def trigger_ont_mux_scan(minknow_run_id: str, *, confirm_mux_scan: bool = True) -> dict[str, Any]:
+    return _request_object(
+        "POST",
+        f"/ont/runs/{_quote(minknow_run_id)}/mux-scan",
+        {"confirm_mux_scan": bool(confirm_mux_scan)},
+        timeout=20.0,
+    )
+
+
+def stop_ont_run(
+    minknow_run_id: str,
+    *,
+    confirm_stop: bool = True,
+    data_action: str | None = None,
+) -> dict[str, Any]:
+    body: dict[str, Any] = {"confirm_stop": bool(confirm_stop)}
+    if data_action:
+        body["data_action"] = data_action
+    return _request_object("POST", f"/ont/runs/{_quote(minknow_run_id)}/stop", body, timeout=30.0)
+
+
+def get_ont_run_until(minknow_run_id: str) -> dict[str, Any]:
+    return _request_object("GET", f"/ont/runs/{_quote(minknow_run_id)}/run-until", timeout=20.0)
+
+
+def update_ont_run_until(minknow_run_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+    return _request_object("POST", f"/ont/runs/{_quote(minknow_run_id)}/run-until", payload, timeout=20.0)
+
+
+def get_ont_run_report(minknow_run_id: str, *, report_format: str = "html") -> dict[str, Any]:
+    return _request_object(
+        "GET",
+        f"/ont/runs/{_quote(minknow_run_id)}/report",
+        query={"format": report_format},
+        timeout=30.0,
+    )
+
+
+def list_ont_position_runs(position: str) -> dict[str, Any]:
+    return _request_object("GET", f"/ont/positions/{_quote(position)}/runs", timeout=20.0)
+
+
+def get_ont_active_run_live_stats(position: str, *, include_channels: bool = False) -> dict[str, Any]:
+    query = {"include_channels": "1"} if include_channels else None
+    return _request_object("GET", f"/ont/positions/{_quote(position)}/active-run/live", query=query, timeout=30.0)
+
+
+def run_ont_active_run_action(position: str, action: str, payload: dict[str, Any]) -> dict[str, Any]:
+    return _request_object(
+        "POST",
+        f"/ont/positions/{_quote(position)}/active-run/{_quote(action)}",
+        payload,
+        timeout=30.0,
+    )
+
+
+def get_ont_active_run_until(position: str) -> dict[str, Any]:
+    return _request_object("GET", f"/ont/positions/{_quote(position)}/active-run/run-until", timeout=20.0)
+
+
+def update_ont_active_run_until(position: str, payload: dict[str, Any]) -> dict[str, Any]:
+    return _request_object("POST", f"/ont/positions/{_quote(position)}/active-run/run-until", payload, timeout=20.0)
+
+
+def list_ont_notifications() -> dict[str, Any]:
+    return _request_object("GET", "/ont/notifications", timeout=15.0)
+
+
+def mark_ont_notifications_read(ids: list[str]) -> dict[str, Any]:
+    return _request_object("POST", "/ont/notifications/mark-read", {"ids": list(ids)}, timeout=15.0)
