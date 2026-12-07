@@ -126,6 +126,14 @@ export type ProviderName = 'vast' | 'colab' | 'gcp';
 
 export type GcpProvisioningModel = 'SPOT' | 'FLEX_START' | 'STANDARD';
 export type GcpTerminationAction = 'DELETE' | 'STOP';
+export type GcpWorkerRole = 'compute_worker' | 'msa_server';
+export type GcpWorkflowPackId =
+    | 'structure_prediction'
+    | 'antibody_denovo'
+    | 'de_novo_design'
+    | 'nanopore'
+    | 'conformational_mapping'
+    | 'molecular_dynamics';
 
 export interface GcpQuotaSummary {
     quotas_available: boolean;
@@ -135,6 +143,8 @@ export interface GcpQuotaSummary {
     l4_preemptible: Record<string, number>;
     l4_standard: Record<string, number>;
     hyperdisk_balanced_gb: Record<string, number>;
+    local_ssd_g4_gb?: Record<string, number>;
+    local_ssd_g2_gb?: Record<string, number>;
     provisioning_availability: Record<string, Record<GcpProvisioningModel, boolean>>;
     notice: string | null;
 }
@@ -150,6 +160,7 @@ export interface GcpMachinePreset {
     memory_gb: number;
     disk_type: string;
     fractional: boolean;
+    max_local_ssds?: number;
     candidate_zones: string[];
     estimated_hourly_usd: Record<GcpProvisioningModel, number>;
     advisory: string | null;
@@ -162,6 +173,8 @@ export interface GcpProviderConfigStatus {
     auth_mode: string | null;
     default_zones: string[];
     default_g2_zones: string[];
+    all_us_g4_zones?: string[];
+    all_us_g2_zones?: string[];
     ssh_user: string;
     image_uri: string | null;
     quotas: GcpQuotaSummary;
@@ -174,6 +187,10 @@ export interface GcpCreateInstanceRequest {
     provisioning_model?: GcpProvisioningModel;
     termination_action?: GcpTerminationAction;
     zone?: string;
+    regions?: string[];
+    role?: GcpWorkerRole;
+    workflow_packs?: GcpWorkflowPackId[];
+    local_ssd_count?: number;
     boot_disk_gb?: number;
     max_run_duration_seconds?: number;
     request_valid_for_seconds?: number;
@@ -289,6 +306,9 @@ export interface DiscoveredExecutionTarget {
     rate_source?: string | null;
     disk_size_gb?: number | null;
     gcp_instance_id?: string | null;
+    worker_role?: GcpWorkerRole | null;
+    intended_packs?: string[] | null;
+    local_ssd_count?: number | null;
 }
 
 export interface RemoteTelemetrySample {

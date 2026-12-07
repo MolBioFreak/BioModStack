@@ -7,8 +7,10 @@ import {
     inferExecutionTargetProvider, isValidGcpMachinePreset, isValidGcpProviderConfig, readGcpTargetSummary,
     refreshGcpExecutionTargets, startGcpInstance, stopGcpInstance, type GcpCreateInstanceRequest,
 } from '../lib/api';
+import { formatGcpWorkflowPackLabel, LOCAL_SSD_GIB_PER_DISK } from '../lib/api/gcpAdvisor';
 import { ExecutionTargetPartitionEditor, formatPartitionSummary, readPartitionPolicy } from './ExecutionTargetPartitionEditor';
 import { GcpCreateVmModal } from './GcpCreateVmModal';
+import { IndependentProvisionPanel } from './dashboard/IndependentProvisionPanel';
 
 type ExecutionTargetsQuery = Pick<UseQueryResult<Awaited<ReturnType<typeof fetchExecutionTargets>>>, 'data' | 'error' | 'isError' | 'isSuccess'>;
 type VmActionKind = 'start' | 'stop' | 'delete';
@@ -61,6 +63,7 @@ export function GcpWorkerFleet({ executionTargetsQuery, compact = false }: { exe
     const [cardConfirm, setCardConfirm] = useState<CardConfirmState>(null);
     const [forceDetachTargetId, setForceDetachTargetId] = useState<string | null>(null);
     const [openPartitionTargetId, setOpenPartitionTargetId] = useState<string | null>(null);
+    const [openProvisionTargetId, setOpenProvisionTargetId] = useState<string | null>(null);
     const submittingAttachRef = useRef<Set<string>>(new Set());
     const [submittingAttachIds, setSubmittingAttachIds] = useState<ReadonlySet<string>>(() => new Set());
 
@@ -269,7 +272,10 @@ export function GcpWorkerFleet({ executionTargetsQuery, compact = false }: { exe
                                 const canAttach = !target.can_remove_from_list && !isReady && !isAttaching && !mutating && meta.isRunning && Boolean(target.host);
                                 const activeJobs = activeExecutionTargetJobIds(target).length;
                                 const partSummary = formatPartitionSummary(readPartitionPolicy(target));
+                                const isMsaServer = meta.workerRole === 'msa_server';
                                 const isPartOpen = openPartitionTargetId === target.id && !target.can_remove_from_list;
+                                const canProvision = isReady && !target.can_remove_from_list && !isMsaServer;
+                                const isProvisionOpen = canProvision && openProvisionTargetId === target.id;
                                 const blocked = mutating || isAttaching || hasPreload;
                                 const displayName = target.name ?? target.provider_instance_id;
                                 const activeConfirm = cardConfirm?.instanceId === target.provider_instance_id ? cardConfirm : null;
@@ -282,8 +288,16 @@ export function GcpWorkerFleet({ executionTargetsQuery, compact = false }: { exe
                                                     <span className={`h-2 w-2 shrink-0 rounded-full ${isReady ? 'bg-emerald-400' : isAttaching ? 'bg-sky-400 animate-pulse' : target.active ? 'bg-amber-400' : 'bg-slate-500'}`} aria-hidden="true" />
                                                     <span className="font-semibold text-[var(--text-primary)]">{target.name ?? `GCP ${target.provider_instance_id}`}</span>
                                                     <span className={isReady ? 'font-semibold text-emerald-300' : 'text-[var(--text-muted)]'}>{stateLabel}</span>
+                                                    <span className={`rounded-full border px-1.5 py-0.5 text-[10px] font-semibold ${isMsaServer ? 'border-violet-500/40 bg-violet-500/15 text-violet-200' : 'border-sky-500/35 bg-sky-500/10 text-sky-200'}`}>
+                                                        {isMsaServer ? 'MSA Server' : 'Compute Worker'}
+                                                    </span>
                                                     {meta.gcpStatus && <span className={`rounded-full border px-1.5 py-0.5 text-[10px] font-semibold ${gceBadgeCls(meta.gcpStatus)}`}>{meta.gcpStatus}</span>}
                                                     {meta.modelLabel && <span className="rounded-full border border-[var(--border-primary)] bg-[var(--bg-primary)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--text-secondary)]">{meta.modelLabel}</span>}
+                                                    {meta.localSsdCount != null && meta.localSsdCount > 0 && (
+                                                        <span className="rounded-full border border-cyan-500/40 bg-cyan-500/10 px-1.5 py-0.5 text-[10px] font-medium text-cyan-200">
+                                                            {meta.localSsdCount} × {LOCAL_SSD_GIB_PER_DISK} GiB NVMe
+                                                        </span>
+                                                    )}
                                                     {meta.preempted && <span className="rounded-full border border-amber-500/40 bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-amber-200">Preempted</span>}
                                                     {isReady && <span className="text-xs text-[var(--text-muted)]">{activeJobs === 0 ? 'idle' : `${activeJobs} active job${activeJobs === 1 ? '' : 's'}`}</span>}
                                                 </div>
@@ -296,6 +310,11 @@ export function GcpWorkerFleet({ executionTargetsQuery, compact = false }: { exe
                                                     {isReady && meta.containerBackend && <span className="text-[var(--text-muted)]">· {meta.containerBackend}</span>}
                                                     {partSummary && <span className="text-[var(--text-muted)]">· {partSummary}</span>}
                                                 </div>
+                                                {meta.intendedPacks.length > 0 && (
+                                                    <div className="mt-1 text-xs text-[var(--text-muted)]">
+                                                        Intended packs: {meta.intendedPacks.map(formatGcpWorkflowPackLabel).join(', ')}
+                                                    </div>
+                                                )}
                                                 {target.setup && (target.active || target.setup.phase !== 'ready') && (
                                                     <div role="status" className={`mt-1 text-xs ${target.setup.phase === 'failed' ? 'text-red-300' : 'text-[var(--text-muted)]'}`}>Setup · {target.setup.phase}: {target.setup.message}</div>
                                                 )}
@@ -326,6 +345,12 @@ export function GcpWorkerFleet({ executionTargetsQuery, compact = false }: { exe
                                                         title={!meta.isRunning ? `VM must be RUNNING before attaching (GCE status: ${meta.gcpStatus ?? 'unknown'})` : !target.host ? 'Waiting for external IP address before attaching' : undefined}
                                                         className={`${ACT_BTN} border-emerald-500/40 bg-emerald-500/10 text-emerald-200 disabled:opacity-40`}>
                                                         {isAttaching ? 'Attaching…' : target.active ? 'Retry setup' : 'Attach worker'}
+                                                    </button>
+                                                )}
+                                                {canProvision && (
+                                                    <button type="button" aria-expanded={isProvisionOpen} onClick={() => setOpenProvisionTargetId((c) => (c === target.id ? null : target.id))}
+                                                        className={`${ACT_BTN} border-emerald-500/35 bg-emerald-500/10 text-emerald-200 hover:bg-emerald-500/20`}>
+                                                        Provision
                                                     </button>
                                                 )}
                                                 {!target.can_remove_from_list && (
@@ -365,6 +390,13 @@ export function GcpWorkerFleet({ executionTargetsQuery, compact = false }: { exe
                                             />
                                         )}
                                         {isPartOpen && <ExecutionTargetPartitionEditor key={target.id} target={target} formatError={formatRemoteTargetApiError} />}
+                                        {isProvisionOpen && (
+                                            <IndependentProvisionPanel
+                                                target={target}
+                                                onChanged={() => queryClient.invalidateQueries({ queryKey: ['execution-targets'] })}
+                                                inventoryVisible={isProvisionOpen}
+                                            />
+                                        )}
                                     </div>
                                 );
                             })}

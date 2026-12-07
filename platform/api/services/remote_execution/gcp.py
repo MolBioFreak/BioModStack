@@ -22,6 +22,8 @@ import httpx
 from .contracts import (
     GCP_INSTANCE_NAME_PATTERN,
     GCP_MACHINE_TYPE_PATTERN,
+    GCP_REGION_PATTERN,
+    GCP_WORKFLOW_PACK_IDS,
     GCP_ZONE_PATTERN,
     DiscoveredExecutionTarget,
     ExecutionTargetInventoryResponse,
@@ -29,6 +31,7 @@ from .contracts import (
     GcpMachinePreset,
     GcpProviderConfigStatus,
     GcpQuotaSummary,
+    GcpWorkerRole,
     SSHEndpoint,
 )
 from .transport import RemoteTransportError, private_key_path
@@ -87,6 +90,40 @@ DEFAULT_G2_ZONES: tuple[str, ...] = (
     "us-central1-b",
     "us-central1-c",
 )
+ALL_US_G4_ZONES: tuple[str, ...] = (
+    "us-central1-b",
+    "us-central1-c",
+    "us-central1-f",
+    "us-south1-a",
+    "us-south1-b",
+    "us-east5-a",
+    "us-east5-b",
+    "us-east5-c",
+    "us-east1-b",
+    "us-east1-d",
+    "us-east4-b",
+    "us-east4-c",
+    "us-west1-a",
+    "us-west1-b",
+    "us-west1-c",
+    "us-west3-a",
+    "us-west4-a",
+    "us-west4-b",
+    "us-west4-c",
+)
+ALL_US_G2_ZONES: tuple[str, ...] = (
+    "us-central1-a",
+    "us-central1-b",
+    "us-central1-c",
+    "us-east1-b",
+    "us-east1-c",
+    "us-east4-a",
+    "us-east4-c",
+    "us-west1-a",
+    "us-west1-b",
+    "us-west4-a",
+    "us-west4-c",
+)
 DEFAULT_SSH_USER = "bmsworker"
 DEFAULT_IMAGE_URI = (
     "projects/deeplearning-platform-release/global/images/family/"
@@ -101,6 +138,7 @@ GCP_LABEL_KEY_PATTERN = r"^[a-z][a-z0-9_-]{0,62}$"
 GCP_OPERATION_NAME_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$"
 
 _PROJECT_RE = re.compile(GCP_PROJECT_PATTERN)
+_REGION_RE = re.compile(GCP_REGION_PATTERN)
 _ZONE_RE = re.compile(GCP_ZONE_PATTERN)
 _INSTANCE_NAME_RE = re.compile(GCP_INSTANCE_NAME_PATTERN)
 _MACHINE_TYPE_RE = re.compile(GCP_MACHINE_TYPE_PATTERN)
@@ -124,6 +162,8 @@ _QUOTA_ID_GPUS_PER_FAMILY = "GPUS-PER-GPU-FAMILY-per-project-region"
 _QUOTA_ID_L4_STANDARD = "NVIDIA-L4-GPUS-per-project-region"
 _QUOTA_ID_L4_PREEMPTIBLE = "PREEMPTIBLE-NVIDIA-L4-GPUS-per-project-region"
 _QUOTA_ID_HYPERDISK_BALANCED_GB = "HDB-TOTAL-GB-per-project-region"
+_QUOTA_ID_LOCAL_SSD_PER_VM_FAMILY = "LOCAL-SSD-TOTAL-GB-PER-VM-FAMILY-per-project-region"
+_VALID_WORKFLOW_PACK_IDS: frozenset[str] = frozenset(GCP_WORKFLOW_PACK_IDS)
 
 _FRACTIONAL_G4_ADVISORY = (
     "Fractional G4 shapes require us-central1-b and a -grid-gcp vGPU guest driver "
@@ -189,6 +229,7 @@ class _MachineSpec:
     disk_type: str
     fractional: bool
     estimated_hourly_usd: Mapping[str, float]
+    max_local_ssds: int = 0
     advisory: str | None = None
     in_presets: bool = False
 
@@ -206,6 +247,7 @@ _MACHINE_SPECS: dict[str, _MachineSpec] = {
         disk_type="hyperdisk-balanced",
         fractional=False,
         estimated_hourly_usd={"SPOT": 1.738, "FLEX_START": 2.250, "STANDARD": 4.500},
+        max_local_ssds=4,
         advisory=None,
         in_presets=True,
     ),
@@ -221,6 +263,7 @@ _MACHINE_SPECS: dict[str, _MachineSpec] = {
         disk_type="hyperdisk-balanced",
         fractional=True,
         estimated_hourly_usd={"SPOT": 0.999, "FLEX_START": 1.294, "STANDARD": 2.588},
+        max_local_ssds=2,
         advisory=_FRACTIONAL_G4_ADVISORY,
         in_presets=True,
     ),
@@ -236,6 +279,7 @@ _MACHINE_SPECS: dict[str, _MachineSpec] = {
         disk_type="hyperdisk-balanced",
         fractional=True,
         estimated_hourly_usd={"SPOT": 0.500, "FLEX_START": 0.647, "STANDARD": 1.294},
+        max_local_ssds=1,
         advisory=_FRACTIONAL_G4_ADVISORY,
         in_presets=True,
     ),
@@ -251,6 +295,7 @@ _MACHINE_SPECS: dict[str, _MachineSpec] = {
         disk_type="hyperdisk-balanced",
         fractional=False,
         estimated_hourly_usd={"SPOT": 3.476, "FLEX_START": 4.500, "STANDARD": 9.000},
+        max_local_ssds=8,
         advisory=None,
         in_presets=True,
     ),
@@ -266,6 +311,7 @@ _MACHINE_SPECS: dict[str, _MachineSpec] = {
         disk_type="pd-balanced",
         fractional=False,
         estimated_hourly_usd={"SPOT": 0.511, "FLEX_START": 0.854, "STANDARD": 0.854},
+        max_local_ssds=1,
         advisory=_G2_FLEX_START_ADVISORY,
         in_presets=True,
     ),
@@ -281,6 +327,7 @@ _MACHINE_SPECS: dict[str, _MachineSpec] = {
         disk_type="pd-balanced",
         fractional=False,
         estimated_hourly_usd={"SPOT": 0.599, "FLEX_START": 1.000, "STANDARD": 1.000},
+        max_local_ssds=1,
         advisory=_G2_FLEX_START_ADVISORY,
         in_presets=True,
     ),
@@ -297,6 +344,7 @@ _MACHINE_SPECS: dict[str, _MachineSpec] = {
         disk_type="hyperdisk-balanced",
         fractional=True,
         estimated_hourly_usd={"SPOT": 0.250, "FLEX_START": 0.324, "STANDARD": 0.647},
+        max_local_ssds=0,
         advisory=_FRACTIONAL_G4_ADVISORY,
         in_presets=False,
     ),
@@ -312,6 +360,7 @@ _MACHINE_SPECS: dict[str, _MachineSpec] = {
         disk_type="hyperdisk-balanced",
         fractional=False,
         estimated_hourly_usd={"SPOT": 6.952, "FLEX_START": 9.000, "STANDARD": 18.000},
+        max_local_ssds=16,
         advisory=None,
         in_presets=False,
     ),
@@ -327,6 +376,7 @@ _MACHINE_SPECS: dict[str, _MachineSpec] = {
         disk_type="hyperdisk-balanced",
         fractional=False,
         estimated_hourly_usd={"SPOT": 13.904, "FLEX_START": 18.000, "STANDARD": 36.000},
+        max_local_ssds=32,
         advisory=None,
         in_presets=False,
     ),
@@ -342,6 +392,7 @@ _MACHINE_SPECS: dict[str, _MachineSpec] = {
         disk_type="pd-balanced",
         fractional=False,
         estimated_hourly_usd={},
+        max_local_ssds=0,
         advisory=_G2_FLEX_START_ADVISORY,
         in_presets=False,
     ),
@@ -357,6 +408,7 @@ _MACHINE_SPECS: dict[str, _MachineSpec] = {
         disk_type="pd-balanced",
         fractional=False,
         estimated_hourly_usd={},
+        max_local_ssds=1,
         advisory=_G2_FLEX_START_ADVISORY,
         in_presets=False,
     ),
@@ -372,6 +424,7 @@ _MACHINE_SPECS: dict[str, _MachineSpec] = {
         disk_type="pd-balanced",
         fractional=False,
         estimated_hourly_usd={},
+        max_local_ssds=2,
         advisory=_G2_FLEX_START_ADVISORY,
         in_presets=False,
     ),
@@ -387,6 +440,7 @@ _MACHINE_SPECS: dict[str, _MachineSpec] = {
         disk_type="pd-balanced",
         fractional=False,
         estimated_hourly_usd={},
+        max_local_ssds=2,
         advisory=_G2_FLEX_START_ADVISORY,
         in_presets=False,
     ),
@@ -402,6 +456,7 @@ _MACHINE_SPECS: dict[str, _MachineSpec] = {
         disk_type="pd-balanced",
         fractional=False,
         estimated_hourly_usd={},
+        max_local_ssds=4,
         advisory=_G2_FLEX_START_ADVISORY,
         in_presets=False,
     ),
@@ -417,6 +472,7 @@ _MACHINE_SPECS: dict[str, _MachineSpec] = {
         disk_type="pd-balanced",
         fractional=False,
         estimated_hourly_usd={},
+        max_local_ssds=8,
         advisory=_G2_FLEX_START_ADVISORY,
         in_presets=False,
     ),
@@ -473,6 +529,12 @@ def validate_zone(zone: str) -> str:
     if not isinstance(zone, str) or not _ZONE_RE.fullmatch(zone):
         raise ValueError("Invalid GCP zone")
     return zone
+
+
+def validate_region(region: str) -> str:
+    if not isinstance(region, str) or not _REGION_RE.fullmatch(region):
+        raise ValueError("Invalid GCP region")
+    return region
 
 
 def validate_instance_name(name: str) -> str:
@@ -543,17 +605,65 @@ def is_fractional_g4(machine_type: str) -> bool:
     return machine_type.strip().lower() in {"g4-standard-6", "g4-standard-12", "g4-standard-24"}
 
 
+def max_local_ssds_for_machine(machine_type: str) -> int:
+    """Return the maximum number of NVMe Local SSD partitions supported by a machine shape."""
+    spec = _MACHINE_SPECS.get(machine_type.strip().lower())
+    return spec.max_local_ssds if spec is not None else 0
+
+
+def _merge_zone_order(primary: Sequence[str], catalog: Sequence[str]) -> list[str]:
+    merged: list[str] = []
+    for zone in (*primary, *catalog):
+        if zone not in merged:
+            merged.append(zone)
+    return merged
+
+
 def candidate_zones_for_machine(
     machine_type: str,
     *,
     default_zones: Sequence[str] = DEFAULT_G4_ZONES,
     default_g2_zones: Sequence[str] = DEFAULT_G2_ZONES,
+    regions: Sequence[str] | None = None,
+    include_all_us: bool = False,
 ) -> list[str]:
-    """Return ordered candidate zones for the requested machine shape."""
+    """Return ordered candidate zones for the requested machine shape and optional regions."""
     clean = machine_type.strip().lower()
-    if clean.startswith("g2-"):
+    is_g2 = clean.startswith("g2-")
+    if regions:
+        clean_regions: list[str] = []
+        for raw_region in regions:
+            reg = validate_region(raw_region)
+            if reg not in clean_regions:
+                clean_regions.append(reg)
+        if is_g2:
+            pool = _merge_zone_order(default_g2_zones, ALL_US_G2_ZONES)
+        else:
+            pool = _merge_zone_order(default_zones, ALL_US_G4_ZONES)
+            if is_fractional_g4(clean) and "us-central1-b" in pool:
+                pool = ["us-central1-b", *[z for z in pool if z != "us-central1-b"]]
+        matched: list[str] = []
+        for region in clean_regions:
+            for z in pool:
+                if zone_to_region(z) == region and z not in matched:
+                    matched.append(z)
+        if not matched:
+            raise ValueError(
+                f"None of the requested GCP regions ({', '.join(clean_regions)}) "
+                f"support machine type {clean}"
+            )
+        return matched
+
+    if is_g2:
+        if include_all_us:
+            return _merge_zone_order(default_g2_zones, ALL_US_G2_ZONES)
         return list(default_g2_zones)
-    zones = list(default_zones)
+
+    zones = (
+        _merge_zone_order(default_zones, ALL_US_G4_ZONES)
+        if include_all_us
+        else list(default_zones)
+    )
     if is_fractional_g4(clean):
         if "us-central1-b" in zones:
             return ["us-central1-b", *[z for z in zones if z != "us-central1-b"]]
@@ -591,11 +701,13 @@ def list_machine_presets(
                 vcpus=spec.vcpus,
                 memory_gb=spec.memory_gb,
                 disk_type=spec.disk_type,
+                max_local_ssds=max_local_ssds_for_machine(spec.machine_type),
                 fractional=spec.fractional,
                 candidate_zones=candidate_zones_for_machine(
                     spec.machine_type,
                     default_zones=default_zones,
                     default_g2_zones=default_g2_zones,
+                    include_all_us=True,
                 ),
                 estimated_hourly_usd=dict(spec.estimated_hourly_usd),
                 advisory=spec.advisory,
@@ -1377,6 +1489,7 @@ def _extract_regional_quota(
     regions: Sequence[str],
     *,
     gpu_family: str | None = None,
+    vm_family: str | None = None,
 ) -> dict[str, int]:
     """Extract per-region quota limits from Cloud Quotas dimensionsInfos[] (most-specific first)."""
     result = {region: 0 for region in regions}
@@ -1393,6 +1506,11 @@ def _extract_regional_quota(
         dims = entry.get("dimensions")
         dims_map = dims if isinstance(dims, dict) else {}
         if gpu_family is not None and dims_map.get("gpu_family") != gpu_family:
+            continue
+        if (
+            vm_family is not None
+            and str(dims_map.get("vm_family") or "").strip().upper() != vm_family.upper()
+        ):
             continue
         filtered_entries.append(entry)
 
@@ -1477,6 +1595,8 @@ async def get_provider_config(
     oauth_transport: Any = None,
 ) -> GcpProviderConfigStatus:
     """Return GCP provider status, live Cloud Quotas summary, and machine presets."""
+    all_us_g4_zones = list(ALL_US_G4_ZONES)
+    all_us_g2_zones = list(ALL_US_G2_ZONES)
     if not is_configured():
         default_zones = _parse_zones_env_safe("BMS_GCP_DEFAULT_ZONES", DEFAULT_G4_ZONES)
         default_g2_zones = _parse_zones_env_safe("BMS_GCP_DEFAULT_G2_ZONES", DEFAULT_G2_ZONES)
@@ -1487,6 +1607,8 @@ async def get_provider_config(
             auth_mode="unconfigured",
             default_zones=list(default_zones),
             default_g2_zones=list(default_g2_zones),
+            all_us_g4_zones=all_us_g4_zones,
+            all_us_g2_zones=all_us_g2_zones,
             ssh_user=_parse_ssh_user_safe(),
             image_uri=_parse_image_uri_safe(),
             quotas=GcpQuotaSummary(
@@ -1512,6 +1634,8 @@ async def get_provider_config(
             auth_mode="unconfigured",
             default_zones=list(default_zones),
             default_g2_zones=list(default_g2_zones),
+            all_us_g4_zones=all_us_g4_zones,
+            all_us_g2_zones=all_us_g2_zones,
             ssh_user=_parse_ssh_user_safe(),
             image_uri=_parse_image_uri_safe(),
             quotas=GcpQuotaSummary(quotas_available=False, notice=str(exc)),
@@ -1540,6 +1664,8 @@ async def get_provider_config(
             auth_mode="unconfigured",
             default_zones=list(config.default_zones),
             default_g2_zones=list(config.default_g2_zones),
+            all_us_g4_zones=all_us_g4_zones,
+            all_us_g2_zones=all_us_g2_zones,
             ssh_user=config.ssh_user,
             image_uri=config.image_uri,
             quotas=GcpQuotaSummary(quotas_available=False, notice=str(exc)),
@@ -1547,7 +1673,7 @@ async def get_provider_config(
             message=str(exc),
         )
 
-    quota_ids = (
+    core_quota_ids = (
         _QUOTA_ID_GPUS_ALL_REGIONS,
         _QUOTA_ID_RTX_PRO_6000_PREEMPTIBLE,
         _QUOTA_ID_GPUS_PER_FAMILY,
@@ -1555,6 +1681,7 @@ async def get_provider_config(
         _QUOTA_ID_L4_PREEMPTIBLE,
         _QUOTA_ID_HYPERDISK_BALANCED_GB,
     )
+    quota_ids = (*core_quota_ids, _QUOTA_ID_LOCAL_SSD_PER_VM_FAMILY)
 
     try:
         async with _use_api_client(http_client) as client:
@@ -1577,6 +1704,8 @@ async def get_provider_config(
             auth_mode=auth_mode,
             default_zones=list(config.default_zones),
             default_g2_zones=list(config.default_g2_zones),
+            all_us_g4_zones=all_us_g4_zones,
+            all_us_g2_zones=all_us_g2_zones,
             ssh_user=config.ssh_user,
             image_uri=config.image_uri,
             quotas=GcpQuotaSummary(
@@ -1587,8 +1716,10 @@ async def get_provider_config(
             message="GCP Compute Engine configured (quota inspection unavailable)",
         )
 
-    statuses = [item[0] for item in results]
-    if "unauthorized" in statuses:
+    results_by_id = dict(zip(quota_ids, results))
+    all_statuses = [item[0] for item in results]
+    core_statuses = [results_by_id[qid][0] for qid in core_quota_ids]
+    if "unauthorized" in all_statuses:
         return GcpProviderConfigStatus(
             configured=True,
             available=False,
@@ -1596,6 +1727,8 @@ async def get_provider_config(
             auth_mode=auth_mode,
             default_zones=list(config.default_zones),
             default_g2_zones=list(config.default_g2_zones),
+            all_us_g4_zones=all_us_g4_zones,
+            all_us_g2_zones=all_us_g2_zones,
             ssh_user=config.ssh_user,
             image_uri=config.image_uri,
             quotas=GcpQuotaSummary(
@@ -1605,7 +1738,7 @@ async def get_provider_config(
             presets=presets,
             message="GCP credentials were rejected (HTTP 401)",
         )
-    if "forbidden" in statuses:
+    if "forbidden" in core_statuses:
         return GcpProviderConfigStatus(
             configured=True,
             available=True,
@@ -1613,6 +1746,8 @@ async def get_provider_config(
             auth_mode=auth_mode,
             default_zones=list(config.default_zones),
             default_g2_zones=list(config.default_g2_zones),
+            all_us_g4_zones=all_us_g4_zones,
+            all_us_g2_zones=all_us_g2_zones,
             ssh_user=config.ssh_user,
             image_uri=config.image_uri,
             quotas=GcpQuotaSummary(
@@ -1627,8 +1762,8 @@ async def get_provider_config(
         )
 
     payloads = {quota_id: item[1] for quota_id, item in zip(quota_ids, results)}
-    g4_regions = _unique_regions(config.default_zones)
-    g2_regions = _unique_regions(config.default_g2_zones)
+    g4_regions = _unique_regions((*config.default_zones, *ALL_US_G4_ZONES))
+    g2_regions = _unique_regions((*config.default_g2_zones, *ALL_US_G2_ZONES))
 
     gpus_all_regions = _extract_global_quota(payloads[_QUOTA_ID_GPUS_ALL_REGIONS])
     rtx_preemptible = _extract_regional_quota(
@@ -1662,6 +1797,22 @@ async def get_provider_config(
         g4_regions,
     )
 
+    local_ssd_status, local_ssd_payload = results_by_id[_QUOTA_ID_LOCAL_SSD_PER_VM_FAMILY]
+    if local_ssd_status == "ok" and local_ssd_payload is not None:
+        local_ssd_g4_gb = _extract_regional_quota(
+            local_ssd_payload,
+            g4_regions,
+            vm_family="G4",
+        )
+        local_ssd_g2_gb = _extract_regional_quota(
+            local_ssd_payload,
+            g2_regions,
+            vm_family="G2",
+        )
+    else:
+        local_ssd_g4_gb = {}
+        local_ssd_g2_gb = {}
+
     global_ok = gpus_all_regions != 0
     g4_preemptible_ok = global_ok and any(v != 0 for v in rtx_preemptible.values())
     g4_standard_ok = global_ok and any(v != 0 for v in rtx_standard.values())
@@ -1676,6 +1827,8 @@ async def get_provider_config(
         l4_preemptible=l4_preemptible,
         l4_standard=l4_standard,
         hyperdisk_balanced_gb=hyperdisk_gb,
+        local_ssd_g4_gb=local_ssd_g4_gb,
+        local_ssd_g2_gb=local_ssd_g2_gb,
         provisioning_availability={
             "g4": {
                 "SPOT": g4_preemptible_ok,
@@ -1698,6 +1851,8 @@ async def get_provider_config(
         auth_mode=auth_mode,
         default_zones=list(config.default_zones),
         default_g2_zones=list(config.default_g2_zones),
+        all_us_g4_zones=all_us_g4_zones,
+        all_us_g2_zones=all_us_g2_zones,
         ssh_user=config.ssh_user,
         image_uri=config.image_uri,
         quotas=quotas,
@@ -1792,6 +1947,13 @@ def build_insert_payload(
     clean_label_key = validate_label_key(label_key)
     clean_pubkey = _validate_ssh_public_key(ssh_public_key)
 
+    max_local_ssds = max_local_ssds_for_machine(clean_machine)
+    if request.local_ssd_count > max_local_ssds:
+        raise ValueError(
+            f"Requested {request.local_ssd_count} Local SSD(s) exceeds maximum "
+            f"{max_local_ssds} supported by {clean_machine}"
+        )
+
     disk_type = boot_disk_type_for_machine(clean_machine)
     init_params: dict[str, Any] = {
         "diskType": f"zones/{clean_zone}/diskTypes/{disk_type}",
@@ -1812,6 +1974,44 @@ def build_insert_payload(
     elif request.provisioning_model == "FLEX_START":
         scheduling["maxRunDuration"] = {"seconds": str(request.max_run_duration_seconds)}
         scheduling["instanceTerminationAction"] = request.termination_action
+    if (
+        request.local_ssd_count > 0
+        and request.provisioning_model in {"SPOT", "FLEX_START"}
+        and request.termination_action == "STOP"
+    ):
+        scheduling["onInstanceStopAction"] = {"discardLocalSsd": True}
+
+    disks: list[dict[str, Any]] = [
+        {
+            "type": "PERSISTENT",
+            "boot": True,
+            "autoDelete": True,
+            "initializeParams": init_params,
+        }
+    ]
+    for _ in range(request.local_ssd_count):
+        disks.append(
+            {
+                "type": "SCRATCH",
+                "autoDelete": True,
+                "interface": "NVME",
+                "initializeParams": {
+                    "diskType": f"zones/{clean_zone}/diskTypes/local-ssd",
+                },
+            }
+        )
+
+    metadata_items: list[dict[str, str]] = [
+        {"key": "ssh-keys", "value": f"{clean_ssh_user}:{clean_pubkey}"},
+        {"key": "block-project-ssh-keys", "value": "true"},
+        {"key": "enable-oslogin", "value": "FALSE"},
+    ]
+    if request.workflow_packs:
+        metadata_items.append(
+            {"key": "bms-intended-packs", "value": ",".join(request.workflow_packs)}
+        )
+
+    role_label = "msa-server" if request.role == "msa_server" else "compute-worker"
 
     payload: dict[str, Any] = {
         "name": clean_name,
@@ -1829,14 +2029,7 @@ def build_insert_payload(
                 ],
             }
         ],
-        "disks": [
-            {
-                "type": "PERSISTENT",
-                "boot": True,
-                "autoDelete": True,
-                "initializeParams": init_params,
-            }
-        ],
+        "disks": disks,
         # Preserve default Compute Engine SA (required for fractional G4 vGPU auth).
         "serviceAccounts": [
             {
@@ -1845,14 +2038,11 @@ def build_insert_payload(
             }
         ],
         "metadata": {
-            "items": [
-                {"key": "ssh-keys", "value": f"{clean_ssh_user}:{clean_pubkey}"},
-                {"key": "block-project-ssh-keys", "value": "true"},
-                {"key": "enable-oslogin", "value": "FALSE"},
-            ]
+            "items": metadata_items,
         },
         "labels": {
             clean_label_key: "true",
+            "bms-role": role_label,
         },
     }
 
@@ -2002,6 +2192,70 @@ def _is_owned_or_discoverable_gpu(item: Mapping[str, Any], config: GcpConfig) ->
     return False
 
 
+def _extract_worker_role(item: Mapping[str, Any]) -> GcpWorkerRole | None:
+    labels = item.get("labels")
+    if not isinstance(labels, dict):
+        return None
+    raw_role = str(labels.get("bms-role") or "").strip().lower()
+    if raw_role == "msa-server":
+        return "msa_server"
+    if raw_role == "compute-worker":
+        return "compute_worker"
+    return None
+
+
+def _extract_intended_packs(item: Mapping[str, Any]) -> list[str] | None:
+    metadata = item.get("metadata")
+    if not isinstance(metadata, dict):
+        return None
+    items = metadata.get("items")
+    if not isinstance(items, list):
+        return None
+    for entry in items:
+        if not isinstance(entry, dict):
+            continue
+        if entry.get("key") != "bms-intended-packs":
+            continue
+        raw_val = entry.get("value")
+        if not isinstance(raw_val, str) or not raw_val.strip():
+            return None
+        packs: list[str] = []
+        for token in raw_val.split(","):
+            pack = token.strip()
+            if pack in _VALID_WORKFLOW_PACK_IDS and pack not in packs:
+                packs.append(pack)
+        return packs if packs else None
+    return None
+
+
+def _extract_local_ssd_count(item: Mapping[str, Any]) -> int:
+    disks = item.get("disks")
+    if not isinstance(disks, list):
+        return 0
+    count = 0
+    for disk in disks:
+        if not isinstance(disk, dict):
+            continue
+        if str(disk.get("type") or "").strip().upper() == "SCRATCH":
+            count += 1
+            continue
+        source = str(disk.get("source") or "").lower()
+        direct_disk_type = str(disk.get("diskType") or "").lower()
+        init_params = disk.get("initializeParams")
+        init_disk_type = (
+            str(init_params.get("diskType") or "").lower()
+            if isinstance(init_params, dict)
+            else ""
+        )
+        if (
+            "local-ssd" in source
+            or "local-ssd" in direct_disk_type
+            or "local-ssd" in init_disk_type
+        ):
+            count += 1
+    return min(count, 32)
+
+
 def _normalize_instance(
     item: Mapping[str, Any],
     *,
@@ -2066,6 +2320,9 @@ def _normalize_instance(
         rate_source=rate_source,
         disk_size_gb=_extract_boot_disk_size_gb(item),
         gcp_instance_id=gcp_instance_id,
+        worker_role=_extract_worker_role(item),
+        intended_packs=_extract_intended_packs(item),
+        local_ssd_count=_extract_local_ssd_count(item),
         raw={},
     )
 
@@ -2311,6 +2568,14 @@ async def create_instance(
     if not request.confirm:
         raise ValueError("Creating a GCP instance requires confirm=True")
 
+    clean_machine = validate_machine_type(request.machine_type)
+    max_local_ssds = max_local_ssds_for_machine(clean_machine)
+    if request.local_ssd_count > max_local_ssds:
+        raise ValueError(
+            f"Requested {request.local_ssd_count} Local SSD(s) exceeds maximum "
+            f"{max_local_ssds} supported by {clean_machine}"
+        )
+
     cfg = config if config is not None else load_config()
     if ssh_public_key is not None:
         pubkey = _validate_ssh_public_key(ssh_public_key)
@@ -2319,12 +2584,20 @@ async def create_instance(
 
     if request.zone == "auto":
         candidate_zones = candidate_zones_for_machine(
-            request.machine_type,
+            clean_machine,
             default_zones=cfg.default_zones,
             default_g2_zones=cfg.default_g2_zones,
+            regions=request.regions or None,
         )
     else:
-        candidate_zones = [validate_zone(request.zone)]
+        clean_zone = validate_zone(request.zone)
+        if request.regions:
+            clean_regions = [validate_region(r) for r in request.regions]
+            if zone_to_region(clean_zone) not in clean_regions:
+                raise ValueError(
+                    f"Zone '{clean_zone}' is outside requested regions ({', '.join(clean_regions)})"
+                )
+        candidate_zones = [clean_zone]
 
     if not candidate_zones:
         raise GcpConfigurationError("No candidate GCP zones are configured")

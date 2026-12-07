@@ -110,10 +110,15 @@ def _gce_instance_json(
     labels: dict[str, str] | None = None,
     guest_accelerators: list[dict[str, Any]] | None = None,
     status_message: str | None = None,
+    metadata_items: list[dict[str, str]] | None = None,
+    extra_disks: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     iface: dict[str, Any] = {"network": "global/networks/default"}
     if nat_ip is not None:
         iface["accessConfigs"] = [{"name": "External NAT", "type": "ONE_TO_ONE_NAT", "natIP": nat_ip}]
+    disks: list[dict[str, Any]] = [{"boot": True, "diskSizeGb": str(disk_size_gb)}]
+    if extra_disks:
+        disks.extend(extra_disks)
     item: dict[str, Any] = {
         "id": gcp_id,
         "name": name,
@@ -123,10 +128,12 @@ def _gce_instance_json(
         "creationTimestamp": "2026-12-06T10:00:00.000-08:00",
         "lastStartTimestamp": "2026-12-06T10:01:00.000-08:00",
         "networkInterfaces": [iface],
-        "disks": [{"boot": True, "diskSizeGb": str(disk_size_gb)}],
+        "disks": disks,
         "scheduling": {"provisioningModel": provisioning_model},
         "labels": {"bms-worker": "true"} if labels is None else labels,
     }
+    if metadata_items is not None:
+        item["metadata"] = {"items": metadata_items}
     if guest_accelerators is not None:
         item["guestAccelerators"] = guest_accelerators
     if status_message is not None:
@@ -147,6 +154,9 @@ def _discovered_gcp(
     gcp_instance_id: str = "1000000000001",
     disk_size_gb: int = 200,
     preempted: bool = False,
+    worker_role: str | None = None,
+    intended_packs: list[str] | None = None,
+    local_ssd_count: int | None = None,
 ) -> DiscoveredExecutionTarget:
     endpoints = [SSHEndpoint(host=host, port=port)] if host and port else []
     return DiscoveredExecutionTarget(
@@ -172,6 +182,9 @@ def _discovered_gcp(
         rate_source="estimate",
         disk_size_gb=disk_size_gb,
         gcp_instance_id=gcp_instance_id,
+        worker_role=worker_role,
+        intended_packs=intended_packs,
+        local_ssd_count=local_ssd_count,
     )
 
 
@@ -985,13 +998,24 @@ async def test_c2_cloud_quotas_direct_get_dimensions_and_fallback(tmp_path: Path
 
     assert status.configured is True and status.available is True and status.auth_mode == "service_account"
     assert any("quotaInfos/GPUS-PER-GPU-FAMILY-per-project-region" in p for p in requested_paths)
+    assert status.all_us_g4_zones == list(gcp.ALL_US_G4_ZONES)
+    assert status.all_us_g2_zones == list(gcp.ALL_US_G2_ZONES)
     assert status.quotas.quotas_available is True
     assert status.quotas.gpus_all_regions == 2
-    assert status.quotas.rtx_pro_6000_preemptible == {"us-central1": 4, "us-east5": 1}
-    assert status.quotas.rtx_pro_6000_standard == {"us-central1": 0, "us-east5": 0}
-    assert status.quotas.l4_standard == {"us-central1": 1}
-    assert status.quotas.l4_preemptible == {"us-central1": 0}
-    assert status.quotas.hyperdisk_balanced_gb == {"us-central1": 500, "us-east5": 500}
+    expected_g4_regions = {"us-central1", "us-south1", "us-east5", "us-east1", "us-east4", "us-west1", "us-west3", "us-west4"}
+    expected_g2_regions = {"us-central1", "us-east1", "us-east4", "us-west1", "us-west4"}
+    assert set(status.quotas.rtx_pro_6000_preemptible) == expected_g4_regions
+    assert status.quotas.rtx_pro_6000_preemptible["us-central1"] == 4
+    assert status.quotas.rtx_pro_6000_preemptible["us-east5"] == 1
+    assert all(status.quotas.rtx_pro_6000_preemptible[r] == 0 for r in expected_g4_regions - {"us-central1", "us-east5"})
+    assert status.quotas.rtx_pro_6000_standard == {r: 0 for r in expected_g4_regions}
+    assert set(status.quotas.l4_standard) == expected_g2_regions
+    assert status.quotas.l4_standard["us-central1"] == 1
+    assert all(status.quotas.l4_standard[r] == 0 for r in expected_g2_regions - {"us-central1"})
+    assert status.quotas.l4_preemptible == {r: 0 for r in expected_g2_regions}
+    assert status.quotas.hyperdisk_balanced_gb == {r: 500 for r in expected_g4_regions}
+    assert status.quotas.local_ssd_g4_gb == {}
+    assert status.quotas.local_ssd_g2_gb == {}
     # Flex-start maps to PREEMPTIBLE quota, not Standard quota!
     assert status.quotas.provisioning_availability["g4"] == {"SPOT": True, "FLEX_START": True, "STANDARD": False}
     assert status.quotas.provisioning_availability["g2"] == {"SPOT": False, "FLEX_START": False, "STANDARD": True}
@@ -1050,7 +1074,8 @@ def test_c3_insert_payload_g4_flex_start_g2_fractional_and_normalization():
     assert meta["enable-oslogin"] == "FALSE"
     assert meta["block-project-ssh-keys"] == "true"
     assert meta["ssh-keys"] == f"bmsworker:{TEST_PUBKEY}"
-    assert spot_body["labels"] == {"bms-worker": "true"}
+    assert "bms-intended-packs" not in meta
+    assert spot_body["labels"] == {"bms-worker": "true", "bms-role": "compute-worker"}
 
     # Boot disk range 50..450 GB validated on contract.
     with pytest.raises(ValueError):
@@ -1745,3 +1770,595 @@ async def test_c6_capture_host_key_retry_early_boot_ssh_retry_and_host_runtime_p
         with pytest.raises(targets.ExecutionTargetError, match="Remote SSH host key changed"):
             await targets.finish_activation(session, tid)
     assert mismatch_calls == 1
+
+
+# ---------------------------------------------------------------------------
+# C7: Multi-Region Sweep, Worker Roles, Intended Packs, Local SSDs & Quotas
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_c7_multiregion_sweep_validation_and_preset_catalog(
+    db_factory, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    factory, _ = db_factory
+    app = _make_app(factory)
+
+    # 1. Request contract validates GCP_REGION_PATTERN, deduplicates preserving order, and enforces zone in regions.
+    dedup_req = GcpCreateInstanceRequest(
+        zone="auto",
+        regions=["us-south1", "us-east5", "us-south1"],
+        confirm=True,
+    )
+    assert dedup_req.regions == ["us-south1", "us-east5"]
+
+    for bad_regions in (["us-central1-b"], ["US-SOUTH1"], ["bad_region"], [""]):
+        with pytest.raises(ValueError):
+            GcpCreateInstanceRequest(zone="auto", regions=bad_regions, confirm=True)
+
+    with pytest.raises(ValueError, match="not in requested regions"):
+        GcpCreateInstanceRequest(
+            zone="us-central1-b",
+            regions=["us-south1", "us-east5"],
+            confirm=True,
+        )
+
+    valid_pinned = GcpCreateInstanceRequest(
+        zone="us-south1-a",
+        regions=["us-south1", "us-east5"],
+        confirm=True,
+    )
+    assert valid_pinned.zone == "us-south1-a" and valid_pinned.regions == ["us-south1", "us-east5"]
+
+    # 2. candidate_zones_for_machine multi-region filtering & G2 rejection.
+    assert gcp.candidate_zones_for_machine(
+        "g4-standard-48",
+        default_zones=("us-central1-b",),
+        regions=["us-south1", "us-east5"],
+    ) == ["us-south1-a", "us-south1-b", "us-east5-a", "us-east5-b", "us-east5-c"]
+
+    assert gcp.candidate_zones_for_machine(
+        "g2-standard-8",
+        regions=["us-east4", "us-west1"],
+    ) == ["us-east4-a", "us-east4-c", "us-west1-a", "us-west1-b"]
+
+    with pytest.raises(ValueError, match="support machine type g2-standard-8"):
+        gcp.candidate_zones_for_machine("g2-standard-8", regions=["us-south1"])
+
+    # 3. list_machine_presets exposes all verified US zones (defaults first, fractional G4 keeps us-central1-b first) & max_local_ssds.
+    presets = {
+        p.machine_type: p
+        for p in gcp.list_machine_presets(
+            default_zones=("us-east5-a", "us-central1-c"),
+            default_g2_zones=("us-west1-a",),
+        )
+    }
+    assert presets["g4-standard-48"].candidate_zones[:2] == ["us-east5-a", "us-central1-c"]
+    assert len(presets["g4-standard-48"].candidate_zones) == len(gcp.ALL_US_G4_ZONES)
+    assert set(presets["g4-standard-48"].candidate_zones) == set(gcp.ALL_US_G4_ZONES)
+    assert presets["g4-standard-24"].candidate_zones[0] == "us-central1-b"
+    assert presets["g4-standard-12"].candidate_zones[0] == "us-central1-b"
+    assert presets["g2-standard-8"].candidate_zones[0] == "us-west1-a"
+    assert len(presets["g2-standard-8"].candidate_zones) == len(gcp.ALL_US_G2_ZONES)
+    assert set(presets["g2-standard-8"].candidate_zones) == set(gcp.ALL_US_G2_ZONES)
+    assert {k: v.max_local_ssds for k, v in presets.items()} == {
+        "g4-standard-48": 4,
+        "g4-standard-24": 2,
+        "g4-standard-12": 1,
+        "g4-standard-96": 8,
+        "g2-standard-8": 1,
+        "g2-standard-12": 1,
+    }
+
+    # 4. Live-mocked create_instance sweeps ONLY us-south1-a/b then us-east5-a/b/c (never default us-central1-*).
+    sa_path = _generate_sa_json(tmp_path / "sa-multiregion.json", project_id=TEST_PROJECT)
+    monkeypatch.setenv("BMS_GCP_CREDENTIALS_PATH", str(sa_path))
+    monkeypatch.setenv("BMS_GCP_DEFAULT_ZONES", "us-central1-b,us-central1-c")
+    oauth_transport = httpx.MockTransport(
+        lambda _req: httpx.Response(200, json={"access_token": "ya29.mr-test", "expires_in": 3600})
+    )
+    attempted_insert_zones: list[str] = []
+
+    def _mr_handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if request.method == "POST" and path.endswith("/instances"):
+            zone = path.split("/zones/")[1].split("/")[0]
+            attempted_insert_zones.append(zone)
+            if zone != "us-east5-c":
+                return httpx.Response(
+                    404,
+                    json={
+                        "error": {
+                            "message": f"Zone {zone} resource pool exhausted",
+                            "errors": [{"reason": "ZONE_RESOURCE_POOL_EXHAUSTED"}],
+                        }
+                    },
+                )
+            return httpx.Response(200, json={"name": f"op-{zone}", "status": "DONE"})
+        if request.method == "GET" and "/zones/us-east5-c/instances/bms-mr-1" in path:
+            return httpx.Response(
+                200,
+                json=_gce_instance_json(zone="us-east5-c", name="bms-mr-1", gcp_id="5000000000001"),
+            )
+        return httpx.Response(404, json={"error": {"message": f"unexpected {request.method} {path}"}})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_mr_handler)) as client:
+        created = await gcp.create_instance(
+            GcpCreateInstanceRequest(
+                machine_type="g4-standard-48",
+                zone="auto",
+                regions=["us-south1", "us-east5"],
+                name="bms-mr-1",
+                confirm=True,
+            ),
+            http_client=client,
+            oauth_transport=oauth_transport,
+            ssh_public_key=TEST_PUBKEY,
+            poll_interval_seconds=0.0,
+        )
+    assert attempted_insert_zones == [
+        "us-south1-a",
+        "us-south1-b",
+        "us-east5-a",
+        "us-east5-b",
+        "us-east5-c",
+    ]
+    assert created.zone == "us-east5-c"
+    assert created.provider_instance_id == "us-east5-c:bms-mr-1"
+
+    # Unsupported G2 region raises ValueError without calling Compute API.
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _r: pytest.fail("must not call GCE API for unsupported region"))
+    ) as client:
+        with pytest.raises(ValueError, match="support machine type g2-standard-8"):
+            await gcp.create_instance(
+                GcpCreateInstanceRequest(
+                    machine_type="g2-standard-8",
+                    zone="auto",
+                    regions=["us-south1"],
+                    confirm=True,
+                ),
+                http_client=client,
+                oauth_transport=oauth_transport,
+                ssh_public_key=TEST_PUBKEY,
+            )
+
+    # HTTP route surfaces ValueError for unsupported region as 400 and zone/region mismatch as 422.
+    monkeypatch.setattr(gcp, "resolve_controller_ssh_public_key", lambda: TEST_PUBKEY)
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as http_client:
+        resp_bad_region = await http_client.post(
+            "/api/execution-targets/providers/gcp/instances",
+            json={"machine_type": "g2-standard-8", "zone": "auto", "regions": ["us-south1"], "confirm": True},
+        )
+        assert resp_bad_region.status_code == 400
+        resp_mismatch = await http_client.post(
+            "/api/execution-targets/providers/gcp/instances",
+            json={"machine_type": "g4-standard-48", "zone": "us-central1-b", "regions": ["us-south1"], "confirm": True},
+        )
+        assert resp_mismatch.status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_c7_msa_server_role_and_local_ssd_payload_validation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    # 1. Exact per-machine Local SSD limits across G4 and G2 shapes.
+    expected_limits = {
+        "g4-standard-6": 0,
+        "g4-standard-12": 1,
+        "g4-standard-24": 2,
+        "g4-standard-48": 4,
+        "g4-standard-96": 8,
+        "g4-standard-192": 16,
+        "g4-standard-384": 32,
+        "g2-standard-4": 0,
+        "g2-standard-8": 1,
+        "g2-standard-12": 1,
+        "g2-standard-16": 1,
+        "g2-standard-24": 2,
+        "g2-standard-32": 2,
+        "g2-standard-48": 4,
+        "g2-standard-96": 8,
+        "n2-standard-16": 0,
+    }
+    for mtype, limit in expected_limits.items():
+        assert gcp.max_local_ssds_for_machine(mtype) == limit
+
+    # 2. role="msa_server" + local_ssd_count=4 on g4-standard-48 with termination_action="STOP".
+    msa_req = GcpCreateInstanceRequest(
+        machine_type="g4-standard-48",
+        provisioning_model="SPOT",
+        termination_action="STOP",
+        zone="us-central1-b",
+        role="msa_server",
+        local_ssd_count=4,
+        confirm=True,
+    )
+    msa_body = gcp.build_insert_payload(
+        msa_req,
+        zone="us-central1-b",
+        instance_name="bms-msa-1",
+        ssh_user="bmsworker",
+        ssh_public_key=TEST_PUBKEY,
+        image_uri=gcp.DEFAULT_IMAGE_URI,
+    )
+    assert msa_body["labels"] == {"bms-worker": "true", "bms-role": "msa-server"}
+    assert len(msa_body["disks"]) == 5
+    assert msa_body["disks"][0]["type"] == "PERSISTENT" and msa_body["disks"][0]["boot"] is True
+    expected_ssd = {
+        "type": "SCRATCH",
+        "autoDelete": True,
+        "interface": "NVME",
+        "initializeParams": {"diskType": "zones/us-central1-b/diskTypes/local-ssd"},
+    }
+    assert msa_body["disks"][1:] == [expected_ssd] * 4
+    assert msa_body["scheduling"]["instanceTerminationAction"] == "STOP"
+    assert msa_body["scheduling"]["onInstanceStopAction"] == {"discardLocalSsd": True}
+
+    # FLEX_START + STOP + local_ssd_count>0 also includes onInstanceStopAction.discardLocalSsd=True.
+    flex_stop_body = gcp.build_insert_payload(
+        GcpCreateInstanceRequest(
+            machine_type="g4-standard-48",
+            provisioning_model="FLEX_START",
+            termination_action="STOP",
+            zone="us-central1-b",
+            local_ssd_count=2,
+            confirm=True,
+        ),
+        zone="us-central1-b",
+        instance_name="bms-msa-flex",
+        ssh_user="bmsworker",
+        ssh_public_key=TEST_PUBKEY,
+        image_uri=gcp.DEFAULT_IMAGE_URI,
+    )
+    assert flex_stop_body["scheduling"]["onInstanceStopAction"] == {"discardLocalSsd": True}
+
+    # DELETE termination or local_ssd_count=0 omits onInstanceStopAction.
+    del_body = gcp.build_insert_payload(
+        GcpCreateInstanceRequest(
+            machine_type="g4-standard-48",
+            provisioning_model="SPOT",
+            termination_action="DELETE",
+            local_ssd_count=4,
+            confirm=True,
+        ),
+        zone="us-central1-b",
+        instance_name="bms-msa-del",
+        ssh_user="bmsworker",
+        ssh_public_key=TEST_PUBKEY,
+        image_uri=gcp.DEFAULT_IMAGE_URI,
+    )
+    assert "onInstanceStopAction" not in del_body["scheduling"]
+
+    no_ssd_stop_body = gcp.build_insert_payload(
+        GcpCreateInstanceRequest(
+            machine_type="g4-standard-48",
+            provisioning_model="SPOT",
+            termination_action="STOP",
+            local_ssd_count=0,
+            confirm=True,
+        ),
+        zone="us-central1-b",
+        instance_name="bms-nossd-stop",
+        ssh_user="bmsworker",
+        ssh_public_key=TEST_PUBKEY,
+        image_uri=gcp.DEFAULT_IMAGE_URI,
+    )
+    assert "onInstanceStopAction" not in no_ssd_stop_body["scheduling"]
+
+    # 3. Rejects local_ssd_count exceeding machine limit in BOTH build_insert_payload and create_instance.
+    over_48 = GcpCreateInstanceRequest(machine_type="g4-standard-48", local_ssd_count=5, confirm=True)
+    with pytest.raises(ValueError, match="exceeds maximum 4"):
+        gcp.build_insert_payload(
+            over_48,
+            zone="us-central1-b",
+            instance_name="bms-bad-ssd1",
+            ssh_user="bmsworker",
+            ssh_public_key=TEST_PUBKEY,
+            image_uri=gcp.DEFAULT_IMAGE_URI,
+        )
+    with pytest.raises(ValueError, match="exceeds maximum 4"):
+        await gcp.create_instance(over_48, ssh_public_key=TEST_PUBKEY)
+
+    over_6 = GcpCreateInstanceRequest(machine_type="g4-standard-6", local_ssd_count=1, confirm=True)
+    with pytest.raises(ValueError, match="exceeds maximum 0"):
+        gcp.build_insert_payload(
+            over_6,
+            zone="us-central1-b",
+            instance_name="bms-bad-ssd2",
+            ssh_user="bmsworker",
+            ssh_public_key=TEST_PUBKEY,
+            image_uri=gcp.DEFAULT_IMAGE_URI,
+        )
+    with pytest.raises(ValueError, match="exceeds maximum 0"):
+        await gcp.create_instance(over_6, ssh_public_key=TEST_PUBKEY)
+
+    # 4. Normalize MSA server GCE instance JSON back onto DiscoveredExecutionTarget.
+    normalized = gcp._normalize_instance(
+        _gce_instance_json(
+            name="bms-msa-1",
+            labels={"bms-worker": "true", "bms-role": "msa-server"},
+            extra_disks=[
+                {"type": "SCRATCH", "interface": "NVME", "deviceName": f"local-ssd-{i}", "diskSizeGb": "375"}
+                for i in range(4)
+            ],
+        ),
+        ssh_user="bmsworker",
+    )
+    assert normalized.worker_role == "msa_server"
+    assert normalized.intended_packs is None
+    assert normalized.local_ssd_count == 4
+
+
+@pytest.mark.asyncio
+async def test_c7_compute_worker_workflow_packs_normalization_and_sqlite_projection(
+    db_factory, monkeypatch: pytest.MonkeyPatch
+):
+    factory, _ = db_factory
+    app = _make_app(factory)
+
+    # 1. Deduplication of workflow_packs + compute_worker label & metadata emission.
+    req = GcpCreateInstanceRequest(
+        machine_type="g4-standard-48",
+        role="compute_worker",
+        workflow_packs=["structure_prediction", "de_novo_design", "structure_prediction"],
+        local_ssd_count=2,
+        confirm=True,
+    )
+    assert req.workflow_packs == ["structure_prediction", "de_novo_design"]
+
+    body = gcp.build_insert_payload(
+        req,
+        zone="us-central1-b",
+        instance_name="bms-cw-1",
+        ssh_user="bmsworker",
+        ssh_public_key=TEST_PUBKEY,
+        image_uri=gcp.DEFAULT_IMAGE_URI,
+    )
+    assert body["labels"] == {"bms-worker": "true", "bms-role": "compute-worker"}
+    meta_map = {item["key"]: item["value"] for item in body["metadata"]["items"]}
+    assert meta_map["bms-intended-packs"] == "structure_prediction,de_novo_design"
+
+    # 2. Normalization filters valid pack IDs & counts SCRATCH + local-ssd source/diskType disks.
+    raw_instance = _gce_instance_json(
+        zone="us-central1-b",
+        name="bms-cw-1",
+        gcp_id="6000000000001",
+        labels={"bms-worker": "true", "bms-role": "compute-worker"},
+        metadata_items=[
+            {"key": "bms-intended-packs", "value": "structure_prediction, bogus_pack, de_novo_design, structure_prediction"},
+        ],
+        extra_disks=[
+            {"type": "SCRATCH", "interface": "NVME"},
+            {"diskType": "zones/us-central1-b/diskTypes/local-ssd"},
+        ],
+    )
+    discovered = gcp._normalize_instance(raw_instance, ssh_user="bmsworker")
+    assert discovered.worker_role == "compute_worker"
+    assert discovered.intended_packs == ["structure_prediction", "de_novo_design"]
+    assert discovered.local_ssd_count == 2
+
+    # 3. Persisted via refresh_gcp_targets and projected via SQLite status_query & GET /api/execution-targets.
+    monkeypatch.setattr(
+        gcp,
+        "list_owned_inventory",
+        lambda: asyncio.sleep(
+            0,
+            result=ExecutionTargetInventoryResponse(
+                provider="gcp",
+                available=True,
+                credential_configured=True,
+                message="ok",
+                instances=[discovered],
+            ),
+        ),
+    )
+    async with factory() as session:
+        await targets.refresh_gcp_targets(session)
+
+    def _forbid_full_load(*_args, **_kwargs):
+        pytest.fail("status_query loaded full ExecutionTarget ORM row")
+
+    event.listen(ExecutionTarget, "load", _forbid_full_load)
+    try:
+        async with factory() as session:
+            for include_obs in (True, False):
+                rows = (
+                    await session.execute(
+                        targets.status_query(include_observations=include_obs).where(
+                            ExecutionTarget.id == "gcp:us-central1-b:bms-cw-1"
+                        )
+                    )
+                ).mappings().all()
+                assert len(rows) == 1
+                projected = targets._status_row(rows[0])
+                assert projected.provider_metadata["gcp"]["worker_role"] == "compute_worker"
+                assert projected.provider_metadata["gcp"]["intended_packs"] == [
+                    "structure_prediction",
+                    "de_novo_design",
+                ]
+                assert projected.provider_metadata["gcp"]["local_ssd_count"] == 2
+                resp = targets._target_response(projected)
+                assert resp.capabilities["worker_role"] == "compute_worker"
+                assert resp.capabilities["intended_packs"] == ["structure_prediction", "de_novo_design"]
+                assert resp.capabilities["local_ssd_count"] == 2
+
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as http_client:
+            list_resp = await http_client.get("/api/execution-targets")
+            assert list_resp.status_code == 200
+            items = [it for it in list_resp.json() if it["id"] == "gcp:us-central1-b:bms-cw-1"]
+            assert len(items) == 1
+            caps = items[0]["capabilities"]
+            assert caps["worker_role"] == "compute_worker"
+            assert caps["intended_packs"] == ["structure_prediction", "de_novo_design"]
+            assert caps["local_ssd_count"] == 2
+    finally:
+        event.remove(ExecutionTarget, "load", _forbid_full_load)
+
+    # 4. Recreating the VM with a new gcp_instance_id and msa_server role (no packs) clears stale intended_packs.
+    recreated = gcp._normalize_instance(
+        _gce_instance_json(
+            zone="us-central1-b",
+            name="bms-cw-1",
+            gcp_id="6000000000002",
+            labels={"bms-worker": "true", "bms-role": "msa-server"},
+            extra_disks=[{"type": "SCRATCH", "interface": "NVME"} for _ in range(4)],
+        ),
+        ssh_user="bmsworker",
+    )
+    monkeypatch.setattr(
+        gcp,
+        "list_owned_inventory",
+        lambda: asyncio.sleep(
+            0,
+            result=ExecutionTargetInventoryResponse(
+                provider="gcp",
+                available=True,
+                credential_configured=True,
+                message="ok",
+                instances=[recreated],
+            ),
+        ),
+    )
+    async with factory() as session:
+        await targets.refresh_gcp_targets(session)
+        status_resp = await targets.target_status(session, "gcp:us-central1-b:bms-cw-1")
+        assert status_resp.capabilities["worker_role"] == "msa_server"
+        assert "intended_packs" not in status_resp.capabilities
+        assert status_resp.capabilities["local_ssd_count"] == 4
+
+
+@pytest.mark.asyncio
+async def test_c7_cloud_quotas_local_ssd_and_all_us_regions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    sa_path = _generate_sa_json(tmp_path / "sa-ssd-quotas.json", project_id=TEST_PROJECT)
+    monkeypatch.setenv("BMS_GCP_CREDENTIALS_PATH", str(sa_path))
+    oauth_transport = httpx.MockTransport(
+        lambda _req: httpx.Response(200, json={"access_token": "ya29.ssd-quota-test", "expires_in": 3600})
+    )
+
+    expected_g4_regions = [
+        "us-central1",
+        "us-south1",
+        "us-east5",
+        "us-east1",
+        "us-east4",
+        "us-west1",
+        "us-west3",
+        "us-west4",
+    ]
+    expected_g2_regions = [
+        "us-central1",
+        "us-east1",
+        "us-east4",
+        "us-west1",
+        "us-west4",
+    ]
+
+    requested_qids: list[str] = []
+
+    def _quota_handler(request: httpx.Request) -> httpx.Response:
+        qid = request.url.path.rsplit("/", 1)[-1]
+        requested_qids.append(qid)
+        if qid == "GPUS-ALL-REGIONS-per-project":
+            return httpx.Response(200, json={"dimensionsInfos": [{"dimensions": {}, "details": {"value": "4"}}]})
+        if qid == "PREEMPTIBLE-NVIDIA-RTX-PRO-6000-GPUS-per-project-region":
+            return httpx.Response(
+                200,
+                json={
+                    "dimensionsInfos": [
+                        {"dimensions": {}, "applicableLocations": ["global"], "details": {"value": "2"}},
+                        {"dimensions": {"region": "us-west4"}, "details": {"value": "8"}},
+                    ]
+                },
+            )
+        if qid == "GPUS-PER-GPU-FAMILY-per-project-region":
+            return httpx.Response(
+                200,
+                json={
+                    "dimensionsInfos": [
+                        {"dimensions": {"gpu_family": "NVIDIA_RTX_PRO_6000", "region": "us-west1"}, "details": {"value": "1"}},
+                        {"dimensions": {"gpu_family": "NVIDIA_L4"}, "applicableLocations": ["global"], "details": {"value": "2"}},
+                    ]
+                },
+            )
+        if qid == "NVIDIA-L4-GPUS-per-project-region":
+            return httpx.Response(200, json={"dimensionsInfos": []})
+        if qid == "PREEMPTIBLE-NVIDIA-L4-GPUS-per-project-region":
+            return httpx.Response(
+                200,
+                json={"dimensionsInfos": [{"dimensions": {"region": "us-east4"}, "details": {"value": "4"}}]},
+            )
+        if qid == "HDB-TOTAL-GB-per-project-region":
+            return httpx.Response(
+                200,
+                json={"dimensionsInfos": [{"dimensions": {}, "applicableLocations": ["global"], "details": {"value": "4096"}}]},
+            )
+        if qid == "LOCAL-SSD-TOTAL-GB-PER-VM-FAMILY-per-project-region":
+            return httpx.Response(
+                200,
+                json={
+                    "dimensionsInfos": [
+                        {
+                            "dimensions": {"vm_family": "G4"},
+                            "applicableLocations": expected_g4_regions,
+                            "details": {"value": "12000"},
+                        },
+                        {
+                            "dimensions": {"vm_family": "G4", "region": "us-central1"},
+                            "details": {"value": "24000"},
+                        },
+                        {
+                            "dimensions": {"vm_family": "G2"},
+                            "applicableLocations": ["global"],
+                            "details": {"value": "9000"},
+                        },
+                        {
+                            "dimensions": {"vm_family": "G2", "region": "us-west1"},
+                            "details": {"value": "3000"},
+                        },
+                    ]
+                },
+            )
+        return httpx.Response(404)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_quota_handler)) as client:
+        status = await gcp.get_provider_config(http_client=client, oauth_transport=oauth_transport)
+
+    assert len(requested_qids) == 7
+    assert "LOCAL-SSD-TOTAL-GB-PER-VM-FAMILY-per-project-region" in requested_qids
+    assert status.all_us_g4_zones == list(gcp.ALL_US_G4_ZONES)
+    assert status.all_us_g2_zones == list(gcp.ALL_US_G2_ZONES)
+    assert list(status.quotas.rtx_pro_6000_preemptible.keys()) == expected_g4_regions
+    assert list(status.quotas.rtx_pro_6000_standard.keys()) == expected_g4_regions
+    assert list(status.quotas.hyperdisk_balanced_gb.keys()) == expected_g4_regions
+    assert list(status.quotas.local_ssd_g4_gb.keys()) == expected_g4_regions
+    assert list(status.quotas.l4_preemptible.keys()) == expected_g2_regions
+    assert list(status.quotas.l4_standard.keys()) == expected_g2_regions
+    assert list(status.quotas.local_ssd_g2_gb.keys()) == expected_g2_regions
+
+    assert status.quotas.rtx_pro_6000_preemptible["us-west4"] == 8
+    assert status.quotas.rtx_pro_6000_preemptible["us-west3"] == 2
+    assert status.quotas.rtx_pro_6000_standard["us-west1"] == 1
+    assert status.quotas.rtx_pro_6000_standard["us-south1"] == 0
+    assert status.quotas.l4_preemptible["us-east4"] == 4
+    assert status.quotas.l4_preemptible["us-west4"] == 0
+    assert status.quotas.local_ssd_g4_gb["us-central1"] == 24000
+    assert status.quotas.local_ssd_g4_gb["us-south1"] == 12000
+    assert status.quotas.local_ssd_g4_gb["us-west4"] == 12000
+    assert status.quotas.local_ssd_g2_gb["us-west1"] == 3000
+    assert status.quotas.local_ssd_g2_gb["us-central1"] == 9000
+
+    # 400 / 404 / 403 on LOCAL-SSD-TOTAL-GB-PER-VM-FAMILY-per-project-region degrades gracefully to empty dicts.
+    for code in (400, 404, 403):
+        def _degraded_local_ssd_handler(request: httpx.Request, _code: int = code) -> httpx.Response:
+            qid = request.url.path.rsplit("/", 1)[-1]
+            if qid == "LOCAL-SSD-TOTAL-GB-PER-VM-FAMILY-per-project-region":
+                return httpx.Response(_code, json={"error": {"message": f"http {_code}"}})
+            return _quota_handler(request)
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(_degraded_local_ssd_handler)) as client:
+            res = await gcp.get_provider_config(http_client=client, oauth_transport=oauth_transport)
+        assert res.quotas.quotas_available is True
+        assert res.quotas.local_ssd_g4_gb == {}
+        assert res.quotas.local_ssd_g2_gb == {}
+        assert res.quotas.rtx_pro_6000_preemptible["us-west4"] == 8

@@ -14,9 +14,27 @@ ProviderName = Literal["vast", "colab", "gcp"]
 REGISTERED_PROVIDERS: tuple[str, ...] = ("vast", "colab", "gcp")
 GcpProvisioningModel = Literal["SPOT", "FLEX_START", "STANDARD"]
 GcpTerminationAction = Literal["DELETE", "STOP"]
+GCP_REGION_PATTERN = r"^[a-z]+-[a-z]+[0-9]$"
 GCP_ZONE_PATTERN = r"^[a-z]+-[a-z]+[0-9]-[a-z]$"
 GCP_INSTANCE_NAME_PATTERN = r"^[a-z]([-a-z0-9]{0,61}[a-z0-9])?$"
 GCP_MACHINE_TYPE_PATTERN = r"^[a-z][a-z0-9-]{2,62}$"
+GcpWorkerRole = Literal["compute_worker", "msa_server"]
+GcpWorkflowPackId = Literal[
+    "structure_prediction",
+    "antibody_denovo",
+    "de_novo_design",
+    "nanopore",
+    "conformational_mapping",
+    "molecular_dynamics",
+]
+GCP_WORKFLOW_PACK_IDS: tuple[GcpWorkflowPackId, ...] = (
+    "structure_prediction",
+    "antibody_denovo",
+    "de_novo_design",
+    "nanopore",
+    "conformational_mapping",
+    "molecular_dynamics",
+)
 
 
 def _clean_relative_posix_path(value: str, *, field: str) -> str:
@@ -82,6 +100,9 @@ class DiscoveredExecutionTarget(StrictModel):
     rate_source: str | None = Field(default=None, max_length=32)
     disk_size_gb: int | None = Field(default=None, ge=0)
     gcp_instance_id: str | None = Field(default=None, max_length=64)
+    worker_role: GcpWorkerRole | None = None
+    intended_packs: list[str] | None = None
+    local_ssd_count: int | None = Field(default=None, ge=0, le=32)
     raw: dict[str, Any] = Field(default_factory=dict)
 
 
@@ -458,6 +479,8 @@ class GcpQuotaSummary(StrictModel):
     l4_preemptible: dict[str, int] = Field(default_factory=dict)
     l4_standard: dict[str, int] = Field(default_factory=dict)
     hyperdisk_balanced_gb: dict[str, int] = Field(default_factory=dict)
+    local_ssd_g4_gb: dict[str, int] = Field(default_factory=dict)
+    local_ssd_g2_gb: dict[str, int] = Field(default_factory=dict)
     provisioning_availability: dict[str, dict[str, bool]] = Field(default_factory=dict)
     notice: str | None = None
 
@@ -472,6 +495,7 @@ class GcpMachinePreset(StrictModel):
     vcpus: int = Field(ge=1)
     memory_gb: int = Field(ge=1)
     disk_type: str
+    max_local_ssds: int = Field(default=0, ge=0, le=32)
     fractional: bool = False
     candidate_zones: list[str] = Field(default_factory=list)
     estimated_hourly_usd: dict[str, float] = Field(default_factory=dict)
@@ -485,6 +509,8 @@ class GcpProviderConfigStatus(StrictModel):
     auth_mode: str = "unconfigured"
     default_zones: list[str] = Field(default_factory=list)
     default_g2_zones: list[str] = Field(default_factory=list)
+    all_us_g4_zones: list[str] = Field(default_factory=list)
+    all_us_g2_zones: list[str] = Field(default_factory=list)
     ssh_user: str = "bmsworker"
     image_uri: str = ""
     quotas: GcpQuotaSummary
@@ -497,6 +523,10 @@ class GcpCreateInstanceRequest(StrictModel):
     provisioning_model: GcpProvisioningModel = "SPOT"
     termination_action: GcpTerminationAction = "DELETE"
     zone: str = Field(default="auto", min_length=1, max_length=64)
+    regions: list[str] = Field(default_factory=list, max_length=16)
+    role: GcpWorkerRole = "compute_worker"
+    workflow_packs: list[GcpWorkflowPackId] = Field(default_factory=list, max_length=6)
+    local_ssd_count: int = Field(default=0, ge=0, le=8)
     boot_disk_gb: int = Field(default=200, ge=50, le=450)
     max_run_duration_seconds: int = Field(default=14400, ge=600, le=604800)
     request_valid_for_seconds: int = Field(default=0, ge=0, le=7200)
@@ -509,6 +539,36 @@ class GcpCreateInstanceRequest(StrictModel):
         if value == "auto" or re.fullmatch(GCP_ZONE_PATTERN, value):
             return value
         raise ValueError("zone must be 'auto' or a valid GCP Compute Engine zone")
+
+    @field_validator("regions")
+    @classmethod
+    def validate_regions(cls, value: list[str]) -> list[str]:
+        deduped: list[str] = []
+        for region in value:
+            if not isinstance(region, str) or not re.fullmatch(GCP_REGION_PATTERN, region):
+                raise ValueError(f"regions contains invalid GCP region: {region!r}")
+            if region not in deduped:
+                deduped.append(region)
+        return deduped
+
+    @field_validator("workflow_packs")
+    @classmethod
+    def validate_workflow_packs(cls, value: list[GcpWorkflowPackId]) -> list[GcpWorkflowPackId]:
+        deduped: list[GcpWorkflowPackId] = []
+        for pack in value:
+            if pack not in deduped:
+                deduped.append(pack)
+        return deduped
+
+    @model_validator(mode="after")
+    def validate_zone_and_regions(self) -> "GcpCreateInstanceRequest":
+        if self.zone != "auto" and self.regions:
+            zone_region = self.zone.rsplit("-", 1)[0]
+            if zone_region not in self.regions:
+                raise ValueError(
+                    f"zone '{self.zone}' (region '{zone_region}') is not in requested regions"
+                )
+        return self
 
     @field_validator("request_valid_for_seconds")
     @classmethod

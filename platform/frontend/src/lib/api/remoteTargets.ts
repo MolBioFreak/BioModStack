@@ -1,5 +1,5 @@
 import { api } from './http';
-import type { ArtifactPage, CachedArtifactReceipt, CatalogProvisionSelection, ColabAccountUsage, ColabCreateRuntimeRequest, ColabStopRuntimeRequest, ColabStopRuntimeResponse, CriticalRuntimeSelection, DiscoveredExecutionTarget, ExecutionTarget, ExecutionTargetInventoryResponse, GcpCreateInstanceRequest, GcpInstanceActionRequest, GcpInstanceActionResponse, GcpMachinePreset, GcpProviderConfigStatus, GcpProvisioningModel, GcpQuotaSummary, HuggingFaceAssetLinkStatus, ManagedRuntimeArtifactPage, ManagedRuntimeInventory, ManagedRuntimeInventorySummary, ObservedArtifactInventoryDetails, PreloadArtifactReceipt, ProviderName, ProvisionPreview, ProvisionRequest, ProvisionSelection, RemoteGpuTelemetry, TargetPartitionPolicy, WorkflowPackCatalogEntry, WorkflowRuntimeSelection } from './typesRemoteTargets';
+import type { ArtifactPage, CachedArtifactReceipt, CatalogProvisionSelection, ColabAccountUsage, ColabCreateRuntimeRequest, ColabStopRuntimeRequest, ColabStopRuntimeResponse, CriticalRuntimeSelection, DiscoveredExecutionTarget, ExecutionTarget, ExecutionTargetInventoryResponse, GcpCreateInstanceRequest, GcpInstanceActionRequest, GcpInstanceActionResponse, GcpMachinePreset, GcpProviderConfigStatus, GcpProvisioningModel, GcpQuotaSummary, GcpWorkerRole, GcpWorkflowPackId, HuggingFaceAssetLinkStatus, ManagedRuntimeArtifactPage, ManagedRuntimeInventory, ManagedRuntimeInventorySummary, ObservedArtifactInventoryDetails, PreloadArtifactReceipt, ProviderName, ProvisionPreview, ProvisionRequest, ProvisionSelection, RemoteGpuTelemetry, TargetPartitionPolicy, WorkflowPackCatalogEntry, WorkflowRuntimeSelection } from './typesRemoteTargets';
 
 export const provisionSelectionLabel = (selection: ProvisionSelection | CriticalRuntimeSelection | WorkflowRuntimeSelection): string =>
     'workflow_request' in selection
@@ -163,6 +163,7 @@ export const deleteGcpInstance = async (
 
 const GCP_MACHINE_TYPE_RE = /^[a-z][a-z0-9-]{2,62}$/;
 const GCP_INSTANCE_NAME_RE = /^[a-z]([-a-z0-9]{0,61}[a-z0-9])?$/;
+const GCP_REGION_RE = /^[a-z]+-[a-z]+[0-9]$/;
 
 const isPlainRecord = (v: unknown): v is Record<string, unknown> => v != null && typeof v === 'object' && !Array.isArray(v);
 
@@ -242,12 +243,43 @@ export function validateGcpCreateInput(input: {
     maxRun: string;
     reqValid: string;
     name: string;
+    regions?: string[];
+    role?: GcpWorkerRole;
+    workflowPacks?: GcpWorkflowPackId[];
+    localSsdCount?: number;
+    maxLocalSsds?: number;
 }): { ok: true; payload: GcpCreateInstanceRequest } | { ok: false; error: string } {
     if (!GCP_MACHINE_TYPE_RE.test(input.machineType)) {
         return { ok: false, error: 'Machine type must match GCE naming (lowercase letters, digits, hyphens, 3-63 chars).' };
     }
     if (input.modelAvail === false) {
         return { ok: false, error: `${formatGcpProvisioningModelLabel(input.model) ?? input.model} has 0 quota for ${input.family.toUpperCase()} in configured regions.` };
+    }
+    if (input.role != null && input.role !== 'compute_worker' && input.role !== 'msa_server') {
+        return { ok: false, error: 'Worker role must be compute_worker or msa_server.' };
+    }
+    const maxLocalSsds = typeof input.maxLocalSsds === 'number' && Number.isInteger(input.maxLocalSsds) && input.maxLocalSsds >= 0
+        ? input.maxLocalSsds
+        : 8;
+    const localSsdCount = input.localSsdCount ?? 0;
+    if (!Number.isInteger(localSsdCount) || localSsdCount < 0 || localSsdCount > maxLocalSsds) {
+        return {
+            ok: false,
+            error: maxLocalSsds === 0
+                ? `Local NVMe SSDs are not supported on ${input.machineType}.`
+                : `Local NVMe SSD count must be an integer between 0 and ${maxLocalSsds}.`,
+        };
+    }
+    const cleanedRegions = Array.isArray(input.regions)
+        ? [...new Set(input.regions.map((r) => r.trim()).filter(Boolean))]
+        : [];
+    for (const region of cleanedRegions) {
+        if (!GCP_REGION_RE.test(region)) {
+            return { ok: false, error: `Invalid GCP region "${region}". Expected format like us-central1.` };
+        }
+    }
+    if (input.zone !== 'auto' && cleanedRegions.length > 0 && !cleanedRegions.some((r) => input.zone.startsWith(`${r}-`))) {
+        return { ok: false, error: `Selected zone ${input.zone} must belong to one of the selected regions (${cleanedRegions.join(', ')}).` };
     }
     const bootDiskGb = Number(input.diskGb.trim());
     if (!Number.isInteger(bootDiskGb) || bootDiskGb < 50 || bootDiskGb > 450) {
@@ -271,6 +303,7 @@ export function validateGcpCreateInput(input: {
             }
         }
     }
+    const cleanedPacks = Array.isArray(input.workflowPacks) ? [...new Set(input.workflowPacks)] : [];
     return {
         ok: true,
         payload: {
@@ -281,6 +314,10 @@ export function validateGcpCreateInput(input: {
             boot_disk_gb: bootDiskGb,
             name: trimmedName || null,
             confirm: true,
+            ...(input.role ? { role: input.role } : {}),
+            ...(cleanedRegions.length > 0 ? { regions: cleanedRegions } : {}),
+            ...(cleanedPacks.length > 0 ? { workflow_packs: cleanedPacks } : {}),
+            ...(localSsdCount > 0 ? { local_ssd_count: localSsdCount } : {}),
             ...(input.model === 'FLEX_START'
                 ? { max_run_duration_seconds: maxRun, request_valid_for_seconds: input.zone === 'auto' ? 0 : reqValid }
                 : {}),
@@ -301,6 +338,8 @@ export function formatGcpQuotaEntries(quotas: GcpQuotaSummary | null): Array<[st
             ['L4 Spot/Flex', quotas.l4_preemptible],
             ['L4 Standard', quotas.l4_standard],
             ['Hyperdisk Balanced (GB)', quotas.hyperdisk_balanced_gb],
+            ['Local SSD G4 (GB)', quotas.local_ssd_g4_gb],
+            ['Local SSD G2 (GB)', quotas.local_ssd_g2_gb],
         ] as const).map(([lbl, m]) => {
             const v = formatGcpRegionalQuotaMap(m);
             return v ? [lbl, v] : null;
@@ -311,6 +350,13 @@ export function formatGcpQuotaEntries(quotas: GcpQuotaSummary | null): Array<[st
 export function readGcpTargetSummary(target: ExecutionTarget) {
     const caps = target.capabilities;
     const gcpStatus = cleanStr(caps.gcp_status)?.toUpperCase() ?? null;
+    const rawRole = cleanStr(caps.worker_role);
+    const workerRole: GcpWorkerRole | null = rawRole === 'compute_worker' || rawRole === 'msa_server' ? rawRole : null;
+    const intendedPacks = Array.isArray(caps.intended_packs)
+        ? caps.intended_packs.filter((p): p is string => typeof p === 'string' && Boolean(p.trim())).map((p) => p.trim())
+        : [];
+    const rawLocalSsd = cleanNum(caps.local_ssd_count);
+    const localSsdCount = rawLocalSsd != null && Number.isInteger(rawLocalSsd) && rawLocalSsd >= 0 ? rawLocalSsd : null;
     return {
         gcpStatus,
         isRunning: gcpStatus === 'RUNNING',
@@ -326,6 +372,9 @@ export function readGcpTargetSummary(target: ExecutionTarget) {
         gpuVramMb: cleanNum(caps.gpu_vram_mb),
         diskSizeGb: cleanNum(caps.disk_size_gb),
         containerBackend: cleanStr(caps.container_backend),
+        workerRole,
+        intendedPacks,
+        localSsdCount,
     };
 }
 

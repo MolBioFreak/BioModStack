@@ -78,6 +78,9 @@ _GCP_NON_SECRET_KEYS = (
     "rate_source",
     "disk_size_gb",
     "gcp_instance_id",
+    "worker_role",
+    "intended_packs",
+    "local_ssd_count",
 )
 _PROVIDER_LABELS: dict[str, str] = {
     "vast": "Vast",
@@ -653,6 +656,7 @@ STATUS_CAPABILITY_KEYS = (
     "accelerator", "machine_shape", "notebook_url",
     "zone", "machine_type", "provisioning_model", "gcp_status",
     "preempted", "rate_source", "disk_size_gb", "gcp_instance_id",
+    "worker_role", "intended_packs", "local_ssd_count",
 )
 STATUS_READINESS_KEYS = (
     "architecture", "free_bytes", "gpus", "cuda_container_verified", "container_qualification",
@@ -877,7 +881,7 @@ def _capabilities(instance: DiscoveredExecutionTarget) -> dict[str, Any]:
     for key in (*_COLAB_NON_SECRET_KEYS, *_GCP_NON_SECRET_KEYS):
         value = getattr(instance, key, None)
         if value is not None:
-            caps[key] = value
+            caps[key] = list(value) if isinstance(value, list) else value
     return caps
 
 
@@ -891,7 +895,7 @@ def _colab_metadata(instance: DiscoveredExecutionTarget) -> dict[str, Any]:
 
 def _gcp_metadata(instance: DiscoveredExecutionTarget) -> dict[str, Any]:
     return {
-        key: value
+        key: (list(value) if isinstance(value, list) else value)
         for key in _GCP_NON_SECRET_KEYS
         if (value := getattr(instance, key, None)) is not None
     }
@@ -1774,6 +1778,9 @@ async def _upsert_gcp_target(
                     "$.runner_sha256",
                     "$.nextflow_launcher_sha256",
                     "$.container_backend",
+                    "$.worker_role",
+                    "$.intended_packs",
+                    "$.local_ssd_count",
                 ),
             ),
             else_=func.coalesce(ExecutionTarget.capabilities, "{}"),
