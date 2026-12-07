@@ -1093,6 +1093,11 @@ class StructuralCrossAnalysisRequest(BaseModel):
     pocket_pairs: List[Dict[str, Any]] = Field(default_factory=list)
     shift_peak_threshold_angstrom: float = Field(default=1.5, gt=0.0, le=50.0)
     max_models_per_job: Optional[int] = Field(default=None, ge=1)
+    compute_contact_persistence: bool = False
+    contact_distance_cutoff_angstrom: float = Field(default=4.5, gt=0.0, le=20.0)
+    receptor_chain: Optional[str] = None
+    partner_chain: Optional[str] = None
+    paralog_diff_pair: Optional[Dict[str, Any]] = None
     force_refresh: bool = False
 
 
@@ -1107,6 +1112,8 @@ class StructuralCrossAnalysisResponse(BaseModel):
     pairwise_comparisons: List[Dict[str, Any]] = Field(default_factory=list)
     pocket_widths: List[Dict[str, Any]] = Field(default_factory=list)
     residue_rmsf: List[Dict[str, Any]] = Field(default_factory=list)
+    contact_persistence: Optional[Dict[str, List[Dict[str, Any]]]] = None
+    paralog_diff: Optional[Dict[str, Any]] = None
     parquet_artifacts: Dict[str, Any] = Field(default_factory=dict)
     stats_toolkit_status: str = "unavailable"
     stats_toolkit: Dict[str, Any] = Field(default_factory=dict)

@@ -33,6 +33,7 @@ import gemmi
 import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
+from scipy.spatial import cKDTree
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import defer
@@ -55,13 +56,26 @@ from services.stats_toolkit_client import (
     StatsToolkitClient,
     StatsToolkitError,
     StatsToolkitUnavailableError,
+    translate_local_parquet_path,
 )
 from services.structure_utils import detect_helix_spans_hbond
 
 STRUCTURAL_CROSS_ANALYSIS_V1 = "structural_cross_analysis_v1"
 DEFAULT_RIGID_CORE_PLDDT_CUTOFF = 80.0
 DEFAULT_SHIFT_PEAK_THRESHOLD_ANGSTROM = 1.5
+DEFAULT_CONTACT_DISTANCE_CUTOFF_ANGSTROM = 4.5
+DEFAULT_SALT_BRIDGE_CUTOFF_ANGSTROM = 4.0
 MAX_JOBS_PER_CROSS_ANALYSIS = 24
+
+_ACIDIC_SALT_BRIDGE_ATOMS: dict[str, frozenset[str]] = {
+    "ASP": frozenset({"OD1", "OD2"}),
+    "GLU": frozenset({"OE1", "OE2"}),
+}
+_BASIC_SALT_BRIDGE_ATOMS: dict[str, frozenset[str]] = {
+    "LYS": frozenset({"NZ"}),
+    "ARG": frozenset({"NH1", "NH2", "NE"}),
+    "HIS": frozenset({"ND1", "NE2"}),
+}
 
 _IDENTITY_4X4: list[float] = [
     1.0, 0.0, 0.0, 0.0,
@@ -227,6 +241,39 @@ def normalize_residue_crosswalk(raw: Any) -> dict[str, dict[str, int]] | None:
     return out or None
 
 
+def normalize_paralog_diff_pair(raw: Any, valid_job_ids: Sequence[str]) -> dict[str, Any] | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, Mapping):
+        raise ValueError("paralog_diff_pair must be an object with 'job_a_id' and 'job_b_id'")
+    if not raw:
+        return None
+    valid_set = set(valid_job_ids)
+    job_a_id = str(raw.get("job_a_id") or "").strip()
+    job_b_id = str(raw.get("job_b_id") or "").strip()
+    if not job_a_id or not job_b_id:
+        raise ValueError("paralog_diff_pair requires non-empty 'job_a_id' and 'job_b_id'")
+    if job_a_id not in valid_set:
+        raise ValueError(f"paralog_diff_pair.job_a_id '{job_a_id}' must be one of job_ids")
+    if job_b_id not in valid_set:
+        raise ValueError(f"paralog_diff_pair.job_b_id '{job_b_id}' must be one of job_ids")
+    raw_out = raw.get("outgroup_job_id")
+    outgroup_job_id = str(raw_out).strip() if raw_out is not None and str(raw_out).strip() else None
+    if outgroup_job_id is not None and outgroup_job_id not in valid_set:
+        raise ValueError(f"paralog_diff_pair.outgroup_job_id '{outgroup_job_id}' must be one of job_ids")
+    raw_rec = raw.get("receptor_chain")
+    rec_chain = str(raw_rec).strip() if raw_rec is not None and str(raw_rec).strip() else None
+    raw_part = raw.get("partner_chain")
+    part_chain = str(raw_part).strip() if raw_part is not None and str(raw_part).strip() else None
+    return {
+        "job_a_id": job_a_id,
+        "job_b_id": job_b_id,
+        "outgroup_job_id": outgroup_job_id,
+        "receptor_chain": rec_chain,
+        "partner_chain": part_chain,
+    }
+
+
 def normalize_structural_cross_analysis_params(raw: dict[str, Any] | None) -> dict[str, Any]:
     params = dict(raw or {})
     ordered_job_ids = _normalize_str_list(params.get("job_ids"))
@@ -297,6 +344,32 @@ def normalize_structural_cross_analysis_params(raw: dict[str, Any] | None) -> di
         if max_models_per_job < 1:
             raise ValueError("max_models_per_job must be >= 1")
 
+    compute_contact_persistence = bool(params.get("compute_contact_persistence", False))
+
+    try:
+        contact_cutoff = float(
+            params.get("contact_distance_cutoff_angstrom", DEFAULT_CONTACT_DISTANCE_CUTOFF_ANGSTROM)
+        )
+    except (TypeError, ValueError) as exc:
+        raise ValueError("contact_distance_cutoff_angstrom must be a positive number <= 20") from exc
+    if not math.isfinite(contact_cutoff) or contact_cutoff <= 0.0 or contact_cutoff > 20.0:
+        raise ValueError("contact_distance_cutoff_angstrom must be in (0, 20]")
+
+    raw_rec_chain = params.get("receptor_chain")
+    receptor_chain = (
+        str(raw_rec_chain).strip()
+        if raw_rec_chain is not None and str(raw_rec_chain).strip()
+        else None
+    )
+    raw_part_chain = params.get("partner_chain")
+    partner_chain = (
+        str(raw_part_chain).strip()
+        if raw_part_chain is not None and str(raw_part_chain).strip()
+        else None
+    )
+
+    paralog_diff_pair = normalize_paralog_diff_pair(params.get("paralog_diff_pair"), ordered_job_ids)
+
     return {
         "job_ids": sorted(ordered_job_ids),
         "anchor_chain": anchor_chain,
@@ -312,6 +385,11 @@ def normalize_structural_cross_analysis_params(raw: dict[str, Any] | None) -> di
         "pocket_pairs": pocket_pairs,
         "shift_peak_threshold_angstrom": shift_peak_thresh,
         "max_models_per_job": max_models_per_job,
+        "compute_contact_persistence": compute_contact_persistence,
+        "contact_distance_cutoff_angstrom": contact_cutoff,
+        "receptor_chain": receptor_chain,
+        "partner_chain": partner_chain,
+        "paralog_diff_pair": paralog_diff_pair,
     }
 
 
@@ -422,6 +500,492 @@ def parse_backbone_chain(structure_path: Path, anchor_chain: str) -> ParsedBackb
     )
 
 
+
+def _is_amino_acid_residue(res: gemmi.Residue) -> bool:
+    res_upper = res.name.strip().upper()
+    return res_upper in _STANDARD_AA_3_TO_1 or gemmi.find_tabulated_residue(res_upper).is_amino_acid()
+
+
+def _resolve_complex_chains(
+    model: gemmi.Model,
+    receptor_chain: str | None,
+    partner_chain: str | None,
+) -> tuple[gemmi.Chain | None, gemmi.Chain | None]:
+    """Resolve receptor and partner polymer chains, defaulting to the first two protein chains."""
+    polymer_chains: list[gemmi.Chain] = [
+        ch for ch in model if any(_is_amino_acid_residue(res) for res in ch)
+    ]
+    rec_ch = model.find_chain(receptor_chain) if receptor_chain else (polymer_chains[0] if polymer_chains else None)
+    if rec_ch is None:
+        return None, None
+    if partner_chain:
+        part_ch = model.find_chain(partner_chain)
+    else:
+        part_ch = next((ch for ch in polymer_chains if ch.name != rec_ch.name), None)
+    if part_ch is None or part_ch.name == rec_ch.name:
+        return rec_ch, None
+    return rec_ch, part_ch
+
+
+def _extract_chain_heavy_atoms(
+    chain: gemmi.Chain,
+) -> tuple[np.ndarray, list[int], list[str], list[str]]:
+    """Extract heavy-atom coordinates (or CA/CB fallback) for amino-acid residues on a chain."""
+    raw_residues: list[tuple[int, str, list[tuple[str, np.ndarray]]]] = []
+    for res in chain:
+        if not _is_amino_acid_residue(res):
+            continue
+        res_name = res.name.strip().upper()
+        res_num = int(res.seqid.num)
+        heavy_atoms: list[tuple[str, np.ndarray]] = []
+        fallback_atoms: list[tuple[str, np.ndarray]] = []
+        for atom in res.first_conformer():
+            aname = atom.name.strip().upper()
+            elem = atom.element.name.strip().upper() if atom.element else ""
+            pos = np.array([float(atom.pos.x), float(atom.pos.y), float(atom.pos.z)], dtype=np.float64)
+            if aname in {"CA", "CB"}:
+                fallback_atoms.append((aname, pos))
+            if elem == "H" or (not elem and aname.startswith("H")):
+                continue
+            heavy_atoms.append((aname, pos))
+        chosen = heavy_atoms if heavy_atoms else fallback_atoms
+        if chosen:
+            raw_residues.append((res_num, res_name, chosen))
+
+    if not raw_residues:
+        return np.empty((0, 3), dtype=np.float64), [], [], []
+
+    res_nums = [r[0] for r in raw_residues]
+    use_res_num = len(set(res_nums)) == len(res_nums)
+
+    coords: list[np.ndarray] = []
+    atom_res_nums: list[int] = []
+    atom_res_names: list[str] = []
+    atom_names: list[str] = []
+    for idx, (res_num, res_name, atom_list) in enumerate(raw_residues):
+        seq_id = res_num if use_res_num else (idx + 1)
+        for aname, pos in atom_list:
+            coords.append(pos)
+            atom_res_nums.append(seq_id)
+            atom_res_names.append(res_name)
+            atom_names.append(aname)
+
+    return np.stack(coords, axis=0), atom_res_nums, atom_res_names, atom_names
+
+
+def compute_model_interchain_contacts(
+    structure_path: Path,
+    *,
+    receptor_chain: str | None = None,
+    partner_chain: str | None = None,
+    distance_cutoff_angstrom: float = DEFAULT_CONTACT_DISTANCE_CUTOFF_ANGSTROM,
+    salt_bridge_cutoff_angstrom: float = DEFAULT_SALT_BRIDGE_CUTOFF_ANGSTROM,
+) -> tuple[set[tuple[int, int]], set[tuple[int, int]], dict[tuple[int, int], tuple[str, str]], tuple[str | None, str | None]]:
+    """Compute heavy-atom inter-chain contacts and salt bridges for a single structure."""
+    if not structure_path.exists():
+        return set(), set(), {}, (receptor_chain, partner_chain)
+    st = gemmi.read_structure(str(structure_path))
+    if len(st) == 0:
+        return set(), set(), {}, (receptor_chain, partner_chain)
+    model = st[0]
+    rec_ch, part_ch = _resolve_complex_chains(model, receptor_chain, partner_chain)
+    if rec_ch is None or part_ch is None:
+        return set(), set(), {}, (rec_ch.name if rec_ch is not None else receptor_chain, partner_chain)
+
+    coords_a, rnums_a, rnames_a, anames_a = _extract_chain_heavy_atoms(rec_ch)
+    coords_b, rnums_b, rnames_b, anames_b = _extract_chain_heavy_atoms(part_ch)
+    if coords_a.shape[0] == 0 or coords_b.shape[0] == 0:
+        return set(), set(), {}, (str(rec_ch.name), str(part_ch.name))
+
+    search_r = max(float(distance_cutoff_angstrom), float(salt_bridge_cutoff_angstrom))
+    tree_a = cKDTree(coords_a)
+    tree_b = cKDTree(coords_b)
+    neighbors = tree_a.query_ball_tree(tree_b, r=search_r)
+
+    contact_pairs: set[tuple[int, int]] = set()
+    salt_bridge_pairs: set[tuple[int, int]] = set()
+    pair_names: dict[tuple[int, int], tuple[str, str]] = {}
+
+    for idx_a, nbrs_b in enumerate(neighbors):
+        if not nbrs_b:
+            continue
+        ra = rnums_a[idx_a]
+        na = rnames_a[idx_a]
+        aa_atom = anames_a[idx_a]
+        pa_vec = coords_a[idx_a]
+        for idx_b in nbrs_b:
+            dist = float(np.linalg.norm(pa_vec - coords_b[idx_b]))
+            rb = rnums_b[idx_b]
+            nb = rnames_b[idx_b]
+            ab_atom = anames_b[idx_b]
+            key = (ra, rb)
+            if dist <= distance_cutoff_angstrom:
+                contact_pairs.add(key)
+                pair_names.setdefault(key, (na, nb))
+            if dist <= salt_bridge_cutoff_angstrom:
+                is_sb = (
+                    (na in _ACIDIC_SALT_BRIDGE_ATOMS and aa_atom in _ACIDIC_SALT_BRIDGE_ATOMS[na]
+                     and nb in _BASIC_SALT_BRIDGE_ATOMS and ab_atom in _BASIC_SALT_BRIDGE_ATOMS[nb])
+                    or (nb in _ACIDIC_SALT_BRIDGE_ATOMS and ab_atom in _ACIDIC_SALT_BRIDGE_ATOMS[nb]
+                        and na in _BASIC_SALT_BRIDGE_ATOMS and aa_atom in _BASIC_SALT_BRIDGE_ATOMS[na])
+                )
+                if is_sb:
+                    salt_bridge_pairs.add(key)
+                    pair_names.setdefault(key, (na, nb))
+
+    return contact_pairs, salt_bridge_pairs, pair_names, (str(rec_ch.name), str(part_ch.name))
+
+
+def compute_job_contact_persistence(
+    designs: Sequence[Design],
+    *,
+    receptor_chain: str | None = None,
+    partner_chain: str | None = None,
+    distance_cutoff_angstrom: float = DEFAULT_CONTACT_DISTANCE_CUTOFF_ANGSTROM,
+    salt_bridge_cutoff_angstrom: float = DEFAULT_SALT_BRIDGE_CUTOFF_ANGSTROM,
+) -> tuple[list[dict[str, Any]], tuple[str | None, str | None]]:
+    """Compute per-seed inter-chain contact and salt-bridge persistence across a job's designs."""
+    if not designs:
+        return [], (receptor_chain, partner_chain)
+
+    parsed_seeds: list[tuple[Design, int | None]] = [
+        (d, parse_seed_and_sample(d)[0]) for d in designs
+    ]
+    has_any_seed = any(seed is not None for _, seed in parsed_seeds)
+    seed_groups: dict[str, list[Design]] = defaultdict(list)
+    for idx, (design, seed) in enumerate(parsed_seeds):
+        if has_any_seed and seed is not None:
+            gkey = f"seed:{seed}"
+        else:
+            gkey = f"model:{idx}:{design.id}"
+        seed_groups[gkey].append(design)
+
+    seeds_total = len(seed_groups)
+    if seeds_total == 0:
+        return [], (receptor_chain, partner_chain)
+
+    counts: dict[tuple[int, int, str], int] = defaultdict(int)
+    names_by_pair: dict[tuple[int, int], tuple[str, str]] = {}
+    resolved_chains: tuple[str | None, str | None] = (receptor_chain, partner_chain)
+
+    for gkey in sorted(seed_groups.keys()):
+        group_contacts: set[tuple[int, int]] = set()
+        group_sbs: set[tuple[int, int]] = set()
+        for design in seed_groups[gkey]:
+            c_pairs, sb_pairs, p_names, chains_used = compute_model_interchain_contacts(
+                _resolve_structure_path(design.pdb_path),
+                receptor_chain=receptor_chain,
+                partner_chain=partner_chain,
+                distance_cutoff_angstrom=distance_cutoff_angstrom,
+                salt_bridge_cutoff_angstrom=salt_bridge_cutoff_angstrom,
+            )
+            if chains_used[0] is not None and chains_used[1] is not None:
+                resolved_chains = chains_used
+            group_contacts.update(c_pairs)
+            group_sbs.update(sb_pairs)
+            for k, v in p_names.items():
+                names_by_pair.setdefault(k, v)
+        for ra, rb in group_contacts:
+            counts[(ra, rb, "contact")] += 1
+        for ra, rb in group_sbs:
+            counts[(ra, rb, "salt_bridge")] += 1
+
+    records: list[dict[str, Any]] = []
+    for (ra, rb, itype), present in counts.items():
+        na, nb = names_by_pair.get((ra, rb), ("UNK", "UNK"))
+        records.append({
+            "res_a": int(ra),
+            "res_b": int(rb),
+            "res_a_name": str(na),
+            "res_b_name": str(nb),
+            "interaction_type": str(itype),
+            "seeds_present": int(present),
+            "seeds_total": int(seeds_total),
+            "persistence": round(float(present) / float(seeds_total), 4),
+        })
+    records.sort(key=lambda item: (-float(item["persistence"]), int(item["res_a"]), int(item["res_b"]), str(item["interaction_type"])))
+    return records, resolved_chains
+
+
+def _classify_contact_diff_status(persistence_a: float, persistence_b: float) -> str:
+    if (persistence_a == 0.0 and persistence_b > 0.0) or (persistence_a < 0.2 and persistence_b >= 0.2):
+        return "gained"
+    if (persistence_b == 0.0 and persistence_a > 0.0) or (persistence_b < 0.2 and persistence_a >= 0.2):
+        return "lost"
+    if (persistence_b - persistence_a) <= -0.2:
+        return "reduced"
+    return "retained"
+
+
+def _classify_outgroup_polarity(
+    persistence_a: float,
+    persistence_b: float,
+    persistence_outgroup: float | None,
+) -> str | None:
+    if persistence_outgroup is None:
+        return None
+
+    def _matches(val: float, ref: float) -> bool:
+        return ((val >= 0.5) == (ref >= 0.5)) and (abs(val - ref) < 0.3)
+
+    a_matches = _matches(persistence_a, persistence_outgroup)
+    b_matches = _matches(persistence_b, persistence_outgroup)
+    if a_matches and b_matches:
+        return "ancestral_retained"
+    if a_matches and not b_matches:
+        return "derived_b"
+    if b_matches and not a_matches:
+        return "derived_a"
+    return "divergent_both"
+
+
+def _compute_medoid_residue_sasa(structure_path: Path, chain_id: str | None) -> dict[int, float]:
+    if not chain_id or not structure_path.exists():
+        return {}
+    try:
+        from services.structural_surface_analytics import compute_sasa_esp_and_dipole, parse_surface_chain
+
+        surface_chain = parse_surface_chain(structure_path, chain_id)
+        res_sasa, _, _, _ = compute_sasa_esp_and_dipole(surface_chain)
+        return {int(k): float(v) for k, v in res_sasa.items()}
+    except Exception:
+        return {}
+
+
+def _extract_medoid_interface_pae(
+    structure_path: Path,
+    pae_matrix: Any,
+    receptor_chain: str | None,
+    partner_chain: str | None,
+    partner_res_by_rec_res: Mapping[int, set[int]],
+) -> dict[int, float]:
+    if not isinstance(pae_matrix, list) or not pae_matrix or not structure_path.exists():
+        return {}
+    try:
+        st = gemmi.read_structure(str(structure_path))
+        if len(st) == 0:
+            return {}
+        model = st[0]
+        rec_ch, part_ch = _resolve_complex_chains(model, receptor_chain, partner_chain)
+        if rec_ch is None or part_ch is None:
+            return {}
+
+        global_idx_map: dict[tuple[str, int], int] = {}
+        g_idx = 0
+        for ch in model:
+            aa_res = [res for res in ch if _is_amino_acid_residue(res)]
+            if not aa_res:
+                continue
+            raw_nums = [int(res.seqid.num) for res in aa_res]
+            use_num = len(set(raw_nums)) == len(raw_nums)
+            for local_i, res_num in enumerate(raw_nums):
+                seq_id = res_num if use_num else (local_i + 1)
+                global_idx_map[(str(ch.name), seq_id)] = g_idx
+                g_idx += 1
+
+        n_rows = len(pae_matrix)
+        out: dict[int, float] = {}
+        for rec_res, part_set in partner_res_by_rec_res.items():
+            idx_a = global_idx_map.get((str(rec_ch.name), int(rec_res)))
+            if idx_a is None or idx_a >= n_rows:
+                continue
+            row_a = pae_matrix[idx_a]
+            if not isinstance(row_a, list):
+                continue
+            vals: list[float] = []
+            for part_res in part_set:
+                idx_b = global_idx_map.get((str(part_ch.name), int(part_res)))
+                if idx_b is None or idx_b >= n_rows:
+                    continue
+                if idx_b < len(row_a):
+                    v_ab = _safe_float(row_a[idx_b])
+                    if v_ab is not None:
+                        vals.append(v_ab)
+                row_b = pae_matrix[idx_b]
+                if isinstance(row_b, list) and idx_a < len(row_b):
+                    v_ba = _safe_float(row_b[idx_a])
+                    if v_ba is not None:
+                        vals.append(v_ba)
+            if vals:
+                out[int(rec_res)] = sum(vals) / float(len(vals))
+        return out
+    except Exception:
+        return {}
+
+
+def compute_paralog_diff(
+    *,
+    job_a_id: str,
+    job_b_id: str,
+    outgroup_job_id: str | None,
+    contacts_a: Sequence[Mapping[str, Any]],
+    contacts_b: Sequence[Mapping[str, Any]],
+    contacts_outgroup: Sequence[Mapping[str, Any]] | None,
+    res_to_ref_a: Mapping[int, int],
+    res_to_ref_b: Mapping[int, int],
+    res_to_ref_out: Mapping[int, int] | None,
+    receptor_chain: str | None,
+    partner_chain: str | None,
+    distance_cutoff_angstrom: float,
+    medoid_path_a: Path | None = None,
+    medoid_path_b: Path | None = None,
+    pae_matrix_a: Any = None,
+    pae_matrix_b: Any = None,
+) -> dict[str, Any]:
+    """Compute crosswalked per-pair and per-residue paralog diff with optional outgroup polarity."""
+    def _index_contacts(
+        records: Sequence[Mapping[str, Any]],
+        res_to_ref: Mapping[int, int],
+    ) -> tuple[dict[tuple[int, int, str], float], dict[int, int]]:
+        indexed: dict[tuple[int, int, str], float] = {}
+        ref_to_crop: dict[int, int] = {}
+        for rec in records:
+            ra = int(rec["res_a"])
+            rb = int(rec["res_b"])
+            itype = str(rec["interaction_type"])
+            pers = float(rec["persistence"])
+            ref_pos = int(res_to_ref.get(ra, ra))
+            ref_to_crop.setdefault(ref_pos, ra)
+            key = (ref_pos, rb, itype)
+            if key not in indexed or pers > indexed[key]:
+                indexed[key] = pers
+        return indexed, ref_to_crop
+
+    map_a, ref_to_crop_a = _index_contacts(contacts_a, res_to_ref_a)
+    map_b, ref_to_crop_b = _index_contacts(contacts_b, res_to_ref_b)
+    for crop_p, ref_p in res_to_ref_a.items():
+        ref_to_crop_a.setdefault(int(ref_p), int(crop_p))
+    for crop_p, ref_p in res_to_ref_b.items():
+        ref_to_crop_b.setdefault(int(ref_p), int(crop_p))
+
+    has_outgroup = outgroup_job_id is not None and contacts_outgroup is not None
+    map_out: dict[tuple[int, int, str], float] = {}
+    if has_outgroup:
+        map_out, _ = _index_contacts(contacts_outgroup or [], res_to_ref_out or {})
+
+    all_keys = sorted(set(map_a.keys()) | set(map_b.keys()))
+    contact_diffs: list[dict[str, Any]] = []
+    summary = {
+        "gained_contacts": 0,
+        "lost_contacts": 0,
+        "lost_salt_bridges": 0,
+        "gained_salt_bridges": 0,
+        "retained_contacts": 0,
+    }
+
+    diffs_by_ref: dict[int, list[dict[str, Any]]] = defaultdict(list)
+    partner_set_by_ref: dict[int, set[int]] = defaultdict(set)
+
+    for ref_pos, partner_pos, itype in all_keys:
+        p_a = round(float(map_a.get((ref_pos, partner_pos, itype), 0.0)), 4)
+        p_b = round(float(map_b.get((ref_pos, partner_pos, itype), 0.0)), 4)
+        p_out = round(float(map_out.get((ref_pos, partner_pos, itype), 0.0)), 4) if has_outgroup else None
+        delta = round(p_b - p_a, 4)
+        status = _classify_contact_diff_status(p_a, p_b)
+        polarity = _classify_outgroup_polarity(p_a, p_b, p_out)
+
+        entry = {
+            "ref_pos": int(ref_pos),
+            "partner_pos": int(partner_pos),
+            "interaction_type": str(itype),
+            "persistence_a": p_a,
+            "persistence_b": p_b,
+            "persistence_outgroup": p_out,
+            "delta_persistence": delta,
+            "status": status,
+            "polarity": polarity,
+        }
+        contact_diffs.append(entry)
+        diffs_by_ref[int(ref_pos)].append(entry)
+        partner_set_by_ref[int(ref_pos)].add(int(partner_pos))
+
+        if itype == "contact":
+            if status == "gained":
+                summary["gained_contacts"] += 1
+            elif status == "lost":
+                summary["lost_contacts"] += 1
+            elif status == "retained":
+                summary["retained_contacts"] += 1
+        elif itype == "salt_bridge":
+            if status == "gained":
+                summary["gained_salt_bridges"] += 1
+            elif status == "lost":
+                summary["lost_salt_bridges"] += 1
+
+    # Per-residue SASA on medoids (if available)
+    sasa_a = _compute_medoid_residue_sasa(medoid_path_a, receptor_chain) if medoid_path_a else {}
+    sasa_b = _compute_medoid_residue_sasa(medoid_path_b, receptor_chain) if medoid_path_b else {}
+
+    # Per-residue interface PAE on medoids (if available)
+    pae_pairs_a: dict[int, set[int]] = {}
+    pae_pairs_b: dict[int, set[int]] = {}
+    for ref_pos, p_set in partner_set_by_ref.items():
+        crop_a = ref_to_crop_a.get(ref_pos, ref_pos)
+        crop_b = ref_to_crop_b.get(ref_pos, ref_pos)
+        pae_pairs_a[crop_a] = set(p_set)
+        pae_pairs_b[crop_b] = set(p_set)
+    ipae_a = (
+        _extract_medoid_interface_pae(medoid_path_a, pae_matrix_a, receptor_chain, partner_chain, pae_pairs_a)
+        if medoid_path_a and pae_matrix_a is not None
+        else {}
+    )
+    ipae_b = (
+        _extract_medoid_interface_pae(medoid_path_b, pae_matrix_b, receptor_chain, partner_chain, pae_pairs_b)
+        if medoid_path_b and pae_matrix_b is not None
+        else {}
+    )
+
+    residue_deltas: list[dict[str, Any]] = []
+    molstar_diff_values: dict[str, float] = {}
+    for ref_pos in sorted(diffs_by_ref.keys()):
+        all_entries = diffs_by_ref[ref_pos]
+        contact_entries = [e for e in all_entries if e["interaction_type"] == "contact"]
+        chosen = contact_entries if contact_entries else all_entries
+        mean_a = sum(float(e["persistence_a"]) for e in chosen) / float(len(chosen))
+        mean_b = sum(float(e["persistence_b"]) for e in chosen) / float(len(chosen))
+        delta_cp = round(mean_b - mean_a, 4)
+        mean_out = (
+            sum(float(e["persistence_outgroup"]) for e in chosen) / float(len(chosen))
+            if has_outgroup
+            else None
+        )
+        res_polarity = _classify_outgroup_polarity(mean_a, mean_b, mean_out)
+
+        crop_a = ref_to_crop_a.get(ref_pos, ref_pos)
+        crop_b = ref_to_crop_b.get(ref_pos, ref_pos)
+        d_sasa: float | None = None
+        if crop_a in sasa_a and crop_b in sasa_b:
+            d_sasa = round(float(sasa_b[crop_b]) - float(sasa_a[crop_a]), 2)
+
+        d_ipae: float | None = None
+        if crop_a in ipae_a and crop_b in ipae_b:
+            d_ipae = round(float(ipae_b[crop_b]) - float(ipae_a[crop_a]), 4)
+
+        residue_deltas.append({
+            "ref_pos": int(ref_pos),
+            "delta_contact_persistence": delta_cp,
+            "delta_sasa": d_sasa,
+            "delta_interface_pae": d_ipae,
+            "polarity": res_polarity,
+        })
+        molstar_diff_values[str(ref_pos)] = delta_cp
+
+    return {
+        "job_a_id": job_a_id,
+        "job_b_id": job_b_id,
+        "outgroup_job_id": outgroup_job_id,
+        "receptor_chain": receptor_chain,
+        "partner_chain": partner_chain,
+        "contact_distance_cutoff_angstrom": float(distance_cutoff_angstrom),
+        "contact_diffs": contact_diffs,
+        "summary": summary,
+        "residue_deltas": residue_deltas,
+        "molstar_diff_values": molstar_diff_values,
+        "delta_persistence_summary": None,
+        "stats_toolkit_dataset": None,
+    }
+
+
 def _design_rank_key(design: Design) -> tuple[Any, ...]:
     def _num(val: Any) -> tuple[int, float]:
         fv = _safe_float(val)
@@ -520,6 +1084,7 @@ def _write_cross_parquet_tables(
     cache_key: str,
     rmsf_rows: list[dict[str, Any]],
     within_rmsd_rows: list[dict[str, Any]],
+    paralog_diff_rows: list[dict[str, Any]] | None = None,
 ) -> dict[str, dict[str, Any]]:
     artifact_dir = get_scientific_artifact_root() / "by-id" / f"cross-{cache_key}"
     artifact_dir.mkdir(parents=True, exist_ok=True)
@@ -555,10 +1120,28 @@ def _write_cross_parquet_tables(
         schema=within_schema,
     )
 
-    return {
+    out_artifacts: dict[str, dict[str, Any]] = {
         "rmsf": _write_immutable_parquet(artifact_dir / "rmsf.parquet", rmsf_table),
         "within_rmsd": _write_immutable_parquet(artifact_dir / "within_rmsd.parquet", within_table),
     }
+    if paralog_diff_rows is not None:
+        pdiff_schema = pa.schema([
+            ("ref_pos", pa.int64()),
+            ("partner_pos", pa.int64()),
+            ("interaction_type", pa.string()),
+            ("persistence_a", pa.float64()),
+            ("persistence_b", pa.float64()),
+            ("persistence_outgroup", pa.float64()),
+            ("delta_persistence", pa.float64()),
+            ("status", pa.string()),
+            ("polarity", pa.string()),
+        ])
+        pdiff_table = pa.Table.from_pydict(
+            {field.name: [row.get(field.name) for row in paralog_diff_rows] for field in pdiff_schema},
+            schema=pdiff_schema,
+        )
+        out_artifacts["paralog_diff"] = _write_immutable_parquet(artifact_dir / "paralog_diff.parquet", pdiff_table)
+    return out_artifacts
 
 
 async def compute_structural_cross_analysis_selection_signature(
@@ -756,6 +1339,11 @@ async def compute_structural_cross_analysis(
     pocket_pairs: list[dict[str, Any]] = list(cfg["pocket_pairs"])
     shift_peak_threshold: float = float(cfg["shift_peak_threshold_angstrom"])
     max_models_per_job: int | None = cfg["max_models_per_job"]
+    compute_contact_persistence: bool = bool(cfg["compute_contact_persistence"])
+    contact_cutoff: float = float(cfg["contact_distance_cutoff_angstrom"])
+    receptor_chain: str | None = cfg["receptor_chain"]
+    partner_chain: str | None = cfg["partner_chain"]
+    paralog_diff_pair: dict[str, Any] | None = cfg["paralog_diff_pair"]
 
     cohort_ctx = await _load_cohort_canonical_context(session, cohort_run_id, anchor_chain)
     if reference_sequence is None and cohort_ctx.get("reference_sequence"):
@@ -1369,6 +1957,96 @@ async def compute_structural_cross_analysis(
             "per_job": per_job,
         })
 
+    # Step 5b: Per-seed contact persistence & crosswalked paralog diff (R2 + R3)
+    contact_persistence_by_job: dict[str, list[dict[str, Any]]] | None = None
+    paralog_diff_result: dict[str, Any] | None = None
+    resolved_chains_by_job: dict[str, tuple[str | None, str | None]] = {}
+
+    eff_rec_chain = (
+        (paralog_diff_pair.get("receptor_chain") if paralog_diff_pair else None)
+        or receptor_chain
+    )
+    eff_part_chain = (
+        (paralog_diff_pair.get("partner_chain") if paralog_diff_pair else None)
+        or partner_chain
+    )
+
+    if compute_contact_persistence or paralog_diff_pair is not None:
+        target_cp_jobs: list[str] = list(ordered_job_ids) if compute_contact_persistence else []
+        if paralog_diff_pair is not None:
+            for k_jid in ("job_a_id", "job_b_id", "outgroup_job_id"):
+                v_jid = paralog_diff_pair.get(k_jid)
+                if v_jid and v_jid not in target_cp_jobs:
+                    target_cp_jobs.append(v_jid)
+        contact_persistence_by_job = {}
+        for jid in target_cp_jobs:
+            job_designs = [d for d, _ in parsed_by_job[jid]]
+            cp_rows, used_chains = compute_job_contact_persistence(
+                job_designs,
+                receptor_chain=eff_rec_chain,
+                partner_chain=eff_part_chain,
+                distance_cutoff_angstrom=contact_cutoff,
+            )
+            contact_persistence_by_job[jid] = cp_rows
+            resolved_chains_by_job[jid] = used_chains
+
+    if paralog_diff_pair is not None and contact_persistence_by_job is not None:
+        p_job_a = str(paralog_diff_pair["job_a_id"])
+        p_job_b = str(paralog_diff_pair["job_b_id"])
+        p_job_out = paralog_diff_pair.get("outgroup_job_id")
+
+        def _build_res_to_ref(jid: str) -> dict[int, int]:
+            jname = str(jobs_by_id[jid].name or jid)
+            explicit = None
+            if residue_crosswalk:
+                explicit = residue_crosswalk.get(jid) or residue_crosswalk.get(jname)
+            if explicit:
+                return {int(k): int(v) for k, v in explicit.items()}
+            used_rec = resolved_chains_by_job.get(jid, (eff_rec_chain, eff_part_chain))[0]
+            if used_rec is None or used_rec == anchor_chain:
+                return dict(crop_to_canon.get(jid, {}))
+            return {}
+
+        med_design_a = medoid_design_by_job[p_job_a]
+        med_design_b = medoid_design_by_job[p_job_b]
+        pae_rows = list(
+            (
+                await session.execute(
+                    select(Design.id, Design.pae_matrix).where(
+                        Design.id.in_([med_design_a.id, med_design_b.id])
+                    )
+                )
+            ).all()
+        )
+        pae_by_did = {str(r[0]): r[1] for r in pae_rows}
+
+        used_a = resolved_chains_by_job.get(p_job_a, (eff_rec_chain, eff_part_chain))
+        used_b = resolved_chains_by_job.get(p_job_b, (eff_rec_chain, eff_part_chain))
+        resolved_rec = eff_rec_chain or used_a[0] or used_b[0]
+        resolved_part = eff_part_chain or used_a[1] or used_b[1]
+
+        paralog_diff_result = compute_paralog_diff(
+            job_a_id=p_job_a,
+            job_b_id=p_job_b,
+            outgroup_job_id=str(p_job_out) if p_job_out else None,
+            contacts_a=contact_persistence_by_job.get(p_job_a, []),
+            contacts_b=contact_persistence_by_job.get(p_job_b, []),
+            contacts_outgroup=(contact_persistence_by_job.get(str(p_job_out), []) if p_job_out else None),
+            res_to_ref_a=_build_res_to_ref(p_job_a),
+            res_to_ref_b=_build_res_to_ref(p_job_b),
+            res_to_ref_out=(_build_res_to_ref(str(p_job_out)) if p_job_out else None),
+            receptor_chain=resolved_rec,
+            partner_chain=resolved_part,
+            distance_cutoff_angstrom=contact_cutoff,
+            medoid_path_a=_resolve_structure_path(med_design_a.pdb_path),
+            medoid_path_b=_resolve_structure_path(med_design_b.pdb_path),
+            pae_matrix_a=pae_by_did.get(str(med_design_a.id)),
+            pae_matrix_b=pae_by_did.get(str(med_design_b.id)),
+        )
+        delta_vals = [float(d["delta_persistence"]) for d in paralog_diff_result["contact_diffs"]]
+        if delta_vals:
+            summary_columns["paralog_diff::delta_persistence"] = delta_vals
+
     # Step 6: Delegate ALL ensemble descriptive summaries (within-RMSD + pocket widths) to Stats Toolkit
     desc_cols_out: dict[str, dict[str, Any]] = {}
     if summary_columns and not toolkit_unavailable and workspace_id is not None:
@@ -1437,7 +2115,43 @@ async def compute_structural_cross_analysis(
         cache_key,
         rmsf_rows=rmsf_parquet_rows,
         within_rmsd_rows=within_rmsd_parquet_rows,
+        paralog_diff_rows=(paralog_diff_result["contact_diffs"] if paralog_diff_result is not None else None),
     )
+
+    if paralog_diff_result is not None:
+        paralog_diff_result["delta_persistence_summary"] = _format_descriptive_summary(
+            desc_cols_out.get("paralog_diff::delta_persistence")
+        )
+        pdiff_artifact = parquet_artifacts.get("paralog_diff")
+        if pdiff_artifact and not toolkit_unavailable and workspace_id is not None:
+            pdiff_path = Path(str(pdiff_artifact["path"]))
+            ds_name = f"bms_paralog_diff_{bms_run_id}"
+            try:
+                if translate_local_parquet_path(pdiff_path) is not None:
+                    ds_meta = active_client.register_local_parquet(
+                        local_path=pdiff_path,
+                        name=ds_name,
+                        workspace_id=workspace_id,
+                        expected_sha256=str(pdiff_artifact["sha256"]),
+                    )
+                else:
+                    ds_meta = active_client.import_parquet_bytes(
+                        workspace_id,
+                        ds_name,
+                        pdiff_path.read_bytes(),
+                        filename="paralog_diff.parquet",
+                    )
+                ds_ref = {
+                    "dataset_version_id": ds_meta.get("dataset_version_id"),
+                    "workspace_id": ds_meta.get("workspace_id") or workspace_id,
+                    "name": ds_meta.get("name") or ds_name,
+                    "parquet_path": str(pdiff_path),
+                    "rows": int(pdiff_artifact["rows"]),
+                }
+                paralog_diff_result["stats_toolkit_dataset"] = ds_ref
+                st_block.setdefault("datasets", {})["paralog_diff"] = ds_ref
+            except (StatsToolkitUnavailableError, StatsToolkitError) as exc:
+                partial_errors.append(f"paralog_diff_export: {exc}")
 
     # Step 8: Assemble per-job summary records
     jobs_output: list[dict[str, Any]] = []
@@ -1510,6 +2224,8 @@ async def compute_structural_cross_analysis(
         "pairwise_comparisons": pairwise_comparisons,
         "pocket_widths": pocket_widths,
         "residue_rmsf": residue_rmsf_track,
+        "contact_persistence": contact_persistence_by_job,
+        "paralog_diff": paralog_diff_result,
         "parquet_artifacts": parquet_artifacts,
         "stats_toolkit_status": st_block["status"],
         "stats_toolkit": st_block,
@@ -1551,6 +2267,8 @@ def format_structural_cross_analysis_response(
             "pairwise_comparisons": [],
             "pocket_widths": [],
             "residue_rmsf": [],
+            "contact_persistence": None,
+            "paralog_diff": None,
             "parquet_artifacts": {},
             "stats_toolkit_status": default_st,
             "stats_toolkit": _empty_stats_toolkit_block(status=default_st, reason=error_message),
@@ -1574,6 +2292,8 @@ def format_structural_cross_analysis_response(
         "pairwise_comparisons": list(full_result.get("pairwise_comparisons") or []),
         "pocket_widths": list(full_result.get("pocket_widths") or []),
         "residue_rmsf": list(full_result.get("residue_rmsf") or []),
+        "contact_persistence": full_result.get("contact_persistence"),
+        "paralog_diff": full_result.get("paralog_diff"),
         "parquet_artifacts": dict(full_result.get("parquet_artifacts") or {}),
         "stats_toolkit_status": str(full_result.get("stats_toolkit_status") or st_block.get("status") or "unavailable"),
         "stats_toolkit": st_block,
@@ -1590,6 +2310,10 @@ __all__ = [
     "normalize_pocket_pairs",
     "normalize_residue_crosswalk",
     "normalize_structural_cross_analysis_params",
+    "normalize_paralog_diff_pair",
     "normalize_subdomains",
     "parse_backbone_chain",
+    "compute_job_contact_persistence",
+    "compute_model_interchain_contacts",
+    "compute_paralog_diff",
 ]
