@@ -31,10 +31,19 @@ export type { OntProjectOption, OntRunSetupWizardProps, OntSampleOption } from '
 
 const INITIAL_VALIDATION: RefValidationState = { loading: false, result: null, error: null };
 
-export default function OntRunSetupWizard(props: OntRunSetupWizardProps) {
+type OntRunSetupWizardComponentProps = OntRunSetupWizardProps & {
+    destinationNote?: string | null;
+    initialLinkExpanded?: boolean;
+    onCreateExperiment?: (name: string) => Promise<void>;
+    creatingExperiment?: boolean;
+    createExperimentError?: string | null;
+};
+
+export default function OntRunSetupWizard(props: OntRunSetupWizardComponentProps) {
     const {
         projects, selectedProject, choices, destination, destinationsLoading, destinationsError,
-        onRetryDestinations, onChooseDestination, domainIntentBlocker, exactDomainExperimentId,
+        onRetryDestinations, onChooseDestination, destinationNote, initialLinkExpanded,
+        onCreateExperiment, creatingExperiment, createExperimentError, exactDomainExperimentId,
         samples, samplesLoadedCount, samplesTotalCount, samplesLoading, samplesHasNextPage,
         samplesFetchingNextPage, samplesErrorMessage, onFetchMoreSamples, selectedSample, onSelectSample,
         selectedDevice, hostInfo, effectiveProtocolOptions, selectedOption, instrumentEvidenceError,
@@ -228,8 +237,11 @@ export default function OntRunSetupWizard(props: OntRunSetupWizardProps) {
         bamBatchDuration, generateBulkFile, outputSubdirectory,
     ]);
 
-    const buildRunIntentPayload = () => buildOntRunIntentPayload({
-        exactDomainExperimentId, domainIntentBlocker, selectedDevice, selectedOption, selectedSample, customSampleId,
+    const buildRunIntentPayload = async () => {
+        const payload = await buildOntRunIntentPayload({
+            exactDomainExperimentId: exactDomainExperimentId ?? '__standalone__',
+            domainIntentBlocker: null,
+            selectedDevice, selectedOption, selectedSample, customSampleId,
         poolOutput, barcodingKit, expansionHasBarcoding, barcodeSamples, barcodeSampleError, trimBarcodes,
         barcodesBothEnds, ignoreUnspecifiedBarcodes, basecallingEnabled, activeBasecalling, activeModifications,
         basecallMinQscore, minQscoreError, basecallModelVersion, basecallDuplex, basecallMinDuplexQscore,
@@ -243,11 +255,18 @@ export default function OntRunSetupWizard(props: OntRunSetupWizardProps) {
         splitFilesByBarcode, splitPod5ByBarcode, pod5ReadsPerFile, pod5BasesPerBatch, pod5BatchDuration,
         fastqReadsPerFile, fastqBasesPerBatch, fastqBatchDuration, bamReadsPerFile, bamBasesPerBatch,
         bamBatchDuration, generateBulkFile, bulkFileContent, outputSubdirectory, subdirError,
-    });
+        });
+        if (!exactDomainExperimentId) {
+            const { experiment_group: omittedGroup, ...standalonePayload } = payload;
+            void omittedGroup;
+            return standalonePayload;
+        }
+        return payload;
+    };
 
     const blockers = effectiveProtocolOptions?.blockers ?? [];
     const canStart = Boolean(
-        !instrumentEvidenceError && !domainIntentBlocker && selectedDevice?.available_for_run
+        !instrumentEvidenceError && selectedDevice?.available_for_run
         && selectedOption && effectiveProtocolOptions?.can_start && !startPending,
     );
     const toggleExpansionKit = (kitId: string) => onChangeExpansionKits(
@@ -279,7 +298,9 @@ export default function OntRunSetupWizard(props: OntRunSetupWizardProps) {
                 projects={projects} selectedProject={selectedProject} choices={choices} destination={destination}
                 destinationsLoading={destinationsLoading} destinationsError={destinationsError}
                 onRetryDestinations={onRetryDestinations} onChooseDestination={onChooseDestination}
-                domainIntentBlocker={domainIntentBlocker} exactDomainExperimentId={exactDomainExperimentId}
+                destinationNote={destinationNote} initialLinkExpanded={initialLinkExpanded}
+                onCreateExperiment={onCreateExperiment} creatingExperiment={creatingExperiment}
+                createExperimentError={createExperimentError} exactDomainExperimentId={exactDomainExperimentId}
                 samples={samples} samplesLoadedCount={samplesLoadedCount} samplesTotalCount={samplesTotalCount}
                 samplesLoading={samplesLoading} samplesHasNextPage={samplesHasNextPage}
                 samplesFetchingNextPage={samplesFetchingNextPage} samplesErrorMessage={samplesErrorMessage}
@@ -404,7 +425,6 @@ export default function OntRunSetupWizard(props: OntRunSetupWizardProps) {
             <button
                 type="button"
                 disabled={!canStart}
-                title={domainIntentBlocker ?? undefined}
                 onClick={() => {
                     if (window.confirm(`Start sequencing on ${selectedDevice?.position} with ${selectedKit} for ${runHours} h?${basecallingSummary}${adaptiveSummary} This uses the flow cell.`)) {
                         onSubmitRun(buildRunIntentPayload);

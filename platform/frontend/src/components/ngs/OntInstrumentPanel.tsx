@@ -13,7 +13,6 @@ import {
     fetchOntProtocolOptions,
     markOntNotificationsRead,
     requestMk1dReconnect,
-    requestOntBarcodeBasecallHandoff,
     startOntRunIntent,
     stopOntInstrumentRun,
     type OntInstrumentRun,
@@ -23,11 +22,13 @@ import {
     type OntRunSummary,
 } from '../../lib/api';
 import { listNativeProjectWorkspaces, type NativeWorkspace } from '../../lib/nativeProjectWorkspace';
+import { createDomainExperiment, createGlobalExperiment } from '../../lib/projectManager';
 import { jobPollingInterval } from '../../lib/queryPolling';
 import { useGlobalExperimentContext } from '../experiments/GlobalExperimentContext';
 
 import OntNotificationsDrawer from './OntNotificationsDrawer';
 import OntPositionControls from './OntPositionControls';
+import OntRunAnalyzeHandoff from './OntRunAnalyzeHandoff';
 import OntRunLiveStats from './OntRunLiveStats';
 import OntRunReportModal, { type OntReportModalTarget } from './OntRunReportModal';
 import OntRunSetupWizard from './OntRunSetupWizard';
@@ -75,14 +76,25 @@ function parseExactUrlRevisionPair(
 
 function statusLabel(status?: string): string {
     switch (status) {
-        case 'configured': return 'MinKNOW discovery available';
+        case 'configured': return 'Connected';
+        case 'host_agent_timeout': return 'Host agent timed out';
+        case 'host_agent_unavailable': return 'Host agent unreachable';
+        case 'unreachable': return 'MinKNOW service stopped';
         case 'not_configured': return 'MinKNOW not configured';
         case 'client_missing': return 'MinKNOW client missing';
-        case 'unreachable': return 'MinKNOW unreachable';
         case 'auth_error': return 'MinKNOW auth error';
-        case 'host_agent_unavailable': return 'Host agent unavailable';
-        default: return status || 'unknown';
+        default: return status || 'Unknown';
     }
+}
+
+function statusBadgeClass(status?: string): string {
+    if (status === 'configured') {
+        return 'border-[color-mix(in_srgb,var(--accent-primary)_40%,transparent)] bg-[color-mix(in_srgb,var(--accent-primary)_12%,transparent)] text-[var(--accent-primary)]';
+    }
+    if (status === 'host_agent_timeout' || status === 'host_agent_unavailable' || status === 'unreachable' || status === 'auth_error') {
+        return 'border-[color-mix(in_srgb,var(--warning)_45%,transparent)] bg-[color-mix(in_srgb,var(--warning)_15%,transparent)] text-[var(--warning)]';
+    }
+    return 'border-[var(--border-primary)] bg-[var(--bg-secondary)] text-[var(--text-secondary)]';
 }
 
 function formatStorageBytes(bytes: number): string {
@@ -118,7 +130,7 @@ function runSelectionKey(run: { run_id: string; observed_generation: number }): 
 export function OntInstrumentPanel({ onAnalyzeExistingData }: OntInstrumentPanelProps) {
     const {
         selectedDomainExperiment, workspaceId, workspaces, globalExperimentId, domainExperimentId,
-        updateQueryParams, availability,
+        updateQueryParams,
         contextHref,
     } = useGlobalExperimentContext();
     const location = useLocation();
@@ -197,6 +209,7 @@ export function OntInstrumentPanel({ onAnalyzeExistingData }: OntInstrumentPanel
         setSampleSelection((current) => (current?.domainId === domainExperimentId ? current : null));
     }, [domainExperimentId]);
     const [selectedRunGeneration, setSelectedRunGeneration] = useState<SelectedRunGeneration | null>(null);
+    const [historyScope, setHistoryScope] = useState<'all' | 'experiment'>('all');
     const [message, setMessage] = useState('');
     const [notificationsOpen, setNotificationsOpen] = useState(false);
     const [reportTarget, setReportTarget] = useState<OntReportModalTarget | null>(null);
@@ -334,35 +347,38 @@ export function OntInstrumentPanel({ onAnalyzeExistingData }: OntInstrumentPanel
         retry: false,
     });
 
+    const filterByExperiment = Boolean(exactDomainExperimentId) && historyScope === 'experiment';
+    const queryExperimentGroup = filterByExperiment ? (exactDomainExperimentId as string) : undefined;
+
     const durableRunsQuery = useInfiniteQuery({
-        queryKey: ['ont-instrument-runs', exactDomainExperimentId],
+        queryKey: ['ont-instrument-runs', queryExperimentGroup ?? 'all'],
         initialPageParam: 0,
         queryFn: ({ pageParam }) => fetchOntInstrumentRuns(RUN_HISTORY_PAGE_SIZE, {
-            experimentGroup: exactDomainExperimentId as string,
+            ...(queryExperimentGroup ? { experimentGroup: queryExperimentGroup } : {}),
             offset: pageParam,
         }),
         getNextPageParam: (lastPage, pages) => (lastPage.length < RUN_HISTORY_PAGE_SIZE
             ? undefined
             : pages.reduce((count, page) => count + page.length, 0)),
-        enabled: exactDomainExperimentId !== null,
+        enabled: true,
         retry: false,
         refetchInterval: (query) => (query.state.data?.pages.some((page) => page.some((run) =>
-            run.experiment_group === exactDomainExperimentId
+            (!filterByExperiment || run.experiment_group === exactDomainExperimentId)
             && ['starting', 'running', 'paused', 'stopping', 'unknown'].includes(run.status as string)))
             ? jobPollingInterval(3000, query)
             : false),
     });
-    const durableRuns = useMemo(
-        () => (exactDomainExperimentId
-            ? (durableRunsQuery.data?.pages.flat() ?? []).filter((run) => run.experiment_group === exactDomainExperimentId)
-            : []),
-        [durableRunsQuery.data, exactDomainExperimentId],
-    );
+    const durableRuns = useMemo(() => {
+        const flat = durableRunsQuery.data?.pages.flat() ?? [];
+        return filterByExperiment && exactDomainExperimentId
+            ? flat.filter((run) => run.experiment_group === exactDomainExperimentId)
+            : flat;
+    }, [durableRunsQuery.data, filterByExperiment, exactDomainExperimentId]);
     const effectiveSelectedRunGeneration = selectedRunGeneration ?? requestedRunGeneration;
     const selectedGenerationQuery = useQuery({
         queryKey: [
             'ont-instrument-run-generation',
-            exactDomainExperimentId,
+            queryExperimentGroup ?? 'all',
             effectiveSelectedRunGeneration?.runId,
             effectiveSelectedRunGeneration?.observedGeneration,
         ],
@@ -371,12 +387,12 @@ export function OntInstrumentPanel({ onAnalyzeExistingData }: OntInstrumentPanel
                 effectiveSelectedRunGeneration?.runId as string,
                 effectiveSelectedRunGeneration?.observedGeneration as number,
             );
-            if (generation.experiment_group !== exactDomainExperimentId) {
-                throw new Error('Persisted run generation is not bound to the exact selected Domain Experiment.');
+            if (filterByExperiment && generation.experiment_group !== exactDomainExperimentId) {
+                throw new Error('Persisted run generation is not bound to the selected experiment.');
             }
             return generation;
         },
-        enabled: exactDomainExperimentId !== null && effectiveSelectedRunGeneration !== null,
+        enabled: effectiveSelectedRunGeneration !== null,
         retry: false,
     });
 
@@ -384,7 +400,7 @@ export function OntInstrumentPanel({ onAnalyzeExistingData }: OntInstrumentPanel
         if (run) {
             setSelectedRunGeneration({ runId: run.id, observedGeneration: run.observed_generation });
         }
-        void queryClient.invalidateQueries({ queryKey: ['ont-instrument-runs', exactDomainExperimentId] });
+        void queryClient.invalidateQueries({ queryKey: ['ont-instrument-runs'] });
         void durableRunsQuery.refetch();
     };
 
@@ -419,20 +435,51 @@ export function OntInstrumentPanel({ onAnalyzeExistingData }: OntInstrumentPanel
         },
     });
 
-    // A finished run opens in the ONT form with its POD5 folder, barcoding kit and sample names filled in.
-    const openBarcodeBasecall = useMutation({
-        mutationFn: async (runId: string) => (await requestOntBarcodeBasecallHandoff(runId)).data,
-        onSuccess: (handoff) => onAnalyzeExistingData({
-            selectedWorkflow: 'dna',
-            inputSource: 'pod5',
-            pod5Dir: handoff.pod5_dir,
-            runModkit: false,
-            runFastqQc: false,
-            runAssembly: false,
-            barcodeKit: handoff.barcode_kit ?? '',
-            sampleSheet: handoff.sample_sheet ?? '',
-        }),
-        onError: (error) => setMessage(errorMessage(error, 'The run could not be opened for basecalling')),
+    const createExperimentMutation = useMutation({
+        mutationFn: async (name: string) => {
+            if (!project) throw new Error('Choose a Project first.');
+            const global = await createGlobalExperiment(project.id, {
+                schema: 'bms.global-experiment.v2',
+                name,
+                objective: '',
+                description: 'ONT sequencing experiment',
+                status: 'active',
+                tags: ['bns-project-workspace'],
+                change_summary: 'Created from ONT instrument panel',
+            });
+            const domain = await createDomainExperiment(project.id, global.id, {
+                schema: 'bms.domain-experiment.v4',
+                domain_kind: 'ngs_molbio',
+                domain_contract_version: '3',
+                name,
+                objective: '',
+                status: 'draft',
+                tags: ['bns-project-workspace'],
+                source_receipt_ids: [],
+                dataset_revision_ids: [],
+                change_summary: 'Created from ONT instrument panel',
+                domain_payload: {
+                    schema: 'bms.ngs-molbio-experiment.v2',
+                    experiment_mode: 'molecular_design',
+                    scientific_objective: '',
+                    planned_capability_ids: [],
+                    grouping_intent: [],
+                    acceptance_criteria: [],
+                    evidence_plan: [],
+                },
+            });
+            return { projectId: project.id, globalExperimentId: global.id, domainExperimentId: domain.id, label: name };
+        },
+        onSuccess: (created) => {
+            void queryClient.invalidateQueries({ queryKey: ['global-experiments', created.projectId] });
+            void queryClient.invalidateQueries({ queryKey: ['molbio-ngs-project-domain-experiments', created.projectId] });
+            void queryClient.invalidateQueries({ queryKey: ['project-manager', 'attachment-workspaces', created.projectId] });
+            chooseDestination(created.projectId, {
+                globalExperimentId: created.globalExperimentId,
+                domainExperimentId: created.domainExperimentId,
+                label: created.label,
+            });
+        },
     });
 
     const stopRun = useMutation({
@@ -445,12 +492,20 @@ export function OntInstrumentPanel({ onAnalyzeExistingData }: OntInstrumentPanel
         onError: (error) => setMessage(errorMessage(error, 'The run could not be stopped')),
     });
 
-    const domainIntentBlocker = !project ? (availability.error?.message ?? 'Choose a Project below to start sequencing.')
-        : destinations.isError ? `Experiments could not be loaded: ${errorMessage(destinations.error, 'unknown error')}. Retry loading experiments.`
-        : destinations.isLoading ? 'Loading experiments for this Project…'
-        : !choices.length ? 'No active NGS/MolBio experiment in this Project. Choose another Project or add an experiment.'
-        : !destination ? 'Choose an Experiment for this Project to start sequencing.'
-        : !exactDomainExperimentId ? `The selected experiment is not ready. ${availability.reason}` : null;
+    const initialLinkExpanded = Boolean(projectId || globalExperimentId || domainExperimentId);
+    const destinationNote = !project
+        ? null
+        : destinations.isError
+            ? `Experiments could not be loaded: ${errorMessage(destinations.error, 'unknown error')}. You can still start a standalone run.`
+            : destinations.isLoading
+                ? 'Loading experiments for this Project…'
+                : !choices.length
+                    ? 'No experiment in this Project yet. Create one above or start a standalone run.'
+                    : !destination
+                        ? 'Run will start standalone unless you select an Experiment above.'
+                        : !exactDomainExperimentId
+                            ? 'Run will start standalone and can be linked to an experiment later.'
+                            : null;
 
     const activeRuns = durableRuns.filter((run) => run.can_stop || run.status === 'stopping' || (run.status as string) === 'paused');
     const trackedActivePositions = useMemo(
@@ -592,7 +647,14 @@ export function OntInstrumentPanel({ onAnalyzeExistingData }: OntInstrumentPanel
             {/* Host Status, Positions, Available, Disk Space */}
             <div className={`grid gap-3 ${diskSpace ? 'md:grid-cols-4' : 'md:grid-cols-3'}`}>
                 <div className="rounded-xl border border-[var(--border-primary)] bg-[var(--bg-primary)] p-3">
-                    <div className="text-xs uppercase tracking-wide text-[var(--text-secondary)]">MinKNOW link</div>
+                    <div className="flex items-center justify-between gap-2 text-xs uppercase tracking-wide text-[var(--text-secondary)]">
+                        <span>MinKNOW link</span>
+                        {!deviceStatus.isLoading && data?.implementation_status ? (
+                            <span className={`rounded-full border px-2 py-0.5 text-[10px] font-semibold normal-case tracking-normal ${statusBadgeClass(data.implementation_status)}`}>
+                                {statusLabel(data.implementation_status)}
+                            </span>
+                        ) : null}
+                    </div>
                     <div className="mt-1 text-base font-semibold text-[var(--text-primary)]">
                         {deviceStatus.isLoading ? 'Checking…' : statusLabel(data?.implementation_status)}
                     </div>
@@ -649,6 +711,16 @@ export function OntInstrumentPanel({ onAnalyzeExistingData }: OntInstrumentPanel
                 ) : null}
             </div>
 
+            {!deviceStatus.isLoading && data && data.implementation_status !== 'configured' ? (
+                <div
+                    role="status"
+                    className="rounded-lg border border-[color-mix(in_srgb,var(--warning)_40%,transparent)] bg-[color-mix(in_srgb,var(--warning)_10%,transparent)] p-3 text-sm text-[var(--warning)]"
+                >
+                    <span className="font-semibold">{statusLabel(data.implementation_status)}:</span>{' '}
+                    {data.message || 'Check the local MinKNOW service and host agent connection.'}
+                </div>
+            ) : null}
+
             {instrumentEvidenceError ? (
                 <p role="alert" className="rounded-lg border border-[color-mix(in_srgb,var(--warning)_40%,transparent)] bg-[color-mix(in_srgb,var(--warning)_10%,transparent)] p-3 text-sm text-[var(--warning)]">
                     Device or protocol status could not be refreshed. Refresh the connection before starting sequencing.
@@ -701,7 +773,14 @@ export function OntInstrumentPanel({ onAnalyzeExistingData }: OntInstrumentPanel
                     destinationsError={destinations.isError}
                     onRetryDestinations={() => void destinations.refetch()}
                     onChooseDestination={(id, choice) => chooseDestination(id, choice)}
-                    domainIntentBlocker={domainIntentBlocker}
+                    domainIntentBlocker={null}
+                    destinationNote={destinationNote}
+                    initialLinkExpanded={initialLinkExpanded}
+                    onCreateExperiment={async (name) => {
+                        await createExperimentMutation.mutateAsync(name);
+                    }}
+                    creatingExperiment={createExperimentMutation.isPending}
+                    createExperimentError={createExperimentMutation.isError ? errorMessage(createExperimentMutation.error, 'Experiment could not be created') : null}
                     exactDomainExperimentId={exactDomainExperimentId}
                     samples={currentSamples}
                     samplesLoadedCount={samplesLoadedCount}
@@ -758,16 +837,37 @@ export function OntInstrumentPanel({ onAnalyzeExistingData }: OntInstrumentPanel
                 <div className="flex flex-wrap items-start justify-between gap-3">
                     <div>
                         <h3 className="text-sm font-semibold uppercase tracking-wide text-[var(--text-secondary)]">Run history</h3>
-                        <p className="mt-1 text-xs text-[var(--text-secondary)]">Sequencing runs saved to this Project.</p>
+                        <p className="mt-1 text-xs text-[var(--text-secondary)]">
+                            {filterByExperiment ? 'Sequencing runs saved to the selected experiment.' : 'All recent Mk1D sequencing runs.'}
+                        </p>
                     </div>
-                    <button
-                        type="button"
-                        disabled={!exactDomainExperimentId}
-                        onClick={() => void durableRunsQuery.refetch()}
-                        className="text-sm text-[var(--text-action)] disabled:cursor-not-allowed disabled:opacity-50"
-                    >
-                        Refresh history
-                    </button>
+                    <div className="flex flex-wrap items-center gap-2">
+                        {exactDomainExperimentId ? (
+                            <div className="inline-flex rounded-lg border border-[var(--border-primary)] bg-[var(--bg-secondary)] p-0.5 text-xs">
+                                <button
+                                    type="button"
+                                    onClick={() => setHistoryScope('all')}
+                                    className={`rounded-md px-2.5 py-1 font-medium ${historyScope === 'all' ? 'bg-[var(--accent-primary)] text-[var(--text-on-accent)]' : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'}`}
+                                >
+                                    All runs
+                                </button>
+                                <button
+                                    type="button"
+                                    onClick={() => setHistoryScope('experiment')}
+                                    className={`rounded-md px-2.5 py-1 font-medium ${historyScope === 'experiment' ? 'bg-[var(--accent-primary)] text-[var(--text-on-accent)]' : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'}`}
+                                >
+                                    Selected experiment only
+                                </button>
+                            </div>
+                        ) : null}
+                        <button
+                            type="button"
+                            onClick={() => void durableRunsQuery.refetch()}
+                            className="text-sm text-[var(--text-action)] disabled:cursor-not-allowed disabled:opacity-50"
+                        >
+                            Refresh history
+                        </button>
+                    </div>
                 </div>
                 {durableRunsQuery.isError ? (
                     <p role="alert" className="rounded-lg border border-[color-mix(in_srgb,var(--warning)_40%,transparent)] bg-[color-mix(in_srgb,var(--warning)_10%,transparent)] p-3 text-sm text-[var(--warning)]">
@@ -781,7 +881,7 @@ export function OntInstrumentPanel({ onAnalyzeExistingData }: OntInstrumentPanel
                             const run = durableRuns.find((candidate) => runSelectionKey(candidate) === event.target.value);
                             setSelectedRunGeneration(run ? { runId: run.run_id, observedGeneration: run.observed_generation } : null);
                         }}
-                        disabled={!exactDomainExperimentId || durableRunsQuery.isLoading}
+                        disabled={durableRunsQuery.isLoading}
                         className="mt-1 w-full rounded-lg border border-[var(--border-primary)] bg-[var(--bg-secondary)] px-3 py-2 text-sm text-[var(--text-primary)] disabled:opacity-50"
                     >
                         <option value="">Choose a run…</option>
@@ -792,7 +892,7 @@ export function OntInstrumentPanel({ onAnalyzeExistingData }: OntInstrumentPanel
                         ))}
                     </select>
                 </label>
-                {exactDomainExperimentId && durableRunsQuery.isSuccess ? (
+                {durableRunsQuery.isSuccess ? (
                     <div className="flex flex-wrap items-center gap-3 text-xs text-[var(--text-secondary)]">
                         <span>{durableRuns.length} {durableRuns.length === 1 ? 'run' : 'runs'} loaded{durableRunsQuery.hasNextPage ? ' · older runs available' : ''}</span>
                         {durableRunsQuery.hasNextPage ? (
@@ -840,14 +940,11 @@ export function OntInstrumentPanel({ onAnalyzeExistingData }: OntInstrumentPanel
                                 Raw signal for this run
                             </Link>
                             {['completed', 'stopped'].includes(selectedGeneration.status) && selectedGeneration.output_counts.pod5 > 0 ? (
-                                <button
-                                    type="button"
-                                    disabled={openBarcodeBasecall.isPending}
-                                    onClick={() => openBarcodeBasecall.mutate(selectedGeneration.run_id)}
-                                    className="inline-flex rounded-lg bg-[var(--accent-primary)] px-3 py-2 font-semibold text-[var(--text-on-accent)] disabled:opacity-50"
-                                >
-                                    {openBarcodeBasecall.isPending ? 'Opening…' : 'Basecall and demultiplex this run'}
-                                </button>
+                                <OntRunAnalyzeHandoff
+                                    runId={selectedGeneration.run_id}
+                                    onAnalyzeExistingData={onAnalyzeExistingData}
+                                    onErrorMessage={setMessage}
+                                />
                             ) : null}
                             <button
                                 type="button"

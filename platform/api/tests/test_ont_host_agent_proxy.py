@@ -84,7 +84,7 @@ def test_device_status_delegates_to_host_agent_when_enabled(monkeypatch) -> None
     assert payload["owner"] == "bms_service_api"
     assert payload["analysis_owner"] == "nextflow_analysis"
     assert payload["implementation_status"] == "configured"
-    assert payload["message"] == "MinKNOW device discovery is available."
+    assert payload["message"] == "MinKNOW is connected; 1 ONT position detected (including Mk1D)."
     assert payload["host_info"] is None
     assert payload["disk_space"] is None
     assert payload["live_devices"] == [_expected_projected_device("X1", device_type="mk1d", device_id=None)]
@@ -107,7 +107,7 @@ def test_device_status_reports_host_agent_unavailable_without_fake_devices(monke
     assert payload["implementation_status"] == "host_agent_unavailable"
     assert payload["live_devices"] == []
     assert payload["fake_or_demo_devices"] is False
-    assert payload["message"] == "MinKNOW device discovery is unavailable."
+    assert payload["message"] == "Local MinKNOW host agent is not reachable on this host."
     assert "connection refused" not in str(payload)
 
 

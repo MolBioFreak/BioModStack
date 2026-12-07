@@ -16,6 +16,7 @@ from pathlib import Path
 import random
 import re
 import shutil
+import threading
 import time
 from typing import Any, Callable, Iterable
 from uuid import uuid4
@@ -733,10 +734,67 @@ def _collect_disk_space(manager: Any) -> dict[str, Any] | None:
         return None
 
 
-def _latest_hardware_checks_by_position(manager: Any) -> dict[str, dict[str, Any]]:
+_HARDWARE_CHECK_STATUS_STREAM_TIMEOUT_SECONDS = 0.15
+_HARDWARE_CHECK_CACHE_TTL_SECONDS = 15.0
+_HARDWARE_CHECK_CACHE_LOCK = threading.Lock()
+_HARDWARE_CHECK_CACHE: dict[tuple[str, int], tuple[float, dict[str, dict[str, Any]]]] = {}
+
+
+def _clear_hardware_check_cache(cache_key: tuple[str, int] | None = None) -> None:
+    with _HARDWARE_CHECK_CACHE_LOCK:
+        if cache_key is None:
+            _HARDWARE_CHECK_CACHE.clear()
+        else:
+            _HARDWARE_CHECK_CACHE.pop(cache_key, None)
+
+
+class _ShortTimeoutHardwareCheckService:
+    """Cap stream_hardware_check_results _timeout so idle streams do not stall /ont/status."""
+
+    def __init__(self, wrapped: Any, *, timeout_seconds: float) -> None:
+        self._wrapped = wrapped
+        self._timeout_seconds = float(timeout_seconds)
+
+    def stream_hardware_check_results(self, *args: Any, **kwargs: Any) -> Any:
+        requested = kwargs.get("_timeout")
+        if requested is None:
+            kwargs["_timeout"] = self._timeout_seconds
+        else:
+            try:
+                kwargs["_timeout"] = min(float(requested), self._timeout_seconds)
+            except (TypeError, ValueError):
+                kwargs["_timeout"] = self._timeout_seconds
+        return self._wrapped.stream_hardware_check_results(*args, **kwargs)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._wrapped, name)
+
+
+class _ShortTimeoutHardwareCheckManager:
+    def __init__(self, manager: Any, *, timeout_seconds: float) -> None:
+        self._manager = manager
+        self._timeout_seconds = float(timeout_seconds)
+
+    def hardware_check(self) -> Any:
+        hc_getter = getattr(self._manager, "hardware_check", None)
+        hc_svc = hc_getter() if callable(hc_getter) else hc_getter
+        if hc_svc is None:
+            return None
+        return _ShortTimeoutHardwareCheckService(hc_svc, timeout_seconds=self._timeout_seconds)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._manager, name)
+
+
+def _latest_hardware_checks_by_position(
+    manager: Any,
+    *,
+    stream_timeout: float = _HARDWARE_CHECK_STATUS_STREAM_TIMEOUT_SECONDS,
+) -> dict[str, dict[str, Any]]:
     by_pos: dict[str, dict[str, Any]] = {}
     try:
-        checks = telemetry.list_hardware_checks(manager, count=10)
+        bounded_manager = _ShortTimeoutHardwareCheckManager(manager, timeout_seconds=stream_timeout)
+        checks = telemetry.list_hardware_checks(bounded_manager, count=10)
     except Exception:  # noqa: BLE001
         return by_pos
     for check in checks:
@@ -2392,6 +2450,7 @@ def begin_hardware_check(
     if not check_id:
         detail = hc_err or "MinKNOW did not return a hardware check ID"
         return 502, {"detail": detail[:500], "fake_or_demo_devices": False}
+    _clear_hardware_check_cache((config.host, config.port))
     return 201, {
         "hardware_check_id": check_id,
         "position": position_name,
@@ -2422,6 +2481,7 @@ def stop_hardware_check(
         hc_svc.stop_hardware_check(hardware_check_id=requested)
     except Exception as exc:  # noqa: BLE001
         return 502, {"detail": _safe_grpc_detail(exc, "Failed to stop hardware check"), "fake_or_demo_devices": False}
+    _clear_hardware_check_cache((config.host, config.port))
     return 202, {
         "hardware_check_id": requested,
         "accepted": True,
@@ -3699,12 +3759,25 @@ def discover_status(
     manager_factory: Callable[[MinknowHostConfig], Any] | None = None,
 ) -> dict[str, Any]:
     config = config or MinknowHostConfig.from_env()
+    use_hw_cache = manager_factory is None
     manager_factory = manager_factory or build_manager
     minknow = {"host": config.host, "manager_port": config.port}
     try:
         manager = manager_factory(config)
         positions: Iterable[Any] = manager.flow_cell_positions()
-        hw_by_pos = _latest_hardware_checks_by_position(manager)
+        cache_key = (config.host, config.port)
+        hw_by_pos: dict[str, dict[str, Any]] | None = None
+        if use_hw_cache:
+            now_mono = time.monotonic()
+            with _HARDWARE_CHECK_CACHE_LOCK:
+                cached = _HARDWARE_CHECK_CACHE.get(cache_key)
+                if cached is not None and (now_mono - cached[0]) < _HARDWARE_CHECK_CACHE_TTL_SECONDS:
+                    hw_by_pos = dict(cached[1])
+        if hw_by_pos is None:
+            hw_by_pos = _latest_hardware_checks_by_position(manager)
+            if use_hw_cache:
+                with _HARDWARE_CHECK_CACHE_LOCK:
+                    _HARDWARE_CHECK_CACHE[cache_key] = (time.monotonic(), dict(hw_by_pos))
         live_devices = [
             normalize_position(
                 position,

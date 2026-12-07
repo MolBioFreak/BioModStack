@@ -15,6 +15,7 @@ from typing import Any
 
 from services.host_agent_client import (
     HostAgentRequestError,
+    HostAgentTimeoutError,
     get_ont_status,
     host_agent_enabled,
     request_host_agent,
@@ -454,6 +455,28 @@ def _public_disk_space(raw: Any) -> dict[str, Any] | None:
     }
 
 
+def _status_message(implementation_status: str, devices: list[dict[str, Any]]) -> str:
+    if implementation_status == "host_agent_timeout":
+        return "MinKNOW host agent timed out while querying device status."
+    if implementation_status == "host_agent_unavailable":
+        return "Local MinKNOW host agent is not reachable on this host."
+    if implementation_status == "unreachable":
+        return "MinKNOW service is not responding."
+    if implementation_status == "client_missing":
+        return "MinKNOW Python client is not installed on this host."
+    if implementation_status == "auth_error":
+        return "MinKNOW authentication failed."
+    if implementation_status == "configured":
+        count = len(devices)
+        if count == 0:
+            return "MinKNOW is connected, but no Mk1D or ONT positions are currently detected."
+        noun = "position" if count == 1 else "positions"
+        if any(device.get("device_type") == "mk1d" for device in devices):
+            return f"MinKNOW is connected; {count} ONT {noun} detected (including Mk1D)."
+        return f"MinKNOW is connected; {count} ONT {noun} detected."
+    return "MinKNOW device discovery is unavailable."
+
+
 def _public_device_status(discovered: dict[str, Any]) -> dict[str, Any]:
     """Strip host, RPC, path, raw history, and exception details."""
     devices = [
@@ -469,11 +492,7 @@ def _public_device_status(discovered: dict[str, Any]) -> dict[str, Any]:
         "disk_space": _public_disk_space(discovered.get("disk_space")),
         "live_devices": devices,
         "fake_or_demo_devices": False,
-        "message": (
-            "MinKNOW device discovery is available."
-            if implementation_status == "configured"
-            else "MinKNOW device discovery is unavailable."
-        ),
+        "message": _status_message(implementation_status, devices),
     }
 
 
@@ -488,6 +507,13 @@ def get_device_control_status() -> dict[str, Any]:
         if host_agent_enabled():
             try:
                 discovered = get_ont_status()
+            except (HostAgentTimeoutError, TimeoutError):
+                discovered = {
+                    "implementation_status": "host_agent_timeout",
+                    "live_devices": [],
+                    "fake_or_demo_devices": False,
+                    "message": "MinKNOW host agent timed out while querying device status.",
+                }
             except Exception as exc:  # noqa: BLE001 - host-agent/network failures must degrade truthfully
                 discovered = {
                     "implementation_status": "host_agent_unavailable",

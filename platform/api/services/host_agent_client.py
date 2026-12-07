@@ -2,12 +2,22 @@ from __future__ import annotations
 
 import json
 import os
+import socket
 import urllib.error
 import urllib.parse
 import urllib.request
 from typing import Any
 
 DEFAULT_HOST_AGENT_TIMEOUT_SECONDS = 2.0
+ONT_STATUS_TIMEOUT_SECONDS = 10.0
+
+
+class HostAgentTimeoutError(TimeoutError):
+    def __init__(self, *, url: str, timeout: float, detail: str | None = None) -> None:
+        self.url = url
+        self.timeout = float(timeout)
+        self.detail = detail or f"Host Agent request to {url} timed out after {self.timeout:g}s"
+        super().__init__(self.detail)
 
 
 class HostAgentRequestError(RuntimeError):
@@ -72,9 +82,10 @@ def request_host_agent(
         data = json.dumps(payload).encode("utf-8")
         headers["Content-Type"] = "application/json"
 
+    effective_timeout = timeout if timeout is not None else host_agent_timeout_seconds()
     request = urllib.request.Request(url, data=data, headers=headers, method=method.upper())
     try:
-        with urllib.request.urlopen(request, timeout=timeout or host_agent_timeout_seconds()) as response:
+        with urllib.request.urlopen(request, timeout=effective_timeout) as response:
             raw_body = response.read().decode("utf-8")
     except urllib.error.HTTPError as exc:
         raw_body = exc.read().decode("utf-8", errors="replace")
@@ -85,7 +96,11 @@ def request_host_agent(
             except RuntimeError:
                 detail = raw_body
         raise HostAgentRequestError(status_code=exc.code, detail=detail, url=url) from exc
+    except (TimeoutError, socket.timeout) as exc:
+        raise HostAgentTimeoutError(url=url, timeout=effective_timeout) from exc
     except urllib.error.URLError as exc:
+        if isinstance(exc.reason, (TimeoutError, socket.timeout)):
+            raise HostAgentTimeoutError(url=url, timeout=effective_timeout) from exc
         raise RuntimeError(f"Host Agent request to {url} failed: {exc}") from exc
 
     return _decode_json_response(raw_body, url=url)
@@ -110,16 +125,20 @@ def _quote(segment: str) -> str:
     return urllib.parse.quote(str(segment), safe="")
 
 
+def _ont_status_timeout_seconds() -> float:
+    return max(host_agent_timeout_seconds(), ONT_STATUS_TIMEOUT_SECONDS)
+
+
 def get_ont_status() -> dict[str, Any]:
-    return _request_object("GET", "/ont/status")
+    return _request_object("GET", "/ont/status", timeout=_ont_status_timeout_seconds())
 
 
 def get_ont_positions() -> dict[str, Any]:
-    return _request_object("GET", "/ont/positions")
+    return _request_object("GET", "/ont/positions", timeout=_ont_status_timeout_seconds())
 
 
 def get_ont_position(position: str) -> dict[str, Any]:
-    return _request_object("GET", f"/ont/positions/{_quote(position)}")
+    return _request_object("GET", f"/ont/positions/{_quote(position)}", timeout=_ont_status_timeout_seconds())
 
 
 def refresh_ont_position(position: str) -> dict[str, Any]:

@@ -586,8 +586,8 @@ describe('ONT MinKNOW parity — Multi-Device Position Cockpit & Pre-Run Diagnos
         await act(async () => root.render(renderPanel(NO_PROJECT_URL)));
         await waitUntil(() => expect(container.textContent).toContain('MD-105428'));
 
-        // Start sequencing is blocked without Project, but Position Cockpit is active
-        expect(findButton('Start sequencing')!.disabled).toBe(true);
+        // Standalone sequencing and Position Cockpit are both active without a Project
+        expect(findButton('Start sequencing')!.disabled).toBe(false);
         expect(container.textContent).toContain('Position Cockpit · MD-105428');
 
         // Mk1D card details
