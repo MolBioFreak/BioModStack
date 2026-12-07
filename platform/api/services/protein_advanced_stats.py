@@ -23,7 +23,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import defer
 
-from database import Design, Job
+from database import Design, Job, ProjectJobCard
 from services.stats_toolkit_client import (
     STATS_TOOLKIT_UNAVAILABLE_REASON,
     StatsToolkitClient,
@@ -272,6 +272,8 @@ class PairedCompareEntry(BaseModel):
     job_id_b: str | None = None
     value_a: float | None = None
     value_b: float | None = None
+    outgroup_job_id: str | None = None
+    outgroup_value: float | None = None
 
 
 class PairedCompareRequest(BaseModel):
@@ -282,6 +284,8 @@ class PairedCompareRequest(BaseModel):
     pairs: list[PairedCompareEntry] = Field(..., min_length=1)
     n_bootstrap: int = Field(default=1000, ge=2, le=50000)
     alpha: float = Field(default=0.05, gt=0.0, lt=1.0)
+    outgroup_reference_value: float | None = None
+    outgroup_tolerance: float = Field(default=0.05, ge=0.0)
 
 
 class ResolvedPairPoint(BaseModel):
@@ -289,6 +293,10 @@ class ResolvedPairPoint(BaseModel):
     value_a: float
     value_b: float
     delta: float
+    outgroup_value: float | None = None
+    delta_a_vs_outgroup: float | None = None
+    delta_b_vs_outgroup: float | None = None
+    polarity: Literal["ancestral_retained", "derived_a", "derived_b", "divergent_both"] | None = None
 
 
 class WilcoxonSummary(BaseModel):
@@ -438,6 +446,8 @@ class FactorialMatrixRequest(BaseModel):
     contrasts: list[tuple[str, str, str]] | None = None
     workspace_id: str | None = None
     alpha: float = Field(default=0.05, gt=0.0, lt=1.0)
+    calibration_threshold: float | None = None
+    calibration_gray_margin: float | None = Field(default=None, ge=0.0)
 
 
 class FactorialMatrixCell(BaseModel):
@@ -461,6 +471,35 @@ class FactorialMatrixCell(BaseModel):
     max: float | None = None
     summary_value: float | None = None
     seed_means: list[float] = Field(default_factory=list)
+    seed_min: float | None = None
+    seed_max: float | None = None
+    seed_iqr: float | None = None
+    seed_values: list[float] | None = None
+    calibration_band: Literal["above", "gray_zone", "below"] | None = None
+
+
+class SuggestFactorTableRequest(BaseModel):
+    project_id: str
+    job_ids: list[str] | None = None
+    include_completed_only: bool = True
+
+
+class SuggestedFactorRow(BaseModel):
+    job_id: str
+    row_factor: str
+    col_factor: str
+    label: str | None = None
+    expected_positive: bool | None = None
+
+
+class SuggestFactorTableResponse(BaseModel):
+    project_id: str
+    suggested_rows: list[SuggestedFactorRow] = Field(default_factory=list)
+    row_factors: list[str] = Field(default_factory=list)
+    col_factors: list[str] = Field(default_factory=list)
+    unmatched_job_ids: list[str] = Field(default_factory=list)
+    strategy: str = "none"
+    confidence_note: str = ""
 
 
 class AnovaSubgridInfo(BaseModel):
@@ -1387,6 +1426,10 @@ async def run_paired_compare(
             jid = entry.job_id_b.strip()
             if jid and jid not in needed_job_ids:
                 needed_job_ids.append(jid)
+        if entry.outgroup_value is None and entry.outgroup_job_id:
+            jid = entry.outgroup_job_id.strip()
+            if jid and jid not in needed_job_ids:
+                needed_job_ids.append(jid)
 
     job_vectors: dict[str, list[float]] = {}
     for jid in needed_job_ids:
@@ -1445,6 +1488,8 @@ async def run_paired_compare(
         values_b: list[float] = []
         deltas: list[float] = []
         pair_labels: list[str] = []
+        ref_outgroup = _safe_finite_float(req.outgroup_reference_value)
+        outgroup_tol = float(req.outgroup_tolerance)
         for entry in req.pairs:
             va = _safe_finite_float(entry.value_a)
             if va is None and entry.job_id_a:
@@ -1455,8 +1500,38 @@ async def run_paired_compare(
             if va is None or vb is None:
                 continue
             delta = vb - va
+            og_val = _safe_finite_float(entry.outgroup_value)
+            if og_val is None and entry.outgroup_job_id:
+                og_val = job_medians.get(entry.outgroup_job_id.strip())
+            if og_val is None:
+                og_val = ref_outgroup
+            delta_a_og: float | None = None
+            delta_b_og: float | None = None
+            polarity: Literal["ancestral_retained", "derived_a", "derived_b", "divergent_both"] | None = None
+            if og_val is not None:
+                delta_a_og = va - og_val
+                delta_b_og = vb - og_val
+                a_diverged = abs(delta_a_og) > outgroup_tol
+                b_diverged = abs(delta_b_og) > outgroup_tol
+                if not a_diverged and not b_diverged:
+                    polarity = "ancestral_retained"
+                elif a_diverged and not b_diverged:
+                    polarity = "derived_a"
+                elif b_diverged and not a_diverged:
+                    polarity = "derived_b"
+                else:
+                    polarity = "divergent_both"
             resolved_pairs.append(
-                ResolvedPairPoint(pair_id=entry.pair_id, value_a=va, value_b=vb, delta=delta)
+                ResolvedPairPoint(
+                    pair_id=entry.pair_id,
+                    value_a=va,
+                    value_b=vb,
+                    delta=delta,
+                    outgroup_value=og_val,
+                    delta_a_vs_outgroup=delta_a_og,
+                    delta_b_vs_outgroup=delta_b_og,
+                    polarity=polarity,
+                )
             )
             values_a.append(va)
             values_b.append(vb)
@@ -2518,6 +2593,50 @@ def _generate_default_contrasts(
     return generated
 
 
+def _compute_linear_quantile(sorted_vals: list[float], q: float) -> float:
+    n = len(sorted_vals)
+    if n == 1:
+        return sorted_vals[0]
+    pos = q * (n - 1)
+    lo = int(math.floor(pos))
+    hi = int(math.ceil(pos))
+    if lo == hi:
+        return sorted_vals[lo]
+    frac = pos - lo
+    return sorted_vals[lo] + frac * (sorted_vals[hi] - sorted_vals[lo])
+
+
+def _compute_seed_iqr(values: list[float]) -> float | None:
+    if not values:
+        return None
+    if len(values) == 1:
+        return 0.0
+    s = sorted(values)
+    return _compute_linear_quantile(s, 0.75) - _compute_linear_quantile(s, 0.25)
+
+
+def _classify_calibration_band(
+    value: float | None,
+    threshold: float | None,
+    margin: float,
+    *,
+    lower_is_better: bool,
+) -> Literal["above", "gray_zone", "below"] | None:
+    if value is None or threshold is None:
+        return None
+    if lower_is_better:
+        if value <= threshold - margin:
+            return "above"
+        if value > threshold + margin:
+            return "below"
+        return "gray_zone"
+    if value >= threshold + margin:
+        return "above"
+    if value < threshold - margin:
+        return "below"
+    return "gray_zone"
+
+
 def _euclidean_distance_matrix(rows: list[list[float]]) -> list[list[float]]:
     n = len(rows)
     matrix: list[list[float]] = [[0.0] * n for _ in range(n)]
@@ -2743,6 +2862,9 @@ async def run_factorial_matrix(
             else:  # design_sample
                 cell_unit_vectors[ckey] = list(cell_all_samples.get(ckey, []))
 
+            if req.aggregation_unit != "seed_mean" and s_means:
+                batch2_columns[f"c{c_idx}::seeds"] = s_means
+
         batch2_out: dict[str, Mapping[str, Any]] = {}
         if batch2_columns:
             unit_run_ref, batch2_out = await _run_descriptive_summary_batched(
@@ -2755,6 +2877,10 @@ async def run_factorial_matrix(
         matrix_cells: list[FactorialMatrixCell] = []
         cell_summary_val: dict[tuple[str, str], float] = {}
         cell_obs_counts: dict[tuple[str, str], int] = {}
+        lower_is_better = is_lower_is_better_metric(req.metric)
+        cal_threshold = _safe_finite_float(req.calibration_threshold)
+        cal_margin_raw = _safe_finite_float(req.calibration_gray_margin)
+        cal_margin = 0.05 if cal_margin_raw is None else cal_margin_raw
 
         for c_idx, ckey in enumerate(ordered_cell_keys):
             r, c = ckey
@@ -2782,6 +2908,33 @@ async def run_factorial_matrix(
             if summary_v is not None:
                 cell_summary_val[ckey] = summary_v
 
+            s_means = list(cell_seed_means.get(ckey, []))
+            seed_stat = unit_stat if req.aggregation_unit == "seed_mean" else batch2_out.get(f"c{c_idx}::seeds")
+            if s_means:
+                seed_min_v = _safe_finite_float(seed_stat.get("min")) if isinstance(seed_stat, Mapping) else None
+                if seed_min_v is None:
+                    seed_min_v = min(s_means)
+                seed_max_v = _safe_finite_float(seed_stat.get("max")) if isinstance(seed_stat, Mapping) else None
+                if seed_max_v is None:
+                    seed_max_v = max(s_means)
+                seed_iqr_v = _safe_finite_float(seed_stat.get("iqr")) if isinstance(seed_stat, Mapping) else None
+                if seed_iqr_v is None:
+                    seed_iqr_v = _compute_seed_iqr(s_means)
+                seed_values_out: list[float] | None = list(s_means)
+            else:
+                seed_min_v = None
+                seed_max_v = None
+                seed_iqr_v = None
+                seed_values_out = []
+
+            cal_value = mean_v if mean_v is not None else summary_v
+            cal_band = _classify_calibration_band(
+                cal_value,
+                cal_threshold,
+                cal_margin,
+                lower_is_better=lower_is_better,
+            )
+
             matrix_cells.append(
                 FactorialMatrixCell(
                     row_factor=r,
@@ -2792,7 +2945,7 @@ async def run_factorial_matrix(
                     expected_positive=cell_expected_positive.get(ckey),
                     subgroup=cell_subgroups.get(ckey),
                     n_designs=len(cell_all_samples.get(ckey, [])),
-                    n_seeds=len(cell_seed_means.get(ckey, [])),
+                    n_seeds=len(s_means),
                     n_units=len(unit_vec),
                     mean=mean_v,
                     median=median_v,
@@ -2803,7 +2956,12 @@ async def run_factorial_matrix(
                     min=min_v,
                     max=max_v,
                     summary_value=summary_v,
-                    seed_means=list(cell_seed_means.get(ckey, [])),
+                    seed_means=s_means,
+                    seed_min=seed_min_v,
+                    seed_max=seed_max_v,
+                    seed_iqr=seed_iqr_v,
+                    seed_values=seed_values_out,
+                    calibration_band=cal_band,
                 )
             )
 
@@ -3209,6 +3367,440 @@ async def run_factorial_matrix(
     )
 
 
+# ---------------------------------------------------------------------------
+# 6. Agnostic Auto-Suggest Factor Table (Read-Only Project Inspection)
+# ---------------------------------------------------------------------------
+
+_AA_OR_NT_CHARS = set("ACDEFGHIKLMNPQRSTVWYXU")
+_GENERIC_CHAIN_ID_RE = re.compile(r"^(?:chain[_\s-]?)?[A-Za-z0-9]$", re.IGNORECASE)
+_EXPLICIT_PAIR_KEYS: tuple[tuple[str, str], ...] = (
+    ("target_name", "binder_name"),
+    ("receptor_name", "ligand_name"),
+    ("bait_name", "prey_name"),
+    ("chain_a_name", "chain_b_name"),
+    ("protein_a", "protein_b"),
+    ("partner_a", "partner_b"),
+)
+_ENTITY_LIST_KEYS: tuple[str, ...] = (
+    "sequences",
+    "entities",
+    "chains",
+    "proteins",
+    "inputs",
+    "components",
+)
+_ENTITY_WRAPPER_KEYS: tuple[str, ...] = ("protein", "ligand", "dna", "rna", "chain", "entity")
+_ENTITY_NAME_KEYS: tuple[str, ...] = (
+    "name",
+    "label",
+    "entity_name",
+    "chain_name",
+    "display_name",
+    "title",
+    "molecule_name",
+    "id",
+)
+_GROUP_PARAM_KEYS: tuple[str, ...] = (
+    "workflow_setup_group",
+    "setup_group",
+    "group_label",
+    "group_name",
+    "group",
+    "condition",
+)
+_NAME_SEPARATORS: tuple[tuple[str, re.Pattern[str], int], ...] = (
+    ("__", re.compile(r"__"), 5),
+    ("_x_", re.compile(r"(?:\s+[xX×]\s+|_[xX]_)"), 4),
+    ("|", re.compile(r"\s*\|\s*"), 3),
+    ("vs", re.compile(r"(?:\s+vs\.?\s+|_vs_)", re.IGNORECASE), 2),
+    ("/", re.compile(r"\s*/\s*"), 1),
+)
+_CORE_PROJECT_STORES = {"core", "bms-core-development"}
+_IGNORED_PROJECT_ENTITY_KINDS = {
+    "ngs_molbio_domain_state",
+    "ngs_molbio_global_binding",
+    "ngs_molbio_project_binding",
+    "stats_toolkit_run",
+    "analysis_run",
+}
+
+
+def _looks_like_raw_sequence(text: str) -> bool:
+    cleaned = text.strip()
+    if len(cleaned) < 25:
+        return False
+    if any(ch.isspace() for ch in cleaned):
+        return False
+    upper = cleaned.upper()
+    seq_chars = sum(1 for ch in upper if ch in _AA_OR_NT_CHARS)
+    return (seq_chars / len(upper)) >= 0.9
+
+
+def _is_meaningful_entity_label(text: Any) -> str | None:
+    if not isinstance(text, str):
+        return None
+    cleaned = text.strip()
+    if not cleaned:
+        return None
+    if _looks_like_raw_sequence(cleaned):
+        return None
+    if _GENERIC_CHAIN_ID_RE.match(cleaned):
+        return None
+    return cleaned
+
+
+def _extract_chain_entity_pair(job: Job) -> tuple[str, str] | None:
+    params = job.params if isinstance(job.params, Mapping) else {}
+    for key_a, key_b in _EXPLICIT_PAIR_KEYS:
+        val_a = _is_meaningful_entity_label(params.get(key_a))
+        val_b = _is_meaningful_entity_label(params.get(key_b))
+        if val_a and val_b:
+            return (val_a, val_b)
+
+    for list_key in _ENTITY_LIST_KEYS:
+        raw_items = params.get(list_key)
+        if not isinstance(raw_items, list) or len(raw_items) < 2:
+            continue
+        names: list[str] = []
+        for item in raw_items:
+            candidate_obj: Any = item
+            if isinstance(item, Mapping):
+                for wrap_k in _ENTITY_WRAPPER_KEYS:
+                    wrapped = item.get(wrap_k)
+                    if isinstance(wrapped, Mapping):
+                        candidate_obj = wrapped
+                        break
+                extracted: str | None = None
+                if isinstance(candidate_obj, Mapping):
+                    for nk in _ENTITY_NAME_KEYS:
+                        extracted = _is_meaningful_entity_label(candidate_obj.get(nk))
+                        if extracted:
+                            break
+                if extracted is None:
+                    for nk in _ENTITY_NAME_KEYS:
+                        extracted = _is_meaningful_entity_label(item.get(nk))
+                        if extracted:
+                            break
+                if extracted and extracted not in names:
+                    names.append(extracted)
+            elif isinstance(item, str):
+                extracted = _is_meaningful_entity_label(item)
+                if extracted and extracted not in names:
+                    names.append(extracted)
+        if len(names) >= 2:
+            return (names[0], names[1])
+    return None
+
+
+def _extract_group_label_pair(job: Job) -> tuple[str, str] | None:
+    params = job.params if isinstance(job.params, Mapping) else {}
+    group_val: str | None = None
+    if isinstance(job.batch_name, str) and job.batch_name.strip():
+        group_val = job.batch_name.strip()
+    else:
+        for key in _GROUP_PARAM_KEYS:
+            raw = params.get(key)
+            if isinstance(raw, str) and raw.strip():
+                group_val = raw.strip()
+                break
+    job_name = str(job.name or "").strip()
+    if group_val and job_name and group_val != job_name:
+        return (group_val, job_name)
+    return None
+
+
+def _split_job_names_for_separator(
+    jobs: list[Job],
+    pattern: re.Pattern[str],
+) -> dict[str, tuple[str, str]]:
+    tokenized: dict[str, list[str]] = {}
+    for job in jobs:
+        name = str(job.name or "").strip()
+        if not name:
+            continue
+        parts = [p.strip() for p in pattern.split(name) if p and p.strip()]
+        if len(parts) >= 2:
+            tokenized[str(job.id)] = parts
+    if not tokenized:
+        return {}
+
+    # If many jobs have >=3 tokens, trim constant leading/trailing wrapper tokens
+    if any(len(parts) > 2 for parts in tokenized.values()):
+        n_tok = len(tokenized)
+        while True:
+            multi = [parts for parts in tokenized.values() if len(parts) > 2]
+            if not multi:
+                break
+            first_counts = Counter(parts[0] for parts in tokenized.values())
+            top_first, top_first_n = first_counts.most_common(1)[0]
+            if top_first_n / n_tok >= 0.8:
+                for jid, parts in list(tokenized.items()):
+                    if len(parts) > 2 and parts[0] == top_first:
+                        tokenized[jid] = parts[1:]
+                continue
+            last_counts = Counter(parts[-1] for parts in tokenized.values())
+            top_last, top_last_n = last_counts.most_common(1)[0]
+            if top_last_n / n_tok >= 0.8:
+                for jid, parts in list(tokenized.items()):
+                    if len(parts) > 2 and parts[-1] == top_last:
+                        tokenized[jid] = parts[:-1]
+                continue
+            break
+
+    return {jid: (parts[0], parts[1]) for jid, parts in tokenized.items() if len(parts) >= 2}
+
+
+def _score_factor_candidate(
+    pairs_by_job: Mapping[str, tuple[str, str]],
+    priority: int,
+) -> tuple[int, int, int, float, int, int]:
+    matched = len(pairs_by_job)
+    if matched == 0:
+        return (0, 0, 0, 0.0, 0, priority)
+    rows = {r for r, _c in pairs_by_job.values()}
+    cols = {c for _r, c in pairs_by_job.values()}
+    unique_cells = len(set(pairs_by_job.values()))
+    n_rows = len(rows)
+    n_cols = len(cols)
+    is_2d = 1 if (n_rows >= 2 and n_cols >= 2) else 0
+    has_overlap = 1 if (n_rows < matched or n_cols < matched) else 0
+    fill_ratio = round(unique_cells / (n_rows * n_cols), 4) if (n_rows and n_cols) else 0.0
+    return (is_2d, has_overlap, matched, fill_ratio, unique_cells, priority)
+
+
+async def _collect_project_job_ids_readonly(
+    session: AsyncSession,
+    project_id: str,
+    experiment_session: AsyncSession | None = None,
+) -> list[str]:
+    """Collect unique job IDs linked to a project without any DB writes."""
+    ordered_ids: list[str] = []
+    seen: set[str] = set()
+
+    def _add(raw_id: Any) -> None:
+        if raw_id is None:
+            return
+        val = str(raw_id).strip()
+        if val and val not in seen:
+            seen.add(val)
+            ordered_ids.append(val)
+
+    if experiment_session is not None:
+        try:
+            from sqlalchemy.exc import OperationalError
+            from experiment_models import (
+                ExperimentExternalEntityReceipt,
+                ExperimentLaunchContext,
+                ExperimentRunAttempt,
+            )
+
+            receipt_rows = (
+                await experiment_session.execute(
+                    select(
+                        ExperimentExternalEntityReceipt.entity_id,
+                        ExperimentExternalEntityReceipt.store_id,
+                        ExperimentExternalEntityReceipt.entity_kind,
+                    ).where(ExperimentExternalEntityReceipt.workspace_id == project_id)
+                )
+            ).all()
+            for entity_id, store_id, entity_kind in receipt_rows:
+                if store_id in _CORE_PROJECT_STORES and entity_kind not in _IGNORED_PROJECT_ENTITY_KINDS:
+                    _add(entity_id)
+
+            lc_rows = (
+                await experiment_session.execute(
+                    select(ExperimentLaunchContext.canonical_job_id).where(
+                        ExperimentLaunchContext.project_id == project_id,
+                        ExperimentLaunchContext.canonical_job_id.is_not(None),
+                    )
+                )
+            ).scalars().all()
+            for jid in lc_rows:
+                _add(jid)
+
+            ra_rows = (
+                await experiment_session.execute(
+                    select(ExperimentRunAttempt.scheduler_job_id).where(
+                        ExperimentRunAttempt.workspace_id == project_id,
+                        ExperimentRunAttempt.scheduler_job_id.is_not(None),
+                    )
+                )
+            ).scalars().all()
+            for jid in ra_rows:
+                _add(jid)
+        except OperationalError:
+            pass
+
+    card_rows = (
+        await session.execute(
+            select(
+                ProjectJobCard.active_job_id,
+                ProjectJobCard.run_history_job_ids,
+            ).where(ProjectJobCard.project_id == project_id)
+        )
+    ).all()
+    for active_jid, hist in card_rows:
+        _add(active_jid)
+        if isinstance(hist, list):
+            for jid in hist:
+                _add(jid)
+
+    return ordered_ids
+
+
+async def suggest_factor_table(
+    session: AsyncSession,
+    req: SuggestFactorTableRequest,
+    *,
+    experiment_session: AsyncSession | None = None,
+) -> SuggestFactorTableResponse:
+    """Read-only generic 2-factor table auto-suggestion from project job metadata."""
+    project_id = (req.project_id or "").strip()
+    if not project_id:
+        raise ProteinStatsInputError("project_id must be non-empty")
+
+    project_job_ids = await _collect_project_job_ids_readonly(
+        session, project_id, experiment_session=experiment_session
+    )
+    if req.job_ids is not None:
+        requested_ids: list[str] = []
+        for raw_jid in req.job_ids:
+            cleaned = str(raw_jid or "").strip()
+            if cleaned and cleaned not in requested_ids:
+                requested_ids.append(cleaned)
+        if project_job_ids:
+            proj_set = set(project_job_ids)
+            candidate_ids = [jid for jid in requested_ids if jid in proj_set]
+        else:
+            candidate_ids = requested_ids
+    else:
+        candidate_ids = project_job_ids
+
+    if not candidate_ids:
+        return SuggestFactorTableResponse(
+            project_id=project_id,
+            suggested_rows=[],
+            row_factors=[],
+            col_factors=[],
+            unmatched_job_ids=[],
+            strategy="none",
+            confidence_note="No jobs found for this project.",
+        )
+
+    job_rows = list(
+        (
+            await session.execute(
+                select(Job)
+                .where(Job.id.in_(candidate_ids))
+                .order_by(Job.created_at, Job.name, Job.id)
+            )
+        ).scalars().all()
+    )
+    candidate_set = {str(j.id) for j in job_rows}
+    filtered_jobs: list[Job] = []
+    for job in job_rows:
+        if req.include_completed_only and str(job.status or "").strip().lower() != "completed":
+            continue
+        if job.parent_job_id and str(job.parent_job_id) in candidate_set:
+            continue
+        filtered_jobs.append(job)
+
+    if not filtered_jobs:
+        return SuggestFactorTableResponse(
+            project_id=project_id,
+            suggested_rows=[],
+            row_factors=[],
+            col_factors=[],
+            unmatched_job_ids=[],
+            strategy="none",
+            confidence_note="No eligible jobs matched the completion filter.",
+        )
+
+    # Evaluate generic factor-extraction strategies (100% protein-family agnostic)
+    candidates: list[tuple[str, dict[str, tuple[str, str]], int]] = []
+
+    chain_pairs: dict[str, tuple[str, str]] = {}
+    for job in filtered_jobs:
+        pair = _extract_chain_entity_pair(job)
+        if pair is not None:
+            chain_pairs[str(job.id)] = pair
+    if chain_pairs:
+        candidates.append(("chain_entities", chain_pairs, 6))
+
+    for sep_label, sep_re, priority in _NAME_SEPARATORS:
+        sep_pairs = _split_job_names_for_separator(filtered_jobs, sep_re)
+        if sep_pairs:
+            candidates.append((f"name_separator:{sep_label}", sep_pairs, priority))
+
+    group_pairs: dict[str, tuple[str, str]] = {}
+    for job in filtered_jobs:
+        pair = _extract_group_label_pair(job)
+        if pair is not None:
+            group_pairs[str(job.id)] = pair
+    if group_pairs:
+        candidates.append(("group_label", group_pairs, 0))
+
+    if not candidates:
+        all_ids = [str(j.id) for j in filtered_jobs]
+        return SuggestFactorTableResponse(
+            project_id=project_id,
+            suggested_rows=[],
+            row_factors=[],
+            col_factors=[],
+            unmatched_job_ids=all_ids,
+            strategy="none",
+            confidence_note=f"No 2-factor structure detected across {len(all_ids)} project job(s).",
+        )
+
+    best_strategy, best_pairs, _best_prio = max(
+        candidates,
+        key=lambda item: _score_factor_candidate(item[1], item[2]),
+    )
+
+    row_factors: list[str] = []
+    col_factors: list[str] = []
+    suggested_rows: list[SuggestedFactorRow] = []
+    unmatched_job_ids: list[str] = []
+    for job in filtered_jobs:
+        jid = str(job.id)
+        pair = best_pairs.get(jid)
+        if pair is None:
+            unmatched_job_ids.append(jid)
+            continue
+        r, c = pair
+        if r not in row_factors:
+            row_factors.append(r)
+        if c not in col_factors:
+            col_factors.append(c)
+        suggested_rows.append(
+            SuggestedFactorRow(
+                job_id=jid,
+                row_factor=r,
+                col_factor=c,
+                label=str(job.name or jid),
+                expected_positive=None,
+            )
+        )
+
+    n_rows = len(row_factors)
+    n_cols = len(col_factors)
+    unique_cells = len({(row.row_factor, row.col_factor) for row in suggested_rows})
+    fill_pct = int(round((100.0 * unique_cells) / (n_rows * n_cols))) if (n_rows and n_cols) else 0
+    confidence_note = (
+        f"Matched {len(suggested_rows)}/{len(filtered_jobs)} job(s) into a {n_rows}x{n_cols} grid "
+        f"via {best_strategy} ({fill_pct}% cell fill)."
+    )
+    return SuggestFactorTableResponse(
+        project_id=project_id,
+        suggested_rows=suggested_rows,
+        row_factors=row_factors,
+        col_factors=col_factors,
+        unmatched_job_ids=unmatched_job_ids,
+        strategy=best_strategy,
+        confidence_note=confidence_note,
+    )
+
+
 __all__ = [
     "AnovaSubgridInfo",
     "BootstrapCIResult",
@@ -3246,6 +3838,9 @@ __all__ = [
     "ProteinStatsNotFoundError",
     "ResolvedPairPoint",
     "RobustLinearSummary",
+    "SuggestFactorTableRequest",
+    "SuggestFactorTableResponse",
+    "SuggestedFactorRow",
     "WilcoxonSummary",
     "discover_capabilities",
     "extract_design_cluster_key",
@@ -3256,4 +3851,5 @@ __all__ = [
     "run_ensemble_inference",
     "run_factorial_matrix",
     "run_paired_compare",
+    "suggest_factor_table",
 ]
