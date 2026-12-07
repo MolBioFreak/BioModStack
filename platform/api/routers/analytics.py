@@ -1288,6 +1288,10 @@ class StructuralSurfaceRequest(BaseModel):
     ionic_strength_mM: float = Field(default=150.0, gt=0.0, le=5000.0)
     salt_bridge_cutoff_angstrom: float = Field(default=4.0, gt=0.0, le=15.0)
     exposed_sasa_threshold_angstrom2: float = Field(default=20.0, ge=0.0, le=500.0)
+    compute_interface_complementarity: bool = False
+    receptor_chain: Optional[str] = None
+    partner_chain: Optional[str] = None
+    interface_distance_cutoff_angstrom: float = Field(default=5.0, gt=0.0, le=20.0)
     force_refresh: bool = False
 
 
@@ -1303,6 +1307,7 @@ class StructuralSurfaceResponse(BaseModel):
     jobs: List[Dict[str, Any]] = Field(default_factory=list)
     pairwise_charge_diffs: List[Dict[str, Any]] = Field(default_factory=list)
     residue_surface: List[Dict[str, Any]] = Field(default_factory=list)
+    interface_complementarity: Optional[List[Dict[str, Any]]] = None
     parquet_artifacts: Dict[str, Any] = Field(default_factory=dict)
     stats_toolkit_status: str = "unavailable"
     stats_toolkit: Dict[str, Any] = Field(default_factory=dict)

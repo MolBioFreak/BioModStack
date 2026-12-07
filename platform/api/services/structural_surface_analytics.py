@@ -69,6 +69,7 @@ DEFAULT_IONIC_STRENGTH_MM = 150.0
 DEFAULT_SALT_BRIDGE_CUTOFF_ANGSTROM = 4.0
 DEFAULT_EXPOSED_SASA_THRESHOLD_ANGSTROM2 = 20.0
 DEFAULT_OBSERVED_CONTACT_MIN_PERSISTENCE = 0.5
+DEFAULT_INTERFACE_DISTANCE_CUTOFF_ANGSTROM = 5.0
 
 SHRAKE_RUPLEY_N_SPHERE = 92
 SHRAKE_RUPLEY_PROBE_ANGSTROM = 1.4
@@ -263,6 +264,24 @@ def normalize_structural_surface_params(raw: dict[str, Any] | None) -> dict[str,
     if not math.isfinite(exposed_thresh) or exposed_thresh < 0.0 or exposed_thresh > 500.0:
         raise ValueError("exposed_sasa_threshold_angstrom2 must be in [0, 500]")
 
+    compute_interface_comp = bool(params.get("compute_interface_complementarity", False))
+
+    raw_rec = params.get("receptor_chain")
+    receptor_chain = str(raw_rec).strip() if raw_rec is not None and str(raw_rec).strip() else None
+    raw_par = params.get("partner_chain")
+    partner_chain = str(raw_par).strip() if raw_par is not None and str(raw_par).strip() else None
+    if receptor_chain is not None and partner_chain is not None and receptor_chain == partner_chain:
+        raise ValueError("receptor_chain and partner_chain must be different chains")
+
+    try:
+        interface_cutoff = float(
+            params.get("interface_distance_cutoff_angstrom", DEFAULT_INTERFACE_DISTANCE_CUTOFF_ANGSTROM)
+        )
+    except (TypeError, ValueError) as exc:
+        raise ValueError("interface_distance_cutoff_angstrom must be a positive number <= 20") from exc
+    if not math.isfinite(interface_cutoff) or interface_cutoff <= 0.0 or interface_cutoff > 20.0:
+        raise ValueError("interface_distance_cutoff_angstrom must be in (0, 20]")
+
     return {
         "job_ids": sorted(ordered_job_ids),
         "anchor_chain": anchor_chain,
@@ -278,6 +297,10 @@ def normalize_structural_surface_params(raw: dict[str, Any] | None) -> dict[str,
         "ionic_strength_mM": ionic_strength,
         "salt_bridge_cutoff_angstrom": sb_cutoff,
         "exposed_sasa_threshold_angstrom2": exposed_thresh,
+        "compute_interface_complementarity": compute_interface_comp,
+        "receptor_chain": receptor_chain,
+        "partner_chain": partner_chain,
+        "interface_distance_cutoff_angstrom": interface_cutoff,
     }
 
 
@@ -368,6 +391,81 @@ def parse_surface_chain(structure_path: Path, anchor_chain: str) -> ParsedSurfac
     )
 
 
+def list_polymer_chains(structure_path: Path) -> list[str]:
+    """Return ordered polymer (amino-acid) chain IDs containing heavy atoms in model 0."""
+    if not structure_path.exists():
+        raise FileNotFoundError(f"Structure file not found: {structure_path}")
+    st = gemmi.read_structure(str(structure_path))
+    if len(st) == 0:
+        raise ValueError(f"Structure contains no models: {structure_path}")
+    model = st[0]
+    polymer_chains: list[str] = []
+    seen: set[str] = set()
+    for chain in model:
+        cname = str(chain.name)
+        if cname in seen:
+            continue
+        has_heavy_aa = False
+        for res in chain:
+            res_upper = res.name.strip().upper()
+            if res_upper not in _STANDARD_AA_3_TO_1 and not gemmi.find_tabulated_residue(res_upper).is_amino_acid():
+                continue
+            for atom in res.first_conformer():
+                el_name = atom.element.name.strip().upper() if atom.element else ""
+                aname = atom.name.strip().upper()
+                is_h = atom.is_hydrogen() or el_name == "H" or (el_name in ("", "X") and aname.startswith("H"))
+                if not is_h:
+                    has_heavy_aa = True
+                    break
+            if has_heavy_aa:
+                break
+        if has_heavy_aa:
+            seen.add(cname)
+            polymer_chains.append(cname)
+    return polymer_chains
+
+
+def _extract_chain_charges(chain: ParsedSurfaceChain) -> tuple[np.ndarray, np.ndarray]:
+    """Return (q_coords, q_vals) arrays for head-group partial charges on a parsed chain."""
+    q_coords_list: list[tuple[float, float, float]] = []
+    q_vals_list: list[float] = []
+    for a in chain.atoms:
+        q = HEAD_CHARGES.get((a.res_name, a.atom_name), 0.0)
+        if q != 0.0:
+            q_coords_list.append(a.coord)
+            q_vals_list.append(q)
+    if not q_coords_list:
+        return np.empty((0, 3), dtype=np.float64), np.empty(0, dtype=np.float64)
+    return np.array(q_coords_list, dtype=np.float64), np.array(q_vals_list, dtype=np.float64)
+
+
+def _evaluate_debye_huckel_esp(
+    points: np.ndarray,
+    q_coords: np.ndarray,
+    q_vals: np.ndarray,
+    *,
+    lam_d: float,
+) -> np.ndarray:
+    """Evaluate screened Debye-Huckel electrostatic potential (kT/e) at 3D points."""
+    n_pts = int(points.shape[0])
+    if n_pts == 0:
+        return np.empty(0, dtype=np.float64)
+    if q_coords.shape[0] == 0:
+        return np.zeros(n_pts, dtype=np.float64)
+    l_b = BJERRUM_LENGTH_ANGSTROM
+    if n_pts <= 512:
+        dq = points[:, None, :] - q_coords[None, :, :]
+        rq = np.maximum(np.sqrt(np.sum(dq * dq, axis=2)), ESP_MIN_DISTANCE_ANGSTROM)
+        return np.sum((l_b * q_vals[None, :] / rq) * np.exp(-rq / lam_d), axis=1)
+    out = np.empty(n_pts, dtype=np.float64)
+    for start in range(0, n_pts, 512):
+        end = min(start + 512, n_pts)
+        dq = points[start:end, None, :] - q_coords[None, :, :]
+        rq = np.maximum(np.sqrt(np.sum(dq * dq, axis=2)), ESP_MIN_DISTANCE_ANGSTROM)
+        out[start:end] = np.sum((l_b * q_vals[None, :] / rq) * np.exp(-rq / lam_d), axis=1)
+    return out
+
+
 def debye_length_angstrom(ionic_strength_mM: float = DEFAULT_IONIC_STRENGTH_MM) -> float:
     """Compute Debye screening length lambda_D = 3.04 / sqrt(I_M) in Angstroms (7.85 A at 150 mM)."""
     ionic_m = float(ionic_strength_mM) / 1000.0
@@ -410,19 +508,10 @@ def compute_sasa_esp_and_dipole(
     seqs = np.array([a.crop_pos for a in atoms], dtype=np.int64)
     unit_pts = _golden_spiral_unit_sphere(n_sphere)
 
-    q_coords_list: list[tuple[float, float, float]] = []
-    q_vals_list: list[float] = []
-    for a in atoms:
-        q = HEAD_CHARGES.get((a.res_name, a.atom_name), 0.0)
-        if q != 0.0:
-            q_coords_list.append(a.coord)
-            q_vals_list.append(q)
-    has_charges = bool(q_coords_list)
-    q_coords = np.array(q_coords_list, dtype=np.float64) if has_charges else np.empty((0, 3), dtype=np.float64)
-    q_vals = np.array(q_vals_list, dtype=np.float64) if has_charges else np.empty(0, dtype=np.float64)
+    q_coords, q_vals = _extract_chain_charges(chain)
+    has_charges = bool(q_coords.shape[0] > 0)
 
     lam_d = debye_length_angstrom(ionic_strength_mM)
-    l_b = BJERRUM_LENGTH_ANGSTROM
 
     tree = cKDTree(coords)
     max_radius = float(np.max(radii))
@@ -464,9 +553,7 @@ def compute_sasa_esp_and_dipole(
 
         if has_charges:
             exp_pts = coords[i] + (radii[i] + ESP_SURFACE_OFFSET_ANGSTROM) * unit_pts[exposed]
-            dq = exp_pts[:, None, :] - q_coords[None, :, :]
-            rq = np.maximum(np.sqrt(np.sum(dq * dq, axis=2)), ESP_MIN_DISTANCE_ANGSTROM)
-            phi_pts = np.sum((l_b * q_vals[None, :] / rq) * np.exp(-rq / lam_d), axis=1)
+            phi_pts = _evaluate_debye_huckel_esp(exp_pts, q_coords, q_vals, lam_d=lam_d)
             res_esp_sum[seq_i] += float(np.sum(phi_pts)) * area_pt
             res_esp_w[seq_i] += area
         else:
@@ -530,6 +617,222 @@ def find_salt_bridges(
                     "min_distance_angstrom": round(md, 3),
                 })
     return bridges
+
+
+def _collect_salt_bridge_atoms(
+    chain: ParsedSurfaceChain,
+) -> tuple[dict[tuple[int, str], list[np.ndarray]], dict[tuple[int, str], list[np.ndarray]]]:
+    pos_atoms: dict[tuple[int, str], list[np.ndarray]] = defaultdict(list)
+    neg_atoms: dict[tuple[int, str], list[np.ndarray]] = defaultdict(list)
+    for atom in chain.atoms:
+        if (atom.res_name == "LYS" and atom.atom_name == "NZ") or (
+            atom.res_name == "ARG" and atom.atom_name in ("NH1", "NH2", "NE")
+        ):
+            pos_atoms[(atom.crop_pos, _residue_one_letter(atom.res_name))].append(
+                np.array(atom.coord, dtype=np.float64)
+            )
+        elif (atom.res_name == "ASP" and atom.atom_name in ("OD1", "OD2")) or (
+            atom.res_name == "GLU" and atom.atom_name in ("OE1", "OE2")
+        ):
+            neg_atoms[(atom.crop_pos, _residue_one_letter(atom.res_name))].append(
+                np.array(atom.coord, dtype=np.float64)
+            )
+    return pos_atoms, neg_atoms
+
+
+def find_interchain_salt_bridges(
+    receptor: ParsedSurfaceChain,
+    partner: ParsedSurfaceChain,
+    *,
+    cutoff_angstrom: float = DEFAULT_SALT_BRIDGE_CUTOFF_ANGSTROM,
+) -> list[dict[str, Any]]:
+    """Detect inter-chain salt bridges (<= cutoff_angstrom) between receptor and partner chains."""
+    rec_pos, rec_neg = _collect_salt_bridge_atoms(receptor)
+    par_pos, par_neg = _collect_salt_bridge_atoms(partner)
+    cutoff = float(cutoff_angstrom)
+    bridges: list[dict[str, Any]] = []
+    for (sr, ar), r_pts in sorted(rec_pos.items()):
+        for (sp, ap), p_pts in sorted(par_neg.items()):
+            md = min(float(np.linalg.norm(r - p)) for r in r_pts for p in p_pts)
+            if md <= cutoff:
+                bridges.append({
+                    "receptor_crop_pos": int(sr),
+                    "receptor_aa": ar,
+                    "partner_crop_pos": int(sp),
+                    "partner_aa": ap,
+                    "polarity": "receptor_pos_partner_neg",
+                    "min_distance_angstrom": round(md, 3),
+                })
+    for (sr, ar), r_pts in sorted(rec_neg.items()):
+        for (sp, ap), p_pts in sorted(par_pos.items()):
+            md = min(float(np.linalg.norm(r - p)) for r in r_pts for p in p_pts)
+            if md <= cutoff:
+                bridges.append({
+                    "receptor_crop_pos": int(sr),
+                    "receptor_aa": ar,
+                    "partner_crop_pos": int(sp),
+                    "partner_aa": ap,
+                    "polarity": "receptor_neg_partner_pos",
+                    "min_distance_angstrom": round(md, 3),
+                })
+    return bridges
+
+
+def compute_interface_esp_complementarity(
+    structure_path: Path,
+    *,
+    receptor_chain: str | None = None,
+    partner_chain: str | None = None,
+    interface_distance_cutoff_angstrom: float = DEFAULT_INTERFACE_DISTANCE_CUTOFF_ANGSTROM,
+    ionic_strength_mM: float = DEFAULT_IONIC_STRENGTH_MM,
+    salt_bridge_cutoff_angstrom: float = DEFAULT_SALT_BRIDGE_CUTOFF_ANGSTROM,
+) -> dict[str, Any]:
+    """Compute protein-family-agnostic inter-chain interface electrostatic complementarity.
+
+    Reuses the Debye-Huckel screened ESP formulation (l_B = 7.1 A, lambda_D = 3.04 / sqrt(I_M),
+    r_min = 2.0 A) on nearest cross-chain interface atom pairs within
+    interface_distance_cutoff_angstrom. Returns status='monomer_no_interface' with None
+    metrics for monomeric structures without raising an error.
+    """
+    cutoff = float(interface_distance_cutoff_angstrom)
+    polymer_chains = list_polymer_chains(structure_path)
+
+    def _empty_result(
+        status: str,
+        *,
+        rec_id: str | None,
+        par_id: str | None,
+        sb_count: int | None = None,
+    ) -> dict[str, Any]:
+        return {
+            "status": status,
+            "receptor_chain": rec_id,
+            "partner_chain": par_id,
+            "available_polymer_chains": list(polymer_chains),
+            "interface_distance_cutoff_angstrom": cutoff,
+            "n_interface_pairs": 0,
+            "n_receptor_interface_residues": 0,
+            "n_partner_interface_residues": 0,
+            "receptor_interface_net_charge": None,
+            "partner_interface_net_charge": None,
+            "pearson_r": None,
+            "cosine_similarity": None,
+            "opposing_charge_fraction": None,
+            "net_charge_product": None,
+            "interface_salt_bridge_count": sb_count,
+            "delta_vs_reference": None,
+        }
+
+    if len(polymer_chains) < 2:
+        return _empty_result(
+            "monomer_no_interface",
+            rec_id=receptor_chain or (polymer_chains[0] if polymer_chains else None),
+            par_id=partner_chain,
+            sb_count=None,
+        )
+
+    if receptor_chain is None and partner_chain is None:
+        rec_id: str | None = polymer_chains[0]
+        par_id: str | None = polymer_chains[1]
+    elif receptor_chain is not None and partner_chain is None:
+        rec_id = receptor_chain
+        par_id = next((c for c in polymer_chains if c != rec_id), None)
+    elif receptor_chain is None and partner_chain is not None:
+        par_id = partner_chain
+        rec_id = next((c for c in polymer_chains if c != par_id), None)
+    else:
+        rec_id = receptor_chain
+        par_id = partner_chain
+
+    if rec_id is None or par_id is None or rec_id == par_id or rec_id not in polymer_chains or par_id not in polymer_chains:
+        return _empty_result("chain_not_found", rec_id=rec_id, par_id=par_id, sb_count=None)
+
+    rec_chain = parse_surface_chain(structure_path, rec_id)
+    par_chain = parse_surface_chain(structure_path, par_id)
+
+    rec_coords = np.array([a.coord for a in rec_chain.atoms], dtype=np.float64)
+    par_coords = np.array([a.coord for a in par_chain.atoms], dtype=np.float64)
+    if rec_coords.shape[0] == 0 or par_coords.shape[0] == 0:
+        return _empty_result("no_interface_contacts", rec_id=rec_id, par_id=par_id, sb_count=0)
+
+    rec_tree = cKDTree(rec_coords)
+    par_tree = cKDTree(par_coords)
+    rec_dists, rec_nn = par_tree.query(rec_coords, distance_upper_bound=cutoff + 1e-9)
+    par_dists, par_nn = rec_tree.query(par_coords, distance_upper_bound=cutoff + 1e-9)
+
+    pair_set: set[tuple[int, int]] = set()
+    for i in range(rec_coords.shape[0]):
+        d_val = float(rec_dists[i])
+        if math.isfinite(d_val) and d_val <= cutoff:
+            pair_set.add((i, int(rec_nn[i])))
+    for j in range(par_coords.shape[0]):
+        d_val = float(par_dists[j])
+        if math.isfinite(d_val) and d_val <= cutoff:
+            pair_set.add((int(par_nn[j]), j))
+
+    pairs = sorted(pair_set)
+    if not pairs:
+        return _empty_result("no_interface_contacts", rec_id=rec_id, par_id=par_id, sb_count=0)
+
+    lam_d = debye_length_angstrom(ionic_strength_mM)
+    rec_q_coords, rec_q_vals = _extract_chain_charges(rec_chain)
+    par_q_coords, par_q_vals = _extract_chain_charges(par_chain)
+
+    rec_idx = np.array([p[0] for p in pairs], dtype=np.int64)
+    par_idx = np.array([p[1] for p in pairs], dtype=np.int64)
+
+    phi_rec = _evaluate_debye_huckel_esp(rec_coords[rec_idx], rec_q_coords, rec_q_vals, lam_d=lam_d)
+    phi_par = _evaluate_debye_huckel_esp(par_coords[par_idx], par_q_coords, par_q_vals, lam_d=lam_d)
+
+    pearson_r: float | None = None
+    if phi_rec.size >= 2:
+        rc = phi_rec - float(np.mean(phi_rec))
+        pc = phi_par - float(np.mean(phi_par))
+        denom_r = float(np.linalg.norm(rc) * np.linalg.norm(pc))
+        if denom_r > 1e-12:
+            r_val = float(np.dot(rc, pc) / denom_r)
+            pearson_r = round(max(-1.0, min(1.0, r_val)), 6)
+
+    cosine_sim: float | None = None
+    if phi_rec.size >= 1:
+        denom_cos = float(np.linalg.norm(phi_rec) * np.linalg.norm(phi_par))
+        if denom_cos > 1e-12:
+            c_val = float(np.dot(phi_rec, phi_par) / denom_cos)
+            cosine_sim = round(max(-1.0, min(1.0, c_val)), 6)
+
+    opp_mask = ((phi_rec > 1e-9) & (phi_par < -1e-9)) | ((phi_rec < -1e-9) & (phi_par > 1e-9))
+    opp_frac = round(float(np.mean(opp_mask)), 6)
+
+    rec_if_res = sorted({rec_chain.atoms[i].crop_pos for i, _ in pairs})
+    par_if_res = sorted({par_chain.atoms[j].crop_pos for _, j in pairs})
+    rec_net_q = sum(CHARGE_PH74.get(rec_chain.aa_by_seq.get(cp, "X"), 0.0) for cp in rec_if_res)
+    par_net_q = sum(CHARGE_PH74.get(par_chain.aa_by_seq.get(cp, "X"), 0.0) for cp in par_if_res)
+    net_q_prod = round(float(rec_net_q * par_net_q), 4)
+
+    inter_sbs = find_interchain_salt_bridges(
+        rec_chain,
+        par_chain,
+        cutoff_angstrom=salt_bridge_cutoff_angstrom,
+    )
+
+    return {
+        "status": "computed",
+        "receptor_chain": rec_id,
+        "partner_chain": par_id,
+        "available_polymer_chains": list(polymer_chains),
+        "interface_distance_cutoff_angstrom": cutoff,
+        "n_interface_pairs": len(pairs),
+        "n_receptor_interface_residues": len(rec_if_res),
+        "n_partner_interface_residues": len(par_if_res),
+        "receptor_interface_net_charge": round(float(rec_net_q), 4),
+        "partner_interface_net_charge": round(float(par_net_q), 4),
+        "pearson_r": pearson_r,
+        "cosine_similarity": cosine_sim,
+        "opposing_charge_fraction": opp_frac,
+        "net_charge_product": net_q_prod,
+        "interface_salt_bridge_count": len(inter_sbs),
+        "delta_vs_reference": None,
+    }
 
 
 def _in_ranges(pos: int, ranges: Sequence[Sequence[int]]) -> bool:
@@ -645,6 +948,7 @@ def _write_immutable_parquet(target_path: Path, table: pa.Table) -> dict[str, An
 def _write_surface_parquet(
     cache_key: str,
     residue_rows: list[dict[str, Any]],
+    interface_rows: list[dict[str, Any]] | None = None,
 ) -> dict[str, dict[str, Any]]:
     artifact_dir = get_scientific_artifact_root() / "by-id" / f"surface-{cache_key}"
     artifact_dir.mkdir(parents=True, exist_ok=True)
@@ -669,9 +973,40 @@ def _write_surface_parquet(
         {field.name: [row.get(field.name) for row in residue_rows] for field in schema},
         schema=schema,
     )
-    return {
+    artifacts: dict[str, dict[str, Any]] = {
         "residue_surface": _write_immutable_parquet(artifact_dir / "residue_surface.parquet", table),
     }
+    if interface_rows is not None:
+        ic_schema = pa.schema([
+            ("job_id", pa.string()),
+            ("job_name", pa.string()),
+            ("design_id", pa.string()),
+            ("is_reference", pa.bool_()),
+            ("status", pa.string()),
+            ("receptor_chain", pa.string()),
+            ("partner_chain", pa.string()),
+            ("interface_distance_cutoff_angstrom", pa.float64()),
+            ("n_interface_pairs", pa.int64()),
+            ("n_receptor_interface_residues", pa.int64()),
+            ("n_partner_interface_residues", pa.int64()),
+            ("receptor_interface_net_charge", pa.float64()),
+            ("partner_interface_net_charge", pa.float64()),
+            ("pearson_r", pa.float64()),
+            ("cosine_similarity", pa.float64()),
+            ("opposing_charge_fraction", pa.float64()),
+            ("net_charge_product", pa.float64()),
+            ("interface_salt_bridge_count", pa.int64()),
+            ("delta_vs_reference", pa.float64()),
+        ])
+        ic_table = pa.Table.from_pydict(
+            {field.name: [row.get(field.name) for row in interface_rows] for field in ic_schema},
+            schema=ic_schema,
+        )
+        artifacts["interface_complementarity"] = _write_immutable_parquet(
+            artifact_dir / "interface_complementarity.parquet",
+            ic_table,
+        )
+    return artifacts
 
 
 def _design_plddt_sort_key(design: Design) -> tuple[Any, ...]:
@@ -958,6 +1293,12 @@ async def compute_structural_surface(
     ionic_strength_mM: float = float(cfg["ionic_strength_mM"])
     sb_cutoff: float = float(cfg["salt_bridge_cutoff_angstrom"])
     exposed_thresh: float = float(cfg["exposed_sasa_threshold_angstrom2"])
+    compute_interface_comp: bool = bool(cfg.get("compute_interface_complementarity", False))
+    req_receptor_chain: str | None = cfg.get("receptor_chain")
+    req_partner_chain: str | None = cfg.get("partner_chain")
+    interface_cutoff: float = float(
+        cfg.get("interface_distance_cutoff_angstrom", DEFAULT_INTERFACE_DISTANCE_CUTOFF_ANGSTROM)
+    )
 
     cross_ctx = await _load_cross_analysis_context(session, cross_run_id)
     cohort_ctx = await _load_cohort_observed_patches(session, cohort_run_id, anchor_chain)
@@ -1307,8 +1648,57 @@ async def compute_structural_surface(
                 "exposed_shifts": exposed_shifts,
             })
 
-    # Write immutable residue_surface.parquet
-    parquet_artifacts = _write_surface_parquet(cache_key, residue_parquet_rows)
+    # Optional R5: Inter-chain interface electrostatic complementarity & paralog delta-complementarity
+    interface_complementarity_rows: list[dict[str, Any]] | None = None
+    if compute_interface_comp:
+        interface_complementarity_rows = []
+        for jid in ordered_job_ids:
+            job = jobs_by_id[jid]
+            job_name = str(job.name or jid)
+            design = selected_design_by_job[jid]
+            ic = compute_interface_esp_complementarity(
+                _resolve_structure_path(design.pdb_path),
+                receptor_chain=req_receptor_chain,
+                partner_chain=req_partner_chain,
+                interface_distance_cutoff_angstrom=interface_cutoff,
+                ionic_strength_mM=ionic_strength_mM,
+                salt_bridge_cutoff_angstrom=sb_cutoff,
+            )
+            interface_complementarity_rows.append({
+                "job_id": jid,
+                "job_name": job_name,
+                "design_id": str(design.id),
+                "is_reference": bool(jid == reference_job_id),
+                **ic,
+            })
+
+        ref_ic = next((e for e in interface_complementarity_rows if e["job_id"] == reference_job_id), None)
+        ref_r = ref_ic.get("pearson_r") if ref_ic is not None else None
+        for entry in interface_complementarity_rows:
+            cur_r = entry.get("pearson_r")
+            if cur_r is not None and ref_r is not None:
+                entry["delta_vs_reference"] = round(float(cur_r) - float(ref_r), 6)
+            else:
+                entry["delta_vs_reference"] = None
+
+        for col_key, field_name in (
+            ("cohort::interface_pearson_r", "pearson_r"),
+            ("cohort::interface_cosine_similarity", "cosine_similarity"),
+            ("cohort::interface_opposing_charge_fraction", "opposing_charge_fraction"),
+            ("cohort::interface_net_charge_product", "net_charge_product"),
+            ("cohort::interface_salt_bridge_count", "interface_salt_bridge_count"),
+            ("cohort::interface_delta_vs_reference", "delta_vs_reference"),
+        ):
+            vals = [float(e[field_name]) for e in interface_complementarity_rows if _is_finite_number(e.get(field_name))]
+            if vals:
+                summary_columns[col_key] = vals
+
+    # Write immutable residue_surface.parquet (and optional interface_complementarity.parquet)
+    parquet_artifacts = _write_surface_parquet(
+        cache_key,
+        residue_parquet_rows,
+        interface_rows=interface_complementarity_rows,
+    )
 
     # Delegate distribution summaries to BioModStack Stats Toolkit
     active_client = client if client is not None else stats_toolkit_client.get_stats_toolkit_client()
@@ -1397,6 +1787,59 @@ async def compute_structural_surface(
             except StatsToolkitError as exc:
                 partial_errors.append(f"descriptive.summary(by_job): {exc}")
 
+        # 3. Optional zero-copy Parquet interface_complementarity descriptive.summary (with inline fallback)
+        if (
+            not toolkit_unavailable
+            and interface_complementarity_rows
+            and "interface_complementarity" in parquet_artifacts
+        ):
+            inline_ic_cols: dict[str, list[float]] = {}
+            for col_name in (
+                "pearson_r",
+                "cosine_similarity",
+                "opposing_charge_fraction",
+                "net_charge_product",
+                "interface_salt_bridge_count",
+                "delta_vs_reference",
+            ):
+                vals = [float(r[col_name]) for r in interface_complementarity_rows if _is_finite_number(r.get(col_name))]
+                if vals:
+                    inline_ic_cols[col_name] = vals
+            if inline_ic_cols:
+                ic_path = Path(parquet_artifacts["interface_complementarity"]["path"])
+                ic_sha = str(parquet_artifacts["interface_complementarity"]["sha256"])
+                try:
+                    run_ref, _ic_out = active_client.run_tool_on_local_parquet(
+                        "descriptive.summary",
+                        local_path=ic_path,
+                        dataset_name=f"surface-{cache_key[:12]}-interface",
+                        column_bindings={"columns": list(inline_ic_cols.keys())},
+                        parameters={"histogram_bins": 10, "shared_bins": False},
+                        inline_fallback_payload={
+                            "columns": inline_ic_cols,
+                            "histogram_bins": 10,
+                            "shared_bins": False,
+                        },
+                        workspace_id=workspace_id,
+                        expected_sha256=ic_sha,
+                        idempotency_key=f"{idem_prefix}:desc_interface",
+                    )
+                    _record_tool_invoked(st_block, "descriptive.summary")
+                    st_block["runs"]["interface_complementarity"] = run_ref
+                    if primary_stats_run is None:
+                        primary_stats_run = run_ref
+                except StatsToolkitUnavailableError:
+                    if not st_block["tools_invoked"]:
+                        toolkit_unavailable = True
+                        st_block = _empty_stats_toolkit_block(
+                            status="unavailable", reason=STATS_TOOLKIT_UNAVAILABLE_REASON
+                        )
+                        primary_stats_run = None
+                    else:
+                        partial_errors.append("descriptive.summary(interface): unavailable")
+                except StatsToolkitError as exc:
+                    partial_errors.append(f"descriptive.summary(interface): {exc}")
+
     st_block["descriptive_columns"] = desc_cols_out
     for job_entry in jobs_output:
         jid = str(job_entry["job_id"])
@@ -1459,6 +1902,7 @@ async def compute_structural_surface(
         "jobs": jobs_output,
         "pairwise_charge_diffs": pairwise_charge_diffs,
         "residue_surface": residue_surface_track,
+        "interface_complementarity": interface_complementarity_rows,
         "parquet_artifacts": parquet_artifacts,
         "stats_toolkit_status": st_block["status"],
         "stats_toolkit": st_block,
@@ -1502,6 +1946,7 @@ def format_structural_surface_response(
             "jobs": [],
             "pairwise_charge_diffs": [],
             "residue_surface": [],
+            "interface_complementarity": None,
             "parquet_artifacts": {},
             "stats_toolkit_status": default_st,
             "stats_toolkit": _empty_stats_toolkit_block(status=default_st, reason=error_message),
@@ -1520,6 +1965,11 @@ def format_structural_surface_response(
         "jobs": list(full_result.get("jobs") or []),
         "pairwise_charge_diffs": list(full_result.get("pairwise_charge_diffs") or []),
         "residue_surface": list(full_result.get("residue_surface") or []),
+        "interface_complementarity": (
+            list(full_result["interface_complementarity"])
+            if full_result.get("interface_complementarity") is not None
+            else None
+        ),
         "parquet_artifacts": dict(full_result.get("parquet_artifacts") or {}),
         "stats_toolkit_status": str(full_result.get("stats_toolkit_status") or st_block.get("status") or "unavailable"),
         "stats_toolkit": st_block,
@@ -1537,11 +1987,15 @@ __all__ = [
     "VDW_RADII",
     "ParsedSurfaceAtom",
     "ParsedSurfaceChain",
+    "DEFAULT_INTERFACE_DISTANCE_CUTOFF_ANGSTROM",
+    "compute_interface_esp_complementarity",
     "compute_sasa_esp_and_dipole",
     "compute_structural_surface",
     "compute_structural_surface_selection_signature",
     "debye_length_angstrom",
+    "find_interchain_salt_bridges",
     "find_salt_bridges",
+    "list_polymer_chains",
     "format_structural_surface_response",
     "normalize_custom_patches",
     "normalize_structural_surface_params",
