@@ -2097,6 +2097,7 @@ def render_user_units(project_root: Path | None = None, runtime_mode: str | None
         [Service]
         Type=simple
         EnvironmentFile={systemd_value(proxy_identity_env)}
+        EnvironmentFile=-{systemd_value(MOBILE_UPDATE_PUBLISHER_ENV)}
         EnvironmentFile=-{systemd_value(hf_assets_env)}
         EnvironmentFile=-{systemd_value(vast_ai_env)}
         EnvironmentFile=-{systemd_value(gcp_env)}

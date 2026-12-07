@@ -1594,3 +1594,19 @@ test('the managed runtime comes from the launcher receipt or the environment, ne
   }), MANAGED_RUNTIME);
   assert.equal(await prepareAssets.readManagedRuntimeReceipt({ BMS_CORE_RUNTIME_ENV: '/nonexistent/core-runtime.env' }), null);
 });
+
+test('preflight host bridge docks the floating preflight gear and reopens panel on trusted postMessage', () => {
+  const script = buildPreflightScript({
+    apiBaseUrl: 'https://node.example.ts.net',
+    remoteUiUrl: 'https://node.example.ts.net/',
+  });
+  assert.match(script, /bms:mobile-shell-host/);
+  assert.match(script, /bms:mobile-shell-probe/);
+  assert.match(script, /bms:mobile-shell-settings-docked/);
+  assert.match(script, /bms:open-mobile-preflight/);
+  assert.match(script, /event\.origin !== expectedOrigin/);
+  assert.match(script, /event\.source !== remoteFrame\.contentWindow/);
+  assert.match(script, /setToggleDockedInUi\(true\)/);
+  const css = buildPreflightCss();
+  assert.match(css, /\.bms-cordova-preflight-toggle\[hidden\]/);
+});

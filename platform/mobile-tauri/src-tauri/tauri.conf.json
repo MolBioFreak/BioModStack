@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "BioModStack",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "identifier": "org.biomodstack.mobile",
   "build": {
     "frontendDist": "../www"
@@ -18,7 +18,9 @@
     ],
     "security": {
       "csp": null,
-      "capabilities": ["default"]
+      "capabilities": [
+        "default"
+      ]
     }
   },
   "bundle": {
@@ -31,8 +33,7 @@
     ],
     "android": {
       "minSdkVersion": 24,
-      "versionCode": 421
+      "versionCode": 422
     }
   }
 }
-

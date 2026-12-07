@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import type { BmsFeatureState } from '../../runtime/installFeatures';
+import { useMobileShellHostControls } from '../../runtime/mobileShellHost';
 import { MsaHub } from '../MsaHub';
 import { ThemeSelector } from '../ThemeSelector';
 import { Button } from '../ui';
@@ -13,12 +14,16 @@ interface TopbarUtilityControlsProps {
     showSystemMenus: boolean;
     showDevFeatures: boolean;
     onSetShowDevFeatures: (enabled: boolean) => void;
+    hasHostPreflightSettings: boolean;
+    onOpenHostPreflightSettings: () => void;
 }
 
 function TopbarUtilityControls({
     showSystemMenus,
     showDevFeatures,
     onSetShowDevFeatures,
+    hasHostPreflightSettings,
+    onOpenHostPreflightSettings,
 }: TopbarUtilityControlsProps) {
     return (
         <>
@@ -29,6 +34,23 @@ function TopbarUtilityControls({
                 showDevFeatures={showDevFeatures}
                 onSetShowDevFeatures={onSetShowDevFeatures}
             />
+            {hasHostPreflightSettings && (
+                <button
+                    type="button"
+                    onClick={onOpenHostPreflightSettings}
+                    aria-label="Open BioModStack APK settings"
+                    data-bms-mobile-shell-settings-button="true"
+                    className="flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-semibold tracking-wide transition-colors"
+                    style={{
+                        backgroundColor: 'var(--bg-tertiary)',
+                        borderColor: 'var(--border-primary)',
+                        color: 'var(--text-secondary)',
+                    }}
+                >
+                    <span aria-hidden="true">⚙</span>
+                    <span>App Settings</span>
+                </button>
+            )}
         </>
     );
 }
@@ -37,6 +59,8 @@ function MobileTopbarTools({
     showSystemMenus,
     showDevFeatures,
     onSetShowDevFeatures,
+    hasHostPreflightSettings,
+    onOpenHostPreflightSettings,
 }: TopbarUtilityControlsProps) {
     const [isOpen, setIsOpen] = useState(false);
     const containerRef = useRef<HTMLDivElement | null>(null);
@@ -112,6 +136,11 @@ function MobileTopbarTools({
                             showSystemMenus={showSystemMenus}
                             showDevFeatures={showDevFeatures}
                             onSetShowDevFeatures={onSetShowDevFeatures}
+                            hasHostPreflightSettings={hasHostPreflightSettings}
+                            onOpenHostPreflightSettings={() => {
+                                setIsOpen(false);
+                                onOpenHostPreflightSettings();
+                            }}
                         />
                     </div>
                 </div>
@@ -141,6 +170,7 @@ export function TopHeader({
     showDevFeatures,
     onSetShowDevFeatures,
 }: TopHeaderProps) {
+    const { hasHostPreflightSettings, openHostPreflightSettings } = useMobileShellHostControls();
     return (
         <nav
             className="backdrop-blur-sm border-b flex-shrink-0 z-50 transition-colors duration-300"
@@ -174,6 +204,8 @@ export function TopHeader({
                                 showSystemMenus={showSystemMenus}
                                 showDevFeatures={showDevFeatures}
                                 onSetShowDevFeatures={onSetShowDevFeatures}
+                                hasHostPreflightSettings={hasHostPreflightSettings}
+                                onOpenHostPreflightSettings={openHostPreflightSettings}
                             />
                         )}
                     </div>
@@ -195,6 +227,8 @@ export function TopHeader({
                                 showSystemMenus={showSystemMenus}
                                 showDevFeatures={showDevFeatures}
                                 onSetShowDevFeatures={onSetShowDevFeatures}
+                                hasHostPreflightSettings={hasHostPreflightSettings}
+                                onOpenHostPreflightSettings={openHostPreflightSettings}
                             />
                         </div>
                     )}
