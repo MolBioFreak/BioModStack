@@ -122,7 +122,78 @@ export interface RemoteArtifactProgress {
     activity?: { stage: string; state: 'started' | 'completed' | 'failed'; updated_at: string } | null;
 }
 
-export type ProviderName = 'vast' | 'colab';
+export type ProviderName = 'vast' | 'colab' | 'gcp';
+
+export type GcpProvisioningModel = 'SPOT' | 'FLEX_START' | 'STANDARD';
+export type GcpTerminationAction = 'DELETE' | 'STOP';
+
+export interface GcpQuotaSummary {
+    quotas_available: boolean;
+    gpus_all_regions: number | null;
+    rtx_pro_6000_preemptible: Record<string, number>;
+    rtx_pro_6000_standard: Record<string, number>;
+    l4_preemptible: Record<string, number>;
+    l4_standard: Record<string, number>;
+    hyperdisk_balanced_gb: Record<string, number>;
+    provisioning_availability: Record<string, Record<GcpProvisioningModel, boolean>>;
+    notice: string | null;
+}
+
+export interface GcpMachinePreset {
+    machine_type: string;
+    label: string;
+    family: string;
+    gpu_name: string;
+    gpu_count: number;
+    gpu_vram_mb: number;
+    vcpus: number;
+    memory_gb: number;
+    disk_type: string;
+    fractional: boolean;
+    candidate_zones: string[];
+    estimated_hourly_usd: Record<GcpProvisioningModel, number>;
+    advisory: string | null;
+}
+
+export interface GcpProviderConfigStatus {
+    configured: boolean;
+    available: boolean;
+    project: string | null;
+    auth_mode: string | null;
+    default_zones: string[];
+    default_g2_zones: string[];
+    ssh_user: string;
+    image_uri: string | null;
+    quotas: GcpQuotaSummary;
+    presets: GcpMachinePreset[];
+    message: string;
+}
+
+export interface GcpCreateInstanceRequest {
+    machine_type?: string;
+    provisioning_model?: GcpProvisioningModel;
+    termination_action?: GcpTerminationAction;
+    zone?: string;
+    boot_disk_gb?: number;
+    max_run_duration_seconds?: number;
+    request_valid_for_seconds?: number;
+    name?: string | null;
+    confirm: boolean;
+}
+
+export interface GcpInstanceActionRequest {
+    confirm: boolean;
+    force?: boolean;
+}
+
+export interface GcpInstanceActionResponse {
+    action: 'start' | 'stop' | 'delete';
+    ok: boolean;
+    instance_id: string;
+    target_id: string | null;
+    requires_reattach: boolean;
+    message: string;
+}
 
 export interface TargetPartitionPolicy {
     max_vram_mb?: number | null;
@@ -210,6 +281,14 @@ export interface DiscoveredExecutionTarget {
     accelerator?: string | null;
     machine_shape?: string | null;
     notebook_url?: string | null;
+    zone?: string | null;
+    machine_type?: string | null;
+    provisioning_model?: GcpProvisioningModel | string | null;
+    gcp_status?: string | null;
+    preempted?: boolean | null;
+    rate_source?: string | null;
+    disk_size_gb?: number | null;
+    gcp_instance_id?: string | null;
 }
 
 export interface RemoteTelemetrySample {

@@ -59,6 +59,9 @@ jobs:
             timeout --signal=TERM --kill-after=15s 900s uv run --offline --frozen --group dev python -m pytest -vv --capture=no -o addopts="" -o faulthandler_timeout=90 \
             tests/test_colab_transport_and_billing.py \
             tests/test_colab_lifecycle_and_partitioning.py \
+            tests/test_gcp_execution_targets.py \
+            tests/test_hf_asset_sources.py \
+            tests/test_hf_asset_routes.py \
             tests/test_family_msa_remote.py \
             tests/test_remote_bridge_phase1_contracts.py \
             tests/test_workflow_packs.py \
@@ -139,6 +142,7 @@ jobs:
           set -euo pipefail
           pnpm exec vitest run --config vitest.md.config.ts --configLoader runner --no-file-parallelism \
             src/components/__tests__/ColabWorkerFleet.test.tsx \
+            src/components/__tests__/GcpWorkerFleet.test.tsx \
             tests/vitest/remoteExecutionSurfaces.test.tsx \
             tests/vitest/remoteTelemetryAndDiagnostics.test.tsx \
             tests/vitest/remoteProvisioning.test.tsx \

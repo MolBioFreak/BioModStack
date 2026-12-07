@@ -985,11 +985,13 @@ def test_render_dev_units_load_optional_controller_hf_and_vast_env(tmp_path: Pat
     config_dir = tmp_path / "config"
     monkeypatch.setattr(services, "runtime_profile_config_dir", lambda: config_dir)
 
+    assert services.controller_gcp_env_path() == config_dir / "gcp.env"
     units = services.render_user_units(tmp_path / "repo", runtime_mode="dev")
     expected_hf = f"EnvironmentFile=-{config_dir / 'hf-assets.env'}"
     expected_vast = f"EnvironmentFile=-{config_dir / 'vast-ai.env'}"
+    expected_gcp = f"EnvironmentFile=-{config_dir / 'gcp.env'}"
 
-    for expected in (expected_hf, expected_vast):
+    for expected in (expected_hf, expected_vast, expected_gcp):
         assert expected in units[services.API_SERVICE]
         assert expected in units[services.WORKER_SERVICE]
         assert expected not in units[services.DEVELOPMENT_WORKFLOW_ADAPTER_SERVICE]

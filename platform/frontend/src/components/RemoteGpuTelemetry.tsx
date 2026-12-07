@@ -88,6 +88,25 @@ export function RemoteGpuTelemetry({ dashboardSize = 'standard', executionTarget
     }
     const targetProvider = inferExecutionTargetProvider(telemetry.target, telemetry.provider);
     const hourly = asNumber(telemetry.target.pricing.hourly_rate);
+    const gcpProvisioningModelLabel = (() => {
+        const raw = telemetry.target.capabilities?.provisioning_model;
+        if (raw === 'SPOT') return 'Spot';
+        if (raw === 'FLEX_START') return 'Flex-start';
+        if (raw === 'STANDARD') return 'Standard';
+        return null;
+    })();
+    const isGcpEstimate = targetProvider === 'gcp' && telemetry.target.capabilities?.rate_source === 'estimate';
+    const rateDisplay = (() => {
+        if (hourly != null) {
+            if (isGcpEstimate) {
+                return `est. $${hourly.toFixed(3)}/hr${gcpProvisioningModelLabel ? ` (${gcpProvisioningModelLabel})` : ''}`;
+            }
+            return `$${hourly.toFixed(3)}/hr`;
+        }
+        if (targetProvider === 'colab') return 'Billed in Colab CCU';
+        if (targetProvider === 'gcp') return 'Billed by GCP';
+        return 'Rate unavailable';
+    })();
     const startedAt = typeof telemetry.target.pricing.provider_started_at === 'string'
         ? Date.parse(telemetry.target.pricing.provider_started_at)
         : Number.NaN;
@@ -136,11 +155,7 @@ export function RemoteGpuTelemetry({ dashboardSize = 'standard', executionTarget
                     </span>
                 </div>
                 <div className="tabular-nums" title={estimatedCost != null ? `Estimated session cost $${estimatedCost.toFixed(2)}` : undefined}>
-                    {hourly != null
-                        ? `$${hourly.toFixed(3)}/hr`
-                        : targetProvider === 'colab'
-                            ? 'Billed in Colab CCU'
-                            : 'Rate unavailable'}
+                    {rateDisplay}
                     {uptimeMs != null && ` · up ${formatDuration(uptimeMs)}`}
                 </div>
             </div>

@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import { VastWorkerFleet } from '../../components/VastWorkerFleet';
 import { ColabWorkerFleet } from '../../components/ColabWorkerFleet';
+import { GcpWorkerFleet } from '../../components/GcpWorkerFleet';
 import { SegmentedControl } from '../../components/telemetryCards';
 import { useTelemetryChartRefresh } from '../../components/useTelemetryChartRefresh';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
@@ -307,6 +308,7 @@ function InfraLiveTelemetryPanel({
                 <div className="mb-4 space-y-3">
                     <VastWorkerFleet executionTargetsQuery={executionTargetsQuery} compact={compact} />
                     <ColabWorkerFleet executionTargetsQuery={executionTargetsQuery} compact={compact} />
+                    <GcpWorkerFleet executionTargetsQuery={executionTargetsQuery} compact={compact} />
                 </div>
             )}
 

@@ -10,8 +10,13 @@ from pydantic import BaseModel, ConfigDict, Field, field_serializer, field_valid
 from schemas import JobCreate
 
 SHA256_PATTERN = r"^[0-9a-f]{64}$"
-ProviderName = Literal["vast", "colab"]
-REGISTERED_PROVIDERS: tuple[str, ...] = ("vast", "colab")
+ProviderName = Literal["vast", "colab", "gcp"]
+REGISTERED_PROVIDERS: tuple[str, ...] = ("vast", "colab", "gcp")
+GcpProvisioningModel = Literal["SPOT", "FLEX_START", "STANDARD"]
+GcpTerminationAction = Literal["DELETE", "STOP"]
+GCP_ZONE_PATTERN = r"^[a-z]+-[a-z]+[0-9]-[a-z]$"
+GCP_INSTANCE_NAME_PATTERN = r"^[a-z]([-a-z0-9]{0,61}[a-z0-9])?$"
+GCP_MACHINE_TYPE_PATTERN = r"^[a-z][a-z0-9-]{2,62}$"
 
 
 def _clean_relative_posix_path(value: str, *, field: str) -> str:
@@ -69,6 +74,14 @@ class DiscoveredExecutionTarget(StrictModel):
     accelerator: str | None = Field(default=None, max_length=64)
     machine_shape: str | None = Field(default=None, max_length=64)
     notebook_url: str | None = Field(default=None, max_length=512)
+    zone: str | None = Field(default=None, max_length=64)
+    machine_type: str | None = Field(default=None, max_length=64)
+    provisioning_model: str | None = Field(default=None, max_length=32)
+    gcp_status: str | None = Field(default=None, max_length=32)
+    preempted: bool | None = None
+    rate_source: str | None = Field(default=None, max_length=32)
+    disk_size_gb: int | None = Field(default=None, ge=0)
+    gcp_instance_id: str | None = Field(default=None, max_length=64)
     raw: dict[str, Any] = Field(default_factory=dict)
 
 
@@ -435,6 +448,97 @@ class ColabStopRuntimeResponse(StrictModel):
     stopped: bool
     endpoint: str
     target_id: str
+
+
+class GcpQuotaSummary(StrictModel):
+    quotas_available: bool
+    gpus_all_regions: int | None = None
+    rtx_pro_6000_preemptible: dict[str, int] = Field(default_factory=dict)
+    rtx_pro_6000_standard: dict[str, int] = Field(default_factory=dict)
+    l4_preemptible: dict[str, int] = Field(default_factory=dict)
+    l4_standard: dict[str, int] = Field(default_factory=dict)
+    hyperdisk_balanced_gb: dict[str, int] = Field(default_factory=dict)
+    provisioning_availability: dict[str, dict[str, bool]] = Field(default_factory=dict)
+    notice: str | None = None
+
+
+class GcpMachinePreset(StrictModel):
+    machine_type: str
+    label: str
+    family: str
+    gpu_name: str
+    gpu_count: int = Field(ge=0, le=64)
+    gpu_vram_mb: int = Field(ge=0)
+    vcpus: int = Field(ge=1)
+    memory_gb: int = Field(ge=1)
+    disk_type: str
+    fractional: bool = False
+    candidate_zones: list[str] = Field(default_factory=list)
+    estimated_hourly_usd: dict[str, float] = Field(default_factory=dict)
+    advisory: str | None = None
+
+
+class GcpProviderConfigStatus(StrictModel):
+    configured: bool
+    available: bool
+    project: str | None = None
+    auth_mode: str = "unconfigured"
+    default_zones: list[str] = Field(default_factory=list)
+    default_g2_zones: list[str] = Field(default_factory=list)
+    ssh_user: str = "bmsworker"
+    image_uri: str = ""
+    quotas: GcpQuotaSummary
+    presets: list[GcpMachinePreset] = Field(default_factory=list)
+    message: str = ""
+
+
+class GcpCreateInstanceRequest(StrictModel):
+    machine_type: str = Field(default="g4-standard-48", pattern=GCP_MACHINE_TYPE_PATTERN)
+    provisioning_model: GcpProvisioningModel = "SPOT"
+    termination_action: GcpTerminationAction = "DELETE"
+    zone: str = Field(default="auto", min_length=1, max_length=64)
+    boot_disk_gb: int = Field(default=200, ge=50, le=450)
+    max_run_duration_seconds: int = Field(default=14400, ge=600, le=604800)
+    request_valid_for_seconds: int = Field(default=0, ge=0, le=7200)
+    name: str | None = Field(default=None, max_length=63)
+    confirm: bool = False
+
+    @field_validator("zone")
+    @classmethod
+    def validate_zone(cls, value: str) -> str:
+        if value == "auto" or re.fullmatch(GCP_ZONE_PATTERN, value):
+            return value
+        raise ValueError("zone must be 'auto' or a valid GCP Compute Engine zone")
+
+    @field_validator("request_valid_for_seconds")
+    @classmethod
+    def validate_request_valid_for_seconds(cls, value: int) -> int:
+        if value == 0 or 90 <= value <= 7200:
+            return value
+        raise ValueError("request_valid_for_seconds must be 0 or between 90 and 7200")
+
+    @field_validator("name")
+    @classmethod
+    def validate_name(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        if not re.fullmatch(GCP_INSTANCE_NAME_PATTERN, value):
+            raise ValueError("name must match GCP instance naming rules")
+        return value
+
+
+class GcpInstanceActionRequest(StrictModel):
+    confirm: bool = False
+    force: bool = False
+
+
+class GcpInstanceActionResponse(StrictModel):
+    action: Literal["start", "stop", "delete"]
+    ok: bool
+    instance_id: str
+    target_id: str | None = None
+    requires_reattach: bool = False
+    message: str = ""
 
 
 class TargetPartitionPolicy(StrictModel):

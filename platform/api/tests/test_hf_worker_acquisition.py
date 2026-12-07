@@ -102,12 +102,23 @@ def test_source_validation_expiry_and_sanitization():
         lambda s: {**s, "url": s["url"].replace(hf.APPROVED_HOST, "evil.example")},
         lambda s: {**s, "url": s["url"].replace("https://", "https://user:secret@")},
         lambda s: {**s, "url": s["url"] + "&Signature=second"},
-        lambda s: source(lifetime=hf.MAX_SOURCE_LIFETIME + 60),
+        lambda s: source(lifetime=hf.MAX_SOURCE_LIFETIME + hf.SOURCE_CLOCK_SKEW_SECONDS + 60),
     ]
     for mutation in mutations:
         with pytest.raises(hf.TransferError) as err:
             hf.validate_source(mutation(source()))
         assert "private" not in repr(err.value) and "https" not in str(err.value)
+
+
+def test_source_validation_clock_skew_allowance():
+    assert hf.MAX_SOURCE_LIFETIME == 3600
+    assert hf.SOURCE_CLOCK_SKEW_SECONDS == 300
+    within_skew = source(lifetime=3600 + 60)
+    assert hf.validate_source(within_skew) == (within_skew["url"], within_skew["expires_at"])
+    beyond_skew = source(lifetime=3600 + 360)
+    with pytest.raises(hf.TransferError, match="^hf_source_lifetime_exceeded$") as err:
+        hf.validate_source(beyond_skew)
+    assert "private" not in repr(err.value) and "https" not in str(err.value)
 
 
 def test_eight_ranges_and_separate_publication(incoming, monkeypatch):
@@ -150,6 +161,8 @@ def test_hf_transfer_near_expiry_403_triggers_source_expired(monkeypatch):
     url = f"https://{hf.APPROVED_HOST}/buckets/a/b?Expires=9999999999"
     with pytest.raises(hf.SourceExpired):
         hf._fetch_range(url, int(now + 60), 0, 10, 11, time.monotonic() + 30)
+    with pytest.raises(hf.SourceExpired):
+        hf._fetch_range(url, int(now + 240), 0, 10, 11, time.monotonic() + 30)
     with pytest.raises(hf.TransferError, match="hf_authorization_failed"):
         hf._fetch_range(url, int(now + 3600), 0, 10, 11, time.monotonic() + 30)
 

@@ -41,6 +41,7 @@ dependencies = [
     "rfc8785>=0.1.4,<1",
     "trimesh>=4.12,<5",
     "rtree>=1.4,<2",
+    "google-auth[cryptography]>=2.38.0",
 ]
 
 [tool.uv.sources]

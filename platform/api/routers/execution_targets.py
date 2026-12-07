@@ -15,6 +15,10 @@ from services.remote_execution.contracts import (
     ColabStopRuntimeRequest,
     ColabStopRuntimeResponse,
     ExecutionTargetActivateRequest,
+    GcpCreateInstanceRequest,
+    GcpInstanceActionRequest,
+    GcpInstanceActionResponse,
+    GcpProviderConfigStatus,
     PreloadRequest, ProvisionRequest, ProvisionSelection, ProvisionPreview, ObservedArtifactInventory,
     WorkflowProvisionSelection, WorkflowProvisionRequest, WorkflowPackSelection, WorkflowPackRequest, WorkflowPackCatalogEntry,
     ExecutionTargetInventoryResponse,
@@ -27,12 +31,18 @@ from services.remote_execution.targets import (
     ExecutionTargetError,
     active_remote_telemetry,
     create_colab_runtime,
+    create_gcp_instance,
     deactivate_target, dismiss_target,
+    delete_gcp_instance,
     get_colab_usage,
+    get_gcp_config,
     list_targets, get_target, observed_artifact_inventory,
     refresh_colab_targets,
+    refresh_gcp_targets,
     refresh_vast_targets,
+    start_gcp_instance,
     stop_colab_runtime,
+    stop_gcp_instance,
     target_status, artifact_page, _target_response,
     update_target_partition,
 )
@@ -50,14 +60,36 @@ def _target_http_status(exc: ExecutionTargetError) -> int:
     return 404 if ("not found" in msg or "does not exist" in msg) else 409
 
 
-def _colab_error_http_status(exc: ExecutionTargetError) -> int:
+def _provider_error_http_status(exc: ExecutionTargetError) -> int:
     detail = str(exc).lower()
     if (
-        any(token in detail for token in ("not configured", "request failed", "timed out", "timeout"))
+        any(
+            token in detail
+            for token in (
+                "not configured",
+                "unavailable",
+                "request failed",
+                "timed out",
+                "timeout",
+                "exhausted",
+                "quota",
+                "oauth",
+                "credentials",
+                "redirect refused",
+                "size limit",
+                "invalid json",
+                "malformed",
+                "gcp api",
+                "zone operation",
+            )
+        )
         or re.search(r"\bhttp 5\d\d\b", detail) is not None
     ):
         return 503
     return 409
+
+
+_colab_error_http_status = _provider_error_http_status
 
 
 @router.get('/providers/huggingface', response_model=HFAssetLinkStatus)
@@ -172,7 +204,7 @@ async def create_colab_execution_runtime(
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except ExecutionTargetError as exc:
-        raise HTTPException(status_code=_colab_error_http_status(exc), detail=str(exc)) from exc
+        raise HTTPException(status_code=_provider_error_http_status(exc), detail=str(exc)) from exc
 
 
 @router.post(
@@ -194,7 +226,111 @@ async def stop_colab_execution_runtime(
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except ExecutionTargetError as exc:
-        raise HTTPException(status_code=_colab_error_http_status(exc), detail=str(exc)) from exc
+        raise HTTPException(status_code=_provider_error_http_status(exc), detail=str(exc)) from exc
+
+
+@router.get(
+    "/providers/gcp/config",
+    response_model=GcpProviderConfigStatus,
+)
+async def gcp_provider_config():
+    try:
+        return await get_gcp_config()
+    except ExecutionTargetError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+
+@router.post(
+    "/providers/gcp/refresh",
+    response_model=ExecutionTargetInventoryResponse,
+)
+async def refresh_gcp_inventory(session: AsyncSession = Depends(get_session)):
+    try:
+        return await refresh_gcp_targets(session)
+    except ExecutionTargetError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+
+@router.post(
+    "/providers/gcp/instances",
+    response_model=ExecutionTargetResponse,
+    status_code=201,
+)
+async def create_gcp_execution_instance(
+    request: GcpCreateInstanceRequest,
+    session: AsyncSession = Depends(get_session),
+):
+    try:
+        return await create_gcp_instance(session, request)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except ExecutionTargetError as exc:
+        raise HTTPException(status_code=_provider_error_http_status(exc), detail=str(exc)) from exc
+
+
+@router.post(
+    "/providers/gcp/instances/{instance_id}/start",
+    response_model=GcpInstanceActionResponse,
+)
+async def start_gcp_execution_instance(
+    instance_id: str,
+    request: GcpInstanceActionRequest,
+    session: AsyncSession = Depends(get_session),
+):
+    try:
+        return await start_gcp_instance(
+            session,
+            instance_id,
+            confirm=request.confirm,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except ExecutionTargetError as exc:
+        raise HTTPException(status_code=_provider_error_http_status(exc), detail=str(exc)) from exc
+
+
+@router.post(
+    "/providers/gcp/instances/{instance_id}/stop",
+    response_model=GcpInstanceActionResponse,
+)
+async def stop_gcp_execution_instance(
+    instance_id: str,
+    request: GcpInstanceActionRequest,
+    session: AsyncSession = Depends(get_session),
+):
+    try:
+        return await stop_gcp_instance(
+            session,
+            instance_id,
+            confirm=request.confirm,
+            force=request.force,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except ExecutionTargetError as exc:
+        raise HTTPException(status_code=_provider_error_http_status(exc), detail=str(exc)) from exc
+
+
+@router.post(
+    "/providers/gcp/instances/{instance_id}/delete",
+    response_model=GcpInstanceActionResponse,
+)
+async def delete_gcp_execution_instance(
+    instance_id: str,
+    request: GcpInstanceActionRequest,
+    session: AsyncSession = Depends(get_session),
+):
+    try:
+        return await delete_gcp_instance(
+            session,
+            instance_id,
+            confirm=request.confirm,
+            force=request.force,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except ExecutionTargetError as exc:
+        raise HTTPException(status_code=_provider_error_http_status(exc), detail=str(exc)) from exc
 
 
 @router.post("/activate", response_model=ExecutionTargetResponse, status_code=202)

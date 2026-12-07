@@ -264,11 +264,12 @@ def test_migration_53_rebuilds_vast_only_table_and_sqlalchemy_schema_open(tmp_pa
 
 
 def test_contracts_provider_union_and_strict_models() -> None:
-    assert REGISTERED_PROVIDERS == ("vast", "colab")
+    assert REGISTERED_PROVIDERS == ("vast", "colab", "gcp")
     assert ExecutionTargetActivateRequest(provider_instance_id="123").provider == "vast"
     assert ExecutionTargetActivateRequest(provider="colab", provider_instance_id="m-s-1").provider == "colab"
+    assert ExecutionTargetActivateRequest(provider="gcp", provider_instance_id="us-central1-b:bms-g4-1").provider == "gcp"
     with pytest.raises(ValidationError):
-        ExecutionTargetActivateRequest(provider="gcp", provider_instance_id="1")
+        ExecutionTargetActivateRequest(provider="aws", provider_instance_id="1")
 
     colab_discovered = DiscoveredExecutionTarget(
         provider="colab",
@@ -1844,10 +1845,12 @@ async def test_transport_provider_registry_and_attempt_connection_dispatch(
     assert len(ensure_calls) == 5
 
     # 3. Provider registry configuration, deactivation close_master, and valid shell syntax in prepare_host_runtime.
-    assert providers_module.registered_providers() == ("vast", "colab")
+    assert providers_module.registered_providers() == ("vast", "colab", "gcp")
     with pytest.raises(ValueError):
         providers_module.get_provider("nonexistent")
     monkeypatch.setenv("BMS_COLAB_ADC_PATH", str(tmp_path / "missing.json"))
+    monkeypatch.delenv("BMS_GCP_PROJECT", raising=False)
+    monkeypatch.delenv("BMS_GCP_CREDENTIALS_PATH", raising=False)
     assert providers_module.configured_providers() == []
     monkeypatch.setenv("VAST_API_KEY", "vast-key")
     assert [p.name for p in providers_module.configured_providers()] == ["vast"]

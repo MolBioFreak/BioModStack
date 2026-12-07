@@ -38,11 +38,14 @@ from services.gpu_orchestrator import GPUOrchestrator
 from services.gpu_stats import get_gpu_stats
 from services.md.reconcile import MdReconcilerWorker
 from services.remote_execution import colab as colab_client
+from services.remote_execution import gcp as gcp_client
 from services.remote_execution.colab_proxy_bridge import colab_control_master
 from services.remote_execution.targets import (
     invalidate_colab_inventory,
+    invalidate_gcp_inventory,
     invalidate_vast_inventory,
     run_colab_inventory_refresh,
+    run_gcp_inventory_refresh,
     run_vast_inventory_refresh,
 )
 from services.remote_execution.telemetry import remote_telemetry
@@ -147,6 +150,8 @@ class WorkerRuntime:
         self._vast_inventory_task: asyncio.Task[None] | None = None
         self._colab_inventory_stop: asyncio.Event | None = None
         self._colab_inventory_task: asyncio.Task[None] | None = None
+        self._gcp_inventory_stop: asyncio.Event | None = None
+        self._gcp_inventory_task: asyncio.Task[None] | None = None
         self._remote_telemetry_stop: asyncio.Event | None = None
         self._remote_telemetry_task: asyncio.Task[None] | None = None
         self._launch_context_stop: asyncio.Event | None = None
@@ -215,11 +220,13 @@ class WorkerRuntime:
             else:
                 _boltz_api_job_worker = None
 
-            # Loop group 2: Vast & Colab inventory refresh and remote telemetry sampling.
+            # Loop group 2: Vast, Colab & GCP inventory refresh and remote telemetry sampling.
             async with async_session() as inventory_session:
                 await invalidate_vast_inventory(inventory_session)
                 if colab_client.is_configured():
                     await invalidate_colab_inventory(inventory_session)
+                if gcp_client.is_configured():
+                    await invalidate_gcp_inventory(inventory_session)
             self._vast_inventory_stop = asyncio.Event()
             self._vast_inventory_task = asyncio.create_task(
                 run_vast_inventory_refresh(async_session, self._vast_inventory_stop),
@@ -231,6 +238,13 @@ class WorkerRuntime:
             self._colab_inventory_task = asyncio.create_task(
                 run_colab_inventory_refresh(async_session, self._colab_inventory_stop),
                 name="colab-inventory-refresh",
+            )
+            # Always start GCP refresh loop so gcp.env credentials added after
+            # worker startup are picked up automatically on the next 60s tick.
+            self._gcp_inventory_stop = asyncio.Event()
+            self._gcp_inventory_task = asyncio.create_task(
+                run_gcp_inventory_refresh(async_session, self._gcp_inventory_stop),
+                name="gcp-inventory-refresh",
             )
             self._remote_telemetry_stop = asyncio.Event()
             self._remote_telemetry_task = asyncio.create_task(
@@ -307,6 +321,8 @@ class WorkerRuntime:
                 self._vast_inventory_stop.set()
             if self._colab_inventory_stop is not None:
                 self._colab_inventory_stop.set()
+            if self._gcp_inventory_stop is not None:
+                self._gcp_inventory_stop.set()
             if self._launch_context_stop is not None:
                 self._launch_context_stop.set()
             poll_tasks = [
@@ -315,6 +331,7 @@ class WorkerRuntime:
                     self._remote_telemetry_task,
                     self._vast_inventory_task,
                     self._colab_inventory_task,
+                    self._gcp_inventory_task,
                     self._launch_context_task,
                 )
                 if task is not None
@@ -326,10 +343,12 @@ class WorkerRuntime:
             self._remote_telemetry_task = None
             self._vast_inventory_task = None
             self._colab_inventory_task = None
+            self._gcp_inventory_task = None
             self._launch_context_task = None
             self._remote_telemetry_stop = None
             self._vast_inventory_stop = None
             self._colab_inventory_stop = None
+            self._gcp_inventory_stop = None
             self._launch_context_stop = None
 
             if _orchestrator is not None:

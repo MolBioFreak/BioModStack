@@ -16,7 +16,7 @@ import uuid
 from sqlalchemy import func, select, update
 from database import ExecutionTarget, Job
 from .bundle import current_source_identity
-from .contracts import (PreloadProgress, ProvisionRequest, ProvisionSelection, CachedArtifactReceipt,
+from .contracts import (REGISTERED_PROVIDERS, PreloadProgress, ProvisionRequest, ProvisionSelection, CachedArtifactReceipt,
     WorkflowProvisionRequest, WorkflowProvisionSelection, WorkflowPackRequest, WorkflowPackSelection)
 from .progress import PRELOAD_ACTIVE_PHASES, preload_idle_clause
 from .claims import has_target_claims, target_idle_clause
@@ -80,6 +80,32 @@ def endpoint(target):
     return (target.host, target.port, target.username, target.remote_root, target.host_key_sha256)
 
 
+def _resolve_target_provider(
+    target_id,
+    provider=None,
+    provider_instance_id=None,
+    *,
+    fallback_provider: str | None = None,
+) -> tuple[str, str | None]:
+    raw_provider = str(provider or "").strip().lower()
+    raw_id = str(target_id or "").strip()
+    raw_instance = str(provider_instance_id or "").strip() or None
+    if not raw_provider and ":" in raw_id:
+        prefix, _, suffix = raw_id.partition(":")
+        candidate = prefix.strip().lower()
+        if candidate in REGISTERED_PROVIDERS:
+            raw_provider = candidate
+            if raw_instance is None and suffix:
+                raw_instance = suffix
+    if not raw_provider:
+        raw_provider = str(fallback_provider or "").strip().lower() or "vast"
+    if raw_instance is None and raw_id.startswith(f"{raw_provider}:"):
+        suffix = raw_id.removeprefix(f"{raw_provider}:")
+        if suffix:
+            raw_instance = suffix
+    return raw_provider, raw_instance
+
+
 @dataclass(frozen=True)
 class TargetSnapshot:
     """Only immutable authority needed by planning, transport and admission."""
@@ -91,19 +117,35 @@ class TargetSnapshot:
     host_key_sha256: str
     capabilities: dict = field(default_factory=dict)
     managed_inventory: object | None = None
-    provider: str = "vast"
+    provider: str = ""
     provider_instance_id: str | None = None
+
+    def __post_init__(self):
+        resolved_provider, resolved_instance = _resolve_target_provider(
+            self.id,
+            self.provider,
+            self.provider_instance_id,
+        )
+        if self.provider != resolved_provider:
+            object.__setattr__(self, "provider", resolved_provider)
+        if self.provider_instance_id is None and resolved_instance is not None:
+            object.__setattr__(self, "provider_instance_id", resolved_instance)
 
     @classmethod
     def capture(cls, target):
         from .managed_inventory import project_inventory
+        resolved_provider, resolved_instance = _resolve_target_provider(
+            target.id,
+            getattr(target, "provider", None),
+            getattr(target, "provider_instance_id", None),
+        )
         return cls(
             target.id,
             *endpoint(target),
             deepcopy(target.capabilities or {}),
             deepcopy(project_inventory(target)),
-            provider=str(getattr(target, "provider", "") or "vast"),
-            provider_instance_id=getattr(target, "provider_instance_id", None),
+            provider=resolved_provider,
+            provider_instance_id=resolved_instance,
         )
 
 
@@ -463,8 +505,12 @@ class PreloadController:
                             ExecutionTarget.provider_instance_id,
                             func.json_extract(ExecutionTarget.capabilities, '$.critical_runtime_binding'),
                         ).where(ExecutionTarget.id == target_id))).one_or_none()
-                        provider_name = str(row[0] or "vast") if row else connection.provider
-                        instance_id = row[1] if row else connection.colab_endpoint
+                        provider_name, instance_id = _resolve_target_provider(
+                            target_id,
+                            row[0] if row else None,
+                            row[1] if row else (connection.colab_endpoint if connection.provider == "colab" else None),
+                            fallback_provider=connection.provider,
+                        )
                         binding = row[2] if row else None
                         target = TargetSnapshot(
                             target_id,

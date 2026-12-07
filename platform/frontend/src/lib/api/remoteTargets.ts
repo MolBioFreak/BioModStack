@@ -1,5 +1,5 @@
 import { api } from './http';
-import type { ArtifactPage, CachedArtifactReceipt, CatalogProvisionSelection, ColabAccountUsage, ColabCreateRuntimeRequest, ColabStopRuntimeRequest, ColabStopRuntimeResponse, CriticalRuntimeSelection, DiscoveredExecutionTarget, ExecutionTarget, ExecutionTargetInventoryResponse, HuggingFaceAssetLinkStatus, ManagedRuntimeArtifactPage, ManagedRuntimeInventory, ManagedRuntimeInventorySummary, ObservedArtifactInventoryDetails, PreloadArtifactReceipt, ProviderName, ProvisionPreview, ProvisionRequest, ProvisionSelection, RemoteGpuTelemetry, TargetPartitionPolicy, WorkflowPackCatalogEntry, WorkflowRuntimeSelection } from './typesRemoteTargets';
+import type { ArtifactPage, CachedArtifactReceipt, CatalogProvisionSelection, ColabAccountUsage, ColabCreateRuntimeRequest, ColabStopRuntimeRequest, ColabStopRuntimeResponse, CriticalRuntimeSelection, DiscoveredExecutionTarget, ExecutionTarget, ExecutionTargetInventoryResponse, GcpCreateInstanceRequest, GcpInstanceActionRequest, GcpInstanceActionResponse, GcpMachinePreset, GcpProviderConfigStatus, GcpProvisioningModel, GcpQuotaSummary, HuggingFaceAssetLinkStatus, ManagedRuntimeArtifactPage, ManagedRuntimeInventory, ManagedRuntimeInventorySummary, ObservedArtifactInventoryDetails, PreloadArtifactReceipt, ProviderName, ProvisionPreview, ProvisionRequest, ProvisionSelection, RemoteGpuTelemetry, TargetPartitionPolicy, WorkflowPackCatalogEntry, WorkflowRuntimeSelection } from './typesRemoteTargets';
 
 export const provisionSelectionLabel = (selection: ProvisionSelection | CriticalRuntimeSelection | WorkflowRuntimeSelection): string =>
     'workflow_request' in selection
@@ -12,10 +12,11 @@ export function inferExecutionTargetProvider(
     explicitProvider?: ProviderName | string | null,
 ): ProviderName | null {
     const raw = explicitProvider ?? target?.provider;
-    if (raw === 'colab' || raw === 'vast') return raw;
+    if (raw === 'colab' || raw === 'vast' || raw === 'gcp') return raw;
     const id = target?.id ?? '';
     if (id.startsWith('colab:')) return 'colab';
     if (id.startsWith('vast:')) return 'vast';
+    if (id.startsWith('gcp:')) return 'gcp';
     return null;
 }
 
@@ -37,6 +38,7 @@ export function formatExecutionTargetPoolLabel(targetId?: string | null): string
 export function formatProviderLabel(provider?: ProviderName | string | null): string {
     if (provider === 'colab') return 'Colab';
     if (provider === 'vast') return 'Vast';
+    if (provider === 'gcp') return 'GCP';
     return 'Remote';
 }
 
@@ -122,6 +124,230 @@ export const stopColabRuntime = (endpoint: string, request: ColabStopRuntimeRequ
         `/api/execution-targets/providers/colab/runtimes/${encodeURIComponent(endpoint)}/stop`,
         request,
     );
+
+export const getGcpConfig = async (signal?: AbortSignal): Promise<GcpProviderConfigStatus> =>
+    (await api.get<GcpProviderConfigStatus>('/api/execution-targets/providers/gcp/config', { signal })).data;
+
+export const refreshGcpExecutionTargets = async (): Promise<ExecutionTargetInventoryResponse> =>
+    (await api.post<ExecutionTargetInventoryResponse>('/api/execution-targets/providers/gcp/refresh')).data;
+
+export const createGcpInstance = async (request: GcpCreateInstanceRequest): Promise<ExecutionTarget> =>
+    (await api.post<ExecutionTarget>('/api/execution-targets/providers/gcp/instances', request)).data;
+
+export const startGcpInstance = async (
+    instanceId: string,
+    request: GcpInstanceActionRequest,
+): Promise<GcpInstanceActionResponse> =>
+    (await api.post<GcpInstanceActionResponse>(
+        `/api/execution-targets/providers/gcp/instances/${encodeURIComponent(instanceId)}/start`,
+        request,
+    )).data;
+
+export const stopGcpInstance = async (
+    instanceId: string,
+    request: GcpInstanceActionRequest,
+): Promise<GcpInstanceActionResponse> =>
+    (await api.post<GcpInstanceActionResponse>(
+        `/api/execution-targets/providers/gcp/instances/${encodeURIComponent(instanceId)}/stop`,
+        request,
+    )).data;
+
+export const deleteGcpInstance = async (
+    instanceId: string,
+    request: GcpInstanceActionRequest,
+): Promise<GcpInstanceActionResponse> =>
+    (await api.post<GcpInstanceActionResponse>(
+        `/api/execution-targets/providers/gcp/instances/${encodeURIComponent(instanceId)}/delete`,
+        request,
+    )).data;
+
+const GCP_MACHINE_TYPE_RE = /^[a-z][a-z0-9-]{2,62}$/;
+const GCP_INSTANCE_NAME_RE = /^[a-z]([-a-z0-9]{0,61}[a-z0-9])?$/;
+
+const isPlainRecord = (v: unknown): v is Record<string, unknown> => v != null && typeof v === 'object' && !Array.isArray(v);
+
+export function isValidGcpMachinePreset(v: unknown): v is GcpMachinePreset {
+    return isPlainRecord(v)
+        && typeof v.machine_type === 'string' && typeof v.label === 'string' && typeof v.family === 'string'
+        && typeof v.gpu_name === 'string' && typeof v.gpu_count === 'number' && typeof v.gpu_vram_mb === 'number'
+        && typeof v.vcpus === 'number' && typeof v.memory_gb === 'number' && typeof v.disk_type === 'string'
+        && Array.isArray(v.candidate_zones) && isPlainRecord(v.estimated_hourly_usd);
+}
+
+export function isValidGcpProviderConfig(v: unknown): v is GcpProviderConfigStatus {
+    return isPlainRecord(v)
+        && typeof v.configured === 'boolean' && typeof v.available === 'boolean'
+        && Array.isArray(v.presets) && isPlainRecord(v.quotas);
+}
+
+export function formatGcpProvisioningModelLabel(model: string | null | undefined): string | null {
+    if (model === 'SPOT') return 'Spot';
+    if (model === 'FLEX_START') return 'Flex-start';
+    if (model === 'STANDARD') return 'Standard';
+    return null;
+}
+
+export function formatGcpQuotaValue(n: number): string {
+    return n === -1 ? 'unlimited' : String(n);
+}
+
+export function formatGcpRegionalQuotaMap(raw: unknown): string | null {
+    if (!isPlainRecord(raw)) return null;
+    const entries = Object.entries(raw).filter((e): e is [string, number] => typeof e[1] === 'number' && Number.isFinite(e[1]));
+    return entries.length > 0 ? entries.map(([r, n]) => `${r}: ${formatGcpQuotaValue(n)}`).join(', ') : null;
+}
+
+export function isGcpModelAvailableForFamily(
+    quotas: GcpQuotaSummary | null,
+    family: string,
+    model: GcpProvisioningModel,
+): boolean | null {
+    if (!quotas || quotas.quotas_available !== true) return null;
+    if (typeof quotas.gpus_all_regions === 'number' && quotas.gpus_all_regions === 0) return false;
+    if (!isPlainRecord(quotas.provisioning_availability)) return null;
+    const entry = quotas.provisioning_availability[family];
+    return isPlainRecord(entry) && typeof entry[model] === 'boolean' ? entry[model] : null;
+}
+
+export function formatRemoteTargetApiError(error: unknown): string {
+    const detail = (error as { response?: { data?: { detail?: unknown } } } | null)?.response?.data?.detail;
+    if (typeof detail === 'string' && detail.trim()) return detail;
+    if (Array.isArray(detail)) {
+        const parts = detail.map((item) => {
+            if (typeof item === 'string') return item.trim();
+            if (!isPlainRecord(item)) return '';
+            const msg = typeof item.msg === 'string' && item.msg.trim()
+                ? item.msg.trim()
+                : typeof item.message === 'string' && item.message.trim() ? item.message.trim() : '';
+            if (!msg) return '';
+            const loc = Array.isArray(item.loc)
+                ? item.loc.filter((s): s is string | number => typeof s === 'string' || typeof s === 'number')
+                    .filter((s, i) => !(i === 0 && (s === 'body' || s === 'query' || s === 'path'))).map(String)
+                : [];
+            return loc.length > 0 ? `${loc.join('.')}: ${msg}` : msg;
+        }).filter(Boolean);
+        if (parts.length > 0) return parts.join('; ');
+    }
+    return error instanceof Error && error.message ? error.message : 'Unknown error';
+}
+
+export function validateGcpCreateInput(input: {
+    machineType: string;
+    family: string;
+    model: GcpProvisioningModel;
+    modelAvail: boolean | null;
+    termination: 'DELETE' | 'STOP';
+    zone: string;
+    diskGb: string;
+    maxRun: string;
+    reqValid: string;
+    name: string;
+}): { ok: true; payload: GcpCreateInstanceRequest } | { ok: false; error: string } {
+    if (!GCP_MACHINE_TYPE_RE.test(input.machineType)) {
+        return { ok: false, error: 'Machine type must match GCE naming (lowercase letters, digits, hyphens, 3-63 chars).' };
+    }
+    if (input.modelAvail === false) {
+        return { ok: false, error: `${formatGcpProvisioningModelLabel(input.model) ?? input.model} has 0 quota for ${input.family.toUpperCase()} in configured regions.` };
+    }
+    const bootDiskGb = Number(input.diskGb.trim());
+    if (!Number.isInteger(bootDiskGb) || bootDiskGb < 50 || bootDiskGb > 450) {
+        return { ok: false, error: 'Boot disk size must be an integer between 50 and 450 GB.' };
+    }
+    const trimmedName = input.name.trim();
+    if (trimmedName && !GCP_INSTANCE_NAME_RE.test(trimmedName)) {
+        return { ok: false, error: 'VM name must be lowercase letters, digits, or hyphens, starting with a letter and ending with a letter or digit.' };
+    }
+    let maxRun = 14400;
+    let reqValid = 0;
+    if (input.model === 'FLEX_START') {
+        maxRun = Number(input.maxRun.trim());
+        if (!Number.isInteger(maxRun) || maxRun < 600 || maxRun > 604800) {
+            return { ok: false, error: 'Flex-start max run duration must be an integer between 600 and 604800 seconds.' };
+        }
+        if (input.zone !== 'auto') {
+            reqValid = Number(input.reqValid.trim());
+            if (!Number.isInteger(reqValid) || (reqValid !== 0 && (reqValid < 90 || reqValid > 7200))) {
+                return { ok: false, error: 'Single-zone request valid duration must be 0 or an integer between 90 and 7200 seconds.' };
+            }
+        }
+    }
+    return {
+        ok: true,
+        payload: {
+            machine_type: input.machineType,
+            provisioning_model: input.model,
+            termination_action: input.termination,
+            zone: input.zone,
+            boot_disk_gb: bootDiskGb,
+            name: trimmedName || null,
+            confirm: true,
+            ...(input.model === 'FLEX_START'
+                ? { max_run_duration_seconds: maxRun, request_valid_for_seconds: input.zone === 'auto' ? 0 : reqValid }
+                : {}),
+        },
+    };
+}
+
+const cleanStr = (v: unknown): string | null => (typeof v === 'string' && v.trim() ? v.trim() : null);
+const cleanNum = (v: unknown): number | null => (typeof v === 'number' && Number.isFinite(v) ? v : null);
+
+export function formatGcpQuotaEntries(quotas: GcpQuotaSummary | null): Array<[string, string]> {
+    if (!quotas || quotas.quotas_available !== true) return [];
+    return [
+        cleanNum(quotas.gpus_all_regions) != null ? ['GPUs (all regions)', formatGcpQuotaValue(quotas.gpus_all_regions!)] : null,
+        ...([
+            ['RTX PRO 6000 Spot/Flex', quotas.rtx_pro_6000_preemptible],
+            ['RTX PRO 6000 Standard', quotas.rtx_pro_6000_standard],
+            ['L4 Spot/Flex', quotas.l4_preemptible],
+            ['L4 Standard', quotas.l4_standard],
+            ['Hyperdisk Balanced (GB)', quotas.hyperdisk_balanced_gb],
+        ] as const).map(([lbl, m]) => {
+            const v = formatGcpRegionalQuotaMap(m);
+            return v ? [lbl, v] : null;
+        }),
+    ].filter((x): x is [string, string] => x !== null);
+}
+
+export function readGcpTargetSummary(target: ExecutionTarget) {
+    const caps = target.capabilities;
+    const gcpStatus = cleanStr(caps.gcp_status)?.toUpperCase() ?? null;
+    return {
+        gcpStatus,
+        isRunning: gcpStatus === 'RUNNING',
+        isStopped: gcpStatus === 'TERMINATED' || gcpStatus === 'STOPPED',
+        zone: cleanStr(caps.zone) ?? (target.provider_instance_id.includes(':') ? target.provider_instance_id.split(':')[0] : null),
+        machineType: cleanStr(caps.machine_type),
+        modelLabel: formatGcpProvisioningModelLabel(cleanStr(caps.provisioning_model)),
+        preempted: caps.preempted === true,
+        hourlyRate: cleanNum(target.pricing.hourly_rate),
+        rateSource: cleanStr(caps.rate_source),
+        gpuCount: cleanNum(caps.gpu_count),
+        gpuName: cleanStr(caps.gpu_name) ?? 'GPU',
+        gpuVramMb: cleanNum(caps.gpu_vram_mb),
+        diskSizeGb: cleanNum(caps.disk_size_gb),
+        containerBackend: cleanStr(caps.container_backend),
+    };
+}
+
+export function formatGcpActionConfirmMessage(
+    kind: 'start' | 'stop' | 'delete',
+    force: boolean,
+    displayName: string,
+    activeJobs: number,
+): string {
+    const jobsSuffix = activeJobs > 0 ? ` (${activeJobs} active job${activeJobs === 1 ? '' : 's'} claimed)` : '';
+    if (kind === 'start') {
+        return `Start GCP VM ${displayName}? Compute billing resumes, a new ephemeral IP is assigned, and Attach worker will be required once RUNNING.`;
+    }
+    if (kind === 'stop') {
+        return force
+            ? `Force stop GCP VM ${displayName}? Unpulled remote results on this worker will not be pulled automatically, and persistent disk billing continues while stopped.`
+            : `Stop GCP VM ${displayName}? Compute billing stops, but persistent boot disk billing continues while stopped.${jobsSuffix}`;
+    }
+    return force
+        ? `Force delete GCP VM ${displayName}? Unpulled remote results, boot disk, and cached assets will be permanently destroyed.`
+        : `Delete GCP VM ${displayName}? The VM, boot disk, and cached assets will be permanently destroyed.${jobsSuffix}`;
+}
 
 export const updateExecutionTargetPartition = (
     executionTargetId: string,

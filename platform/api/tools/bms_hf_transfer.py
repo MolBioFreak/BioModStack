@@ -21,6 +21,7 @@ from urllib.parse import parse_qsl, unquote, urlsplit
 
 APPROVED_HOST = "us.aws.cdn.hf.co"
 MAX_SOURCE_LIFETIME = 3600
+SOURCE_CLOCK_SKEW_SECONDS = 300
 RANGE_BYTES = 8 * 1024 * 1024
 PARALLEL_RANGES = 8
 REQUEST_TIMEOUT = 30
@@ -92,7 +93,7 @@ def validate_source(source: dict) -> tuple[str, int]:
         remaining = expiry - time.time()
         if remaining <= 0:
             raise SourceExpired()
-        if remaining > MAX_SOURCE_LIFETIME:
+        if remaining > MAX_SOURCE_LIFETIME + SOURCE_CLOCK_SKEW_SECONDS:
             raise TransferError("hf_source_lifetime_exceeded")
         return url, expiry
     except TransferError:
@@ -185,7 +186,7 @@ def _fetch_range_once(url, expiry, start, end, size, deadline, *, cancel_event=N
         _check_deadline(expiry, deadline)
         if response.status in (401, 403):
             # Clock skew near signed URL expiry manifests as 403 before local expiry.
-            if response.status == 403 and expiry - time.time() <= 120:
+            if response.status == 403 and expiry - time.time() <= SOURCE_CLOCK_SKEW_SECONDS:
                 raise SourceExpired()
             raise TransferError("hf_authorization_failed")
         if response.status != 206:

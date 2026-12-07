@@ -8,6 +8,7 @@ import logging
 import hashlib
 import json
 import os
+import time
 import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -22,6 +23,7 @@ from database import ExecutionTarget, Job
 from services.gpu_orchestrator import extract_partition_policy
 
 from . import colab as colab_client
+from . import gcp as gcp_client
 from .contracts import (
     ColabAccountUsage,
     ColabCreateRuntimeRequest,
@@ -32,10 +34,14 @@ from .contracts import (
     ExecutionTargetInventoryResponse,
     ExecutionTargetResponse, ExecutionTargetDetails, ArtifactInventoryStatus,
     CachedArtifactPage, PreloadArtifactPage, PreloadStatus,
+    GcpCreateInstanceRequest,
+    GcpInstanceActionRequest,
+    GcpInstanceActionResponse,
+    GcpProviderConfigStatus,
     ProviderName,
     TargetPartitionPatchRequest,
 )
-from .providers import get_provider
+from .providers import GCP_HOST_PREP_ERRORS, configured_providers, get_provider
 from .transport import (
     BOOTSTRAP_ERRORS,
     RemoteConnection,
@@ -59,9 +65,32 @@ RUNNING_PROVIDER_STATES = frozenset({"running", "ready"})
 INVENTORY_MAX_AGE_SECONDS = 120
 _empty_inventory_checked_at: datetime | None = None
 _colab_empty_inventory_checked_at: datetime | None = None
+_gcp_empty_inventory_checked_at: datetime | None = None
 _inventory_refresh_lock = asyncio.Lock()
 _colab_inventory_refresh_lock = asyncio.Lock()
 _COLAB_NON_SECRET_KEYS = ("accelerator", "machine_shape", "notebook_url")
+_GCP_NON_SECRET_KEYS = (
+    "zone",
+    "machine_type",
+    "provisioning_model",
+    "gcp_status",
+    "preempted",
+    "rate_source",
+    "disk_size_gb",
+    "gcp_instance_id",
+)
+_PROVIDER_LABELS: dict[str, str] = {
+    "vast": "Vast",
+    "colab": "Colab",
+    "gcp": "GCP",
+}
+_ssh_ready_sleep = asyncio.sleep
+_ssh_ready_monotonic = time.monotonic
+
+
+def _provider_label(provider_name: str) -> str:
+    key = str(provider_name or "").strip().lower()
+    return _PROVIDER_LABELS.get(key, key.upper() if key else "Remote")
 
 
 def _inventory_state_path() -> Path:
@@ -119,25 +148,31 @@ def _write_empty_inventory_checked_at(provider: str, checked_at: datetime | None
         pass
 
 
-def _read_persisted_empty_inventory_state() -> tuple[bool, list[datetime]]:
+def _read_persisted_empty_inventory_map() -> tuple[bool, dict[str, datetime | None], datetime | None]:
     try:
         path = _inventory_state_path()
         if not path.is_file():
-            return False, []
+            return False, {}, None
         payload = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return False, []
+        return False, {}, None
     if not isinstance(payload, dict):
-        return False, []
-    candidates: list[datetime] = []
+        return False, {}, None
+    provider_map: dict[str, datetime | None] = {}
     providers_state = payload.get("providers")
     if isinstance(providers_state, dict):
-        for entry in providers_state.values():
-            if isinstance(entry, dict):
-                parsed = _parse_naive_utc(entry.get("empty_checked_at"))
-                if parsed is not None:
-                    candidates.append(parsed)
+        for name, entry in providers_state.items():
+            if isinstance(entry, dict) and "empty_checked_at" in entry:
+                provider_map[str(name)] = _parse_naive_utc(entry.get("empty_checked_at"))
     top_level = _parse_naive_utc(payload.get("empty_checked_at"))
+    return True, provider_map, top_level
+
+
+def _read_persisted_empty_inventory_state() -> tuple[bool, list[datetime]]:
+    authoritative, provider_map, top_level = _read_persisted_empty_inventory_map()
+    if not authoritative:
+        return False, []
+    candidates = [ts for ts in provider_map.values() if ts is not None]
     if top_level is not None:
         candidates.append(top_level)
     return True, candidates
@@ -177,11 +212,17 @@ def _has_fresh_empty_inventory(session: AsyncSession | None = None) -> bool:
     elif _empty_inventory_checked_at is not None:
         candidates.append(_empty_inventory_checked_at)
 
-    persisted_authoritative, persisted_candidates = _read_persisted_empty_inventory_state()
+    persisted_authoritative, provider_map, top_level = _read_persisted_empty_inventory_map()
     if persisted_authoritative:
-        candidates.extend(persisted_candidates)
-    elif _colab_empty_inventory_checked_at is not None:
-        candidates.append(_colab_empty_inventory_checked_at)
+        if top_level is not None:
+            candidates.append(top_level)
+        candidates.extend(ts for ts in provider_map.values() if ts is not None)
+    if not (persisted_authoritative and "colab" in provider_map):
+        if _colab_empty_inventory_checked_at is not None:
+            candidates.append(_colab_empty_inventory_checked_at)
+    if not (persisted_authoritative and "gcp" in provider_map):
+        if _gcp_empty_inventory_checked_at is not None:
+            candidates.append(_gcp_empty_inventory_checked_at)
 
     for checked_at in candidates:
         age = (now - checked_at).total_seconds()
@@ -412,6 +453,57 @@ async def run_colab_inventory_refresh(session_factory, stop: asyncio.Event, *, w
                 pass
 
 
+async def invalidate_gcp_inventory(session: AsyncSession) -> None:
+    """Invalidate current GCP inventory knowledge without clobbering other metadata keys."""
+    global _gcp_empty_inventory_checked_at
+    metadata = ExecutionTarget.provider_metadata
+    pending = (await session.scalars(select(ExecutionTarget.id).where(
+        ExecutionTarget.provider == "gcp",
+        func.coalesce(func.json_extract(metadata, "$.inventory.status"), "") != "unknown",
+    ))).all()
+    unknown_patch = json.dumps({"status": "unknown"}, separators=(",", ":"))
+    for identifier in pending:
+        await session.execute(update(ExecutionTarget).where(ExecutionTarget.id == identifier).values(
+            provider_metadata=func.json_set(
+                func.coalesce(metadata, "{}"),
+                "$.inventory",
+                func.json_patch(
+                    func.coalesce(func.json_extract(metadata, "$.inventory"), "{}"),
+                    unknown_patch,
+                ),
+            ),
+        ).execution_options(synchronize_session=False))
+        await session.commit()
+    _gcp_empty_inventory_checked_at = None
+    _write_empty_inventory_checked_at("gcp", None)
+
+
+async def run_gcp_inventory_refresh(session_factory, stop: asyncio.Event, *, wait=None) -> None:
+    """Worker-owned GCP inventory refresh; no provider mutations and no GET side effects."""
+    async with session_factory() as session:
+        await invalidate_gcp_inventory(session)
+    was_configured = gcp_client.is_configured()
+    while not stop.is_set():
+        try:
+            configured = gcp_client.is_configured()
+            if configured:
+                async with session_factory() as session:
+                    await refresh_gcp_targets(session)
+            elif was_configured:
+                async with session_factory() as session:
+                    await invalidate_gcp_inventory(session)
+            was_configured = configured
+        except Exception:
+            logging.getLogger(__name__).warning("GCP inventory refresh unavailable")
+        if wait is not None:
+            await wait(60)
+        else:
+            try:
+                await asyncio.wait_for(stop.wait(), timeout=60)
+            except asyncio.TimeoutError:
+                pass
+
+
 class ExecutionTargetError(RuntimeError):
     pass
 
@@ -526,6 +618,15 @@ def _target_response(target: Any, *, details: bool = False) -> ExecutionTargetRe
                 if isinstance((colab_meta := metadata.get("colab")), dict)
                 else {}
             ),
+            **(
+                {
+                    key: gcp_meta[key]
+                    for key in _GCP_NON_SECRET_KEYS
+                    if gcp_meta.get(key) is not None
+                }
+                if isinstance((gcp_meta := metadata.get("gcp")), dict)
+                else {}
+            ),
             "scheduling": {
                 "policy": "vram_packing",
                 "active_job_ids": active_job_ids,
@@ -550,6 +651,8 @@ STATUS_CAPABILITY_KEYS = (
     "gpu_name", "gpu_count", "gpu_vram_mb", "provider_verified",
     "runner_sha256", "nextflow_launcher_sha256", "container_backend", "critical_runtime_binding",
     "accelerator", "machine_shape", "notebook_url",
+    "zone", "machine_type", "provisioning_model", "gcp_status",
+    "preempted", "rate_source", "disk_size_gb", "gcp_instance_id",
 )
 STATUS_READINESS_KEYS = (
     "architecture", "free_bytes", "gpus", "cuda_container_verified", "container_qualification",
@@ -652,8 +755,8 @@ def status_query(*, include_observations=True):
     columns.append(_shared_job_ids_query().label("active_job_ids"))
     columns.extend((capabilities.label("status_capabilities"), readiness.label("status_readiness"),
                     runtime.label("status_runtime"),
-                    _json_object(metadata, ("inventory", "setup", "attachment", "partition", "colab", "progress", "job_progress")
-                                 if include_observations else ("inventory", "setup", "attachment", "partition", "colab")).label("status_metadata")))
+                    _json_object(metadata, ("inventory", "setup", "attachment", "partition", "colab", "gcp", "progress", "job_progress")
+                                 if include_observations else ("inventory", "setup", "attachment", "partition", "colab", "gcp")).label("status_metadata")))
     if include_observations:
         columns.extend((preload.label("status_preload"), inventory.label("status_inventory"), summary.label("status_summary"),
             func.coalesce(func.json_extract(metadata, "$.preload_cached_artifact_count"),
@@ -771,7 +874,7 @@ def _capabilities(instance: DiscoveredExecutionTarget) -> dict[str, Any]:
         "gpu_vram_mb": instance.gpu_vram_mb,
         "provider_verified": instance.verified,
     }
-    for key in _COLAB_NON_SECRET_KEYS:
+    for key in (*_COLAB_NON_SECRET_KEYS, *_GCP_NON_SECRET_KEYS):
         value = getattr(instance, key, None)
         if value is not None:
             caps[key] = value
@@ -782,6 +885,14 @@ def _colab_metadata(instance: DiscoveredExecutionTarget) -> dict[str, Any]:
     return {
         key: value
         for key in _COLAB_NON_SECRET_KEYS
+        if (value := getattr(instance, key, None)) is not None
+    }
+
+
+def _gcp_metadata(instance: DiscoveredExecutionTarget) -> dict[str, Any]:
+    return {
+        key: value
+        for key in _GCP_NON_SECRET_KEYS
         if (value := getattr(instance, key, None)) is not None
     }
 
@@ -798,7 +909,16 @@ async def list_targets(session: AsyncSession) -> list[ExecutionTargetResponse]:
     any_row = bool(rows) or (await session.scalar(select(ExecutionTarget.id).limit(1))) is not None
     if not any_row:
         if not _has_fresh_empty_inventory(session):
-            raise ExecutionTargetError("Vast inventory is unknown or expired; placement is unavailable")
+            active_providers = configured_providers()
+            if len(active_providers) == 1:
+                label = _provider_label(active_providers[0].name)
+                raise ExecutionTargetError(f"{label} inventory is unknown or expired; placement is unavailable")
+            if len(active_providers) > 1:
+                labels = ", ".join(_provider_label(p.name) for p in active_providers)
+                raise ExecutionTargetError(
+                    f"Remote provider inventory ({labels}) is unknown or expired; placement is unavailable"
+                )
+            raise ExecutionTargetError("Remote provider inventory is unknown or expired; placement is unavailable")
     # A stale/unreachable member cannot hide the rest of the fleet or retained
     # ownership. Per-target admission remains fail-closed in get_ready_target.
     return [_target_response(row) for row in rows if row.active or row.leased_job_id or row.active_job_ids
@@ -938,7 +1058,7 @@ async def _prune_unowned_vast_host_keys(
     *,
     exclude_target_id: str | None = None,
 ) -> None:
-    """Prune Vast SSH host keys once no active or pinned-present Vast target owns the endpoint."""
+    """Prune direct-SSH (Vast/GCP) host keys once no active or pinned-present target owns the endpoint."""
     if not candidates:
         return
     stmt = select(
@@ -950,7 +1070,7 @@ async def _prune_unowned_vast_host_keys(
         func.json_extract(ExecutionTarget.provider_metadata, "$.attachment.host"),
         func.json_extract(ExecutionTarget.provider_metadata, "$.attachment.port"),
         func.json_extract(ExecutionTarget.provider_metadata, "$.inventory.present"),
-    ).where(ExecutionTarget.provider == "vast")
+    ).where(ExecutionTarget.provider != "colab")
     if exclude_target_id is not None:
         stmt = stmt.where(ExecutionTarget.id != exclude_target_id)
     owned_endpoints: set[tuple[str, int]] = set()
@@ -964,7 +1084,7 @@ async def _prune_unowned_vast_host_keys(
             await prune_host_key(host, port)
         except Exception:
             logging.getLogger(__name__).warning(
-                "Failed pruning Vast SSH host key for %s:%s", host, port, exc_info=True
+                "Failed pruning direct SSH host key for %s:%s", host, port, exc_info=True
             )
 
 
@@ -1517,6 +1637,698 @@ async def stop_colab_runtime(
     )
 
 
+async def _upsert_gcp_target(
+    session: AsyncSession,
+    instance: DiscoveredExecutionTarget,
+    now: datetime,
+    *,
+    reset_inactive: bool = False,
+) -> tuple[str, set[tuple[str, int]]]:
+    """Atomically upsert one GCP VM row without clobbering partition/setup/preload."""
+    identifier = target_id("gcp", instance.provider_instance_id)
+    is_running = instance.provider_state in RUNNING_PROVIDER_STATES
+    inv_payload = {
+        "status": "complete",
+        "present": True,
+        "ssh_endpoints": [e.model_dump() for e in instance.ssh_endpoints],
+        "running": is_running,
+        "checked_at": now.isoformat(),
+    }
+    gcp_meta = _gcp_metadata(instance)
+    caps_patch = _capabilities(instance)
+    pricing_payload = _pricing(instance)
+    default_user = instance.username or gcp_client._parse_ssh_user_safe()
+    prune_candidates: set[tuple[str, int]] = set()
+
+    def _existing_query():
+        return select(
+            ExecutionTarget.id,
+            ExecutionTarget.host,
+            ExecutionTarget.port,
+            ExecutionTarget.active,
+            ExecutionTarget.state,
+            ExecutionTarget.host_key_sha256,
+            func.json_extract(ExecutionTarget.provider_metadata, "$.attachment.host").label("att_host"),
+            func.json_extract(ExecutionTarget.provider_metadata, "$.attachment.port").label("att_port"),
+            func.json_extract(ExecutionTarget.provider_metadata, "$.gcp.gcp_instance_id").label("prev_gcp_id"),
+            func.json_extract(ExecutionTarget.capabilities, "$.gcp_instance_id").label("prev_cap_gcp_id"),
+        ).where(ExecutionTarget.id == identifier)
+
+    existing = (await session.execute(_existing_query())).mappings().one_or_none()
+
+    if existing is None:
+        initial_metadata: dict[str, Any] = {"inventory": inv_payload}
+        if gcp_meta:
+            initial_metadata["gcp"] = gcp_meta
+        initial_error = None if is_running else f"Provider state is {instance.provider_state}"
+        target = ExecutionTarget(
+            id=identifier,
+            provider="gcp",
+            provider_instance_id=instance.provider_instance_id,
+            name=instance.name,
+            state="discovered",
+            active=False,
+            host=instance.host,
+            port=instance.port,
+            username=default_user,
+            capabilities=caps_patch,
+            pricing=pricing_payload,
+            provider_metadata=initial_metadata,
+            last_error=initial_error,
+            last_seen_at=now,
+            created_at=now,
+            updated_at=now,
+        )
+        session.add(target)
+        try:
+            await session.commit()
+            return identifier, prune_candidates
+        except IntegrityError:
+            await session.rollback()
+            existing = (await session.execute(_existing_query())).mappings().one_or_none()
+            if existing is None:
+                raise
+
+    existing_host = existing["host"]
+    existing_port = existing["port"]
+    existing_active = bool(existing["active"])
+    existing_state = str(existing["state"] or "")
+    att_host = existing["att_host"]
+    att_port = existing["att_port"]
+    prev_gcp_id = str(existing["prev_gcp_id"] or existing["prev_cap_gcp_id"] or "").strip()
+    new_gcp_id = str(instance.gcp_instance_id or "").strip()
+    instance_recreated = bool(prev_gcp_id and new_gcp_id and prev_gcp_id != new_gcp_id)
+
+    endpoint_changed = (existing_host, existing_port) != (instance.host, instance.port)
+    unleased = target_idle_clause()
+
+    meta_base = func.json_remove(
+        func.coalesce(ExecutionTarget.provider_metadata, "{}"),
+        "$.dismissed_from_list",
+    )
+
+    cap_args: list[Any] = []
+    for key, value in caps_patch.items():
+        cap_args.extend((f"$.{key}", func.json(json.dumps(value))))
+
+    if instance_recreated:
+        prune_candidates.update(_collect_vast_host_port_candidates(existing_host, existing_port, att_host, att_port))
+        prune_candidates.update(_collect_vast_host_port_candidates(instance.host, instance.port))
+        cleaned_meta = case(
+            (
+                unleased,
+                func.json_remove(
+                    meta_base,
+                    "$.attachment",
+                    "$.setup",
+                    "$.managed_boot_id",
+                    "$.managed_inventory",
+                    "$.critical_runtime_manifest",
+                    "$.critical_runtime_endpoint_sha256",
+                ),
+            ),
+            else_=meta_base,
+        )
+        if gcp_meta:
+            meta_expr = func.json_set(
+                cleaned_meta,
+                "$.inventory",
+                func.json(json.dumps(inv_payload)),
+                "$.gcp",
+                func.json(json.dumps(gcp_meta)),
+            )
+        else:
+            meta_expr = func.json_set(
+                cleaned_meta,
+                "$.inventory",
+                func.json(json.dumps(inv_payload)),
+            )
+        caps_base = case(
+            (
+                unleased,
+                func.json_remove(
+                    func.coalesce(ExecutionTarget.capabilities, "{}"),
+                    "$.readiness",
+                    "$.critical_runtime",
+                    "$.critical_runtime_binding",
+                    "$.runner_sha256",
+                    "$.nextflow_launcher_sha256",
+                    "$.container_backend",
+                ),
+            ),
+            else_=func.coalesce(ExecutionTarget.capabilities, "{}"),
+        )
+        caps_expr = func.json_set(caps_base, *cap_args)
+        recreated_error = None if is_running else f"Provider state is {instance.provider_state}"
+        values: dict[str, Any] = {
+            "host": case((unleased, instance.host), else_=ExecutionTarget.host),
+            "port": case((unleased, instance.port), else_=ExecutionTarget.port),
+            "username": case((unleased, default_user), else_=ExecutionTarget.username),
+            "host_key_sha256": case((unleased, None), else_=ExecutionTarget.host_key_sha256),
+            "activated_at": case((unleased, None), else_=ExecutionTarget.activated_at),
+            "active": False,
+            "state": case((unleased, "discovered"), else_="unavailable"),
+            "last_error": case(
+                (unleased, recreated_error),
+                else_="Provider GCP instance was recreated; attachment required",
+            ),
+            "capabilities": caps_expr,
+            "pricing": pricing_payload,
+            "provider_metadata": meta_expr,
+            "last_seen_at": now,
+            "updated_at": now,
+        }
+        if instance.name is not None:
+            values["name"] = instance.name
+    else:
+        if endpoint_changed or not is_running:
+            if existing_host is not None or att_host is not None:
+                if endpoint_changed:
+                    prune_candidates.update(
+                        _collect_vast_host_port_candidates(existing_host, existing_port, att_host, att_port)
+                    )
+        if endpoint_changed:
+            meta_base = case(
+                (unleased, func.json_remove(meta_base, "$.attachment")),
+                else_=meta_base,
+            )
+        if gcp_meta:
+            meta_expr = func.json_set(
+                meta_base,
+                "$.inventory",
+                func.json(json.dumps(inv_payload)),
+                "$.gcp",
+                func.json_patch(
+                    func.coalesce(func.json_extract(ExecutionTarget.provider_metadata, "$.gcp"), "{}"),
+                    func.json(json.dumps(gcp_meta)),
+                ),
+            )
+        else:
+            meta_expr = func.json_set(
+                meta_base,
+                "$.inventory",
+                func.json(json.dumps(inv_payload)),
+            )
+        caps_expr = func.json_set(func.coalesce(ExecutionTarget.capabilities, "{}"), *cap_args)
+
+        values = {
+            "host": case((unleased, instance.host), else_=ExecutionTarget.host),
+            "port": case((unleased, instance.port), else_=ExecutionTarget.port),
+            "username": case(
+                (unleased, func.coalesce(ExecutionTarget.username, default_user)),
+                else_=ExecutionTarget.username,
+            ),
+            "capabilities": caps_expr,
+            "pricing": pricing_payload,
+            "provider_metadata": meta_expr,
+            "last_seen_at": now,
+            "updated_at": now,
+        }
+        if instance.name is not None:
+            values["name"] = instance.name
+        if endpoint_changed and (existing_host is not None or existing_active):
+            values["active"] = False
+            if not is_running:
+                values["state"] = case((ExecutionTarget.active.is_(True), "unavailable"), else_="discovered")
+                values["last_error"] = f"Provider state is {instance.provider_state}"
+            elif existing_active:
+                values["state"] = "unavailable"
+                values["last_error"] = (
+                    "Provider SSH endpoint changed; attachment required"
+                    if instance.host is not None
+                    else "Provider SSH endpoint unavailable; attachment required"
+                )
+            else:
+                values["state"] = "discovered"
+                values["last_error"] = None
+        elif not is_running:
+            values["state"] = case((ExecutionTarget.active.is_(True), "unavailable"), else_="discovered")
+            values["last_error"] = f"Provider state is {instance.provider_state}"
+        elif existing_host is None and not existing_active and existing_state in {"inactive", "unavailable", "discovered"}:
+            values["state"] = "discovered"
+            values["last_error"] = None
+        elif reset_inactive:
+            values["state"] = case((ExecutionTarget.state == "inactive", "discovered"), else_=ExecutionTarget.state)
+            values["last_error"] = case((ExecutionTarget.state == "inactive", None), else_=ExecutionTarget.last_error)
+        elif existing_state == "discovered":
+            values["last_error"] = None
+
+    await session.execute(
+        update(ExecutionTarget)
+        .where(ExecutionTarget.id == identifier)
+        .values(**values)
+        .execution_options(synchronize_session=False)
+    )
+    await session.commit()
+    return identifier, prune_candidates
+
+
+async def refresh_gcp_targets(session: AsyncSession) -> ExecutionTargetInventoryResponse:
+    """Serialized GCP owned-VM refresh with cross-process locking and atomic SQLite JSON updates."""
+    async with _cross_process_inventory_lock(session):
+        return await _refresh_gcp_targets(session)
+
+
+async def _refresh_gcp_targets(session: AsyncSession) -> ExecutionTargetInventoryResponse:
+    global _gcp_empty_inventory_checked_at
+    try:
+        inventory = await get_provider("gcp").list_owned_instances()
+    except gcp_client.GcpError as exc:
+        await invalidate_gcp_inventory(session)
+        raise ExecutionTargetError(str(exc)) from exc
+    if not inventory.available:
+        await invalidate_gcp_inventory(session)
+        return inventory
+    now = datetime.utcnow()
+    present_ids = {target_id("gcp", instance.provider_instance_id) for instance in inventory.instances}
+    absent = {"status": "complete", "present": False, "running": False, "checked_at": now.isoformat()}
+    prune_candidates: set[tuple[str, int]] = set()
+    all_absent_endpoints: set[tuple[str, int]] = set()
+    existing_gcp_rows = (await session.execute(
+        select(
+            ExecutionTarget.id,
+            ExecutionTarget.host,
+            ExecutionTarget.port,
+            ExecutionTarget.host_key_sha256,
+            func.json_extract(ExecutionTarget.provider_metadata, "$.attachment.host"),
+            func.json_extract(ExecutionTarget.provider_metadata, "$.attachment.port"),
+            func.json_extract(ExecutionTarget.provider_metadata, "$.inventory.present"),
+        ).where(ExecutionTarget.provider == "gcp")
+    )).all()
+    for identifier, row_host, row_port, row_key, att_host, att_port, prev_present in existing_gcp_rows:
+        if identifier in present_ids:
+            continue
+        endpoints = _collect_vast_host_port_candidates(row_host, row_port, att_host, att_port)
+        all_absent_endpoints.update(endpoints)
+        if row_key is not None and prev_present not in (False, 0, "false"):
+            prune_candidates.update(endpoints)
+        await session.execute(update(ExecutionTarget).where(ExecutionTarget.id == identifier).values(
+            provider_metadata=func.json_set(
+                func.coalesce(ExecutionTarget.provider_metadata, "{}"),
+                "$.inventory",
+                func.json(json.dumps(absent)),
+            ),
+            active=False,
+            state="inactive",
+            last_error="Absent from complete owned GCP inventory",
+            updated_at=now,
+        ).execution_options(synchronize_session=False))
+        await session.commit()
+    _gcp_empty_inventory_checked_at = now
+    _write_empty_inventory_checked_at("gcp", now)
+    for instance in inventory.instances:
+        identifier = target_id("gcp", instance.provider_instance_id)
+        existing_key = await session.scalar(
+            select(ExecutionTarget.host_key_sha256).where(ExecutionTarget.id == identifier)
+        )
+        if existing_key is None:
+            new_endpoints = _collect_vast_host_port_candidates(instance.host, instance.port)
+            prune_candidates.update(new_endpoints & all_absent_endpoints)
+        _, row_prunes = await _upsert_gcp_target(session, instance, now)
+        prune_candidates.update(row_prunes)
+    await _prune_unowned_vast_host_keys(session, prune_candidates)
+    return inventory
+
+
+async def get_gcp_config() -> GcpProviderConfigStatus:
+    try:
+        return await gcp_client.get_provider_config()
+    except gcp_client.GcpError as exc:
+        raise ExecutionTargetError(str(exc)) from exc
+
+
+async def create_gcp_instance(
+    session: AsyncSession,
+    request: GcpCreateInstanceRequest,
+) -> ExecutionTargetResponse:
+    if request.confirm is not True:
+        raise ValueError("Explicit confirmation (confirm=true) is required to create a GCP VM")
+    try:
+        created = await gcp_client.create_instance(request)
+    except gcp_client.GcpError as exc:
+        raise ExecutionTargetError(str(exc)) from exc
+    identifier = target_id("gcp", created.provider_instance_id)
+    try:
+        await refresh_gcp_targets(session)
+    except ExecutionTargetError:
+        pass
+    if await session.get(ExecutionTarget, identifier) is None:
+        async with _cross_process_inventory_lock(session):
+            now = datetime.utcnow()
+            identifier, prune_candidates = await _upsert_gcp_target(session, created, now, reset_inactive=True)
+            await _prune_unowned_vast_host_keys(session, prune_candidates)
+    return await target_status(session, identifier)
+
+
+async def start_gcp_instance(
+    session: AsyncSession,
+    instance_id: str,
+    request: GcpInstanceActionRequest | None = None,
+    *,
+    confirm: bool | None = None,
+) -> GcpInstanceActionResponse:
+    effective_confirm = (
+        confirm if confirm is not None else (request.confirm if request is not None else False)
+    )
+    if effective_confirm is not True:
+        raise ValueError("Explicit confirmation (confirm=true) is required to start a GCP VM")
+    zone, name = gcp_client.parse_instance_id(instance_id)
+    clean_id = f"{zone}:{name}"
+    identifier = target_id("gcp", clean_id)
+
+    async with _cross_process_inventory_lock(session):
+        if await _has_nonterminal_jobs(session, identifier) or await has_target_claims(session, identifier):
+            raise ExecutionTargetError("GCP VM has active jobs or claims; cannot start VM")
+        existing = (await session.execute(
+            select(
+                ExecutionTarget.id,
+                ExecutionTarget.host,
+                ExecutionTarget.port,
+                func.json_extract(ExecutionTarget.provider_metadata, "$.attachment.host").label("att_host"),
+                func.json_extract(ExecutionTarget.provider_metadata, "$.attachment.port").label("att_port"),
+            ).where(ExecutionTarget.id == identifier)
+        )).mappings().one_or_none()
+        old_candidates: set[tuple[str, int]] = set()
+        if existing is not None:
+            old_candidates = _collect_vast_host_port_candidates(
+                existing["host"], existing["port"], existing["att_host"], existing["att_port"]
+            )
+            await session.execute(
+                update(ExecutionTarget)
+                .where(ExecutionTarget.id == identifier)
+                .values(
+                    active=False,
+                    state="inactive",
+                    host=None,
+                    port=None,
+                    provider_metadata=func.json_remove(
+                        func.coalesce(ExecutionTarget.provider_metadata, "{}"),
+                        "$.attachment",
+                    ),
+                    last_error="Starting GCP VM",
+                    updated_at=datetime.utcnow(),
+                )
+                .execution_options(synchronize_session=False)
+            )
+            await session.commit()
+        if old_candidates:
+            await _prune_unowned_vast_host_keys(session, old_candidates, exclude_target_id=identifier)
+        try:
+            await gcp_client.start_instance(clean_id)
+        except gcp_client.GcpError as exc:
+            if existing is not None:
+                await session.execute(
+                    update(ExecutionTarget)
+                    .where(ExecutionTarget.id == identifier)
+                    .values(
+                        active=False,
+                        state="inactive",
+                        last_error=f"GCP VM start failed: {exc}"[:500],
+                        updated_at=datetime.utcnow(),
+                    )
+                    .execution_options(synchronize_session=False)
+                )
+                await session.commit()
+            raise ExecutionTargetError(str(exc)) from exc
+
+    await refresh_gcp_targets(session)
+    return GcpInstanceActionResponse(
+        action="start",
+        ok=True,
+        instance_id=clean_id,
+        target_id=identifier,
+        requires_reattach=True,
+        message=f"Started GCP VM {clean_id}; re-attach required for new ephemeral IP",
+    )
+
+
+async def _stop_or_delete_gcp_instance(
+    session: AsyncSession,
+    instance_id: str,
+    *,
+    action: Literal["stop", "delete"],
+    confirm: bool,
+    force: bool,
+) -> GcpInstanceActionResponse:
+    verb_ing = "stopping" if action == "stop" else "deleting"
+    verb_ed = "stopped" if action == "stop" else "deleted"
+    if confirm is not True:
+        raise ValueError(f"Explicit confirmation (confirm=true) is required to {action} a GCP VM")
+    zone, name = gcp_client.parse_instance_id(instance_id)
+    clean_id = f"{zone}:{name}"
+    identifier = target_id("gcp", clean_id)
+
+    async with _cross_process_inventory_lock(session):
+        if await _has_nonterminal_jobs(session, identifier) or await has_target_claims(session, identifier):
+            raise ExecutionTargetError(f"GCP VM has active jobs or claims; cannot {action} VM")
+        returning_job = await session.scalar(
+            select(Job.id).where(
+                Job.execution_target_id == identifier,
+                or_(
+                    Job.remote_state == "returning",
+                    Job.provenance["remote_diagnostics"]["state"].as_string() == "returning",
+                ),
+            ).limit(1)
+        )
+        if returning_job is not None:
+            raise ExecutionTargetError(
+                f"GCP VM has an active result pull in progress; wait or cancel the pull before {verb_ing}"
+            )
+        if not force:
+            unpulled_job = await session.scalar(
+                select(Job.id).where(
+                    Job.execution_target_id == identifier,
+                    Job.remote_state.in_(("results_available", "result_pull_failed")),
+                ).limit(1)
+            )
+            if unpulled_job is not None:
+                raise ExecutionTargetError(
+                    f"GCP VM has unpulled remote results; pull results first or confirm {action} with force=true"
+                )
+
+        existing = (await session.execute(
+            select(
+                ExecutionTarget.id,
+                ExecutionTarget.host,
+                ExecutionTarget.port,
+                func.json_extract(ExecutionTarget.provider_metadata, "$.attachment.host").label("att_host"),
+                func.json_extract(ExecutionTarget.provider_metadata, "$.attachment.port").label("att_port"),
+            ).where(ExecutionTarget.id == identifier)
+        )).mappings().one_or_none()
+        row_exists = existing is not None
+        candidates = (
+            _collect_vast_host_port_candidates(
+                existing["host"], existing["port"], existing["att_host"], existing["att_port"]
+            )
+            if existing is not None
+            else set()
+        )
+        # Release any read transaction before acquiring the atomic SQLite write fence.
+        await session.rollback()
+
+        if row_exists:
+            no_blocking_jobs = ~exists(
+                select(Job.id).where(
+                    Job.execution_target_id == ExecutionTarget.id,
+                    blocking_job_clause(),
+                )
+            )
+            no_returning_jobs = ~exists(
+                select(Job.id).where(
+                    Job.execution_target_id == ExecutionTarget.id,
+                    or_(
+                        Job.remote_state == "returning",
+                        Job.provenance["remote_diagnostics"]["state"].as_string() == "returning",
+                    ),
+                )
+            )
+            fence_clauses = [
+                ExecutionTarget.id == identifier,
+                target_idle_clause(),
+                ExecutionTarget.state != "probing",
+                preload_idle_clause(),
+                no_blocking_jobs,
+                no_returning_jobs,
+            ]
+            if not force:
+                no_unpulled_jobs = ~exists(
+                    select(Job.id).where(
+                        Job.execution_target_id == ExecutionTarget.id,
+                        Job.remote_state.in_(("results_available", "result_pull_failed")),
+                    )
+                )
+                fence_clauses.append(no_unpulled_jobs)
+            fenced = await session.execute(
+                update(ExecutionTarget)
+                .where(*fence_clauses)
+                .values(
+                    active=False,
+                    state="inactive",
+                    provider_metadata=func.json_remove(
+                        func.coalesce(ExecutionTarget.provider_metadata, "{}"),
+                        "$.attachment",
+                    ),
+                    last_error=f"{verb_ing.capitalize()} GCP VM",
+                    updated_at=datetime.utcnow(),
+                )
+                .execution_options(synchronize_session=False)
+            )
+            if fenced.rowcount != 1:
+                await session.rollback()
+                raise ExecutionTargetError(
+                    f"GCP VM has active setup, preload, pull, or execution; cannot {action} VM"
+                )
+            await session.commit()
+
+        if candidates:
+            await _prune_unowned_vast_host_keys(session, candidates, exclude_target_id=identifier)
+
+        try:
+            if action == "stop":
+                await gcp_client.stop_instance(clean_id)
+            else:
+                await gcp_client.delete_instance(clean_id)
+        except gcp_client.GcpError as exc:
+            if row_exists:
+                await session.execute(
+                    update(ExecutionTarget)
+                    .where(ExecutionTarget.id == identifier)
+                    .values(
+                        active=False,
+                        state="inactive",
+                        last_error=f"GCP VM {action} failed: {exc}"[:500],
+                        updated_at=datetime.utcnow(),
+                    )
+                    .execution_options(synchronize_session=False)
+                )
+                await session.commit()
+            raise ExecutionTargetError(str(exc)) from exc
+
+        now = datetime.utcnow()
+        if row_exists:
+            if action == "delete":
+                absent = {
+                    "status": "complete",
+                    "present": False,
+                    "running": False,
+                    "checked_at": now.isoformat(),
+                }
+                await session.execute(
+                    update(ExecutionTarget)
+                    .where(ExecutionTarget.id == identifier)
+                    .values(
+                        provider_metadata=func.json_set(
+                            func.coalesce(ExecutionTarget.provider_metadata, "{}"),
+                            "$.inventory",
+                            func.json(json.dumps(absent)),
+                        ),
+                        active=False,
+                        state="inactive",
+                        host=None,
+                        port=None,
+                        host_key_sha256=None,
+                        last_error="GCP VM deleted by operator",
+                        updated_at=now,
+                    )
+                    .execution_options(synchronize_session=False)
+                )
+            else:
+                stopped_inv = {
+                    "status": "complete",
+                    "present": True,
+                    "ssh_endpoints": [],
+                    "running": False,
+                    "checked_at": now.isoformat(),
+                }
+                await session.execute(
+                    update(ExecutionTarget)
+                    .where(ExecutionTarget.id == identifier)
+                    .values(
+                        provider_metadata=func.json_set(
+                            func.coalesce(ExecutionTarget.provider_metadata, "{}"),
+                            "$.inventory",
+                            func.json(json.dumps(stopped_inv)),
+                            "$.gcp.gcp_status",
+                            "TERMINATED",
+                        ),
+                        capabilities=func.json_set(
+                            func.coalesce(ExecutionTarget.capabilities, "{}"),
+                            "$.gcp_status",
+                            "TERMINATED",
+                        ),
+                        active=False,
+                        state="inactive",
+                        host=None,
+                        port=None,
+                        last_error="GCP VM stopped by operator",
+                        updated_at=now,
+                    )
+                    .execution_options(synchronize_session=False)
+                )
+            await session.commit()
+
+    if gcp_client.is_configured():
+        try:
+            await refresh_gcp_targets(session)
+        except ExecutionTargetError:
+            pass
+
+    return GcpInstanceActionResponse(
+        action=action,
+        ok=True,
+        instance_id=clean_id,
+        target_id=identifier,
+        requires_reattach=False,
+        message=f"GCP VM {clean_id} {verb_ed}",
+    )
+
+
+async def stop_gcp_instance(
+    session: AsyncSession,
+    instance_id: str,
+    request: GcpInstanceActionRequest | None = None,
+    *,
+    confirm: bool | None = None,
+    force: bool | None = None,
+) -> GcpInstanceActionResponse:
+    effective_confirm = (
+        confirm if confirm is not None else (request.confirm if request is not None else False)
+    )
+    effective_force = (
+        force if force is not None else (request.force if request is not None else False)
+    )
+    return await _stop_or_delete_gcp_instance(
+        session,
+        instance_id,
+        action="stop",
+        confirm=effective_confirm,
+        force=effective_force,
+    )
+
+
+async def delete_gcp_instance(
+    session: AsyncSession,
+    instance_id: str,
+    request: GcpInstanceActionRequest | None = None,
+    *,
+    confirm: bool | None = None,
+    force: bool | None = None,
+) -> GcpInstanceActionResponse:
+    effective_confirm = (
+        confirm if confirm is not None else (request.confirm if request is not None else False)
+    )
+    effective_force = (
+        force if force is not None else (request.force if request is not None else False)
+    )
+    return await _stop_or_delete_gcp_instance(
+        session,
+        instance_id,
+        action="delete",
+        confirm=effective_confirm,
+        force=effective_force,
+    )
+
+
 async def update_target_partition(
     session: AsyncSession,
     execution_target_id: str,
@@ -1709,9 +2521,13 @@ class AttachmentController:
                 if isinstance(exc, ExecutionTargetError):
                     message = str(exc)
                 await fail_setup(session, identifier, started_at, message)
-                if row_provider == "colab":
+                try:
+                    row_adapter = get_provider(row_provider)
+                except ValueError:
+                    row_adapter = None
+                if row_adapter is not None and hasattr(row_adapter, "on_target_deactivated"):
                     try:
-                        await get_provider("colab").on_target_deactivated(deactivation_target)
+                        await row_adapter.on_target_deactivated(deactivation_target)
                     except Exception:
                         pass
             if isinstance(exc, asyncio.CancelledError):
@@ -1737,9 +2553,13 @@ class AttachmentController:
             for row_id, row_provider, row_instance_id, row_started_at in pending:
                 message = "Remote setup interrupted by service restart; retry Attach"
                 await fail_setup(session, row_id, row_started_at, message)
-                if row_provider == "colab":
+                try:
+                    row_adapter = get_provider(row_provider)
+                except ValueError:
+                    row_adapter = None
+                if row_adapter is not None and hasattr(row_adapter, "on_target_deactivated"):
                     try:
-                        await get_provider("colab").on_target_deactivated(
+                        await row_adapter.on_target_deactivated(
                             SimpleNamespace(
                                 id=row_id,
                                 provider=row_provider,
@@ -1779,9 +2599,11 @@ async def begin_activation(
     except ValueError as exc:
         raise ExecutionTargetError(str(exc)) from exc
     provider_name = provider.name
-    provider_label = "Colab" if provider_name == "colab" else "Vast"
+    provider_label = _provider_label(provider_name)
     if provider_name == "colab":
         inventory = await refresh_colab_targets(session)
+    elif provider_name == "gcp":
+        inventory = await refresh_gcp_targets(session)
     else:
         inventory = await refresh_vast_targets(session)
     instance = next((item for item in inventory.instances
@@ -1805,25 +2627,24 @@ async def begin_activation(
     merged_caps = _capabilities(instance)
     if existing is not None:
         existing_caps = existing.capabilities if isinstance(existing.capabilities, dict) else {}
-        existing_colab = (
-            (existing.provider_metadata or {}).get("colab")
-            if isinstance(existing.provider_metadata, dict)
-            else None
-        )
-        for key in _COLAB_NON_SECRET_KEYS:
-            if key not in merged_caps:
-                preserved = existing_caps.get(key)
-                if preserved is None and isinstance(existing_colab, dict):
-                    preserved = existing_colab.get(key)
-                if preserved is not None:
-                    merged_caps[key] = preserved
+        existing_meta = existing.provider_metadata if isinstance(existing.provider_metadata, dict) else {}
+        for meta_section, keys in (("colab", _COLAB_NON_SECRET_KEYS), ("gcp", _GCP_NON_SECRET_KEYS)):
+            section_dict = existing_meta.get(meta_section)
+            for key in keys:
+                if key not in merged_caps:
+                    preserved = existing_caps.get(key)
+                    if preserved is None and isinstance(section_dict, dict):
+                        preserved = section_dict.get(key)
+                    if preserved is not None:
+                        merged_caps[key] = preserved
 
+    default_username = gcp_client._parse_ssh_user_safe() if provider_name == "gcp" else "root"
     activate_values: dict[str, Any] = {
         "state": "probing",
         "active": False,
         "host": instance.host,
         "port": instance.port,
-        "username": request.username or instance.username or "root",
+        "username": request.username or instance.username or default_username,
         "remote_root": request.remote_root,
         "capabilities": merged_caps,
         "pricing": _pricing(instance),
@@ -1871,7 +2692,7 @@ async def finish_activation(session: AsyncSession, identifier: str) -> Execution
     except ValueError as exc:
         raise ExecutionTargetError(str(exc)) from exc
     provider_name = provider.name
-    provider_label = "Colab" if provider_name == "colab" else "Vast"
+    provider_label = _provider_label(provider_name)
     cleanup_target = SimpleNamespace(
         id=str(target.id),
         provider=provider_name,
@@ -1894,25 +2715,29 @@ async def finish_activation(session: AsyncSession, identifier: str) -> Execution
             return await host_key_is_pinned(conn.host, conn.port)
         return await provider.host_key_is_pinned(conn)
 
-    async def _maybe_refresh_colab_inventory(*, allow_refresh: bool = True) -> None:
-        if not allow_refresh or provider_name != "colab":
+    async def _maybe_refresh_provider_inventory(*, allow_refresh: bool = True) -> None:
+        if not allow_refresh or provider_name not in {"colab", "gcp"}:
             return
         age = _inventory_age_seconds(target)
         if age is None or age <= 90:
             return
         try:
-            await refresh_colab_targets(session)
+            if provider_name == "colab":
+                await refresh_colab_targets(session)
+            elif provider_name == "gcp":
+                await refresh_gcp_targets(session)
             await session.refresh(target)
         except Exception:
             logging.getLogger(__name__).warning(
-                "Proactive Colab inventory refresh failed during attachment for %s",
+                "Proactive %s inventory refresh failed during attachment for %s",
+                provider_label,
                 identifier,
                 exc_info=True,
             )
 
     async def check_current(*, allow_refresh: bool = True):
         await session.refresh(target)
-        await _maybe_refresh_colab_inventory(allow_refresh=allow_refresh)
+        await _maybe_refresh_provider_inventory(allow_refresh=allow_refresh)
         if (not inventory_fresh(target)
                 or target.provider_metadata["inventory"].get("present") is not True
                 or target.provider_metadata["inventory"].get("running") is not True
@@ -1974,15 +2799,39 @@ async def finish_activation(session: AsyncSession, identifier: str) -> Execution
             await persist_host_key(host_key_line, fingerprint)
             # Keyscan only pins a candidate key. This command must authenticate via
             # strict SSH and prove the requested root is usable before attachment.
-            try:
-                attached = await checked_io(run_remote, connection, ["sh", "-s", "--", connection.remote_root],
-                    input_bytes=b'set -eu\nif [ ! -d "$1" ]; then mkdir -p -- "$1" 2>/dev/null || (command -v sudo >/dev/null && sudo -n mkdir -p -- "$1" && sudo -n chown "$(id -u):$(id -g)" -- "$1"); fi\ntest -r "$1" && test -x "$1"\np=$(mktemp "$1/.bms-attach.XXXXXXXX")\nrm -- "$p"\nprintf "BMS_ATTACHED\\n"\nif command -v python3 >/dev/null; then printf "BMS_TELEMETRY\\n"; fi\n', timeout=60)
-            except RemoteConnectionError:
-                raise
-            except RemoteTransportError as exc:
-                if str(exc) in {"Remote transport timed out", "Remote SSH host key changed"}:
-                    raise
-                raise RemoteTransportError("Authenticated attachment root check failed") from exc
+            _attach_root_script = (
+                b'set -eu\nif [ ! -d "$1" ]; then mkdir -p -- "$1" 2>/dev/null || '
+                b'(command -v sudo >/dev/null && sudo -n mkdir -p -- "$1" && '
+                b'sudo -n chown "$(id -u):$(id -g)" -- "$1"); fi\n'
+                b'test -r "$1" && test -x "$1"\n'
+                b'p=$(mktemp "$1/.bms-attach.XXXXXXXX")\nrm -- "$p"\n'
+                b'printf "BMS_ATTACHED\\n"\n'
+                b'if command -v python3 >/dev/null; then printf "BMS_TELEMETRY\\n"; fi\n'
+            )
+            ssh_ready_budget = float(getattr(provider, "ssh_ready_timeout_seconds", 0.0) or 0.0)
+            ssh_ready_poll = max(0.0, float(getattr(provider, "ssh_ready_poll_interval_seconds", 2.0) or 0.0))
+            ssh_ready_deadline = _ssh_ready_monotonic() + max(0.0, ssh_ready_budget)
+            while True:
+                try:
+                    attached = await checked_io(
+                        run_remote,
+                        connection,
+                        ["sh", "-s", "--", connection.remote_root],
+                        input_bytes=_attach_root_script,
+                        timeout=60,
+                    )
+                    break
+                except RemoteConnectionError as exc:
+                    if ssh_ready_budget <= 0 or "host key" in str(exc).lower():
+                        raise
+                    remaining = ssh_ready_deadline - _ssh_ready_monotonic()
+                    if remaining <= 0:
+                        raise
+                    await _ssh_ready_sleep(min(ssh_ready_poll, remaining))
+                except RemoteTransportError as exc:
+                    if str(exc) in {"Remote transport timed out", "Remote SSH host key changed"}:
+                        raise
+                    raise RemoteTransportError("Authenticated attachment root check failed") from exc
             if "BMS_ATTACHED" not in attached.stdout.splitlines():
                 raise RemoteTransportError("Authenticated attachment root check failed")
             now = datetime.utcnow()
@@ -2077,7 +2926,7 @@ async def finish_activation(session: AsyncSession, identifier: str) -> Execution
         except (RemoteTransportError, OSError, ValueError) as exc:
             await session.refresh(target)
             phase = (target.provider_metadata or {}).get("setup", {}).get("phase", "checking")
-            safe = BOOTSTRAP_ERRORS | {
+            safe = BOOTSTRAP_ERRORS | GCP_HOST_PREP_ERRORS | {
                 "Remote transport timed out", "Remote runner transfer failed integrity verification",
                 "Pinned Nextflow version verification failed", "CUDA container verification failed",
                 "Remote SSH host key changed since the last activation", "Remote SSH host key changed",
@@ -2106,7 +2955,7 @@ async def finish_activation(session: AsyncSession, identifier: str) -> Execution
             raise ExecutionTargetError(message) from exc
 
         await session.refresh(target)
-        await _maybe_refresh_colab_inventory()
+        await _maybe_refresh_provider_inventory()
         # Publish readiness with an atomic current-inventory predicate, never ORM
         # autoflush of an old ready projection after network I/O.
         now = datetime.utcnow()
@@ -2177,7 +3026,7 @@ async def finish_activation(session: AsyncSession, identifier: str) -> Execution
         succeeded = True
         return _target_response(target)
     finally:
-        if not succeeded and provider_name == "colab":
+        if not succeeded and hasattr(provider, "on_target_deactivated"):
             try:
                 await provider.on_target_deactivated(cleanup_target)
             except Exception:
@@ -2214,7 +3063,7 @@ async def dismiss_target(session: AsyncSession, execution_target_id: str) -> Exe
         raise ExecutionTargetError("Only a worker confirmed absent from current provider inventory can be removed; discover again")
     await session.commit()
     target = await get_target(session, execution_target_id)
-    if str(getattr(target, "provider", "") or "").strip().lower() == "vast":
+    if str(getattr(target, "provider", "") or "").strip().lower() != "colab":
         attachment = (target.provider_metadata or {}).get("attachment")
         att_host = attachment.get("host") if isinstance(attachment, dict) else None
         att_port = attachment.get("port") if isinstance(attachment, dict) else None

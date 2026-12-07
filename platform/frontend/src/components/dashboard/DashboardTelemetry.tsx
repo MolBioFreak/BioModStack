@@ -7,6 +7,7 @@ import { InfraLiveTelemetry } from '../InfraLiveTelemetry';
 import { RemoteGpuTelemetry } from '../RemoteGpuTelemetry';
 import { VastWorkerFleet } from '../VastWorkerFleet';
 import { ColabWorkerFleet } from '../ColabWorkerFleet';
+import { GcpWorkerFleet } from '../GcpWorkerFleet';
 
 const DASHBOARD_TELEMETRY_COMPACT_KEY = 'bms_dashboard_telemetry_compact_v1';
 const ALL_REMOTE_TARGETS = '__all__';
@@ -212,6 +213,7 @@ export function DashboardTelemetry({ jobs = [] }: { jobs?: Pick<Job, 'id' | 'mod
             <div className="mb-3 space-y-3">
                 <VastWorkerFleet executionTargetsQuery={targetsQuery} compact />
                 <ColabWorkerFleet executionTargetsQuery={targetsQuery} compact />
+                <GcpWorkerFleet executionTargetsQuery={targetsQuery} compact />
             </div>
             {activeVastTarget && (scope === 'vast' || scope === 'combined') && (
                 <RemotePreloadPanel key={activeVastTarget.id} target={activeVastTarget} jobs={jobs} onChanged={() => targetsQuery.refetch()} />

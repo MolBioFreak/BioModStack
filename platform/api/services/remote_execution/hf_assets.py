@@ -20,7 +20,13 @@ ENDPOINT = 'https://huggingface.co'
 # role of their own so the shared weight tree is a declared delivery class, not
 # an anonymous runtime leaf.
 DELIVERY_ROLES = frozenset({'image', 'runtime', 'source', 'weights'})
-_KEYS = ('BMS_HF_ASSET_BUCKET', 'BMS_HF_TOKEN_FILE', 'BMS_HF_ASSET_ALLOW_PUBLISH', 'BMS_HF_ASSET_MAX_BYTES')
+_KEYS = (
+    'BMS_HF_ASSET_BUCKET',
+    'BMS_HF_TOKEN_FILE',
+    'BMS_HF_ASSET_ALLOW_PUBLISH',
+    'BMS_HF_ASSET_MAX_BYTES',
+    'BMS_HF_ASSET_VISIBILITY',
+)
 # Optional, and deliberately outside _KEYS: naming the packed weight archive
 # neither enables HF nor changes readiness, it only lets the shared weight tree
 # travel as one already-published object.
@@ -38,6 +44,8 @@ ERROR_MESSAGES = {
     'credential': 'HF credential file is unavailable or unsafe',
     'file': 'HF asset file configuration is invalid',
     'bucket': 'HF bucket is not the configured bucket',
+    'private_bucket': 'HF bucket is not the configured private bucket',
+    'public_bucket': 'HF bucket is not the configured public bucket',
     'byte_limit': 'HF bucket exceeds configured byte limit',
     'metadata': 'HF object metadata does not match the selected artifact',
     'local_identity': 'HF local artifact identity changed',
@@ -60,9 +68,10 @@ ERROR_MESSAGES = {
 @dataclass(frozen=True)
 class Configuration:
     bucket: str
-    token_file: Path = field(repr=False)
+    token_file: Path | None = field(default=None, repr=False)
     allow_publish: bool = False
     max_bytes: int = 10**12
+    visibility: Literal['any', 'private', 'public'] = 'any'
 
 
 class Readiness(TypedDict):
@@ -123,9 +132,26 @@ def configuration() -> Configuration | None:
         limit = os.environ.get(_KEYS[3], '1000000000000')
         if allow not in ('0', '1') or not re.fullmatch(r'[0-9]{1,16}', limit) or int(limit) < 1:
             raise ValueError()
-        path = Path(os.environ.get(_KEYS[1], ''))
-        _token(path)
-        return Configuration(bucket, path, allow == '1', int(limit))
+        raw_visibility = os.environ.get(_KEYS[4], '').strip().lower()
+        if not raw_visibility:
+            visibility: Literal['any', 'private', 'public'] = 'any'
+        elif raw_visibility == 'private':
+            visibility = 'private'
+        elif raw_visibility == 'public':
+            visibility = 'public'
+        else:
+            raise ValueError()
+        allow_publish = allow == '1'
+        if visibility == 'public' and allow_publish:
+            raise ValueError()
+        raw_token_file = os.environ.get(_KEYS[1], '')
+        token_file: Path | None
+        if visibility == 'public' and not raw_token_file:
+            token_file = None
+        else:
+            token_file = Path(raw_token_file)
+            _token(token_file)
+        return Configuration(bucket, token_file, allow_publish, int(limit), visibility)
     except Exception:
         raise HFAssetError('HF asset configuration is missing or unsafe') from None
 
@@ -238,7 +264,7 @@ def readiness() -> Readiness:
         result['message'] = 'HF asset configuration is missing or unsafe'
         return result
     if config:
-        result.update(bucket=config.bucket, credential_configured=True,
+        result.update(bucket=config.bucket, credential_configured=config.token_file is not None,
                       allow_publish=config.allow_publish,
                       message='HF configured locally; connection has not been checked')
     return result
@@ -332,13 +358,22 @@ async def _invoke(request: dict, *, check_fence, timeout: float = 3600) -> dict:
 
 async def check_connection() -> Readiness:
     result = readiness()
-    if not result['configured'] or not result['credential_configured']:
+    if not result['configured'] or result['bucket'] is None:
         return result
     try:
+        config = configuration()
+        if config is None:
+            return result
         answer = await _invoke({'action': 'check'}, check_fence=_noop, timeout=60)
         if answer != {'available': True}:
             raise HFAssetError('HF asset connection check failed')
-        result.update(available=True, message='HF bucket access verified; no objects were changed')
+        if config.visibility == 'public':
+            message = 'Public HF bucket access verified; no objects were changed'
+        elif config.visibility == 'private':
+            message = 'Private HF bucket access verified; no objects were changed'
+        else:
+            message = 'HF bucket access verified; no objects were changed'
+        result.update(available=True, message=message)
     except HFAssetError as exc:
         message = str(exc) if str(exc) in ERROR_MESSAGES.values() else 'HF asset connection check failed'
         result.update(available=False, message=message)
