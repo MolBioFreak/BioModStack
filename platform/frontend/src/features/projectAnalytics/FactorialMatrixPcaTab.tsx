@@ -1,19 +1,24 @@
 import { useMemo, useState } from 'react';
 import { useMutation } from '@tanstack/react-query';
-import { Play, ExternalLink, SlidersHorizontal } from 'lucide-react';
+import { Play, ExternalLink, SlidersHorizontal, Sparkles } from 'lucide-react';
 import { Button } from '../../components/ui/Button';
 import { InlineStatsToolkitEmbed } from '../../components/InlineStatsToolkitEmbed';
 import { PROTEIN_STATS_METRICS, buildStatsToolkitRunUrl } from '../analytics/proteinAdvancedStatsApi';
 import {
     runFactorialMatrix,
+    type CalibrationBand,
     type FactorialMatrixCell,
     type FactorialMatrixResponse,
     type ProjectAnalyticsConfig,
 } from './projectAnalyticsApi';
+import type { CalibratedThresholdSelection } from './ProjectAnalyticsPage';
 
 interface FactorialMatrixPcaTabProps {
     projectId: string;
     config: ProjectAnalyticsConfig;
+    calibratedThreshold?: CalibratedThresholdSelection | null;
+    suggestingFactors?: boolean;
+    onSuggestFactors?: () => void;
     onOpenConfig: () => void;
     onActiveStatsRunChange?: (runRef: { runId: string; toolId: string; title: string } | null) => void;
 }
@@ -35,15 +40,33 @@ function cellBackgroundStyle(value: number | null, lowerIsBetter: boolean): stri
     return 'rgba(147, 159, 182, 0.12)';
 }
 
+function calibrationBandMeta(band: CalibrationBand | null | undefined): { label: string; className: string } | null {
+    if (band === 'above') {
+        return { label: 'Above', className: 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300' };
+    }
+    if (band === 'gray_zone') {
+        return { label: 'Gray', className: 'border-amber-500/40 bg-amber-500/15 text-amber-300' };
+    }
+    if (band === 'below') {
+        return { label: 'Below', className: 'border-slate-500/40 bg-slate-500/15 text-slate-300' };
+    }
+    return null;
+}
+
 export function FactorialMatrixPcaTab({
     projectId,
     config,
+    calibratedThreshold,
+    suggestingFactors = false,
+    onSuggestFactors,
     onOpenConfig,
     onActiveStatsRunChange,
 }: FactorialMatrixPcaTabProps) {
     const [metric, setMetric] = useState<string>('ipsae');
     const [aggregationUnit, setAggregationUnit] = useState<'seed_mean' | 'design_sample' | 'job_median'>('seed_mean');
     const [pcaK, setPcaK] = useState<number>(4);
+    const [calibrationThresholdInput, setCalibrationThresholdInput] = useState<string>('');
+    const [calibrationGrayMarginInput, setCalibrationGrayMarginInput] = useState<string>('0.05');
     const [selectedCell, setSelectedCell] = useState<FactorialMatrixCell | null>(null);
     const [result, setResult] = useState<FactorialMatrixResponse | null>(null);
 
@@ -52,6 +75,20 @@ export function FactorialMatrixPcaTab({
         [metric],
     );
 
+    const parsedThreshold = useMemo(() => {
+        const trimmed = calibrationThresholdInput.trim();
+        if (!trimmed) return null;
+        const n = Number(trimmed);
+        return Number.isFinite(n) ? n : null;
+    }, [calibrationThresholdInput]);
+
+    const parsedGrayMargin = useMemo(() => {
+        const trimmed = calibrationGrayMarginInput.trim();
+        if (!trimmed) return null;
+        const n = Number(trimmed);
+        return Number.isFinite(n) && n >= 0 ? n : null;
+    }, [calibrationGrayMarginInput]);
+
     const mutation = useMutation({
         mutationFn: async (nextK?: number) => runFactorialMatrix({
             project_id: projectId,
@@ -59,6 +96,8 @@ export function FactorialMatrixPcaTab({
             metric,
             aggregation_unit: aggregationUnit,
             pca_n_clusters: nextK ?? pcaK,
+            calibration_threshold: parsedThreshold,
+            calibration_gray_margin: parsedThreshold !== null ? parsedGrayMargin : null,
         }),
         onSuccess: (data) => {
             setResult(data);
@@ -87,6 +126,9 @@ export function FactorialMatrixPcaTab({
 
     const anovaRunId = result?.factorial_anova?.stats_run?.run_id ?? null;
     const pcaRunId = result?.pca?.stats_run?.run_id ?? null;
+
+    const selectedSeedValues = selectedCell?.seed_values ?? selectedCell?.seed_means ?? [];
+    const selectedBandMeta = calibrationBandMeta(selectedCell?.calibration_band);
 
     return (
         <div className="space-y-4">
@@ -124,13 +166,50 @@ export function FactorialMatrixPcaTab({
                             aria-label="PCA cluster count"
                             value={String(pcaK)}
                             onChange={(e) => setPcaK(Number(e.target.value))}
-                            className="rounded-lg border border-border-primary bg-surface-tertiary px-2 py-1.5 text-xs text-content-primary"
+                            className="rounded-lg border border-border-primary bg-surface-tertiary px-2.5 py-1.5 text-xs text-content-primary"
                         >
                             {[2, 3, 4, 5, 6].map((k) => (
                                 <option key={k} value={String(k)}>k = {k}</option>
                             ))}
                         </select>
                     </label>
+                    <label className="flex items-center gap-1.5">
+                        <span className="text-content-muted">Calibration threshold</span>
+                        <input
+                            type="number"
+                            step="0.01"
+                            aria-label="Calibration threshold"
+                            placeholder="Optional"
+                            value={calibrationThresholdInput}
+                            onChange={(e) => setCalibrationThresholdInput(e.target.value)}
+                            className="w-24 rounded-lg border border-border-primary bg-surface-tertiary px-2 py-1.5 font-mono text-xs text-content-primary"
+                        />
+                    </label>
+                    <label className="flex items-center gap-1.5">
+                        <span className="text-content-muted">Gray margin</span>
+                        <input
+                            type="number"
+                            step="0.01"
+                            min="0"
+                            aria-label="Calibration gray margin"
+                            value={calibrationGrayMarginInput}
+                            onChange={(e) => setCalibrationGrayMarginInput(e.target.value)}
+                            className="w-20 rounded-lg border border-border-primary bg-surface-tertiary px-2 py-1.5 font-mono text-xs text-content-primary"
+                        />
+                    </label>
+                    {calibratedThreshold ? (
+                        <Button
+                            variant="secondary"
+                            size="sm"
+                            onClick={() => setCalibrationThresholdInput(calibratedThreshold.threshold.toFixed(4))}
+                        >
+                            Import Youden ({calibratedThreshold.threshold.toFixed(3)})
+                        </Button>
+                    ) : parsedThreshold === null ? (
+                        <span className="rounded-full border border-border-primary bg-surface px-2 py-0.5 text-[11px] text-content-muted">
+                            Uncalibrated
+                        </span>
+                    ) : null}
                 </div>
                 <div className="flex flex-wrap items-center gap-2">
                     <Button variant="secondary" size="sm" onClick={onOpenConfig}>
@@ -150,7 +229,13 @@ export function FactorialMatrixPcaTab({
             {config.factor_rows.length < 2 && (
                 <div className="rounded-xl border border-dashed border-border-primary bg-surface-secondary p-6 text-center text-sm text-content-muted">
                     Assign at least 2 jobs in the project Factor Table (<code className="font-mono">row_factor × col_factor</code>) to compute the two-way factorial matrix, 2-way ANOVA, and clade PCA biplot.
-                    <div className="mt-3">
+                    <div className="mt-3 flex flex-wrap items-center justify-center gap-2">
+                        {onSuggestFactors && (
+                            <Button size="sm" variant="secondary" disabled={suggestingFactors} onClick={onSuggestFactors}>
+                                <Sparkles className="h-3.5 w-3.5" />
+                                {suggestingFactors ? 'Suggesting…' : 'Auto-Suggest Factor Table'}
+                            </Button>
+                        )}
                         <Button size="sm" onClick={onOpenConfig}>Configure Factor Table</Button>
                     </div>
                 </div>
@@ -164,9 +249,9 @@ export function FactorialMatrixPcaTab({
 
             {result && (
                 <div className="grid grid-cols-1 gap-4 xl:grid-cols-12">
-                    <section className="space-y-3 rounded-xl border border-border-primary bg-surface-secondary p-4 xl:col-span-7">
+                    <section className="min-w-0 space-y-3 rounded-xl border border-border-primary bg-surface-secondary p-4 xl:col-span-7">
                         <div className="flex flex-wrap items-start justify-between gap-2">
-                            <div>
+                            <div className="min-w-0">
                                 <h2 className="text-sm font-bold text-content-primary">
                                     Factor Specificity Matrix &amp; Two-Way Factorial ANOVA
                                 </h2>
@@ -174,11 +259,22 @@ export function FactorialMatrixPcaTab({
                                     Centralized Stats Toolkit (<code className="font-mono">descriptive.summary</code> → <code className="font-mono">inference.factorial_anova</code>) · status: {result.stats_toolkit_status}
                                 </p>
                             </div>
-                            {result.anova_subgrid && (
-                                <span className="rounded-full border border-accent/40 bg-accent/10 px-2.5 py-0.5 font-mono text-xs font-semibold text-accent">
-                                    ANOVA Sub-grid: {result.anova_subgrid.rows.length}×{result.anova_subgrid.cols.length} ({result.anova_subgrid.n_cells} complete)
-                                </span>
-                            )}
+                            <div className="flex flex-wrap items-center gap-1.5">
+                                {parsedThreshold === null ? (
+                                    <span className="rounded-full border border-border-primary bg-surface px-2.5 py-0.5 text-xs text-content-muted">
+                                        Uncalibrated
+                                    </span>
+                                ) : (
+                                    <span className="rounded-full border border-emerald-500/40 bg-emerald-500/10 px-2.5 py-0.5 font-mono text-xs text-emerald-300">
+                                        Threshold: {parsedThreshold.toFixed(3)}{parsedGrayMargin != null ? ` ±${parsedGrayMargin.toFixed(2)}` : ''}
+                                    </span>
+                                )}
+                                {result.anova_subgrid && (
+                                    <span className="rounded-full border border-accent/40 bg-accent/10 px-2.5 py-0.5 font-mono text-xs font-semibold text-accent">
+                                        ANOVA Sub-grid: {result.anova_subgrid.rows.length}×{result.anova_subgrid.cols.length} ({result.anova_subgrid.n_cells} complete)
+                                    </span>
+                                )}
+                            </div>
                         </div>
 
                         <div className="overflow-x-auto">
@@ -188,9 +284,9 @@ export function FactorialMatrixPcaTab({
                             >
                                 <div
                                     className="grid gap-1.5 text-center text-xs font-semibold text-content-muted"
-                                    style={{ gridTemplateColumns: `140px repeat(${result.col_levels.length}, minmax(76px, 1fr))` }}
+                                    style={{ gridTemplateColumns: `140px repeat(${result.col_levels.length}, minmax(84px, 1fr))` }}
                                 >
-                                    <div className="text-left">Row Factor</div>
+                                    <div className="text-left">Row factor</div>
                                     {result.col_levels.map((col) => (
                                         <div key={col} className="truncate" title={col}>{col}</div>
                                     ))}
@@ -199,7 +295,7 @@ export function FactorialMatrixPcaTab({
                                     <div
                                         key={row}
                                         className="grid items-center gap-1.5"
-                                        style={{ gridTemplateColumns: `140px repeat(${result.col_levels.length}, minmax(76px, 1fr))` }}
+                                        style={{ gridTemplateColumns: `140px repeat(${result.col_levels.length}, minmax(84px, 1fr))` }}
                                     >
                                         <div className="truncate pr-1 text-xs font-semibold text-content-primary" title={row}>
                                             {row}
@@ -210,7 +306,7 @@ export function FactorialMatrixPcaTab({
                                                 return (
                                                     <div
                                                         key={`${row}-${col}`}
-                                                        className="flex h-9 items-center justify-center rounded-md border border-border-primary bg-surface text-xs text-content-muted opacity-50"
+                                                        className="flex min-h-[3.25rem] items-center justify-center rounded-md border border-border-primary bg-surface text-xs text-content-muted opacity-50"
                                                     >
                                                         —
                                                     </div>
@@ -221,19 +317,34 @@ export function FactorialMatrixPcaTab({
                                             const outOfSubgrid = anovaRowSet.size > 0
                                                 && anovaColSet.size > 0
                                                 && !(anovaRowSet.has(cell.row_factor) && anovaColSet.has(cell.col_factor));
+                                            const band = calibrationBandMeta(cell.calibration_band);
+                                            const spreadIqr = cell.seed_iqr ?? cell.iqr;
+                                            const hasRange = cell.seed_min != null && cell.seed_max != null;
                                             return (
                                                 <button
                                                     key={cell.job_id}
                                                     type="button"
                                                     onClick={() => setSelectedCell(cell)}
                                                     style={{ backgroundColor: cellBackgroundStyle(displayVal, lowerIsBetter) }}
-                                                    className={`flex h-9 items-center justify-center rounded-md border font-mono text-xs font-semibold text-content-primary transition ${
+                                                    className={`flex min-h-[3.25rem] flex-col items-center justify-center gap-0.5 rounded-md border px-1 py-1 font-mono text-xs font-semibold text-content-primary transition ${
                                                         cell.expected_positive === true
                                                             ? 'border-success'
                                                             : 'border-border-primary'
                                                     } ${isSelected ? 'ring-2 ring-warning' : ''} ${outOfSubgrid ? 'opacity-50' : ''}`}
                                                 >
-                                                    {displayVal !== null ? displayVal.toFixed(3) : 'NA'}
+                                                    <span>{displayVal !== null ? displayVal.toFixed(3) : 'NA'}</span>
+                                                    {(spreadIqr != null || hasRange) && (
+                                                        <span className="text-[10px] font-normal text-content-muted">
+                                                            {spreadIqr != null
+                                                                ? `IQR ${spreadIqr.toFixed(2)}`
+                                                                : `${cell.seed_min!.toFixed(2)}–${cell.seed_max!.toFixed(2)}`}
+                                                        </span>
+                                                    )}
+                                                    {band && (
+                                                        <span className={`rounded border px-1 py-0 text-[10px] font-semibold leading-tight ${band.className}`}>
+                                                            {band.label}
+                                                        </span>
+                                                    )}
                                                 </button>
                                             );
                                         })}
@@ -245,7 +356,7 @@ export function FactorialMatrixPcaTab({
                         {result.factorial_anova?.anova_table && result.factorial_anova.anova_table.length > 0 ? (
                             <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
                                 {result.factorial_anova.anova_table.slice(0, 3).map((term) => (
-                                    <div key={term.term} className="rounded-lg border border-border-primary bg-surface p-2.5 text-xs">
+                                    <div key={term.term} className="min-w-0 rounded-lg border border-border-primary bg-surface p-2.5 text-xs">
                                         <div className="truncate text-content-muted">{term.term}</div>
                                         <div className="font-mono text-sm font-bold text-content-primary">
                                             F = {term.f_statistic !== null ? term.f_statistic.toFixed(1) : '—'}
@@ -264,22 +375,52 @@ export function FactorialMatrixPcaTab({
                         ) : null}
 
                         {selectedCell && (
-                            <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border-primary bg-surface p-3 text-xs">
-                                <div>
-                                    <div className="font-bold text-content-primary">
-                                        {selectedCell.row_factor} × {selectedCell.col_factor}
+                            <div className="space-y-2 rounded-lg border border-border-primary bg-surface p-3 text-xs">
+                                <div className="flex flex-wrap items-center justify-between gap-2">
+                                    <div className="flex flex-wrap items-center gap-2">
+                                        <span className="font-bold text-content-primary">
+                                            {selectedCell.row_factor} × {selectedCell.col_factor}
+                                        </span>
+                                        {selectedBandMeta ? (
+                                            <span className={`rounded-full border px-2 py-0.5 text-[11px] font-semibold ${selectedBandMeta.className}`}>
+                                                Band: {selectedBandMeta.label}
+                                            </span>
+                                        ) : (
+                                            <span className="rounded-full border border-border-primary bg-surface-secondary px-2 py-0.5 text-[11px] text-content-muted">
+                                                Uncalibrated
+                                            </span>
+                                        )}
                                     </div>
-                                    <div className="font-mono text-content-muted">
-                                        median={selectedCell.median?.toFixed(3) ?? '—'} · mean={selectedCell.mean?.toFixed(3) ?? '—'} · std={selectedCell.std?.toFixed(3) ?? '—'} · n_seeds={selectedCell.n_seeds} · n_designs={selectedCell.n_designs}
-                                    </div>
+                                    {anovaRunId && (
+                                        <a
+                                            href={buildStatsToolkitRunUrl(anovaRunId) ?? '/stats'}
+                                            className="inline-flex items-center gap-1 font-semibold text-accent hover:underline"
+                                        >
+                                            Open ANOVA in Stats <ExternalLink className="h-3.5 w-3.5" />
+                                        </a>
+                                    )}
                                 </div>
-                                {anovaRunId && (
-                                    <a
-                                        href={buildStatsToolkitRunUrl(anovaRunId) ?? '/stats'}
-                                        className="inline-flex items-center gap-1 font-semibold text-accent hover:underline"
-                                    >
-                                        Open ANOVA in Stats <ExternalLink className="h-3.5 w-3.5" />
-                                    </a>
+                                <div className="font-mono text-content-muted">
+                                    median={selectedCell.median?.toFixed(3) ?? '—'} · mean={selectedCell.mean?.toFixed(3) ?? '—'} · std={selectedCell.std?.toFixed(3) ?? '—'} · IQR={(selectedCell.seed_iqr ?? selectedCell.iqr)?.toFixed(3) ?? '—'}
+                                    {selectedCell.seed_min != null && selectedCell.seed_max != null
+                                        ? ` · range=[${selectedCell.seed_min.toFixed(3)}, ${selectedCell.seed_max.toFixed(3)}]`
+                                        : ''}
+                                    {' '}· n_seeds={selectedCell.n_seeds} · n_designs={selectedCell.n_designs}
+                                </div>
+                                {selectedSeedValues.length > 0 && (
+                                    <div className="space-y-1 pt-1">
+                                        <div className="text-[11px] font-semibold text-content-muted">Individual Seed Values</div>
+                                        <div className="flex flex-wrap gap-1.5">
+                                            {selectedSeedValues.map((val, idx) => (
+                                                <span
+                                                    key={idx}
+                                                    className="rounded border border-border-primary bg-surface-secondary px-2 py-0.5 font-mono text-[11px] text-content-primary"
+                                                >
+                                                    S{idx + 1}: {val.toFixed(3)}
+                                                </span>
+                                            ))}
+                                        </div>
+                                    </div>
                                 )}
                             </div>
                         )}
@@ -294,10 +435,10 @@ export function FactorialMatrixPcaTab({
                         )}
                     </section>
 
-                    <section className="flex flex-col justify-between space-y-3 rounded-xl border border-border-primary bg-surface-secondary p-4 xl:col-span-5">
+                    <section className="flex min-w-0 flex-col justify-between space-y-3 rounded-xl border border-border-primary bg-surface-secondary p-4 xl:col-span-5">
                         <div className="space-y-2">
                             <div className="flex flex-wrap items-start justify-between gap-2">
-                                <div>
+                                <div className="min-w-0">
                                     <h2 className="text-sm font-bold text-content-primary">Clade PCA Biplot</h2>
                                     <p className="text-xs text-content-muted">
                                         {result.pca?.explained_variance_ratio && result.pca.explained_variance_ratio.length >= 2

@@ -1,5 +1,8 @@
 export const PROJECT_ANALYTICS_CONFIG_SCHEMA = 'bms.project.analytics-config.v1' as const;
 
+export type CalibrationBand = 'above' | 'gray_zone' | 'below';
+export type OutgroupPolarity = 'ancestral_retained' | 'derived_a' | 'derived_b' | 'divergent_both';
+
 export interface ProjectAnalyticsFactorRow {
     job_id: string;
     row_factor: string;
@@ -7,6 +10,30 @@ export interface ProjectAnalyticsFactorRow {
     expected_positive?: boolean | null;
     subgroup?: string | null;
     label?: string | null;
+}
+
+export interface SuggestFactorTableRequest {
+    project_id: string;
+    job_ids?: string[] | null;
+    include_completed_only?: boolean;
+}
+
+export interface SuggestedFactorRow {
+    job_id: string;
+    row_factor: string;
+    col_factor: string;
+    label?: string | null;
+    expected_positive?: boolean | null;
+}
+
+export interface SuggestFactorTableResponse {
+    project_id: string;
+    suggested_rows: SuggestedFactorRow[];
+    row_factors: string[];
+    col_factors: string[];
+    unmatched_job_ids: string[];
+    strategy: string;
+    confidence_note: string;
 }
 
 export interface ProjectAnalyticsSubdomain {
@@ -81,6 +108,8 @@ export interface FactorialMatrixRequest {
     anova_subgrid_cols?: string[] | null;
     pca_n_clusters?: number;
     contrasts?: Array<[string, string, string]> | null;
+    calibration_threshold?: number | null;
+    calibration_gray_margin?: number | null;
 }
 
 export interface FactorialMatrixCell {
@@ -104,6 +133,11 @@ export interface FactorialMatrixCell {
     max?: number | null;
     summary_value?: number | null;
     seed_means?: number[];
+    seed_min?: number | null;
+    seed_max?: number | null;
+    seed_iqr?: number | null;
+    seed_values?: number[] | null;
+    calibration_band?: CalibrationBand | null;
 }
 
 export interface FactorialContrastEntry {
@@ -192,6 +226,69 @@ export interface FactorialMatrixResponse {
     tools_invoked?: string[];
 }
 
+export interface ProjectPairedCompareInputPair {
+    pair_id: string;
+    job_id_a?: string | null;
+    job_id_b?: string | null;
+    value_a?: number | null;
+    value_b?: number | null;
+    outgroup_job_id?: string | null;
+    outgroup_value?: number | null;
+}
+
+export interface ProjectPairedCompareRequest {
+    label_a: string;
+    label_b: string;
+    metric: string;
+    pairs: ProjectPairedCompareInputPair[];
+    alpha?: number;
+    outgroup_reference_value?: number | null;
+    outgroup_tolerance?: number;
+}
+
+export interface ProjectPairedCompareOutputPair {
+    pair_id: string;
+    value_a: number;
+    value_b: number;
+    delta: number;
+    outgroup_value?: number | null;
+    delta_a_vs_outgroup?: number | null;
+    delta_b_vs_outgroup?: number | null;
+    polarity?: OutgroupPolarity | null;
+}
+
+export interface ProjectPairedCompareResponse {
+    stats_toolkit_status: 'ready' | 'partial' | 'unavailable';
+    reason: string | null;
+    label_a: string;
+    label_b: string;
+    metric: string;
+    n_pairs: number;
+    pairs: ProjectPairedCompareOutputPair[];
+    wilcoxon: {
+        statistic: number | null;
+        p_value: number | null;
+        raw_result?: Record<string, unknown> | null;
+        stats_run?: { run_id?: string | null; tool_id?: string | null } | null;
+    } | null;
+    paired_t: {
+        statistic: number | null;
+        p_value: number | null;
+        ci_low: number | null;
+        ci_high: number | null;
+        raw_result?: Record<string, unknown> | null;
+        stats_run?: { run_id?: string | null; tool_id?: string | null } | null;
+    } | null;
+    delta_bootstrap_ci: {
+        estimate: number | null;
+        ci_low: number | null;
+        ci_high: number | null;
+        statistic?: string | null;
+        stats_run?: { run_id?: string | null; tool_id?: string | null } | null;
+    } | null;
+    tools_invoked: string[];
+}
+
 export interface LinkableProjectMsa {
     receipt_id: string;
     entity_kind: 'family_msa_job_result' | 'family_msa_import';
@@ -213,6 +310,55 @@ export interface MsaConservationTrackPoint {
     gap_weighted_conservation: number | null;
 }
 
+export interface MsaCladeContrastSite {
+    rank: number;
+    ref_pos: number;
+    column_index: number;
+    ref_residue: string;
+    jsd_score: number;
+    clade_a_entropy: number;
+    clade_b_entropy: number;
+    clade_a_consensus: string;
+    clade_b_consensus: string;
+    clade_a_consensus_freq: number;
+    clade_b_consensus_freq: number;
+    divergence_type: string;
+    is_interface: boolean;
+    outgroup_residue?: string | null;
+    outgroup_polarity?: string | null;
+}
+
+export interface MsaCladeContrastResult {
+    clade_a_label: string;
+    clade_b_label: string;
+    clade_a_count: number;
+    clade_b_count: number;
+    ambiguous_count: number;
+    status: string;
+    warning?: string | null;
+    molstar_jsd_values: Record<string, number>;
+    stats_toolkit_status?: string | null;
+    stats_run_ref?: { run_id?: string | null; tool_id?: string | null } | null;
+    sites: MsaCladeContrastSite[];
+}
+
+export interface MsaConservationProjectionRequest {
+    receipt_id: string;
+    target_sequence?: string;
+    positions?: Array<{ aligned_pos: number; residue: string }>;
+    reference_row_id?: string | null;
+    min_identity?: number;
+    clade_a_label?: string | null;
+    clade_b_label?: string | null;
+    clade_a_patterns?: string[] | null;
+    clade_b_patterns?: string[] | null;
+    clade_a_sequence_ids?: string[] | null;
+    clade_b_sequence_ids?: string[] | null;
+    interface_residues?: number[] | null;
+    outgroup_sequence_id?: string | null;
+    persist_to_stats_toolkit?: boolean;
+}
+
 export interface MsaConservationProjection {
     receipt_id: string;
     entity_kind: string;
@@ -227,6 +373,7 @@ export interface MsaConservationProjection {
     mapped_count: number;
     total_positions: number;
     tracks: MsaConservationTrackPoint[];
+    clade_contrast?: MsaCladeContrastResult | null;
 }
 
 export interface StructuralCrossJobSummary {
@@ -297,6 +444,60 @@ export interface StructuralCrossPocketWidth {
     }>;
 }
 
+export interface StructuralCrossContactPersistenceEntry {
+    res_a: number;
+    res_b: number;
+    res_a_name: string;
+    res_b_name: string;
+    interaction_type: string;
+    seeds_present: number;
+    seeds_total: number;
+    persistence: number;
+}
+
+export interface StructuralCrossParalogDiffPairInput {
+    job_a_id: string;
+    job_b_id: string;
+    outgroup_job_id?: string | null;
+    receptor_chain?: string | null;
+    partner_chain?: string | null;
+}
+
+export interface StructuralCrossContactDiffItem {
+    ref_pos: number;
+    partner_pos: number;
+    interaction_type: string;
+    persistence_a: number;
+    persistence_b: number;
+    persistence_outgroup?: number | null;
+    delta_persistence: number;
+    status: string;
+    polarity?: OutgroupPolarity | string | null;
+}
+
+export interface StructuralCrossParalogDiffSummary {
+    gained_contacts: number;
+    lost_contacts: number;
+    lost_salt_bridges: number;
+    gained_salt_bridges: number;
+    retained_contacts: number;
+}
+
+export interface StructuralCrossResidueDelta {
+    ref_pos: number;
+    delta_contact_persistence: number;
+    delta_sasa?: number | null;
+    delta_interface_pae?: number | null;
+    polarity?: OutgroupPolarity | string | null;
+}
+
+export interface StructuralCrossParalogDiff {
+    contact_diffs: StructuralCrossContactDiffItem[];
+    summary: StructuralCrossParalogDiffSummary;
+    residue_deltas: StructuralCrossResidueDelta[];
+    molstar_diff_values: Record<string, number>;
+}
+
 export interface StructuralCrossAnalysisResponse {
     run_id: string;
     status: string;
@@ -314,6 +515,8 @@ export interface StructuralCrossAnalysisResponse {
         per_job_rmsf: Record<string, number>;
         per_job_plddt: Record<string, number>;
     }>;
+    contact_persistence?: Record<string, StructuralCrossContactPersistenceEntry[]> | null;
+    paralog_diff?: StructuralCrossParalogDiff | null;
     stats_toolkit_status: string;
 }
 
@@ -358,6 +561,23 @@ export interface StructuralSurfaceChargeReversal {
     is_full_reversal: boolean;
 }
 
+export interface InterfaceComplementaritySummary {
+    job_id: string;
+    job_name: string;
+    design_id?: string | null;
+    is_reference: boolean;
+    status: string;
+    receptor_chain?: string | null;
+    partner_chain?: string | null;
+    n_interface_pairs: number;
+    pearson_r?: number | null;
+    cosine_similarity?: number | null;
+    opposing_charge_fraction?: number | null;
+    net_charge_product?: number | null;
+    interface_salt_bridge_count: number;
+    delta_vs_reference?: number | null;
+}
+
 export interface StructuralSurfaceResponse {
     run_id: string;
     status: string;
@@ -384,5 +604,6 @@ export interface StructuralSurfaceResponse {
         per_job_sasa: Record<string, number>;
         per_job_esp_kTe: Record<string, number>;
     }>;
+    interface_complementarity?: InterfaceComplementaritySummary[] | null;
     stats_toolkit_status: string;
 }

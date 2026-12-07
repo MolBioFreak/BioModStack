@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { X, Upload, Download, Plus, Trash2 } from 'lucide-react';
+import { X, Upload, Download, Plus, Trash2, Sparkles } from 'lucide-react';
 import type { Job } from '../../lib/api';
 import { Button } from '../../components/ui/Button';
 import { Input } from '../../components/ui/Input';
@@ -11,6 +11,7 @@ import {
     type ProjectAnalyticsFactorRow,
     type ProjectAnalyticsPocketPair,
     type ProjectAnalyticsSubdomain,
+    type SuggestFactorTableResponse,
 } from './projectAnalyticsApi';
 
 interface ProjectConfigDrawerProps {
@@ -20,6 +21,10 @@ interface ProjectConfigDrawerProps {
     recordId: string | null;
     jobs: readonly Job[];
     saving: boolean;
+    suggestedFactors?: SuggestFactorTableResponse | null;
+    suggestingFactors?: boolean;
+    onSuggestFactors?: () => void;
+    onClearSuggestedFactors?: () => void;
     onSave: (next: ProjectAnalyticsConfig) => Promise<void>;
 }
 
@@ -49,6 +54,10 @@ export function ProjectConfigDrawer({
     recordId,
     jobs,
     saving,
+    suggestedFactors,
+    suggestingFactors = false,
+    onSuggestFactors,
+    onClearSuggestedFactors,
     onSave,
 }: ProjectConfigDrawerProps) {
     const [title, setTitle] = useState(config.title);
@@ -103,6 +112,21 @@ export function ProjectConfigDrawer({
         setFactorRows([...factorRows, ...added]);
     };
 
+    const handleApplySuggestedRows = () => {
+        if (!suggestedFactors || suggestedFactors.suggested_rows.length === 0) return;
+        setFactorRows(
+            suggestedFactors.suggested_rows.map((r) => ({
+                job_id: r.job_id,
+                row_factor: r.row_factor,
+                col_factor: r.col_factor,
+                label: r.label ?? null,
+                expected_positive: r.expected_positive ?? null,
+                subgroup: null,
+            })),
+        );
+        onClearSuggestedFactors?.();
+    };
+
     const handleImportTsv = () => {
         const parsed = parseFactorRowsFromTsv(tsvDraft);
         if (parsed.length === 0) {
@@ -133,7 +157,7 @@ export function ProjectConfigDrawer({
             const ranges = parseRangesText(sd.rangesText);
             if (!name) continue;
             if (ranges.length === 0) {
-                setError(`Subdomain "${name}" needs at least one valid interval (e.g. 1475-1623, 1828-1844).`);
+                setError(`Subdomain "${name}" needs at least one valid interval (e.g. 10-120, 180-210).`);
                 return;
             }
             parsedSubdomains.push({ name, ranges });
@@ -193,8 +217,8 @@ export function ProjectConfigDrawer({
                             <Input value={title} onChange={(e) => setTitle(e.target.value)} />
                         </label>
                         <label className="space-y-1">
-                            <span className="font-semibold text-content-muted">Reference frame label (e.g. 4LX0)</span>
-                            <Input value={referenceLabel} onChange={(e) => setReferenceLabel(e.target.value)} placeholder="Optional canonical label" />
+                            <span className="font-semibold text-content-muted">Reference frame label (optional)</span>
+                            <Input value={referenceLabel} onChange={(e) => setReferenceLabel(e.target.value)} placeholder="Optional canonical reference ID" />
                         </label>
                         <label className="space-y-1">
                             <span className="font-semibold text-content-muted">Reference numbering offset</span>
@@ -202,26 +226,24 @@ export function ProjectConfigDrawer({
                         </label>
                         <label className="space-y-1">
                             <span className="font-semibold text-content-muted">Rigid-core pLDDT cutoff</span>
-                            <Input type="number" min={0} max={100} value={plddtCutoff} onChange={(e) => setPlddtCutoff(e.target.value)} />
-                        </label>
-                        <label className="space-y-1 sm:col-span-2">
-                            <span className="font-semibold text-content-muted">Excluded flexible linkers / tails (comma-separated ranges)</span>
-                            <Input value={excludeText} onChange={(e) => setExcludeText(e.target.value)} placeholder="e.g. 1624-1652" />
+                            <Input type="number" value={plddtCutoff} onChange={(e) => setPlddtCutoff(e.target.value)} />
                         </label>
                     </div>
 
+                    <label className="block space-y-1">
+                        <span className="font-semibold text-content-muted">Excluded loop ranges (comma-separated, e.g. 40-65, 190-205)</span>
+                        <Input value={excludeText} onChange={(e) => setExcludeText(e.target.value)} placeholder="Optional excluded ranges" />
+                    </label>
+
                     <section className="space-y-2 rounded-lg border border-border-primary bg-surface p-3">
                         <div className="flex items-center justify-between">
-                            <div>
-                                <h3 className="font-bold text-content-primary">Multi-Segment Subdomains</h3>
-                                <p className="text-content-muted">Supports discontinuous intervals (e.g. 1475-1623, 1828-1844)</p>
-                            </div>
+                            <h3 className="font-bold text-content-primary">Subdomain Definitions</h3>
                             <Button
                                 size="sm"
                                 variant="secondary"
-                                onClick={() => setSubdomains([...subdomains, { name: `SD-${subdomains.length + 1}`, rangesText: '' }])}
+                                onClick={() => setSubdomains([...subdomains, { name: `Subdomain ${subdomains.length + 1}`, rangesText: '' }])}
                             >
-                                <Plus className="h-3.5 w-3.5" /> Add subdomain
+                                <Plus className="h-3.5 w-3.5" /> Add Subdomain
                             </Button>
                         </div>
                         {subdomains.map((sd, idx) => (
@@ -229,14 +251,14 @@ export function ProjectConfigDrawer({
                                 <div className="col-span-4">
                                     <Input
                                         value={sd.name}
-                                        placeholder="SD-I"
+                                        placeholder="Subdomain name"
                                         onChange={(e) => setSubdomains(subdomains.map((item, i) => (i === idx ? { ...item, name: e.target.value } : item)))}
                                     />
                                 </div>
                                 <div className="col-span-7">
                                     <Input
                                         value={sd.rangesText}
-                                        placeholder="1475-1623, 1828-1844"
+                                        placeholder="e.g. 10-120, 180-210"
                                         onChange={(e) => setSubdomains(subdomains.map((item, i) => (i === idx ? { ...item, rangesText: e.target.value } : item)))}
                                     />
                                 </div>
@@ -254,34 +276,34 @@ export function ProjectConfigDrawer({
 
                     <section className="space-y-2 rounded-lg border border-border-primary bg-surface p-3">
                         <div className="flex items-center justify-between">
-                            <h3 className="font-bold text-content-primary">Custom Pocket Cα–Cα Width Pairs</h3>
+                            <h3 className="font-bold text-content-primary">Pocket Width Residue Pairs</h3>
                             <Button
                                 size="sm"
                                 variant="secondary"
                                 onClick={() => setPockets([...pockets, { label: `Pocket_${pockets.length + 1}`, pos_a: 1, pos_b: 10 }])}
                             >
-                                <Plus className="h-3.5 w-3.5" /> Add pair
+                                <Plus className="h-3.5 w-3.5" /> Add Pocket Pair
                             </Button>
                         </div>
-                        {pockets.map((p, idx) => (
+                        {pockets.map((pk, idx) => (
                             <div key={idx} className="grid grid-cols-12 items-center gap-2">
                                 <div className="col-span-5">
                                     <Input
-                                        value={p.label}
+                                        value={pk.label}
                                         onChange={(e) => setPockets(pockets.map((item, i) => (i === idx ? { ...item, label: e.target.value } : item)))}
                                     />
                                 </div>
                                 <div className="col-span-3">
                                     <Input
                                         type="number"
-                                        value={String(p.pos_a)}
+                                        value={String(pk.pos_a)}
                                         onChange={(e) => setPockets(pockets.map((item, i) => (i === idx ? { ...item, pos_a: Number(e.target.value) } : item)))}
                                     />
                                 </div>
                                 <div className="col-span-3">
                                     <Input
                                         type="number"
-                                        value={String(p.pos_b)}
+                                        value={String(pk.pos_b)}
                                         onChange={(e) => setPockets(pockets.map((item, i) => (i === idx ? { ...item, pos_b: Number(e.target.value) } : item)))}
                                     />
                                 </div>
@@ -301,9 +323,20 @@ export function ProjectConfigDrawer({
                         <div className="flex flex-wrap items-center justify-between gap-2">
                             <div>
                                 <h3 className="font-bold text-content-primary">Factorial Matrix Factor Table ({factorRows.length} jobs)</h3>
-                                <p className="text-content-muted">Maps jobs to Row × Col factors, expected positives, and subgroups.</p>
+                                <p className="text-content-muted">Maps jobs to Row factor × Column factor, expected positives, and subgroups.</p>
                             </div>
                             <div className="flex flex-wrap gap-1.5">
+                                {onSuggestFactors && (
+                                    <Button
+                                        size="sm"
+                                        variant="secondary"
+                                        disabled={suggestingFactors}
+                                        onClick={onSuggestFactors}
+                                    >
+                                        <Sparkles className="h-3.5 w-3.5" />
+                                        {suggestingFactors ? 'Suggesting…' : 'Auto-Suggest Factor Table'}
+                                    </Button>
+                                )}
                                 <Button size="sm" variant="secondary" onClick={handleAutoSeedFactors}>Auto-seed from jobs</Button>
                                 <Button size="sm" variant="secondary" onClick={() => setShowTsvImport(!showTsvImport)}>
                                     <Upload className="h-3.5 w-3.5" /> Import TSV
@@ -313,6 +346,24 @@ export function ProjectConfigDrawer({
                                 </Button>
                             </div>
                         </div>
+
+                        {suggestedFactors && (
+                            <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-accent/40 bg-accent/10 p-2.5">
+                                <div className="min-w-0">
+                                    <div className="font-semibold text-content-primary">
+                                        {suggestedFactors.suggested_rows.length} matched jobs ({suggestedFactors.row_factors.length}×{suggestedFactors.col_factors.length})
+                                    </div>
+                                    <div className="text-content-muted">{suggestedFactors.confidence_note}</div>
+                                </div>
+                                <Button
+                                    size="sm"
+                                    disabled={suggestedFactors.suggested_rows.length === 0}
+                                    onClick={handleApplySuggestedRows}
+                                >
+                                    Apply Suggested Factor Table
+                                </Button>
+                            </div>
+                        )}
 
                         {showTsvImport && (
                             <div className="space-y-2 rounded border border-border-primary bg-surface-secondary p-2">
@@ -336,12 +387,14 @@ export function ProjectConfigDrawer({
                                     <div className="col-span-3">
                                         <Input
                                             value={row.row_factor}
+                                            placeholder="Row factor"
                                             onChange={(e) => setFactorRows(factorRows.map((r, i) => (i === idx ? { ...r, row_factor: e.target.value } : r)))}
                                         />
                                     </div>
                                     <div className="col-span-3">
                                         <Input
                                             value={row.col_factor}
+                                            placeholder="Column factor"
                                             onChange={(e) => setFactorRows(factorRows.map((r, i) => (i === idx ? { ...r, col_factor: e.target.value } : r)))}
                                         />
                                     </div>

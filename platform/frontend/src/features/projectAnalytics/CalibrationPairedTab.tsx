@@ -8,23 +8,44 @@ import {
     PROTEIN_STATS_METRICS,
     buildStatsToolkitRunUrl,
     runCalibrationScreening,
-    runPairedCompare,
     type CalibrationScreeningResponse,
-    type PairedCompareResponse,
 } from '../analytics/proteinAdvancedStatsApi';
-import type { ProjectAnalyticsConfig } from './projectAnalyticsApi';
+import {
+    runProjectPairedCompare,
+    type OutgroupPolarity,
+    type ProjectAnalyticsConfig,
+    type ProjectPairedCompareResponse,
+} from './projectAnalyticsApi';
+import type { CalibratedThresholdSelection } from './ProjectAnalyticsPage';
 
 interface CalibrationPairedTabProps {
     config: ProjectAnalyticsConfig;
     jobs: readonly Job[];
+    onYoudenThresholdChange?: (selection: CalibratedThresholdSelection | null) => void;
     onActiveStatsRunChange?: (runRef: { runId: string; toolId: string; title: string } | null) => void;
 }
 
 const ROC_COLORS = ['#83a7ff', '#54d8a2', '#b28cff', '#ffb84a', '#ff6b78', '#22d3ee'];
 
+function polarityBadgeMeta(polarity: OutgroupPolarity | null | undefined): { label: string; className: string } {
+    switch (polarity) {
+        case 'ancestral_retained':
+            return { label: 'Ancestral retained', className: 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300' };
+        case 'derived_a':
+            return { label: 'Derived A', className: 'border-sky-500/40 bg-sky-500/15 text-sky-300' };
+        case 'derived_b':
+            return { label: 'Derived B', className: 'border-amber-500/40 bg-amber-500/15 text-amber-300' };
+        case 'divergent_both':
+            return { label: 'Divergent both', className: 'border-rose-500/40 bg-rose-500/15 text-rose-300' };
+        default:
+            return { label: 'No outgroup', className: 'border-border-primary bg-surface-tertiary text-content-muted' };
+    }
+}
+
 export function CalibrationPairedTab({
     config,
     jobs,
+    onYoudenThresholdChange,
     onActiveStatsRunChange,
 }: CalibrationPairedTabProps) {
     const [excludedSubgroup, setExcludedSubgroup] = useState<string>('');
@@ -34,7 +55,10 @@ export function CalibrationPairedTab({
     const [pairedMetric, setPairedMetric] = useState<string>('ipsae');
     const [pairAIds, setPairAIds] = useState<string[]>([]);
     const [pairBIds, setPairBIds] = useState<string[]>([]);
-    const [pairedResult, setPairedResult] = useState<PairedCompareResponse | null>(null);
+    const [outgroupJobId, setOutgroupJobId] = useState<string>('');
+    const [outgroupRefValue, setOutgroupRefValue] = useState<string>('');
+    const [outgroupTolerance, setOutgroupTolerance] = useState<string>('0.05');
+    const [pairedResult, setPairedResult] = useState<ProjectPairedCompareResponse | null>(null);
 
     const subgroups = useMemo(() => {
         const set = new Set<string>();
@@ -68,6 +92,16 @@ export function CalibrationPairedTab({
         }),
         onSuccess: (data) => {
             setRocResult(data);
+            const bestRow = data.classification_leaderboard.find(
+                (row) => typeof row.optimal_threshold === 'number' && Number.isFinite(row.optimal_threshold),
+            );
+            if (bestRow && bestRow.optimal_threshold != null) {
+                onYoudenThresholdChange?.({
+                    metric: bestRow.metric,
+                    threshold: bestRow.optimal_threshold,
+                    youdenJ: bestRow.youden_j ?? null,
+                });
+            }
             const runId = data.roc_overlay_stats_run?.run_id ?? data.classification_leaderboard[0]?.stats_run?.run_id;
             if (runId && onActiveStatsRunChange) {
                 onActiveStatsRunChange({
@@ -79,6 +113,22 @@ export function CalibrationPairedTab({
         },
     });
 
+    const parsedOutgroupRef = useMemo(() => {
+        const trimmed = outgroupRefValue.trim();
+        if (!trimmed) return null;
+        const n = Number(trimmed);
+        return Number.isFinite(n) ? n : null;
+    }, [outgroupRefValue]);
+
+    const parsedOutgroupTol = useMemo(() => {
+        const trimmed = outgroupTolerance.trim();
+        if (!trimmed) return undefined;
+        const n = Number(trimmed);
+        return Number.isFinite(n) && n >= 0 ? n : undefined;
+    }, [outgroupTolerance]);
+
+    const hasOutgroupConfigured = Boolean(outgroupJobId) || parsedOutgroupRef !== null;
+
     const pairedMutation = useMutation({
         mutationFn: async () => {
             const count = Math.min(pairAIds.length, pairBIds.length);
@@ -86,12 +136,15 @@ export function CalibrationPairedTab({
                 pair_id: `pair_${idx + 1}`,
                 job_id_a: pairAIds[idx]!,
                 job_id_b: pairBIds[idx]!,
+                ...(outgroupJobId ? { outgroup_job_id: outgroupJobId } : {}),
             }));
-            return runPairedCompare({
-                label_a: 'Condition A',
-                label_b: 'Condition B',
+            return runProjectPairedCompare({
+                label_a: 'Paralog / Variant A',
+                label_b: 'Paralog / Variant B',
                 metric: pairedMetric,
                 pairs,
+                ...(parsedOutgroupRef !== null ? { outgroup_reference_value: parsedOutgroupRef } : {}),
+                ...(parsedOutgroupTol !== undefined ? { outgroup_tolerance: parsedOutgroupTol } : {}),
             });
         },
         onSuccess: (data) => {
@@ -116,9 +169,9 @@ export function CalibrationPairedTab({
     return (
         <div className="grid grid-cols-1 gap-4 xl:grid-cols-12">
             {/* Left: Multi-Metric ROC Overlay & Leaderboard */}
-            <section className="space-y-3 rounded-xl border border-border-primary bg-surface-secondary p-4 xl:col-span-6">
+            <section className="min-w-0 space-y-3 rounded-xl border border-border-primary bg-surface-secondary p-4 xl:col-span-6">
                 <div className="flex flex-wrap items-start justify-between gap-2">
-                    <div>
+                    <div className="min-w-0">
                         <h2 className="text-sm font-bold text-content-primary">Calibration ROC Overlay &amp; Leaderboard</h2>
                         <p className="text-xs text-content-muted">
                             Centralized <code className="font-mono">ranking.classification_metrics</code> · {positiveJobIds.length} pos / {negativeJobIds.length} neg labeled jobs
@@ -181,6 +234,7 @@ export function CalibrationPairedTab({
                                         <th className="py-1.5 text-right">ROC-AUC (95% CI)</th>
                                         <th className="py-1.5 text-right">PR-AUC</th>
                                         <th className="py-1.5 text-right">Youden J</th>
+                                        <th className="py-1.5 text-right">Threshold</th>
                                     </tr>
                                 </thead>
                                 <tbody className="divide-y divide-border-primary">
@@ -207,6 +261,22 @@ export function CalibrationPairedTab({
                                             <td className="py-1.5 text-right font-mono text-content-primary">
                                                 {row.youden_j != null ? row.youden_j.toFixed(3) : '—'}
                                             </td>
+                                            <td className="py-1.5 text-right font-mono text-content-primary">
+                                                {row.optimal_threshold != null ? (
+                                                    <button
+                                                        type="button"
+                                                        onClick={() => onYoudenThresholdChange?.({
+                                                            metric: row.metric,
+                                                            threshold: row.optimal_threshold!,
+                                                            youdenJ: row.youden_j ?? null,
+                                                        })}
+                                                        className="rounded border border-accent/40 bg-accent/10 px-1.5 py-0.5 text-[11px] font-semibold text-accent hover:bg-accent/20"
+                                                        title="Send threshold to Factorial Matrix"
+                                                    >
+                                                        {row.optimal_threshold.toFixed(3)}
+                                                    </button>
+                                                ) : '—'}
+                                            </td>
                                         </tr>
                                     ))}
                                 </tbody>
@@ -232,13 +302,20 @@ export function CalibrationPairedTab({
                 )}
             </section>
 
-            {/* Right: Paired Condition Delta (Wilcoxon + Diverging Bars) */}
-            <section className="space-y-3 rounded-xl border border-border-primary bg-surface-secondary p-4 xl:col-span-6">
+            {/* Right: Paired Condition Delta (Wilcoxon + Outgroup Polarity) */}
+            <section className="min-w-0 space-y-3 rounded-xl border border-border-primary bg-surface-secondary p-4 xl:col-span-6">
                 <div className="flex flex-wrap items-start justify-between gap-2">
-                    <div>
-                        <h2 className="text-sm font-bold text-content-primary">Paired Condition Δ (Wilcoxon &amp; Paired-t)</h2>
+                    <div className="min-w-0">
+                        <div className="flex flex-wrap items-center gap-2">
+                            <h2 className="text-sm font-bold text-content-primary">Paired Condition Δ &amp; Outgroup Polarity</h2>
+                            {!hasOutgroupConfigured && (
+                                <span className="rounded-full border border-border-primary bg-surface px-2 py-0.5 text-[11px] text-content-muted">
+                                    No outgroup
+                                </span>
+                            )}
+                        </div>
                         <p className="text-xs text-content-muted">
-                            Centralized <code className="font-mono">inference.wilcoxon_signed_rank</code> · Δ = Condition B − Condition A
+                            Centralized <code className="font-mono">inference.wilcoxon_signed_rank</code> · Δ = Paralog / Variant B − Paralog / Variant A
                         </p>
                     </div>
                     <Button
@@ -252,7 +329,7 @@ export function CalibrationPairedTab({
                 </div>
 
                 <div className="grid grid-cols-1 gap-2 text-xs sm:grid-cols-3">
-                    <label className="space-y-1">
+                    <label className="min-w-0 space-y-1">
                         <span className="text-content-muted">Metric</span>
                         <select
                             aria-label="Paired delta metric"
@@ -265,11 +342,11 @@ export function CalibrationPairedTab({
                             ))}
                         </select>
                     </label>
-                    <label className="space-y-1">
-                        <span className="text-content-muted">Condition A jobs ({pairAIds.length})</span>
+                    <label className="min-w-0 space-y-1">
+                        <span className="text-content-muted">Paralog / Variant A ({pairAIds.length})</span>
                         <select
                             multiple
-                            aria-label="Condition A jobs"
+                            aria-label="Paralog / Variant A jobs"
                             value={pairAIds}
                             onChange={(e) => setPairAIds(Array.from(e.target.selectedOptions, (o) => o.value))}
                             className="h-20 w-full rounded-lg border border-border-primary bg-surface-tertiary p-1 text-xs text-content-primary"
@@ -279,11 +356,11 @@ export function CalibrationPairedTab({
                             ))}
                         </select>
                     </label>
-                    <label className="space-y-1">
-                        <span className="text-content-muted">Condition B jobs ({pairBIds.length})</span>
+                    <label className="min-w-0 space-y-1">
+                        <span className="text-content-muted">Paralog / Variant B ({pairBIds.length})</span>
                         <select
                             multiple
-                            aria-label="Condition B jobs"
+                            aria-label="Paralog / Variant B jobs"
                             value={pairBIds}
                             onChange={(e) => setPairBIds(Array.from(e.target.selectedOptions, (o) => o.value))}
                             className="h-20 w-full rounded-lg border border-border-primary bg-surface-tertiary p-1 text-xs text-content-primary"
@@ -292,6 +369,47 @@ export function CalibrationPairedTab({
                                 <option key={j.id} value={j.id}>{j.name}</option>
                             ))}
                         </select>
+                    </label>
+                </div>
+
+                <div className="grid grid-cols-1 gap-2 rounded-lg border border-border-primary bg-surface p-2.5 text-xs sm:grid-cols-3">
+                    <label className="min-w-0 space-y-1">
+                        <span className="text-content-muted">Outgroup (optional)</span>
+                        <select
+                            aria-label="Outgroup job"
+                            value={outgroupJobId}
+                            onChange={(e) => setOutgroupJobId(e.target.value)}
+                            className="w-full rounded-lg border border-border-primary bg-surface-tertiary px-2 py-1 text-xs text-content-primary"
+                        >
+                            <option value="">No outgroup job</option>
+                            {jobs.map((j) => (
+                                <option key={j.id} value={j.id}>{j.name}</option>
+                            ))}
+                        </select>
+                    </label>
+                    <label className="min-w-0 space-y-1">
+                        <span className="text-content-muted">Outgroup ref value</span>
+                        <input
+                            type="number"
+                            step="0.01"
+                            aria-label="Outgroup reference value"
+                            placeholder="Optional scalar"
+                            value={outgroupRefValue}
+                            onChange={(e) => setOutgroupRefValue(e.target.value)}
+                            className="w-full rounded-lg border border-border-primary bg-surface-tertiary px-2 py-1 font-mono text-xs text-content-primary"
+                        />
+                    </label>
+                    <label className="min-w-0 space-y-1">
+                        <span className="text-content-muted">Outgroup tolerance</span>
+                        <input
+                            type="number"
+                            step="0.01"
+                            min="0"
+                            aria-label="Outgroup tolerance"
+                            value={outgroupTolerance}
+                            onChange={(e) => setOutgroupTolerance(e.target.value)}
+                            className="w-full rounded-lg border border-border-primary bg-surface-tertiary px-2 py-1 font-mono text-xs text-content-primary"
+                        />
                     </label>
                 </div>
 
@@ -326,6 +444,51 @@ export function CalibrationPairedTab({
 
                         <PairedDeltaSvg pairs={pairedResult.pairs} lowerIsBetter={isLowerBetterPaired} />
 
+                        <div className="overflow-x-auto">
+                            <table className="w-full border-collapse text-xs">
+                                <thead>
+                                    <tr className="border-b border-border-primary text-content-muted">
+                                        <th className="py-1.5 text-left">Pair</th>
+                                        <th className="py-1.5 text-right">A</th>
+                                        <th className="py-1.5 text-right">B</th>
+                                        <th className="py-1.5 text-right">Δ</th>
+                                        <th className="py-1.5 text-right">Outgroup</th>
+                                        <th className="py-1.5 text-right">Polarity</th>
+                                    </tr>
+                                </thead>
+                                <tbody className="divide-y divide-border-primary">
+                                    {pairedResult.pairs.map((pair) => {
+                                        const badge = polarityBadgeMeta(pair.polarity);
+                                        return (
+                                            <tr key={pair.pair_id}>
+                                                <td className="py-1.5 font-medium text-content-primary">{pair.pair_id}</td>
+                                                <td className="py-1.5 text-right font-mono text-content-primary">{pair.value_a.toFixed(3)}</td>
+                                                <td className="py-1.5 text-right font-mono text-content-primary">{pair.value_b.toFixed(3)}</td>
+                                                <td className="py-1.5 text-right font-mono font-semibold text-content-primary">
+                                                    {pair.delta > 0 ? '+' : ''}{pair.delta.toFixed(3)}
+                                                </td>
+                                                <td className="py-1.5 text-right font-mono text-content-muted">
+                                                    {pair.outgroup_value != null ? pair.outgroup_value.toFixed(3) : '—'}
+                                                </td>
+                                                <td className="py-1.5 text-right">
+                                                    <span
+                                                        className={`inline-block rounded-full border px-2 py-0.5 text-[11px] font-semibold ${badge.className}`}
+                                                        title={
+                                                            pair.delta_a_vs_outgroup != null && pair.delta_b_vs_outgroup != null
+                                                                ? `ΔA=${pair.delta_a_vs_outgroup.toFixed(3)}, ΔB=${pair.delta_b_vs_outgroup.toFixed(3)}`
+                                                                : undefined
+                                                        }
+                                                    >
+                                                        {badge.label}
+                                                    </span>
+                                                </td>
+                                            </tr>
+                                        );
+                                    })}
+                                </tbody>
+                            </table>
+                        </div>
+
                         {wilcoxonRunId && (
                             <InlineStatsToolkitEmbed
                                 runId={wilcoxonRunId}
@@ -351,7 +514,7 @@ function RocOverlaySvg({ rows }: { rows: CalibrationScreeningResponse['classific
         <div className="rounded-lg border border-border-primary bg-surface p-2">
             <svg viewBox={`0 0 ${W} ${H}`} className="h-auto w-full">
                 <rect x={pad} y={pad} width={W - 2 * pad} height={H - 2 * pad} fill="none" stroke="currentColor" strokeOpacity={0.2} rx={4} />
-                <line x1={sx(0)} y1={sy(0)} x2={sx(1)} y2={sy(1)} stroke="currentColor" strokeOpacity={0.3} strokeDasharray="4 4" />
+                <line x1={sx(0)} y1={sy(0)} x2={sx(1)} y2={sy(1)} stroke="currentColor" strokeOpacity={0.25} strokeDasharray="4 4" />
                 {rows.map((row, idx) => {
                     const rawCurve = row.roc_curve
                         ?? (Array.isArray(row.raw_result?.roc_curve) ? row.raw_result.roc_curve as Array<{ fpr: number; tpr: number }> : []);
@@ -379,7 +542,7 @@ function PairedDeltaSvg({
     pairs,
     lowerIsBetter,
 }: {
-    pairs: PairedCompareResponse['pairs'];
+    pairs: ProjectPairedCompareResponse['pairs'];
     lowerIsBetter: boolean;
 }) {
     const sorted = [...pairs].sort((a, b) => (lowerIsBetter ? a.delta - b.delta : b.delta - a.delta));

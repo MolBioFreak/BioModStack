@@ -5,13 +5,18 @@ import type {
     FactorialMatrixResponse,
     LinkableProjectMsa,
     MsaConservationProjection,
+    MsaConservationProjectionRequest,
     ProjectAnalyticsConfig,
     ProjectAnalyticsConfigEnvelope,
     ProjectAnalyticsFactorRow,
+    ProjectPairedCompareRequest,
+    ProjectPairedCompareResponse,
     RegisterStatsHandoffPayload,
     StatsHandoffReceiptResponse,
     StructuralCrossAnalysisResponse,
     StructuralSurfaceResponse,
+    SuggestFactorTableRequest,
+    SuggestFactorTableResponse,
 } from './projectAnalyticsTypes';
 
 export * from './projectAnalyticsTypes';
@@ -62,12 +67,34 @@ export async function registerProjectStatsHandoff(
     )).data;
 }
 
+export async function suggestFactorTable(
+    payload: SuggestFactorTableRequest,
+    signal?: AbortSignal,
+): Promise<SuggestFactorTableResponse> {
+    return (await api.post<SuggestFactorTableResponse>(
+        '/api/analytics/protein-stats/suggest-factor-table',
+        payload,
+        { signal },
+    )).data;
+}
+
 export async function runFactorialMatrix(
     payload: FactorialMatrixRequest,
     signal?: AbortSignal,
 ): Promise<FactorialMatrixResponse> {
     return (await api.post<FactorialMatrixResponse>(
         '/api/analytics/protein-stats/factorial-matrix',
+        payload,
+        { signal },
+    )).data;
+}
+
+export async function runProjectPairedCompare(
+    payload: ProjectPairedCompareRequest,
+    signal?: AbortSignal,
+): Promise<ProjectPairedCompareResponse> {
+    return (await api.post<ProjectPairedCompareResponse>(
+        '/api/analytics/protein-stats/paired-compare',
         payload,
         { signal },
     )).data;
@@ -122,13 +149,7 @@ export async function listLinkableProjectMsas(
 
 export async function projectMsaConservation(
     projectId: string,
-    payload: {
-        receipt_id: string;
-        target_sequence?: string;
-        positions?: Array<{ aligned_pos: number; residue: string }>;
-        reference_row_id?: string | null;
-        min_identity?: number;
-    },
+    payload: MsaConservationProjectionRequest,
     signal?: AbortSignal,
 ): Promise<MsaConservationProjection> {
     return (await api.post<MsaConservationProjection>(
