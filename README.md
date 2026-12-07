@@ -73,6 +73,13 @@ Availability is capability- and installation-dependent. A workflow is only
 launchable when its configured runtime, dependencies, authorization, and
 preflight checks all succeed.
 
+## Companion add-ons
+
+- **[BioModStack Stats Toolkit](https://github.com/MolBioFreak/BioModStack-StatsToolkit)**: standalone statistical analysis service (34 validated tools), stdio MCP adapter, and interactive Plotly workbench. BMS connects over loopback HTTP with no git submodule required:
+  - Clone and start it alongside BMS with `scripts/deploy-stats-toolkit.sh --execute`.
+  - Default loopback endpoints: `BMS_STATS_TOOLKIT_URL=http://127.0.0.1:18181` (API) and `BMS_STATS_TOOLKIT_ENTRY_URL=http://127.0.0.1:18180/stats/` (embedded UI).
+  - Controlled by `BMS_FEATURE_STATS` (enabled by default in `compose.core-runtime.yml`); optional zero-copy Parquet sharing uses `BMS_STATS_PARQUET_ROOT_MAP`.
+
 ## Architecture
 
 ```text
