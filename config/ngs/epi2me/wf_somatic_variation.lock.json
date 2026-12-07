@@ -1,0 +1,87 @@
+{
+  "schema": "biomodstack.epi2me_workflow_lock.v1",
+  "lock_version": 1,
+  "workflow_id": "wf_somatic_variation",
+  "slug": "wf-somatic-variation",
+  "display_name": "EPI2ME Somatic Variation (wf-somatic-variation)",
+  "runtime_policy": {
+    "network": "forbidden",
+    "nxf_offline": true
+  },
+  "upstream": {
+    "repository": "https://github.com/epi2me-labs/wf-somatic-variation.git",
+    "tag": "v1.5.1",
+    "commit": "92311c2896e6e7b343b97579e6a614d520704f09"
+  },
+  "source": {
+    "path": "${BMS_CONTAINER_DIR}/ngs/epi2me/wf-somatic-variation/v1.5.1/source",
+    "commit": "92311c2896e6e7b343b97579e6a614d520704f09"
+  },
+  "defaults": {
+    "tumor_only": false,
+    "sv": true,
+    "mod": false,
+    "reference_policy": "external_user_supplied_not_bundled",
+    "bam_normal_param": "epi2me_bam_normal"
+  },
+  "nextflow": {
+    "version": "25.10.0",
+    "build": "10289",
+    "executable": "${BMS_RUNTIME_HOME}/nextflow-25.10.0/nextflow",
+    "launcher": {
+      "url": "https://github.com/nextflow-io/nextflow/releases/download/v25.10.0/nextflow",
+      "sha256": "2a398d1dbf3a7258218ae8991429369ac4fdd86cb99b8c6c8f6c922202d9d524"
+    },
+    "framework": {
+      "url": "https://www.nextflow.io/releases/v25.10.0/nextflow-25.10.0-one.jar",
+      "sha256": "2189a0147496fa2ce32230cfbe4972c2017c0e1795d4bc9fe8ffbceb2a0ee3f2"
+    }
+  },
+  "containers": {
+    "cache_dir": "${BMS_CONTAINER_DIR}/ngs/epi2me/wf-somatic-variation/v1.5.1/images",
+    "images": [
+      {
+        "label": "wf_common",
+        "uri": "docker://ontresearch/wf-common:sha72f3517dd994984e0e2da0b97cb3f23f8540be4b",
+        "cache_file": "ontresearch-wf-common-sha72f3517dd994984e0e2da0b97cb3f23f8540be4b.img",
+        "optional": false
+      },
+      {
+        "label": "wf_somatic_variation",
+        "uri": "docker://ontresearch/wf-somatic-variation:sha5d62edcc2853ce1fd9afc244ff87e65788c4c596",
+        "cache_file": "ontresearch-wf-somatic-variation-sha5d62edcc2853ce1fd9afc244ff87e65788c4c596.img",
+        "optional": false
+      },
+      {
+        "label": "wf_somatic_snv",
+        "uri": "docker://ontresearch/wf-somatic-snp:sha86599ecdb46472d01e0b7c2704683f6aee8a82dd",
+        "cache_file": "ontresearch-wf-somatic-snp-sha86599ecdb46472d01e0b7c2704683f6aee8a82dd.img",
+        "optional": false
+      },
+      {
+        "label": "wf_somatic_sv",
+        "uri": "docker://ontresearch/wf-somatic-sv:sha4b941d684b3310e8524ce169da2d358a6631fab0",
+        "cache_file": "ontresearch-wf-somatic-sv-sha4b941d684b3310e8524ce169da2d358a6631fab0.img",
+        "optional": false
+      },
+      {
+        "label": "clairs_to",
+        "uri": "docker://ontresearch/clairs-to:sha0bed006dfad374401e9410b44d67e6609f7936e9",
+        "cache_file": "ontresearch-clairs-to-sha0bed006dfad374401e9410b44d67e6609f7936e9.img",
+        "optional": true
+      },
+      {
+        "label": "wf_somatic_mod",
+        "uri": "docker://ontresearch/modkit:shaa7bf2b62946eeb7646b9b9d60b892edfc3b3a52c",
+        "cache_file": "ontresearch-modkit-shaa7bf2b62946eeb7646b9b9d60b892edfc3b3a52c.img",
+        "optional": true
+      },
+      {
+        "label": "dss",
+        "uri": "docker://ontresearch/dss:sha927196d7e068cc49d5a41bcc3db91b9bdf723e7a",
+        "cache_file": "ontresearch-dss-sha927196d7e068cc49d5a41bcc3db91b9bdf723e7a.img",
+        "optional": true
+      }
+    ]
+  }
+}

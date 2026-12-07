@@ -39,7 +39,7 @@ process RunEpi2meWorkflow {
         .toString()
         .replaceAll(/[^A-Za-z0-9._-]/, "_")
     def includeOptFlag = params.epi2me_include_optional_containers == true ? '--include-optional' : ''
-    def readsFlag = input_format.toString() == 'bam' ? "--bam ${shellQuote(reads_input.toString())}" : "--fastq ${shellQuote(reads_input.toString())}"
+    def readsFlag = (wfId == 'wf_somatic_variation' && input_format.toString() == 'bam') ? "--bam_tumor ${shellQuote(reads_input.toString())}" : (input_format.toString() == 'bam' ? "--bam ${shellQuote(reads_input.toString())}" : "--fastq ${shellQuote(reads_input.toString())}")
     def refPath = reference_fasta ? reference_fasta.toString().trim() : ''
 
     def wfArgs = []
@@ -67,6 +67,41 @@ process RunEpi2meWorkflow {
         if (params.epi2me_itr1_end != null) { wfArgs << "--itr1_end ${params.epi2me_itr1_end}" }
         if (params.epi2me_itr2_start != null) { wfArgs << "--itr2_start ${params.epi2me_itr2_start}" }
         if (params.epi2me_itr2_end != null) { wfArgs << "--itr2_end ${params.epi2me_itr2_end}" }
+    } else if (wfId == 'wf_metagenomics') {
+        if (params.epi2me_classifier) { wfArgs << "--classifier ${shellQuote(params.epi2me_classifier)}" }
+        if (params.epi2me_database_set) { wfArgs << "--database_set ${shellQuote(params.epi2me_database_set)}" }
+        if (params.epi2me_database_dir) { wfArgs << "--database ${shellQuote(params.epi2me_database_dir)}" }
+        if (params.epi2me_run_amr == true) { wfArgs << '--amr' }
+        if (refPath) { wfArgs << "--reference ${shellQuote(refPath)}" }
+    } else if (wfId == 'wf_16s') {
+        if (params.epi2me_classifier) { wfArgs << "--classifier ${shellQuote(params.epi2me_classifier)}" }
+        if (params.epi2me_database_set) { wfArgs << "--database_set ${shellQuote(params.epi2me_database_set)}" }
+        if (params.epi2me_database_dir) { wfArgs << "--database ${shellQuote(params.epi2me_database_dir)}" }
+        if (refPath) { wfArgs << "--reference ${shellQuote(refPath)}" }
+    } else if (wfId == 'wf_transcriptomes') {
+        if (refPath) { wfArgs << "--ref_genome ${shellQuote(refPath)}" }
+        if (params.epi2me_ref_annotation) { wfArgs << "--ref_annotation ${shellQuote(params.epi2me_ref_annotation)}" }
+        if (params.epi2me_direct_rna == true) { wfArgs << '--direct_rna' }
+    } else if (wfId == 'wf_single_cell') {
+        if (params.epi2me_database_dir) { wfArgs << "--ref_genome_dir ${shellQuote(params.epi2me_database_dir)}" }
+        else if (refPath) { wfArgs << "--ref_genome_dir ${shellQuote(refPath)}" }
+        if (params.epi2me_ref_annotation) { wfArgs << "--ref_annotation ${shellQuote(params.epi2me_ref_annotation)}" }
+        if (params.epi2me_kit_name) { wfArgs << "--kit_name ${shellQuote(params.epi2me_kit_name)}" }
+        if (params.epi2me_kit_version) { wfArgs << "--kit_version ${shellQuote(params.epi2me_kit_version)}" }
+        if (params.epi2me_expected_cells != null) { wfArgs << "--expected_cells ${params.epi2me_expected_cells}" }
+    } else if (wfId == 'wf_human_variation') {
+        if (refPath) { wfArgs << "--ref ${shellQuote(refPath)}" }
+        if (params.epi2me_snp == true) { wfArgs << '--snp' }
+        if (params.epi2me_sv == true) { wfArgs << '--sv' }
+        if (params.epi2me_cnv == true) { wfArgs << '--cnv' }
+        if (params.epi2me_str == true) { wfArgs << '--str' }
+        if (params.epi2me_mod == true) { wfArgs << '--mod' }
+    } else if (wfId == 'wf_somatic_variation') {
+        if (refPath) { wfArgs << "--ref ${shellQuote(refPath)}" }
+        if (params.epi2me_bam_normal) { wfArgs << "--bam_normal ${shellQuote(params.epi2me_bam_normal)}" }
+        if (params.epi2me_tumor_only == true) { wfArgs << '--tumor_only' }
+        if (params.epi2me_sv == true) { wfArgs << '--sv' }
+        if (params.epi2me_mod == true) { wfArgs << '--mod' }
     }
     def extraWfArgs = wfArgs.join(' ')
     def maxMemArg = task.memory ? "--max-memory ${shellQuote(task.memory.toString())}" : ''

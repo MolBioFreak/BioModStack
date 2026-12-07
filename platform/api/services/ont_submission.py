@@ -37,6 +37,12 @@ ONT_WORKFLOW_MODEL_MODES: dict[str, str] = {
     "wf_bacterial_genomes": "bacterial_genomes",
     "wf_amplicon": "amplicon",
     "wf_aav_qc": "aav_qc",
+    "wf_metagenomics": "metagenomics",
+    "wf_16s": "16s",
+    "wf_transcriptomes": "transcriptomes",
+    "wf_single_cell": "single_cell",
+    "wf_human_variation": "human_variation",
+    "wf_somatic_variation": "somatic_variation",
 }
 
 ONT_PRIMARY_INPUT_KEYS: dict[str, str] = {
@@ -310,6 +316,9 @@ def job_create_for_ont_submit(
         "epi2me_ref_host": False,
         "epi2me_ref_helper": False,
         "epi2me_ref_rep_cap": False,
+        "epi2me_database_dir": True,
+        "epi2me_ref_annotation": False,
+        "epi2me_bam_normal": False,
     }
     for key, is_directory in path_contract.items():
         if str(params.get(key) or "").strip():

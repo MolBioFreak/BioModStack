@@ -1,5 +1,11 @@
 import { type MolBioSequenceRevision } from '../../../lib/api';
-import { isNanoporeWorkflowKey } from '../../../lib/nanoporeWorkflow';
+import {
+    ONT_WORKFLOW_ID_BY_KEY,
+    isEpi2meWave23WorkflowKey,
+    isNanoporeWorkflowKey,
+    workflowKeyForOntWorkflowId,
+} from '../../../lib/nanoporeWorkflow';
+import { EPI2ME_WAVE23_REVIEW_LABELS } from './epi2meWave23Helpers';
 import { type WorkflowKey } from '../../../components/ngs/NanoporeWorkflowChooser';
 import {
     FASTQ_DEFAULT_MINIMAP_PRESET,
@@ -292,14 +298,9 @@ export function createPooledTarget(index: number): PooledTargetDraft {
 
 export function resolveInitialWorkflow(initialValues?: Record<string, unknown>): WorkflowKey {
     if (isNanoporeWorkflowKey(initialValues?.selectedWorkflow)) return initialValues.selectedWorkflow;
-    if (initialValues?.ontWorkflowId === 'wf_bacterial_genomes') return 'bacterialGenomes';
-    if (initialValues?.ontWorkflowId === 'wf_amplicon') return 'amplicon';
-    if (initialValues?.ontWorkflowId === 'wf_aav_qc') return 'aavQc';
-    if (initialValues?.selectedWorkflow === 'constructScreening' || initialValues?.ontWorkflowId === 'ont_construct_screening') return 'constructScreening';
-    if (initialValues?.selectedWorkflow === 'fastqQc' || initialValues?.ontWorkflowId === 'ont_fastq_qc') return 'fastqQc';
-    if (initialValues?.runAssembly === true || initialValues?.ontWorkflowId === 'wf_clone_validation') return 'clone';
-    if (initialValues?.ontWorkflowId === 'ont_basecall_dna') return 'dna';
-    if (initialValues?.ontWorkflowId === 'ont_methylation_analysis') return 'modified';
+    const byId = workflowKeyForOntWorkflowId(initialValues?.ontWorkflowId);
+    if (byId) return byId;
+    if (initialValues?.runAssembly === true) return 'clone';
     if (initialValues?.inputSource === 'bam') return 'plasmidQc';
     if (initialValues?.inputSource === 'fastq') return 'plasmidQc';
     if (initialValues?.doradoMolecule === 'rna') return 'rna';
@@ -308,16 +309,7 @@ export function resolveInitialWorkflow(initialValues?: Record<string, unknown>):
 }
 
 export function resolveWorkflowId(selectedWorkflow: WorkflowKey): string {
-    if (selectedWorkflow === 'bacterialGenomes') return 'wf_bacterial_genomes';
-    if (selectedWorkflow === 'amplicon') return 'wf_amplicon';
-    if (selectedWorkflow === 'aavQc') return 'wf_aav_qc';
-    if (selectedWorkflow === 'clone') return 'wf_clone_validation';
-    if (selectedWorkflow === 'constructScreening') return 'ont_construct_screening';
-    if (selectedWorkflow === 'fastqQc') return 'ont_fastq_qc';
-    if (selectedWorkflow === 'plasmidQc') return 'ont_plasmid_qc';
-    if (selectedWorkflow === 'rna') return 'ont_basecall_rna';
-    if (selectedWorkflow === 'modified') return 'ont_methylation_analysis';
-    return 'ont_basecall_dna';
+    return ONT_WORKFLOW_ID_BY_KEY[selectedWorkflow] ?? 'ont_basecall_dna';
 }
 
 export function polyAFlank(value: string): string {
@@ -325,6 +317,7 @@ export function polyAFlank(value: string): string {
 }
 
 export function computeReviewWorkflowLabel(selectedWorkflow: WorkflowKey): string {
+    if (isEpi2meWave23WorkflowKey(selectedWorkflow)) return EPI2ME_WAVE23_REVIEW_LABELS[selectedWorkflow];
     if (selectedWorkflow === 'bacterialGenomes') return 'EPI2ME BACTERIAL GENOMES';
     if (selectedWorkflow === 'amplicon') return 'EPI2ME AMPLICON';
     if (selectedWorkflow === 'aavQc') return 'EPI2ME AAV QC';

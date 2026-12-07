@@ -1,0 +1,56 @@
+{
+  "schema": "biomodstack.epi2me_workflow_lock.v1",
+  "lock_version": 1,
+  "workflow_id": "wf_16s",
+  "slug": "wf-16s",
+  "display_name": "EPI2ME 16S (wf-16s)",
+  "runtime_policy": {
+    "network": "forbidden",
+    "nxf_offline": true
+  },
+  "upstream": {
+    "repository": "https://github.com/epi2me-labs/wf-16s.git",
+    "tag": "v1.6.1",
+    "commit": "922a2d00e66345fb5ba47a3ed50772e9c5adfc6e"
+  },
+  "source": {
+    "path": "${BMS_CONTAINER_DIR}/ngs/epi2me/wf-16s/v1.6.1/source",
+    "commit": "922a2d00e66345fb5ba47a3ed50772e9c5adfc6e"
+  },
+  "defaults": {
+    "classifier": "kraken2",
+    "database_set": "ncbi_16s_18s",
+    "database_policy": "external_user_supplied_not_bundled",
+    "database_dir_param": "epi2me_database_dir"
+  },
+  "nextflow": {
+    "version": "25.10.0",
+    "build": "10289",
+    "executable": "${BMS_RUNTIME_HOME}/nextflow-25.10.0/nextflow",
+    "launcher": {
+      "url": "https://github.com/nextflow-io/nextflow/releases/download/v25.10.0/nextflow",
+      "sha256": "2a398d1dbf3a7258218ae8991429369ac4fdd86cb99b8c6c8f6c922202d9d524"
+    },
+    "framework": {
+      "url": "https://www.nextflow.io/releases/v25.10.0/nextflow-25.10.0-one.jar",
+      "sha256": "2189a0147496fa2ce32230cfbe4972c2017c0e1795d4bc9fe8ffbceb2a0ee3f2"
+    }
+  },
+  "containers": {
+    "cache_dir": "${BMS_CONTAINER_DIR}/ngs/epi2me/wf-16s/v1.6.1/images",
+    "images": [
+      {
+        "label": "wf_common",
+        "uri": "docker://ontresearch/wf-common:shafdd79f8e4a6faad77513c36f623693977b92b08e",
+        "cache_file": "ontresearch-wf-common-shafdd79f8e4a6faad77513c36f623693977b92b08e.img",
+        "optional": false
+      },
+      {
+        "label": "wf_metagenomics",
+        "uri": "docker://ontresearch/wf-metagenomics:sha38db033c15c74ae7cac3c609fdfe2c8d2a53ef6f",
+        "cache_file": "ontresearch-wf-metagenomics-sha38db033c15c74ae7cac3c609fdfe2c8d2a53ef6f.img",
+        "optional": false
+      }
+    ]
+  }
+}

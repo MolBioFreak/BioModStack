@@ -367,6 +367,12 @@ export function ontWorkflowDisplayName(workflowId: unknown, fallbackMode: string
         wf_bacterial_genomes: 'EPI2ME Bacterial Genomes',
         wf_amplicon: 'EPI2ME Amplicon',
         wf_aav_qc: 'EPI2ME AAV QC',
+        wf_metagenomics: 'EPI2ME Metagenomics',
+        wf_16s: 'EPI2ME 16S',
+        wf_transcriptomes: 'EPI2ME Transcriptomes',
+        wf_single_cell: 'EPI2ME Single Cell',
+        wf_human_variation: 'EPI2ME Human Variation',
+        wf_somatic_variation: 'EPI2ME Somatic Variation',
     };
     return typeof workflowId === 'string' && labels[workflowId] ? labels[workflowId] : fallbackMode.replace(/_/g, ' ');
 }

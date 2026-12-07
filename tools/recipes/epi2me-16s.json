@@ -1,0 +1,40 @@
+{
+  "schema": "bms.tool-recipe.v1",
+  "id": "epi2me-16s",
+  "name": "EPI2ME 16S runtime (wf-16s v1.6.1)",
+  "label": "starting-point",
+  "modules": [
+    "ont"
+  ],
+  "upstream": {
+    "homepage": "https://github.com/epi2me-labs/wf-16s"
+  },
+  "notes": "Provisions pinned EPI2ME wf-16s v1.6.1 source, required containers (wf-common, wf-metagenomics), and Nextflow 25.10.0 offline runtime via scripts/provision_epi2me_runtime.py. Multi-GB 16S/18S taxonomic databases are NOT pre-downloaded by this recipe; supply a pre-staged directory via epi2me_database_dir or select a local epi2me_database_set (default ncbi_16s_18s).",
+  "images": [
+    {
+      "filename": "epi2me-16s-v1.6.1",
+      "approx_size_gb": 4,
+      "script": {
+        "argv": [
+          "python3",
+          "scripts/provision_epi2me_runtime.py",
+          "--lock",
+          "config/ngs/epi2me/wf_16s.lock.json"
+        ],
+        "check_argv": [
+          "python3",
+          "scripts/validate_epi2me_runtime.py",
+          "--lock",
+          "config/ngs/epi2me/wf_16s.lock.json",
+          "--check-installed"
+        ]
+      },
+      "sources": [
+        "docker://ontresearch/wf-common:shafdd79f8e4a6faad77513c36f623693977b92b08e",
+        "docker://ontresearch/wf-metagenomics:sha38db033c15c74ae7cac3c609fdfe2c8d2a53ef6f",
+        "https://github.com/nextflow-io/nextflow/releases/download/v25.10.0/nextflow",
+        "https://www.nextflow.io/releases/v25.10.0/nextflow-25.10.0-one.jar"
+      ]
+    }
+  ]
+}

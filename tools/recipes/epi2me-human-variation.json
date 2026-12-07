@@ -1,0 +1,51 @@
+{
+  "schema": "bms.tool-recipe.v1",
+  "id": "epi2me-human-variation",
+  "name": "EPI2ME Human Variation runtime (wf-human-variation v2.8.1)",
+  "label": "starting-point",
+  "modules": [
+    "ont"
+  ],
+  "upstream": {
+    "homepage": "https://github.com/epi2me-labs/wf-human-variation",
+    "also": [
+      "https://github.com/nanoporetech/modkit"
+    ]
+  },
+  "notes": "Provisions pinned EPI2ME wf-human-variation v2.8.1 source, required containers (wf-common, wf-human-variation, wf-human-variation-snp, wf-human-variation-sv), and Nextflow 25.10.0 offline runtime via scripts/provision_epi2me_runtime.py. Pass --include-optional to also pull modkit, wf-cnv, wf-human-variation-str, spectre, snpeff, and longphase. Multi-GB human reference genomes (GRCh38/CHM13) and SnpEff databases are NOT pre-downloaded; supply reference_fasta at launch.",
+  "images": [
+    {
+      "filename": "epi2me-human-variation-v2.8.1",
+      "approx_size_gb": 9,
+      "script": {
+        "argv": [
+          "python3",
+          "scripts/provision_epi2me_runtime.py",
+          "--lock",
+          "config/ngs/epi2me/wf_human_variation.lock.json"
+        ],
+        "check_argv": [
+          "python3",
+          "scripts/validate_epi2me_runtime.py",
+          "--lock",
+          "config/ngs/epi2me/wf_human_variation.lock.json",
+          "--check-installed"
+        ]
+      },
+      "sources": [
+        "docker://ontresearch/wf-common:shafdd79f8e4a6faad77513c36f623693977b92b08e",
+        "docker://ontresearch/wf-human-variation:sha8ecee6d351b0c2609b452f3a368c390587f6662d",
+        "docker://ontresearch/wf-human-variation-snp:shabd38f7cf45346fc8601b77ed075e3e1b9f7cd506",
+        "docker://ontresearch/wf-human-variation-sv:sha8134f9fef5e19605c7fb4c1348961d6771f1af79",
+        "docker://ontresearch/modkit:sha489d708a48c66368e5d1e118538e5dca68203a64",
+        "docker://ontresearch/wf-cnv:sha428cb19e51370020ccf29ec2af4eead44c6a17c2",
+        "docker://ontresearch/wf-human-variation-str:shadd2f2963fe39351d4e0d6fa3ca54e1064c6ec057",
+        "docker://ontresearch/spectre:sha42472d37a5a992c3ee27894a23dce5e2fff66d27",
+        "docker://ontresearch/snpeff:sha367007eed5a09f992c2067f77776d9878806302a",
+        "docker://ontresearch/longphase:sha4ff1cd9a6eee338a414082cb24f943bcc4ce8e7c",
+        "https://github.com/nextflow-io/nextflow/releases/download/v25.10.0/nextflow",
+        "https://www.nextflow.io/releases/v25.10.0/nextflow-25.10.0-one.jar"
+      ]
+    }
+  ]
+}

@@ -8,7 +8,12 @@ import { fetchOntBasecallDevices } from '../../../lib/api';
 import { parseModifiedBases, serializeModifiedBases } from '../../../lib/doradoModifiedBases';
 import { newJobExecutionPolicy, normalizeResultPolicy, type ExecutionPolicy } from '../../../lib/executionPolicy';
 import { useGlobalExperimentContext } from '../../../components/experiments/GlobalExperimentContext';
-import { isEpi2meWave1WorkflowKey } from '../../../lib/nanoporeWorkflow';
+import { isEpi2meWorkflowKey } from '../../../lib/nanoporeWorkflow';
+import {
+    buildEpi2meWave23Payload,
+    initialEpi2meWave23Params,
+    type Epi2meWave23ParamsState,
+} from './epi2meWave23Helpers';
 import { type WorkflowKey } from '../../../components/ngs/NanoporeWorkflowChooser';
 import { useLiveGpuCatalog } from '../../../components/useLiveGpuCatalog';
 import {
@@ -221,6 +226,14 @@ export function useNanoporeTemplateState(initialValues?: Record<string, unknown>
         () => buildEpi2meWave1Payload(selectedWorkflow, epi2meWave1Params),
         [selectedWorkflow, epi2meWave1Params],
     );
+    const [epi2meWave23Params, setEpi2meWave23Params] = useState<Epi2meWave23ParamsState>(() => initialEpi2meWave23Params(initialValues));
+    const updateEpi2meWave23Param = <K extends keyof Epi2meWave23ParamsState>(key: K, value: Epi2meWave23ParamsState[K]) => {
+        setEpi2meWave23Params((current) => ({ ...current, [key]: value }));
+    };
+    const epi2meWave23Payload = useMemo(
+        () => buildEpi2meWave23Payload(selectedWorkflow, epi2meWave23Params),
+        [selectedWorkflow, epi2meWave23Params],
+    );
     const [error, setError] = useState<string | null>(null);
     const [pathPicker, setPathPicker] = useState<{ state: PathPickerState; initialPath: string } | null>(null);
 
@@ -360,8 +373,8 @@ export function useNanoporeTemplateState(initialValues?: Record<string, unknown>
             setInputSource('fastq'); setRunAssembly(false); setRunFastqQc(false); setRunModkit(false); setBarcodeKit('');
             return;
         }
-        if (isEpi2meWave1WorkflowKey(workflow)) {
-            setInputSource('fastq'); setDoradoMolecule('dna'); setDoradoMode('simplex');
+        if (isEpi2meWorkflowKey(workflow)) {
+            setInputSource('fastq'); setDoradoMolecule(workflow === 'transcriptomes' ? 'rna' : 'dna'); setDoradoMode('simplex');
             setRunAssembly(false); setRunFastqQc(false); setRunModkit(false); setBarcodeKit('');
             return;
         }
@@ -380,7 +393,7 @@ export function useNanoporeTemplateState(initialValues?: Record<string, unknown>
     };
 
     const rawSignalOption = { key: 'blow5' as const, label: 'BLOW5/SLOW5 raw signal' };
-    const inputOptions: Array<{ key: InputSource | 'blow5'; label: string }> = selectedWorkflow === 'dna' || selectedWorkflow === 'clone' || selectedWorkflow === 'plasmidQc' || selectedWorkflow === 'constructScreening' || isEpi2meWave1WorkflowKey(selectedWorkflow)
+    const inputOptions: Array<{ key: InputSource | 'blow5'; label: string }> = selectedWorkflow === 'dna' || selectedWorkflow === 'clone' || selectedWorkflow === 'plasmidQc' || selectedWorkflow === 'constructScreening' || isEpi2meWorkflowKey(selectedWorkflow)
         ? [{ key: 'pod5' as const, label: 'POD5 raw reads' }, rawSignalOption, { key: 'bam' as const, label: 'Existing BAM' }, { key: 'fastq' as const, label: 'FASTQ reads' }]
         : selectedWorkflow === 'modified'
             ? [{ key: 'pod5' as const, label: 'POD5 raw reads' }, rawSignalOption, { key: 'bam' as const, label: 'Existing BAM with MM/ML tags' }]
@@ -434,6 +447,7 @@ export function useNanoporeTemplateState(initialValues?: Record<string, unknown>
         reviewGpuLabel: computeReviewGpuLabel(inputSource, effectiveDoradoDevice, executionTargetId, pinnedGpus),
         reviewReferenceLabel: refs.requiresReference ? (reviewReferenceReady ? 'REFERENCE READY' : 'REFERENCE REQUIRED') : 'REFERENCE OPTIONAL',
         epi2meWave1Params, updateEpi2meWave1Param, epi2meWave1Payload,
+        epi2meWave23Params, updateEpi2meWave23Param, epi2meWave23Payload,
         inputOptions, selectedInputKey,
         refs,
         submission,

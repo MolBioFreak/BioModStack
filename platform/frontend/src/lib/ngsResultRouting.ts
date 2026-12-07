@@ -20,6 +20,12 @@ const NGS_MODEL_IDS = new Set([
     'wf_bacterial_genomes',
     'wf_amplicon',
     'wf_aav_qc',
+    'wf_metagenomics',
+    'wf_16s',
+    'wf_transcriptomes',
+    'wf_single_cell',
+    'wf_human_variation',
+    'wf_somatic_variation',
 ]);
 
 const NGS_WORKFLOW_IDS = new Set([
@@ -50,6 +56,24 @@ const NGS_WORKFLOW_IDS = new Set([
     'wf_aav_qc',
     'wf-aav-qc',
     'aav_qc',
+    'wf_metagenomics',
+    'wf-metagenomics',
+    'metagenomics',
+    'wf_16s',
+    'wf-16s',
+    '16s',
+    'wf_transcriptomes',
+    'wf-transcriptomes',
+    'transcriptomes',
+    'wf_single_cell',
+    'wf-single-cell',
+    'single_cell',
+    'wf_human_variation',
+    'wf-human-variation',
+    'human_variation',
+    'wf_somatic_variation',
+    'wf-somatic-variation',
+    'somatic_variation',
 ]);
 
 const LEGACY_NGS_MODES = new Set([

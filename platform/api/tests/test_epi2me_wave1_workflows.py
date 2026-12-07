@@ -266,7 +266,7 @@ class TestEpi2meAdapter:
 class TestEpi2meContractAndNextflowCompilation:
     def test_canonical_registration_aliases_and_registry(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr(ont_submission, "confine_submitted_path", lambda value, _label, **_kwargs: str(value))
-        assert EPI2ME_LABS_WORKFLOW_IDS == frozenset(EXPECTED_PINS)
+        assert frozenset(EXPECTED_PINS) <= EPI2ME_LABS_WORKFLOW_IDS
         registry = get_registry()
         for wf_id, meta in EXPECTED_PINS.items():
             assert wf_id in CANONICAL_ONT_WORKFLOWS

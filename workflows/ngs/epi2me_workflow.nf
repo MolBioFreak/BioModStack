@@ -1,7 +1,7 @@
 #!/usr/bin/env nextflow
 nextflow.enable.dsl = 2
 
-// Lock-driven EPI2ME Labs Wave 1 wrapper workflow (wf_bacterial_genomes, wf_amplicon, wf_aav_qc).
+// Lock-driven EPI2ME Labs Wave 1-3 wrapper workflow (wf_bacterial_genomes, wf_amplicon, wf_aav_qc, wf_metagenomics, wf_16s, wf_transcriptomes, wf_single_cell, wf_human_variation, wf_somatic_variation).
 // Preserves BMS POD5/BLOW5 raw-signal provenance, Dorado basecalling, optional Modkit, and
 // normalized sequence_qc_manifest.json + epi2me_adapter_summary.json + IGV track config.
 
@@ -15,7 +15,7 @@ include { reportStage } from '../../modules/ngs/stage_reporting.nf'
 workflow EPI2ME_WORKFLOW {
     main:
     def wfId = (params.epi2me_workflow_id ?: params.ont_workflow_id ?: params.workflow_id ?: '').toString().trim()
-    def supportedWorkflows = ['wf_bacterial_genomes', 'wf_amplicon', 'wf_aav_qc'] as Set
+    def supportedWorkflows = ['wf_bacterial_genomes', 'wf_amplicon', 'wf_aav_qc', 'wf_metagenomics', 'wf_16s', 'wf_transcriptomes', 'wf_single_cell', 'wf_human_variation', 'wf_somatic_variation'] as Set
     if (!supportedWorkflows.contains(wfId)) {
         error("Unsupported EPI2ME workflow '${wfId}'. Supported: ${supportedWorkflows.join(', ')}")
     }

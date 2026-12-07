@@ -106,6 +106,12 @@ _NGS_MODEL_IDS = frozenset(
         "wf_bacterial_genomes",
         "wf_amplicon",
         "wf_aav_qc",
+        "wf_metagenomics",
+        "wf_16s",
+        "wf_transcriptomes",
+        "wf_single_cell",
+        "wf_human_variation",
+        "wf_somatic_variation",
     }
 )
 

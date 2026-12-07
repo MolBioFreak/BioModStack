@@ -46,6 +46,12 @@ export const MODE_DISPLAY_NAMES: Record<string, string> = {
     'wf_bacterial_genomes': 'EPI2ME Bacterial Genomes',
     'wf_amplicon': 'EPI2ME Amplicon',
     'wf_aav_qc': 'EPI2ME AAV QC',
+    'wf_metagenomics': 'EPI2ME Metagenomics',
+    'wf_16s': 'EPI2ME 16S',
+    'wf_transcriptomes': 'EPI2ME Transcriptomes',
+    'wf_single_cell': 'EPI2ME Single Cell',
+    'wf_human_variation': 'EPI2ME Human Variation',
+    'wf_somatic_variation': 'EPI2ME Somatic Variation',
 };
 
 // Model display names (job.model_id -> human readable)
@@ -80,6 +86,12 @@ export const MODEL_DISPLAY_NAMES: Record<string, string> = {
     'wf_bacterial_genomes': 'EPI2ME Bacterial Genomes',
     'wf_amplicon': 'EPI2ME Amplicon',
     'wf_aav_qc': 'EPI2ME AAV QC',
+    'wf_metagenomics': 'EPI2ME Metagenomics',
+    'wf_16s': 'EPI2ME 16S',
+    'wf_transcriptomes': 'EPI2ME Transcriptomes',
+    'wf_single_cell': 'EPI2ME Single Cell',
+    'wf_human_variation': 'EPI2ME Human Variation',
+    'wf_somatic_variation': 'EPI2ME Somatic Variation',
 };
 
 // Pipeline stage display names
@@ -149,6 +161,24 @@ export const STAGE_DISPLAY_NAMES: Record<string, string> = {
     'runaavqc': 'EPI2ME AAV QC',
     'wf_aav_qc': 'EPI2ME AAV QC',
     'wf-aav-qc': 'EPI2ME AAV QC',
+    'runmetagenomics': 'EPI2ME Metagenomics',
+    'wf_metagenomics': 'EPI2ME Metagenomics',
+    'wf-metagenomics': 'EPI2ME Metagenomics',
+    'run16s': 'EPI2ME 16S',
+    'wf_16s': 'EPI2ME 16S',
+    'wf-16s': 'EPI2ME 16S',
+    'runtranscriptomes': 'EPI2ME Transcriptomes',
+    'wf_transcriptomes': 'EPI2ME Transcriptomes',
+    'wf-transcriptomes': 'EPI2ME Transcriptomes',
+    'runsinglecell': 'EPI2ME Single Cell',
+    'wf_single_cell': 'EPI2ME Single Cell',
+    'wf-single-cell': 'EPI2ME Single Cell',
+    'runhumanvariation': 'EPI2ME Human Variation',
+    'wf_human_variation': 'EPI2ME Human Variation',
+    'wf-human-variation': 'EPI2ME Human Variation',
+    'runsomaticvariation': 'EPI2ME Somatic Variation',
+    'wf_somatic_variation': 'EPI2ME Somatic Variation',
+    'wf-somatic-variation': 'EPI2ME Somatic Variation',
 };
 
 /**

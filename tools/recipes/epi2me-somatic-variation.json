@@ -1,0 +1,48 @@
+{
+  "schema": "bms.tool-recipe.v1",
+  "id": "epi2me-somatic-variation",
+  "name": "EPI2ME Somatic Variation runtime (wf-somatic-variation v1.5.1)",
+  "label": "starting-point",
+  "modules": [
+    "ont"
+  ],
+  "upstream": {
+    "homepage": "https://github.com/epi2me-labs/wf-somatic-variation",
+    "also": [
+      "https://github.com/nanoporetech/modkit"
+    ]
+  },
+  "notes": "Provisions pinned EPI2ME wf-somatic-variation v1.5.1 source, required containers (wf-common, wf-somatic-variation, wf-somatic-snp, wf-somatic-sv), and Nextflow 25.10.0 offline runtime via scripts/provision_epi2me_runtime.py. Pass --include-optional to also pull clairs-to, modkit, and dss. Multi-GB human reference genomes and matched normal BAMs are NOT pre-downloaded; supply reference_fasta and epi2me_bam_normal (or enable epi2me_tumor_only) at launch.",
+  "images": [
+    {
+      "filename": "epi2me-somatic-variation-v1.5.1",
+      "approx_size_gb": 9,
+      "script": {
+        "argv": [
+          "python3",
+          "scripts/provision_epi2me_runtime.py",
+          "--lock",
+          "config/ngs/epi2me/wf_somatic_variation.lock.json"
+        ],
+        "check_argv": [
+          "python3",
+          "scripts/validate_epi2me_runtime.py",
+          "--lock",
+          "config/ngs/epi2me/wf_somatic_variation.lock.json",
+          "--check-installed"
+        ]
+      },
+      "sources": [
+        "docker://ontresearch/wf-common:sha72f3517dd994984e0e2da0b97cb3f23f8540be4b",
+        "docker://ontresearch/wf-somatic-variation:sha5d62edcc2853ce1fd9afc244ff87e65788c4c596",
+        "docker://ontresearch/wf-somatic-snp:sha86599ecdb46472d01e0b7c2704683f6aee8a82dd",
+        "docker://ontresearch/wf-somatic-sv:sha4b941d684b3310e8524ce169da2d358a6631fab0",
+        "docker://ontresearch/clairs-to:sha0bed006dfad374401e9410b44d67e6609f7936e9",
+        "docker://ontresearch/modkit:shaa7bf2b62946eeb7646b9b9d60b892edfc3b3a52c",
+        "docker://ontresearch/dss:sha927196d7e068cc49d5a41bcc3db91b9bdf723e7a",
+        "https://github.com/nextflow-io/nextflow/releases/download/v25.10.0/nextflow",
+        "https://www.nextflow.io/releases/v25.10.0/nextflow-25.10.0-one.jar"
+      ]
+    }
+  ]
+}

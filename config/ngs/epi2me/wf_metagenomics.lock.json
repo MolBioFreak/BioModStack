@@ -1,0 +1,62 @@
+{
+  "schema": "biomodstack.epi2me_workflow_lock.v1",
+  "lock_version": 1,
+  "workflow_id": "wf_metagenomics",
+  "slug": "wf-metagenomics",
+  "display_name": "EPI2ME Metagenomics (wf-metagenomics)",
+  "runtime_policy": {
+    "network": "forbidden",
+    "nxf_offline": true
+  },
+  "upstream": {
+    "repository": "https://github.com/epi2me-labs/wf-metagenomics.git",
+    "tag": "v2.14.2",
+    "commit": "b0607906fa105301599f8c1f0520dd5db5ed3dc4"
+  },
+  "source": {
+    "path": "${BMS_CONTAINER_DIR}/ngs/epi2me/wf-metagenomics/v2.14.2/source",
+    "commit": "b0607906fa105301599f8c1f0520dd5db5ed3dc4"
+  },
+  "defaults": {
+    "classifier": "kraken2",
+    "database_policy": "external_user_supplied_not_bundled",
+    "database_dir_param": "epi2me_database_dir",
+    "database_set_param": "epi2me_database_set"
+  },
+  "nextflow": {
+    "version": "25.10.0",
+    "build": "10289",
+    "executable": "${BMS_RUNTIME_HOME}/nextflow-25.10.0/nextflow",
+    "launcher": {
+      "url": "https://github.com/nextflow-io/nextflow/releases/download/v25.10.0/nextflow",
+      "sha256": "2a398d1dbf3a7258218ae8991429369ac4fdd86cb99b8c6c8f6c922202d9d524"
+    },
+    "framework": {
+      "url": "https://www.nextflow.io/releases/v25.10.0/nextflow-25.10.0-one.jar",
+      "sha256": "2189a0147496fa2ce32230cfbe4972c2017c0e1795d4bc9fe8ffbceb2a0ee3f2"
+    }
+  },
+  "containers": {
+    "cache_dir": "${BMS_CONTAINER_DIR}/ngs/epi2me/wf-metagenomics/v2.14.2/images",
+    "images": [
+      {
+        "label": "wf_common",
+        "uri": "docker://ontresearch/wf-common:shafdd79f8e4a6faad77513c36f623693977b92b08e",
+        "cache_file": "ontresearch-wf-common-shafdd79f8e4a6faad77513c36f623693977b92b08e.img",
+        "optional": false
+      },
+      {
+        "label": "wf_metagenomics",
+        "uri": "docker://ontresearch/wf-metagenomics:sha38db033c15c74ae7cac3c609fdfe2c8d2a53ef6f",
+        "cache_file": "ontresearch-wf-metagenomics-sha38db033c15c74ae7cac3c609fdfe2c8d2a53ef6f.img",
+        "optional": false
+      },
+      {
+        "label": "abricate",
+        "uri": "docker://ontresearch/abricate:shad8ebf2fc3b15d43612df71170bdd4d8669fe1731",
+        "cache_file": "ontresearch-abricate-shad8ebf2fc3b15d43612df71170bdd4d8669fe1731.img",
+        "optional": true
+      }
+    ]
+  }
+}

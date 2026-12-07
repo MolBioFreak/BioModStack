@@ -30,6 +30,12 @@ workflow_family:
     - wf_bacterial_genomes
     - wf_amplicon
     - wf_aav_qc
+    - wf_metagenomics
+    - wf_16s
+    - wf_transcriptomes
+    - wf_single_cell
+    - wf_human_variation
+    - wf_somatic_variation
 
 quality_modes:
   molecule_types:
@@ -382,6 +388,137 @@ modes:
       - epi2me_ref_host
       - epi2me_ref_helper
       - epi2me_ref_rep_cap
+
+  - id: metagenomics
+    name: EPI2ME Metagenomics
+    description: Lock-driven EPI2ME wf-metagenomics (v2.14.2) taxonomic classification and optional AMR screening with BMS POD5/BLOW5 raw-signal provenance.
+    params:
+      - pod5_dir
+      - bam_path
+      - fastq_path
+      - reference_fasta
+      - blow5_path
+      - dorado_model
+      - dorado_device
+      - min_qscore
+      - trim_adapters
+      - modified_bases
+      - run_modkit
+      - epi2me_sample
+      - epi2me_include_optional_containers
+      - epi2me_classifier
+      - epi2me_database_set
+      - epi2me_database_dir
+      - epi2me_run_amr
+
+  - id: 16s
+    name: EPI2ME 16S
+    description: Lock-driven EPI2ME wf-16s (v1.6.1) 16S/18S amplicon taxonomic classification with BMS POD5/BLOW5 raw-signal provenance.
+    params:
+      - pod5_dir
+      - bam_path
+      - fastq_path
+      - reference_fasta
+      - blow5_path
+      - dorado_model
+      - dorado_device
+      - min_qscore
+      - trim_adapters
+      - modified_bases
+      - run_modkit
+      - epi2me_sample
+      - epi2me_include_optional_containers
+      - epi2me_classifier
+      - epi2me_database_set
+      - epi2me_database_dir
+
+  - id: transcriptomes
+    name: EPI2ME Transcriptomes
+    description: Lock-driven EPI2ME wf-transcriptomes (v2.0.3) cDNA and direct-RNA isoform discovery with BMS POD5/BLOW5 raw-signal provenance.
+    params:
+      - pod5_dir
+      - bam_path
+      - fastq_path
+      - reference_fasta
+      - blow5_path
+      - dorado_model
+      - dorado_device
+      - min_qscore
+      - trim_adapters
+      - modified_bases
+      - run_modkit
+      - epi2me_sample
+      - epi2me_include_optional_containers
+      - epi2me_ref_annotation
+      - epi2me_direct_rna
+
+  - id: single_cell
+    name: EPI2ME Single Cell
+    description: Lock-driven EPI2ME wf-single-cell (v3.3.4) 10x single-cell barcode/UMI quantification with BMS POD5/BLOW5 raw-signal provenance.
+    params:
+      - pod5_dir
+      - bam_path
+      - fastq_path
+      - reference_fasta
+      - blow5_path
+      - dorado_model
+      - dorado_device
+      - min_qscore
+      - trim_adapters
+      - modified_bases
+      - run_modkit
+      - epi2me_sample
+      - epi2me_include_optional_containers
+      - epi2me_database_dir
+      - epi2me_ref_annotation
+      - epi2me_kit_name
+      - epi2me_kit_version
+      - epi2me_expected_cells
+
+  - id: human_variation
+    name: EPI2ME Human Variation
+    description: Lock-driven EPI2ME wf-human-variation (v2.8.1) SNP, SV, CNV, STR, and modified-base calling with BMS POD5/BLOW5 raw-signal provenance.
+    params:
+      - pod5_dir
+      - bam_path
+      - fastq_path
+      - reference_fasta
+      - blow5_path
+      - dorado_model
+      - dorado_device
+      - min_qscore
+      - trim_adapters
+      - modified_bases
+      - run_modkit
+      - epi2me_sample
+      - epi2me_include_optional_containers
+      - epi2me_snp
+      - epi2me_sv
+      - epi2me_cnv
+      - epi2me_str
+      - epi2me_mod
+
+  - id: somatic_variation
+    name: EPI2ME Somatic Variation
+    description: Lock-driven EPI2ME wf-somatic-variation (v1.5.1) tumor/normal or tumor-only somatic SNV, SV, and methylation calling with BMS POD5/BLOW5 raw-signal provenance.
+    params:
+      - pod5_dir
+      - bam_path
+      - fastq_path
+      - reference_fasta
+      - blow5_path
+      - dorado_model
+      - dorado_device
+      - min_qscore
+      - trim_adapters
+      - modified_bases
+      - run_modkit
+      - epi2me_sample
+      - epi2me_include_optional_containers
+      - epi2me_bam_normal
+      - epi2me_tumor_only
+      - epi2me_sv
+      - epi2me_mod
 
 params:
   - name: pod5_dir
@@ -923,6 +1060,102 @@ params:
     type: file
     description: Optional Rep/Cap plasmid reference FASTA for wf-aav-qc
     required: false
+
+  - name: epi2me_classifier
+    type: string
+    description: Taxonomic classifier engine for wf-metagenomics and wf-16s
+    required: false
+    default: kraken2
+    enum:
+      - kraken2
+      - minimap2
+
+  - name: epi2me_database_set
+    type: string
+    description: Named local database set for wf-metagenomics or wf-16s (e.g. ncbi_16s_18s)
+    required: false
+
+  - name: epi2me_database_dir
+    type: directory
+    description: Pre-staged external database or reference genome directory (Kraken2/minimap2 DB or 10x ref_genome_dir)
+    required: false
+
+  - name: epi2me_ref_annotation
+    type: file
+    description: External GTF/GFF gene annotation file for wf-transcriptomes or wf-single-cell
+    required: false
+
+  - name: epi2me_direct_rna
+    type: boolean
+    description: Enable direct RNA sequencing mode for wf-transcriptomes
+    required: false
+    default: false
+
+  - name: epi2me_kit_name
+    type: string
+    description: 10x single-cell library kit chemistry for wf-single-cell
+    required: false
+    default: 3prime
+    enum:
+      - 3prime
+      - 5prime
+      - multiome
+
+  - name: epi2me_kit_version
+    type: string
+    description: 10x single-cell kit version for wf-single-cell (e.g. v3)
+    required: false
+    default: v3
+
+  - name: epi2me_expected_cells
+    type: integer
+    description: Expected cell count for wf-single-cell
+    required: false
+    default: 500
+    minimum: 1
+    maximum: 1000000
+
+  - name: epi2me_snp
+    type: boolean
+    description: Enable SNP/indel calling in wf-human-variation
+    required: false
+    default: true
+
+  - name: epi2me_sv
+    type: boolean
+    description: Enable structural variant calling in wf-human-variation or wf-somatic-variation
+    required: false
+    default: true
+
+  - name: epi2me_cnv
+    type: boolean
+    description: Enable copy number variant calling in wf-human-variation
+    required: false
+    default: false
+
+  - name: epi2me_str
+    type: boolean
+    description: Enable short tandem repeat genotyping in wf-human-variation
+    required: false
+    default: false
+
+  - name: epi2me_mod
+    type: boolean
+    description: Enable modified-base aggregation in wf-human-variation or wf-somatic-variation
+    required: false
+    default: false
+
+  - name: epi2me_bam_normal
+    type: file
+    description: Matched normal BAM file for paired tumor/normal wf-somatic-variation
+    required: false
+    file_type: bam
+
+  - name: epi2me_tumor_only
+    type: boolean
+    description: Run wf-somatic-variation in tumor-only mode (mutually exclusive with epi2me_bam_normal)
+    required: false
+    default: false
 
 enabled: true
 experimental: true

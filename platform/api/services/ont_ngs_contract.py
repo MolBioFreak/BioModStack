@@ -27,7 +27,17 @@ ANALYSIS_OWNER = "nextflow_analysis"
 DEVICE_CONTROL_OWNER = "bms_service_api"
 MANIFEST_SCHEMA = "sequence_qc.manifest.v1"
 DORADO_LOCK_PATH = Path(__file__).resolve().parents[3] / "config" / "ngs" / "dorado_v2.1.2.lock.json"
-EPI2ME_LABS_WORKFLOW_IDS = frozenset({"wf_bacterial_genomes", "wf_amplicon", "wf_aav_qc"})
+EPI2ME_LABS_WORKFLOW_IDS = frozenset({
+    "wf_bacterial_genomes",
+    "wf_amplicon",
+    "wf_aav_qc",
+    "wf_metagenomics",
+    "wf_16s",
+    "wf_transcriptomes",
+    "wf_single_cell",
+    "wf_human_variation",
+    "wf_somatic_variation",
+})
 EPI2ME_LOCK_PATHS: dict[str, Path] = {
     wf_id: Path(__file__).resolve().parents[3] / "config" / "ngs" / "epi2me" / f"{wf_id}.lock.json"
     for wf_id in sorted(EPI2ME_LABS_WORKFLOW_IDS)
@@ -453,6 +463,87 @@ CANONICAL_ONT_WORKFLOWS: dict[str, OntWorkflowSpec] = {
         artifact_conditions=(("run_modkit=true", ("modkit_summary", "methylation_bed")),),
         lifecycle="seed",
     ),
+    "wf_metagenomics": OntWorkflowSpec(
+        workflow_id="wf_metagenomics",
+        display_name="EPI2ME Metagenomics",
+        description="Lock-driven EPI2ME wf-metagenomics (v2.14.2) Kraken2/minimap2 taxonomic classification and optional AMR screening with BMS POD5/BLOW5 raw-signal provenance.",
+        input_modes=("pod5", "bam", "fastq"),
+        artifact_kinds=(
+            "raw_reads", "basecall_reads", "alignment_bam", "alignment_bai",
+            "epi2me_report", "epi2me_adapter_summary", "epi2me_runtime_provenance",
+            "igv_track_config", "raw_signal_link", "modkit_summary", "methylation_bed",
+        ),
+        artifact_conditions=(("run_modkit=true", ("modkit_summary", "methylation_bed")),),
+        lifecycle="seed",
+    ),
+    "wf_16s": OntWorkflowSpec(
+        workflow_id="wf_16s",
+        display_name="EPI2ME 16S",
+        description="Lock-driven EPI2ME wf-16s (v1.6.1) 16S/18S amplicon taxonomic classification with BMS POD5/BLOW5 raw-signal provenance.",
+        input_modes=("pod5", "bam", "fastq"),
+        artifact_kinds=(
+            "raw_reads", "basecall_reads", "alignment_bam", "alignment_bai",
+            "epi2me_report", "epi2me_adapter_summary", "epi2me_runtime_provenance",
+            "igv_track_config", "raw_signal_link", "modkit_summary", "methylation_bed",
+        ),
+        artifact_conditions=(("run_modkit=true", ("modkit_summary", "methylation_bed")),),
+        lifecycle="seed",
+    ),
+    "wf_transcriptomes": OntWorkflowSpec(
+        workflow_id="wf_transcriptomes",
+        display_name="EPI2ME Transcriptomes",
+        description="Lock-driven EPI2ME wf-transcriptomes (v2.0.3) cDNA/direct-RNA isoform discovery and quantification with BMS POD5/BLOW5 raw-signal provenance.",
+        input_modes=("pod5", "bam", "fastq"),
+        artifact_kinds=(
+            "raw_reads", "basecall_reads", "alignment_bam", "alignment_bai",
+            "assembly_fasta", "epi2me_report", "epi2me_adapter_summary",
+            "epi2me_runtime_provenance", "igv_track_config", "raw_signal_link",
+            "modkit_summary", "methylation_bed",
+        ),
+        artifact_conditions=(("run_modkit=true", ("modkit_summary", "methylation_bed")),),
+        lifecycle="seed",
+    ),
+    "wf_single_cell": OntWorkflowSpec(
+        workflow_id="wf_single_cell",
+        display_name="EPI2ME Single Cell",
+        description="Lock-driven EPI2ME wf-single-cell (v3.3.4) 10x single-cell barcode/UMI isoform and gene quantification with BMS POD5/BLOW5 raw-signal provenance.",
+        input_modes=("pod5", "bam", "fastq"),
+        artifact_kinds=(
+            "raw_reads", "basecall_reads", "alignment_bam", "alignment_bai",
+            "epi2me_report", "epi2me_adapter_summary", "epi2me_runtime_provenance",
+            "igv_track_config", "raw_signal_link", "modkit_summary", "methylation_bed",
+        ),
+        artifact_conditions=(("run_modkit=true", ("modkit_summary", "methylation_bed")),),
+        lifecycle="seed",
+    ),
+    "wf_human_variation": OntWorkflowSpec(
+        workflow_id="wf_human_variation",
+        display_name="EPI2ME Human Variation",
+        description="Lock-driven EPI2ME wf-human-variation (v2.8.1) SNP, SV, CNV, STR, and modified-base calling with BMS POD5/BLOW5 raw-signal provenance.",
+        input_modes=("pod5", "bam", "fastq"),
+        artifact_kinds=(
+            "raw_reads", "basecall_reads", "alignment_bam", "alignment_bai",
+            "variant_vcf", "epi2me_report", "epi2me_adapter_summary",
+            "epi2me_runtime_provenance", "igv_track_config", "raw_signal_link",
+            "modkit_summary", "methylation_bed",
+        ),
+        artifact_conditions=(("run_modkit=true", ("modkit_summary", "methylation_bed")),),
+        lifecycle="seed",
+    ),
+    "wf_somatic_variation": OntWorkflowSpec(
+        workflow_id="wf_somatic_variation",
+        display_name="EPI2ME Somatic Variation",
+        description="Lock-driven EPI2ME wf-somatic-variation (v1.5.1) tumor/normal or tumor-only somatic SNV, SV, and methylation calling with BMS POD5/BLOW5 raw-signal provenance.",
+        input_modes=("pod5", "bam", "fastq"),
+        artifact_kinds=(
+            "raw_reads", "basecall_reads", "alignment_bam", "alignment_bai",
+            "variant_vcf", "epi2me_report", "epi2me_adapter_summary",
+            "epi2me_runtime_provenance", "igv_track_config", "raw_signal_link",
+            "modkit_summary", "methylation_bed",
+        ),
+        artifact_conditions=(("run_modkit=true", ("modkit_summary", "methylation_bed")),),
+        lifecycle="seed",
+    ),
 }
 
 CANONICAL_ONT_WORKFLOW_IDS = tuple(CANONICAL_ONT_WORKFLOWS)
@@ -474,6 +565,18 @@ ONT_WORKFLOW_ALIASES = {
     "wf-amplicon": "wf_amplicon",
     "aav_qc": "wf_aav_qc",
     "wf-aav-qc": "wf_aav_qc",
+    "metagenomics": "wf_metagenomics",
+    "wf-metagenomics": "wf_metagenomics",
+    "16s": "wf_16s",
+    "wf-16s": "wf_16s",
+    "transcriptomes": "wf_transcriptomes",
+    "wf-transcriptomes": "wf_transcriptomes",
+    "single_cell": "wf_single_cell",
+    "wf-single-cell": "wf_single_cell",
+    "human_variation": "wf_human_variation",
+    "wf-human-variation": "wf_human_variation",
+    "somatic_variation": "wf_somatic_variation",
+    "wf-somatic-variation": "wf_somatic_variation",
 }
 
 
@@ -583,6 +686,64 @@ WORKFLOW_DEFAULTS: dict[str, dict[str, Any]] = {
         "epi2me_itr1_end": 145,
         "epi2me_itr2_start": 2000,
         "epi2me_itr2_end": 2145,
+    },
+    "wf_metagenomics": {
+        "ont_molecule_type": "dna",
+        "run_modkit": False,
+        "run_fastq_qc": False,
+        "modified_bases": "none",
+        "epi2me_include_optional_containers": False,
+        "epi2me_classifier": "kraken2",
+        "epi2me_run_amr": False,
+    },
+    "wf_16s": {
+        "ont_molecule_type": "dna",
+        "run_modkit": False,
+        "run_fastq_qc": False,
+        "modified_bases": "none",
+        "epi2me_include_optional_containers": False,
+        "epi2me_classifier": "kraken2",
+        "epi2me_database_set": "ncbi_16s_18s",
+    },
+    "wf_transcriptomes": {
+        "ont_molecule_type": "dna",
+        "run_modkit": False,
+        "run_fastq_qc": False,
+        "modified_bases": "none",
+        "epi2me_include_optional_containers": False,
+        "epi2me_direct_rna": False,
+    },
+    "wf_single_cell": {
+        "ont_molecule_type": "dna",
+        "run_modkit": False,
+        "run_fastq_qc": False,
+        "modified_bases": "none",
+        "epi2me_include_optional_containers": False,
+        "epi2me_kit_name": "3prime",
+        "epi2me_kit_version": "v3",
+        "epi2me_expected_cells": 500,
+    },
+    "wf_human_variation": {
+        "ont_molecule_type": "dna",
+        "run_modkit": False,
+        "run_fastq_qc": False,
+        "modified_bases": "none",
+        "epi2me_include_optional_containers": False,
+        "epi2me_snp": True,
+        "epi2me_sv": True,
+        "epi2me_cnv": False,
+        "epi2me_str": False,
+        "epi2me_mod": False,
+    },
+    "wf_somatic_variation": {
+        "ont_molecule_type": "dna",
+        "run_modkit": False,
+        "run_fastq_qc": False,
+        "modified_bases": "none",
+        "epi2me_include_optional_containers": False,
+        "epi2me_tumor_only": False,
+        "epi2me_sv": True,
+        "epi2me_mod": False,
     },
 }
 
@@ -953,6 +1114,65 @@ def normalize_ont_launch_params(workflow_id: str, params: Mapping[str, Any] | No
             normalized["epi2me_itr1_end"] = itr1_end
             normalized["epi2me_itr2_start"] = itr2_start
             normalized["epi2me_itr2_end"] = itr2_end
+        elif canonical_id in {"wf_metagenomics", "wf_16s"}:
+            classifier = str(normalized.get("epi2me_classifier") or "kraken2").strip().lower()
+            if classifier not in {"kraken2", "minimap2"}:
+                raise ValueError("epi2me_classifier must be kraken2 or minimap2")
+            normalized["epi2me_classifier"] = classifier
+            for str_key in ("epi2me_database_set", "epi2me_database_dir"):
+                if normalized.get(str_key) is not None:
+                    cleaned = str(normalized[str_key]).strip()
+                    if cleaned:
+                        normalized[str_key] = cleaned
+                    else:
+                        normalized.pop(str_key, None)
+            if canonical_id == "wf_metagenomics":
+                normalized["epi2me_run_amr"] = setting_bool("epi2me_run_amr", False)
+        elif canonical_id == "wf_transcriptomes":
+            direct_rna = setting_bool("epi2me_direct_rna", False)
+            normalized["epi2me_direct_rna"] = direct_rna
+            if direct_rna:
+                normalized["ont_molecule_type"] = "rna"
+            if normalized.get("epi2me_ref_annotation") is not None:
+                cleaned = str(normalized["epi2me_ref_annotation"]).strip()
+                if cleaned:
+                    normalized["epi2me_ref_annotation"] = cleaned
+                else:
+                    normalized.pop("epi2me_ref_annotation", None)
+        elif canonical_id == "wf_single_cell":
+            kit_name = str(normalized.get("epi2me_kit_name") or "3prime").strip().lower()
+            if kit_name not in {"3prime", "5prime", "multiome"}:
+                raise ValueError("epi2me_kit_name must be 3prime, 5prime, or multiome")
+            normalized["epi2me_kit_name"] = kit_name
+            kit_version = str(normalized.get("epi2me_kit_version") or "v3").strip()
+            if not re.fullmatch(r"[A-Za-z0-9._-]+", kit_version):
+                raise ValueError("epi2me_kit_version must be a valid kit version identifier")
+            normalized["epi2me_kit_version"] = kit_version
+            normalized["epi2me_expected_cells"] = setting_int("epi2me_expected_cells", 500, 1, 1_000_000)
+            for str_key in ("epi2me_database_dir", "epi2me_ref_annotation"):
+                if normalized.get(str_key) is not None:
+                    cleaned = str(normalized[str_key]).strip()
+                    if cleaned:
+                        normalized[str_key] = cleaned
+                    else:
+                        normalized.pop(str_key, None)
+        elif canonical_id == "wf_human_variation":
+            for flag, default in (("epi2me_snp", True), ("epi2me_sv", True), ("epi2me_cnv", False), ("epi2me_str", False), ("epi2me_mod", False)):
+                normalized[flag] = setting_bool(flag, default)
+            if not any(normalized[f] for f in ("epi2me_snp", "epi2me_sv", "epi2me_cnv", "epi2me_str", "epi2me_mod")):
+                raise ValueError("wf_human_variation requires at least one analysis enabled (epi2me_snp, epi2me_sv, epi2me_cnv, epi2me_str, or epi2me_mod)")
+        elif canonical_id == "wf_somatic_variation":
+            tumor_only = setting_bool("epi2me_tumor_only", False)
+            normalized["epi2me_tumor_only"] = tumor_only
+            normalized["epi2me_sv"] = setting_bool("epi2me_sv", True)
+            normalized["epi2me_mod"] = setting_bool("epi2me_mod", False)
+            bam_normal = str(normalized.get("epi2me_bam_normal") or "").strip()
+            if bam_normal:
+                if tumor_only:
+                    raise ValueError("epi2me_bam_normal cannot be combined with epi2me_tumor_only=true")
+                normalized["epi2me_bam_normal"] = bam_normal
+            else:
+                normalized.pop("epi2me_bam_normal", None)
 
     reference_topology = normalized.get("reference_topology")
     if reference_topology in (None, ""):

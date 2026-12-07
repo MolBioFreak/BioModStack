@@ -1,0 +1,64 @@
+{
+  "schema": "biomodstack.epi2me_workflow_lock.v1",
+  "lock_version": 1,
+  "workflow_id": "wf_single_cell",
+  "slug": "wf-single-cell",
+  "display_name": "EPI2ME Single Cell (wf-single-cell)",
+  "runtime_policy": {
+    "network": "forbidden",
+    "nxf_offline": true
+  },
+  "upstream": {
+    "repository": "https://github.com/epi2me-labs/wf-single-cell.git",
+    "tag": "v3.3.4",
+    "commit": "cb39932e3dfca08ad6dae1e6d08579c957874fcf"
+  },
+  "source": {
+    "path": "${BMS_CONTAINER_DIR}/ngs/epi2me/wf-single-cell/v3.3.4/source",
+    "commit": "cb39932e3dfca08ad6dae1e6d08579c957874fcf"
+  },
+  "defaults": {
+    "kit_name": "3prime",
+    "kit_version": "v3",
+    "expected_cells": 500,
+    "reference_policy": "external_user_supplied_not_bundled",
+    "database_dir_param": "epi2me_database_dir",
+    "ref_annotation_param": "epi2me_ref_annotation"
+  },
+  "nextflow": {
+    "version": "25.10.0",
+    "build": "10289",
+    "executable": "${BMS_RUNTIME_HOME}/nextflow-25.10.0/nextflow",
+    "launcher": {
+      "url": "https://github.com/nextflow-io/nextflow/releases/download/v25.10.0/nextflow",
+      "sha256": "2a398d1dbf3a7258218ae8991429369ac4fdd86cb99b8c6c8f6c922202d9d524"
+    },
+    "framework": {
+      "url": "https://www.nextflow.io/releases/v25.10.0/nextflow-25.10.0-one.jar",
+      "sha256": "2189a0147496fa2ce32230cfbe4972c2017c0e1795d4bc9fe8ffbceb2a0ee3f2"
+    }
+  },
+  "containers": {
+    "cache_dir": "${BMS_CONTAINER_DIR}/ngs/epi2me/wf-single-cell/v3.3.4/images",
+    "images": [
+      {
+        "label": "wf_common",
+        "uri": "docker://ontresearch/wf-common:shafdd79f8e4a6faad77513c36f623693977b92b08e",
+        "cache_file": "ontresearch-wf-common-shafdd79f8e4a6faad77513c36f623693977b92b08e.img",
+        "optional": false
+      },
+      {
+        "label": "wf_single_cell",
+        "uri": "docker://ontresearch/wf-single-cell:sha69b55755e85ed2abf209bf19d9f72d7b5dd5f807",
+        "cache_file": "ontresearch-wf-single-cell-sha69b55755e85ed2abf209bf19d9f72d7b5dd5f807.img",
+        "optional": false
+      },
+      {
+        "label": "ctat_lr_fusion",
+        "uri": "docker://trinityctat/ctat_lr_fusion:1.1.0",
+        "cache_file": "trinityctat-ctat_lr_fusion-1.1.0.img",
+        "optional": true
+      }
+    ]
+  }
+}

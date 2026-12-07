@@ -1,0 +1,106 @@
+{
+  "schema": "biomodstack.epi2me_workflow_lock.v1",
+  "lock_version": 1,
+  "workflow_id": "wf_human_variation",
+  "slug": "wf-human-variation",
+  "display_name": "EPI2ME Human Variation (wf-human-variation)",
+  "runtime_policy": {
+    "network": "forbidden",
+    "nxf_offline": true
+  },
+  "upstream": {
+    "repository": "https://github.com/epi2me-labs/wf-human-variation.git",
+    "tag": "v2.8.1",
+    "commit": "a6516199b0fdda026c071848e6cc11e7cd5e22a9"
+  },
+  "source": {
+    "path": "${BMS_CONTAINER_DIR}/ngs/epi2me/wf-human-variation/v2.8.1/source",
+    "commit": "a6516199b0fdda026c071848e6cc11e7cd5e22a9"
+  },
+  "defaults": {
+    "snp": true,
+    "sv": true,
+    "cnv": false,
+    "str": false,
+    "mod": false,
+    "reference_policy": "external_user_supplied_not_bundled"
+  },
+  "nextflow": {
+    "version": "25.10.0",
+    "build": "10289",
+    "executable": "${BMS_RUNTIME_HOME}/nextflow-25.10.0/nextflow",
+    "launcher": {
+      "url": "https://github.com/nextflow-io/nextflow/releases/download/v25.10.0/nextflow",
+      "sha256": "2a398d1dbf3a7258218ae8991429369ac4fdd86cb99b8c6c8f6c922202d9d524"
+    },
+    "framework": {
+      "url": "https://www.nextflow.io/releases/v25.10.0/nextflow-25.10.0-one.jar",
+      "sha256": "2189a0147496fa2ce32230cfbe4972c2017c0e1795d4bc9fe8ffbceb2a0ee3f2"
+    }
+  },
+  "containers": {
+    "cache_dir": "${BMS_CONTAINER_DIR}/ngs/epi2me/wf-human-variation/v2.8.1/images",
+    "images": [
+      {
+        "label": "wf_common",
+        "uri": "docker://ontresearch/wf-common:shafdd79f8e4a6faad77513c36f623693977b92b08e",
+        "cache_file": "ontresearch-wf-common-shafdd79f8e4a6faad77513c36f623693977b92b08e.img",
+        "optional": false
+      },
+      {
+        "label": "wf_human_variation",
+        "uri": "docker://ontresearch/wf-human-variation:sha8ecee6d351b0c2609b452f3a368c390587f6662d",
+        "cache_file": "ontresearch-wf-human-variation-sha8ecee6d351b0c2609b452f3a368c390587f6662d.img",
+        "optional": false
+      },
+      {
+        "label": "wf_human_snp",
+        "uri": "docker://ontresearch/wf-human-variation-snp:shabd38f7cf45346fc8601b77ed075e3e1b9f7cd506",
+        "cache_file": "ontresearch-wf-human-variation-snp-shabd38f7cf45346fc8601b77ed075e3e1b9f7cd506.img",
+        "optional": false
+      },
+      {
+        "label": "wf_human_sv",
+        "uri": "docker://ontresearch/wf-human-variation-sv:sha8134f9fef5e19605c7fb4c1348961d6771f1af79",
+        "cache_file": "ontresearch-wf-human-variation-sv-sha8134f9fef5e19605c7fb4c1348961d6771f1af79.img",
+        "optional": false
+      },
+      {
+        "label": "wf_human_mod",
+        "uri": "docker://ontresearch/modkit:sha489d708a48c66368e5d1e118538e5dca68203a64",
+        "cache_file": "ontresearch-modkit-sha489d708a48c66368e5d1e118538e5dca68203a64.img",
+        "optional": true
+      },
+      {
+        "label": "wf_cnv",
+        "uri": "docker://ontresearch/wf-cnv:sha428cb19e51370020ccf29ec2af4eead44c6a17c2",
+        "cache_file": "ontresearch-wf-cnv-sha428cb19e51370020ccf29ec2af4eead44c6a17c2.img",
+        "optional": true
+      },
+      {
+        "label": "wf_human_str",
+        "uri": "docker://ontresearch/wf-human-variation-str:shadd2f2963fe39351d4e0d6fa3ca54e1064c6ec057",
+        "cache_file": "ontresearch-wf-human-variation-str-shadd2f2963fe39351d4e0d6fa3ca54e1064c6ec057.img",
+        "optional": true
+      },
+      {
+        "label": "spectre",
+        "uri": "docker://ontresearch/spectre:sha42472d37a5a992c3ee27894a23dce5e2fff66d27",
+        "cache_file": "ontresearch-spectre-sha42472d37a5a992c3ee27894a23dce5e2fff66d27.img",
+        "optional": true
+      },
+      {
+        "label": "snpeff",
+        "uri": "docker://ontresearch/snpeff:sha367007eed5a09f992c2067f77776d9878806302a",
+        "cache_file": "ontresearch-snpeff-sha367007eed5a09f992c2067f77776d9878806302a.img",
+        "optional": true
+      },
+      {
+        "label": "longphase",
+        "uri": "docker://ontresearch/longphase:sha4ff1cd9a6eee338a414082cb24f943bcc4ce8e7c",
+        "cache_file": "ontresearch-longphase-sha4ff1cd9a6eee338a414082cb24f943bcc4ce8e7c.img",
+        "optional": true
+      }
+    ]
+  }
+}
