@@ -1,7 +1,7 @@
 import { useMemo, useState } from 'react';
 import { Link, useParams, useSearchParams } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { ArrowLeft, BookmarkCheck, ExternalLink, SlidersHorizontal } from 'lucide-react';
+import { ArrowLeft, BookmarkCheck, ExternalLink, SlidersHorizontal, Sparkles } from 'lucide-react';
 import { getProjectHub, projectManagerErrorMessage } from '../../lib/projectManager';
 import { Button } from '../../components/ui/Button';
 import { buildStatsToolkitRunUrl } from '../analytics/proteinAdvancedStatsApi';
@@ -11,16 +11,24 @@ import {
     getProjectAnalyticsConfig,
     registerProjectStatsHandoff,
     saveProjectAnalyticsConfig,
+    suggestFactorTable,
     type MsaConservationProjection,
     type ProjectAnalyticsConfig,
+    type SuggestFactorTableResponse,
 } from './projectAnalyticsApi';
 import { ProjectConfigDrawer } from './ProjectConfigDrawer';
 import { FactorialMatrixPcaTab } from './FactorialMatrixPcaTab';
 import { CalibrationPairedTab } from './CalibrationPairedTab';
-import { StructuralSurfaceTab } from './StructuralSurfaceTab';
+import { StructuralSurfaceTab, type MolColorMode } from './StructuralSurfaceTab';
 import { PoseContactsMsaTab } from './PoseContactsMsaTab';
 
 type AnalyticsTabId = 'factorial' | 'calibration' | 'structural' | 'contacts';
+
+export interface CalibratedThresholdSelection {
+    metric: string;
+    threshold: number;
+    youdenJ: number | null;
+}
 
 const EMPTY_CONFIG: ProjectAnalyticsConfig = {
     schema: PROJECT_ANALYTICS_CONFIG_SCHEMA,
@@ -49,6 +57,9 @@ export default function ProjectAnalyticsPage() {
     const [cohortRunId, setCohortRunId] = useState<string | null>(searchParams.get('analysis_run_id'));
     const [msaProjection, setMsaProjection] = useState<MsaConservationProjection | null>(null);
     const [focusedResidueRange, setFocusedResidueRange] = useState<[number, number] | null>(null);
+    const [requestedMolColorMode, setRequestedMolColorMode] = useState<MolColorMode | null>(null);
+    const [suggestedFactors, setSuggestedFactors] = useState<SuggestFactorTableResponse | null>(null);
+    const [calibratedThreshold, setCalibratedThreshold] = useState<CalibratedThresholdSelection | null>(null);
     const [activeRunRef, setActiveRunRef] = useState<{
         runId: string;
         toolId: string;
@@ -91,6 +102,17 @@ export default function ProjectAnalyticsPage() {
         },
     });
 
+    const suggestFactorsMutation = useMutation({
+        mutationFn: () => suggestFactorTable({
+            project_id: projectId,
+            job_ids: selectedJobIds.length > 0 ? selectedJobIds : undefined,
+            include_completed_only: true,
+        }),
+        onSuccess: (data) => {
+            setSuggestedFactors(data);
+        },
+    });
+
     const saveHandoffMutation = useMutation({
         mutationFn: async () => {
             if (!activeRunRef) throw new Error('Run an analysis first before saving a verified receipt.');
@@ -117,6 +139,24 @@ export default function ProjectAnalyticsPage() {
         const nextParams = new URLSearchParams(searchParams);
         nextParams.set('tab', nextTab);
         setSearchParams(nextParams, { replace: true });
+    };
+
+    const handleApplySuggestedFactors = async () => {
+        if (!suggestedFactors || suggestedFactors.suggested_rows.length === 0) return;
+        const nextRows = suggestedFactors.suggested_rows.map((r) => ({
+            job_id: r.job_id,
+            row_factor: r.row_factor,
+            col_factor: r.col_factor,
+            label: r.label ?? null,
+            expected_positive: r.expected_positive ?? null,
+            subgroup: null,
+        }));
+        await saveConfigMutation.mutateAsync({
+            ...effectiveConfig,
+            factor_rows: nextRows,
+        });
+        setSuggestedFactors(null);
+        setHandoffNotice(`Applied ${nextRows.length} suggested factor rows to Project Analytics Config.`);
     };
 
     if (hubQuery.isError) {
@@ -150,6 +190,15 @@ export default function ProjectAnalyticsPage() {
                     </div>
                 </div>
                 <div className="flex flex-wrap items-center gap-2">
+                    <Button
+                        variant="secondary"
+                        size="sm"
+                        disabled={suggestFactorsMutation.isPending || !projectId}
+                        onClick={() => suggestFactorsMutation.mutate()}
+                    >
+                        <Sparkles className="h-3.5 w-3.5" />
+                        {suggestFactorsMutation.isPending ? 'Suggesting…' : 'Auto-Suggest Factor Table'}
+                    </Button>
                     <Button variant="secondary" size="sm" onClick={() => setConfigOpen(true)}>
                         <SlidersHorizontal className="h-3.5 w-3.5" /> Configure Factors &amp; Subdomains
                     </Button>
@@ -171,6 +220,47 @@ export default function ProjectAnalyticsPage() {
                     </Button>
                 </div>
             </header>
+
+            {suggestedFactors && (
+                <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-accent/40 bg-accent/10 px-4 py-3 text-xs">
+                    <div className="min-w-0 space-y-0.5">
+                        <div className="font-bold text-content-primary">
+                            Factor Table Preview: {suggestedFactors.suggested_rows.length} matched jobs
+                            {' '}({suggestedFactors.row_factors.length} Row factor × {suggestedFactors.col_factors.length} Column factor)
+                            {suggestedFactors.unmatched_job_ids.length > 0 && (
+                                <span className="ml-1.5 font-normal text-content-muted">
+                                    · {suggestedFactors.unmatched_job_ids.length} unmatched
+                                </span>
+                            )}
+                        </div>
+                        <p className="text-content-muted">
+                            Strategy: <code className="font-mono">{suggestedFactors.strategy}</code> — {suggestedFactors.confidence_note}
+                        </p>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                        <Button
+                            size="sm"
+                            disabled={saveConfigMutation.isPending || suggestedFactors.suggested_rows.length === 0}
+                            onClick={() => void handleApplySuggestedFactors()}
+                        >
+                            {saveConfigMutation.isPending ? 'Applying…' : 'Apply Suggested Factor Table'}
+                        </Button>
+                        <Button
+                            size="sm"
+                            variant="secondary"
+                            onClick={() => setSuggestedFactors(null)}
+                        >
+                            Dismiss
+                        </Button>
+                    </div>
+                </div>
+            )}
+
+            {suggestFactorsMutation.isError && (
+                <div role="alert" className="rounded-lg border border-error/50 bg-error/10 px-4 py-2 text-xs text-error">
+                    {suggestFactorsMutation.error instanceof Error ? suggestFactorsMutation.error.message : 'Unable to suggest factor table.'}
+                </div>
+            )}
 
             {handoffNotice && (
                 <div className="rounded-lg border border-success/40 bg-success/10 px-4 py-2 text-xs font-medium text-success">
@@ -211,6 +301,9 @@ export default function ProjectAnalyticsPage() {
                 <FactorialMatrixPcaTab
                     projectId={projectId}
                     config={effectiveConfig}
+                    calibratedThreshold={calibratedThreshold}
+                    suggestingFactors={suggestFactorsMutation.isPending}
+                    onSuggestFactors={() => suggestFactorsMutation.mutate()}
                     onOpenConfig={() => setConfigOpen(true)}
                     onActiveStatsRunChange={(ref) => setActiveRunRef(ref ? { ...ref, entityKind: 'stats_toolkit_run' } : null)}
                 />
@@ -220,6 +313,7 @@ export default function ProjectAnalyticsPage() {
                 <CalibrationPairedTab
                     config={effectiveConfig}
                     jobs={jobs}
+                    onYoudenThresholdChange={setCalibratedThreshold}
                     onActiveStatsRunChange={(ref) => setActiveRunRef(ref ? { ...ref, entityKind: 'stats_toolkit_run' } : null)}
                 />
             )}
@@ -232,6 +326,8 @@ export default function ProjectAnalyticsPage() {
                     msaProjection={msaProjection}
                     focusedResidueRange={focusedResidueRange}
                     onFocusResidueRange={setFocusedResidueRange}
+                    requestedColorMode={requestedMolColorMode}
+                    onRequestedColorModeApplied={() => setRequestedMolColorMode(null)}
                     onAnalysisRunReady={(ref) => setActiveRunRef({ ...ref, entityKind: 'analysis_run' })}
                 />
             )}
@@ -249,6 +345,10 @@ export default function ProjectAnalyticsPage() {
                         setFocusedResidueRange([pos, pos]);
                         handleTabSwitch('structural');
                     }}
+                    onProjectJsdToMolstar={() => {
+                        setRequestedMolColorMode('jsd');
+                        handleTabSwitch('structural');
+                    }}
                 />
             )}
 
@@ -259,6 +359,10 @@ export default function ProjectAnalyticsPage() {
                 recordId={configQuery.data?.record_id ?? null}
                 jobs={jobs}
                 saving={saveConfigMutation.isPending}
+                suggestedFactors={suggestedFactors}
+                suggestingFactors={suggestFactorsMutation.isPending}
+                onSuggestFactors={() => suggestFactorsMutation.mutate()}
+                onClearSuggestedFactors={() => setSuggestedFactors(null)}
                 onSave={async (next) => {
                     await saveConfigMutation.mutateAsync(next);
                 }}
