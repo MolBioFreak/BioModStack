@@ -105,24 +105,6 @@ def _request_object(
     return parsed
 
 
-def _service_path(service_id: str, suffix: str = "") -> str:
-    quoted_service_id = urllib.parse.quote(str(service_id), safe="")
-    return f"/api/host-agent/services/{quoted_service_id}{suffix}"
-
-
-def get_host_agent_service(service_id: str, *, tail: int | None = None) -> dict[str, Any]:
-    return _request_object("GET", _service_path(service_id), query={"tail": tail})
-
-
-def run_host_agent_service_action(
-    service_id: str,
-    action: str,
-    payload: dict[str, Any] | None = None,
-) -> dict[str, Any]:
-    quoted_action = urllib.parse.quote(str(action), safe="")
-    return _request_object("POST", _service_path(service_id, f"/{quoted_action}"), payload)
-
-
 def get_ont_status() -> dict[str, Any]:
     return _request_object("GET", "/ont/status")
 

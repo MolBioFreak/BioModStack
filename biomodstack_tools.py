@@ -1439,7 +1439,7 @@ def main(argv=None, project_root: Path = PROJECT_ROOT) -> int:
                 document = {"schema": SCHEMA, **status, "started": True,
                             "launch_state": "completed" if rc == 0 else "exited",
                             "launch_log_path": str(launch_log)}
-                return emit(document, _render_status(status), True)
+                return emit(document, _render_status(status), rc == 0)
             if rc is not None:
                 document = {"schema": SCHEMA, **status, "started": False, "launch_state": "failed",
                             "launch_log_path": str(launch_log),

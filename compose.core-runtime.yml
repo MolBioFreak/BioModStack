@@ -221,15 +221,9 @@ services:
       org.biomodstack.component: host-agent
       org.biomodstack.optional_at_boot: "true"
     environment:
-      BMS_HOST_AGENT_COMPOSE_FILE: /app/compose.core-runtime.yml
-      BMS_DOCKER_COMPOSE_PROJECT: ${BMS_DOCKER_COMPOSE_PROJECT:-biomodstack-core-runtime}
-      COMPOSE_PROJECT_NAME: ${BMS_DOCKER_COMPOSE_PROJECT:-biomodstack-core-runtime}
       MINKNOW_TRUSTED_CA: ${MINKNOW_TRUSTED_CA:-/var/lib/minknow/data/rpc-certs/minknow/ca.crt}
       MINKNOW_API_USE_LOCAL_TOKEN: ${MINKNOW_API_USE_LOCAL_TOKEN:-1}
     volumes:
-      - type: bind
-        source: /var/run/docker.sock
-        target: /var/run/docker.sock
       - type: bind
         source: /var/lib/minknow
         target: /var/lib/minknow

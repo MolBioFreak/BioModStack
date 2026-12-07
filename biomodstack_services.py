@@ -21,6 +21,7 @@ from textwrap import dedent
 
 from biomodstack_runtime_profile import (
     DEFAULT_API_HOST_PORT,
+    DEFAULT_ATOMWORKS_STUDIO_PORT,
     DEFAULT_CPU_POWER_PORT,
     DEFAULT_DEV_API_HOST_PORT,
     DEFAULT_DEV_WEB_HOST_PORT,
@@ -28,6 +29,8 @@ from biomodstack_runtime_profile import (
     DEFAULT_MOBILE_UPDATE_PUBLISHER_PORT,
     DEFAULT_DEVELOPMENT_WORKFLOW_ADAPTER_PORT,
     DEFAULT_PRODUCTION_WORKFLOW_ADAPTER_PORT,
+    DEFAULT_STATS_API_PORT,
+    DEFAULT_STATS_WEB_PORT,
     DEFAULT_WEB_HOST_PORT,
     apply_host_selectors,
     get_biomodstack_config_dir as runtime_profile_config_dir,
@@ -57,6 +60,9 @@ DEVELOPMENT_WORKFLOW_SLICE = "biomodstack-workflows-development.slice"
 PRODUCTION_WORKFLOW_SLICE = "biomodstack-workflows-production.slice"
 TAILNET_GLOBAL_SERVICE = "biomodstack-tailnet-global.service"
 MOBILE_UPDATE_PUBLISHER_SERVICE = "biomodstack-mobile-update-publisher.service"
+ATOMWORKS_STUDIO_SERVICE = "biomodstack-atomworks-studio.service"
+DEV_SYNC_TIMER = "biomodstack-dev-sync.timer"
+MINKNOW_HOST_AGENT_SYSTEM_SERVICE = "bms-minknow-host-agent.service"
 CORE_RUNTIME_SERVICE = "biomodstack-core-runtime.service"
 TARGET_UNIT = "biomodstack.target"
 DEV_TARGET_UNIT = "biomodstack-dev.target"
@@ -118,6 +124,9 @@ DEVELOPMENT_WORKFLOW_ADAPTER_PORT = DEFAULT_DEVELOPMENT_WORKFLOW_ADAPTER_PORT
 PRODUCTION_WORKFLOW_ADAPTER_PORT = DEFAULT_PRODUCTION_WORKFLOW_ADAPTER_PORT
 CPU_POWER_PORT = DEFAULT_CPU_POWER_PORT
 HOST_AGENT_PORT = DEFAULT_HOST_AGENT_PORT
+ATOMWORKS_STUDIO_PORT = DEFAULT_ATOMWORKS_STUDIO_PORT
+STATS_WEB_PORT = DEFAULT_STATS_WEB_PORT
+STATS_API_PORT = DEFAULT_STATS_API_PORT
 MOBILE_UPDATE_PUBLISHER_HEALTH_URL = f"http://127.0.0.1:{MOBILE_UPDATE_PUBLISHER_PORT}/health"
 API_HEALTH_URL = f"http://127.0.0.1:{API_PORT}/api/health"
 FRONTEND_URL = f"http://127.0.0.1:{STABLE_FRONTEND_PORT}/bms/"
@@ -129,11 +138,11 @@ DEV_HTTP_WAIT_TIMEOUT_SECONDS = 120.0
 CONTAINER_HTTP_WAIT_TIMEOUT_SECONDS = 180.0
 
 BROWSER_LAUNCH_SURFACE = "browser"
-ELECTRON_LAUNCH_SURFACE = "electron"
+PANEL_LAUNCH_SURFACE = "panel"
 NONE_LAUNCH_SURFACE = "none"
 SUPPORTED_LAUNCH_SURFACES = (
     BROWSER_LAUNCH_SURFACE,
-    ELECTRON_LAUNCH_SURFACE,
+    PANEL_LAUNCH_SURFACE,
     NONE_LAUNCH_SURFACE,
 )
 DEFAULT_LAUNCH_PREFERENCES = {
@@ -280,12 +289,13 @@ def rotate_log_file(path: Path, *, max_bytes: int | None = None, backup_count: i
 def rotate_runtime_logs() -> None:
     for path in (
         API_LOG,
+        WORKER_LOG,
         FRONTEND_LOG,
-        WORKFLOW_ADAPTER_LOG,
         DEVELOPMENT_WORKFLOW_ADAPTER_LOG,
         PRODUCTION_WORKFLOW_ADAPTER_LOG,
-        CORE_RUNTIME_LOG,
         TELEMETRY_LOG,
+        MOBILE_UPDATE_PUBLISHER_LOG,
+        CORE_RUNTIME_LOG,
     ):
         rotate_log_file(path)
 
@@ -326,16 +336,9 @@ def install_profile_snapshot(profile: Mapping[str, object] | None = None, projec
     return runtime_profile_snapshot(profile=profile, project_root=project_root)
 
 
-def electron_shell_available(project_root: Path | None = None) -> bool:
+def launcher_panel_available(project_root: Path | None = None) -> bool:
     root = (project_root or get_project_root()).resolve()
-    shell_dir = root / "platform" / "desktop-electron"
-    if not (shell_dir / "package.json").exists():
-        return False
-    electron_dist = shell_dir / "node_modules" / "electron" / "dist"
-    if sys.platform == "darwin":
-        return (electron_dist / "Electron.app" / "Contents" / "MacOS" / "Electron").exists()
-    binary_name = "electron.exe" if sys.platform == "win32" else "electron"
-    return (electron_dist / binary_name).exists()
+    return (root / "scripts" / "bms_launcher" / "window.py").is_file()
 
 
 class ServiceManagerError(RuntimeError):
@@ -643,6 +646,32 @@ def runtime_log_descriptors(runtime_mode: str | None = None) -> list[dict[str, s
     ]
 
 
+def all_runtime_log_descriptors() -> list[dict[str, str]]:
+    """Return all eight canonical service wrapper log descriptors."""
+    return [
+        {"id": "api", "label": "API Backend (api.log)", "path": str(API_LOG)},
+        {"id": "worker", "label": "Background Worker (worker.log)", "path": str(WORKER_LOG)},
+        {"id": "frontend", "label": "Frontend / Vite (frontend.log)", "path": str(FRONTEND_LOG)},
+        {
+            "id": "dev-workflow-adapter",
+            "label": "Dev Workflow Adapter (development-workflow-adapter.log)",
+            "path": str(DEVELOPMENT_WORKFLOW_ADAPTER_LOG),
+        },
+        {
+            "id": "prod-workflow-adapter",
+            "label": "Prod Workflow Adapter (production-workflow-adapter.log)",
+            "path": str(PRODUCTION_WORKFLOW_ADAPTER_LOG),
+        },
+        {"id": "telemetry", "label": "Telemetry Collector (telemetry.log)", "path": str(TELEMETRY_LOG)},
+        {
+            "id": "mobile-publisher",
+            "label": "Mobile Update Publisher (mobile-update-publisher.log)",
+            "path": str(MOBILE_UPDATE_PUBLISHER_LOG),
+        },
+        {"id": "core-runtime", "label": "Production Core Runtime (core-runtime.log)", "path": str(CORE_RUNTIME_LOG)},
+    ]
+
+
 def runtime_service_descriptors(project_root: Path | None = None, runtime_mode: str | None = None) -> list[dict[str, object]]:
     root = (project_root or get_project_root()).resolve()
     return [
@@ -680,6 +709,16 @@ def _runtime_listener_specs(
     )
 
 
+def pid_is_host_minknow_agent(pid: int) -> bool:
+    """Return True when pid is the host systemd MinKNOW bridge on port 18798."""
+    try:
+        cgroup = read_pid_cgroup(pid)
+        cmdline = read_pid_cmdline(pid)
+    except (FileNotFoundError, ProcessLookupError, PermissionError, OSError):
+        return False
+    return MINKNOW_HOST_AGENT_SYSTEM_SERVICE in cgroup and "bms_host_agent.py" in cmdline
+
+
 def _listener_matches_expected_owner(
     pid: int,
     owner_kind: str,
@@ -688,6 +727,8 @@ def _listener_matches_expected_owner(
     if owner_kind in {"api", "frontend", "cpu-power", "host-agent"}:
         if pid_is_biomodstack_runtime_container(pid, owner_kind, project_root):
             return True, f"managed-container-{owner_kind}", []
+        if owner_kind == "host-agent" and pid_is_host_minknow_agent(pid):
+            return True, "host-systemd-minknow-agent", []
         return False, "foreign", []
     if owner_kind in {"development-workflow-adapter", "production-workflow-adapter"}:
         lane = (
@@ -889,6 +930,130 @@ def runtime_api_listener_ownership(project_root: Path | None = None, runtime_mod
     return result
 
 
+def _system_service_is_active(service_name: str) -> bool:
+    try:
+        result = subprocess.run(
+            ["systemctl", "is-active", "--quiet", service_name],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+        )
+        return result.returncode == 0
+    except Exception:
+        return False
+
+
+def _user_unit_is_enabled(unit_name: str, project_root: Path | None = None) -> bool:
+    try:
+        result = run_systemctl("is-enabled", unit_name, check=False, project_root=project_root)
+        return result.returncode == 0
+    except Exception:
+        return False
+
+
+def _companion_services_status(project_root: Path) -> dict[str, dict[str, object]]:
+    stats_api_ready = url_is_ready(f"http://127.0.0.1:{STATS_API_PORT}/health/live", timeout_seconds=0.35)
+    stats_web_ready = url_is_ready(f"http://127.0.0.1:{STATS_WEB_PORT}/stats/", timeout_seconds=0.35)
+    studio_active = service_is_active(ATOMWORKS_STUDIO_SERVICE, project_root=project_root)
+    mobile_active = service_is_active(MOBILE_UPDATE_PUBLISHER_SERVICE, project_root=project_root)
+    minknow_active = _system_service_is_active(MINKNOW_HOST_AGENT_SYSTEM_SERVICE)
+    return {
+        "stats-toolkit": {
+            "id": "stats-toolkit",
+            "label": "Stats Toolkit",
+            "active": bool(stats_api_ready or stats_web_ready),
+            "ready": bool(stats_api_ready and stats_web_ready),
+            "port": f":{STATS_WEB_PORT} / :{STATS_API_PORT}",
+            "url": f"http://127.0.0.1:{STATS_WEB_PORT}/stats/",
+            "optional": True,
+        },
+        "atomworks-studio": {
+            "id": "atomworks-studio",
+            "label": "AtomWorks Studio",
+            "active": bool(studio_active),
+            "ready": bool(studio_active),
+            "port": f":{ATOMWORKS_STUDIO_PORT}",
+            "unit": ATOMWORKS_STUDIO_SERVICE,
+            "optional": True,
+        },
+        "mobile-publisher": {
+            "id": "mobile-publisher",
+            "label": "Mobile Publisher",
+            "active": bool(mobile_active),
+            "ready": bool(mobile_active),
+            "port": f":{MOBILE_UPDATE_PUBLISHER_PORT}",
+            "unit": MOBILE_UPDATE_PUBLISHER_SERVICE,
+            "log_id": "mobile-publisher",
+            "optional": True,
+        },
+        "minknow-host-agent": {
+            "id": "minknow-host-agent",
+            "label": "MinKNOW Host Agent",
+            "active": bool(minknow_active),
+            "ready": bool(minknow_active),
+            "port": f":{HOST_AGENT_PORT}",
+            "unit": MINKNOW_HOST_AGENT_SYSTEM_SERVICE,
+            "optional": True,
+        },
+    }
+
+
+def _dev_auto_deploy_status(project_root: Path) -> dict[str, object]:
+    active = service_is_active(DEV_SYNC_TIMER, project_root=project_root)
+    enabled = _user_unit_is_enabled(DEV_SYNC_TIMER, project_root=project_root)
+    return {
+        "timer": DEV_SYNC_TIMER,
+        "active": bool(active),
+        "enabled": bool(enabled),
+    }
+
+
+def _fast_tailnet_summary(project_root: Path) -> dict[str, object]:
+    try:
+        import biomodstack_tailnet
+
+        return biomodstack_tailnet.fast_tailnet_route_summary(project_root=project_root)
+    except Exception:
+        return {
+            "available": False,
+            "selected_environment": "local",
+            "tailnet_origin": None,
+            "serve_root_proxy": None,
+        }
+
+
+def _worker_component_status(
+    mode: str,
+    services: list[dict[str, object]],
+    project_root: Path,
+) -> dict[str, object]:
+    if mode == CONTAINER_RUNTIME_MODE:
+        active = docker_compose_service_is_running("bms-worker", project_root)
+        return {
+            "id": "worker",
+            "unit": "bms-worker",
+            "active": bool(active),
+            "ready": bool(active),
+            "state": "ready" if active else "inactive",
+            "log_ref": "docker:biomodstack-worker",
+            "log_id": "worker",
+        }
+    active = any(
+        item.get("name") == WORKER_SERVICE and bool(item.get("active"))
+        for item in services
+    )
+    return {
+        "id": "worker",
+        "unit": WORKER_SERVICE,
+        "active": bool(active),
+        "ready": bool(active),
+        "state": "ready" if active else "inactive",
+        "log_ref": str(WORKER_LOG),
+        "log_id": "worker",
+    }
+
+
 def runtime_descriptor(project_root: Path | None = None, runtime_mode: str | None = None) -> dict[str, object]:
     root = (project_root or get_project_root()).resolve()
     mode = resolve_runtime_mode(runtime_mode)
@@ -957,7 +1122,6 @@ def runtime_descriptor(project_root: Path | None = None, runtime_mode: str | Non
             ),
             "cpu-power": str(CORE_RUNTIME_LOG),
             "host-agent": str(CORE_RUNTIME_LOG),
-            "analytical-db": str(CORE_RUNTIME_LOG),
         }
         return {
             "id": component,
@@ -996,7 +1160,6 @@ def runtime_descriptor(project_root: Path | None = None, runtime_mode: str | Non
             **readiness,
             "cpu-power": component_readiness("cpu-power", required=False),
             "host-agent": component_readiness("host-agent", required=False),
-            "analytical-db": component_readiness("analytical-db", required=False),
         }
     health = {
         "api_ready": readiness["api"]["ready"],
@@ -1047,10 +1210,15 @@ def runtime_descriptor(project_root: Path | None = None, runtime_mode: str | Non
         "runtime_ownership": dict(listener_components),
         "listener_preflight": listener_preflight,
         "services": services,
+        "worker_status": _worker_component_status(mode, services, root),
+        "companion_services": _companion_services_status(root),
+        "tailnet_summary": _fast_tailnet_summary(root),
+        "dev_auto_deploy": _dev_auto_deploy_status(root),
         "logs": runtime_log_descriptors(mode),
+        "all_logs": all_runtime_log_descriptors(),
         "install_profile": dict(install_profile),
         "paths": dict(resolved_paths),
-        "electron_shell_available": bool(electron_shell_available(project_root=root)),
+        "launcher_panel_available": bool(launcher_panel_available(project_root=root)),
         "capabilities": {
             "open_in_browser": True,
             "restart_all": True,
@@ -1592,7 +1760,7 @@ def render_user_units(project_root: Path | None = None, runtime_mode: str | None
     if ont_retention_policy not in {"pod5_and_blow5", "blow5_only"}:
         raise ValueError("BMS_ONT_RAW_SIGNAL_RETENTION_POLICY must be pod5_and_blow5 or blow5_only")
     dev_adapter_limits = render_systemd_resource_boundaries(DEVELOPMENT_WORKFLOW_ADAPTER_SERVICE).replace(
-        "\n", "\n            "
+        "\n", "\n        "
     )
     api_limits = render_systemd_resource_boundaries(API_SERVICE).replace("\n", "\n        ")
     worker_limits = render_systemd_resource_boundaries(WORKER_SERVICE).replace("\n", "\n        ")
@@ -2022,13 +2190,17 @@ def daemon_reload(project_root: Path | None = None) -> None:
 def ensure_user_units(project_root: Path | None = None, runtime_mode: str | None = None) -> None:
     LOG_DIR.mkdir(parents=True, exist_ok=True)
     rotate_runtime_logs()
-    API_LOG.touch(exist_ok=True)
-    FRONTEND_LOG.touch(exist_ok=True)
-    MOBILE_UPDATE_PUBLISHER_LOG.touch(exist_ok=True)
-    WORKFLOW_ADAPTER_LOG.touch(exist_ok=True)
-    DEVELOPMENT_WORKFLOW_ADAPTER_LOG.touch(exist_ok=True)
-    PRODUCTION_WORKFLOW_ADAPTER_LOG.touch(exist_ok=True)
-    CORE_RUNTIME_LOG.touch(exist_ok=True)
+    for log_path in (
+        API_LOG,
+        WORKER_LOG,
+        FRONTEND_LOG,
+        TELEMETRY_LOG,
+        MOBILE_UPDATE_PUBLISHER_LOG,
+        DEVELOPMENT_WORKFLOW_ADAPTER_LOG,
+        PRODUCTION_WORKFLOW_ADAPTER_LOG,
+        CORE_RUNTIME_LOG,
+    ):
+        log_path.touch(exist_ok=True)
     written = install_user_units(project_root=project_root, runtime_mode=runtime_mode)
     names = [path.name for path in written if path.suffix in {".service", ".target", ".slice", ".timer"}]
     if DEVELOPMENT_WORKFLOW_ADAPTER_SERVICE not in names:
@@ -2645,7 +2817,11 @@ def start_runtime_target(
 def stop_all(project_root: Path | None = None, runtime_mode: str | None = None) -> None:
     root = (project_root or get_project_root()).resolve()
     mode = resolve_runtime_mode(runtime_mode)
-    ensure_user_units(root, runtime_mode=mode)
+    try:
+        ensure_user_units(root, runtime_mode=mode)
+    except (ServiceManagerError, OSError, RuntimeError, ValueError):
+        # Stopping must remain possible even when configuration or prerequisites are damaged.
+        pass
 
     if mode == CONTAINER_RUNTIME_MODE:
         run_systemctl("stop", TARGET_UNIT, check=False, project_root=root)
@@ -2663,6 +2839,10 @@ def stop_all(project_root: Path | None = None, runtime_mode: str | None = None) 
     if service_is_active(API_SERVICE, project_root=root):
         run_systemctl("stop", API_SERVICE, check=False, project_root=root)
         cleanup_legacy_listener("api", root, runtime_mode=mode)
+    else:
+        dev_api_pids = listener_pids(runtime_api_port(mode, project_root=root))
+        if any(matching_process_chain(pid, is_biomodstack_api_process, root) for pid in dev_api_pids):
+            cleanup_legacy_listener("api", root, runtime_mode=mode)
 
 
 @serialized_lifecycle_operation
@@ -2785,6 +2965,8 @@ def stop_api(project_root: Path | None = None, runtime_mode: str | None = None) 
 def restart_api(project_root: Path | None = None, runtime_mode: str | None = None) -> None:
     root = (project_root or get_project_root()).resolve()
     mode = resolve_runtime_mode(runtime_mode)
+    wait_timeout_seconds = runtime_http_wait_timeout_seconds(mode)
+    assert_runtime_listener_preflight(root, mode)
     ensure_user_units(root, runtime_mode=mode)
     if mode == CONTAINER_RUNTIME_MODE:
         run_core_runtime_script("restart", "bms-api", project_root=root)
@@ -2792,12 +2974,10 @@ def restart_api(project_root: Path | None = None, runtime_mode: str | None = Non
         run_systemctl("stop", API_SERVICE, check=False, project_root=root)
         cleanup_legacy_listener("api", root, runtime_mode=mode)
         run_systemctl("start", API_SERVICE, project_root=root)
-    elif service_is_active(CORE_RUNTIME_SERVICE, project_root=root):
-        run_core_runtime_script("restart", "bms-api", project_root=root)
     else:
         cleanup_legacy_listener("api", root, runtime_mode=mode)
         run_systemctl("start", API_SERVICE, project_root=root)
-    wait_for_http(runtime_api_health_url(mode, project_root=root))
+    wait_for_http(runtime_api_health_url(mode, project_root=root), timeout_seconds=wait_timeout_seconds)
 
 
 def status_lines(project_root: Path | None = None, runtime_mode: str | None = None) -> list[str]:
