@@ -3,7 +3,7 @@ import { useQuery, useQueryClient } from '@tanstack/react-query';
 import type { AxiosResponse } from 'axios';
 import type { RemoteGpuTelemetry as Telemetry, RemoteTelemetrySample } from '../lib/api';
 import { TimeSeriesPlot } from './telemetryMetricPlot';
-import { mergeRemoteTelemetry, remoteCadenceSeconds, remoteMetricSeries } from './remoteTelemetryHistory';
+import { mergeRemoteTelemetry, remoteCadenceSeconds, remoteMetricSeries, remoteTelemetryDomain } from './remoteTelemetryHistory';
 import { PanelFrame, PLOT_TICK, METRIC_COLORS, legendName, formatDuration } from './telemetryCards';
 import { loadPersistedTelemetryPreferences, TELEMETRY_PREFERENCES_EVENT } from './infraTelemetryHistory';
 
@@ -95,13 +95,11 @@ export function RemoteGpuTelemetry({ dashboardSize = 'standard', executionTarget
     const estimatedCost = hourly != null && uptimeMs != null ? uptimeMs / 3_600_000 * hourly : null;
 
     const history = telemetry.history ?? [];
-    const now = Date.now();
-    const windowStart = now - windowMinutes * 60_000;
-    const firstSample = history.map(s => Date.parse(s.observed_at ?? '')).find(Number.isFinite);
-    // A young worker fills the chart with what it has instead of an empty hour.
-    const collecting = firstSample != null && firstSample > windowStart;
-    const sampleMs = (telemetry.sample_interval_seconds ?? REMOTE_SAMPLE_MS / 1000) * 1000;
-    const xDomain: [number, number] = [collecting ? Math.min(firstSample!, now - sampleMs) : windowStart, now];
+    const { xDomain, collecting, historySpanMs } = remoteTelemetryDomain(
+        history,
+        windowMinutes,
+        telemetry.sample_interval_seconds,
+    );
     const latest = history.at(-1);
 
     type Strip = { title: string; suffix: string; color: string; label: string; current: string; decimals?: number; value: (s: RemoteTelemetrySample) => number | null | undefined; range?: [number, number] };
@@ -134,7 +132,7 @@ export function RemoteGpuTelemetry({ dashboardSize = 'standard', executionTarget
                     <span className="text-sm font-semibold text-[var(--text-primary)]">{formatProviderLabel(targetProvider)} instance {telemetry.target.provider_instance_id}</span>
                     <span className="ml-2" title={`Read-only. The worker reports every ${remoteCadenceSeconds(telemetry.sample_interval_seconds)} seconds and keeps one hour of history.`}>
                         {telemetry.observed_at ? `updated ${new Date(telemetry.observed_at).toLocaleTimeString([], { hour12: false })}` : 'waiting for first sample'}
-                        {collecting ? ` · ${formatDuration(now - firstSample!)} of history` : ''}
+                        {collecting ? ` · ${formatDuration(historySpanMs)} of history` : ''}
                     </span>
                 </div>
                 <div className="tabular-nums" title={estimatedCost != null ? `Estimated session cost $${estimatedCost.toFixed(2)}` : undefined}>

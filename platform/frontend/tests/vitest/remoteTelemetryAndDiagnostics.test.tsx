@@ -12,6 +12,7 @@ import {
     mergeRemoteTelemetry,
     remoteCadenceSeconds,
     remoteMetricSeries,
+    remoteTelemetryDomain,
 } from '../../src/components/remoteTelemetryHistory';
 import {
     api,
@@ -144,6 +145,32 @@ describe('remoteTelemetryHistory helpers', () => {
         expect(remoteCadenceSeconds(30)).toBe(30);
         expect(remoteCadenceSeconds(undefined)).toBe(10);
         expect(remoteCadenceSeconds(0)).toBe(10);
+    });
+
+    it('anchors xDomain right edge to latest sample while fresh and advances to now on outage', () => {
+        const base = 1_700_000_000_000;
+        const mk = (seq: number, offsetMs: number): RemoteTelemetrySample => ({
+            sequence: seq,
+            observed_at: new Date(base + offsetMs).toISOString(),
+            available: true,
+            gpus: [],
+        });
+        const young = [mk(1, 0), mk(2, 10_000), mk(3, 60_000)];
+        const fresh = remoteTelemetryDomain(young, 3, 10, base + 69_000);
+        expect(fresh.collecting).toBe(true);
+        expect(fresh.xDomain).toEqual([base, base + 60_000]);
+        expect(fresh.historySpanMs).toBe(60_000);
+
+        const single = remoteTelemetryDomain([mk(1, 60_000)], 3, 10, base + 65_000);
+        expect(single.xDomain).toEqual([base + 50_000, base + 60_000]);
+
+        const full = [mk(1, 0), mk(2, 240_000)];
+        const fullDomain = remoteTelemetryDomain(full, 3, 10, base + 248_000);
+        expect(fullDomain.collecting).toBe(false);
+        expect(fullDomain.xDomain).toEqual([base + 60_000, base + 240_000]);
+
+        const stale = remoteTelemetryDomain(young, 3, 10, base + 100_000);
+        expect(stale.xDomain).toEqual([base, base + 100_000]);
     });
 });
 

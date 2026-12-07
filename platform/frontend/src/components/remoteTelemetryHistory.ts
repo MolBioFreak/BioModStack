@@ -37,3 +37,45 @@ export function remoteMetricSeries(history: RemoteTelemetrySample[], value: (sam
     }
     return { x, y };
 }
+
+export interface RemoteTelemetryDomain {
+    xDomain: [number, number];
+    collecting: boolean;
+    historySpanMs: number;
+}
+
+export function remoteTelemetryDomain(
+    history: RemoteTelemetrySample[],
+    windowMinutes: number,
+    intervalSeconds?: number | null,
+    now: number = Date.now(),
+): RemoteTelemetryDomain {
+    const sampleMs = remoteCadenceSeconds(intervalSeconds) * 1000;
+    const gapMs = remoteGapMs(intervalSeconds);
+    const windowMs = Math.max(sampleMs, windowMinutes * 60_000);
+
+    let firstSample: number | null = null;
+    let lastSample: number | null = null;
+    for (const sample of history) {
+        const time = Date.parse(sample.observed_at ?? '');
+        if (!Number.isFinite(time)) continue;
+        if (firstSample == null || time < firstSample) firstSample = time;
+        if (lastSample == null || time > lastSample) lastSample = time;
+    }
+
+    // Anchor the right edge to the newest sample while reporting is healthy so
+    // traces stay flush against the right edge instead of drifting left between
+    // polls; only advance to `now` when a real outage exceeds the gap threshold.
+    const isFresh = lastSample != null && now - lastSample <= gapMs;
+    const domainEnd = isFresh ? lastSample! : now;
+    const windowStart = domainEnd - windowMs;
+    const collecting = firstSample != null && firstSample > windowStart;
+    const domainStart = collecting ? Math.min(firstSample!, domainEnd - sampleMs) : windowStart;
+    const historySpanMs = firstSample != null ? Math.max(0, domainEnd - firstSample) : 0;
+
+    return {
+        xDomain: [domainStart, domainEnd],
+        collecting,
+        historySpanMs,
+    };
+}
