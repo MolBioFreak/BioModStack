@@ -8,6 +8,7 @@ transport; no metadata, identity, result or byte is rewritten or injected.
 Physical leaves were inert at capture: this is software receiving evidence,
 not liquid/thermal/scientific qualification.
 """
+import functools
 import gzip
 from hashlib import sha256
 from ipaddress import ip_address
@@ -25,7 +26,7 @@ FIXTURES = Path(__file__).parent / "fixtures/bioxp_methods/final-close"
 MANIFEST_BYTES = (FIXTURES / "manifest.json").read_bytes()
 MANIFEST = json.loads(MANIFEST_BYTES)
 EXPORTS = {Path(e["file"]).name: e for e in MANIFEST["exports"]}
-PRODUCER_MANIFEST_SHA256 = "beb25ddcba18564c0fcaab485fb4a0497578d256c9f68192aa1a640f1a59d004"
+PRODUCER_MANIFEST_SHA256 = "18d2df90d9820f7da976deff9a08a97f7cd81fca6235dffa5aeaa37734588df3"
 ROBOT_COMMIT = "8f9f9a60d651665a1119e9ba3877de82a126345e"  # robot-release commit of final_method_close
 
 
@@ -63,6 +64,7 @@ def element_bytes(array, index):
             return text[start:pos].encode("utf-8")
 
 
+@functools.lru_cache(maxsize=None)
 def wrapper(name):
     entry = EXPORTS[name]
     compressed = (FIXTURES / entry["file"]).read_bytes()
@@ -161,7 +163,12 @@ async def test_final_facade_snapshot_report_clone_recovery_save(store, name, mem
         assert evidence["initial_state_presence"] == ("submitted" if "initial_state" in facade else "omitted")
         state = job["execution"]["runtime_state"]
         assert report["action_results"] == state["action_results"]
-        assert report["workflow"] == state["workflow"]
+        expected_workflow = (
+            {"attempt": None, "native_action_id": None, **state["workflow"]}
+            if isinstance(state["workflow"], dict)
+            else state["workflow"]
+        )
+        assert report["workflow"] == expected_workflow
         assert report["events"] == state["events"]
         actions = [a for s in document["stages"] for a in s["actions"]]
         reported = {c["action_id"]: c for o in report["occurrences"] for c in o["children"]}

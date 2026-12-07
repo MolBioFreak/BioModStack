@@ -55,7 +55,7 @@ def test_resolve_anarcii_runtime_falls_back_to_cpu_without_compatible_gpu(monkey
         "services.anarcii_runtime.get_host_gpus",
         lambda: (
             HostGPU(index=0, name="RTX 5090", compute_capability="12.0", sm_token="sm_120"),
-            HostGPU(index=1, name="RTX 5060 Ti", compute_capability="12.0", sm_token="sm_120"),
+            HostGPU(index=1, name="Synthetic sm_120 GPU", compute_capability="12.0", sm_token="sm_120"),
         ),
     )
     monkeypatch.setattr(

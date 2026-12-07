@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "derived_from": "platform/api/tests/fixtures/frustratometer/real_1ubq/pdb/1UBQ.done/FrustrationData/1UBQ.pdb",
-  "gpu": "NVIDIA GeForce RTX 5060 Ti",
+  "gpu": "synthetic-reference-gpu",
   "sif_sha256": "c282d7d5d12147ee195585719cd761ff836b80beb344e3451a295939db692218",
   "selected_chains": [
     "A",

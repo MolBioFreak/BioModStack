@@ -69,12 +69,12 @@ function exactCurrentSelectionReceipt(environment) {
       sequence_parent_foreign_key_current: true, status: 'healthy',
     },
     molbio_ngs: {
-      status: 'healthy', exists: true, path: '/srv/.biomodstack-dev/molbio_ngs.db',
+      status: 'healthy', exists: true, path: '/srv/bms-state-dev/molbio_ngs.db',
       journal_mode: 'wal', synchronous: 2, foreign_keys: true,
       migration: {
         version: 4, name: 'molbio_ngs_versioned_bindings_ordered_outbox_v4',
         checksum: '4'.repeat(64), description: 'Current governed NGS schema',
-        applied_at: '2026-08-14T20:02:13.154054+00:00',
+        applied_at: '2026-01-01T00:00:00+00:00',
       },
       attestation: {
         ok: true,
@@ -352,8 +352,8 @@ function exactCurrentSelectionReceipt(environment) {
       systemd_service: 'biomodstack-api.service',
       source_root: apiRoot,
       source_revision: developmentRevision,
-      state_root: '/srv/.biomodstack-dev',
-      database_path: '/srv/.biomodstack-dev/biomodstack.db',
+      state_root: '/srv/bms-state-dev',
+      database_path: '/srv/bms-state-dev/biomodstack.db',
     };
     receipt.api_listeners = [apiReport];
     delete receipt.managed_api_runtime;

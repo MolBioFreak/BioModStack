@@ -1,15 +1,14 @@
-"""Workstation: generate independent expectations, then exercise the deployed UI.
+"""Generate independent barcode-squiggle expectations and verify them against a running BMS UI.
 
-D=$HOME/.cache/ont-gap-close/final-batch
-S=scripts/accept_barcode_squiggle.py
-O=$HOME/.cache/ont-gap-close/squiggle-handoff
-~/.local/share/bms-api-test-venv/bin/python "$S" expected "$D/managed-retry2/child.json" "$D/source-readback.json" "$O/expected.json"
-uv run --offline --with playwright python "$S" browser "$O/expected.json" "$D/session.jar" "$O/browser"
+Example usage:
+  python3 scripts/accept_barcode_squiggle.py expected <child.json> <parent.json> <expected.json>
+  python3 scripts/accept_barcode_squiggle.py browser <expected.json> <session.jar> <output_dir> --origin http://127.0.0.1:18082
 """
 import argparse
 import hashlib
 import http.cookiejar
 import json
+import os
 import re
 import shutil
 from pathlib import Path
@@ -59,11 +58,13 @@ def browser(args):
 
     oracle = json.loads(args.expected.read_text())
     job = oracle['child']
-    origin = 'http://127.0.0.1:18082'
+    origin = (getattr(args, 'origin', None) or os.environ.get('BMS_UI_ORIGIN') or 'http://127.0.0.1:18082').rstrip('/')
     base = f'/api/jobs/{job}/ngs-squiggle/reads'
     args.output.mkdir(exist_ok=False)
+    chrome_bin = shutil.which('google-chrome') or shutil.which('chromium') or shutil.which('chromium-browser')
+    launch_kwargs = {'executable_path': chrome_bin} if chrome_bin else {}
     with sync_playwright() as pw:
-        chrome = pw.chromium.launch(executable_path=shutil.which('google-chrome'))
+        chrome = pw.chromium.launch(**launch_kwargs)
         context = chrome.new_context(viewport={'width': 1600, 'height': 1100})
         jar = http.cookiejar.MozillaCookieJar(str(args.jar))
         jar.load(ignore_discard=True)
@@ -133,5 +134,7 @@ if __name__ == '__main__':
         sub = commands.add_parser(mode)
         for name in names:
             sub.add_argument(name, type=Path)
+        if mode == 'browser':
+            sub.add_argument('--origin', default=None, help='BMS UI origin (defaults to BMS_UI_ORIGIN or http://127.0.0.1:18082)')
     args = parser.parse_args()
     (expected if args.mode == 'expected' else browser)(args)

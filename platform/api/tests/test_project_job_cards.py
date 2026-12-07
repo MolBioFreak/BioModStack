@@ -593,6 +593,8 @@ async def test_c3_dispatch_guards_remote_approval_and_idempotency(tmp_path: Path
 # =============================================================================
 
 def _prepare_md_and_cm_offline(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[dict, dict, ConformationalMappingSource]:
+    # Explicitly enable the experimental MD workflow gate so clean CI/empty-HOME runs do not depend on host config.
+    monkeypatch.setenv("BMS_FEATURE_MOLECULAR_DYNAMICS", "1")
     # MD catalog + runtime identity + starting structure upload
     cat = _catalog()
     monkeypatch.setattr(md_router, "get_chemistry_catalog", lambda: cat)
@@ -950,61 +952,124 @@ async def test_c5_unqueue_remote_hidden_custody_and_409_guards(tmp_path: Path, m
 
 
 # =============================================================================
-# C7 & C8: Read-Only Scratch Copy of Live Dev DBs (Setup Import + Project Hub Counts)
+# C7 & C8: Read-Only Synthetic Scratch DBs (Setup Import + Project Hub Counts)
 # =============================================================================
+
+async def _seed_workflow_setup_context(
+    exp_session: AsyncSession,
+    *,
+    project_id: str,
+    setup_id: str,
+    display_name: str,
+    capability_id: str,
+    setup_destination: str,
+    model_id: str,
+    lifecycle_state: str = "open",
+    params: dict | None = None,
+) -> None:
+    exp_id = f"exp-{setup_id}"
+    dom_id = f"dom-{setup_id}"
+    wf_id = f"wf-{setup_id}"
+    rev_id = f"rev-{setup_id}"
+    for rid, kind, parent in (
+        (exp_id, "experiment", project_id),
+        (dom_id, "domain_experiment", project_id),
+        (wf_id, "workflow", project_id),
+        (setup_id, "workflow_setup_context", project_id),
+        (rev_id, "revision", project_id),
+    ):
+        exp_session.add(
+            ExperimentResource(
+                id=rid,
+                kind=kind,
+                workspace_id=project_id,
+                lifecycle_owner_id=parent,
+            )
+        )
+    await exp_session.flush()
+    exp_session.add(
+        ExperimentRevision(
+            resource_id=rev_id,
+            subject_id=wf_id,
+            revision_number=1,
+            parent_revision_id=None,
+            schema_name="bms.workflow.v1",
+            schema_version="1.0",
+            canonical_payload=json.dumps({"name": display_name}, sort_keys=True),
+            payload_sha256=hashlib.sha256(rev_id.encode()).hexdigest(),
+            dependency_graph_sha256="0" * 64,
+            provenance_json="{}",
+        )
+    )
+    await exp_session.flush()
+    exp_session.add(
+        ExperimentAggregateHead(
+            aggregate_id=wf_id,
+            aggregate_kind="workflow",
+            workspace_id=project_id,
+            parent_id=project_id,
+            current_revision_id=rev_id,
+            head_generation=1,
+            lifecycle_state="active",
+            display_name=display_name,
+            description="",
+        )
+    )
+    await exp_session.flush()
+    draft_payload = {
+        "editor_state": {"system_name": display_name},
+        "native_job_request": {
+            "name": display_name,
+            "model_id": model_id,
+            "mode": "predict" if model_id == "protenix" else "design",
+            "params": params or {"sequence": "MQIFVKTLTG", "num_samples": 1},
+        },
+    }
+    draft_json = json.dumps(draft_payload, sort_keys=True)
+    contract_json = json.dumps({"capability": {"label": display_name}, "parameter_schema": {}}, sort_keys=True)
+    exp_session.add(
+        ExperimentWorkflowSetupContext(
+            setup_context_id=setup_id,
+            project_id=project_id,
+            global_experiment_id=exp_id,
+            domain_experiment_id=dom_id,
+            workflow_id=wf_id,
+            relationship_kind="primary",
+            capability_id=capability_id,
+            capability_contract_json=contract_json,
+            capability_contract_sha256=hashlib.sha256(contract_json.encode()).hexdigest(),
+            setup_destination=setup_destination,
+            draft_json=draft_json,
+            draft_sha256=hashlib.sha256(draft_json.encode()).hexdigest(),
+            generation=1,
+            validation_state="ready",
+            lifecycle_state=lifecycle_state,
+        )
+    )
+
 
 @pytest.mark.asyncio
 async def test_c7_c8_live_dev_db_scratch_copy_setup_import_and_project_hub(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
-    dev_dir = Path.home() / ".biomodstack-dev"
-    live_core = dev_dir / "biomodstack.db"
-    live_exp = dev_dir / "experiments.db"
-    if not (live_core.is_file() and live_exp.is_file()):
-        pytest.skip("Local dev SQLite databases not present on this host")
-
+    """Self-contained synthetic C7/C8 check: idempotent setup import, hub counts, and read-only experiments.db."""
     scratch_core = tmp_path / "biomodstack.db"
     scratch_exp = tmp_path / "experiments.db"
-    # Read-only sqlite3 backup into scratch tmp_path (never touch live DBs)
-    for src_path, dst_path in ((live_core, scratch_core), (live_exp, scratch_exp)):
-        src_conn = sqlite3.connect(f"file:{src_path}?mode=ro", uri=True)
-        dst_conn = sqlite3.connect(str(dst_path))
-        try:
-            src_conn.backup(dst_conn)
-        finally:
-            dst_conn.close()
-            src_conn.close()
-
-    exp_sha_before = hashlib.sha256(scratch_exp.read_bytes()).hexdigest()
-
-    # Inspect exact open setup counts in copied experiments.db
-    zf_pid = "6006c2d8-e690-4a45-8c15-2ff0dd4520e8"
-    kras_pid = "2384ffcf-475e-45ed-b070-f458783f3f08"
-    with sqlite3.connect(str(scratch_exp)) as ec:
-        zf_open_count = ec.execute(
-            "SELECT COUNT(*) FROM workflow_setup_contexts WHERE project_id=? AND deleted_at IS NULL AND lifecycle_state='open'",
-            (zf_pid,),
-        ).fetchone()[0]
-        zf_total_protenix = ec.execute(
-            "SELECT COUNT(*) FROM workflow_setup_contexts WHERE project_id=? AND deleted_at IS NULL AND capability_id='protein.structure_prediction.protenix_v2'",
-            (zf_pid,),
-        ).fetchone()[0]
-        kras_open_count = ec.execute(
-            "SELECT COUNT(*) FROM workflow_setup_contexts WHERE project_id=? AND deleted_at IS NULL AND lifecycle_state='open'",
-            (kras_pid,),
-        ).fetchone()[0]
-    assert zf_total_protenix == 28
-    assert zf_open_count >= 1
-    assert kras_open_count == 1
+    protenix_pid = "proj-c7-protenix-batch"
+    binder_pid = "proj-c7-binder-single"
 
     e_core = create_async_engine(f"sqlite+aiosqlite:///{scratch_core}")
     e_exp = create_async_engine(f"sqlite+aiosqlite:///{scratch_exp}")
     e_mol = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'mol.db'}")
     e_ngs = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'ngs.db'}")
     _enable_fk(e_core)
+    _enable_fk(e_exp)
     try:
         async with e_core.begin() as conn:
+            await conn.run_sync(CoreBase.metadata.create_all)
             await ensure_project_job_cards_tables(conn)
+        async with e_exp.begin() as conn:
+            await conn.run_sync(ExperimentBase.metadata.create_all)
         async with e_mol.begin() as conn:
             await conn.run_sync(MolBioBase.metadata.create_all)
         async with e_ngs.begin() as conn:
@@ -1015,6 +1080,70 @@ async def test_c7_c8_live_dev_db_scratch_copy_setup_import_and_project_hub(
         mol_sf = async_sessionmaker(e_mol, class_=AsyncSession, expire_on_commit=False)
         ngs_sf = async_sessionmaker(e_ngs, class_=AsyncSession, expire_on_commit=False)
 
+        async with exp_sf() as s_exp:
+            await _seed_project(s_exp, project_id=protenix_pid, name="Synthetic Protenix Cohort")
+            await _seed_project(s_exp, project_id=binder_pid, name="Synthetic Binder Design")
+            for idx in range(3):
+                await _seed_workflow_setup_context(
+                    s_exp,
+                    project_id=protenix_pid,
+                    setup_id=f"sc-protenix-open-{idx}",
+                    display_name=f"Protenix Setup {idx + 1}",
+                    capability_id="protein.structure_prediction.protenix_v2",
+                    setup_destination="/submit?template=structure_prediction&pred_method=protenix",
+                    model_id="protenix",
+                    lifecycle_state="open",
+                )
+            await _seed_workflow_setup_context(
+                s_exp,
+                project_id=protenix_pid,
+                setup_id="sc-protenix-submitted-0",
+                display_name="Protenix Submitted Setup",
+                capability_id="protein.structure_prediction.protenix_v2",
+                setup_destination="/submit?template=structure_prediction&pred_method=protenix",
+                model_id="protenix",
+                lifecycle_state="submitted",
+            )
+            await _seed_workflow_setup_context(
+                s_exp,
+                project_id=binder_pid,
+                setup_id="sc-bindcraft2-open-0",
+                display_name="BindCraft2 Target Setup",
+                capability_id="protein.binder_design.bindcraft2",
+                setup_destination="/submit?template=binder_design&model=bindcraft2",
+                model_id="bindcraft2",
+                lifecycle_state="open",
+                params={
+                    "bindcraft2_settings": {
+                        "targets": [{"name": "synthetic_target", "chains": "A"}],
+                        "binder_lengths": [60, 90],
+                        "number_of_final_designs": 2,
+                    }
+                },
+            )
+            await s_exp.commit()
+
+        # Close writer connections before snapshotting experiments.db so WAL/pages are flushed
+        await e_exp.dispose()
+        exp_sha_before = hashlib.sha256(scratch_exp.read_bytes()).hexdigest()
+
+        with sqlite3.connect(str(scratch_exp)) as ec:
+            protenix_open_count = ec.execute(
+                "SELECT COUNT(*) FROM workflow_setup_contexts WHERE project_id=? AND deleted_at IS NULL AND lifecycle_state='open'",
+                (protenix_pid,),
+            ).fetchone()[0]
+            protenix_total = ec.execute(
+                "SELECT COUNT(*) FROM workflow_setup_contexts WHERE project_id=? AND deleted_at IS NULL AND capability_id='protein.structure_prediction.protenix_v2'",
+                (protenix_pid,),
+            ).fetchone()[0]
+            binder_open_count = ec.execute(
+                "SELECT COUNT(*) FROM workflow_setup_contexts WHERE project_id=? AND deleted_at IS NULL AND lifecycle_state='open'",
+                (binder_pid,),
+            ).fetchone()[0]
+        assert protenix_total == 4
+        assert protenix_open_count == 3
+        assert binder_open_count == 1
+
         results_dir = tmp_path / "bms_results"
         results_dir.mkdir(parents=True, exist_ok=True)
         monkeypatch.setattr(job_submission, "get_results_dir", lambda: results_dir)
@@ -1022,11 +1151,11 @@ async def test_c7_c8_live_dev_db_scratch_copy_setup_import_and_project_hub(
 
         # Baseline Project Hub counts before importing or dispatching cards
         async with exp_sf() as s_exp, core_sf() as s_core, ngs_sf() as s_ngs, mol_sf() as s_mol:
-            base_hub_zf = await get_project_hub_payload(None, s_exp, s_core, s_ngs, s_mol, project_id=zf_pid, limit=500)
-            base_counts = await get_projects_summary_counts(s_exp, s_ngs, s_mol, [zf_pid, kras_pid], core_session=s_core)
-        assert base_hub_zf is not None
-        base_in_silico_zf = base_hub_zf["counts"]["in_silico"]
-        assert base_counts[zf_pid]["job_cards"] == 0
+            base_hub_px = await get_project_hub_payload(None, s_exp, s_core, s_ngs, s_mol, project_id=protenix_pid, limit=500)
+            base_counts = await get_projects_summary_counts(s_exp, s_ngs, s_mol, [protenix_pid, binder_pid], core_session=s_core)
+        assert base_hub_px is not None
+        base_in_silico_px = base_hub_px["counts"]["in_silico"]
+        assert base_counts[protenix_pid]["job_cards"] == 0
 
         app = FastAPI()
         app.include_router(pjc_router.router)
@@ -1039,59 +1168,59 @@ async def test_c7_c8_live_dev_db_scratch_copy_setup_import_and_project_hub(
 
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://testserver") as client:
             # Pure read-only GET surfaces unimported setups and writes zero rows
-            r_get_zf = await client.get(f"/api/projects/{zf_pid}/job-cards")
-            assert r_get_zf.status_code == 200
-            d_zf = r_get_zf.json()
-            assert d_zf["cards"] == []
-            assert len(d_zf["unimported_setups"]) == zf_open_count
+            r_get_px = await client.get(f"/api/projects/{protenix_pid}/job-cards")
+            assert r_get_px.status_code == 200
+            d_px = r_get_px.json()
+            assert d_px["cards"] == []
+            assert len(d_px["unimported_setups"]) == protenix_open_count
 
-            r_get_kras = await client.get(f"/api/projects/{kras_pid}/job-cards")
-            assert r_get_kras.status_code == 200
-            assert len(r_get_kras.json()["unimported_setups"]) == kras_open_count
+            r_get_bc = await client.get(f"/api/projects/{binder_pid}/job-cards")
+            assert r_get_bc.status_code == 200
+            assert len(r_get_bc.json()["unimported_setups"]) == binder_open_count
 
-            # Idempotent import of Zebrafish Protenix setups
-            imp_zf_1 = (await client.post(f"/api/projects/{zf_pid}/job-cards/import-setups", json={"card_state": "staged"})).json()
-            assert imp_zf_1["imported_count"] == zf_open_count and imp_zf_1["skipped_count"] == 0
-            assert all(c["model_id"] == "protenix" and c["native_route"].startswith("/submit") and c["settings_summary"] for c in imp_zf_1["cards"])
-            imp_zf_2 = (await client.post(f"/api/projects/{zf_pid}/job-cards/import-setups", json={"card_state": "staged"})).json()
-            assert imp_zf_2["imported_count"] == 0 and imp_zf_2["skipped_count"] == zf_open_count
+            # Idempotent import of Protenix setups
+            imp_px_1 = (await client.post(f"/api/projects/{protenix_pid}/job-cards/import-setups", json={"card_state": "staged"})).json()
+            assert imp_px_1["imported_count"] == protenix_open_count and imp_px_1["skipped_count"] == 0
+            assert all(c["model_id"] == "protenix" and c["native_route"].startswith("/submit") and c["settings_summary"] for c in imp_px_1["cards"])
+            imp_px_2 = (await client.post(f"/api/projects/{protenix_pid}/job-cards/import-setups", json={"card_state": "staged"})).json()
+            assert imp_px_2["imported_count"] == 0 and imp_px_2["skipped_count"] == protenix_open_count
 
-            # Idempotent import of KRAS BindCraft2 setup
-            imp_kras_1 = (await client.post(f"/api/projects/{kras_pid}/job-cards/import-setups", json={"card_state": "draft"})).json()
-            assert imp_kras_1["imported_count"] == 1 and imp_kras_1["skipped_count"] == 0
-            assert imp_kras_1["cards"][0]["model_id"] == "bindcraft2"
-            assert imp_kras_1["cards"][0]["settings_summary"]
-            imp_kras_2 = (await client.post(f"/api/projects/{kras_pid}/job-cards/import-setups", json={"card_state": "draft"})).json()
-            assert imp_kras_2["imported_count"] == 0 and imp_kras_2["skipped_count"] == 1
+            # Idempotent import of BindCraft2 setup
+            imp_bc_1 = (await client.post(f"/api/projects/{binder_pid}/job-cards/import-setups", json={"card_state": "draft"})).json()
+            assert imp_bc_1["imported_count"] == 1 and imp_bc_1["skipped_count"] == 0
+            assert imp_bc_1["cards"][0]["model_id"] == "bindcraft2"
+            assert imp_bc_1["cards"][0]["settings_summary"]
+            imp_bc_2 = (await client.post(f"/api/projects/{binder_pid}/job-cards/import-setups", json={"card_state": "draft"})).json()
+            assert imp_bc_2["imported_count"] == 0 and imp_bc_2["skipped_count"] == 1
 
             # After importing cards (no jobs dispatched yet), pre-existing in_silico hub counts stay exact
             async with exp_sf() as s_exp, core_sf() as s_core, ngs_sf() as s_ngs, mol_sf() as s_mol:
-                hub_after_imp = await get_project_hub_payload(None, s_exp, s_core, s_ngs, s_mol, project_id=zf_pid, limit=500)
-                counts_after_imp = await get_projects_summary_counts(s_exp, s_ngs, s_mol, [zf_pid, kras_pid], core_session=s_core)
-            assert hub_after_imp["counts"]["in_silico"] == base_in_silico_zf
-            assert hub_after_imp["counts"]["job_cards"] == zf_open_count
-            assert counts_after_imp[zf_pid]["in_silico"] == base_counts[zf_pid]["in_silico"]
-            assert counts_after_imp[zf_pid]["job_cards"] == zf_open_count
-            assert counts_after_imp[kras_pid]["job_cards"] == 1
+                hub_after_imp = await get_project_hub_payload(None, s_exp, s_core, s_ngs, s_mol, project_id=protenix_pid, limit=500)
+                counts_after_imp = await get_projects_summary_counts(s_exp, s_ngs, s_mol, [protenix_pid, binder_pid], core_session=s_core)
+            assert hub_after_imp["counts"]["in_silico"] == base_in_silico_px
+            assert hub_after_imp["counts"]["job_cards"] == protenix_open_count
+            assert counts_after_imp[protenix_pid]["in_silico"] == base_counts[protenix_pid]["in_silico"]
+            assert counts_after_imp[protenix_pid]["job_cards"] == protenix_open_count
+            assert counts_after_imp[binder_pid]["job_cards"] == 1
 
-            # Dispatch a card in ZF, verify visible once in Project Hub & counts, deduplicated against receipts, absent after unqueue
-            c_new = (await client.post(f"/api/projects/{zf_pid}/job-cards", json=_esmfold_card_body("ZF Hub Card", card_state="staged"))).json()
-            dispatched_jid = (await client.post(f"/api/projects/{zf_pid}/job-cards/dispatch", json={"card_ids": [c_new["id"]]})).json()["submitted"][0]["job_id"]
+            # Dispatch a card, verify visible once in Project Hub & counts, absent after unqueue
+            c_new = (await client.post(f"/api/projects/{protenix_pid}/job-cards", json=_esmfold_card_body("Synthetic Hub Card", card_state="staged"))).json()
+            dispatched_jid = (await client.post(f"/api/projects/{protenix_pid}/job-cards/dispatch", json={"card_ids": [c_new["id"]]})).json()["submitted"][0]["job_id"]
 
             async with exp_sf() as s_exp, core_sf() as s_core, ngs_sf() as s_ngs, mol_sf() as s_mol:
-                hub_with_job = await get_project_hub_payload(None, s_exp, s_core, s_ngs, s_mol, project_id=zf_pid, limit=500)
-                counts_with_job = await get_projects_summary_counts(s_exp, s_ngs, s_mol, [zf_pid], core_session=s_core)
-            assert hub_with_job["counts"]["in_silico"] == base_in_silico_zf + 1
-            assert counts_with_job[zf_pid]["in_silico"] == base_counts[zf_pid]["in_silico"] + 1
+                hub_with_job = await get_project_hub_payload(None, s_exp, s_core, s_ngs, s_mol, project_id=protenix_pid, limit=500)
+                counts_with_job = await get_projects_summary_counts(s_exp, s_ngs, s_mol, [protenix_pid], core_session=s_core)
+            assert hub_with_job["counts"]["in_silico"] == base_in_silico_px + 1
+            assert counts_with_job[protenix_pid]["in_silico"] == base_counts[protenix_pid]["in_silico"] + 1
             assert sum(1 for i in hub_with_job["sections"]["in_silico"] if i["id"] == dispatched_jid) == 1
 
             # Unqueue removes job from Project Hub & counts
-            assert (await client.post(f"/api/projects/{zf_pid}/job-cards/{c_new['id']}/unqueue")).status_code == 200
+            assert (await client.post(f"/api/projects/{protenix_pid}/job-cards/{c_new['id']}/unqueue")).status_code == 200
             async with exp_sf() as s_exp, core_sf() as s_core, ngs_sf() as s_ngs, mol_sf() as s_mol:
-                hub_after_unq = await get_project_hub_payload(None, s_exp, s_core, s_ngs, s_mol, project_id=zf_pid, limit=500)
-                counts_after_unq = await get_projects_summary_counts(s_exp, s_ngs, s_mol, [zf_pid], core_session=s_core)
-            assert hub_after_unq["counts"]["in_silico"] == base_in_silico_zf
-            assert counts_after_unq[zf_pid]["in_silico"] == base_counts[zf_pid]["in_silico"]
+                hub_after_unq = await get_project_hub_payload(None, s_exp, s_core, s_ngs, s_mol, project_id=protenix_pid, limit=500)
+                counts_after_unq = await get_projects_summary_counts(s_exp, s_ngs, s_mol, [protenix_pid], core_session=s_core)
+            assert hub_after_unq["counts"]["in_silico"] == base_in_silico_px
+            assert counts_after_unq[protenix_pid]["in_silico"] == base_counts[protenix_pid]["in_silico"]
             assert not any(i["id"] == dispatched_jid for i in hub_after_unq["sections"]["in_silico"])
 
         # experiments.db was NEVER mutated (byte-for-byte identical)

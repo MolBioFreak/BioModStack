@@ -97,6 +97,15 @@ htmlcov/
 *.db-journal
 *.sqlite-journal
 *.sqlite3-journal
+*.duckdb
+*.duckdb.wal
+
+# Local analytical / sequencing outputs that belong in runtime storage, not git.
+*.parquet
+*.pod5
+*.blow5
+*.bam
+*.bai
 
 # Local literature collection and editor metadata.
 /.ngs_latest_papers/

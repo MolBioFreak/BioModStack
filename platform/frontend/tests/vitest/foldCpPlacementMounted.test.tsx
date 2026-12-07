@@ -18,10 +18,10 @@ vi.mock('../../src/lib/useSystemStatus', () => ({ useSystemStatus: () => ({ data
 ] } }, dataUpdatedAt: Date.now(), isError: false, isLoading: false }) }));
 const text = (n: ReactTestInstance): string => n.children.map(c => typeof c === 'string' ? c : text(c)).join('');
 const flush = async () => { await act(async () => { await new Promise(r => setTimeout(r, 5)); }); };
-const targets = ['one', 'two'].map(id => ({ id: `vast:${id}`, name: id, active: true, state: 'ready', capabilities: { gpu_count: 4, gpu_name: 'RTX 5060 Ti' } }));
+const targets = ['one', 'two'].map(id => ({ id: `vast:${id}`, name: id, active: true, state: 'ready', capabilities: { gpu_count: 4, gpu_name: 'Synthetic GPU' } }));
 const telemetry = (id: string, indices = [0, 1, 2, 3]) => ({ source: 'active_vast', available: true,
     observed_at: new Date().toISOString(), target: targets.find(t => t.id === id), gpus: indices.map(index => ({
-        id: `${id}:gpu:${index}`, execution_target_id: id, index, uuid: `GPU-${index}`, name: 'RTX 5060 Ti',
+        id: `${id}:gpu:${index}`, execution_target_id: id, index, uuid: `GPU-${index}`, name: 'Synthetic GPU',
         utilization: 0, memory_used_mb: 0, memory_total_mb: 16384, temperature: 30, power_draw_w: 10,
         controls: { fan: false, power: false },
     })) });
@@ -251,7 +251,7 @@ it('actual Structure picker replaces local saved placement and sends four remote
     expect(reads).toContain('vast:one');
     expect(text(renderer.root)).not.toContain('Local GPU');
     expect(preview().params).toMatchObject({ bcp_gpu_ids: '0,1,2,3', bcp_size_cp: 4, lock_gpus: false, boltz_num_samples: 1 });
-    for (const ordinal of [1, 2, 3, 4]) await click(`RTX 5060 Ti #${ordinal}`);
+    for (const ordinal of [1, 2, 3, 4]) await click(`Synthetic GPU #${ordinal}`);
     expect(preview().params.pinned_gpus).toEqual([0, 1, 2, 3]);
     await click('Launch Prediction');
     expect(posts).toHaveLength(1);

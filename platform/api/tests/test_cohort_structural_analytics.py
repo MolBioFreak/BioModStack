@@ -390,7 +390,7 @@ async def test_paralogs_5aa_indel_low_plddt_tail_kabsch_and_canonical_axis(
     monkeypatch.setattr("services.stats_toolkit_client.get_stats_toolkit_client", lambda **_: server.client())
     monkeypatch.setenv(
         BMS_STATS_PARQUET_ROOT_MAP_ENV,
-        f"{tmp_path / 'scientific_artifacts' / 'by-id'}=/mnt/bms-readonly/scientific_artifacts",
+        f"{tmp_path / 'scientific_artifacts' / 'by-id'}=/mnt/private/bms-readonly/scientific_artifacts",
     )
 
     core_seq_pre = "ACDEFGHIK"
@@ -558,7 +558,7 @@ async def test_paralogs_5aa_indel_low_plddt_tail_kabsch_and_canonical_axis(
             tbl = pq.read_table(p)
             assert tbl.num_rows == expected_rows
         assert len(server.imports) >= 1
-        assert server.imports[0]["local_path"] == "/mnt/bms-readonly/scientific_artifacts/cohort-testcache123/models.parquet"
+        assert server.imports[0]["local_path"] == "/mnt/private/bms-readonly/scientific_artifacts/cohort-testcache123/models.parquet"
         assert server.imports[0]["expected_sha256"] == pq_arts["models"]["sha256"]
 
         st_block = full_result["stats_toolkit"]
@@ -766,7 +766,7 @@ async def test_1000_row_synthetic_cohort_windowing_scale_and_parquet(
     monkeypatch.setattr("services.stats_toolkit_client.get_stats_toolkit_client", lambda **_: server.client())
     monkeypatch.setenv(
         BMS_STATS_PARQUET_ROOT_MAP_ENV,
-        f"{tmp_path / 'scientific_artifacts' / 'by-id'}=/mnt/bms-readonly/scientific_artifacts",
+        f"{tmp_path / 'scientific_artifacts' / 'by-id'}=/mnt/private/bms-readonly/scientific_artifacts",
     )
 
     job_ids = [f"syn-job-{j}" for j in range(4)]

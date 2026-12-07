@@ -111,6 +111,24 @@ class PortabilityPathCheckTest(unittest.TestCase):
         self.assertNotEqual(res.returncode, 0)
         self.assertIn("Operator-listed site name", res.stdout)
 
+    def test_rejects_leaks_inside_gzipped_fixtures_and_agent_scratch(self) -> None:
+        import gzip
+
+        real_home = "/" + "home/" + "alice"
+        gz_path = self.root / "platform/api/tests/fixtures/leak.json.gz"
+        gz_path.parent.mkdir(parents=True, exist_ok=True)
+        gz_path.write_bytes(gzip.compress(f'{{"root": "{real_home}/work"}}\n'.encode("utf-8"), mtime=0))
+        self._git("add", "platform/api/tests/fixtures/leak.json.gz")
+        res = self._run_check()
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("Home directory of a real account (compressed)", res.stdout)
+
+        self._git("rm", "-f", "platform/api/tests/fixtures/leak.json.gz")
+        self._put("platform/api/tests/fixtures/cgroup.json", '{"cgroup": "hermes-gateway.service"}\n')
+        res2 = self._run_check()
+        self.assertNotEqual(res2.returncode, 0)
+        self.assertIn("Local agent scratch or gateway reference", res2.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

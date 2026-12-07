@@ -691,7 +691,7 @@ async def test_c8_surface_sasa_esp_reversal_dipole_salt_bridges_and_parquet(
     monkeypatch.setattr("services.stats_toolkit_client.get_stats_toolkit_client", lambda **_: server.client())
     monkeypatch.setenv(
         BMS_STATS_PARQUET_ROOT_MAP_ENV,
-        f"{tmp_path / 'scientific_artifacts' / 'by-id'}=/mnt/bms-readonly/scientific_artifacts",
+        f"{tmp_path / 'scientific_artifacts' / 'by-id'}=/mnt/private/bms-readonly/scientific_artifacts",
     )
 
     # 12-residue extended chain so every sidechain is well-exposed (SASA >> 20 A^2).

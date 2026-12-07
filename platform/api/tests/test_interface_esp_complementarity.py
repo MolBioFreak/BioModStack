@@ -360,7 +360,7 @@ async def test_route_interface_complementarity_delta_monomer_and_parquet(
     monkeypatch.setattr("services.stats_toolkit_client.get_stats_toolkit_client", lambda **_: server.client())
     monkeypatch.setenv(
         BMS_STATS_PARQUET_ROOT_MAP_ENV,
-        f"{tmp_path / 'scientific_artifacts' / 'by-id'}=/mnt/bms-readonly/scientific_artifacts",
+        f"{tmp_path / 'scientific_artifacts' / 'by-id'}=/mnt/private/bms-readonly/scientific_artifacts",
     )
 
     rec_seq = "DEDAAKRD"

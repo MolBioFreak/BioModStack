@@ -94,7 +94,12 @@ async def test_all_native_bms_original_snapshots_report_clone_recovery_save(stor
                 assert snapshot[key] == embedded[key]
         state = job["execution"]["runtime_state"]
         assert report["action_results"] == state["action_results"]
-        assert report["workflow"] == state["workflow"]
+        expected_workflow = (
+            {"attempt": None, "native_action_id": None, **state["workflow"]}
+            if isinstance(state["workflow"], dict)
+            else state["workflow"]
+        )
+        assert report["workflow"] == expected_workflow
         assert report["events"] == state["events"]
         actions = [a for s in document["stages"] for a in s["actions"]]
         reported = {c["action_id"]: c for o in report["occurrences"] for c in o["children"]}

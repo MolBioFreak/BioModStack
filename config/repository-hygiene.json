@@ -39,12 +39,12 @@
     {
       "path": "platform/api/tests/fixtures/frustratometer/real_1ubq/cif/1UBQ.done/FrustrationData/1UBQ.cif.repair.log",
       "sha256": "5816e7ae986c546f24dd5d2458e5d784f12a1cf54545566502df9962e4b13e6d",
-      "reason": "Controlled Frustratometer repair-log test fixture parsed by reader._parse_repair_log and referenced by m1_reference_report.json; not a local runtime log."
+      "reason": "Controlled Frustratometer repair-log test fixture parsed by reader._parse_repair_log for real_1ubq tests; not a local runtime log."
     },
     {
       "path": "platform/api/tests/fixtures/frustratometer/real_1ubq/pdb/1UBQ.done/FrustrationData/1UBQ.pdb.repair.log",
       "sha256": "1cff6a8e704251234397e7ed83af348c82ef91c942a916bcffb6414591c35713",
-      "reason": "Controlled Frustratometer repair-log test fixture parsed by reader._parse_repair_log and referenced by m1_reference_report.json; not a local runtime log."
+      "reason": "Controlled Frustratometer repair-log test fixture parsed by reader._parse_repair_log for real_1ubq tests; not a local runtime log."
     }
   ]
 }
