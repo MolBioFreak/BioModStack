@@ -16,6 +16,8 @@ import org.biomodstack.mobile.apkupdate.BmsApkUpdater
 import org.json.JSONObject
 
 class MainActivity : TauriActivity() {
+    override val handleBackNavigation: Boolean = true
+
     private var attachedWebView: WebView? = null
     private var updater: BmsApkUpdater? = null
     private var listenerRegistered: Boolean = false

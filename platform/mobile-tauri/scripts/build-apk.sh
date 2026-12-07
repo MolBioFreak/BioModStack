@@ -10,6 +10,7 @@ CONFIG_PATH="$PROJECT_DIR/mobile.runtime.emulator.json"
 TARGET="aarch64"
 VARIANT="debug"
 SKIP_TESTS="false"
+INTERNAL_UPDATE_SIGNER_SHA256="43cce218275179b99aad810bfc246732226a9a408e616d9d5615d5b0709b595a"
 
 usage() {
   cat <<'EOF'
@@ -472,8 +473,12 @@ if [[ -z "$ACTUAL_SIGNER_SHA256" ]]; then
   echo "Could not read Signer #1 SHA-256 digest from apksigner output" >&2
   exit 1
 fi
-if [[ -n "${BMS_EXPECTED_SIGNER_SHA256:-}" ]]; then
-  EXPECTED_LOWER="$(printf '%s' "$BMS_EXPECTED_SIGNER_SHA256" | tr '[:upper:]' '[:lower:]')"
+EXPECTED_SIGNER_SHA256="${BMS_EXPECTED_SIGNER_SHA256:-}"
+if [[ -z "$EXPECTED_SIGNER_SHA256" ]] && [[ "$VARIANT" == "internal-update" ]]; then
+  EXPECTED_SIGNER_SHA256="$INTERNAL_UPDATE_SIGNER_SHA256"
+fi
+if [[ -n "$EXPECTED_SIGNER_SHA256" ]]; then
+  EXPECTED_LOWER="$(printf '%s' "$EXPECTED_SIGNER_SHA256" | tr '[:upper:]' '[:lower:]')"
   if [[ "$ACTUAL_SIGNER_SHA256" != "$EXPECTED_LOWER" ]]; then
     echo "APK signer mismatch: expected $EXPECTED_LOWER, got $ACTUAL_SIGNER_SHA256" >&2
     exit 1

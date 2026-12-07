@@ -104,11 +104,11 @@ cargo check --locked --target aarch64-linux-android \
 # WebView bridge syntax check
 node --check platform/mobile-tauri/src-tauri/src/bridge.js
 
-# Android JVM unit tests (ApkUpdatePolicyTest)
-(cd platform/mobile-tauri/src-tauri/gen/android && ./gradlew testDebugUnitTest)
+# Android JVM unit tests (MainActivityBridgeTest, ApkUpdatePolicyTest)
+(cd platform/mobile-tauri/src-tauri/gen/android && ./gradlew testArm64DebugUnitTest)
 
 # Frontend TypeScript + diagnostics unit tests
-(cd platform/frontend && pnpm exec tsc --noEmit && \
+(cd platform/frontend && pnpm exec tsc -p tsconfig.app.json --noEmit && \
   pnpm exec vitest run --config vitest.md.config.ts --configLoader runner \
     tests/vitest/desktopShellDiagnostics.test.tsx)
 ```
