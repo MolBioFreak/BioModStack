@@ -1,0 +1,144 @@
+"""Deterministic FreeDesktop `.desktop` shortcut installer & verifier for BioModStack."""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+import tempfile
+from collections.abc import Sequence
+from pathlib import Path
+
+APP_ID = "org.biomodstack.launcher"
+DESKTOP_FILENAME = "biomodstack.desktop"
+STALE_PATH_MARKERS = (
+    "biomodstack_panel.py",
+    "cachyos-bootstrap",
+    "dev-python-uv-",
+    "start_ui_electron.sh",
+)
+
+
+def repo_root_from_module() -> Path:
+    return Path(__file__).resolve().parents[2]
+
+
+def render_desktop_entry(project_root: Path, *, compact: bool = False) -> str:
+    root = project_root.resolve()
+    launcher = root / "scripts" / "launch_biomodstack_ui.py"
+    icon = root / "platform" / "assets" / "icons" / "biomodstack_256.png"
+    extra = " --compact" if compact else ""
+    return (
+        "[Desktop Entry]\n"
+        "Type=Application\n"
+        "Name=BioModStack\n"
+        "Comment=BioModStack Lightweight Launcher & Runtime Control\n"
+        f"Exec=/usr/bin/python3 -B {launcher} --panel{extra}\n"
+        f"Icon={icon}\n"
+        "Terminal=false\n"
+        "Categories=Science;Biology;Utility;\n"
+        "Keywords=protein;biology;science;biomodstack;design;launcher;\n"
+        f"StartupWMClass={APP_ID}\n"
+        "StartupNotify=true\n"
+        f"Path={root}\n"
+    )
+
+
+def default_shortcut_targets(home: Path | None = None) -> list[Path]:
+    base = (home or Path.home()).expanduser().resolve()
+    targets = [base / ".local" / "share" / "applications" / DESKTOP_FILENAME]
+    desktop_dir = base / "Desktop"
+    if desktop_dir.is_dir():
+        targets.append(desktop_dir / DESKTOP_FILENAME)
+    return targets
+
+
+def _atomic_write(path: Path, content: str, mode: int) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(content)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(tmp_path, mode)
+        os.replace(tmp_path, path)
+    finally:
+        tmp_path.unlink(missing_ok=True)
+
+
+def check_desktop_entries(
+    project_root: Path,
+    *,
+    targets: Sequence[Path] | None = None,
+    compact: bool = False,
+) -> dict[str, object]:
+    expected = render_desktop_entry(project_root, compact=compact)
+    resolved_targets = list(targets) if targets is not None else default_shortcut_targets()
+    entries: list[dict[str, object]] = []
+    all_ok = True
+    for target in resolved_targets:
+        if not target.exists():
+            all_ok = False
+            entries.append({"path": str(target), "ok": False, "status": "missing", "issues": ["file missing"]})
+            continue
+        try:
+            text = target.read_text(encoding="utf-8")
+        except OSError as exc:
+            all_ok = False
+            entries.append({"path": str(target), "ok": False, "status": "unreadable", "issues": [str(exc)]})
+            continue
+        issues = [f"stale marker: {marker}" for marker in STALE_PATH_MARKERS if marker in text]
+        exact = text == expected
+        if not exact and not issues:
+            issues.append("differs from canonical desktop entry")
+        ok = exact and not issues
+        if not ok:
+            all_ok = False
+        entries.append({"path": str(target), "ok": ok, "status": "ok" if ok else "drift", "issues": issues})
+    return {"ok": all_ok, "project_root": str(project_root.resolve()), "entries": entries}
+
+
+def install_desktop_entries(
+    project_root: Path,
+    *,
+    targets: Sequence[Path] | None = None,
+    compact: bool = False,
+) -> dict[str, object]:
+    content = render_desktop_entry(project_root, compact=compact)
+    resolved_targets = list(targets) if targets is not None else default_shortcut_targets()
+    written: list[str] = []
+    for target in resolved_targets:
+        mode = 0o755 if target.parent.name == "Desktop" else 0o644
+        _atomic_write(target, content, mode)
+        written.append(str(target))
+    status = check_desktop_entries(project_root, targets=resolved_targets, compact=compact)
+    return {**status, "written": written}
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Install or verify BioModStack .desktop shortcuts")
+    parser.add_argument("action", choices=["install", "repair", "status"], default="status", nargs="?")
+    parser.add_argument("--project-root", type=Path, default=repo_root_from_module())
+    parser.add_argument("--compact", action="store_true", help="Launch in compact 375x300 card mode")
+    parser.add_argument("--json", action="store_true", dest="json_output")
+    args = parser.parse_args(argv)
+
+    if args.action in {"install", "repair"}:
+        report = install_desktop_entries(args.project_root, compact=bool(args.compact))
+    else:
+        report = check_desktop_entries(args.project_root, compact=bool(args.compact))
+
+    if args.json_output:
+        print(json.dumps(report, indent=2, sort_keys=True))
+    else:
+        for entry in report["entries"]:
+            state = "OK" if entry["ok"] else f"NEEDS REPAIR ({', '.join(entry['issues'])})"
+            print(f"{entry['path']}: {state}")
+    return 0 if report["ok"] else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+

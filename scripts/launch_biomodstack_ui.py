@@ -1,22 +1,25 @@
 #!/usr/bin/env python3
+"""Start BioModStack services or open the lightweight native external launcher."""
 from __future__ import annotations
 
 import argparse
-import os
-import shutil
 import subprocess
 import sys
 import webbrowser
+from collections.abc import Mapping, Sequence
 from pathlib import Path
+
+sys.dont_write_bytecode = True
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from biomodstack_runtime_profile import apply_host_selectors  # noqa: E402
 from biomodstack_services import (  # noqa: E402
     BROWSER_LAUNCH_SURFACE,
-    ELECTRON_LAUNCH_SURFACE,
     NONE_LAUNCH_SURFACE,
+    PANEL_LAUNCH_SURFACE,
     SUPPORTED_LAUNCH_SURFACES,
     ServiceManagerError,
     load_launch_preferences,
@@ -24,131 +27,76 @@ from biomodstack_services import (  # noqa: E402
     start_all,
 )
 
-ELECTRON_SHELL_DIR = REPO_ROOT / "platform" / "desktop-electron"
 
-
-def missing_electron_shell_message() -> str:
-    shell_hint = REPO_ROOT / "start_ui_electron.sh"
-    install_hint = "pnpm --dir platform/desktop-electron install"
-    return (
-        "Electron launch surface requested, but the Electron shell runtime is not installed. "
-        f"Run '{install_hint}' from the repo root, then retry '{shell_hint} --runtime container'."
-    )
-
-
-def resolve_surface_choice(explicit_surface: str | None, launch_preferences: dict[str, object]) -> str:
-    if explicit_surface:
-        return explicit_surface
-    surface = str(launch_preferences.get("default_surface") or BROWSER_LAUNCH_SURFACE).strip().lower()
-    if surface not in SUPPORTED_LAUNCH_SURFACES:
+def resolve_surface_choice(requested: str | None, preferences: Mapping[str, object]) -> str:
+    candidate = str(requested or preferences.get("default_surface") or BROWSER_LAUNCH_SURFACE).strip().lower()
+    if candidate not in SUPPORTED_LAUNCH_SURFACES:
         return BROWSER_LAUNCH_SURFACE
-    return surface
+    return candidate
 
 
-def should_open_browser(surface: str, explicit_surface: str | None, launch_preferences: dict[str, object]) -> bool:
-    if surface in {NONE_LAUNCH_SURFACE, ELECTRON_LAUNCH_SURFACE}:
+def should_open_browser(
+    chosen_surface: str,
+    requested_surface: str | None,
+    preferences: Mapping[str, object],
+) -> bool:
+    if chosen_surface in {NONE_LAUNCH_SURFACE, PANEL_LAUNCH_SURFACE}:
         return False
-    if explicit_surface == BROWSER_LAUNCH_SURFACE:
+    if requested_surface == BROWSER_LAUNCH_SURFACE:
         return True
-    return bool(launch_preferences.get("auto_open_hosted_web_on_start", True))
+    return bool(preferences.get("auto_open_hosted_web_on_start", True))
 
 
-def electron_shell_installed() -> bool:
-    if not (ELECTRON_SHELL_DIR / "package.json").exists():
+def launch_panel_ui(runtime_mode: str | None = None, *, compact: bool = False) -> bool:
+    """Open the lightweight GTK4/Libadwaita panel if available; return False to fall back."""
+    from scripts.bms_launcher.window import gtk_available, launch_panel
+
+    if not gtk_available():
         return False
-    electron_dist = ELECTRON_SHELL_DIR / "node_modules" / "electron" / "dist"
-    if sys.platform == "darwin":
-        return (electron_dist / "Electron.app" / "Contents" / "MacOS" / "Electron").exists()
-    binary_name = "electron.exe" if sys.platform == "win32" else "electron"
-    return (electron_dist / binary_name).exists()
+    launch_panel(REPO_ROOT, runtime_mode=runtime_mode, compact=compact)
+    return True
 
 
-
-def iter_pnpm_bin_dirs(home: Path | None = None) -> list[Path]:
-    base_home = (home or Path.home()).expanduser().resolve()
-    nvm_versions_dir = base_home / ".nvm" / "versions" / "node"
-    candidates = sorted(nvm_versions_dir.glob("*/bin"), reverse=True)
-    candidates.extend(
-        [
-            base_home / ".local" / "share" / "pnpm",
-            base_home / ".local" / "bin",
-        ]
-    )
-    unique_candidates: list[Path] = []
-    seen: set[str] = set()
-    for candidate in candidates:
-        key = str(candidate)
-        if key in seen:
-            continue
-        seen.add(key)
-        unique_candidates.append(candidate)
-    return unique_candidates
-
-
-
-def resolve_pnpm_executable(
-    env: dict[str, str] | None = None,
-    home: Path | None = None,
-) -> tuple[str, dict[str, str]]:
-    resolved_env = (env or os.environ).copy()
-    current_path = resolved_env.get("PATH", "")
-    pnpm_path = shutil.which("pnpm", path=current_path or None)
-    if pnpm_path:
-        return pnpm_path, resolved_env
-
-    for bin_dir in iter_pnpm_bin_dirs(home):
-        candidate = bin_dir / ("pnpm.cmd" if sys.platform == "win32" else "pnpm")
-        if not candidate.exists():
-            continue
-        path_parts = [str(bin_dir)]
-        if current_path:
-            path_parts.append(current_path)
-        resolved_env["PATH"] = os.pathsep.join(path_parts)
-        return str(candidate), resolved_env
-
-    raise FileNotFoundError("pnpm")
-
-
-
-def launch_electron_shell(descriptor: dict[str, object]) -> None:
-    if not electron_shell_installed():
-        raise ServiceManagerError(missing_electron_shell_message())
-
-    env = os.environ.copy()
-    env["BMS_HOME"] = str(REPO_ROOT)
-    env["BMS_RUNTIME_MODE"] = str(descriptor.get("runtime_mode") or "container")
-    env["BMS_FRONTEND_ORIGIN"] = str(descriptor.get("frontend_origin") or "http://127.0.0.1:18080")
-    env["BMS_ROUTER_BASENAME"] = str(descriptor.get("router_basename") or "/bms/")
-    pnpm_executable, env = resolve_pnpm_executable(env=env)
-    subprocess.Popen([pnpm_executable, "start"], cwd=ELECTRON_SHELL_DIR, env=env, start_new_session=True)
-
-def launch_ui(runtime_mode: str | None = None, surface: str | None = None) -> dict[str, object]:
+def launch_ui(
+    runtime_mode: str | None = None,
+    surface: str | None = None,
+    *,
+    compact: bool = False,
+) -> dict[str, object]:
+    apply_host_selectors()
     prefs = load_launch_preferences()
     chosen_surface = resolve_surface_choice(surface, prefs)
 
-    if chosen_surface == ELECTRON_LAUNCH_SURFACE and not electron_shell_installed():
-        if surface == ELECTRON_LAUNCH_SURFACE:
-            raise ServiceManagerError(missing_electron_shell_message())
+    if chosen_surface == PANEL_LAUNCH_SURFACE:
+        if launch_panel_ui(runtime_mode=runtime_mode, compact=compact):
+            return {"surface": PANEL_LAUNCH_SURFACE, "runtime_mode": runtime_mode or "dev"}
         chosen_surface = BROWSER_LAUNCH_SURFACE
 
     start_all(runtime_mode=runtime_mode)
     descriptor = runtime_descriptor(runtime_mode=runtime_mode)
     prefs = descriptor["launch_preferences"]
-    if chosen_surface == ELECTRON_LAUNCH_SURFACE:
-        launch_electron_shell(descriptor)
-    elif should_open_browser(chosen_surface, surface, prefs):
+    if should_open_browser(chosen_surface, surface, prefs):
         webbrowser.open_new_tab(str(descriptor["browser_url"]))
     return descriptor
 
 
-def main() -> int:
-    parser = argparse.ArgumentParser(description="Start BioModStack and optionally raise a UI surface")
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Start BioModStack or open the lightweight external launcher")
     parser.add_argument("--runtime", choices=["dev", "container"], default=None)
-    parser.add_argument("--surface", choices=list(SUPPORTED_LAUNCH_SURFACES))
-    args = parser.parse_args()
+    parser.add_argument("--surface", choices=list(SUPPORTED_LAUNCH_SURFACES), default=None)
+    parser.add_argument("--panel", action="store_true", help="Open the lightweight GTK4/Adw launcher window")
+    parser.add_argument("--compact", action="store_true", help="Open the launcher in compact 375x300 card mode")
+    parser.add_argument("--headless", action="store_true", help="Start services and open browser directly without the launcher panel")
+    args = parser.parse_args(argv)
+
+    requested_surface = args.surface
+    if args.panel:
+        requested_surface = PANEL_LAUNCH_SURFACE
+    elif args.headless and requested_surface is None:
+        requested_surface = BROWSER_LAUNCH_SURFACE
 
     try:
-        launch_ui(runtime_mode=args.runtime, surface=args.surface)
+        launch_ui(runtime_mode=args.runtime, surface=requested_surface, compact=bool(args.compact))
     except (ServiceManagerError, FileNotFoundError, OSError, subprocess.CalledProcessError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1

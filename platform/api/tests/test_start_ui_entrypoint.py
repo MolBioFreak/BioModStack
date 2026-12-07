@@ -7,10 +7,9 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 START_UI = REPO_ROOT / "start_ui.sh"
-START_UI_ELECTRON = REPO_ROOT / "start_ui_electron.sh"
 
 
-def test_start_ui_sh_still_forwards_directly_to_manage_desktop_services(tmp_path: Path) -> None:
+def test_start_ui_sh_forwards_directly_to_manage_desktop_services(tmp_path: Path) -> None:
     fake_home = tmp_path / "fake-home"
     manager = fake_home / "scripts" / "manage_desktop_services.py"
     manager.parent.mkdir(parents=True, exist_ok=True)
@@ -34,16 +33,7 @@ def test_start_ui_sh_still_forwards_directly_to_manage_desktop_services(tmp_path
     assert json.loads(result.stdout) == {"argv": ["start", "--runtime", "container"]}
 
 
-def test_start_ui_sh_usage_contract_remains_service_control_only() -> None:
-    text = START_UI.read_text(encoding="utf-8")
-
-    assert "launch_biomodstack_ui.py" not in text
-    assert "start-api" in text
-    assert "stop-api" in text
-    assert 'exec python3 "$MANAGER" "$ACTION" "$@"' in text
-
-
-def test_start_ui_electron_sh_launches_ui_script_on_the_electron_surface(tmp_path: Path) -> None:
+def test_start_ui_sh_launcher_forwards_panel_flag(tmp_path: Path) -> None:
     fake_home = tmp_path / "fake-home"
     launcher = fake_home / "scripts" / "launch_biomodstack_ui.py"
     launcher.parent.mkdir(parents=True, exist_ok=True)
@@ -56,7 +46,7 @@ def test_start_ui_electron_sh_launches_ui_script_on_the_electron_surface(tmp_pat
     env["BMS_HOME"] = str(fake_home)
 
     result = subprocess.run(
-        ["bash", str(START_UI_ELECTRON), "--runtime", "container"],
+        ["bash", str(START_UI), "launcher", "--compact", "--runtime", "dev"],
         check=False,
         capture_output=True,
         text=True,
@@ -64,4 +54,34 @@ def test_start_ui_electron_sh_launches_ui_script_on_the_electron_surface(tmp_pat
     )
 
     assert result.returncode == 0
-    assert json.loads(result.stdout) == {"argv": ["--surface", "electron", "--runtime", "container"]}
+    assert json.loads(result.stdout) == {"argv": ["--panel", "--compact", "--runtime", "dev"]}
+
+
+def test_start_ui_sh_desktop_entry_status_runs_cleanly(tmp_path: Path) -> None:
+    env = os.environ.copy()
+    env["HOME"] = str(tmp_path)
+    (tmp_path / "Desktop").mkdir()
+
+    install = subprocess.run(
+        ["bash", str(START_UI), "desktop-entry", "install", "--json"],
+        check=False,
+        capture_output=True,
+        text=True,
+        env=env,
+        cwd=str(REPO_ROOT),
+    )
+    assert install.returncode == 0, install.stderr
+    payload = json.loads(install.stdout)
+    assert payload["ok"] is True
+    assert len(payload["written"]) == 2
+
+    status = subprocess.run(
+        ["bash", str(START_UI), "desktop-entry", "status", "--json"],
+        check=False,
+        capture_output=True,
+        text=True,
+        env=env,
+        cwd=str(REPO_ROOT),
+    )
+    assert status.returncode == 0, status.stderr
+    assert json.loads(status.stdout)["ok"] is True
