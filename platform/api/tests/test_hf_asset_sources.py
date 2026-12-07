@@ -216,13 +216,13 @@ def test_source_publish_survives_another_attempt_staging(configured, monkeypatch
     assert len(generations) == 1 and generations[0][0] == generations[0][1]
 
 
-@pytest.mark.parametrize('failure', ['missing', 'public', 'owner', 'size', 'quota', 'hash', 'symlink', 'changed', 'uncertain'])
+@pytest.mark.parametrize('failure', ['missing', 'visibility', 'owner', 'size', 'quota', 'hash', 'symlink', 'changed', 'uncertain'])
 def test_fail_closed_no_capability(configured, monkeypatch, artifact, capability, failure):
     api, http = Api(artifact), Http(capability)
     if failure in {'missing','hash','symlink','changed','uncertain','quota'}:
         api.present = False
     if failure != 'missing': monkeypatch.setenv('BMS_HF_ASSET_ALLOW_PUBLISH','1')
-    if failure == 'public': api.info.private = False
+    if failure == 'visibility': api.info.private = None
     if failure == 'owner': api.info.id = 'other/private-assets'
     if failure == 'size': api.corrupt_size = True
     if failure == 'quota': monkeypatch.setenv('BMS_HF_ASSET_MAX_BYTES',str(artifact.size_bytes - 1))
@@ -408,7 +408,19 @@ async def test_cancel_during_real_spawn_reaps(monkeypatch):
     assert children[0].returncode == -signal.SIGKILL
 
 
-def test_actual_pinned_sdk_http_contract(configured, artifact, capability, monkeypatch):
+def test_public_configured_bucket_succeeds_and_wrong_owner_still_fails(configured, monkeypatch, artifact, capability):
+    api, http = Api(artifact), Http(capability)
+    api.info.private = False
+    config = broker.configuration()
+    assert worker._bucket(api, config) is api.info
+    assert worker._prepare(request(artifact), config, api, http, 'token') == capability
+    api.info.id = 'other/private-assets'
+    with pytest.raises(broker.HFAssetError, match='not the configured bucket'):
+        worker._bucket(api, config)
+
+
+@pytest.mark.parametrize('is_private', [True, False])
+def test_actual_pinned_sdk_http_contract(configured, artifact, capability, monkeypatch, is_private):
     def forbidden_lock(*args):
         raise AssertionError('Cloud hits and connection checks must not take the publisher lock')
     monkeypatch.setattr(worker.fcntl, 'flock', forbidden_lock)
@@ -423,7 +435,7 @@ def test_actual_pinned_sdk_http_contract(configured, artifact, capability, monke
         assert req.url.host == 'huggingface.co'
         assert req.headers['authorization'] == 'Bearer hf_testcredential123456'
         if req.method == 'GET' and req.url.path == '/api/buckets/owner/private-assets':
-            return httpx.Response(200, json=dict(id='owner/private-assets', private=True,
+            return httpx.Response(200, json=dict(id='owner/private-assets', private=is_private,
                                   createdAt='2026-01-01T00:00:00Z', size=0, totalFiles=1))
         if req.method == 'POST' and req.url.path.endswith('/paths-info'):
             assert json.loads(req.content) == {'paths': [key]}

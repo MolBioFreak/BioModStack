@@ -16,7 +16,7 @@ from typing import Literal, TypedDict
 
 MIN_BYTES = 8 * 1024 * 1024
 ENDPOINT = 'https://huggingface.co'
-# Roles whose selected assets may mirror into the private bucket. Weights are a
+# Roles whose selected assets may mirror into the configured HF bucket. Weights are a
 # role of their own so the shared weight tree is a declared delivery class, not
 # an anonymous runtime leaf.
 DELIVERY_ROLES = frozenset({'image', 'runtime', 'source', 'weights'})
@@ -37,7 +37,7 @@ ERROR_MESSAGES = {
     'configuration': 'HF asset configuration is missing or unsafe',
     'credential': 'HF credential file is unavailable or unsafe',
     'file': 'HF asset file configuration is invalid',
-    'private_bucket': 'HF bucket is not the configured private bucket',
+    'bucket': 'HF bucket is not the configured bucket',
     'byte_limit': 'HF bucket exceeds configured byte limit',
     'metadata': 'HF object metadata does not match the selected artifact',
     'local_identity': 'HF local artifact identity changed',
@@ -338,7 +338,7 @@ async def check_connection() -> Readiness:
         answer = await _invoke({'action': 'check'}, check_fence=_noop, timeout=60)
         if answer != {'available': True}:
             raise HFAssetError('HF asset connection check failed')
-        result.update(available=True, message='Private HF bucket access verified; no objects were changed')
+        result.update(available=True, message='HF bucket access verified; no objects were changed')
     except HFAssetError as exc:
         message = str(exc) if str(exc) in ERROR_MESSAGES.values() else 'HF asset connection check failed'
         result.update(available=False, message=message)

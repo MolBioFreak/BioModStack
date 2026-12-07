@@ -47,11 +47,11 @@ def _identity(info):
     return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
 
 
-def _private_bucket(api, config):
+def _bucket(api, config):
     info = api.bucket_info(config.bucket)
     # Exact namespace and bucket identity confirms the configured owner scope.
-    if info.id != config.bucket or info.private is not True:
-        raise HFAssetError('HF bucket is not the configured private bucket')
+    if info.id != config.bucket or type(info.private) is not bool:
+        raise HFAssetError('HF bucket is not the configured bucket')
     if type(info.size) is not int or not 0 <= info.size <= config.max_bytes:
         raise HFAssetError('HF bucket exceeds configured byte limit')
     return info
@@ -92,7 +92,7 @@ def _prepare(request, config, api, http, token, *, publisher_lock=None):
                 request.get('action') in {'release', 'resolve'}))):
         raise HFAssetError('HF asset identity or role is invalid')
     key = f'sha256/{digest}/' + ('image.sif' if role == 'image' else 'artifact')
-    info = _private_bucket(api, config)
+    info = _bucket(api, config)
     if not _object(api, config, key, size):
         if not config.allow_publish:
             raise HFAssetError('HF artifact is absent and publishing is not authorized')
@@ -182,7 +182,7 @@ def _execute(request):
             # Presence checks and signed reads do not mutate the bucket and
             # must not wait behind an unrelated upload. _prepare locks misses.
             if request.get('action') == 'check':
-                _private_bucket(api, config)
+                _bucket(api, config)
                 return {'available': True}
             if request.get('action') not in {'prepare', 'release', 'resolve'}:
                 raise HFAssetError('HF asset operation is invalid')
