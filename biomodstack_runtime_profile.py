@@ -49,6 +49,7 @@ DEFAULT_CORS_ORIGINS = [
     "http://127.0.0.1:18080",
     "http://localhost",
     "https://localhost",
+    "https://tauri.localhost",
     f"http://localhost:{DEFAULT_DEV_WEB_HOST_PORT}",
     "http://localhost:18080",
     f"https://localhost:{DEFAULT_DEV_WEB_HOST_PORT}",

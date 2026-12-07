@@ -137,7 +137,7 @@ def test_compose_core_runtime_contract() -> None:
     )
     assert "BMS_DOCKER_GID" not in api["environment"]
     assert "BMS_FRONTEND_HEALTH_URL" not in api["environment"]
-    assert api["environment"]["CORS_ORIGINS"] == "${CORS_ORIGINS:-http://127.0.0.1,http://127.0.0.1:18082,http://127.0.0.1:18080,http://localhost,https://localhost,http://localhost:18082,http://localhost:18080,https://localhost:18082,https://127.0.0.1}"
+    assert api["environment"]["CORS_ORIGINS"] == "${CORS_ORIGINS:-http://127.0.0.1,http://127.0.0.1:18082,http://127.0.0.1:18080,http://localhost,https://localhost,https://tauri.localhost,http://localhost:18082,http://localhost:18080,https://localhost:18082,https://127.0.0.1}"
     assert "http://127.0.0.1:18000/api/health" in api["healthcheck"]["test"][-1]
     assert api["environment"]["BMS_WEIGHTS"] == "${BMS_CONTAINER_STATE_PATH:-/var/lib/biomodstack}/weights"
     assert api["environment"]["BMS_COLABFOLD_DB"] == "${BMS_CONTAINER_STATE_PATH:-/var/lib/biomodstack}/colabfold_db"
@@ -328,7 +328,7 @@ def test_core_runtime_env_example_documents_transition_knobs() -> None:
         "BMS_CONTAINER_STATE_PATH=",
         "BMS_WORK=/var/lib/biomodstack/work",
         "BMS_WEB_HOST_PORT=18080",
-        "CORS_ORIGINS=http://127.0.0.1,http://127.0.0.1:18082,http://127.0.0.1:18080,http://localhost,https://localhost,http://localhost:18082,http://localhost:18080,https://localhost:18082,https://127.0.0.1",
+        "CORS_ORIGINS=http://127.0.0.1,http://127.0.0.1:18082,http://127.0.0.1:18080,http://localhost,https://localhost,https://tauri.localhost,http://localhost:18082,http://localhost:18080,https://localhost:18082,https://127.0.0.1",
         "BMS_CORE_RUNTIME_MODE=1",
         "BMS_WORKFLOW_ADAPTER_LANE=production",
         "BMS_WORKFLOW_ADAPTER_URL=http://127.0.0.1:18101",

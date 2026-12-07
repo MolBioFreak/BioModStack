@@ -13,6 +13,7 @@ import { buildIdentity } from '../../lib/buildIdentity';
 declare global {
     interface Window {
         cordova?: unknown;
+        __BMS_TAURI_MOBILE__?: boolean;
         __BMS_ROUTER_BASENAME__?: string;
     }
 }
@@ -90,6 +91,7 @@ export async function collectUiDiagnosticsPayload(): Promise<UiDiagnosticsPayloa
         viteDev: import.meta.env.MODE === 'development',
         cordovaShell: Boolean(window.cordova),
         tauriShell: isTauriDesktopShell(),
+        tauriMobileShell: Boolean((window as { __BMS_TAURI_MOBILE__?: boolean }).__BMS_TAURI_MOBILE__),
     });
 
     return buildUiDiagnosticsPayload({

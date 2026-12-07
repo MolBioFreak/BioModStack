@@ -2,6 +2,7 @@ export type UiSurfaceProbe = {
   viteDev: boolean;
   cordovaShell: boolean;
   tauriShell?: boolean;
+  tauriMobileShell?: boolean;
 };
 
 export type UiShellContext = {
@@ -58,6 +59,9 @@ function knownRevision(value: unknown): string | null {
 }
 
 export function resolveUiSurfaceLabel(surface: UiSurfaceProbe): string {
+  if (surface.tauriMobileShell) {
+    return 'APK/Tauri mobile shell';
+  }
   if (surface.cordovaShell) {
     return 'APK/Cordova stable shell';
   }

@@ -257,11 +257,12 @@ async def add_private_network_access_header(request: Request, call_next):
         response.headers["Access-Control-Allow-Private-Network"] = "true"
     return response
 
-# CORS for localhost dev + local Cordova/web shells.
+# CORS for localhost dev + local Cordova/Tauri/web shells.
 # Add remote wrapper origins explicitly via CORS_ORIGINS when needed.
 default_origins = [
     "http://localhost",
     "https://localhost",
+    "https://tauri.localhost",
     "http://127.0.0.1",
     "https://127.0.0.1",
     "http://127.0.0.1:18082",

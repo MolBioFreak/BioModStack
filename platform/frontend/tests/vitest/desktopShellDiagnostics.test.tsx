@@ -72,6 +72,7 @@ function createMockTauriBridge(overrides: Partial<BioModStackDesktopBridge> = {}
 function clearDesktopGlobals() {
     delete window.biomodstack;
     delete window.cordova;
+    delete window.__BMS_TAURI_MOBILE__;
     delete window.__BMS_API_BASE_URL__;
     delete window.__BMS_ROUTER_BASENAME__;
 }
@@ -207,7 +208,11 @@ describe('desktopShell runtime helpers', () => {
 });
 
 describe('uiDiagnostics Tauri shell support', () => {
-    it('resolves Tauri desktop shell surface label while preserving Cordova precedence', () => {
+    it('resolves Tauri desktop and mobile shell surface labels with proper precedence', () => {
+        expect(resolveUiSurfaceLabel({ viteDev: false, cordovaShell: true, tauriMobileShell: true }))
+            .toBe('APK/Tauri mobile shell');
+        expect(resolveUiSurfaceLabel({ viteDev: true, cordovaShell: false, tauriShell: true, tauriMobileShell: true }))
+            .toBe('APK/Tauri mobile shell');
         expect(resolveUiSurfaceLabel({ viteDev: true, cordovaShell: false, tauriShell: true }))
             .toBe('Tauri desktop shell');
         expect(resolveUiSurfaceLabel({ viteDev: false, cordovaShell: true, tauriShell: true }))
@@ -303,6 +308,20 @@ describe('diagnosticsClient bridge delegation', () => {
         expect(payload.fields['Shell']).toBe('tauri-v2');
         expect(payload.fields['Shell version']).toBe('0.1.0');
         expect(payload.fields['Shell runtime']).toBe('dev');
+    });
+
+    it('detects APK/Tauri mobile shell in collectUiDiagnosticsPayload without enabling desktop bridge', async () => {
+        vi.stubGlobal('fetch', vi.fn(async () => makeJsonResponse({
+            status: 'healthy',
+            build: { revision: 'rev-mobile' },
+        })));
+        window.__BMS_TAURI_MOBILE__ = true;
+        window.cordova = { platformId: 'android', version: 'tauri-2' };
+
+        expect(isTauriDesktopShell()).toBe(false);
+        const payload = await collectUiDiagnosticsPayload();
+        expect(payload.fields['Surface']).toBe('APK/Tauri mobile shell');
+        expect(payload.fields['Shell']).toBeUndefined();
     });
 });
 

@@ -122,3 +122,11 @@ containers/transport/proot/proot-x86_64-4_8_0
 # Tauri v2 desktop build artifacts and generated schemas
 platform/desktop-tauri/src-tauri/target/
 platform/desktop-tauri/src-tauri/gen/
+
+# Tauri v2 Android mobile build artifacts, staged assets, and private local runtime configs
+platform/mobile-tauri/src-tauri/target/
+platform/mobile-tauri/src-tauri/gen/
+platform/mobile-tauri/www/
+platform/mobile-tauri/.cache/
+platform/mobile-tauri/dist-apk/
+platform/mobile-tauri/mobile.runtime.*.local.json

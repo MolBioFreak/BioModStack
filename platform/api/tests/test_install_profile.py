@@ -64,6 +64,7 @@ EXPECTED_CORS_ORIGINS = ",".join(
         "http://127.0.0.1:18080",
         "http://localhost",
         "https://localhost",
+        "https://tauri.localhost",
         "http://localhost:18082",
         "http://localhost:18080",
         "https://localhost:18082",
