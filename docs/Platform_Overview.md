@@ -9,8 +9,7 @@ layers:
   administration, and bounded instrument integrations
 - a React frontend for launch, review, visualization, mol bio, sequencing,
   infra, and robotics
-- shared local service/shell entrypoints for browser, Electron, GTK panel/tray,
-  and optional mobile-shell compatibility
+- shared local service/shell entrypoints for browser, the lightweight GTK4/Libadwaita desktop launcher, and optional mobile-shell compatibility
 
 ## Primary entry points
 
@@ -18,8 +17,8 @@ layers:
 - legacy-compatible workflow wrapper: [main.nf](../main.nf)
 - API entrypoint: [platform/api/main.py](../platform/api/main.py)
 - frontend entrypoint: [platform/frontend/src/App.tsx](../platform/frontend/src/App.tsx)
-- service launcher: [start_ui.sh](../start_ui.sh)
-- Electron launcher: [start_ui_electron.sh](../start_ui_electron.sh)
+- service & desktop launcher: [start_ui.sh](../start_ui.sh)
+- lightweight GTK4 launcher package: [scripts/bms_launcher/](../scripts/bms_launcher/)
 - runtime/service layer: [biomodstack_services.py](../biomodstack_services.py)
 - install-profile/path resolver: [biomodstack_runtime_profile.py](../biomodstack_runtime_profile.py)
 
@@ -28,12 +27,13 @@ layers:
 The managed runtime architecture supports these roles; actual ownership and
 readiness must be verified for the selected installation:
 
-- default runtime mode: `container`
-- containerized API/web runtime under `biomodstack-core-runtime.service`
+- default runtime mode: `container` (or `dev` when selected in `~/.config/biomodstack/host-selectors.env`)
+- containerized API/worker/web runtime under `biomodstack-core-runtime.service`
 - host-native workflow launch/cancel/running-job ownership under
-  `biomodstack-workflow-adapter.service`
-- browser as the default shell
-- optional Electron shell via `platform/desktop-electron`
+  `biomodstack-development-workflow-adapter.service` (`:18001`) and
+  `biomodstack-production-workflow-adapter.service` (`:18101`)
+- browser as the default web workbench
+- lightweight native GTK4/Libadwaita external launcher via `./start_ui.sh launcher`
 - optional Android thin-shell/update compatibility around the hosted `/bms/` UI
 
 That means container mode is real for the control plane and hosted web UI, but

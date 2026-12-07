@@ -135,7 +135,7 @@ def test_runtime_descriptor_for_dev_mode(tmp_path: Path, monkeypatch) -> None:
     assert descriptor["frontend_url"] == "http://127.0.0.1:18082/"
     assert descriptor["browser_url"] == "http://127.0.0.1:18082/"
     assert descriptor["router_basename"] == "/"
-    assert descriptor["supported_launch_surfaces"] == ["browser", "electron", "none"]
+    assert descriptor["supported_launch_surfaces"] == ["browser", "panel", "none"]
     assert descriptor["services"] == [
         {"name": services.DEVELOPMENT_WORKFLOW_ADAPTER_SERVICE, "active": True},
         {"name": services.API_SERVICE, "active": True},
@@ -175,7 +175,7 @@ def test_runtime_descriptor_for_container_mode(tmp_path: Path, monkeypatch) -> N
         },
         raising=False,
     )
-    monkeypatch.setattr(services, "electron_shell_available", lambda project_root=None: True, raising=False)
+    monkeypatch.setattr(services, "launcher_panel_available", lambda project_root=None: True, raising=False)
     monkeypatch.setattr(
         services,
         "runtime_listener_preflight",
@@ -238,7 +238,7 @@ def test_runtime_descriptor_for_container_mode(tmp_path: Path, monkeypatch) -> N
     assert descriptor["install_profile"]["profile"]["data_root"] == "/srv/biomodstack"
     assert descriptor["paths"]["data_root"] == "/srv/biomodstack"
     assert descriptor["paths"]["db_path"] == "/srv/biomodstack/biomodstack.db"
-    assert descriptor["electron_shell_available"] is True
+    assert descriptor["launcher_panel_available"] is True
 
 
 def test_runtime_descriptor_container_rejects_legacy_api_listener(tmp_path: Path, monkeypatch) -> None:
@@ -523,7 +523,7 @@ def test_runtime_descriptor_requires_all_expected_runtime_services_for_runtime_a
         },
     )
     monkeypatch.setattr(services, "install_profile_snapshot", lambda profile=None, project_root=None: {}, raising=False)
-    monkeypatch.setattr(services, "electron_shell_available", lambda project_root=None: False, raising=False)
+    monkeypatch.setattr(services, "launcher_panel_available", lambda project_root=None: False, raising=False)
 
     descriptor = services.runtime_descriptor(project_root=project_root, runtime_mode="container")
 
@@ -555,7 +555,7 @@ def test_runtime_descriptor_requires_http_readiness_for_runtime_active(tmp_path:
         },
     )
     monkeypatch.setattr(services, "install_profile_snapshot", lambda profile=None, project_root=None: {}, raising=False)
-    monkeypatch.setattr(services, "electron_shell_available", lambda project_root=None: False, raising=False)
+    monkeypatch.setattr(services, "launcher_panel_available", lambda project_root=None: False, raising=False)
     monkeypatch.setattr(
         services,
         "runtime_listener_preflight",

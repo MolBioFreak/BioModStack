@@ -2,18 +2,12 @@ import {
     buildUiDiagnosticsPayload,
     resolveUiSurfaceLabel,
     type UiDiagnosticsPayload,
-    type UiShellContext,
 } from '../../runtime/uiDiagnostics';
-import type { RuntimeMode, RuntimePortSettings } from '../../runtime/runtimeSwitch';
+import type { RuntimePortSettings } from '../../runtime/runtimeSwitch';
 import { buildIdentity } from '../../lib/buildIdentity';
 
 declare global {
     interface Window {
-        biomodstack?: {
-            getShellContext?: () => Promise<UiShellContext>;
-            switchRuntime?: (runtimeMode: RuntimeMode) => Promise<UiShellContext>;
-            startRuntimeTarget?: (target: 'dev' | 'prod' | 'both') => Promise<void>;
-        };
         cordova?: unknown;
         __BMS_ROUTER_BASENAME__?: string;
     }
@@ -59,10 +53,6 @@ export async function readRuntimePortSettings(): Promise<RuntimePortSettings> {
 }
 
 export async function startRuntimeTarget(target: 'dev' | 'prod' | 'both'): Promise<void> {
-    if (window.biomodstack?.startRuntimeTarget) {
-        await window.biomodstack.startRuntimeTarget(target);
-        return;
-    }
     const response = await fetch(RUNTIME_START_TARGET_ENDPOINT, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -75,17 +65,12 @@ export async function startRuntimeTarget(target: 'dev' | 'prod' | 'both'): Promi
 }
 
 export async function collectUiDiagnosticsPayload(): Promise<UiDiagnosticsPayload> {
-    const shellContext = window.biomodstack?.getShellContext
-        ? await window.biomodstack.getShellContext().catch(() => null)
-        : null;
     const apiHealth = await readApiHealth();
-    const routerBasename = shellContext?.routerBasename
-        ?? window.__BMS_ROUTER_BASENAME__
+    const routerBasename = window.__BMS_ROUTER_BASENAME__
         ?? import.meta.env.BASE_URL
         ?? '/';
     const surfaceLabel = resolveUiSurfaceLabel({
         viteDev: import.meta.env.MODE === 'development',
-        electronShell: Boolean(window.biomodstack?.getShellContext),
         cordovaShell: Boolean(window.cordova),
     });
 
@@ -99,7 +84,6 @@ export async function collectUiDiagnosticsPayload(): Promise<UiDiagnosticsPayloa
         apiHealth: apiHealth.status,
         frontendBuildRevision: buildIdentity.revision,
         apiBuildRevision: apiHealth.buildRevision,
-        shellContext,
         userAgent: navigator.userAgent,
     });
 }

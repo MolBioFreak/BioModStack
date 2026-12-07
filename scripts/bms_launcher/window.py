@@ -622,4 +622,3 @@ def launch_panel(
 
     app = BioModStackLauncherApp()
     return int(app.run([]))
-

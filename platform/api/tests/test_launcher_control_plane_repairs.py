@@ -209,4 +209,3 @@ def test_r10_atomworks_port_reserved_and_dev_adapter_indent_clean(monkeypatch, t
     for line in dev_adapter.splitlines():
         if line.strip().startswith(("MemoryHigh=", "MemoryMax=", "TasksMax=", "LimitNOFILE=")):
             assert not line.startswith(" "), f"Unexpected leading indentation: {line!r}"
-

@@ -391,4 +391,3 @@ def summarize_tools_status(payload: Mapping[str, Any] | None) -> str:
     building = sum(1 for item in tools if isinstance(item, Mapping) and item.get("status") == "building")
     total = len(tools)
     return f"{ready} / {total} ready · {building} building · managed via tools-v1/"
-

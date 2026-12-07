@@ -379,7 +379,7 @@ def test_one_command_ui_surface_smoke_checker_exists() -> None:
     text = smoke_script.read_text(encoding="utf-8")
     assert "http://127.0.0.1:18082/@vite/client" in text
     assert "http://127.0.0.1:18080/bms/" in text
-    assert "platform/desktop-electron" in text
+    assert "scripts/bms_launcher" in text
 
 
 def test_api_dockerfile_uses_prebuilt_venv_at_runtime() -> None:

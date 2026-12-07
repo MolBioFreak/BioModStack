@@ -173,7 +173,9 @@ and retirement rules.
 | Legacy-compatible workflow wrapper | [`main.nf`](main.nf) |
 | API | [`platform/api/main.py`](platform/api/main.py) |
 | Frontend | [`platform/frontend/src/App.tsx`](platform/frontend/src/App.tsx) |
-| Electron launcher | [`start_ui_electron.sh`](start_ui_electron.sh) |
+| Native desktop launcher | `./start_ui.sh launcher` ([`scripts/bms_launcher/`](scripts/bms_launcher/)) |
+| Desktop shortcut manager | `./start_ui.sh desktop-entry install` |
+| Tool installer CLI | `./start_ui.sh tools` ([`biomodstack_tools.py`](biomodstack_tools.py)) |
 | Runtime composition | [`compose.core-runtime.yml`](compose.core-runtime.yml) |
 
 ## Repository layout
@@ -181,7 +183,7 @@ and retirement rules.
 | Owner | Contents |
 | --- | --- |
 | `platform/api`, `platform/frontend` | Managed API and hosted workbench source/tests |
-| `platform/desktop-electron`, `platform/mobile-cordova` | Optional clients and first-party plugins |
+| `platform/mobile-cordova` | Optional Android thin-shell client and first-party plugins |
 | `packages` | Shared libraries |
 | `workflows`, `modules`, `lib` | Scientific workflow implementation |
 | `config`, `schemas` | Runtime settings and versioned contracts |

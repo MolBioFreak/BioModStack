@@ -127,10 +127,6 @@ export function DiagnosticsMenu() {
                 window.location.assign(new URL('/', window.location.origin).toString());
                 return;
             }
-            if (window.biomodstack?.switchRuntime) {
-                await window.biomodstack.switchRuntime(targetMode);
-                return;
-            }
             const payload = diagnostics ?? await collectUiDiagnosticsPayload();
             const routerBasename = payload?.fields['Shell router basename']
                 ?? payload?.fields['Router basename']

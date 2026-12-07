@@ -1,6 +1,5 @@
 export type UiSurfaceProbe = {
   viteDev: boolean;
-  electronShell: boolean;
   cordovaShell: boolean;
 };
 
@@ -55,9 +54,6 @@ function knownRevision(value: unknown): string | null {
 export function resolveUiSurfaceLabel(surface: UiSurfaceProbe): string {
   if (surface.cordovaShell) {
     return 'APK/Cordova stable shell';
-  }
-  if (surface.electronShell) {
-    return 'Electron stable shell';
   }
   if (surface.viteDev) {
     return 'Vite dev web';

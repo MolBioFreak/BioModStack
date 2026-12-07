@@ -42,7 +42,7 @@ def _sample_dev_payload(*, worker_active: bool = True, conflict: bool = False) -
             "mobile-publisher": {"label": "Mobile Publisher", "active": True, "ready": True, "port": ":18003", "log_id": "mobile-publisher"},
             "minknow-host-agent": {"label": "MinKNOW Host Agent", "active": True, "ready": True, "port": ":18798"},
         },
-        "tailnet_summary": {"available": True, "selected_environment": "development", "tailnet_origin": "https://host.example.ts.net"},
+        "tailnet_summary": {"available": True, "selected_environment": "development", "tailnet_origin": "https://node.example.ts.net"},
         "dev_auto_deploy": {"timer": "biomodstack-dev-sync.timer", "active": True, "enabled": True},
         "listener_preflight": {
             "ok": not conflict,
@@ -201,4 +201,3 @@ def test_parse_prerequisite_blocked_snapshot_renders_clear_banner() -> None:
     assert snap.banner is not None
     assert "identity_mismatch" in snap.banner.title
     assert "BMS_PYTHON_ROOT" in snap.banner.body
-

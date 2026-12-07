@@ -21,7 +21,7 @@ under `docs/plans/` and should not be mistaken for the product truth.
 
 - [API README](../platform/api/README.md)
 - [Frontend README](../platform/frontend/README.md)
-- [Electron shell README](../platform/desktop-electron/README.md)
+- [Tool Installer](Tool_Installer.md)
 - [Model Integrations](ai_guidance/Model_Integrations.md)
 - [Remote worker execution, cache, and explicit result retrieval](Remote_Worker_Execution_and_Cache.md) — revision contract; see its explicit software/live acceptance boundaries.
 
@@ -53,7 +53,7 @@ under `docs/plans/` and should not be mistaken for the product truth.
 The canonical docs set now covers:
 
 - containerized core runtime plus the host-native workflow-adapter boundary
-- browser, Electron, GTK, and optional Android thin-shell/update surfaces
+- browser, lightweight GTK4/Libadwaita desktop launcher (`scripts/bms_launcher`), and optional Android thin-shell/update surfaces
 - structure design, validation, refinement, and experimental workflow families
 - mol bio construct editing and sequence operations
 - nanopore/NGS launch and review surfaces

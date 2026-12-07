@@ -7,37 +7,40 @@ shells that sit on top of it.
 
 BioModStack shells are clients, not supervisors.
 
-The browser, Electron shell, and optional Android thin-shell
-path all sit on top of one shared runtime/service layer. They should open the
-hosted `/bms/` UI, inspect status, and request start/stop/restart actions
-through the shared control plane. They should not own long-lived API/frontend
+The browser, the lightweight GTK4/Libadwaita desktop launcher (`scripts/bms_launcher`),
+and the optional Android thin-shell path all sit on top of one shared runtime/service
+layer. They open the hosted UI, inspect status, and request start/stop/restart actions
+through the shared control plane. They do not own long-lived API/worker/frontend
 processes directly.
 
 ## Current runtime ownership
 
 ### Dev runtime
 
-Dev mode is still supported for explicit repository-first work:
+Dev mode is supported for explicit repository-first work and owns:
 
-- `biomodstack-api.service`
-- `biomodstack-frontend.service`
+- `biomodstack-api.service` (`:18002`)
+- `biomodstack-worker.service`
+- `biomodstack-frontend.service` (`:18082`)
+- `biomodstack-development-workflow-adapter.service` (`:18001`)
+- `biomodstack-telemetry.service`
 
-Those units own the dev API/frontend process shape and write to:
-
-- `~/.local/state/biomodstack/logs/api.log`
-- `~/.local/state/biomodstack/logs/frontend.log`
+Logs live under `~/.local/state/biomodstack/logs/` (`api.log`, `worker.log`,
+`frontend.log`, `development-workflow-adapter.log`, `telemetry.log`,
+`mobile-update-publisher.log`).
 
 ### Containerized core runtime
 
-The default runtime mode is now `container`.
+The default runtime mode is `container` (unless overridden by `--runtime`,
+`BMS_RUNTIME_MODE`, or `~/.config/biomodstack/host-selectors.env`).
 
 Container mode uses:
 
 - `biomodstack-core-runtime.service`
-- `compose.core-runtime.yml`
+- `compose.core-runtime.yml` (`bms-api`, `bms-worker`, `bms-web`, `bms-cpu-power`, `bms-host-agent`)
 - `scripts/run_biomodstack_core_runtime.sh`
 
-That service owns the hosted API/web pair and writes to:
+That service owns the hosted API/worker/web stack and writes to:
 
 - `~/.local/state/biomodstack/logs/core-runtime.log`
 
@@ -46,12 +49,14 @@ That service owns the hosted API/web pair and writes to:
 Container mode does not make Nextflow execution container-owned. The honest
 runtime boundary is:
 
-- API/web runtime is containerized
+- API/worker/web runtime is containerized
 - workflow launch/cancel/running-job ownership remains host-native
-- the bridge is `biomodstack-workflow-adapter.service`
-- the API reaches it through `BMS_WORKFLOW_ADAPTER_URL`
-- the local health endpoint is
-  `http://127.0.0.1:8001/api/workflow-adapter/health`
+- the Production bridge is `biomodstack-production-workflow-adapter.service` (`:18101`)
+- the Development bridge is `biomodstack-development-workflow-adapter.service` (`:18001`)
+- the API reaches the lane adapter through `BMS_WORKFLOW_ADAPTER_URL`
+- the Production local health endpoint is
+  `http://127.0.0.1:18101/api/workflow-adapter/health`
+  (Development: `http://127.0.0.1:18001/api/workflow-adapter/health`)
 
 This is the current production stance for BioModStack container mode.
 
@@ -102,8 +107,8 @@ That behavior is implemented in `biomodstack_services.py` and surfaced by
 
 Launch-surface selection is separate from runtime selection:
 
-- default surface: browser
-- optional additive surface: Electron
+- default surface: `browser`
+- native desktop launcher surface: `panel` (`./start_ui.sh launcher`, GTK4 + Libadwaita)
 - explicit `--surface none` is allowed for service-only startup
 
 Launch preferences live at:
@@ -118,7 +123,7 @@ The current service/runtime/shell split lives in these files:
   - runtime-mode resolution
   - systemd unit rendering/install
   - service lifecycle and readiness checks
-  - browser/Electron launch preference handling
+  - launch preference handling and runtime descriptor snapshots
 - `biomodstack_runtime_profile.py`
   - install-profile persistence
   - generated compatibility env exports
@@ -127,27 +132,21 @@ The current service/runtime/shell split lives in these files:
 - `scripts/manage_desktop_services.py`
   - shared desktop/runtime control-plane CLI
 - `scripts/launch_biomodstack_ui.py`
-  - raises browser or Electron after ensuring services are running
+  - opens the lightweight native GTK4 launcher (`--panel`) or raises the browser after ensuring services are running
+- `scripts/bms_launcher/`
+  - lightweight native GTK4/Libadwaita desktop launcher (`state.py`, `controller.py`, `window.py`, `desktop_entries.py`)
 - `start_ui.sh`
-  - stable service-control entrypoint
-- `start_ui_electron.sh`
-  - additive Electron wrapper around `launch_biomodstack_ui.py`
+  - stable service-control, launcher, tool-installer, and `.desktop` shortcut entrypoint
 - `scripts/run_biomodstack_core_runtime.sh`
-  - compose wrapper for the containerized API/web runtime
+  - compose wrapper for the containerized API/worker/web runtime
 - `platform/api/routers/system.py`
   - runtime-state and install-profile API routes
 - `platform/api/routers/workflow_adapter.py`
   - host-native workflow launch/cancel/running-jobs surface
 - `platform/api/routers/mobile_ui_updates.py`
   - manifest/bundle/file endpoints for optional mobile shell updates
-- `platform/desktop-electron/src/main.ts`
-  - Electron shell bootstrap, tray/menu wiring, and IPC registration
-- `platform/desktop-electron/src/serviceControl.ts`
-  - Electron bridge to `scripts/manage_desktop_services.py`
-- `platform/desktop-electron/src/shellPaths.ts`
-  - Electron-side path resolution using env, install profile, and heuristics
 - `platform/frontend/src/runtime/navigation.ts`
-  - router basename handling for hosted/browser/Electron shells
+  - router basename handling for hosted/browser/mobile shells
 - `platform/frontend/src/runtime/cordovaShell.ts`
   - optional Cordova shell readiness hook
 
@@ -248,9 +247,8 @@ pretending the repo's primary runtime now lives on Android.
 
 - shells may request service actions, but must not become backend supervisors
 - container mode must stay honest about workflow ownership through the adapter
-- browser/Electron/mobile shells should all point at the same hosted UI contract
-- explicit Electron launch requests should fail clearly when the shell runtime is absent
-- persisted Electron preferences should degrade safely to browser when needed
+- browser, native GTK4 launcher, and mobile shells all target the same hosted UI contract
+- if GTK4/Libadwaita is unavailable on a headless machine, `--panel` degrades safely to starting services and opening the browser
 - local admin/runtime mutation routes stay localhost-only unless the scope is
   intentionally widened later
 
@@ -263,6 +261,15 @@ Default startup:
 ./start_ui.sh status
 ```
 
+Lightweight desktop launcher & shortcuts:
+
+```bash
+./start_ui.sh launcher
+./start_ui.sh launcher --compact
+./start_ui.sh desktop-entry install
+./start_ui.sh desktop-entry status
+```
+
 Explicit container mode:
 
 ```bash
@@ -271,11 +278,10 @@ Explicit container mode:
 ./start_ui.sh stop --runtime container
 ```
 
-Browser or Electron shell launch:
+Direct browser launch:
 
 ```bash
-python3 scripts/launch_biomodstack_ui.py --surface browser --runtime container
-./start_ui_electron.sh --runtime container
+python3 -B scripts/launch_biomodstack_ui.py --headless --runtime container
 ```
 
 Direct compose wrapper:
@@ -322,8 +328,8 @@ The current BioModStack architecture is:
 - service-layer-owned runtime
 - containerized core API/web surface by default
 - host-native workflow execution through the workflow adapter
-- browser as the default shell
-- Electron as an additive packaged desktop shell
+- browser as the default web workbench
+- lightweight native GTK4/Libadwaita external launcher (`scripts/bms_launcher/`)
 - optional Android thin-shell/update support around the same hosted UI
 
 That separation is what keeps the runtime honest while still allowing multiple
