@@ -6,12 +6,15 @@ Supports both ``family_msa_job_result`` and ``family_msa_import`` receipts in
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import importlib.util
 import json
+import math
 import re
 from pathlib import Path, PurePosixPath
 from typing import Any
 
+import numpy as np
 from Bio.Align import PairwiseAligner, substitution_matrices
 from fastapi import HTTPException
 from sqlalchemy import select
@@ -440,6 +443,385 @@ def _normalize_target_positions(
     return normalized, target_ungapped, target_ungapped_to_pos_idx
 
 
+_PROTEIN_CANONICAL_SORTED = tuple(sorted('ACDEFGHIKLMNPQRSTVWY'))
+_PROTEIN_ALPHABET_INDEX = {ch: idx for idx, ch in enumerate(_PROTEIN_CANONICAL_SORTED)}
+_NUCLEIC_CANONICAL_SORTED = ('A', 'C', 'G', 'T')
+_NUCLEIC_ALPHABET_INDEX = {ch: idx for idx, ch in enumerate(_NUCLEIC_CANONICAL_SORTED)}
+_CONSERVED_FREQ_THRESHOLD = 0.70
+_VARIABLE_FREQ_THRESHOLD = 0.50
+_RATE_SHIFT_ENTROPY_DELTA = 0.35
+
+
+def _canonical_alphabet_index(molecule: str) -> tuple[tuple[str, ...], dict[str, int], bool]:
+    if str(molecule or 'protein').strip().lower() in ('dna', 'rna', 'nucleic'):
+        return _NUCLEIC_CANONICAL_SORTED, _NUCLEIC_ALPHABET_INDEX, True
+    return _PROTEIN_CANONICAL_SORTED, _PROTEIN_ALPHABET_INDEX, False
+
+
+def _row_matches_sequence_ids(row: AlignmentRow, id_set: set[str]) -> bool:
+    if not id_set:
+        return False
+    if row.row_id in id_set:
+        return True
+    label = (row.label or '').strip()
+    if label in id_set:
+        return True
+    if label:
+        first_token = label.split()[0]
+        if first_token in id_set:
+            return True
+    if row.source_member_id and row.source_member_id in id_set:
+        return True
+    return False
+
+
+def _compile_clade_patterns(patterns: list[str] | None) -> list[re.Pattern[str]]:
+    compiled: list[re.Pattern[str]] = []
+    if not patterns:
+        return compiled
+    for raw in patterns:
+        if not isinstance(raw, str):
+            continue
+        pat = raw.strip()
+        if not pat:
+            continue
+        try:
+            compiled.append(re.compile(pat, re.IGNORECASE))
+        except re.error:
+            compiled.append(re.compile(re.escape(pat), re.IGNORECASE))
+    return compiled
+
+
+def _row_matches_patterns(row: AlignmentRow, compiled: list[re.Pattern[str]]) -> bool:
+    if not compiled:
+        return False
+    haystacks = [row.label or '', row.row_id or '']
+    if row.source_member_id:
+        haystacks.append(row.source_member_id)
+    return any(rx.search(text) is not None for rx in compiled for text in haystacks)
+
+
+def _partition_clade_rows(
+    rows: list[AlignmentRow],
+    *,
+    clade_a_patterns: list[str] | None = None,
+    clade_b_patterns: list[str] | None = None,
+    clade_a_sequence_ids: list[str] | None = None,
+    clade_b_sequence_ids: list[str] | None = None,
+) -> tuple[list[AlignmentRow], list[AlignmentRow], int]:
+    """Partition alignment rows into disjoint Clade A and Clade B lists.
+
+    Rows matching both clades are excluded from both and counted in
+    ``ambiguous_count``. Rows are deduplicated by ``row_id``.
+    """
+    ids_a = {s.strip() for s in (clade_a_sequence_ids or []) if isinstance(s, str) and s.strip()}
+    ids_b = {s.strip() for s in (clade_b_sequence_ids or []) if isinstance(s, str) and s.strip()}
+    pats_a = _compile_clade_patterns(clade_a_patterns)
+    pats_b = _compile_clade_patterns(clade_b_patterns)
+
+    clade_a: list[AlignmentRow] = []
+    clade_b: list[AlignmentRow] = []
+    ambiguous_count = 0
+    seen_row_ids: set[str] = set()
+
+    for row in rows:
+        if row.row_id in seen_row_ids:
+            continue
+        seen_row_ids.add(row.row_id)
+        in_a = _row_matches_sequence_ids(row, ids_a) or _row_matches_patterns(row, pats_a)
+        in_b = _row_matches_sequence_ids(row, ids_b) or _row_matches_patterns(row, pats_b)
+        if in_a and in_b:
+            ambiguous_count += 1
+        elif in_a:
+            clade_a.append(row)
+        elif in_b:
+            clade_b.append(row)
+    return clade_a, clade_b, ambiguous_count
+
+
+def _find_outgroup_row(
+    rows: list[AlignmentRow],
+    outgroup_sequence_id: str | None,
+) -> AlignmentRow | None:
+    if not outgroup_sequence_id or not outgroup_sequence_id.strip():
+        return None
+    target_ids = {outgroup_sequence_id.strip()}
+    for row in rows:
+        if _row_matches_sequence_ids(row, target_ids):
+            return row
+    return None
+
+
+def _column_distribution(
+    chars: list[str],
+    *,
+    alphabet_sorted: tuple[str, ...],
+    alphabet_index: dict[str, int],
+    fold_u_to_t: bool,
+) -> tuple[np.ndarray, int, str | None, float, float | None]:
+    """Return (prob_vec, canonical_count, consensus, consensus_freq, normalized_entropy)."""
+    k = len(alphabet_sorted)
+    counts = np.zeros(k, dtype=np.float64)
+    for raw in chars:
+        ch = raw.upper()
+        if ch in _GAP_CHARS or not ch:
+            continue
+        if fold_u_to_t and ch == 'U':
+            ch = 'T'
+        idx = alphabet_index.get(ch)
+        if idx is not None:
+            counts[idx] += 1.0
+    total = int(counts.sum())
+    if total == 0:
+        return counts, 0, None, 0.0, None
+    probs = counts / float(total)
+    best_idx = int(np.argmax(counts))
+    consensus = alphabet_sorted[best_idx]
+    consensus_freq = float(probs[best_idx])
+    nz = probs[probs > 0.0]
+    raw_entropy = float(-np.sum(nz * np.log2(nz)))
+    norm_entropy = max(0.0, min(1.0, raw_entropy / math.log2(k)))
+    return probs, total, consensus, consensus_freq, norm_entropy
+
+
+def _jensen_shannon_divergence(p: np.ndarray, q: np.ndarray) -> float:
+    """Compute base-2 Jensen-Shannon divergence in [0.0, 1.0]."""
+    m = 0.5 * (p + q)
+    mask_p = p > 0.0
+    mask_q = q > 0.0
+    kl_pm = float(np.sum(p[mask_p] * np.log2(p[mask_p] / m[mask_p]))) if np.any(mask_p) else 0.0
+    kl_qm = float(np.sum(q[mask_q] * np.log2(q[mask_q] / m[mask_q]))) if np.any(mask_q) else 0.0
+    jsd = 0.5 * (kl_pm + kl_qm)
+    return max(0.0, min(1.0, jsd))
+
+
+def _classify_divergence(
+    freq_a: float,
+    freq_b: float,
+    cons_a: str | None,
+    cons_b: str | None,
+    ent_a: float | None,
+    ent_b: float | None,
+) -> str:
+    if cons_a is None or cons_b is None or ent_a is None or ent_b is None:
+        return 'variable'
+    if freq_a >= _CONSERVED_FREQ_THRESHOLD and freq_b >= _CONSERVED_FREQ_THRESHOLD:
+        return 'type_ii_switch' if cons_a != cons_b else 'conserved_shared'
+    if (
+        (freq_a >= _CONSERVED_FREQ_THRESHOLD and freq_b < _VARIABLE_FREQ_THRESHOLD)
+        or (freq_b >= _CONSERVED_FREQ_THRESHOLD and freq_a < _VARIABLE_FREQ_THRESHOLD)
+        or abs(ent_a - ent_b) >= _RATE_SHIFT_ENTROPY_DELTA
+    ):
+        return 'type_i_rate_shift'
+    return 'variable'
+
+
+def _classify_outgroup_polarity(
+    outgroup_residue: str | None,
+    cons_a: str | None,
+    cons_b: str | None,
+) -> str | None:
+    if outgroup_residue is None or cons_a is None or cons_b is None:
+        return None
+    matches_a = outgroup_residue == cons_a
+    matches_b = outgroup_residue == cons_b
+    if matches_a and matches_b:
+        return 'ancestral_retained'
+    if matches_a and not matches_b:
+        return 'derived_b'
+    if matches_b and not matches_a:
+        return 'derived_a'
+    return 'divergent_both'
+
+
+def compute_clade_contrast(
+    rows: list[AlignmentRow],
+    *,
+    normalized_positions: list[dict[str, Any]],
+    pos_idx_to_col: dict[int, int],
+    molecule: str = 'protein',
+    clade_a_label: str | None = None,
+    clade_b_label: str | None = None,
+    clade_a_patterns: list[str] | None = None,
+    clade_b_patterns: list[str] | None = None,
+    clade_a_sequence_ids: list[str] | None = None,
+    clade_b_sequence_ids: list[str] | None = None,
+    interface_residues: list[int] | None = None,
+    outgroup_sequence_id: str | None = None,
+) -> dict[str, Any]:
+    """Compute clade-contrast JSD and Type I/II divergence across mapped MSA columns."""
+    label_a = (clade_a_label or '').strip() or 'Clade A'
+    label_b = (clade_b_label or '').strip() or 'Clade B'
+    clade_a_rows, clade_b_rows, ambiguous_count = _partition_clade_rows(
+        rows,
+        clade_a_patterns=clade_a_patterns,
+        clade_b_patterns=clade_b_patterns,
+        clade_a_sequence_ids=clade_a_sequence_ids,
+        clade_b_sequence_ids=clade_b_sequence_ids,
+    )
+
+    if len(clade_a_rows) < 2 or len(clade_b_rows) < 2:
+        return {
+            'clade_a_label': label_a,
+            'clade_b_label': label_b,
+            'clade_a_count': len(clade_a_rows),
+            'clade_b_count': len(clade_b_rows),
+            'ambiguous_count': ambiguous_count,
+            'status': 'insufficient_sequences',
+            'warning': (
+                f'Clade contrast requires at least 2 sequences per clade '
+                f'({label_a}: {len(clade_a_rows)}, {label_b}: {len(clade_b_rows)})'
+            ),
+            'sites': [],
+            'molstar_jsd_values': {},
+            'stats_toolkit_status': 'skipped',
+            'stats_run_ref': None,
+        }
+
+    alphabet_sorted, alphabet_index, fold_u_to_t = _canonical_alphabet_index(molecule)
+    interface_set = set(interface_residues or ())
+    outgroup_row = _find_outgroup_row(rows, outgroup_sequence_id)
+
+    sites: list[dict[str, Any]] = []
+    molstar_jsd_values: dict[str, float] = {}
+
+    for pos_idx, item in enumerate(normalized_positions):
+        col_idx = pos_idx_to_col.get(pos_idx)
+        if col_idx is None:
+            continue
+        ref_pos = int(item['aligned_pos'])
+        chars_a = [r.aligned[col_idx] for r in clade_a_rows if col_idx < len(r.aligned)]
+        chars_b = [r.aligned[col_idx] for r in clade_b_rows if col_idx < len(r.aligned)]
+
+        p_a, n_a, cons_a, freq_a, ent_a = _column_distribution(
+            chars_a,
+            alphabet_sorted=alphabet_sorted,
+            alphabet_index=alphabet_index,
+            fold_u_to_t=fold_u_to_t,
+        )
+        p_b, n_b, cons_b, freq_b, ent_b = _column_distribution(
+            chars_b,
+            alphabet_sorted=alphabet_sorted,
+            alphabet_index=alphabet_index,
+            fold_u_to_t=fold_u_to_t,
+        )
+
+        jsd = _jensen_shannon_divergence(p_a, p_b) if (n_a > 0 and n_b > 0) else 0.0
+        divergence_type = _classify_divergence(freq_a, freq_b, cons_a, cons_b, ent_a, ent_b)
+        is_interface = ref_pos in interface_set
+
+        outgroup_residue: str | None = None
+        if outgroup_row is not None and col_idx < len(outgroup_row.aligned):
+            og_raw = outgroup_row.aligned[col_idx].upper()
+            if og_raw and og_raw not in _GAP_CHARS:
+                if fold_u_to_t and og_raw == 'U':
+                    og_raw = 'T'
+                if og_raw in alphabet_index:
+                    outgroup_residue = og_raw
+        outgroup_polarity = _classify_outgroup_polarity(outgroup_residue, cons_a, cons_b)
+
+        molstar_jsd_values[str(ref_pos)] = round(jsd, 6)
+        sites.append({
+            'rank': 0,
+            'ref_pos': ref_pos,
+            'column_index': col_idx + 1,
+            'ref_residue': item['residue'],
+            'jsd_score': jsd,
+            'clade_a_entropy': ent_a,
+            'clade_b_entropy': ent_b,
+            'clade_a_consensus': cons_a,
+            'clade_b_consensus': cons_b,
+            'clade_a_consensus_freq': freq_a,
+            'clade_b_consensus_freq': freq_b,
+            'divergence_type': divergence_type,
+            'is_interface': is_interface,
+            'outgroup_residue': outgroup_residue,
+            'outgroup_polarity': outgroup_polarity,
+        })
+
+    def _site_sort_key(site: dict[str, Any]) -> tuple[int, float, int, int]:
+        is_sdp = site['divergence_type'] in ('type_ii_switch', 'type_i_rate_shift')
+        if site['is_interface'] and is_sdp:
+            tier = 3
+        elif is_sdp:
+            tier = 2
+        elif site['is_interface']:
+            tier = 1
+        else:
+            tier = 0
+        type_ii_tiebreak = 1 if site['divergence_type'] == 'type_ii_switch' else 0
+        return (-tier, -float(site['jsd_score']), -type_ii_tiebreak, int(site['ref_pos']))
+
+    sites.sort(key=_site_sort_key)
+    for rank_idx, site in enumerate(sites, start=1):
+        site['rank'] = rank_idx
+
+    return {
+        'clade_a_label': label_a,
+        'clade_b_label': label_b,
+        'clade_a_count': len(clade_a_rows),
+        'clade_b_count': len(clade_b_rows),
+        'ambiguous_count': ambiguous_count,
+        'status': 'ok',
+        'warning': None,
+        'sites': sites,
+        'molstar_jsd_values': molstar_jsd_values,
+        'stats_toolkit_status': 'not_requested',
+        'stats_run_ref': None,
+    }
+
+
+def _persist_clade_contrast_to_stats_toolkit(
+    *,
+    project_id: str,
+    receipt_id: str,
+    clade_contrast: dict[str, Any],
+) -> tuple[str, dict[str, Any] | None]:
+    """Persist clade-contrast column distributions to Stats Toolkit gracefully."""
+    sites = clade_contrast.get('sites') or []
+    if not sites:
+        return 'skipped', None
+    columns: dict[str, list[float]] = {
+        'jsd_score': [float(s['jsd_score']) for s in sites],
+        'clade_a_entropy': [float(s['clade_a_entropy']) for s in sites if s.get('clade_a_entropy') is not None],
+        'clade_b_entropy': [float(s['clade_b_entropy']) for s in sites if s.get('clade_b_entropy') is not None],
+        'clade_a_consensus_freq': [float(s['clade_a_consensus_freq']) for s in sites],
+        'clade_b_consensus_freq': [float(s['clade_b_consensus_freq']) for s in sites],
+    }
+    columns = {k: v for k, v in columns.items() if v}
+    if not columns:
+        return 'skipped', None
+
+    sig_payload = json.dumps(
+        {
+            'project_id': project_id,
+            'receipt_id': receipt_id,
+            'clade_a_label': clade_contrast.get('clade_a_label'),
+            'clade_b_label': clade_contrast.get('clade_b_label'),
+            'clade_a_count': clade_contrast.get('clade_a_count'),
+            'clade_b_count': clade_contrast.get('clade_b_count'),
+            'n_sites': len(sites),
+        },
+        sort_keys=True,
+    ).encode('utf-8')
+    idem_key = f'bms-msa-sdp-{hashlib.sha256(sig_payload).hexdigest()[:24]}'
+
+    try:
+        from services.stats_toolkit_client import get_stats_toolkit_client
+
+        client = get_stats_toolkit_client()
+        workspace_id = client.resolve_workspace_id()
+        run_ref, _outputs = client.run_tool(
+            workspace_id,
+            'descriptive.summary',
+            {'columns': columns},
+            idempotency_key=idem_key,
+        )
+        return 'persisted', run_ref
+    except Exception:
+        return 'unavailable', None
+
+
 def _compute_projection_sync(
     *,
     receipt_id: str,
@@ -456,6 +838,14 @@ def _compute_projection_sync(
     structure_digest: str | None,
     chain: str | None,
     min_identity: float,
+    clade_a_label: str | None = None,
+    clade_b_label: str | None = None,
+    clade_a_patterns: list[str] | None = None,
+    clade_b_patterns: list[str] | None = None,
+    clade_a_sequence_ids: list[str] | None = None,
+    clade_b_sequence_ids: list[str] | None = None,
+    interface_residues: list[int] | None = None,
+    outgroup_sequence_id: str | None = None,
 ) -> dict[str, Any]:
     col_cons_fn = _get_column_conservation()
     roster_molecule = molecule if molecule in ('protein', 'dna', 'rna') else 'protein'
@@ -612,6 +1002,32 @@ def _compute_projection_sync(
                 'gap_weighted_conservation': None,
             })
 
+    clade_requested = any(
+        x is not None
+        for x in (
+            clade_a_patterns,
+            clade_b_patterns,
+            clade_a_sequence_ids,
+            clade_b_sequence_ids,
+        )
+    )
+    clade_contrast: dict[str, Any] | None = None
+    if clade_requested:
+        clade_contrast = compute_clade_contrast(
+            doc.rows,
+            normalized_positions=normalized_positions,
+            pos_idx_to_col=pos_idx_to_col,
+            molecule=molecule,
+            clade_a_label=clade_a_label,
+            clade_b_label=clade_b_label,
+            clade_a_patterns=clade_a_patterns,
+            clade_b_patterns=clade_b_patterns,
+            clade_a_sequence_ids=clade_a_sequence_ids,
+            clade_b_sequence_ids=clade_b_sequence_ids,
+            interface_residues=interface_residues,
+            outgroup_sequence_id=outgroup_sequence_id,
+        )
+
     mapped_count = len(pos_idx_to_col)
     coverage = mapped_count / len(target_ungapped) if target_ungapped else 0.0
     return {
@@ -628,6 +1044,7 @@ def _compute_projection_sync(
         'mapped_count': mapped_count,
         'total_positions': len(normalized_positions),
         'tracks': tracks,
+        'clade_contrast': clade_contrast,
     }
 
 
@@ -644,6 +1061,15 @@ async def project_msa_conservation_onto_sequence(
     chain: str | None = None,
     min_identity: float = 0.25,
     artifact_id: str | None = None,
+    clade_a_label: str | None = None,
+    clade_b_label: str | None = None,
+    clade_a_patterns: list[str] | None = None,
+    clade_b_patterns: list[str] | None = None,
+    clade_a_sequence_ids: list[str] | None = None,
+    clade_b_sequence_ids: list[str] | None = None,
+    interface_residues: list[int] | None = None,
+    outgroup_sequence_id: str | None = None,
+    persist_to_stats_toolkit: bool = False,
 ) -> dict[str, Any]:
     """Project per-column Family MSA conservation onto a target sequence or position list."""
     if not (0.0 <= min_identity <= 1.0):
@@ -654,7 +1080,7 @@ async def project_msa_conservation_onto_sequence(
     receipt, doc, _native, roster_rows, molecule, title = await _load_verified_msa(
         session, project_id, receipt_id, artifact_id=artifact_id
     )
-    return await asyncio.to_thread(
+    result = await asyncio.to_thread(
         _compute_projection_sync,
         receipt_id=receipt.id,
         entity_kind=receipt.entity_kind,
@@ -670,4 +1096,23 @@ async def project_msa_conservation_onto_sequence(
         structure_digest=structure_digest,
         chain=chain,
         min_identity=min_identity,
+        clade_a_label=clade_a_label,
+        clade_b_label=clade_b_label,
+        clade_a_patterns=clade_a_patterns,
+        clade_b_patterns=clade_b_patterns,
+        clade_a_sequence_ids=clade_a_sequence_ids,
+        clade_b_sequence_ids=clade_b_sequence_ids,
+        interface_residues=interface_residues,
+        outgroup_sequence_id=outgroup_sequence_id,
     )
+    clade_contrast = result.get('clade_contrast')
+    if clade_contrast is not None and persist_to_stats_toolkit:
+        status, run_ref = await asyncio.to_thread(
+            _persist_clade_contrast_to_stats_toolkit,
+            project_id=project_id,
+            receipt_id=receipt.id,
+            clade_contrast=clade_contrast,
+        )
+        clade_contrast['stats_toolkit_status'] = status
+        clade_contrast['stats_run_ref'] = run_ref
+    return result
