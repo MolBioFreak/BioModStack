@@ -145,3 +145,78 @@ jobs:
           name: api-offline-junit
           path: ${{ runner.temp }}/api-offline-junit.xml
           if-no-files-found: warn
+
+  desktop-tauri:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    outputs:
+      changed: ${{ steps.changes.outputs.changed }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: ${{ github.event_name == 'pull_request' && '0' || '2' }}
+          persist-credentials: false
+      - name: Check for desktop-tauri changes
+        id: changes
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+            echo "workflow_dispatch: running desktop-tauri checks"
+            exit 0
+          fi
+
+          changed_files=""
+          if [[ "$EVENT_NAME" == "pull_request" ]]; then
+            if [[ -n "$PR_BASE_SHA" ]] && git rev-parse --verify "${PR_BASE_SHA}^{commit}" >/dev/null 2>&1; then
+              changed_files="$(git diff --name-only "${PR_BASE_SHA}...HEAD")"
+            else
+              echo "changed=true" >> "$GITHUB_OUTPUT"
+              echo "PR base commit unavailable; defaulting to changed=true"
+              exit 0
+            fi
+          else
+            if [[ -n "$PUSH_BEFORE_SHA" && "$PUSH_BEFORE_SHA" != "0000000000000000000000000000000000000000" ]] \
+              && git rev-parse --verify "${PUSH_BEFORE_SHA}^{commit}" >/dev/null 2>&1; then
+              changed_files="$(git diff --name-only "$PUSH_BEFORE_SHA" HEAD)"
+            elif git rev-parse --verify "HEAD~1^{commit}" >/dev/null 2>&1; then
+              changed_files="$(git diff --name-only HEAD~1 HEAD)"
+            else
+              echo "changed=true" >> "$GITHUB_OUTPUT"
+              echo "No prior commit available; defaulting to changed=true"
+              exit 0
+            fi
+          fi
+
+          if printf '%s\n' "$changed_files" | grep -Eq '^(platform/desktop-tauri/|\.github/workflows/repository-hygiene\.yml$)'; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+            echo "Desktop Tauri changes detected"
+          else
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            echo "No desktop-tauri changes detected; skipping Rust build and tests"
+          fi
+      - name: Install Tauri v2 Linux build dependencies
+        if: steps.changes.outputs.changed == 'true'
+        shell: bash
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          set -euo pipefail
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev \
+            libappindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            pkg-config \
+            libssl-dev
+      - name: Run Tauri desktop unit tests
+        if: steps.changes.outputs.changed == 'true'
+        run: cargo test --locked --manifest-path platform/desktop-tauri/src-tauri/Cargo.toml
+      - name: Run Tauri desktop clippy lints
+        if: steps.changes.outputs.changed == 'true'
+        run: cargo clippy --locked --manifest-path platform/desktop-tauri/src-tauri/Cargo.toml --all-targets -- -D warnings

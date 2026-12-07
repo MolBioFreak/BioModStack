@@ -1,5 +1,6 @@
 import { Pod5Upload } from '../../../components/ngs/Pod5Upload';
 import { RawSignalPod5Input } from '../../../components/ngs/RawSignalPod5Input';
+import { DesktopPathBrowseButton } from '../../../components/ui/DesktopPathBrowseButton';
 import { formatPathDisplay } from './helpers';
 import {
     TASK_FLOW_CARD,
@@ -153,6 +154,19 @@ export function JobInputSection({
                                 >
                                     Browse folder
                                 </button>
+                                <DesktopPathBrowseButton
+                                    directory
+                                    title="Select POD5 Directory"
+                                    defaultPath={pod5Dir || undefined}
+                                    label="Browse Host…"
+                                    ariaLabel="Browse host POD5 folder"
+                                    disabled={pod5Uploading}
+                                    onSelect={(paths) => {
+                                        if (paths[0]) {
+                                            onPod5DirChange(paths[0]);
+                                        }
+                                    }}
+                                />
                                 {pod5Dir && (
                                     <button
                                         type="button"
@@ -179,11 +193,24 @@ export function JobInputSection({
                                     )}
                                 </div>
                                 <button
+                                    type="button"
                                     onClick={() => onOpenPathPicker({ field: 'bamPath', title: 'Select BAM File', mode: 'file', filter: 'bam' })}
                                     className="px-3 py-2 rounded border border-[var(--border-primary)] text-[var(--text-primary)] text-sm hover:bg-[var(--bg-tertiary)] transition-colors"
                                 >
                                     Browse
                                 </button>
+                                <DesktopPathBrowseButton
+                                    title="Select BAM File"
+                                    defaultPath={bamPath || undefined}
+                                    filters={[{ name: 'BAM Files', extensions: ['bam'] }]}
+                                    label="Browse Host…"
+                                    ariaLabel="Browse host BAM file"
+                                    onSelect={(paths) => {
+                                        if (paths[0]) {
+                                            onBamPathChange(paths[0]);
+                                        }
+                                    }}
+                                />
                                 {bamPath && (
                                     <button
                                         onClick={() => onBamPathChange('')}
@@ -209,11 +236,24 @@ export function JobInputSection({
                                 )}
                             </div>
                             <button
+                                type="button"
                                 onClick={() => onOpenPathPicker({ field: 'fastqPath', title: 'Select FASTQ File', mode: 'file', filter: 'fastq' })}
                                 className="px-3 py-2 rounded border border-[var(--border-primary)] text-[var(--text-primary)] text-sm hover:bg-[var(--bg-tertiary)] transition-colors"
                             >
                                 Browse
                             </button>
+                            <DesktopPathBrowseButton
+                                title="Select FASTQ File"
+                                defaultPath={fastqPath || undefined}
+                                filters={[{ name: 'FASTQ Files', extensions: ['fastq', 'fq', 'gz'] }]}
+                                label="Browse Host…"
+                                ariaLabel="Browse host FASTQ file"
+                                onSelect={(paths) => {
+                                    if (paths[0]) {
+                                        onFastqPathChange(paths[0]);
+                                    }
+                                }}
+                            />
                             {fastqPath && (
                                 <button
                                     onClick={() => onFastqPathChange('')}

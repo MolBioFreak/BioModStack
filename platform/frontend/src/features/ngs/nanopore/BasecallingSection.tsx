@@ -8,6 +8,7 @@ import {
 } from '../../../lib/doradoModifiedBases';
 import { BarcodeSampleSheet } from '../../../components/ngs/BarcodeSampleSheet';
 import { type WorkflowKey } from '../../../components/ngs/NanoporeWorkflowChooser';
+import { DesktopPathBrowseButton } from '../../../components/ui/DesktopPathBrowseButton';
 import { getQscoreLabel } from './helpers';
 import {
     DORADO_MODELS,
@@ -119,7 +120,30 @@ export function BasecallingSection({
                             </label> : <div className="text-sm text-[var(--text-secondary)]">Strand mode<p className="mt-2 text-[var(--text-primary)]">One strand (simplex)</p></div>}
                         </div>
                         {doradoMode === 'duplex' && (
-                            <label className="block text-sm text-[var(--text-secondary)]">Read pairs file<input aria-label="Read pairs file" value={duplexPairs} onChange={(event) => onDuplexPairsChange(event.target.value)} placeholder="Select the file matching template and complement reads" className="mt-1 w-full bg-[var(--bg-tertiary)] rounded p-2" /></label>
+                            <div className="block text-sm text-[var(--text-secondary)]">
+                                <label htmlFor="ngs-duplex-pairs-input" className="block">Read pairs file</label>
+                                <div className="mt-1 flex items-center gap-2">
+                                    <input
+                                        id="ngs-duplex-pairs-input"
+                                        aria-label="Read pairs file"
+                                        value={duplexPairs}
+                                        onChange={(event) => onDuplexPairsChange(event.target.value)}
+                                        placeholder="Select the file matching template and complement reads"
+                                        className="min-w-0 flex-1 bg-[var(--bg-tertiary)] rounded p-2 text-[var(--text-primary)]"
+                                    />
+                                    <DesktopPathBrowseButton
+                                        title="Select Read Pairs File"
+                                        defaultPath={duplexPairs || undefined}
+                                        label="Browse…"
+                                        ariaLabel="Browse host read pairs file"
+                                        onSelect={(paths) => {
+                                            if (paths[0]) {
+                                                onDuplexPairsChange(paths[0]);
+                                            }
+                                        }}
+                                    />
+                                </div>
+                            </div>
                         )}
                         {selectedWorkflow === 'dna' && doradoMolecule === 'dna' && doradoMode === 'simplex' && (
                             <div className="grid grid-cols-2 gap-3">

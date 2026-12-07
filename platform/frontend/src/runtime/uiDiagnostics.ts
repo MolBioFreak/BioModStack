@@ -14,6 +14,7 @@ export type UiShellContext = {
   browserUrl?: string;
   hideToTray?: boolean;
   zoomFactor?: number;
+  lastRoute?: string | null;
 };
 
 export type UiDiagnosticsInput = {

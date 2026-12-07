@@ -5,8 +5,11 @@ use crate::control_plane::{
     fetch_service_status, run_service_action, spawn_gtk_control_panel,
     validate_external_browser_url, validate_navigation_url,
 };
-use crate::paths::logs_dir;
-use crate::state::{clamp_zoom, AppRuntimeState, RuntimeEndpointCache, DEFAULT_ZOOM_FACTOR};
+use crate::paths::{downloads_dir, logs_dir};
+use crate::state::{
+    branding_label_for_mode, clamp_zoom, AppRuntimeState, RuntimeEndpointCache,
+    DEFAULT_ZOOM_FACTOR,
+};
 use tauri::image::Image;
 use tauri::menu::{CheckMenuItemBuilder, MenuBuilder, MenuEvent, MenuItemBuilder, SubmenuBuilder};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
@@ -14,18 +17,18 @@ use tauri::{App, AppHandle, Manager, WebviewWindow};
 use tauri_plugin_opener::OpenerExt;
 
 pub fn setup_menus_and_tray(app: &App) -> tauri::Result<()> {
-    let hide_to_tray = app
-        .state::<AppRuntimeState>()
-        .persisted
-        .lock()
-        .unwrap()
-        .hide_to_tray;
+    let (hide_to_tray, runtime_mode) = {
+        let state = app.state::<AppRuntimeState>();
+        let persisted = state.persisted.lock().unwrap();
+        (persisted.hide_to_tray, persisted.last_runtime_mode.clone())
+    };
 
     // Application menu bar
     let file_menu = SubmenuBuilder::new(app, "File")
         .item(&MenuItemBuilder::with_id("open_control_panel", "Open Control Panel (GTK4)").build(app)?)
         .item(&MenuItemBuilder::with_id("open_in_browser", "Open in Web Browser").build(app)?)
         .separator()
+        .item(&MenuItemBuilder::with_id("open_downloads", "Open Downloads Folder").build(app)?)
         .item(&MenuItemBuilder::with_id("open_results", "Open Results Folder").build(app)?)
         .item(&MenuItemBuilder::with_id("open_logs", "Open Logs Folder").build(app)?)
         .separator()
@@ -48,7 +51,11 @@ pub fn setup_menus_and_tray(app: &App) -> tauri::Result<()> {
         .build()?;
 
     let view_menu = SubmenuBuilder::new(app, "View")
+        .item(&MenuItemBuilder::with_id("nav_back", "Back").accelerator("Alt+Left").build(app)?)
+        .item(&MenuItemBuilder::with_id("nav_forward", "Forward").accelerator("Alt+Right").build(app)?)
         .item(&MenuItemBuilder::with_id("reload", "Reload").accelerator("CmdOrCtrl+R").build(app)?)
+        .separator()
+        .item(&MenuItemBuilder::with_id("find_in_page", "Find in Page…").accelerator("CmdOrCtrl+F").build(app)?)
         .separator()
         .item(&MenuItemBuilder::with_id("zoom_in", "Zoom In").accelerator("CmdOrCtrl+=").build(app)?)
         .item(&MenuItemBuilder::with_id("zoom_out", "Zoom Out").accelerator("CmdOrCtrl+-").build(app)?)
@@ -83,7 +90,7 @@ pub fn setup_menus_and_tray(app: &App) -> tauri::Result<()> {
         .or_else(|_| Image::from_bytes(include_bytes!("../icons/icon.png")))?;
 
     TrayIconBuilder::with_id("bms-tray")
-        .tooltip("BioModStack Desktop")
+        .tooltip(branding_label_for_mode(&runtime_mode))
         .icon(tray_icon)
         .menu(&tray_menu)
         .show_menu_on_left_click(false)
@@ -128,7 +135,7 @@ fn adjust_zoom(app: &AppHandle, delta: Option<f64>) {
     let _ = state.save_persisted();
 }
 
-fn switch_lane_async(app: AppHandle, target_mode: &'static str) {
+pub fn switch_lane_async(app: AppHandle, target_mode: &'static str) {
     tauri::async_runtime::spawn(async move {
         let state = app.state::<AppRuntimeState>();
         let project_root = state.project_root.clone();
@@ -149,9 +156,13 @@ fn switch_lane_async(app: AppHandle, target_mode: &'static str) {
         };
         {
             let mut persisted = state.persisted.lock().unwrap();
+            if persisted.last_runtime_mode != target_mode {
+                persisted.last_route = None;
+            }
             persisted.last_runtime_mode = target_mode.to_string();
         }
         let _ = state.save_persisted();
+        crate::sync_window_branding(&app, target_mode);
         if let Ok(url) = validate_navigation_url(&target_url_str) {
             if let Some(win) = app.get_webview_window("main") {
                 let _ = win.navigate(url);
@@ -190,6 +201,11 @@ fn handle_menu_event(app: &AppHandle, event: MenuEvent) {
                 let _ = app.opener().open_url(validated.as_str(), None::<&str>);
             }
         }
+        "open_downloads" => {
+            let dir = downloads_dir();
+            let _ = std::fs::create_dir_all(&dir);
+            let _ = app.opener().open_path(dir.to_string_lossy().as_ref(), None::<&str>);
+        }
         "open_logs" => {
             let dir = logs_dir();
             let _ = std::fs::create_dir_all(&dir);
@@ -220,6 +236,21 @@ fn handle_menu_event(app: &AppHandle, event: MenuEvent) {
         "svc_restart" => run_lifecycle_async(app.clone(), "restart"),
         "svc_restart_api" => run_lifecycle_async(app.clone(), "restart-api"),
         "svc_stop" => run_lifecycle_async(app.clone(), "stop"),
+        "nav_back" => {
+            if let Some(win) = app.get_webview_window("main") {
+                let _ = win.eval("window.history.back()");
+            }
+        }
+        "nav_forward" => {
+            if let Some(win) = app.get_webview_window("main") {
+                let _ = win.eval("window.history.forward()");
+            }
+        }
+        "find_in_page" => {
+            if let Some(win) = app.get_webview_window("main") {
+                let _ = win.eval("window.__bmsToggleFindBar && window.__bmsToggleFindBar()");
+            }
+        }
         "reload" => {
             if let Some(win) = app.get_webview_window("main") {
                 let _ = win.eval("window.location.reload()");
@@ -262,14 +293,16 @@ pub fn attach_window_lifecycle(window: &WebviewWindow) {
             }
         }
         tauri::WindowEvent::Resized(size) if size.width > 0 && size.height > 0 => {
-            let scale = win_clone.scale_factor().unwrap_or(1.0);
-            let logical_w = (size.width as f64) / scale;
-            let logical_h = (size.height as f64) / scale;
+            let maximized = win_clone.is_maximized().unwrap_or(false);
             let state = app_handle.state::<AppRuntimeState>();
             {
                 let mut persisted = state.persisted.lock().unwrap();
-                persisted.window_width = logical_w;
-                persisted.window_height = logical_h;
+                persisted.window_maximized = maximized;
+                if !maximized {
+                    let scale = win_clone.scale_factor().unwrap_or(1.0);
+                    persisted.window_width = (size.width as f64) / scale;
+                    persisted.window_height = (size.height as f64) / scale;
+                }
             }
             let _ = state.save_persisted();
         }

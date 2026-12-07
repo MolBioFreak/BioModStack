@@ -423,6 +423,23 @@ export function DiagnosticsMenu() {
                                         >
                                             {desktopAction === 'logs-dir' ? 'Opening…' : 'Logs Folder'}
                                         </Button>
+                                        {typeof desktopBridge?.openDownloadsDir === 'function' && (
+                                            <Button
+                                                variant="outline"
+                                                size="xs"
+                                                disabled={desktopAction !== null}
+                                                onClick={() => void handleDesktopAction('downloads-dir', async () => {
+                                                    if (typeof desktopBridge?.openDownloadsDir !== 'function') {
+                                                        throw new Error('Desktop shell downloads action unavailable');
+                                                    }
+                                                    const dir = await desktopBridge.openDownloadsDir();
+                                                    return dir ? `Opened downloads folder: ${dir}` : 'Opened downloads folder';
+                                                })}
+                                                className="h-auto px-2 py-1 border-slate-600 text-[11px] text-slate-200 hover:bg-slate-800"
+                                            >
+                                                {desktopAction === 'downloads-dir' ? 'Opening…' : 'Downloads'}
+                                            </Button>
+                                        )}
                                     </div>
                                 ) : (
                                     <div className="flex flex-wrap gap-2">

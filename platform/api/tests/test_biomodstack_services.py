@@ -2091,6 +2091,9 @@ def test_find_desktop_tauri_binary_resolution_precedence(tmp_path: Path, monkeyp
         "binary_path": None,
         "build_command": "./start_ui.sh desktop-build",
         "shell": "tauri-v2",
+        "stale": False,
+        "binary_mtime": None,
+        "newest_source_mtime": None,
     }
 
     # PATH fallback when no in-tree binary exists
@@ -2119,6 +2122,9 @@ def test_find_desktop_tauri_binary_resolution_precedence(tmp_path: Path, monkeyp
         "binary_path": str(override_bin.resolve()),
         "build_command": "./start_ui.sh desktop-build",
         "shell": "tauri-v2",
+        "stale": False,
+        "binary_mtime": override_bin.stat().st_mtime,
+        "newest_source_mtime": None,
     }
 
     # Non-executable file in BMS_DESKTOP_BIN is skipped in favor of release binary
@@ -2302,6 +2308,97 @@ def test_system_router_desktop_app_status_and_launch_routes(monkeypatch) -> None
         detail = container_resp.json()["detail"]
         assert "GTK4" in detail
         assert "./start_ui.sh desktop" in detail
+
+
+def _touch_with_mtime(path: Path, mtime: float, content: str = "x") -> Path:
+    import os
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(content, encoding="utf-8")
+    os.utime(path, (mtime, mtime))
+    return path
+
+
+def test_desktop_tauri_source_mtime_scans_expected_sources_and_skips_target_and_gen(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    assert services.desktop_tauri_source_mtime(repo) is None
+
+    tauri_root = repo / "platform" / "desktop-tauri"
+    src_tauri = tauri_root / "src-tauri"
+    _touch_with_mtime(tauri_root / "fallback-dist" / "index.html", 1_700_000_010.0)
+    _touch_with_mtime(src_tauri / "Cargo.toml", 1_700_000_020.0)
+    _touch_with_mtime(src_tauri / "Cargo.lock", 1_700_000_025.0)
+    _touch_with_mtime(src_tauri / "tauri.conf.json", 1_700_000_030.0)
+    _touch_with_mtime(src_tauri / "build.rs", 1_700_000_035.0)
+    _touch_with_mtime(src_tauri / "src" / "main.rs", 1_700_000_040.0)
+    _touch_with_mtime(src_tauri / "capabilities" / "default.json", 1_700_000_045.0)
+    _touch_with_mtime(src_tauri / "icons" / "icon.png", 1_700_000_050.0)
+
+    # Ignored directories and non-source docs with much newer mtimes must NOT affect the result
+    _touch_with_mtime(src_tauri / "target" / "release" / "artifact.o", 1_900_000_000.0)
+    _touch_with_mtime(src_tauri / "gen" / "schemas" / "schema.json", 1_900_000_100.0)
+    _touch_with_mtime(src_tauri / "src" / "target" / "scratch.rs", 1_900_000_200.0)
+    _touch_with_mtime(src_tauri / "src" / "gen" / "generated.rs", 1_900_000_300.0)
+    _touch_with_mtime(tauri_root / "README.md", 1_900_000_400.0)
+
+    assert services.desktop_tauri_source_mtime(repo) == pytest.approx(1_700_000_050.0)
+
+    # Updating fallback-dist advances newest mtime
+    _touch_with_mtime(tauri_root / "fallback-dist" / "nested" / "app.js", 1_700_000_099.0)
+    assert services.desktop_tauri_source_mtime(repo) == pytest.approx(1_700_000_099.0)
+
+
+def test_desktop_app_status_stale_detection(tmp_path: Path, monkeypatch) -> None:
+    import os
+
+    repo = tmp_path / "repo"
+    src_file = _touch_with_mtime(
+        repo / "platform" / "desktop-tauri" / "src-tauri" / "src" / "lib.rs",
+        1_700_001_000.0,
+    )
+    monkeypatch.delenv("BMS_DESKTOP_BIN", raising=False)
+    monkeypatch.setattr(services.shutil, "which", lambda name: None)
+
+    # Missing binary -> available=False, stale=False, newest_source_mtime still reported
+    missing_status = services.desktop_app_status(repo)
+    assert missing_status["available"] is False
+    assert missing_status["stale"] is False
+    assert missing_status["binary_mtime"] is None
+    assert missing_status["newest_source_mtime"] == pytest.approx(1_700_001_000.0)
+
+    # Binary newer than source -> stale=False
+    binary = _make_fake_executable(
+        repo / "platform" / "desktop-tauri" / "src-tauri" / "target" / "release" / "biomodstack-desktop"
+    )
+    os.utime(binary, (1_700_001_050.0, 1_700_001_050.0))
+    # Newer files inside target/ must NOT mark binary stale
+    _touch_with_mtime(
+        repo / "platform" / "desktop-tauri" / "src-tauri" / "target" / "release" / "deps" / "foo.d",
+        1_700_009_000.0,
+    )
+    fresh_status = services.desktop_app_status(repo)
+    assert fresh_status["available"] is True
+    assert fresh_status["binary_path"] == str(binary.resolve())
+    assert fresh_status["build_command"] == "./start_ui.sh desktop-build"
+    assert fresh_status["shell"] == "tauri-v2"
+    assert fresh_status["stale"] is False
+    assert fresh_status["binary_mtime"] == pytest.approx(1_700_001_050.0)
+    assert fresh_status["newest_source_mtime"] == pytest.approx(1_700_001_000.0)
+
+    # Source within +1.0s tolerance of binary -> still not stale
+    os.utime(src_file, (1_700_001_050.8, 1_700_001_050.8))
+    tolerance_status = services.desktop_app_status(repo)
+    assert tolerance_status["stale"] is False
+
+    # Source strictly newer than binary + 1.0s -> stale=True
+    os.utime(src_file, (1_700_001_055.0, 1_700_001_055.0))
+    stale_status = services.desktop_app_status(repo)
+    assert stale_status["available"] is True
+    assert stale_status["stale"] is True
+    assert stale_status["binary_mtime"] == pytest.approx(1_700_001_050.0)
+    assert stale_status["newest_source_mtime"] == pytest.approx(1_700_001_055.0)
+
 
 
 

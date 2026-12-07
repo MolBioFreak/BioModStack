@@ -4,6 +4,7 @@ import { Layout } from './components/Layout';
 import { ExecutionPlacementProvider } from './contexts/ExecutionPlacementContext';
 import { GlobalExperimentProvider } from './components/experiments/GlobalExperimentContext';
 import NgsMolBioProjectHub from './components/molbio-ngs/NgsMolBioProjectHub';
+import { DesktopShellNotifications } from './runtime/DesktopShellNotifications';
 import { useResolvedBmsFeatures } from './runtime/installFeatures';
 
 const Dashboard = lazy(() => import('./components/Dashboard').then((module) => ({ default: module.Dashboard })));
@@ -80,6 +81,7 @@ function App() {
   return (
       <ExecutionPlacementProvider>
         <GlobalExperimentProvider>
+          <DesktopShellNotifications />
           <Layout>
           <Suspense fallback={<RouteLoadingFallback />}>
             <Routes>

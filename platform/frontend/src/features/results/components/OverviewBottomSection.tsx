@@ -1,4 +1,6 @@
+import { useEffect, useState } from 'react';
 import { getOutputSourceLabel } from '../../../components/designOutputSource';
+import { getDesktopShellBridge, isTauriDesktopShell } from '../../../runtime/desktopShell';
 import {
     compareRfEngagement,
     formatMetric,
@@ -33,6 +35,35 @@ export function OverviewBottomSection() {
         selectedDesignSource,
         antibodyHasAnnotation,
     } = useResultsView();
+    const inTauriShell = isTauriDesktopShell();
+    const outputDir = activeJob?.output_dir?.trim() || '';
+    const [openingOutputDir, setOpeningOutputDir] = useState(false);
+    const [revealError, setRevealError] = useState<string | null>(null);
+
+    useEffect(() => {
+        setRevealError(null);
+    }, [outputDir]);
+
+    const handleRevealOutputDir = async () => {
+        if (!outputDir || openingOutputDir) {
+            return;
+        }
+        const bridge = getDesktopShellBridge();
+        if (!bridge || typeof bridge.revealPath !== 'function') {
+            setRevealError('Desktop shell folder reveal is unavailable.');
+            return;
+        }
+        setOpeningOutputDir(true);
+        setRevealError(null);
+        try {
+            await bridge.revealPath(outputDir);
+        } catch (error) {
+            setRevealError(error instanceof Error ? error.message : String(error));
+        } finally {
+            setOpeningOutputDir(false);
+        }
+    };
+
     return (
         <>
             <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
@@ -103,7 +134,32 @@ export function OverviewBottomSection() {
                         <div className="flex justify-between"><dt className="text-slate-500">Model</dt><dd>{activeJob?.model_id}</dd></div>
                         <div className="flex justify-between"><dt className="text-slate-500">Mode</dt><dd>{activeJob?.mode}</dd></div>
                         <div className="flex justify-between"><dt className="text-slate-500">Status</dt><dd className="text-emerald-400">{activeJob?.status}</dd></div>
-                        <div className="flex justify-between"><dt className="text-slate-500">Output Dir</dt><dd className="truncate max-w-[200px]">{activeJob?.output_dir}</dd></div>
+                        <div className="space-y-1">
+                            <div className="flex items-center justify-between gap-2">
+                                <dt className="text-slate-500 shrink-0">Output Dir</dt>
+                                <dd className="flex min-w-0 items-center justify-end gap-2">
+                                    <span className="truncate max-w-[200px]" title={outputDir || undefined}>
+                                        {activeJob?.output_dir}
+                                    </span>
+                                    {inTauriShell && outputDir && (
+                                        <button
+                                            type="button"
+                                            onClick={() => void handleRevealOutputDir()}
+                                            disabled={openingOutputDir}
+                                            className="shrink-0 rounded border border-emerald-500/40 bg-emerald-500/10 px-2 py-0.5 text-[11px] font-medium text-emerald-200 transition-colors hover:bg-emerald-500/20 disabled:cursor-wait disabled:opacity-60"
+                                            title={`Reveal ${outputDir} in file manager`}
+                                        >
+                                            {openingOutputDir ? 'Opening…' : 'Open Folder'}
+                                        </button>
+                                    )}
+                                </dd>
+                            </div>
+                            {inTauriShell && revealError && (
+                                <p role="alert" className="text-right text-[11px] text-amber-300">
+                                    {revealError}
+                                </p>
+                            )}
+                        </div>
                     </dl>
                 </div>
             </div>

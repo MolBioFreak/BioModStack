@@ -33,11 +33,14 @@ export interface BioModStackDesktopBridge {
   openInBrowser(url?: string): Promise<string>;
   openResultsDir(): Promise<string>;
   openLogsDir(): Promise<string>;
+  openDownloadsDir?: () => Promise<string>;
   revealPath(path: string): Promise<string>;
   pickLocalPaths(options?: PickLocalPathsOptions): Promise<string[]>;
   notify(title: string, body: string): Promise<void>;
   setZoom(factor: number): Promise<number>;
   getZoom(): Promise<number>;
+  recordRoute?: (route: string) => Promise<void>;
+  toggleFindBar?: () => void;
 }
 
 export interface DesktopAppLaunchOptions {
@@ -136,6 +139,23 @@ export function isTauriDesktopShell(
   targetWindow: DesktopWindowLike | undefined = typeof window === 'undefined' ? undefined : window,
 ): boolean {
   return getDesktopShellBridge(targetWindow) !== null;
+}
+
+export async function notifyDesktopIfAvailable(
+  title: string,
+  body: string,
+  targetWindow: DesktopWindowLike | undefined = typeof window === 'undefined' ? undefined : window,
+): Promise<boolean> {
+  const bridge = getDesktopShellBridge(targetWindow);
+  if (!bridge || typeof bridge.notify !== 'function') {
+    return false;
+  }
+  try {
+    await bridge.notify(title, body);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 export async function launchDesktopAppViaApi(

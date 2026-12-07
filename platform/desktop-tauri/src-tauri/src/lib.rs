@@ -6,13 +6,85 @@ pub mod state;
 pub mod tray_menu;
 
 use crate::commands::update_endpoint_cache;
-use crate::control_plane::{fetch_service_status, validate_navigation_url};
-use crate::paths::{desktop_state_file, resolve_project_root};
-use crate::state::{normalize_runtime_mode, AppRuntimeState, MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH};
-use std::path::PathBuf;
-use tauri::{Manager, WebviewUrl, WebviewWindowBuilder};
+use crate::control_plane::{
+    classify_new_window_url, fetch_service_status, validate_navigation_url, NewWindowDecision,
+};
+use crate::paths::{desktop_state_file, downloads_dir, resolve_project_root, unique_download_path};
+use crate::state::{
+    branding_label_for_mode, normalize_runtime_mode, AppRuntimeState, MIN_WINDOW_HEIGHT,
+    MIN_WINDOW_WIDTH,
+};
+use serde::Serialize;
+use std::path::{Path, PathBuf};
+use tauri::webview::{DownloadEvent, NewWindowResponse};
+use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindowBuilder};
+use tauri_plugin_notification::NotificationExt;
+use tauri_plugin_opener::OpenerExt;
 
 const BRIDGE_JS: &str = include_str!("bridge.js");
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct DownloadFinishedPayload {
+    pub path: String,
+    pub filename: String,
+    pub success: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SingleInstanceAction {
+    FocusOnly,
+    NavigateUrl(tauri::Url),
+    SwitchRuntime(&'static str),
+}
+
+pub fn resolve_single_instance_action<I, S>(argv: I, active_mode: &str) -> SingleInstanceAction
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    // Parse secondary argv without reading the primary process's startup env vars.
+    let parsed = parse_cli_args_with_env(argv, None, None);
+    if let Some(raw_url) = parsed.explicit_url.as_deref() {
+        if let Ok(url) = validate_navigation_url(raw_url) {
+            if matches!(url.scheme(), "http" | "https") {
+                return SingleInstanceAction::NavigateUrl(url);
+            }
+        }
+    }
+    if let Some(mode) = parsed.runtime_mode.as_deref().and_then(normalize_runtime_mode) {
+        if mode != active_mode {
+            return SingleInstanceAction::SwitchRuntime(mode);
+        }
+    }
+    SingleInstanceAction::FocusOnly
+}
+
+pub fn sync_window_branding(app: &AppHandle, mode: &str) {
+    let label = branding_label_for_mode(mode);
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.set_title(label);
+    }
+    #[cfg(desktop)]
+    if let Some(tray) = app.tray_by_id("bms-tray") {
+        let _ = tray.set_tooltip(Some(label));
+    }
+}
+
+fn suggested_download_filename(destination: &Path, url: &tauri::Url) -> String {
+    if let Some(name) = destination.file_name().and_then(|n| n.to_str()) {
+        let trimmed = name.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    if let Some(seg) = url
+        .path_segments()
+        .and_then(|mut segs| segs.rfind(|s| !s.trim().is_empty()))
+    {
+        return seg.to_string();
+    }
+    "download".to_string()
+}
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct LaunchCliArgs {
@@ -117,7 +189,32 @@ pub fn run() {
         cli.explicit_url.as_deref(),
     );
 
-    tauri::Builder::default()
+    let builder = tauri::Builder::default();
+
+    #[cfg(desktop)]
+    let builder = builder.plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
+        tray_menu::show_and_focus(app);
+        let active_mode = app
+            .state::<AppRuntimeState>()
+            .persisted
+            .lock()
+            .unwrap()
+            .last_runtime_mode
+            .clone();
+        match resolve_single_instance_action(&argv, &active_mode) {
+            SingleInstanceAction::FocusOnly => {}
+            SingleInstanceAction::NavigateUrl(url) => {
+                if let Some(win) = app.get_webview_window("main") {
+                    let _ = win.navigate(url);
+                }
+            }
+            SingleInstanceAction::SwitchRuntime(mode) => {
+                tray_menu::switch_lane_async(app.clone(), mode);
+            }
+        }
+    }));
+
+    builder
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_opener::init())
@@ -133,21 +230,24 @@ pub fn run() {
             commands::bms_open_control_panel,
             commands::bms_open_in_browser,
             commands::bms_open_logs_dir,
+            commands::bms_open_downloads_dir,
             commands::bms_open_results_dir,
             commands::bms_reveal_path,
             commands::bms_pick_local_paths,
             commands::bms_notify,
             commands::bms_set_zoom,
             commands::bms_get_zoom,
+            commands::bms_record_route,
         ])
         .setup(move |app| {
-            let (width, height, zoom, mode, initial_explicit_url) = {
+            let (width, height, window_maximized, zoom, mode, initial_explicit_url) = {
                 let state = app.state::<AppRuntimeState>();
                 let persisted = state.persisted.lock().unwrap().clone();
                 let explicit = cli.explicit_url.clone();
                 (
                     persisted.window_width,
                     persisted.window_height,
+                    persisted.window_maximized,
                     persisted.zoom_factor,
                     persisted.last_runtime_mode,
                     explicit,
@@ -163,15 +263,79 @@ pub fn run() {
             };
 
             let window_icon = tauri::image::Image::from_bytes(include_bytes!("../icons/icon.png"))?;
+            let new_window_app = app.handle().clone();
             let main_window = WebviewWindowBuilder::new(app, "main", initial_url)
-                .title("BioModStack")
+                .title(branding_label_for_mode(&mode))
                 .icon(window_icon)?
                 .inner_size(width, height)
                 .min_inner_size(MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT)
                 .initialization_script(BRIDGE_JS)
+                .on_new_window(move |url, _features| {
+                    let active_origin = {
+                        let state = new_window_app.state::<AppRuntimeState>();
+                        let origin = state.endpoint.lock().unwrap().frontend_origin.clone();
+                        origin
+                    };
+                    match classify_new_window_url(&url, &active_origin) {
+                        NewWindowDecision::NavigateMain => {
+                            if let Some(win) = new_window_app.get_webview_window("main") {
+                                let _ = win.navigate(url);
+                            }
+                            NewWindowResponse::Deny
+                        }
+                        NewWindowDecision::OpenExternalBrowser => {
+                            let _ = new_window_app
+                                .opener()
+                                .open_url(url.as_str(), None::<&str>);
+                            NewWindowResponse::Deny
+                        }
+                        NewWindowDecision::Deny => NewWindowResponse::Deny,
+                    }
+                })
+                .on_download(|webview, event| {
+                    match event {
+                        DownloadEvent::Requested { url, destination } => {
+                            let dir = downloads_dir();
+                            let _ = std::fs::create_dir_all(&dir);
+                            let suggested = suggested_download_filename(destination, &url);
+                            *destination = unique_download_path(&dir, &suggested);
+                        }
+                        DownloadEvent::Finished {
+                            path: Some(p),
+                            success: true,
+                            ..
+                        } => {
+                            let filename = p
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or("download")
+                                .to_string();
+                            let app_handle = webview.app_handle();
+                            let _ = app_handle
+                                .notification()
+                                .builder()
+                                .title("Download Complete")
+                                .body(&filename)
+                                .show();
+                            let _ = app_handle.emit(
+                                "bms-download-finished",
+                                DownloadFinishedPayload {
+                                    path: p.to_string_lossy().to_string(),
+                                    filename,
+                                    success: true,
+                                },
+                            );
+                        }
+                        _ => {}
+                    }
+                    true
+                })
                 .build()?;
 
             let _ = main_window.set_zoom(zoom);
+            if window_maximized {
+                let _ = main_window.maximize();
+            }
 
             #[cfg(desktop)]
             {
@@ -180,6 +344,7 @@ pub fn run() {
                     eprintln!("BioModStack Desktop: tray/menu setup warning: {err}");
                 }
             }
+            sync_window_branding(app.handle(), &mode);
 
             // Refresh runtime endpoints in the background so tray/browser links reflect actual live ports.
             let app_handle = app.handle().clone();
@@ -187,6 +352,7 @@ pub fn run() {
                 let state = app_handle.state::<AppRuntimeState>();
                 if let Ok(summary) = fetch_service_status(&state.project_root, &mode).await {
                     update_endpoint_cache(&state, &summary);
+                    sync_window_branding(&app_handle, &summary.runtime_mode);
                 }
             });
 
@@ -355,12 +521,27 @@ mod tests {
             ("openInBrowser", "bms_open_in_browser"),
             ("openResultsDir", "bms_open_results_dir"),
             ("openLogsDir", "bms_open_logs_dir"),
+            ("openDownloadsDir", "bms_open_downloads_dir"),
             ("revealPath", "bms_reveal_path"),
             ("pickLocalPaths", "bms_pick_local_paths"),
             ("notify", "bms_notify"),
             ("setZoom", "bms_set_zoom"),
             ("getZoom", "bms_get_zoom"),
+            ("recordRoute", "bms_record_route"),
         ];
+
+        assert!(
+            BRIDGE_JS.contains("toggleFindBar: function"),
+            "bridge.js missing expected client-side window.biomodstack.toggleFindBar"
+        );
+        assert!(
+            BRIDGE_JS.contains("window.__bmsToggleFindBar = toggleFindBar"),
+            "bridge.js missing window.__bmsToggleFindBar hook for View menu"
+        );
+        assert!(
+            BRIDGE_JS.contains("bms-find-bar"),
+            "bridge.js missing Midnight Find bar element"
+        );
 
         let expected_cmds: BTreeSet<String> = expected_pairs
             .iter()
@@ -396,6 +577,75 @@ mod tests {
             registered_cmds, expected_cmds,
             "lib.rs generate_handler! registrations drifted from expected contract"
         );
+    }
+
+    #[test]
+    fn resolves_single_instance_actions_from_secondary_argv() {
+        assert_eq!(
+            resolve_single_instance_action(["biomodstack-desktop"], "dev"),
+            SingleInstanceAction::FocusOnly
+        );
+
+        assert_eq!(
+            resolve_single_instance_action(
+                ["biomodstack-desktop", "--url", "http://127.0.0.1:18082/jobs/5"],
+                "dev"
+            ),
+            SingleInstanceAction::NavigateUrl(
+                tauri::Url::parse("http://127.0.0.1:18082/jobs/5").unwrap()
+            )
+        );
+
+        // Non-loopback URL is rejected and falls back cleanly to FocusOnly.
+        assert_eq!(
+            resolve_single_instance_action(
+                ["biomodstack-desktop", "--url", "https://evil.example.com/"],
+                "dev"
+            ),
+            SingleInstanceAction::FocusOnly
+        );
+
+        // Runtime switch triggers only when target differs from active mode.
+        assert_eq!(
+            resolve_single_instance_action(
+                ["biomodstack-desktop", "--runtime", "production"],
+                "dev"
+            ),
+            SingleInstanceAction::SwitchRuntime("container")
+        );
+        assert_eq!(
+            resolve_single_instance_action(["biomodstack-desktop", "--runtime", "dev"], "dev"),
+            SingleInstanceAction::FocusOnly
+        );
+
+        // Explicit valid loopback --url takes precedence over --runtime.
+        assert_eq!(
+            resolve_single_instance_action(
+                [
+                    "biomodstack-desktop",
+                    "--runtime",
+                    "container",
+                    "--url=http://localhost:18080/bms/tools",
+                ],
+                "dev"
+            ),
+            SingleInstanceAction::NavigateUrl(
+                tauri::Url::parse("http://localhost:18080/bms/tools").unwrap()
+            )
+        );
+    }
+
+    #[test]
+    fn extracts_suggested_download_filename_with_url_fallback() {
+        let url = tauri::Url::parse("http://127.0.0.1:18082/api/export/results.tsv").unwrap();
+        assert_eq!(
+            suggested_download_filename(Path::new("/tmp/custom-report.csv"), &url),
+            "custom-report.csv"
+        );
+        assert_eq!(suggested_download_filename(Path::new(""), &url), "results.tsv");
+
+        let root_url = tauri::Url::parse("http://127.0.0.1:18082/").unwrap();
+        assert_eq!(suggested_download_filename(Path::new(""), &root_url), "download");
     }
 
     #[test]

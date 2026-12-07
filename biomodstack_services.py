@@ -380,14 +380,74 @@ def find_desktop_tauri_binary(project_root: Path | None = None) -> Path | None:
     return None
 
 
+_DESKTOP_TAURI_SKIP_DIRS = frozenset({"target", "gen"})
+_DESKTOP_TAURI_SOURCE_FILES = ("Cargo.toml", "Cargo.lock", "tauri.conf.json", "build.rs")
+_DESKTOP_TAURI_SOURCE_DIRS = (
+    ("fallback-dist",),
+    ("src-tauri", "src"),
+    ("src-tauri", "capabilities"),
+    ("src-tauri", "icons"),
+)
+
+
+def desktop_tauri_source_mtime(project_root: Path) -> float | None:
+    """Return newest mtime across Tauri desktop source files, skipping target/ and gen/."""
+    tauri_root = Path(project_root).resolve() / "platform" / "desktop-tauri"
+    src_tauri = tauri_root / "src-tauri"
+    newest: float | None = None
+
+    def _record(path: Path) -> None:
+        nonlocal newest
+        try:
+            mtime = path.stat().st_mtime
+        except OSError:
+            return
+        if newest is None or mtime > newest:
+            newest = mtime
+
+    for filename in _DESKTOP_TAURI_SOURCE_FILES:
+        candidate = src_tauri / filename
+        if candidate.is_file():
+            _record(candidate)
+
+    for rel_parts in _DESKTOP_TAURI_SOURCE_DIRS:
+        base_dir = tauri_root.joinpath(*rel_parts)
+        if not base_dir.is_dir():
+            continue
+        for dirpath, dirnames, filenames in os.walk(base_dir):
+            dirnames[:] = [name for name in dirnames if name not in _DESKTOP_TAURI_SKIP_DIRS]
+            current_dir = Path(dirpath)
+            for filename in filenames:
+                _record(current_dir / filename)
+
+    return newest
+
+
 def desktop_app_status(project_root: Path | None = None) -> dict[str, object]:
-    """Return availability and build metadata for the native Tauri v2 desktop app."""
-    binary = find_desktop_tauri_binary(project_root=project_root)
+    """Return availability, staleness, and build metadata for the native Tauri v2 desktop app."""
+    root = (project_root or get_project_root()).resolve()
+    binary = find_desktop_tauri_binary(project_root=root)
+    binary_mtime: float | None = None
+    if binary is not None:
+        try:
+            binary_mtime = binary.stat().st_mtime
+        except OSError:
+            binary_mtime = None
+    newest_source_mtime = desktop_tauri_source_mtime(root)
+    stale = bool(
+        binary is not None
+        and binary_mtime is not None
+        and newest_source_mtime is not None
+        and newest_source_mtime > binary_mtime + 1.0
+    )
     return {
         "available": binary is not None,
         "binary_path": str(binary) if binary is not None else None,
         "build_command": DESKTOP_TAURI_BUILD_COMMAND,
         "shell": DESKTOP_TAURI_SHELL,
+        "stale": stale,
+        "binary_mtime": binary_mtime,
+        "newest_source_mtime": newest_source_mtime,
     }
 
 

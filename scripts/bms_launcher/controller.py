@@ -131,8 +131,40 @@ class LauncherController:
         self.open_url(url)
         return True, f"Opened {url}"
 
+    def desktop_app_info(self) -> dict[str, object]:
+        return desktop_app_status(self.project_root)
+
     def desktop_app_available(self) -> bool:
-        return bool(desktop_app_status(self.project_root).get("available"))
+        return bool(self.desktop_app_info().get("available"))
+
+    def rebuild_desktop_app(self) -> tuple[bool, str]:
+        start_script = self.project_root / "start_ui.sh"
+        if not start_script.is_file():
+            return False, "start_ui.sh is missing"
+        try:
+            completed = subprocess.run(
+                ["bash", str(start_script), "desktop-build"],
+                cwd=str(self.project_root),
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=600.0,
+            )
+        except subprocess.TimeoutExpired:
+            return False, "Desktop app rebuild timed out after 600s"
+        except OSError as exc:
+            return False, f"Desktop app rebuild failed: {exc}"
+        if completed.returncode == 0:
+            text = (completed.stdout or completed.stderr or "").strip()
+            lines = [line.strip() for line in text.splitlines() if line.strip()]
+            summary = lines[-1] if lines else "Desktop app rebuilt"
+        else:
+            text = (completed.stderr or completed.stdout or "").strip()
+            lines = [line.strip() for line in text.splitlines() if line.strip()]
+            summary = lines[-1] if lines else f"Desktop app rebuild failed (exit {completed.returncode})"
+        if len(summary) > 160:
+            summary = summary[:157] + "..."
+        return completed.returncode == 0, summary
 
     def open_desktop_app(self, runtime_mode: str, snapshot: LauncherSnapshot | None) -> tuple[bool, str]:
         current = snapshot

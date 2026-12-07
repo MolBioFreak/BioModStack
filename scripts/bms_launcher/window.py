@@ -17,6 +17,28 @@ TAB_SPECS: tuple[tuple[str, str, str], ...] = (
 FULL_DEFAULT_SIZE = (580, 760)
 COMPACT_DEFAULT_SIZE = (420, 275)
 
+DEFAULT_DESKTOP_TOOLTIP = "Launch native Tauri desktop app (build with ./start_ui.sh desktop-build if missing)"
+STALE_DESKTOP_TOOLTIP = (
+    "Desktop app source is newer than the built binary — rebuild recommended "
+    "(Maintenance → Rebuild or ./start_ui.sh desktop-build)"
+)
+MISSING_DESKTOP_TOOLTIP = (
+    "Desktop app is not built yet — build via Maintenance → Rebuild or ./start_ui.sh desktop-build"
+)
+
+
+def format_desktop_app_ui(info: dict[str, object] | None) -> tuple[str, str, str]:
+    """Return (maintenance_subtitle, button_label, button_tooltip) for desktop_app_info()."""
+    if not isinstance(info, dict) or not info.get("available"):
+        return ("Not built yet", "Desktop App", MISSING_DESKTOP_TOOLTIP)
+    if info.get("stale"):
+        return (
+            "Rebuild recommended (source newer than binary)",
+            "Desktop App •",
+            STALE_DESKTOP_TOOLTIP,
+        )
+    return ("Ready", "Desktop App", DEFAULT_DESKTOP_TOOLTIP)
+
 MIDNIGHT_CSS = """
 window, .background { background-color: #0b1020; color: #eef4ff; }
 headerbar { background-color: #101729; border-bottom: 1px solid #1d2a44; }
@@ -164,7 +186,7 @@ def launch_panel(
             self.btn_compact = btn_compact
 
             btn_refresh = Gtk.Button(icon_name="view-refresh-symbolic", tooltip_text="Refresh status")
-            btn_refresh.connect("clicked", lambda *_: self._schedule_refresh())
+            btn_refresh.connect("clicked", lambda *_: (self._schedule_refresh(), self._refresh_maintenance()))
             header.pack_end(btn_refresh)
             root_box.append(header)
 
@@ -232,9 +254,7 @@ def launch_panel(
             self.btn_open.add_css_class("suggested-action")
             self.btn_open.connect("clicked", lambda *_: self._run_open_ui())
             self.btn_open_desktop = Gtk.Button(label="Desktop App")
-            self.btn_open_desktop.set_tooltip_text(
-                "Launch native Tauri desktop app (build with ./start_ui.sh desktop-build if missing)"
-            )
+            self.btn_open_desktop.set_tooltip_text(DEFAULT_DESKTOP_TOOLTIP)
             self.btn_open_desktop.connect("clicked", lambda *_: self._run_open_desktop())
             self.btn_start = Gtk.Button(label="Start")
             self.btn_start.connect("clicked", lambda *_: self._run_lifecycle("start"))
@@ -375,6 +395,20 @@ def launch_panel(
             grp_tools.add(self.tools_row)
             box.append(grp_tools)
 
+            grp_desktop = Adw.PreferencesGroup(title=GLib.markup_escape_text("Desktop App (./start_ui.sh desktop-build)"))
+            self.desktop_app_row = Adw.ActionRow(
+                title="Desktop App (Tauri v2)",
+                subtitle="Checking desktop binary…",
+                use_markup=False,
+            )
+            b_rebuild_desktop = Gtk.Button(label="Rebuild", valign=Gtk.Align.CENTER)
+            b_rebuild_desktop.set_tooltip_text("Run ./start_ui.sh desktop-build")
+            b_rebuild_desktop.connect("clicked", lambda *_: self._run_rebuild_desktop())
+            self.btn_rebuild_desktop = b_rebuild_desktop
+            self.desktop_app_row.add_suffix(b_rebuild_desktop)
+            grp_desktop.add(self.desktop_app_row)
+            box.append(grp_desktop)
+
             grp_start = Adw.PreferencesGroup(title=GLib.markup_escape_text("Startup & Desktop Shortcuts"))
             self.autostart_row = Adw.SwitchRow(title="Start Development stack at login", subtitle="biomodstack-dev.target", use_markup=False)
             self.autostart_row.connect("notify::active", self._on_autostart_toggled)
@@ -455,7 +489,14 @@ def launch_panel(
 
         def _set_busy(self, busy: bool, status_text: str) -> None:
             self.busy = busy
-            for btn in (self.btn_open, self.btn_open_desktop, self.btn_start, self.btn_restart, self.btn_stop):
+            for btn in (
+                self.btn_open,
+                self.btn_open_desktop,
+                self.btn_start,
+                self.btn_restart,
+                self.btn_stop,
+                self.btn_rebuild_desktop,
+            ):
                 btn.set_sensitive(not busy)
             self.footer_label.set_text(status_text)
 
@@ -625,6 +666,15 @@ def launch_panel(
                 lambda res, err: GLib.idle_add(self._finish_action, "Desktop App", res, err),
             )
 
+        def _run_rebuild_desktop(self) -> None:
+            if self.busy:
+                return
+            self._set_busy(True, "Rebuilding Desktop App…")
+            self.controller.submit(
+                self.controller.rebuild_desktop_app,
+                lambda res, err: GLib.idle_add(self._finish_action, "Rebuild Desktop App", res, err, True),
+            )
+
         def _run_backup(self, action: str) -> None:
             self._run_async(lambda: self.controller.run_backup(action), f"Backup {action}")
 
@@ -676,17 +726,21 @@ def launch_panel(
             self.controller.open_url(f"{base}/{suffix.lstrip('/')}")
 
         def _refresh_maintenance(self) -> None:
-            def _load() -> tuple[str, bool, dict[str, object]]:
+            def _load() -> tuple[str, bool, dict[str, object], dict[str, object]]:
                 return (
                     self.controller.fetch_tools_summary(),
                     self.controller.is_user_unit_enabled("biomodstack-dev.target"),
                     self.controller.shortcuts_status(),
+                    self.controller.desktop_app_info(),
                 )
 
-            def _apply(res: tuple[str, bool, dict[str, object]] | None, err: Exception | None) -> bool:
+            def _apply(
+                res: tuple[str, bool, dict[str, object], dict[str, object]] | None,
+                err: Exception | None,
+            ) -> bool:
                 if err is not None or res is None:
                     return False
-                tools_summary, autostart_on, sc = res
+                tools_summary, autostart_on, sc, desktop_info = res
                 self.tools_row.set_subtitle(tools_summary)
                 self._syncing_switches = True
                 self.autostart_row.set_active(autostart_on)
@@ -696,6 +750,14 @@ def launch_panel(
                 self.shortcuts_row.set_subtitle(
                     f"{count} shortcut(s) synced" if sc.get("ok") else "Drift detected — click Repair Shortcuts"
                 )
+                desktop_subtitle, desktop_label, desktop_tooltip = format_desktop_app_ui(desktop_info)
+                self.desktop_app_row.set_subtitle(desktop_subtitle)
+                self.btn_open_desktop.set_label(desktop_label)
+                self.btn_open_desktop.set_tooltip_text(desktop_tooltip)
+                if isinstance(desktop_info, dict) and desktop_info.get("stale"):
+                    self.btn_rebuild_desktop.add_css_class("suggested-action")
+                else:
+                    self.btn_rebuild_desktop.remove_css_class("suggested-action")
                 return False
 
             self.controller.submit(_load, lambda res, err: GLib.idle_add(_apply, res, err))

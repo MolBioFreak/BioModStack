@@ -63,14 +63,46 @@ pub fn validate_backup_action(action: &str) -> Result<&'static str, String> {
         .ok_or_else(|| format!("Unsupported backup action: {action}"))
 }
 
+pub fn is_loopback_host(host: &str) -> bool {
+    matches!(
+        host.to_ascii_lowercase().as_str(),
+        "127.0.0.1" | "localhost" | "[::1]" | "::1"
+    )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NewWindowDecision {
+    /// Requested URL shares the exact loopback origin of the active BMS frontend; navigate main window.
+    NavigateMain,
+    /// Requested URL is external http(s) or a different loopback origin/port; open in system browser.
+    OpenExternalBrowser,
+    /// Unsafe or unsupported URL scheme; deny silently.
+    Deny,
+}
+
+/// Decide how `WebviewWindowBuilder::on_new_window` should handle a popup / `target="_blank"` URL.
+pub fn classify_new_window_url(url: &Url, active_frontend_origin: &str) -> NewWindowDecision {
+    if !matches!(url.scheme(), "http" | "https") {
+        return NewWindowDecision::Deny;
+    }
+    let host = url.host_str().unwrap_or_default();
+    if is_loopback_host(host) {
+        if let Ok(active) = Url::parse(active_frontend_origin.trim()) {
+            if matches!(active.scheme(), "http" | "https") && url.origin() == active.origin() {
+                return NewWindowDecision::NavigateMain;
+            }
+        }
+    }
+    NewWindowDecision::OpenExternalBrowser
+}
+
 /// Only allow navigation to exact loopback HTTP/HTTPS origins (or tauri:// internal recovery page).
 pub fn validate_navigation_url(raw: &str) -> Result<Url, String> {
     let parsed = Url::parse(raw.trim()).map_err(|err| format!("Invalid URL '{raw}': {err}"))?;
     match parsed.scheme() {
         "http" | "https" => {
             let host = parsed.host_str().unwrap_or_default().to_ascii_lowercase();
-            let is_loopback = matches!(host.as_str(), "127.0.0.1" | "localhost" | "[::1]" | "::1");
-            if !is_loopback {
+            if !is_loopback_host(&host) {
                 return Err(format!(
                     "Refused navigation to non-loopback host '{host}'; BioModStack Desktop only hosts loopback origins"
                 ));
@@ -386,5 +418,63 @@ mod tests {
         assert_eq!(args, vec!["status", "--runtime", "dev", "--json"]);
         let args_prod = build_manager_args("restart", "prod", false).unwrap();
         assert_eq!(args_prod, vec!["restart", "--runtime", "container"]);
+    }
+
+    #[test]
+    fn classifies_new_window_urls_by_origin_and_scheme() {
+        let active_dev = "http://127.0.0.1:18082";
+        let active_prod = "http://localhost:18080";
+
+        // Same loopback origin -> navigate main window
+        assert_eq!(
+            classify_new_window_url(&Url::parse("http://127.0.0.1:18082/jobs/42?tab=qc").unwrap(), active_dev),
+            NewWindowDecision::NavigateMain
+        );
+        assert_eq!(
+            classify_new_window_url(&Url::parse("http://localhost:18080/bms/tools").unwrap(), active_prod),
+            NewWindowDecision::NavigateMain
+        );
+
+        // Loopback on a different port/origin (e.g. Stats UI, API docs) -> external browser
+        assert_eq!(
+            classify_new_window_url(&Url::parse("http://127.0.0.1:8050/stats").unwrap(), active_dev),
+            NewWindowDecision::OpenExternalBrowser
+        );
+        assert_eq!(
+            classify_new_window_url(&Url::parse("http://127.0.0.1:18002/docs").unwrap(), active_dev),
+            NewWindowDecision::OpenExternalBrowser
+        );
+        assert_eq!(
+            classify_new_window_url(&Url::parse("http://localhost:18082/jobs").unwrap(), active_dev),
+            NewWindowDecision::OpenExternalBrowser
+        );
+
+        // External http/https -> external browser
+        assert_eq!(
+            classify_new_window_url(&Url::parse("https://github.com/biomodstack").unwrap(), active_dev),
+            NewWindowDecision::OpenExternalBrowser
+        );
+        assert_eq!(
+            classify_new_window_url(&Url::parse("http://example.org/docs").unwrap(), active_dev),
+            NewWindowDecision::OpenExternalBrowser
+        );
+
+        // Non-http(s) schemes -> deny silently
+        assert_eq!(
+            classify_new_window_url(&Url::parse("file:///etc/passwd").unwrap(), active_dev),
+            NewWindowDecision::Deny
+        );
+        assert_eq!(
+            classify_new_window_url(&Url::parse("javascript:alert(1)").unwrap(), active_dev),
+            NewWindowDecision::Deny
+        );
+        assert_eq!(
+            classify_new_window_url(&Url::parse("about:blank").unwrap(), active_dev),
+            NewWindowDecision::Deny
+        );
+        assert_eq!(
+            classify_new_window_url(&Url::parse("tauri://localhost/index.html").unwrap(), active_dev),
+            NewWindowDecision::Deny
+        );
     }
 }

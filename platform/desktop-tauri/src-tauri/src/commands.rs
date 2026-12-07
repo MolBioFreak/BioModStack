@@ -3,8 +3,11 @@ use crate::control_plane::{
     run_start_runtime_target, spawn_gtk_control_panel, validate_external_browser_url,
     validate_navigation_url, CommandOutcome, ServiceStatusSummary,
 };
-use crate::paths::logs_dir;
-use crate::state::{clamp_zoom, normalize_runtime_mode, AppRuntimeState, RuntimeEndpointCache, UiShellContext};
+use crate::paths::{downloads_dir, logs_dir};
+use crate::state::{
+    clamp_zoom, normalize_runtime_mode, sanitize_route, AppRuntimeState, RuntimeEndpointCache,
+    UiShellContext,
+};
 use serde::Deserialize;
 use serde_json::Value;
 use std::path::PathBuf;
@@ -138,9 +141,13 @@ pub async fn bms_switch_runtime(
     update_endpoint_cache(&state, &summary);
     {
         let mut persisted = state.persisted.lock().unwrap();
+        if persisted.last_runtime_mode != mode {
+            persisted.last_route = None;
+        }
         persisted.last_runtime_mode = mode.to_string();
     }
     let _ = state.save_persisted();
+    crate::sync_window_branding(&app, mode);
 
     let target_url = validate_navigation_url(&summary.browser_url)?;
     if let Some(win) = app.get_webview_window("main") {
@@ -206,6 +213,20 @@ pub fn bms_open_logs_dir(app: AppHandle) -> Result<String, String> {
     app.opener()
         .open_path(&path_str, None::<&str>)
         .map_err(|err| format!("Failed to open logs dir: {err}"))?;
+    Ok(path_str)
+}
+
+#[tauri::command]
+pub fn bms_open_downloads_dir(app: AppHandle) -> Result<String, String> {
+    let dir = downloads_dir();
+    if !dir.exists() {
+        std::fs::create_dir_all(&dir)
+            .map_err(|err| format!("Failed to create downloads dir {}: {err}", dir.display()))?;
+    }
+    let path_str = dir.to_string_lossy().to_string();
+    app.opener()
+        .open_path(&path_str, None::<&str>)
+        .map_err(|err| format!("Failed to open downloads dir: {err}"))?;
     Ok(path_str)
 }
 
@@ -355,4 +376,26 @@ pub fn bms_set_zoom(
 #[tauri::command]
 pub fn bms_get_zoom(state: State<'_, AppRuntimeState>) -> f64 {
     state.persisted.lock().unwrap().zoom_factor
+}
+
+#[tauri::command]
+pub fn bms_record_route(
+    state: State<'_, AppRuntimeState>,
+    route: String,
+) -> Result<Option<String>, String> {
+    let sanitized =
+        sanitize_route(&route).ok_or_else(|| format!("Invalid relative route rejected: {route}"))?;
+    let changed = {
+        let mut persisted = state.persisted.lock().unwrap();
+        if persisted.last_route.as_deref() == Some(sanitized.as_str()) {
+            false
+        } else {
+            persisted.last_route = Some(sanitized.clone());
+            true
+        }
+    };
+    if changed {
+        state.save_persisted()?;
+    }
+    Ok(Some(sanitized))
 }

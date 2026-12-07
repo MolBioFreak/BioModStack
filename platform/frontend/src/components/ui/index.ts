@@ -5,6 +5,7 @@ export * from './Button';
 export * from './Card';
 export * from './Checkbox';
 export * from './DataTable';
+export * from './DesktopPathBrowseButton';
 export * from './Dialog';
 export * from './DropdownMenu';
 export * from './EmptyState';

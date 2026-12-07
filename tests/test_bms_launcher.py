@@ -343,3 +343,116 @@ def test_launcher_window_exposes_desktop_app_button_wiring() -> None:
     assert "def _run_open_desktop(self)" in window_src
     assert "self.controller.open_desktop_app(" in window_src
     assert "self.btn_open_desktop" in window_src
+    assert "self.desktop_app_row = Adw.ActionRow(" in window_src
+    assert 'title="Desktop App (Tauri v2)"' in window_src
+    assert 'b_rebuild_desktop = Gtk.Button(label="Rebuild"' in window_src
+    assert "def _run_rebuild_desktop(self)" in window_src
+    assert "self.controller.rebuild_desktop_app" in window_src
+    assert "self.controller.desktop_app_info()" in window_src
+    assert "format_desktop_app_ui(desktop_info)" in window_src
+    assert "self.desktop_app_row.set_subtitle(" in window_src
+    assert "self.btn_open_desktop.set_label(" in window_src
+    assert "self.btn_open_desktop.set_tooltip_text(" in window_src
+
+
+def test_controller_desktop_app_info_and_rebuild_desktop_app(tmp_path: Path, monkeypatch) -> None:
+    import subprocess
+    import scripts.bms_launcher.controller as ctrl_mod
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    ctrl = LauncherController(repo)
+    try:
+        expected_info = {
+            "available": True,
+            "binary_path": "/opt/bms/biomodstack-desktop",
+            "build_command": "./start_ui.sh desktop-build",
+            "shell": "tauri-v2",
+            "stale": True,
+            "binary_mtime": 100.0,
+            "newest_source_mtime": 200.0,
+        }
+        monkeypatch.setattr(ctrl_mod, "desktop_app_status", lambda root: expected_info if root == repo.resolve() else {})
+        assert ctrl.desktop_app_info() == expected_info
+
+        # Missing start_ui.sh returns clear failure without invoking subprocess
+        ok, msg = ctrl.rebuild_desktop_app()
+        assert ok is False
+        assert "start_ui.sh" in msg
+
+        start_script = repo / "start_ui.sh"
+        start_script.write_text("#!/bin/bash\n", encoding="utf-8")
+
+        calls: list[tuple[list[str], dict]] = []
+
+        def fake_run_ok(argv, **kwargs):
+            calls.append((list(argv), kwargs))
+            return subprocess.CompletedProcess(
+                argv,
+                0,
+                stdout="",
+                stderr="   Compiling biomodstack-desktop v0.1.0\n    Finished `release` profile target(s) in 4.2s\n",
+            )
+
+        monkeypatch.setattr(ctrl_mod.subprocess, "run", fake_run_ok)
+        ok, msg = ctrl.rebuild_desktop_app()
+        assert ok is True
+        assert "Finished `release` profile target(s) in 4.2s" in msg
+        assert len(calls) == 1
+        argv, kwargs = calls[0]
+        assert argv == ["bash", str(start_script.resolve()), "desktop-build"]
+        assert kwargs["cwd"] == str(repo.resolve())
+        assert kwargs["timeout"] == 600.0
+        assert kwargs["capture_output"] is True
+        assert kwargs["text"] is True
+        assert kwargs["check"] is False
+
+        # Non-zero build failure surfaces concise last error line
+        monkeypatch.setattr(
+            ctrl_mod.subprocess,
+            "run",
+            lambda argv, **kwargs: subprocess.CompletedProcess(
+                argv,
+                101,
+                stdout="",
+                stderr="error[E0425]: cannot find value\nerror: could not compile `biomodstack-desktop`\n",
+            ),
+        )
+        ok, msg = ctrl.rebuild_desktop_app()
+        assert ok is False
+        assert "could not compile" in msg
+
+        # Timeout handled gracefully
+        def fake_timeout(argv, **kwargs):
+            raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
+
+        monkeypatch.setattr(ctrl_mod.subprocess, "run", fake_timeout)
+        ok, msg = ctrl.rebuild_desktop_app()
+        assert ok is False
+        assert "timed out" in msg.lower()
+    finally:
+        ctrl.shutdown()
+
+
+def test_format_desktop_app_ui_states_and_stale_badge() -> None:
+    from scripts.bms_launcher.window import format_desktop_app_ui
+
+    sub, label, tip = format_desktop_app_ui({"available": True, "stale": False})
+    assert sub == "Ready"
+    assert label == "Desktop App"
+    assert "native Tauri desktop app" in tip
+
+    sub, label, tip = format_desktop_app_ui({"available": True, "stale": True})
+    assert sub == "Rebuild recommended (source newer than binary)"
+    assert label == "Desktop App •"
+    assert "rebuild" in tip.lower()
+    assert "./start_ui.sh desktop-build" in tip
+
+    sub, label, tip = format_desktop_app_ui({"available": False, "stale": False})
+    assert sub == "Not built yet"
+    assert label == "Desktop App"
+    assert "not built" in tip.lower()
+
+    sub, label, tip = format_desktop_app_ui(None)
+    assert sub == "Not built yet"
+    assert label == "Desktop App"
