@@ -241,6 +241,9 @@ export default function OntRunLiveStats({
     const skipped = data.fraction_skipped ?? 0;
     const waiting = Math.max(0, 1 - called - skipped);
     const passReads = totals.basecalled_pass_read_count;
+    const liveN50 = data.read_length_n50?.basecalled_n50 ?? data.read_length_n50?.estimated_n50 ?? null;
+    const liveN50Source = data.read_length_n50?.basecalled_n50 != null ? 'basecalled' : 'estimated';
+    const hasLiveN50 = typeof liveN50 === 'number' && Number.isFinite(liveN50) && liveN50 > 0;
     const barcodes = [...(data.barcodes ?? [])].sort((a, b) =>
         Number(a.barcode === 'unclassified') - Number(b.barcode === 'unclassified') || a.barcode.localeCompare(b.barcode));
 
@@ -402,9 +405,12 @@ export default function OntRunLiveStats({
                 />
             ) : null}
 
-            <dl className="grid gap-2 sm:grid-cols-2 lg:grid-cols-4">
+            <dl className={`grid gap-2 sm:grid-cols-2 ${hasLiveN50 ? 'lg:grid-cols-5' : 'lg:grid-cols-4'}`}>
                 <div><dt>Reads</dt><dd className="text-base font-semibold text-[var(--text-primary)]">{count(totals.read_count)}</dd></div>
                 <div><dt>Estimated bases</dt><dd className="text-base font-semibold text-[var(--text-primary)]">{bases(totals.estimated_selected_bases)}</dd></div>
+                {hasLiveN50 ? (
+                    <div data-testid="ont-live-n50"><dt>Read N50 ({liveN50Source})</dt><dd className="text-base font-semibold text-[var(--text-primary)]">{bases(Math.round(liveN50))}</dd></div>
+                ) : null}
                 {data.basecalling_enabled ? <>
                     <div><dt>Basecalled, passed</dt><dd className="text-base font-semibold text-[var(--text-primary)]">{count(passReads)} reads, {bases(totals.basecalled_pass_bases)}</dd></div>
                     <div><dt>Basecalled, failed</dt><dd className="text-base font-semibold text-[var(--text-primary)]">{count(totals.basecalled_fail_read_count)} reads, {bases(totals.basecalled_fail_bases)}</dd></div>

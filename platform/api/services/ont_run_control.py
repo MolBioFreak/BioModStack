@@ -1084,6 +1084,299 @@ def restart_position(position: str, *, confirm_restart: bool, force: bool = Fals
     }
 
 
+def _sanitize_output_directories_map(raw: Any) -> dict[str, str]:
+    if not isinstance(raw, dict):
+        return {}
+    cleaned: dict[str, str] = {}
+    for key in ("output", "reads", "log"):
+        val = raw.get(key)
+        if isinstance(val, str):
+            text = val.strip()
+            if text and len(text) <= 500 and "\x00" not in text and "\n" not in text and "\r" not in text:
+                cleaned[key] = text
+    return cleaned
+
+
+def get_position_output_directories(position: str) -> dict[str, Any]:
+    quoted = urllib.parse.quote(str(position), safe="")
+    try:
+        host_payload = request_host_agent("GET", f"/ont/positions/{quoted}/output-directories", timeout=15.0)
+    except HostAgentRequestError as exc:
+        if exc.status_code == 404:
+            raise KeyError(position) from exc
+        raise
+    if not isinstance(host_payload, dict):
+        raise RuntimeError("host-agent returned non-object output-directories payload")
+    return {
+        "position": position,
+        "output_directories": _sanitize_output_directories_map(host_payload.get("output_directories")),
+        "fake_or_demo_devices": False,
+    }
+
+
+def set_position_reads_directory(position: str, *, path: str) -> dict[str, Any]:
+    cleaned = str(path or "").strip()
+    if not cleaned or "\x00" in cleaned or "\n" in cleaned or "\r" in cleaned or not os.path.isabs(cleaned):
+        raise ValueError("path must be a non-empty absolute directory path")
+    quoted = urllib.parse.quote(str(position), safe="")
+    try:
+        host_payload = request_host_agent(
+            "POST",
+            f"/ont/positions/{quoted}/reads-directory",
+            {"path": cleaned},
+            timeout=15.0,
+        )
+    except HostAgentRequestError as exc:
+        if exc.status_code == 404:
+            raise KeyError(position) from exc
+        raise
+    if not isinstance(host_payload, dict):
+        raise RuntimeError("host-agent returned non-object reads-directory payload")
+    dirs = _sanitize_output_directories_map(host_payload.get("output_directories"))
+    reads_dir = host_payload.get("reads_directory")
+    safe_reads = reads_dir.strip() if isinstance(reads_dir, str) and reads_dir.strip() and "\x00" not in reads_dir else dirs.get("reads", cleaned)
+    return {
+        "position": position,
+        "reads_directory": safe_reads,
+        "output_directories": dirs,
+        "fake_or_demo_devices": False,
+    }
+
+
+def clear_position_protocol_history(
+    position: str,
+    *,
+    protocol_ids: list[str] | None = None,
+    clear_all: bool = False,
+) -> dict[str, Any]:
+    if not isinstance(clear_all, bool):
+        raise ValueError("clear_all must be boolean")
+    body: dict[str, Any] = {"clear_all": clear_all}
+    if not clear_all:
+        cleaned_ids = [str(item).strip() for item in (protocol_ids or []) if isinstance(item, str) and str(item).strip()]
+        if not cleaned_ids:
+            raise ValueError("Provide non-empty protocol_ids or set clear_all=true")
+        body["protocol_ids"] = cleaned_ids
+    quoted = urllib.parse.quote(str(position), safe="")
+    try:
+        host_payload = request_host_agent(
+            "POST",
+            f"/ont/positions/{quoted}/clear-history",
+            body,
+            timeout=20.0,
+        )
+    except HostAgentRequestError as exc:
+        if exc.status_code == 404:
+            raise KeyError(position) from exc
+        raise
+    if not isinstance(host_payload, dict):
+        raise RuntimeError("host-agent returned non-object clear-history payload")
+    raw_cleared = host_payload.get("cleared_protocol_ids")
+    cleared = [
+        str(item).strip()
+        for item in (raw_cleared if isinstance(raw_cleared, list) else [])
+        if isinstance(item, str) and item.strip()
+    ]
+    return {
+        "position": position,
+        "cleared_protocol_ids": cleared,
+        "cleared_count": _safe_int(host_payload.get("cleared_count")) if _safe_int(host_payload.get("cleared_count")) is not None else len(cleared),
+        "fake_or_demo_devices": False,
+    }
+
+
+def send_position_log_note(
+    position: str,
+    *,
+    message: str,
+    severity: str = "info",
+    identifier: str | None = None,
+) -> dict[str, Any]:
+    cleaned_msg = str(message or "").strip()
+    if not cleaned_msg or len(cleaned_msg) > 2000:
+        raise ValueError("message must be 1 to 2000 characters")
+    sev = str(severity or "info").strip().lower()
+    if sev not in {"info", "warning", "error"}:
+        raise ValueError("severity must be 'info', 'warning', or 'error'")
+    body: dict[str, Any] = {"message": cleaned_msg, "severity": sev}
+    if identifier is not None:
+        cleaned_id = str(identifier).strip()
+        if not cleaned_id or len(cleaned_id) > 128:
+            raise ValueError("identifier must be 1 to 128 characters")
+        body["identifier"] = cleaned_id
+    quoted = urllib.parse.quote(str(position), safe="")
+    try:
+        host_payload = request_host_agent(
+            "POST",
+            f"/ont/positions/{quoted}/log-note",
+            body,
+            timeout=15.0,
+        )
+    except HostAgentRequestError as exc:
+        if exc.status_code == 404:
+            raise KeyError(position) from exc
+        raise
+    if not isinstance(host_payload, dict):
+        raise RuntimeError("host-agent returned non-object log-note payload")
+    return {
+        "position": position,
+        "sent": host_payload.get("sent", True) is not False,
+        "severity": _safe_enum(host_payload.get("severity")) or sev,
+        "identifier": _safe_short_str(host_payload.get("identifier"), max_len=128) or body.get("identifier", "bms.operator_note"),
+        "fake_or_demo_devices": False,
+    }
+
+
+def dump_position_state(position: str) -> dict[str, Any]:
+    quoted = urllib.parse.quote(str(position), safe="")
+    try:
+        host_payload = request_host_agent(
+            "POST",
+            f"/ont/positions/{quoted}/dump-state",
+            {},
+            timeout=15.0,
+        )
+    except HostAgentRequestError as exc:
+        if exc.status_code == 404:
+            raise KeyError(position) from exc
+        raise
+    if not isinstance(host_payload, dict):
+        raise RuntimeError("host-agent returned non-object dump-state payload")
+    return {
+        "position": position,
+        "dumped": host_payload.get("dumped", True) is not False,
+        "detail": _sanitize_label(host_payload.get("detail"), "Device state diagnostic dump triggered in MinKNOW log."),
+        "fake_or_demo_devices": False,
+    }
+
+
+def set_position_bias_voltage(position: str, *, bias_voltage: float) -> dict[str, Any]:
+    if isinstance(bias_voltage, bool) or not isinstance(bias_voltage, (int, float)) or not math.isfinite(float(bias_voltage)):
+        raise ValueError("bias_voltage must be a finite number between -300 and 300 mV")
+    val = float(bias_voltage)
+    if not -300.0 <= val <= 300.0:
+        raise ValueError("bias_voltage must be between -300 and 300 mV")
+    quoted = urllib.parse.quote(str(position), safe="")
+    try:
+        host_payload = request_host_agent(
+            "POST",
+            f"/ont/positions/{quoted}/bias-voltage",
+            {"bias_voltage": val},
+            timeout=15.0,
+        )
+    except HostAgentRequestError as exc:
+        if exc.status_code == 404:
+            raise KeyError(position) from exc
+        raise
+    if not isinstance(host_payload, dict):
+        raise RuntimeError("host-agent returned non-object bias-voltage payload")
+    observed = _safe_float(host_payload.get("bias_voltage"))
+    return {
+        "position": position,
+        "bias_voltage": observed if observed is not None else val,
+        "fake_or_demo_devices": False,
+    }
+
+
+def set_position_sample_rate(position: str, *, sample_rate: int) -> dict[str, Any]:
+    if isinstance(sample_rate, bool) or not isinstance(sample_rate, int) or not 1000 <= sample_rate <= 20000:
+        raise ValueError("sample_rate must be an integer between 1000 and 20000 Hz")
+    quoted = urllib.parse.quote(str(position), safe="")
+    try:
+        host_payload = request_host_agent(
+            "POST",
+            f"/ont/positions/{quoted}/sample-rate",
+            {"sample_rate": sample_rate},
+            timeout=15.0,
+        )
+    except HostAgentRequestError as exc:
+        if exc.status_code == 404:
+            raise KeyError(position) from exc
+        raise
+    if not isinstance(host_payload, dict):
+        raise RuntimeError("host-agent returned non-object sample-rate payload")
+    real_sr = _safe_int(host_payload.get("real_sample_rate"))
+    return {
+        "position": position,
+        "sample_rate": sample_rate,
+        "real_sample_rate": real_sr if real_sr is not None else sample_rate,
+        "fake_or_demo_devices": False,
+    }
+
+
+def reset_position_device_settings(position: str, *, confirm: bool) -> dict[str, Any]:
+    if confirm is not True:
+        raise ValueError("confirm must be literal true")
+    quoted = urllib.parse.quote(str(position), safe="")
+    try:
+        host_payload = request_host_agent(
+            "POST",
+            f"/ont/positions/{quoted}/reset-settings",
+            {"confirm": True},
+            timeout=20.0,
+        )
+    except HostAgentRequestError as exc:
+        if exc.status_code == 404:
+            raise KeyError(position) from exc
+        raise
+    if not isinstance(host_payload, dict):
+        raise RuntimeError("host-agent returned non-object reset-settings payload")
+    return {
+        "position": position,
+        "reset": host_payload.get("reset", True) is not False,
+        "detail": _sanitize_label(host_payload.get("detail"), "MinKNOW device settings reset to defaults."),
+        "fake_or_demo_devices": False,
+    }
+
+
+def get_position_analysis_state(position: str) -> dict[str, Any]:
+    quoted = urllib.parse.quote(str(position), safe="")
+    try:
+        host_payload = request_host_agent(
+            "GET",
+            f"/ont/positions/{quoted}/analysis-state",
+            timeout=15.0,
+        )
+    except HostAgentRequestError as exc:
+        if exc.status_code == 404:
+            raise KeyError(position) from exc
+        raise
+    if not isinstance(host_payload, dict):
+        raise RuntimeError("host-agent returned non-object analysis-state payload")
+    return {
+        "position": position,
+        "analysis_enabled": host_payload.get("analysis_enabled") is True,
+        "basecalling_enabled": host_payload.get("basecalling_enabled") is True,
+        "fake_or_demo_devices": False,
+    }
+
+
+def set_position_analysis_state(position: str, *, enable: bool) -> dict[str, Any]:
+    if not isinstance(enable, bool):
+        raise ValueError("enable must be boolean")
+    quoted = urllib.parse.quote(str(position), safe="")
+    try:
+        host_payload = request_host_agent(
+            "POST",
+            f"/ont/positions/{quoted}/analysis-state",
+            {"enable": enable},
+            timeout=15.0,
+        )
+    except HostAgentRequestError as exc:
+        if exc.status_code == 404:
+            raise KeyError(position) from exc
+        raise
+    if not isinstance(host_payload, dict):
+        raise RuntimeError("host-agent returned non-object analysis-state payload")
+    bc = host_payload.get("basecalling_enabled")
+    return {
+        "position": position,
+        "analysis_enabled": host_payload.get("analysis_enabled", enable) is True,
+        "basecalling_enabled": bc if isinstance(bc, bool) else None,
+        "fake_or_demo_devices": False,
+    }
+
+
 def set_position_temperature(position: str, *, temperature: float) -> dict[str, Any]:
     if isinstance(temperature, bool) or not isinstance(temperature, (int, float)) or not math.isfinite(float(temperature)):
         raise ValueError("temperature must be a finite number from 15.0 to 45.0")
@@ -3049,6 +3342,19 @@ def _sanitize_writer_throughput(raw: Any) -> dict[str, int] | None:
     }
 
 
+def _sanitize_read_length_n50(raw: Any) -> dict[str, float | None] | None:
+    if not isinstance(raw, dict):
+        return None
+    est = _safe_float(raw.get("estimated_n50"))
+    bc = _safe_float(raw.get("basecalled_n50"))
+    if est is None and bc is None:
+        return None
+    return {
+        "estimated_n50": est,
+        "basecalled_n50": bc,
+    }
+
+
 def _sanitize_channel_map(raw: Any) -> dict[str, Any] | None:
     if not isinstance(raw, dict):
         return None
@@ -3119,6 +3425,7 @@ def _project_live_telemetry(
         "mux_scans": _sanitize_mux_scans(live.get("mux_scans")),
         "alignment_summary": _sanitize_alignment_summary(live.get("alignment_summary")),
         "writer_throughput": _sanitize_writer_throughput(live.get("writer_throughput")),
+        "read_length_n50": _sanitize_read_length_n50(live.get("read_length_n50")),
         "totals": totals,
         "barcodes": barcodes,
         "channels": live.get("channels") if isinstance(live.get("channels"), dict) else None,

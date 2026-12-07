@@ -352,3 +352,94 @@ def list_ont_notifications() -> dict[str, Any]:
 
 def mark_ont_notifications_read(ids: list[str]) -> dict[str, Any]:
     return _request_object("POST", "/ont/notifications/mark-read", {"ids": list(ids)}, timeout=15.0)
+
+
+def get_ont_position_output_directories(position: str) -> dict[str, Any]:
+    return _request_object("GET", f"/ont/positions/{_quote(position)}/output-directories", timeout=15.0)
+
+
+def set_ont_position_reads_directory(position: str, *, path: str) -> dict[str, Any]:
+    return _request_object(
+        "POST",
+        f"/ont/positions/{_quote(position)}/reads-directory",
+        {"path": path},
+        timeout=15.0,
+    )
+
+
+def clear_ont_position_history(
+    position: str,
+    *,
+    protocol_ids: list[str] | None = None,
+    clear_all: bool = False,
+) -> dict[str, Any]:
+    body: dict[str, Any] = {"clear_all": bool(clear_all)}
+    if protocol_ids is not None:
+        body["protocol_ids"] = list(protocol_ids)
+    return _request_object("POST", f"/ont/positions/{_quote(position)}/clear-history", body, timeout=20.0)
+
+
+def send_ont_position_log_note(
+    position: str,
+    *,
+    message: str,
+    severity: str = "info",
+    identifier: str | None = None,
+) -> dict[str, Any]:
+    body: dict[str, Any] = {"message": message, "severity": severity}
+    if identifier is not None:
+        body["identifier"] = identifier
+    return _request_object("POST", f"/ont/positions/{_quote(position)}/log-note", body, timeout=15.0)
+
+
+def dump_ont_position_state(position: str) -> dict[str, Any]:
+    return _request_object("POST", f"/ont/positions/{_quote(position)}/dump-state", {}, timeout=15.0)
+
+
+def set_ont_position_bias_voltage(position: str, *, bias_voltage: float) -> dict[str, Any]:
+    return _request_object(
+        "POST",
+        f"/ont/positions/{_quote(position)}/bias-voltage",
+        {"bias_voltage": float(bias_voltage)},
+        timeout=15.0,
+    )
+
+
+def set_ont_position_sample_rate(position: str, *, sample_rate: int) -> dict[str, Any]:
+    return _request_object(
+        "POST",
+        f"/ont/positions/{_quote(position)}/sample-rate",
+        {"sample_rate": int(sample_rate)},
+        timeout=15.0,
+    )
+
+
+def reset_ont_position_device_settings(position: str, *, confirm: bool = True) -> dict[str, Any]:
+    return _request_object(
+        "POST",
+        f"/ont/positions/{_quote(position)}/reset-settings",
+        {"confirm": bool(confirm)},
+        timeout=20.0,
+    )
+
+
+def get_ont_position_analysis_state(position: str) -> dict[str, Any]:
+    return _request_object("GET", f"/ont/positions/{_quote(position)}/analysis-state", timeout=15.0)
+
+
+def set_ont_position_analysis_state(position: str, *, enable: bool) -> dict[str, Any]:
+    return _request_object(
+        "POST",
+        f"/ont/positions/{_quote(position)}/analysis-state",
+        {"enable": bool(enable)},
+        timeout=15.0,
+    )
+
+
+def restart_ont_device_admin_service(*, confirm: bool = True) -> dict[str, Any]:
+    return _request_object(
+        "POST",
+        "/ont/admin/restart-device-admin",
+        {"confirm": bool(confirm)},
+        timeout=30.0,
+    )

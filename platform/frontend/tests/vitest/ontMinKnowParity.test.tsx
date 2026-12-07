@@ -53,6 +53,17 @@ const ont = vi.hoisted(() => ({
     fetchPositionMinknowRunReport: vi.fn(),
     requestMk1dReconnect: vi.fn(),
     requestBarcodeBasecallHandoff: vi.fn(),
+    fetchPositionOutputDirectories: vi.fn(),
+    setPositionReadsDirectory: vi.fn(),
+    clearPositionHistory: vi.fn(),
+    sendPositionLogNote: vi.fn(),
+    dumpPositionState: vi.fn(),
+    setPositionBiasVoltage: vi.fn(),
+    setPositionSampleRate: vi.fn(),
+    resetPositionDeviceSettings: vi.fn(),
+    fetchPositionAnalysisState: vi.fn(),
+    setPositionAnalysisState: vi.fn(),
+    restartDeviceAdminService: vi.fn(),
 }));
 
 vi.mock('../../src/lib/api', async (importOriginal) => {
@@ -102,6 +113,17 @@ vi.mock('../../src/lib/api', async (importOriginal) => {
         fetchOntPositionMinknowRunReport: ont.fetchPositionMinknowRunReport,
         requestMk1dReconnect: ont.requestMk1dReconnect,
         requestOntBarcodeBasecallHandoff: ont.requestBarcodeBasecallHandoff,
+        fetchOntPositionOutputDirectories: ont.fetchPositionOutputDirectories,
+        setOntPositionReadsDirectory: ont.setPositionReadsDirectory,
+        clearOntPositionHistory: ont.clearPositionHistory,
+        sendOntPositionLogNote: ont.sendPositionLogNote,
+        dumpOntPositionState: ont.dumpPositionState,
+        setOntPositionBiasVoltage: ont.setPositionBiasVoltage,
+        setOntPositionSampleRate: ont.setPositionSampleRate,
+        resetOntPositionDeviceSettings: ont.resetPositionDeviceSettings,
+        fetchOntPositionAnalysisState: ont.fetchPositionAnalysisState,
+        setOntPositionAnalysisState: ont.setPositionAnalysisState,
+        restartOntDeviceAdminService: ont.restartDeviceAdminService,
         fetchMolBioNgsSummaries: vi.fn().mockResolvedValue({
             items: [{ id: 'sample-1', current_revision_id: 'rev-1' }],
             next_cursor: null,
@@ -380,6 +402,8 @@ beforeEach(() => {
     ont.fetchFlowCellChecks.mockResolvedValue({ data: { position: 'MD-105428', checks: [], fake_or_demo_devices: false } });
     ont.fetchHardwareChecks.mockResolvedValue({ data: { hardware_checks: [], fake_or_demo_devices: false } });
     ont.fetchPositionMinknowRuns.mockResolvedValue({ data: { position: 'MD-105428', runs: [], fake_or_demo_devices: false } });
+    ont.fetchPositionOutputDirectories.mockResolvedValue({ data: { position: 'MD-105428', output: '/var/lib/minknow/data', reads: '/var/lib/minknow/data/reads', logs: '/var/log/minknow', fake_or_demo_devices: false } });
+    ont.fetchPositionAnalysisState.mockResolvedValue({ data: { position: 'MD-105428', enabled: true, fake_or_demo_devices: false } });
     ont.uploadFile.mockImplementation(async (directory: string, file: File) => ({ data: { path: `${directory}/${file.name}` } }));
     ont.createIntent.mockResolvedValue({ data: durableIntent });
     ont.startIntent.mockResolvedValue({ data: { ...durableIntent, status: 'running' } });
@@ -1575,5 +1599,157 @@ describe('ONT MinKNOW parity — Expanded Live & Completed Telemetry Dashboard +
         // Close modal
         await act(async () => dialog.querySelector<HTMLButtonElement>('[aria-label="Close report modal"]')!.click());
         expect(container.querySelector('[role="dialog"]')).toBeNull();
+    });
+
+    it('displays live N50 in OntRunLiveStats preferring basecalled_n50 over estimated_n50', async () => {
+        ont.fetchRuns.mockResolvedValue([
+            { run_id: 'active-n50-1', position_id: 'MD-105428', status: 'running', experiment_group: 'domain-experiment-test', observed_generation: 1, can_stop: true },
+        ]);
+        ont.fetchLive.mockResolvedValue({
+            data: {
+                ...richTelemetry,
+                run_id: 'active-n50-1',
+                read_length_n50: { estimated_n50: 3200, basecalled_n50: 4600 },
+            },
+        });
+
+        await act(async () => root.render(renderPanel(PROJECT_URL)));
+        await waitUntil(() => expect(container.querySelector('[data-testid="ont-live-n50"]')).not.toBeNull());
+        expect(container.querySelector('[data-testid="ont-live-n50"]')!.textContent).toContain('Read N50 (basecalled)');
+        expect(container.querySelector('[data-testid="ont-live-n50"]')!.textContent).toContain('4.6 kb');
+
+        ont.fetchLive.mockResolvedValue({
+            data: {
+                ...richTelemetry,
+                run_id: 'active-n50-1',
+                read_length_n50: { estimated_n50: 3200, basecalled_n50: null },
+            },
+        });
+        await act(async () => {
+            await client.refetchQueries({ queryKey: ['ont-instrument-run-live', 'active-n50-1'] });
+        });
+        await waitUntil(() => expect(container.querySelector('[data-testid="ont-live-n50"]')!.textContent).toContain('Read N50 (estimated)'));
+        expect(container.querySelector('[data-testid="ont-live-n50"]')!.textContent).toContain('3.2 kb');
+    });
+
+    it('clears MinKNOW run history with clear_all and displays non-destructive metadata feedback', async () => {
+        ont.fetchPositionMinknowRuns.mockResolvedValue({
+            data: {
+                position: 'MD-105428',
+                runs: [
+                    { minknow_run_id: 'mk-run-99', purpose: 'sequencing_run', state: 'PROTOCOL_COMPLETED', flow_cell_id: 'FAX12345', started_at: 1764500000 },
+                ],
+                fake_or_demo_devices: false,
+            },
+        });
+        ont.clearPositionHistory.mockResolvedValue({
+            data: { position: 'MD-105428', cleared: true, detail: 'Cleared 1 history entry.' },
+        });
+
+        await act(async () => root.render(renderPanel(NO_PROJECT_URL)));
+        await waitUntil(() => expect(findButton('MinKNOW Runs on Position')).toBeDefined());
+        await act(async () => findButton('MinKNOW Runs on Position')!.click());
+        await waitUntil(() => expect(findButton('Clear History')).toBeDefined());
+
+        await act(async () => findButton('Clear History')!.click());
+        await waitUntil(() => expect(ont.clearPositionHistory).toHaveBeenCalledWith('MD-105428', { clear_all: true }));
+        await waitUntil(() => expect(container.textContent).toContain('POD5/FASTQ files were not deleted'));
+    });
+
+    it('executes Advanced Instrument & Admin Controls actions inside OntPositionDeviceTray', async () => {
+        ont.setPositionReadsDirectory.mockResolvedValue({ data: { position: 'MD-105428', path: '/data/ont/reads', detail: 'Reads directory updated.' } });
+        ont.sendPositionLogNote.mockResolvedValue({ data: { position: 'MD-105428', sent: true, detail: 'Operator note recorded.' } });
+        ont.dumpPositionState.mockResolvedValue({ data: { position: 'MD-105428', dump_id: 'dump-42', detail: 'State dump created (dump-42).' } });
+        ont.setPositionBiasVoltage.mockResolvedValue({ data: { position: 'MD-105428', bias_voltage: -180, detail: 'Bias voltage set to -180 mV.' } });
+        ont.setPositionSampleRate.mockResolvedValue({ data: { position: 'MD-105428', sample_rate: 4000, detail: 'Sample rate set to 4000 Hz.' } });
+        ont.setPositionAnalysisState.mockResolvedValue({ data: { position: 'MD-105428', enabled: false, detail: 'Analysis pipeline disabled.' } });
+        ont.resetPositionDeviceSettings.mockResolvedValue({ data: { position: 'MD-105428', reset: true, detail: 'Device settings reset.' } });
+        ont.restartDeviceAdminService.mockResolvedValue({ data: { restarted: true, detail: 'Admin service restarting.' } });
+
+        await act(async () => root.render(renderPanel(NO_PROJECT_URL)));
+        await waitUntil(() => expect(container.textContent).toContain('Device Controls & Maintenance'));
+
+        const tray = openDetails(/Device Controls & Maintenance/);
+        const advDetails = Array.from(tray.querySelectorAll('details')).find((d) =>
+            /Advanced Instrument & Admin Controls/.test(d.querySelector('summary')?.textContent ?? ''),
+        )!;
+        expect(advDetails).toBeDefined();
+        await act(async () => {
+            advDetails.open = true;
+            advDetails.dispatchEvent(new Event('toggle'));
+        });
+
+        await waitUntil(() => expect(ont.fetchPositionOutputDirectories).toHaveBeenCalledWith('MD-105428'));
+        await waitUntil(() => expect(ont.fetchPositionAnalysisState).toHaveBeenCalledWith('MD-105428'));
+        await waitUntil(() => expect(advDetails.textContent).toContain('/var/lib/minknow/data/reads'));
+        await waitUntil(() => expect(advDetails.textContent).toContain('Analysis pipeline: Enabled'));
+
+        // Update Reads Directory
+        const readsInput = advDetails.querySelector<HTMLInputElement>('[aria-label="Reads output directory"]')!;
+        await setInputValue(readsInput, '/data/ont/reads');
+        await act(async () => findButton('Update Reads Directory', advDetails)!.click());
+        await waitUntil(() => expect(ont.setPositionReadsDirectory).toHaveBeenCalledWith('MD-105428', '/data/ont/reads'));
+
+        // Operator Log Note
+        const sevSelect = advDetails.querySelector<HTMLSelectElement>('[aria-label="Log note severity"]')!;
+        const noteInput = advDetails.querySelector<HTMLInputElement>('[aria-label="Operator log note message"]')!;
+        await setSelectValue(sevSelect, 'warning');
+        await setInputValue(noteInput, 'Flow cell primed');
+        await act(async () => findButton('Send Log Note', advDetails)!.click());
+        await waitUntil(() => expect(ont.sendPositionLogNote).toHaveBeenCalledWith('MD-105428', { message: 'Flow cell primed', severity: 'warning' }));
+
+        // Bias Voltage & Sample Rate
+        const biasInput = advDetails.querySelector<HTMLInputElement>('[aria-label="Manual bias voltage (mV)"]')!;
+        await setInputValue(biasInput, '-180');
+        await act(async () => findButton('Set Bias Voltage', advDetails)!.click());
+        await waitUntil(() => expect(ont.setPositionBiasVoltage).toHaveBeenCalledWith('MD-105428', -180));
+
+        const rateInput = advDetails.querySelector<HTMLInputElement>('[aria-label="Manual sample rate (Hz)"]')!;
+        await setInputValue(rateInput, '4000');
+        await act(async () => findButton('Set Sample Rate', advDetails)!.click());
+        await waitUntil(() => expect(ont.setPositionSampleRate).toHaveBeenCalledWith('MD-105428', 4000));
+
+        // Analysis Pipeline Toggle & Dump State
+        await act(async () => findButton('Disable Analysis Pipeline', advDetails)!.click());
+        await waitUntil(() => expect(ont.setPositionAnalysisState).toHaveBeenCalledWith('MD-105428', false));
+
+        await act(async () => findButton('Dump Device State', advDetails)!.click());
+        await waitUntil(() => expect(ont.dumpPositionState).toHaveBeenCalledWith('MD-105428'));
+
+        // Reset Settings & Restart Admin Service
+        await act(async () => findButton('Reset Device Settings', advDetails)!.click());
+        await waitUntil(() => expect(ont.resetPositionDeviceSettings).toHaveBeenCalledWith('MD-105428'));
+
+        await act(async () => findButton('Restart Device Admin Service', advDetails)!.click());
+        await waitUntil(() => expect(ont.restartDeviceAdminService).toHaveBeenCalledTimes(1));
+    });
+
+    it('wires the new MinKNOW gap API client functions to the exact backend endpoints and payloads', async () => {
+        const actual = await vi.importActual<typeof import('../../src/lib/api')>('../../src/lib/api');
+        const getSpy = vi.spyOn(actual.api, 'get').mockResolvedValue({ data: {} });
+        const postSpy = vi.spyOn(actual.api, 'post').mockResolvedValue({ data: {} });
+
+        await actual.fetchOntPositionOutputDirectories('MD-105428');
+        expect(getSpy).toHaveBeenCalledWith('/api/ont/positions/MD-105428/output-directories');
+        await actual.setOntPositionReadsDirectory('MD-105428', '/data/reads');
+        expect(postSpy).toHaveBeenCalledWith('/api/ont/positions/MD-105428/reads-directory', { path: '/data/reads' });
+        await actual.clearOntPositionHistory('MD-105428', { clear_all: true });
+        expect(postSpy).toHaveBeenCalledWith('/api/ont/positions/MD-105428/clear-history', { clear_all: true });
+        await actual.sendOntPositionLogNote('MD-105428', { message: 'hi', severity: 'info' });
+        expect(postSpy).toHaveBeenCalledWith('/api/ont/positions/MD-105428/log-note', { message: 'hi', severity: 'info' });
+        await actual.dumpOntPositionState('MD-105428');
+        expect(postSpy).toHaveBeenCalledWith('/api/ont/positions/MD-105428/dump-state', {});
+        await actual.setOntPositionBiasVoltage('MD-105428', -180);
+        expect(postSpy).toHaveBeenCalledWith('/api/ont/positions/MD-105428/bias-voltage', { bias_voltage: -180 });
+        await actual.setOntPositionSampleRate('MD-105428', 4000);
+        expect(postSpy).toHaveBeenCalledWith('/api/ont/positions/MD-105428/sample-rate', { sample_rate: 4000 });
+        await actual.resetOntPositionDeviceSettings('MD-105428');
+        expect(postSpy).toHaveBeenCalledWith('/api/ont/positions/MD-105428/reset-settings', { confirm: true });
+        await actual.fetchOntPositionAnalysisState('MD-105428');
+        expect(getSpy).toHaveBeenCalledWith('/api/ont/positions/MD-105428/analysis-state');
+        await actual.setOntPositionAnalysisState('MD-105428', false);
+        expect(postSpy).toHaveBeenCalledWith('/api/ont/positions/MD-105428/analysis-state', { enable: false });
+        await actual.restartOntDeviceAdminService();
+        expect(postSpy).toHaveBeenCalledWith('/api/ont/devices/restart-admin', { confirm: true });
     });
 });

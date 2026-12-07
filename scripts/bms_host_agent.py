@@ -49,6 +49,17 @@ from lib.ont_minknow_host import stop_hardware_check as stop_ont_hardware_check
 from lib.ont_minknow_host import stop_protocol as stop_ont_protocol
 from lib.ont_minknow_host import trigger_mux_scan as trigger_ont_mux_scan
 from lib.ont_minknow_host import update_run_until as update_ont_run_until
+from lib.ont_minknow_host import clear_protocol_history as clear_ont_protocol_history
+from lib.ont_minknow_host import dump_position_state as dump_ont_position_state
+from lib.ont_minknow_host import get_position_analysis_state as get_ont_position_analysis_state
+from lib.ont_minknow_host import get_position_output_directories as get_ont_position_output_directories
+from lib.ont_minknow_host import reset_position_device_settings as reset_ont_position_device_settings
+from lib.ont_minknow_host import restart_device_admin_service as restart_ont_device_admin_service
+from lib.ont_minknow_host import send_position_log_note as send_ont_position_log_note
+from lib.ont_minknow_host import set_position_analysis_state as set_ont_position_analysis_state
+from lib.ont_minknow_host import set_position_bias_voltage as set_ont_position_bias_voltage
+from lib.ont_minknow_host import set_position_reads_directory as set_ont_position_reads_directory
+from lib.ont_minknow_host import set_position_sample_rate as set_ont_position_sample_rate
 from lib.ont_minknow_host import validate_reference as validate_ont_reference
 from lib.ont_start_receipts import read_start_receipt
 
@@ -367,6 +378,12 @@ def ont_get_route_response(path: str) -> tuple[int, dict[str, Any]] | None:
         if rest.endswith("/active-run/run-until"):
             position = unquote(rest.removesuffix("/active-run/run-until")).strip().rstrip("/")
             return get_ont_active_run_until(position)
+        if rest.endswith("/output-directories"):
+            position = unquote(rest.removesuffix("/output-directories")).strip().rstrip("/")
+            return get_ont_position_output_directories(position)
+        if rest.endswith("/analysis-state"):
+            position = unquote(rest.removesuffix("/analysis-state")).strip().rstrip("/")
+            return get_ont_position_analysis_state(position)
 
     if route_path not in {"/ont/status", "/ont/positions"} and not route_path.startswith("/ont/positions/"):
         return None
@@ -450,6 +467,8 @@ def ont_post_route_payload(path: str, payload: dict[str, Any]) -> tuple[int, dic
         return remove_ont_simulated_device(name, payload)
     if route_path == "/ont/notifications/mark-read":
         return mark_ont_notifications_read(payload)
+    if route_path == "/ont/admin/restart-device-admin":
+        return restart_ont_device_admin_service(payload)
     if route_path.startswith("/ont/hardware-checks/") and route_path.endswith("/stop"):
         check_id = unquote(route_path.removeprefix("/ont/hardware-checks/").removesuffix("/stop")).strip().rstrip("/")
         return stop_ont_hardware_check(check_id, payload)
@@ -494,6 +513,30 @@ def ont_post_route_payload(path: str, payload: dict[str, Any]) -> tuple[int, dic
         if rest.endswith("/active-run/run-until"):
             position = unquote(rest.removesuffix("/active-run/run-until")).strip().rstrip("/")
             return update_ont_active_run_until(position, payload)
+        if rest.endswith("/reads-directory"):
+            position = unquote(rest.removesuffix("/reads-directory")).strip().rstrip("/")
+            return set_ont_position_reads_directory(position, payload)
+        if rest.endswith("/clear-history"):
+            position = unquote(rest.removesuffix("/clear-history")).strip().rstrip("/")
+            return clear_ont_protocol_history(position, payload)
+        if rest.endswith("/log-note"):
+            position = unquote(rest.removesuffix("/log-note")).strip().rstrip("/")
+            return send_ont_position_log_note(position, payload)
+        if rest.endswith("/dump-state"):
+            position = unquote(rest.removesuffix("/dump-state")).strip().rstrip("/")
+            return dump_ont_position_state(position, payload)
+        if rest.endswith("/bias-voltage"):
+            position = unquote(rest.removesuffix("/bias-voltage")).strip().rstrip("/")
+            return set_ont_position_bias_voltage(position, payload)
+        if rest.endswith("/sample-rate"):
+            position = unquote(rest.removesuffix("/sample-rate")).strip().rstrip("/")
+            return set_ont_position_sample_rate(position, payload)
+        if rest.endswith("/reset-settings"):
+            position = unquote(rest.removesuffix("/reset-settings")).strip().rstrip("/")
+            return reset_ont_position_device_settings(position, payload)
+        if rest.endswith("/analysis-state"):
+            position = unquote(rest.removesuffix("/analysis-state")).strip().rstrip("/")
+            return set_ont_position_analysis_state(position, payload)
 
     # Run-scoped actions
     if route_path.startswith("/ont/runs/"):

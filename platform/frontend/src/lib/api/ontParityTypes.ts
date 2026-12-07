@@ -350,6 +350,7 @@ export interface OntRunLive {
     alignment_summary?: OntRunLiveAlignmentEntry[];
     writer_throughput?: OntRunLiveWriterThroughput | null;
     totals?: OntRunLiveYield;
+    read_length_n50?: { estimated_n50?: number | null; basecalled_n50?: number | null } | null;
     barcodes?: Array<OntRunLiveYield & { barcode: string; alias: string | null }>;
     channels?: { sequencing_fraction: number; open_pore_fraction: number; other_fraction: number } | null;
     charts?: {
@@ -388,5 +389,100 @@ export interface OntNotification {
 
 export interface OntNotificationsResponse {
     notifications: OntNotification[];
+    fake_or_demo_devices?: false;
+}
+
+export interface OntPositionOutputDirectoriesResponse {
+    position?: string;
+    output?: string | null;
+    reads?: string | null;
+    intermediate?: string | null;
+    logs?: string | null;
+    queued_reads?: string | null;
+    base?: string | null;
+    detail?: string;
+    fake_or_demo_devices?: false;
+}
+
+export interface OntSetReadsDirectoryResponse {
+    position?: string;
+    path?: string;
+    reads?: string | null;
+    detail?: string;
+    fake_or_demo_devices?: false;
+}
+
+export interface OntClearHistoryPayload {
+    protocol_ids?: string[];
+    clear_all?: boolean;
+}
+
+export interface OntClearHistoryResponse {
+    position?: string;
+    cleared?: boolean;
+    cleared_count?: number;
+    detail?: string;
+    fake_or_demo_devices?: false;
+}
+
+export type OntLogNoteSeverity = 'info' | 'warning' | 'error';
+
+export interface OntLogNotePayload {
+    message: string;
+    severity?: OntLogNoteSeverity;
+    identifier?: string;
+}
+
+export interface OntLogNoteResponse {
+    position?: string;
+    sent?: boolean;
+    severity?: string;
+    detail?: string;
+    fake_or_demo_devices?: false;
+}
+
+export interface OntDumpStateResponse {
+    position?: string;
+    id?: string | null;
+    dump_id?: string | null;
+    path?: string | null;
+    detail?: string;
+    fake_or_demo_devices?: false;
+}
+
+export interface OntBiasVoltageResponse {
+    position?: string;
+    bias_voltage?: number;
+    detail?: string;
+    fake_or_demo_devices?: false;
+}
+
+export interface OntSampleRateResponse {
+    position?: string;
+    sample_rate?: number;
+    detail?: string;
+    fake_or_demo_devices?: false;
+}
+
+export interface OntResetDeviceSettingsResponse {
+    position?: string;
+    reset?: boolean;
+    detail?: string;
+    fake_or_demo_devices?: false;
+}
+
+export interface OntAnalysisStateResponse {
+    position?: string;
+    enabled?: boolean;
+    enable?: boolean;
+    can_change?: boolean;
+    detail?: string;
+    fake_or_demo_devices?: false;
+}
+
+export interface OntRestartAdminServiceResponse {
+    restarted?: boolean;
+    accepted?: boolean;
+    detail?: string;
     fake_or_demo_devices?: false;
 }

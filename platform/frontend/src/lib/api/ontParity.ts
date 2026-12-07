@@ -1,6 +1,6 @@
 import { api } from './http';
 import type { OntFlowCellInfo, OntTemperatureInfo, OntDeviceStatus, OntInstrumentRun, OntProtocolOptions, OntRunUntilPayload, OntPositionRefreshResponse } from './ont';
-import type { OntRunIntentPayload, OntMk1dReconnectResponse, OntPositionResetResponse, OntSimulatedDeviceResponse, OntFlowCellCheckStartResponse, OntFlowCellChecksResponse, OntHardwareCheckStartResponse, OntHardwareChecksResponse, OntHardwareCheckReportResponse, OntProtocolSelectionParams, OntReferenceValidationResponse, OntBarcodeBasecallHandoff, OntStopDataAction, OntRunUntilState, OntPositionMinknowRunsResponse, OntRunLive, OntRunReportResponse, OntNotificationsResponse } from './ontParityTypes';
+import type { OntRunIntentPayload, OntMk1dReconnectResponse, OntPositionResetResponse, OntSimulatedDeviceResponse, OntFlowCellCheckStartResponse, OntFlowCellChecksResponse, OntHardwareCheckStartResponse, OntHardwareChecksResponse, OntHardwareCheckReportResponse, OntProtocolSelectionParams, OntReferenceValidationResponse, OntBarcodeBasecallHandoff, OntStopDataAction, OntRunUntilState, OntPositionMinknowRunsResponse, OntRunLive, OntRunReportResponse, OntNotificationsResponse, OntPositionOutputDirectoriesResponse, OntSetReadsDirectoryResponse, OntClearHistoryPayload, OntClearHistoryResponse, OntLogNotePayload, OntLogNoteResponse, OntDumpStateResponse, OntBiasVoltageResponse, OntSampleRateResponse, OntResetDeviceSettingsResponse, OntAnalysisStateResponse, OntRestartAdminServiceResponse } from './ontParityTypes';
 
 export const fetchOntDeviceStatus = () =>
     api.get<OntDeviceStatus>('/api/ont/devices/status');
@@ -188,3 +188,36 @@ export const fetchOntNotifications = () =>
 
 export const markOntNotificationsRead = (ids: string[]) =>
     api.post<{ marked?: number; detail?: string }>('/api/ont/notifications/mark-read', { ids });
+
+export const fetchOntPositionOutputDirectories = (position: string) =>
+    api.get<OntPositionOutputDirectoriesResponse>(`/api/ont/positions/${encodeURIComponent(position)}/output-directories`);
+
+export const setOntPositionReadsDirectory = (position: string, path: string) =>
+    api.post<OntSetReadsDirectoryResponse>(`/api/ont/positions/${encodeURIComponent(position)}/reads-directory`, { path });
+
+export const clearOntPositionHistory = (position: string, payload: OntClearHistoryPayload) =>
+    api.post<OntClearHistoryResponse>(`/api/ont/positions/${encodeURIComponent(position)}/clear-history`, payload);
+
+export const sendOntPositionLogNote = (position: string, payload: OntLogNotePayload) =>
+    api.post<OntLogNoteResponse>(`/api/ont/positions/${encodeURIComponent(position)}/log-note`, payload);
+
+export const dumpOntPositionState = (position: string) =>
+    api.post<OntDumpStateResponse>(`/api/ont/positions/${encodeURIComponent(position)}/dump-state`, {});
+
+export const setOntPositionBiasVoltage = (position: string, bias_voltage: number) =>
+    api.post<OntBiasVoltageResponse>(`/api/ont/positions/${encodeURIComponent(position)}/bias-voltage`, { bias_voltage });
+
+export const setOntPositionSampleRate = (position: string, sample_rate: number) =>
+    api.post<OntSampleRateResponse>(`/api/ont/positions/${encodeURIComponent(position)}/sample-rate`, { sample_rate });
+
+export const resetOntPositionDeviceSettings = (position: string) =>
+    api.post<OntResetDeviceSettingsResponse>(`/api/ont/positions/${encodeURIComponent(position)}/reset-settings`, { confirm: true });
+
+export const fetchOntPositionAnalysisState = (position: string) =>
+    api.get<OntAnalysisStateResponse>(`/api/ont/positions/${encodeURIComponent(position)}/analysis-state`);
+
+export const setOntPositionAnalysisState = (position: string, enable: boolean) =>
+    api.post<OntAnalysisStateResponse>(`/api/ont/positions/${encodeURIComponent(position)}/analysis-state`, { enable });
+
+export const restartOntDeviceAdminService = () =>
+    api.post<OntRestartAdminServiceResponse>('/api/ont/devices/restart-admin', { confirm: true });

@@ -428,6 +428,32 @@ def write_run_until_criteria(
 # ---------------------------------------------------------------------------
 
 
+def read_length_n50(
+    connection: Any,
+    acquisition_id: str,
+    statistics: Any = None,
+) -> dict[str, float | None] | None:
+    """Read live estimated and basecalled read-length N50 for an acquisition."""
+    del statistics
+    try:
+        resp = connection.statistics.read_length_n50(
+            acquisition_run_id=acquisition_id,
+            _timeout=2.0,
+        )
+    except Exception:  # noqa: BLE001
+        return None
+    n50_data = safe_get(resp, "n50_data")
+    source = n50_data if n50_data is not None else resp
+    estimated = _float_or_none(safe_get(source, "estimated_n50"))
+    basecalled = _float_or_none(safe_get(source, "basecalled_n50"))
+    if estimated is None and basecalled is None:
+        return None
+    return {
+        "estimated_n50": round(estimated, 2) if estimated is not None else None,
+        "basecalled_n50": round(basecalled, 2) if basecalled is not None else None,
+    }
+
+
 def read_q_score_histogram(connection: Any, acquisition_id: str, statistics: Any) -> dict[str, Any] | None:
     """Q-score distribution histogram for basecalled reads."""
     del statistics

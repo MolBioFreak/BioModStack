@@ -11,6 +11,7 @@ import {
     type OntLiveDevice,
 } from '../../lib/api';
 import { deviceTypeBadge, errorDetail } from './ontPositionHelpers';
+import OntPositionAdvancedControls from './OntPositionAdvancedControls';
 
 export interface OntPositionDeviceTrayProps {
     selectedDevice: OntLiveDevice;
@@ -248,6 +249,12 @@ export default function OntPositionDeviceTray({
                         ) : null}
                     </div>
                 ) : null}
+
+                <OntPositionAdvancedControls
+                    selectedDevice={selectedDevice}
+                    onFeedback={onFeedback}
+                    onRefreshDevices={onRefreshDevices}
+                />
             </div>
         </details>
     );

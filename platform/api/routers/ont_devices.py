@@ -93,6 +93,21 @@ async def add_ont_simulated_device(
         raise HTTPException(status_code=503, detail="ONT host-agent is unavailable.") from exc
 
 
+class OntRestartDeviceAdminRequest(BaseModel):
+    """Explicit confirmation required to restart MinKNOW device admin services."""
+
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+
+    confirm: StrictBool
+
+    @field_validator("confirm")
+    @classmethod
+    def _require_literal_true(cls, value: bool) -> bool:
+        if value is not True:
+            raise ValueError("confirm must be literal true")
+        return value
+
+
 @router.delete("/devices/simulated/{name}")
 async def remove_ont_simulated_device(name: str) -> dict[str, object]:
     """Remove a MinKNOW-managed simulated sequencing position."""
@@ -102,5 +117,23 @@ async def remove_ont_simulated_device(name: str) -> dict[str, object]:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     except HostAgentRequestError as exc:
         _raise_host_error(exc, "MinKNOW could not remove the simulated device.")
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail="ONT host-agent is unavailable.") from exc
+
+
+@router.post("/devices/restart-admin", status_code=202)
+async def restart_ont_device_admin_service(
+    payload: OntRestartDeviceAdminRequest,
+) -> dict[str, object]:
+    """Restart MinKNOW device administration services (e.g. Mooneye)."""
+    try:
+        return await asyncio.to_thread(
+            ont_device_control.restart_device_admin_service,
+            confirm=payload.confirm,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except HostAgentRequestError as exc:
+        _raise_host_error(exc, "MinKNOW could not restart the device administration service.")
     except RuntimeError as exc:
         raise HTTPException(status_code=503, detail="ONT host-agent is unavailable.") from exc

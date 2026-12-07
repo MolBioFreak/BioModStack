@@ -541,6 +541,27 @@ def add_simulated_device(device_type: str, *, name: str | None = None) -> dict[s
     }
 
 
+def restart_device_admin_service(*, confirm: bool) -> dict[str, Any]:
+    """Request MinKNOW to restart its device administration service (e.g. Mooneye)."""
+    if confirm is not True:
+        raise ValueError("confirm must be literal true")
+    host_payload = request_host_agent(
+        "POST",
+        "/ont/admin/restart-device-admin",
+        {"confirm": True},
+        timeout=30.0,
+    )
+    if not isinstance(host_payload, dict):
+        raise RuntimeError("host-agent returned non-object device admin restart payload")
+    return {
+        "action": "restart_device_admin",
+        "accepted": host_payload.get("accepted", True) is not False,
+        "detail": _safe_text(host_payload.get("detail"), max_len=240)
+        or "MinKNOW device administration service restart requested.",
+        "fake_or_demo_devices": False,
+    }
+
+
 def remove_simulated_device(name: str) -> dict[str, Any]:
     """Ask MinKNOW (via host-agent) to remove an existing simulated device."""
     cleaned_name = str(name or "").strip()

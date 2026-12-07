@@ -264,6 +264,78 @@ class OntNotificationsMarkReadRequest(BaseModel):
 
     ids: list[Annotated[str, Field(min_length=1, max_length=128)]] = Field(min_length=1, max_length=200)
 
+
+class OntReadsDirectoryRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+
+    path: str = Field(min_length=1, max_length=500)
+
+
+class OntClearHistoryRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+
+    protocol_ids: list[Annotated[str, Field(min_length=1, max_length=128)]] | None = Field(default=None, max_length=500)
+    clear_all: StrictBool = False
+
+    @model_validator(mode="after")
+    def require_ids_or_clear_all(self) -> "OntClearHistoryRequest":
+        if not self.clear_all and not (self.protocol_ids and len(self.protocol_ids) > 0):
+            raise ValueError("Provide non-empty protocol_ids or set clear_all=true")
+        return self
+
+
+class OntLogNoteRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+
+    message: str = Field(min_length=1, max_length=2000)
+    severity: Literal["info", "warning", "error"] = "info"
+    identifier: str | None = Field(default=None, min_length=1, max_length=128)
+
+    @field_validator("message")
+    @classmethod
+    def require_non_blank_message(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("message must not be blank")
+        return value
+
+
+class OntBiasVoltageRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+
+    bias_voltage: float = Field(ge=-300.0, le=300.0)
+
+    @field_validator("bias_voltage", mode="before")
+    @classmethod
+    def reject_bool_and_non_finite(cls, value: Any) -> Any:
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(float(value)):
+            raise ValueError("bias_voltage must be a finite number between -300 and 300 mV")
+        return value
+
+
+class OntSampleRateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+
+    sample_rate: StrictInt = Field(ge=1000, le=20000)
+
+
+class OntConfirmResetSettingsRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+
+    confirm: StrictBool
+
+    @field_validator("confirm")
+    @classmethod
+    def require_literal_true(cls, value: bool) -> bool:
+        if value is not True:
+            raise ValueError("confirm must be literal true")
+        return value
+
+
+class OntAnalysisStateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+
+    enable: StrictBool
+
 # Browser-submitted handoff tuning is a separate, tiny allowlist below; primary
 # input, output/reference paths, and source provenance never enter it.
 
@@ -2259,5 +2331,201 @@ async def ont_mark_notifications_read(payload: OntNotificationsMarkReadRequest) 
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     except HostAgentRequestError as exc:
         _raise_ont_host_error(exc, "Could not mark MinKNOW notifications as read.")
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail="ONT host-agent is unavailable.") from exc
+
+
+@router.get("/positions/{position}/output-directories")
+async def ont_get_position_output_directories(position: str) -> dict[str, Any]:
+    """Return current MinKNOW output/reads/log directories for one position."""
+    try:
+        return await asyncio.to_thread(ont_run_control.get_position_output_directories, position)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=f"unknown ONT position: {position}") from exc
+    except HostAgentRequestError as exc:
+        _raise_ont_host_error(exc, "MinKNOW output directories are unavailable.")
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail="ONT host-agent is unavailable.") from exc
+
+
+@router.post("/positions/{position}/reads-directory")
+async def ont_set_position_reads_directory(
+    position: str,
+    payload: OntReadsDirectoryRequest,
+) -> dict[str, Any]:
+    """Set the MinKNOW reads output directory for one position (confined to allowed roots)."""
+    try:
+        return await asyncio.to_thread(
+            ont_run_control.set_position_reads_directory,
+            position,
+            path=payload.path,
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=f"unknown ONT position: {position}") from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except HostAgentRequestError as exc:
+        _raise_ont_host_error(exc, "MinKNOW could not update the reads directory.")
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail="ONT host-agent is unavailable.") from exc
+
+
+@router.post("/positions/{position}/clear-history")
+async def ont_clear_position_history(
+    position: str,
+    payload: OntClearHistoryRequest,
+) -> dict[str, Any]:
+    """Clear MinKNOW protocol history for explicit run IDs or all non-active runs."""
+    try:
+        return await asyncio.to_thread(
+            ont_run_control.clear_position_protocol_history,
+            position,
+            protocol_ids=payload.protocol_ids,
+            clear_all=payload.clear_all,
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=f"unknown ONT position: {position}") from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except HostAgentRequestError as exc:
+        _raise_ont_host_error(exc, "MinKNOW could not clear protocol history.")
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail="ONT host-agent is unavailable.") from exc
+
+
+@router.post("/positions/{position}/log-note")
+async def ont_send_position_log_note(
+    position: str,
+    payload: OntLogNoteRequest,
+) -> dict[str, Any]:
+    """Write an operator log note to MinKNOW's user log stream."""
+    try:
+        return await asyncio.to_thread(
+            ont_run_control.send_position_log_note,
+            position,
+            message=payload.message,
+            severity=payload.severity,
+            identifier=payload.identifier,
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=f"unknown ONT position: {position}") from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except HostAgentRequestError as exc:
+        _raise_ont_host_error(exc, "MinKNOW could not record the operator log note.")
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail="ONT host-agent is unavailable.") from exc
+
+
+@router.post("/positions/{position}/dump-state")
+async def ont_dump_position_state(position: str) -> dict[str, Any]:
+    """Trigger a MinKNOW device-state diagnostic dump into the control-server log."""
+    try:
+        return await asyncio.to_thread(ont_run_control.dump_position_state, position)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=f"unknown ONT position: {position}") from exc
+    except HostAgentRequestError as exc:
+        _raise_ont_host_error(exc, "MinKNOW could not dump device state.")
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail="ONT host-agent is unavailable.") from exc
+
+
+@router.post("/positions/{position}/bias-voltage")
+async def ont_set_position_bias_voltage(
+    position: str,
+    payload: OntBiasVoltageRequest,
+) -> dict[str, Any]:
+    """Set manual bias voltage (-300 to 300 mV) on one ONT position."""
+    try:
+        return await asyncio.to_thread(
+            ont_run_control.set_position_bias_voltage,
+            position,
+            bias_voltage=payload.bias_voltage,
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=f"unknown ONT position: {position}") from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except HostAgentRequestError as exc:
+        _raise_ont_host_error(exc, "MinKNOW could not set bias voltage.")
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail="ONT host-agent is unavailable.") from exc
+
+
+@router.post("/positions/{position}/sample-rate")
+async def ont_set_position_sample_rate(
+    position: str,
+    payload: OntSampleRateRequest,
+) -> dict[str, Any]:
+    """Set device sample rate (1000 to 20000 Hz) on one ONT position."""
+    try:
+        return await asyncio.to_thread(
+            ont_run_control.set_position_sample_rate,
+            position,
+            sample_rate=payload.sample_rate,
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=f"unknown ONT position: {position}") from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except HostAgentRequestError as exc:
+        _raise_ont_host_error(exc, "MinKNOW could not set sample rate.")
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail="ONT host-agent is unavailable.") from exc
+
+
+@router.post("/positions/{position}/reset-settings")
+async def ont_reset_position_device_settings(
+    position: str,
+    payload: OntConfirmResetSettingsRequest,
+) -> dict[str, Any]:
+    """Reset MinKNOW device settings on one position to boot defaults."""
+    try:
+        return await asyncio.to_thread(
+            ont_run_control.reset_position_device_settings,
+            position,
+            confirm=payload.confirm,
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=f"unknown ONT position: {position}") from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except HostAgentRequestError as exc:
+        _raise_ont_host_error(exc, "MinKNOW could not reset device settings.")
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail="ONT host-agent is unavailable.") from exc
+
+
+@router.get("/positions/{position}/analysis-state")
+async def ont_get_position_analysis_state(position: str) -> dict[str, Any]:
+    """Read analysis and basecalling enabled state for one ONT position."""
+    try:
+        return await asyncio.to_thread(ont_run_control.get_position_analysis_state, position)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=f"unknown ONT position: {position}") from exc
+    except HostAgentRequestError as exc:
+        _raise_ont_host_error(exc, "MinKNOW analysis state is unavailable.")
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail="ONT host-agent is unavailable.") from exc
+
+
+@router.post("/positions/{position}/analysis-state")
+async def ont_set_position_analysis_state(
+    position: str,
+    payload: OntAnalysisStateRequest,
+) -> dict[str, Any]:
+    """Enable or disable MinKNOW analysis pipeline for one ONT position."""
+    try:
+        return await asyncio.to_thread(
+            ont_run_control.set_position_analysis_state,
+            position,
+            enable=payload.enable,
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=f"unknown ONT position: {position}") from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except HostAgentRequestError as exc:
+        _raise_ont_host_error(exc, "MinKNOW could not update analysis state.")
     except RuntimeError as exc:
         raise HTTPException(status_code=503, detail="ONT host-agent is unavailable.") from exc

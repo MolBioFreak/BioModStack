@@ -2446,3 +2446,369 @@ def test_host_agent_path_confinement_eliminates_oracle_and_blocks_symlink_escape
     for bad_src in (str(secret_file), str(escaping_link), "/etc/passwd"):
         with pytest.raises(ValueError, match="Path is outside allowed input directories"):
             host._stage_readable_file("req-1", bad_src, "ref", {".fa"}, ".fa")
+
+
+# ---------------------------------------------------------------------------
+# Remaining MinKNOW Instrument Control Gaps (N50, Dirs, History, Log/Dump,
+# Overrides, Analysis State, Device Admin Restart)
+# ---------------------------------------------------------------------------
+
+
+def test_live_read_length_n50_telemetry_and_projection(monkeypatch) -> None:
+    conn_ok = NS(
+        statistics=NS(
+            read_length_n50=lambda acquisition_run_id, _timeout=2.0: NS(
+                n50_data=NS(estimated_n50=4123.456, basecalled_n50=3987.5)
+            )
+        )
+    )
+    assert telemetry.read_length_n50(conn_ok, "acq-1") == {
+        "estimated_n50": 4123.46,
+        "basecalled_n50": 3987.5,
+    }
+
+    # Error degrades gracefully to None
+    conn_err = NS(
+        statistics=NS(
+            read_length_n50=lambda **_kw: (_ for _ in ()).throw(RuntimeError("UNAVAILABLE"))
+        )
+    )
+    assert telemetry.read_length_n50(conn_err, "acq-1") is None
+
+    # run_live_stats includes read_length_n50
+    fake_conn = NS(
+        protocol=NS(
+            get_run_info=lambda run_id: NS(
+                run_id=run_id,
+                state="PROTOCOL_RUNNING",
+                phase="PHASE_SEQUENCING",
+                can_pause=True,
+                can_trigger_mux_scan=True,
+                acquisition_run_ids=["acq-n50-1"],
+            )
+        ),
+        acquisition=NS(
+            get_acquisition_info=lambda run_id: NS(
+                run_id=run_id,
+                start_time=NS(seconds=1700000000),
+                end_time=NS(seconds=0),
+                config_summary=NS(basecalling_enabled=True, channel_count=512),
+                yield_summary=NS(
+                    read_count=100,
+                    basecalled_pass_read_count=90,
+                    basecalled_fail_read_count=10,
+                    basecalled_pass_bases=400000,
+                    basecalled_fail_bases=20000,
+                    estimated_selected_bases=420000,
+                    fraction_basecalled=0.95,
+                    fraction_skipped=0.05,
+                ),
+            )
+        ),
+        statistics=NS(
+            read_length_n50=lambda acquisition_run_id, _timeout=2.0: NS(
+                n50_data=NS(estimated_n50=5200.0, basecalled_n50=5100.25)
+            )
+        ),
+    )
+    fake_pos = NS(name="MD-N50", connect=lambda: fake_conn)
+    fake_mgr = NS(flow_cell_positions=lambda: [fake_pos])
+    monkeypatch.setattr(
+        host,
+        "discover_status",
+        lambda **_kw: {
+            "implementation_status": host.MINKNOW_STATUS_CONFIGURED,
+            "live_devices": [{"position": "MD-N50"}],
+        },
+    )
+    monkeypatch.setattr(host, "_statistics_module", lambda: NS(EstimatedBases=1, ReadLengths=1))
+    live = host.run_live_stats("mnk-n50-1", manager_factory=lambda _c: fake_mgr)
+    assert live["available"] is True
+    assert live["read_length_n50"] == {"estimated_n50": 5200.0, "basecalled_n50": 5100.25}
+
+    # Backend projection preserves valid read_length_n50 and drops invalid shapes
+    projected = ont_run_control._project_live_telemetry(
+        live,
+        run_id="ont-run-n50",
+        state="running",
+        samples={},
+        barcoding=False,
+        include_channels=False,
+    )
+    assert projected["read_length_n50"] == {"estimated_n50": 5200.0, "basecalled_n50": 5100.25}
+    assert ont_run_control._sanitize_read_length_n50({"estimated_n50": True, "basecalled_n50": float("nan")}) is None
+
+
+def test_host_agent_output_and_reads_directory_confinement(monkeypatch, tmp_path: Path) -> None:
+    allowed_root = tmp_path / "reads_root"
+    allowed_root.mkdir()
+    target_dir = allowed_root / "run_reads"
+    target_dir.mkdir()
+    outside_dir = tmp_path / "outside"
+    outside_dir.mkdir()
+    escape_link = allowed_root / "escape_link"
+    escape_link.symlink_to(outside_dir)
+    monkeypatch.setenv("BMS_HOST_AGENT_ALLOWED_READS_ROOTS", str(allowed_root))
+
+    current_reads = [str(allowed_root)]
+    set_calls: list[str] = []
+
+    def _set_reads(path: str) -> None:
+        set_calls.append(path)
+        current_reads[0] = path
+
+    conn = NS(
+        instance=NS(
+            get_output_directories=lambda: NS(
+                output=str(allowed_root),
+                reads=current_reads[0],
+                log="/var/log/minknow",
+            ),
+            set_reads_directory=_set_reads,
+        )
+    )
+    fake_mgr = NS(flow_cell_positions=lambda: [NS(name="MD-105428", connect=lambda: conn)])
+    monkeypatch.setattr(host, "build_manager", lambda _c: fake_mgr)
+
+    code, body = bms_host_agent.ont_get_route_response("/ont/positions/MD-105428/output-directories")
+    assert code == 200
+    assert body["output_directories"]["reads"] == str(allowed_root)
+
+    # Valid confined directory succeeds
+    code, body = bms_host_agent.ont_post_route_payload(
+        "/ont/positions/MD-105428/reads-directory",
+        {"path": str(target_dir)},
+    )
+    assert code == 200
+    assert set_calls == [str(target_dir.resolve())]
+    assert body["reads_directory"] == str(target_dir.resolve())
+    assert body["output_directories"]["reads"] == str(target_dir.resolve())
+
+    # Relative, outside, traversal, and symlink escape all rejected with 400 before RPC
+    for bad in (
+        "",
+        "relative/reads",
+        str(outside_dir),
+        str(allowed_root / ".." / "outside"),
+        str(escape_link),
+        "/etc/passwd",
+    ):
+        code, body = bms_host_agent.ont_post_route_payload(
+            "/ont/positions/MD-105428/reads-directory",
+            {"path": bad},
+        )
+        assert code == 400, bad
+    assert len(set_calls) == 1
+
+
+def test_host_agent_clear_protocol_history_explicit_and_clear_all(monkeypatch) -> None:
+    cleared_batches: list[list[str]] = []
+    active_run = [NS(run_id="run-active", state="PROTOCOL_RUNNING")]
+    all_runs = [["run-old-1", "run-old-2", "run-active"]]
+
+    conn = NS(
+        protocol=NS(
+            get_current_protocol_run=lambda: active_run[0],
+            list_protocol_runs=lambda: NS(run_ids=list(all_runs[0])),
+            clear_protocol_history_data=lambda protocol_ids: cleared_batches.append(list(protocol_ids)),
+        )
+    )
+    fake_mgr = NS(flow_cell_positions=lambda: [NS(name="MD-105428", connect=lambda: conn)])
+    monkeypatch.setattr(host, "build_manager", lambda _c: fake_mgr)
+
+    # Empty rejected with 400
+    code, _ = bms_host_agent.ont_post_route_payload("/ont/positions/MD-105428/clear-history", {})
+    assert code == 400
+    code, _ = bms_host_agent.ont_post_route_payload("/ont/positions/MD-105428/clear-history", {"protocol_ids": []})
+    assert code == 400
+
+    # Explicit IDs
+    code, body = bms_host_agent.ont_post_route_payload(
+        "/ont/positions/MD-105428/clear-history",
+        {"protocol_ids": ["run-old-1"]},
+    )
+    assert code == 200
+    assert body["cleared_protocol_ids"] == ["run-old-1"]
+    assert cleared_batches[-1] == ["run-old-1"]
+
+    # clear_all excludes active run
+    code, body = bms_host_agent.ont_post_route_payload(
+        "/ont/positions/MD-105428/clear-history",
+        {"clear_all": True},
+    )
+    assert code == 200
+    assert body["cleared_protocol_ids"] == ["run-old-1", "run-old-2"]
+    assert "run-active" not in body["cleared_protocol_ids"]
+    assert cleared_batches[-1] == ["run-old-1", "run-old-2"]
+
+    # clear_all when only active run exists -> 400
+    all_runs[0] = ["run-active"]
+    code, _ = bms_host_agent.ont_post_route_payload(
+        "/ont/positions/MD-105428/clear-history",
+        {"clear_all": True},
+    )
+    assert code == 400
+
+
+def test_host_agent_log_note_dump_state_overrides_analysis_and_admin_restart(monkeypatch) -> None:
+    sent_logs: list[dict[str, Any]] = []
+    dumped: list[bool] = []
+    bias_calls: list[float] = []
+    sr_calls: list[int] = []
+    reset_calls: list[bool] = []
+    analysis_state = [True, True]
+    admin_restarts: list[str] = []
+
+    conn = NS(
+        log=NS(
+            send_user_message=lambda severity, identifier, user_message: sent_logs.append(
+                {"severity": severity, "identifier": identifier, "user_message": user_message}
+            )
+        ),
+        device=NS(
+            dump_state=lambda: dumped.append(True),
+            set_bias_voltage=lambda bias_voltage: bias_calls.append(bias_voltage),
+            get_bias_voltage=lambda: NS(bias_voltage=bias_calls[-1] if bias_calls else -180.0),
+            set_sample_rate=lambda sample_rate: (sr_calls.append(sample_rate), NS(real_sample_rate=sample_rate))[1],
+            reset_device_settings=lambda: reset_calls.append(True),
+        ),
+        analysis_configuration=NS(
+            get_summary=lambda: NS(analysis_enabled=analysis_state[0], basecalling_enabled=analysis_state[1]),
+            set_analysis_enabled_state=lambda enable: analysis_state.__setitem__(0, bool(enable)),
+        ),
+    )
+    fake_mgr = NS(
+        flow_cell_positions=lambda: [NS(name="MD-105428", connect=lambda: conn)],
+        rpc=NS(restart_device_admin_service=lambda: admin_restarts.append("rpc")),
+    )
+    monkeypatch.setattr(host, "build_manager", lambda _c: fake_mgr)
+
+    # Log note valid + invalid (empty / trace)
+    code, body = bms_host_agent.ont_post_route_payload(
+        "/ont/positions/MD-105428/log-note",
+        {"message": "Added wash buffer", "severity": "warning", "identifier": "bms.wash"},
+    )
+    assert code == 200 and body["sent"] is True and body["severity"] == "warning"
+    assert sent_logs[-1]["user_message"] == "Added wash buffer"
+    assert sent_logs[-1]["identifier"] == "bms.wash"
+
+    for bad_payload in ({"message": ""}, {"message": "   "}, {"message": "hi", "severity": "trace"}, {"message": "hi", "severity": "TRACE"}):
+        code, _ = bms_host_agent.ont_post_route_payload("/ont/positions/MD-105428/log-note", bad_payload)
+        assert code == 400, bad_payload
+
+    # Dump state
+    code, body = bms_host_agent.ont_post_route_payload("/ont/positions/MD-105428/dump-state", {})
+    assert code == 200 and body["dumped"] is True and dumped == [True]
+
+    # Bias voltage boundaries
+    code, body = bms_host_agent.ont_post_route_payload("/ont/positions/MD-105428/bias-voltage", {"bias_voltage": -210.5})
+    assert code == 200 and body["bias_voltage"] == -210.5
+    for bad_bv in (-301, 300.1, True, "-180", float("nan")):
+        code, _ = bms_host_agent.ont_post_route_payload("/ont/positions/MD-105428/bias-voltage", {"bias_voltage": bad_bv})
+        assert code == 400, bad_bv
+
+    # Sample rate boundaries
+    code, body = bms_host_agent.ont_post_route_payload("/ont/positions/MD-105428/sample-rate", {"sample_rate": 5000})
+    assert code == 200 and body["sample_rate"] == 5000 and body["real_sample_rate"] == 5000
+    for bad_sr in (999, 20001, True, 5000.5, "5000"):
+        code, _ = bms_host_agent.ont_post_route_payload("/ont/positions/MD-105428/sample-rate", {"sample_rate": bad_sr})
+        assert code == 400, bad_sr
+
+    # Reset settings requires confirm=true
+    code, _ = bms_host_agent.ont_post_route_payload("/ont/positions/MD-105428/reset-settings", {"confirm": False})
+    assert code == 400
+    code, body = bms_host_agent.ont_post_route_payload("/ont/positions/MD-105428/reset-settings", {"confirm": True})
+    assert code == 200 and body["reset"] is True and reset_calls == [True]
+
+    # Analysis state GET & POST
+    code, body = bms_host_agent.ont_get_route_response("/ont/positions/MD-105428/analysis-state")
+    assert code == 200 and body["analysis_enabled"] is True and body["basecalling_enabled"] is True
+    code, _ = bms_host_agent.ont_post_route_payload("/ont/positions/MD-105428/analysis-state", {"enable": "yes"})
+    assert code == 400
+    code, body = bms_host_agent.ont_post_route_payload("/ont/positions/MD-105428/analysis-state", {"enable": False})
+    assert code == 200 and body["analysis_enabled"] is False
+
+    # Restart device admin service
+    code, _ = bms_host_agent.ont_post_route_payload("/ont/admin/restart-device-admin", {"confirm": False})
+    assert code == 400
+    code, body = bms_host_agent.ont_post_route_payload("/ont/admin/restart-device-admin", {"confirm": True})
+    assert code == 202 and body["accepted"] is True and admin_restarts == ["rpc"]
+
+
+def test_fastapi_routes_for_remaining_minknow_controls(monkeypatch) -> None:
+    calls: list[tuple[str, str, Any]] = []
+
+    def fake_request_host_agent(method: str, path: str, payload: Any = None, **_kw: Any) -> dict[str, Any]:
+        calls.append((method, path, payload))
+        if path.endswith("/output-directories"):
+            return {"position": "MD-105428", "output_directories": {"output": "/var/lib/minknow/data", "reads": "/var/lib/minknow/data/reads"}}
+        if path.endswith("/reads-directory"):
+            return {"position": "MD-105428", "reads_directory": payload["path"], "output_directories": {"reads": payload["path"]}}
+        if path.endswith("/clear-history"):
+            ids = payload.get("protocol_ids") or ["run-1"]
+            return {"position": "MD-105428", "cleared_protocol_ids": ids, "cleared_count": len(ids)}
+        if path.endswith("/log-note"):
+            return {"position": "MD-105428", "sent": True, "severity": payload["severity"], "identifier": payload.get("identifier", "bms.operator_note")}
+        if path.endswith("/dump-state"):
+            return {"position": "MD-105428", "dumped": True, "detail": "Dumped"}
+        if path.endswith("/bias-voltage"):
+            return {"position": "MD-105428", "bias_voltage": payload["bias_voltage"]}
+        if path.endswith("/sample-rate"):
+            return {"position": "MD-105428", "sample_rate": payload["sample_rate"], "real_sample_rate": payload["sample_rate"]}
+        if path.endswith("/reset-settings"):
+            return {"position": "MD-105428", "reset": True, "detail": "Reset"}
+        if path.endswith("/analysis-state") and method == "GET":
+            return {"position": "MD-105428", "analysis_enabled": True, "basecalling_enabled": False}
+        if path.endswith("/analysis-state") and method == "POST":
+            return {"position": "MD-105428", "analysis_enabled": payload["enable"], "basecalling_enabled": False}
+        if path == "/ont/admin/restart-device-admin":
+            return {"action": "restart_device_admin", "accepted": True, "detail": "Restart requested."}
+        raise AssertionError(f"unexpected path: {method} {path}")
+
+    monkeypatch.setattr(ont_run_control, "request_host_agent", fake_request_host_agent)
+    monkeypatch.setattr(ont_device_control, "request_host_agent", fake_request_host_agent)
+    client = _build_api_client()
+
+    # 1. Output & reads directory
+    res = client.get("/api/ont/positions/MD-105428/output-directories")
+    assert res.status_code == 200 and res.json()["output_directories"]["reads"] == "/var/lib/minknow/data/reads"
+    assert client.post("/api/ont/positions/MD-105428/reads-directory", json={"path": "relative/dir"}).status_code == 422
+    res = client.post("/api/ont/positions/MD-105428/reads-directory", json={"path": "/var/lib/minknow/data/custom"})
+    assert res.status_code == 200 and res.json()["reads_directory"] == "/var/lib/minknow/data/custom"
+
+    # 2. Clear history
+    assert client.post("/api/ont/positions/MD-105428/clear-history", json={}).status_code == 422
+    res = client.post("/api/ont/positions/MD-105428/clear-history", json={"clear_all": True})
+    assert res.status_code == 200 and res.json()["cleared_count"] == 1
+
+    # 3. Log note & dump state
+    assert client.post("/api/ont/positions/MD-105428/log-note", json={"message": "x", "severity": "trace"}).status_code == 422
+    assert client.post("/api/ont/positions/MD-105428/log-note", json={"message": "   "}).status_code == 422
+    res = client.post("/api/ont/positions/MD-105428/log-note", json={"message": "Checked flow cell", "severity": "info"})
+    assert res.status_code == 200 and res.json()["sent"] is True
+    res = client.post("/api/ont/positions/MD-105428/dump-state")
+    assert res.status_code == 200 and res.json()["dumped"] is True
+
+    # 4. Bias voltage, sample rate, reset settings, analysis state
+    assert client.post("/api/ont/positions/MD-105428/bias-voltage", json={"bias_voltage": 400}).status_code == 422
+    res = client.post("/api/ont/positions/MD-105428/bias-voltage", json={"bias_voltage": -180.0})
+    assert res.status_code == 200 and res.json()["bias_voltage"] == -180.0
+
+    assert client.post("/api/ont/positions/MD-105428/sample-rate", json={"sample_rate": 500}).status_code == 422
+    res = client.post("/api/ont/positions/MD-105428/sample-rate", json={"sample_rate": 4000})
+    assert res.status_code == 200 and res.json()["real_sample_rate"] == 4000
+
+    assert client.post("/api/ont/positions/MD-105428/reset-settings", json={"confirm": False}).status_code == 422
+    res = client.post("/api/ont/positions/MD-105428/reset-settings", json={"confirm": True})
+    assert res.status_code == 200 and res.json()["reset"] is True
+
+    res = client.get("/api/ont/positions/MD-105428/analysis-state")
+    assert res.status_code == 200 and res.json()["analysis_enabled"] is True
+    assert client.post("/api/ont/positions/MD-105428/analysis-state", json={"enable": "true"}).status_code == 422
+    res = client.post("/api/ont/positions/MD-105428/analysis-state", json={"enable": False})
+    assert res.status_code == 200 and res.json()["analysis_enabled"] is False
+
+    # 5. Restart device admin service
+    assert client.post("/api/ont/devices/restart-admin", json={"confirm": False}).status_code == 422
+    res = client.post("/api/ont/devices/restart-admin", json={"confirm": True})
+    assert res.status_code == 202 and res.json()["accepted"] is True

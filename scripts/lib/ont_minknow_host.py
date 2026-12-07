@@ -859,6 +859,72 @@ def _resolve_allowed_input_path(raw_path: str) -> Path:
     raise PermissionError(_OUTSIDE_ALLOWED_ROOTS_MSG)
 
 
+_OUTSIDE_ALLOWED_READS_ROOTS_MSG = "Path is outside allowed reads directories"
+_SAFE_LOG_IDENTIFIER_RE = re.compile(r"^[A-Za-z0-9._:/-]{1,128}$")
+_SAFE_PROTOCOL_RUN_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
+
+
+def _allowed_reads_roots() -> list[Path]:
+    """Return resolved host roots permitted for MinKNOW reads output directories."""
+    override = os.environ.get("BMS_HOST_AGENT_ALLOWED_READS_ROOTS", "").strip()
+    raw_roots: list[Path] = []
+    if override:
+        for entry in override.split(os.pathsep):
+            cleaned = entry.strip()
+            if cleaned:
+                raw_roots.append(Path(cleaned))
+    else:
+        for env_key in ("BMS_ONT_READS_ROOT", "BMS_DATA_DIR"):
+            val = os.environ.get(env_key, "").strip()
+            if val:
+                raw_roots.append(Path(val))
+        input_override = os.environ.get("BMS_HOST_AGENT_ALLOWED_INPUT_ROOTS", "").strip()
+        if input_override:
+            for entry in input_override.split(os.pathsep):
+                cleaned = entry.strip()
+                if cleaned:
+                    raw_roots.append(Path(cleaned))
+        home = Path.home()
+        raw_roots.extend([
+            home / ".biomodstack-dev",
+            home / ".biomodstack",
+            Path("/var/lib/minknow/data"),
+        ])
+    resolved_roots: list[Path] = []
+    seen: set[str] = set()
+    for root in raw_roots:
+        try:
+            resolved = root.expanduser().resolve(strict=False)
+        except OSError:
+            continue
+        key = str(resolved)
+        if key not in seen:
+            seen.add(key)
+            resolved_roots.append(resolved)
+    return resolved_roots
+
+
+def _resolve_allowed_reads_path(raw_path: str) -> Path:
+    """Resolve raw_path and verify containment inside allowed reads roots before touching MinKNOW."""
+    text = str(raw_path or "").strip()
+    if not text or "\x00" in text:
+        raise PermissionError(_OUTSIDE_ALLOWED_READS_ROOTS_MSG)
+    candidate = Path(text)
+    if not candidate.is_absolute():
+        raise PermissionError(_OUTSIDE_ALLOWED_READS_ROOTS_MSG)
+    try:
+        resolved = candidate.resolve(strict=False)
+    except OSError as exc:
+        raise PermissionError(_OUTSIDE_ALLOWED_READS_ROOTS_MSG) from exc
+    for root in _allowed_reads_roots():
+        try:
+            if resolved == root or resolved.is_relative_to(root):
+                return resolved
+        except ValueError:
+            continue
+    raise PermissionError(_OUTSIDE_ALLOWED_READS_ROOTS_MSG)
+
+
 def build_protocol_options_preflight(
     *,
     position: dict[str, Any],
@@ -3146,6 +3212,413 @@ def mark_notifications_read(
     return 200, result
 
 
+def get_position_output_directories(
+    position_name: str,
+    *,
+    manager_factory: Callable[[MinknowHostConfig], Any] | None = None,
+) -> tuple[int, dict[str, Any]]:
+    """Return current MinKNOW output/reads/log directories for one position."""
+    try:
+        _manager, connection = _connect_position(position_name, manager_factory=manager_factory)
+    except LookupError as exc:
+        return 404, {"detail": str(exc), "fake_or_demo_devices": False}
+    except Exception as exc:  # noqa: BLE001
+        return 503, {"detail": _safe_grpc_detail(exc, "MinKNOW is unreachable"), "fake_or_demo_devices": False}
+    try:
+        raw_dirs = connection.instance.get_output_directories()
+    except Exception as exc:  # noqa: BLE001
+        return 502, {"detail": _safe_grpc_detail(exc, "Failed to read MinKNOW output directories"), "fake_or_demo_devices": False}
+    return 200, {
+        "position": position_name,
+        "output_directories": normalize_output_directories(raw_dirs),
+        "fake_or_demo_devices": False,
+    }
+
+
+def set_position_reads_directory(
+    position_name: str,
+    payload: dict[str, Any],
+    *,
+    manager_factory: Callable[[MinknowHostConfig], Any] | None = None,
+) -> tuple[int, dict[str, Any]]:
+    """Set MinKNOW reads output directory after verifying confinement to allowed roots."""
+    raw_path = payload.get("path")
+    if not isinstance(raw_path, str) or not raw_path.strip():
+        return 400, {"detail": "path must be a non-empty absolute directory path", "fake_or_demo_devices": False}
+    try:
+        resolved = _resolve_allowed_reads_path(raw_path)
+    except PermissionError as exc:
+        return 400, {"detail": str(exc), "fake_or_demo_devices": False}
+    try:
+        _manager, connection = _connect_position(position_name, manager_factory=manager_factory)
+    except LookupError as exc:
+        return 404, {"detail": str(exc), "fake_or_demo_devices": False}
+    except Exception as exc:  # noqa: BLE001
+        return 503, {"detail": _safe_grpc_detail(exc, "MinKNOW is unreachable"), "fake_or_demo_devices": False}
+    try:
+        connection.instance.set_reads_directory(path=str(resolved))
+    except Exception as exc:  # noqa: BLE001
+        err_text = str(exc).lower()
+        status = 409 if "failed_precondition" in err_text else 502
+        return status, {"detail": _safe_grpc_detail(exc, "MinKNOW refused reads directory update"), "fake_or_demo_devices": False}
+    try:
+        dirs = normalize_output_directories(connection.instance.get_output_directories())
+    except Exception:  # noqa: BLE001
+        dirs = {"reads": str(resolved)}
+    return 200, {
+        "position": position_name,
+        "reads_directory": str(resolved),
+        "output_directories": dirs,
+        "fake_or_demo_devices": False,
+    }
+
+
+def clear_protocol_history(
+    position_name: str,
+    payload: dict[str, Any],
+    *,
+    manager_factory: Callable[[MinknowHostConfig], Any] | None = None,
+) -> tuple[int, dict[str, Any]]:
+    """Clear MinKNOW protocol history data for specific run IDs or all non-active runs."""
+    raw_clear_all = payload.get("clear_all", False)
+    if not isinstance(raw_clear_all, bool):
+        return 400, {"detail": "clear_all must be a boolean", "fake_or_demo_devices": False}
+    raw_ids = payload.get("protocol_ids")
+    if raw_ids is not None and not isinstance(raw_ids, list):
+        return 400, {"detail": "protocol_ids must be a list of strings", "fake_or_demo_devices": False}
+    explicit_ids: list[str] = []
+    if not raw_clear_all:
+        for item in raw_ids or []:
+            if not isinstance(item, str):
+                return 400, {"detail": "protocol_ids must contain only strings", "fake_or_demo_devices": False}
+            cleaned = item.strip()
+            if not cleaned or not _SAFE_PROTOCOL_RUN_ID_RE.fullmatch(cleaned):
+                return 400, {"detail": "Invalid protocol run ID in protocol_ids", "fake_or_demo_devices": False}
+            if cleaned not in explicit_ids:
+                explicit_ids.append(cleaned)
+        if not explicit_ids:
+            return 400, {"detail": "Provide non-empty protocol_ids or set clear_all=true", "fake_or_demo_devices": False}
+    try:
+        _manager, connection = _connect_position(position_name, manager_factory=manager_factory)
+    except LookupError as exc:
+        return 404, {"detail": str(exc), "fake_or_demo_devices": False}
+    except Exception as exc:  # noqa: BLE001
+        return 503, {"detail": _safe_grpc_detail(exc, "MinKNOW is unreachable"), "fake_or_demo_devices": False}
+    if raw_clear_all:
+        active_run_id: str | None = None
+        try:
+            current = connection.protocol.get_current_protocol_run()
+            cur_id = _string_or_none(_safe_get(current, "run_id"))
+            if cur_id:
+                cur_status = _protocol_status_from_info(current)
+                if cur_status not in {"completed", "stopped", "failed", "errored"}:
+                    active_run_id = cur_id
+        except Exception:  # noqa: BLE001
+            active_run_id = None
+        try:
+            listed = connection.protocol.list_protocol_runs()
+        except Exception as exc:  # noqa: BLE001
+            return 502, {"detail": _safe_grpc_detail(exc, "Failed to list MinKNOW protocol runs"), "fake_or_demo_devices": False}
+        ids: list[str] = []
+        for rid in _message_repeated(listed, "run_ids"):
+            cleaned = _string_or_none(rid)
+            if cleaned and cleaned != active_run_id and cleaned not in ids:
+                ids.append(cleaned)
+        if not ids:
+            for run in _message_repeated(listed, "protocol_runs"):
+                cleaned = _string_or_none(_safe_get(run, "run_id"))
+                if cleaned and cleaned != active_run_id and cleaned not in ids:
+                    ids.append(cleaned)
+        if not ids:
+            return 400, {"detail": "No completed protocol history runs available to clear", "fake_or_demo_devices": False}
+    else:
+        ids = explicit_ids
+    try:
+        connection.protocol.clear_protocol_history_data(protocol_ids=ids)
+    except Exception as exc:  # noqa: BLE001
+        return 502, {"detail": _safe_grpc_detail(exc, "MinKNOW refused clearing protocol history"), "fake_or_demo_devices": False}
+    return 200, {
+        "position": position_name,
+        "cleared_protocol_ids": ids,
+        "cleared_count": len(ids),
+        "fake_or_demo_devices": False,
+    }
+
+
+def send_position_log_note(
+    position_name: str,
+    payload: dict[str, Any],
+    *,
+    manager_factory: Callable[[MinknowHostConfig], Any] | None = None,
+) -> tuple[int, dict[str, Any]]:
+    """Send an operator user log note to MinKNOW's log stream."""
+    raw_message = payload.get("message")
+    if not isinstance(raw_message, str) or not raw_message.strip():
+        return 400, {"detail": "message must be a non-empty string", "fake_or_demo_devices": False}
+    message = raw_message.strip()
+    if len(message) > 2000:
+        return 400, {"detail": "message must be at most 2000 characters", "fake_or_demo_devices": False}
+    raw_severity = payload.get("severity", "info")
+    if not isinstance(raw_severity, str):
+        return 400, {"detail": "severity must be 'info', 'warning', or 'error'", "fake_or_demo_devices": False}
+    severity = raw_severity.strip().lower()
+    if severity == "trace" or severity not in {"info", "warning", "error"}:
+        return 400, {"detail": "severity must be 'info', 'warning', or 'error' (trace is not allowed)", "fake_or_demo_devices": False}
+    raw_identifier = payload.get("identifier")
+    if raw_identifier is None:
+        identifier = "bms.operator_note"
+    else:
+        if not isinstance(raw_identifier, str):
+            return 400, {"detail": "identifier must be a string", "fake_or_demo_devices": False}
+        identifier = raw_identifier.strip()
+        if not identifier or not _SAFE_LOG_IDENTIFIER_RE.fullmatch(identifier):
+            return 400, {"detail": "Invalid log identifier", "fake_or_demo_devices": False}
+    try:
+        _manager, connection = _connect_position(position_name, manager_factory=manager_factory)
+    except LookupError as exc:
+        return 404, {"detail": str(exc), "fake_or_demo_devices": False}
+    except Exception as exc:  # noqa: BLE001
+        return 503, {"detail": _safe_grpc_detail(exc, "MinKNOW is unreachable"), "fake_or_demo_devices": False}
+    try:
+        from minknow_api import log_pb2  # type: ignore[import-not-found]
+
+        sev_map = {
+            "info": log_pb2.MESSAGE_SEVERITY_INFO,
+            "warning": log_pb2.MESSAGE_SEVERITY_WARNING,
+            "error": log_pb2.MESSAGE_SEVERITY_ERROR,
+        }
+        sev_enum = sev_map[severity]
+    except Exception:  # noqa: BLE001
+        sev_enum = {"info": 1, "warning": 2, "error": 3}[severity]
+    try:
+        connection.log.send_user_message(
+            severity=sev_enum,
+            identifier=identifier,
+            user_message=message,
+        )
+    except Exception as exc:  # noqa: BLE001
+        return 502, {"detail": _safe_grpc_detail(exc, "MinKNOW refused user log message"), "fake_or_demo_devices": False}
+    return 200, {
+        "position": position_name,
+        "sent": True,
+        "severity": severity,
+        "identifier": identifier,
+        "fake_or_demo_devices": False,
+    }
+
+
+def dump_position_state(
+    position_name: str,
+    payload: dict[str, Any] | None = None,
+    *,
+    manager_factory: Callable[[MinknowHostConfig], Any] | None = None,
+) -> tuple[int, dict[str, Any]]:
+    """Trigger a MinKNOW device-state diagnostic dump into the control-server log."""
+    del payload
+    try:
+        _manager, connection = _connect_position(position_name, manager_factory=manager_factory)
+    except LookupError as exc:
+        return 404, {"detail": str(exc), "fake_or_demo_devices": False}
+    except Exception as exc:  # noqa: BLE001
+        return 503, {"detail": _safe_grpc_detail(exc, "MinKNOW is unreachable"), "fake_or_demo_devices": False}
+    try:
+        connection.device.dump_state()
+    except Exception as exc:  # noqa: BLE001
+        return 502, {"detail": _safe_grpc_detail(exc, "MinKNOW refused device state dump"), "fake_or_demo_devices": False}
+    return 200, {
+        "position": position_name,
+        "dumped": True,
+        "detail": "Device state diagnostic dump triggered in MinKNOW log.",
+        "fake_or_demo_devices": False,
+    }
+
+
+def set_position_bias_voltage(
+    position_name: str,
+    payload: dict[str, Any],
+    *,
+    manager_factory: Callable[[MinknowHostConfig], Any] | None = None,
+) -> tuple[int, dict[str, Any]]:
+    """Set manual bias voltage (-300.0..300.0 mV) on one position."""
+    raw_bv = payload.get("bias_voltage")
+    if isinstance(raw_bv, bool) or not isinstance(raw_bv, (int, float)):
+        return 400, {"detail": "bias_voltage must be a number between -300 and 300 mV", "fake_or_demo_devices": False}
+    bv = float(raw_bv)
+    if not math.isfinite(bv) or not -300.0 <= bv <= 300.0:
+        return 400, {"detail": "bias_voltage must be between -300 and 300 mV", "fake_or_demo_devices": False}
+    try:
+        _manager, connection = _connect_position(position_name, manager_factory=manager_factory)
+    except LookupError as exc:
+        return 404, {"detail": str(exc), "fake_or_demo_devices": False}
+    except Exception as exc:  # noqa: BLE001
+        return 503, {"detail": _safe_grpc_detail(exc, "MinKNOW is unreachable"), "fake_or_demo_devices": False}
+    try:
+        connection.device.set_bias_voltage(bias_voltage=bv)
+    except Exception as exc:  # noqa: BLE001
+        return 502, {"detail": _safe_grpc_detail(exc, "MinKNOW refused bias voltage update"), "fake_or_demo_devices": False}
+    observed = bv
+    try:
+        got = _float_or_none(_safe_get(connection.device.get_bias_voltage(), "bias_voltage"))
+        if got is not None:
+            observed = got
+    except Exception:  # noqa: BLE001
+        pass
+    return 200, {
+        "position": position_name,
+        "bias_voltage": observed,
+        "fake_or_demo_devices": False,
+    }
+
+
+def set_position_sample_rate(
+    position_name: str,
+    payload: dict[str, Any],
+    *,
+    manager_factory: Callable[[MinknowHostConfig], Any] | None = None,
+) -> tuple[int, dict[str, Any]]:
+    """Set device sample rate (1000..20000 Hz) on one position."""
+    raw_sr = payload.get("sample_rate")
+    if isinstance(raw_sr, bool) or not isinstance(raw_sr, int):
+        return 400, {"detail": "sample_rate must be an integer between 1000 and 20000 Hz", "fake_or_demo_devices": False}
+    if not 1000 <= raw_sr <= 20000:
+        return 400, {"detail": "sample_rate must be between 1000 and 20000 Hz", "fake_or_demo_devices": False}
+    try:
+        _manager, connection = _connect_position(position_name, manager_factory=manager_factory)
+    except LookupError as exc:
+        return 404, {"detail": str(exc), "fake_or_demo_devices": False}
+    except Exception as exc:  # noqa: BLE001
+        return 503, {"detail": _safe_grpc_detail(exc, "MinKNOW is unreachable"), "fake_or_demo_devices": False}
+    try:
+        resp = connection.device.set_sample_rate(sample_rate=raw_sr)
+    except Exception as exc:  # noqa: BLE001
+        err_text = str(exc).lower()
+        status = 409 if "failed_precondition" in err_text else 502
+        return status, {"detail": _safe_grpc_detail(exc, "MinKNOW refused sample rate update"), "fake_or_demo_devices": False}
+    real_sr = _safe_get(resp, "real_sample_rate")
+    effective = int(real_sr) if isinstance(real_sr, (int, float)) and not isinstance(real_sr, bool) and int(real_sr) > 0 else raw_sr
+    return 200, {
+        "position": position_name,
+        "sample_rate": raw_sr,
+        "real_sample_rate": effective,
+        "fake_or_demo_devices": False,
+    }
+
+
+def reset_position_device_settings(
+    position_name: str,
+    payload: dict[str, Any],
+    *,
+    manager_factory: Callable[[MinknowHostConfig], Any] | None = None,
+) -> tuple[int, dict[str, Any]]:
+    """Reset all MinKNOW device settings on one position to boot defaults."""
+    if payload.get("confirm") is not True:
+        return 400, {"detail": "confirm=true is required before resetting device settings", "fake_or_demo_devices": False}
+    try:
+        _manager, connection = _connect_position(position_name, manager_factory=manager_factory)
+    except LookupError as exc:
+        return 404, {"detail": str(exc), "fake_or_demo_devices": False}
+    except Exception as exc:  # noqa: BLE001
+        return 503, {"detail": _safe_grpc_detail(exc, "MinKNOW is unreachable"), "fake_or_demo_devices": False}
+    try:
+        connection.device.reset_device_settings()
+    except Exception as exc:  # noqa: BLE001
+        return 502, {"detail": _safe_grpc_detail(exc, "MinKNOW refused resetting device settings"), "fake_or_demo_devices": False}
+    return 200, {
+        "position": position_name,
+        "reset": True,
+        "detail": "MinKNOW device settings reset to defaults.",
+        "fake_or_demo_devices": False,
+    }
+
+
+def get_position_analysis_state(
+    position_name: str,
+    *,
+    manager_factory: Callable[[MinknowHostConfig], Any] | None = None,
+) -> tuple[int, dict[str, Any]]:
+    """Read high-level analysis & basecalling enabled summary for one position."""
+    try:
+        _manager, connection = _connect_position(position_name, manager_factory=manager_factory)
+    except LookupError as exc:
+        return 404, {"detail": str(exc), "fake_or_demo_devices": False}
+    except Exception as exc:  # noqa: BLE001
+        return 503, {"detail": _safe_grpc_detail(exc, "MinKNOW is unreachable"), "fake_or_demo_devices": False}
+    try:
+        summary = connection.analysis_configuration.get_summary()
+    except Exception as exc:  # noqa: BLE001
+        return 502, {"detail": _safe_grpc_detail(exc, "Failed to read MinKNOW analysis state"), "fake_or_demo_devices": False}
+    return 200, {
+        "position": position_name,
+        "analysis_enabled": bool(_safe_get(summary, "analysis_enabled", False)),
+        "basecalling_enabled": bool(_safe_get(summary, "basecalling_enabled", False)),
+        "fake_or_demo_devices": False,
+    }
+
+
+def set_position_analysis_state(
+    position_name: str,
+    payload: dict[str, Any],
+    *,
+    manager_factory: Callable[[MinknowHostConfig], Any] | None = None,
+) -> tuple[int, dict[str, Any]]:
+    """Enable or disable MinKNOW analysis pipeline on one position."""
+    enable = payload.get("enable")
+    if not isinstance(enable, bool):
+        return 400, {"detail": "enable must be a boolean", "fake_or_demo_devices": False}
+    try:
+        _manager, connection = _connect_position(position_name, manager_factory=manager_factory)
+    except LookupError as exc:
+        return 404, {"detail": str(exc), "fake_or_demo_devices": False}
+    except Exception as exc:  # noqa: BLE001
+        return 503, {"detail": _safe_grpc_detail(exc, "MinKNOW is unreachable"), "fake_or_demo_devices": False}
+    try:
+        connection.analysis_configuration.set_analysis_enabled_state(enable=enable)
+    except Exception as exc:  # noqa: BLE001
+        return 502, {"detail": _safe_grpc_detail(exc, "MinKNOW refused analysis state update"), "fake_or_demo_devices": False}
+    analysis_enabled = enable
+    basecalling_enabled: bool | None = None
+    try:
+        summary = connection.analysis_configuration.get_summary()
+        analysis_enabled = bool(_safe_get(summary, "analysis_enabled", enable))
+        basecalling_enabled = bool(_safe_get(summary, "basecalling_enabled", False))
+    except Exception:  # noqa: BLE001
+        pass
+    return 200, {
+        "position": position_name,
+        "analysis_enabled": analysis_enabled,
+        "basecalling_enabled": basecalling_enabled,
+        "fake_or_demo_devices": False,
+    }
+
+
+def restart_device_admin_service(
+    payload: dict[str, Any],
+    *,
+    manager_factory: Callable[[MinknowHostConfig], Any] | None = None,
+) -> tuple[int, dict[str, Any]]:
+    """Forcibly halt and restart MinKNOW device administration services (e.g. Mooneye)."""
+    if payload.get("confirm") is not True:
+        return 400, {"detail": "confirm=true is required before restarting the device admin service", "fake_or_demo_devices": False}
+    config = MinknowHostConfig.from_env()
+    try:
+        manager = (manager_factory or build_manager)(config)
+    except Exception as exc:  # noqa: BLE001
+        return 503, {"detail": _safe_grpc_detail(exc, "MinKNOW is unreachable"), "fake_or_demo_devices": False}
+    try:
+        if hasattr(manager, "restart_device_admin_service"):
+            manager.restart_device_admin_service()
+        else:
+            manager.rpc.restart_device_admin_service()
+    except Exception as exc:  # noqa: BLE001
+        return 502, {"detail": _safe_grpc_detail(exc, "Failed to restart MinKNOW device admin service"), "fake_or_demo_devices": False}
+    return 202, {
+        "action": "restart_device_admin",
+        "accepted": True,
+        "detail": "MinKNOW device administration service restart requested.",
+        "fake_or_demo_devices": False,
+    }
+
+
 # ---------------------------------------------------------------------------
 # Output File Discovery & Host Discovery Status
 # ---------------------------------------------------------------------------
@@ -3762,6 +4235,7 @@ def run_live_stats(
         mux_scans: list[dict[str, Any]] = []
         alignment_summary: list[dict[str, Any]] = []
         writer_throughput = None
+        read_length_n50 = None
         channel_map = None
 
         if latest is not None:
@@ -3773,12 +4247,13 @@ def run_live_stats(
                 except Exception:  # noqa: BLE001
                     return default
 
-            with ThreadPoolExecutor(max_workers=6) as pool:
+            with ThreadPoolExecutor(max_workers=7) as pool:
                 f_channels = pool.submit(_safe_call, lambda: _acquisition_channels(connection, latest_id, statistics), None)
                 f_charts = pool.submit(_safe_call, lambda: _acquisition_charts(connection, latest, statistics), {})
                 f_run_until = pool.submit(_safe_call, lambda: telemetry.read_run_until_state(connection, latest_id, latest_acq_info), None)
                 f_align = pool.submit(_safe_call, lambda: telemetry.read_alignment_summary(connection, latest_id, statistics), [])
                 f_writer = pool.submit(_safe_call, lambda: telemetry.read_writer_throughput(connection, latest_id, statistics, latest_acq_info), None)
+                f_n50 = pool.submit(_safe_call, lambda: telemetry.read_length_n50(connection, latest_id, statistics), None)
                 f_ch_map = (
                     pool.submit(_safe_call, lambda: telemetry.read_channel_map(connection, latest.get("channel_count")), None)
                     if include_channels
@@ -3790,6 +4265,7 @@ def run_live_stats(
                 run_until_state = f_run_until.result()
                 alignment_summary = f_align.result()
                 writer_throughput = f_writer.result()
+                read_length_n50 = f_n50.result()
                 channel_map = f_ch_map.result() if f_ch_map is not None else None
 
         raw_phase = _safe_get(info, "phase")
@@ -3812,6 +4288,7 @@ def run_live_stats(
             "mux_scans": mux_scans,
             "alignment_summary": alignment_summary,
             "writer_throughput": writer_throughput,
+            "read_length_n50": read_length_n50,
             "channel_map": channel_map,
         })
         return result

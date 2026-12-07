@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
     adoptOntPositionRun,
+    clearOntPositionHistory,
     fetchOntFlowCellChecks,
     fetchOntHardwareChecks,
     fetchOntPositionMinknowRuns,
@@ -105,6 +106,19 @@ export default function OntPositionDiagnosticsAndRuns({
             void queryClient.invalidateQueries({ queryKey: ['ont-position-minknow-runs', pos] });
         },
         onError: (err) => onFeedback(errorDetail(err, 'Could not attach MinKNOW run to BMS.')),
+    });
+
+    const clearHistoryMutation = useMutation({
+        mutationFn: async () => (await clearOntPositionHistory(pos, { clear_all: true })).data,
+        onSuccess: (res) => {
+            onFeedback(
+                res.detail
+                    ? `${res.detail} (Only MinKNOW history metadata was cleared; POD5/FASTQ files were not deleted.)`
+                    : `Cleared MinKNOW run history on ${pos}. Only MinKNOW history metadata was cleared; POD5/FASTQ files were not deleted.`,
+            );
+            void queryClient.invalidateQueries({ queryKey: ['ont-position-minknow-runs', pos] });
+        },
+        onError: (err) => onFeedback(errorDetail(err, 'Could not clear MinKNOW run history.')),
     });
 
     const hwChecks = hwChecksQuery.data?.hardware_checks ?? [];
@@ -337,13 +351,27 @@ export default function OntPositionDiagnosticsAndRuns({
             {/* Recent MinKNOW Runs on Position */}
             {showMinknowRuns ? (
                 <div className="space-y-2 rounded-lg border border-[var(--border-primary)] bg-[var(--bg-secondary)] p-3">
-                    <div className="flex items-center justify-between">
+                    <div className="flex items-center justify-between gap-2">
                         <span className="font-semibold text-[var(--text-primary)]">
                             Recent MinKNOW Runs on {selectedDevice.position}
                         </span>
-                        <button type="button" onClick={() => void minknowRunsQuery.refetch()} className="text-[11px] text-[var(--text-action)] hover:underline">
-                            Refresh
-                        </button>
+                        <div className="flex items-center gap-2">
+                            <button
+                                type="button"
+                                disabled={clearHistoryMutation.isPending}
+                                onClick={() => {
+                                    if (window.confirm(`Clear MinKNOW run history on ${selectedDevice.position}? This only clears MinKNOW history metadata; POD5/FASTQ output files on disk are not deleted.`)) {
+                                        clearHistoryMutation.mutate();
+                                    }
+                                }}
+                                className="rounded border border-[color-mix(in_srgb,var(--warning)_45%,transparent)] px-2 py-0.5 text-[11px] font-medium text-[var(--warning)] hover:bg-[color-mix(in_srgb,var(--warning)_10%,transparent)] disabled:opacity-50"
+                            >
+                                {clearHistoryMutation.isPending ? 'Clearing…' : 'Clear History'}
+                            </button>
+                            <button type="button" onClick={() => void minknowRunsQuery.refetch()} className="text-[11px] text-[var(--text-action)] hover:underline">
+                                Refresh
+                            </button>
+                        </div>
                     </div>
                     {minknowRunsQuery.isLoading ? (
                         <p>Loading MinKNOW run history…</p>
