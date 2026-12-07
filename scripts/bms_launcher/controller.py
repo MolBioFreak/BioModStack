@@ -193,6 +193,20 @@ class LauncherController:
             return False, detail
         return True, f"{unit}: {'enabled' if enable else 'paused'}"
 
+    def set_dev_auto_deploy(self, enable: bool) -> tuple[bool, str]:
+        installed_sync = Path.home() / ".local" / "libexec" / "biomodstack" / "biomodstack_dev_sync.py"
+        repo_sync = self.project_root / "scripts" / "biomodstack_dev_sync.py"
+        sync_script = installed_sync if installed_sync.is_file() else repo_sync
+        if not sync_script.is_file():
+            return self.toggle_user_unit("biomodstack-dev-sync.timer", enable)
+        if enable and not self.is_user_unit_enabled("biomodstack-dev-sync.timer"):
+            self.toggle_user_unit("biomodstack-dev-sync.timer", True)
+        flag = "--resume-deploy" if enable else "--pause-deploy"
+        completed = self._run_python_script(sync_script, [flag], timeout=20.0)
+        text = (completed.stdout or completed.stderr or "").strip()
+        summary = text.splitlines()[-1] if text else f"Dev auto-deploy {'resumed' if enable else 'paused'}"
+        return completed.returncode == 0, summary
+
     def is_user_unit_enabled(self, unit: str) -> bool:
         try:
             completed = subprocess.run(

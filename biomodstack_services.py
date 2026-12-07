@@ -1000,11 +1000,23 @@ def _companion_services_status(project_root: Path) -> dict[str, dict[str, object
 
 
 def _dev_auto_deploy_status(project_root: Path) -> dict[str, object]:
-    active = service_is_active(DEV_SYNC_TIMER, project_root=project_root)
+    timer_active = service_is_active(DEV_SYNC_TIMER, project_root=project_root)
     enabled = _user_unit_is_enabled(DEV_SYNC_TIMER, project_root=project_root)
+    state_home = Path(os.getenv("XDG_STATE_HOME", str(Path.home() / ".local" / "state"))).expanduser().resolve()
+    control_path = state_home / "biomodstack" / "dev-sync-control.json"
+    paused = False
+    if control_path.is_file():
+        try:
+            payload = json.loads(control_path.read_text(encoding="utf-8"))
+            if isinstance(payload, dict) and isinstance(payload.get("deployment_paused"), bool):
+                paused = payload["deployment_paused"]
+        except (OSError, json.JSONDecodeError):
+            pass
     return {
         "timer": DEV_SYNC_TIMER,
-        "active": bool(active),
+        "timer_active": bool(timer_active),
+        "paused": bool(paused),
+        "active": bool(timer_active and not paused),
         "enabled": bool(enabled),
     }
 

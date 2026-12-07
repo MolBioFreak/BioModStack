@@ -201,3 +201,52 @@ def test_parse_prerequisite_blocked_snapshot_renders_clear_banner() -> None:
     assert snap.banner is not None
     assert "identity_mismatch" in snap.banner.title
     assert "BMS_PYTHON_ROOT" in snap.banner.body
+
+
+def test_launcher_icons_are_real_pngs_and_installed_to_hicolor(tmp_path: Path) -> None:
+    png_magic = b"\x89PNG\r\n\x1a\n"
+    for filename in ("biomodstack_256.png", "biomodstack_tray.png"):
+        icon_path = REPO_ROOT / "platform" / "assets" / "icons" / filename
+        assert icon_path.is_file(), f"missing {icon_path}"
+        assert icon_path.read_bytes().startswith(png_magic), f"{filename} must be genuine PNG data"
+
+    fake_home = tmp_path / "home"
+    (fake_home / "Desktop").mkdir(parents=True)
+    installed = install_desktop_entries(REPO_ROOT, home=fake_home)
+    assert installed["ok"] is True
+    assert "Categories=Science;Biology;\n" in render_desktop_entry(REPO_ROOT)
+    assert (fake_home / ".local" / "share" / "icons" / "hicolor" / "256x256" / "apps" / "org.biomodstack.launcher.png").is_file()
+    assert (fake_home / ".local" / "share" / "icons" / "hicolor" / "256x256" / "apps" / "biomodstack.png").is_file()
+
+
+def test_window_tab_specs_have_non_empty_symbolic_icons() -> None:
+    from scripts.bms_launcher.window import TAB_SPECS
+
+    assert [tab_id for tab_id, _, _ in TAB_SPECS] == ["overview", "logs", "maintenance"]
+    for tab_id, title, icon_name in TAB_SPECS:
+        assert title.strip(), f"empty title for {tab_id}"
+        assert icon_name.endswith("-symbolic"), f"expected symbolic icon for {tab_id}, got {icon_name!r}"
+
+
+def test_dev_auto_deploy_status_respects_pause_control(tmp_path: Path, monkeypatch) -> None:
+    import json
+    import biomodstack_services as services
+
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
+    monkeypatch.setattr(services, "service_is_active", lambda unit, project_root=None: True)
+    monkeypatch.setattr(services, "_user_unit_is_enabled", lambda unit, project_root=None: True)
+
+    state_dir = tmp_path / "biomodstack"
+    state_dir.mkdir(parents=True)
+    control = state_dir / "dev-sync-control.json"
+
+    control.write_text(json.dumps({"deployment_paused": True}), encoding="utf-8")
+    paused_status = services._dev_auto_deploy_status(REPO_ROOT)
+    assert paused_status["timer_active"] is True
+    assert paused_status["paused"] is True
+    assert paused_status["active"] is False
+
+    control.write_text(json.dumps({"deployment_paused": False}), encoding="utf-8")
+    active_status = services._dev_auto_deploy_status(REPO_ROOT)
+    assert active_status["paused"] is False
+    assert active_status["active"] is True

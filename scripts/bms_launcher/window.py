@@ -8,13 +8,33 @@ from .controller import LauncherController
 from .desktop_entries import APP_ID
 from .state import LauncherSnapshot, LogEntry, filter_log_lines
 
+TAB_SPECS: tuple[tuple[str, str, str], ...] = (
+    ("overview", "Overview", "view-grid-symbolic"),
+    ("logs", "Logs", "utilities-terminal-symbolic"),
+    ("maintenance", "Maintenance", "emblem-system-symbolic"),
+)
+
+FULL_DEFAULT_SIZE = (580, 760)
+COMPACT_DEFAULT_SIZE = (420, 275)
+
 MIDNIGHT_CSS = """
 window, .background { background-color: #0b1020; color: #eef4ff; }
-headerbar { background-color: #101729; border-bottom: 1px solid #293a59; }
+headerbar { background-color: #101729; border-bottom: 1px solid #1d2a44; }
+.bms-tabbar {
+  background-color: #101729; border-bottom: 1px solid #293a59;
+  padding: 4px 12px 6px 12px;
+}
+.bms-brand-title { font-weight: 700; font-size: 14px; color: #eef4ff; }
 .bms-card {
   background-color: #151e33; border: 1px solid #293a59;
   border-radius: 12px; padding: 10px 12px;
 }
+.bms-companion-card {
+  background-color: #151e33; border: 1px solid #293a59;
+  border-radius: 10px; padding: 7px 10px;
+}
+.bms-companion-card:hover { background-color: #1b2742; border-color: #3a527a; }
+.bms-core-list row { min-height: 44px; }
 .bms-banner-err {
   background-color: rgba(255, 107, 120, 0.14); border: 1px solid rgba(255, 107, 120, 0.45);
   border-radius: 10px; padding: 9px 11px;
@@ -114,9 +134,12 @@ def launch_panel(
                 Gtk.StyleContext.add_provider_for_display(display, provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
 
         def _build_window(self) -> None:
+            Gtk.Window.set_default_icon_name(APP_ID)
             self.window = Adw.ApplicationWindow(application=self)
             self.window.set_title("BioModStack")
-            self.window.set_default_size(380 if self.compact else 540, 310 if self.compact else 620)
+            self.window.set_icon_name(APP_ID)
+            w, h = COMPACT_DEFAULT_SIZE if self.compact else FULL_DEFAULT_SIZE
+            self.window.set_default_size(w, h)
             self.window.connect("notify::is-active", self._on_active_changed)
 
             root_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
@@ -124,8 +147,16 @@ def launch_panel(
 
             self.stack = Adw.ViewStack()
             header = Adw.HeaderBar()
-            self.switcher = Adw.ViewSwitcher(stack=self.stack, policy=Adw.ViewSwitcherPolicy.WIDE)
-            header.set_title_widget(self.switcher)
+            brand_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8, halign=Gtk.Align.CENTER)
+            icon_path = project_root / "platform" / "assets" / "icons" / "biomodstack_256.png"
+            if icon_path.is_file():
+                brand_icon = Gtk.Image.new_from_file(str(icon_path))
+                brand_icon.set_pixel_size(20)
+                brand_box.append(brand_icon)
+            brand_label = Gtk.Label(label="BioModStack")
+            brand_label.add_css_class("bms-brand-title")
+            brand_box.append(brand_label)
+            header.set_title_widget(brand_box)
 
             btn_compact = Gtk.Button(label="Compact" if not self.compact else "Expand")
             btn_compact.connect("clicked", self._on_toggle_compact)
@@ -137,9 +168,21 @@ def launch_panel(
             header.pack_end(btn_refresh)
             root_box.append(header)
 
-            self.stack.add_titled(self._build_overview_tab(), "overview", "Overview")
-            self.stack.add_titled(self._build_logs_tab(), "logs", "Logs")
-            self.stack.add_titled(self._build_maintenance_tab(), "maintenance", "Maintenance")
+            self.switcher = Adw.ViewSwitcher(stack=self.stack, policy=Adw.ViewSwitcherPolicy.WIDE)
+            self.switcher.set_halign(Gtk.Align.CENTER)
+            self.tab_bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, halign=Gtk.Align.FILL)
+            self.tab_bar.add_css_class("bms-tabbar")
+            self.switcher.set_hexpand(True)
+            self.tab_bar.append(self.switcher)
+            root_box.append(self.tab_bar)
+
+            tab_builders = {
+                "overview": self._build_overview_tab,
+                "logs": self._build_logs_tab,
+                "maintenance": self._build_maintenance_tab,
+            }
+            for tab_id, tab_title, tab_icon in TAB_SPECS:
+                self.stack.add_titled_with_icon(tab_builders[tab_id](), tab_id, tab_title, tab_icon)
             self.stack.connect("notify::visible-child-name", self._on_tab_changed)
             root_box.append(self.stack)
 
@@ -159,7 +202,8 @@ def launch_panel(
             lane_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
             lane_card.add_css_class("bms-card")
             lane_top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-            lane_group = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+            lane_group = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
+            lane_group.add_css_class("linked")
             self.btn_dev = Gtk.ToggleButton(label="Development", active=(self.lane == "dev"))
             self.btn_prod = Gtk.ToggleButton(label="Production", group=self.btn_dev, active=(self.lane == "container"))
             self.btn_dev.connect("toggled", self._on_lane_toggled)
@@ -221,7 +265,10 @@ def launch_panel(
             core_head.append(btn_restart_api)
             self.details_box.append(core_head)
 
-            self.core_list = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE, css_classes=["boxed-list"])
+            self.core_list = Gtk.ListBox(
+                selection_mode=Gtk.SelectionMode.NONE,
+                css_classes=["boxed-list", "bms-core-list"],
+            )
             self.details_box.append(self.core_list)
 
             self.details_box.append(Gtk.Label(label="COMPANION SERVICES (OPTIONAL)", xalign=0, css_classes=["bms-mono"]))
@@ -255,6 +302,8 @@ def launch_panel(
             self.log_dropdown.set_hexpand(True)
             self.log_dropdown.connect("notify::selected", lambda *_: self._refresh_log_tail())
             top.append(self.log_dropdown)
+            filter_group = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
+            filter_group.add_css_class("linked")
             first_btn: Gtk.ToggleButton | None = None
             for code, title in (("all", "ALL"), ("warn", "WARN"), ("err", "ERR")):
                 btn = Gtk.ToggleButton(label=title, active=(code == "all"))
@@ -263,11 +312,20 @@ def launch_panel(
                 else:
                     btn.set_group(first_btn)
                 btn.connect("toggled", self._on_log_filter_toggled, code)
-                top.append(btn)
+                filter_group.append(btn)
+            top.append(filter_group)
             box.append(top)
 
             scroller = Gtk.ScrolledWindow(vexpand=True)
-            self.log_view = Gtk.TextView(editable=False, monospace=True, wrap_mode=Gtk.WrapMode.WORD_CHAR)
+            self.log_view = Gtk.TextView(
+                editable=False,
+                monospace=True,
+                wrap_mode=Gtk.WrapMode.WORD_CHAR,
+                left_margin=10,
+                right_margin=10,
+                top_margin=8,
+                bottom_margin=8,
+            )
             self.log_view.add_css_class("bms-logview")
             scroller.set_child(self.log_view)
             box.append(scroller)
@@ -290,8 +348,8 @@ def launch_panel(
             box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12, margin_top=12, margin_bottom=12, margin_start=12, margin_end=12)
             scroll.set_child(box)
 
-            grp_backup = Adw.PreferencesGroup(title="Backups (scripts/bms_backup.py)")
-            row_backup = Adw.ActionRow(title="Database & State Snapshot", subtitle="Verified backup via bms_backup.py")
+            grp_backup = Adw.PreferencesGroup(title=GLib.markup_escape_text("Backups (scripts/bms_backup.py)"))
+            row_backup = Adw.ActionRow(title="Database & State Snapshot", subtitle="Verified backup via bms_backup.py", use_markup=False)
             b_now = Gtk.Button(label="Backup Now", valign=Gtk.Align.CENTER)
             b_now.connect("clicked", lambda *_: self._run_backup("backup"))
             b_ver = Gtk.Button(label="Verify", valign=Gtk.Align.CENTER)
@@ -301,8 +359,8 @@ def launch_panel(
             grp_backup.add(row_backup)
             box.append(grp_backup)
 
-            grp_tools = Adw.PreferencesGroup(title="Tools & Containers (biomodstack_tools.py)")
-            self.tools_row = Adw.ActionRow(title="Scientific Tool Recipes", subtitle="Checking tools-v1/…")
+            grp_tools = Adw.PreferencesGroup(title=GLib.markup_escape_text("Tools & Containers (biomodstack_tools.py)"))
+            self.tools_row = Adw.ActionRow(title="Scientific Tool Recipes", subtitle="Checking tools-v1/…", use_markup=False)
             b_tools_ui = Gtk.Button(label="Open /tools", valign=Gtk.Align.CENTER)
             b_tools_ui.connect("clicked", lambda *_: self._open_subpath("tools"))
             b_tools_cli = Gtk.Button(label="CLI", valign=Gtk.Align.CENTER)
@@ -312,8 +370,8 @@ def launch_panel(
             grp_tools.add(self.tools_row)
             box.append(grp_tools)
 
-            grp_start = Adw.PreferencesGroup(title="Startup & Desktop Shortcuts")
-            self.autostart_row = Adw.SwitchRow(title="Start Development stack at login", subtitle="biomodstack-dev.target")
+            grp_start = Adw.PreferencesGroup(title=GLib.markup_escape_text("Startup & Desktop Shortcuts"))
+            self.autostart_row = Adw.SwitchRow(title="Start Development stack at login", subtitle="biomodstack-dev.target", use_markup=False)
             self.autostart_row.connect("notify::active", self._on_autostart_toggled)
             grp_start.add(self.autostart_row)
 
@@ -321,19 +379,20 @@ def launch_panel(
                 title="Desktop notifications",
                 subtitle="Notify on start, stop, or backup completion",
                 active=bool(self.controller.load_prefs().get("notifications", True)),
+                use_markup=False,
             )
             self.notify_row.connect("notify::active", self._on_notify_toggled)
             grp_start.add(self.notify_row)
 
-            self.shortcuts_row = Adw.ActionRow(title="Desktop & App Menu shortcuts", subtitle="Checking shortcuts…")
+            self.shortcuts_row = Adw.ActionRow(title="Desktop & App Menu shortcuts", subtitle="Checking shortcuts…", use_markup=False)
             b_repair = Gtk.Button(label="Repair Shortcuts", valign=Gtk.Align.CENTER)
             b_repair.connect("clicked", lambda *_: self._run_async(self.controller.repair_shortcuts, "Repair Shortcuts", refresh_maint=True))
             self.shortcuts_row.add_suffix(b_repair)
             grp_start.add(self.shortcuts_row)
             box.append(grp_start)
 
-            grp_env = Adw.PreferencesGroup(title="Resolved Environment (Read-Only)")
-            self.env_row = Adw.ActionRow(title="Checkout & Data Root", subtitle=str(project_root))
+            grp_env = Adw.PreferencesGroup(title=GLib.markup_escape_text("Resolved Environment (Read-Only)"))
+            self.env_row = Adw.ActionRow(title="Checkout & Data Root", subtitle=str(project_root), use_markup=False)
             b_web_cfg = Gtk.Button(label="Web Settings", valign=Gtk.Align.CENTER)
             b_web_cfg.connect("clicked", lambda *_: self._open_subpath("settings"))
             self.env_row.add_suffix(b_web_cfg)
@@ -343,12 +402,13 @@ def launch_panel(
 
         def _apply_compact_mode(self) -> None:
             self.details_box.set_visible(not self.compact)
-            self.switcher.set_visible(not self.compact)
+            self.tab_bar.set_visible(not self.compact)
             self.btn_compact.set_label("Expand" if self.compact else "Compact")
             if self.compact:
                 self.stack.set_visible_child_name("overview")
             if self.window is not None:
-                self.window.set_default_size(380 if self.compact else 540, 310 if self.compact else 620)
+                w, h = COMPACT_DEFAULT_SIZE if self.compact else FULL_DEFAULT_SIZE
+                self.window.set_default_size(w, h)
 
         def _on_toggle_compact(self, *_) -> None:
             self.compact = not self.compact
@@ -437,7 +497,7 @@ def launch_panel(
             while (child := self.core_list.get_first_child()) is not None:
                 self.core_list.remove(child)
             for svc in snap.core_services:
-                row = Adw.ActionRow(title=svc.name, subtitle=svc.subtitle)
+                row = Adw.ActionRow(title=svc.name, subtitle=svc.subtitle, use_markup=False)
                 dot = Gtk.Label(label="●", css_classes=[f"bms-dot-{svc.state}"])
                 row.add_prefix(dot)
                 row.add_suffix(Gtk.Label(label=svc.port, css_classes=["bms-mono"]))
@@ -451,7 +511,7 @@ def launch_panel(
                 self.companion_grid.remove(child)
             for idx, comp in enumerate(snap.companions):
                 card = Gtk.Button()
-                card.add_css_class("bms-card")
+                card.add_css_class("bms-companion-card")
                 inner = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
                 inner.append(Gtk.Label(label="●", css_classes=[f"bms-dot-{comp.state}"]))
                 labels = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1, hexpand=True)
@@ -503,7 +563,11 @@ def launch_panel(
         def _render_log_text(self, text: str) -> bool:
             self.raw_log_text = text or ""
             filtered = filter_log_lines(self.raw_log_text, level=self.log_filter)
-            self.log_view.get_buffer().set_text(filtered or "(no matching lines)")
+            buf = self.log_view.get_buffer()
+            buf.set_text(filtered or "(no matching lines)")
+            if self.follow_switch.get_active():
+                end_iter = buf.get_end_iter()
+                self.log_view.scroll_to_iter(end_iter, 0.0, False, 0.0, 1.0)
             return False
 
         def _on_log_filter_toggled(self, btn: Gtk.ToggleButton, code: str) -> None:
@@ -574,7 +638,7 @@ def launch_panel(
             if self._syncing_switches:
                 return False
             self._run_async(
-                lambda: self.controller.toggle_user_unit("biomodstack-dev-sync.timer", state),
+                lambda: self.controller.set_dev_auto_deploy(state),
                 "Dev auto-deploy",
             )
             return False

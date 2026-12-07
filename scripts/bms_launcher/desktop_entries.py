@@ -4,6 +4,8 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shutil
+import subprocess
 import sys
 import tempfile
 from collections.abc import Sequence
@@ -11,6 +13,7 @@ from pathlib import Path
 
 APP_ID = "org.biomodstack.launcher"
 DESKTOP_FILENAME = "biomodstack.desktop"
+ICON_THEME_NAMES = (APP_ID, "biomodstack")
 STALE_PATH_MARKERS = (
     "biomodstack_panel.py",
     "cachyos-bootstrap",
@@ -36,7 +39,7 @@ def render_desktop_entry(project_root: Path, *, compact: bool = False) -> str:
         f"Exec=/usr/bin/python3 -B {launcher} --panel{extra}\n"
         f"Icon={icon}\n"
         "Terminal=false\n"
-        "Categories=Science;Biology;Utility;\n"
+        "Categories=Science;Biology;\n"
         "Keywords=protein;biology;science;biomodstack;design;launcher;\n"
         f"StartupWMClass={APP_ID}\n"
         "StartupNotify=true\n"
@@ -53,19 +56,51 @@ def default_shortcut_targets(home: Path | None = None) -> list[Path]:
     return targets
 
 
-def _atomic_write(path: Path, content: str, mode: int) -> None:
+def _atomic_write_bytes(path: Path, data: bytes, mode: int) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
     tmp_path = Path(tmp_name)
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(content)
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
             handle.flush()
             os.fsync(handle.fileno())
         os.chmod(tmp_path, mode)
         os.replace(tmp_path, path)
     finally:
         tmp_path.unlink(missing_ok=True)
+
+
+def _atomic_write(path: Path, content: str, mode: int) -> None:
+    _atomic_write_bytes(path, content.encode("utf-8"), mode)
+
+
+def install_theme_icons(project_root: Path, *, home: Path | None = None) -> list[str]:
+    """Install the real 256x256 PNG into the user's hicolor icon theme for Wayland/COSMIC."""
+    src_icon = project_root.resolve() / "platform" / "assets" / "icons" / "biomodstack_256.png"
+    if not src_icon.is_file():
+        return []
+    raw = src_icon.read_bytes()
+    base = (home or Path.home()).expanduser().resolve()
+    hicolor_dir = base / ".local" / "share" / "icons" / "hicolor"
+    apps_dir = hicolor_dir / "256x256" / "apps"
+    installed: list[str] = []
+    for name in ICON_THEME_NAMES:
+        dest = apps_dir / f"{name}.png"
+        _atomic_write_bytes(dest, raw, 0o644)
+        installed.append(str(dest))
+    cache_tool = shutil.which("gtk-update-icon-cache")
+    if cache_tool:
+        try:
+            subprocess.run(
+                [cache_tool, "-f", "-t", str(hicolor_dir)],
+                check=False,
+                capture_output=True,
+                timeout=5.0,
+            )
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return installed
 
 
 def check_desktop_entries(
@@ -105,16 +140,33 @@ def install_desktop_entries(
     *,
     targets: Sequence[Path] | None = None,
     compact: bool = False,
+    home: Path | None = None,
 ) -> dict[str, object]:
     content = render_desktop_entry(project_root, compact=compact)
-    resolved_targets = list(targets) if targets is not None else default_shortcut_targets()
+    resolved_targets = list(targets) if targets is not None else default_shortcut_targets(home=home)
     written: list[str] = []
     for target in resolved_targets:
         mode = 0o755 if target.parent.name == "Desktop" else 0o644
         _atomic_write(target, content, mode)
         written.append(str(target))
+    icons_written: list[str] = []
+    if targets is None or home is not None:
+        icons_written = install_theme_icons(project_root, home=home)
+        base = (home or Path.home()).expanduser().resolve()
+        apps_dir = base / ".local" / "share" / "applications"
+        db_tool = shutil.which("update-desktop-database")
+        if db_tool and apps_dir.is_dir():
+            try:
+                subprocess.run(
+                    [db_tool, str(apps_dir)],
+                    check=False,
+                    capture_output=True,
+                    timeout=5.0,
+                )
+            except (OSError, subprocess.SubprocessError):
+                pass
     status = check_desktop_entries(project_root, targets=resolved_targets, compact=compact)
-    return {**status, "written": written}
+    return {**status, "written": written, "icons_written": icons_written}
 
 
 def main(argv: Sequence[str] | None = None) -> int:
