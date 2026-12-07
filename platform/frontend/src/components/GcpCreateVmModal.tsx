@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import {
-    formatGcpProvisioningModelLabel, formatGcpQuotaEntries, isGcpModelAvailableForFamily, validateGcpCreateInput,
+    formatGcpProvisioningModelLabel, isGcpModelAvailableForFamily, validateGcpCreateInput,
     type GcpCreateInstanceRequest, type GcpMachinePreset, type GcpProviderConfigStatus, type GcpProvisioningModel,
     type GcpTerminationAction, type GcpWorkerRole, type GcpWorkflowPackId,
 } from '../lib/api';
@@ -11,6 +11,7 @@ import {
     resolveRecommendedModel, resolveRegionScopeSelection, sortAndFilterGcpPresets, zoneToGcpRegion,
     type GcpRegionScope, type GcpWorkloadRecommendation,
 } from '../lib/api/gcpAdvisor';
+import { GcpQuotaTiles } from './GcpQuotaTiles';
 
 type CreateFormState = {
     role: GcpWorkerRole; workflowPacks: GcpWorkflowPackId[]; localSsdCount: number;
@@ -36,20 +37,35 @@ const PILL_OFF = 'border-[var(--border-primary)] bg-[var(--bg-primary)] text-[va
 const numVal = (v: unknown): number | null => (typeof v === 'number' && Number.isFinite(v) ? v : null);
 const inferFamily = (mt: string, preset?: GcpMachinePreset) => preset?.family || (mt.startsWith('g2-') ? 'g2' : mt.startsWith('g4-') ? 'g4' : mt.split('-')[0] || 'g4');
 
+function buildInitialForm(initialRole: GcpWorkerRole, quotas: GcpProviderConfigStatus['quotas'] | null): CreateFormState {
+    if (initialRole === 'msa_server') {
+        return {
+            ...INITIAL_FORM,
+            role: 'msa_server',
+            machineOption: 'g4-standard-48',
+            model: resolveRecommendedModel(quotas, 'g4', 'FLEX_START'),
+            maxRun: '28800',
+            localSsdCount: 2,
+            diskGb: String(recommendBootDiskGb('msa_server', [])),
+        };
+    }
+    return INITIAL_FORM;
+}
+
 /** Modal dialog for role & pack selection, multi-region/zone control, Titanium NVMe Local SSDs, cost/quota checks, and confirmed VM launch. */
-export function GcpCreateVmModal({ open, config, presets, isPending, errorMessage, onSubmit, onClose }: {
-    open: boolean; config: GcpProviderConfigStatus | null; presets: GcpMachinePreset[];
+export function GcpCreateVmModal({ open, initialRole = 'compute_worker', config, presets, isPending, errorMessage, onSubmit, onClose }: {
+    open: boolean; initialRole?: GcpWorkerRole; config: GcpProviderConfigStatus | null; presets: GcpMachinePreset[];
     isPending: boolean; errorMessage: string | null;
     onSubmit: (payload: GcpCreateInstanceRequest) => void; onClose: () => void;
 }) {
-    const [form, setForm] = useState<CreateFormState>(INITIAL_FORM);
+    const [form, setForm] = useState<CreateFormState>(() => buildInitialForm(initialRole, config?.quotas ?? null));
     const [activeWorkloadId, setActiveWorkloadId] = useState<GcpWorkloadRecommendation['id'] | null>(null);
     const [familyFilter, setFamilyFilter] = useState<'all' | 'g4' | 'g2' | 'quota_ready'>('all');
     const [sortBy, setSortBy] = useState<'recommended' | 'cheapest' | 'vram'>('recommended');
     const patchForm = (patch: Partial<CreateFormState>) => setForm((prev) => ({ ...prev, confirmOpen: false, error: null, ...patch }));
 
     useEffect(() => {
-        if (!open) { setForm(INITIAL_FORM); setActiveWorkloadId(null); return; }
+        if (!open) return;
         const onKeyDown = (event: KeyboardEvent) => { if (event.key === 'Escape' && !isPending) onClose(); };
         window.addEventListener('keydown', onKeyDown);
         return () => window.removeEventListener('keydown', onKeyDown);
@@ -58,7 +74,6 @@ export function GcpCreateVmModal({ open, config, presets, isPending, errorMessag
     if (!open) return null;
 
     const quotas = config ? config.quotas : null;
-    const quotaEntries = formatGcpQuotaEntries(quotas);
     const resolvedMachineOption = form.machineOption === CUSTOM_MACHINE
         ? CUSTOM_MACHINE
         : presets.length === 0 || presets.some((p) => p.machine_type === form.machineOption) ? form.machineOption : presets[0].machine_type;
@@ -183,17 +198,7 @@ export function GcpCreateVmModal({ open, config, presets, isPending, errorMessag
                 </div>
 
                 <div className="space-y-3 overflow-y-auto p-4 text-xs">
-                    {config?.configured && quotas && (quotas.quotas_available ? (
-                        <div aria-label="GCP quota summary" className="flex flex-wrap items-center gap-x-3 gap-y-1 rounded-xl border border-[var(--border-primary)] bg-[var(--surface-control,var(--bg-secondary))] px-3 py-2 text-xs text-[var(--text-secondary)]">
-                            <span className="font-semibold text-[var(--text-primary)]">Quotas</span>
-                            {quotaEntries.map(([lbl, val]) => <span key={lbl} className="tabular-nums"><span className="text-[var(--text-muted)]">{lbl}:</span> {val}</span>)}
-                            {quotas.notice && <span className="text-[var(--text-muted)]">{quotas.notice}</span>}
-                        </div>
-                    ) : (
-                        <div aria-label="GCP quota notice" className="rounded-xl border border-[var(--border-primary)] bg-[var(--surface-control,var(--bg-secondary))] px-3 py-2 text-xs text-[var(--text-muted)]">
-                            {quotas.notice || 'Cloud Quotas unavailable; refresh and VM creation remain enabled.'}
-                        </div>
-                    ))}
+                    {config?.configured && <GcpQuotaTiles quotas={quotas} />}
 
                     <div className="space-y-2 rounded-xl border border-[var(--border-primary)] bg-[var(--surface-control,var(--bg-secondary))] px-3 py-2.5">
                         <div className="flex flex-wrap items-center justify-between gap-2">

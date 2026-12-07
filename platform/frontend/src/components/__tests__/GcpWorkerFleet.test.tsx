@@ -274,15 +274,25 @@ describe('GcpWorkerFleet', () => {
             expect(container.querySelector('[aria-label="GCP machine presets"]')).toBeNull();
             expect(container.textContent).not.toContain('Attach worker');
 
-            // Expand Show GCP drawer to inspect project/auth, quotas, and empty state.
+            // Expand Show GCP drawer to inspect project/auth, clean 4-tile quota cards, and quick-launch role CTAs.
             const showBtn = [...container.querySelectorAll('button')].find((b) => b.textContent?.trim() === 'Show GCP')!;
             await act(async () => { showBtn.click(); });
             expect(container.querySelector('#bms-gcp-workers-panel')).not.toBeNull();
             expect(container.textContent).toContain('example-bms-project');
             expect(container.textContent).toContain('adc_user');
-            expect(container.textContent).toContain('RTX PRO 6000 Spot/Flex: us-central1: 1');
-            expect(container.textContent).toContain('Hyperdisk Balanced (GB): us-central1: 500');
-            expect(container.textContent).toContain('No owned GCP VMs');
+            expect(container.textContent).toContain('Global GPU Cap');
+            expect(container.textContent).toContain('G4 Blackwell');
+            expect(container.textContent).toContain('Spot/Flex: 1/reg');
+            expect(container.textContent).toContain('Hyperdisk: 500 GB');
+            expect(container.textContent).toContain('Launch Compute Worker');
+            expect(container.textContent).toContain('Launch MSA Server');
+
+            // Clicking Launch MSA Server opens the Create VM modal pre-selected to MSA Server mode.
+            const launchMsaBtn = [...container.querySelectorAll('button')].find((b) => b.textContent?.includes('Launch MSA Server'))!;
+            await act(async () => { launchMsaBtn.click(); });
+            expect(container.querySelector('[role="dialog"] [aria-label="GCP instance role"] button[aria-pressed="true"]')?.textContent).toContain('MSA Server');
+            await act(async () => { window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' })); });
+            expect(container.querySelector('[role="dialog"]')).toBeNull();
 
             // Collapse again cleanly.
             const hideBtn = [...container.querySelectorAll('button')].find((b) => b.textContent?.trim() === 'Hide GCP')!;

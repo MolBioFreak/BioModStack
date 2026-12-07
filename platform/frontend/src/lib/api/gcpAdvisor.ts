@@ -346,6 +346,85 @@ export function formatGcpRegionOptionLabel(
     return parts.length ? `${label} · ${parts.join(' · ')}` : label;
 }
 
+export interface GcpQuotaSummaryData {
+    globalGpu: string;
+    g4Preempt: string;
+    g4Standard: string;
+    g4RegionCount: number;
+    g4Title: string;
+    g2Preempt: string;
+    g2Standard: string;
+    g2RegionCount: number;
+    g2Title: string;
+    hyperdisk: string;
+    localSsdG4: string | null;
+    localSsdG2: string | null;
+    storageTitle: string;
+    compactBadge: string;
+}
+
+function summarizeRegionalNumberMap(map: Record<string, number> | undefined, unit = ''): { short: string; count: number; detail: string } {
+    if (!map) return { short: 'n/a', count: 0, detail: '' };
+    const entries = Object.entries(map).filter(([, v]) => typeof v === 'number' && Number.isFinite(v));
+    if (entries.length === 0) return { short: 'n/a', count: 0, detail: '' };
+    const fmt = (v: number) => (v < 0 ? 'Unlimited' : `${v.toLocaleString()}${unit}`);
+    const detail = entries.map(([r, v]) => `${r}: ${fmt(v)}`).join(', ');
+    const unique = new Set(entries.map(([, v]) => v));
+    if (unique.size === 1) {
+        const only = entries[0][1];
+        return { short: only < 0 ? 'Unlimited' : `${only.toLocaleString()}${unit}`, count: entries.length, detail };
+    }
+    const nums = entries.map(([, v]) => v);
+    const hasUnlim = nums.some((v) => v < 0);
+    const pos = nums.filter((v) => v >= 0);
+    const min = pos.length > 0 ? Math.min(...pos) : 0;
+    const max = pos.length > 0 ? Math.max(...pos) : 0;
+    const short = hasUnlim ? `${min.toLocaleString()}–Unlimited` : `${min.toLocaleString()}–${max.toLocaleString()}${unit}`;
+    return { short, count: entries.length, detail };
+}
+
+export function summarizeGcpQuotaTiles(quotas: GcpQuotaSummary | null): GcpQuotaSummaryData | null {
+    if (!quotas || quotas.quotas_available !== true) return null;
+    const globalGpu = typeof quotas.gpus_all_regions === 'number'
+        ? (quotas.gpus_all_regions < 0 ? 'Unlimited' : `${quotas.gpus_all_regions}`)
+        : 'n/a';
+    const g4P = summarizeRegionalNumberMap(quotas.rtx_pro_6000_preemptible);
+    const g4S = summarizeRegionalNumberMap(quotas.rtx_pro_6000_standard);
+    const g2P = summarizeRegionalNumberMap(quotas.l4_preemptible);
+    const g2S = summarizeRegionalNumberMap(quotas.l4_standard);
+    const hdb = summarizeRegionalNumberMap(quotas.hyperdisk_balanced_gb, ' GB');
+    const lssdG4 = summarizeRegionalNumberMap(quotas.local_ssd_g4_gb, ' GB');
+    const lssdG2 = summarizeRegionalNumberMap(quotas.local_ssd_g2_gb, ' GB');
+    const g4RegionCount = Math.max(g4P.count, g4S.count);
+    const g2RegionCount = Math.max(g2P.count, g2S.count);
+    const g4Ready = quotas.provisioning_availability?.g4?.SPOT || quotas.provisioning_availability?.g4?.FLEX_START;
+    const compactParts = [
+        globalGpu !== 'n/a' ? `${globalGpu} GPU cap` : null,
+        g4Ready ? 'G4 Spot/Flex ready' : null,
+        g4RegionCount > 0 ? `${g4RegionCount} US regions` : null,
+    ].filter(Boolean);
+    return {
+        globalGpu,
+        g4Preempt: g4P.short,
+        g4Standard: g4S.short,
+        g4RegionCount,
+        g4Title: [g4P.detail ? `Spot/Flex: ${g4P.detail}` : '', g4S.detail ? `Standard: ${g4S.detail}` : ''].filter(Boolean).join('\n'),
+        g2Preempt: g2P.short,
+        g2Standard: g2S.short,
+        g2RegionCount,
+        g2Title: [g2P.detail ? `Spot/Flex: ${g2P.detail}` : '', g2S.detail ? `Standard: ${g2S.detail}` : ''].filter(Boolean).join('\n'),
+        hyperdisk: hdb.short,
+        localSsdG4: lssdG4.count > 0 ? lssdG4.short : null,
+        localSsdG2: lssdG2.count > 0 ? lssdG2.short : null,
+        storageTitle: [
+            hdb.detail ? `Hyperdisk Balanced: ${hdb.detail}` : '',
+            lssdG4.detail ? `G4 Local SSD: ${lssdG4.detail}` : '',
+            lssdG2.detail ? `G2 Local SSD: ${lssdG2.detail}` : '',
+        ].filter(Boolean).join('\n'),
+        compactBadge: compactParts.join(' · '),
+    };
+}
+
 export function formatGcpCreateConfirmSummary(input: {
     role: GcpWorkerRole;
     machineType: string;

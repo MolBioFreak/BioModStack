@@ -3,13 +3,14 @@ import { useMutation, useQuery, useQueryClient, type UseQueryResult } from '@tan
 import {
     activateExecutionTarget, activeExecutionTargetJobIds, createGcpInstance, deactivateExecutionTarget,
     deleteGcpInstance, dismissExecutionTarget, EXECUTION_TARGET_STORAGE_KEY, fetchExecutionTargets,
-    formatGcpActionConfirmMessage, formatGcpQuotaEntries, formatRemoteTargetApiError, getGcpConfig,
+    formatGcpActionConfirmMessage, formatRemoteTargetApiError, getGcpConfig,
     inferExecutionTargetProvider, isValidGcpMachinePreset, isValidGcpProviderConfig, readGcpTargetSummary,
-    refreshGcpExecutionTargets, startGcpInstance, stopGcpInstance, type GcpCreateInstanceRequest,
+    refreshGcpExecutionTargets, startGcpInstance, stopGcpInstance, type GcpCreateInstanceRequest, type GcpWorkerRole,
 } from '../lib/api';
-import { formatGcpWorkflowPackLabel, LOCAL_SSD_GIB_PER_DISK } from '../lib/api/gcpAdvisor';
+import { formatGcpWorkflowPackLabel, LOCAL_SSD_GIB_PER_DISK, summarizeGcpQuotaTiles } from '../lib/api/gcpAdvisor';
 import { ExecutionTargetPartitionEditor, formatPartitionSummary, readPartitionPolicy } from './ExecutionTargetPartitionEditor';
 import { GcpCreateVmModal } from './GcpCreateVmModal';
+import { GcpQuotaTiles } from './GcpQuotaTiles';
 import { IndependentProvisionPanel } from './dashboard/IndependentProvisionPanel';
 
 type ExecutionTargetsQuery = Pick<UseQueryResult<Awaited<ReturnType<typeof fetchExecutionTargets>>>, 'data' | 'error' | 'isError' | 'isSuccess'>;
@@ -60,6 +61,7 @@ export function GcpWorkerFleet({ executionTargetsQuery, compact = false }: { exe
     const queryClient = useQueryClient();
     const [panelOpen, setPanelOpen] = useState(false);
     const [createModalOpen, setCreateModalOpen] = useState(false);
+    const [createInitialRole, setCreateInitialRole] = useState<GcpWorkerRole>('compute_worker');
     const [cardConfirm, setCardConfirm] = useState<CardConfirmState>(null);
     const [forceDetachTargetId, setForceDetachTargetId] = useState<string | null>(null);
     const [openPartitionTargetId, setOpenPartitionTargetId] = useState<string | null>(null);
@@ -163,23 +165,28 @@ export function GcpWorkerFleet({ executionTargetsQuery, compact = false }: { exe
 
     const gcpTargets = executionTargetsQuery.isError ? [] : (executionTargetsQuery.data?.data ?? []).filter((t) => inferExecutionTargetProvider(t) === 'gcp');
     const activeCount = gcpTargets.filter((t) => t.active && t.state === 'ready').length;
-    const quotaEntries = formatGcpQuotaEntries(quotas);
+    const quotaSummary = summarizeGcpQuotaTiles(quotas);
+    const openCreateModal = (role: GcpWorkerRole = 'compute_worker') => {
+        createMut.reset();
+        setCreateInitialRole(role);
+        setCreateModalOpen(true);
+    };
     const panelErr = vmActionMut.error ?? dismissMut.error ?? attachMut.error ?? detachMut.error;
     const vmErrPrefix = vmActionMut.variables?.kind === 'start' ? 'Start GCP VM failed' : vmActionMut.variables?.kind === 'stop' ? 'Stop GCP VM failed' : 'Delete GCP VM failed';
     const panelErrPrefix = vmActionMut.isError ? vmErrPrefix : dismissMut.isError ? 'Remove failed' : attachMut.isError ? 'Attach failed' : 'Detach failed';
 
     return (
         <div className={compact ? 'space-y-2' : 'space-y-3'} aria-label="GCP Compute Engine workers" data-bms-gcp-worker-fleet="true">
-            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--border-primary)] bg-[var(--surface-control,var(--bg-secondary))] px-3 py-2">
-                <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--border-primary)] bg-[var(--surface-control,var(--bg-secondary))] px-3.5 py-2.5">
+                <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
                     <button
                         type="button"
                         aria-expanded={panelOpen}
                         aria-controls="bms-gcp-workers-panel"
                         onClick={() => setPanelOpen((prev) => !prev)}
-                        className="inline-flex items-center gap-1.5 text-left text-[11px] font-semibold uppercase tracking-[0.16em] text-[var(--text-muted)] transition-colors hover:text-[var(--text-primary)]"
+                        className="inline-flex items-center gap-1.5 text-left text-[11px] font-semibold uppercase tracking-[0.16em] text-[var(--text-secondary)] transition-colors hover:text-[var(--text-primary)]"
                     >
-                        <span aria-hidden="true" className="text-[10px]">{panelOpen ? '▾' : '▸'}</span>
+                        <span aria-hidden="true" className="text-[10px] text-[var(--text-muted)]">{panelOpen ? '▾' : '▸'}</span>
                         <span>GCP Compute Engine</span>
                     </button>
                     {config ? (
@@ -192,6 +199,9 @@ export function GcpWorkerFleet({ executionTargetsQuery, compact = false }: { exe
                     <span className={`rounded-full border px-2 py-0.5 text-[10px] font-medium tabular-nums ${activeCount > 0 ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-200' : gcpTargets.length > 0 ? 'border-sky-500/40 bg-sky-500/10 text-sky-200' : 'border-[var(--border-primary)] bg-[var(--bg-primary)] text-[var(--text-muted)]'}`}>
                         {gcpTargets.length === 0 ? '0 VMs' : activeCount > 0 ? `${activeCount} active · ${gcpTargets.length} VM${gcpTargets.length === 1 ? '' : 's'}` : `${gcpTargets.length} VM${gcpTargets.length === 1 ? '' : 's'}`}
                     </span>
+                    {quotaSummary?.compactBadge && (
+                        <span className="hidden text-[11px] text-[var(--text-muted)] sm:inline">{quotaSummary.compactBadge}</span>
+                    )}
                 </div>
                 <div className="flex flex-wrap items-center gap-1.5">
                     <button
@@ -208,9 +218,9 @@ export function GcpWorkerFleet({ executionTargetsQuery, compact = false }: { exe
                         {discoverMut.isPending ? 'Discovering GCP...' : 'Discover GCP VMs'}
                     </button>
                     <button type="button" aria-haspopup="dialog" aria-expanded={createModalOpen} disabled={createMut.isPending || (config != null && !config.configured)}
-                        title={config != null && !config.configured ? 'Configure GCP project/credentials first' : 'Open GCP VM presets, quotas, and launch modal'}
-                        onClick={() => { createMut.reset(); setCreateModalOpen(true); }}
-                        className="rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-2.5 py-1 text-[11px] font-medium text-emerald-200 transition-colors hover:bg-emerald-500/20 disabled:opacity-50">
+                        title={config != null && !config.configured ? 'Configure GCP project/credentials first' : 'Open GCP VM presets, regions, quotas, and launch modal'}
+                        onClick={() => openCreateModal('compute_worker')}
+                        className="rounded-lg border border-emerald-500/40 bg-emerald-500/15 px-3 py-1 text-[11px] font-semibold text-emerald-200 transition-colors hover:bg-emerald-500/25 disabled:opacity-50">
                         Create GCP VM
                     </button>
                 </div>
@@ -225,23 +235,18 @@ export function GcpWorkerFleet({ executionTargetsQuery, compact = false }: { exe
             {createMut.isSuccess && <div className={STATUS_CLS} role="status">GCP VM created: {createMut.data.name ?? createMut.data.provider_instance_id}. Once GCE status is RUNNING, click Attach worker to verify SSH and runtime.</div>}
 
             {panelOpen && (
-                <div id="bms-gcp-workers-panel" className={compact ? 'space-y-2' : 'space-y-3'}>
+                <div id="bms-gcp-workers-panel" className="space-y-3 rounded-2xl border border-[var(--border-primary)] bg-[var(--surface-control,var(--bg-secondary))]/60 p-3">
                     {config && (
-                        <div className="flex flex-wrap items-center gap-x-3 gap-y-1 rounded-xl border border-[var(--border-primary)] bg-[var(--surface-control,var(--bg-secondary))] px-3 py-2 text-xs text-[var(--text-secondary)]">
-                            {config.project && <span><span className="text-[var(--text-muted)]">Project:</span> {config.project}</span>}
-                            {config.auth_mode && <span><span className="text-[var(--text-muted)]">Auth:</span> {config.auth_mode}</span>}
-                            {(!config.configured || !config.available) && config.message && <span className="text-[var(--text-muted)]">{config.message}</span>}
-                            {config.configured && quotas && (quotas.quotas_available ? (
-                                <span aria-label="GCP quota summary" className="flex flex-wrap items-center gap-x-3 gap-y-1">
-                                    <span className="font-semibold text-[var(--text-primary)]">Quotas</span>
-                                    {quotaEntries.map(([lbl, val]) => <span key={lbl} className="tabular-nums"><span className="text-[var(--text-muted)]">{lbl}:</span> {val}</span>)}
-                                    {quotas.notice && <span className="text-[var(--text-muted)]">{quotas.notice}</span>}
-                                </span>
-                            ) : (
-                                <span aria-label="GCP quota notice" className="text-[var(--text-muted)]">
-                                    {quotas.notice || 'Cloud Quotas unavailable; refresh and VM creation remain enabled.'}
-                                </span>
-                            ))}
+                        <div className="space-y-2.5">
+                            <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--text-secondary)]">
+                                <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+                                    {config.project && <span><span className="text-[var(--text-muted)]">Project:</span> <span className="font-mono text-[11px] text-[var(--text-primary)]">{config.project}</span></span>}
+                                    {config.auth_mode && <span><span className="text-[var(--text-muted)]">Auth:</span> <span className="font-mono text-[11px]">{config.auth_mode}</span></span>}
+                                    {(!config.configured || !config.available) && config.message && <span className="text-[var(--text-muted)]">{config.message}</span>}
+                                </div>
+                                <span className="text-[11px] text-[var(--text-muted)]">Hover quota tiles for per-region breakdown</span>
+                            </div>
+                            {config.configured && <GcpQuotaTiles quotas={quotas} />}
                         </div>
                     )}
 
@@ -252,7 +257,18 @@ export function GcpWorkerFleet({ executionTargetsQuery, compact = false }: { exe
                         <div className={STATUS_CLS} role="status">GCP VM {vmActionMut.data.action === 'stop' ? 'stopped' : 'deleted'}: {vmActionMut.data.instance_id}{vmActionMut.data.message ? ` · ${vmActionMut.data.message}` : ''}</div>
                     )}
                     {executionTargetsQuery.isSuccess && gcpTargets.length === 0 && (
-                        <div role="status" className="text-sm text-[var(--text-muted)]">No owned GCP VMs. Discover existing VMs or click Create GCP VM to open presets and launch.</div>
+                        <div role="status" className="grid gap-2 sm:grid-cols-2">
+                            <button type="button" disabled={createMut.isPending || (config != null && !config.configured)} onClick={() => openCreateModal('compute_worker')}
+                                className="flex flex-col items-start gap-1 rounded-xl border border-emerald-500/30 bg-emerald-500/5 p-3 text-left transition-colors hover:border-emerald-500/50 hover:bg-emerald-500/10 disabled:opacity-50">
+                                <span className="text-xs font-semibold text-emerald-200">Launch Compute Worker →</span>
+                                <span className="text-[11px] text-[var(--text-muted)]">Folding, De Novo Design, Antibody, MD, CM, or ONT · pick regions, workflow packs &amp; GPU shape</span>
+                            </button>
+                            <button type="button" disabled={createMut.isPending || (config != null && !config.configured)} onClick={() => openCreateModal('msa_server')}
+                                className="flex flex-col items-start gap-1 rounded-xl border border-violet-500/30 bg-violet-500/5 p-3 text-left transition-colors hover:border-violet-500/50 hover:bg-violet-500/10 disabled:opacity-50">
+                                <span className="text-xs font-semibold text-violet-200">Launch MSA Server →</span>
+                                <span className="text-[11px] text-[var(--text-muted)]">ColabFold / MMseqs2 GPU · pre-sets 96 GB G4, Flex-start &amp; Titanium NVMe scratch disks</span>
+                            </button>
+                        </div>
                     )}
                     {executionTargetsQuery.isError && (
                         <div role="alert" className="text-sm text-amber-200">GCP inventory unavailable or expired. Discover again; any selected worker is retained, not switched to Local.</div>
@@ -412,7 +428,9 @@ export function GcpWorkerFleet({ executionTargetsQuery, compact = false }: { exe
             )}
 
             <GcpCreateVmModal
+                key={`${createModalOpen ? 'open' : 'closed'}-${createInitialRole}`}
                 open={createModalOpen}
+                initialRole={createInitialRole}
                 config={config}
                 presets={presets}
                 isPending={createMut.isPending}
