@@ -8,9 +8,11 @@ import { fetchOntBasecallDevices } from '../../../lib/api';
 import { parseModifiedBases, serializeModifiedBases } from '../../../lib/doradoModifiedBases';
 import { newJobExecutionPolicy, normalizeResultPolicy, type ExecutionPolicy } from '../../../lib/executionPolicy';
 import { useGlobalExperimentContext } from '../../../components/experiments/GlobalExperimentContext';
+import { isEpi2meWave1WorkflowKey } from '../../../lib/nanoporeWorkflow';
 import { type WorkflowKey } from '../../../components/ngs/NanoporeWorkflowChooser';
 import { useLiveGpuCatalog } from '../../../components/useLiveGpuCatalog';
 import {
+    buildEpi2meWave1Payload,
     coerceIntegerInput,
     computeReviewGpuLabel,
     computeReviewModeLabel,
@@ -20,7 +22,9 @@ import {
     normalizeFastqMinimapPreset,
     parentBrowserPath,
     resolveInitialWorkflow,
+    initialEpi2meWave1Params,
     resolveWorkflowId,
+    type Epi2meWave1ParamsState,
 } from './helpers';
 import { computeSubmissionBlockers } from './submissionPayload';
 import {
@@ -209,6 +213,14 @@ export function useNanoporeTemplateState(initialValues?: Record<string, unknown>
     const [modkitFilterThreshold, setModkitFilterThreshold] = useState<number | null>(
         (initialValues?.modkitFilterThreshold as number | null | undefined) ?? null,
     );
+    const [epi2meWave1Params, setEpi2meWave1Params] = useState<Epi2meWave1ParamsState>(() => initialEpi2meWave1Params(initialValues));
+    const updateEpi2meWave1Param = <K extends keyof Epi2meWave1ParamsState>(key: K, value: Epi2meWave1ParamsState[K]) => {
+        setEpi2meWave1Params((current) => ({ ...current, [key]: value }));
+    };
+    const epi2meWave1Payload = useMemo(
+        () => buildEpi2meWave1Payload(selectedWorkflow, epi2meWave1Params),
+        [selectedWorkflow, epi2meWave1Params],
+    );
     const [error, setError] = useState<string | null>(null);
     const [pathPicker, setPathPicker] = useState<{ state: PathPickerState; initialPath: string } | null>(null);
 
@@ -348,6 +360,11 @@ export function useNanoporeTemplateState(initialValues?: Record<string, unknown>
             setInputSource('fastq'); setRunAssembly(false); setRunFastqQc(false); setRunModkit(false); setBarcodeKit('');
             return;
         }
+        if (isEpi2meWave1WorkflowKey(workflow)) {
+            setInputSource('fastq'); setDoradoMolecule('dna'); setDoradoMode('simplex');
+            setRunAssembly(false); setRunFastqQc(false); setRunModkit(false); setBarcodeKit('');
+            return;
+        }
         setInputSource('pod5'); setRunAssembly(false); setRunFastqQc(false);
         if (workflow === 'rna') {
             setTrimAdapters(true); setDoradoMolecule('rna'); setDoradoMode('simplex');
@@ -363,7 +380,7 @@ export function useNanoporeTemplateState(initialValues?: Record<string, unknown>
     };
 
     const rawSignalOption = { key: 'blow5' as const, label: 'BLOW5/SLOW5 raw signal' };
-    const inputOptions: Array<{ key: InputSource | 'blow5'; label: string }> = selectedWorkflow === 'dna' || selectedWorkflow === 'clone' || selectedWorkflow === 'plasmidQc' || selectedWorkflow === 'constructScreening'
+    const inputOptions: Array<{ key: InputSource | 'blow5'; label: string }> = selectedWorkflow === 'dna' || selectedWorkflow === 'clone' || selectedWorkflow === 'plasmidQc' || selectedWorkflow === 'constructScreening' || isEpi2meWave1WorkflowKey(selectedWorkflow)
         ? [{ key: 'pod5' as const, label: 'POD5 raw reads' }, rawSignalOption, { key: 'bam' as const, label: 'Existing BAM' }, { key: 'fastq' as const, label: 'FASTQ reads' }]
         : selectedWorkflow === 'modified'
             ? [{ key: 'pod5' as const, label: 'POD5 raw reads' }, rawSignalOption, { key: 'bam' as const, label: 'Existing BAM with MM/ML tags' }]
@@ -416,6 +433,7 @@ export function useNanoporeTemplateState(initialValues?: Record<string, unknown>
         reviewModelLabel: inputSource === 'pod5' ? doradoModel.toUpperCase() : 'N/A',
         reviewGpuLabel: computeReviewGpuLabel(inputSource, effectiveDoradoDevice, executionTargetId, pinnedGpus),
         reviewReferenceLabel: refs.requiresReference ? (reviewReferenceReady ? 'REFERENCE READY' : 'REFERENCE REQUIRED') : 'REFERENCE OPTIONAL',
+        epi2meWave1Params, updateEpi2meWave1Param, epi2meWave1Payload,
         inputOptions, selectedInputKey,
         refs,
         submission,

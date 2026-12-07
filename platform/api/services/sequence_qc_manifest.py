@@ -50,6 +50,12 @@ SCHEMA_BY_KIND = {
     "comparison_panel_summary": "bms.ngs.comparison-attribution-summary.v1",
     "comparison_panel_alignment_bam": "bms.ngs.comparison-panel-alignment-bam.v1",
     "comparison_panel_alignment_bai": "bms.ngs.comparison-panel-alignment-index.v1",
+    "epi2me_report": "sequence_qc.epi2me_report.v1",
+    "epi2me_adapter_summary": "biomodstack.epi2me_workflow_adapter.v1",
+    "epi2me_runtime_provenance": "biomodstack.epi2me_workflow_runtime_provenance.v1",
+    "variant_vcf": "sequence_qc.variant_vcf.v1",
+    "assembly_fasta": "sequence_qc.assembly_fasta.v1",
+    "raw_signal_link": "sequence_qc.raw_signal_link.v1",
 }
 
 ARTIFACT_STATES = {

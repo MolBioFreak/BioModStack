@@ -43,6 +43,9 @@ export const MODE_DISPLAY_NAMES: Record<string, string> = {
     'methylation_analysis': 'Nanopore Methylation',
     'nanopore_methylation': 'Nanopore Methylation',
     'frustratometer_analysis': 'Frustration Analysis',
+    'wf_bacterial_genomes': 'EPI2ME Bacterial Genomes',
+    'wf_amplicon': 'EPI2ME Amplicon',
+    'wf_aav_qc': 'EPI2ME AAV QC',
 };
 
 // Model display names (job.model_id -> human readable)
@@ -74,6 +77,9 @@ export const MODEL_DISPLAY_NAMES: Record<string, string> = {
     'caliby_experimental': 'Caliby Experimental',
     'caliby': 'Caliby',
     'pytorch_frustratometer': 'PyTorch Frustratometer',
+    'wf_bacterial_genomes': 'EPI2ME Bacterial Genomes',
+    'wf_amplicon': 'EPI2ME Amplicon',
+    'wf_aav_qc': 'EPI2ME AAV QC',
 };
 
 // Pipeline stage display names
@@ -134,6 +140,15 @@ export const STAGE_DISPLAY_NAMES: Record<string, string> = {
     'fastqmultimerqc': 'Multimer QC',
     'wf_clone_validation': 'wf-clone-validation',
     'wf-clone-validation': 'wf-clone-validation',
+    'runbacterialgenomes': 'EPI2ME Bacterial Genomes',
+    'wf_bacterial_genomes': 'EPI2ME Bacterial Genomes',
+    'wf-bacterial-genomes': 'EPI2ME Bacterial Genomes',
+    'runamplicon': 'EPI2ME Amplicon',
+    'wf_amplicon': 'EPI2ME Amplicon',
+    'wf-amplicon': 'EPI2ME Amplicon',
+    'runaavqc': 'EPI2ME AAV QC',
+    'wf_aav_qc': 'EPI2ME AAV QC',
+    'wf-aav-qc': 'EPI2ME AAV QC',
 };
 
 /**

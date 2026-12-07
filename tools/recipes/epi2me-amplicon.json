@@ -1,0 +1,44 @@
+{
+  "schema": "bms.tool-recipe.v1",
+  "id": "epi2me-amplicon",
+  "name": "EPI2ME Amplicon runtime (wf-amplicon v1.2.2)",
+  "label": "starting-point",
+  "modules": [
+    "ont"
+  ],
+  "upstream": {
+    "homepage": "https://github.com/epi2me-labs/wf-amplicon",
+    "also": [
+      "https://github.com/nanoporetech/medaka"
+    ]
+  },
+  "notes": "Provisions pinned EPI2ME wf-amplicon v1.2.2 source, required containers (wf-common, wf-amplicon, medaka), and Nextflow 25.10.0 offline runtime via scripts/provision_epi2me_runtime.py.",
+  "images": [
+    {
+      "filename": "epi2me-amplicon-v1.2.2",
+      "approx_size_gb": 4,
+      "script": {
+        "argv": [
+          "python3",
+          "scripts/provision_epi2me_runtime.py",
+          "--lock",
+          "config/ngs/epi2me/wf_amplicon.lock.json"
+        ],
+        "check_argv": [
+          "python3",
+          "scripts/validate_epi2me_runtime.py",
+          "--lock",
+          "config/ngs/epi2me/wf_amplicon.lock.json",
+          "--check-installed"
+        ]
+      },
+      "sources": [
+        "docker://ontresearch/wf-common:shafdd79f8e4a6faad77513c36f623693977b92b08e",
+        "docker://ontresearch/wf-amplicon:sha0ba67476938520e6f132759780d0a0e902925c59",
+        "docker://ontresearch/medaka:shacf8338462607b17b1d68dbce212cb93daea50bad",
+        "https://github.com/nextflow-io/nextflow/releases/download/v25.10.0/nextflow",
+        "https://www.nextflow.io/releases/v25.10.0/nextflow-25.10.0-one.jar"
+      ]
+    }
+  ]
+}

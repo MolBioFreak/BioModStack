@@ -336,6 +336,15 @@ export const STAGE_LABELS: Record<string, string> = {
     runclonevalidation: 'wf-clone-validation',
     'wf-clone-validation': 'wf-clone-validation',
     wf_clone_validation: 'wf-clone-validation',
+    runbacterialgenomes: 'EPI2ME Bacterial Genomes',
+    'wf-bacterial-genomes': 'EPI2ME Bacterial Genomes',
+    wf_bacterial_genomes: 'EPI2ME Bacterial Genomes',
+    runamplicon: 'EPI2ME Amplicon',
+    'wf-amplicon': 'EPI2ME Amplicon',
+    wf_amplicon: 'EPI2ME Amplicon',
+    runaavqc: 'EPI2ME AAV QC',
+    'wf-aav-qc': 'EPI2ME AAV QC',
+    wf_aav_qc: 'EPI2ME AAV QC',
 };
 
 export const STATUS_OPTIONS = ['all', 'queued', 'running', 'completed', 'failed', 'cancelled'];

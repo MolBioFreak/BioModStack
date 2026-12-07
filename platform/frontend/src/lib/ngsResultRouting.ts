@@ -17,6 +17,9 @@ const NGS_MODEL_IDS = new Set([
     'ont_fastq_qc',
     'ont_pooled_reference_assignment',
     'wf_clone_validation',
+    'wf_bacterial_genomes',
+    'wf_amplicon',
+    'wf_aav_qc',
 ]);
 
 const NGS_WORKFLOW_IDS = new Set([
@@ -38,6 +41,15 @@ const NGS_WORKFLOW_IDS = new Set([
     'pooled-reference-assignment',
     'wf_clone',
     'clone_validation',
+    'wf_bacterial_genomes',
+    'wf-bacterial-genomes',
+    'bacterial_genomes',
+    'wf_amplicon',
+    'wf-amplicon',
+    'amplicon',
+    'wf_aav_qc',
+    'wf-aav-qc',
+    'aav_qc',
 ]);
 
 const LEGACY_NGS_MODES = new Set([

@@ -488,6 +488,9 @@ WORKFLOW_ENTRYPOINTS: Dict[str, str] = {
     "ont_fastq_qc": "workflows/ngs/ont_fastq_qc.nf",
     "ont_pooled_reference_assignment": "workflows/ngs/ont_pooled_reference_assignment.nf",
     "wf_clone_validation": "workflows/ngs/wf_clone_validation.nf",
+    "wf_bacterial_genomes": "workflows/ngs/epi2me_workflow.nf",
+    "wf_amplicon": "workflows/ngs/epi2me_workflow.nf",
+    "wf_aav_qc": "workflows/ngs/epi2me_workflow.nf",
     "region_redesign": "workflows/region_redesign.nf",
     "denovo_generation": "workflows/denovo_generation.nf",
 
@@ -2699,6 +2702,8 @@ def _map_nextflow_process_to_stage(raw_stage: str) -> str:
         or 'wf-clone' in stage_clean
     ):
         stage = 'wf_clone_validation'
+    elif 'runepi2meworkflow' in stage_clean or 'epi2me' in stage_clean:
+        stage = 'epi2me_workflow'
     return stage
 
 
@@ -6681,6 +6686,12 @@ def compile_nextflow_invocation(
         ('nanopore', 'pooled_reference_assignment'): 'ont_pooled_reference_assignment',
         ('nanopore', 'wf_clone_validation'): 'wf_clone_validation',
         ('nanopore', 'clone_validation'): 'wf_clone_validation',
+        ('nanopore', 'wf_bacterial_genomes'): 'wf_bacterial_genomes',
+        ('nanopore', 'bacterial_genomes'): 'wf_bacterial_genomes',
+        ('nanopore', 'wf_amplicon'): 'wf_amplicon',
+        ('nanopore', 'amplicon'): 'wf_amplicon',
+        ('nanopore', 'wf_aav_qc'): 'wf_aav_qc',
+        ('nanopore', 'aav_qc'): 'wf_aav_qc',
         # Protenix structure prediction
         ('protenix', 'predict'): 'protenix',
         ('protenix', 'complex'): 'protenix',
@@ -6890,7 +6901,8 @@ def compile_nextflow_invocation(
         if (model_id == 'opendde' and mode in {'predict', 'complex'}) or str(params.get('pred_method') or '').strip().lower() in {'opendde', 'opendde_v2', 'opendde_v2_co'}:
             params['pred_method'] = 'opendde'
 
-    if model_id == 'nanopore' or str(effective_profile).startswith('ont_') or effective_profile == 'nanopore_methylation':
+    from services.ont_ngs_contract import EPI2ME_LABS_WORKFLOW_IDS, EPI2ME_LOCK_PATHS
+    if model_id == 'nanopore' or str(effective_profile).startswith('ont_') or effective_profile == 'nanopore_methylation' or effective_profile in EPI2ME_LABS_WORKFLOW_IDS:
         effective_profile = resolve_ont_workflow_alias(effective_profile)
         params = normalize_ont_launch_params(effective_profile, params)
         params['workflow_id'] = effective_profile
@@ -6906,6 +6918,11 @@ def compile_nextflow_invocation(
             # Carry the installed engine selection into the plan and argv. The
             # task must not invent a different cache after inventory selected it.
             params['wf_clone_nxf_home'] = str(resolve_nextflow_home(params.get('wf_clone_nxf_home')))
+        if effective_profile in EPI2ME_LABS_WORKFLOW_IDS:
+            from scripts.validate_epi2me_runtime import resolve_nextflow_home as resolve_epi2me_nxf_home
+            params['epi2me_workflow_id'] = effective_profile
+            params['epi2me_runtime_lock'] = str(EPI2ME_LOCK_PATHS[effective_profile])
+            params['epi2me_nxf_home'] = str(resolve_epi2me_nxf_home(params.get('epi2me_nxf_home')))
     is_fastq_only_ont_command = (
         effective_profile == 'ont_fastq_qc'
         and str(params.get('ont_input_mode') or params.get('input_mode') or '').strip() == 'fastq'
@@ -6960,8 +6977,11 @@ def compile_nextflow_invocation(
     # Handle GPU priority forcing
     gpu_priority = params.get('gpu_priority', 'auto')
     
-    profile = (effective_profile if effective_profile == 'workstation_ryzen7960x'
-               else f"{effective_profile},workstation_ryzen7960x")
+    if effective_profile in EPI2ME_LABS_WORKFLOW_IDS:
+        profile = 'wf_clone_validation,workstation_ryzen7960x'
+    else:
+        profile = (effective_profile if effective_profile == 'workstation_ryzen7960x'
+                   else f"{effective_profile},workstation_ryzen7960x")
 
     if model_id == 'molecular_dynamics':
         profile = {

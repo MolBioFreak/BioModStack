@@ -34,6 +34,9 @@ ONT_WORKFLOW_MODEL_MODES: dict[str, str] = {
     "ont_fastq_qc": "fastq_qc",
     "ont_pooled_reference_assignment": "pooled_reference_assignment",
     "wf_clone_validation": "clone_validation",
+    "wf_bacterial_genomes": "bacterial_genomes",
+    "wf_amplicon": "amplicon",
+    "wf_aav_qc": "aav_qc",
 }
 
 ONT_PRIMARY_INPUT_KEYS: dict[str, str] = {
@@ -303,6 +306,10 @@ def job_create_for_ont_submit(
         "wf_clone_regions_bedfile": False,
         "sample_sheet": False,
         "duplex_pairs": False,
+        "blow5_path": False,
+        "epi2me_ref_host": False,
+        "epi2me_ref_helper": False,
+        "epi2me_ref_rep_cap": False,
     }
     for key, is_directory in path_contract.items():
         if str(params.get(key) or "").strip():

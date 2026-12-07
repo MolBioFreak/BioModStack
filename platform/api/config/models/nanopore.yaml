@@ -27,6 +27,9 @@ workflow_family:
     - ont_fastq_qc
     - ont_pooled_reference_assignment
     - wf_clone_validation
+    - wf_bacterial_genomes
+    - wf_amplicon
+    - wf_aav_qc
 
 quality_modes:
   molecule_types:
@@ -77,6 +80,7 @@ outputs:
   - json
   - html
   - fasta
+  - vcf
 
 sequence_qc_contract:
   manifest: qc_manifest.json
@@ -306,6 +310,78 @@ modes:
       - single_ref_split_min_mapq
       - single_ref_split_min_segment_bp
       - single_ref_split_max_query_gap_bp
+
+  - id: bacterial_genomes
+    name: EPI2ME Bacterial Genomes
+    description: Lock-driven EPI2ME wf-bacterial-genomes (v2.0.2) assembly, polishing, and QC with BMS POD5/BLOW5 raw-signal provenance.
+    params:
+      - pod5_dir
+      - bam_path
+      - fastq_path
+      - reference_fasta
+      - blow5_path
+      - dorado_model
+      - dorado_device
+      - min_qscore
+      - trim_adapters
+      - modified_bases
+      - run_modkit
+      - epi2me_sample
+      - epi2me_include_optional_containers
+      - epi2me_isolate
+      - epi2me_run_prokka
+      - epi2me_run_bakta
+      - epi2me_run_amr
+      - epi2me_run_mlst
+      - epi2me_flye_genome_size
+
+  - id: amplicon
+    name: EPI2ME Amplicon
+    description: Lock-driven EPI2ME wf-amplicon (v1.2.2) consensus, variant calling, and QC with BMS POD5/BLOW5 raw-signal provenance.
+    params:
+      - pod5_dir
+      - bam_path
+      - fastq_path
+      - reference_fasta
+      - blow5_path
+      - dorado_model
+      - dorado_device
+      - min_qscore
+      - trim_adapters
+      - modified_bases
+      - run_modkit
+      - epi2me_sample
+      - epi2me_include_optional_containers
+      - epi2me_min_len
+      - epi2me_max_len
+      - epi2me_min_qscore
+      - epi2me_variant_calling
+      - epi2me_medaka_model
+
+  - id: aav_qc
+    name: EPI2ME AAV QC
+    description: Lock-driven EPI2ME wf-aav-qc (v1.3.2) AAV ITR/transgene truncation and packaging QC with BMS POD5/BLOW5 raw-signal provenance.
+    params:
+      - pod5_dir
+      - bam_path
+      - fastq_path
+      - reference_fasta
+      - blow5_path
+      - dorado_model
+      - dorado_device
+      - min_qscore
+      - trim_adapters
+      - modified_bases
+      - run_modkit
+      - epi2me_sample
+      - epi2me_include_optional_containers
+      - epi2me_itr1_start
+      - epi2me_itr1_end
+      - epi2me_itr2_start
+      - epi2me_itr2_end
+      - epi2me_ref_host
+      - epi2me_ref_helper
+      - epi2me_ref_rep_cap
 
 params:
   - name: pod5_dir
@@ -714,6 +790,139 @@ params:
     default: 500
     minimum: 0
     maximum: 1000000
+
+  - name: blow5_path
+    type: file
+    description: Optional BLOW5/SLOW5 raw-signal archive linked for squiggle inspection
+    required: false
+
+  - name: epi2me_sample
+    type: string
+    description: Optional sample identifier passed to EPI2ME Labs workflows
+    required: false
+
+  - name: epi2me_include_optional_containers
+    type: boolean
+    description: Require optional EPI2ME containers during runtime validation
+    required: false
+    default: false
+
+  - name: epi2me_isolate
+    type: boolean
+    description: Enable isolate assembly mode for wf-bacterial-genomes
+    required: false
+    default: true
+
+  - name: epi2me_run_prokka
+    type: boolean
+    description: Run Prokka annotation in wf-bacterial-genomes
+    required: false
+    default: false
+
+  - name: epi2me_run_bakta
+    type: boolean
+    description: Run Bakta annotation in wf-bacterial-genomes
+    required: false
+    default: false
+
+  - name: epi2me_run_amr
+    type: boolean
+    description: Run AMR gene screening in wf-bacterial-genomes
+    required: false
+    default: false
+
+  - name: epi2me_run_mlst
+    type: boolean
+    description: Run MLST typing in wf-bacterial-genomes
+    required: false
+    default: false
+
+  - name: epi2me_flye_genome_size
+    type: string
+    description: Optional Flye estimated genome size for wf-bacterial-genomes (e.g. 5m)
+    required: false
+
+  - name: epi2me_min_len
+    type: integer
+    description: Minimum read length filter for wf-amplicon
+    required: false
+    default: 100
+    minimum: 0
+    maximum: 1000000
+
+  - name: epi2me_max_len
+    type: integer
+    description: Maximum read length filter for wf-amplicon
+    required: false
+    default: 10000
+    minimum: 1
+    maximum: 10000000
+
+  - name: epi2me_min_qscore
+    type: integer
+    description: Minimum read Q-score filter for wf-amplicon
+    required: false
+    default: 10
+    minimum: 0
+    maximum: 60
+
+  - name: epi2me_variant_calling
+    type: boolean
+    description: Enable Medaka variant calling in wf-amplicon
+    required: false
+    default: true
+
+  - name: epi2me_medaka_model
+    type: string
+    description: Optional Medaka model override for wf-amplicon
+    required: false
+
+  - name: epi2me_itr1_start
+    type: integer
+    description: Start coordinate of ITR1 on the AAV transgene plasmid
+    required: false
+    default: 1
+    minimum: 0
+    maximum: 1000000
+
+  - name: epi2me_itr1_end
+    type: integer
+    description: End coordinate of ITR1 on the AAV transgene plasmid
+    required: false
+    default: 145
+    minimum: 1
+    maximum: 1000000
+
+  - name: epi2me_itr2_start
+    type: integer
+    description: Start coordinate of ITR2 on the AAV transgene plasmid
+    required: false
+    default: 2000
+    minimum: 0
+    maximum: 1000000
+
+  - name: epi2me_itr2_end
+    type: integer
+    description: End coordinate of ITR2 on the AAV transgene plasmid
+    required: false
+    default: 2145
+    minimum: 1
+    maximum: 1000000
+
+  - name: epi2me_ref_host
+    type: file
+    description: Optional host genome reference FASTA for wf-aav-qc
+    required: false
+
+  - name: epi2me_ref_helper
+    type: file
+    description: Optional helper plasmid reference FASTA for wf-aav-qc
+    required: false
+
+  - name: epi2me_ref_rep_cap
+    type: file
+    description: Optional Rep/Cap plasmid reference FASTA for wf-aav-qc
+    required: false
 
 enabled: true
 experimental: true

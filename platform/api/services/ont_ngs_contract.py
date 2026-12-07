@@ -27,6 +27,11 @@ ANALYSIS_OWNER = "nextflow_analysis"
 DEVICE_CONTROL_OWNER = "bms_service_api"
 MANIFEST_SCHEMA = "sequence_qc.manifest.v1"
 DORADO_LOCK_PATH = Path(__file__).resolve().parents[3] / "config" / "ngs" / "dorado_v2.1.2.lock.json"
+EPI2ME_LABS_WORKFLOW_IDS = frozenset({"wf_bacterial_genomes", "wf_amplicon", "wf_aav_qc"})
+EPI2ME_LOCK_PATHS: dict[str, Path] = {
+    wf_id: Path(__file__).resolve().parents[3] / "config" / "ngs" / "epi2me" / f"{wf_id}.lock.json"
+    for wf_id in sorted(EPI2ME_LABS_WORKFLOW_IDS)
+}
 
 
 def normalized_fasta_sequence_identity(path: Path) -> tuple[str, int]:
@@ -195,6 +200,12 @@ ONT_SEQUENCE_QC_MANIFEST_CONTRACT: dict[str, Any] = {
         "comparison_panel_summary",
         "comparison_panel_alignment_bam",
         "comparison_panel_alignment_bai",
+        "epi2me_report",
+        "epi2me_adapter_summary",
+        "epi2me_runtime_provenance",
+        "variant_vcf",
+        "assembly_fasta",
+        "raw_signal_link",
     ),
     "path_policy": "manifest_relative_only",
     "unavailable_policy": "optional_artifacts_use_state_without_fake_paths",
@@ -400,6 +411,48 @@ CANONICAL_ONT_WORKFLOWS: dict[str, OntWorkflowSpec] = {
         ),
         lifecycle="seed",
     ),
+    "wf_bacterial_genomes": OntWorkflowSpec(
+        workflow_id="wf_bacterial_genomes",
+        display_name="EPI2ME Bacterial Genomes",
+        description="Lock-driven EPI2ME wf-bacterial-genomes (v2.0.2) assembly, polishing, and QC with BMS POD5/BLOW5 raw-signal provenance and optional Modkit.",
+        input_modes=("pod5", "bam", "fastq"),
+        artifact_kinds=(
+            "raw_reads", "basecall_reads", "alignment_bam", "alignment_bai",
+            "variant_vcf", "assembly_fasta", "epi2me_report", "epi2me_adapter_summary",
+            "epi2me_runtime_provenance", "igv_track_config", "raw_signal_link",
+            "modkit_summary", "methylation_bed",
+        ),
+        artifact_conditions=(("run_modkit=true", ("modkit_summary", "methylation_bed")),),
+        lifecycle="seed",
+    ),
+    "wf_amplicon": OntWorkflowSpec(
+        workflow_id="wf_amplicon",
+        display_name="EPI2ME Amplicon",
+        description="Lock-driven EPI2ME wf-amplicon (v1.2.2) consensus, variant calling, and QC with BMS POD5/BLOW5 raw-signal provenance and optional Modkit.",
+        input_modes=("pod5", "bam", "fastq"),
+        artifact_kinds=(
+            "raw_reads", "basecall_reads", "alignment_bam", "alignment_bai",
+            "variant_vcf", "assembly_fasta", "epi2me_report", "epi2me_adapter_summary",
+            "epi2me_runtime_provenance", "igv_track_config", "raw_signal_link",
+            "modkit_summary", "methylation_bed",
+        ),
+        artifact_conditions=(("run_modkit=true", ("modkit_summary", "methylation_bed")),),
+        lifecycle="seed",
+    ),
+    "wf_aav_qc": OntWorkflowSpec(
+        workflow_id="wf_aav_qc",
+        display_name="EPI2ME AAV QC",
+        description="Lock-driven EPI2ME wf-aav-qc (v1.3.2) AAV ITR/transgene truncation and packaging QC with BMS POD5/BLOW5 raw-signal provenance and optional Modkit.",
+        input_modes=("pod5", "bam", "fastq"),
+        artifact_kinds=(
+            "raw_reads", "basecall_reads", "alignment_bam", "alignment_bai",
+            "variant_vcf", "assembly_fasta", "epi2me_report", "epi2me_adapter_summary",
+            "epi2me_runtime_provenance", "igv_track_config", "raw_signal_link",
+            "modkit_summary", "methylation_bed",
+        ),
+        artifact_conditions=(("run_modkit=true", ("modkit_summary", "methylation_bed")),),
+        lifecycle="seed",
+    ),
 }
 
 CANONICAL_ONT_WORKFLOW_IDS = tuple(CANONICAL_ONT_WORKFLOWS)
@@ -415,6 +468,12 @@ ONT_WORKFLOW_ALIASES = {
     "pooled-reference-assignment": "ont_pooled_reference_assignment",
     "wf_clone": "wf_clone_validation",
     "clone_validation": "wf_clone_validation",
+    "bacterial_genomes": "wf_bacterial_genomes",
+    "wf-bacterial-genomes": "wf_bacterial_genomes",
+    "amplicon": "wf_amplicon",
+    "wf-amplicon": "wf_amplicon",
+    "aav_qc": "wf_aav_qc",
+    "wf-aav-qc": "wf_aav_qc",
 }
 
 
@@ -490,6 +549,40 @@ WORKFLOW_DEFAULTS: dict[str, dict[str, Any]] = {
         "run_assembly": True,
         "modified_bases": "none",
         **WF_CLONE_DEFAULTS,
+    },
+    "wf_bacterial_genomes": {
+        "ont_molecule_type": "dna",
+        "run_modkit": False,
+        "run_fastq_qc": False,
+        "modified_bases": "none",
+        "epi2me_include_optional_containers": False,
+        "epi2me_isolate": True,
+        "epi2me_run_prokka": False,
+        "epi2me_run_bakta": False,
+        "epi2me_run_amr": False,
+        "epi2me_run_mlst": False,
+    },
+    "wf_amplicon": {
+        "ont_molecule_type": "dna",
+        "run_modkit": False,
+        "run_fastq_qc": False,
+        "modified_bases": "none",
+        "epi2me_include_optional_containers": False,
+        "epi2me_min_len": 100,
+        "epi2me_max_len": 10000,
+        "epi2me_min_qscore": 10,
+        "epi2me_variant_calling": True,
+    },
+    "wf_aav_qc": {
+        "ont_molecule_type": "dna",
+        "run_modkit": False,
+        "run_fastq_qc": False,
+        "modified_bases": "none",
+        "epi2me_include_optional_containers": False,
+        "epi2me_itr1_start": 1,
+        "epi2me_itr1_end": 145,
+        "epi2me_itr2_start": 2000,
+        "epi2me_itr2_end": 2145,
     },
 }
 
@@ -824,6 +917,42 @@ def normalize_ont_launch_params(workflow_id: str, params: Mapping[str, Any] | No
     elif canonical_id == "wf_clone_validation":
         normalized["run_assembly"] = True
         _normalize_wf_clone_controls(normalized)
+    elif canonical_id in EPI2ME_LABS_WORKFLOW_IDS:
+        normalized["epi2me_workflow_id"] = canonical_id
+        normalized["epi2me_include_optional_containers"] = setting_bool("epi2me_include_optional_containers", False)
+        if canonical_id == "wf_bacterial_genomes":
+            for flag, default in (("epi2me_isolate", True), ("epi2me_run_prokka", False), ("epi2me_run_bakta", False), ("epi2me_run_amr", False), ("epi2me_run_mlst", False)):
+                normalized[flag] = setting_bool(flag, default)
+            if normalized.get("epi2me_flye_genome_size") is not None:
+                raw_size = str(normalized["epi2me_flye_genome_size"]).strip()
+                if raw_size and not re.fullmatch(r"[0-9]+(?:\.[0-9]+)?[kKmMgG]?", raw_size):
+                    raise ValueError("epi2me_flye_genome_size must be a positive size like 5m or 5000000")
+                if raw_size:
+                    normalized["epi2me_flye_genome_size"] = raw_size
+                else:
+                    normalized.pop("epi2me_flye_genome_size", None)
+        elif canonical_id == "wf_amplicon":
+            min_len = setting_int("epi2me_min_len", 100, 0, 1_000_000)
+            max_len = setting_int("epi2me_max_len", 10000, 1, 10_000_000)
+            if min_len > max_len:
+                raise ValueError("epi2me_min_len must be less than or equal to epi2me_max_len")
+            normalized["epi2me_min_len"] = min_len
+            normalized["epi2me_max_len"] = max_len
+            normalized["epi2me_min_qscore"] = setting_int("epi2me_min_qscore", 10, 0, 60)
+            normalized["epi2me_variant_calling"] = setting_bool("epi2me_variant_calling", True)
+        elif canonical_id == "wf_aav_qc":
+            itr1_start = setting_int("epi2me_itr1_start", 1, 0, 1_000_000)
+            itr1_end = setting_int("epi2me_itr1_end", 145, 1, 1_000_000)
+            itr2_start = setting_int("epi2me_itr2_start", 2000, 0, 1_000_000)
+            itr2_end = setting_int("epi2me_itr2_end", 2145, 1, 1_000_000)
+            if itr1_start >= itr1_end:
+                raise ValueError("epi2me_itr1_start must be less than epi2me_itr1_end")
+            if itr2_start >= itr2_end:
+                raise ValueError("epi2me_itr2_start must be less than epi2me_itr2_end")
+            normalized["epi2me_itr1_start"] = itr1_start
+            normalized["epi2me_itr1_end"] = itr1_end
+            normalized["epi2me_itr2_start"] = itr2_start
+            normalized["epi2me_itr2_end"] = itr2_end
 
     reference_topology = normalized.get("reference_topology")
     if reference_topology in (None, ""):

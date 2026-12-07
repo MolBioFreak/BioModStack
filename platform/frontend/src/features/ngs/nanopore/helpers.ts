@@ -292,6 +292,9 @@ export function createPooledTarget(index: number): PooledTargetDraft {
 
 export function resolveInitialWorkflow(initialValues?: Record<string, unknown>): WorkflowKey {
     if (isNanoporeWorkflowKey(initialValues?.selectedWorkflow)) return initialValues.selectedWorkflow;
+    if (initialValues?.ontWorkflowId === 'wf_bacterial_genomes') return 'bacterialGenomes';
+    if (initialValues?.ontWorkflowId === 'wf_amplicon') return 'amplicon';
+    if (initialValues?.ontWorkflowId === 'wf_aav_qc') return 'aavQc';
     if (initialValues?.selectedWorkflow === 'constructScreening' || initialValues?.ontWorkflowId === 'ont_construct_screening') return 'constructScreening';
     if (initialValues?.selectedWorkflow === 'fastqQc' || initialValues?.ontWorkflowId === 'ont_fastq_qc') return 'fastqQc';
     if (initialValues?.runAssembly === true || initialValues?.ontWorkflowId === 'wf_clone_validation') return 'clone';
@@ -305,6 +308,9 @@ export function resolveInitialWorkflow(initialValues?: Record<string, unknown>):
 }
 
 export function resolveWorkflowId(selectedWorkflow: WorkflowKey): string {
+    if (selectedWorkflow === 'bacterialGenomes') return 'wf_bacterial_genomes';
+    if (selectedWorkflow === 'amplicon') return 'wf_amplicon';
+    if (selectedWorkflow === 'aavQc') return 'wf_aav_qc';
     if (selectedWorkflow === 'clone') return 'wf_clone_validation';
     if (selectedWorkflow === 'constructScreening') return 'ont_construct_screening';
     if (selectedWorkflow === 'fastqQc') return 'ont_fastq_qc';
@@ -319,6 +325,9 @@ export function polyAFlank(value: string): string {
 }
 
 export function computeReviewWorkflowLabel(selectedWorkflow: WorkflowKey): string {
+    if (selectedWorkflow === 'bacterialGenomes') return 'EPI2ME BACTERIAL GENOMES';
+    if (selectedWorkflow === 'amplicon') return 'EPI2ME AMPLICON';
+    if (selectedWorkflow === 'aavQc') return 'EPI2ME AAV QC';
     if (selectedWorkflow === 'constructScreening') return 'CONSTRUCT SCREENING';
     if (selectedWorkflow === 'plasmidQc') return 'PLASMID QC';
     if (selectedWorkflow === 'fastqQc') return 'ONT FASTQ QC';
@@ -343,4 +352,95 @@ export function computeReviewGpuLabel(
     }
     if (executionTargetId) return 'WORKER SCHEDULER';
     return pinnedGpus.length === 1 ? `GPU ${pinnedGpus[0]}` : 'AUTO GPU';
+}
+
+export interface Epi2meWave1ParamsState {
+    epi2me_isolates: boolean;
+    epi2me_reference_based: boolean;
+    epi2me_sample_sheet: string;
+    epi2me_bed: string;
+    epi2me_min_read_length: string;
+    epi2me_max_read_length: string;
+    epi2me_number_of_amplicons: string;
+    epi2me_ref_host: string;
+    epi2me_ref_helper: string;
+    epi2me_ref_rep_cap: string;
+    epi2me_ref_transgene_plasmid: string;
+    epi2me_itr1_start: string;
+    epi2me_itr1_end: string;
+    epi2me_itr2_start: string;
+    epi2me_itr2_end: string;
+}
+
+function readOptionalNumericText(value: unknown): string {
+    if (typeof value === 'number' && Number.isFinite(value)) return String(value);
+    if (typeof value === 'string' && value.trim()) return value.trim();
+    return '';
+}
+
+function parseOptionalInteger(value: string): number | undefined {
+    const trimmed = value.trim();
+    if (!trimmed) return undefined;
+    const parsed = Number(trimmed);
+    return Number.isInteger(parsed) && parsed >= 0 ? parsed : undefined;
+}
+
+export function initialEpi2meWave1Params(initialValues?: Record<string, unknown>): Epi2meWave1ParamsState {
+    const v = initialValues ?? {};
+    return {
+        epi2me_isolates: v.epi2me_isolates !== false,
+        epi2me_reference_based: v.epi2me_reference_based === true,
+        epi2me_sample_sheet: typeof v.epi2me_sample_sheet === 'string' ? v.epi2me_sample_sheet : '',
+        epi2me_bed: typeof v.epi2me_bed === 'string' ? v.epi2me_bed : '',
+        epi2me_min_read_length: readOptionalNumericText(v.epi2me_min_read_length),
+        epi2me_max_read_length: readOptionalNumericText(v.epi2me_max_read_length),
+        epi2me_number_of_amplicons: readOptionalNumericText(v.epi2me_number_of_amplicons),
+        epi2me_ref_host: typeof v.epi2me_ref_host === 'string' ? v.epi2me_ref_host : '',
+        epi2me_ref_helper: typeof v.epi2me_ref_helper === 'string' ? v.epi2me_ref_helper : '',
+        epi2me_ref_rep_cap: typeof v.epi2me_ref_rep_cap === 'string' ? v.epi2me_ref_rep_cap : '',
+        epi2me_ref_transgene_plasmid: typeof v.epi2me_ref_transgene_plasmid === 'string' ? v.epi2me_ref_transgene_plasmid : '',
+        epi2me_itr1_start: readOptionalNumericText(v.epi2me_itr1_start),
+        epi2me_itr1_end: readOptionalNumericText(v.epi2me_itr1_end),
+        epi2me_itr2_start: readOptionalNumericText(v.epi2me_itr2_start),
+        epi2me_itr2_end: readOptionalNumericText(v.epi2me_itr2_end),
+    };
+}
+
+export function buildEpi2meWave1Payload(
+    selectedWorkflow: WorkflowKey,
+    state: Epi2meWave1ParamsState,
+): Record<string, string | number | boolean> {
+    if (selectedWorkflow === 'bacterialGenomes') {
+        const sampleSheet = state.epi2me_sample_sheet.trim();
+        return {
+            epi2me_isolates: state.epi2me_isolates,
+            epi2me_reference_based: state.epi2me_reference_based,
+            ...(sampleSheet ? { epi2me_sample_sheet: sampleSheet } : {}),
+        };
+    }
+    if (selectedWorkflow === 'amplicon') {
+        const bed = state.epi2me_bed.trim();
+        const minLen = parseOptionalInteger(state.epi2me_min_read_length);
+        const maxLen = parseOptionalInteger(state.epi2me_max_read_length);
+        const numAmplicons = parseOptionalInteger(state.epi2me_number_of_amplicons);
+        return {
+            ...(bed ? { epi2me_bed: bed } : {}),
+            ...(minLen !== undefined ? { epi2me_min_read_length: minLen } : {}),
+            ...(maxLen !== undefined ? { epi2me_max_read_length: maxLen } : {}),
+            ...(numAmplicons !== undefined ? { epi2me_number_of_amplicons: numAmplicons } : {}),
+        };
+    }
+    if (selectedWorkflow === 'aavQc') {
+        const out: Record<string, string | number | boolean> = {};
+        for (const key of ['epi2me_ref_host', 'epi2me_ref_helper', 'epi2me_ref_rep_cap', 'epi2me_ref_transgene_plasmid'] as const) {
+            const val = state[key].trim();
+            if (val) out[key] = val;
+        }
+        for (const key of ['epi2me_itr1_start', 'epi2me_itr1_end', 'epi2me_itr2_start', 'epi2me_itr2_end'] as const) {
+            const val = parseOptionalInteger(state[key]);
+            if (val !== undefined) out[key] = val;
+        }
+        return out;
+    }
+    return {};
 }

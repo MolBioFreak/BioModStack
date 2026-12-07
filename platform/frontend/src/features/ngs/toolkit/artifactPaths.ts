@@ -364,6 +364,9 @@ export function ontWorkflowDisplayName(workflowId: unknown, fallbackMode: string
         ont_methylation_analysis: 'ONT Methylation Analysis',
         ont_fastq_qc: 'ONT FASTQ QC',
         wf_clone_validation: 'wf-clone-validation',
+        wf_bacterial_genomes: 'EPI2ME Bacterial Genomes',
+        wf_amplicon: 'EPI2ME Amplicon',
+        wf_aav_qc: 'EPI2ME AAV QC',
     };
     return typeof workflowId === 'string' && labels[workflowId] ? labels[workflowId] : fallbackMode.replace(/_/g, ' ');
 }

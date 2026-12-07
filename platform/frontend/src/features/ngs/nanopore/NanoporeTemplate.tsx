@@ -4,6 +4,7 @@ import { ExecutionTargetPicker } from '../../../components/ExecutionTargetPicker
 import { NanoporeWorkflowChooser } from '../../../components/ngs/NanoporeWorkflowChooser';
 import { AnalysisSettingsSection } from './AnalysisSettingsSection';
 import { BasecallingSection } from './BasecallingSection';
+import { Epi2meWave1ParamsSection } from './Epi2meWave1ParamsSection';
 import { HistoricalReferencePanel } from './HistoricalReferencePanel';
 import { JobInputSection } from './JobInputSection';
 import { PathPickerModal } from './PathPickerModal';
@@ -361,6 +362,12 @@ export function NanoporeTemplate({ onBack, initialValues }: NanoporeTemplateProp
                             }}
                         />
                     </div>
+
+                    <Epi2meWave1ParamsSection
+                        selectedWorkflow={state.selectedWorkflow}
+                        params={state.epi2meWave1Params}
+                        onChange={state.updateEpi2meWave1Param}
+                    />
 
                     <ReviewSubmitBar
                         jobName={state.jobName}

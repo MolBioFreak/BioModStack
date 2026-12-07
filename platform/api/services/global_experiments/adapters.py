@@ -103,6 +103,9 @@ _NGS_MODEL_IDS = frozenset(
         "ont_plasmid_qc",
         "ont_construct_screening",
         "wf_clone_validation",
+        "wf_bacterial_genomes",
+        "wf_amplicon",
+        "wf_aav_qc",
     }
 )
 
