@@ -893,6 +893,15 @@ class ConservationProjectionRequest(BaseModel):
     chain: str | None = None
     artifact_id: str | None = None
     min_identity: float = Field(default=0.25, ge=0.0, le=1.0)
+    clade_a_label: str | None = Field(default=None, max_length=128)
+    clade_b_label: str | None = Field(default=None, max_length=128)
+    clade_a_patterns: list[str] | None = None
+    clade_b_patterns: list[str] | None = None
+    clade_a_sequence_ids: list[str] | None = None
+    clade_b_sequence_ids: list[str] | None = None
+    interface_residues: list[StrictInt] | None = None
+    outgroup_sequence_id: str | None = Field(default=None, max_length=255)
+    persist_to_stats_toolkit: bool = False
 
 
 @router.get('/projects/{project_id}/linkable-msas')
@@ -936,4 +945,13 @@ async def post_project_conservation_projection(
         chain=payload.chain,
         min_identity=payload.min_identity,
         artifact_id=payload.artifact_id,
+        clade_a_label=payload.clade_a_label,
+        clade_b_label=payload.clade_b_label,
+        clade_a_patterns=payload.clade_a_patterns,
+        clade_b_patterns=payload.clade_b_patterns,
+        clade_a_sequence_ids=payload.clade_a_sequence_ids,
+        clade_b_sequence_ids=payload.clade_b_sequence_ids,
+        interface_residues=payload.interface_residues,
+        outgroup_sequence_id=payload.outgroup_sequence_id,
+        persist_to_stats_toolkit=payload.persist_to_stats_toolkit,
     )
