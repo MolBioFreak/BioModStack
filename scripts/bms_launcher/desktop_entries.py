@@ -76,21 +76,38 @@ def _atomic_write(path: Path, content: str, mode: int) -> None:
 
 
 def install_theme_icons(project_root: Path, *, home: Path | None = None) -> list[str]:
-    """Install the real 256x256 PNG into the user's hicolor icon theme for Wayland/COSMIC."""
-    src_icon = project_root.resolve() / "platform" / "assets" / "icons" / "biomodstack_256.png"
-    if not src_icon.is_file():
+    """Install genuine PNGs into writable user icon-theme paths for Wayland/COSMIC."""
+    icons_root = project_root.resolve() / "platform" / "assets" / "icons"
+    src_256 = icons_root / "biomodstack_256.png"
+    src_128 = icons_root / "biomodstack_tray.png"
+    if not src_256.is_file():
         return []
-    raw = src_icon.read_bytes()
+    raw_256 = src_256.read_bytes()
+    raw_128 = src_128.read_bytes() if src_128.is_file() else raw_256
     base = (home or Path.home()).expanduser().resolve()
-    hicolor_dir = base / ".local" / "share" / "icons" / "hicolor"
-    apps_dir = hicolor_dir / "256x256" / "apps"
+    user_icons = base / ".local" / "share" / "icons"
+    hicolor_dir = user_icons / "hicolor"
     installed: list[str] = []
-    for name in ICON_THEME_NAMES:
-        dest = apps_dir / f"{name}.png"
-        _atomic_write_bytes(dest, raw, 0o644)
-        installed.append(str(dest))
+
+    def _try_write_set(target_dir: Path, data: bytes) -> bool:
+        wrote_any = False
+        for name in ICON_THEME_NAMES:
+            dest = target_dir / f"{name}.png"
+            try:
+                _atomic_write_bytes(dest, data, 0o644)
+                installed.append(str(dest))
+                wrote_any = True
+            except OSError:
+                continue
+        return wrote_any
+
+    wrote_256 = _try_write_set(hicolor_dir / "256x256" / "apps", raw_256)
+    _try_write_set(hicolor_dir / "128x128" / "apps", raw_128)
+    if not wrote_256:
+        _try_write_set(user_icons, raw_256)
+
     cache_tool = shutil.which("gtk-update-icon-cache")
-    if cache_tool:
+    if cache_tool and hicolor_dir.is_dir():
         try:
             subprocess.run(
                 [cache_tool, "-f", "-t", str(hicolor_dir)],

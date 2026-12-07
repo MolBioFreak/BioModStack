@@ -217,6 +217,20 @@ def test_launcher_icons_are_real_pngs_and_installed_to_hicolor(tmp_path: Path) -
     assert "Categories=Science;Biology;\n" in render_desktop_entry(REPO_ROOT)
     assert (fake_home / ".local" / "share" / "icons" / "hicolor" / "256x256" / "apps" / "org.biomodstack.launcher.png").is_file()
     assert (fake_home / ".local" / "share" / "icons" / "hicolor" / "256x256" / "apps" / "biomodstack.png").is_file()
+    assert (fake_home / ".local" / "share" / "icons" / "hicolor" / "128x128" / "apps" / "org.biomodstack.launcher.png").is_file()
+
+    # Read-only 256x256 dir must fall back cleanly to 128x128 + ~/.local/share/icons/
+    ro_home = tmp_path / "ro_home"
+    ro_256 = ro_home / ".local" / "share" / "icons" / "hicolor" / "256x256" / "apps"
+    ro_256.mkdir(parents=True)
+    ro_256.chmod(0o555)
+    try:
+        ro_installed = install_desktop_entries(REPO_ROOT, home=ro_home)
+        assert ro_installed["ok"] is True
+        assert (ro_home / ".local" / "share" / "icons" / "hicolor" / "128x128" / "apps" / "org.biomodstack.launcher.png").is_file()
+        assert (ro_home / ".local" / "share" / "icons" / "org.biomodstack.launcher.png").is_file()
+    finally:
+        ro_256.chmod(0o755)
 
 
 def test_window_tab_specs_have_non_empty_symbolic_icons() -> None:
