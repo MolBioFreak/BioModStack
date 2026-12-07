@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useState, type CSSProperties } from 'react';
 import type { GPUStatus, PerGpuFanStatus } from '../../lib/api';
 import {
     formatGpuProcessMemory,
@@ -81,17 +81,20 @@ export function GpuCompactProcessChips({ gpu }: { gpu: GPUStatus }) {
     const hiddenCount = Math.max(0, processes.length - visibleProcesses.length);
 
     return (
-        <div data-bms-gpu-process-chips="true" className="ml-auto flex min-w-0 flex-1 flex-wrap items-center justify-end gap-1.5">
+        <div
+            data-bms-gpu-process-chips="true"
+            className="flex min-w-[14rem] flex-[1_1_16rem] flex-wrap items-center justify-end gap-1.5"
+        >
             {visibleProcesses.map((process) => (
                 <div
                     key={`${process.pid}-${process.name}`}
-                    className="inline-flex min-w-0 max-w-[132px] items-center gap-1.5 rounded-lg border border-[var(--border-primary)] bg-[var(--surface-control-strong,var(--bg-tertiary))]/65 px-2 py-1"
+                    className="inline-flex min-w-0 max-w-[168px] items-center gap-1.5 overflow-hidden rounded-lg border border-[var(--border-primary)] bg-[var(--surface-control-strong,var(--bg-tertiary))]/65 px-2 py-1"
                 >
-                    <span className="truncate text-[10px] font-medium text-[var(--text-primary)]">
+                    <span className="min-w-0 flex-1 truncate text-[10px] font-medium text-[var(--text-primary)]">
                         {process.name}
                     </span>
                     <span
-                        className="inline-flex min-w-[3rem] items-center justify-center rounded-md px-1.5 py-0.5 text-center text-[9px] font-medium"
+                        className="inline-flex shrink-0 whitespace-nowrap items-center justify-center rounded-md px-1.5 py-0.5 text-center text-[9px] font-medium"
                         style={{
                             color: 'var(--accent-primary)',
                             backgroundColor: 'color-mix(in srgb, var(--accent-primary) 12%, transparent)',
@@ -103,7 +106,7 @@ export function GpuCompactProcessChips({ gpu }: { gpu: GPUStatus }) {
                 </div>
             ))}
             {hiddenCount > 0 ? (
-                <div className="inline-flex min-w-[2.1rem] items-center justify-center rounded-md border border-[var(--border-primary)] bg-[var(--surface-control-strong,var(--bg-tertiary))] px-2 py-1 text-[10px] font-medium text-[var(--text-secondary)]">
+                <div className="inline-flex shrink-0 min-w-[2.1rem] items-center justify-center rounded-md border border-[var(--border-primary)] bg-[var(--surface-control-strong,var(--bg-tertiary))] px-2 py-1 text-[10px] font-medium text-[var(--text-secondary)]">
                     +{hiddenCount}
                 </div>
             ) : null}
@@ -213,8 +216,8 @@ export function GpuInlinePowerControl({
                         onTouchEnd={commitPowerSlider}
                         onKeyUp={commitPowerSlider}
                         disabled={isPending}
-                        className="h-2 w-full min-w-0"
-                        style={{ accentColor: 'var(--warning)' }}
+                        className="h-3 w-full min-w-[5rem]"
+                        style={{ accentColor: 'var(--warning)', '--range-thumb': 'var(--warning)' } as CSSProperties}
                     />
                     <span className="w-9 text-right text-[10px] font-medium text-[var(--text-primary)]">
                         {powerDraftValue}
@@ -262,8 +265,8 @@ export function GpuInlinePowerControl({
                             onTouchEnd={commitFanSlider}
                             onKeyUp={commitFanSlider}
                             disabled={isPending || !fan.writable}
-                            className="h-2 w-full min-w-0 disabled:opacity-50"
-                            style={{ accentColor: 'var(--accent-primary)' }}
+                            className="h-3 w-full min-w-[5rem] disabled:opacity-50"
+                            style={{ accentColor: 'var(--accent-primary)', '--range-thumb': 'var(--accent-primary)' } as CSSProperties}
                         />
                         <span className="w-7 text-right text-[10px] font-medium text-[var(--text-primary)]">
                             {fanDraftValue}
@@ -276,7 +279,7 @@ export function GpuInlinePowerControl({
                 <button
                     type="button"
                     onClick={onToggleDisable}
-                    className="rounded px-2 py-1 text-[10px] font-medium transition-colors"
+                    className="ml-auto shrink-0 rounded px-2 py-1 text-[10px] font-medium transition-colors"
                     style={disabled ? {
                         color: 'var(--success)',
                         backgroundColor: 'color-mix(in srgb, var(--success) 14%, transparent)',

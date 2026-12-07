@@ -91,6 +91,49 @@ textarea:focus {
   outline-color: var(--accent-primary) !important;
 }
 
+/* Cross-engine range sliders (fixes invisible native tracks in WebKitGTK/Safari) */
+input[type="range"] {
+  -webkit-appearance: none;
+  appearance: none;
+  background: transparent;
+  cursor: pointer;
+}
+
+input[type="range"]::-webkit-slider-runnable-track {
+  height: 6px;
+  border-radius: 9999px;
+  background: color-mix(in srgb, var(--border-primary, #334155) 75%, var(--bg-tertiary, #1e293b));
+  border: 1px solid color-mix(in srgb, var(--border-secondary, #475569) 60%, transparent);
+}
+
+input[type="range"]::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 14px;
+  height: 14px;
+  margin-top: -5px;
+  border-radius: 9999px;
+  background: var(--range-thumb, var(--accent-primary, #38bdf8));
+  border: 2px solid var(--bg-primary, #0b1020);
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.45);
+}
+
+input[type="range"]::-moz-range-track {
+  height: 6px;
+  border-radius: 9999px;
+  background: color-mix(in srgb, var(--border-primary, #334155) 75%, var(--bg-tertiary, #1e293b));
+  border: 1px solid color-mix(in srgb, var(--border-secondary, #475569) 60%, transparent);
+}
+
+input[type="range"]::-moz-range-thumb {
+  width: 14px;
+  height: 14px;
+  border-radius: 9999px;
+  background: var(--range-thumb, var(--accent-primary, #38bdf8));
+  border: 2px solid var(--bg-primary, #0b1020);
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.45);
+}
+
 /* Binder surfaces use this legacy token in their border utilities. Without
    an explicit mapping, Tailwind 4 falls back to currentColor (near-white).
    Keep the alias local so unrelated workspaces retain their existing styles. */

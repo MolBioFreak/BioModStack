@@ -162,8 +162,10 @@ pub fn run() {
                 None => WebviewUrl::App("index.html".into()),
             };
 
+            let window_icon = tauri::image::Image::from_bytes(include_bytes!("../icons/icon.png"))?;
             let main_window = WebviewWindowBuilder::new(app, "main", initial_url)
                 .title("BioModStack")
+                .icon(window_icon)?
                 .inner_size(width, height)
                 .min_inner_size(MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT)
                 .initialization_script(BRIDGE_JS)

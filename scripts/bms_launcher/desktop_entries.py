@@ -12,8 +12,12 @@ from collections.abc import Sequence
 from pathlib import Path
 
 APP_ID = "org.biomodstack.launcher"
+DESKTOP_APP_ID = "org.biomodstack.desktop"
+DESKTOP_APP_BINARY = "biomodstack-desktop"
 DESKTOP_FILENAME = "biomodstack.desktop"
-ICON_THEME_NAMES = (APP_ID, "biomodstack")
+DESKTOP_APP_FILENAME = "biomodstack-desktop.desktop"
+DESKTOP_APP_ID_FILENAME = f"{DESKTOP_APP_ID}.desktop"
+ICON_THEME_NAMES = (APP_ID, "biomodstack", DESKTOP_APP_ID, DESKTOP_APP_BINARY)
 STALE_PATH_MARKERS = (
     "biomodstack_panel.py",
     "cachyos-bootstrap",
@@ -51,6 +55,35 @@ def render_desktop_entry(project_root: Path, *, compact: bool = False) -> str:
         "Name=Open BioModStack Desktop App\n"
         f"Exec={start_ui} desktop\n"
     )
+
+
+def render_desktop_app_entry(
+    project_root: Path,
+    *,
+    wm_class: str = DESKTOP_APP_BINARY,
+    no_display: bool = False,
+) -> str:
+    """Render FreeDesktop entry matching the Tauri v2 desktop window on Wayland/COSMIC."""
+    root = project_root.resolve()
+    start_ui = root / "start_ui.sh"
+    icon = root / "platform" / "assets" / "icons" / "biomodstack_256.png"
+    lines = [
+        "[Desktop Entry]",
+        "Type=Application",
+        "Name=BioModStack Desktop",
+        "Comment=BioModStack Native Desktop Application (Tauri v2)",
+        f"Exec={start_ui} desktop",
+        f"Icon={icon}",
+        "Terminal=false",
+        "Categories=Science;Biology;",
+        "Keywords=protein;biology;science;biomodstack;design;desktop;",
+        f"StartupWMClass={wm_class}",
+        "StartupNotify=true",
+        f"Path={root}",
+    ]
+    if no_display:
+        lines.append("NoDisplay=true")
+    return "\n".join(lines) + "\n"
 
 
 def default_shortcut_targets(home: Path | None = None) -> list[Path]:
@@ -174,9 +207,19 @@ def install_desktop_entries(
         written.append(str(target))
     icons_written: list[str] = []
     if targets is None or home is not None:
-        icons_written = install_theme_icons(project_root, home=home)
         base = (home or Path.home()).expanduser().resolve()
         apps_dir = base / ".local" / "share" / "applications"
+        # Install companion Tauri desktop entries so Wayland/COSMIC docks match both
+        # binary name (biomodstack-desktop) and reverse-DNS identifier (org.biomodstack.desktop)
+        # to the real BioModStack icon instead of falling back to a generic gear icon.
+        desktop_app_entries = (
+            (apps_dir / DESKTOP_APP_FILENAME, render_desktop_app_entry(project_root, wm_class=DESKTOP_APP_BINARY, no_display=False)),
+            (apps_dir / DESKTOP_APP_ID_FILENAME, render_desktop_app_entry(project_root, wm_class=DESKTOP_APP_ID, no_display=True)),
+        )
+        for entry_path, entry_content in desktop_app_entries:
+            _atomic_write(entry_path, entry_content, 0o644)
+            written.append(str(entry_path))
+        icons_written = install_theme_icons(project_root, home=home)
         db_tool = shutil.which("update-desktop-database")
         if db_tool and apps_dir.is_dir():
             try:

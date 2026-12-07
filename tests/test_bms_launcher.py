@@ -220,7 +220,17 @@ def test_launcher_icons_are_real_pngs_and_installed_to_hicolor(tmp_path: Path) -
     assert "Categories=Science;Biology;\n" in render_desktop_entry(REPO_ROOT)
     assert (fake_home / ".local" / "share" / "icons" / "hicolor" / "256x256" / "apps" / "org.biomodstack.launcher.png").is_file()
     assert (fake_home / ".local" / "share" / "icons" / "hicolor" / "256x256" / "apps" / "biomodstack.png").is_file()
+    assert (fake_home / ".local" / "share" / "icons" / "hicolor" / "256x256" / "apps" / "org.biomodstack.desktop.png").is_file()
+    assert (fake_home / ".local" / "share" / "icons" / "hicolor" / "256x256" / "apps" / "biomodstack-desktop.png").is_file()
     assert (fake_home / ".local" / "share" / "icons" / "hicolor" / "128x128" / "apps" / "org.biomodstack.launcher.png").is_file()
+    assert (fake_home / ".local" / "share" / "applications" / "biomodstack-desktop.desktop").is_file()
+    assert (fake_home / ".local" / "share" / "applications" / "org.biomodstack.desktop.desktop").is_file()
+    desktop_app_entry = (fake_home / ".local" / "share" / "applications" / "biomodstack-desktop.desktop").read_text(encoding="utf-8")
+    assert "StartupWMClass=biomodstack-desktop" in desktop_app_entry
+    assert "NoDisplay=true" not in desktop_app_entry
+    desktop_id_entry = (fake_home / ".local" / "share" / "applications" / "org.biomodstack.desktop.desktop").read_text(encoding="utf-8")
+    assert "StartupWMClass=org.biomodstack.desktop" in desktop_id_entry
+    assert "NoDisplay=true" in desktop_id_entry
 
     # Read-only 256x256 dir must fall back cleanly to 128x128 + ~/.local/share/icons/
     ro_home = tmp_path / "ro_home"
