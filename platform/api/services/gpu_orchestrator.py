@@ -286,12 +286,15 @@ VRAM_PROFILES = {
     'ligandmpnn': {'base': 2500, 'scale': 8},   # LigandMPNN (ligand-aware sequence design)
     'pytorch_frustratometer': {'base': 600, 'scale': 12},  # Measured RTX 5060 Ti: 506 MiB @ 76 res (1UBQ), 1502 MiB @ 1014 res (1HTY)
     # ──────────────────────────────────────────────────────────────────────────
-    # PROTENIX VARIANTS - calibrated to measured RTX 5060 Ti ~12.1 GB @ 540 res
-    # (default runtime multiplier 1.38 yields ~12.0 GB @ 540 tok, ~20.3 GB @ 1000 tok)
+    # PROTENIX VARIANTS (PyTorch) - calibrated to live empirical measurements
+    # with sequential recycles/samples (default runtime multiplier = 1.0):
+    #   RTX 5060 Ti 540 tok -> 12.1 GiB (est 12.65 GiB, +4.5%)
+    #   Colab A100 1,263 tok -> 22.5-23.3 GiB (est 23.34 GiB, +0.2-3.7%)
+    #   Colab A100 1,760 tok -> 32.8 GiB (est 35.66 GiB, +8.7%)
     # ──────────────────────────────────────────────────────────────────────────
-    'protenix': {'base': 6200, 'scale': 85},          # Protenix base (MSA mode)
-    'protenix_esm': {'base': 7800, 'scale': 90},      # Protenix ESM2-3B (no-MSA, heavier)
-    'protenix_mini_esm': {'base': 6800, 'scale': 75}, # Protenix mini ESM (lighter no-MSA)
+    'protenix': {'base': 10500, 'scale': 84},          # Protenix PyTorch base (MSA mode)
+    'protenix_esm': {'base': 11800, 'scale': 88},      # Protenix PyTorch ESM2-3B (no-MSA, heavier)
+    'protenix_mini_esm': {'base': 10800, 'scale': 76}, # Protenix PyTorch mini ESM (lighter no-MSA)
     # ──────────────────────────────────────────────────────────────────────────
     'antibody_child': {'base': 6000, 'scale': 25},  # Antibody validation (Boltz + scoring) ~6-8GB
     'maturation_child': {'base': 18500, 'scale': 25},  # PPIFlow child jobs need one-per-24/32GB GPU, not startup VRAM
@@ -299,6 +302,19 @@ VRAM_PROFILES = {
 
     'nanopore': {'base': 12288, 'scale': 0},        # Display estimate; packing books nanopore_vram_fraction of the card
     'default': {'base': 6000, 'scale': 25},     # Conservative fallback
+}
+
+# Calibrated VRAM profiles for untouched sokrypton/colabfold-cuda fast paths.
+# Measured on BigBoy RTX 5060 Ti (cf-af3 protenix2):
+#   437 tok -> 7.1 GiB, 1,442 tok -> 14.8 GiB, 1,760 tok -> 14.9 GiB
+COLABFOLD_CUDA_VRAM_PROFILES: Dict[str, Dict[str, int]] = {
+    'protenix': {'base': 6800, 'scale': 28},
+    'boltz': {'base': 4500, 'scale': 28},
+    'boltz2': {'base': 4500, 'scale': 28},
+    'opendde': {'base': 6200, 'scale': 32},
+    'esmfold2': {'base': 5500, 'scale': 28},
+    'bioemu2': {'base': 2800, 'scale': 12},
+    'rfd4_proteina': {'base': 3500, 'scale': 18},
 }
 
 # Models that need heavy GPUs (exclude 5060 Ti)
@@ -314,9 +330,13 @@ PROTENIX_MODELS = {'protenix', 'protenix_esm', 'protenix_mini_esm'}
 # - startup_reserve_mb: provisional reservation for a just-launched or queued job
 #   before live attribution settles
 # - live_surge_mb: extra headroom to add on top of live VRAM for a running job
-# - startup_grace_seconds: time window after launch where startup_reserve_mb is used
-# - peak_reserve_fraction: formulaic floor as a fraction of peak estimate
-SCHEDULER_RESERVATION_PROFILES: Dict[str, Dict[str, int]] = {
+# - startup_grace_seconds: time window after launch before remote live packing
+#   releases static admission_floor
+# - peak_reserve_fraction: formulaic floor as a fraction of peak estimate once
+#   live VRAM is attributed (or observed for same-model local packing)
+# - pending_peak_reserve_fraction: optional fraction for cold-start / unattributed
+#   admission (1.0 keeps conservative full-estimate admission until live VRAM settles)
+SCHEDULER_RESERVATION_PROFILES: Dict[str, Dict[str, Any]] = {
     'rfantibody': {
         'startup_reserve_mb': 2200,
         'live_surge_mb': 1800,
@@ -351,6 +371,76 @@ SCHEDULER_RESERVATION_PROFILES: Dict[str, Dict[str, int]] = {
         'startup_reserve_mb': 3200,
         'live_surge_mb': 3500,
         'startup_grace_seconds': 75,
+    },
+    'protenix': {
+        'peak_reserve_fraction': 0.75,
+        'pending_peak_reserve_fraction': 1.0,
+        'startup_reserve_mb': 4000,
+        'live_surge_mb': 2500,
+        'startup_grace_seconds': 90,
+    },
+    'protenix_esm': {
+        'peak_reserve_fraction': 0.75,
+        'pending_peak_reserve_fraction': 1.0,
+        'startup_reserve_mb': 4000,
+        'live_surge_mb': 2500,
+        'startup_grace_seconds': 90,
+    },
+    'protenix_mini_esm': {
+        'peak_reserve_fraction': 0.75,
+        'pending_peak_reserve_fraction': 1.0,
+        'startup_reserve_mb': 4000,
+        'live_surge_mb': 2500,
+        'startup_grace_seconds': 90,
+    },
+    'boltz': {
+        'peak_reserve_fraction': 0.70,
+        'pending_peak_reserve_fraction': 1.0,
+        'startup_reserve_mb': 3500,
+        'live_surge_mb': 2000,
+        'startup_grace_seconds': 60,
+    },
+    'boltz2': {
+        'peak_reserve_fraction': 0.70,
+        'pending_peak_reserve_fraction': 1.0,
+        'startup_reserve_mb': 3500,
+        'live_surge_mb': 2000,
+        'startup_grace_seconds': 60,
+    },
+    'boltz_batch': {
+        'peak_reserve_fraction': 0.70,
+        'pending_peak_reserve_fraction': 1.0,
+        'startup_reserve_mb': 3500,
+        'live_surge_mb': 2000,
+        'startup_grace_seconds': 60,
+    },
+    'opendde': {
+        'peak_reserve_fraction': 0.75,
+        'pending_peak_reserve_fraction': 1.0,
+        'startup_reserve_mb': 4000,
+        'live_surge_mb': 2500,
+        'startup_grace_seconds': 90,
+    },
+    'esmfold2': {
+        'peak_reserve_fraction': 0.75,
+        'pending_peak_reserve_fraction': 1.0,
+        'startup_reserve_mb': 3500,
+        'live_surge_mb': 1500,
+        'startup_grace_seconds': 60,
+    },
+    'bioemu2': {
+        'peak_reserve_fraction': 0.70,
+        'pending_peak_reserve_fraction': 1.0,
+        'startup_reserve_mb': 2500,
+        'live_surge_mb': 1500,
+        'startup_grace_seconds': 60,
+    },
+    'pytorch_frustratometer': {
+        'peak_reserve_fraction': 0.80,
+        'pending_peak_reserve_fraction': 1.0,
+        'startup_reserve_mb': 600,
+        'live_surge_mb': 500,
+        'startup_grace_seconds': 30,
     },
 }
 
@@ -1139,23 +1229,19 @@ def estimate_protenix_tokens(params: Any, fallback_length: int = 300) -> int:
 
 def _protenix_runtime_multiplier(params: Dict[str, Any]) -> float:
     """
-    Apply conservative multipliers for Protenix runtime knobs that increase memory.
+    Apply conservative multipliers for Protenix runtime knobs that genuinely
+    increase peak VRAM (MSA depth and templates).
+
+    Trunk recycles (`protenix_n_cycle`), diffusion samples (`protenix_n_sample`),
+    and denoising steps (`protenix_n_step`) execute sequentially in PyTorch
+    Protenix and do not accumulate simultaneously in VRAM.
     """
-    n_sample = max(1, _coerce_int(params.get("protenix_n_sample", 5), 5))
-    n_cycle = max(1, _coerce_int(params.get("protenix_n_cycle", 10), 10))
-    n_step = max(1, _coerce_int(params.get("protenix_n_step", 200), 200))
     use_msa = _coerce_bool(params.get("protenix_use_msa", True), default=True)
     msa_preset = _normalize_msa_preset(params.get("msa_preset", "fast"))
     msa_max_seqs = _coerce_int(params.get("msa_max_seqs"), 0)
     use_template = _coerce_bool(params.get("protenix_use_template", False), default=False)
 
     multiplier = 1.0
-    if n_sample > 1:
-        multiplier += min(0.60, 0.08 * (n_sample - 1))
-    if n_cycle > 8:
-        multiplier += min(0.35, 0.03 * (n_cycle - 8))
-    if n_step > 200:
-        multiplier += min(0.20, 0.0005 * (n_step - 200))
     if use_msa:
         if msa_preset == "balanced":
             multiplier += 0.10
@@ -1168,48 +1254,72 @@ def _protenix_runtime_multiplier(params: Dict[str, Any]) -> float:
     if use_template:
         multiplier += 0.08
 
-    return max(1.0, min(2.5, multiplier))
+    return max(1.0, min(1.45, multiplier))
+
+
+def _resolve_colabfold_cuda_vram_model(
+    model_type: str,
+    params: Dict[str, Any],
+) -> Optional[str]:
+    """Return the colabfold_cuda VRAM profile key iff this job resolves to colabfold_cuda.
+
+    Delegates fallback and installation checks to colabfold_cuda_policy as the
+    single source of truth. Any fallback predicate returns None so estimate_vram
+    safely uses the PyTorch VRAM profile.
+    """
+    from services.colabfold_cuda_policy import (
+        colabfold_cuda_fallback_reasons,
+        resolve_effective_cf_model,
+        should_use_colabfold_cuda,
+    )
+
+    eff_cf_model = resolve_effective_cf_model(model_type, params)
+    if eff_cf_model is None or eff_cf_model not in COLABFOLD_CUDA_VRAM_PROFILES:
+        return None
+
+    mode = params.get("mode")
+    if colabfold_cuda_fallback_reasons(model_type, params, mode=mode):
+        return None
+
+    cm_req = params.get("cm_request") if isinstance(params.get("cm_request"), dict) else {}
+    explicit_backend = str(
+        params.get("runtime_backend") or cm_req.get("runtime_backend") or ""
+    ).strip().lower()
+    if (
+        explicit_backend == "colabfold_cuda"
+        or params.get("use_colabfold_cuda") is True
+        or params.get("colabfold_cuda_enabled") is True
+        or cm_req.get("use_colabfold_cuda") is True
+    ):
+        return eff_cf_model
+
+    try:
+        from paths import get_container_dir, get_weights_root
+        use_cf, _reasons = should_use_colabfold_cuda(
+            model_type,
+            params,
+            mode=mode,
+            container_root=get_container_dir(),
+            weights_root=get_weights_root(),
+            require_installed=True,
+        )
+        if use_cf:
+            return eff_cf_model
+    except Exception:
+        pass
+    return None
 
 
 def estimate_vram(model_type: str, sequence_length: int, params: Optional[Any] = None) -> int:
     """
     Estimate VRAM required for a job.
-    
+
     Uses quadratic scaling: base + scale * (length/100)^2
     """
     normalized_model = (model_type or "default").strip().lower()
     effective_length = max(1, _coerce_int(sequence_length, 300))
     if normalized_model in {'family_msa_protein', 'family_msa_nucleic'}:
         return 0  # Family alignment is CPU-only, including new attempts.
-    if normalized_model == 'protonpottsmpnn':
-        from services.protonpottsmpnn_design import execution_device
-        if not str(execution_device(params if isinstance(params, dict) else None)).startswith('cuda'):
-            return 0  # Preserve the CPU fast path; CUDA uses the existing allocator.
-    runtime_multiplier = 1.0
-    profile_key = normalized_model
-
-    if normalized_model == "protenix":
-        protenix_params: Dict[str, Any] = {}
-        if isinstance(params, dict):
-            protenix_params = params
-        elif isinstance(params, str):
-            try:
-                import json
-                loaded = json.loads(params)
-                if isinstance(loaded, dict):
-                    protenix_params = loaded
-            except Exception:
-                protenix_params = {}
-        effective_length = estimate_protenix_tokens(protenix_params, effective_length)
-        profile_key = _normalize_protenix_profile(protenix_params)
-        runtime_multiplier = _protenix_runtime_multiplier(protenix_params)
-
-    profile = VRAM_PROFILES.get(profile_key, VRAM_PROFILES['default'])
-    base = profile['base']
-    scale = profile['scale']
-    
-    # Quadratic scaling for attention-based models
-    length_factor = (effective_length / 100) ** 2
     parsed_params: Dict[str, Any] = {}
     if isinstance(params, dict):
         parsed_params = params
@@ -1221,6 +1331,31 @@ def estimate_vram(model_type: str, sequence_length: int, params: Optional[Any] =
                 parsed_params = loaded
         except Exception:
             parsed_params = {}
+    if normalized_model == 'protonpottsmpnn':
+        from services.protonpottsmpnn_design import execution_device
+        if not str(execution_device(params if isinstance(params, dict) else None)).startswith('cuda'):
+            return 0  # Preserve the CPU fast path; CUDA uses the existing allocator.
+
+    runtime_multiplier = 1.0
+    profile_key = normalized_model
+
+    if normalized_model == "protenix":
+        effective_length = estimate_protenix_tokens(parsed_params, effective_length)
+        profile_key = _normalize_protenix_profile(parsed_params)
+
+    cf_model_key = _resolve_colabfold_cuda_vram_model(normalized_model, parsed_params)
+    if cf_model_key is not None:
+        profile = COLABFOLD_CUDA_VRAM_PROFILES[cf_model_key]
+    else:
+        if normalized_model == "protenix":
+            runtime_multiplier = _protenix_runtime_multiplier(parsed_params)
+        profile = VRAM_PROFILES.get(profile_key, VRAM_PROFILES['default'])
+
+    base = profile['base']
+    scale = profile['scale']
+
+    # Quadratic scaling for attention-based models
+    length_factor = (effective_length / 100) ** 2
     req_gpus = resolve_requested_gpu_count(normalized_model, parsed_params)
     if req_gpus > 1:
         return resolve_sharded_per_gpu_vram_mb(
@@ -1229,7 +1364,7 @@ def estimate_vram(model_type: str, sequence_length: int, params: Optional[Any] =
             req_gpus,
         )
     estimated = int((base + scale * length_factor) * runtime_multiplier)
-    
+
     return estimated
 
 
@@ -1258,15 +1393,25 @@ def md_root_vram_estimate(params, estimate, *, selected_plan=None):
     return max(1, int(estimate or 0), *(int(row.get('gpu_memory_mb', 0)) for row in gpu_policies))
 
 
-def _scheduler_profile(model_type: str) -> Dict[str, int]:
+def _scheduler_profile(model_type: str) -> Dict[str, Any]:
     normalized_model = (model_type or "default").strip().lower()
     return SCHEDULER_RESERVATION_PROFILES.get(normalized_model, {})
 
 
-def _profile_startup_reserve(profile: Dict[str, Any], peak_estimate: int) -> int:
+def _profile_startup_reserve(
+    profile: Dict[str, Any],
+    peak_estimate: int,
+    *,
+    for_pending: bool = False,
+) -> int:
     startup_reserve = int(profile.get("startup_reserve_mb", peak_estimate))
+    fraction_key = (
+        "pending_peak_reserve_fraction"
+        if for_pending and "pending_peak_reserve_fraction" in profile
+        else "peak_reserve_fraction"
+    )
     try:
-        peak_fraction = float(profile.get("peak_reserve_fraction", 0) or 0)
+        peak_fraction = float(profile.get(fraction_key, 0) or 0)
     except (TypeError, ValueError):
         peak_fraction = 0.0
     peak_fraction = max(0.0, min(1.0, peak_fraction))
@@ -1296,21 +1441,23 @@ def _pending_job_reservation_mb(job: "JobInfo", observed_live_by_model: Dict[str
     Return the scheduler packing reservation for a queued job.
 
     This uses live observations when available plus a model-specific surge buffer,
-    falling back to a smaller startup reserve rather than the peak estimate.
+    falling back to the profile's pending startup reserve rather than overpacking
+    cold-starting GPUs.
     """
     profile = _scheduler_profile(job.model_type)
     peak_estimate = max(1, int(job.vram_estimate_mb or 1))
+    pending_startup = _profile_startup_reserve(profile, peak_estimate, for_pending=True)
     if job.gpu_memory_mb:
-        return max(job.gpu_memory_mb, _profile_startup_reserve(profile, peak_estimate))
-    startup_reserve = _profile_startup_reserve(profile, peak_estimate)
+        return max(job.gpu_memory_mb, pending_startup)
     live_surge = int(profile.get("live_surge_mb", 0))
     observed = observed_live_by_model.get(job.model_type, [])
     if observed:
+        adaptive_startup = _profile_startup_reserve(profile, peak_estimate, for_pending=False)
         median_live = _median(observed) or 0
         upper_live = _upper_quantile(observed, 0.75) or median_live
         observed_live = max(median_live, upper_live)
-        return max(1, min(peak_estimate, max(startup_reserve, observed_live + live_surge)))
-    return max(1, min(peak_estimate, startup_reserve))
+        return max(1, min(peak_estimate, max(adaptive_startup, observed_live + live_surge)))
+    return max(1, min(peak_estimate, pending_startup))
 
 
 def _running_job_gpu_floor_mb(job: Any) -> int:
@@ -1327,8 +1474,8 @@ def _running_job_reservation_mb(job: Any, live_vram_mb: Optional[int], *, gpu_fl
     """
     Return the scheduler reservation to account for an already-running job.
 
-    Prefer live attribution plus a surge buffer. Only use the startup reserve
-    while the job is very new or has no live attribution yet.
+    Prefer live attribution plus a surge buffer. Only use the conservative
+    pending/startup reserve while the job has no live attribution yet.
     """
     peak_estimate = max(1, int(getattr(job, "vram_estimate_mb", 0) or 1))
     profile = _scheduler_profile(_effective_job_model_type(job))
@@ -1336,15 +1483,16 @@ def _running_job_reservation_mb(job: Any, live_vram_mb: Optional[int], *, gpu_fl
         gpu_floor_mb = _running_job_gpu_floor_mb(job)
     if gpu_floor_mb:
         return max(peak_estimate, gpu_floor_mb)
-    startup_reserve = _profile_startup_reserve(profile, peak_estimate)
     live_surge = int(profile.get("live_surge_mb", 0))
     startup_grace = int(profile.get("startup_grace_seconds", 30))
 
     started_at = _to_naive_utc(getattr(job, "started_at", None))
     if live_vram_mb is not None and live_vram_mb > 0:
+        settled_floor = _profile_startup_reserve(profile, peak_estimate, for_pending=False)
         live_reserve = int(live_vram_mb) + live_surge
-        return max(1, min(peak_estimate, max(startup_reserve, live_reserve)))
+        return max(1, min(peak_estimate, max(settled_floor, live_reserve)))
 
+    startup_reserve = _profile_startup_reserve(profile, peak_estimate, for_pending=True)
     if started_at is not None:
         try:
             naive_started = _naive_utc(started_at)
@@ -1740,6 +1888,44 @@ def _reservation_shortfall_mb(job: Any, live_vram_mb: Optional[int], *, gpu_floo
     return max(0, reservation - (live_vram_mb or 0))
 
 
+def _remote_owner_settled_for_live_packing(
+    owner: Any,
+    owner_model_type: str,
+    live: Optional[int],
+    *,
+    gpu_floor_mb: int,
+    now: datetime,
+) -> bool:
+    """Return True iff a running remote claim may release static admission_floor
+    and pack using settled live VRAM + surge reservation.
+
+    Preserves conservative admission_floor whenever:
+    - owner is nanopore (handled via nanopore fractional floor),
+    - owner is not in running state (e.g. preparing),
+    - live VRAM is unattributed (None) or non-positive,
+    - owner declares an explicit hardware gpu_floor_mb > 0,
+    - owner_model_type has no SCHEDULER_RESERVATION_PROFILES entry,
+    - owner.started_at is missing or still inside startup_grace_seconds.
+    """
+    if owner_model_type == "nanopore":
+        return False
+    if getattr(owner, "queue_status", None) != "running":
+        return False
+    if live is None or live <= 0:
+        return False
+    if gpu_floor_mb > 0:
+        return False
+    profile = _scheduler_profile(owner_model_type)
+    if not profile:
+        return False
+    started_at = _to_naive_utc(getattr(owner, "started_at", None))
+    if started_at is None:
+        return False
+    startup_grace = max(0, int(profile.get("startup_grace_seconds", 30)))
+    elapsed = (now - started_at).total_seconds()
+    return elapsed >= startup_grace
+
+
 def _remote_attributed_vram_mb(job, target, telemetry, index):
     """Credit only same-sample process bytes bound to this target/attempt generation."""
     receipt = (job.provenance or {}).get('remote_execution_receipt') or {}
@@ -2094,6 +2280,14 @@ async def _reserve_remote_capacity(
                 floor = max(admission_floor, nanopore_floor)
                 if owner_model_type == "nanopore" and nanopore_floor > 0:
                     reserve = max(0, floor - (live or 0))
+                elif _remote_owner_settled_for_live_packing(
+                    owner,
+                    owner_model_type,
+                    live,
+                    gpu_floor_mb=gpu_floor_mb,
+                    now=now,
+                ):
+                    reserve = _reservation_shortfall_mb(owner, live, gpu_floor_mb=0)
                 else:
                     reserve = max(_reservation_shortfall_mb(owner, live, gpu_floor_mb=gpu_floor_mb), max(0, floor - (live or 0)))
                 shortfall[index] = shortfall.get(index, 0) + reserve
