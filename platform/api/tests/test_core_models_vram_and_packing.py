@@ -247,7 +247,7 @@ def test_r17_colabfold_cuda_vram_resolution_rfd4p_and_wrappers(tmp_path: Path, m
     monkeypatch.setattr("paths.get_weights_root", lambda: tmp_path / "no-weights")
 
     # 1. rfd4_proteina uses 3500/18 on colabfold_cuda and 12000/45 on PyTorch fallback.
-    assert estimate_vram("rfd4_proteina", 300, {"use_colabfold_cuda": True}) == 3500 + 18 * 9
+    assert estimate_vram("rfd4_proteina", 300, {"use_colabfold_cuda": True}) == 2850 + 178 * 9
     assert estimate_vram("rfd4_proteina", 300, {"runtime_backend": "pytorch"}) == 12000 + 45 * 9
     assert estimate_vram("rfd4_proteina", 300, {"use_colabfold_cuda": True, "guidance_w": 2.0}) == 12000 + 45 * 9
     assert estimate_vram("rfd4_proteina", 300, {"use_colabfold_cuda": True}, mode="evaluate") == 12000 + 45 * 9
@@ -259,7 +259,7 @@ def test_r17_colabfold_cuda_vram_resolution_rfd4p_and_wrappers(tmp_path: Path, m
             300,
             {"mode": "de_novo_design", "pcad_backend": "rfd4_proteina", "use_colabfold_cuda": True},
         )
-        == 3500 + 18 * 9
+        == 2850 + 178 * 9
     )
     assert (
         estimate_vram(
@@ -267,7 +267,7 @@ def test_r17_colabfold_cuda_vram_resolution_rfd4p_and_wrappers(tmp_path: Path, m
             300,
             {"mode": "de_novo_design", "de_novo_backend": "rfd4_proteina", "use_colabfold_cuda": True},
         )
-        == 3500 + 18 * 9
+        == 2850 + 178 * 9
     )
     # Non-CF de novo backends (disco/laproteina/complexa) NEVER use rfd4_proteina CF profile.
     for backend_key, backend_val in (
@@ -353,12 +353,13 @@ def test_r17_colabfold_cuda_vram_resolution_rfd4p_and_wrappers(tmp_path: Path, m
         500,
         {"mode": "region_redesign", "validators": ["boltz2", "protenix_v2"], "use_colabfold_cuda": True},
     ) == COLABFOLD_CUDA_VRAM_PROFILES["protenix"]["base"] + COLABFOLD_CUDA_VRAM_PROFILES["protenix"]["scale"] * 25
-    # Length-aware max: protenix (6800+28*lf) > opendde (6200+32*lf) at 300aa, reversed at 1500aa.
+    # Calibrated profiles: opendde (9800+135*lf) exceeds protenix (6800+28*lf) across lengths;
+    # boltz2 (5000+30*lf) vs protenix (6800+28*lf) crosses over at long sequences (>3000aa).
     assert _resolve_colabfold_cuda_vram_model(
         "region_redesign",
         {"validators": ["protenix_v2", "opendde_v2"], "use_colabfold_cuda": True},
         sequence_length=300,
-    ) == "protenix"
+    ) == "opendde"
     assert _resolve_colabfold_cuda_vram_model(
         "region_redesign",
         {"validators": ["protenix_v2", "opendde_v2"], "use_colabfold_cuda": True},
@@ -439,10 +440,10 @@ def test_r17_colabfold_cuda_auto_install_detection_for_wrappers(tmp_path: Path, 
     monkeypatch.setattr("paths.get_weights_root", lambda: weights)
 
     # rfd4_proteina, antibody_child(boltz2), and esmfold2(blind_pose) auto-select CF profiles!
-    assert estimate_vram("rfd4_proteina", 300, {}) == 3500 + 18 * 9
-    assert estimate_vram("antibody_child", 400, {"structure_validator": "boltz2"}) == 4500 + 28 * 16
-    assert estimate_vram("esmfold2", 400, {"mode": "blind_pose"}) == 5500 + 28 * 16
-    assert estimate_vram("region_redesign", 400, {"validators": ["boltz2"]}) == 4500 + 28 * 16
+    assert estimate_vram("rfd4_proteina", 300, {}) == 2850 + 178 * 9
+    assert estimate_vram("antibody_child", 400, {"structure_validator": "boltz2"}) == 5000 + 30 * 16
+    assert estimate_vram("esmfold2", 400, {"mode": "blind_pose"}) == 8600 + 65 * 16
+    assert estimate_vram("region_redesign", 400, {"validators": ["boltz2"]}) == 5000 + 30 * 16
 
     # Multi-validator region_redesign [boltz2, protenix_v2] is missing protenix2 weights ->
     # conservatively stays on PyTorch region_redesign profile!
@@ -467,7 +468,7 @@ def test_r18_scheduler_reservation_profiles_exact_specs_and_cold_start_reserve()
         "caliby": (0.75, 1.0, 1800, 1200, 45),
         "caliby_binder": (0.75, 1.0, 1800, 1200, 45),
         "caliby_experimental": (0.75, 1.0, 1800, 1200, 45),
-        "rfd4_proteina": (0.70, 1.0, 2500, 1800, 45),
+        "rfd4_proteina": (0.70, 1.0, 2850, 1800, 45),
         "boltzgen": (0.75, 1.0, 3200, 2200, 60),
         "boltzgen_child": (0.75, 1.0, 3200, 2200, 60),
         "confornets": (0.75, 1.0, 2800, 1800, 60),

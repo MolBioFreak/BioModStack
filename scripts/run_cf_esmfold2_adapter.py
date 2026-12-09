@@ -756,9 +756,144 @@ def build_parser(*, include_cf_extras: bool = False) -> argparse.ArgumentParser:
         parser.add_argument("--batch-manifest", type=Path, default=None, help="JSON manifest of ESMFold2 batch entries or requests")
         parser.add_argument("--request-file", type=Path, default=None, help="JSON list of {argv, receipt?} requests")
         parser.add_argument("--work-dir", type=Path, default=None)
+        parser.add_argument("--no-fp8", action="store_true", default=False)
         parser.add_argument("--no-serve", action="store_true", default=False)
         parser.add_argument("--dry-run", action="store_true", default=False)
     return parser
+
+
+EF2_SHORT_PAIR_TIMES = 18
+EF2_PAIR_CHANNELS = 256
+EF2_6B_BASE_BYTES = int(9.0 * 1024**3)
+EF2_SMALL_BASE_BYTES = int(1.2 * 1024**3)
+EF2_CONSERVATIVE_6B_TOKEN_CLIFF = 550
+
+
+def _env_truthy(name: str) -> bool:
+    return os.environ.get(name, "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _parse_cc_int(raw: str) -> int | None:
+    text = raw.strip()
+    if not text:
+        return None
+    if "." in text:
+        parts = text.split(".", 1)
+        try:
+            return int(parts[0]) * 10 + int(parts[1])
+        except ValueError:
+            return None
+    try:
+        return int(text)
+    except ValueError:
+        return None
+
+
+def query_ef2_gpu_profile() -> tuple[int | None, int | None, int | None]:
+    """Return (compute_cap_int, free_bytes, total_bytes) for visible GPU(s)."""
+    cc_override = os.environ.get("BMS_CF_ESMFOLD2_GPU_CC", "").strip()
+    free_override = os.environ.get("BMS_CF_ESMFOLD2_FREE_VRAM_MIB", "").strip()
+    total_override = os.environ.get("BMS_CF_ESMFOLD2_TOTAL_VRAM_MIB", "").strip()
+    if cc_override or free_override or total_override:
+        cc_val = _parse_cc_int(cc_override) if cc_override else None
+        free_val = int(float(free_override) * 1024 * 1024) if free_override else None
+        total_val = int(float(total_override) * 1024 * 1024) if total_override else free_val
+        return cc_val, free_val, total_val
+
+    if shutil.which("nvidia-smi") is None:
+        return None, None, None
+    try:
+        with subprocess.Popen(
+            [
+                "nvidia-smi",
+                "--query-gpu=index,compute_cap,memory.free,memory.total",
+                "--format=csv,noheader,nounits",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+        ) as proc:
+            stdout_text, _ = proc.communicate(timeout=5)
+            rc = proc.returncode
+    except (OSError, subprocess.SubprocessError):
+        return None, None, None
+    if rc != 0 or not isinstance(stdout_text, str) or not stdout_text.strip():
+        return None, None, None
+
+    rows: list[tuple[str, int | None, int | None, int | None]] = []
+    for line in stdout_text.splitlines():
+        parts = [p.strip() for p in line.split(",")]
+        if len(parts) < 4:
+            continue
+        idx_str, cc_s, free_s, total_s = parts[:4]
+        try:
+            free_b = int(float(free_s) * 1024 * 1024)
+            total_b = int(float(total_s) * 1024 * 1024)
+        except ValueError:
+            continue
+        rows.append((idx_str, _parse_cc_int(cc_s), free_b, total_b))
+    if not rows:
+        return None, None, None
+
+    vis_raw = os.environ.get("CUDA_VISIBLE_DEVICES", "").strip()
+    selected = rows
+    if vis_raw and vis_raw.lower() not in {"all", "void", "none"}:
+        vis_tokens = [tok.strip() for tok in vis_raw.split(",") if tok.strip()]
+        filtered = [r for r in rows if r[0] in vis_tokens]
+        if filtered:
+            selected = filtered
+
+    # Pick the tightest visible GPU (smallest free VRAM); prefer FP8-capable cc if mixed.
+    min_free = min(r[2] for r in selected if r[2] is not None)
+    min_total = min(r[3] for r in selected if r[3] is not None)
+    ccs = [r[1] for r in selected if r[1] is not None]
+    fp8_ccs = [c for c in ccs if c >= 89 and c != 90]
+    chosen_cc = fp8_ccs[0] if fp8_ccs else (ccs[0] if ccs else None)
+    return chosen_cc, min_free, min_total
+
+
+def should_use_ef2_no_fp8(
+    *,
+    gpu_count: int,
+    total_tokens: int,
+    model_id_or_path: str = "",
+    explicit_no_fp8: bool = False,
+    gpu_profile: tuple[int | None, int | None, int | None] | None = None,
+) -> tuple[bool, str | None]:
+    """Return (use_no_fp8, reason) to work around upstream cf-ef2 sharded.cuh:278 crash.
+
+    Upstream cf-ef2 crashes on Ada/Blackwell (cc >= 8.9, cc != 9.0) whenever the sharded
+    trunk runs with FP8 enabled (--gpus > 1, or single-GPU splitOne when
+    18 * T^2 * 256 * 4 > free_vram_room). On non-FP8 cards (Ampere/Hopper), upstream
+    already disables FP8 so no flag is needed.
+    """
+    if explicit_no_fp8 or _env_truthy("BMS_CF_ESMFOLD2_NO_FP8"):
+        return True, "explicit_no_fp8"
+
+    cc_int, free_bytes, total_bytes = gpu_profile if gpu_profile is not None else query_ef2_gpu_profile()
+    is_fp8_hw = (cc_int is None) or (cc_int >= 89 and cc_int != 90)
+    if not is_fp8_hw:
+        return False, None
+
+    if int(gpu_count) > 1:
+        return True, "multigpu_sharded_fp8_workaround"
+
+    model_lower = str(model_id_or_path or "").lower()
+    is_small = ("300m" in model_lower) or ("600m" in model_lower)
+    base_bytes = EF2_SMALL_BASE_BYTES if is_small else EF2_6B_BASE_BYTES
+    tokens = max(0, int(total_tokens))
+
+    if free_bytes is not None and total_bytes is not None:
+        spare = total_bytes // 20
+        room = max(0, int(free_bytes) - base_bytes - spare)
+        need = EF2_SHORT_PAIR_TIMES * (tokens * tokens) * EF2_PAIR_CHANNELS * 4
+        if need > room:
+            return True, f"shortpair_fp8_workaround(tokens={tokens})"
+        return False, None
+
+    if (not is_small) and tokens > EF2_CONSERVATIVE_6B_TOKEN_CLIFF:
+        return True, f"shortpair_fp8_conservative_workaround(tokens={tokens})"
+    return False, None
 
 
 def build_cf_ef2_serve_server_cmd(
@@ -767,15 +902,19 @@ def build_cf_ef2_serve_server_cmd(
     fold_bundle: Path,
     esmc_bundle: Path,
     serve_dir: Path,
+    no_fp8: bool = False,
 ) -> list[str]:
     """Build single-GPU resident `cf-ef2 --serve=<dir>` command on :ro weights."""
-    return [
+    cmd = [
         cf_ef2_bin,
         "-",
         f"--fold-bundle={fold_bundle}",
         f"--esmc-bundle={esmc_bundle}",
         f"--serve={serve_dir}",
     ]
+    if no_fp8:
+        cmd.append("--no-fp8")
+    return cmd
 
 
 def parse_and_validate_ef2_invocation(
@@ -1502,8 +1641,10 @@ def run_ef2_single_item(
     gpu_count: int = 1,
     output_format: str = "pdb",
     work_dir: Path | None = None,
+    no_fp8: bool = False,
+    no_serve: bool = False,
 ) -> dict[str, Any]:
-    """Run direct two-stage ef2-featurise + cf-ef2 for one ESMFold2 item."""
+    """Run two-stage ef2-featurise + cf-ef2 (direct or resident --serve) for one ESMFold2 item."""
     output_dir = Path(args.output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
 
@@ -1534,29 +1675,91 @@ def run_ef2_single_item(
         feat_cmd = prep["feat_cmd"]
         passes = prep["passes"]
 
+        use_no_fp8, no_fp8_reason = should_use_ef2_no_fp8(
+            gpu_count=gpu_count,
+            total_tokens=int(prep["total_polymer_residues"]),
+            model_id_or_path=model_id_or_path,
+            explicit_no_fp8=no_fp8,
+        )
+        if use_no_fp8:
+            print(f"[cf-ef2] Enabling --no-fp8 ({no_fp8_reason})", flush=True)
+
         # Stage 1: ef2-featurise with --fold-bundle so contactBinsFor matches the 64-bin distogram
         print(f"[cf-ef2] Stage 1: {' '.join(feat_cmd)}", flush=True)
         subprocess.run(feat_cmd, check=True)
 
-        # Stage 2: cf-ef2 across num_diffusion_samples with deterministic seed + k
-        for spec in prep["sample_specs"]:
-            index = spec["index"]
-            sample_seed = spec["sample_seed"]
-            raw_struct = spec.get("raw_struct", spec["raw_pdb"])
-            fold_cmd = [
-                cf_ef2_bin,
-                str(feat_dir),
-                f"--fold-bundle={fold_bundle}",
-                f"--esmc-bundle={esmc_bundle}",
-                f"--passes={passes}",
-                f"--steps={int(args.num_sampling_steps)}",
-                f"--seed={sample_seed}",
-                f"--out={raw_struct}",
-            ]
-            if gpu_count > 1:
-                fold_cmd.append(f"--gpus={gpu_count}")
-            print(f"[cf-ef2] Stage 2 sample {index}: {' '.join(fold_cmd)}", flush=True)
-            subprocess.run(fold_cmd, check=True)
+        effective_no_serve = bool(no_serve) or _env_truthy("BMS_CF_ESMFOLD2_NO_SERVE")
+        use_resident_serve = (
+            (not effective_no_serve)
+            and int(gpu_count) == 1
+            and len(prep["sample_specs"]) > 1
+        )
+        if use_resident_serve:
+            from lib.cf_serve_batch import PreparedServeJob, ServeSubJob, run_pipelined_batch
+
+            serve_dir = tmp_dir_path / "serve_single"
+            serve_dir.mkdir(parents=True, exist_ok=True)
+            server_cmd = build_cf_ef2_serve_server_cmd(
+                cf_ef2_bin=cf_ef2_bin,
+                fold_bundle=fold_bundle,
+                esmc_bundle=esmc_bundle,
+                serve_dir=serve_dir,
+                no_fp8=use_no_fp8,
+            )
+            subjobs = [ServeSubJob(flags=spec["serve_flags"], meta=spec) for spec in prep["sample_specs"]]
+            print(
+                f"[cf-ef2] Stage 2 resident --serve ({len(subjobs)} samples): {' '.join(server_cmd)}",
+                flush=True,
+            )
+
+            def _single_prep(_item: Any) -> PreparedServeJob:
+                return PreparedServeJob(
+                    featurised_dir=feat_dir,
+                    subjobs=subjobs,
+                    cleanup_dirs=[],
+                    context=prep,
+                )
+
+            def _single_fin(_item: Any, _prepared: PreparedServeJob, exit_code: int, log_text: str) -> None:
+                if exit_code != 0:
+                    raise RuntimeError(
+                        f"cf-ef2 --serve failed (exit {exit_code}) for {args.sequence_name}: {log_text[-1000:]}"
+                    )
+
+            run_pipelined_batch(
+                server_cmd,
+                [prep],
+                _single_prep,
+                _single_fin,
+                serve_dir=serve_dir,
+                startup_timeout=180.0,
+                job_timeout=3600.0,
+                prefetch=0,
+                fail_fast=True,
+                gpus=1,
+            )
+        else:
+            # Stage 2: cf-ef2 across num_diffusion_samples with deterministic seed + k
+            for spec in prep["sample_specs"]:
+                index = spec["index"]
+                sample_seed = spec["sample_seed"]
+                raw_struct = spec.get("raw_struct", spec["raw_pdb"])
+                fold_cmd = [
+                    cf_ef2_bin,
+                    str(feat_dir),
+                    f"--fold-bundle={fold_bundle}",
+                    f"--esmc-bundle={esmc_bundle}",
+                    f"--passes={passes}",
+                    f"--steps={int(args.num_sampling_steps)}",
+                    f"--seed={sample_seed}",
+                    f"--out={raw_struct}",
+                ]
+                if gpu_count > 1:
+                    fold_cmd.append(f"--gpus={gpu_count}")
+                if use_no_fp8:
+                    fold_cmd.append("--no-fp8")
+                print(f"[cf-ef2] Stage 2 sample {index}: {' '.join(fold_cmd)}", flush=True)
+                subprocess.run(fold_cmd, check=True)
 
         return finalize_ef2_item_outputs(prep, output_dir=output_dir)
     finally:
@@ -1578,7 +1781,8 @@ def main(argv: list[str] | None = None) -> int:
 
     output_format = str(getattr(args, "output_format", "pdb") or "pdb").strip().lower()
     dry_run = bool(getattr(args, "dry_run", False))
-    no_serve = bool(getattr(args, "no_serve", False))
+    no_serve = bool(getattr(args, "no_serve", False)) or _env_truthy("BMS_CF_ESMFOLD2_NO_SERVE")
+    no_fp8 = bool(getattr(args, "no_fp8", False)) or _env_truthy("BMS_CF_ESMFOLD2_NO_FP8")
     work_dir = getattr(args, "work_dir", None)
     ef2_featurise_bin = getattr(args, "ef2_featurise_bin", "") or os.environ.get("BMS_CF_EF2_FEATURISE_BIN", "ef2-featurise")
     cf_ef2_bin = getattr(args, "cf_ef2_bin", "") or os.environ.get("BMS_CF_EF2_BIN", "cf-ef2")
@@ -1594,12 +1798,18 @@ def main(argv: list[str] | None = None) -> int:
     if has_multi_input:
         explicit_seq_name = any(tok == "--sequence-name" or tok.startswith("--sequence-name=") for tok in raw_argv)
         requests = build_ef2_multi_entry_requests(args, explicit_sequence_name=explicit_seq_name)
+        total_sample_runs = 0
+        for req in requests:
+            req_args, _ = parse_and_validate_ef2_invocation(req["argv"], receipt_path=req.get("receipt"))
+            total_sample_runs += max(1, int(req_args.num_diffusion_samples))
         if dry_run:
             plan = {
                 "workflow": "esmfold2",
                 "dialect": COLABFOLD_CUDA_EF2_DIALECT,
                 "entry_count": len(requests),
-                "use_serve": (not no_serve and gpu_count == 1 and len(requests) > 1),
+                "sample_run_count": total_sample_runs,
+                "use_serve": (not no_serve and gpu_count == 1 and total_sample_runs > 1),
+                "no_fp8": no_fp8,
                 "gpu_count": gpu_count,
                 "output_format": output_format,
                 "requests": requests,
@@ -1611,10 +1821,10 @@ def main(argv: list[str] | None = None) -> int:
         ccd = resolve_ccd_path(getattr(args, "ccd", "") or None)
 
         use_serve = False
-        if not no_serve and gpu_count == 1 and len(requests) > 1:
+        if not no_serve and gpu_count == 1 and total_sample_runs > 1:
             from lib.cf_serve_batch import SCHEMA_MANIFEST, can_use_serve_batch, run_batch_manifest
 
-            use_serve = can_use_serve_batch(gpu_count=gpu_count, item_count=len(requests), eligible=True)
+            use_serve = can_use_serve_batch(gpu_count=gpu_count, item_count=total_sample_runs, eligible=True)
 
         if use_serve:
             serve_manifest: dict[str, Any] = {
@@ -1628,6 +1838,7 @@ def main(argv: list[str] | None = None) -> int:
                 "ef2_featurise_bin": ef2_featurise_bin,
                 "cf_ef2_bin": cf_ef2_bin,
                 "output_format": output_format,
+                "no_fp8": no_fp8,
                 "work_dir": str(work_dir.expanduser().resolve()) if work_dir is not None else None,
             }
             receipt = run_batch_manifest(serve_manifest)
@@ -1672,6 +1883,8 @@ def main(argv: list[str] | None = None) -> int:
                 gpu_count=gpu_count,
                 output_format=item_fmt,
                 work_dir=item_work,
+                no_fp8=no_fp8,
+                no_serve=no_serve,
             )
             item_summaries.append({
                 "sequence_name": item_args.sequence_name,
@@ -1702,7 +1915,9 @@ def main(argv: list[str] | None = None) -> int:
             "workflow": "esmfold2",
             "dialect": COLABFOLD_CUDA_EF2_DIALECT,
             "entry_count": 1,
-            "use_serve": False,
+            "sample_run_count": max(1, int(args.num_diffusion_samples)),
+            "use_serve": (not no_serve and gpu_count == 1 and int(args.num_diffusion_samples) > 1),
+            "no_fp8": no_fp8,
             "gpu_count": gpu_count,
             "sequence_name": args.sequence_name,
             "output_dir": str(args.output_dir),
@@ -1731,6 +1946,8 @@ def main(argv: list[str] | None = None) -> int:
         gpu_count=gpu_count,
         output_format=output_format,
         work_dir=work_dir,
+        no_fp8=no_fp8,
+        no_serve=no_serve,
     )
 
     print(

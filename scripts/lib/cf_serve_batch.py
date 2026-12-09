@@ -1279,15 +1279,46 @@ def _run_ef2_manifest(
         temp_ctx = tempfile.TemporaryDirectory(prefix="cf-serve-ef2-")
         work_root = Path(temp_ctx.name).resolve()
 
-    serve_dir = work_root / "serve"
-    serve_dir.mkdir(parents=True, exist_ok=True)
-    server_cmd = ef2.build_cf_ef2_serve_server_cmd(
-        cf_ef2_bin=cf_ef2_bin,
-        fold_bundle=fold_bundle,
-        esmc_bundle=esmc_bundle,
-        serve_dir=serve_dir,
-    )
+    explicit_no_fp8 = bool(manifest.get("no_fp8", False))
+    gpu_profile = ef2.query_ef2_gpu_profile()
+
+    def _estimate_ef2_item_tokens(item_args: argparse.Namespace, expected_hashes: dict[str, str] | None) -> int:
+        try:
+            _job, components, _a3ms = ef2.build_ef2_job_and_msas(item_args, expected_hashes=expected_hashes)
+            return sum(
+                int(c.get("sequence_length") or 0) * len(list(ef2.iter_chain_ids(c["id"])))
+                for c in components
+                if c.get("type") in {"protein", "dna", "rna"}
+            )
+        except Exception:
+            return len(str(getattr(item_args, "sequence", "") or "").replace(":", "").strip())
+
+    indexed_items = [(i, req, item_args, hashes) for i, (req, item_args, hashes) in enumerate(parsed_items)]
+    fp8_items: list[tuple[int, dict[str, Any], argparse.Namespace, dict[str, str] | None]] = []
+    no_fp8_items: list[tuple[int, dict[str, Any], argparse.Namespace, dict[str, str] | None]] = []
+    for entry in indexed_items:
+        _idx, _req, item_args, expected_hashes = entry
+        tok_est = _estimate_ef2_item_tokens(item_args, expected_hashes)
+        use_no_fp8, _reason = ef2.should_use_ef2_no_fp8(
+            gpu_count=1,
+            total_tokens=tok_est,
+            model_id_or_path=resolved_model_id,
+            explicit_no_fp8=explicit_no_fp8,
+            gpu_profile=gpu_profile,
+        )
+        if use_no_fp8:
+            no_fp8_items.append(entry)
+        else:
+            fp8_items.append(entry)
+
+    groups: list[tuple[bool, list[tuple[int, dict[str, Any], argparse.Namespace, dict[str, str] | None]]]] = []
+    if fp8_items:
+        groups.append((False, fp8_items))
+    if no_fp8_items:
+        groups.append((True, no_fp8_items))
+
     started_at = datetime.now(timezone.utc).isoformat()
+    server_cmd: list[str] = []
 
     def _featurise(entry: tuple[int, dict[str, Any], argparse.Namespace, dict[str, str] | None]) -> PreparedServeJob:
         idx, _req, item_args, expected_hashes = entry
@@ -1310,7 +1341,7 @@ def _run_ef2_manifest(
             featurised_dir=prep["feat_dir"],
             subjobs=subjobs,
             cleanup_dirs=[item_tmp],
-            context=prep,
+            context=(idx, prep),
         )
 
     def _finalize(
@@ -1319,10 +1350,11 @@ def _run_ef2_manifest(
         exit_code: int,
         log_text: str,
     ) -> dict[str, Any]:
-        prep = prepared.context
+        idx, prep = prepared.context
         item_args = prep["args"]
         if exit_code != 0:
             return {
+                "index": idx,
                 "status": "error",
                 "sequence_name": item_args.sequence_name,
                 "exit_code": exit_code,
@@ -1330,26 +1362,40 @@ def _run_ef2_manifest(
             }
         item_manifest = ef2.finalize_ef2_item_outputs(prep, output_dir=Path(item_args.output_dir))
         return {
+            "index": idx,
             "status": "ok",
             "sequence_name": item_args.sequence_name,
             "sample_count": item_manifest["sample_count"],
             "output_dir": str(Path(item_args.output_dir).resolve()),
         }
 
-    indexed_items = [(i, req, item_args, hashes) for i, (req, item_args, hashes) in enumerate(parsed_items)]
+    item_results: list[dict[str, Any]] = []
     try:
-        item_results = run_pipelined_batch(
-            server_cmd,
-            indexed_items,
-            _featurise,
-            _finalize,
-            serve_dir=serve_dir,
-            startup_timeout=startup_timeout,
-            job_timeout=job_timeout,
-            prefetch=prefetch,
-            fail_fast=fail_fast,
-            gpus=1,
-        )
+        for grp_idx, (grp_no_fp8, grp_entries) in enumerate(groups):
+            serve_dir = work_root / ("serve" if len(groups) == 1 else f"serve_{'nofp8' if grp_no_fp8 else 'fp8'}_{grp_idx}")
+            serve_dir.mkdir(parents=True, exist_ok=True)
+            grp_server_cmd = ef2.build_cf_ef2_serve_server_cmd(
+                cf_ef2_bin=cf_ef2_bin,
+                fold_bundle=fold_bundle,
+                esmc_bundle=esmc_bundle,
+                serve_dir=serve_dir,
+                no_fp8=grp_no_fp8,
+            )
+            server_cmd = grp_server_cmd
+            grp_results = run_pipelined_batch(
+                grp_server_cmd,
+                grp_entries,
+                _featurise,
+                _finalize,
+                serve_dir=serve_dir,
+                startup_timeout=startup_timeout,
+                job_timeout=job_timeout,
+                prefetch=prefetch,
+                fail_fast=fail_fast,
+                gpus=1,
+            )
+            item_results.extend(grp_results)
+        item_results.sort(key=lambda r: int(r.get("index", 0)))
     finally:
         if temp_ctx is not None:
             temp_ctx.cleanup()

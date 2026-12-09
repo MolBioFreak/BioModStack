@@ -624,6 +624,40 @@ def build_cf_boltz2_serve_server_cmd(
     return cmd
 
 
+def _count_a3m_rows(a3m_text: Any) -> int:
+    if not isinstance(a3m_text, str) or not a3m_text.strip():
+        return 0
+    return sum(1 for line in a3m_text.splitlines() if line.lstrip().startswith(">"))
+
+
+def compute_boltz2_max_msa(af3_job: dict[str, Any], *, cap: int = 16384) -> int:
+    """Compute exact non-truncating --max-msa bound for af3-featurise --family=boltz2.
+
+    Without --max-msa, af3-featurise writes batch.numMsa=16384 even for single-sequence
+    inputs, triggering cf-af3 trunk.cuh:528 refusal above ~874 aa on 16 GiB GPUs.
+    """
+    paired_counts: list[int] = []
+    unpaired_counts: list[int] = []
+    for entry in af3_job.get("sequences") or []:
+        if not isinstance(entry, dict):
+            continue
+        prot = entry.get("protein")
+        if not isinstance(prot, dict):
+            continue
+        p_cnt = _count_a3m_rows(prot.get("pairedMsa"))
+        u_cnt = _count_a3m_rows(prot.get("unpairedMsa"))
+        if p_cnt > 0:
+            paired_counts.append(p_cnt)
+        if u_cnt > 0:
+            unpaired_counts.append(u_cnt)
+    max_paired = max(paired_counts, default=0)
+    if max_paired > 0:
+        total = max_paired + sum(max(0, u - 1) for u in unpaired_counts)
+    else:
+        total = sum(unpaired_counts)
+    return max(1, min(int(total), int(cap)))
+
+
 def prepare_boltz2_yaml_work(
     yaml_path: Path,
     *,
@@ -641,6 +675,7 @@ def prepare_boltz2_yaml_work(
     source = yaml_path.stem
     ext = "cif" if output_format == "cif" else "pdb"
     af3_job, template_specs = translate_boltz_yaml_to_af3(yaml_path, seed=seed)
+    max_msa = compute_boltz2_max_msa(af3_job)
 
     task_work = (work_root / source).resolve()
     feat_dir = task_work / "featurise_in"
@@ -657,6 +692,7 @@ def prepare_boltz2_yaml_work(
         "--no-weights",
         "--family=boltz2",
         f"--job={job_json_path}",
+        f"--max-msa={max_msa}",
     ]
     if ccd is not None:
         feat_cmd.append(f"--ccd={ccd}")
@@ -684,6 +720,7 @@ def prepare_boltz2_yaml_work(
         "raw_out": raw_out,
         "fold_out": fold_out,
         "job_json_path": job_json_path,
+        "max_msa": max_msa,
         "feat_cmd": feat_cmd,
         "serve_flags": serve_flags,
     }

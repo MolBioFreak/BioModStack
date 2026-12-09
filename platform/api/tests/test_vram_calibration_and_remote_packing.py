@@ -267,9 +267,9 @@ def test_scheduler_reservation_profiles_populated_and_prevent_cold_overpacking(m
         "boltz": (0.70, 3500, 2000, 60),
         "boltz2": (0.70, 3500, 2000, 60),
         "boltz_batch": (0.70, 3500, 2000, 60),
-        "opendde": (0.75, 4000, 2500, 90),
-        "esmfold2": (0.75, 3500, 1500, 60),
-        "bioemu2": (0.70, 2500, 1500, 60),
+        "opendde": (0.75, 10500, 2500, 90),
+        "esmfold2": (0.75, 8500, 1500, 60),
+        "bioemu2": (0.70, 9500, 1500, 60),
         "pytorch_frustratometer": (0.80, 600, 500, 30),
     }
     for model_id, (frac, startup_mb, surge_mb, grace_s) in expected_specs.items():

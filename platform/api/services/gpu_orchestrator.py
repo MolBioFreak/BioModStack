@@ -330,16 +330,21 @@ VRAM_PROFILES = {
 }
 
 # Calibrated VRAM profiles for untouched sokrypton/colabfold-cuda fast paths.
-# Measured on BigBoy RTX 5060 Ti (cf-af3 protenix2):
-#   437 tok -> 7.1 GiB, 1,442 tok -> 14.8 GiB, 1,760 tok -> 14.9 GiB
+# Measured live on BigBoy RTX 5060 Ti against untouched colabfold_cuda.sif (6-model audit):
+#   protenix:      437 tok -> 7.1 GiB, 740 tok -> 9.65 GiB, 1,442 tok -> 14.8 GiB
+#   boltz2:        393 aa -> 5.2 GiB, 786 aa -> 6.84 GiB
+#   opendde:       393 aa -> 10.83 GiB, 512 aa -> 13.3 GiB, 702 aa -> 13.58 GiB
+#   esmfold2:      393 aa -> 9.46 GiB, 585 aa -> 10.75 GiB (ESM-C 6B resident)
+#   bioemu2:       393 aa (200 steps) -> 11.75 GiB, 786 aa -> 11.0+ GiB
+#   rfd4_proteina: 256 aa -> 3.80 GiB, 400 aa -> 5.49 GiB, 512 aa -> 7.29 GiB
 COLABFOLD_CUDA_VRAM_PROFILES: Dict[str, Dict[str, int]] = {
     'protenix': {'base': 6800, 'scale': 28},
-    'boltz': {'base': 4500, 'scale': 28},
-    'boltz2': {'base': 4500, 'scale': 28},
-    'opendde': {'base': 6200, 'scale': 32},
-    'esmfold2': {'base': 5500, 'scale': 28},
-    'bioemu2': {'base': 2800, 'scale': 12},
-    'rfd4_proteina': {'base': 3500, 'scale': 18},
+    'boltz': {'base': 5000, 'scale': 30},
+    'boltz2': {'base': 5000, 'scale': 30},
+    'opendde': {'base': 9800, 'scale': 135},
+    'esmfold2': {'base': 8600, 'scale': 65},
+    'bioemu2': {'base': 9500, 'scale': 60},
+    'rfd4_proteina': {'base': 2850, 'scale': 178},
 }
 
 # Models that need heavy GPUs (exclude 5060 Ti)
@@ -442,21 +447,21 @@ SCHEDULER_RESERVATION_PROFILES: Dict[str, Dict[str, Any]] = {
     'opendde': {
         'peak_reserve_fraction': 0.75,
         'pending_peak_reserve_fraction': 1.0,
-        'startup_reserve_mb': 4000,
+        'startup_reserve_mb': 10500,
         'live_surge_mb': 2500,
         'startup_grace_seconds': 90,
     },
     'esmfold2': {
         'peak_reserve_fraction': 0.75,
         'pending_peak_reserve_fraction': 1.0,
-        'startup_reserve_mb': 3500,
+        'startup_reserve_mb': 8500,
         'live_surge_mb': 1500,
         'startup_grace_seconds': 60,
     },
     'bioemu2': {
         'peak_reserve_fraction': 0.70,
         'pending_peak_reserve_fraction': 1.0,
-        'startup_reserve_mb': 2500,
+        'startup_reserve_mb': 9500,
         'live_surge_mb': 1500,
         'startup_grace_seconds': 60,
     },
@@ -527,7 +532,7 @@ SCHEDULER_RESERVATION_PROFILES: Dict[str, Dict[str, Any]] = {
     'rfd4_proteina': {
         'peak_reserve_fraction': 0.70,
         'pending_peak_reserve_fraction': 1.0,
-        'startup_reserve_mb': 2500,
+        'startup_reserve_mb': 2850,
         'live_surge_mb': 1800,
         'startup_grace_seconds': 45,
     },

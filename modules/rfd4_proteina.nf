@@ -107,13 +107,6 @@ process RunRFD4Proteina {
         new File(cfInt8Dir, 'config.json').isFile()
 
     if (useCfCuda) {
-        def ccdCandidates = [
-            new File("${params.weights_root}/protenix/common/components.cif"),
-            new File("${params.weights_root}/opendde/common/components.cif"),
-        ]
-        def ccdFile = ccdCandidates.find { it.isFile() }
-        def ccdBind = ccdFile ? '--bind ' + quote(ccdFile.path + ':/ccd/components.cif:ro') : ''
-        def ccdArg = ccdFile ? '--ccd /ccd/components.cif' : ''
         return """
     set -euo pipefail
     mkdir -p ${quote(jitCacheRoot + '/nv_compute_cache')}
@@ -128,10 +121,9 @@ process RunRFD4Proteina {
       --bind "\$PWD:\$PWD" \
       --bind '${params.code_root}/scripts:/bms/scripts:ro' \
       --bind '${cfWeights}:/cf_weights:ro' \
-      ${ccdBind} \
       '${cfImage}' python3 -m bms_rfd4.run_cf \
       --request rfd4_closure/request.json --bindings rfd4_closure/bindings.json \
-      --int8-dir /cf_weights/model-rfd4p-int8 --output rfd4_proteina ${ccdArg} || native_status=\$?
+      --int8-dir /cf_weights/model-rfd4p-int8 --output rfd4_proteina || native_status=\$?
     if [ "\$native_status" -ne 0 ]; then
       mkdir -p ${destination} || true
       [ ! -d rfd4_proteina ] || cp -a rfd4_proteina/. ${destination}/ || true

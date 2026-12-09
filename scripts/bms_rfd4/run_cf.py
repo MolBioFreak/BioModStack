@@ -540,9 +540,9 @@ def run_cf(
         receipt["input_identity"] = input_identity
         (root / "requested.json").write_text(json.dumps(req, indent=2) + "\n", encoding="utf-8")
 
-        resolved_ccd: Path | None = None
-        if ccd_path is not None and Path(ccd_path).is_file():
-            resolved_ccd = Path(ccd_path).resolve()
+        effective_ccd_dir = ccd_cache
+        if ccd_path is not None and Path(ccd_path).is_dir():
+            effective_ccd_dir = Path(ccd_path).resolve()
 
         for job_idx, job_entry in enumerate(jobs):
             ex_name = job_entry["name"]
@@ -557,6 +557,7 @@ def run_cf(
 
             out_cif_base = ex_design_dir / f"{ex_name}.cif"
             out_metrics_base = ex_metrics_dir / f"{ex_name}_metrics.json"
+            # Upstream cf-rfd4p only accepts --ccd-dir= (passing --ccd=<file> exits 1).
             cmd = [
                 cf_rfd4p_bin,
                 f"--job={spec_file}",
@@ -566,10 +567,8 @@ def run_cf(
                 f"--seed={seed}",
                 f"--out={out_cif_base}",
                 f"--metrics={out_metrics_base}",
-                f"--ccd-dir={ccd_cache}",
+                f"--ccd-dir={effective_ccd_dir}",
             ]
-            if resolved_ccd is not None:
-                cmd.append(f"--ccd={resolved_ccd}")
 
             effective_jobs.append({"name": ex_name, "spec": spec, "command": cmd})
             proc = subprocess.run(cmd, check=False, capture_output=True, text=True)

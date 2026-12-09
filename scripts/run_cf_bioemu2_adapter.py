@@ -35,11 +35,21 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 
 def _bootstrap_repo_imports() -> None:
     here = Path(__file__).resolve()
+    bms_root = os.environ.get("BMS_CODE_ROOT", "").strip()
+    lib_candidates = [
+        here.parent / "lib",
+        REPO_ROOT / "scripts" / "lib",
+    ]
+    if bms_root:
+        lib_candidates.append(Path(bms_root) / "scripts" / "lib")
+    for lib_cand in lib_candidates:
+        if (lib_cand / "cf_serve_batch.py").is_file() and str(lib_cand) not in sys.path:
+            sys.path.insert(0, str(lib_cand))
+
     candidates = [
         here.parent,
         REPO_ROOT / "platform" / "api",
     ]
-    bms_root = os.environ.get("BMS_CODE_ROOT", "").strip()
     if bms_root:
         candidates.append(Path(bms_root) / "platform" / "api")
     for cand in candidates:
@@ -91,7 +101,11 @@ from services.conformational_mapping.bioemu2_contract import (  # noqa: E402
 DEFAULT_PROVENANCE_PATH = Path("/opt/colabfold-cuda/BUILD_PROVENANCE.json")
 _SAMPLER_PRESET_MAP = {
     "default": "edm",
+    "edm": "edm",
     "physicality": "edm_gd",
+    "edm_gd": "edm_gd",
+    "edm_fk": "edm_fk",
+    "edm_fkc": "edm_fkc",
 }
 
 
@@ -372,6 +386,30 @@ def _resolve_ccd_path(explicit: Path | None) -> Path | None:
     return None
 
 
+def _resolve_steering_table_path(
+    weights_base: Path,
+    explicit: Path | None = None,
+) -> Path | None:
+    """Locate a local BioEmu2 stereo_chemistry YAML for offline --steering=<path>."""
+    if explicit is not None and explicit.is_file():
+        return explicit.resolve()
+    env_override = os.environ.get("BMS_CF_BIOEMU2_STEERING_TABLE", "").strip()
+    if env_override:
+        cand = Path(env_override)
+        if cand.is_file():
+            return cand.resolve()
+    candidates = [
+        weights_base / "af3am-bioemu2" / "stereo_chemistry.7846769.yaml",
+        weights_base / "af3am-bioemu2" / "stereo_chemistry.yaml",
+        Path("/cache/jit/bioemu2/stereo_chemistry.7846769.yaml"),
+        Path.home() / ".cache" / "alphafold3" / "bioemu2" / "stereo_chemistry.7846769.yaml",
+    ]
+    for cand in candidates:
+        if cand.is_file():
+            return cand.resolve()
+    return None
+
+
 
 def _cif_token(value: str) -> str:
     text = str(value)
@@ -585,10 +623,11 @@ def run_cf_bioemu2_conformational_mapping(
     featurise_bin: str = "bioemu2-featurise",
     cf_bioemu2_bin: str = "cf-bioemu2",
     command_argv: list[str] | None = None,
-    use_serve: bool = False,
+    use_serve: bool | None = False,
     serve_startup_timeout: float = 120.0,
     serve_job_timeout: float = 3600.0,
     serve_prefetch: int = 1,
+    steering_table_path: Path | None = None,
 ) -> dict[str, Any]:
     """Execute direct two-stage bioemu2-featurise + cf-bioemu2 on :ro weights and emit CM artifacts."""
     os.environ.setdefault("HF_HUB_OFFLINE", "1")
@@ -623,7 +662,11 @@ def run_cf_bioemu2_conformational_mapping(
     sampler_preset = str(bioemu2_settings.get("sampler_preset") or "default").strip().lower()
     if is_propagation and sampler_preset not in ("default", "edm", ""):
         raise BioEmu2MappingError(f"cf-bioemu2 propagation only supports plain edm sampler, got {sampler_preset!r}")
-    cf_sampler = _SAMPLER_PRESET_MAP.get(sampler_preset, "edm")
+    if sampler_preset not in _SAMPLER_PRESET_MAP:
+        raise BioEmu2MappingError(
+            f"unsupported cf-bioemu2 sampler_preset {sampler_preset!r}; expected one of {sorted(_SAMPLER_PRESET_MAP)}"
+        )
+    cf_sampler = _SAMPLER_PRESET_MAP[sampler_preset]
     num_steps = max(2, int(bioemu2_settings.get("num_steps", 200)))
     sampling_mode = str(bioemu2_settings.get("mode") or "equilibrium").strip().lower()
     if sampling_mode not in ("equilibrium", "structure"):
@@ -656,6 +699,11 @@ def run_cf_bioemu2_conformational_mapping(
     ccd_cache = scratch_root / "ccd_cache"
     ccd_cache.mkdir(parents=True, exist_ok=True)
     resolved_ccd = _resolve_ccd_path(ccd_path)
+    resolved_steering_table = (
+        _resolve_steering_table_path(weights_base, steering_table_path)
+        if cf_sampler != "edm"
+        else None
+    )
 
     msa_plan_path = preflight / "msa_plan.json"
     msa_plan = json.loads(msa_plan_path.read_text(encoding="utf-8")) if msa_plan_path.is_file() else {}
@@ -668,6 +716,15 @@ def run_cf_bioemu2_conformational_mapping(
     ordered_targets = sorted(request["targets"], key=lambda item: int(item["target_order"]))
     ordered_seeds = [int(s) for s in request["ordered_seeds"]]
     samples_per_seed = int(request["samples_per_seed"])
+    if use_serve is None:
+        if not is_propagation:
+            total_cf_runs = len(ordered_targets) * len(ordered_seeds)
+        else:
+            prop_x0_count = len(list((propagation_cfg or {}).get("x0_sources") or []))
+            total_cf_runs = prop_x0_count * len(ordered_seeds)
+        effective_use_serve = total_cf_runs > 1
+    else:
+        effective_use_serve = bool(use_serve)
 
     # Emit standard runtime metadata files
     _atomic_json(runtime_dir / "config.json", bioemu2_settings)
@@ -735,6 +792,11 @@ def run_cf_bioemu2_conformational_mapping(
             feat_cmd.append(f"--contacts={contacts_file}")
         if resolved_ccd is not None:
             feat_cmd.append(f"--ccd={resolved_ccd}")
+        if cf_sampler != "edm":
+            if resolved_steering_table is not None:
+                feat_cmd.append(f"--steering={resolved_steering_table}")
+            else:
+                feat_cmd.append("--steering")
         feat_proc = subprocess.run(feat_cmd, check=False, capture_output=True, text=True)
         if feat_proc.returncode != 0:
             raise BioEmu2MappingError(
@@ -835,7 +897,7 @@ def run_cf_bioemu2_conformational_mapping(
 
     try:
         if not is_propagation:
-            if use_serve:
+            if effective_use_serve:
                 from cf_serve_batch import PreparedServeJob, ServeSubJob, run_pipelined_batch
 
                 serve_dir = scratch_root / "serve_queue"
@@ -1177,7 +1239,7 @@ def run_cf_bioemu2_conformational_mapping(
                                 }
                             )
 
-            if use_serve:
+            if effective_use_serve:
                 from cf_serve_batch import PreparedServeJob, ServeSubJob, run_pipelined_batch
 
                 serve_dir = scratch_root / "serve_queue"
@@ -1410,15 +1472,24 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--partial-dir", type=Path, default=None)
     parser.add_argument("--ccd", type=Path, default=None)
+    parser.add_argument("--steering-table", type=Path, default=None)
     parser.add_argument("--image-receipt", type=Path, default=None)
     parser.add_argument("--runtime-image", type=Path, default=None)
     parser.add_argument("--provenance", type=Path, default=DEFAULT_PROVENANCE_PATH)
+    parser.add_argument("--use-serve", action="store_true", default=False)
+    parser.add_argument("--no-serve", action="store_true", default=False)
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = build_arg_parser()
     args = parser.parse_args(argv)
+    if args.no_serve:
+        cli_use_serve: bool | None = False
+    elif args.use_serve:
+        cli_use_serve = True
+    else:
+        cli_use_serve = None
     try:
         run_cf_bioemu2_conformational_mapping(
             preflight_dir=args.preflight,
@@ -1429,6 +1500,8 @@ def main(argv: list[str] | None = None) -> int:
             runtime_image_path=args.runtime_image,
             provenance_path=args.provenance,
             command_argv=[Path(__file__).name, *(argv if argv is not None else sys.argv[1:])],
+            use_serve=cli_use_serve,
+            steering_table_path=args.steering_table,
         )
     except (OSError, KeyError, TypeError, ValueError, RuntimeError, json.JSONDecodeError, BioEmu2MappingError) as exc:
         parser.exit(2, f"colabfold-cuda BioEmu2 CM execution failed: {exc}\n")

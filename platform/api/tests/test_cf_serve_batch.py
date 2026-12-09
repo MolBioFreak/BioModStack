@@ -931,7 +931,7 @@ def test_cli_manifest_parity_ef2_with_validation_inputs_and_normalization(tmp_pa
         encoding="utf-8",
     )
 
-    # (A) Single-item adapter run for each compiled request
+    # (A) Single-item adapter direct baseline for each compiled request
     single_raw = tmp_path / "single_raw"
     single_reqs = cf_ef2.build_ef2_validation_requests([str(d1), str(d2)], [], {"model_variant": "fast", "num_loops": 1, "num_sampling_steps": 10, "num_diffusion_samples": 2, "seed": 11}, single_raw)
     for req in single_reqs:
@@ -941,6 +941,7 @@ def test_cli_manifest_parity_ef2_with_validation_inputs_and_normalization(tmp_pa
         env["BMS_CF_CCD_PATH"] = str(ccd)
         env["BMS_CF_EF2_FEATURISE_BIN"] = str(feat_bin)
         env["BMS_CF_EF2_BIN"] = str(fold_bin)
+        env["BMS_CF_ESMFOLD2_NO_SERVE"] = "1"
         subprocess.run([sys.executable, str(SCRIPTS_DIR / "run_cf_esmfold2_adapter.py"), *req["argv"]], check=True, env=env)
 
     # (B) Single-container --serve batch CLI with normalization
