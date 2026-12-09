@@ -296,7 +296,15 @@ def _build_cf_job_specs(
     if isinstance(recycle_group, str) and recycle_group.strip():
         shared_job_opts["recycleSchedule"] = recycle_group.strip()
     elif gen.get("n_recycle") is not None and not gen.get("n_recycle_schedule"):
-        shared_job_opts["recycleSchedule"] = int(gen["n_recycle"])
+        n_rec = int(gen["n_recycle"])
+        if n_rec <= 0:
+            shared_job_opts["recycleSchedule"] = "none"
+        elif n_rec == 1:
+            shared_job_opts["recycleSchedule"] = "thinking_low"
+        elif n_rec == 2:
+            shared_job_opts["recycleSchedule"] = "thinking_medium"
+        else:
+            shared_job_opts["recycleSchedule"] = "thinking_high"
 
     for src_key, dst_key in (
         ("partial_trajectory_fraction_steps", "partial_trajectory_fraction_steps"),
