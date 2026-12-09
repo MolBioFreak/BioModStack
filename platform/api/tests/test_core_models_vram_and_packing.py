@@ -287,8 +287,10 @@ def test_r17_colabfold_cuda_vram_resolution_rfd4p_and_wrappers(tmp_path: Path, m
     assert estimate_vram("antibody_child", 400, {"structure_validator": "boltz2", "use_colabfold_cuda": True}) == (
         COLABFOLD_CUDA_VRAM_PROFILES["boltz2"]["base"] + COLABFOLD_CUDA_VRAM_PROFILES["boltz2"]["scale"] * 16
     )
+    px_cf_400_msa = estimate_vram("protenix", 400, {"use_colabfold_cuda": True})
+    assert px_cf_400_msa == int(COLABFOLD_CUDA_VRAM_PROFILES["protenix"]["base"] + 3.8 * 400 + 17.5 * 400)
     assert estimate_vram("antibody_child", 400, {"structure_validator": "protenix_v2", "use_colabfold_cuda": True}) == (
-        COLABFOLD_CUDA_VRAM_PROFILES["protenix"]["base"] + COLABFOLD_CUDA_VRAM_PROFILES["protenix"]["scale"] * 16
+        px_cf_400_msa
     )
     assert estimate_vram("antibody_child", 400, {"structure_validator": "boltz2", "runtime_backend": "pytorch"}) == (
         VRAM_PROFILES["antibody_child"]["base"] + VRAM_PROFILES["antibody_child"]["scale"] * 16
@@ -308,7 +310,7 @@ def test_r17_colabfold_cuda_vram_resolution_rfd4p_and_wrappers(tmp_path: Path, m
         "template_antibody_denovo",
         400,
         {"target_protein_seq": "MKTLL", "structure_validator": "protenix_v2", "use_colabfold_cuda": True},
-    ) == COLABFOLD_CUDA_VRAM_PROFILES["protenix"]["base"] + COLABFOLD_CUDA_VRAM_PROFILES["protenix"]["scale"] * 16
+    ) == px_cf_400_msa
     # Mixed fallback (boltz_predict_affinity) conservatively returns None -> PyTorch antibody_denovo profile.
     assert _resolve_colabfold_cuda_vram_model(
         "antibody_denovo",
@@ -336,7 +338,7 @@ def test_r17_colabfold_cuda_vram_resolution_rfd4p_and_wrappers(tmp_path: Path, m
         COLABFOLD_CUDA_VRAM_PROFILES["boltz2"]["base"] + COLABFOLD_CUDA_VRAM_PROFILES["boltz2"]["scale"] * 16
     )
     assert estimate_vram("protein_design", 400, {"pred_method": "boltz_protenix", "use_colabfold_cuda": True}) == (
-        COLABFOLD_CUDA_VRAM_PROFILES["protenix"]["base"] + COLABFOLD_CUDA_VRAM_PROFILES["protenix"]["scale"] * 16
+        px_cf_400_msa
     )
     assert estimate_vram("protein_design", 400, {"diffusion_method": "boltzgen", "use_colabfold_cuda": True}) == (
         VRAM_PROFILES["protein_design"]["base"] + VRAM_PROFILES["protein_design"]["scale"] * 16
@@ -352,12 +354,18 @@ def test_r17_colabfold_cuda_vram_resolution_rfd4p_and_wrappers(tmp_path: Path, m
         "protein_modification_experimental",
         500,
         {"mode": "region_redesign", "validators": ["boltz2", "protenix_v2"], "use_colabfold_cuda": True},
-    ) == COLABFOLD_CUDA_VRAM_PROFILES["protenix"]["base"] + COLABFOLD_CUDA_VRAM_PROFILES["protenix"]["scale"] * 25
-    # Calibrated profiles: opendde (9800+135*lf) exceeds protenix (6800+28*lf) across lengths;
-    # boltz2 (5000+30*lf) vs protenix (6800+28*lf) crosses over at long sequences (>3000aa).
+    ) == estimate_vram("protenix", 500, {"use_colabfold_cuda": True})
+    # Calibrated wide-card profiles: at 300aa with MSA, Protenix-2 native MSA (12,190 MiB) exceeds
+    # OpenDDE (11,015 MiB), while single-seq Protenix-2 (6,628 MiB) and 1500aa (OpenDDE 40,175 >
+    # Protenix-2 37,750) pick opendde.
     assert _resolve_colabfold_cuda_vram_model(
         "region_redesign",
         {"validators": ["protenix_v2", "opendde_v2"], "use_colabfold_cuda": True},
+        sequence_length=300,
+    ) == "protenix"
+    assert _resolve_colabfold_cuda_vram_model(
+        "region_redesign",
+        {"validators": ["protenix_v2", "opendde_v2"], "use_colabfold_cuda": True, "protenix_use_msa": False},
         sequence_length=300,
     ) == "opendde"
     assert _resolve_colabfold_cuda_vram_model(
@@ -441,9 +449,9 @@ def test_r17_colabfold_cuda_auto_install_detection_for_wrappers(tmp_path: Path, 
 
     # rfd4_proteina, antibody_child(boltz2), and esmfold2(blind_pose) auto-select CF profiles!
     assert estimate_vram("rfd4_proteina", 300, {}) == 2850 + 178 * 9
-    assert estimate_vram("antibody_child", 400, {"structure_validator": "boltz2"}) == 5000 + 30 * 16
-    assert estimate_vram("esmfold2", 400, {"mode": "blind_pose"}) == 8600 + 65 * 16
-    assert estimate_vram("region_redesign", 400, {"validators": ["boltz2"]}) == 5000 + 30 * 16
+    assert estimate_vram("antibody_child", 400, {"structure_validator": "boltz2"}) == 4500 + 68 * 16
+    assert estimate_vram("esmfold2", 400, {"mode": "blind_pose"}) == 8600 + 80 * 16
+    assert estimate_vram("region_redesign", 400, {"validators": ["boltz2"]}) == 4500 + 68 * 16
 
     # Multi-validator region_redesign [boltz2, protenix_v2] is missing protenix2 weights ->
     # conservatively stays on PyTorch region_redesign profile!
@@ -451,7 +459,9 @@ def test_r17_colabfold_cuda_auto_install_detection_for_wrappers(tmp_path: Path, 
 
     # Install protenix2 weights -> now [boltz2, protenix_v2] auto-selects max CF profile (protenix)!
     _install_fake_cf_assets(tmp_path, weight_keys=["protenix2"])
-    assert estimate_vram("region_redesign", 400, {"validators": ["boltz2", "protenix_v2"]}) == 6800 + 28 * 16
+    assert estimate_vram("region_redesign", 400, {"validators": ["boltz2", "protenix_v2"]}) == (
+        estimate_vram("protenix", 400, {"use_colabfold_cuda": True})
+    )
 
 
 # ---------------------------------------------------------------------------

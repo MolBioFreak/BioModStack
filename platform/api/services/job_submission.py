@@ -2011,7 +2011,11 @@ async def _create_job(
     estimate_model_id = job_data.model_id
     if job_data.mode == "maturation_child":
         estimate_model_id = "maturation_child"
-    if estimate_model_id in {"protenix", "opendde"}:
+    if estimate_model_id in {"protenix", "opendde"} or (
+        estimate_model_id in {"boltz", "boltz2", "boltz_batch"}
+        and isinstance(job_data.params, dict)
+        and job_data.params.get("complex_components")
+    ):
         sequence_length = estimate_protenix_tokens(job_data.params, sequence_length)
     vram_estimate = estimate_vram(estimate_model_id, sequence_length, job_data.params)
     if (successor_source is not None and successor_source.awaiting_stage == "post_structure_validation"
@@ -3363,7 +3367,11 @@ async def create_resubmitted_job(
 
     from services.gpu_orchestrator import estimate_vram, estimate_protenix_tokens
     resubmit_sequence_length = original_job.sequence_length or 300
-    if original_job.model_id in {"protenix", "opendde"}:
+    if original_job.model_id in {"protenix", "opendde"} or (
+        original_job.model_id in {"boltz", "boltz2", "boltz_batch"}
+        and isinstance(resubmit_params, dict)
+        and resubmit_params.get("complex_components")
+    ):
         resubmit_sequence_length = estimate_protenix_tokens(
             resubmit_params,
             resubmit_sequence_length,

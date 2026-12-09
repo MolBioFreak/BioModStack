@@ -258,6 +258,9 @@ class JobInfo:
     cpu_threads: int = 1
     dram_bytes: int = 1024 ** 3
     required_gpus: int = 1
+    raw_model_id: Optional[str] = None
+    params: Optional[Dict[str, Any]] = None
+    mode: Optional[str] = None
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -329,22 +332,64 @@ VRAM_PROFILES = {
     'default': {'base': 6000, 'scale': 25},     # Conservative fallback
 }
 
-# Calibrated VRAM profiles for untouched sokrypton/colabfold-cuda fast paths.
-# Measured live on BigBoy RTX 5060 Ti against untouched colabfold_cuda.sif (6-model audit):
-#   protenix:      437 tok -> 7.1 GiB, 740 tok -> 9.65 GiB, 1,442 tok -> 14.8 GiB
-#   boltz2:        393 aa -> 5.2 GiB, 786 aa -> 6.84 GiB
-#   opendde:       393 aa -> 10.83 GiB, 512 aa -> 13.3 GiB, 702 aa -> 13.58 GiB
-#   esmfold2:      393 aa -> 9.46 GiB, 585 aa -> 10.75 GiB (ESM-C 6B resident)
-#   bioemu2:       393 aa (200 steps) -> 11.75 GiB, 786 aa -> 11.0+ GiB
-#   rfd4_proteina: 256 aa -> 3.80 GiB, 400 aa -> 5.49 GiB, 512 aa -> 7.29 GiB
+# Calibrated wide-card (ordinary-path, !shortPair) VRAM profiles for untouched
+# sokrypton/colabfold-cuda fast paths.
+#
+# Ground-truth measurements across 16 GiB RTX 5060 Ti, 40 GiB A100 (dev/af3.md),
+# and 96 GiB Colab G4 (RTX PRO 6000 Blackwell):
+#   protenix (C=256):
+#     - ordinary path single-seq: 437 tok -> 7.1 GiB, 740 tok -> 9.65 GiB,
+#       1,345 tok (A100) -> 23.2 GB (22.1 GiB)
+#     - ordinary path + Neurosnap deep MSA (3,607-7,636 rows, af3/src/trunk.cuh:619,1910):
+#       1,407 tok (7,635 MSA) -> 31,078 MiB, 1,411 tok SOLO (7,635 MSA) -> 34,936 MiB,
+#       1,439 tok (7,636 MSA) -> 34,582 MiB, 1,746 tok (4,235 MSA) -> 33,218 MiB
+#     - shortPair path (16 GiB RTX 5060 Ti): 1,442 tok -> 14.8 GiB, 1,760 tok -> 14.9 GiB
+#   boltz2 (C=128):
+#     - ordinary path: 393 aa -> 5.2 GiB, 786 aa -> 6.84 GiB,
+#       1,905 tok (A100) -> 30.3 GB (28.9 GiB), 2,000 tok (A100) -> 32.7 GB (31.2 GiB)
+#     - shortPair path: 1,905 tok -> 11.3 GB, 2,000 tok -> 11.8 GB
+#   opendde (C=512, ~2x structural tokens):
+#     - ordinary path: 393 aa -> 10.83 GiB, 512 aa -> 13.3 GiB, 765 aa -> 16.3 GB
+#     - shortPair path: 702 aa (16 GiB) -> 13.58 GiB, 1,080 aa -> 23.3 GB, 1,450 aa -> 30.8 GB
+#   esmfold2 (C=256, ESM-C 6B resident):
+#     - ordinary path: 393 aa -> 9.46 GiB, 585 aa -> 10.75 GiB, 1,750 tok -> ~31-33 GB
+#     - shortPair path: 1,750 tok -> <=14.6 GiB (T4)
+#   bioemu2:
+#     - floor: 393 aa -> 11.75 GiB (16 GiB), 786 aa -> 11.0+ GiB (16 GiB);
+#       wide cards greedily precompute condBatch up to steps (sampler.cuh:386)
+#   rfd4_proteina (no shortPair):
+#     - 256 aa -> 3.80 GiB, 400 aa -> 5.49 GiB, 512 aa -> 7.29 GiB
 COLABFOLD_CUDA_VRAM_PROFILES: Dict[str, Dict[str, int]] = {
-    'protenix': {'base': 6800, 'scale': 28},
-    'boltz': {'base': 5000, 'scale': 30},
-    'boltz2': {'base': 5000, 'scale': 30},
+    'protenix': {'base': 5800, 'scale': 92},
+    'boltz': {'base': 4500, 'scale': 68},
+    'boltz2': {'base': 4500, 'scale': 68},
     'opendde': {'base': 9800, 'scale': 135},
-    'esmfold2': {'base': 8600, 'scale': 65},
+    'esmfold2': {'base': 8600, 'scale': 80},
     'bioemu2': {'base': 9500, 'scale': 60},
     'rfd4_proteina': {'base': 2850, 'scale': 178},
+}
+
+# Tight-card (shortPair == True) VRAM profiles when cf-af3 / cf-ef2 automatically
+# engages SCRATCH_DIRECT, bf16 pair storage, chunked confidence head, and host
+# parking (af3/src/common.cuh:1604-1613, ef2/src/ef2.cu:509).
+COLABFOLD_CUDA_SHORT_PAIR_VRAM_PROFILES: Dict[str, Dict[str, int]] = {
+    'protenix': {'base': 6800, 'scale': 28},
+    'boltz': {'base': 5000, 'scale': 20},
+    'boltz2': {'base': 5000, 'scale': 20},
+    'opendde': {'base': 9800, 'scale': 100},
+    'esmfold2': {'base': 6500, 'scale': 28},
+}
+
+# Exact shortPair trigger specs: (pair_channels, short_pair_times, min_resident_mb)
+# Matches shortPairRoomHere() in af3/src/common.cuh:1585-1613 & ef2/src/ef2.cu:509:
+#   room <= 0.95 * gpu_capacity_mb - min_resident_mb
+#   shortPair == True iff (N^2 / gpu_count) * C * 4 * SHORT_PAIR_TIMES > room
+COLABFOLD_CUDA_SHORT_PAIR_SPECS: Dict[str, tuple[int, int, int]] = {
+    'protenix': (256, 18, 2200),
+    'boltz': (128, 18, 2200),
+    'boltz2': (128, 18, 2200),
+    'opendde': (512, 18, 4500),
+    'esmfold2': (256, 18, 6800),
 }
 
 # Models that need heavy GPUs (exclude 5060 Ti)
@@ -1358,6 +1403,46 @@ def _normalize_msa_preset(value: Any) -> str:
     return "fast"
 
 
+_CCD_HEAVY_ATOM_COUNTS: Dict[str, int] = {
+    # Monoatomic ions
+    "MG": 1, "CA": 1, "ZN": 1, "FE": 1, "FE2": 1, "MN": 1, "CU": 1, "CU1": 1,
+    "NA": 1, "K": 1, "CL": 1, "CO": 1, "NI": 1, "CD": 1, "HG": 1, "BA": 1,
+    "SR": 1, "CS": 1, "BR": 1, "IOD": 1, "F": 1, "LI": 1, "RB": 1, "PB": 1,
+    "AU": 1, "AG": 1, "PT": 1, "AL": 1, "NH4": 1, "OH": 1, "HOH": 1,
+    # Common inorganic ions / buffers / small molecules
+    "SO4": 5, "PO4": 5, "NO3": 4, "CO3": 4, "ACT": 4, "GOL": 6, "EDO": 4,
+    "DMS": 4, "PEG": 7, "MES": 12, "TRS": 8, "EPE": 15, "CIT": 13, "IMD": 5,
+    # Nucleotides & analogs (each heavy atom is one token in AF3/Protenix/Boltz-2)
+    "ATP": 31, "ADP": 27, "AMP": 23, "ANP": 31, "ACP": 31, "AGS": 31, "APC": 31,
+    "GTP": 32, "GDP": 28, "GMP": 24, "GNP": 32, "GCP": 32, "GSP": 32,
+    "CTP": 29, "CDP": 25, "CMP": 21, "UTP": 29, "UDP": 25, "UMP": 21,
+    "TTP": 30, "TDP": 26, "TMP": 22, "DATP": 30, "DGTP": 31, "DCTP": 28,
+    "DTTP": 30, "CAMP": 22, "CGMP": 23,
+    # Cofactors / coenzymes / prosthetic groups
+    "NAD": 44, "NAI": 44, "NAP": 48, "NDP": 48, "FAD": 53, "FMN": 31,
+    "COA": 48, "ACO": 51, "HEM": 43, "HEC": 43, "HEA": 60, "SAM": 27,
+    "SAH": 26, "PLP": 15, "TPP": 26, "BTN": 16, "THF": 32, "FES": 4,
+    "SF4": 8, "F3S": 7, "B12": 93, "PQQ": 24,
+    # Common glycans / sugars / lipids
+    "NAG": 15, "BMA": 12, "MAN": 12, "GAL": 12, "GLC": 12, "FUC": 11,
+    "SIA": 21, "SUC": 23, "TRE": 23, "PLM": 18, "STE": 20, "OLA": 20,
+    "CLR": 28, "PC1": 52, "BOG": 20, "LMT": 35,
+}
+_DEFAULT_UNKNOWN_CCD_LIGAND_ATOMS = 25
+
+
+def _estimate_ccd_heavy_atom_count(raw_ccd: Any, comp_type: str) -> int:
+    """Return heavy-atom token count for a CCD code (AF3/Protenix/Boltz-2 tokenize ligands per heavy atom)."""
+    code = str(raw_ccd or "").strip().upper()
+    if code.startswith("CCD_"):
+        code = code[4:]
+    if code in _CCD_HEAVY_ATOM_COUNTS:
+        return _CCD_HEAVY_ATOM_COUNTS[code]
+    if comp_type == "ion":
+        return 1
+    return _DEFAULT_UNKNOWN_CCD_LIGAND_ATOMS if code else 1
+
+
 def estimate_protenix_tokens(params: Any, fallback_length: int = 300) -> int:
     """
     Estimate Protenix total-token load from input payload.
@@ -1391,14 +1476,16 @@ def estimate_protenix_tokens(params: Any, fallback_length: int = 300) -> int:
                     total_tokens += len(sequence) * count
                 continue
 
-            # Ligands/ions are much smaller; approximate using atom count if available.
+            # AF3/Protenix/Boltz-2 tokenize every heavy atom of a ligand/ion separately.
             if comp_type in {"ligand", "ion"}:
                 atom_count = _coerce_int(comp.get("atom_count"), 0)
                 if atom_count <= 0:
                     smiles = comp.get("smiles")
                     if isinstance(smiles, str) and smiles:
                         atom_count = max(1, len(re.findall(r"[A-Z][a-z]?", smiles)))
-                    elif comp.get("ccd") or comp.get("ion") or comp.get("element"):
+                    elif comp.get("ccd"):
+                        atom_count = _estimate_ccd_heavy_atom_count(comp.get("ccd"), comp_type)
+                    elif comp.get("ion") or comp.get("element"):
                         atom_count = 1
                 if atom_count > 0:
                     total_tokens += atom_count * count
@@ -1720,14 +1807,223 @@ def _resolve_colabfold_cuda_vram_model(
         except Exception:
             return None
 
-    length_factor = (max(1, _coerce_int(sequence_length, 300)) / 100.0) ** 2
+    eff_len = max(1, _coerce_int(sequence_length, 300))
     return max(
         eligible_models,
-        key=lambda m: (
-            COLABFOLD_CUDA_VRAM_PROFILES[m]["base"]
-            + COLABFOLD_CUDA_VRAM_PROFILES[m]["scale"] * length_factor
+        key=lambda m: sum(
+            _colabfold_cuda_vram_components(m, eff_len, policy_params)
         ),
     )
+
+
+def _is_colabfold_cuda_short_pair(
+    cf_model_key: str,
+    effective_length: int,
+    gpu_capacity_mb: Optional[int],
+    *,
+    gpu_count: int = 1,
+) -> bool:
+    """Return True when cf-af3 / cf-ef2 is guaranteed to enter shortPair on this GPU.
+
+    Matches shortPairRoomHere() in af3/src/common.cuh:1585-1613 & ef2/src/ef2.cu:509:
+      room <= 0.95 * gpu_capacity_mb - min_resident_mb
+      shortPair == True iff (N^2 / gpu_count) * C * 4 * SHORT_PAIR_TIMES > room
+    """
+    if gpu_capacity_mb is None or gpu_capacity_mb <= 0:
+        return False
+    spec = COLABFOLD_CUDA_SHORT_PAIR_SPECS.get(cf_model_key)
+    if spec is None:
+        return False
+    pair_channels, short_pair_times, min_resident_mb = spec
+    max_room_mb = max(0.0, 0.95 * float(gpu_capacity_mb) - float(min_resident_mb))
+    per_gpu_pairs = (float(effective_length) * float(effective_length)) / float(max(1, int(gpu_count)))
+    pair_budget_mb = (float(short_pair_times) * per_gpu_pairs * float(pair_channels) * 4.0) / (1024.0 * 1024.0)
+    return pair_budget_mb > max_room_mb
+
+
+def _bioemu2_sampling_steps(params: Dict[str, Any]) -> int:
+    cm_req = params.get("cm_request") if isinstance(params.get("cm_request"), dict) else {}
+    bio_cfg = cm_req.get("bioemu2") if isinstance(cm_req.get("bioemu2"), dict) else params
+    for key in ("num_steps", "n_steps", "steps", "bioemu2_num_steps"):
+        raw = bio_cfg.get(key) if isinstance(bio_cfg, dict) else None
+        if raw is None:
+            raw = params.get(key)
+        parsed = _coerce_int(raw, 0)
+        if parsed > 0:
+            return parsed
+    return 200
+
+
+def _colabfold_cuda_vram_components(
+    cf_model_key: str,
+    effective_length: int,
+    parsed_params: Dict[str, Any],
+    *,
+    gpu_capacity_mb: Optional[int] = None,
+    gpu_count: int = 1,
+) -> tuple[float, float]:
+    """Return (base_mb, activation_mb) for a colabfold_cuda model on an optional card size.
+
+    When gpu_capacity_mb is None (submission / unconstrained), returns the wide-card
+    ordinary-path footprint so large GPUs (40-96 GiB) never over-pack on 16 GiB
+    shortPair-clipped numbers. When gpu_capacity_mb is provided, adapts cleanly to:
+      - shortPair mode on tight cards (preserving 16 GiB RTX 5060 Ti compatibility),
+      - Protenix-2 native deep-MSA draws (af3/src/trunk.cuh:619,1910-1917) with
+        roomFor(wholeBytes) fallback to row-blocked MSA on mid-sized cards,
+      - BioEmu2 greedy condBatch precomputation (bioemu2/src/sampler.cuh:385-386).
+    """
+    eff_len = max(1, int(effective_length))
+    length_factor = (eff_len / 100.0) ** 2
+    n_gpus = max(1, int(gpu_count))
+
+    if _is_colabfold_cuda_short_pair(cf_model_key, eff_len, gpu_capacity_mb, gpu_count=n_gpus):
+        short_profile = COLABFOLD_CUDA_SHORT_PAIR_VRAM_PROFILES[cf_model_key]
+        short_base = float(short_profile["base"])
+        short_act = float(short_profile["scale"]) * length_factor
+        if cf_model_key == "protenix" and n_gpus == 1:
+            use_msa = _coerce_bool(parsed_params.get("protenix_use_msa", True), default=True)
+            if use_msa and gpu_capacity_mb is not None and gpu_capacity_mb > 0:
+                # On >=24-48 GiB cards in shortPair, t.msa (permanent f32) + roomFor optional
+                # whole levers still claim ~4500 + 23*lf + 3.8*N when the card has headroom,
+                # whereas on tight 16 GiB cards roomFor refuses those levers (bounded by short_base).
+                short_msa_total = 4500.0 + 23.0 * length_factor + 3.8 * float(eff_len)
+                if short_msa_total <= (0.80 * float(gpu_capacity_mb) - 1500.0) and short_msa_total > (short_base + short_act):
+                    return 4500.0, 23.0 * length_factor + 3.8 * float(eff_len)
+        return short_base, short_act
+
+    wide_profile = COLABFOLD_CUDA_VRAM_PROFILES[cf_model_key]
+    base = float(wide_profile["base"])
+    pair_act = float(wide_profile["scale"]) * length_factor
+
+    if cf_model_key == "protenix":
+        use_msa = _coerce_bool(parsed_params.get("protenix_use_msa", True), default=True)
+        if not use_msa:
+            return base, pair_act
+        # Protenix-2 sets trunk.dialect.msaNativeSample -> t.S = t.P (full Neurosnap pool,
+        # up to ~7,636 rows) drawn afresh per recycle inside a non-shrinking cudaMemPool_t:
+        #   - permanent t.msa + msaFeat (~480 B/tok/row -> ~3.8 MiB/tok at ~7,600 rows)
+        #   - unblocked msaatt.vg/ln + opm (~17.5 MiB/tok) when !shortPair && roomFor(wholeBytes)
+        #   - shares pool pages with pairformer / confidence head -> max(pair_act, msa_scratch)
+        t_msa_mb = 3.8 * float(eff_len)
+        msa_scratch_mb = 17.5 * float(eff_len)
+        unblocked_act = t_msa_mb + max(pair_act, msa_scratch_mb)
+        if (
+            gpu_capacity_mb is not None
+            and gpu_capacity_mb > 0
+            and n_gpus == 1
+            and (base + unblocked_act) > 0.85 * float(gpu_capacity_mb)
+        ):
+            # roomFor(wholeBytes) returns False -> cf-af3 switches to row-blocked MSA attention
+            # (trunk.cuh:1911), dropping unblocked msaatt.vg while retaining t.msa + pair_act.
+            blocked_total = max(base + pair_act, 4500.0 + 3.5 * float(eff_len) + pair_act)
+            return base, max(0.0, min(unblocked_act, blocked_total - base))
+        return base, unblocked_act
+
+    if cf_model_key == "bioemu2":
+        if gpu_capacity_mb is not None and gpu_capacity_mb > 0:
+            # bioemu2/src/sampler.cuh:385-386 greedily halves condBatch from steps until
+            # condBatch * perStepCondBytes + 1 GiB fits in free room. Cap at 75% of the
+            # card so a single elastic job is never refused on 16 GiB while preventing
+            # concurrent wide-card co-packing races.
+            steps = _bioemu2_sampling_steps(parsed_params)
+            per_step_mb = (16.0 * 9856.0 * float(eff_len + 1) * 4.0) / (1024.0 * 1024.0)
+            resident_mb = 6100.0
+            free_room_mb = max(0.0, 0.95 * float(gpu_capacity_mb) - resident_mb)
+            cond_batch = max(1, int(steps))
+            while cond_batch > 1 and (float(cond_batch) * per_step_mb + 1024.0) > free_room_mb:
+                cond_batch = max(1, cond_batch // 2)
+            greedy_total = min(resident_mb + float(cond_batch) * per_step_mb, 0.75 * float(gpu_capacity_mb))
+            if greedy_total > (base + pair_act):
+                return base, greedy_total - base
+        return base, pair_act
+
+    return base, pair_act
+
+
+def _colabfold_cuda_late_spike_mb(
+    job: Any,
+    model_type: Optional[str] = None,
+    *,
+    gpu_capacity_mb: Optional[int] = None,
+) -> int:
+    """Return late-stage (post-startup-grace) VRAM spike in MiB for wide-card colabfold_cuda jobs.
+
+    On wide cards (!shortPair), cf-af3 / cf-ef2 hold their non-shrinking cudaMemPool_t
+    through the trunk and allocate unchunked confidence-head tensors (conf.pair/ln/sym/logits),
+    OpenDDE structural-token tensors (~2x N), random deep-MSA recycle draws (Protenix-2), or
+    greedy condBatch sampler caches (BioEmu2) long after startup_grace_seconds.
+    """
+    raw_model = str(
+        getattr(job, "raw_model_id", None)
+        or getattr(job, "model_id", None)
+        or model_type
+        or ""
+    ).strip().lower()
+    if not raw_model:
+        return 0
+    parsed_params = _normalize_job_params(getattr(job, "params", None))
+    job_mode = getattr(job, "mode", None)
+    effective_length = max(1, _coerce_int(getattr(job, "sequence_length", None), 300))
+    canonical_model = _normalize_scheduler_model_type(raw_model, parsed_params, mode=job_mode)
+    if canonical_model == "protenix" or (
+        canonical_model in {"boltz", "boltz2", "boltz_batch", "opendde"}
+        and parsed_params.get("complex_components")
+    ):
+        effective_length = estimate_protenix_tokens(parsed_params, effective_length)
+
+    cf_model_key = _resolve_colabfold_cuda_vram_model(
+        raw_model,
+        parsed_params,
+        sequence_length=effective_length,
+        mode=job_mode,
+    )
+    if cf_model_key is None:
+        return 0
+
+    req_gpus = resolve_requested_gpu_count(raw_model, parsed_params)
+    if req_gpus <= 1 and canonical_model != raw_model:
+        req_gpus = resolve_requested_gpu_count(canonical_model, parsed_params)
+    short_pair = _is_colabfold_cuda_short_pair(
+        cf_model_key, effective_length, gpu_capacity_mb, gpu_count=req_gpus
+    )
+    n_sq = float(effective_length) * float(effective_length)
+
+    if cf_model_key == "protenix":
+        if short_pair:
+            return 0
+        # Unchunked f32 confidence head: conf.pair + conf.ln + conf.sym + conf.logits = 3.25*N^2 KiB
+        conf_spike = (3.25 * n_sq) / 1024.0
+        # Random per-recycle native MSA draw can jump sharply late in recycles when use_msa=True
+        use_msa = _coerce_bool(parsed_params.get("protenix_use_msa", True), default=True)
+        msa_draw_spike = (5.0 * float(effective_length)) if use_msa else 0.0
+        return int(max(conf_spike, msa_draw_spike))
+
+    if cf_model_key in {"boltz", "boltz2"}:
+        if short_pair:
+            return 0
+        # Unchunked f32 confidence head at C=128: 3.25 * 128 * 4 * N^2 / 1 MiB
+        return int((1.625 * n_sq) / 1024.0)
+
+    if cf_model_key == "esmfold2":
+        if short_pair:
+            return 0
+        # Unchunked confidence head at C=256 (ef2/src/confidence.cuh:352)
+        return int((2.5 * n_sq) / 1024.0)
+
+    if cf_model_key == "opendde":
+        # OpenDDE structural-token expander/refiner (~2x N, C=512) always executes AFTER trunk
+        return int((10.74 * n_sq) / 1024.0)
+
+    if cf_model_key == "bioemu2" and gpu_capacity_mb is not None and gpu_capacity_mb > 0:
+        base_mb, wide_act = _colabfold_cuda_vram_components(
+            "bioemu2", effective_length, parsed_params, gpu_capacity_mb=gpu_capacity_mb
+        )
+        floor_mb = float(COLABFOLD_CUDA_VRAM_PROFILES["bioemu2"]["base"]) + (
+            float(COLABFOLD_CUDA_VRAM_PROFILES["bioemu2"]["scale"]) * ((effective_length / 100.0) ** 2)
+        )
+        return max(0, int((base_mb + wide_act) - floor_mb))
+
+    return 0
 
 
 def estimate_vram(
@@ -1736,11 +2032,14 @@ def estimate_vram(
     params: Optional[Any] = None,
     *,
     mode: Optional[str] = None,
+    gpu_capacity_mb: Optional[int] = None,
 ) -> int:
     """
     Estimate VRAM required for a job.
 
-    Uses quadratic scaling: base + scale * (length/100)^2
+    Uses quadratic scaling: base + scale * (length/100)^2, plus card-regime and
+    MSA-aware estimation for adaptive colabfold_cuda models when gpu_capacity_mb
+    is supplied.
     """
     raw_model = (model_type or "default").strip().lower()
     effective_length = max(1, _coerce_int(sequence_length, 300))
@@ -1768,8 +2067,15 @@ def estimate_vram(
         raw_model, parsed_params, mode=effective_mode
     )
 
-    if canonical_model == "protenix":
+    if canonical_model == "protenix" or (
+        canonical_model in {"boltz", "boltz2", "boltz_batch", "opendde"}
+        and parsed_params.get("complex_components")
+    ):
         effective_length = estimate_protenix_tokens(parsed_params, effective_length)
+
+    req_gpus = resolve_requested_gpu_count(raw_model, parsed_params)
+    if req_gpus <= 1 and canonical_model != raw_model:
+        req_gpus = resolve_requested_gpu_count(canonical_model, parsed_params)
 
     cf_model_key = _resolve_colabfold_cuda_vram_model(
         raw_model,
@@ -1778,20 +2084,32 @@ def estimate_vram(
         mode=effective_mode,
     )
     if cf_model_key is not None:
-        profile = COLABFOLD_CUDA_VRAM_PROFILES[cf_model_key]
-    else:
-        if canonical_model == "protenix":
+        if cf_model_key == "protenix":
             runtime_multiplier = _protenix_runtime_multiplier(parsed_params)
-        profile = VRAM_PROFILES.get(profile_key, VRAM_PROFILES['default'])
+        base, activation_mb = _colabfold_cuda_vram_components(
+            cf_model_key,
+            effective_length,
+            parsed_params,
+            gpu_capacity_mb=gpu_capacity_mb,
+            gpu_count=req_gpus,
+        )
+        if req_gpus > 1:
+            return resolve_sharded_per_gpu_vram_mb(
+                base * runtime_multiplier,
+                activation_mb * runtime_multiplier,
+                req_gpus,
+            )
+        return int((base + activation_mb) * runtime_multiplier)
+
+    if canonical_model == "protenix":
+        runtime_multiplier = _protenix_runtime_multiplier(parsed_params)
+    profile = VRAM_PROFILES.get(profile_key, VRAM_PROFILES['default'])
 
     base = profile['base']
     scale = profile['scale']
 
     # Quadratic scaling for attention-based models
     length_factor = (effective_length / 100) ** 2
-    req_gpus = resolve_requested_gpu_count(raw_model, parsed_params)
-    if req_gpus <= 1 and canonical_model != raw_model:
-        req_gpus = resolve_requested_gpu_count(canonical_model, parsed_params)
     if req_gpus > 1:
         return resolve_sharded_per_gpu_vram_mb(
             base * runtime_multiplier,
@@ -1911,14 +2229,82 @@ def _running_job_gpu_floor_mb(job: Any) -> int:
     return declared.get("gpu_memory_mb", 0)
 
 
-def _running_job_reservation_mb(job: Any, live_vram_mb: Optional[int], *, gpu_floor_mb: int | None = None) -> int:
+def _colabfold_cuda_card_adjusted_mb(
+    job: Any,
+    gpu_capacity_mb: Optional[int],
+    base_mb: int,
+) -> int:
+    """Adjust a colabfold_cuda job's VRAM requirement for a specific GPU's capacity.
+
+    - Tight cards (e.g. 16 GiB RTX 5060 Ti): lowers an unconstrained wide-card estimate
+      to the card's shortPair / row-blocked MSA footprint so valid jobs still fit.
+    - Wide cards (e.g. 40-96 GiB): raises an adaptive estimate (e.g. BioEmu2 greedy
+      condBatch) when the card will allocate more than the unconstrained floor.
+    - Preserves synthetic test overrides when card_est == unconstrained_est.
+    """
+    if gpu_capacity_mb is None or gpu_capacity_mb <= 0:
+        return base_mb
+    raw_model = getattr(job, "raw_model_id", None) or getattr(job, "model_id", None)
+    if not raw_model:
+        return base_mb
+    parsed_params = _normalize_job_params(getattr(job, "params", None))
+    job_mode = getattr(job, "mode", None)
+    seq_len = max(1, _coerce_int(getattr(job, "sequence_length", None), 300))
+    canonical = _normalize_scheduler_model_type(str(raw_model), parsed_params, mode=job_mode)
+    effective_len = seq_len
+    if canonical == "protenix" or (
+        canonical in {"boltz", "boltz2", "boltz_batch", "opendde"}
+        and parsed_params.get("complex_components")
+    ):
+        effective_len = estimate_protenix_tokens(parsed_params, effective_len)
+    cf_key = _resolve_colabfold_cuda_vram_model(
+        str(raw_model),
+        parsed_params,
+        sequence_length=effective_len,
+        mode=job_mode,
+    )
+    if cf_key is None:
+        return base_mb
+    unconstrained_est = estimate_vram(str(raw_model), seq_len, parsed_params, mode=job_mode)
+    card_est = estimate_vram(
+        str(raw_model),
+        seq_len,
+        parsed_params,
+        mode=job_mode,
+        gpu_capacity_mb=int(gpu_capacity_mb),
+    )
+    if card_est == unconstrained_est:
+        return base_mb
+    gpu_floor = max(0, _coerce_int(getattr(job, "gpu_memory_mb", 0), 0))
+    if card_est > unconstrained_est:
+        return max(base_mb, card_est, gpu_floor)
+    job_vram = max(1, _coerce_int(getattr(job, "vram_estimate_mb", base_mb), base_mb))
+    if job_vram >= unconstrained_est:
+        if base_mb < job_vram:
+            return max(1, gpu_floor, min(base_mb, card_est))
+        return max(1, gpu_floor, card_est)
+    return base_mb
+
+
+def _running_job_reservation_mb(
+    job: Any,
+    live_vram_mb: Optional[int],
+    *,
+    gpu_floor_mb: int | None = None,
+    gpu_capacity_mb: Optional[int] = None,
+) -> int:
     """
     Return the scheduler reservation to account for an already-running job.
 
     Prefer live attribution plus a surge buffer. Only use the conservative
     pending/startup reserve while the job has no live attribution yet.
+    When observed live VRAM already exceeds the static peak estimate, preserve
+    the full live_surge headroom above live VRAM rather than clamping shortfall
+    to zero.
     """
     peak_estimate = max(1, int(getattr(job, "vram_estimate_mb", 0) or 1))
+    if gpu_capacity_mb is not None and gpu_capacity_mb > 0:
+        peak_estimate = _colabfold_cuda_card_adjusted_mb(job, gpu_capacity_mb, peak_estimate)
     profile = _scheduler_profile(_effective_job_model_type(job))
     if gpu_floor_mb is None:
         gpu_floor_mb = _running_job_gpu_floor_mb(job)
@@ -1931,6 +2317,8 @@ def _running_job_reservation_mb(job: Any, live_vram_mb: Optional[int], *, gpu_fl
     if live_vram_mb is not None and live_vram_mb > 0:
         settled_floor = _profile_startup_reserve(profile, peak_estimate, for_pending=False)
         live_reserve = int(live_vram_mb) + live_surge
+        if int(live_vram_mb) > peak_estimate:
+            return max(1, live_reserve)
         return max(1, min(peak_estimate, max(settled_floor, live_reserve)))
 
     startup_reserve = _profile_startup_reserve(profile, peak_estimate, for_pending=True)
@@ -2323,9 +2711,20 @@ async def _claim_local_job(session, job, gpu_id, vram_estimate_mb, scheduler_par
     return scheduler_params
 
 
-def _reservation_shortfall_mb(job: Any, live_vram_mb: Optional[int], *, gpu_floor_mb: int | None = None) -> int:
+def _reservation_shortfall_mb(
+    job: Any,
+    live_vram_mb: Optional[int],
+    *,
+    gpu_floor_mb: int | None = None,
+    gpu_capacity_mb: Optional[int] = None,
+) -> int:
     """Measured device use already includes only *attributed* live bytes."""
-    reservation = _running_job_reservation_mb(job, live_vram_mb, gpu_floor_mb=gpu_floor_mb)
+    reservation = _running_job_reservation_mb(
+        job,
+        live_vram_mb,
+        gpu_floor_mb=gpu_floor_mb,
+        gpu_capacity_mb=gpu_capacity_mb,
+    )
     return max(0, reservation - (live_vram_mb or 0))
 
 
@@ -2336,6 +2735,7 @@ def _remote_owner_settled_for_live_packing(
     *,
     gpu_floor_mb: int,
     now: datetime,
+    gpu_capacity_mb: Optional[int] = None,
 ) -> bool:
     """Return True iff a running remote claim may release static admission_floor
     and pack using settled live VRAM + surge reservation.
@@ -2346,7 +2746,10 @@ def _remote_owner_settled_for_live_packing(
     - live VRAM is unattributed (None) or non-positive,
     - owner declares an explicit hardware gpu_floor_mb > 0,
     - owner_model_type has no SCHEDULER_RESERVATION_PROFILES entry,
-    - owner.started_at is missing or still inside startup_grace_seconds.
+    - owner.started_at is missing or still inside startup_grace_seconds,
+    - owner is a wide-card colabfold_cuda job whose late-stage spike (confidence
+      head, OpenDDE structural expansion, random deep-MSA recycle draw, or greedy
+      BioEmu2 condBatch) exceeds live_surge_mb.
     """
     raw_owner_model = str(owner_model_type or "").strip().lower()
     if raw_owner_model == "nanopore":
@@ -2366,6 +2769,14 @@ def _remote_owner_settled_for_live_packing(
         return False
     profile = _scheduler_profile(normalized_owner_model)
     if not profile:
+        return False
+    live_surge = int(profile.get("live_surge_mb", 0))
+    late_spike = _colabfold_cuda_late_spike_mb(
+        owner,
+        owner_model_type,
+        gpu_capacity_mb=gpu_capacity_mb,
+    )
+    if late_spike > live_surge:
         return False
     started_at = _to_naive_utc(getattr(owner, "started_at", None))
     if started_at is None:
@@ -2716,13 +3127,14 @@ async def _reserve_remote_capacity(
                 live = _remote_attributed_vram_mb(owner, target, telemetry, index)
                 if live is not None and live > 0:
                     bms_observed[index] = bms_observed.get(index, 0) + live
+                row = rows_by_index.get(index)
+                card_total_mb = int(row.get("memory_total_mb") or 0) if row else int(
+                    (admission_devices.get(index) or {}).get("memory_total_mb") or 0
+                )
+                owner_card_cap = card_total_mb if card_total_mb > 0 else None
                 admission_floor = int((assignment.get("admission_snapshot") or {}).get("required_per_gpu_mb") or 0)
                 nanopore_floor = 0
                 if owner_model_type == "nanopore":
-                    row = rows_by_index.get(index)
-                    card_total_mb = int(row.get("memory_total_mb") or 0) if row else int(
-                        (admission_devices.get(index) or {}).get("memory_total_mb") or 0
-                    )
                     if card_total_mb > 0:
                         effective_card_mb = min(card_total_mb, max_vram_mb) if max_vram_mb is not None else card_total_mb
                         nanopore_floor = max(1, int(effective_card_mb * _nanopore_vram_fraction(config)))
@@ -2735,21 +3147,38 @@ async def _reserve_remote_capacity(
                     live,
                     gpu_floor_mb=gpu_floor_mb,
                     now=now,
+                    gpu_capacity_mb=owner_card_cap,
                 ):
-                    reserve = _reservation_shortfall_mb(owner, live, gpu_floor_mb=0)
+                    reserve = _reservation_shortfall_mb(
+                        owner, live, gpu_floor_mb=0, gpu_capacity_mb=owner_card_cap
+                    )
                 else:
-                    reserve = max(_reservation_shortfall_mb(owner, live, gpu_floor_mb=gpu_floor_mb), max(0, floor - (live or 0)))
+                    reserve = max(
+                        _reservation_shortfall_mb(
+                            owner, live, gpu_floor_mb=gpu_floor_mb, gpu_capacity_mb=owner_card_cap
+                        ),
+                        max(0, floor - (live or 0)),
+                    )
                 shortfall[index] = shortfall.get(index, 0) + reserve
                 if live is None and getattr(owner, "queue_status", None) != "preparing":
                     unattributed_floor[index] = unattributed_floor.get(index, 0) + reserve
 
-        requirements = job_gpu_capacity_requirements(job.model_id, _normalize_job_params(job.params))
+        job_params_norm = _normalize_job_params(job.params)
+        requirements = job_gpu_capacity_requirements(job.model_id, job_params_norm)
+        req_gpus = int(required_gpus) if required_gpus is not None else resolve_requested_gpu_count(
+            getattr(job, "model_id", None), job_params_norm
+        )
+        req_gpus = max(1, req_gpus)
         info = JobInfo(id=str(job.id), name=job.name or str(job.id),
             model_type=_effective_job_model_type(job), vram_estimate_mb=int(vram_estimate_mb),
             sequence_length=job.sequence_length or 300, priority=job.priority or 0,
             pinned_gpu=None, created_at=_to_naive_utc(job.created_at) or now,
             minimum_gpu_memory_mb=requirements["minimum_gpu_memory_mb"],
-            gpu_memory_mb=requirements.get("gpu_memory_mb", 0))
+            gpu_memory_mb=requirements.get("gpu_memory_mb", 0),
+            required_gpus=req_gpus,
+            raw_model_id=getattr(job, "model_id", None),
+            params=job_params_norm,
+            mode=getattr(job, "mode", None))
         info.scheduler_reservation_mb = _pending_job_reservation_mb(info, {})
 
         # Released claims still contribute their last launch during cooldown.
@@ -2811,7 +3240,7 @@ async def _reserve_remote_capacity(
             incoming_req = (
                 max(1, int(effective_card_mb * _nanopore_vram_fraction(config)))
                 if info.model_type == "nanopore"
-                else (info.scheduler_reservation_mb if info.scheduler_reservation_mb is not None else info.vram_estimate_mb)
+                else _job_required_mb(info, raw_total_mb, config)
             )
             if info.model_type == "nanopore":
                 safety_margin = _gpu_safety_margin_mb(idx, config)
@@ -2841,10 +3270,6 @@ async def _reserve_remote_capacity(
             if sum(_effective_job_model_type(owner) == info.model_type for owner in claims) >= limit:
                 return None
         fill = config["global"]["target_vram_fill"]
-        req_gpus = int(required_gpus) if required_gpus is not None else resolve_requested_gpu_count(
-            getattr(job, "model_id", None), _normalize_job_params(getattr(job, "params", None))
-        )
-        req_gpus = max(1, req_gpus)
         if len(rows) < req_gpus:
             return None
         if selected:
@@ -2863,14 +3288,13 @@ async def _reserve_remote_capacity(
             selected = list(packed_sets[0][1])
         selected_rows = [row for row in rows if row["index"] in selected]
         required_per_gpu_mb = info.scheduler_reservation_mb
-        if info.model_type == "nanopore":
-            selected_reqs = [
-                _job_required_mb(info, int(row.get("memory_total_mb") or 0), config)
-                for row in selected_rows
-                if int(row.get("memory_total_mb") or 0) > 0
-            ]
-            if selected_reqs:
-                required_per_gpu_mb = max(selected_reqs)
+        selected_reqs = [
+            _job_required_mb(info, int(row.get("memory_total_mb") or 0), config)
+            for row in selected_rows
+            if int(row.get("memory_total_mb") or 0) > 0
+        ]
+        if selected_reqs:
+            required_per_gpu_mb = max(selected_reqs)
         snapshot.update(schema="bms.remote-gpu-admission.v1", observed_at=telemetry.get("observed_at"),
             required_per_gpu_mb=required_per_gpu_mb,
             minimum_gpu_memory_mb=info.minimum_gpu_memory_mb,
@@ -3337,7 +3761,12 @@ def _compute_auto_limit(
         if available <= 0:
             continue
 
-        slot_limit = math.floor(available / reservation_estimate)
+        card_reservations = [
+            _job_required_mb(j, gpu.memory_total_mb, config)
+            for j in job_infos if j.model_type == model_id
+        ]
+        gpu_reservation_estimate = _median([max(1, int(v)) for v in card_reservations if v is not None]) or reservation_estimate
+        slot_limit = math.floor(available / max(1, int(gpu_reservation_estimate)))
         gpu_slot_cap = _gpu_max_concurrent_jobs(gpu.index, config)
         if gpu_slot_cap is not None:
             remaining_slots = max(0, gpu_slot_cap - running_jobs_per_gpu.get(gpu.index, 0))
@@ -3389,7 +3818,10 @@ def _job_required_mb(job: Any, gpu_capacity_mb: int, config: Dict[str, Any]) -> 
         if isinstance(partition_max_vram, int) and partition_max_vram > 0:
             effective_capacity_mb = min(gpu_capacity_mb, partition_max_vram)
         return max(1, int(effective_capacity_mb * _nanopore_vram_fraction(config)))
-    return job.scheduler_reservation_mb if job.scheduler_reservation_mb is not None else job.vram_estimate_mb
+    base_req = job.scheduler_reservation_mb if job.scheduler_reservation_mb is not None else job.vram_estimate_mb
+    if gpu_capacity_mb > 0:
+        return _colabfold_cuda_card_adjusted_mb(job, gpu_capacity_mb, int(base_req))
+    return base_req
 
 
 def _job_fits(job: Any, gpu_index: int, capacity: Dict[int, int], projected: Dict[int, int], config: Dict[str, Any]) -> bool:
@@ -3825,6 +4257,10 @@ def build_queue_scheduler_diagnostics(
                 scheduler_reservation_mb=vram,
                 minimum_gpu_memory_mb=capacity_requirements["minimum_gpu_memory_mb"],
                 gpu_memory_mb=capacity_requirements.get("gpu_memory_mb", 0),
+                required_gpus=resolve_requested_gpu_count(getattr(job, "model_id", None), job_params),
+                raw_model_id=getattr(job, "model_id", None),
+                params=job_params,
+                mode=getattr(job, "mode", None),
             )
         )
 
@@ -3858,16 +4294,19 @@ def build_queue_scheduler_diagnostics(
             "scheduler_blockers": [],
         }
 
+    gpu_totals_by_index = {gpu.index: gpu.memory_total_mb for gpu in gpu_stats}
     reservation_shortfall_by_gpu: Dict[int, int] = {}
     for running_job in running_jobs:
         assigned_gids = resolve_assigned_gpu_ids(running_job)
         if not assigned_gids or not job_uses_assigned_gpu(running_job):
             continue
         live_vram = live_vram_by_job.get(running_job.id)
-        reservation = _running_job_reservation_mb(running_job, live_vram)
-        shortfall = reservation if not live_vram else max(0, reservation - live_vram)
-        if shortfall > 0:
-            for gpu_idx in assigned_gids:
+        for gpu_idx in assigned_gids:
+            reservation = _running_job_reservation_mb(
+                running_job, live_vram, gpu_capacity_mb=gpu_totals_by_index.get(gpu_idx)
+            )
+            shortfall = reservation if not live_vram else max(0, reservation - live_vram)
+            if shortfall > 0:
                 reservation_shortfall_by_gpu[gpu_idx] = reservation_shortfall_by_gpu.get(gpu_idx, 0) + shortfall
 
     gpu_states = []
@@ -4765,6 +5204,9 @@ class GPUOrchestrator:
                     cpu_threads=local_req.cpu_threads,
                     dram_bytes=local_req.dram_bytes,
                     required_gpus=resolve_requested_gpu_count(job.model_id, job_params),
+                    raw_model_id=job.model_id,
+                    params=job_params,
+                    mode=getattr(job, "mode", None),
                 ))
             
             from sqlalchemy import text
@@ -4901,15 +5343,18 @@ class GPUOrchestrator:
         for job_info in job_infos:
             job_info.scheduler_reservation_mb = _pending_job_reservation_mb(job_info, observed_live_by_model)
 
+        gpu_totals_by_index = {g.index: g.memory_total_mb for g in gpu_stats}
         reservation_shortfall_by_gpu: Dict[int, int] = {}
         for rj in running_jobs:
             rj_gids = resolve_assigned_gpu_ids(rj)
             if not rj_gids or not job_uses_assigned_gpu(rj):
                 continue
             live_vram = live_vram_by_job.get(rj.id)
-            shortfall = _reservation_shortfall_mb(rj, live_vram)
-            if shortfall > 0:
-                for gpu_idx in rj_gids:
+            for gpu_idx in rj_gids:
+                shortfall = _reservation_shortfall_mb(
+                    rj, live_vram, gpu_capacity_mb=gpu_totals_by_index.get(gpu_idx)
+                )
+                if shortfall > 0:
                     reservation_shortfall_by_gpu[gpu_idx] = reservation_shortfall_by_gpu.get(gpu_idx, 0) + shortfall
 
         if reservation_shortfall_by_gpu:

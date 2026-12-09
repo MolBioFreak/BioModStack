@@ -20,16 +20,21 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 from database import Base, ExecutionTarget, Job
 import services.gpu_orchestrator as scheduler
 from services.gpu_orchestrator import (
+    COLABFOLD_CUDA_SHORT_PAIR_VRAM_PROFILES,
     COLABFOLD_CUDA_VRAM_PROFILES,
     GPUState,
     JobInfo,
     SCHEDULER_RESERVATION_PROFILES,
     VRAM_PROFILES,
+    _colabfold_cuda_late_spike_mb,
+    _colabfold_cuda_vram_components,
     _pending_job_reservation_mb,
     _protenix_runtime_multiplier,
     _remote_owner_settled_for_live_packing,
+    _reservation_shortfall_mb,
     _reserve_remote_capacity,
     _running_job_reservation_mb,
+    estimate_protenix_tokens,
     estimate_vram,
     pack_jobs_to_gpus,
 )
@@ -151,22 +156,43 @@ def test_colabfold_cuda_vram_profile_protenix_and_pytorch_fallback(tmp_path: Pat
     monkeypatch.setattr("paths.get_container_dir", lambda: tmp_path / "no-containers")
     monkeypatch.setattr("paths.get_weights_root", lambda: tmp_path / "no-weights")
 
-    # C10: 1,442-token Protenix v2 eligible for colabfold_cuda estimates ~12-15 GiB
-    # (fitting on BigBoy 16 GiB and packing 2x on 40 GiB A100).
-    cf_1442 = estimate_vram("protenix", 1442, {"use_colabfold_cuda": True})
+    # Dual-regime Protenix-2 calibration:
+    # - Unconstrained / wide-card (96 GiB G4): ordinary path + native Neurosnap deep MSA
+    #   (measured live: 1,411 tok SOLO -> 34,936 MiB, 1,439 tok -> 34,582 MiB).
+    # - Tight-card (16 GiB RTX 5060 Ti): shortPair / row-blocked MSA preserves 16 GiB fit
+    #   (measured live: 437 tok -> 7.1 GiB, 740 tok -> 9.65 GiB, 1,442 tok -> 14.8 GiB, 1,760 tok -> 14.9 GiB).
+    cf_1442_wide = estimate_vram("protenix", 1442, {"use_colabfold_cuda": True})
     cf_1442_rb = estimate_vram("protenix", 1442, {"runtime_backend": "colabfold_cuda"})
-    assert cf_1442 == cf_1442_rb
-    assert 12000 <= cf_1442 <= 15500
-    assert cf_1442 <= int(16303 * 0.90)  # Fits BigBoy RTX 5060 Ti 16 GB @ 90%
-    assert cf_1442 * 2 <= int(40960 * 0.90)  # Packs 2x on 40 GiB A100 @ 90%
+    assert cf_1442_wide == cf_1442_rb
+    assert cf_1442_wide == estimate_vram("protenix", 1442, {"use_colabfold_cuda": True}, gpu_capacity_mb=97887)
+    assert 35000 <= cf_1442_wide <= 38500
+    assert cf_1442_wide * 2 <= int(97887 * 0.90) - 2048  # Packs 2x cleanly on 96 GiB G4
+    assert cf_1442_wide * 3 > int(97887 * 0.90) - 2048   # Blocks dangerous 3x on 96 GiB G4
 
-    # Phase 0 BigBoy measurements: 437 tok -> 7.1 GiB, 1,760 tok -> 14.9 GiB (fits 16 GB).
-    cf_437 = estimate_vram("protenix", 437, {"use_colabfold_cuda": True})
-    cf_1760 = estimate_vram("protenix", 1760, {"use_colabfold_cuda": True})
-    assert int(7.1 * 1024) <= cf_437 <= int(8.2 * 1024)
-    assert int(14.9 * 1024) <= cf_1760 <= 16303
+    # Single-seq wide-card matches A100 dev/af3.md ordinary-path measurement (1,345 tok -> 23.2 GB / 22.1 GiB).
+    cf_1345_nomsa = estimate_vram("protenix", 1345, {"use_colabfold_cuda": True, "protenix_use_msa": False})
+    assert 22125 <= cf_1345_nomsa <= 23500
 
-    # Same 1,442-token job with PyTorch fallback predicates estimates ~26-28 GiB.
+    # Tight 16 GiB RTX 5060 Ti enters shortPair / row-blocked MSA and still fits!
+    cf_1442_16g = estimate_vram("protenix", 1442, {"use_colabfold_cuda": True}, gpu_capacity_mb=16303)
+    cf_437_16g = estimate_vram("protenix", 437, {"use_colabfold_cuda": True}, gpu_capacity_mb=16303)
+    cf_740_16g = estimate_vram("protenix", 740, {"use_colabfold_cuda": True}, gpu_capacity_mb=16303)
+    cf_1760_16g = estimate_vram("protenix", 1760, {"use_colabfold_cuda": True}, gpu_capacity_mb=16303)
+    assert int(7.1 * 1024) <= cf_437_16g <= int(8.2 * 1024)
+    assert int(9.65 * 1024) <= cf_740_16g <= int(16303 * 0.90) - 2048
+    assert 12000 <= cf_1442_16g <= int(16303 * 0.90) - 2048
+    assert int(14.9 * 1024) <= cf_1760_16g <= 16303
+
+    # Mid-sized cards (32 GiB RTX 5090 / 40 GiB A100): cf-af3 switches to row-blocked MSA / shortPair ->
+    # 1x fits without over-blocking, while 2x dangerous co-packing is blocked.
+    cf_1411_40g = estimate_vram("protenix", 1411, {"use_colabfold_cuda": True}, gpu_capacity_mb=40960)
+    assert cf_1411_40g <= int(40960 * 0.90) - 2048
+    assert cf_1411_40g * 2 > int(40960 * 0.90) - 2048
+    cf_1411_32g = estimate_vram("protenix", 1411, {"use_colabfold_cuda": True}, gpu_capacity_mb=32607)
+    assert cf_1411_32g <= int(32607 * 0.90) - 2048
+    assert cf_1411_32g * 2 > int(32607 * 0.90) - 2048
+
+    # Same 1,442-token job with PyTorch fallback predicates estimates ~26-28 GiB (> 1.8x 16 GiB shortPair).
     for fallback_params in (
         {"use_colabfold_cuda": True, "constraint": [{"type": "contact"}]},
         {"use_colabfold_cuda": True, "protenix_use_template": True},
@@ -175,19 +201,26 @@ def test_colabfold_cuda_vram_profile_protenix_and_pytorch_fallback(tmp_path: Pat
         {"use_colabfold_cuda": False},
     ):
         pt_1442 = estimate_vram("protenix", 1442, fallback_params)
-        assert pt_1442 > cf_1442 * 1.8
+        assert pt_1442 > cf_1442_16g * 1.8
         if not fallback_params.get("protenix_use_template"):
             assert int(26.0 * 1024) <= pt_1442 <= int(28.5 * 1024)
 
     # JSON-encoded params string behaves identically to dict params.
-    assert estimate_vram("protenix", 1442, '{"use_colabfold_cuda": true}') == cf_1442
-    assert estimate_vram("protenix", 1442, '{"use_colabfold_cuda": true, "constraint": [{"type": "contact"}]}') > cf_1442 * 1.8
+    assert estimate_vram("protenix", 1442, '{"use_colabfold_cuda": true}') == cf_1442_wide
+    assert estimate_vram("protenix", 1442, '{"use_colabfold_cuda": true, "constraint": [{"type": "contact"}]}') == (
+        estimate_vram("protenix", 1442, {"runtime_backend": "pytorch"})
+    )
 
-    # Multi-GPU sharding composes cleanly with colabfold_cuda VRAM profile too.
+    # Multi-GPU sharding composes cleanly with colabfold_cuda VRAM components (both MSA and non-MSA).
     cf_2000_1 = estimate_vram("protenix", 2000, {"use_colabfold_cuda": True, "protenix_gpu_count": 1})
     cf_2000_4 = estimate_vram("protenix", 2000, {"use_colabfold_cuda": True, "protenix_gpu_count": 4})
     assert cf_2000_4 < cf_2000_1
-    assert cf_2000_4 == resolve_sharded_per_gpu_vram_mb(
+    px_b, px_a = _colabfold_cuda_vram_components("protenix", 2000, {"use_colabfold_cuda": True}, gpu_count=4)
+    assert cf_2000_4 == resolve_sharded_per_gpu_vram_mb(px_b, px_a, 4)
+    cf_2000_nomsa_4 = estimate_vram(
+        "protenix", 2000, {"use_colabfold_cuda": True, "protenix_use_msa": False, "protenix_gpu_count": 4}
+    )
+    assert cf_2000_nomsa_4 == resolve_sharded_per_gpu_vram_mb(
         COLABFOLD_CUDA_VRAM_PROFILES["protenix"]["base"],
         COLABFOLD_CUDA_VRAM_PROFILES["protenix"]["scale"] * (2000 / 100) ** 2,
         4,
@@ -224,12 +257,22 @@ def test_colabfold_cuda_vram_profiles_all_six_models_and_auto_install_detection(
         ("bioemu2", "bioemu2", {"physicality_filter_mode": "high_quality"}),
         ("rfd4_proteina", "rfd4_proteina", {"guidance_w": 2.0}),
     ):
-        est_cf = estimate_vram(model_id, 500, {"use_colabfold_cuda": True})
-        expected_cf = int(
-            COLABFOLD_CUDA_VRAM_PROFILES[cf_key]["base"]
-            + COLABFOLD_CUDA_VRAM_PROFILES[cf_key]["scale"] * 25
-        )
-        assert est_cf == expected_cf
+        cf_params = {"use_colabfold_cuda": True}
+        if cf_key == "protenix":
+            assert estimate_vram(model_id, 500, {**cf_params, "protenix_use_msa": False}) == int(
+                COLABFOLD_CUDA_VRAM_PROFILES[cf_key]["base"]
+                + COLABFOLD_CUDA_VRAM_PROFILES[cf_key]["scale"] * 25
+            )
+            assert estimate_vram(model_id, 500, cf_params) == int(
+                COLABFOLD_CUDA_VRAM_PROFILES[cf_key]["base"] + 3.8 * 500 + 17.5 * 500
+            )
+        else:
+            est_cf = estimate_vram(model_id, 500, cf_params)
+            expected_cf = int(
+                COLABFOLD_CUDA_VRAM_PROFILES[cf_key]["base"]
+                + COLABFOLD_CUDA_VRAM_PROFILES[cf_key]["scale"] * 25
+            )
+            assert est_cf == expected_cf
 
         # Fallback predicate forces PyTorch profile even when use_colabfold_cuda=True.
         est_fb = estimate_vram(model_id, 500, {"use_colabfold_cuda": True, **fallback_param})
@@ -682,4 +725,321 @@ async def test_remote_settled_protenix_releases_admission_floor_while_preserving
         await s.rollback()
         t = await s.get(ExecutionTarget, "colab:ont-guard")
         assert await _reserve_remote_capacity(s, await s.get(Job, "ont-fit"), t, vram_estimate_mb=12000, gpu_ids=[0]) is not None
+        await s.rollback()
+
+
+# ---------------------------------------------------------------------------
+# R20: Wide-card G4 Protenix-2 calibration, CCD ligand tokens, surge & late-spike guards
+# ---------------------------------------------------------------------------
+
+
+def test_ccd_ligand_token_counting_matches_myosin_g4_complexes():
+    # Myosin complexes from the 96 GiB Colab G4 batch:
+    # protein chains + 1x CCD_ADP (27 heavy atoms) + 1x MG (1) + 4x CA (4)
+    # Previously ADP was counted as 1 token -> off by 26 tokens on every complex!
+    cases = [
+        (1718, [{"type": "ligand", "ccd": "CCD_ADP", "count": 1}, {"type": "ion", "ccd": "MG", "count": 1}], 1746),
+        (1672, [{"type": "ligand", "ccd": "ADP", "count": 1}, {"type": "ion", "element": "MG", "count": 1}], 1700),
+        (1407, [{"type": "ligand", "ccd": "ADP", "count": 1}, {"type": "ion", "ccd": "MG", "count": 1}, {"type": "ion", "ccd": "CA", "count": 4}], 1439),
+        (1379, [{"type": "ligand", "ccd": "ADP", "count": 1}, {"type": "ion", "ccd": "MG", "count": 1}], 1407),
+        (1379, [{"type": "ligand", "ccd": "ADP", "count": 1}, {"type": "ion", "ccd": "MG", "count": 1}, {"type": "ion", "ccd": "CA", "count": 4}], 1411),
+        (1429, [{"type": "ligand", "ccd": "ADP", "count": 1}, {"type": "ion", "ccd": "MG", "count": 1}, {"type": "ion", "ccd": "CA", "count": 4}], 1461),
+    ]
+    for aa, extras, expected in cases:
+        params = {"complex_components": [{"type": "protein", "sequence": "A" * aa, "count": 1}, *extras]}
+        assert estimate_protenix_tokens(params, aa) == expected
+
+    # Unknown organic CCD ligand falls back conservatively to 25 heavy atoms (not 1);
+    # unknown ion falls back to 1.
+    assert estimate_protenix_tokens(
+        {"complex_components": [{"type": "protein", "sequence": "A" * 500}, {"type": "ligand", "ccd": "XYZ99"}]},
+        500,
+    ) == 525
+    assert estimate_protenix_tokens(
+        {"complex_components": [{"type": "protein", "sequence": "A" * 500}, {"type": "ion", "ccd": "UNKION"}]},
+        500,
+    ) == 501
+
+    # Boltz-2 with complex_components also counts ligand heavy-atom tokens in estimate_vram.
+    boltz_params = {
+        "use_colabfold_cuda": True,
+        "complex_components": [
+            {"type": "protein", "sequence": "A" * 500},
+            {"type": "ligand", "ccd": "ATP", "count": 2},
+        ],
+    }
+    assert estimate_vram("boltz2", 500, boltz_params) == estimate_vram("boltz2", 562, {"use_colabfold_cuda": True})
+
+
+def test_running_job_reservation_preserves_surge_when_live_exceeds_peak_estimate():
+    now = datetime.utcnow()
+    underest_job = SimpleNamespace(
+        model_id="protenix",
+        mode="predict",
+        params={"use_colabfold_cuda": True},
+        sequence_length=1746,
+        vram_estimate_mb=15083,
+        started_at=now - timedelta(seconds=150),
+    )
+    assert _running_job_reservation_mb(underest_job, 31730, gpu_floor_mb=0) == 31730 + 2500
+    assert _reservation_shortfall_mb(underest_job, 31730, gpu_floor_mb=0) == 2500
+
+    normal_job = SimpleNamespace(
+        model_id="protenix",
+        mode="predict",
+        params={"runtime_backend": "pytorch"},
+        sequence_length=1263,
+        vram_estimate_mb=27000,
+        started_at=now - timedelta(seconds=150),
+    )
+    assert _running_job_reservation_mb(normal_job, 26000, gpu_floor_mb=0) == 27000
+
+
+def test_dual_regime_other_colabfold_cuda_models_and_local_16gb_packing(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr("paths.get_container_dir", lambda: tmp_path / "no-containers")
+    monkeypatch.setattr("paths.get_weights_root", lambda: tmp_path / "no-weights")
+
+    # Boltz-2: wide-card matches A100 dev/af3.md (1,905 tok -> 30.3 GB, 2,000 tok -> 32.7 GB);
+    # tight 16 GiB enters shortPair (2,000 tok -> 13,000 MiB).
+    b2_1905_wide = estimate_vram("boltz2", 1905, {"use_colabfold_cuda": True}, gpu_capacity_mb=97887)
+    b2_2000_wide = estimate_vram("boltz2", 2000, {"use_colabfold_cuda": True}, gpu_capacity_mb=97887)
+    b2_2000_16g = estimate_vram("boltz2", 2000, {"use_colabfold_cuda": True}, gpu_capacity_mb=16303)
+    assert 28896 <= b2_1905_wide <= 30500
+    assert 31185 <= b2_2000_wide <= 33000
+    assert b2_2000_16g == 5000 + 20 * 400
+
+    # ESMFold2: wide-card 1,750 tok tracks ~31-33 GB; 16 GiB shortPair fits <= 15.5 GiB.
+    ef2_1750_wide = estimate_vram("esmfold2", 1750, {"use_colabfold_cuda": True}, gpu_capacity_mb=97887)
+    ef2_1750_16g = estimate_vram("esmfold2", 1750, {"use_colabfold_cuda": True}, gpu_capacity_mb=16303)
+    assert 31500 <= ef2_1750_wide <= 34500
+    assert ef2_1750_16g <= 15500
+
+    # OpenDDE: wide-card matches 765 aa (~16.3 GB); shortPair matches 702 aa (16 GiB) & 1,450 aa (40 GiB, 30.8 GB).
+    assert estimate_vram("opendde", 765, {"use_colabfold_cuda": True}, gpu_capacity_mb=97887) >= 16500
+    assert estimate_vram("opendde", 702, {"use_colabfold_cuda": True}, gpu_capacity_mb=16303) == int(9800 + 100 * (7.02 ** 2))
+    assert 29500 <= estimate_vram("opendde", 1450, {"use_colabfold_cuda": True}, gpu_capacity_mb=40960) <= 32000
+
+    # BioEmu2: greedy condBatch (sampler.cuh:386) stays ~12 GiB on 16 GiB (meas 11.75 GiB @ 393 aa)
+    # while expanding on 40/96 GiB cards to prevent concurrent greedy condBatch=200 OOM races!
+    be_16g = estimate_vram("bioemu2", 393, {"use_colabfold_cuda": True}, gpu_capacity_mb=16303)
+    be_40g = estimate_vram("bioemu2", 393, {"use_colabfold_cuda": True}, gpu_capacity_mb=40960)
+    be_96g = estimate_vram("bioemu2", 393, {"use_colabfold_cuda": True}, gpu_capacity_mb=97887)
+    assert 11500 <= be_16g <= int(16303 * 0.90) - 2048
+    assert be_40g > 25000
+    assert be_96g > 45000
+
+    # Local 16 GiB RTX 5060 Ti packing: a 1,442-tok Protenix-2 job (submitted with unconstrained
+    # vram_estimate_mb=36,514) STILL packs 1x on 16 GiB via shortPair and blocks a 2nd!
+    monkeypatch.setattr(scheduler, "GPU_CAPABILITIES", {0: {"supports_heavy": False, "supports_protenix": True}})
+    now = datetime.utcnow()
+    unconstrained_1442 = estimate_vram("protenix", 1442, {"use_colabfold_cuda": True})
+    assert unconstrained_1442 > 34000
+    jobs_1442 = [
+        JobInfo(
+            id=f"px16-{i}",
+            name=f"px16-{i}",
+            model_type="protenix",
+            vram_estimate_mb=unconstrained_1442,
+            sequence_length=1442,
+            priority=1,
+            pinned_gpu=None,
+            created_at=now + timedelta(seconds=i),
+            scheduler_reservation_mb=unconstrained_1442,
+            raw_model_id="protenix",
+            params={"use_colabfold_cuda": True},
+            mode="predict",
+        )
+        for i in range(2)
+    ]
+    gpu_16g = GPUState(
+        index=0, name="RTX 5060 Ti", memory_used_mb=0, memory_total_mb=16303,
+        memory_free_mb=16303, utilization=0, temperature=40,
+    )
+    cfg = {"global": {"target_vram_fill": 0.90, "vram_safety_margin_mb": 2048, "cooldown_ms": 0}, "overrides": {}, "locks": {}}
+    packed = pack_jobs_to_gpus(jobs_1442, [gpu_16g], 0.90, cfg)
+    assert len(packed) == 1
+    assert packed[0][0].id == "px16-0"
+
+
+def test_wide_card_colabfold_cuda_late_spike_blocks_premature_floor_release(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr("paths.get_container_dir", lambda: tmp_path / "no-containers")
+    monkeypatch.setattr("paths.get_weights_root", lambda: tmp_path / "no-weights")
+    now = datetime.utcnow()
+
+    wide_px = SimpleNamespace(
+        model_id="protenix",
+        mode="predict",
+        params={"use_colabfold_cuda": True},
+        sequence_length=1746,
+        queue_status="running",
+        started_at=now - timedelta(seconds=180),
+    )
+    assert _colabfold_cuda_late_spike_mb(wide_px, "protenix", gpu_capacity_mb=97887) > 9000
+    assert _remote_owner_settled_for_live_packing(
+        wide_px, "protenix", 28000, gpu_floor_mb=0, now=now, gpu_capacity_mb=97887
+    ) is False
+
+    assert _colabfold_cuda_late_spike_mb(wide_px, "protenix", gpu_capacity_mb=16303) == 0
+
+    pt_px = SimpleNamespace(
+        model_id="protenix",
+        mode="predict",
+        params={"runtime_backend": "pytorch"},
+        sequence_length=1746,
+        queue_status="running",
+        started_at=now - timedelta(seconds=180),
+    )
+    assert _colabfold_cuda_late_spike_mb(pt_px, "protenix", gpu_capacity_mb=97887) == 0
+    assert _remote_owner_settled_for_live_packing(
+        pt_px, "protenix", 28000, gpu_floor_mb=0, now=now, gpu_capacity_mb=97887
+    ) is True
+
+    for model_id, seq_len in (("boltz2", 1905), ("esmfold2", 1750), ("opendde", 1080), ("bioemu2", 393)):
+        owner = SimpleNamespace(
+            model_id=model_id,
+            mode="predict",
+            params={"use_colabfold_cuda": True},
+            sequence_length=seq_len,
+            queue_status="running",
+            started_at=now - timedelta(seconds=240),
+        )
+        assert _remote_owner_settled_for_live_packing(
+            owner, model_id, 18000, gpu_floor_mb=0, now=now, gpu_capacity_mb=97887
+        ) is False
+
+
+@pytest.mark.asyncio
+async def test_g4_96gb_remote_packing_admits_2x_myosin_protenix_and_blocks_3rd(db_factory, monkeypatch):
+    factory, tmp_path = db_factory
+    monkeypatch.setattr("paths.get_container_dir", lambda: tmp_path / "no-containers")
+    monkeypatch.setattr("paths.get_weights_root", lambda: tmp_path / "no-weights")
+
+    cfg = {
+        "global": {
+            "enabled": True,
+            "target_vram_fill": 0.90,
+            "vram_safety_margin_mb": 2048,
+            "cooldown_ms": 0,
+            "nanopore_vram_fraction": 0.60,
+        },
+        "overrides": {},
+        "concurrency_limits": {},
+    }
+    monkeypatch.setattr(scheduler, "read_scheduler_config", lambda: cfg)
+
+    tel_state: dict[str, dict[str, Any]] = {}
+
+    async def fake_tel(target):
+        return tel_state[str(target.id)]
+
+    monkeypatch.setattr(targets, "remote_target_telemetry", fake_tel)
+
+    est_1411 = estimate_vram("protenix", 1411, {"use_colabfold_cuda": True}, gpu_capacity_mb=97887)
+    est_1439 = estimate_vram("protenix", 1439, {"use_colabfold_cuda": True}, gpu_capacity_mb=97887)
+    est_1407 = estimate_vram("protenix", 1407, {"use_colabfold_cuda": True}, gpu_capacity_mb=97887)
+    est_1746 = estimate_vram("protenix", 1746, {"use_colabfold_cuda": True}, gpu_capacity_mb=97887)
+    assert est_1411 >= 34936
+    assert est_1439 >= 34582
+    assert est_1407 >= 31078
+    assert est_1746 >= 33218
+
+    now = datetime.utcnow()
+    tid = "colab:g4-96gb"
+    async with factory() as s:
+        s.add(_make_remote_target(tid, gpu_vram_mb=97887))
+        for jid, seq_len, est in (
+            ("g4-j1", 1411, est_1411),
+            ("g4-j2", 1746, est_1746),
+            ("g4-j3", 1439, est_1439),
+        ):
+            s.add(
+                Job(
+                    id=jid,
+                    name=jid,
+                    model_id="protenix",
+                    mode="predict",
+                    params={"use_colabfold_cuda": True},
+                    sequence_length=seq_len,
+                    status="queued",
+                    queue_status="queued",
+                    paused=False,
+                    priority=1,
+                    vram_estimate_mb=est,
+                    execution_target_id=tid,
+                    output_dir=str(tmp_path / jid),
+                )
+            )
+        await s.commit()
+
+    tel_state[tid] = _gpu_telemetry(97887, 0, [])
+
+    async with factory() as s:
+        j1 = await s.get(Job, "g4-j1")
+        t = await s.get(ExecutionTarget, tid)
+        a1 = await _reserve_remote_capacity(s, j1, t, vram_estimate_mb=est_1411, gpu_ids=[0])
+        assert a1 is not None
+        assert a1["admission_snapshot"]["required_per_gpu_mb"] == est_1411
+        j1.queue_status = "preparing"
+        j1.assigned_gpu = 0
+        j1.assigned_gpus = [0]
+        j1.remote_attempt_id = "att-g4-j1"
+        j1.provenance = {
+            "remote_execution_assignment": a1,
+            "remote_execution_receipt": {"boot_id": "boot-1", "generation": 0, "continuation_lease_id": None},
+        }
+        await s.commit()
+
+    async with factory() as s:
+        j2 = await s.get(Job, "g4-j2")
+        t = await s.get(ExecutionTarget, tid)
+        a2 = await _reserve_remote_capacity(s, j2, t, vram_estimate_mb=est_1746, gpu_ids=[0])
+        assert a2 is not None
+        assert a2["admission_snapshot"]["required_per_gpu_mb"] == est_1746
+        j2.queue_status = "running"
+        j2.status = "running"
+        j2.started_at = now - timedelta(seconds=180)
+        j2.assigned_gpu = 0
+        j2.assigned_gpus = [0]
+        j2.remote_attempt_id = "att-g4-j2"
+        j2.provenance = {
+            "remote_execution_assignment": a2,
+            "remote_execution_receipt": {"boot_id": "boot-1", "generation": 0, "continuation_lease_id": None},
+        }
+        await s.commit()
+
+    async with factory() as s:
+        j3 = await s.get(Job, "g4-j3")
+        t = await s.get(ExecutionTarget, tid)
+        a3 = await _reserve_remote_capacity(s, j3, t, vram_estimate_mb=est_1439, gpu_ids=[0])
+        assert a3 is None
+        await s.rollback()
+
+    async with factory() as s:
+        j1 = await s.get(Job, "g4-j1")
+        j1.queue_status = "running"
+        j1.status = "running"
+        j1.started_at = now - timedelta(seconds=180)
+        await s.commit()
+
+    tel_state[tid] = _gpu_telemetry(
+        97887,
+        51000,
+        [
+            {
+                "gpu_uuid": "GPU-0", "memory_used_mb": 25000, "job_id": "g4-j1",
+                "attempt_id": "att-g4-j1", "execution_target_id": tid,
+                "boot_id": "boot-1", "generation": 0, "continuation_lease_id": None,
+            },
+            {
+                "gpu_uuid": "GPU-0", "memory_used_mb": 26000, "job_id": "g4-j2",
+                "attempt_id": "att-g4-j2", "execution_target_id": tid,
+                "boot_id": "boot-1", "generation": 0, "continuation_lease_id": None,
+            },
+        ],
+    )
+    async with factory() as s:
+        j3 = await s.get(Job, "g4-j3")
+        t = await s.get(ExecutionTarget, tid)
+        a3_late = await _reserve_remote_capacity(s, j3, t, vram_estimate_mb=est_1439, gpu_ids=[0])
+        assert a3_late is None
         await s.rollback()

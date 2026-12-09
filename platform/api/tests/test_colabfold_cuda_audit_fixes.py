@@ -40,6 +40,7 @@ import run_cf_boltz2_adapter as cf_boltz2  # noqa: E402
 import run_cf_esmfold2_adapter as cf_ef2  # noqa: E402
 import cf_serve_batch as sb  # noqa: E402
 from services.gpu_orchestrator import (  # noqa: E402
+    COLABFOLD_CUDA_SHORT_PAIR_VRAM_PROFILES,
     COLABFOLD_CUDA_VRAM_PROFILES,
     SCHEDULER_RESERVATION_PROFILES,
     estimate_vram,
@@ -695,13 +696,21 @@ while True:
 # ---------------------------------------------------------------------------
 
 def test_calibrated_colabfold_cuda_vram_profiles_prevent_16gb_oom() -> None:
-    assert COLABFOLD_CUDA_VRAM_PROFILES["protenix"] == {"base": 6800, "scale": 28}
-    assert COLABFOLD_CUDA_VRAM_PROFILES["boltz"] == {"base": 5000, "scale": 30}
-    assert COLABFOLD_CUDA_VRAM_PROFILES["boltz2"] == {"base": 5000, "scale": 30}
+    # Wide-card (ordinary-path, !shortPair) calibrated profiles
+    assert COLABFOLD_CUDA_VRAM_PROFILES["protenix"] == {"base": 5800, "scale": 92}
+    assert COLABFOLD_CUDA_VRAM_PROFILES["boltz"] == {"base": 4500, "scale": 68}
+    assert COLABFOLD_CUDA_VRAM_PROFILES["boltz2"] == {"base": 4500, "scale": 68}
     assert COLABFOLD_CUDA_VRAM_PROFILES["opendde"] == {"base": 9800, "scale": 135}
-    assert COLABFOLD_CUDA_VRAM_PROFILES["esmfold2"] == {"base": 8600, "scale": 65}
+    assert COLABFOLD_CUDA_VRAM_PROFILES["esmfold2"] == {"base": 8600, "scale": 80}
     assert COLABFOLD_CUDA_VRAM_PROFILES["bioemu2"] == {"base": 9500, "scale": 60}
     assert COLABFOLD_CUDA_VRAM_PROFILES["rfd4_proteina"] == {"base": 2850, "scale": 178}
+
+    # Tight-card (shortPair == True) calibrated profiles preserving 16 GiB compatibility
+    assert COLABFOLD_CUDA_SHORT_PAIR_VRAM_PROFILES["protenix"] == {"base": 6800, "scale": 28}
+    assert COLABFOLD_CUDA_SHORT_PAIR_VRAM_PROFILES["boltz"] == {"base": 5000, "scale": 20}
+    assert COLABFOLD_CUDA_SHORT_PAIR_VRAM_PROFILES["boltz2"] == {"base": 5000, "scale": 20}
+    assert COLABFOLD_CUDA_SHORT_PAIR_VRAM_PROFILES["opendde"] == {"base": 9800, "scale": 100}
+    assert COLABFOLD_CUDA_SHORT_PAIR_VRAM_PROFILES["esmfold2"] == {"base": 6500, "scale": 28}
 
     assert SCHEDULER_RESERVATION_PROFILES["opendde"]["startup_reserve_mb"] == 10500
     assert SCHEDULER_RESERVATION_PROFILES["esmfold2"]["startup_reserve_mb"] == 8500
@@ -709,8 +718,10 @@ def test_calibrated_colabfold_cuda_vram_profiles_prevent_16gb_oom() -> None:
     assert SCHEDULER_RESERVATION_PROFILES["rfd4_proteina"]["startup_reserve_mb"] == 2850
 
     # Verify live-measured 16 GiB safety bounds (none can dangerously dual-pack on 16 GiB):
-    assert estimate_vram("rfd4_proteina", 512, {"use_colabfold_cuda": True}) >= 7400
-    assert estimate_vram("bioemu2", 393, {"use_colabfold_cuda": True}) >= 10400
-    assert estimate_vram("opendde", 393, {"use_colabfold_cuda": True}) >= 11800
-    assert estimate_vram("esmfold2", 393, {"use_colabfold_cuda": True}) >= 9600
-    assert estimate_vram("boltz2", 786, {"use_colabfold_cuda": True}) >= 6800
+    assert estimate_vram("rfd4_proteina", 512, {"use_colabfold_cuda": True}, gpu_capacity_mb=16303) >= 7400
+    assert estimate_vram("bioemu2", 393, {"use_colabfold_cuda": True}, gpu_capacity_mb=16303) >= 10400
+    assert estimate_vram("opendde", 393, {"use_colabfold_cuda": True}, gpu_capacity_mb=16303) >= 11800
+    assert estimate_vram("esmfold2", 393, {"use_colabfold_cuda": True}, gpu_capacity_mb=16303) >= 9600
+    assert estimate_vram("boltz2", 786, {"use_colabfold_cuda": True}, gpu_capacity_mb=16303) >= 6800
+    # And wide-card 96 GiB safety bounds (measured 34,936 MiB solo for 1,411 tok Protenix-2)
+    assert estimate_vram("protenix", 1411, {"use_colabfold_cuda": True}, gpu_capacity_mb=97887) >= 34936
