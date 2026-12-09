@@ -17,6 +17,7 @@ duplicating read-only weights:
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
 import os
 import shutil
@@ -113,12 +114,30 @@ def detect_visible_gpu_min_compute_capability() -> tuple[int, int] | None:
         return None
 
 
+def _load_jit_cache_module():
+    try:
+        from lib import jit_cache as mod
+        return mod
+    except Exception:
+        pass
+    candidate = Path(__file__).resolve().parent / "lib" / "jit_cache.py"
+    if not candidate.is_file():
+        return None
+    spec = importlib.util.spec_from_file_location("bms_jit_cache", candidate)
+    if spec is None or spec.loader is None:
+        return None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
 def build_execution_plan(
     args: argparse.Namespace,
     *,
     cache_root: Path,
     checkpoint_path: Path,
     gpu_compute_capability: tuple[int, int] | None = None,
+    base_env: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     checkpoint_name = resolve_checkpoint_name(args.checkpoint)
     cp_size = int(args.cp_size)
@@ -210,14 +229,37 @@ def build_execution_plan(
     else:
         cmd = [str(args.opendde_bin), *common_flags]
 
+    env_source = os.environ if base_env is None else base_env
+    jit_effective: dict[str, str] = {}
+    jit_report: dict[str, Any] | None = None
+    jit_mod = _load_jit_cache_module()
+    if jit_mod is not None:
+        try:
+            _, jit_report = jit_mod.resolve_jit_cache_env(
+                env_source,
+                private_root=cache_root,
+                keys=(
+                    "TRITON_CACHE_DIR",
+                    "TORCHINDUCTOR_CACHE_DIR",
+                    "TORCH_EXTENSIONS_DIR",
+                    "MPLCONFIGDIR",
+                ),
+                ignore_existing_values=("/tmp/triton", "/tmp/bms-torch-extensions"),
+            )
+            jit_effective = dict(jit_report.get("effective") or {})
+        except Exception:
+            jit_effective = {}
+            jit_report = None
+
     env_overrides: dict[str, str] = {
         "OPENDDE_ROOT_DIR": str(cache_root),
         "OPENDDE_DATA_ROOT_DIR": str(cache_root),
-        "TRITON_CACHE_DIR": str(cache_root / "triton"),
+        "TRITON_CACHE_DIR": jit_effective.get("TRITON_CACHE_DIR", str(cache_root / "triton")),
         "OPENDDE_KERNEL_CACHE_DIR": str(cache_root / "kernel_cache"),
         "OPEN_DDE_KERNEL_CACHE_DIR": str(cache_root / "kernel_cache"),
-        "TORCHINDUCTOR_CACHE_DIR": str(cache_root / "torchinductor"),
-        "MPLCONFIGDIR": str(cache_root / "matplotlib"),
+        "TORCHINDUCTOR_CACHE_DIR": jit_effective.get("TORCHINDUCTOR_CACHE_DIR", str(cache_root / "torchinductor")),
+        "TORCH_EXTENSIONS_DIR": jit_effective.get("TORCH_EXTENSIONS_DIR", str(cache_root / "torch_extensions")),
+        "MPLCONFIGDIR": jit_effective.get("MPLCONFIGDIR", str(cache_root / "matplotlib")),
         "OPENDDE_KERNEL": kernel_mode,
         "PYTHONNOUSERSITE": "1",
         "LAYERNORM_TYPE": layernorm_type,
@@ -251,6 +293,7 @@ def build_execution_plan(
         "cache_root": str(cache_root),
         "cmd": cmd,
         "env_overrides": env_overrides,
+        "jit_cache": jit_report,
     }
 
 
@@ -335,6 +378,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 f"Requested opendde_cp_size={plan['cp_size']}, but only {visible} CUDA GPU(s) are visible."
             )
 
+    if plan.get("jit_cache"):
+        print("BMS JIT cache: " + json.dumps(plan["jit_cache"], sort_keys=True), flush=True)
     env = os.environ.copy()
     env.update(plan["env_overrides"])
     proc = subprocess.run(plan["cmd"], env=env, timeout=args.timeout_seconds)
